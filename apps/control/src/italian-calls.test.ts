@@ -12,6 +12,7 @@ import { buildExternalPublicPhoneInstructions } from "./phone-call-prompt.ts";
 import {
   extractSpeakerAttributedOutcome,
   quoteCandidates,
+  statedFields,
   type PhoneOutcomeExtractionContext,
 } from "./phone-outcome-extractor.ts";
 
@@ -46,6 +47,18 @@ describe("who rings an Italian number", () => {
     expect(inferLanguageFromPhoneNumber("+34900111222")).toBe("es-ES");
   });
 
+  test("the persona chosen in Settings answers for a country without a language", () => {
+    const settings = { ...phoneLineSettings, outboundPersonaId: "renata-public" };
+    expect(
+      resolveOutboundTargetPersona({
+        targetLanguage: "auto",
+        phoneNumber: "+819000000000",
+        goal: "Ask.",
+        phoneLineSettings: settings,
+      }).personaId,
+    ).toBe("renata-public");
+  });
+
   test("the language Kate states wins over the country of the number", () => {
     expect(caller("+390550000000", "en").personaId).toBe("kate-public");
     expect(caller("+34960000000", "it-IT").personaId).toBe("renata-public");
@@ -59,6 +72,14 @@ describe("Italian numbers", () => {
     expect(find("Prenotazioni allo 055 000 0000")).toBe("+390550000000");
     expect(find("Cell. 333 000 0000")).toBe("+393330000000");
     expect(find("Tel. +39 055 0000000")).toBe("+390550000000");
+    expect(find("055/0000000")).toBe("+390550000000");
+    expect(find("06 00 00 00 00")).toBe("+390600000000");
+  });
+
+  test("what stands beside a number is not taken for part of it", () => {
+    expect(find("333 0000000 24 ore su 24")).toBe("+393330000000");
+    expect(find("055 000000 24 ore su 24")).toBe("+39055000000");
+    expect(find("Chiusi dal 02/01/2027, riapriamo il 07.01.2027")).toBeUndefined();
   });
 
   test("premium lines are never taken for a venue's number", () => {
@@ -104,13 +125,25 @@ describe("what an Italian venue said", () => {
       ["la bistecca viene cinquantacinque euro al chilo", "55 euro per kilo"],
       ["il tartufo fa sei euro all'etto", "6 euro per 100 g"],
       ["centoventi euro in tutto", "120 euro"],
+      ["quarantacinque euro e cinquanta per il menù", "45,50 euro"],
+      ["quarantacinque euro e due coperti inclusi", "45 euro e 2 coperti"],
+      ["quarantacinque euro e dieci minuti di attesa", "45 euro e 10 minuti"],
     ] as const)
       expect(italianAmounts(said)).toContain(amount);
   });
 
-  test("a promised call back keeps its time", () => {
-    expect(italianWait("La richiamo tra mezz'ora")).toContain("in 30 minutes");
-    expect(italianWait("Vi chiamiamo fra due ore")).toContain("in 2 hours");
+  test("a promised call back is not awaited too early", () => {
+    for (const [said, wait] of [
+      ["La richiamo tra mezz'ora", "in 30 minutes"],
+      ["Vi chiamiamo fra due ore", "in 2 hours"],
+      ["Tra un'ora e mezza", "in 90 minutes"],
+      ["Fra due ore e mezza", "in 3 hours"],
+      ["Fra dieci minuti, anzi fra venti minuti", "in 20 minutes"],
+      ["Un quarto d'ora", "in 15 minutes"],
+      ["La richiamo domani, tra le nove e le dieci", "tomorrow"],
+      ["Appena so qualcosa", ""],
+    ] as const)
+      expect(italianWait(said)).toBe(wait);
   });
 
   const context: PhoneOutcomeExtractionContext = {
@@ -123,39 +156,103 @@ describe("what an Italian venue said", () => {
     observedAt: "2026-12-29T09:00:00.000Z",
     phoneSessionId: "phone-it",
   };
-  const outcomeOf = (text: string, verdict: "answered" | "partial") => {
-    const turns = [{ speaker: "venue" as const, text }];
-    return extractSpeakerAttributedOutcome(
-      [
-        {
-          type: "UserTurnFinal",
-          payload: { turnId: "voice:1", text },
-        } as Parameters<typeof extractSpeakerAttributedOutcome>[0][number],
-      ],
+  type Review = NonNullable<PhoneOutcomeExtractionContext["review"]>;
+  const outcomeOf = (
+    said: readonly string[],
+    review: Partial<Review>,
+    mandate: PhoneOutcomeExtractionContext["mandate"] = context.mandate,
+  ) =>
+    extractSpeakerAttributedOutcome(
+      said.map(
+        (text, i) =>
+          ({
+            type: "UserTurnFinal",
+            payload: { turnId: `voice:${i}`, text },
+          }) as Parameters<typeof extractSpeakerAttributedOutcome>[0][number],
+      ),
       true,
       {
         ...context,
+        mandate,
         review: {
-          verdict,
           evidence: 0,
-          price: quoteCandidates(turns, context.mandate, "it-IT")[0] ?? null,
-          priceBasis: "each",
-          conditions: { minimum: null, notice: null },
-        },
+          commitment: "none",
+          price:
+            quoteCandidates(
+              said.map((text) => ({ speaker: "venue", text })),
+              mandate,
+              "it-IT",
+            )[0] ?? null,
+          ...review,
+        } as Review,
       },
     );
-  };
+  const notice = "va ordinato almeno ventiquattro ore prima.";
+  const quote = `Quarantasei euro a testa, e ${notice}`;
 
-  test("an answered enquiry is not called incomplete because a condition was not found by its wording", () => {
-    const said = "Quarantasei euro a testa, e va ordinato almeno ventiquattro ore prima.";
-    const outcome = outcomeOf(said, "answered");
+  test("a price with the notice the review found is a whole answer", () => {
+    const outcome = outcomeOf([quote], {
+      verdict: "answered",
+      priceBasis: "each",
+      conditions: { minimum: null, notice: { turn: 0, value: `e ${notice}` } },
+    });
     expect(outcome.classification).toBe("confirmed");
     expect(outcome.missingAnswers).toEqual([]);
-    expect(outcome.notes).toContain(said);
-    expect(outcome.notes).not.toContain("unconfirmed");
+    expect(outcome.notes).toContain("€92 for 2");
+    expect(outcome.notes).toContain(notice);
   });
 
-  test("one that the review calls partial stays partial", () => {
-    expect(outcomeOf("Quarantasei euro a testa.", "partial").classification).toBe("partial");
+  test("a requested fact that the review did not find stays missing", () => {
+    const outcome = outcomeOf(["Quarantasei euro a testa."], {
+      verdict: "answered",
+      priceBasis: "each",
+      conditions: { minimum: null, notice: null },
+    });
+    expect(outcome.classification).toBe("partial");
+    expect(outcome.missingAnswers).toEqual(["advance notice"]);
+    const part = outcomeOf(
+      ["Confermato, venga giovedì alle cinque.", "Il codice del pezzo non glielo so dire."],
+      { verdict: "agreed", commitment: "made", price: null, stated: { date: 0, etaOrTime: 0 } },
+      { action: "transaction", requested: ["date", "etaOrTime", "partNumber"] },
+    );
+    expect(part.missingAnswers).toEqual(["part number"]);
+    expect(part.classification).toBe("partial");
+  });
+
+  test("a day and a time given in another turn reach the owner in the venue's words", () => {
+    const outcome = outcomeOf(
+      ["Giovedì alle cinque è pronto.", "Allora siamo d'accordo."],
+      {
+        verdict: "agreed",
+        commitment: "made",
+        evidence: 1,
+        price: null,
+        stated: { date: 0, etaOrTime: 0 },
+      },
+      { action: "transaction", requested: ["date", "etaOrTime"] },
+    );
+    expect(outcome.missingAnswers).toEqual([]);
+    expect(outcome.notes).toContain("Giovedì alle cinque è pronto.");
+  });
+
+  test("a price by weight is never multiplied by the party", () => {
+    for (const priceBasis of ["each", "total", undefined] as const) {
+      const { notes } = outcomeOf(
+        ["La bistecca viene cinquantacinque euro al chilo."],
+        { verdict: "answered", priceBasis },
+        { action: "information", partySize: 2, requested: ["price"] },
+      );
+      expect(notes).toContain("55 euro per kilo");
+      expect(notes).not.toMatch(/110|per person|for 2/u);
+    }
+  });
+
+  test("the review looks for what no pattern finds in Italian", () => {
+    const mandate = { action: "status", requested: ["date", "price", "partNumber"] } as const;
+    expect(statedFields({ ...mandate, requested: [...mandate.requested] }, "it-IT")).toEqual([
+      "date",
+      "partNumber",
+    ]);
+    expect(statedFields({ ...mandate, requested: [...mandate.requested] }, "es-ES")).toEqual([]);
   });
 });

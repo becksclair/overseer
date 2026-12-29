@@ -1,4 +1,4 @@
-import { readableSigns } from "@overseer/provider-openai";
+import { italianNumbers } from "@overseer/provider-openai";
 
 /** Italian measures, in the words of the owner's report. */
 const PER: [RegExp, string][] = [
@@ -13,7 +13,7 @@ const PER: [RegExp, string][] = [
  * bistecca at 55 euros a kilo is not a dish at 55 euros.
  */
 export function italianAmounts(text: string): string {
-  let said = readableSigns(text, "it-IT");
+  let said = italianNumbers(text);
   for (const [measure, per] of PER) said = said.replace(measure, per);
   return (
     said
@@ -22,23 +22,45 @@ export function italianAmounts(text: string): string {
         String(Number(hundreds) * 100 + Number(rest)),
       )
       .replace(/(?<!\p{L})(?:mille|\p{L}*mila)\s+(?:e\s+)?\d+(?:[.,]\d+)?/giu, " ")
+      // "45 euro e 50" ends there. "45 euro e 10 coperti" goes on to count something else.
       .replace(
-        /(?<![\d.,])(\d+) euro e (\d{1,2})(?: centesimi)?(?!\d| euro)/gu,
-        (_, euros: string, cents: string) => `${euros},${cents.padStart(2, "0")} euro`,
+        /(?<![\d.,])(\d+) euro e (?:(\d{1,2}) centesimi|(\d{2})(?=\s*(?:$|[.,;:!?]|per |in |al |all['’]|a )))/gu,
+        (_, euros: string, cents?: string, bare?: string) =>
+          `${euros},${(cents ?? bare)!.padStart(2, "0")} euro`,
       )
       .replace(/(?<![\d.,])(\d+) e (\d{2})(?= euro\b| per (?:person|kilo|100 g))/gu, "$1,$2")
       .replace(/(?<![€\d.,])(\d+(?:,\d{1,2})?)(?= per (?:person|kilo|100 g))/gu, "$1 euro")
   );
 }
 
-/** When an Italian venue says it will ring back, in the words `parseCallbackDeadline` knows. */
+const MINUTES: [RegExp, (n: number) => number][] = [
+  [/(\d+) or[ae]/giu, (n) => n * 60],
+  [/(\d+) minut(?:o|i|ini)/giu, (n) => n],
+];
+
+/**
+ * When an Italian venue says it will ring back, in the words `parseCallbackDeadline` knows. Of
+ * several times, as in "ten minutes, no, twenty", the latest counts: nobody is rung too early.
+ */
 export function italianWait(text: string): string {
-  return readableSigns(text, "it-IT")
-    .replace(/(?<!\p{L})(?:tra|fra)\s+/giu, "in ")
-    .replace(/un['’]\s?ora/giu, "an hour")
-    .replace(/mezz['’]\s?ora/giu, "30 minutes")
-    .replace(/un paio d['’]\s?ore/giu, "a couple of hours")
-    .replace(/(?<=\d )ore(?!\p{L})/giu, "hours")
-    .replace(/(?<=\d )(?:minuti|minutini)(?!\p{L})/giu, "minutes")
-    .replace(/(?<!\p{L})domani(?!\p{L})/giu, "tomorrow");
+  const said = italianNumbers(text)
+    .replace(/tre quarti d['’]\s?ora|3 quarti d['’]\s?ora/giu, "45 minuti")
+    .replace(/(?:un |1 )?quarto d['’]\s?ora/giu, "15 minuti")
+    .replace(/mezz['’]\s?or(?:a|etta)/giu, "30 minuti")
+    .replace(/(?:un|1) paio d['’]\s?ore/giu, "2 ore")
+    .replace(/(?:un['’]\s?|una )or(?:a|etta)/giu, "1 ora")
+    .replace(
+      /(\d+) or[ae] e (?:mezz[ao]|(1 quarto|un quarto)|(\d+)(?: minuti)?)/giu,
+      (_, h, quarter, rest) =>
+        `${Number(h) * 60 + (quarter ? 15 : rest ? Number(rest) : 30)} minuti`,
+    );
+  if (/(?<!\p{L})domani(?!\p{L})/iu.test(said)) return "tomorrow";
+  const waits = MINUTES.flatMap(([pattern, minutes]) =>
+    [...said.matchAll(pattern)].map(([, n]) => minutes(Number(n))),
+  );
+  if (!waits.length) return "";
+  const latest = Math.max(...waits);
+  return latest % 60 && latest < 100
+    ? `in ${latest} minutes`
+    : `in ${Math.ceil(latest / 60)} hours`;
 }

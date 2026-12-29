@@ -69,6 +69,9 @@ const LETTER_NAMES = new Map(LETTERS);
 const NAMED = word(LETTERS.map(([name]) => name.replace(" ", String.raw`\s+`)).join("|"));
 const SPELLED = word(String.raw`${Object.keys(SHORT_LETTERS).join("|")}|\p{L}`);
 const SPELLED_BY = new RegExp(`${SPELLED.source}\\s+come\\s+(?=\\p{L})`, "giu");
+/** One letter long, but words unless a city follows. "È 4702" and "4702. E se arriva" have no E in the code. */
+const LITTLE_WORDS: Record<string, string> = { è: "is", e: "and", a: "to", o: "or", i: "the" };
+const LITTLE_WORD = /(?<!\p{L})(?:[èÈeaoi]|[EAOI](?=\s+\p{Ll}))(?!\p{L}|\s+como\s)/gu;
 const OTHER_SIGNS = new Map([
   ["zeri", "zeros"],
   ["doppio", "double"],
@@ -81,7 +84,7 @@ const OTHER_SIGNS = new Map([
  * "B como Bologna, 3 zeros". They already know English and Spanish, and "due" means something else
  * in English, so only a call in Italian goes through this.
  */
-function withItalianSigns(text: string): string {
+export function italianNumbers(text: string): string {
   return text
     .replace(NAMED, (name) => LETTER_NAMES.get(name.toLowerCase().replace(/\s+/gu, " ")) ?? name)
     .replace(
@@ -96,4 +99,15 @@ function withItalianSigns(text: string): string {
 
 /** `text` for `codesIn`, `misread` and `writtenCodes`, whatever language it was said in. */
 export const readableSigns = (text: string, language?: string | null): string =>
-  resolveCallLanguage(language) === "it-IT" ? withItalianSigns(text) : text;
+  resolveCallLanguage(language) === "it-IT"
+    ? italianNumbers(text).replace(LITTLE_WORD, (said) => LITTLE_WORDS[said.toLowerCase()]!)
+    : text;
+
+const DIGIT = `(?:${UNITS.join("|")})`;
+const DICTATED = new RegExp(`(?<!\\p{L})(?:${DIGIT}[\\s,]+){2,}${DIGIT}(?!\\p{L})`, "giu");
+
+/** Digits dictated one by one, written as the number they make, for a reviewer who compares codes. */
+export const dictatedDigits = (text: string, language?: string | null): string =>
+  resolveCallLanguage(language) === "it-IT"
+    ? text.replace(DICTATED, (said) => italianNumbers(said).replace(/\D/gu, ""))
+    : text;

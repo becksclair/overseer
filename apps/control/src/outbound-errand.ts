@@ -11,7 +11,7 @@ import type { BusinessCallChoice } from "./worker-profiles.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { DEFAULT_PUBLIC_SURNAMES } from "@overseer/personas";
-import { withMarkedCodes } from "@overseer/provider-openai";
+import { dictatedDigits, withMarkedCodes } from "@overseer/provider-openai";
 import type { OperatorModelSelection, OperatorToolBinding } from "@overseer/operator-contract";
 import {
   CALL_LANGUAGES,
@@ -98,6 +98,7 @@ import {
   confirmedInterval,
   jobTickets,
   mergeAcceptedTerms,
+  statedFields,
   type PhoneOutcomeExtraction,
 } from "./phone-outcome-extractor.ts";
 import type { BookingCall, BookingReader } from "./booking-reader.ts";
@@ -536,6 +537,10 @@ const PUBLIC_PERSONA_FOR: CallLanguageCatalog<OutboundPublicPersonaId> = {
   "it-IT": "renata-public",
 };
 
+/** A reviewer compares "4702" more surely with digits than with "quattro sette zero due". */
+const withDigits = <T extends { text: string }>(turns: readonly T[], language?: CallLanguage) =>
+  turns.map((turn) => ({ ...turn, text: dictatedDigits(turn.text, language) }));
+
 const CHECKING_BACK: CallLanguageCatalog<string> = {
   en: "Checking back on the callback update the venue promised earlier.",
   "es-ES": "Comprobamos si ya tienen la actualización que quedaron en devolver por teléfono.",
@@ -622,9 +627,12 @@ const EMAIL_RECEIPT_KEYWORDS = [
 
 const PHONE_CANDIDATE_RE = /(?<!\d)\+[1-9](?:[\s().-]?\d){6,14}(?!\d)/gu;
 const SPANISH_LOCAL_PHONE_RE = /(?<![+\d])([6789]\d{2}[\s.-]?\d{3}[\s.-]?\d{3})(?!\d)/gu;
-/** An Italian landline, which keeps its zero after +39, or a mobile. Dates are too short to match. */
+/**
+ * An Italian mobile, or a landline, which keeps its zero after +39. A date is neither, and opening
+ * hours after the number ("24 ore su 24") are no part of it.
+ */
 const ITALIAN_LOCAL_PHONE_RE =
-  /(?<![+\d./-])((?:0[26][\s./-]?\d{2}|0[13-57-9]\d{1,2}[\s./-]?|3\d{2}[\s./-]?\d)\d(?:[\s.-]?\d){4,7})(?!\d)/gu;
+  /(?<![+\d./-])(?!\d{2}([./-])\d{2}\1\d{2,4}(?!\d|[./-]\d))(3\d{2}[\s./-]?\d(?:[\s.-]?\d){6}|0\d{1,3}[\s./-]?\d(?:[\s.-]?\d){3,7})(?!\d|[./-]\d|\s*(?:ore|h)\b)/gu;
 const UK_LOCAL_PHONE_RE = /(?<![+\d])(0[1237]\d{2,3}[\s.-]?\d{3}[\s.-]?\d{3,4})(?!\d)/gu;
 
 const GENERIC_VENUE_CATEGORY_WORDS = new Set([
@@ -1064,7 +1072,10 @@ export function resolveOutboundTargetPersona(input: {
     }
   }
   if (!targetLanguage) {
-    targetLanguage = input.phoneLineSettings.outboundPersonaId === "kate-public" ? "en" : "es-ES";
+    targetLanguage =
+      CALL_LANGUAGES.find(
+        (language) => PUBLIC_PERSONA_FOR[language] === input.phoneLineSettings.outboundPersonaId,
+      ) ?? "es-ES";
   }
 
   const personaId = PUBLIC_PERSONA_FOR[targetLanguage];
@@ -1102,8 +1113,8 @@ export function extractVenuePhoneNumber(
     if (isAcceptable(normalized)) return normalized;
   }
   if (defaultCountryHint === "it-IT") {
-    for (const [, local] of text.matchAll(ITALIAN_LOCAL_PHONE_RE)) {
-      const normalized = normalizeE164PhoneNumber(`+39${local}`);
+    for (const [, , local] of text.matchAll(ITALIAN_LOCAL_PHONE_RE)) {
+      const normalized = normalizeE164PhoneNumber(`+39${local!.replaceAll("/", " ")}`);
       if (isAcceptable(normalized)) return normalized;
     }
     return undefined;
@@ -5324,6 +5335,7 @@ export class OutboundErrandOrchestrator {
             authority: active.brief.mandate?.action,
             partySize: active.brief.mandate?.partySize,
             noticeRequested: active.brief.mandate?.requested?.includes("notice"),
+            statedFields: statedFields(active.brief.mandate, active.brief.targetLanguage),
             privateObjective: await scrubObjective(snapshot, scrubOpts),
             details: active.brief.orderOrDetails,
             constraints: active.brief.fallbackConstraints,
@@ -5332,7 +5344,7 @@ export class OutboundErrandOrchestrator {
             mayAlreadyStand:
               !active.checkStatusFirst &&
               this.#store.getErrand(active.errandId)?.brief?.earlierCommitment === "possible",
-            turns,
+            turns: withDigits(turns, active.brief.targetLanguage),
             prices: quoteCandidates(turns, active.brief.mandate, active.brief.targetLanguage),
             codes: codeCandidates(turns, {
               goal: active.brief.goal,
@@ -5838,8 +5850,12 @@ export class OutboundErrandOrchestrator {
             authority: callbackMandate(matchedErrand.brief)?.action,
             partySize: matchedErrand.brief?.mandate?.partySize,
             noticeRequested: matchedErrand.brief?.mandate?.requested?.includes("notice"),
+            statedFields: statedFields(
+              matchedErrand.brief?.mandate,
+              matchedErrand.brief?.targetLanguage,
+            ),
             previousTerms: matchedErrand.acceptedTerms?.summary,
-            turns,
+            turns: withDigits(turns, matchedErrand.brief?.targetLanguage),
             prices: quoteCandidates(
               turns,
               matchedErrand.brief?.mandate,

@@ -14,8 +14,10 @@ export function italianConstraints(
 ): string[] {
   const enquiryLimits =
     "Non inventare dati, preferenze o permessi di pagare. Se manca un dato indispensabile, usa `escalate_to_owner`. Non prendere impegni e non promettere di richiamare.";
-  if (options.mandate?.action === "information")
-    return [enquiryLimits, "Se c'è da decidere qualcosa, lascia la decisione alla cliente."];
+  // Otherwise she holds the line to check a charge that nobody has asked her to accept.
+  const justNoted =
+    "Un costo, una regola o una condizione che salta fuori fa parte di quello che sei andata a sapere: prendine nota e finisci la telefonata. Se c'è da decidere, decide la cliente dopo, quando gliela racconti.";
+  if (options.mandate?.action === "information") return [enquiryLimits, justNoted];
 
   const nameRule = officialBusiness
     ? 'Solo se serve ed è autorizzato, la cliente è "Rebecca Clari" (pratica ufficiale). Mai soprannomi privati con altri.'
@@ -25,6 +27,7 @@ export function italianConstraints(
       "PRIMA CHIEDI A CHE PUNTO È: NIENTE ORDINI DOPPI. Solo informazioni sullo stato. Non fare né cambiare ordini, prenotazioni o impegni, nemmeno se non trovano quello di prima.",
       nameRule,
       enquiryLimits,
+      justNoted,
     ];
 
   return [

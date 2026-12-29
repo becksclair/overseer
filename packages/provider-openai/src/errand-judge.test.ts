@@ -493,28 +493,76 @@ test("tells the codes the venue settled on from the ones it corrected or left in
   ]);
 });
 
-const reviewPointingAtHer = (choice: string) =>
-  createErrandJudge({
+const reviewOfHerReadback = (own: { choice: string; confidence: number }) => {
+  const asked: unknown[] = [];
+  const answers = [
+    [
+      { choice: "answered", confidence: 0.99 },
+      { choice: "turn_2", confidence: 1 },
+      { choice: "no", confidence: 1 },
+    ],
+    [own],
+  ];
+  const judge = createErrandJudge({
     apiKey: "fixture",
-    fetch: (async () =>
-      Response.json({
-        answers: [
-          { choice, confidence: 0.99 },
-          { choice: "turn_2", confidence: 1 },
-          { choice: "no", confidence: 1 },
-        ],
-      })) as unknown as typeof fetch,
-  })({
+    fetch: (async (_url: string, init: RequestInit) => {
+      asked.push(JSON.parse(init.body as string));
+      return Response.json({ answers: answers[asked.length - 1] });
+    }) as unknown as typeof fetch,
+  });
+  return judge({
     goal: "Averigua a qué hora abren",
     turns: [
       { speaker: "assistant", text: "¿A qué hora abrís mañana?" },
-      { speaker: "venue", text: "De diez a dos. ¿Quién llama?" },
-      { speaker: "assistant", text: "Soy Marta. Muchas gracias, hasta luego." },
+      { speaker: "venue", text: "De diez a dos." },
+      { speaker: "assistant", text: "De diez a dos entonces. Muchas gracias." },
     ],
   });
+};
 
-test("a certain answer that points at her own turn rests on what the venue said before it", async () => {
-  expect(await reviewPointingAtHer("answered")).toEqual({ verdict: "answered", evidence: 1 });
-  // An agreement still needs the venue's own words.
-  expect(await reviewPointingAtHer("agreed")).toMatchObject({ verdict: "unverified" });
+test("an answer that only she said is not the venue's, whatever it said before", async () => {
+  expect(await reviewOfHerReadback({ choice: "turn_1", confidence: 0.9 })).toEqual({
+    verdict: "answered",
+    evidence: 1,
+  });
+  expect(await reviewOfHerReadback({ choice: "none", confidence: 0.9 })).toMatchObject({
+    verdict: "unverified",
+  });
+  expect(await reviewOfHerReadback({ choice: "turn_1", confidence: 0.3 })).toMatchObject({
+    verdict: "unverified",
+  });
+});
+
+test("a requested fact is found in a venue turn, and a price by weight has no basis to multiply", async () => {
+  const questions: { name: string; choices: { value: string }[] }[] = [];
+  const answers: Record<string, { choice: string; confidence: number }> = {
+    outcome: { choice: "answered", confidence: 0.99 },
+    evidence: { choice: "turn_0", confidence: 1 },
+    quote: { choice: "price_0", confidence: 1 },
+    stated_etaOrTime: { choice: "turn_1", confidence: 0.9 },
+    stated_partNumber: { choice: "none", confidence: 0.9 },
+  };
+  const review = await createErrandJudge({
+    apiKey: "fixture",
+    fetch: (async (_url, opts) => {
+      questions.push(...JSON.parse(String(opts?.body)).questions);
+      return Response.json({
+        answers: questions.map(({ name }) => answers[name] ?? { choice: "none", confidence: 1 }),
+      });
+    }) as typeof fetch,
+  })({
+    goal: "Chiedi quanto costa la bistecca e quando è pronta",
+    partySize: 2,
+    prices: [{ turn: 0, value: "55 euro per kilo", byWeight: true }],
+    statedFields: ["etaOrTime", "partNumber"],
+    turns: [
+      { speaker: "venue", text: "Cinquantacinque euro al chilo." },
+      { speaker: "venue", text: "È pronta alle cinque." },
+    ],
+  });
+  const quote = questions.find(({ name }) => name === "quote")!;
+  expect(quote.choices.map(({ value }) => value)).toEqual(["none", "price_0"]);
+  expect(review).toMatchObject({ verdict: "answered", stated: { etaOrTime: 1 } });
+  expect(review).not.toHaveProperty("priceBasis");
+  expect(review?.stated).not.toHaveProperty("partNumber");
 });
