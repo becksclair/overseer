@@ -663,10 +663,14 @@ async function play(options: {
       idle = (await lab.isAtWork()) ? 0 : idle + 1;
     }
     if (line === "live") {
-      const wav = (await readdir(evidence)).find(
-        (file) => file.startsWith(call.sessionId) && file.endsWith(".wav"),
-      );
-      recording = wav && join(evidence, wav);
+      // It is ready only some time after the call.
+      for (let tries = 0; !recording && tries < 30; tries++) {
+        const wav = (await readdir(evidence)).find(
+          (file) => file.startsWith(call.sessionId) && file.endsWith(".wav"),
+        );
+        if (wav) recording = join(evidence, wav);
+        else await Bun.sleep(2_000);
+      }
     }
     const turns: { who: string; at: number; text: string }[] = [];
     for (const { type, at, transcript } of page.trace) {
@@ -755,6 +759,7 @@ async function play(options: {
     });
   const { ended, told, missing, savedRightly, sent } = result;
   console.log(JSON.stringify({ language, name, run, ended, told, missing, savedRightly, sent }));
+  if (line === "live" && !recording) throw new Error("The call left no recording to listen to");
 }
 
 if (import.meta.main) {

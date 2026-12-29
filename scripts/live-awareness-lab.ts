@@ -930,7 +930,11 @@ export async function openLab(options: {
         }),
         ...(rehearsal
           ? { OVERSEER_VOICE_REHEARSAL_URL: rehearsal.url("assistant") }
-          : { OVERSEER_RECORD_CALLS_DIR: evidence }),
+          : {
+              OVERSEER_RECORD_CALLS_DIR: evidence,
+              // Calls with other people are never recorded otherwise. Here both sides are made up.
+              OVERSEER_VOICE_SELFTEST_ALLOW_PHONE_RECORDING: "1",
+            }),
         // Calls with other people are tried with the settings of an installation, where the notes are
         // read through a connected app.
         ...(!phoneLinePersonaId && {
