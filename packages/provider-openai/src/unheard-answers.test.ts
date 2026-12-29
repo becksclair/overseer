@@ -6818,6 +6818,65 @@ describe("a result that comes while they have asked for a moment", () => {
     });
   });
 
+  /** They have asked for a moment while work runs. Cues are due after 6, 20 and 30 s of silence. */
+  const working = async (judgeQuiet: LiveGatewayOptions["judgeQuiet"]) => {
+    const onFunctionCall = jest.fn();
+    const c = await call(() => "awaited", {
+      classify: async () => "delegate",
+      onFunctionCall,
+      judgeQuiet,
+    });
+    c.owner(0, 900, MOMENT);
+    c.push("session.delegation.created", { delegation: { id: "item_1" } });
+    await turnEnds();
+    expect(onFunctionCall).toHaveBeenCalledTimes(1);
+    return c;
+  };
+
+  describe("so does a cue while work runs", () => {
+    const CUE = "try a little hum";
+    test("which comes once they are back", async () => {
+      const c = await working(isMoment);
+      await Bun.sleep(60_000);
+      expect(c.contents("commentary")).toEqual([]);
+      c.owner(70_000, 70_500, "Here I am.");
+      await Bun.sleep(13_000);
+      expect(c.contents("commentary")).toEqual([expect.stringContaining(CUE)]);
+    });
+
+    test.each<[string, () => Promise<boolean>]>([
+      ["it cannot be read", () => Promise.reject(new Error("offline"))],
+      ["it takes too long to read", () => Promise.withResolvers<boolean>().promise],
+    ])("while %s whether they want quiet, and it is read again for the next", async (_, fails) => {
+      let isUp = false;
+      const judgeQuiet = jest.fn(async () => (isUp ? false : fails()));
+      const c = await working(judgeQuiet);
+      await Bun.sleep(30_000);
+      expect(c.contents("commentary")).toEqual([]);
+      isUp = true;
+      await Bun.sleep(14_000);
+      expect(c.contents("commentary").at(0)).toContain(CUE);
+    });
+
+    test("and none comes if the result is there by the time that is read", async () => {
+      const reading = Promise.withResolvers<boolean>();
+      let isFirst = true;
+      const c = await working(async () => {
+        if (!isFirst) return reading.promise;
+        isFirst = false;
+        throw new Error("offline");
+      });
+      await Bun.sleep(6_000);
+      expect(isFirst).toBe(false);
+      const given = give(c);
+      await verdict();
+      reading.resolve(false);
+      await given;
+      await Bun.sleep(60_000);
+      expect(c.contents("commentary").join()).not.toContain(CUE);
+    });
+  });
+
   test("a question that work cannot go on without does not wait", async () => {
     const c = await call(() => "awaited", { judgeQuiet: async () => true });
     c.owner(0, 500, MOMENT);

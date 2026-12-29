@@ -1520,6 +1520,8 @@ type Quiet = {
   readings: number;
   /** Results wait. It lasts until the end of the turn in which they are back. */
   holdsResults: boolean;
+  /** The last reading failed or took too long. */
+  isUnknown?: boolean;
 };
 const newQuiet = (): Quiet => ({ isAsked: false, readings: 0, holdsResults: false });
 
@@ -5455,8 +5457,9 @@ export class OpenAiLiveGateway {
         // They have said more since, and that is being read.
         if (quiet.reading !== reading) return;
         quiet.reading = undefined;
-        quiet.isAsked = isAsked;
-        quiet.holdsResults ||= isAsked;
+        quiet.isAsked = isAsked === true;
+        quiet.isUnknown = isAsked === undefined;
+        quiet.holdsResults ||= quiet.isAsked;
         if (!isAsked) quiet.request = undefined;
       });
       quiet.reading = reading;
@@ -5477,7 +5480,7 @@ export class OpenAiLiveGateway {
     call: ActiveCall,
     judge: QuietJudge,
     dialogue: Parameters<QuietJudge>[0],
-  ): Promise<boolean> {
+  ): Promise<boolean | undefined> {
     const { voiceSessionId, providerSessionId } = call;
     const started = Date.now();
     let timer: Timer | undefined;
@@ -5491,10 +5494,10 @@ export class OpenAiLiveGateway {
       ]);
       const latencyMs = Date.now() - started;
       this.diagnose(call, "quiet.judged", { isQuiet, isLate: isQuiet === undefined, latencyMs });
-      return isQuiet === true;
+      return isQuiet;
     } catch (error) {
       this.opts.onError?.(error);
-      return false;
+      return undefined;
     } finally {
       clearTimeout(timer);
     }
@@ -5530,13 +5533,15 @@ export class OpenAiLiveGateway {
     return quiet.holdsResults;
   }
 
+  private isNobodySpeaking(call: ActiveCall): boolean {
+    return !call.open.user && !call.open.assistant && call.userSpeechStopped !== false;
+  }
+
   /** Nobody is speaking or about to, and the owner can answer her. */
   private isSilent(call: ActiveCall): boolean {
     return (
       call.connected &&
-      !call.open.user &&
-      !call.open.assistant &&
-      call.userSpeechStopped !== false &&
+      this.isNobodySpeaking(call) &&
       !call.desktopSpeech &&
       !call.pendingEnd &&
       !call.muteController.confirmedMuted &&
@@ -10596,8 +10601,7 @@ export class OpenAiLiveGateway {
       if (quietLeft() > 0) return again();
       const open = this.isSilent(call) ? this.openAnswers(call, Infinity, "wait") : [];
       if (!open.length) {
-        if (!call.open.user && !call.open.assistant && call.userSpeechStopped !== false)
-          this.cueWait(call, work, kind);
+        if (this.isNobodySpeaking(call)) return void this.cueUnlessQuiet(call, work, kind);
         return this.scheduleNudge(call, work);
       }
       const { lastTranscriptAt } = call;
@@ -10614,12 +10618,36 @@ export class OpenAiLiveGateway {
         } else {
           // Brought up once, and passed over. She reads of it again, and what she says is up to her.
           const passedOver = awaited.map(({ answer }) => answer).filter((one) => !isDoubted(one));
-          this.cueWait(call, work, kind, passedOver);
+          return void this.cueUnlessQuiet(call, work, kind, passedOver);
         }
         this.scheduleNudge(call, work);
       });
     }, inMs);
     work.timer.unref?.();
+  }
+
+  /** Nothing is brought up while they have asked for a moment, nor if somebody spoke meanwhile. */
+  private async cueUnlessQuiet(
+    call: ActiveCall,
+    work: NonNullable<ActiveCall["work"]>,
+    kind: "thinking" | "commentary",
+    alsoOpen: readonly UnheardAnswer[] = [],
+  ): Promise<void> {
+    const { lastTranscriptAt, quiet } = call;
+    // A result is given if nobody could tell. A cue is not worth that, so it is read once more.
+    if (quiet.isUnknown) delete quiet.words;
+    const isQuiet = await this.knowsQuiet(call);
+    if (call.work !== work || work.isDone || call.closed || call.standby) return;
+    // A result can wait for the same reading, and then that is what they hear.
+    if (
+      !isQuiet &&
+      !quiet.isUnknown &&
+      !work.judging &&
+      call.lastTranscriptAt === lastTranscriptAt &&
+      this.isNobodySpeaking(call)
+    )
+      this.cueWait(call, work, kind, alsoOpen);
+    this.scheduleNudge(call, work);
   }
 
   /** A sound at first, and then how the work stands. That comes after what is open besides it. */
@@ -13112,6 +13140,7 @@ export class OpenAiLiveGateway {
       if (work) work.judging = judging;
       const isHeld = await judging;
       answered = await verdict;
+      if (work?.judging === judging) delete work.judging;
       // Much can have changed meanwhile that would have kept the report from being handed over.
       if (this.resets.get(call.voiceSessionId) !== resets) {
         if (isEnd) this.endWork(call, id, "dropped");
