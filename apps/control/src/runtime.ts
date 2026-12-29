@@ -668,6 +668,7 @@ import {
   addsNothing,
   NOTHING_TO_ADD,
   REPLY_IS_FOR_VOICE,
+  VOICE_SPEAKS_WITH_THEM,
   replyForVoice,
   splitVoiceNote,
   wholeReply,
@@ -9079,7 +9080,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       facts?.text,
                       heard,
                       stoppedMac && STOPPED_MAC,
-                      afterCall?.note,
+                      // Once they have hung up, nobody speaks with them any more.
+                      afterCall?.note ??
+                        (isOutsideCaller &&
+                          foregroundTools?.isCurrent?.() &&
+                          VOICE_SPEAKS_WITH_THEM),
                       keptForWishes.has(claimed.taskId) && HEARD_LASTING,
                       promised &&
                         describePromise(ledger.database, claimed.sessionId, promised, {

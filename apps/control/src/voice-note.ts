@@ -22,6 +22,14 @@ export const voiceNoteTag = (sessionId: string) =>
 export const REPLY_IS_FOR_VOICE =
   "Your reply goes to the voice assistant on the call, and is not spoken by itself. The voice assistant decides when to say it. A wish for silence, or to be told later, is for the voice assistant, which heard it too. It can keep to that wish only if it has the result, so put the result in your reply all the same. The owner can read the reply in the app, so write it to them.";
 
+/**
+ * The same on a call with somebody else. Without it the work took itself for the one who speaks: it
+ * wrote "One moment, I'm checking" beside its first look and a goodbye beside hanging up, and the
+ * voice was given both as results to tell.
+ */
+export const VOICE_SPEAKS_WITH_THEM =
+  "The voice assistant is talking with them and does all of the speaking. It has already told them that it is looking, and thanks and goodbyes are its own to say. All that you write reaches it as the result of your work, also what stands beside a tool call.";
+
 const NOTE_TURN = "voice-note:";
 /**
  * The turn that shows the owner a note that no call could be told. It belongs to no task, so nothing
