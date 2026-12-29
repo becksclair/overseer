@@ -83,7 +83,7 @@ const DIRECTIONS = ["outbound", "inbound"] as const;
 type Tool = {
   name: string;
   sendsMessage?: boolean;
-  inputSchema?: { required?: unknown[] };
+  inputSchema?: { required?: unknown[]; oneOf?: unknown[]; anyOf?: unknown[] };
   annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean };
 };
 export type Row = {
@@ -331,7 +331,10 @@ async function checkIn(copyHome: string, options: Options) {
           });
           continue;
         }
-        const simple = app.tools.find(({ inputSchema }) => !inputSchema?.required?.length);
+        const simple = app.tools.find(
+          ({ inputSchema: { required, oneOf, anyOf } = {} }) =>
+            !required?.length && !oneOf && !anyOf,
+        );
         note(source, {
           [direction]: simple
             ? outcome(
