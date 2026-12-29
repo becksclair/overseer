@@ -2503,10 +2503,10 @@ describe("OpenAiLiveGateway", () => {
 
   test("what became of earlier cards is restated whole after a compaction, warning included", async () => {
     const repeat =
-      " They approved an earlier card for the same, and nobody knows whether that went through, so this one can be a repeat.";
+      " Earlier another message much like it may have gone out, so let them know that this one can be a repeat.";
     const cards = [
       `The owner approved it and the plugin has answered: the message to "Ada" through "mail". What it said is in the task's result. ${"A card takes one tap and then closes. ".repeat(4)}`,
-      `Nobody knows whether it was sent, though the owner approved it: the message to "Teo" through "mail". ${"No answer came back from the plugin. ".repeat(4)}Only a new card could send it twice, not a tap on this card.`,
+      `Nobody knows whether it was sent, though the owner approved it: the message to "Teo" through "mail". ${"No answer came back from the plugin. ".repeat(4)}Only a new card could send it again, not a tap on this card.`,
       `Waiting for an answer: an approval card with the message to "Teo" through "mail", in full, is open.${repeat}`,
     ];
     const [state, updates, ...more] = await restatedUpdates(

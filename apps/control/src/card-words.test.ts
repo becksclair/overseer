@@ -4,6 +4,7 @@
  */
 import { describe, expect, test } from "bun:test";
 import type { OutgoingMessage, Sources } from "@overseer/protocol";
+import { roomWithin } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { enrollPhone, onCleanup, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
@@ -17,7 +18,7 @@ import { isWithheldFromMemory } from "./private-memory.ts";
 import { callOf, helperSource, recordSources } from "./source-labels.ts";
 import { clockIn } from "./owner-clock.ts";
 import { controlPrompts } from "./prompts/index.ts";
-import { startTypedWork, type Step, waitsAgain, write } from "./typed-work-fixture.ts";
+import { startTypedWork, type Call, type Step, waitsAgain, write } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
 
@@ -30,10 +31,16 @@ const CARD = {
   chatApprovalCards: 1,
 };
 
+type Follow = NonNullable<NonNullable<OperatorRuntimeOptions["openAiRealtime"]>["followResult"]>;
 class Voice extends FakePhoneRealtime {
   readonly noted: Parameters<
     NonNullable<NonNullable<OperatorRuntimeOptions["openAiRealtime"]>["noteWatch"]>
   >[0][] = [];
+  /** What it is told again of cards until the owner has heard it. */
+  readonly followed: string[] = [];
+  followResult(...[, { id, about }]: Parameters<Follow>) {
+    if (id!.startsWith("approval-card:")) this.followed.push(about);
+  }
   /** Whether what it is told from now on waits, as in Analysis Mode. */
   isHeldBack = false;
   readonly #reached = new Map<string, "waiting" | "sent">();
@@ -53,18 +60,23 @@ class Voice extends FakePhoneRealtime {
   }
 }
 
+const isAnother = ({ brief }: { brief: string }) => brief.includes("another card than the one");
+const isOnCard = (brief: string) =>
+  /^The approval card shows|on the approval card says/u.test(brief);
 const isUnseen = ({ brief }: { brief: string }) => brief.startsWith("You have not seen");
 
 /** `call` starts once the card waits if it is "later". */
-async function onCall(call: "standard" | "later" = "standard") {
+async function onCall(
+  call: "standard" | "later" = "standard",
+  options: Partial<OperatorRuntimeOptions> = {},
+) {
   const voice = new Voice();
-  const work = await startTypedWork({ openAiRealtime: voice });
+  const work = await startTypedWork({ ...options, openAiRealtime: voice });
   const desk = await work.owner("mac", undefined, CARD);
   const { epoch } = desk.socket;
   const starts = () => openCall(work.runtime, "mac", epoch);
   if (call !== "later") await starts();
-  const about = () =>
-    voice.backgrounds.filter(({ brief }) => brief.includes("on the approval card"));
+  const about = () => voice.backgrounds.filter(({ brief }) => isOnCard(brief));
   return {
     starts,
     work,
@@ -89,6 +101,32 @@ async function onCall(call: "standard" | "later" = "standard") {
   };
 }
 
+/** Takes the card of its request back. */
+const withdraws = (request: string): Call => {
+  const [target] = (waitsAgain(request)[1] as { targets: string[] }).targets;
+  return ["close_agent", { target, withdraw_card: true }];
+};
+
+/** A call on which the owner asks for messages. */
+async function aloud(options?: Partial<OperatorRuntimeOptions>) {
+  const at = await onCall("standard", options);
+  return {
+    ...at,
+    /** The owner asks on the call, so that a card is told there until they have heard of it. */
+    says(steps: Step[], id = "ask") {
+      at.work.follow(steps);
+      return at.work.runtime.handleOpenAiFunctionCall({
+        voiceSessionId: "mac",
+        providerSessionId: "rtc_mac",
+        providerCallId: id,
+        name: "delegate_to_operator",
+        instruction: `Tell Nora: ${READ_OUT}`,
+      });
+    },
+    waiting: () => at.ofCard().filter(({ brief }) => brief.startsWith("Waiting")),
+  };
+}
+
 describe("a message that waits for the owner's approval during a call", () => {
   test.each([
     ["short", WRITTEN],
@@ -101,7 +139,10 @@ describe("a message that waits for the owner's approval during a call", () => {
     const [told, ...more] = texts();
     expect(more).toEqual([]);
     expect(told).toMatchObject({ providerSessionId: "rtc_mac", trust: "untrusted" });
-    expect(told!.brief).toContain('to "Nora" through "messenger"');
+    // What it says is no news to them, since they have it in front of them.
+    expect(told!.brief).toStartWith(
+      'The approval card shows the owner the whole message to "Nora" through "messenger", word for word.',
+    );
     expect(told!.brief).toEndWith(`- (its text) ${JSON.stringify(text)}`);
     // The worker used the plugin, so what it wrote can come from there.
     expect(told!.sources).toEqual([{ kind: "connector", ref: "messenger" }]);
@@ -337,9 +378,164 @@ describe("a message that waits for the owner's approval during a call", () => {
     await until(() => reports().length === 1);
     answer();
     await until(() => reports().length === 2);
-    expect(reports()[1]!.brief).toContain("approved an earlier card");
+    expect(reports()[1]!.brief).toContain("another message much like it may have gone out");
     expect(texts()).toHaveLength(2);
   });
+
+  describe("in place of another one that went away", () => {
+    const SAID = "It is another card than the one before, which went away unanswered, and";
+    const SENT =
+      "Earlier in this request another message with a recipient in common may have gone out, so let them know that this one can be a repeat.";
+    const other = write("Bring the ladder.");
+
+    test.each([
+      ["she knew of it", { first: false, gone: false }, true],
+      ["she knew of it, and word of its end still waits", { first: false, gone: true }, true],
+      ["word of it never reached her", { first: true, gone: true }, false],
+    ])("is told as another one if %s", async (_when, isHeldBack, isTold) => {
+      const { voice, says, waiting } = await aloud();
+      voice.isHeldBack = isHeldBack.first;
+      const goes = (request: string) => {
+        voice.isHeldBack = isHeldBack.gone;
+        return withdraws(request);
+      };
+      await says([write(WRITTEN), goes, other, waitsAgain]);
+      await until(() => voice.followed.length === 2);
+      expect(waiting().map(isAnother)).toEqual([false, isTold]);
+      expect(voice.followed.map((about) => about.includes(SAID))).toEqual([false, isTold]);
+    });
+
+    test("is no other one to a call that never heard of the first", async () => {
+      const { work, desk, voice, starts, says, waiting } = await aloud();
+      const held: { start?: () => void } = {};
+      const waits = (request: string) => {
+        held.start = work.holdWorkers();
+        return withdraws(request);
+      };
+      await says([write(WRITTEN), waits, other, waitsAgain]);
+      await until(() => voice.noted.some(({ brief }) => brief.startsWith("The card with")));
+      const { epoch } = desk.socket;
+      await openAiCall(work.runtime, "DELETE", { sessionId: "mac", connectionEpoch: epoch });
+      await starts();
+      held.start!();
+      await until(() => waiting().length === 2);
+      expect(waiting().map(isAnother)).toEqual([false, false]);
+    });
+
+    test("is no other one if that was for another request", async () => {
+      const { work, says, waiting } = await aloud();
+      await says([write(WRITTEN), withdraws, { says: "It is gone." }]);
+      await until(() =>
+        work.ledger.replay("mac", 0).events.some(({ type }) => type === "TaskCompleted"),
+      );
+      await says([other, waitsAgain], "next");
+      await until(() => waiting().length === 2);
+      expect(waiting().map(isAnother)).toEqual([false, false]);
+    });
+
+    test("never hides one that was sent since", async () => {
+      const { desk, voice, says, waiting } = await aloud();
+      const another = write("See you at the Juniper bench.");
+      await says([write(WRITTEN), withdraws, other, waitsAgain, another, waitsAgain]);
+      desk.approve(await desk.card(await desk.card()));
+      await until(() => voice.followed.length === 3);
+      expect(waiting().map(isAnother)).toEqual([false, true, false]);
+      expect(waiting().map(({ brief }) => brief.includes(SENT))).toEqual([false, false, true]);
+      expect(voice.followed.map((about) => about.includes(SENT))).toEqual([false, false, true]);
+      expect(voice.followed[2]).not.toContain("went away");
+    });
+
+    test.each([
+      ["she knew of", false],
+      ["whose every note still waits", true],
+    ])("warns of one that went out without a card, %s", async (_when, isHeldBack) => {
+      const { work, desk, voice, ofCard } = await onCall("standard", {
+        judgeAskedMessage: async () => "aligned",
+      });
+      voice.isHeldBack = isHeldBack;
+      const [name, args] = write(WRITTEN) as [string, object];
+      const messages = [{ to: "+12025550101", text: WRITTEN }];
+      work.follow([[name, { ...args, owner_asked: { messages } }], waitsAgain, other, waitsAgain]);
+      desk.socket.send(task("mac", desk.socket.epoch, "send", `Tell Nora: ${READ_OUT}`));
+      desk.approve(await desk.card(), "deny");
+      await until(() => work.state("send") === "completed");
+      expect(work.notes).toEqual([`send_message ${WRITTEN}`]);
+      const waiting = ofCard().filter(({ brief }) => brief.startsWith("Waiting"));
+      expect(waiting).toHaveLength(1);
+      expect(waiting[0]!.brief).toContain(SENT);
+      // They have tapped nothing yet, and no other card was there.
+      expect(waiting[0]!.brief).not.toMatch(/earlier card|another card|approved/u);
+    });
+  });
+
+  test("speaks of no tap and no card before it if the same went out without one", async () => {
+    const { work, desk, ofCard, waits } = await onCall("standard", {
+      judgeAskedMessage: async () => "aligned",
+    });
+    const [name, args] = write(WRITTEN) as [string, object];
+    const messages = [{ to: "+12025550101", text: WRITTEN }];
+    work.follow([
+      [name, { ...args, owner_asked: { messages } }],
+      waitsAgain,
+      write(WRITTEN),
+      waitsAgain,
+    ]);
+    desk.socket.send(task("mac", desk.socket.epoch, "send", `Tell Nora: ${READ_OUT}`));
+    const card = await desk.card();
+    await waits();
+    expect(work.notes).toEqual([`send_message ${WRITTEN}`]);
+    const { brief } = ofCard().find((note) => note.brief.startsWith("Waiting"))!;
+    expect(brief).toContain(
+      "Earlier another message much like it may have gone out, so let them know that this one can be a repeat.",
+    );
+    expect(brief).toEndWith("a tap they speak of was not on this one.");
+    expect(brief).not.toMatch(/earlier card|approved|go-ahead/u);
+    desk.approve(card, "deny");
+    await until(() => work.state("send") === "completed");
+  });
+
+  test.each([
+    [
+      "en",
+      "Earlier another message much like it may have gone out, so",
+      " let them know that this one can be a repeat.",
+      " this one can be a repeat.",
+    ],
+    [
+      "es-ES",
+      "Antes puede haber salido otro mensaje muy parecido, así que esta tarjeta puede ser una repetición",
+      ": avísale.",
+      ".",
+    ],
+  ])(
+    "may have arrived before the plugin answered with an error, which a new call hears (%s)",
+    async (language, may, first, then) => {
+      const { work, desk, asks, ofCard, starts } = await onCall("later");
+      work.ledger.database.run(
+        "UPDATE session_persona_snapshots SET snapshot_json = json_set(snapshot_json, '$.language', ?)",
+        [language],
+      );
+      // The plugin has sent it by the time it answers with an error.
+      const text = "Refused twice, but they take the ferry now.";
+      asks(text);
+      const failed = await desk.card();
+      desk.approve(failed);
+      await until(() => work.state("send") === "completed");
+      expect(work.notes).toEqual([`send_message ${text}`]);
+
+      await starts();
+      work.follow([write(text), waitsAgain]);
+      desk.socket.send(task("mac", desk.socket.epoch, "again", "Try Nora once more"));
+      const again = await desk.card(failed);
+      const told = () => ofCard().filter(({ key }) => key.endsWith(again.approvalId));
+      await until(() => told().length > 0);
+      expect(told().at(-1)!.brief).toContain(may + first);
+      desk.approve(again);
+      await until(() => work.state("again") === "completed");
+      expect(work.notes).toHaveLength(2);
+      expect(told().at(-1)!.brief).toContain(may + then);
+    },
+  );
 
   test("is not told of again after a Reset, which that call goes on with", async () => {
     const { work, desk, voice, waits } = await onCall();
@@ -415,8 +611,7 @@ async function onAnotherDevice(...calls: ("pocket" | "line" | "newer")[]) {
     /** What a call was told of the card. How the request ended is told as well. */
     notes: (call: string) =>
       on(voice.noted, call).filter(({ key }) => key.startsWith("approval-card:")),
-    about: (call: string) =>
-      on(voice.backgrounds, call).filter(({ brief }) => brief.includes("on the approval card")),
+    about: (call: string) => on(voice.backgrounds, call).filter(({ brief }) => isOnCard(brief)),
   };
 }
 
@@ -762,6 +957,7 @@ test.each(["en", "es-ES"] as const)(
       "Other",
     ]);
     const many = approvalCardUnseen({ ...CHANGE, to: "Nora Lind, ".repeat(200) }, true);
-    expect(Buffer.byteLength(many)).toBeLessThanOrEqual(500);
+    const [name] = /"Nora Lind, Nora[^"]*…"/u.exec(many)!;
+    expect(Buffer.byteLength(name)).toBeLessThanOrEqual(roomWithin(many.replace(name, "")));
   },
 );
