@@ -207,35 +207,50 @@ test("tries again when a session says nothing, and gives up after three", async 
   expect(never.texts()).toEqual([TEXT, TEXT, TEXT]);
 });
 
-test("an answer to the message is not a reading of it", async () => {
-  const live = provider((session) =>
-    say(
-      session,
-      "Of course, I would love to help you with that! Let me look for a good moment this week and I will get back to you soon.",
-    ),
-  );
+const ANSWER =
+  "Of course, I would love to help you with that! Let me look for a good moment this week.";
+
+test("an answer to the message ends early, and the message is read again", async () => {
+  const live = provider((session) => {
+    if (session.index) return say(session, session.text, 400, 2_000);
+    // She is still talking.
+    session.send(audio(400, 9_000));
+    session.send(caption(ANSWER));
+  });
+  const compared: unknown[] = [];
+  const { done, heard } = read(live.url, { onCompared: (counts) => compared.push(counts) });
+  await done;
+  expect(live.texts()).toEqual([TEXT, TEXT]);
+  expect(heard()).toEqual(Buffer.concat([pcm(400, 9_000), pcm(400, 2_000)]));
+  expect(compared).toEqual([
+    { outcome: "misread", written: 13, said: 19, found: 0 },
+    { outcome: "read", written: 13, said: 13, found: 13 },
+  ]);
+});
+
+test("a message that is answered twice is not tried a third time", async () => {
+  const live = provider((session) => say(session, ANSWER));
   expect(await failure(read(live.url).done)).toBeInstanceOf(NotReadAsWritten);
+  expect(live.texts()).toEqual([TEXT, TEXT]);
 });
 
-test.each([
-  ["Do not send the money to him today.", "Do send the money to him today."],
-  ["The code is 1234.", "The code is 9876."],
-])("%p is not read as %p, and ends without another try", async (text, said) => {
-  const live = provider((session) => say(session, said));
-  expect(await failure(read(live.url, { text }).done)).toBeInstanceOf(NotReadAsWritten);
-  expect(live.texts()).toEqual([text]);
-});
-
-test("a changed word ends the reading before the rest of it is said", async () => {
-  const live = provider(({ send }) => {
-    send(caption("The keys are not in"));
+test("what she adds after the message is cut short, and nothing is read again", async () => {
+  const live = provider(({ text, send }) => {
+    send(caption(text));
     send(audio(400, 3_000));
-    send(caption(" the letterbox."));
-    send(audio(400, 3_000));
+    send(caption(" Would you like me to do anything else for you?"));
+    send(audio(400, 9_000));
   });
   const { done, heard } = read(live.url);
-  expect(await failure(done)).toBeInstanceOf(NotReadAsWritten);
+  await done;
+  expect(live.texts()).toEqual([TEXT]);
   expect(heard()).toEqual(pcm(400, 3_000));
+});
+
+test("a price in other words is read once", async () => {
+  const live = provider((session) => say(session, "It costs ten dollars and fifty cents."));
+  await read(live.url, { text: "It costs $10.50." }).done;
+  expect(live.texts()).toEqual(["It costs $10.50."]);
 });
 
 test("sound that goes on without any word is not a reading", async () => {
@@ -244,6 +259,7 @@ test("sound that goes on without any word is not a reading", async () => {
     for (let s = 0; s < 20; s += 1) send(audio(1_000, 3_000));
   });
   expect(await failure(read(live.url).done)).toBeInstanceOf(NotReadAsWritten);
+  expect(live.texts()).toEqual([TEXT, TEXT]);
 });
 
 test("a long message is read to its end, in order, split after sentences", async () => {
@@ -292,6 +308,15 @@ test("a piece is not made long before anyone can hear it", async () => {
   expect(live.received).toHaveLength(3);
 });
 
+test("the end of a message does not wait for the listener", async () => {
+  using clock = stoppedClock();
+  const first = "The garden is long and green. ".repeat(20);
+  const live = provider((session) => say(session, session.text, 60_000));
+  const { done } = read(live.url, { text: `${first}\n\n${"Later we will go there. ".repeat(20)}` });
+  await clock.until(() => live.texts().filter(Boolean).length === 2, "both pieces");
+  await done;
+});
+
 test("a piece that is misread before its turn is made anew, and nobody hears of it", async () => {
   using clock = stoppedClock();
   const sentences = Array.from(
@@ -332,7 +357,7 @@ test("a piece that is misread twice before its turn is heard by nobody", async (
     }
     session.send(caption("Later"));
     session.send(audio(100, 9_000));
-    say(session, " nobody will come here at all.", 100, 9_000);
+    say(session, ` on, maybe. ${ANSWER}`, 100, 9_000);
   });
   const { done, heard } = read(live.url, {
     text: `${first}\n\n${"Later we will all go there. ".repeat(20)}`,

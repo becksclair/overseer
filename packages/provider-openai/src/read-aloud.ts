@@ -1,7 +1,7 @@
 import { formatOpenAiLiveVoice } from "@overseer/protocol";
 import { OPENAI_LIVE_MODEL } from "./live-http.ts";
 import { splitText } from "./prompts/en.ts";
-import { matchReading } from "./reading-match.ts";
+import { matchReading, type ReadingCounts } from "./reading-match.ts";
 import { BASE64, LIVE_SOCKET_URL, providerError, SAMPLE_RATE_HZ } from "./voice-preview.ts";
 
 const BYTES_PER_MS = (SAMPLE_RATE_HZ * 2) / 1_000;
@@ -55,11 +55,16 @@ export type ReadAloudInput = {
   onSession?: (session: { id: string; seconds: number }) => void;
   /** Settles once a session is closed and its bill was reported, which can be after the reading. */
   onOpen?: (closed: Promise<void>) => void;
+  /** How what a session said compares with the text, in numbers only. */
+  onCompared?: (counts: ReadingCounts & { outcome: Outcome }) => void;
 };
+
+/** Read to its end, silent before that, or something else than the text. */
+type Outcome = "read" | "stopped" | "misread";
 
 type ReadAloudTransport = { url?: string; closeGraceMs?: number };
 
-/** She said something else than what is written. */
+/** She said something else than what is written, or left out much of it. */
 export class NotReadAsWritten extends Error {
   constructor() {
     super("The message was not read as written");
@@ -159,6 +164,7 @@ function speak(
     signal,
     onSession,
     onOpen,
+    onCompared,
     wasSilent,
   }: Omit<ReadAloudInput, "onAudio"> & { wasSilent: boolean },
   emit: Emit,
@@ -172,6 +178,7 @@ function speak(
   const speech = new Speech(emit);
   let said = "";
   let match = matchReading(text, said);
+  let isRead = false;
   let session: { id: string; startedAt: number } | undefined;
   let settled = false;
   let microphone: ReturnType<typeof setInterval> | undefined;
@@ -207,6 +214,14 @@ function speak(
     closed.resolve();
   };
   const fail = (error: unknown) => settle(() => reject(error));
+  const judged = (verdict: Outcome) => {
+    // Once all of it was read, what she adds is only cut short.
+    const outcome = isRead && speech.sounded ? "read" : verdict;
+    onCompared?.({ ...match.counts, outcome });
+    if (outcome === "misread") throw new NotReadAsWritten();
+    const reach = speech.sounded ? match.reach : 0;
+    settle(() => resolve({ complete: outcome === "read", reach }));
+  };
   const aborted = () => fail(signal?.reason);
   const stalled = () => fail(new Error("Read aloud timed out"));
   let watch = setTimeout(stalled, CONNECT_MS);
@@ -246,23 +261,23 @@ function speak(
     }
     if (event.type === "session.output_transcript.delta") {
       if (typeof event.delta !== "string") return;
-      const { words } = match;
+      const words = match.counts.said;
       said += event.delta;
       match = matchReading(text, said);
-      // Marks alone say nothing, and too many words that are not in the text are a misreading.
-      if (match.words <= words) return;
+      // Marks alone say nothing.
+      if (match.counts.said <= words) return;
       progress();
       speech.word();
-      if (match.strayed) throw new NotReadAsWritten();
+      isRead ||= match.complete && !match.strayedAtEnd;
+      if (match.strayed) judged("misread");
     } else if (event.type === "session.output_audio.delta") {
       if (speech.append(event.delta ?? event.audio, match.complete)) progress();
       const { quietBytes, sounded, bytes, wordBytes } = speech;
-      if (bytes - wordBytes >= WORDLESS_BYTES) throw new NotReadAsWritten();
-      if (sounded && match.complete && quietBytes >= DONE_AFTER_BYTES)
-        return settle(() => resolve({ complete: true, reach: match.reach }));
-      if (quietBytes < (sounded ? STOPPED_AFTER_BYTES : NOT_SPEAKING_BYTES)) return;
-      if (said.trim() && match.strayedAtEnd) throw new NotReadAsWritten();
-      settle(() => resolve({ complete: false, reach: sounded ? match.reach : 0 }));
+      if (bytes - wordBytes >= WORDLESS_BYTES) return judged("misread");
+      const isDone = sounded && match.complete && quietBytes >= DONE_AFTER_BYTES;
+      if (!isDone && quietBytes < (sounded ? STOPPED_AFTER_BYTES : NOT_SPEAKING_BYTES)) return;
+      if (match.strayedAtEnd) judged("misread");
+      else judged(sounded && match.completeAtEnd ? "read" : "stopped");
     }
   };
 
@@ -322,8 +337,9 @@ async function readPiece(
 }
 
 /**
- * Audio that is made ahead of its turn, and passed on as it comes once it is its turn. What is
- * misread before that was heard by nobody, so it is made anew.
+ * Audio that is made ahead of its turn, and passed on as it comes once it is its turn. What turns
+ * out to be something else than the text is made anew, once. If its turn has not come by then,
+ * nobody hears of it.
  */
 function inAdvance(make: (emit: Emit) => Promise<void>) {
   let waiting: Uint8Array[] = [];
@@ -332,17 +348,13 @@ function inAdvance(make: (emit: Emit) => Promise<void>) {
     make((pcm) => {
       if (pass) pass(pcm);
       else waiting.push(pcm);
+    }).catch((error: unknown) => {
+      if (error instanceof NotReadAsWritten) waiting = [];
+      throw error;
     });
-  const dropUnheard = (error: unknown) => {
-    if (error instanceof NotReadAsWritten) waiting = [];
-  };
   const made = attempt().catch((error: unknown) => {
-    dropUnheard(error);
-    if (pass || !(error instanceof NotReadAsWritten)) throw error;
-    return attempt().catch((again: unknown) => {
-      dropUnheard(again);
-      throw again;
-    });
+    if (error instanceof NotReadAsWritten) return attempt();
+    throw error;
   });
   // Its turn may never come.
   made.catch(() => {});
@@ -400,7 +412,7 @@ export async function readAloudWithOpenAi(
     let next = begin(pieces[0]);
     for (let index = 1; next; index += 1) {
       const current = next;
-      await untilHeard();
+      if (index < pieces.length) await untilHeard();
       next = begin(pieces[index]);
       await current(pass);
     }

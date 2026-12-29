@@ -211,13 +211,13 @@ export const Message = memo(function Message({
   const cancelLongPress = useCallback(() => {
     clearTimeout(press.current.timer);
     press.current.timer = undefined;
+    press.current.pointerId = undefined;
   }, []);
 
   useEffect(() => cancelLongPress, [cancelLongPress]);
 
   function openByTouch() {
     cancelLongPress();
-    press.current.pointerId = undefined;
     const { x, y } = press.current;
     ignoreClickOfThisPress();
     navigator.vibrate?.(10);
@@ -231,10 +231,14 @@ export const Message = memo(function Message({
     const selection = window.getSelection();
     const selected = selection?.containsNode(currentTarget, true) ? selection.toString() : "";
     press.current = { type, x, y, selected };
-    const byTouch = type !== "mouse" && hasMenu && !selecting;
+    const byTouch =
+      type !== "mouse" &&
+      hasMenu &&
+      !selecting &&
+      !(event.target as Element).closest(PRESSED_ITSELF);
     // The system would select a word under the menu.
     currentTarget.toggleAttribute("data-touched", byTouch);
-    if (!byTouch || (event.target as Element).closest(PRESSED_ITSELF)) return;
+    if (!byTouch) return;
     press.current.pointerId = pointerId;
     press.current.timer = setTimeout(openByTouch, LONG_PRESS_MS);
   }

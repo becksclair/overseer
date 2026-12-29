@@ -52,11 +52,18 @@ real time, so the first sound takes two to three seconds and a reading costs as 
 a call. A session has to speak: one that sends anything else for eight seconds is closed, and one that
 falls silent is continued by another.
 
-[`reading-match.ts`](../../packages/provider-openai/src/reading-match.ts) compares the transcript with
-the text while she speaks, without knowing the language. An ordinary word has to be the same, and none
-may be missing or added. Only digits and symbols can be said in other words, and digits are compared with
-digits. A number that the transcript spells out as words cannot be checked. A difference ends the reading
-at once and the app says that the voice misread the message. The words before it may have been heard.
+[`reading-match.ts`](../../packages/provider-openai/src/reading-match.ts) roughly compares the
+transcript with the text while she speaks, by the words that both have in the same order. It looks for
+what a conversational voice does wrong: it answers the message, talks on its own, or leaves out a large
+part. In a run of seven words, at least two have to be in the other one, and in the whole reading a
+third. It judges no single word and knows no language, because a transcript can write a price, a time or
+a title in other words, and a false alarm costs the whole reading. A misread word is therefore not
+noticed. The message is on the screen beside it.
+
+A piece that is something else is read again, once, from its beginning. The wrong words may have been
+heard by then. If that fails too, the reading ends and the app says that the voice misread the message.
+What she adds after the last word is only cut short. The diagnostics log has the counts of each session
+in `read_aloud.compared`, without any words.
 
 [`apps/control/src/read-aloud.ts`](../../apps/control/src/read-aloud.ts) keeps finished clips in
 memory only, for a day after they were made, and drops them when history is deleted. A reading that

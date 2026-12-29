@@ -1574,6 +1574,7 @@ async function startDaemon(
         ...input,
         apiKey: openAiApiKey,
         signal: AbortSignal.any([signal, shutdown.signal]),
+        onCompared: (counts) => note("read_aloud.compared", counts),
         onSession: ({ id, seconds }) =>
           onAuxiliaryUsage({
             provider: "openai",

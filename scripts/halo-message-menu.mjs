@@ -121,6 +121,32 @@ export async function proveMessageMenu(page, { served, theme, picture, name, rea
     await page.waitForFunction(() => window.takesBack === false);
   }
 
+  if (byTouch) {
+    // A finger that moved away opens nothing, also if the system calls it a long press.
+    await reply.locator(".chat-prose").evaluate((prose) => {
+      const send = (type, clientX) => {
+        const touch = { pointerType: "touch", pointerId: 7, clientX, clientY: 0 };
+        prose.dispatchEvent(new PointerEvent(type, { ...touch, bubbles: true, cancelable: true }));
+      };
+      send("pointerdown", 0);
+      send("pointermove", 30);
+      send("contextmenu", 30);
+    });
+    await page.waitForTimeout(100);
+    assert.equal(await menu.count(), 0);
+    // A link or a button keeps what the system does with a long press on it.
+    const touched = await reply.evaluate((row) => {
+      const press = (element) => {
+        const touch = { pointerType: "touch", pointerId: 8, bubbles: true };
+        element.dispatchEvent(new PointerEvent("pointerdown", touch));
+        element.dispatchEvent(new PointerEvent("pointerup", touch));
+        return row.hasAttribute("data-touched");
+      };
+      return [press(row.querySelector(".chat-prose")), press(row.querySelector("button"))];
+    });
+    assert.deepEqual(touched, [true, false]);
+  }
+
   await open(reply);
   await item("Copy").click();
   await closed();

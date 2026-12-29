@@ -176,11 +176,12 @@ export class MessageReader {
       this.#set({ message, phase: "failed", leftOut, problem: why });
     };
     const cannotPlay = () => fail("This device could not play the voice.");
-    this.#resume = () =>
+    const startAudio = () =>
       void audio.play().catch((error: unknown) => {
-        // Paused again meanwhile, which the state says already.
+        // Paused meanwhile, which the state says already.
         if (!(error instanceof DOMException && error.name === "AbortError")) cannotPlay();
       });
+    this.#resume = startAudio;
     const hasFiles = Boolean(message.hasFiles);
     this.#set({ message, phase: "loading", leftOut: hasFiles });
 
@@ -209,7 +210,7 @@ export class MessageReader {
     const play = () => {
       if (started || !isCurrent()) return;
       started = true;
-      audio.play().catch(cannotPlay);
+      startAudio();
     };
     void (async () => {
       let tries = 0;

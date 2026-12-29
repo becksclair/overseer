@@ -300,6 +300,21 @@ test("going on asks for more at once, also when there is nothing left to play", 
   expect(reader.read()!.problem).toBe("This device could not play the voice.");
 });
 
+test("a voice that the system pauses as it begins can go on", async () => {
+  const { reader, next } = daemon();
+  reader.start(message);
+  const [audio] = FakeAudio.all;
+  audio!.refuses = new DOMException("Interrupted", "AbortError");
+  (await next(1)).answer(part(0, 60));
+  await next(2);
+  audio!.dispatchEvent(new Event("pause"));
+  await Bun.sleep(0);
+  expect(phase(reader)).toBe("paused");
+  audio!.refuses = undefined;
+  reader.resume();
+  expect(phase(reader)).toBe("playing");
+});
+
 test("a connection that breaks while it is paused is tried again only once it goes on", async () => {
   const { reader, asked, next } = daemon();
   reader.start(message);
