@@ -55,7 +55,7 @@ final class PhoneReading {
     }
 
     // Concurrent workers may finish out of order. An earlier upload must not undo a withdrawal.
-    private static synchronized long revision(Context context) {
+    static synchronized long revision(Context context) {
         var prefs = context.getSharedPreferences("phone-readings", Context.MODE_PRIVATE);
         long value = prefs.getLong("revision", 0) + 1;
         if (!prefs.edit().putLong("revision", value).commit())

@@ -193,6 +193,8 @@ import {
 } from "./phone-line-settings.ts";
 import { migrateWatchRules } from "./watch-rule-store.ts";
 import { migrateJobAlerts } from "./job-alerts.ts";
+import { forgetPhoneContacts, migratePhoneContacts } from "./phone-contacts.ts";
+import { forgetPhoneTexts, migratePhoneTexts } from "./phone-texts.ts";
 import { migrateOwnWriting, readOwnWriting, writeOwnWriting } from "./own-writing.ts";
 import {
   addCodingSendTask,
@@ -1142,12 +1144,15 @@ function lateOutcome(event: TaskEnd, reason?: string): string | undefined {
   return reason ? `${end} Reason: ${reason}` : end;
 }
 
+const PARTS_BEFORE = "This had come in before:";
 /**
  * That and its note, within what is kept. What does not fit is left to the conversation, and a note
- * then comes first.
+ * then comes first. `parts` is what work without a result had finished before.
  */
-export function lateOutcomeInformation(event: TaskEnd, reason?: string) {
-  const outcome = lateOutcome(event, reason);
+export function lateOutcomeInformation(event: TaskEnd, reason?: string, parts?: string) {
+  const outcome = [lateOutcome(event, reason), parts && `${PARTS_BEFORE} ${parts}`]
+    .filter(Boolean)
+    .join("\n\n");
   const { forVoice } = event.payload;
   const whole = wholeReply(outcome, forVoice);
   const max = LATE_OUTCOME_LIMITS.maxInformationUtf8Bytes;
@@ -1891,6 +1896,12 @@ export class Ledger {
       this.transaction(() => {
         migrateJobAlerts(this.database);
         this.database.exec("PRAGMA user_version = 98");
+      });
+    if (version < 99)
+      this.transaction(() => {
+        migratePhoneTexts(this.database);
+        migratePhoneContacts(this.database);
+        this.database.exec("PRAGMA user_version = 99");
       });
     if (version < 100)
       this.transaction(() => {
@@ -3050,6 +3061,8 @@ export class Ledger {
     return this.transaction(() => {
       const device = this.#androidEnrollment.revokeAndroidDevice(deviceId, now);
       this.database.query("DELETE FROM phone_readings WHERE device_id = ?").run(deviceId);
+      forgetPhoneTexts(this.database, deviceId);
+      forgetPhoneContacts(this.database, deviceId);
       this.database.query("DELETE FROM android_handoff_tokens WHERE device_id = ?").run(deviceId);
       this.database.query("DELETE FROM android_handoffs WHERE device_id = ?").run(deviceId);
       this.database
@@ -7012,7 +7025,11 @@ export class Ledger {
    * and cannot enter this seam directly. `reason` is why the work has no result. Only the runtime
    * knows whether a later call may hear that, so it is never taken from the event here.
    */
-  createLateOutcomeCandidate(input: unknown, reason?: string): LateOutcomeCandidateCreateResult {
+  createLateOutcomeCandidate(
+    input: unknown,
+    reason?: string,
+    parts?: string,
+  ): LateOutcomeCandidateCreateResult {
     const request = lateOutcomeCandidateCreateSchema.parse(input);
     return this.transaction(() => {
       this.assertSessionNotFrozenInside(request.voiceSessionId);
@@ -7076,7 +7093,7 @@ export class Ledger {
         event.commandId !== delegation.command_id
       )
         throw new Error("Late outcome source is not the normalized parent terminal event");
-      const information = lateOutcomeInformation(event, reason);
+      const information = lateOutcomeInformation(event, reason, parts);
       if (!information) throw new Error("Late outcome parent completion has no user-safe summary");
       const informationUtf8Bytes = utf8Bytes(information);
 
@@ -7167,14 +7184,15 @@ export class Ledger {
   /** Whether later calls are given only that this has no result, and not why. */
   wasToldWithoutReason(end: EventEnvelope): boolean {
     if (!isTaskEnd(end) || end.type === "TaskCompleted") return false;
+    const information = this.database
+      .query<{ information: string }, [string, number]>(`
+        SELECT information FROM late_outcome_candidates
+        WHERE session_id = ? AND terminal_event_sequence = ?
+      `)
+      .get(end.sessionId, end.sequence)?.information;
     return (
-      this.database
-        .query<{ found: number }, [string, number, string]>(`
-          SELECT 1 AS found FROM late_outcome_candidates
-          WHERE session_id = ? AND terminal_event_sequence = ?
-            AND information = ?
-        `)
-        .get(end.sessionId, end.sequence, lateOutcomeInformation(end)) !== null
+      information === lateOutcomeInformation(end) ||
+      information?.startsWith(`${lateOutcome(end)}\n\n${PARTS_BEFORE}`) === true
     );
   }
 
@@ -8993,10 +9011,12 @@ export class Ledger {
    * other replies may be hidden from it. `whyEnded` gives the reason of work without a result, if the
    * call may hear it.
    */
+  /** `isHeld`: what this task came to is not to be known yet, so it is still under way. */
   captureContextSnapshot(
     input: unknown,
     later?: LaterCall,
     whyEnded?: (event: EventEnvelope) => string | undefined,
+    isHeld?: (taskId: string) => boolean,
   ): {
     duplicate: boolean;
     snapshot: ContextSnapshot;
@@ -9026,13 +9046,18 @@ export class Ledger {
         };
       }
 
-      const dialogueRows = this.newestTurnsInside(
+      const newestRows = this.newestTurnsInside(
         request.voiceSessionId,
         boundary,
         session.last_event_sequence,
         CONTEXT_SNAPSHOT_LIMITS.dialogue.maxItems,
         { cleared, withTyped: true },
       );
+      const dialogueRows = isHeld
+        ? newestRows.filter(
+            ({ type, taskId }) => type !== "AssistantTurnFinal" || !taskId || !isHeld(taskId),
+          )
+        : newestRows;
       // What is left may still hold what a camera or a screen showed.
       if (later) {
         for (const { eventId, payload } of dialogueRows) {
@@ -9122,6 +9147,11 @@ export class Ledger {
         const isStopped = event.type === "TaskCancelled" && event.payload.reason;
         if (reason || isStopped) row.summary = lateOutcome(event, reason) ?? null;
       }
+      for (const row of taskRows)
+        if (isHeld?.(row.task_id)) {
+          row.event_type = "TaskProgress";
+          row.summary = null;
+        }
       // Fork admission needs the latest state of every eligible task, not
       // just those that fit in the presentation budget.
       const taskState = this.database
@@ -9140,7 +9170,7 @@ export class Ledger {
         boundary,
         session.last_event_sequence,
         dialogueRows,
-        dialogueCount,
+        dialogueCount - (newestRows.length - dialogueRows.length),
         taskRows,
         taskState.count,
         cleared,
@@ -9165,7 +9195,7 @@ export class Ledger {
       return {
         duplicate: false,
         snapshot: this.markTurns(snapshot, cleared, later?.timeZone),
-        allTasksTerminal: taskState.outstanding === 0,
+        allTasksTerminal: taskState.outstanding === 0 && !isHeld,
       };
     });
   }

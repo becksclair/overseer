@@ -30,6 +30,10 @@ Each file is JSON Lines, one event per line, named
   (`delegationId`), also if it was only noted. `appends` has the numbers of the
   first and the last thing that was sent to the voice model with it, on the
   session in `providerSessionId`.
+- **[Speech timing](testing/owner-speech.md).** `owner.speech` records speech
+  edges and when reporting starts or recovers. `owner.speech.summary` counts
+  reports and gaps at call end, including calls with no reports. These events
+  contain timing and state only.
 - **Judging and routing.** The text judged, the verdict with its confidence,
   probabilities and latency, the chosen route and its reason, and turns that
   did not become work. Requests and answers of the smaller judges too.

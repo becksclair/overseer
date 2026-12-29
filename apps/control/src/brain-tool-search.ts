@@ -3,7 +3,6 @@ import {
   markCorrectionToolName,
 } from "./learning/brain-learning-tools.ts";
 import { callCalendarTool } from "./call-calendars.ts";
-import { getCallWeather } from "./daemon-tool-policy.ts";
 import { standingTools } from "./standing-instructions.ts";
 import { PUBLIC_WEB_TOOL_NAMES } from "./public-web-verify.ts";
 import {
@@ -87,7 +86,7 @@ const CATEGORY_NAMESPACES: readonly CodeModeDiscoveryNamespace[] = [
     description:
       "Daemon health, status, voice session, current model, plugin introspection, and diagnostics.",
   },
-  { name: "weather", description: "Weather forecast and current conditions for a location." },
+  { name: "weather", description: "Current weather for a place." },
   {
     name: "node_repl",
     description:
@@ -109,8 +108,6 @@ const toolSearchArgsSchema = z.strictObject({
 const PER_REQUEST_TOOLS: ReadonlySet<string> = new Set([
   learnFromPreviousToolName,
   markCorrectionToolName,
-  // Gone after a reconnect during the call, while the tools for the call stay.
-  getCallWeather.name,
 ]);
 
 /**
@@ -126,8 +123,8 @@ const toolSearchTool = (deferred: readonly ToolDefinition[]) => ({
       .map(({ name }) => name)
       .filter((name) => !PER_REQUEST_TOOLS.has(name))
       .toSorted()
-      .join(", ")}. Some requests have more, such as the weather during a call, which a search ` +
-    "finds. Returns matching tools with parameter schemas; loaded tools can be called directly. " +
+      .join(", ")}. Some requests have more, which a search finds. ` +
+    "Returns matching tools with parameter schemas; loaded tools can be called directly. " +
     "`alreadyYours` names matching tools that you have without a search.",
   inputSchema: toolSearchArgsSchema,
   validateRawArguments: true as const,

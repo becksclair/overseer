@@ -17,6 +17,7 @@ const SOURCE_NAMES: Record<SourceKind, string> = {
   calendar: "Calendar",
   notes: "Notes",
   whatsapp: "WhatsApp",
+  texts: "Text messages",
   mail: "Mail",
   contacts: "Contacts",
   location: "Location",

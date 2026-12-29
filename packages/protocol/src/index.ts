@@ -135,6 +135,7 @@ export {
   computerUseStateSchema,
   desktopSpeechSchema,
 } from "./computer-use.ts";
+export { OWNER_SPEECH_INTERVAL_MS, ownerSpeechSchema, type OwnerSpeech } from "./owner-speech.ts";
 export type { ComputerUseControl, ComputerUseState, DesktopSpeech } from "./computer-use.ts";
 
 export {
@@ -762,6 +763,10 @@ export const androidEnrollmentExchangeSchema = z
   })
   .strict();
 
+/** Whether a phone lets the assistant read its texts or contacts, and if not, whose choice that is. */
+export const phoneAccessSchema = z.enum(["on", "off", "notAllowed"]);
+export type PhoneAccess = z.infer<typeof phoneAccessSchema>;
+
 export const enrolledAndroidDeviceSchema = z
   .object({
     deviceId: z.uuid(),
@@ -769,6 +774,9 @@ export const enrolledAndroidDeviceSchema = z
     status: z.enum(["active", "revoked"]),
     createdAt: z.iso.datetime({ offset: true }),
     revokedAt: z.iso.datetime({ offset: true }).optional(),
+    /** Only for a reader that asks for them. Absent when the phone never said. */
+    texts: phoneAccessSchema.optional(),
+    contacts: phoneAccessSchema.optional(),
   })
   .strict();
 
@@ -3094,6 +3102,7 @@ export const owningClientSessionSchema = z
     openaiDataChannelId: z.literal(OPENAI_WEBRTC_DATA_CHANNEL_ID).optional(),
     callCalendar: z.literal(1).optional(),
     callCalendarAnswers: z.literal(1).optional(),
+    ownerSpeech: z.literal(1).optional(),
   })
   .strict();
 

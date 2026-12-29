@@ -331,6 +331,39 @@ test("of a failure that is being given then, what had come in before it is open 
   }
 });
 
+test.each(["stopped", "killed"] as const)(
+  "of a failure that waited then, what had come in before it is with the late result (%s)",
+  async (how) => {
+    try {
+      const gateway = new FakeOpenAiRealtime();
+      const one = await calling(gateway);
+      Object.assign(gateway, {
+        sendFunctionOutput: async ({ output }: { output: { status: string } }) =>
+          output.status === "retrying" ? undefined : "held_back",
+      });
+      operatorReply(one.operator, "answer", COUNTED);
+      operatorFail(one.operator, "failed");
+      await until(() => one.operator.actions.length === 2);
+      operatorFail(one.operator, "failed again");
+      const waits = () =>
+        one.database
+          .query<{ is: number }, []>(
+            "SELECT 1 AS 'is' FROM delegations WHERE callback_state = 'eligible'",
+          )
+          .get();
+      await until(() => waits() !== null);
+      const next = await restarted(one, how);
+      const late = next.database
+        .query<{ information: string }, []>("SELECT information FROM late_outcome_candidates")
+        .all();
+      expect(late.map(({ information }) => information.split(COUNTED).length)).toEqual([2]);
+      expect(next.still().answers).toEqual([]);
+    } finally {
+      await cleanUp();
+    }
+  },
+);
+
 test("so does a write that fails, also one that would have settled it", async () => {
   try {
     const one = await calling();

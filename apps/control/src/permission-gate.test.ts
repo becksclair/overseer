@@ -460,7 +460,7 @@ test("P03 a read-only wake is offered no effect, and calling one directly change
   expect(await invoke(wake, "list_watch_rules", {})).toMatchObject({ rules: [gate.rule] });
 });
 
-test("P04 phone, T3 and cardless owners get only what their client can authorize", async () => {
+test("P04 a phone gets what a computer gets, and T3 and cardless owners what they can authorize", async () => {
   const gate = await startGate();
   async function refused(scope: DaemonToolScope, names: string[]) {
     const tools = gate.tools(scope);
@@ -474,7 +474,9 @@ test("P04 phone, T3 and cardless owners get only what their client can authorize
     expect(await invoke(tools, "list_reminders", {})).toMatchObject({ source: "reminders" });
   }
   const phone = await gate.connect("phone", { owner: "android" });
-  await refused(await phone.begin("phone"), ["list_routines"]);
+  expect(gate.tools(await phone.begin("phone")).names).toEqual(
+    expect.arrayContaining(["delegate_coding", "list_routines"]),
+  );
 
   const cardless = await gate.connect("cardless", { cards: {} });
   await refused(await cardless.begin("cardless"), ["draft_message"]);

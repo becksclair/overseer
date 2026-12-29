@@ -129,7 +129,7 @@ overwrite a human or bundled skill or recreate an archived one. The
 [maintenance commands](docs/operator-learning-skill-cli.md) support inspection,
 rollback, archive and restore with revision checks.
 
-Fresh local desktop Brain tasks can search descriptions with `find_procedures`
+Fresh Brain tasks of the owner, typed or spoken on any device, can search descriptions with `find_procedures`
 and load a matching `read_procedure` result. A procedure is untrusted reference
 material. Reading it grants no access, approval or permission to run code.
 Development defaults to a separate `dev` workspace and checkpoint under
@@ -623,7 +623,7 @@ In a check that Overseer starts itself while the owner has said nothing since th
 
 Three limits are accepted. A hostile page, mail or invitation can offer many links, even one for every word, and which of them Kate follows can spell out to its sender something that she read. Refusing links after some number would make menus and overviews unusable. And what one request read is still in the conversation during the next one, which can open an address that Kate put together until it reads something private itself. The same holds for memories and earlier words that a call is given without Kate looking them up. Counting either would refuse ordinary requests such as opening a well-known site. And someone else can have written an invitation in the calendar, a text pasted into a note or a mail that Kate made a reminder from. If it asks for it, and a search leads to its sender's site, Kate could add what she read of the calendar or the notes to an address there. A hostile page that a search found can ask for the same.
 
-A task gets eight network lookups, up to 4 MiB per download. Long results have a continuation offset for the same snapshot. External phone calls keep their own separate, more limited reader.
+A task looks things up as often as it needs, up to 4 MiB per download. A goal has a limit for each stretch of work and goes on in the next. Long results have a continuation offset for the same snapshot. External phone calls keep their own separate, more limited reader.
 
 Run `bun run eval:voice-web --scene es-menu` or `--scene en-price` with the voice self-test and Fireworks credentials. Each places a metered GPT Live partner call in an isolated profile. The partner names the restaurant earlier and asks about its menu later. Check the dialogue and recording alongside the score. Add `--report <path-to-report.json>` to rescore offline.
 
@@ -774,7 +774,7 @@ For the Android emulator, `bun run android:voice:selftest` places a GPT-Live cal
 
 ### Maps and links for the interactive operator
 
-The primary operator can open HTTPS links, find nearby businesses and open walking directions on the device hosting the conversation. The voice model and the foreground operator receive the current device type from the authenticated session. On macOS, directions open in Google Maps in the default browser. Ask for Apple Maps to use the native app. A “near me” search requests the Mac’s location on demand. An explicitly specified search area can be used without location access. Directions by car, public transport or bike, and a place on the map, open in Google Maps. The operator gives only the place and the way of travelling, and Overseer writes the address, so these also work once a request has read something private. A destination given in words goes only to Google Maps. On enrolled Android devices, Overseer opens the target app directly while visible. When a live call continues in the background, the phone can present a notification to tap.
+The primary operator can open HTTPS links, find nearby businesses, open walking directions and use the apps of the phone, whichever device the owner asks from. It uses the device hosting the conversation. If that device cannot do it, as on the phone line or for an Android app from a computer, the action goes to the owner's paired phone while Overseer is open on it. A link that no device can open is left in the chat for what was asked by voice. So are the pictures, videos and sounds asked for on the phone line, which has no screen. The voice model and the foreground operator receive the current device type from the authenticated session. On macOS, directions open in Google Maps in the default browser. Ask for Apple Maps to use the native app. A “near me” search requests the location of the device on demand, and uses what the paired phone last shared if the device has none. An explicitly specified search area can be used without location access. Directions by car, public transport or bike, and a place on the map, open in Google Maps. The operator gives only the place and the way of travelling, and Overseer writes the address, so these also work once a request has read something private. A destination given in words goes only to Google Maps. On enrolled Android devices, Overseer opens the target app directly while visible. When a live call continues in the background, the phone can present a notification to tap.
 
 On Android, Kate can also search a named installed app for actions and run a result from the current conversation. For example, ask “Play Levitating by Dua Lipa on TIDAL” or name a playlist. The operator loads the project’s `music-playback` skill on demand. During a voice call, the phone holds the selection until the call ends with a goodbye, the End voice button, or the Android call notification’s End call action. You can replace or cancel the selection before then. From text, the phone sends the request immediately. The music app chooses the match, and opening a library page may still require tapping Play.
 
@@ -1307,9 +1307,8 @@ A subsequent exact read checks the selected note again.
 ### Read selected mail, calendar, contacts and Drive metadata
 
 Five personal reads are off by default. Each is enabled by one daemon setting that names the
-absolute path of a JSON file you create. The owner's private reads include Calendar, Fastmail
-and Gmail. The selected Contacts and Drive lookups below still use the desktop request that
-names the contact or document. Overseer never provisions these grants or runs a sign-in for them.
+absolute path of a JSON file you create. The owner's private reads include all five, typed or spoken on any device. The desktop
+app can also select one Contacts or Drive lookup for a request, as described below. Overseer never provisions these grants or runs a sign-in for them.
 A plugin with its own sign-in can offer other reads through `list_connected_reads` and
 `read_connected_app`. Large search results keep the server's order and give a continuation
 offset. The plugin's usual approvals still apply to actions.
@@ -1371,7 +1370,8 @@ restore the original file to resume reads, except for Drive as described below. 
 Fastmail or Google lookup while the request and its selection remain active.
 
 For Contacts, set `groupResourceName` to the group's resource name, such as `contactGroups/abc123`.
-Each lookup also needs a name you choose for that request. In the packaged Mac app running its own
+Each lookup needs the start of a name, which the Brain takes from what you ask. To keep the name out of
+the prompt, choose it in a dialog instead. In the packaged Mac app running its own
 daemon, with no task running and no attachments, send `/contact` by itself and enter the start of a
 name in the dialog. **Find** sends one generic task, with the name kept out of the prompt and
 memory capture. The selection lasts for that request and expires on reconnect or restart. A name
@@ -1389,8 +1389,8 @@ only `modifiedTime`. It never lists files or fetches document text. Restart afte
 replacing the config file, even if you pick the same document again.
 
 In the packaged Mac app with its own daemon, open a Brain session and send `/drive` alone,
-without attachments. **Check time** authorizes the lookup for that request. Cancel leaves the
-draft intact. An ordinary message, a reconnect or a daemon restart cannot authorize a read.
+without attachments. **Check time** gives that request nothing but this lookup. Cancel leaves the
+draft intact. In an ordinary request, typed or spoken on any device, you can simply ask.
 
 The configured model and the local brain transcript receive these results as untrusted data.
 Automatic Hindsight capture never saves the results. It saves replies that draw on them as claims

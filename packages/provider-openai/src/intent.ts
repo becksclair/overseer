@@ -3132,6 +3132,63 @@ export function createLastWordsJudge(options: DecisionsOptions): LastWordsJudge 
 }
 
 /**
+ * Whether the user has asked for a moment and is not back yet, so that a result has to wait.
+ * Undefined if that could not be read.
+ */
+export type QuietJudge = (
+  dialogue: ReadonlyArray<{ role: "user" | "assistant"; text: string }>,
+  owner?: UsageOwner,
+) => Promise<boolean | undefined>;
+
+const QUIET_CHOICES = [
+  {
+    value: "quiet",
+    description:
+      "They asked the assistant to wait, to hold on or to be quiet, or said that they need a moment for something else or for somebody else, and since then they have said nothing to her that shows that they are back. A goodbye after such a request does not show it",
+  },
+  {
+    value: "open",
+    description:
+      "They are talking with her or free to listen. They wait for what she is looking up and want to be told, or say that there is no hurry. They say to wait or to hold on only because they go on to tell, ask or correct something. They tell of somebody who waited. They say goodbye without having asked for a moment before. Or they had asked for a moment, and are back, are done with what they needed it for, or want to be told before they go",
+  },
+];
+/** `scripts/wants-quiet-eval.ts` measures it. In doubt a result is given as soon as it is there. */
+const QUIET_THRESHOLD = 0.65;
+
+/** It is read as soon as they have finished, so it has more time than a verdict that is waited for. */
+const QUIET_TIMEOUT_MS = 6_000;
+
+/** A quiet judge backed by the Decisions API. */
+export function createQuietJudge(options: DecisionsOptions): QuietJudge {
+  return async (dialogue, owner) => {
+    try {
+      const [answer] = await decideWithConfidence(
+        { ...options, owner, timeoutMs: options.timeoutMs ?? QUIET_TIMEOUT_MS },
+        [
+          {
+            role: "developer",
+            text: "A voice call between a user and her assistant, who is looking something up for them meanwhile. A sound stands in square brackets.",
+          },
+          ...dialogue,
+        ],
+        [
+          {
+            name: "quiet",
+            instructions:
+              "If the assistant began to tell the user now what she has found, would she break a quiet that they asked for?",
+            choices: QUIET_CHOICES,
+          },
+        ],
+      );
+      return answer && (answer.probabilities.quiet ?? 0) >= QUIET_THRESHOLD;
+    } catch (error) {
+      options.onError?.(error);
+      return undefined;
+    }
+  };
+}
+
+/**
  * How it stands with a result the assistant was given to say. `told`: the user needs no word of it.
  * `likely_told`: more likely that than not, which is too little to close it. The others say what they
  * have not heard. `awaited`: they still lack it. `done`: only that something small they asked for

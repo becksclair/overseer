@@ -1,3 +1,4 @@
+import type { OwnerSpeech } from "@overseer/protocol";
 import type { SpeechPhase } from "./desktop-speech-detector.ts";
 import type { ControlIdentity } from "./desktop-state.ts";
 
@@ -74,7 +75,7 @@ export function monitorDesktopSpeech(
   /** A silent node that reaches the speakers, which keeps the detector running. */
   sink: AudioNode,
   workletUrl: string,
-  options: DesktopSpeechEdgesOptions,
+  options: DesktopSpeechEdgesOptions & { report: (message: OwnerSpeech) => Promise<unknown> },
 ): DesktopSpeechMonitor {
   const edges = new DesktopSpeechEdges(options);
   let node: AudioWorkletNode | undefined;
@@ -93,7 +94,26 @@ export function monitorDesktopSpeech(
       if (edges.closed) return;
       node = new AudioWorkletNode(source.context, "overseer-desktop-speech");
       node.addEventListener("processorerror", close);
-      node.port.addEventListener("message", (event) => edges.accept(event.data));
+      node.port.addEventListener("message", ({ data }) => {
+        if (edges.closed) return;
+        const { phase, lagMs, audioTime } = data;
+        edges.accept(phase);
+        const identity = options.identity();
+        if (!identity) return;
+        // The renderer may have been busy for the entire utterance.
+        const detectedAtMs =
+          Date.now() - Math.round((source.context.currentTime - audioTime) * 1000);
+        void options
+          .report({
+            type: "client.owner-speech",
+            sessionId: identity.sessionId,
+            connectionEpoch: identity.connectionEpoch,
+            phase,
+            atMs: detectedAtMs - lagMs,
+            detectedAtMs,
+          })
+          .catch(() => {});
+      });
       node.port.start();
       source.connect(node);
       node.connect(sink);
