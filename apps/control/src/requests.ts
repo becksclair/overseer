@@ -144,26 +144,28 @@ export function migrateRequests(database: Database): void {
 /** A ledger whose move to the main conversation failed works on without the list, until one succeeds. */
 const hasList = (database: Database) => tableExists(database, "requests");
 
+/** A request with a note that was changed or deleted. */
+type Touched = { id: string };
+
 /**
  * Writes a note on the list, in the transaction of what it is about if there is one. That happened
  * whether or not the list knows of it, so a failure here must not undo it, and only costs the note.
+ * `write` returns the requests that it did more with than to add a note.
  */
-function add(database: Database, about: string, write: () => void): void {
+function add(database: Database, about: string, write: () => readonly Touched[] | void): void {
   const wasInside = database.inTransaction;
   try {
     if (!hasList(database)) return;
     const { last } = database
       .query<{ last: number }, []>("SELECT coalesce(max(seq), 0) AS last FROM request_events")
       .get()!;
-    inOneTransaction(database, write);
+    const touched = inOneTransaction(database, write) ?? [];
+    const added = database
+      .query<Touched, [number]>("SELECT request_id AS id FROM request_events WHERE seq > ?")
+      .all(last);
     requestsChanged(
       database,
-      database
-        .query<{ id: string }, [number]>(
-          "SELECT request_id AS id FROM request_events WHERE seq > ?",
-        )
-        .all(last)
-        .map(({ id }) => id),
+      [...touched, ...added].map(({ id }) => id),
     );
   } catch (error) {
     // Some errors end the whole transaction. Whatever goes on after that would be saved in pieces.
@@ -457,15 +459,15 @@ export function settlePassing(
   became?: { id: string; type: "change" | "stop" },
 ): void {
   add(database, "what became of words for a request", () => {
-    const sent = "WHERE seq IN (SELECT value FROM json_each(?))";
+    const sent = "WHERE seq IN (SELECT value FROM json_each(?)) RETURNING request_id AS id";
     const which = JSON.stringify(passing);
-    if (became)
-      database.run(`UPDATE request_events SET type = iif(request_id = ?, ?, 'told') ${sent}`, [
-        became.id,
-        became.type,
-        which,
-      ]);
-    else database.run(`DELETE FROM request_events ${sent}`, [which]);
+    return became
+      ? database
+          .query<Touched, string[]>(
+            `UPDATE request_events SET type = iif(request_id = ?, ?, 'told') ${sent}`,
+          )
+          .all(became.id, became.type, which)
+      : database.query<Touched, [string]>(`DELETE FROM request_events ${sent}`).all(which);
   });
 }
 

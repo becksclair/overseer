@@ -2723,6 +2723,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
   }
   const showsTask = (sessionId: string, taskId: string) =>
     options.conversation?.showsTask(NO_DEVICE, sessionId, taskId);
+  const shownCalls = (auth: AuthPrincipal, sessionId: string, calls: SessionCall[]) =>
+    options.conversation?.shownCalls(readerOf(auth), sessionId, calls) ?? calls;
   const phonesToWake = () =>
     options.phoneInboxPush ? alertedPhones().filter(({ token }) => token) : [];
   const cardAlerts = new CardAlerts({
@@ -6998,7 +7000,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
               connectionEpoch: epoch,
             });
             // Before the replay, so that a client knows which turns a card stands for.
-            for (const call of options.sessionCalls?.(init.sessionId) ?? [])
+            for (const call of shownCalls(
+              data.principal,
+              init.sessionId,
+              options.sessionCalls?.(init.sessionId) ?? [],
+            ))
               socket.send(sessionCallMessage(init.sessionId, call));
             const replay =
               init.mode === "resume" ? ledger.replay(init.sessionId, init.afterSequence) : null;
@@ -10060,7 +10066,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         if (data.sessionId !== sessionId || data.epoch !== epoch) continue;
         if ((socket as any).readyState !== 1) continue;
         try {
-          (socket as any).send(sessionCallMessage(sessionId, call));
+          for (const shown of shownCalls(data.principal, sessionId, [call]))
+            (socket as any).send(sessionCallMessage(sessionId, shown));
         } catch {
           // A socket closing concurrently must not interrupt remaining broadcasts.
         }

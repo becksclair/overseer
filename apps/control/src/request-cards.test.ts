@@ -13,7 +13,7 @@ import { until } from "@overseer/test-support";
 import { useBrainDaemon } from "./brain-driver-daemon.ts";
 import { MAC, session, working } from "./chat-lane-fixture.ts";
 import { changeReminderTool, deleteReminderTool } from "./reminder-changes.ts";
-import { exchange } from "./main-conversation-fixture.ts";
+import { append, enrollPhone, exchange } from "./main-conversation-fixture.ts";
 import { openCall } from "./phone-runtime-fixture.ts";
 import { openAiCall } from "./runtime-fixture.ts";
 import { changeRequestTool, stopRequestTool } from "./request-tools.ts";
@@ -325,6 +325,49 @@ describe("the card of a call", () => {
     await all.shows("done");
   });
 
+  test("says that a request was called off in another session", async () => {
+    const all = await onCall();
+    const release = all.work.holdWorkers();
+    await all.ask("Note ferns", [working("ferns"), { says: "It goes on." }]);
+    await all.shows("working");
+    await until(() => all.helpers().length === 1);
+    const kitchen = await all.work.owner("kitchen");
+    all.work.followInChat([about(stopRequestTool.name, "Note ferns"), { says: "Dropped." }]);
+    await kitchen.say(crypto.randomUUID(), "Forget the ferns", [], []);
+    await all.shows("stopped");
+    release();
+  });
+
+  test("keeps back what another device wrote for a request once it opened a secret", async () => {
+    const all = await finished();
+    const { ledger, task, row, owner, work } = all;
+    const { instructions } = ledger.standingInstructions.change(
+      { action: "add", text: "The door has a code." },
+      "owner",
+    );
+    const rule = { kind: "rule", id: instructions[0]!.id } as const;
+    noteMade(ledger.database, task, rule);
+    await until(() => row().made.length);
+
+    enrollPhone(ledger, "phone");
+    await work.owner("hand", "phone");
+    ledger.conversation.withhold("hand");
+    const said = { heard: ["Put the door code in"], sessionId: "hand" };
+    noteMade(ledger.database, on(ledger, "hand").ask(said), rule);
+    ledger.standingInstructions.change(
+      { action: "update", ...instructions[0]!, text: "The door code is 1234." },
+      "owner",
+    );
+    await until(() => !all.rows().length);
+    // Nor does it come with a new connection.
+    owner.socket.close();
+    const { socket } = await work.owner(MAC);
+    const again = () => socket.messages.find(({ type }) => type === "session.call");
+    await until(again);
+    expect(again()!.call).not.toHaveProperty("requests");
+    expect(JSON.stringify([...owner.socket.messages, ...socket.messages])).not.toContain("1234");
+  });
+
   test("follows what goes on for a request in another session", async () => {
     const all = await finished();
     const kitchen = await all.work.owner("kitchen");
@@ -386,5 +429,30 @@ describe("a device that was away", () => {
     all.work.followInChat([movesReminder(all), { says: "Moved." }]);
     await kitchen.say(crypto.randomUUID(), "A day later", [], []);
     expect(await comeBack()).toEqual({ state: "reload" });
+  });
+
+  test("reads again also for the card of a call from before calls had a record", async () => {
+    const all = await finished();
+    const { ledger, task } = all;
+    append(ledger, MAC, {
+      eventId: `voice:rtc_${MAC}:user:1`,
+      source: "openai",
+      type: "UserTurnFinal",
+      payload: { turnId: "1", text: "Note ferns" },
+    });
+    ledger.database.exec("DELETE FROM call_records; DELETE FROM voice_call_usage");
+    const comeBack = await leave(all);
+    const count = all.cards().length;
+    const draft = { kind: "draft", plugin: "mail", id: "1" } as const;
+    noteMade(ledger.database, task, draft);
+    await until(() => all.row().made.length);
+    expect(await comeBack()).toEqual({ state: "reload" });
+
+    // Nothing that a card shows is another one with this.
+    const again = await leave(all);
+    noteMade(ledger.database, task, draft);
+    await Promise.resolve();
+    expect(all.cards()).toHaveLength(count + 1);
+    expect(await again()).toMatchObject({ state: "current", calls: [] });
   });
 });

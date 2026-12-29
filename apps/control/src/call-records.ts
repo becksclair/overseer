@@ -127,10 +127,9 @@ type Now = Live & {
 /** Forgets the calls of a deleted session. Safe before the table exists. */
 export function purgeCallRecords(database: Database, sessionId: string): void {
   handedOver.get(database)?.delete(sessionId);
-  const exists = database
-    .query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'call_records'")
-    .get();
-  if (exists) database.query("DELETE FROM call_records WHERE voice_session_id = ?").run(sessionId);
+  for (const table of ["call_records", "call_cards"])
+    if (tableExists(database, table))
+      database.query(`DELETE FROM ${table} WHERE voice_session_id = ?`).run(sessionId);
 }
 
 /**
@@ -286,6 +285,14 @@ export class CallRecords {
         brief TEXT,
         PRIMARY KEY (voice_session_id, call_id)
       ) STRICT;
+      -- A digest of the requests of a call as the apps were last told of them. An app that was away
+      -- reads again once it is another one. The oldest calls have one too, and no record.
+      CREATE TABLE IF NOT EXISTS call_cards (
+        voice_session_id TEXT NOT NULL,
+        call_id TEXT NOT NULL,
+        requests TEXT NOT NULL,
+        PRIMARY KEY (voice_session_id, call_id)
+      ) STRICT;
     `);
     // A call from before this column has none, and its card keeps every answer it was given.
     const columns = database.query<{ name: string }, []>("PRAGMA table_info(call_records)").all();
@@ -298,10 +305,6 @@ export class CallRecords {
     // A call from before this one has none, and neither has one that ended.
     if (!columns.some(({ name }) => name === "unheard"))
       database.exec("ALTER TABLE call_records ADD COLUMN unheard TEXT");
-    // A digest of its requests as the apps were last told of them. An app that was away reads again
-    // once it is another one.
-    if (!columns.some(({ name }) => name === "shown"))
-      database.exec("ALTER TABLE call_records ADD COLUMN shown TEXT");
     // The replies of work without a result yet that nobody has to be given any more, by ID. Unlike
     // `unheard` it stays once the call has ended.
     if (!columns.some(({ name }) => name === "given"))
@@ -434,7 +437,8 @@ export class CallRecords {
         SELECT DISTINCT began.session, coalesce(leg.logical_call_id, began.leg) FROM (
           SELECT given.session_id AS session, given.provider_session_id AS leg, min(event.seq)
           FROM json_each(?) request
-          JOIN request_events event ON event.request_id = request.value
+          -- Or SQLite reads all the work of the list first.
+          CROSS JOIN request_events event ON event.request_id = request.value
             AND event.ref_kind = 'task' AND event.type = 'work'
           JOIN delegations given ON given.session_id = event.ref_session
             AND given.task_id = event.ref_id
@@ -448,16 +452,13 @@ export class CallRecords {
   /** Notes how the apps are told of the requests of a call. Returns whether that is news to them. */
   noteShown(sessionId: string, { callId, requests = [] }: SessionCall): boolean {
     const digest = createHash("sha256").update(JSON.stringify(requests)).digest("base64url");
-    const saved = this.#database
-      .query<{ shown: string | null }, [string, string]>(
-        "SELECT shown FROM call_records WHERE voice_session_id = ? AND call_id = ?",
-      )
-      .get(sessionId, callId);
-    if (saved?.shown === digest) return false;
-    this.#database
-      .query("UPDATE call_records SET shown = ? WHERE voice_session_id = ? AND call_id = ?")
-      .run(digest, sessionId, callId);
-    return true;
+    const { changes } = this.#database
+      .query(`
+        INSERT INTO call_cards (voice_session_id, call_id, requests) VALUES (?, ?, ?)
+        ON CONFLICT DO UPDATE SET requests = excluded.requests WHERE requests <> excluded.requests
+      `)
+      .run(sessionId, callId, digest);
+    return changes > 0;
   }
 
   /** Whether a call was kept out of memory. A daemon that restarted knows it only from here. */

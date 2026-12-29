@@ -1730,6 +1730,15 @@ test("calls from before the cards show the recap she wrote, and never the quoted
     ]);
     expect(calls.list(SESSION, { ...now, canWrite: false })[1]!.brief.state).toBe("none");
 
+    // To follow what a card shows changes nothing of it.
+    for (const card of old) {
+      calls.noteShown(SESSION, card);
+      expect(calls.noteShown(SESSION, card)).toBe(false);
+    }
+    expect(calls.list(SESSION, now).map(({ brief }) => brief)).toEqual(
+      old.map(({ brief }) => brief),
+    );
+
     // A brief that is written now moves none of them.
     calls.adopt(SESSION, old[1]!);
     const ids = calls.given(SESSION, old[1]!.legs).map(({ id }) => [id, false]);
@@ -1741,7 +1750,8 @@ test("calls from before the cards show the recap she wrote, and never the quoted
     // A deleted session keeps nothing, and a late brief does not bring it back.
     purgeCallRecords(database, SESSION);
     calls.saveBrief(SESSION, old[1]!.callId, BRIEF);
-    expect(database.query("SELECT * FROM call_records").all()).toEqual([]);
+    for (const table of ["call_records", "call_cards"])
+      expect(database.query(`SELECT * FROM ${table}`).all()).toEqual([]);
     database.query("DELETE FROM sessions WHERE session_id = ?").run(SESSION);
     expect(calls.list(SESSION, now).filter((card) => toldOn(card))).toEqual([]);
   } finally {

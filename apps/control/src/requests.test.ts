@@ -17,6 +17,7 @@ import { Ledger } from "./ledger.ts";
 import { SCHEMA_VERSION } from "./ledger-schema.ts";
 import { linkWork } from "./main-conversation.ts";
 import { beginDeletion, epochOf, reset, startSession } from "./main-conversation-fixture.ts";
+import { onRequestsChanged } from "./request-changes.ts";
 import { HAS_STOPPED, stopOutcome } from "./request-tools.ts";
 import type { RequestState, Work } from "./request-work.ts";
 import {
@@ -25,8 +26,10 @@ import {
   noteEnd,
   noteGone,
   noteMade,
+  notePassing,
   noteReceipt,
   noteWork,
+  settlePassing,
 } from "./requests.ts";
 import {
   BRIEF,
@@ -1029,6 +1032,25 @@ const listed = ({ all }: ReturnType<typeof world>) =>
 const refuse = (database: Database, how: "ABORT" | "ROLLBACK", table = "request_events") =>
   database.run(`CREATE TRIGGER refuses BEFORE INSERT ON ${table}
     BEGIN SELECT RAISE(${how}, 'the disk is full'); END`);
+
+test("whoever follows the list hears of all that words were sent to, also once that is settled", () => {
+  const { database, ask, requests } = world();
+  const [stopped, other] = [ask(), ask()].map((task) => requests.of(task)[0]!.id) as [
+    string,
+    string,
+  ];
+  const heard: string[][] = [];
+  onCleanup(onRequestsChanged(database, (ids) => void heard.push([...new Set(ids)].toSorted())));
+  const both = [stopped, other].toSorted();
+  const about = { to: { kind: "helper", id: "reader" }, turn: "1" } as const;
+
+  const refused = notePassing(database, both, about);
+  settlePassing(database, refused);
+  expect(heard.splice(0)).toEqual([both, both]);
+  settlePassing(database, notePassing(database, both, about), { id: stopped, type: "stop" });
+  expect(heard).toEqual([both, both]);
+  expect([stopped, other].map((id) => requests.get(id)!.state)).toEqual(["stopped", "asked"]);
+});
 
 describe("a note that fails", () => {
   test("costs only the note, and the next start makes up for it", () => {
