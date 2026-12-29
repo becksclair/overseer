@@ -10,9 +10,9 @@ import {
 import { cardLanguage } from "./card-reasons.ts";
 import { isAside, isPageAmong, LOCK_SCREEN } from "./job-items.ts";
 import type { Ledger } from "./ledger.ts";
-import { recipients } from "./plugin-approvals.ts";
+import { asItIsNow } from "./made-now.ts";
 import { controlPrompts } from "./prompts/index.ts";
-import { shownApp, type AppNames, type MadeNow } from "./requests.ts";
+import type { AppNames, MadeNow } from "./requests.ts";
 import type { RequestState } from "./request-work.ts";
 import { spokenTime } from "./voice-reminders.ts";
 import { codingQuestionOf } from "./worker-jobs.ts";
@@ -46,7 +46,6 @@ const fits = (text: string) => text.length <= PHONE_INBOX_SUMMARY_MAX;
 const linkTo = (items: readonly PhoneInboxItem[]) =>
   inboxRowLink(items.map(({ itemId }) => itemId));
 
-const quoted = (text: string) => text.replace(/^/gm, "> ");
 const paragraphs = (text: string) => text.split(/\n{2,}/).map((part) => part.trim());
 /** Whether each paragraph of what is `said` stands in the text already. */
 const says = (text: string, said: string) => {
@@ -163,7 +162,10 @@ export class InboxRows {
     const made = isShown ? ledger.requests.made(id) : [];
     const withState = (isWhole: boolean) => {
       const now = made
-        .map((one) => ({ one, text: this.#asItIsNow(one, locale, zone, isWhole) }))
+        .map((one) => ({
+          one,
+          text: asItIsNow(one, { ledger, locale, zone, appName: this.options.appName }, isWhole),
+        }))
         .filter(({ text }) => !says(lead.summary, text));
       const said = new Set(now.map(({ one }) => ownLine(one, locale)));
       if (now.length === 0 && !question) return { text: lead.summary, said };
@@ -275,34 +277,5 @@ export class InboxRows {
       state === "failed" ? current.find(({ job }) => job?.status === "failed") : undefined;
     const lead = asks ?? failed ?? current[0] ?? sorted[0];
     return lead && [lead, ...sorted.filter((item) => item !== lead)];
-  }
-
-  #asItIsNow(made: MadeNow, locale: VoiceLocale, zone: string, isWhole: boolean): string {
-    const { leftBehind, savedForOwner } = controlPrompts(locale);
-    const { reminders } = this.options.ledger;
-    switch (made.kind) {
-      case "draft": {
-        const { message, plugin, stands } = made;
-        const app = shownApp(plugin, this.options.appName);
-        const line = stands
-          ? draftLeft({ state: "saved", message, app }, locale)
-          : leftBehind({ kind: "draft", app, to: (message && recipients(message)) ?? "" });
-        // Its app has the text as well.
-        return message?.text && isWhole ? `${line}\n\n${quoted(message.text)}` : line;
-      }
-      case "rule":
-        return made.text === undefined
-          ? leftBehind({ kind: "rule" })
-          : savedForOwner({ kind: "rule", did: "saved", id: made.id, text: made.text });
-      case "reminder": {
-        const reminder = [...reminders.scheduled(), ...reminders.paused()].find(
-          ({ id }) => id === made.id,
-        );
-        if (reminder) return savedForOwner({ kind: "reminder", did: "saved", reminder });
-        const { title, wentOffAt } = made;
-        const wentOff = wentOffAt === undefined ? undefined : { at: wentOffAt, timezone: zone };
-        return leftBehind({ kind: "reminder", title, wentOff });
-      }
-    }
   }
 }
