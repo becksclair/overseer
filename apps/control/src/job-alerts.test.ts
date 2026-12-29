@@ -851,6 +851,51 @@ test("an open app has half a minute to report the result as seen", async () => {
   expect(jobs(ledger)).toMatchObject([{ summary: RESULT, state: "unread" }]);
 });
 
+/** An answer that waits for an open app, from a job whose last worker has just ended. */
+async function waitingForCard() {
+  const all = await handedOn(() => true);
+  // The answer is out while a worker still waits for a card.
+  Object.assign(all.workers, { running: true, onCard: true });
+  const clock = stoppedClock();
+  cleanups.push(() => clock[Symbol.dispose]());
+  all.alerts.changed("voice-1");
+  await clock.over(Bun.sleep(1_000));
+  expect([all.said, jobs(all.ledger)]).toEqual([[], []]);
+  Object.assign(all.workers, { running: false, onCard: false });
+  return { ...all, clock };
+}
+
+describe("an open app that has not reported the answer as seen", () => {
+  test("does not hold up what a worker found meanwhile, and that is told once", async () => {
+    const { ledger, workers, alerts, said, clock } = await waitingForCard();
+    const found = {
+      at: later(1),
+      text: "Hotel Luna has no rooms.",
+      said: "no",
+      sources: [],
+    } as const;
+    workers.finished = [found];
+    alerts.changed("voice-1");
+    alerts.changed("voice-1");
+    await clock.pass(100);
+    const told = `${found.text}\n\n${RESULT}`;
+    expect(jobs(ledger)).toMatchObject([{ summary: told }]);
+    alerts.changed("voice-1");
+    await clock.over(Bun.sleep(60_000));
+    expect([said.flat(), jobs(ledger).length, open(ledger)]).toEqual([[told], 1, 0]);
+  });
+
+  test("still has the rest of its time after a change that brings nothing new", async () => {
+    const { ledger, alerts, clock } = await waitingForCard();
+    alerts.changed("voice-1");
+    await clock.over(Bun.sleep(28_000));
+    expect([jobs(ledger), open(ledger)]).toEqual([[], 1]);
+    alerts.seen("voice-1", 10_000);
+    await clock.until(() => open(ledger) === 0);
+    expect(jobs(ledger)).toEqual([]);
+  });
+});
+
 /** A result that waits for an open app, which can lose its connection. */
 async function waiting() {
   let isOpen = true;
