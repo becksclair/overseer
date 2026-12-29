@@ -249,7 +249,6 @@ const factsWith = (...tools: string[]) =>
     listsInNotes: false,
     usablePlugins: [],
     voiceHas: [],
-    voiceAnswersCalendar: true,
   });
 test("a turn that can look things up knows what the owner calls a text, and whether SMS are there", () => {
   expect(factsWith("list_reminders")).toEndWith(TEXTS);
