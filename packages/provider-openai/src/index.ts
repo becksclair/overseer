@@ -7614,7 +7614,7 @@ export class OpenAiLiveGateway {
     }
     // Only the list tells a job that is being stopped from one that goes on.
     return open
-      ? open.some(({ state }) => state !== "ended" && state !== "offered" && state !== "stopping")
+      ? open.some(({ state }) => !["ended", "cancelled", "offered", "stopping"].includes(state))
       : call.work !== undefined || this.opts.activeTask?.(call.voiceSessionId) !== undefined;
   }
 

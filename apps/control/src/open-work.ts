@@ -274,7 +274,7 @@ function workOf(
   }
   if (!askedOn) {
     for (const { completedAt, ...task } of ledger.untoldEndings(sessionId).filter(isOwnersTask))
-      works.push(requested(task, "ended", completedAt));
+      works.push(requested(task, task.state === "cancelled" ? "cancelled" : "ended", completedAt));
     if (offered !== undefined) works.push({ what: offered, state: "offered", sources: own });
   }
   for (const task of ledger.queuedTaskDispatches())

@@ -344,6 +344,10 @@ describe("what is open for the owner", () => {
       expect(c.works()).toMatchObject([{ what: REQUEST, state: "stopping" }]);
       resolve();
       await cancelled;
+      // Until the call is told so, as no result of it will come.
+      await until(() => c.works().length === 0);
+      c.ledger.database.run("UPDATE delegations SET callback_state = 'eligible'");
+      expect(c.works()).toMatchObject([{ what: REQUEST, state: "cancelled" }]);
     } finally {
       resolve();
       await c.close();
