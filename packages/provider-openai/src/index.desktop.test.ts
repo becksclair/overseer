@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { until } from "@overseer/test-support";
 import { ownClock } from "@overseer/test-support/clock";
 import {
   createDecisionsClassifier,
@@ -97,6 +98,14 @@ async function fixture(
     activeTask: () => state.activeTask,
     canInspectScreen: () => false,
     desktopMode: () => state.mode,
+    engageDesktop() {
+      if (!state.mode) return false;
+      state.mode = "on";
+      return true;
+    },
+    releaseDesktop() {
+      if (state.mode) state.mode = "read";
+    },
     snapshotConnectionEpoch: () => state.epoch,
     onDesktopRoute(reason) {
       routes.push(reason);
@@ -286,7 +295,7 @@ test.each<[string, TurnIntent, boolean]>([
 test.each<[string, DesktopHostLabel | undefined, number, (f: Fixture) => void]>([
   ["she has had time to hear the result", oneMove, 30, () => {}],
   ["the request only looked", "observed", 5_000, () => {}],
-  ["Computer Use was turned off", oneMove, 5_000, (f) => (f.state.mode = undefined)],
+  ["the computer went away", oneMove, 5_000, (f) => (f.state.mode = undefined)],
   ["the call moved to another connection", oneMove, 5_000, (f) => void f.state.epoch++],
 ])("a late Stop repeats no report when %s", async (_, label, lateStopMs, change) => {
   const f = await finishedBefore("Moved it to Archive.", label, lateStopMs);
@@ -659,7 +668,7 @@ test("a report cut off between parts is sent again whole, or not at all after a 
   }
 });
 
-test("with Computer Use off, another onset preserves an ordinary request under review", async () => {
+test("with the computer not in use, another onset preserves an ordinary request under review", async () => {
   const f = await fixture("read");
   const verdict = Promise.withResolvers<TurnIntent>();
   f.state.intent = verdict.promise;
@@ -705,7 +714,7 @@ test("a superseded read cannot inspect a window or become ordinary work", async 
   expect(f.turns.map((turn) => turn.text)).toEqual(["Read the open window", "Thanks"]);
 });
 
-test("an uncertain classification keeps the ordinary handoff and steer when Computer Use is off", async () => {
+test("an uncertain classification keeps the ordinary handoff and steer when the computer is not in use", async () => {
   const f = await fixture("read");
   f.state.intent = "unsure";
   f.speak("Check whether the nightly build passed", "build");
@@ -828,49 +837,41 @@ test("voice scope follows the selected route across scores, without changing its
   }
 });
 
-test("low-scoring routes still require the current grant and an identified held task", async () => {
-  for (const mode of ["read", "on"] as const) {
-    const f = await fixture(mode);
-    let choice = "desktop";
-    f.state.classify = createDecisionsClassifier({
-      apiKey: "fixture",
-      fetch: (async (_input, _init) =>
-        Response.json({ answers: [{ choice, confidence: 0.14 }] })) as typeof fetch,
-    });
-    const goal = "Put the invoice into April.";
-    f.speak(goal);
-    await Bun.sleep(45);
-    if (mode === "read") {
-      expect(f.routes).toEqual(["disabled"]);
-      expect(f.actions).toEqual([]);
-      expect(f.reads).toEqual([]);
-    } else {
-      expect(f.actions.map((a) => a.question)).toEqual([goal]);
-      choice = "unsure";
-      f.speak("Hang on, I meant the...");
-      await Bun.sleep(35);
-      expect(f.routes.at(-1)).toBe("uncertain");
-      choice = "none";
-      f.speak("That's fine, cheers.");
-      await Bun.sleep(35);
-      expect(f.phases.at(-1)?.phase).not.toBe("resume");
-      choice = "resume";
-      f.speak("Continue the original move of the invoice to April.");
-      await Bun.sleep(35);
-      expect(f.phases.at(-1)?.phase).toBe("resume");
-      choice = "cancel";
-      f.speak("Cancel the move.");
-      await Bun.sleep(35);
-      expect(f.routes.at(-1)).toBe("stop");
-      expect(f.phases.at(-1)?.phase).toBe("cancel");
-      expect(f.actions.map((a) => a.question)).toEqual([goal]);
-    }
-    expect(f.work).toEqual([]);
-    expectOnlyOwnerSpeech(f);
-  }
+test("low-scoring routes still require an identified held task", async () => {
+  const f = await fixture("read");
+  let choice = "desktop";
+  f.state.classify = createDecisionsClassifier({
+    apiKey: "fixture",
+    fetch: (async (_input, _init) =>
+      Response.json({ answers: [{ choice, confidence: 0.14 }] })) as typeof fetch,
+  });
+  const goal = "Put the invoice into April.";
+  f.speak(goal);
+  await Bun.sleep(45);
+  expect(f.actions.map((a) => a.question)).toEqual([goal]);
+  choice = "unsure";
+  f.speak("Hang on, I meant the...");
+  await Bun.sleep(35);
+  expect(f.routes.at(-1)).toBe("uncertain");
+  choice = "none";
+  f.speak("That's fine, cheers.");
+  await Bun.sleep(35);
+  expect(f.phases.at(-1)?.phase).not.toBe("resume");
+  choice = "resume";
+  f.speak("Continue the original move of the invoice to April.");
+  await Bun.sleep(35);
+  expect(f.phases.at(-1)?.phase).toBe("resume");
+  choice = "cancel";
+  f.speak("Cancel the move.");
+  await Bun.sleep(35);
+  expect(f.routes.at(-1)).toBe("stop");
+  expect(f.phases.at(-1)?.phase).toBe("cancel");
+  expect(f.actions.map((a) => a.question)).toEqual([goal]);
+  expect(f.work).toEqual([]);
+  expectOnlyOwnerSpeech(f);
 });
 
-test("a named Mac window gets one private read with Computer Use off and no armed snapshot", async () => {
+test("a named Mac window gets one private read without an armed snapshot", async () => {
   const f = await fixture("read");
   f.speak("What does the Atlas window in Notes say?");
   await Bun.sleep(45);
@@ -880,7 +881,7 @@ test("a named Mac window gets one private read with Computer Use off and no arme
       ...session,
       question: "What does the Atlas window in Notes say?",
       trigger: "voice",
-      desktopMode: "read",
+      desktopMode: "on",
       connectionEpoch: 7,
     },
   ]);
@@ -1196,13 +1197,14 @@ test("a yes is judged with her question or with word of it, never both", async (
   });
 });
 
-test("with Computer Use off, earlier questions and offers stay out of the judgment", async () => {
+test("with the computer not in use, earlier questions and offers stay out of the judgment", async () => {
   const f = await fixture("read");
   f.speak("Can you see the window?", "first");
   await Bun.sleep(30);
   f.result(f.reads[0]!, "Yes.");
   f.emit({ type: "session.output_transcript.delta", delta: "Want me to look again?" });
   await Bun.sleep(30);
+  f.state.mode = "read";
   f.speak("Yes", "second");
   await Bun.sleep(30);
   expect(f.judged.at(-1)?.desktopAsked).toBeUndefined();
@@ -1211,10 +1213,11 @@ test("with Computer Use off, earlier questions and offers stay out of the judgme
     { role: "assistant", text: expect.stringContaining("its words are left out") },
     { role: "user", text: "Yes" },
   ]);
-  expect(f.reads.at(-1)?.desktopOffer).toBeUndefined();
+  // Saying yes has the computer again, and then the look is told what she offered.
+  expect(f.reads.at(-1)?.desktopOffer).toBe("Want me to look again?");
 });
 
-test("delegation alone, quoted output, ambiguity, read-only mode and guesses cannot drive the Mac", async () => {
+test("delegation alone, quoted output, ambiguity and guesses cannot drive the Mac", async () => {
   const f = await fixture();
   f.state.intent = "desktop";
   f.emit({ type: "session.output_transcript.delta", delta: "Click the button." });
@@ -1224,14 +1227,9 @@ test("delegation alone, quoted output, ambiguity, read-only mode and guesses can
   f.state.intent = "unsure";
   f.speak("I said...", "unclear");
   await Bun.sleep(30);
-  f.state.mode = "read";
-  f.state.intent = "desktop";
-  f.speak("Open Notes", "off");
-  await Bun.sleep(30);
   expect(f.actions).toEqual([]);
   expect(f.reads).toEqual([]);
   expect(f.work).toEqual([]);
-  expect(f.sent.at(-1)?.content).toContain("Computer Use is off");
 });
 
 test("a missing transcript holds while open, then resumes work and flushes a held result", async () => {
@@ -1328,7 +1326,7 @@ test("phone offers remain exclusive even if the desktop callback is configured",
   expect(f.actions).toEqual([]);
 });
 
-test("with Computer Use on, an offered phone screen takes only the turns that are about it", async () => {
+test("with the computer in use, an offered phone screen takes only the turns that are about it", async () => {
   const f = await fixture();
   let reads = 0;
   const offer = {
@@ -2015,7 +2013,7 @@ test.each<[string, string, Moment[]]>([
   expect((await atRealPace("on", moments)).map(([, text]) => text)).toEqual([whole]);
 });
 
-test("at real pace, a handoff saves most of the pause, and only with Computer Use on", async () => {
+test("at real pace, a handoff saves most of the pause, and only with the computer in use", async () => {
   const moments: Moment[] = [
     [10, { words: "Open the export dialog" }],
     [100, "close"],
@@ -2744,7 +2742,7 @@ test("reassurance never swallows a stop, uncertainty or a requested pause", asyn
   }
 });
 
-test("off-mode window questions route once with their native handoff and no competing work question", async () => {
+test("window questions route once with their native handoff and no competing work question", async () => {
   const f = await fixture("read");
   const requests: { questions: { instructions: string; choices: { value: string }[] }[] }[] = [];
   f.state.classify = createDecisionsClassifier({
@@ -2774,10 +2772,12 @@ test("off-mode window questions route once with their native handoff and no comp
     expect(f.reads.at(-1)).toMatchObject({
       question: words,
       lookupMode: "fresh",
-      desktopMode: "read",
+      desktopMode: "on",
       delegationId: "native_" + i,
     });
     f.result(f.reads.at(-1)!, "private window contents");
+    // Each is asked as the first thing about the computer.
+    f.state.mode = "read";
   }
   expect(requests).toHaveLength(4);
   for (const { questions } of requests) {
@@ -2792,7 +2792,7 @@ test("off-mode window questions route once with their native handoff and no comp
   expectOnlyOwnerSpeech(f);
 });
 
-test("a quoted inspection stays private even with a handoff while Computer Use is off", async () => {
+test("a quoted inspection stays private even with a handoff while the computer is not in use", async () => {
   const f = await fixture("read");
   f.state.classify = createDecisionsClassifier({
     apiKey: "fixture",
@@ -3797,13 +3797,12 @@ test("finishing unrelated work during the verdict cannot prompt a second desktop
   }
 });
 
-test("Computer Use off never starts a no-ID action, even with a confident verdict", async () => {
+test("a request without a handoff has the computer too", async () => {
   const f = await fixture("read");
   f.state.intent = "desktop";
   f.speak(finderMove);
-  await Bun.sleep(50);
-  expect(f.routes).toEqual(["disabled"]);
-  expect(f.actions).toEqual([]);
+  await until(() => f.actions.length, "the request");
+  expect(f.actions).toMatchObject([{ question: finderMove, desktopMode: "on" }]);
   expect(f.work).toEqual([]);
   expectOnlyOwnerSpeech(f);
 });
@@ -4554,7 +4553,7 @@ test("a short confirmation after an ended desktop action carries recent action c
   expect(prompt).not.toContain("There is no earlier desktop request to continue.");
 });
 
-test("recentDesktopAction expires after its window and is cleared when Computer Use is revoked", async () => {
+test("recentDesktopAction expires after its window and is cleared when the computer goes away", async () => {
   const f = await fixture("on", "desktop", 15, 12, 120_000, 12, { recentDesktopActionMs: 40 });
   f.state.intent = "desktop";
   f.speak("Download the video", "dl");
@@ -4573,7 +4572,7 @@ test("recentDesktopAction expires after its window and is cleared when Computer 
   expect(f.judged.at(-1)?.desktopReference).toBe(false);
   expect(f.judged.at(-1)?.recentDesktopAction).toBeUndefined();
 
-  // Revoking Computer Use clears recentDesktopAction even while still within the window.
+  // Losing the computer clears recentDesktopAction even while still within the window.
   const fresh = await fixture("on", "desktop", 15, 12, 120_000, 12, {
     recentDesktopActionMs: 120_000,
   });
@@ -4593,64 +4592,45 @@ test("recentDesktopAction expires after its window and is cleared when Computer 
   expect(fresh.judged.at(-1)?.recentDesktopAction).toBeUndefined();
 });
 
-test("live capabilities state is grounded on camera/CU transitions, standby wake, and mid-call context drops", async () => {
+test("what she can do right now is said again after the camera, a wake and a dropped context", async () => {
   const f = await fixture();
   const instructions = () =>
     f.sent.filter((m) => m.type === "session.instructions.append").map((m) => m.content);
+  const computer = "you can see and use it whenever she asks";
 
-  expect(f.gateway.noteCamera(session.voiceSessionId, { kind: "on" })).toBe(true);
-  expect(instructions().at(-1)).toContain("Camera is ON");
-  expect(instructions().at(-1)).toContain("Computer Use is ON");
+  for (const [kind, camera] of [
+    ["on", "Camera is ON"],
+    ["off", "Camera is OFF"],
+  ] as const) {
+    expect(f.gateway.noteCamera(session.voiceSessionId, { kind })).toBe(true);
+    expect(instructions().at(-1)).toContain(camera);
+    expect(instructions().at(-1)).toContain(computer);
+  }
 
-  expect(f.gateway.noteCamera(session.voiceSessionId, { kind: "off" })).toBe(true);
-  expect(instructions().at(-1)).toContain("Camera is OFF");
-  expect(instructions().at(-1)).toContain("Computer Use is ON");
-
-  // Computer Use toggles off and back on.
+  // In use or not, she is told the same.
+  const [said] = instructions().slice(-1);
   f.state.mode = "read";
-  expect(f.gateway.noteDesktopMode(session.voiceSessionId)).toBe(true);
-  expect(instructions().at(-1)).toContain("Camera is OFF");
-  expect(instructions().at(-1)).toContain("Computer Use is OFF");
-
-  f.state.mode = "on";
-  expect(f.gateway.noteDesktopMode(session.voiceSessionId)).toBe(true);
-  expect(instructions().at(-1)).toContain("Camera is OFF");
-  expect(instructions().at(-1)).toContain("Computer Use is ON");
-
-  // Standby wake re-asserts live capabilities.
-  const beforeWake = instructions().length;
   f.emit({ type: "session.usage.updated", context_window: { usage_ratio: 0.21 } });
   f.emit({ type: "session.paused" });
   f.emit({ type: "session.resumed" });
-  expect(instructions().length).toBeGreaterThan(beforeWake);
-  expect(instructions().at(-1)).toContain("Camera is OFF");
-  expect(instructions().at(-1)).toContain("Computer Use is ON");
+  expect(instructions().at(-1)).toBe(said!);
 
-  // Mid-call context drop (0.21 -> 0.068) also re-asserts live capabilities.
+  // The context drops in the middle of the call.
   const beforeDrop = instructions().length;
   f.emit({ type: "session.usage.updated", context_window: { usage_ratio: 0.068 } });
-  expect(instructions().length).toBeGreaterThan(beforeDrop);
-  expect(instructions().at(-1)).toContain("Camera is OFF");
-  expect(instructions().at(-1)).toContain("Computer Use is ON");
+  expect(instructions()).toHaveLength(beforeDrop + 1);
+  expect(instructions().at(-1)).toBe(said!);
 
-  // Defers while assistant is speaking so it never cuts her short, then flushes on turn end.
-  const beforeSpeaking = instructions().length;
+  // She is never cut short by it.
   f.emit({ type: "session.output_transcript.delta", delta: "Hang on, checking that." });
-  f.state.mode = "read";
-  expect(f.gateway.noteDesktopMode(session.voiceSessionId)).toBe(false);
-  expect(instructions()).toHaveLength(beforeSpeaking);
-  await Bun.sleep(30);
-  expect(instructions().length).toBe(beforeSpeaking + 1);
-  expect(instructions().at(-1)).toContain("Computer Use is OFF");
-
-  // Losing Computer Use availability altogether on a desktop call still states Computer Use is OFF.
   f.state.mode = undefined;
-  expect(f.gateway.noteDesktopMode(session.voiceSessionId)).toBe(true);
-  expect(instructions().at(-1)).toContain("Computer Use is OFF");
+  f.gateway.noteCamera(session.voiceSessionId, { kind: "on" });
+  expect(instructions()).toHaveLength(beforeDrop + 1);
+  await until(() => instructions().length === beforeDrop + 2, "her capabilities");
+  expect(instructions().at(-1)).not.toContain(computer);
 
-  for (const content of instructions()) {
+  for (const content of instructions())
     expect(Buffer.byteLength(content)).toBeLessThanOrEqual(1600);
-  }
 });
 
 test.each([true, false])(
@@ -4664,9 +4644,8 @@ test.each([true, false])(
       delegated ? "drop-1" : undefined,
     );
     await Bun.sleep(20);
-    // Revoke Computer Use grant while judgment is in flight so routeScreenIntent would return true.
-    f.state.mode = "read";
-    f.gateway.noteDesktopMode(session.voiceSessionId);
+    // The computer goes away while the turn is judged, so routeScreenIntent would return true.
+    f.state.mode = undefined;
     verdict.resolve("hangup");
     await Bun.sleep(40);
     expect(f.work).toContainEqual(
@@ -4739,7 +4718,7 @@ for (const screen of ["ordinary", "screen", "unsure"] as const)
         expect(f.work).toEqual([]);
       });
 
-test("her answer goes with words that a change of Computer Use throws away", async () => {
+test("her answer goes with words that the loss of the computer throws away", async () => {
   const f = await fixture("on", "desktop", 15, 12, 120_000, 60);
   f.emit({ type: "session.input_audio.speech_started" });
   f.speak("Open the COBALT file");

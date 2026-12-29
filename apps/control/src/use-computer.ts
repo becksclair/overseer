@@ -67,7 +67,7 @@ export type OwnComputer = {
   /** The desktop, in pictures that the model sees whole. */
   open: () => SkyDesktop | undefined;
   files?: (
-    run: Pick<DesktopRun, "mode" | "signal" | "dispatchable" | "ready" | "fileScope">,
+    run: Pick<DesktopRun, "signal" | "dispatchable" | "ready" | "fileScope">,
   ) => Promise<DesktopFiles | undefined>;
   written?: () => WrittenFiles;
 };
@@ -86,8 +86,8 @@ type Report = {
   report: string;
   /** What the report rests on, as far as code could check it. */
   evidence?: "observed" | "verified" | "partial";
-  /** Clicks, keys and texts that were sent, whether or not they had an effect. */
-  inputsSent: number;
+  /** Clicks, keys and texts that were tried, whether or not the computer took them. */
+  inputsTried: number;
 };
 
 /** Her use of the computer for one request. It ends with the request, whatever is still open there. */
@@ -142,14 +142,13 @@ async function useComputer(
   const id = crypto.randomUUID();
   const ended = new AbortController();
   const over = signal ? AbortSignal.any([signal, ended.signal]) : ended.signal;
-  let inputsSent = 0;
+  let inputsTried = 0;
   let evidence: Report["evidence"];
   let stopped: string | undefined;
   const hasNews = () => ownerAdded?.() === true;
   const current = () => !over.aborted && isCurrent();
   const run: DesktopRun = {
     id,
-    mode: "on",
     fileScope: {},
     signal: over,
     current,
@@ -163,8 +162,8 @@ async function useComputer(
   };
   const notDone = (reason: string): Report =>
     hasNews()
-      ? { status: "stopped", report: ADDED, inputsSent }
-      : { status: "failed", report: stopped ?? reason, inputsSent };
+      ? { status: "stopped", report: ADDED, inputsTried }
+      : { status: "failed", report: stopped ?? reason, inputsTried };
 
   const endTurn = await turns.take(over);
   if (!endTurn) throw new Error("The request ended before the computer was free");
@@ -185,7 +184,7 @@ async function useComputer(
       authorize,
       progress: () => {},
       onStep(step) {
-        if (step === "action") inputsSent++;
+        if (step === "action") inputsTried++;
       },
       reportScope(scope) {
         evidence = scope;
@@ -224,7 +223,7 @@ async function useComputer(
               status: "done",
               report: answer || "It gave no answer.",
               ...(evidence && { evidence }),
-              inputsSent,
+              inputsTried,
             };
         }
         return notDone("It ended without an answer.");

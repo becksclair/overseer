@@ -666,7 +666,7 @@ export function createLiveVideoTransport(options: LiveVideoTransportOptions = {}
 
     /**
      * Starts lightweight view-only live screen sharing via `getDisplayMedia({ video: true, audio: false })`
-     * on the same `videoSender`. Distinct from Computer Use (no GUI input/click/file authority).
+     * on the same `videoSender`. It gives no input, click or file authority.
      */
     async startScreenShare(
       startOptions: { explicitSelection?: boolean } = {},

@@ -38,7 +38,6 @@ import {
   type AnalysisActionClientMessage,
   CONTROL_CALL_ELSEWHERE,
   CONTROL_TAKEN_OVER,
-  computerUseControlSchema,
   desktopSpeechSchema,
   ownerSpeechSchema,
   type OwnerSpeech,
@@ -409,6 +408,7 @@ import {
   defaultsForOlderApp,
   selectableVoiceSettingsSchema,
   withOptionsNotShown,
+  type ComputerInUse,
 } from "@overseer/protocol";
 import {
   createSessionPlanToolBinding,
@@ -2413,19 +2413,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     )
       return;
     const scope = localDesktopOwner(socket);
-    if (!scope) {
-      socket.send(
-        JSON.stringify({
-          type: "computer-use.state",
-          sessionId,
-          connectionEpoch: epoch,
-          available: false,
-          enabled: false,
-          reason: "Choose a Brain model for this conversation.",
-        }),
-      );
-      return;
-    }
+    if (!scope) return;
     access.attach(
       scope,
       () => {
@@ -2436,7 +2424,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
           current.ownerId === scope.ownerId
         );
       },
-      (state) => socket.send(JSON.stringify(state)),
+      (inUse) => {
+        const message: ComputerInUse = {
+          type: "computer.in-use",
+          sessionId,
+          connectionEpoch: epoch,
+          inUse,
+        };
+        socket.send(JSON.stringify(message));
+      },
     );
   }
 
@@ -6868,24 +6864,18 @@ export function createControlService(options: ControlServiceOptions = {}) {
               options.onOwnerSpeech?.(report.data);
             return;
           }
-          if (value?.type === "client.computer-use" || value?.type === "client.desktop-speech") {
+          if (value?.type === "client.desktop-speech") {
             const access = options.desktopAccess;
             const owner = localDesktopOwner(socket);
-            const frame =
-              value.type === "client.computer-use"
-                ? computerUseControlSchema.parse(value)
-                : desktopSpeechSchema.parse(value);
+            const frame = desktopSpeechSchema.parse(value);
             if (
               !access ||
               !owner ||
               frame.sessionId !== owner.sessionId ||
               frame.connectionEpoch !== owner.connectionEpoch
             )
-              throw new Error("Computer Use requires the owner’s app on this computer");
-            if (frame.type === "client.computer-use") {
-              if (!access.set(owner, frame.enabled))
-                throw new Error("Computer Use session changed");
-            } else if (access.mode(owner)) options.onDesktopEdge?.(owner, frame.phase);
+              throw new Error("Only the owner’s app on this computer can hold its input");
+            if (access.mode(owner)) options.onDesktopEdge?.(owner, frame.phase);
             return;
           }
           if (typeof value?.type === "string" && value.type.startsWith("android.screen.")) {

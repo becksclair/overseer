@@ -80,7 +80,7 @@ test("a helper looks at the computer and says what it saw", async () => {
       status: "done",
       report: "The order is on its way.",
       evidence: "observed",
-      inputsSent: 0,
+      inputsTried: 0,
     },
   });
   const asked = JSON.stringify(at.server.requests);
@@ -123,7 +123,7 @@ test("a request that is over by the time the computer is free does nothing there
   const asking = at.ask();
   at.state.isCurrent = false;
   endTurn!();
-  expect(await asking).toMatchObject({ data: { status: "failed", inputsSent: 0 } });
+  expect(await asking).toMatchObject({ data: { status: "failed", inputsTried: 0 } });
   expect(at.mac.captures).toBe(0);
   expect(at.server.requests).toHaveLength(0);
 });

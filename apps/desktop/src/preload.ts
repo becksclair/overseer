@@ -283,8 +283,6 @@ if (regionOverlay) {
     },
     localCommands,
     isDaemonHere: () => isDaemonHere,
-    localComputerUse: () =>
-      (process.platform === "darwin" || process.platform === "linux") && isDaemonHere,
     commands: {
       list: () => ipcRenderer.invoke("desktop-commands"),
       preview: (id: string) => ipcRenderer.invoke("desktop-commands", id),

@@ -59,7 +59,6 @@ const routes = new Set<string>(
     stop: true,
     uncertain: true,
     missing_handoff: true,
-    disabled: true,
     stale: true,
     no_transcript: true,
     ordinary: true,

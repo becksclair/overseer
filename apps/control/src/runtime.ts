@@ -1067,7 +1067,7 @@ export type OperatorRuntimeOptions = Omit<
     installed: () => boolean;
     open: () => SkyDesktop | undefined;
     files?: (
-      run: Pick<DesktopRun, "mode" | "signal" | "dispatchable" | "ready" | "fileScope">,
+      run: Pick<DesktopRun, "signal" | "dispatchable" | "ready" | "fileScope">,
     ) => Promise<DesktopFiles | undefined>;
     /** Starts noting which files are written, for as long as one request runs. */
     written?: () => WrittenFiles;
@@ -1361,7 +1361,6 @@ export type OperatorRuntimeOptions = Omit<
     ownerSpeech?(report: OwnerSpeech, providerSessionId: string): void;
     desktopSpeechStarted?(input: { voiceSessionId: string; providerSessionId: string }): boolean;
     desktopSpeechEnded?(input: { voiceSessionId: string; providerSessionId: string }): boolean;
-    noteDesktopMode?(voiceSessionId: string): boolean;
     noteVideoTransmitting?(
       voiceSessionId: string,
       state: { active: boolean; source: "camera" | "screen" | "none" },
@@ -2940,7 +2939,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       ledger.operatorGeneration(sessionId)?.driver === "brain" &&
       sessionTrustTier(sessionId) === "owner" &&
       isPrivateConversation(sessionId) &&
-      !desktopAccess?.isOn(sessionId) &&
+      !desktopAccess?.isEngaged(sessionId) &&
       !ledger.isCallersThread(sessionId)
       ? "chat"
       : "work";
@@ -6024,7 +6023,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             wholeReply(committed.payload.summary, committed.payload.forVoice);
           if (result) pending = !deliver(result, hostLabel);
           else if (committed.type !== "TaskCancelled")
-            pending = !deliver(desktopFailure ?? "I couldn't confirm the result on your Mac.");
+            pending = !deliver(desktopFailure ?? "I couldn't confirm the result on your computer.");
         } finally {
           const verified = committed.type === "TaskCompleted" && hostLabel === "verified";
           run.finish({ verified, pending });
@@ -9516,9 +9515,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             preserveArm: true,
           });
         },
-        onState(sessionId) {
-          options.openAiRealtime?.noteDesktopMode?.(sessionId);
-        },
         interrupt(sessionId, id) {
           const { task } = workSlot;
           if (spokenDesktop?.run.id === id) spokenDesktop = undefined;
@@ -9592,6 +9588,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     return desktopAccess?.mode(desktopOwner(sessionId, providerSessionId));
   }
 
+  /** She asked for something to be done on this computer, which engages it. */
+  function engageDesktop(e: { voiceSessionId: string; providerSessionId: string }): boolean {
+    const owner = desktopOwner(e.voiceSessionId, e.providerSessionId);
+    return !!owner && desktopAccess?.engage(owner) === true;
+  }
+
+  /** She talks about something else, and nothing is being done there. */
+  function releaseDesktop(e: { voiceSessionId: string; providerSessionId: string }) {
+    const owner = desktopOwner(e.voiceSessionId, e.providerSessionId);
+    if (owner) desktopAccess?.release(owner);
+  }
+
   function desktopSpeech(e: {
     voiceSessionId: string;
     providerSessionId: string;
@@ -9643,20 +9651,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     );
     const scope: FinderScope = {};
     const ready = async () => current();
-    const folder = desktop
-      .files?.({ mode: "on", signal, dispatchable: current, ready, fileScope: scope })
-      .then(
-        (files) => {
-          files?.dispose();
-          return scope.reopen ?? undefined;
-        },
-        () => undefined,
-      );
+    const folder = desktop.files?.({ signal, dispatchable: current, ready, fileScope: scope }).then(
+      (files) => {
+        files?.dispose();
+        return scope.reopen ?? undefined;
+      },
+      () => undefined,
+    );
     preparedDesktop = { turnId: turn.turnId, ahead, native, early, folder };
   }
 
   async function spokenDesktopRequest(q: VisualQuestion, readOnly: boolean) {
-    const { voiceSessionId: sessionId, providerSessionId, turnId, desktopMode: mode } = q;
+    const { voiceSessionId: sessionId, providerSessionId, turnId } = q;
     const owner = desktopOwner(sessionId, providerSessionId);
     const id = crypto.randomUUID();
     // Dispatch-local receipts survive later reads and a failed final step.
@@ -9700,22 +9706,20 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       return sent === true;
     };
     if (
-      !mode ||
+      q.desktopMode !== "on" ||
       !owner ||
       !desktopAccess ||
       !options.desktop ||
-      (!readOnly && mode !== "on") ||
-      desktopAccess.mode(owner) !== mode ||
+      desktopAccess.mode(owner) !== "on" ||
       q.androidScreen ||
       !q.question.trim()
     ) {
-      deliver("I couldn't start a desktop request with the current Mac permissions.");
+      deliver("I can't reach that computer from this call just now, so I haven't started.");
       return;
     }
     const run = desktopAccess.begin(
       owner,
       id,
-      mode,
       !readOnly && q.desktopReferences?.length ? turnId : undefined,
       q.desktopPriorChange,
     );
@@ -19022,6 +19026,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       commitVoiceTurn(turn);
     },
     desktopMode,
+    engageDesktop,
+    releaseDesktop,
     /** What the running Mac request is waiting for the caller to decide. */
     desktopWaiting(sessionId: string) {
       const { task } = workSlot;

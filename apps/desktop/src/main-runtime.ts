@@ -111,15 +111,13 @@ import {
 } from "./connection-preference.ts";
 import {
   CLIENT_ANALYSIS_SWAP_CANCELLED_TYPE,
-  CLIENT_COMPUTER_USE_TYPE,
   CLIENT_DESKTOP_SPEECH_TYPE,
   CLIENT_LIVE_VIDEO_STATS_TYPE,
-  resolveBubbleCompactFromControlMessage,
+  bubbleCompactFrom,
   validateClientAnalysisSwapCancelledMessage,
-  validateClientComputerUseMessage,
   validateClientDesktopSpeechMessage,
   validateClientLiveVideoStatsMessage,
-} from "./main-runtime-computer-use.ts";
+} from "./main-runtime-messages.ts";
 import { validateDesktopAnalysisSelectMessage } from "./analysis-mode-ui.ts";
 import {
   btwAskCommandSchema,
@@ -841,7 +839,9 @@ function createWindow() {
     });
   }
   window.webContents.ipc.handle("desktop-eligible-windows", async (event) => {
-    if (!fromDesktopPage(event) || !isDaemonHere())
+    // The page asks `canLook`, by the same rule.
+    const canLook = isDaemonHere() && (ownsDaemon || process.platform !== "darwin");
+    if (!fromDesktopPage(event) || !canLook)
       return {
         status: "unavailable" as const,
         reason: "forbidden",
@@ -1997,13 +1997,10 @@ ipcMain.handle("control-connect", async (event, request) => {
       bubbleByWindow.get(event.sender.id)?.setCompact(false);
     }
     if (message) conversationIpc.received(message);
-    if (message?.type === "computer-use.state") {
-      const compact = resolveBubbleCompactFromControlMessage(message, {
-        platform: process.platform,
-        ownedDesktop: record.ownedDesktop,
-        identity: record.identity,
-      });
-      if (compact !== undefined) bubbleByWindow.get(event.sender.id)?.setCompact(compact);
+    if (message?.type === "computer.in-use") {
+      const isCompact = bubbleCompactFrom(message, record.identity);
+      if (isCompact !== undefined) bubbleByWindow.get(event.sender.id)?.setCompact(isCompact);
+      return;
     }
     if (
       message?.type === "event" &&
@@ -2159,16 +2156,6 @@ ipcMain.handle("control-send", (event, message) => {
   }
   if (message?.type === CLIENT_DESKTOP_SPEECH_TYPE) {
     const validated = validateClientDesktopSpeechMessage(message, record.identity);
-    if (!validated.ok) return { sent: false, reason: validated.reason };
-    return sendControlFrame(record.socket, validated.payload);
-  }
-  if (message?.type === CLIENT_COMPUTER_USE_TYPE) {
-    const validated = validateClientComputerUseMessage(message, {
-      ownedDesktop: record.ownedDesktop,
-      isMainDesktopWindow:
-        event.senderFrame === event.sender.mainFrame && snapshotUiByWindow.has(event.sender.id),
-      identity: record.identity,
-    });
     if (!validated.ok) return { sent: false, reason: validated.reason };
     return sendControlFrame(record.socket, validated.payload);
   }

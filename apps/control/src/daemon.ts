@@ -1126,6 +1126,8 @@ async function startDaemon(
         | "handleOwnerBack"
         | "handleVisualQuestion"
         | "desktopMode"
+        | "engageDesktop"
+        | "releaseDesktop"
         | "desktopWaiting"
         | "desktopSpeech"
         | "sceneSpeechStarted"
@@ -1295,6 +1297,8 @@ async function startDaemon(
     judgeQuiet: createQuietJudge(decisions),
     onOwnerBack: (call) => voice?.handleOwnerBack(call),
     desktopMode: (sessionId, providerSessionId) => voice?.desktopMode(sessionId, providerSessionId),
+    engageDesktop: (call) => voice?.engageDesktop(call) ?? false,
+    releaseDesktop: (call) => voice?.releaseDesktop(call),
     onSceneSpeechStarted: (edge) => voice?.sceneSpeechStarted(edge),
     onPhoneSceneCommand: (turn) => voice?.phoneSceneCommand(turn),
     onDesktopSpeech: (edge) => voice?.desktopSpeech(edge),
@@ -2038,7 +2042,7 @@ async function startDaemon(
   await publishControlToken();
   if (localDesktop)
     await publishDesktopInstance(localDesktop, token).catch((error) =>
-      console.error("Computer Use is not offered to an app here", errorMessage(error)),
+      console.error("This computer is not offered to an app here", errorMessage(error)),
     );
   let closing = false;
   const vaultRoot = process.env.OVERSEER_OBSIDIAN_VAULT_ROOT;

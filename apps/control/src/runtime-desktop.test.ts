@@ -119,7 +119,7 @@ function brainOn(
   return { ledger, manager, operators };
 }
 
-/** `onDispatch` stands between the runtime and the operator. */
+/** `on` has the computer in use already. `onDispatch` stands between the runtime and the operator. */
 async function call({
   on = true,
   other,
@@ -191,6 +191,8 @@ async function call({
     onFunctionCall: () => Promise.reject(new Error("Unexpected ordinary work")),
     activeTask: (id) => runtime.activeTaskInstruction(id),
     desktopMode: (id, live) => runtime.desktopMode(id, live),
+    engageDesktop: (e) => runtime.engageDesktop(e),
+    releaseDesktop: (e) => runtime.releaseDesktop(e),
     waitingTask: (id) => runtime.waitingTask(id),
     onDesktopSpeech: (edge) => runtime.desktopSpeech(edge),
     onDesktopJudging: (turn) => runtime.desktopJudging(turn),
@@ -251,12 +253,6 @@ async function call({
   const post = (message: object) => socket.send(JSON.stringify(message));
   post({ sessionId, provider: "openai", type: "start", owner: "desktop" });
   const identity = { sessionId, connectionEpoch: await epoch.promise };
-  const computerUse = (enabled: boolean) =>
-    post({ ...identity, type: "client.computer-use", enabled });
-  if (on) {
-    computerUse(true);
-    await until(() => watching, "Computer Use");
-  }
   const offer = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -266,6 +262,8 @@ async function call({
   await until(() => !!push, "the voice call");
 
   const ids = { voiceSessionId: sessionId, providerSessionId: "live" };
+  if (on) expect(runtime.engageDesktop(ids)).toBe(true);
+  expect(watching).toBe(on);
   let said = 0;
   const hear = (delta: string) => {
     said += 1_000;
@@ -311,7 +309,8 @@ async function call({
     ask,
     events,
     outcomes,
-    computerUse,
+    isWatching: () => watching,
+    leave: () => socket.close(),
     speech: (phase: "start" | "end") =>
       phase === "start" ? gateway.desktopSpeechStarted(ids) : gateway.desktopSpeechEnded(ids),
     reports: () => sent.filter(({ content }) => content?.includes("<<<desktop")),
@@ -464,7 +463,7 @@ test.each<[string, (c: Call, decide: (intent: TurnIntent) => void) => void | Pro
   ["the judge is unsure", (_, decide) => decide("unsure")],
   ["she said to stop", (_, decide) => decide("cancel")],
   ["she speaks again", (c) => void c.speech("start")],
-  ["Computer Use is turned off", (c) => c.computerUse(false)],
+  ["the app goes away", (c) => c.leave()],
 ])("a look made while judging is erased unread when %s", async (_, end) => {
   const c = await call();
   const verdict = Promise.withResolvers<TurnIntent>();
@@ -597,18 +596,16 @@ test("the folder found while judging is the request's folder, and is looked up o
       dispose: () => void disposed++,
     };
   };
-  c.state.intent = "none";
-  c.hear("What a private day this was.");
-  await until(() => ahead(c).length === 2, "the first verdict");
-  expect(c.files.lookups).toBe(1);
-
-  c.state.intent = "desktop";
   await c.ask("Tidy up the private drawing.");
-  // Once for the small talk, once for the request. Neither shares the other's grant.
+  expect(c.files.lookups).toBe(1);
+  expect(scopes).toHaveLength(2);
+
+  await c.ask("Tidy up the private notes.");
+  // Neither request shares the other's grant.
   expect(c.files.lookups).toBe(2);
-  expect(scopes).toHaveLength(3);
-  expect(new Set(scopes).size).toBe(3);
-  await until(() => disposed >= 3, "every folder to be closed");
+  expect(scopes).toHaveLength(4);
+  expect(new Set(scopes).size).toBe(4);
+  await until(() => disposed >= 4, "every folder to be closed");
 });
 
 test.each(["com.heliasar.overseer", "com.1password.1password"])(
@@ -623,7 +620,7 @@ test.each(["com.heliasar.overseer", "com.1password.1password"])(
   },
 );
 
-test("nothing is read early with Computer Use off", async () => {
+test("nothing is read early while the computer is not in use", async () => {
   const c = await call({ on: false });
   c.state.intent = "none";
   c.hear("What a private day this was.");
@@ -632,7 +629,17 @@ test("nothing is read early with Computer Use off", async () => {
   expect(c.mac.captures).toBe(0);
 });
 
-test("speech from the control socket reaches only diagnostics with Computer Use off", async () => {
+test("one request has the computer, and it is free again once she talks about something else", async () => {
+  const c = await call({ on: false });
+  expect(await c.ask("Open the report.")).toBe("The Brain answered.");
+  expect(c.isWatching()).toBe(true);
+
+  c.state.intent = "none";
+  c.hear("That was a long day.");
+  await until(() => !c.isWatching(), "the computer to be free");
+});
+
+test("speech from the control socket reaches only diagnostics while the computer is not in use", async () => {
   const c = await call({ on: false });
   const before = c.sent.length;
   const events = c.events().length;
