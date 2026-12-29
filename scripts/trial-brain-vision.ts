@@ -53,7 +53,8 @@ const roundMs = (v: number) => Math.round(Math.max(0, v) * 10) / 10;
 const num = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
 const isObj = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
-const chunk = (type: string, data = Buffer.alloc(0)) => {
+/** One chunk of a PNG file. */
+export const chunk = (type: string, data = Buffer.alloc(0)) => {
   const b = Buffer.alloc(data.length + 12);
   b.writeUInt32BE(data.length);
   b.write(type, 4);
