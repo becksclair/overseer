@@ -1098,7 +1098,7 @@ describe("the workers of one job", () => {
     const suitcase = () => second.coordinator.jobWorkers(SESSION, 1, "suitcase").finished;
     const [before] = suitcase();
     expect(before).toMatchObject({ failed: true });
-    tick();
+    pass();
     const given = { target: data.agentId, message: "And the balcony?" };
     await second.call("send_input", given, 1, "balcony");
     expect(suitcase()).toMatchObject([{ failed: true, text: before!.text }]);
@@ -1140,13 +1140,13 @@ describe("the workers of one job", () => {
     const { data } = await hand(made, "kiln", "Look");
     const job = (taskId: string) => made.coordinator.jobWorkers(SESSION, 1, taskId);
     await until(() => !job("kiln").running);
-    tick();
+    pass();
     const news = made.coordinator.nextResults(SESSION, 1)!;
-    tick();
+    pass();
     const given = { target: data.agentId, message: "And the glaze?", wait: false };
     await made.call("send_input", given, 1, "glaze");
     await until(() => job("glaze").finished.length === 1);
-    tick();
+    pass();
     news.accepted();
     expect(job("kiln").finished).toMatchObject([{ toldAt: expect.any(String) }]);
     expect(job("glaze").finished[0]!.toldAt).toBeUndefined();
@@ -2561,7 +2561,7 @@ test("a worker that finishes and is told by a tool call while news is on its way
 });
 
 /** The clock stands still from here on, a second later than it was. */
-function tick() {
+function pass() {
   const now = new Date(Date.now() + 1_000);
   setSystemTime(now);
   return now.toISOString();
@@ -2583,21 +2583,21 @@ async function overtaken(sources: Sources = [], decision = "Pay €349.60") {
   const args = { task_name: "Oak hire", message: "Reconcile Oak", wait: false };
   await call("spawn_agent", args, 1, "oak");
   await isFiled.promise;
-  tick();
+  pass();
   const news = coordinator.nextResults(SESSION, 1)!;
   expect(news.text).toContain("€342.60");
-  tick();
+  pass();
   made.ledger.subagents.sourcesOf = () => sources;
   isTaken.resolve();
   await until(() => !coordinator.jobWorkers(SESSION, 1, "oak").running);
-  tick();
+  pass();
   const toldAt = () => coordinator.jobWorkers(SESSION, 1, "oak").finished[0]!.toldAt;
-  return { ...made, news, pass: tick, toldAt };
+  return { ...made, news, toldAt };
 }
 
 describe("an answer filed while news of the one before it is on its way", () => {
   test("is not told to its job by the line that leaves its words out", async () => {
-    const { coordinator, news, pass, toldAt } = await overtaken("kept-out");
+    const { coordinator, news, toldAt } = await overtaken("kept-out");
     news.accepted();
     expect(toldAt()).toBeUndefined();
     pass();
@@ -2619,7 +2619,7 @@ describe("an answer filed while news of the one before it is on its way", () => 
   });
 
   test("stays told if a tool call returned it before the news arrived", async () => {
-    const { coordinator, call, news, pass, toldAt } = await overtaken();
+    const { coordinator, call, news, toldAt } = await overtaken();
     await call("list_agents", {});
     const first = toldAt();
     expect(first).toBeString();
@@ -2637,10 +2637,10 @@ test("news counts from when the thread took it if its worker has filed nothing s
   await hand(made, "oak", "Reconcile Oak");
   await until(() => turns.length === 1);
   await turns[0]!(answered);
-  tick();
+  pass();
   const news = next()!;
   // A job that ends before this has not received it.
-  const accepted = tick();
+  const accepted = pass();
   news.accepted();
   expect(coordinator.jobWorkers(SESSION, 1, "oak").finished[0]!.toldAt).toBe(accepted);
 });
