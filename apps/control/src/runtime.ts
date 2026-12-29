@@ -20089,15 +20089,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     openWork: workFor,
     doneWork: (sessionId: string, leg: string): string[] =>
       isOwnersSession(sessionId) ? doneWork({ ledger, service }, sessionId, leg) : [],
-    /** Where the owner on the call in this session is. */
-    callZone: (sessionId: string) =>
-      zoneOf(sessionId, openAiConnections.get(sessionId)?.callDevice),
     savedForCall,
     // The correction judge already knew rules and reminders on any owner session.
     keptForCall: (sessionId: string) =>
       isOwnersSession(sessionId)
         ? (savedForCall(sessionId)?.lines ?? keptForOwner(ledger, options.ownerClock?.timeZone))
         : [],
+    /** Where the owner on the call in this session is. */
+    callZone: (sessionId: string) =>
+      zoneOf(sessionId, openAiConnections.get(sessionId)?.callDevice),
     activeTaskInstruction(sessionId: string): string | undefined {
       const task = workKnownToCall(sessionId);
       if (!task) return undefined;
