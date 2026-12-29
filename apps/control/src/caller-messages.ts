@@ -23,8 +23,9 @@ const MESSAGE_BYTES = 1_500;
 /** All of them together are only a small part of what a call starts with. */
 const MESSAGES_BYTES = 6_000;
 
-const turnIdOf = (commandId: string) => `caller-message:${commandId}`;
-const EVENT_IDS = ownerMessageEventId(turnIdOf(""));
+/** The message about a request, or about the whole call that came in. */
+export const callerMessageTurnId = (id: string) => `caller-message:${id}`;
+const EVENT_IDS = ownerMessageEventId(callerMessageTurnId(""));
 
 /**
  * What a call knew when it asked, and who was told. The table came without a new version of the
@@ -74,7 +75,7 @@ function callerRequest(database: Database, commandId: string): CallerRequest {
 }
 
 /** Each line is marked, so that no words of a caller can pass for the assistant's own. */
-const quoted = (words: string) =>
+export const quoted = (words: string) =>
   words
     .split(/\r\n|[\n\r\v\f\u0085\u2028\u2029]/u)
     .map((line) => `> ${line}`)
@@ -211,6 +212,23 @@ const callSources = (database: Database, commandId: string): Sources =>
       .filter((sources) => sources !== "unknown"),
   );
 
+/** The same for a whole call, by the connections that it had. */
+export const legSources = (
+  database: Database,
+  sessionId: string,
+  legs: ReadonlySet<string>,
+): Sources =>
+  joinSources(
+    database
+      .query<{ id: string }, [string, string]>(`
+        SELECT min(command_id) AS id FROM delegations
+        WHERE session_id = ? AND provider_session_id IN (SELECT value FROM json_each(?))
+        GROUP BY provider_session_id
+      `)
+      .all(sessionId, JSON.stringify([...legs]))
+      .map(({ id }) => callSources(database, id)),
+  );
+
 /** Each request on a call brings all that was said on it. This leaves out what an earlier one had. */
 function newWords(instruction: string, before: string | undefined) {
   const dialogue = phoneHandoffDialogue(instruction);
@@ -251,7 +269,7 @@ function callerMessage(
   if (!words && before && !answer) return;
   // The request was only the assistant's wish to hang up, unless the caller said more before it.
   if (work === "call_ended" && isDialogue && !/^Caller:/mu.test(words)) return;
-  const turnId = turnIdOf(commandId);
+  const turnId = callerMessageTurnId(commandId);
   const who = number
     ? `The call came from ${number}, but nobody checked who it was.`
     : "It is not known who it was, and the number is not known either.";
@@ -427,14 +445,17 @@ export function describeCallerMessages(
     : "SELECT NULL";
   const messages = database
     .query<Message, [string, string, string | null]>(`
-      SELECT asked.command_id AS id, e.created_at AS at,
+      WITH asked AS (
+        SELECT command_id AS id, told_by, session_id
+        FROM caller_requests JOIN command_receipts USING (command_id)
+        UNION ALL SELECT call_id, told_by, session_id FROM incoming_calls
+      )
+      SELECT asked.id, e.created_at AS at,
         e.envelope_json ->> '$.payload.text' AS text, e.session_id AS chat, e.event_id AS eventId,
         e.sequence
-      FROM caller_requests asked
-      JOIN command_receipts r USING (command_id)
-      JOIN session_events e ON e.event_id = ?1 || asked.command_id
+      FROM asked JOIN session_events e ON e.event_id = ?1 || asked.id
       WHERE (asked.told_by IS NULL OR asked.told_by = ?3)
-        AND (?2 IN (e.session_id, r.session_id) OR ?2 IN (${legs}))
+        AND (?2 IN (e.session_id, asked.session_id) OR ?2 IN (${legs}))
       ORDER BY e.created_at DESC, e.sequence DESC
     `)
     .all(EVENT_IDS, sessionId, callId ?? null)
@@ -466,10 +487,14 @@ export function describeCallerMessages(
 
 /** `by` is the prompt or the call that brought them up. */
 export function recordCallersTold(database: Database, ids: readonly string[], by: string): void {
-  database
-    .query(`
-      UPDATE caller_requests SET told_by = ?
-      WHERE told_by IS NULL AND command_id IN (SELECT value FROM json_each(?))
-    `)
-    .run(by, JSON.stringify(ids));
+  for (const [table, id] of [
+    ["caller_requests", "command_id"],
+    ["incoming_calls", "call_id"],
+  ])
+    database
+      .query(`
+        UPDATE ${table} SET told_by = ?
+        WHERE told_by IS NULL AND ${id} IN (SELECT value FROM json_each(?))
+      `)
+      .run(by, JSON.stringify(ids));
 }

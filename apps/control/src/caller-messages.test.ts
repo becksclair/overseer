@@ -1,5 +1,5 @@
 import { describe, expect, setSystemTime, test } from "bun:test";
-import { conversationPageSchema, type Sources } from "@overseer/protocol";
+import { conversationPageSchema, ownerMessageEventId, type Sources } from "@overseer/protocol";
 import { phoneHandoff } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { rmSync } from "node:fs";
@@ -13,7 +13,7 @@ import {
 } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
 import { callClock } from "./call-clock.ts";
-import { describeCallerMessages } from "./caller-messages.ts";
+import { callerMessageTurnId, describeCallerMessages } from "./caller-messages.ts";
 import { addDiagnosticSink, type DiagnosticFields } from "./diagnostic-note.ts";
 import type { Ledger } from "./ledger.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
@@ -28,6 +28,10 @@ useBrainDaemon();
 const MESSAGE = "Please ask for a call back about the lemon trees.";
 const QUESTION = "What grows in the garden of Aunt Imelda?";
 const NUMBER = "+34600111222";
+
+/** Not the report of the whole call, which has its own tests. The calls here leave no recorded words. */
+const isAboutRequest = ({ eventId }: { eventId: string }) =>
+  !eventId.startsWith(ownerMessageEventId(callerMessageTurnId("call:")));
 
 type Line = { direction?: "inbound" | "outbound"; number?: string | null };
 
@@ -80,7 +84,8 @@ async function call(first: Line = {}) {
     notices: (sessionId = "study") =>
       ledger
         .replay(sessionId, 0)
-        .events.flatMap((event) =>
+        .events.filter(isAboutRequest)
+        .flatMap((event) =>
           event.type === "AssistantTurnFinal" && event.source === "system"
             ? event.payload.text
             : [],
@@ -467,7 +472,8 @@ async function phoneLine(options: Partial<OperatorRuntimeOptions> = {}) {
       });
       return conversationPageSchema
         .parse(await response.json())
-        .events.flatMap((event) =>
+        .events.filter(isAboutRequest)
+        .flatMap((event) =>
           event.type === "AssistantTurnFinal" && event.source === "system"
             ? event.payload.text
             : [],

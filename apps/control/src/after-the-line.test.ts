@@ -329,8 +329,8 @@ describe("the passphrase comes while she speaks", () => {
   });
 });
 
-/** The call has ended, and with it all that it left. */
-async function over(at: Awaited<ReturnType<typeof incoming>>) {
+/** The call has ended, and with it all that it left. Only the report of it is in the inbox. */
+async function over(at: Awaited<ReturnType<typeof incoming>>, report: object) {
   expect(at.work.runtime.canHoldWorkerResults(at.sessionId)).toBe(false);
   at.hear("The proofs come on Thursday.", 3_000);
   at.says("I'll note that.", 6_000);
@@ -341,7 +341,7 @@ async function over(at: Awaited<ReturnType<typeof incoming>>) {
   await Bun.sleep(300);
   expect(spoken(at).filter(({ isKept }) => isKept)).toEqual([]);
   expect(limits(at.ledger)).toEqual([{ cause: "context" }]);
-  expect(inbox(at)).toEqual([]);
+  expect(inbox(at)).toMatchObject([{ kind: "call_summary", state: "unread", ...report }]);
   expect(at.screen.shown()).toEqual({ open: [], withheld: [], decided: [] });
   expect(at.work.notes).toEqual([]);
   expect(at.work.workers).toEqual([]);
@@ -351,7 +351,10 @@ describe("a call that nobody unlocked", () => {
   test("from their own number", async () => {
     const at = await incoming({ jobAlertTiming: SOON });
     await expect(at.ask("Write to Nora.", [write(TEXT)])).rejects.toThrow("locked");
-    await over(at);
+    await over(at, {
+      priority: "normal",
+      summary: expect.stringContaining("did not give the passphrase"),
+    });
     expect(at.work.requests).toEqual([]);
   });
 
@@ -359,6 +362,9 @@ describe("a call that nobody unlocked", () => {
     const at = await incoming({ jobAlertTiming: SOON }, false, "+12025550177");
     await at.ask("Write to Nora.", [write(TEXT)]);
     await until(() => at.finished() === 1);
-    await over(at);
+    await over(at, {
+      priority: "high",
+      summary: expect.stringContaining("Caller: The proofs come on Thursday."),
+    });
   });
 });
