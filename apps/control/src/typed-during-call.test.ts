@@ -1161,15 +1161,20 @@ describe("one of several open requests", () => {
     await until(() => all.heard().includes("completed"));
     const given = all.requestsOf("call").at(-1)!;
     expect(given).toContain(asSent(ABOUT_REQUEST("Order the ferry tickets")));
+    // The call can have its answer before its helper is over.
+    await until(() => all.helpers().every(({ status }) => status === "completed"));
     expect(all.states()).toEqual(["done", "done"]);
   });
 
   test("goes on if the words that called it off did not reach the work", async () => {
     const all = await shared();
+    all.work.follow([working("cactus"), { says: "The ferns are noted." }]);
     await all.typeAndWait("drop", "Forget the ferry", [
       [stopRequestTool.name, { request_id: "tickets" }],
       { says: "Dropped." },
     ]);
+    // Until these are let go, the work of the call goes on.
+    await until(() => all.helpers().length === 2);
     expect(all.states()).toEqual(["stopped", "working"]);
     for (const state of ["failed", "indeterminate"]) {
       all.ledger.database.run("UPDATE delegation_steers SET state = ?", [state]);
