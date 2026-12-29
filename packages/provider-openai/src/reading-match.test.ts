@@ -23,7 +23,6 @@ test.each([
   ["Costa €50 oggi.", "Costa 50 euro oggi."],
   ["Il totale è 1,5.", "Il totale è uno virgola cinque."],
   ["See you at 8:00 p.m.", "See you at 8 p.m."],
-  ["See you at 8:00 p.m.", "See you at eight PM."],
   [
     "Call +44 7700 900 338 before 5 pm.",
     "Call plus forty-four seven seven zero zero nine zero zero three three eight before five pm.",
@@ -38,8 +37,8 @@ test.each([
     "La señora García y la doctora López viven en la avenida Diagonal.",
   ],
   [
-    "Il Dott. Rossi, la Sig.ra Rossi, l'Avv. Bianchi, ecc.",
-    "Il dottor Rossi, la signora Rossi, l'avvocato Bianchi, eccetera.",
+    "Il Dott. Rossi, la Sig.ra Rossi, l'Avv. Bianchi.",
+    "Il dottor Rossi, la signora Rossi, l'avvocato Bianchi.",
   ],
   ["我已经给你订了明天的火车票。", "我已经给你订了明天的火车票。"],
 ])("%p can be read as %p, and at no word of it looks like something else", (text, said) => {
@@ -73,4 +72,19 @@ test("a voice that stopped says how far it got", () => {
   expect(LETTER.slice(0, matchReading(LETTER, said).reach)).toBe(said);
   expect(verdict(LETTER, "")).toBe("stopped early");
   expect(verdict("👍", " ")).toBe("stopped early");
+});
+
+test.each([
+  [
+    "La factura es de 1.284,50 €. Págala antes del viernes.",
+    "La factura es de mil doscientos ochenta y cuatro euros con cincuenta céntimos.",
+  ],
+  [
+    "Hey, please call +44 7700 900 338. Confirm by Friday.",
+    "Hey, please call plus forty-four seven seven zero zero nine zero zero three three eight.",
+  ],
+  ["It costs $10.50. Pay me by six.", "It costs ten dollars and fifty cents."],
+  ["Total is $10.50. Call me.", "Total is ten dollars and fifty cents."],
+])("the end of %p is still to be read after %p", (text, said) => {
+  expect(verdict(text, said)).toBe("stopped early");
 });

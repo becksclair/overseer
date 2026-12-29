@@ -25,6 +25,8 @@ const LEAST_IN_RUN = 2;
 const LEAST_SHARE = 1 / 3;
 /** Fewer words tell nothing. "OK" can come back as "Okay". */
 const ENOUGH_WORDS = 5;
+/** A text of so few words can be a short form that is said in other ones: "OK", "8 p.m.", "etc." */
+const WORDS_IN_SHORT = 2;
 /** One word that is found far ahead may belong there or not. The next ones tell. */
 const SETTLED_AFTER = 3;
 
@@ -75,6 +77,9 @@ const isSomethingElse = (inText: readonly boolean[], inSpeech: readonly boolean[
   Math.max(inText.length, inSpeech.length) >= ENOUGH_WORDS &&
   count(inText) + count(inSpeech) < (inText.length + inSpeech.length) * LEAST_SHARE;
 
+const isAstray = (inText: readonly boolean[], inSpeech: readonly boolean[]) =>
+  hasStrangeRun(inText) || hasStrangeRun(inSpeech) || isSomethingElse(inText, inSpeech);
+
 /** How many words the text has, how many were said, and how many of those are in the text. */
 export type ReadingCounts = { written: number; said: number; found: number };
 
@@ -83,11 +88,13 @@ export type ReadingMatch = {
   reach: number;
   /** The last word of the text was said. */
   complete: boolean;
+  /** How many words had been said when the text was read to its end. What follows is her own. */
+  readAt: number | undefined;
   /** Something else is being said, or a large part was left out. */
   strayed: boolean;
   /** The same, if nothing more comes. */
   strayedAtEnd: boolean;
-  /** If nothing more comes, the end was said, but in other words than it is written. */
+  /** If nothing more comes, nothing of the text is missing. */
   completeAtEnd: boolean;
   counts: ReadingCounts;
 };
@@ -97,39 +104,48 @@ export function matchReading(text: string, transcript: string): ReadingMatch {
   const said = wordsOf(transcript);
   const pairs = common(written, said);
 
+  /** For each word that can be compared, whether the other one has it. */
   const inText: boolean[] = [];
   const inSpeech: boolean[] = [];
   let settledText = 0;
   let [i, j] = [0, 0];
-  for (const [index, [nextI, nextJ]] of [...pairs, [-1, said.length] as const].entries()) {
-    const isEnd = index === pairs.length;
-    // Not more of the rest than she can have come to by now.
-    const to = isEnd ? Math.min(written.length, i + said.length - j) : nextI;
+  /** How many of the words said from `j` on can stand for signs between here and there. */
+  const inOtherWords = (to: number, end: number) => {
     const skipped = text.slice(
       written[i - 1]?.end ?? 0,
-      to === written.length ? undefined : written[to]?.start,
+      to >= written.length ? undefined : written[to]!.start,
     );
-    const inOtherWords = (skipped.match(SIGN)?.length ?? 0) * WORDS_PER_SIGN;
-    for (let extra = j + inOtherWords; extra < nextJ; extra += 1) inSpeech.push(false);
-    if (isEnd) break;
+    return Math.min(end - j, (skipped.match(SIGN)?.length ?? 0) * WORDS_PER_SIGN);
+  };
+  for (const [index, [nextI, nextJ]] of pairs.entries()) {
+    const extra = nextJ - j - inOtherWords(nextI, nextJ);
+    inSpeech.push(...Array<boolean>(extra).fill(false), true);
     inText.push(...lettersOnly(written.slice(i, nextI)).map(() => false), true);
-    inSpeech.push(true);
     if (index < pairs.length - SETTLED_AFTER) settledText = inText.length;
     [i, j] = [nextI + 1, nextJ + 1];
   }
 
-  const rest = lettersOnly(written.slice(i, i + said.length - j)).map(() => false);
-  const strayed = hasStrangeRun(inSpeech) || hasStrangeRun(inText.slice(0, settledText));
-  const strayedAtEnd =
-    strayed ||
-    hasStrangeRun([...inText, ...rest]) ||
-    isSomethingElse([...inText, ...rest], inSpeech);
+  const left = written.slice(i);
+  const wordsLeft = lettersOnly(left).length;
+  const isLeftSaid = Boolean(transcript.trim()) && sizeOf(said.slice(j)) >= sizeOf(left);
+  // She can have come to so much of the rest, as nothing tells what she says there.
+  const reached = i + said.length - j;
+  const signs = inOtherWords(reached, said.length);
+  const textAtEnd = [...inText, ...lettersOnly(written.slice(i, reached)).map(() => false)];
+  const speechAtEnd = [...inSpeech, ...Array<boolean>(said.length - j - signs).fill(false)];
+
+  // A number at the end can be said in words. Other words at the end have to be heard.
+  const isRead =
+    isLeftSaid && !wordsLeft && (pairs.length > 0 || !left.length) && !isAstray(inText, inSpeech);
+  const strayed = hasStrangeRun(speechAtEnd) || hasStrangeRun(inText.slice(0, settledText));
   return {
     reach: written[i - 1]?.end ?? 0,
-    complete: Boolean(transcript.trim()) && i === written.length,
+    complete: Boolean(transcript.trim()) && !left.length,
+    readAt: isRead ? j + (left.length && signs) : undefined,
     strayed,
-    strayedAtEnd,
-    completeAtEnd: Boolean(transcript.trim()) && sizeOf(said.slice(j)) >= sizeOf(written.slice(i)),
+    strayedAtEnd: strayed || isAstray(textAtEnd, speechAtEnd),
+    // "Okay" for "OK" has nothing in common with it.
+    completeAtEnd: isRead || (isLeftSaid && !pairs.length && wordsLeft <= WORDS_IN_SHORT),
     counts: { written: written.length, said: said.length, found: pairs.length },
   };
 }

@@ -247,6 +247,53 @@ test("what she adds after the message is cut short, and nothing is read again", 
   expect(heard()).toEqual(pcm(400, 3_000));
 });
 
+const TALK =
+  " Would you like me to check if there is a cheaper option available for you right now? Please let me know what you think.";
+
+test.each([
+  ["with the last word", TEXT, [TEXT.slice(0, -8), 400, `tonight.${TALK}`]],
+  [
+    "after a price in words",
+    "It costs $10.50.",
+    ["It costs ten dollars and fifty cents.", 400, TALK],
+  ],
+  ["before the first sound", "See you at eight tonight.", ["See you at eight tonight.", TALK]],
+])("talk that comes %s is cut off after the last word", async (_, text, events) => {
+  const live = provider(({ send }) => {
+    for (const event of events)
+      send(typeof event === "string" ? caption(event) : audio(event, 3_000));
+    for (let ms = 0; ms < 20_000; ms += 100) send(audio(100, 9_000));
+  });
+  const { done, heard } = read(live.url, { text });
+  await done;
+  expect(live.texts()).toEqual([text]);
+  // The last words are heard, and not much more. A price can take a few words that are not known.
+  const ms = heard().length / BYTES_PER_MS;
+  expect(ms).toBeGreaterThanOrEqual(500);
+  expect(ms).toBeLessThanOrEqual(6_000);
+});
+
+test("goes on after a price in words when she stops before the end", async () => {
+  const text = "La factura es de 1.284,50 €. Págala antes del viernes.";
+  const price = "mil doscientos ochenta y cuatro euros con cincuenta céntimos.";
+  const live = provider((session) =>
+    say(
+      session,
+      session.index ? `${price} Págala antes del viernes.` : `La factura es de ${price}`,
+    ),
+  );
+  await read(live.url, { text }).done;
+  expect(live.texts()).toEqual([text, "1.284,50 €. Págala antes del viernes."]);
+});
+
+test("an end that is always said in other words is repeated once at most", async () => {
+  const live = provider((session) =>
+    say(session, session.index ? "Eight PM." : "See you at eight PM."),
+  );
+  await read(live.url, { text: "See you at 8:00 p.m." }).done;
+  expect(live.texts()).toEqual(["See you at 8:00 p.m.", "8:00 p.m."]);
+});
+
 test("a price in other words is read once", async () => {
   const live = provider((session) => say(session, "It costs ten dollars and fifty cents."));
   await read(live.url, { text: "It costs $10.50." }).done;

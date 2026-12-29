@@ -34,6 +34,8 @@ const WORDLESS_BYTES = 20_000 * BYTES_PER_MS;
 /** She begins within 2 seconds. A session that says nothing by now stays silent, so another tries. */
 const NOT_SPEAKING_BYTES = 2_500 * BYTES_PER_MS;
 const SILENT_TRIES = 3;
+/** One word takes no longer than this. */
+const WORD_BYTES = 500 * BYTES_PER_MS;
 const CLOSE_GRACE_MS = 2_000;
 
 /** An append takes 500 tokens. This is about a minute of speech. */
@@ -178,7 +180,10 @@ function speak(
   const speech = new Speech(emit);
   let said = "";
   let match = matchReading(text, said);
-  let isRead = false;
+  /** At the last sound, how many words the transcript had. It runs a little ahead. */
+  let wordsHeard = 0;
+  /** What the rest of the text takes, once the transcript goes on after its end. */
+  let restBytes: number | undefined;
   let session: { id: string; startedAt: number } | undefined;
   let settled = false;
   let microphone: ReturnType<typeof setInterval> | undefined;
@@ -215,8 +220,9 @@ function speak(
   };
   const fail = (error: unknown) => settle(() => reject(error));
   const judged = (verdict: Outcome) => {
-    // Once all of it was read, what she adds is only cut short.
-    const outcome = isRead && speech.sounded ? "read" : verdict;
+    // Once all of it was read, nothing that follows makes it wrong.
+    const heard = speech.sounded ? "read" : "stopped";
+    const outcome = match.readAt === undefined ? verdict : heard;
     onCompared?.({ ...match.counts, outcome });
     if (outcome === "misread") throw new NotReadAsWritten();
     const reach = speech.sounded ? match.reach : 0;
@@ -268,11 +274,21 @@ function speak(
       if (match.counts.said <= words) return;
       progress();
       speech.word();
-      isRead ||= match.complete && !match.strayedAtEnd;
-      if (match.strayed) judged("misread");
+      if (!match.strayed) return;
+      if (match.readAt === undefined) return judged("misread");
+      restBytes ??= Math.max(0, match.readAt - wordsHeard) * WORD_BYTES;
+      if (!restBytes) judged("read");
     } else if (event.type === "session.output_audio.delta") {
-      if (speech.append(event.delta ?? event.audio, match.complete)) progress();
+      const before = speech.bytes;
+      if (speech.append(event.delta ?? event.audio, match.complete)) {
+        progress();
+        wordsHeard = match.counts.said;
+      }
       const { quietBytes, sounded, bytes, wordBytes } = speech;
+      if (restBytes !== undefined && sounded) {
+        restBytes -= bytes - before;
+        if (restBytes <= 0) return judged("read");
+      }
       if (bytes - wordBytes >= WORDLESS_BYTES) return judged("misread");
       const isDone = sounded && match.complete && quietBytes >= DONE_AFTER_BYTES;
       if (!isDone && quietBytes < (sounded ? STOPPED_AFTER_BYTES : NOT_SPEAKING_BYTES)) return;

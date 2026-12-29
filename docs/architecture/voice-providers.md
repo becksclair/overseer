@@ -62,8 +62,12 @@ noticed. The message is on the screen beside it.
 
 A piece that is something else is read again, once, from its beginning. The wrong words may have been
 heard by then. If that fails too, the reading ends and the app says that the voice misread the message.
-What she adds after the last word is only cut short. The diagnostics log has the counts of each session
-in `read_aloud.compared`, without any words.
+What she adds after the end of the text is only cut short.
+
+If she stops while words of the text are left, another session goes on after the last word that both
+have. An end such as "8 p.m." can then be heard twice when the transcript writes it in other words, but
+no sentence is left out. The diagnostics log has the counts of each session in `read_aloud.compared`,
+without any words.
 
 [`apps/control/src/read-aloud.ts`](../../apps/control/src/read-aloud.ts) keeps finished clips in
 memory only, for a day after they were made, and drops them when history is deleted. A reading that
