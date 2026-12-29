@@ -27,7 +27,7 @@ export function conversationReader(
   return new ConversationReader({
     database: ledger.database,
     conversationId: () => ledger.conversation.id,
-    calls: (sessionId) => records.list(sessionId, stateOf(sessionId)),
+    calls: (sessionId, callIds) => records.named(sessionId, callIds, stateOf(sessionId)),
     call: (sessionId, callId) => records.get(sessionId, callId, stateOf(sessionId)),
     unsettledCalls: () => live,
     chooseLeg: () => ({ sessionId: "next", provider: "openai", mode: "start" }),
@@ -80,8 +80,8 @@ export function delegate(
 
 /** What she told on a call: what was asked for, and the messages of the chat that have it. */
 export function toldOn({ requests = [] }: SessionCall) {
-  const told = requests.flatMap(({ words, isTold, results }) =>
-    results.flatMap(({ eventIds }) =>
+  const told = requests.flatMap(({ words, results }) =>
+    results.flatMap(({ isTold, eventIds }) =>
       isTold && eventIds ? [{ eventIds, ...(words && { request: words }) }] : [],
     ),
   );

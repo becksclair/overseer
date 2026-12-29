@@ -464,6 +464,7 @@ import {
 import { PlaceBookmarkStore } from "./place-bookmarks.ts";
 import { mayUsePrivateMemory } from "./private-memory.ts";
 import type { createVisionLane } from "./vision-lane.ts";
+import { onRequestsChanged } from "./request-changes.ts";
 import { listMissing } from "./requests.ts";
 import { helperNameSources, isVisualTask, mayName, nameOf, openWork } from "./open-work.ts";
 import {
@@ -3115,46 +3116,63 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   /** Whether a card of this task waits for the owner, which no record says. */
   const isCardUp = (sessionId: string, id: string) =>
     service.waitingCards(sessionId).some((card) => card.taskId === id);
-  /** The cards with something that can still change without the call, as they were last given out. */
-  const movingCards = new Map<string, string>();
+  /**
+   * The cards that can change without the call and without a word on the list: something goes on for
+   * a request, in one of these sessions, or a reminder of its stands.
+   */
+  const movingCards = new Map<string, { isOpen: boolean; sessions: ReadonlySet<string> }>();
   function givenOut(sessionId: string, call: SessionCall): SessionCall {
     const key = callKey(sessionId, call.callId);
+    const { requests = [] } = call;
     // On one that is up, they can ask for more at any time.
+    const isOpen = call.endedAt === null || requests.some(({ state }) => isOpenRequest(state));
     const canMove =
-      call.endedAt === null ||
-      call.requests?.some(
-        ({ state, made }) =>
-          isOpenRequest(state) || made.some((one) => one.kind === "reminder" && one.stands),
-      );
-    if (canMove) movingCards.set(key, JSON.stringify(call));
-    else movingCards.delete(key);
+      isOpen ||
+      requests.some(({ made }) => made.some((one) => one.kind === "reminder" && one.stands));
+    if (canMove) {
+      const sessions = ledger.requests.sessionsOf(requests.map(({ id }) => id));
+      movingCards.set(key, { isOpen, sessions: new Set([sessionId, ...sessions]) });
+    } else movingCards.delete(key);
     return call;
   }
   const sessionCall = (sessionId: string, callId: string) => {
     const call = callRecords.get(sessionId, callId, callState(sessionId));
     return call && givenOut(sessionId, call);
   };
-  const publishCall = (sessionId: string, callId: string) => {
+  /** Tells the apps how a card is now, or only if its requests are not as they were last told. */
+  const publishCall = (sessionId: string, callId: string, onlyNews = false) => {
     if (closing) return;
     try {
       const call = sessionCall(sessionId, callId);
-      if (call) service.broadcastSessionCall(sessionId, call);
+      const isNews = call && callRecords.noteShown(sessionId, call);
+      if (call && (isNews || !onlyNews)) service.broadcastSessionCall(sessionId, call);
     } catch (error) {
       options.onError?.(error);
     }
   };
-  /** Work went on or something was changed, so the cards that show it follow. */
+  /** Work went on in this session or something was changed, so the cards that show it follow. */
   function moveCards(sessionId?: string) {
-    if (closing) return;
-    for (const [key, shown] of movingCards) {
+    for (const [key, { sessions }] of movingCards) {
+      if (sessionId !== undefined && !sessions.has(sessionId)) continue;
       const [session, callId] = JSON.parse(key) as [string, string];
-      if (sessionId !== undefined && session !== sessionId) continue;
-      try {
-        const call = sessionCall(session, callId);
-        if (call && JSON.stringify(call) !== shown) service.broadcastSessionCall(session, call);
-      } catch (error) {
-        options.onError?.(error);
-      }
+      publishCall(session, callId, true);
+    }
+  }
+  /** Those that something was noted of, which can be about a card that nothing goes on for. */
+  const changedRequests = new Set<string>();
+  const forgetRequests = onRequestsChanged(ledger.database, (requests) => {
+    // What notes it is never open over an `await`, so it is saved or rolled back by then.
+    if (!changedRequests.size) queueMicrotask(() => followRequests([...changedRequests]));
+    for (const id of requests) changedRequests.add(id);
+  });
+  function followRequests(requests: readonly string[]) {
+    changedRequests.clear();
+    if (closing) return;
+    try {
+      for (const [sessionId, callId] of callRecords.callsOf(requests))
+        publishCall(sessionId, callId, true);
+    } catch (error) {
+      options.onError?.(error);
     }
   }
   /** Something came of a job, or it goes on. */
@@ -3410,11 +3428,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       ? options.hindsight?.ownerCard
       : undefined;
   const recallGrant = () => options.hindsight?.recallGrant ?? 0;
-  const listCalls = (sessionId: string) => {
+  const listCalls = (sessionId: string, callIds?: readonly string[]) => {
     try {
-      return callRecords
-        .list(sessionId, callState(sessionId))
-        .map((call) => givenOut(sessionId, call));
+      const now = callState(sessionId);
+      const calls = callIds
+        ? callRecords.named(sessionId, callIds, now)
+        : callRecords.list(sessionId, now);
+      return calls.map((call) => givenOut(sessionId, call));
     } catch (error) {
       // Cards are worth less than the connection that would show them.
       options.onError?.(error);
@@ -3432,17 +3452,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     conversationId: () => ledger.conversation.id,
     calls: listCalls,
     call: sessionCall,
-    unsettledCalls: () => [
-      ...[...openAiConnections.keys()].flatMap((sessionId): UnsettledCall[] => {
+    unsettledCalls: () => {
+      const live = [...openAiConnections.keys()].flatMap((sessionId) => {
         const callId = liveCallId(sessionId);
-        return callId ? [[sessionId, callId]] : [];
-      }),
-      ...[...briefsDue].map((key) => JSON.parse(key) as UnsettledCall),
-      ...[...pendingEpisodeRefines.values()].map((call): UnsettledCall => [
-        call.voiceSessionId,
-        call.logicalCallId,
-      ]),
-    ],
+        return callId ? callKey(sessionId, callId) : [];
+      });
+      const moving = [...movingCards].flatMap(([key, { isOpen }]) => (isOpen ? key : []));
+      const refining = [...pendingEpisodeRefines.values()].map((call) =>
+        callKey(call.voiceSessionId, call.logicalCallId),
+      );
+      const keys = new Set([...live, ...moving, ...briefsDue, ...refining]);
+      return [...keys].map((key) => JSON.parse(key) as UnsettledCall);
+    },
     chooseLeg: ({ deviceId }) =>
       chooseLeg(ledger, deviceId, {
         brainSelection(settings) {
@@ -10902,7 +10923,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           )
         );
       },
-      sessionCalls: listCalls,
+      sessionCalls: (sessionId) => listCalls(sessionId),
       conversation: conversationReader,
       retryCallBrief,
       excludeSessionFromHindsight:
@@ -15203,6 +15224,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       deliverTerminalCallback(terminal).catch((error: unknown) => options.onError?.(error));
   }
   jobAlerts.start();
+  // What goes on over the restart moves its card also if no app has asked for that card since.
+  followRequests(ledger.requests.moving());
   void incomingCalls.recover().catch((error: unknown) => options.onError?.(error));
   recoverCutShort();
   service.resumeCardAlerts();
@@ -19816,6 +19839,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       await Promise.allSettled(pendingEpisodeRefines.keys());
       rehearsal.close();
       if (ownsOutboundErrands) outboundErrands?.close();
+      forgetRequests();
       unsubscribeErrands?.();
       unsubscribeWorkGraph?.();
       unsubscribePlugins?.();

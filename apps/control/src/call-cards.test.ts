@@ -14,10 +14,10 @@ import { stoppedClock } from "@overseer/test-support/clock";
 import { CallEpisodeStore } from "./call-episodes.ts";
 import { CallRecords, purgeCallRecords } from "./call-records.ts";
 import { recordTaskSources } from "./conversation-archive.ts";
-import { toldOn } from "./conversation-fixture.ts";
+import { connectCall, delegate, toldOn } from "./conversation-fixture.ts";
 import { Ledger } from "./ledger.ts";
 import { IdleOperatorManager, openSocket } from "./live-context-test-support.ts";
-import { append, reset, tick } from "./main-conversation-fixture.ts";
+import { append, exchange, reset, startSession, tick } from "./main-conversation-fixture.ts";
 import { noteWork } from "./requests.ts";
 import { resetCommand } from "./runtime-fixture.ts";
 import { createOperatorRuntime } from "./runtime.ts";
@@ -1874,6 +1874,45 @@ test("one call reads the same alone as among all of them", () => {
     for (const call of all) expect(calls.get("one", call.callId, now)).toEqual(call);
     expect(calls.get("one", "one-a:2", now)).toBeUndefined();
     expect(calls.get("one", "two-a", now)).toBeUndefined();
+  } finally {
+    ledger.close();
+  }
+});
+
+test("each answer of a request says whether she told it, and one that she did not counts", () => {
+  const ledger = new Ledger(":memory:");
+  const { database } = ledger;
+  const calls = new CallRecords(database);
+  try {
+    startSession(ledger, SESSION);
+    connectCall(ledger, SESSION, "call", at(0));
+    const [first, second] = ["Is it full?", "And the day after?"].map((asks) => {
+      const id = exchange(ledger, SESSION, asks, "It is.");
+      delegate(ledger, SESSION, "call", id, ledger.sessionEventSequence(SESSION));
+      return { kind: "task", id, sessionId: SESSION } as const;
+    });
+    // Both were asked for the same thing.
+    noteWork(database, second!, first);
+    const row = () =>
+      calls.get(SESSION, "call", { writing: () => false, canWrite: true })!.requests![0]!;
+    const read = () => {
+      const { isTold, results } = row();
+      return { isTold, answers: results.map((result) => result.isTold) };
+    };
+    calls.end(SESSION, "call", at(1), false);
+    calls.saveBrief(SESSION, "call", "It is full.", { [first!.id]: false, [second!.id]: true });
+    expect(read()).toEqual({ isTold: false, answers: [false, true] });
+    database.run("UPDATE call_records SET told = NULL");
+    calls.saveBrief(SESSION, "call", "It is full.", { [first!.id]: true, [second!.id]: true });
+    expect(read()).toEqual({ isTold: true, answers: [true, true] });
+
+    // Its words go as soon as it is private, although the request was over and read before.
+    expect(row()).toHaveProperty("words", first!.id);
+    const { eventId } = ledger
+      .replay(SESSION, 0)
+      .events.find(({ type, taskId }) => type === "TaskAccepted" && taskId === first!.id)!;
+    ledger.setEventIngestionPolicy(eventId, "exclude");
+    expect(row()).not.toHaveProperty("words");
   } finally {
     ledger.close();
   }

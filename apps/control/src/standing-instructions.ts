@@ -9,6 +9,7 @@ import {
 import { z } from "zod";
 import { inOneTransaction } from "./leg-reads.ts";
 import type { Clock } from "./owner-clock.ts";
+import { recordChanged } from "./request-changes.ts";
 
 /** A change that the owner made to a rule in Settings. Not what the rule said. */
 export type ChangeByHand = {
@@ -328,6 +329,7 @@ export class StandingInstructionStore {
             )
             .run(id, now, session, event);
       }
+      recordChanged(this.db, { kind: "rule", id });
       return { instructions: this.list() };
     });
   }

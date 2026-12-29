@@ -50,6 +50,8 @@ export const sessionRequestSchema = z.object({
       by: z.enum(["answer", "helper", "coding", "call", "goal", "watch"]),
       /** The messages of the chat that have it: each part, then the end of the task. */
       eventIds: z.array(z.string().min(1)).min(1).optional(),
+      /** Of an answer: whether they have heard it. Missing until the call was read. */
+      isTold: z.boolean().optional(),
       /** The words, if no message has them. */
       text: z.string().min(1).optional(),
       /** What was left open in it. */

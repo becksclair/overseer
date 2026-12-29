@@ -27,6 +27,7 @@ import {
   type WorkEnd,
   type WorkRecord,
 } from "./request-work.ts";
+import { requestsChanged } from "./request-changes.ts";
 import { readResults, type RequestResult } from "./request-results.ts";
 import type { Standing } from "./heard-on-call.ts";
 import { parseUses, type WorkerPlace } from "./worker-uses.ts";
@@ -150,7 +151,20 @@ const hasList = (database: Database) => tableExists(database, "requests");
 function add(database: Database, about: string, write: () => void): void {
   const wasInside = database.inTransaction;
   try {
-    if (hasList(database)) inOneTransaction(database, write);
+    if (!hasList(database)) return;
+    const { last } = database
+      .query<{ last: number }, []>("SELECT coalesce(max(seq), 0) AS last FROM request_events")
+      .get()!;
+    inOneTransaction(database, write);
+    requestsChanged(
+      database,
+      database
+        .query<{ id: string }, [number]>(
+          "SELECT request_id AS id FROM request_events WHERE seq > ?",
+        )
+        .all(last)
+        .map(({ id }) => id),
+    );
   } catch (error) {
     // Some errors end the whole transaction. Whatever goes on after that would be saved in pieces.
     if (wasInside && !database.inTransaction) throw error;
@@ -479,7 +493,7 @@ const IS_ANOTHERS = `EXISTS (
 const TASKS_OF = (request: string) => `
   SELECT ref_id AS id FROM request_events
     WHERE request_id = ${request} AND type = 'work' AND ref_kind = 'task'
-  UNION SELECT task_id FROM request_events CROSS JOIN task_dispatches ON command_id = substr(turn, 10)
+  UNION ALL SELECT task_id FROM request_events CROSS JOIN task_dispatches ON command_id = substr(turn, 10)
     WHERE request_id = ${request} AND type IN ('change', 'told', 'passing')
       AND turn GLOB 'accepted:*'`;
 
@@ -708,6 +722,48 @@ export class RequestStore {
       .all()
       .map((row) => this.#entry(row, live))
       .filter(({ state }) => isOpenRequest(state));
+  }
+
+  /** Those that can change without a word on the list: by their work, or by a reminder they set. */
+  moving(): string[] {
+    if (!hasList(this.database)) return [];
+    const reminding = this.database
+      .query<{ id: string }, []>(`
+        SELECT DISTINCT request_id AS id FROM request_events JOIN routines ON routine_id = ref_id
+        WHERE ref_kind = 'reminder' AND (next_due_at IS NOT NULL OR paused_at IS NOT NULL)
+      `)
+      .all();
+    return [...new Set([...this.open(), ...reminding].map(({ id }) => id))];
+  }
+
+  /** The sessions in which something was done for one of these. */
+  sessionsOf(ids: readonly string[]): string[] {
+    return this.database
+      .query<{ id: string }, [string]>(`
+        SELECT DISTINCT ref_session AS id FROM request_events
+        WHERE request_id IN (SELECT value FROM json_each(?)) AND ref_session IS NOT NULL
+      `)
+      .all(JSON.stringify(ids))
+      .map((session) => session.id);
+  }
+
+  /**
+   * The work whose words can be in what is shown of it: its own, and that of each request that wrote
+   * to what it left somewhere, as a draft is shown as it was last saved.
+   */
+  drawnOn(id: string): Work[] {
+    if (!hasList(this.database)) return [];
+    const requests = this.database
+      .query<{ id: string }, [string]>(`
+        SELECT ?1 AS id UNION SELECT other.request_id FROM request_events made
+          JOIN request_events other ON other.ref_kind = made.ref_kind AND other.ref_id = made.ref_id
+            AND other.place IS made.place AND other.type IN ('made', 'work')
+        WHERE made.request_id = ?1 AND made.ref_kind IN ('draft', 'rule', 'reminder')
+      `)
+      .all(id);
+    const tasks = requests.flatMap((request) => this.tasks(request.id));
+    const others = requests.flatMap((request) => workOf(this.database, request.id));
+    return [...tasks, ...others.filter(({ kind }) => kind !== "task")];
   }
 
   /** The tasks that something was done for it in, also those of messages that its workers were given. */

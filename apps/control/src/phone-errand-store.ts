@@ -42,6 +42,7 @@ import { ledgerHint } from "./ledger-hint.ts";
 import type { OutboundCallOutcome } from "./outbound-errand.ts";
 import { migratePhoneAuthThrottle } from "./phone-auth-throttle.ts";
 import { normalizeE164PhoneNumber } from "./phone-trust-gate.ts";
+import { recordChanged } from "./request-changes.ts";
 import { noteWork } from "./requests.ts";
 
 export type CallbackMatchMode = "none" | "single_exact" | "ambiguous_multiple" | "no_number_match";
@@ -648,6 +649,7 @@ export class PhoneErrandStore {
   }
 
   #errandChanged(sessionId: string, errandId: string) {
+    recordChanged(this.#database, { kind: "errand", id: errandId });
     // Let nested transactions finish before the graph reads the committed row.
     if (this.#errandListeners.size)
       queueMicrotask(() => {

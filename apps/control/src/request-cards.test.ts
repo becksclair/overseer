@@ -3,16 +3,25 @@
  * with all that comes of it, also after the call. On the real daemon runtime with scripted models.
  */
 import { describe, expect, test } from "bun:test";
-import type { SessionCall, SessionRequest } from "@overseer/protocol";
+import {
+  conversationPageSchema,
+  conversationUpdatesSchema,
+  type SessionCall,
+  type SessionRequest,
+} from "@overseer/protocol";
 import { until } from "@overseer/test-support";
 import { useBrainDaemon } from "./brain-driver-daemon.ts";
 import { MAC, session, working } from "./chat-lane-fixture.ts";
 import { changeReminderTool, deleteReminderTool } from "./reminder-changes.ts";
+import { exchange } from "./main-conversation-fixture.ts";
 import { openCall } from "./phone-runtime-fixture.ts";
 import { openAiCall } from "./runtime-fixture.ts";
 import { changeRequestTool, stopRequestTool } from "./request-tools.ts";
+import { noteGone, noteMade, noteWork } from "./requests.ts";
+import { on } from "./requests-fixture.ts";
 import { type Call, openRequestsIn, type Step, waitsAgain, write } from "./typed-work-fixture.ts";
 import { saveReminderTool } from "./voice-reminders.ts";
+import { closeCodingQuestions, saveCodingQuestion } from "./worker-jobs.ts";
 
 useBrainDaemon();
 
@@ -80,6 +89,23 @@ const files = (what: string): Step => [
 ];
 
 const onDay = (day: string) => `2099-01-${day}T18:00:00+01:00`;
+const saves = (title: string): Call => [
+  saveReminderTool.name,
+  {
+    title,
+    dueAt: onDay("03"),
+    timezone: "Europe/Madrid",
+    asksFor: "new",
+    settledBy: "18:00",
+  },
+];
+/** Moves the only reminder there is by a day. */
+const movesReminder =
+  ({ ledger }: Pick<Awaited<ReturnType<typeof onCall>>, "ledger">): Step =>
+  () => {
+    const { id: reminderId, revision } = ledger.reminders.scheduled()[0]!;
+    return [changeReminderTool.name, { reminderId, revision, dueAt: onDay("04") }];
+  };
 
 /** Names the open request that is about these words. */
 const about =
@@ -92,6 +118,17 @@ const about =
       )!.request_id,
     },
   ];
+
+/** A call that is over, with one request on it for which nothing goes on any more. */
+async function finished() {
+  const all = await onCall();
+  await all.ask("Note ferns", [{ says: "Noted." }]);
+  await all.shows("done");
+  await all.hangUp();
+  const { id } = all.rows()[0]!;
+  const [task] = all.ledger.requests.tasks(id);
+  return { ...all, task: task!, row: () => all.rows()[0]! };
+}
 
 describe("the card of a call", () => {
   test("has a request from the moment it is asked, and what she answered", async () => {
@@ -176,17 +213,7 @@ describe("the card of a call", () => {
 
   test("shows a reminder as it is now, also when it is moved in the chat", async () => {
     const all = await onCall();
-    const save: Call = [
-      saveReminderTool.name,
-      {
-        title: "Water the tulips",
-        dueAt: onDay("03"),
-        timezone: "Europe/Madrid",
-        asksFor: "new",
-        settledBy: "18:00",
-      },
-    ];
-    await all.ask("Remind me of the tulips", [save, { says: "I will." }]);
+    await all.ask("Remind me of the tulips", [saves("Water the tulips"), { says: "I will." }]);
     await all.shows("done");
     await all.hangUp();
     const made = () => all.rows()[0]!.made;
@@ -199,18 +226,15 @@ describe("the card of a call", () => {
       },
     ]);
 
-    const now = () => {
-      const { id: reminderId, revision } = all.ledger.reminders.scheduled()[0]!;
-      return { reminderId, revision };
-    };
-    await all.type("A day later", [
-      () => [changeReminderTool.name, { ...now(), dueAt: onDay("04") }],
-      { says: "Moved." },
-    ]);
+    await all.type("A day later", [movesReminder(all), { says: "Moved." }]);
     const moved = new Date(onDay("04")).toISOString();
     await until(() => (made()[0] as { dueAt?: string }).dueAt === moved);
 
-    await all.type("Never mind it", [() => [deleteReminderTool.name, now()], { says: "Gone." }]);
+    const { id: reminderId, revision } = all.ledger.reminders.scheduled()[0]!;
+    await all.type("Never mind it", [
+      [deleteReminderTool.name, { reminderId, revision }],
+      { says: "Gone." },
+    ]);
     await until(() => !made()[0]!.stands);
     expect(all.rows()).toMatchObject([{ words: "Remind me of the tulips", state: "done" }]);
   });
@@ -227,5 +251,140 @@ describe("the card of a call", () => {
     release();
     await all.shows("done");
     expect(all.rows().map(({ words }) => words)).toEqual(["Note ferns"]);
+  });
+
+  test("no longer says that a draft or a rule stands once it does not", async () => {
+    const { ledger, task, row } = await finished();
+    const { database, standingInstructions } = ledger;
+    const draft = { kind: "draft", plugin: "mail", id: "1" } as const;
+    noteMade(database, task, draft);
+    await until(() => row().made[0]?.stands);
+    noteGone(database, draft);
+    await until(() => !row().made[0]!.stands);
+
+    const { instructions } = standingInstructions.change(
+      { action: "add", text: "Use metric." },
+      "owner",
+    );
+    const { id, revision } = instructions[0]!;
+    noteMade(database, task, { kind: "rule", id });
+    const rule = () => row().made.find((one) => one.kind === "rule");
+    await until(() => rule()?.text === "Use metric.");
+    const changed = standingInstructions.change(
+      { action: "update", id, revision, text: "Use Celsius." },
+      "owner",
+    );
+    await until(() => rule()!.text === "Use Celsius.");
+    standingInstructions.change(
+      { action: "delete", id, revision: changed.instructions[0]!.revision },
+      "owner",
+    );
+    await until(() => !rule()!.stands);
+  });
+
+  test("waits for them again when something that was over asks them", async () => {
+    const all = await finished();
+    const { ledger, task } = all;
+    const { code } = on(ledger, MAC);
+    const { id } = code("codes", task);
+    // The card has followed the new job by the time that it asks.
+    await Promise.resolve();
+    const job = ledger.database.query("SELECT * FROM coding_worker_jobs").get();
+    saveCodingQuestion(ledger, job as Parameters<typeof saveCodingQuestion>[1], {
+      requestId: "color",
+      prompt: "Which color?",
+    });
+    await all.shows("waiting");
+    closeCodingQuestions(ledger, id);
+    await all.shows("done");
+  });
+
+  test("follows a goal and a phone call to their end", async () => {
+    const all = await finished();
+    const { ledger, task } = all;
+    const { objectives, phoneErrands } = ledger;
+    const next = { kind: "waiting", for: "owner", text: "Which size?" } as const;
+    const turn = { sessionId: MAC, id: exchange(ledger, MAC, "Find me a bike", "I will look.") };
+    const made = objectives.create(
+      { title: "Bike", goal: "Find a bike", seenOpen: [], next },
+      { by: "user", turn, sources: [] },
+    );
+    if (!made.ok) throw new Error(made.reason);
+    const goal = made.objective.id;
+    noteWork(ledger.database, { kind: "objective", id: goal }, task);
+    const revision = () => ({ expectedRevision: objectives.read(goal)!.revision });
+    await all.shows("waiting");
+    const result = { text: "Bought" };
+    objectives.end(goal, { ...revision(), state: "done", result }, { by: "user" });
+    await all.shows("done");
+
+    const errand = on(ledger, MAC).phone("calls", "confirmed", task);
+    phoneErrands.updateErrand(errand.id, { state: "partial" });
+    await all.shows("waiting");
+    phoneErrands.updateErrand(errand.id, { state: "confirmed" });
+    await all.shows("done");
+  });
+
+  test("follows what goes on for a request in another session", async () => {
+    const all = await finished();
+    const kitchen = await all.work.owner("kitchen");
+    const letGo = all.work.keepBusy();
+    all.work.followInChat([{ says: "I am." }]);
+    const id = crypto.randomUUID();
+    const said = kitchen.say(id, "Go on with it", [], []);
+    const work = { kind: "task", id: `task-${id}`, sessionId: "kitchen" } as const;
+    await until(() => all.work.state(id) === "active");
+    noteWork(all.ledger.database, work, all.task);
+    await all.shows("working");
+    letGo();
+    await said;
+    await all.shows("done");
+  });
+});
+
+/** Reads the conversation, and returns what the device then gets when it comes back. */
+async function leave({ work }: Pick<Awaited<ReturnType<typeof onCall>>, "work">) {
+  const read = async (path: string) => {
+    const url = `http://127.0.0.1:${work.runtime.port}/v1/conversation${path}`;
+    return (await fetch(url)).json();
+  };
+  const { through } = conversationPageSchema.parse(await read(""));
+  return async () =>
+    conversationUpdatesSchema.parse(await read(`/updates?after=${encodeURIComponent(through)}`));
+}
+
+describe("a device that was away", () => {
+  test("gets the card of a call whose work ended meanwhile", async () => {
+    const all = await onCall();
+    const release = all.work.holdWorkers();
+    await all.ask("Note ferns", [files("ferns"), { says: "It goes on." }]);
+    await until(() => all.rows()[0]?.results.length === 1);
+    await all.hangUp();
+    await all.shows("working");
+    const comeBack = await leave(all);
+    release();
+    await all.shows("done");
+    expect(await comeBack()).toMatchObject({
+      state: "current",
+      calls: [{ call: { requests: [{ state: "done" }] } }],
+    });
+  });
+
+  test("reads again if the card of finished work is another one, also over a restart", async () => {
+    const all = await onCall();
+    await all.ask("Remind me of the tulips", [saves("Water the tulips"), { says: "I will." }]);
+    await all.shows("done");
+    await all.hangUp();
+    const comeBack = await leave(all);
+    expect(await comeBack()).toMatchObject({ state: "current", calls: [] });
+
+    all.owner.socket.close();
+    await all.work.restart();
+    expect(await comeBack()).toMatchObject({ state: "current", calls: [] });
+    // No app has asked the new daemon for the card.
+    const kitchen = await all.work.owner("kitchen");
+    all.work.followInChat([movesReminder(all), { says: "Moved." }]);
+    await kitchen.say(crypto.randomUUID(), "A day later", [], []);
+    expect(await comeBack()).toEqual({ state: "reload" });
   });
 });
