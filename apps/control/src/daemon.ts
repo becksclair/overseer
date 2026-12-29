@@ -53,6 +53,8 @@ import { resolveUsageVoiceSessionId } from "./usage-store.ts";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
 import { createBookingReader } from "./booking-reader.ts";
+import type { CallReader } from "./brain-reply.ts";
+import { createCallSummarizer } from "./call-summary.ts";
 import { BusinessCallModels } from "./business-calls.ts";
 import type { ModelAvailability } from "./worker-profiles.ts";
 import { DeferredToolRegistry } from "./brain-tool-search.ts";
@@ -987,6 +989,10 @@ async function startDaemon(
     brainSubagents.profiles,
     unavailable,
   );
+  const callReader: CallReader = {
+    brain: brain.manager,
+    model: (phoneSessionId) => businessCalls.model(phoneSessionId) ?? afterCallModel,
+  };
   const hostname = listener.hostname!;
   const port = listener.port!;
   let cachedEnrollmentOrigin: string | undefined;
@@ -1615,10 +1621,8 @@ async function startDaemon(
     judgeWhatsAppReply: createWhatsAppReplyJudge(decisions),
     judgeErrand: createErrandJudge(decisions),
     judgeCallEnd: createCallEndJudge(decisions),
-    readBooking: createBookingReader({
-      brain: brain.manager,
-      model: (phoneSessionId) => businessCalls.model(phoneSessionId) ?? afterCallModel,
-    }),
+    readBooking: createBookingReader(callReader),
+    summarizeCall: createCallSummarizer(callReader),
     phoneTimeZone: phoneCalendarStartup?.timeZone,
     judgeCallback: createErrandJudge(decisions),
     hindsight,

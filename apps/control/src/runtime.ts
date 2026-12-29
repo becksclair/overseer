@@ -1435,6 +1435,7 @@ export type OperatorRuntimeOptions = Omit<
   /** Whether a request on a phone call is only to end that call. */
   judgeCallEnd?: import("@overseer/provider-openai").CallEndJudge;
   readBooking?: import("./booking-reader.ts").BookingReader;
+  summarizeCall?: import("./call-summary.ts").CallSummarizer;
   /** The zone the phone line's calendar is kept in. */
   phoneTimeZone?: string;
   whatsappRead?: WhatsAppRead;
@@ -12820,6 +12821,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       researchSources: options.outboundResearchSources,
       preCallResearch: options.preCallResearch,
       readBooking: options.readBooking,
+      summarizeCall: options.summarizeCall,
+      ownerLocale: sessionLocale,
       timeZone: options.phoneTimeZone,
       bookingCalendar: (phoneSessionId, isAuthorized) =>
         options.phoneCalendar?.(phoneSessionId, ledger.phoneLineSettings(), isAuthorized),

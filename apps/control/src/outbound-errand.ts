@@ -44,6 +44,7 @@ import {
   type PhoneLineTranscriptEntry,
   type SpeakerAttributedFact,
   type TrustTier,
+  type VoiceLocale,
 } from "@overseer/protocol";
 import { z } from "zod";
 import { CONTEXT_POINTER_SHOWN_SUMMARY_CHARS } from "./context-pointers.ts";
@@ -103,6 +104,7 @@ import {
   type PhoneOutcomeExtraction,
 } from "./phone-outcome-extractor.ts";
 import type { BookingCall, BookingReader } from "./booking-reader.ts";
+import type { CallSummarizer } from "./call-summary.ts";
 import { callClock } from "./call-clock.ts";
 import { callEndedBeforeSave, paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
 import {
@@ -485,6 +487,9 @@ export type OutboundErrandOrchestratorOptions = {
   timeZone?: string;
   /** Finds the appointment a finished call settled. It has no tools. */
   readBooking?: BookingReader;
+  /** Tells the owner in their language what came of an Italian call. */
+  summarizeCall?: CallSummarizer;
+  ownerLocale?: (sessionId: string) => VoiceLocale | undefined;
   /** The calendar for a booking whose call ended before it was saved. */
   bookingCalendar?: (
     phoneSessionId: string,
@@ -5362,6 +5367,27 @@ export class OutboundErrandOrchestrator {
               })),
             )
           : [];
+      const summarizing =
+        active.brief.targetLanguage === "it-IT" && turns.some(({ speaker }) => speaker === "venue")
+          ? this.#options
+              .summarizeCall?.(
+                {
+                  callClock: callClock(active.connectedAt, this.#options.timeZone),
+                  caller: active.brief.personaDisplayName,
+                  goal: active.brief.goal,
+                  details: active.brief.orderOrDetails,
+                  ownerDecisions: this.#store.getErrand(active.errandId)?.brief?.ownerInstructions,
+                  venueName: active.brief.venueName,
+                  turns,
+                },
+                this.#options.ownerLocale?.(active.originatingSessionId) ?? "en",
+                active.phoneSessionId,
+              )
+              .catch((error: unknown) => {
+                this.#options.onError?.(error);
+                return undefined;
+              })
+          : undefined;
       if (judge && turns.length) {
         // Use only this errand’s brief, scrubbed decision history and spoken exchange.
         snapshot = privateObjective(
@@ -5411,7 +5437,10 @@ export class OutboundErrandOrchestrator {
         this.#store.getErrand(active.errandId)?.acceptedTerms,
         review,
       );
-      const scrubbedNotes = collapseWhitespace(await scrubStrict(rawOutcome.notes, scrubOpts));
+      // Without a summary the owner reads the call itself.
+      const scrubbedNotes = collapseWhitespace(
+        await scrubStrict((await summarizing) ?? rawOutcome.notes, scrubOpts),
+      );
       const scrubbedFollowupEntry = rawOutcome.followupEntry
         ? truncateChars(
             collapseWhitespace(await scrubStrict(rawOutcome.followupEntry, scrubOpts)),

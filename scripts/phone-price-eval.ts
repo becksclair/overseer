@@ -39,6 +39,8 @@ import {
 import { readMeteredResponse } from "../packages/provider-openai/src/request-usage.ts";
 import { SessionPlanStore } from "../apps/control/src/session-plan-store.ts";
 import { createBookingReader, type BookingReader } from "../apps/control/src/booking-reader.ts";
+import type { CallReader } from "../apps/control/src/brain-reply.ts";
+import { type CallSummarizer, createCallSummarizer } from "../apps/control/src/call-summary.ts";
 import { Ledger } from "../apps/control/src/ledger.ts";
 import { DEFAULT_BRAIN_MODEL } from "../apps/control/src/operator-drivers.ts";
 import { OutboundErrandOrchestrator } from "../apps/control/src/outbound-errand.ts";
@@ -641,6 +643,7 @@ export async function rehearse(
   at?: Date,
   earlier?: EarlierCall,
   readBooking?: BookingReader,
+  summarizeCall?: CallSummarizer,
 ) {
   const { background: _forTheListener, ...errandRequest } = request;
   const { venueName: destination } = request;
@@ -675,6 +678,7 @@ export async function rehearse(
     judgeErrand: async (input) =>
       seeding ? earlier?.review : judge && (review = await judge(input)),
     readBooking,
+    summarizeCall,
     bookingCalendar: (_session, isAuthorized) => calendar.tool.bind(isAuthorized),
     getPhoneLineSettings: () => ledger.phoneLineSettings(),
     store: ledger.phoneErrands,
@@ -1008,7 +1012,7 @@ export function overall(checks: readonly Check[]): CheckStatus {
 /** Asks a model and keeps its answer beside the report, or finds the one it gave to this input. */
 async function answerOnce<T>(
   path: string,
-  kind: "review" | "booking",
+  kind: "review" | "booking" | "summary",
   input: object,
   ask?: () => Promise<T | undefined>,
 ): Promise<T | undefined> {
@@ -1043,14 +1047,22 @@ export function rehearsalBooking(path: () => string, read?: BookingReader): Book
     );
 }
 
+/** The same for what the owner is told of an Italian call. */
+const rehearsalSummary =
+  (path: () => string, summarize?: CallSummarizer): CallSummarizer =>
+  (call, locale, sessionId) =>
+    answerOnce(
+      path(),
+      "summary",
+      { ...call, callClock: undefined, locale },
+      summarize && (() => summarize(call, locale, sessionId)),
+    );
+
 /**
  * The daemon's own reader on the model that the call's operator runs on. It reads outside the wall,
  * where a ChatGPT sign-in never goes, so it asks for that model with the project's API key.
  */
-function bookingReader(
-  apiKey: string,
-  onUsage: ReturnType<typeof meterCalls>["observe"],
-): BookingReader {
+function labReader(apiKey: string, onUsage: ReturnType<typeof meterCalls>["observe"]): CallReader {
   const ask = async (instructions: string, input: string) => {
     const createdAt = new Date().toISOString();
     const response = await fetch("https://api.openai.com/v1/responses", {
@@ -1066,7 +1078,7 @@ function bookingReader(
       signal: AbortSignal.timeout(60_000),
     });
     if (!response.ok)
-      throw new Error(`Booking reader: HTTP ${response.status} ${await response.text()}`);
+      throw new Error(`Call reader: HTTP ${response.status} ${await response.text()}`);
     const { output } = (await readMeteredResponse(
       response,
       DEFAULT_BRAIN_MODEL,
@@ -1077,7 +1089,7 @@ function bookingReader(
       .flatMap(({ content }) => content ?? [])
       .findLast(({ type }) => type === "output_text")?.text;
   };
-  return createBookingReader({ ask });
+  return { ask };
 }
 
 /** Written when the call happens, so a saved call can't be graded against another request. */
@@ -1222,9 +1234,14 @@ if (import.meta.main) {
     metered ? createErrandJudge({ apiKey: apiKey!, onUsage: meter.observe }) : undefined,
   );
 
+  const reader = metered ? labReader(apiKey!, meter.observe) : undefined;
   const readBooking = rehearsalBooking(
     () => join(dir!, "report.json"),
-    metered ? bookingReader(apiKey!, meter.observe) : undefined,
+    reader && createBookingReader(reader),
+  );
+  const summarizeCall = rehearsalSummary(
+    () => join(dir!, "report.json"),
+    reader && createCallSummarizer(reader),
   );
 
   let reviewError: unknown;
@@ -1272,6 +1289,7 @@ if (import.meta.main) {
         else console.log("Booking reader failed", error);
         throw error;
       }),
+    summarizeCall,
   );
 
   if (reviewError) throw reviewError;

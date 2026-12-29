@@ -27,6 +27,7 @@ import {
   type OwnerChatDeliveryResult,
   type OwnerHindsightRetainInput,
 } from "./outbound-errand.ts";
+import type { CallSummarizer } from "./call-summary.ts";
 import { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
 import { createOperatorRuntime } from "./runtime.ts";
 import { makeSettings, OWNER_SYNTHETIC_NUMBER } from "./outbound-errand-fixture.ts";
@@ -2514,6 +2515,69 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
       expect(stored?.includes("Centoventi")).toBe(!asides.length);
     },
   );
+
+  test.each([
+    ["is told in the owner's language, with the call below it", "+390550000000", "written"],
+    ["is quoted if nobody could sum it up", "+390550000000", "failed"],
+    ["in Spanish is reported as before", "+34910000333", "written"],
+  ])("what came of a call %s", async (_, phoneNumber, writer) => {
+    const said = "Il codice è 4720. Anzi no, scusi: 4702.";
+    const summary = "The code of the front door is 4702.";
+    const isItalian = phoneNumber.startsWith("+39");
+    const asked: Parameters<CallSummarizer>[] = [];
+    const messages: string[] = [];
+    const orch = new OutboundErrandOrchestrator({
+      judgeErrand: async () => ({ verdict: "answered", commitment: "none", evidence: 0 }),
+      summarizeCall: async (...call) => {
+        asked.push(call);
+        if (writer === "failed") throw new Error("down");
+        return summary;
+      },
+      ownerLocale: () => "es-ES",
+      deliverOwnerChat: async ({ text }) => {
+        messages.push(text);
+        return { posted: true, delivered: true, persisted: true, liveClients: 0, pushSent: false };
+      },
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: new FakePhoneLineControl(),
+      schedulerIntervalMs: 0,
+    });
+    cleanups.push(() => orch.close());
+    const placed = await orch.executeOutboundErrand("owner", {
+      goal: "Ask for the code of the front door.",
+      venueName: "Locanda del Girasole Blu",
+      phoneNumber,
+    });
+    if (placed.status !== "dialing") throw new Error("not dialing");
+    orch.claimPendingOutboundCall({
+      phoneSessionId: "locanda",
+      dialedNumber: phoneNumber,
+      callDirection: "outbound",
+    });
+    await orch.handlePhoneCallEnded({
+      phoneSessionId: "locanda",
+      connected: true,
+      events: [makeTurnEvent("UserTurnFinal", said)],
+    });
+    expect(asked).toMatchObject(
+      isItalian
+        ? [
+            [
+              { caller: "Renata Valli", turns: [{ speaker: "venue", text: said }] },
+              "es-ES",
+              "locanda",
+            ],
+          ]
+        : [],
+    );
+    const [item] = orch.store.listInboxItems({ nowIso: new Date().toISOString() });
+    const isSummed = isItalian && writer === "written";
+    for (const text of [item?.summary, messages.join(" ")]) {
+      expect(text?.includes(summary)).toBe(isSummed);
+      expect(text?.includes("4720")).toBe(!isSummed);
+    }
+    expect(JSON.stringify(item?.scrubbedTranscript)).toContain(said);
+  });
 
   test("a delayed outbound delivery cannot reopen a resolved callback", async () => {
     const vault = await createIsolatedVault("# Now\n\n## Waiting\n");
