@@ -1,7 +1,7 @@
-import { validateToolArguments } from "@earendil-works/pi-ai";
+import { toToolDeclaration, validateToolArguments } from "@earendil-works/pi-ai";
 import { expect, test } from "bun:test";
 import { z } from "zod";
-import { toolParameters } from "./tool-parameters.ts";
+import { sentAs, toolParameters } from "./tool-parameters.ts";
 
 const terms = z.strictObject({
   what: z.string().describe("What to buy, as the owner put it."),
@@ -66,6 +66,18 @@ test("a part that comes once stands where it is used, also if it can be left out
   expect(sent.properties).toMatchObject({ terms: { required: ["what", "quantity", "sellers"] } });
 });
 
+test.each(["shop/terms~2", "constructor", "toString"])(
+  "a definition can have the name %s",
+  (id) => {
+    const named = terms.meta({ id });
+    const sent = toolParameters(z.strictObject({ first: named, second: named }));
+    expect(Object.keys(sent.$defs as object)).toEqual([id]);
+    expect(accepts(sent, { first: bought, second: bought })).toBe(true);
+    expect(accepts(sent, { first: bought, second: {} })).toBe(false);
+    z.globalRegistry.remove(named);
+  },
+);
+
 test("a part that contains itself is kept, and so is a pattern that says something", () => {
   const sent = toolParameters(
     z.strictObject({ value: z.json(), currency: z.string().regex(/^[A-Z]{3}$/u) }),
@@ -81,4 +93,41 @@ test("a tool can name its arguments like the words of a schema", () => {
   );
   expect(accepts(sent, { enum: bought, default: bought, pattern: "a", maximum })).toBe(true);
   expect(accepts(sent, { enum: bought, default: {}, pattern: "a", maximum })).toBe(false);
+});
+
+test("arguments are converted with the whole schema, whatever the model is told", () => {
+  const id = z.union([z.int(), z.string()]).describe("The message to read from. ".repeat(6));
+  const limit = z.int().describe("The most to return, or everything if it is left out. ".repeat(4));
+  const read = z.strictObject({
+    from: id.optional(),
+    until: id.optional(),
+    limit: limit.optional(),
+    perChat: limit.optional(),
+  });
+  const whole = z.toJSONSchema(read, { io: "input" });
+  const tool = {
+    name: "read",
+    description: "",
+    parameters: sentAs({ ...whole }, toolParameters(read)),
+  } as Parameters<typeof validateToolArguments>[0];
+  const converted = (parameters: object, args: Record<string, string | number | null>) =>
+    validateToolArguments({ ...tool, parameters } as typeof tool, {
+      type: "toolCall",
+      id: "1",
+      name: "read",
+      arguments: args,
+    });
+
+  expect(toToolDeclaration(tool).parameters as object).toEqual(toolParameters(read));
+  for (const [args, expected] of [
+    [{ from: "1234567890123456789" }, { from: "1234567890123456789" }],
+    [{ limit: null, perChat: 5 }, { perChat: 5 }],
+    [{ limit: "5" }, { limit: 5 }],
+  ]) {
+    expect(converted(whole, args!)).toEqual(expected);
+    expect(converted(tool.parameters, args!)).toEqual(expected);
+  }
+  expect(() => converted(tool.parameters, { limit: "1234567890123456789" })).toThrow();
+  // What the model is told cannot stand in for the schema.
+  expect(converted(toolParameters(read), { limit: null })).toEqual({ limit: 0 });
 });

@@ -119,7 +119,7 @@ export {
   type CompactionThresholds,
 } from "./compaction.ts";
 import { FileCredentialStore } from "./credential-store.ts";
-import { toolParameters } from "./tool-parameters.ts";
+import { sentAs, toolParameters } from "./tool-parameters.ts";
 export { toolParameters };
 import { BrainTap, type BrainDiagnostic } from "./diagnostics.ts";
 import { completionsAmbientSettings, PrivateApiKeyFile } from "./chat-completions.ts";
@@ -5298,7 +5298,9 @@ function agentTools(
   const buildDefinition = (tool: OperatorToolBinding["tools"][number]): AgentTool => {
     const { name, description, inputSchema, validateRawArguments, readsOnly, endsRun } = tool;
     // What the model sends is parsed as input, so defaulted fields stay optional.
-    const parameters = toolParameters(inputSchema);
+    const parameters: Record<string, unknown> = inputSchema.toJSONSchema({ io: "input" });
+    delete parameters.$schema;
+    const sent = toolParameters(inputSchema);
     if (
       observation &&
       (validateRawArguments !== true ||
@@ -5316,8 +5318,7 @@ function agentTools(
       !Object.hasOwn(properties, "overseer_activity") &&
       !Object.hasOwn(properties, "overseer_review");
     if (captions) {
-      parameters.properties = {
-        ...properties,
+      const added = {
         overseer_review: {
           type: "string",
           description:
@@ -5329,12 +5330,14 @@ function agentTools(
             "Supply a short live status in the user's language. Describe what you are doing now, starting with a verb in progress. Name the public subject when safe, never anything private.",
         },
       };
+      for (const each of [parameters, sent])
+        each.properties = { ...(each.properties as object), ...added };
     }
     return {
       name,
       label: name,
       description,
-      parameters,
+      parameters: sentAs(parameters, sent),
       ...((validateRawArguments || captions) && {
         prepareArguments(args: unknown) {
           if (observation) args = observation.arguments(name, args);

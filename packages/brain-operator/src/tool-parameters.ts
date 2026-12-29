@@ -12,32 +12,33 @@ const DEFINITIONS = "#/$defs/";
 /**
  * What a model is told of a tool's arguments. It is part of every request, so a part that comes
  * more than once is written once, and nothing is said that a format or a type says already.
- * The tool still checks the arguments with its whole schema.
+ * It is only for reading: arguments are checked and converted with the whole schema, see `sentAs`.
  */
 export function toolParameters(schema: Schema): Node {
   const raw = schema.toJSONSchema({ io: "input", reused: "ref" }) as Node;
   const { $schema: _, $defs = {}, ...root } = mapped(raw, withoutNoise);
-  const definitions = $defs as Record<string, Node>;
+  const definitions = new Map(Object.entries($defs as Record<string, Node>));
 
   // Zod also makes a definition of what comes once and can be left out, so the uses are counted.
   const uses = new Map<string, number>();
   const count = (node: Node) =>
     mapped(node, (part) => {
       const name = referred(part);
-      if (name === undefined || !definitions[name]) return part;
+      const definition = definitions.get(name);
+      if (!definition) return part;
       uses.set(name, (uses.get(name) ?? 0) + 1);
-      if (uses.get(name) === 1) count(definitions[name]);
+      if (uses.get(name) === 1) count(definition);
       return part;
     });
   count(root);
 
-  const kept: Record<string, Node> = {};
+  const kept = new Map<string, Node>();
   const open = new Set<string>();
   const settled = (node: Node): Node =>
     mapped(node, (part) => {
       const name = referred(part);
-      const definition = name === undefined ? undefined : definitions[name];
-      if (name === undefined || !definition || kept[name]) return part;
+      const definition = definitions.get(name);
+      if (!definition || kept.has(name)) return part;
       if (open.has(name)) {
         // It contains itself, so it can only be referred to.
         uses.set(name, Infinity);
@@ -49,26 +50,37 @@ export function toolParameters(schema: Schema): Node {
       const times = uses.get(name)!;
       const isWorthIt = times > 1 && JSON.stringify(full).length >= WORTH_A_REFERENCE;
       if (times === Infinity || isWorthIt) {
-        kept[name] = full;
+        kept.set(name, full);
         return part;
       }
       const { $ref: _ref, ...said } = part;
       return { ...full, ...said };
     });
   const parameters = settled(root);
-  return Object.keys(kept).length ? { ...parameters, $defs: kept } : parameters;
+  return kept.size ? { ...parameters, $defs: Object.fromEntries(kept) } : parameters;
 }
 
+/**
+ * `parameters`, of which a model is told what `sent` says. Pi converts arguments to the parameters
+ * that a tool has, and what looks redundant decides how: without the limit of an integer a long
+ * number in a string is rounded, and a null for an optional field becomes 0 behind a reference.
+ * Pi declares a tool with what its parameters are as JSON.
+ */
+export const sentAs = (parameters: Node, sent: Node): Node =>
+  Object.defineProperty(parameters, "toJSON", { value: () => sent });
+
+/** The name of the definition that a schema refers to, or nothing. A plugin can use any name. */
 const referred = ({ $ref }: Node) =>
   typeof $ref === "string" && $ref.startsWith(DEFINITIONS)
-    ? $ref.slice(DEFINITIONS.length)
-    : undefined;
+    ? $ref.slice(DEFINITIONS.length).replaceAll("~1", "/").replaceAll("~0", "~")
+    : "";
 
 function withoutNoise(node: Node): Node {
-  const { pattern, maximum, propertyNames, ...rest } = node;
+  const { pattern, minimum, maximum, propertyNames, ...rest } = node;
   return {
     ...rest,
     ...(pattern !== undefined && !KNOWN_FORMATS.has(node.format) && { pattern }),
+    ...(minimum !== undefined && minimum !== Number.MIN_SAFE_INTEGER && { minimum }),
     ...(maximum !== undefined && maximum !== Number.MAX_SAFE_INTEGER && { maximum }),
     ...(propertyNames !== undefined && !isAnyString(propertyNames) && { propertyNames }),
   };

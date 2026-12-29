@@ -2470,6 +2470,36 @@ describe("brain tools", () => {
     expect(JSON.stringify([transcripts.commits, fixture.requests])).not.toContain("hunter2");
   });
 
+  test("a tool gets its arguments as its whole schema reads them, though the model is told less", async () => {
+    const { operator, transcripts } = await opened();
+    const events = await subscribe(operator);
+    const seen: unknown[] = [];
+    const id = z.union([z.int(), z.string()]);
+    const limit = z.int().describe("The most messages to return. Leave it out for all. ".repeat(4));
+    const tools: OperatorToolBinding = {
+      tools: [
+        {
+          name: "read",
+          description: "Read messages",
+          inputSchema: z.object({ from: id, limit: limit.optional(), perChat: limit.optional() }),
+        },
+      ],
+      async invoke(_name, args) {
+        seen.push(args);
+        return { kind: "result", ok: true };
+      },
+    };
+    const args = { from: "1234567890123456789", limit: null, overseer_activity: "Reading on" };
+    await operator.dispatch(modelPrompt("1", `call:read ${JSON.stringify(args)}`), { tools });
+    await untilTerminal(events);
+
+    expect(seen).toEqual([{ from: "1234567890123456789" }]);
+    const told = transcripts.commits.map(({ record }) => record.payload).join("\n");
+    expect(told).toContain('"perChat":{"$ref":"#/$defs/');
+    expect(told).toContain('"overseer_activity":{"type":"string"');
+    expect(told).not.toContain(String(Number.MAX_SAFE_INTEGER));
+  });
+
   test("provenance is independent of model arguments and strict raw validation", async () => {
     const { operator } = await setup();
     const seen: unknown[] = [];
