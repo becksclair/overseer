@@ -10,9 +10,15 @@ useBrainDaemon();
 const CHOIR = "Choir rehearsal";
 const READ_MS = 20;
 
+const isThought = ({ type }: LiveAppend) => type === "session.thinking.append";
+
 /** `reads` says what Live does with their day, each time that it comes. */
-async function ownersCall(reads: (times: number) => "takes" | "refuses" | "waits" = () => "takes") {
+async function ownersCall(
+  reads: (times: number) => "takes" | "refuses" | "waits" = () => "takes",
+  isAway = false,
+) {
   const { day, extra } = dayWith(CHOIR);
+  day.isAway = isAway;
   /** What she was given, in its order, and how often she was given their day. */
   const given: LiveAppend[] = [];
   let days = 0;
@@ -55,7 +61,12 @@ async function ownersCall(reads: (times: number) => "takes" | "refuses" | "waits
     finish: () => finish!(),
     async unlock() {
       call.hear(`${passphrase}.`);
-      await clock.until(() => days > 0, "their day");
+      if (day.isAway)
+        await clock.until(
+          () => day.looks > 0 && given.some(isThought),
+          "the word that there is none",
+        );
+      else await clock.until(() => days > 0, "their day");
     },
     /** They ask, and she hands it over herself. */
     async asks(startMs: number) {
@@ -145,4 +156,35 @@ test("a day that moves during the call reaches her", async () => {
   await putPhoneLineSettings(call.work.runtime, {});
   await call.clock.until(() => call.hers().length === 2, "the change");
   expect(call.hers()[1]!.content).toContain("7:30: Choir");
+});
+
+test("a calendar that could not be read as the line opened comes as reliably once it can", async () => {
+  using call = await ownersCall((times) => (times === 1 ? "refuses" : "waits"), true);
+  await call.unlock();
+  await call.asks(20_000);
+  expect(call.judged.at(-1)).not.toContain("calendar");
+
+  call.day.isAway = false;
+  await putPhoneLineSettings(call.work.runtime, {});
+  await call.clock.until(() => call.days() === 2, "their day again");
+  call.says("Give me a second.", 30_000);
+  expect(call.hers()).toEqual([]);
+  call.finish();
+  await call.asks(40_000);
+  expect(call.hers()).toHaveLength(1);
+  expect(call.judged.at(-1)).toContain("calendar");
+});
+
+test("a change that Live never takes is looked up when they ask", async () => {
+  using call = await ownersCall((times) => (times === 1 ? "takes" : "refuses"));
+  await call.unlock();
+  await call.asks(20_000);
+  expect(call.judged.at(-1)).toContain("calendar");
+  call.day.start = "2030-05-14T17:30:00Z";
+  await putPhoneLineSettings(call.work.runtime, {});
+  await call.clock.until(() => call.days() > 2, "the change again");
+  await call.clock.pass(3 * READ_MS);
+  await call.asks(40_000);
+  expect(call.judged.at(-1)).not.toContain("calendar");
+  expect(call.handedOver).toEqual(["delegate_to_operator"]);
 });

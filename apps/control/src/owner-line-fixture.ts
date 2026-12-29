@@ -22,12 +22,14 @@ export const line = {
 };
 /** The owner's day as their calendar has it, and how often it was looked at. */
 export function dayWith(title: string) {
-  const day = { title, start: "2030-05-14T16:00:00Z", looks: 0 };
+  /** While `isAway` the calendar cannot be read. */
+  const day = { title, start: "2030-05-14T16:00:00Z", looks: 0, isAway: false };
   const nowIso = "2030-05-14T09:00:00Z";
   const liveContextFixture = {
     ...liveContextFixtureSchema.parse({ nowIso }),
     get calendarEvents() {
       day.looks++;
+      if (day.isAway) throw new Error("The calendar does not answer");
       return [{ title: day.title, start: day.start }];
     },
   };

@@ -1403,6 +1403,8 @@ type InstructionPart = {
   first: number;
   kind: "instructions" | "thinking";
   write: () => { text: string; sources?: Sources } | undefined;
+  /** She needs it before anything is asked of her, so it waits for no pause. */
+  isNeeded?: true;
   /** Of the owner's day. Newer instructions do not outdate it. */
   isDay?: true;
   /** Live has read it to her. */
@@ -9909,8 +9911,9 @@ export class OpenAiLiveGateway {
     /** Context pointers must decay with the conversation, not become standing instructions. */
     volatile?: boolean;
     /**
-     * It is what the owner may ask for first, so it goes right behind the instructions that she
-     * needs by then, and again if Live refuses it. `onSent` waits until she has been read all of it.
+     * It is what the owner may ask for first, or a change of it. It goes right behind the
+     * instructions that she needs by then, and again if Live refuses it or the connection drops.
+     * `onSent` waits until she has been read all of it.
      */
     isDay?: boolean;
     /** Takes back facts she was given, so no answer may rest on them while it waits. */
@@ -12554,7 +12557,7 @@ export class OpenAiLiveGateway {
     // The first part says where she stands now, so that one does not wait for them.
     if (part.place !== part.first) {
       if (this.isOwnerSaying(call) && !call.open.user?.isHandedOver) return false;
-      const isDue = part.isRefused || part.isDay || call.partsDue.left > 0;
+      const isDue = part.isRefused || part.isNeeded || part.isDay || call.partsDue.left > 0;
       if (!isDue && this.partsPauseFor(call) > 0) return false;
     }
     // What was refused goes again first, and by itself.
@@ -13503,13 +13506,18 @@ export class OpenAiLiveGateway {
       );
     }
     parts.push(...rest.map(instructions));
-    if (!call.pendingInstructions.length) {
+    // What she is held to does not wait behind instructions from before.
+    const isHeld = options?.heldTo !== undefined;
+    if (isHeld || !call.pendingInstructions.length) {
       const heldTo = options?.heldTo ?? content;
       const end = content.indexOf(heldTo) + heldTo.length;
       let length = 0;
       const last = chunks.findIndex((chunk) => (length += chunk.length) >= end);
       const needed = last + 1 + Number(!!options?.withOpenWork && this.isAnythingOpen(call));
       call.neededUpTo = first + last + Number(!!options?.withOpenWork && last > 0);
+      if (isHeld)
+        for (const waiting of [...call.pendingInstructions, ...parts])
+          if (waiting.place <= call.neededUpTo) waiting.isNeeded = true;
       const left = Math.min(Math.max(needed, PARTS_A_TURN), PARTS_IN_A_PAUSE);
       const now = Date.now();
       call.partsDue = { left, firstAt: now, lastAt: now };

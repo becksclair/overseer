@@ -15578,8 +15578,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           sources: withdraws ? [] : isNews ? sources : asCarried(sources),
           restsOn: withdraws ? NOTHING : () => ({ pieces: piecesOf(sessionId, source, items) }),
           volatile: !withdraws,
-          // The calendar is among the first things that the owner of a phone line asks about.
-          isDay: isLine && !isNews && !withdraws,
+          // The calendar is among the first things that the owner of a phone line asks about, and
+          // the first one that could be read may come after word that there was none.
+          isDay: isLine && !withdraws,
           withdraws,
           isCurrent: () => {
             const active = openAiConnections.get(sessionId);
@@ -16072,7 +16073,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     }
     sendPointerIndex(call, true);
     const line =
-      compacted?.providerSessionId === call.providerSessionId && unlockedLine(call.voiceSessionId)
+      compacted?.state === "ready" &&
+      compacted.providerSessionId === call.providerSessionId &&
+      unlockedLine(call.voiceSessionId) &&
+      ownsSessionSince(ledger.database, call.voiceSessionId, compacted.ownerEventId)
         ? compacted
         : undefined;
     const connection = line ?? pointerConnection(call);

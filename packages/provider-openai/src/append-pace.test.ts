@@ -389,14 +389,14 @@ test.each([
   { what: "a few rules", heldTo: "Rule 3:", open: [], goes: A_TURN },
   { what: "many rules", heldTo: "Rule 130:", open: [], goes: 4 },
   { what: "many rules beside open work", heldTo: "Rule 90:", open: [OPEN], goes: 3 },
-  { what: "more rules than she can be read", heldTo: "Rule 299:", open: [], goes: IN_A_PAUSE },
+  { what: "as many rules as there can be", heldTo: "Rule 299:", open: [], goes: 8 },
 ])("$what: $goes parts of her instructions go before they ask for anything", async (at) => {
   const c = await call({ openWork: () => at.open });
   const options = { sources: [], withOpenWork: true, heldTo: at.heldTo };
   c.gateway.updateSessionInstructions("session", PERSONA, options);
   await Bun.sleep(ANSWER_MS);
   expect(ruleCount(c)).toBe(at.goes);
-  expect(textOf(c.taken)).toContain(at.goes < IN_A_PAUSE ? at.heldTo : "Rule 130:");
+  expect(textOf(c.taken)).toContain(at.heldTo);
   c.says("Hey, remind me of the ferry.");
   c.handsOver("ferry");
   await allIn(c);
@@ -759,6 +759,43 @@ test("a day that is late still comes ahead of the rest of who she is", async () 
   await Bun.sleep(READ_MS + 100);
   expect(got(c, DAY)).toBe(1);
   expect(ruleCount(c)).toBe(A_TURN);
+});
+
+test.each([[], [OPEN]])(
+  "rules of any length go without a pause, and their day right behind them",
+  async (...work) => {
+    const c = await call({ ...ownersLine, openWork: () => work });
+    c.gateway.updateSessionInstructions("session", PERSONA, {
+      sources: [],
+      withOpenWork: true,
+      heldTo: PERSONA.slice(0, PERSONA.lastIndexOf("Rule ")),
+    });
+    const startedAt = Date.now();
+    tellDay(c);
+    await until(() => got(c, DAY), "their day");
+    const before = c.sent.slice(0, sentDay(c)).filter(isRule);
+    expect(before.length).toBeGreaterThan(IN_A_PAUSE);
+    expect(textOf(before)).toBe(PERSONA);
+    // Nothing but the reading of it takes time.
+    expect(c.sent[sentDay(c)]!.atMs - startedAt).toBeLessThanOrEqual(sentDay(c) * READ_MS);
+  },
+);
+
+test("a line that opens while word of a failed attempt still waits begins with that, the rules and their day", async () => {
+  const c = await call(ownersLine);
+  c.disconnects(2_000);
+  c.gateway.updateSessionInstructions("session", STAY_LOCKED);
+  c.gateway.updateSessionInstructions("session", PERSONA, { sources: [], heldTo: "Rule 90:" });
+  tellDay(c);
+  await until(() => got(c, DAY), "their day");
+  const before = c.sent.slice(0, sentDay(c));
+  expect(before[0]!.content).toBe(STAY_LOCKED);
+  expect(textOf(before)).toContain("Rule 90:");
+  // Nothing but the reading of it takes time.
+  const tookMs = c.sent[sentDay(c)]!.atMs - before[0]!.atMs;
+  expect(tookMs).toBeLessThanOrEqual(before.length * READ_MS);
+  await allIn(c);
+  expect(textOf(c.taken)).toBe(STAY_LOCKED + PERSONA);
 });
 
 test("a day that Live refuses comes again, and counts only once she has been read it", async () => {
