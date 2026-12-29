@@ -135,6 +135,7 @@ export {
   computerUseStateSchema,
   desktopSpeechSchema,
 } from "./computer-use.ts";
+export { OWNER_SPEECH_INTERVAL_MS, ownerSpeechSchema, type OwnerSpeech } from "./owner-speech.ts";
 export type { ComputerUseControl, ComputerUseState, DesktopSpeech } from "./computer-use.ts";
 
 export {
@@ -154,7 +155,6 @@ export type {
   ActionApprovalControlMessage,
   ApprovalFileRequest,
   ApprovalFileResponse,
-  CodingApproval,
   OutgoingChat,
   OutgoingEmail,
   OutgoingMessage,
@@ -3095,6 +3095,7 @@ export const owningClientSessionSchema = z
     openaiDataChannelId: z.literal(OPENAI_WEBRTC_DATA_CHANNEL_ID).optional(),
     callCalendar: z.literal(1).optional(),
     callCalendarAnswers: z.literal(1).optional(),
+    ownerSpeech: z.literal(1).optional(),
   })
   .strict();
 

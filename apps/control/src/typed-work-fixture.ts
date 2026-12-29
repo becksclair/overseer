@@ -571,6 +571,7 @@ export function codingLane(
   jobs: string[],
   read = async (): Promise<CodingWorkerState> => ({ status: "idle", running: false }),
   onEnded?: (sessionId: string) => void,
+  answer?: (answers: Record<string, string>) => void,
 ) {
   const lane = createCodingWorkerLane({
     ledger,
@@ -587,6 +588,11 @@ export function codingLane(
       async send(_thread, text, _id, commit) {
         commit?.();
         jobs.push(text.replace(codingTask(""), ""));
+      },
+      async answer(_thread, _request, answers, current) {
+        if (!current() || !answer) return false;
+        answer(answers);
+        return true;
       },
       async interrupt(_thread, _id, only) {
         only?.commit();

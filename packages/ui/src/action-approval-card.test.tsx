@@ -1,16 +1,9 @@
-import type {
-  ActionApproval,
-  CodingApproval,
-  OutgoingChat,
-  OutgoingEmail,
-} from "@overseer/protocol";
+import type { ActionApproval, OutgoingChat, OutgoingEmail } from "@overseer/protocol";
 import { afterAll, beforeAll, expect, setSystemTime, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ActionApprovalCard } from "./action-approval-card.tsx";
 
 const NOW = 1_900_000_000_000;
-const APPROVAL_ID = "daemon:coding:00000000-0000-4000-8000-000000000001";
-const JOB_ID = "00000000-0000-4000-8000-000000000002";
 const RULE_ID = "00000000-0000-4000-8000-000000000003";
 
 const watchPending: Extract<ActionApproval, { state: "pending"; tool: "remove_watch_rule" }> = {
@@ -22,43 +15,6 @@ const watchPending: Extract<ActionApproval, { state: "pending"; tool: "remove_wa
   ruleName: "Synthetic alert",
   reason: "Stop this rule from matching future events.",
   expiresAt: NOW + 60_000,
-};
-
-const baseCoding = {
-  state: "pending" as const,
-  taskId: "task-coding",
-  approvalId: APPROVAL_ID,
-  expiresAt: NOW + 60_000,
-  reason: "Untrusted web output preceded this coding request.",
-  target: {
-    projectId: "overseer",
-    instanceId: "codex",
-    model: "gpt-6.3-astra",
-    reasoningEffort: "high",
-  },
-};
-
-const delegateApproval: CodingApproval = {
-  ...baseCoding,
-  tool: "delegate_coding",
-  args: { task: "  Run  unit tests\n  and report failures  " },
-};
-
-const steerApproval: CodingApproval = {
-  ...baseCoding,
-  target: {
-    projectId: "overseer",
-    instanceId: "codex",
-    model: "gpt-6.3-astra",
-  },
-  tool: "coding_steer",
-  args: { jobId: JOB_ID, message: "Focus on packages/protocol  first." },
-};
-
-const cancelApproval: CodingApproval = {
-  ...baseCoding,
-  tool: "coding_cancel",
-  args: { jobId: JOB_ID },
 };
 
 // The card reads the clock to tell whether it has expired, so the clock is the one the cards are for.
@@ -98,82 +54,8 @@ test("preserves existing watch approval pending and resolved rendering", () => {
   }
 });
 
-test("renders delegate_coding with exact instruction, target, effort, reason, scope, and buttons", () => {
-  const html = render(delegateApproval);
-  expect(html).toContain('aria-label="Start coding job"');
-  expect(html).toContain("<h2>Start coding job</h2>");
-  expect(html).toContain("<code>delegate_coding</code>");
-  expect(html).toContain("<code>overseer</code>");
-  expect(html).toContain("<code>gpt-6.3-astra</code>");
-  expect(html).toContain("(codex)");
-  expect(html).toContain("<dt>Effort</dt><dd><code>high</code></dd>");
-  expect(html).toContain("Untrusted web output preceded this coding request.");
-  expect(html).toContain(
-    'aria-label="Instruction" tabindex="0">  Run  unit tests\n  and report failures  </pre>',
-  );
-  expect(html).toContain("full access");
-  expect(html).toContain("shell");
-  expect(html).toContain("configured connectors");
-  expect(html).not.toContain(">Expand</button>");
-  expect(html).toContain(">Deny</button>");
-  expect(html).toContain(">Allow once</button>");
-
-  const escapedHtml = render({
-    ...delegateApproval,
-    args: { task: 'Check <tag> & "quotes" verbatim' },
-  });
-  expect(escapedHtml).toContain("Check &lt;tag&gt; &amp; &quot;quotes&quot; verbatim");
-  expect(escapedHtml).not.toContain("<tag>");
-});
-
-test("renders coding_steer with verbatim job ID and message, omitting absent reasoning effort", () => {
-  const html = render(steerApproval);
-  expect(html).toContain('aria-label="Send coding follow-up"');
-  expect(html).toContain("<h2>Send coding follow-up</h2>");
-  expect(html).toContain("<code>coding_steer</code>");
-  expect(html).toContain(`<dt>Job ID</dt><dd><code>${JOB_ID}</code></dd>`);
-  expect(html).not.toContain("<dt>Effort</dt>");
-  expect(html).toContain("Focus on packages/protocol  first.");
-  expect(html).toContain("full-access");
-  expect(html).toContain("shell");
-  expect(html).toContain("configured connectors");
-  expect(html).toContain(">Deny</button>");
-  expect(html).toContain(">Allow once</button>");
-});
-
-test("renders coding_cancel with verbatim job ID, target, scope, and no payload block", () => {
-  const html = render(cancelApproval);
-  expect(html).toContain('aria-label="Cancel coding job"');
-  expect(html).toContain("<h2>Cancel coding job</h2>");
-  expect(html).toContain("<code>coding_cancel</code>");
-  expect(html).toContain(`<dt>Job ID</dt><dd><code>${JOB_ID}</code></dd>`);
-  expect(html).toContain("<dt>Effort</dt><dd><code>high</code></dd>");
-  expect(html).not.toContain("action-approval-card__payload");
-  expect(html).toContain("full-access");
-  expect(html).toContain("shell");
-  expect(html).toContain("configured connectors");
-  expect(html).toContain(">Deny</button>");
-  expect(html).toContain(">Allow once</button>");
-});
-
-test("displays an 8000-char instruction verbatim and offers expansion", () => {
-  const longTask = `${"line 1  keep spacing\n".repeat(390)}tail`.slice(0, 8_000);
-  expect(longTask.length).toBe(8_000);
-  const longApproval: CodingApproval = {
-    ...baseCoding,
-    tool: "delegate_coding",
-    args: { task: longTask },
-  };
-
-  const collapsedHtml = render(longApproval);
-  expect(collapsedHtml).toContain(longTask);
-  expect(collapsedHtml).toContain('aria-expanded="false"');
-  expect(collapsedHtml).toContain(">Expand</button>");
-  expect(collapsedHtml).not.toContain("action-approval-card__payload--expanded");
-});
-
 test("never offers a decision on an expired card", () => {
-  const html = render({ ...delegateApproval, expiresAt: 1 });
+  const html = render({ ...watchPending, expiresAt: 1 });
   expect(html).toContain("Approval expired.");
   expect(html).not.toContain(">Allow once</button>");
   expect(html).not.toContain(">Deny</button>");

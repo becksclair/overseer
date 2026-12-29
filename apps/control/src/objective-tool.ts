@@ -1,3 +1,4 @@
+import { goalCodingJobs } from "./coding-starts.ts";
 import { goalCalendar, occasion, removeAppointment } from "./objective-calendar.ts";
 import type {
   LateBackground,
@@ -311,6 +312,12 @@ export class ObjectiveTool {
       } else if (result.reason === "unseen") this.#seenOpen = result.open.map(({ id }) => id);
       if (result.ok) {
         const stopping = request.action === "pause" || request.action === "end";
+        const coding =
+          stopping && (result.objective.state === "stopped" || result.objective.isPaused)
+            ? goalCodingJobs(this.ledger.database, result.objective.id).filter(
+                (job) => job.job === "open" || job.job === "cancelling",
+              )
+            : [];
         const pendingOrders = this.ledger.objectives.purchases.pending(result.objective.id);
         const pendingReservations = this.ledger.objectives.bookings.pendingPages(
           result.objective.id,
@@ -318,6 +325,11 @@ export class ObjectiveTool {
         return {
           ...result,
           objective: previewLookups(result.objective),
+          ...(coding.length && {
+            coding,
+            codingNotice:
+              "Tell the owner that stopping the goal also requests a stop for its running coding jobs. Check status before claiming a stop was confirmed.",
+          }),
           ...(!result.objective.isUnconfirmed &&
             pendingReservations.length && {
               pendingReservations,

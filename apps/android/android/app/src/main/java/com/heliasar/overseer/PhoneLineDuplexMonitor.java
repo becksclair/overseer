@@ -166,6 +166,7 @@ final class PhoneLineDuplexMonitor {
 
     // Speech activity envelope timestamps for turn & barge-in latency (zero audio stored).
     private boolean callerSpeaking;
+    private long lastSpeechReportMs = -OwnerSpeech.INTERVAL_MS;
     private long callerLastSpeechAtMs = -1L;
     private long callerSpeechEndedAtMs = -1L;
     private boolean assistantSpeaking;
@@ -295,14 +296,15 @@ final class PhoneLineDuplexMonitor {
     }
 
     /** Records an observed RX frame (caller downlink -> model) using scalar RMS only. */
-    void onRxFrame(int bytesRead, double rms, long nowMs) {
-        if (bytesRead <= 0) return;
+    OwnerSpeech onRxFrame(int bytesRead, double rms, long nowMs) {
+        if (bytesRead <= 0) return null;
         synchronized (lock) {
-            if (closed || !monitoringActive) return;
+            if (closed || !monitoringActive) return null;
             rxFramesObserved++;
             lastRxFrameAtMs = nowMs;
             consecutiveRxErrors = 0;
 
+            boolean wasSpeaking = callerSpeaking;
             if (rms >= config.speechRmsThreshold()) {
                 callerLastSpeechAtMs = nowMs;
                 if (!callerSpeaking) {
@@ -318,6 +320,12 @@ final class PhoneLineDuplexMonitor {
                 callerSpeaking = false;
                 callerSpeechEndedAtMs = callerLastSpeechAtMs;
             }
+            if (wasSpeaking == callerSpeaking && nowMs - lastSpeechReportMs < OwnerSpeech.INTERVAL_MS) return null;
+            lastSpeechReportMs = nowMs;
+            if (wasSpeaking == callerSpeaking) return OwnerSpeech.snapshot(callerSpeaking, nowMs);
+            // The downlink is 48 kHz mono PCM16.
+            return callerSpeaking ? new OwnerSpeech("start", nowMs - bytesRead / 96, nowMs)
+                : new OwnerSpeech("end", callerLastSpeechAtMs, nowMs);
         }
     }
 

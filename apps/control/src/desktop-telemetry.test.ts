@@ -133,7 +133,6 @@ test("routing evidence keeps only fixed decisions and hold transitions on the pr
     "ordinary",
     "read",
     "action",
-    "instant",
     "stop",
   ])
     expect(projectDesktopEvent({ kind: "route", operation }, true)).toEqual({

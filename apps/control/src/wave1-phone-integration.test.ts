@@ -27,7 +27,7 @@ import {
   obsidianReadNoteToolName,
 } from "./obsidian-read.ts";
 import { PROCEDURE_DISCOVERY_PROMPT } from "./learning/discovery.ts";
-import { TWO_TIER_ROUTING_GUIDANCE } from "./node-repl-worker.ts";
+import { NODE_REPL_GUIDANCE } from "./node-repl-worker.ts";
 import {
   BRAIN_PROJECT_ID,
   brainForegroundPrompt,
@@ -193,7 +193,7 @@ async function expectOnlyHangUpAllowed(
     "objectives",
     "onepassword_list_items",
     "spawn_agent",
-    "node_repl",
+    "js",
     "obsidian_read_note",
   ]) {
     expect(toolNames(lockedTools)).not.toContain(blocked);
@@ -552,7 +552,7 @@ async function createWave1Fixture(options: Wave1FixtureOptions = {}) {
     nodeRepl: inBothLanes({
       available: true,
       bind: () => ({
-        tools: [toolDefinition("node_repl")],
+        tools: [toolDefinition("js")],
         async invoke() {
           counters.nodeReplInvocations += 1;
           return { kind: "result" as const };
@@ -764,6 +764,7 @@ describe("Wave 1 phone end-to-end integration", () => {
         expect(toolNames(tools)).toEqual([
           "end_phone_call",
           "send_dtmf",
+          "js",
           readPersonalReferenceToolName,
           "phone_calendar_list",
           paCalendarCreateEventToolName,
@@ -789,7 +790,6 @@ describe("Wave 1 phone end-to-end integration", () => {
           "sky_cua_observe",
           "location_get_current",
           "gps_location",
-          "node_repl",
           "obsidian_read_note",
           "obsidian_find_notes",
           "whatsapp_send_message",
@@ -1040,6 +1040,7 @@ describe("Wave 1 phone end-to-end integration", () => {
         expect(toolNames(tools)).toEqual([
           "end_phone_call",
           "send_dtmf",
+          "js",
           readPersonalReferenceToolName,
           "phone_calendar_list",
           paCalendarCreateEventToolName,
@@ -1054,6 +1055,9 @@ describe("Wave 1 phone end-to-end integration", () => {
           "list_standing_instructions",
           "portable_owner_read",
         ]);
+        expect(
+          await tools.invoke("js", { code: "6 * 7" }, { toolCallId: "her-session" }),
+        ).toMatchObject({ kind: "result" });
 
         const escalationResult = await tools.invoke(
           "escalate_to_owner",
@@ -2311,7 +2315,7 @@ describe("Wave 1 phone end-to-end integration", () => {
         expect(ownerPrompt).toContain(foregroundRule);
         expect(ownerPrompt).toContain(PROCEDURE_DISCOVERY_PROMPT);
         expect(ownerPrompt).toContain(pluginDiscoveryPrompt(false));
-        expect(ownerPrompt).toContain(TWO_TIER_ROUTING_GUIDANCE);
+        expect(ownerPrompt).toContain(NODE_REPL_GUIDANCE);
 
         const prompt = brainForegroundPrompt(
           snapshotWithDefaultSurname,
@@ -2336,8 +2340,7 @@ describe("Wave 1 phone end-to-end integration", () => {
         expect(prompt).not.toContain(foregroundRule);
         expect(prompt).not.toContain(PROCEDURE_DISCOVERY_PROMPT);
         expect(prompt).not.toContain(pluginDiscoveryPrompt(false));
-        expect(prompt).not.toContain(TWO_TIER_ROUTING_GUIDANCE);
-        expect(prompt).not.toContain("node_repl");
+        expect(prompt).toContain(NODE_REPL_GUIDANCE);
       } finally {
         session.socket.close();
       }

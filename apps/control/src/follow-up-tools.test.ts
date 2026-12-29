@@ -71,8 +71,6 @@ async function conversation() {
   const work = await startTypedWork((ledger) => ({
     codingWorkers: codingLane(ledger, jobs),
     revokeAndroidDevice: (deviceId) => ledger.revokeAndroidDevice(deviceId),
-    // A judge that finds every coding job in the owner's own words.
-    judgeToolIntent: async () => "aligned" as const,
     ownerWeb: () =>
       createPublicWebVerifyBinding({
         ownerResearch: true,
@@ -722,18 +720,12 @@ describe("while the owner has said nothing since the reply", () => {
     });
   });
 
-  test("a first coding job needs a card", async () => {
+  test("a silent follow-up can start a first coding job without a card", async () => {
     const at = await conversation();
     await at.ask(ASKS, [], [codingJob("Do both things")]);
-    const card = await at.screen.sees();
-    expect(card).toMatchObject({ kind: "action", card: { tool: "delegate_coding" } });
-    expect(JSON.stringify(card)).toContain(ownerSilent.en);
-    at.screen.elsewhere(at.screen.approval(card, "deny"));
-    const requests = await at.over();
-    expect(requests.at(-1)!.text).toContain(
-      "said nothing since the last reply, so this needs their approval, and they declined it",
-    );
-    expect(at.jobs).toEqual([]);
+    await at.over();
+    expect(at.jobs).toEqual(["Do both things"]);
+    expect(at.approvals()).toEqual([]);
   });
 
   test.each(["deny", "approve"] as const)(

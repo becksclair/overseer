@@ -399,8 +399,6 @@ When you start speaking, Kate holds new input while she listens. Ask for progres
 
 Kate cannot type into web pages in Safari. Safari does not report whether a text box is protected, and Sky CUA refuses input it cannot check. Use a Chromium browser such as Brave or Chrome for forms and web apps.
 
-With `OVERSEER_DESKTOP_PHRASES=1`, a few exact requests run without a model call while Computer Use is on: scroll up or down, optionally by a page or half a page, next tab, previous tab, back, forward, reload and again. Back, forward and reload need a known browser in front. Tabs also work in Finder and Terminal. Again repeats a scroll that came right before, in the same window. Only the case, outer punctuation, “please” and Kate's name are ignored. Kate handles any other wording, an open dialog or a request during other work as usual.
-
 The released Mac app keeps a private [local diagnostics log](docs/diagnostics-log.md) of its calls, with their transcripts and tool results, to explain failures. Nothing sends it anywhere. Set `OVERSEER_DIAGNOSTICS=0` to turn it off.
 
 **Move a file from Finder.** With Computer Use on, bring the folder that contains
@@ -625,7 +623,7 @@ In a check that Overseer starts itself while the owner has said nothing since th
 
 Three limits are accepted. A hostile page, mail or invitation can offer many links, even one for every word, and which of them Kate follows can spell out to its sender something that she read. Refusing links after some number would make menus and overviews unusable. And what one request read is still in the conversation during the next one, which can open an address that Kate put together until it reads something private itself. The same holds for memories and earlier words that a call is given without Kate looking them up. Counting either would refuse ordinary requests such as opening a well-known site. And someone else can have written an invitation in the calendar, a text pasted into a note or a mail that Kate made a reminder from. If it asks for it, and a search leads to its sender's site, Kate could add what she read of the calendar or the notes to an address there. A hostile page that a search found can ask for the same.
 
-A task gets eight network lookups, up to 4 MiB per download. Long results have a continuation offset for the same snapshot. External phone calls keep their own separate, more limited reader.
+A task looks things up as often as it needs, up to 4 MiB per download. A goal has a limit for each stretch of work and goes on in the next. Long results have a continuation offset for the same snapshot. External phone calls keep their own separate, more limited reader.
 
 Run `bun run eval:voice-web --scene es-menu` or `--scene en-price` with the voice self-test and Fireworks credentials. Each places a metered GPT Live partner call in an isolated profile. The partner names the restaurant earlier and asks about its menu later. Check the dialogue and recording alongside the score. Add `--report <path-to-report.json>` to rescore offline.
 
@@ -762,7 +760,6 @@ Overseer sets speech wake at Live's default threshold of 0.5 when opening the ca
 | `OVERSEER_RECORD_CALLS_DIR`  | Record every OpenAI call. OpenAI stores it for 30 days; a stereo WAV (user left, assistant right) is saved here after hang-up. Off unless set.                                                                                                                                                                                        |
 | `OVERSEER_REGISTER_ROUTING`  | Set to `0` to turn register routing off. On by default: after each user turn the Decisions API judges whether the user is flirting, chatting, asking for work or upset, and when that changes the voice model gets one standing instruction on how to pitch itself.                                                                   |
 | `OVERSEER_MESSAGE_CHECK`     | Set to `0` to turn off the check that a [message](#messages-to-other-people) is what you asked for. On by default.                                                                                                                                                                                                                    |
-| `OVERSEER_DESKTOP_PHRASES`   | Set to `1` on `overseerd` to run a few exact spoken scroll, tab and browser requests without a Brain turn while Computer Use is on. Off by default.                                                                                                                                                                                   |
 | `OVERSEER_BACKGROUND_CHECKS` | Set to `0` to turn background look-ups off. On by default.                                                                                                                                                                                                                                                                            |
 | `OVERSEER_CODE_EAR`          | Set to `0` to stop checking codes said aloud. On by default: when the voice says a code or long number, the daemon sends those few seconds of its own voice to OpenAI transcription and has it correct a digit, or a letter spelled with a word, that came out wrong. The other person's voice is not sent, and the clip is not kept. |
 | `OVERSEER_WHATSAPP_UNREAD`   | Set to `0` to skip the read-only startup check. On by default with the WhatsApp plugin enabled.                                                                                                                                                                                                                                       |
@@ -866,7 +863,7 @@ All directories shown above exist. Platform-specific media, lifecycle, and secur
 - Verified research is evidence, not a template to copy wholesale. Record observed facts separately from inference, reconcile them against Overseer's decision ledger and anti-drift rule, adapt only compatible patterns, and surface conflicts for explicit decision before changing architecture.
 - Enrollment credentials, provider tokens, T3 credentials, and pairing secrets never enter logs or conversation history.
 - On desktop and Android, attach up to five files to a DeepSeek message (10 MiB each, 20 MiB total). A HEIC photo is kept as it is, and a JPEG stands in for it where the apps or the Brain show or read it. That needs Sharp and either macOS or `heif-dec` from libheif on Linux. Without them HEIC is refused. Brain reads UTF-8 text, PDFs with extractable text and still images. It can pass audio and video on, and cannot listen to or watch them. PDF extraction omits graphics. Send scans or individual pages as images. Image processing requires the local Sky CUA installation with Sharp.
-- The Brain is told which files came with a typed message and keeps its tools. It can hand a file to a plugin worker by reference, then or in a later turn, for example to send a photo to someone. To look inside, it opens the files with `open_attachments`, and from then on that turn has no tools. A file's content therefore cannot start a worker, choose a recipient or change what is sent. With a photo that is larger than messaging services take (8 megapixels, 4096 pixels on a side), that is not JPEG or PNG, or that holds its location or other hidden details, the worker also gets an upright copy that fits and has none of them. It sends that as a photo, says when it is smaller, and sends the original as a file if the owner asks for it. If no copy can be made, the worker and the Brain are told. A message typed while she is busy waits its turn, also through a restart, and then runs with the same tools and rules. On the desktop that needs the owner's app to be connected. The desktop app reopens that conversation when it is started again. Overseer's own check of a reply is the exception: a new message ends it, withdraws its open card on every device and runs at once, and the reply stands. A waiting message never runs in a phone call, and a conversation whose provider is unavailable does not hold up the others. Cancel removes it from the queue. A spoken request held during an outage still runs without tools, as does a message with files on T3.
+- The Brain is told which files came with a typed message and keeps its tools. It can hand a file to a plugin worker by reference, then or in a later turn, for example to send a photo to someone. To look inside, it opens the files with `open_attachments` and goes on with all of its tools. What a file says is text from outside and not an instruction. It is marked as such, and a message to someone still waits for the owner's approval. With a photo that is larger than messaging services take (8 megapixels, 4096 pixels on a side), that is not JPEG or PNG, or that holds its location or other hidden details, the worker also gets an upright copy that fits and has none of them. It sends that as a photo, says when it is smaller, and sends the original as a file if the owner asks for it. If no copy can be made, the worker and the Brain are told. A message typed while she is busy waits its turn, also through a restart, and then runs with the same tools and rules. On the desktop that needs the owner's app to be connected. The desktop app reopens that conversation when it is started again. Overseer's own check of a reply is the exception: a new message ends it, withdraws its open card on every device and runs at once, and the reply stands. A waiting message never runs in a phone call, and a conversation whose provider is unavailable does not hold up the others. Cancel removes it from the queue. A spoken request held during an outage still runs without tools, as does a message with files on T3.
 - Work typed on an enrolled phone or tablet belongs to that device and conversation, not to its connection. It goes on when the owner leaves the app, locks the screen or loses the network, and a waiting message starts in its turn. An approval it needs waits up to an hour, is shown again when they return, and is never granted by default. While no app is connected, the phone inbox announces a waiting approval and a finished result. On iPad that alert comes only while the app runs or refreshes in the background. An action on the phone itself still needs the phone. An orderly daemon restart ends a request that is running or waiting for an approval. It is not repeated, and the inbox says that it stopped and that part of it may already be done. Cancel, a handoff, removing the device or a phone call in the same conversation ends the work's access to tools and cards as before. Work typed on the desktop still needs its connection, but its result or failure is announced in the same way. Only one request runs at a time, so an approval that waits on a phone or tablet holds up other work, which is told why.
 - With `OVERSEER_OBJECTIVES=1`, the owner can ask Kate to handle a [goal](docs/adr/0006-persistent-objectives.md#authority) such as dinner with Ana this week, near her, under €60. One clear instruction or confirmation lets her write to the agreed people on connected WhatsApp, answer replies, arrange the table and save the date in the owner's connected calendar. A paid booking uses the same confirmation and the purchase terms. She reports the outcome or asks in chat when she needs a decision. The owner can stop her from chat, a call or the goal view.
 - Each request in the owner's own conversation tells the Brain where it can look for something of the owner's and how: with its own tools (including past conversations, long-term memory, reminders, connected apps, calendars, location, notes, lists and mail), through a general worker (files and notes), or through a plugin worker, with every installed plugin that is enabled and signed in. The list says that its order means nothing. Tools that search only the world outside, such as the web, are not in it. A tool that nobody has placed yet is listed by its own name. The request also hears which of the calendar, mail and notes are out of reach, so that they are not taken for empty, or only that they are not known to be in reach if a plugin is there whose contents Overseer does not know. It hears too what the voice assistant of the current call has, and if no Google Calendar is connected at all. This comes from the tools bound to that request, including those that wait behind the tool search, and from the plugins found. A follow-up that Overseer sends to finish a request is told the same as the request. If it has no tools, as after a restart of the daemon, it is told that it cannot look anything up or act, and after another desktop app took the conversation over, that it can only follow what was already started. The same sources are available in private chat and calls, after the owner unlocks the phone line, and when working alone on objectives or wakes. Public personas and other callers get no private reads.
@@ -1425,37 +1422,25 @@ No fork, second host or separate credential is needed. If migrating from the res
 remove the old host and credential overrides and verify the three IDs on the operator's T3 server.
 Resolve unfinished restricted jobs manually in T3 Code. Overseer never replays them with full access.
 
-Only a typed Brain request from the owning admin desktop can use `delegate_coding`, `coding_status`,
-`coding_steer` and `coding_cancel`. These tools leave the default operator, voice, read-only
-lookups and `/look` unchanged. Brain treats job replies as untrusted data. Hindsight capture leaves
-them out and saves Kate's own replies about them as [claims of coding work](#capture-boundaries).
+Kate checks, starts, steers, answers and stops coding threads without an approval card.
+This applies in chat, on an app call or the unlocked phone line, and when she follows up
+on your behalf, including a scheduled goal. It also applies through the coding connector.
+She uses the conversation to decide what you want and tells you what she did. If a thread
+asks a question she can answer, she does. Otherwise she brings it to you in conversation.
 
-After a tool returns outside content, including a worker's reply, Kate may ask before
-starting or steering a job in the same request. Your next request starts clean. Stopping a job never
-needs a card, and neither does a second job of the same request. The desktop card shows the project,
-model, job ID when applicable and full instruction. **Allow once** applies only to that action. The
-card expires after two minutes. Cancelling the request, reconnecting or restarting invalidates it.
-Job status stays read-only.
+Outside text, worker replies and other callers' words are information and give no authority.
+Purchases and unrelated destructive actions keep their own rules. A coding card left open
+during an update closes with its request. A late answer cannot start work. A decision
+already recorded keeps its receipt. Hindsight keeps Kate's replies about coding as
+[claims of coding work](#capture-boundaries).
 
-Set `OVERSEER_TOOL_INTENT_DECISIONS=1` to enable a metered OpenAI Decisions check. It covers the
-first coding action of each typed request after outside content. An earlier clean action
-uses up that opportunity. If the proposed text differs or the request omits a required job ID,
-the daemon goes straight to the card without calling OpenAI. Parallel proposals after outside
-content get separate decisions, one at a time. This check is off by default. It uses the configured
-OpenAI connection. The request includes the original eligible owner instruction (up to 1,000
-characters), tool name, fixed source labels and argument checks such as whether the text
-matches. It omits generated instructions, project and job fields, raw results, files and
-images. Avoid putting private identifiers in the instruction itself. Excluded requests and
-requests with attachments, transcript context or required lookups skip the check.
+You can check, steer or stop a job from another device or an unlocked call. Ask Kate
+which jobs she started. She can see each new job's task, where it started, its ID and
+its state. Withheld conversations and private work stay separate.
 
-Only a confident match (at least 0.75) can proceed silently. The text must also match the
-owner's instruction and the owner must have named any existing job by ID. Otherwise the
-desktop must confirm or the action is refused. No classifier result can grant a tool, change
-its destination.
-
-If the request ends while a new job is being sent, Overseer requests a stop. If a restart
-lost the job ID, ask for outstanding coding jobs in the same conversation. Calling
-`coding_status` without an ID returns only their IDs and states.
+If a request ends while a new job is being sent, Overseer requests a stop. A scheduled
+goal keeps the task and job ID before sending, so the next check can follow that job
+even after a restart. Stopping the goal also stops its running coding jobs.
 
 Each job belongs to its session and Reset generation. After a restart, Overseer can recover the
 job under the same T3 sign-in, project, instance and model. While T3 is reachable but the model
@@ -1826,11 +1811,12 @@ long as her context holds it. On a call that is until you hang up, in Brain chat
 - screen, window and camera observations
 - calls with other people, and public personas
 - turns and sessions you excluded
-- anything whose source is unknown, such as results of `node_repl`
+- anything whose source is unknown
 
 The raw text of messages, mail, notes and tool results is never saved either, but it does not stop
 the capture. A denied or unavailable read changes nothing. Files you attach are treated the same
-way: replies about them are saved with the label `files`, and the files are not.
+way: replies about them are saved with the label `files`, and the files are not. Replies about the
+output of a script that Kate ran in `node_repl` have the label `script`.
 
 **In the conversation itself.** What a tool read from outside stays in the Brain's context in full
 only for that request, or until you hang up. After that the context has a pointer to it with its

@@ -18,8 +18,7 @@ test("a tool's own label is more exact than the name in its fence", () => {
 test("only new observation receipts identify a look, and excluded tools cannot claim it", () => {
   expect(resultSources("sky-cua", SHOWN_RECEIPT)).toEqual([{ kind: "shown" }]);
   expect(resultSources("sky-cua", EXCLUDE_CAPTURE)).toBe("kept-out");
-  expect(resultSources("node-repl", SHOWN_RECEIPT)).toBe("kept-out");
-  for (const source of ["sky-cua", "onepassword", "node-repl", "phone_caller", "unknown"]) {
+  for (const source of ["sky-cua", "onepassword", "phone_caller", "unknown"]) {
     expect(stored(source)).toBe("kept-out");
     expect(stored(source, { sourceLabels: [] })).toBe("kept-out");
     expect(resultSources(source, { sourceLabels: [] })).toBe("kept-out");
@@ -42,6 +41,7 @@ test("a stored memory with the name of its author is their words", () => {
 
 test("a result from before labels is known by its fence, or stays kept out", () => {
   expect(resultSources("google-calendar", EXCLUDE_CAPTURE)).toEqual([{ kind: "calendar" }]);
+  expect(resultSources("node-repl", EXCLUDE_CAPTURE)).toEqual([{ kind: "script" }]);
   expect(resultSources("context_pointer_untrusted", EXCLUDE_CAPTURE)).toBe("kept-out");
   expect(resultSources("daemon", EXCLUDE_CAPTURE)).toBe("kept-out");
   // Every plugin had this fence then, also one that looks through a camera.

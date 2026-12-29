@@ -1,9 +1,4 @@
-import {
-  type CodingApproval,
-  type OutgoingMessage,
-  ownCardTitle,
-  type VoiceLocale,
-} from "@overseer/protocol";
+import { type OutgoingMessage, ownCardTitle, type VoiceLocale } from "@overseer/protocol";
 import { personaLanguage } from "@overseer/personas";
 import type { Ledger } from "./ledger.ts";
 import type { PluginPermissionTier } from "./plugin-state-store.ts";
@@ -52,21 +47,6 @@ export const messageWaits = (to: string): Words =>
         en: "A message is ready to be sent.",
         "es-ES": "Hay un mensaje listo para enviar.",
       };
-
-export const CODING_WAITS: Record<CodingApproval["tool"], Words> = {
-  delegate_coding: {
-    en: "A coding job is ready to start.",
-    "es-ES": "Hay un trabajo de programación listo para empezar.",
-  },
-  coding_steer: {
-    en: "A message to a coding job is ready to be sent.",
-    "es-ES": "Hay un mensaje para un trabajo de programación listo para enviar.",
-  },
-  coding_cancel: {
-    en: "A coding job is about to be cancelled.",
-    "es-ES": "Se va a cancelar un trabajo de programación.",
-  },
-};
 
 export const reminderWaits = (title: string): Words => ({
   en: `A reminder needs your approval: ${title}`,
@@ -583,9 +563,3 @@ export const missingDetail = (name: string) =>
     `${quotedLabel(name)} is missing, so please check that you want it like this.`,
     `Falta ${quotedLabel(name)}, así que comprueba que lo quieres así.`,
   );
-
-export const readOutside = reason(
-  "Kate saw outside content. Confirm this exact action before it goes to T3.",
-  DOUBTS.readOthers.en,
-  DOUBTS.readOthers["es-ES"],
-);

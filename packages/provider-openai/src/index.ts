@@ -17,6 +17,7 @@ export {
   type UsageObserver,
   type UsageOwner,
 } from "./request-usage.ts";
+import { OwnerSpeechLog } from "./owner-speech.ts";
 import type { UsageObserver } from "./request-usage.ts";
 import {
   alternatives,
@@ -43,6 +44,7 @@ import {
   resolveVoiceLocale,
   type OPENAI_WEBRTC_DATA_CHANNEL_ID,
   type ContextSnapshot,
+  type OwnerSpeech,
   type OpenAiSpeechEagerness,
   type Sources,
   type VoiceLocale,
@@ -116,8 +118,6 @@ import {
   type ReconnectUpdate,
 } from "./prompts/index.ts";
 import { splitText } from "./prompts/en.ts";
-import type { DesktopPhrase } from "./desktop-phrases.ts";
-export type { DesktopPhrase } from "./desktop-phrases.ts";
 import { OpenAiLiveForkClient, LiveForkError } from "./live-fork.ts";
 import {
   LiveCreditsExhausted,
@@ -563,7 +563,6 @@ type DesktopMode = "read" | "on";
 export type DesktopRouteReason =
   | "read"
   | "action"
-  | "instant"
   | "conversation"
   | "status"
   | "stop"
@@ -601,8 +600,6 @@ export type VisualQuestion = {
   desktopReferences?: readonly string[];
   /** Previous host receipt for an explicit correction. No file identity or authority. */
   desktopPriorChange?: { moves: number; renames: number };
-  /** The whole request, when the host agreed to run it without the Brain. */
-  phrase?: DesktopPhrase;
   /** Desktop actions only. Called synchronously before each step starts, even if it then fails. */
   onDesktopStep?: (step: DesktopStep) => void;
   /** Desktop actions only. Called when a step has shown where it is working. Never proof of a result. */
@@ -751,8 +748,6 @@ export type LiveGatewayOptions = {
    * question. They can quote the caller, so keep them only as evidence of a synthetic call.
    */
   onDesktopStatus?: (status: { kind: "context" | "reply"; content: string }) => void;
-  /** Whether the host can run this phrase itself now. Left out, every request is judged. */
-  allowDesktopPhrase?: (request: SessionIds & { phrase: DesktopPhrase }) => boolean;
   /** Per-session check for whether voice-triggered screen capture is available on this call. */
   canInspectScreen?: (voiceSessionId: string) => boolean;
   /** Whether the user's camera is on, so a visual question is about what it shows. */
@@ -1009,7 +1004,8 @@ type DialogueTurn = {
   lookupMode?: VisualQuestion["lookupMode"];
   /** Today's plans, which the call holds, settle it. */
   knownPlans?: boolean;
-  desktopPhrase?: DesktopPhrase;
+  /** What she had of the owner's briefing as she answered it, if that is not what she has now. */
+  answeredWith?: readonly OwnerBriefingArea[] | undefined;
   sceneRouted?: true;
   /** What the assistant had just asked when the caller said this. */
   assistantAsked?: string;
@@ -1062,7 +1058,8 @@ type DialogueTurn = {
   ambient?: true;
   startMs?: number;
   endMs?: number;
-  /** Wall-clock timestamp (`Date.now()`) when this turn finished. */
+  /** Wall-clock timestamps (`Date.now()`) of when this turn started and finished. */
+  startedAt?: number;
   finishedAt?: number;
   screenConnectionEpoch?: number;
   /** The phone screen that was on offer when this was said. Alone it says nothing of the turn. */
@@ -1367,6 +1364,8 @@ type OpenTurn = {
   delegationId?: string;
   /** She has handed them over and nothing was said since, so she took them for complete. */
   isHandedOver?: true;
+  /** It has let further parts of the instructions go. */
+  hasTakenParts?: true;
   /** Further delegations raised for the same words; they are closed with its work. */
   folded?: string[];
   /** True when a screen capture was armed while this user turn was in progress. */
@@ -1406,6 +1405,12 @@ type InstructionPart = {
   first: number;
   kind: "instructions" | "thinking";
   write: () => { text: string; sources?: Sources } | undefined;
+  /** She needs it before anything is asked of her, so it waits for no pause. */
+  isNeeded?: true;
+  /** Of the owner's day. Newer instructions do not outdate it. */
+  isDay?: true;
+  /** Live has read it to her. */
+  onTaken?: () => void;
   /** Live refused it, so it goes again by itself. */
   isRefused?: true;
   isRefusedAlone?: true;
@@ -1415,13 +1420,16 @@ type InstructionPart = {
  * again, so one at a time would take twice as long. A result or note waits for no more than these.
  */
 const PARTS_AT_ONCE = 2;
+/** How often to look whether Live has taken what the owner has on that day. */
+const DAY_READ_POLL_MS = 50;
 /**
  * She does not hear them well while she is read something, and their words are known only a second
- * or two after they are said. So she is read this many while she is expected to speak. That is what
- * was measured to be through before the owner of a line that was just unlocked asks for something.
+ * or two after they are said. So she is read this many once nobody has spoken for a while. That is
+ * what was measured to be through before the owner of a line that was just unlocked asks for
+ * something.
  */
 const PARTS_IN_A_PAUSE = 5;
-/** And this many once they have finished. With more, she stumbles in what she answers. */
+/** And this many as she greets them or answers. With more, she stumbles in what she says. */
 const PARTS_A_TURN = 2;
 /** A finished user turn with the conversation that led up to it. */
 type Request = { turn: DialogueTurn; context: Dialogue; activeHandoff?: string[] };
@@ -1484,6 +1492,7 @@ type UnsavedWishes = {
 };
 
 type ActiveCall = {
+  ownerSpeech: OwnerSpeechLog;
   reply?: CausalReply;
   exchange: Exchange;
   /** Every turn that began provisionally excluded, to count what became of them. */
@@ -1514,6 +1523,8 @@ type ActiveCall = {
   callDevice?: { kind: "desktop" | "phone" | "watch" | "ipad"; name?: string };
   initialTasks?: ContextSnapshot["tasks"];
   ownerBriefingCovers?: readonly OwnerBriefingArea[];
+  /** What she had of it until she was given more, each time. */
+  coveredBefore: { areas: readonly OwnerBriefingArea[]; untilMs: number }[];
   unsaved: UnsavedWishes;
   priorDialogueAgeMs?: number;
   supportsAnalysisSwap?: boolean;
@@ -1544,6 +1555,10 @@ type ActiveCall = {
   pendingInstructions: InstructionPart[];
   /** How many parts there have been, which gives each its place. */
   instructionParts: number;
+  /** How many parts of their day there have been. */
+  dayParts: number;
+  /** The place of the last one that she needs before they ask for anything. Their day comes next. */
+  neededUpTo: number;
   /** The last part that went out. */
   lastPart?: InstructionPart;
   /** How many more may go before they speak again, and when the first and the last one of them went. */
@@ -3322,6 +3337,7 @@ export class OpenAiLiveGateway {
       const { providerSessionId, answerSdp } = await untilAborted(requestAnswer(), signal);
       signal.throwIfAborted();
       call = {
+        ownerSpeech: swapFrom?.ownerSpeech ?? new OwnerSpeechLog(),
         voiceSessionId: input.voiceSessionId,
         providerSessionId,
         startedAt: Math.max(Date.now(), (swapFrom?.startedAt ?? 0) + 1),
@@ -3365,6 +3381,9 @@ export class OpenAiLiveGateway {
         untold: [],
         pendingInstructions: [],
         instructionParts: 0,
+        coveredBefore: [],
+        dayParts: 0,
+        neededUpTo: 0,
         unansweredAppends: new Map(),
         toGiveAgain: [],
         partsDue: { left: 0, firstAt: 0, lastAt: 0 },
@@ -4568,6 +4587,13 @@ export class OpenAiLiveGateway {
     this.desktopPhase(call, "start", speech.turnId);
     this.noteDesktopActivity(call);
     return speech;
+  }
+
+  ownerSpeech(report: OwnerSpeech, providerSessionId: string): void {
+    const call = this.calls.get(report.sessionId);
+    if (!call || call.closed || call.providerSessionId !== providerSessionId) return;
+    const event = call.ownerSpeech.observe(report, Date.now());
+    if (event) this.diagnose(call, "owner.speech", event);
   }
 
   /** Synchronous edges from the existing microphone owner. Never open a second audio stream. */
@@ -6105,7 +6131,7 @@ export class OpenAiLiveGateway {
     call.open[role] = undefined;
     if (role === "user") {
       call.userSpeechStopped = undefined;
-      if (!turn.isHandedOver && turn.text.trim()) this.takeTurn(call, turn);
+      if (turn.text.trim()) this.takeTurn(call, turn);
       this.giveNext(call);
     }
     clearTimeout(turn.timer);
@@ -6210,6 +6236,7 @@ export class OpenAiLiveGateway {
       ...(role === "user" && {
         saidAt: { providerSessionId: call.providerSessionId, role, startMs: turn.startMs },
       }),
+      startedAt: turn.startedAt,
       finishedAt: Date.now(),
       resets: this.resets.get(call.voiceSessionId) ?? 0,
       ...(armedCapture || isVisualAssistant || provisionalVisual ? { visual: true } : {}),
@@ -6590,7 +6617,7 @@ export class OpenAiLiveGateway {
     if (speaking) {
       const firstDelegation = !speaking.delegationId;
       // She took what they said for complete, which is known before their turn has settled.
-      if (!speaking.isHandedOver) this.takeTurn(call, speaking);
+      this.takeTurn(call, speaking);
       speaking.isHandedOver = true;
       this.giveNext(call);
       if (speaking.delegationId) (speaking.folded ??= []).push(delegationId);
@@ -6911,6 +6938,7 @@ export class OpenAiLiveGateway {
   private inspection(call: ActiveCall, turn: DialogueTurn, heard: Dialogue): TurnToJudge {
     const desktop = turn.provisionalVisual ? turn.desktopSpeech : undefined;
     const dialogue = [...heard];
+    const covers = turn.answeredWith ?? call.ownerBriefingCovers;
     const hidden = hiddenReply(turn);
     const { startMs: hiddenMs = -1 } = hidden ?? {};
     const next = heard.findIndex(({ startMs }) => startMs !== undefined && startMs > hiddenMs);
@@ -6934,8 +6962,8 @@ export class OpenAiLiveGateway {
       ...(hidden && { hiddenReply: next >= 0 ? { before: heard[next]!.text } : {} }),
       ...(this.opts.openWork && this.isOwnersCall(call) && { asksState: true }),
       ...(call.sessionChannel !== "phone_call" ? { allowHangup: true } : {}),
-      ...(call.ownerBriefingCovers?.length && !call.analysis && !this.isExternalPhone(call)
-        ? { ownerBriefingCovers: call.ownerBriefingCovers }
+      ...(covers?.length && !call.analysis && !this.isExternalPhone(call)
+        ? { ownerBriefingCovers: covers }
         : {}),
       ...(turn.camera ? { cameraOn: true } : {}),
       ...(offered ? { screenOffered: true } : {}),
@@ -6971,7 +6999,6 @@ export class OpenAiLiveGateway {
     // Held once, and handed over all the same: her word outweighs that verdict, so it is not asked
     // for again.
     if (turn.handedOverAgain) return "none";
-    let phrase: DesktopPhrase | undefined;
     let answer: TurnAnswer | undefined;
     turn.knownPlans = false;
     turn.offeredScreen = undefined;
@@ -7010,7 +7037,8 @@ export class OpenAiLiveGateway {
       onKnownPlans: () =>
         // What waits to be told may be that a plan moved, or that sharing ended.
         (heard.knownPlans =
-          this.flushFacts(call) && call.ownerBriefingCovers?.includes("calendar") === true),
+          this.flushFacts(call) &&
+          (turn.answeredWith ?? call.ownerBriefingCovers)?.includes("calendar") === true),
       onLookupMode: (mode) => {
         heard.lookupMode = mode;
       },
@@ -7031,10 +7059,6 @@ export class OpenAiLiveGateway {
         },
       }),
       ...(this.analysisAvailable(call) && { analysis: "available" as const }),
-      ...(this.phrasesAvailable(call, turn) && {
-        desktopPhrases: true,
-        onDesktopPhrase: (named: DesktopPhrase) => (phrase = named),
-      }),
     };
     const judged = await this.track(call, turn, async (earlier) => {
       let verdict: TurnIntent | undefined;
@@ -7090,11 +7114,6 @@ export class OpenAiLiveGateway {
     if (intent === "desktop_comment" && answer?.choice === "ambient") turn.ambient = true;
     if (intent === "desktop_comment" && answer?.choice === "acknowledge")
       turn.acknowledgement = true;
-    // Claiming the turn as a simple command retires every other handoff for these words.
-    if (intent === "desktop" && phrase) {
-      const accepted = this.acceptPhrase(call, turn, phrase);
-      if (accepted) turn.desktopPhrase = accepted;
-    }
     return intent;
   }
 
@@ -8236,6 +8255,7 @@ export class OpenAiLiveGateway {
       }
       // Work that is still starting counts as running once its start returns.
       await call.starting;
+      await this.dayRead(call);
       if (superseded()) return;
       if (
         !request.turn.sceneRouted &&
@@ -8262,6 +8282,7 @@ export class OpenAiLiveGateway {
           return;
         }
       }
+      request.turn.answeredWith = undefined;
       const inspection = this.inspection(call, request.turn, dialogue);
       const activeTask = this.opts.activeTask?.(call.voiceSessionId);
       if (this.isExternalPhone(call)) {
@@ -8455,7 +8476,6 @@ export class OpenAiLiveGateway {
         acted: call.claimed.has(turn),
         heldBack: typeof held === "object" ? held.text : held,
         screen: !!turn.visual,
-        phrase: turn.desktopPhrase?.kind,
         handedOff: delegationId !== undefined,
       });
       const speech = request.turn.desktopSpeech;
@@ -8467,36 +8487,6 @@ export class OpenAiLiveGateway {
       // Whoever waits for this routing learns whether the turn stays.
       await settling;
     }
-  }
-
-  /** Whether the host could run a simple command for this turn itself. Open work keeps its path. */
-  private phrasesAvailable(call: ActiveCall, turn: DialogueTurn): boolean {
-    const { allowDesktopPhrase, onDesktopRequest, activeTask, waitingTask } = this.opts;
-    const speech = turn.desktopSpeech;
-    return !(
-      !allowDesktopPhrase ||
-      !onDesktopRequest ||
-      speech?.mode !== "on" ||
-      speech !== call.desktopSpeech ||
-      !this.currentDesktopOwner(call, speech) ||
-      call.desktopWork ||
-      activeTask?.(call.voiceSessionId) !== undefined ||
-      waitingTask?.(call.voiceSessionId)
-    );
-  }
-
-  /** The command the judge named, if the host can still run it for this turn. */
-  private acceptPhrase(
-    call: ActiveCall,
-    turn: DialogueTurn,
-    phrase: DesktopPhrase,
-  ): DesktopPhrase | undefined {
-    const { allowDesktopPhrase } = this.opts;
-    if (!allowDesktopPhrase || !this.phrasesAvailable(call, turn)) return;
-    const previous = call.dialogue.findLast((entry) => entry.role === "user" && entry !== turn);
-    if (phrase.kind === "again" && !previous?.desktopPhrase) return;
-    const { voiceSessionId, providerSessionId } = call;
-    if (allowDesktopPhrase({ voiceSessionId, providerSessionId, phrase })) return phrase;
   }
 
   /** Emit `end_voice_call` for standard sessions so the daemon schedules a graceful hangup. */
@@ -8653,9 +8643,20 @@ export class OpenAiLiveGateway {
     return this.emit(call, turn, "steer_operator", delegationId, turn.text);
   }
 
+  /** What of the owner's briefing she had as she answered by herself, if she was given more since. */
+  private answeredWith(call: ActiveCall, { startedAt = Infinity }: DialogueTurn) {
+    const hers = call.dialogue.filter(({ role }) => role === "assistant");
+    const answeredAt = [...hers, call.open.assistant]
+      .map((said) => said?.startedAt ?? 0)
+      .find((at) => at > startedAt);
+    if (!answeredAt) return;
+    return call.coveredBefore.find(({ untilMs }) => answeredAt < untilMs)?.areas;
+  }
+
   /** Start work (or tool-free visual inspection) for a turn the voice model did not delegate. */
   private async recover(call: ActiveCall, request: Request, dialogue: Dialogue): Promise<void> {
     try {
+      request.turn.answeredWith = this.answeredWith(call, request.turn);
       const inspection = this.inspection(call, request.turn, dialogue);
       const waiting = this.waiting(call);
       const folded: string[] = [];
@@ -9207,7 +9208,6 @@ export class OpenAiLiveGateway {
           ...(desktopMode === "on" && turn.assistantAsked && { desktopOffer: turn.assistantAsked }),
           ...(recentAction && { desktopRecentAction: recentAction }),
           ...(turn.lookupMode && { lookupMode: turn.lookupMode }),
-          ...(turn.desktopPhrase && { phrase: turn.desktopPhrase }),
           ...(state.references ? { desktopReferences: state.references } : {}),
           ...(state.references &&
             call.desktopRequest?.priorChange && {
@@ -9255,8 +9255,7 @@ export class OpenAiLiveGateway {
           this.currentDesktopOwner(call, state)
         )
           this.append(call, "thinking", undefined, openAiPrompts(call.locale).desktopPending, []);
-        const action = turn.desktopPhrase ? "instant" : "action";
-        if (desktopMode) this.desktopRoute(route === "desktop" ? action : "read", call, turn);
+        if (desktopMode) this.desktopRoute(route === "desktop" ? "action" : "read", call, turn);
         return result;
       })
       .catch((error) => {
@@ -9888,6 +9887,9 @@ export class OpenAiLiveGateway {
   ): void {
     const call = this.calls.get(identity.voiceSessionId);
     if (!call || call.closed || call.providerSessionId !== identity.providerSessionId) return;
+    const before = call.ownerBriefingCovers ?? [];
+    if (areas.some((area) => !before.includes(area)))
+      call.coveredBefore.push({ areas: before, untilMs: Date.now() });
     if (areas.length) call.ownerBriefingCovers = [...areas];
     else delete call.ownerBriefingCovers;
   }
@@ -9919,6 +9921,12 @@ export class OpenAiLiveGateway {
   addBackground(input: {
     /** Context pointers must decay with the conversation, not become standing instructions. */
     volatile?: boolean;
+    /**
+     * It is what the owner may ask for first, or a change of it. It goes right behind the
+     * instructions that she needs by then, and again if Live refuses it or the connection drops.
+     * `onSent` waits until she has been read all of it.
+     */
+    isDay?: boolean;
     /** Takes back facts she was given, so no answer may rest on them while it waits. */
     withdraws?: boolean;
     /**
@@ -9965,6 +9973,34 @@ export class OpenAiLiveGateway {
       ? brief.replace(/(facts|memory)>{3,}/giu, "$1>")
       : brief.replace(/>{3,}/gu, ">");
     const parts = splitBrief(safe, room);
+    if (input.isDay) {
+      let unread = parts.length;
+      const days = parts.map((part): InstructionPart => {
+        const waiting: BackgroundPart = {
+          content: header + part + end,
+          isCurrent: input.isCurrent,
+          ...(!isTrusted && { isPrivate: true }),
+          sources,
+        };
+        return {
+          // Between the last one that she needs and the one after it, each behind the one before.
+          place: call.neededUpTo + 1 - 1 / (++call.dayParts + 1),
+          first: -1,
+          kind: "thinking",
+          isDay: true,
+          write: () => {
+            if (!this.mayTell(call, waiting)) return;
+            input.onPartial?.();
+            return { text: waiting.content, sources };
+          },
+          onTaken: () => {
+            if (--unread === 0) input.onSent?.();
+          },
+        };
+      });
+      this.queueParts(call, ...days);
+      return this.giveNext(call);
+    }
     for (const [index, part] of parts.entries()) {
       call.background.push({
         content: header + part + end,
@@ -12402,7 +12438,11 @@ export class OpenAiLiveGateway {
   }
 
   private appendTaken(call: ActiveCall, id: unknown): void {
-    if (typeof id === "string" && call.unansweredAppends.delete(id)) this.giveNext(call);
+    const sent = typeof id === "string" ? call.unansweredAppends.get(id) : undefined;
+    if (!sent) return;
+    call.unansweredAppends.delete(id as string);
+    sent.part?.onTaken?.();
+    this.giveNext(call);
   }
 
   /**
@@ -12438,6 +12478,17 @@ export class OpenAiLiveGateway {
     );
   }
 
+  /**
+   * Whether the call holds their day is known once Live has taken it. Until then a question about it
+   * would be looked up although she is about to answer it herself.
+   */
+  private async dayRead(call: ActiveCall): Promise<void> {
+    const until = Date.now() + this.timing.appendAnswerMs;
+    const isAwaited = () =>
+      [...call.pendingInstructions, ...this.partsAhead(call)].some((part) => part.isDay);
+    while (!call.closed && Date.now() < until && isAwaited()) await Bun.sleep(DAY_READ_POLL_MS);
+  }
+
   /** The parts that are on their way. */
   private partsAhead(call: ActiveCall): InstructionPart[] {
     return [...call.unansweredAppends.values()].flatMap((sent) =>
@@ -12447,7 +12498,7 @@ export class OpenAiLiveGateway {
 
   /** Newer instructions have begun to go out, and what is older must not come after them. */
   private isOutdated(call: ActiveCall, part: InstructionPart): boolean {
-    return call.lastPart !== undefined && part.first < call.lastPart.first;
+    return !part.isDay && call.lastPart !== undefined && part.first < call.lastPart.first;
   }
 
   private queueParts(call: ActiveCall, ...parts: InstructionPart[]): void {
@@ -12495,13 +12546,19 @@ export class OpenAiLiveGateway {
     call.appendTimer.unref?.();
   }
 
-  /** They have finished, so a few more may go. What they said before the others went changes nothing. */
+  /**
+   * They have finished, so a few more may go, once in a turn: its last words can come in after she
+   * took it for complete. What they said before the others went changes nothing.
+   */
   private takeTurn({ partsDue }: ActiveCall, turn: OpenTurn): void {
-    if (turn.startedAt >= partsDue.firstAt) partsDue.left = Math.max(partsDue.left, PARTS_A_TURN);
+    if (turn.hasTakenParts || turn.startedAt < partsDue.firstAt) return;
+    turn.hasTakenParts = true;
+    partsDue.left = Math.max(partsDue.left, PARTS_A_TURN);
   }
 
   private partsPauseFor(call: ActiveCall): number {
-    return call.partsDue.lastAt + this.timing.partsPauseMs - Date.now();
+    const lastAt = Math.max(call.partsDue.lastAt, call.lastTranscriptAt);
+    return lastAt + this.timing.partsPauseMs - Date.now();
   }
 
   /** Whether the next part went out or fell away, so that another may be due. */
@@ -12511,25 +12568,30 @@ export class OpenAiLiveGateway {
     // The first part says where she stands now, so that one does not wait for them.
     if (part.place !== part.first) {
       if (this.isOwnerSaying(call) && !call.open.user?.isHandedOver) return false;
-      if (!part.isRefused && !call.partsDue.left && this.partsPauseFor(call) > 0) return false;
+      const isDue = part.isRefused || part.isNeeded || part.isDay || call.partsDue.left > 0;
+      if (!isDue && this.partsPauseFor(call) > 0) return false;
     }
     // What was refused goes again first, and by itself.
     if (call.toGiveAgain.length || (part.isRefused && this.isAnswerDue(call))) return false;
     const ahead = this.partsAhead(call);
     if (ahead.length >= PARTS_AT_ONCE) return false;
     // Older instructions can still be refused, and then they go again before anything newer.
-    if (ahead.some(({ isRefused, first }) => isRefused || first !== part.first)) return false;
+    const isNewerThan = ({ isDay, first }: InstructionPart) =>
+      !isDay && !part.isDay && first !== part.first;
+    if (ahead.some((other) => other.isRefused || isNewerThan(other))) return false;
     const written = part.write();
-    if (written && !this.append(call, part.kind, undefined, written.text, written.sources))
-      return false;
+    const { text, sources } = written ?? {};
+    if (text && !this.append(call, part.kind, undefined, text, sources, part.isDay)) return false;
     call.pendingInstructions.shift();
     if (written) {
       call.unansweredAppends.get(call.lastAppend!)!.part = part;
-      call.lastPart = part;
       const now = Date.now();
-      if (this.partsPauseFor(call) <= 0)
-        call.partsDue = { left: PARTS_IN_A_PAUSE, firstAt: now, lastAt: now };
-      call.partsDue.left = Math.max(0, call.partsDue.left - 1);
+      if (!part.isDay) {
+        call.lastPart = part;
+        if (this.partsPauseFor(call) <= 0)
+          call.partsDue = { left: PARTS_IN_A_PAUSE, firstAt: now, lastAt: now };
+        call.partsDue.left = Math.max(0, call.partsDue.left - 1);
+      }
       call.partsDue.lastAt = now;
     }
     return true;
@@ -13416,8 +13478,9 @@ export class OpenAiLiveGateway {
    * their way at a time. All but the first wait while they speak, and what is more than she is read
    * before they may speak again waits for their next turn. What is not sent yet goes on after a
    * reconnect. With `withOpenWork` she reads right after the first chunk what is open for the
-   * owner. Without `sources`, nothing that she says from then on is kept in memory or read by a
-   * judge. Returns whether the line is up to take them.
+   * owner. Of `content` she needs what goes up to the end of `heldTo` before they ask for anything,
+   * and all of it if that is not given. Without `sources`, nothing that she says from then on is
+   * kept in memory or read by a judge. Returns whether the line is up to take them.
    */
   updateSessionInstructions(
     voiceSessionId: string,
@@ -13427,6 +13490,7 @@ export class OpenAiLiveGateway {
       language?: VoiceLocale;
       sources?: Sources;
       withOpenWork?: boolean;
+      heldTo?: string;
     },
   ): boolean {
     const call = this.calls.get(voiceSessionId);
@@ -13434,7 +13498,8 @@ export class OpenAiLiveGateway {
     const sources = options?.sources;
     if (options?.assistantName !== undefined) call.assistantName = options.assistantName;
     if (options?.language !== undefined) call.locale = resolveVoiceLocale(options.language);
-    const [opening, ...rest] = chunkAppendText(content, MAX_APPEND_CHARS);
+    const chunks = chunkAppendText(content, MAX_APPEND_CHARS);
+    const [opening, ...rest] = chunks;
     const first = call.instructionParts;
     const part = (kind: InstructionPart["kind"], write: InstructionPart["write"]) => ({
       kind,
@@ -13452,7 +13517,22 @@ export class OpenAiLiveGateway {
       );
     }
     parts.push(...rest.map(instructions));
-    if (!call.pendingInstructions.length) call.partsDue.lastAt = 0;
+    // What she is held to does not wait behind instructions from before.
+    const isHeld = options?.heldTo !== undefined;
+    if (isHeld || !call.pendingInstructions.length) {
+      const heldTo = options?.heldTo ?? content;
+      const end = content.indexOf(heldTo) + heldTo.length;
+      let length = 0;
+      const last = chunks.findIndex((chunk) => (length += chunk.length) >= end);
+      const needed = last + 1 + Number(!!options?.withOpenWork && this.isAnythingOpen(call));
+      call.neededUpTo = first + last + Number(!!options?.withOpenWork && last > 0);
+      if (isHeld)
+        for (const waiting of [...call.pendingInstructions, ...parts])
+          if (waiting.place <= call.neededUpTo) waiting.isNeeded = true;
+      const left = Math.min(Math.max(needed, PARTS_A_TURN), PARTS_IN_A_PAUSE);
+      const now = Date.now();
+      call.partsDue = { left, firstAt: now, lastAt: now };
+    }
     this.queueParts(call, ...parts);
     this.giveNext(call);
     // The phone may have been unlocked, and what came until then is still open.
@@ -13651,6 +13731,11 @@ export class OpenAiLiveGateway {
     });
     this.clearPrivateExit(call);
     this.closedObserver?.(voiceSessionId, call.providerSessionId, code);
+    this.diagnose(call, "owner.speech.summary", {
+      source:
+        call.sessionChannel === "phone_call" ? "phone_line" : (call.callDevice?.kind ?? "desktop"),
+      ...call.ownerSpeech.summary(Date.now()),
+    });
     this.diagnose(call, "call.end", { providerEnded: !!call.providerEnded });
     if (call.desktopSpeech || call.desktopWork) this.endDesktopSpeech(call, "cancel");
     call.desktopRequest = undefined;
