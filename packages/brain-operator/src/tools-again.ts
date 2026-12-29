@@ -9,10 +9,10 @@
  * same way in every later request, and stays in the provider's cache.
  */
 
-type Fields = Record<string, unknown>;
-const isFields = (value: unknown): value is Fields =>
+export type Fields = Record<string, unknown>;
+export const isFields = (value: unknown): value is Fields =>
   typeof value === "object" && value !== null && !Array.isArray(value);
-const listOf = (value: unknown) => (Array.isArray(value) ? value.filter(isFields) : []);
+export const listOf = (value: unknown) => (Array.isArray(value) ? value.filter(isFields) : []);
 
 /**
  * OpenAI keeps every tool that an `additional_tools` item declared. Pi can only say in words that one

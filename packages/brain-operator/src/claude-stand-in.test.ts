@@ -425,6 +425,16 @@ type Asked = { lastUserText: string; dialogue: string[] };
 const givenLast = (requests: Asked[]) =>
   requests.findLast((request) => !isSummary(request.lastUserText))!.dialogue.join("\n");
 
+/** Claude reports a context of 40,000 tokens from now on. */
+const reportLong = (claude: ReturnType<typeof startAnthropicFixture>) =>
+  claude.editStream((events) =>
+    events.map(([type, data]): SseEvent => {
+      if (type !== "message_start") return [type, data];
+      const message = data.message as object;
+      return [type, { message: { ...message, usage: { input_tokens: 40_000, output_tokens: 1 } } }];
+    }),
+  );
+
 /**
  * Two turns. In the second, Claude calls a tool and reports a context too long to go on with as it
  * is, and from then on it answers nothing but `refusal`.
@@ -438,13 +448,7 @@ async function longChat(
   const { claude, codex, operator } = fixtures;
   await send(operator, "first");
   before(codex);
-  claude.editStream((events) =>
-    events.map(([type, data]): SseEvent => {
-      if (type !== "message_start") return [type, data];
-      const message = data.message as object;
-      return [type, { message: { ...message, usage: { input_tokens: 40_000, output_tokens: 1 } } }];
-    }),
-  );
+  reportLong(claude);
   claude.callToolOnce();
   const asked = claude.nextRequest();
   const sent = send(operator, "second", {
@@ -496,3 +500,33 @@ test("a long chat stays whole while no model can condense it", async () => {
   expect(givenLast(both.codex.requests)).toContain("user: first");
   expect(givenLast(both.codex.requests)).not.toContain("Compacted conversation summary");
 });
+
+test.each([
+  ["condensed first", undefined, true],
+  ["whole if no model can condense it", (usual: Codex) => usual.fail(400, "{}", isSummary), false],
+] as const)(
+  "a chat above the limit of the model in Claude's place is sent to it %s",
+  async (_, before, isCondensed) => {
+    const { claude, codex, operator } = await setup(undefined, {
+      modelOverrides: { [USUAL.model]: { compactAtTokens: 30_000, keepRecentTokens: 10 } },
+    });
+    codex.answer((text) => (isSummary(text) ? "The garden, condensed." : undefined));
+    before?.(codex);
+    reportLong(claude);
+    await send(operator, "The garden was quiet.");
+    // Claude itself has room for much more.
+    expect(claude.requests).toHaveLength(1);
+    expect(codex.requests).toEqual([]);
+
+    claude.fail(...BAD_KEY);
+    expect(ended((await send(operator, "second")).seen)).toBe("completed");
+    const [given, ...others] = codex.requests.filter(
+      ({ lastUserText }) => !isSummary(lastUserText),
+    );
+    expect(others).toEqual([]);
+    expect(given!.lastUserText).toContain("second");
+    const dialogue = given!.dialogue.join("\n");
+    expect(dialogue.includes("The garden, condensed.")).toBe(isCondensed);
+    expect(dialogue.includes("user: The garden was quiet.")).toBe(!isCondensed);
+  },
+);

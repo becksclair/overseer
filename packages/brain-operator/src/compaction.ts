@@ -192,7 +192,38 @@ export function estimateMessageTokens(message: unknown): number {
   return Math.ceil(chars / CHARS_PER_TOKEN) + imageTokens;
 }
 
+/**
+ * How many of the tokens that an answer reported went with messages that were replaced since. Less
+ * than nothing if what took their place is longer.
+ */
+const replacedSince = new WeakMap<object, number>();
+
+/**
+ * Notes that `replacements` take the place of some of `messages`. The answers after them reported
+ * what the request took before that, and the next one reports it as it is then.
+ */
+export function noteReplaced(
+  messages: readonly unknown[],
+  replacements: ReadonlyMap<unknown, unknown>,
+): void {
+  let tokens = 0;
+  for (const message of messages) {
+    const replacement = replacements.get(message);
+    if (replacement !== undefined)
+      tokens += estimateMessageTokens(message) - estimateMessageTokens(replacement);
+    const msg = asMessage(message);
+    if (tokens && msg?.role === "assistant")
+      replacedSince.set(msg, (replacedSince.get(msg) ?? 0) + tokens);
+  }
+}
+
+/** What the request and its answer take now, by what the answer reported. */
 function assistantUsageTokens(message: MessageLike): number {
+  const reported = reportedTokens(message);
+  return reported && Math.max(1, reported - (replacedSince.get(message) ?? 0));
+}
+
+function reportedTokens(message: MessageLike): number {
   if (message.role !== "assistant" || !message.usage) return 0;
   if (message.stopReason === "aborted" || message.stopReason === "error") return 0;
   const total = finiteNonNegative(message.usage.totalTokens);
