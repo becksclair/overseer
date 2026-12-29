@@ -5108,6 +5108,9 @@ function agentTools(
   };
   const definitions = binding.tools.map(buildDefinition);
   const adaptedByName = new Map<string, AgentTool>(definitions.map((tool) => [tool.name, tool]));
+  // What a tool says of itself can change during a run, as when a conversation leaves memory.
+  const isUpToDate = ({ name, description }: OperatorToolBinding["tools"][number]) =>
+    adaptedByName.get(name)?.description === description;
   let syncedNames = definitions.map((tool) => tool.name);
   const syncTools = observation
     ? undefined
@@ -5115,14 +5118,14 @@ function agentTools(
         const currentTools = binding.tools;
         if (
           currentTools.length === syncedNames.length &&
-          currentTools.every((tool, index) => tool.name === syncedNames[index])
+          currentTools.every((tool, index) => tool.name === syncedNames[index] && isUpToDate(tool))
         ) {
           return undefined;
         }
         const next: AgentTool[] = [];
         for (const tool of currentTools) {
           let existing = adaptedByName.get(tool.name);
-          if (!existing) {
+          if (!existing || !isUpToDate(tool)) {
             if (tool.name.startsWith("desktop_") || tool.name === OBSERVE) {
               continue;
             }
