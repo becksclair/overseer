@@ -4213,7 +4213,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     }
     // If a pre-unlock `external_phone` operator thread was already created while `owner_locked`,
     // rotate to a fresh unbound generation so post-unlock dispatches get a true `"owner"` thread.
-    if (ledger.rotateOperatorThreadOnOwnerUnlock(sessionId)) {
+    if (ledger.rotateOperatorThread(sessionId, "unlock")) {
       discardOperators(sessionId);
       const connection = openAiConnections.get(sessionId);
       const nextGeneration = ledger.operatorGeneration(sessionId);
@@ -11488,16 +11488,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             const callZone = zoneOf(sessionId, callDevice);
             if (creatingOpenAiCalls.has(sessionId))
               throw new Error("Voice call creation is already in progress");
-            const binding = ledger.operatorGeneration(sessionId);
-            if (!binding)
-              throw new Error(`Voice session ${sessionId} has no active operator binding`);
-            const snapshotRequest = {
-              snapshotId: `openai-startup:${crypto.randomUUID()}`,
-              voiceSessionId: sessionId,
-              connectionEpoch,
-              expectedThreadGeneration: binding.threadGeneration,
-              expectedContextEpoch: binding.contextEpoch,
-            };
             // Decided once: whatever a call keeps over new media goes by this, from what it may
             // read of its own words to what it was already told.
             const continued = openAiConnections.get(sessionId);
@@ -11520,6 +11510,28 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 resolvedSessionChannel !== "phone_call");
             if (!analysisSwap && continued && isAbandoned && !recoveringMediaConnection)
               closeOpenAiConnection(sessionId, continued, false);
+            // The thread of an earlier phone call was told of that call: its direction, what may be
+            // said on it, and every word. Whoever is on the line now gets none of it. The thread stays
+            // until here, as what it still works on after a call goes to the owner.
+            // One of the owner's own is kept: a caller's words are passed on and never go into it.
+            if (
+              !analysisSwap &&
+              resolvedSessionChannel === "phone_call" &&
+              !recoveringMediaConnection &&
+              ledger.isCallersThread(sessionId) &&
+              ledger.rotateOperatorThread(sessionId, "session")
+            )
+              discardOperators(sessionId);
+            const binding = ledger.operatorGeneration(sessionId);
+            if (!binding)
+              throw new Error(`Voice session ${sessionId} has no active operator binding`);
+            const snapshotRequest = {
+              snapshotId: `openai-startup:${crypto.randomUUID()}`,
+              voiceSessionId: sessionId,
+              connectionEpoch,
+              expectedThreadGeneration: binding.threadGeneration,
+              expectedContextEpoch: binding.contextEpoch,
+            };
             // A call that goes on keeps what it said from a camera or screen. A new one does not get
             // it from earlier calls.
             const later: LaterCall = {

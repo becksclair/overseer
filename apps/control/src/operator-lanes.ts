@@ -33,7 +33,8 @@ export const IS_IN_LANE = (event: string, lane: OperatorLane) =>
 
 /**
  * Why a thread of a session began:
- * - `session`: with the session itself.
+ * - `session`: with the session itself, or with a later phone call on it, which knows nothing of the
+ *   one before.
  * - `reset`: the owner reset the conversation.
  * - `unlock`: the owner proved on a phone call who they are, so nothing said before counts as theirs.
  * - `move`: from T3 Code to the Brain. The conversation goes on.

@@ -178,3 +178,44 @@ test("what the owner types in a caller's conversation is not marked as the calle
   expect(request!.tools).not.toEqual([]);
   expect(requests).toHaveLength(2);
 });
+
+test.each([false, true])(
+  "the next call on a session knows nothing of the one before (restarted between them: %s)",
+  async (isRestarted) => {
+    const work = await startTypedWork();
+    const line = { sessionChannel: "phone_call" as const, callerNumber: "+34600111222" };
+    const speak = async (
+      callDirection: "inbound" | "outbound",
+      type: "start" | "resume",
+      instruction: string,
+    ) => {
+      const { runtime, ledger, requests } = work;
+      const init = { type, owner: "desktop", ...line, callDirection };
+      const socket = await connect(runtime.port!, "caller", init);
+      await openCall(runtime, "caller", socket.epoch, { ...line, callDirection });
+      const before = outcomes(ledger, "caller").length;
+      await runtime.handleOpenAiFunctionCall({
+        voiceSessionId: "caller",
+        providerSessionId: "rtc_caller",
+        providerCallId: instruction,
+        name: "delegate_to_operator",
+        instruction,
+      });
+      await until(() => outcomes(ledger, "caller").length > before);
+      const ended = { sessionId: "caller", connectionEpoch: socket.epoch };
+      expect((await openAiCall(runtime, "DELETE", ended)).ok).toBe(true);
+      socket.close();
+      return requests.at(-1)!.text;
+    };
+    const first = await speak("outbound", "start", "They want the code that they sent.");
+    expect(first).toContain("Call direction: outbound");
+    expect(first).toContain("They want the code");
+    if (isRestarted) await work.restart();
+
+    const second = await speak("inbound", "resume", "They ask whether she is at home.");
+    expect(second).toContain("Call direction: inbound");
+    expect(second).not.toContain("Call direction: outbound");
+    expect(second).toContain("whether she is at home");
+    expect(second).not.toContain("They want the code");
+  },
+);

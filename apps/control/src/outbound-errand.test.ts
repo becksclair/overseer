@@ -3317,6 +3317,15 @@ describe("Wave 4A security and correctness regressions", () => {
       dialedNumber: KEBAB_NUMBER,
       callDirection: "outbound",
     });
+    // A call that comes in on the same session before the errand is wrapped up is not that errand.
+    orchestrator.markCallEnding("finish-venue");
+    expect(
+      orchestrator.claimPendingOutboundCall({
+        phoneSessionId: "finish-venue",
+        dialedNumber: KEBAB_NUMBER,
+        callDirection: "inbound",
+      }),
+    ).toBeUndefined();
     await orchestrator.handlePhoneCallEnded({
       phoneSessionId: "finish-venue",
       events: [transcriptEvent("AssistantTurnFinal", "Confirmado.")],
