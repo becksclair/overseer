@@ -7384,7 +7384,7 @@ export class OpenAiLiveGateway {
     );
     if (!questions.length) return false;
     const { voiceSessionId, providerSessionId } = call;
-    const answered = await this.opts.matchAnswer(
+    const { answered } = await this.opts.matchAnswer(
       { questions, said: turn.text },
       { voiceSessionId, providerSessionId },
     );
@@ -12681,6 +12681,18 @@ export class OpenAiLiveGateway {
     else took.delete(words);
   }
 
+  /**
+   * Words that were handed over like a request turned out to answer an earlier one. What she waits
+   * for from here on is that, so it ends with its result, and the words are closed along with it.
+   * Without one nothing goes on.
+   */
+  private goOnAs(call: ActiveCall, callId: string, request: string | undefined): void {
+    if (request === undefined) return this.endWork(call, callId, "dropped");
+    if (call.work?.callId !== callId) return;
+    call.work.callId = request;
+    call.work.folded.push(callId);
+  }
+
   private endWork(call: ActiveCall, callId: string, end: WorkEnd): void {
     const work = call.work;
     if (work?.callId !== callId) return;
@@ -13175,6 +13187,8 @@ export class OpenAiLiveGateway {
      * was refused, and a part while what it rests on stands.
      */
     isPending?: () => boolean;
+    /** For an answer: the earlier request that goes on with it here, if one still does. */
+    goesOnAs?: () => string | undefined;
     /** What has changed since it was written that it does not know of, if anything has. */
     changedSince?: (() => string | undefined) | undefined;
     /** Since when it was known what came of something that they approved, if it tells them that. */
@@ -13507,8 +13521,13 @@ export class OpenAiLiveGateway {
       const sent = added.flatMap((words) => requestsIn(spoken(words), REQUEST_CHARS));
       deliverResult(outputPrompts.partial(spoken(summary), sent));
       if (summary) told(summary);
-    } else if (output.status === "answered") deliver("conclude", prompts.acknowledged.answered);
-    else if (output.status === "answer_refused") {
+    } else if (output.status === "answered") {
+      this.goOnAs(call, id, input.goesOnAs?.());
+      deliver("conclude", prompts.acknowledged.answered);
+    } else if (output.status === "answered_already") {
+      this.goOnAs(call, id, input.goesOnAs?.());
+      deliver("commentary", named(prompts.acknowledged.answered_already));
+    } else if (output.status === "answer_refused") {
       const failure = named(outputPrompts.answerRefused);
       deliver("commentary", failure);
       this.followNews(call, failure, input.isPending);

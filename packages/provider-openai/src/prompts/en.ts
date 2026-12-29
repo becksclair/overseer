@@ -51,6 +51,8 @@ export type AcknowledgedStatus =
   | "steer_unconfirmed"
   | "answer_unconfirmed"
   | "answered"
+  /** What the words answer was settled before they came, so they went to nobody for that. */
+  | "answered_already"
   | "queued"
   /** It waits for earlier work, which waits for the owner to answer a card. */
   | "queued_behind_card"
@@ -737,6 +739,8 @@ const EN_PROMPTS: OpenAiLivePrompts = {
     answer_unconfirmed:
       "You could not confirm delivery of her answer. Tell her now. Do not assume it was accepted or repeat it.",
     answered: "Her answer was passed on and the work is going on.",
+    answered_already:
+      "What these words answer had been settled already, in the app or because the work was stopped, so for that they went to nobody and changed nothing. Tell her that briefly. If she wants it another way, or something more, hand that over as a request of its own.",
     queued: "Tell her briefly that you're holding the request and will try when you can.",
     queued_behind_card: behindCard(false),
     queued_behind_card_elsewhere: behindCard(true),

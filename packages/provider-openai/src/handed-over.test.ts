@@ -772,7 +772,7 @@ describe("words that are taken for talk while work waits for an answer", () => {
       asked: NO,
       matchAnswer: async (input) => {
         matched.push(input);
-        return answered;
+        return { answered };
       },
       ...options,
     });

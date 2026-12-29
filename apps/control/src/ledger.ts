@@ -1,3 +1,4 @@
+import { answeredId } from "./ask-owner.ts";
 import { createCodingStarts } from "./coding-starts.ts";
 import { pairPhone } from "./phone-pairing.ts";
 import { clockIn } from "./owner-clock.ts";
@@ -3093,6 +3094,12 @@ export class Ledger {
     this.database.query("DELETE FROM operator_followup_sends WHERE command_id = ?").run(commandId);
   }
 
+  private clearFollowupSends(taskCommandId: string): void {
+    this.database
+      .query("DELETE FROM operator_followup_sends WHERE task_command_id = ?")
+      .run(taskCommandId);
+  }
+
   recordInterrupt(
     taskCommandId: string,
     commandId: string,
@@ -4664,6 +4671,7 @@ export class Ledger {
     desktop = false,
     needsOwner = false,
     snapshotDiagnosis?: string,
+    leavesRest = false,
   ): void {
     const generation = this.database
       .query<{ history_generation: number }, []>(
@@ -4691,7 +4699,9 @@ export class Ledger {
           }
         : needsOwner
           ? { ...command, needsOwnerConnection: true }
-          : command;
+          : leavesRest
+            ? { ...command, leavesRest }
+            : command;
     this.database
       .query(`
         INSERT INTO command_receipts (
@@ -5101,6 +5111,7 @@ export class Ledger {
       lane = "work",
       copies,
       heard,
+      leavesRest = false,
     }: {
       queued?: boolean;
       /** The command whose transcript this one takes along. */
@@ -5117,6 +5128,8 @@ export class Ledger {
       copies?: readonly string[];
       /** Kept with the request itself, so that a restart loses neither without the other. */
       heard?: HeardOnCall;
+      /** For an answer: what else the owner asked for with it went to other work. */
+      leavesRest?: boolean;
     } = {},
   ): CommitResult {
     const command = parseCommandEnvelope(input);
@@ -5260,6 +5273,7 @@ export class Ledger {
         desktop,
         needsOwner,
         snapshotDiagnosis,
+        leavesRest,
       );
       if (command.type === "TaskSteer") {
         const taskId = command.taskId ?? command.commandId;
@@ -5577,7 +5591,8 @@ export class Ledger {
           dispatch.sessionId,
           session.connection_epoch,
           {
-            eventId: `dispatch-recovery:${dispatch.commandId}`,
+            // A request that asks the owner something is sent more than once.
+            eventId: `dispatch-recovery:${dispatch.commandId}:${dispatch.updatedAt}`,
             source: "operator",
             ingestionPolicy: "eligible",
             taskId: dispatch.taskId,
@@ -5817,7 +5832,12 @@ export class Ledger {
           ) RETURNING *
         `)
         .get(now, commandId);
-      return row ? this.mapDispatch(row) : null;
+      if (!row) return null;
+      const dispatch = this.mapDispatch(row);
+      // Its request has a receipt already, so only this tells a restart what is on its way now.
+      const answer = this.askedOwner(dispatch)?.answer;
+      if (answer) this.recordFollowupSend(commandId, answeredId(answer));
+      return dispatch;
     });
   }
 
@@ -5832,6 +5852,7 @@ export class Ledger {
         `)
         .get(new Date().toISOString(), commandId);
       if (!row) throw new Error(`Task dispatch ${commandId} is not a claimed queued task`);
+      this.clearFollowupSends(commandId);
       return this.mapDispatch(row);
     });
   }
@@ -5857,9 +5878,7 @@ export class Ledger {
   requeueAnsweredTask(commandId: string): void {
     this.transaction(() => {
       this.queueAgainInside(commandId, "indeterminate");
-      this.database
-        .query("DELETE FROM operator_followup_sends WHERE task_command_id = ?")
-        .run(commandId);
+      this.clearFollowupSends(commandId);
     });
   }
 
@@ -5886,7 +5905,44 @@ export class Ledger {
       questions,
       event: request.event,
       answer: given ? this.operatorAction(given.command_id) : null,
+      leavesRest: given !== null && this.leavesRest(given.command_id),
     };
+  }
+
+  /** Whether what else the owner asked for with an answer went to other work. */
+  private leavesRest(commandId: string): boolean {
+    return (
+      this.database
+        .query<{ command_id: string }, [string]>(
+          `SELECT command_id FROM command_receipts
+           WHERE command_id = ? AND envelope_json ->> '$.leavesRest' = 1`,
+        )
+        .get(commandId) !== null
+    );
+  }
+
+  /** What these words of the owner answered. One that came too late was not used. */
+  answersIn(words: string) {
+    return this.database
+      .query<{ commandId: string; isUsed: 0 | 1; question: string | null }, [string, string]>(
+        `SELECT command_id AS commandId, state = 'succeeded' AS isUsed, (
+           SELECT asked.envelope_json ->> '$.payload.prompt'
+           FROM session_events asked INDEXED BY session_events_type
+           WHERE asked.session_id = answer.session_id AND asked.event_type = 'TaskQuestion'
+             AND asked.envelope_json ->> '$.payload.questionId' =
+               answer.envelope_json ->> '$.payload.questionId'
+         ) AS question
+         FROM command_receipts answer
+         WHERE command_id > ? AND command_id < ? ORDER BY rowid`,
+      )
+      .all(`${words}:`, `${words};`);
+  }
+
+  /** Notes that this answer came too late, so that the same words never count for anything again. */
+  recordUnusedAnswer(input: CommandEnvelope): void {
+    const command = parseCommandEnvelope(input);
+    const outcome: CommandOutcome = { status: "failed", eventRefs: [] };
+    this.insertCommandReceipt(command, commandHash(command), outcome, new Date().toISOString());
   }
 
   /** The requests that wait for the owner's answer, for as long as that takes. The last asked is last. */
@@ -5998,10 +6054,9 @@ export class Ledger {
           ["completed", "failed", "cancelled"].includes(state) ? now : null,
           commandId,
         );
-      if (current.state === "indeterminate" && state === "active")
-        this.database
-          .query("DELETE FROM operator_followup_sends WHERE task_command_id = ?")
-          .run(commandId);
+      // What was sent is known now.
+      if (["dispatching", "indeterminate"].includes(current.state) && state !== "indeterminate")
+        this.clearFollowupSends(commandId);
       if (current.state === "dispatching")
         this.settleGivenInside(
           current.sessionId,

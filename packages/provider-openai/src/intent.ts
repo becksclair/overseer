@@ -2826,10 +2826,18 @@ export function createAnswerPicker(options: DecisionsOptions): AnswerPicker {
 }
 
 /** Tells which of the questions that earlier work waits with the user has answered, by their place. */
+export type AnswerMatch = {
+  /** The questions that the words answer. */
+  answered: readonly number[];
+  /** Whether they surely ask for something beyond that as well. */
+  asksMore?: boolean;
+  /** The question whose request that belongs to most. */
+  restWith?: number;
+};
 export type AnswerMatcher = (
   input: { questions: ReadonlyArray<{ request: string; question: string }>; said: string },
   owner?: UsageOwner,
-) => Promise<number[]>;
+) => Promise<AnswerMatch>;
 
 /** An answer matcher backed by the Decisions API. In doubt nothing is answered. */
 export function createAnswerMatcher(options: DecisionsOptions): AnswerMatcher {
@@ -2849,26 +2857,64 @@ export function createAnswerMatcher(options: DecisionsOptions): AnswerMatcher {
           },
           { role: "user", text: said },
         ],
-        questions.map((_, index) => ({
-          name: `q${index}`,
-          instructions: `Do these words answer question ${index + 1}?`,
-          choices: [
-            {
-              value: "answers",
-              description:
-                "They tell the assistant what it asked there, or settle it in another way, such as leaving the choice to the assistant",
-            },
-            {
-              value: "other",
-              description: "They are about something else, or a new request of their own",
-            },
-          ],
-        })),
+        [
+          {
+            name: "more",
+            instructions:
+              "Do these words also ask the assistant for something that no question above is about?",
+            choices: [
+              {
+                value: "yes",
+                description:
+                  "Beside any answer they ask for something else to be done, looked up or changed",
+              },
+              {
+                value: "no",
+                description:
+                  "They only answer, with whatever details, conditions or remarks belong to the answer",
+              },
+            ],
+          },
+          ...(questions.length > 1
+            ? [
+                {
+                  name: "with",
+                  instructions:
+                    "If these words ask for something beyond the answers, which request does that belong to most?",
+                  choices: questions.map((_, index) => ({
+                    value: String(index),
+                    description: `Request ${index + 1}`,
+                  })),
+                },
+              ]
+            : []),
+          ...questions.map((_, index) => ({
+            name: `q${index}`,
+            instructions: `Do these words answer question ${index + 1}?`,
+            choices: [
+              {
+                value: "answers",
+                description:
+                  "They tell the assistant what it asked there, or settle it in another way, such as leaving the choice to the assistant",
+              },
+              {
+                value: "other",
+                description: "They are about something else, or a new request of their own",
+              },
+            ],
+          })),
+        ],
       );
-      return picks.flatMap((pick, index) => (pick === "answers" ? [index] : []));
+      const answers = picks.slice(-questions.length);
+      const rest = questions.length > 1 ? picks[1] : undefined;
+      return {
+        answered: answers.flatMap((pick, index) => (pick === "answers" ? [index] : [])),
+        asksMore: picks[0] === "yes",
+        ...(rest !== undefined && { restWith: Number(rest) }),
+      };
     } catch (error) {
       options.onError?.(error);
-      return [];
+      return { answered: [] };
     }
   };
 }

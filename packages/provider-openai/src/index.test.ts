@@ -655,6 +655,9 @@ test("work handed over with only the end of a sound note is still done", async (
   expect(live.calls.map(({ providerCallId }) => providerCallId)).toContain("item_1");
 });
 
+/** A verdict that the matcher takes. */
+const sure = (choice: string) => ({ choice, confidence: 0.9 });
+
 describe("what memory may keep of a call", () => {
   test("speech that overlaps, a sound in an answer and a turn cut short are all kept", async () => {
     const r = dialogueHarness();
@@ -3568,10 +3571,8 @@ describe("OpenAiLiveGateway", () => {
       });
     await report({ status: "retrying" });
     await report({ status: "finishing" });
-    await report({ status: "answered" });
     expect(live.appends("commentary")).toEqual([]);
     expect(live.appends("thinking").map((frame) => frame.delegation_id)).toEqual([
-      "item_1",
       "item_1",
       "item_1",
     ]);
@@ -5681,13 +5682,32 @@ describe("Decisions judges", () => {
       { request: "Order the paint", question: "Which colour?" },
       { request: "Book the hall", question: "For which day?" },
     ];
-    const match = (fetcher: typeof fetch) =>
-      createAnswerMatcher({ apiKey: "key", fetch: fetcher })({ questions, said: "Friday" });
-    const other = { choice: "other", confidence: 0.9 };
-    const day = answering([other, { choice: "answers", confidence: 0.9 }]);
-    expect(await match(day.fetcher)).toEqual([1]);
-    expect(await match(answering([other, other]).fetcher)).toEqual([]);
-    expect(await match(answering([], 500).fetcher)).toEqual([]);
+    const match = (fetcher: typeof fetch, asked = questions) =>
+      createAnswerMatcher({ apiKey: "key", fetch: fetcher })({
+        questions: asked,
+        said: "Friday, and text Bob",
+      });
+    const other = sure("other");
+    const day = answering([sure("yes"), sure("1"), other, sure("answers")]);
+    expect(await match(day.fetcher)).toEqual({ answered: [1], asksMore: true, restWith: 1 });
+    expect(day.bodies[0].questions.map(({ name }: { name: string }) => name)).toEqual([
+      "more",
+      "with",
+      "q0",
+      "q1",
+    ]);
+    // With one question there is nothing to tell apart.
+    const only = answering([sure("no"), sure("answers")]);
+    expect(await match(only.fetcher, questions.slice(1))).toEqual({
+      answered: [0],
+      asksMore: false,
+    });
+    expect(only.bodies[0].questions).toHaveLength(2);
+    const unsure = { choice: "yes", confidence: 0.5 };
+    expect(
+      await match(answering([unsure, { ...unsure, choice: "1" }, other, other]).fetcher),
+    ).toEqual({ answered: [], asksMore: false });
+    expect(await match(answering([], 500).fetcher)).toEqual({ answered: [] });
   });
 
   test("a tandem is picked from the excerpt and the candidates alone, or none without confidence", async () => {

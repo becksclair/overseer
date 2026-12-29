@@ -7710,3 +7710,68 @@ describe("a result that comes while they have asked for a moment", () => {
     expect(c.contents("commentary")).toEqual([expect.stringContaining("Red or white?")]);
   });
 });
+
+/** Work asks and leaves the operator. Then they answer, and those words are a hand-off of their own. */
+async function answersWork() {
+  const ids: string[] = [];
+  const c = await call(() => "done", {
+    classify: async () => "delegate",
+    onFunctionCall: async ({ providerCallId }) => void ids.push(providerCallId),
+  });
+  const send = (
+    providerCallId: string,
+    output: object,
+    input: Partial<Parameters<typeof c.gateway.sendFunctionOutput>[0]> = {},
+  ) =>
+    c.gateway.sendFunctionOutput({
+      voiceSessionId: "session",
+      providerSessionId: "provider",
+      providerCallId,
+      output,
+      sources: [],
+      ...input,
+    });
+  c.owner(0, 900, "Order the paint");
+  c.push("session.delegation.created", { delegation: { id: "item_1" } });
+  await turnEnds();
+  await send("item_1", { status: "question", prompt: "Which colour?", isParked: true });
+  c.owner(3_000, 3_500, "Dark green.");
+  c.push("session.delegation.created", { delegation: { id: "item_2" } });
+  await turnEnds();
+  expect(ids).toEqual(["item_1", "item_2"]);
+  /** What she was given to say in a long silence from here on. */
+  const cues = async () => {
+    const before = c.contents("commentary").length;
+    await Bun.sleep(65_000);
+    return c.contents("commentary").slice(before);
+  };
+  return { c, send, cues };
+}
+
+describe("words that answer what earlier work had asked", () => {
+  const PAINT = "The paint is ordered.";
+  test("wait for that work, and for nothing once it is over", async () => {
+    const { c, send, cues } = await answersWork();
+    const before = c.contents("commentary").length;
+    await send("item_2", { status: "answered" }, { goesOnAs: () => "item_1" });
+    // She reads that it was passed on, and is not made to speak of it.
+    expect(c.contents("commentary")).toHaveLength(before);
+    expect(c.contents("thinking").at(-1)).toContain("Her answer was passed on");
+    expect(c.released()).toEqual(["item_1"]);
+    expect(await cues()).not.toEqual([]);
+    await send("item_1", { status: "completed", summary: PAINT });
+    expect(c.released()).toEqual(["item_1", "item_2"]);
+    expect(await cues()).toEqual([]);
+  });
+
+  test.each(["answered", "answered_already"])(
+    "wait for nothing if none goes on, %s",
+    async (status) => {
+      const { send, cues } = await answersWork();
+      await send("item_2", { status });
+      expect(await cues()).toEqual([]);
+      await send("item_1", { status: "completed", summary: PAINT });
+      expect(await cues()).toEqual([]);
+    },
+  );
+});

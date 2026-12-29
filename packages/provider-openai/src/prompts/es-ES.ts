@@ -322,6 +322,8 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
     answer_unconfirmed:
       "No has podido confirmar la entrega de su respuesta. Díselo ahora. No des por hecho que se aceptó ni la repitas.",
     answered: "Su respuesta se ha pasado y el trabajo sigue adelante.",
+    answered_already:
+      "Lo que contestan estas palabras ya estaba resuelto, en la aplicación o porque el trabajo se paró, así que para eso no han llegado a nadie ni han cambiado nada. Díselo brevemente. Si lo quiere de otra manera, o quiere algo más, pásalo como una petición propia.",
     queued: "Dile brevemente que guardas la petición y que lo intentarás cuando puedas.",
     queued_behind_card: behindCard(false),
     queued_behind_card_elsewhere: behindCard(true),

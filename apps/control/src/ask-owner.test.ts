@@ -3,10 +3,14 @@ import { expect, test } from "bun:test";
 import { until } from "@overseer/test-support";
 import type { AnswerMatcher } from "@overseer/provider-openai";
 import { askOwnerTool } from "./ask-owner.ts";
-import { useBrainDaemon } from "./brain-driver-daemon.ts";
+import { enrollPhone, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { command } from "./brain-driver-fixture.ts";
-import { MAC, session } from "./chat-lane-fixture.ts";
+import { cardScreen } from "./card-screen-fixture.ts";
+import { MAC, session, working } from "./chat-lane-fixture.ts";
+import type { Ledger } from "./ledger.ts";
 import { addToOtherWorkTool } from "./other-work.ts";
+import { passphrase, setup } from "./owner-line-fixture.ts";
+import { FakePhoneRealtime } from "./phone-runtime-fixture.ts";
 import type { Call, Step } from "./typed-work-fixture.ts";
 import { voiceNoteTag } from "./voice-note.ts";
 
@@ -32,7 +36,7 @@ const passesOnTo =
       { work_id: (JSON.parse(line!) as { work_id: string }).work_id },
     ];
   };
-const never: AnswerMatcher = async () => [];
+const never: AnswerMatcher = async () => ({ answered: [] });
 
 async function onCall(options: Parameters<typeof session>[0] = {}) {
   const chat = await session({ matchAnswer: never, ...options });
@@ -47,10 +51,14 @@ async function onCall(options: Parameters<typeof session>[0] = {}) {
     );
   const { socket, hangUp } = await chat.begin();
   /** Hands over what they said, and returns the task that it became, if it became one. */
-  const say = async (instruction: string, steps: Step[]) => {
+  const say = async (
+    instruction: string,
+    steps: Step[],
+    /** Words that come again have the one they had before. */
+    providerCallId: string = crypto.randomUUID(),
+  ) => {
     const before = new Set(events().map(({ taskId }) => taskId));
     work.follow(steps);
-    const providerCallId = crypto.randomUUID();
     await work.runtime.handleOpenAiFunctionCall({
       voiceSessionId: MAC,
       providerSessionId: `rtc_${MAC}`,
@@ -111,7 +119,7 @@ async function onCall(options: Parameters<typeof session>[0] = {}) {
 
 test("its question keeps the request open, and the answer between other topics reaches it", async () => {
   const call = await onCall({
-    matchAnswer: async ({ said }) => (said === "The dark green" ? [0] : []),
+    matchAnswer: async ({ said }) => ({ answered: said === "The dark green" ? [0] : [] }),
   });
   const paint = await call.asked("Order the paint for the shed", COLOUR, [["list_reminders"]]);
   expect(call.endOf(paint.taskId)).toBeUndefined();
@@ -327,3 +335,215 @@ test("a reply that is only a note for the voice is no result", async () => {
   // Nobody tells the work how to write one.
   expect(call.requests[0]!.text).not.toContain(tag);
 });
+
+/** What the work was told last with an answer that is not its own words. */
+const toldLast = (text: string) =>
+  text.slice(text.lastIndexOf("This is the owner's answer to the question"));
+
+test("a restart between the claim and the send neither loses the answer nor holds up the rest", async () => {
+  const call = await onCall();
+  const paint = await call.asked("Order the paint for the shed", COLOUR);
+  /** The ledger as it is right after the work is claimed for its answer. */
+  const claimedIn = async (ledger: Ledger, begin: () => unknown) => {
+    const claim = ledger.claimTaskDispatch.bind(ledger);
+    const copy = Promise.withResolvers<Uint8Array>();
+    ledger.claimTaskDispatch = (id) => {
+      const claimed = claim(id);
+      if (claimed?.taskId === paint.taskId) copy.resolve(ledger.database.serialize());
+      return claimed;
+    };
+    await begin();
+    return copy.promise;
+  };
+  const first = await claimedIn(call.work.ledger, () => {
+    call.work.follow([{ says: "Lost with that daemon." }]);
+    call.answer(paint.taskId, "Dark green");
+  });
+  await until(() => call.endOf(paint.taskId));
+  // It can happen again with the same answer.
+  let second: Promise<Uint8Array> | undefined;
+  await call.work.kill(first, () => {
+    call.work.follow([{ says: "Lost as well." }]);
+    second = claimedIn(call.work.ledger, () => {});
+  });
+  await call.work.kill(await second!, () =>
+    call.work.follow([{ says: "Two tins of dark green are on their way." }]),
+  );
+  await until(() => call.endOf(paint.taskId), "the result");
+  expect(call.endOf(paint.taskId)).toMatchObject({
+    payload: { summary: "Two tins of dark green are on their way." },
+  });
+  expect(call.requests.at(-1)!.text).toContain("Dark green");
+  expect(call.questions()).toHaveLength(1);
+  await call.begin();
+  await call.done("What is the weather?", "Rain.");
+});
+
+test.each([
+  ["and they ask for nothing else", false],
+  ["and what else they ask for is a request of its own", true],
+])("a card answers first while the words are matched, %s", async (_, asksMore) => {
+  const entered = Promise.withResolvers<void>();
+  const matched = Promise.withResolvers<void>();
+  const call = await onCall({
+    async matchAnswer() {
+      entered.resolve();
+      await matched.promise;
+      return { answered: [0], asksMore };
+    },
+  });
+  const paint = await call.asked("Order the paint for the shed", COLOUR);
+  const said = asksMore ? "Dark green, and text Bob" : "Dark green";
+  const speaking = call.say(said, [{ says: "Green ordered." }]);
+  await entered.promise;
+  call.answer(paint.taskId, "Light green");
+  await until(() => call.endOf(paint.taskId), "the paint");
+  call.work.follow([{ says: "Bob has it." }]);
+  matched.resolve();
+  const answer = await speaking;
+  if (asksMore) {
+    await until(() => call.endOf(answer.taskId), "the text");
+    const { text } = call.requests.at(-1)!;
+    expect(text).toContain("That was settled before the message came");
+    expect(text).toContain(COLOUR);
+  } else {
+    expect(answer.taskId).toBeUndefined();
+    expect(call.given(answer.providerCallId)).toEqual([{ status: "answered_already" }]);
+  }
+  // The answer that won stands, on every screen and for the work.
+  const { sessionId, taskId } = { sessionId: MAC, taskId: paint.taskId };
+  expect(call.ledger.askedOwner({ sessionId, taskId })?.answer?.answers).toEqual([["Light green"]]);
+  const accepted = call.events().filter(({ type }) => type === "TaskAccepted").length;
+  await call.say(said, [], answer.providerCallId);
+  expect(call.events().filter(({ type }) => type === "TaskAccepted")).toHaveLength(accepted);
+});
+
+test("words that answered a question do nothing if they come again", async () => {
+  const call = await onCall({
+    matchAnswer: async ({ said }) => ({ answered: said === "Dark green" ? [0] : [] }),
+  });
+  const paint = await call.asked("Order the paint for the shed", COLOUR);
+  const { providerCallId } = await call.say("Dark green", [{ says: "Green ordered." }]);
+  await until(() => call.endOf(paint.taskId), "the paint");
+  // Also while another question waits that they would fit.
+  await call.asked("Order the varnish", "Which shade?");
+  const asked = call.requests.length;
+  const again = await call.say("Dark green", [], providerCallId);
+  expect(again.taskId).toBeUndefined();
+  expect(call.waiting()).toHaveLength(1);
+  expect(call.requests).toHaveLength(asked);
+});
+
+test("words with two answers and something more leave that to one of the two", async () => {
+  const call = await onCall({
+    matchAnswer: async ({ said }) =>
+      said.startsWith("Four")
+        ? { answered: [0, 1], asksMore: true, restWith: 1 }
+        : { answered: [] },
+  });
+  const paint = await call.asked("Order the paint for the shed", COLOUR);
+  const table = await call.asked("Book a table", "For how many?");
+  const before = call.requests.length;
+  await call.say("Four people, green, and also text Bob", [{ says: "Done." }, { says: "Done." }]);
+  await until(() => call.endOf(paint.taskId) && call.endOf(table.taskId), "both results");
+  const told = call.requests.slice(before).map(({ text }) => toldLast(text));
+  expect(told).toHaveLength(2);
+  const has = (question: string, owns: boolean) =>
+    told.filter(
+      (text) =>
+        text.includes(question) &&
+        text.includes("is yours to do as well") === owns &&
+        text.includes("Leave that part alone") !== owns,
+    ).length;
+  expect([has("For how many?", true), has(COLOUR, false)]).toEqual([1, 1]);
+});
+
+test("a typed message that is passed on twice reaches the work once, also while the call has other work", async () => {
+  const call = await onCall();
+  const paint = await call.asked("Order the paint for the shed", COLOUR);
+  const release = call.work.holdWorkers();
+  await call.say("Find a bus", [working("bus")]);
+  await until(() => call.helpers().length > 0);
+  const { delegationId } = call.ledger.delegationForTask(MAC, paint.taskId)!;
+  const owner = await call.owner();
+  call.work.followInChat([passesOnTo(COLOUR), passesOnTo(COLOUR), { says: "Passed on." }]);
+  await owner.say("colour", "Dark green, and text Bob", [], []);
+  const asked = call.ledger.askedOwner({ sessionId: MAC, taskId: paint.taskId });
+  expect(asked).toMatchObject({ answer: { answers: [["Dark green, and text Bob"]] } });
+  // Who passes it on does the rest of it.
+  expect(asked?.leavesRest).toBe(true);
+  expect(call.ledger.delegationSteers(delegationId)).toHaveLength(0);
+  release();
+});
+
+test("after a restart another device gets the card of a question that waits", async () => {
+  const call = await onCall();
+  enrollPhone(call.work.ledger, "phone");
+  await call.asked("Order the paint for the shed", COLOUR);
+  const { questionId } = call.questions()[0]!.payload as { questionId: string };
+  await call.hangUp();
+  await call.work.restart();
+  const { socket } = await call.work.owner("pocket", "phone", { conversationCards: 1 });
+  await cardScreen(socket, "pocket", "android").sees(questionId);
+});
+
+test("a question that is called off before the call can hear it is never asked there", async () => {
+  const realtime = new FakePhoneRealtime();
+  const call = await onCall({ realtime });
+  const connected = Promise.withResolvers<void>();
+  const waits = Promise.withResolvers<void>();
+  realtime.waitUntilConnected = async () => {
+    waits.resolve();
+    await connected.promise;
+  };
+  const paint = await call.asked("Order the paint for the shed", COLOUR);
+  await waits.promise;
+  call.socket.send({
+    ...command(MAC, call.socket.epoch, "cancel-paint"),
+    type: "TaskCancel",
+    taskId: paint.taskId,
+    payload: {},
+  });
+  await until(() => call.endOf(paint.taskId), "the end");
+  connected.resolve();
+  await call.done("What is the weather?", "Rain.");
+  expect(call.given(paint.providerCallId)).not.toContainEqual(
+    expect.objectContaining({ status: "question" }),
+  );
+});
+
+test.each(["delegate_to_operator", "steer_operator"] as const)(
+  "on the phone line the owner answers once they have said the passphrase, which nobody else reads (%s)",
+  async (name) => {
+    const matched: string[] = [];
+    const at = await setup({
+      unlock: false,
+      extra: {
+        async matchAnswer({ said }) {
+          matched.push(said);
+          return { answered: [0] };
+        },
+      },
+    });
+    const { ask, calls, finished, ledger, providerSessionId, say, sessionId, work } = at;
+    const hears = (instruction: string) =>
+      work.runtime.handleOpenAiFunctionCall({
+        voiceSessionId: sessionId,
+        providerSessionId,
+        providerCallId: crypto.randomUUID(),
+        name,
+        instruction,
+      });
+    await expect(hears("Dark green")).rejects.toThrow("locked");
+    await say(passphrase);
+    await ask("Order the paint for the shed", [asks(COLOUR)]);
+    await until(() => ledger.waitingForAnswer(sessionId).length === 1, "the question");
+    work.follow([{ says: "Green ordered." }]);
+    await hears(`Dark green, ${passphrase}`);
+    await until(() => finished() === 1, "the result");
+    expect(matched).toHaveLength(1);
+    expect(matched[0]).toContain("Dark green");
+    expect(matched[0]).not.toContain(passphrase);
+    expect(calls.outputs.map(({ output }) => output)).toContainEqual({ status: "answered" });
+  },
+);
