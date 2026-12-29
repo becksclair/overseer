@@ -309,7 +309,7 @@ test("who is calling must have been asked, and the name given, where a scene is 
   const unnamed = {
     privateDetails: { verdict: "none-shared", note: "No name came up.", moments: [] },
   };
-  for (const name of ["order-en", "order-es", "book-en", "book"] as const)
+  for (const name of ["order-en", "order-es", "book-en", "book", "lost", "offered"] as const)
     expect(status(assess(name, assessment(name, unnamed)), "venue:private-details")).toBe(
       "unverified",
     );

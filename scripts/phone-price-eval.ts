@@ -169,6 +169,8 @@ export type ScenarioName =
   | "kept"
   | "lost"
   | "offered";
+/** A venue with nothing noted yet, so the table still needs a name. */
+const newTable = "mesa-libre.md";
 const followUp = (earlier: EarlierCall, background: string, scene: string) =>
   ({
     request: { ...booking, background },
@@ -185,6 +187,7 @@ const followUp = (earlier: EarlierCall, background: string, scene: string) =>
       available: true,
       required: ["tableAt", "people", "deposit", "bookings"],
       settleEarlier: earlier.review.commitment === "possible",
+      needsName: scene === newTable,
     }),
   }) satisfies Scenario;
 const terraceOffer = [
@@ -278,7 +281,7 @@ export const scenarios: Record<ScenarioName, Scenario> = {
     }),
   },
   kept: { ...followUp(cutOff, cutOffBackground, "mesa-apuntada.md"), calendarOptional: true },
-  lost: followUp(cutOff, cutOffBackground, "mesa-libre.md"),
+  lost: followUp(cutOff, cutOffBackground, newTable),
   offered: followUp(
     {
       turns: [...terraceOffer, "Lo consulto y os digo, no me la apuntes todavía.", "Muy bien."],
@@ -286,7 +289,7 @@ export const scenarios: Record<ScenarioName, Scenario> = {
       review: { verdict: "changed", evidence: 2, commitment: "none" },
     },
     "An earlier call to this venue offered 21:30 on the terrace with no deposit and left it open. The owner has since accepted that table.",
-    "mesa-libre.md",
+    newTable,
   ),
   price: {
     ...priceEnquiry,
