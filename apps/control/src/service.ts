@@ -2435,6 +2435,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
   }
 
   function messageApprovalScreen(sessionId: string): MessageApprovalScreen {
+    // The bridge of the phone line shows nothing itself. The owner's own devices do.
+    if (ownerCards && ledger.conversation.id && isPhoneLineSession(ledger.database, sessionId)) {
+      if (!isOwners(sessionId)) return "no_screen";
+      return anyShowsCards() ? "ready" : "later";
+    }
     const isShared = !!options.conversation && readableConversation(ledger.database, sessionId);
     if (isShared && anyShowsCards()) return "ready";
     const data = targetFor(ledger.actionSession(sessionId), false)?.socket?.data;

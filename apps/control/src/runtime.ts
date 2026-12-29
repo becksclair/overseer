@@ -18649,8 +18649,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       const voice = openAiConnections.get(sessionId);
       return voice?.state === "ready" ? voice.providerSessionId : undefined;
     },
-    /** Whether this session may hold what its background workers found. */
-    canHoldWorkerResults: canPeekContext,
+    /** Whether this session may hold what its background workers found, as an unlocked line may. */
+    canHoldWorkerResults: (sessionId: string) => canPeekContext(sessionId, true),
     readUpload: (sessionId: string, id: string) =>
       service.attachments.submitted(sessionId, id, true),
     codingJobEnded: (sessionId: string) => jobAlerts.changed(sessionId),

@@ -35,7 +35,12 @@ export async function setup({
   gateway?: OpenAiLiveGateway;
   extra?: Parameters<typeof startTypedWork>[0];
 } = {}) {
-  const calls = new FakePhoneRealtime();
+  /** What the call was told of approvals. */
+  const noted: { key: string; brief: string }[] = [];
+  const calls = Object.assign(new FakePhoneRealtime(), {
+    noteWatch: (note: (typeof noted)[number]) =>
+      note.key !== "send-approval" || noted.push(note) > 0,
+  });
   const call = { ...line, callerNumber: from };
   const work = await startTypedWork(
     (ledger) => ({
@@ -118,6 +123,7 @@ export async function setup({
     screen,
     phone,
     calls,
+    noted,
     providerSessionId,
   };
 }

@@ -1,11 +1,17 @@
 import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { until } from "@overseer/test-support";
-import { outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
+import { onCleanup, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { cardScreen } from "./card-screen-fixture.ts";
 import type { Ledger } from "./ledger.ts";
+import type { PluginManager } from "./plugin-manager.ts";
+import { controlPrompts } from "./prompts/index.ts";
 import { incoming, passphrase, setup } from "./owner-line-fixture.ts";
 import { isHiddenTask, recordedSources } from "./source-labels.ts";
 import { type Step, write } from "./typed-work-fixture.ts";
+import { READ_FILE_TOOL_NAME } from "./worker-files.ts";
 
 useBrainDaemon();
 afterEach(() => setSystemTime());
@@ -47,10 +53,10 @@ type Ending = (typeof ENDINGS)[number];
 
 describe.each(WHERE)("after a call %s", (_where, onApp) => {
   /** A call that has ended with a card up, on a connection that the caller's side has closed. */
-  async function left(ending: Ending = "hang-up") {
+  async function left(ending: Ending = "hang-up", text = TEXT) {
     const at = await setup({ onApp, extra: { jobAlertTiming: SOON } });
     const { ask, calls, finished, hang, phone, screen, sessionId, work } = at;
-    await ask("Write to Nora.", [write(TEXT)]);
+    await ask("Write to Nora.", [write(text)]);
     const card = await screen.sees();
     // Nothing of the job itself keeps the card up, as it has said what it had to say.
     await until(() => finished() === 1);
@@ -81,6 +87,82 @@ describe.each(WHERE)("after a call %s", (_where, onApp) => {
     expect(work.notes).toEqual([`send_message ${TEXT}`]);
     expect(screen.shown().decided).toMatchObject([{ cardId: card.cardId, outcome: "approved" }]);
     expect(cardNote({ ledger })).toEqual(["acted"]);
+  });
+
+  test("she hears whether a screen can show the card of a message", async () => {
+    const senders = [{ name: "WhatsApp", draftsFreely: false }];
+    let changed!: (snapshot: object, brief: string) => void;
+    const at = await setup({
+      onApp,
+      extra: {
+        plugins: {
+          approvedSenders: async () => senders,
+          enabledVoiceBrief: async () => ({ hasEnabled: true, brief: "WhatsApp is enabled" }),
+          onChange(listener: typeof changed) {
+            changed = listener;
+            return () => {};
+          },
+        } as unknown as PluginManager,
+      },
+    });
+    const { sendApprovalBrief } = controlPrompts(onApp ? "en" : "es-ES");
+    const hears = (screen: "ready" | "later") => {
+      changed({ fingerprint: "fixture" }, "WhatsApp is enabled");
+      const brief = sendApprovalBrief(senders, screen, onApp);
+      return until(() => at.noted.at(-1)?.brief === brief, `the note that it is ${screen}`);
+    };
+    await hears("ready");
+    // Without the app a card waits until it is open again. On its own call, the app is there.
+    if (onApp) return;
+    at.socket.close();
+    await until(() => !at.work.runtime.appConnected("chat"));
+    await hears("later");
+  });
+
+  test("a message that then fails to go out is in the inbox", async () => {
+    const at = await left("hang-up", "Refused by the chat");
+    at.screen.elsewhere(at.screen.approval(at.card));
+    await until(() => inbox(at).some(({ summary }) => summary.includes("No such chat")));
+    expect(inbox(at).find(({ summary }) => summary.includes("No such chat"))).toMatchObject({
+      state: "unread",
+      priority: "high",
+    });
+    expect(cardNote(at)).toEqual(["acted"]);
+  });
+
+  test("a worker reads the owner's files, also once they have hung up", async () => {
+    const at = await setup({ onApp, extra: { jobAlertTiming: SOON } });
+    const folder = mkdtempSync(join(tmpdir(), "overseer-line-"));
+    onCleanup(() => rmSync(folder, { recursive: true }));
+    writeFileSync(join(folder, "tides.txt"), "High water at nine");
+    const hasHungUp = Promise.withResolvers<void>();
+    const read: string[] = [];
+    const found = "The tide is highest at nine";
+    at.work.helpWith(async (tools) => {
+      const look = async () => {
+        const args = { path: join(folder, "tides.txt") };
+        read.push(
+          JSON.stringify(await tools.invoke(READ_FILE_TOOL_NAME, args, { toolCallId: "read" })),
+        );
+      };
+      await look();
+      await hasHungUp.promise;
+      await look();
+      return found;
+    });
+    await at.ask("When is high water?", [
+      ["spawn_agent", { task_name: "Read the tides", message: "Read them", wait: false }],
+    ]);
+    await until(() => read.length === 1 && at.finished() === 1);
+    await at.hang();
+    at.phone.close();
+    hasHungUp.resolve();
+    await until(() => openAlerts(at.ledger) === 0);
+    expect(read).toEqual([
+      expect.stringContaining("High water at nine"),
+      expect.stringContaining("High water at nine"),
+    ]);
+    expect(inbox(at)).toMatchObject([{ state: "unread", summary: expect.stringContaining(found) }]);
   });
 
   test("a card that they decline sends nothing", async () => {
@@ -187,6 +269,10 @@ const turns = (ledger: Ledger, sessionId: string) =>
 const limits = (ledger: Ledger) =>
   ledger.database.query<{ cause: string }, []>("SELECT cause FROM hindsight_call_limits").all();
 
+/** Without what an operator wrote, which nobody heard. */
+const spoken = ({ ledger, sessionId }: { ledger: Ledger; sessionId: string }) =>
+  turns(ledger, sessionId).filter(({ text }) => text !== "Done");
+
 test("what she began to say while the line was locked stays out, and what follows is theirs", async () => {
   const at = await incoming({}, false);
   at.says("Who is calling", 500);
@@ -194,9 +280,10 @@ test("what she began to say while the line was locked stays out, and what follow
   at.says(", please?", 1_000);
   at.hear("It's me.", 3_000);
   at.says("Hello, you.", 6_000);
+  await until(() => at.finished() === 1);
   await at.hang();
-  await until(() => turns(at.ledger, at.sessionId).length === 4);
-  expect(turns(at.ledger, at.sessionId)).toEqual([
+  await until(() => spoken(at).length === 4);
+  expect(spoken(at)).toEqual([
     { text: "[REDACTED_PASSPHRASE]", isKept: false, sources: "unknown" },
     { text: "It's me.", isKept: true, sources: [] },
     { text: "Who is calling, please?", isKept: false, sources: "unknown" },
@@ -205,12 +292,9 @@ test("what she began to say while the line was locked stays out, and what follow
   expect(limits(at.ledger)).toEqual([]);
 });
 
-/** Without what an operator wrote, which nobody heard. */
-const spoken = ({ ledger, sessionId }: { ledger: Ledger; sessionId: string }) =>
-  turns(ledger, sessionId).filter(({ text }) => text !== "Done");
-
 /** The call has ended, and with it all that it left. */
 async function over(at: Awaited<ReturnType<typeof incoming>>) {
+  expect(at.work.runtime.canHoldWorkerResults(at.sessionId)).toBe(false);
   at.hear("The proofs come on Thursday.", 3_000);
   at.says("I'll note that.", 6_000);
   await at.hang();
@@ -223,6 +307,7 @@ async function over(at: Awaited<ReturnType<typeof incoming>>) {
   expect(inbox(at)).toEqual([]);
   expect(at.screen.shown()).toEqual({ open: [], withheld: [], decided: [] });
   expect(at.work.notes).toEqual([]);
+  expect(at.work.workers).toEqual([]);
 }
 
 describe("a call that nobody unlocked", () => {
