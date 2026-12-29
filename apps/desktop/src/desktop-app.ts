@@ -62,6 +62,7 @@ import {
   reminderCreateControlMessageSchema,
   reminderMoveControlMessageSchema,
   isDaemonApprovalId,
+  isParkedQuestionId,
   createOwningClientDeliveryController,
   defaultSettingsRecordSchema,
   dbToLinearGain,
@@ -735,6 +736,11 @@ function renderUpdateButton() {
 }
 let lastReportedIdleKey: string | undefined;
 let lastUserActivityPokeAt = 0;
+/** The question on the screen is there again after a restart, and an answer to it is not begun. */
+const isQuestionKept = () =>
+  !!pendingQuestion &&
+  isParkedQuestionId(pendingQuestion.questionId) &&
+  [...new FormData(questionForm).values()].every((value) => value === "");
 function currentDesktopIdleSnapshot(): DesktopIdleSnapshot {
   const panelOpen = Boolean(document.documentElement.dataset.panel);
   let busyReason: string | undefined;
@@ -743,9 +749,13 @@ function currentDesktopIdleSnapshot(): DesktopIdleSnapshot {
   } else if (phoneCallHoldsUpdate) {
     busyReason = "phone-call";
   } else if (
-    stopTarget() !== undefined ||
+    // An answer that may never come does not keep an update waiting.
+    (stopTarget() !== undefined &&
+      !(isQuestionKept() && stopTarget() === pendingQuestion?.taskId)) ||
     // Another computer that took over can answer them.
-    ((pendingApproval ?? pendingQuestion) !== undefined && !otherComputer.isResting) ||
+    ((pendingApproval ?? pendingQuestion) !== undefined &&
+      !isQuestionKept() &&
+      !otherComputer.isResting) ||
     stagedActionApproval !== undefined ||
     stagedDraftCard !== undefined ||
     stagedReminderPause !== undefined ||
@@ -3441,6 +3451,9 @@ window.overseer.control.onMessage((raw) => {
       const pending = message.pendingPrompt as OpenPrompt | null | undefined;
       handleControlEvent(message.event as EventEnvelope, message.replay === true);
       if (pending !== undefined && !visiting) showPrompt(pending ?? undefined);
+      // Another question had the only place for one until now.
+      const next = message.openQuestion as OpenPrompt | undefined;
+      if (next && !visiting && !(pendingApproval ?? pendingQuestion)) showPrompt(next);
     } else if (message.type === "error") {
       const error = message.error as { code?: string; message?: string } | undefined;
       if (error?.code === CONTROL_CALL_ELSEWHERE.code) return refuseForCall();

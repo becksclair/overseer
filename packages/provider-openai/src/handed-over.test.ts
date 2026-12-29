@@ -753,6 +753,135 @@ test.each([
   ]);
 });
 
+describe("words that are taken for talk while work waits for an answer", () => {
+  const asking = { ...listed("running")()[0]!, state: "waits_for_answer" as const };
+  const asks = { request: "Order the paint", question: "Which colour?" };
+  const waiting = {
+    openWork: (): OpenWork[] => [
+      {
+        ...asking,
+        question: asks.question,
+        questionId: "colour",
+        job: { id: "paint", request: asks.request },
+      },
+    ],
+  };
+  const words = "I meant the one like the door.";
+  /** Says it, and tells what came of it and what the matcher was asked. */
+  const said = async (
+    answered: number[],
+    { isHandedOver = true, ...options }: Parameters<typeof call>[1] & { isHandedOver?: boolean },
+  ) => {
+    const matched: unknown[] = [];
+    const c = await call(TALK, {
+      asked: NO,
+      matchAnswer: async (input) => {
+        matched.push(input);
+        return { answered };
+      },
+      ...options,
+    });
+    c.says(words);
+    if (isHandedOver) c.sheHandsOver();
+    // Without a handoff they are judged once none has come.
+    await Bun.sleep(10_000);
+    expect(c.errors).toEqual([]);
+    return { calls: c.calls, matched };
+  };
+
+  test.each([
+    ["handed over", {}, "delegate_to_operator"],
+    ["handed over beside other work", running, "steer_operator"],
+    ["not handed over", { isHandedOver: false }, "delegate_to_operator"],
+  ])("reach it if they answer it, %s", async (_, options, name) => {
+    const { calls, matched } = await said([0], { ...waiting, ...options });
+    expect(calls).toMatchObject([
+      { name, instruction: words, askedThen: ["colour"], answers: { questionIds: ["colour"] } },
+    ]);
+    expect(matched).toEqual([{ questions: [asks], said: words }]);
+  });
+
+  test.each([
+    ["nothing", undefined],
+    ["a space", " "],
+    ["other words", "Thanks."],
+  ])("come with when they were said, if %s is heard while they are matched", async (_, later) => {
+    const first = Promise.withResolvers<void>();
+    const c = await call(TALK, {
+      asked: NO,
+      ...waiting,
+      async matchAnswer(input) {
+        if (input.said === words) await first.promise;
+        return { answered: [0] };
+      },
+    });
+    const heardAt = Date.now();
+    c.says(words);
+    c.sheHandsOver();
+    // Long enough for the clock of the call to be off by more than the words took.
+    await Bun.sleep(20_000);
+    if (later) c.says(later);
+    await Bun.sleep(5_000);
+    first.resolve();
+    await Bun.sleep(5_000);
+    expect(c.errors).toEqual([]);
+    // Their transcript came as they ended, half a second after they began.
+    expect(c.calls.find(({ instruction }) => instruction === words)?.beganAt).toBe(heardAt - 500);
+  });
+
+  test("still name the question if it is settled while they are matched", async () => {
+    let isOpen = true;
+    const c = await call(TALK, {
+      asked: NO,
+      openWork: () => (isOpen ? waiting.openWork() : []),
+      async matchAnswer() {
+        isOpen = false;
+        return { answered: [0], asksMore: true };
+      },
+    });
+    c.says(words);
+    c.sheHandsOver();
+    await Bun.sleep(10_000);
+    expect(c.errors).toEqual([]);
+    expect(c.calls).toMatchObject([
+      { askedThen: ["colour"], answers: { questionIds: ["colour"], asksMore: true } },
+    ]);
+  });
+
+  test("stay talk if they do not", async () => {
+    expect((await said([], waiting)).calls).toEqual([]);
+  });
+
+  test("are held against nothing while no work asks", async () => {
+    const { calls, matched } = await said([0], { openWork: listed("running") });
+    expect([calls, matched]).toEqual([[], []]);
+  });
+});
+
+test("a request names what waiting work asked as it was judged", async () => {
+  const asking = listed("running")()[0]!;
+  const openWork = (): OpenWork[] => [
+    {
+      ...asking,
+      state: "waits_for_answer",
+      question: "Which colour?",
+      questionId: "colour",
+      job: { id: "paint", request: "Order the paint" },
+    },
+  ];
+  // Only what is no request is matched here.
+  const c = await call(verdict("delegate", 0.9), {
+    openWork,
+    matchAnswer: () => Promise.reject(new Error("Matched")),
+  });
+  c.says("Text Bob.");
+  c.sheHandsOver();
+  await Bun.sleep(3_000);
+  expect(c.errors).toEqual([]);
+  expect(c.calls).toMatchObject([{ name: "delegate_to_operator", askedThen: ["colour"] }]);
+  expect(c.calls[0]).not.toHaveProperty("answers");
+});
+
 /** As rehearsed: she said that she would change it, and did not know that nothing had started. */
 test("what may be more than talk is held with word that nothing was done for it", async () => {
   const words = "I named the wrong coffee a moment ago. It is the Marlin.";

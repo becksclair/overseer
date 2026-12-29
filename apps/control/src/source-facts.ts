@@ -93,6 +93,7 @@ const NO_PLACES: ReadonlySet<string> = new Set([
   "list_t3_threads",
   // They act.
   "add_standing_instruction",
+  "ask_owner",
   "apparition_host",
   "ask_to_buy",
   "cancel_after_call_playback",
@@ -210,8 +211,6 @@ export type TurnSources = {
   usablePlugins: readonly string[];
   /** What the voice assistant of the call that is under way was given. */
   voiceHas: readonly AmbientSource[];
-  /** The voice was given the calendar for this call, which the device context already explains. */
-  voiceAnswersCalendar: boolean;
   desktopApp?: "away";
 };
 
@@ -276,8 +275,7 @@ const or = new Intl.ListFormat("en", { type: "disjunction" });
 export function sourceFacts(turn: TurnSources): string | undefined {
   const { tools, connected } = turn;
   const { ways, seen, hasUnknown } = withinReach(turn);
-  const lacking = OWNER_SOURCES.filter((source) => !seen.has(source));
-  const unseen = lacking.filter((source) => source !== "calendar" || !turn.voiceAnswersCalendar);
+  const unseen = OWNER_SOURCES.filter((source) => !seen.has(source));
   const facts: string[] = [];
 
   if (ways.length) facts.push(`Owner data in reach (no order): ${ways.join(", ")}.`);
@@ -306,7 +304,7 @@ export function sourceFacts(turn: TurnSources): string | undefined {
       "No Google Calendar is connected to Overseer. A paired Android phone can share its calendar through the app’s calendar setting. An iPad can share its calendar during a private call.",
     );
   // The voice knows only the days around the call, so where the rest can be read still counts.
-  const elsewhere = lacking.filter((source) => connected[source]);
+  const elsewhere = unseen.filter((source) => connected[source]);
   if (elsewhere.length && turn.desktopApp === "away")
     facts.push(
       `The request has no active connection to resume its tools for the ${and.format(elsewhere)}.`,

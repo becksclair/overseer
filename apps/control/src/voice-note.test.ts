@@ -142,29 +142,27 @@ describe("what the operator leaves for the voice", () => {
     }
   });
 
-  test("leaves no result in the chat when the whole reply was for her", async () => {
+  test("is no result by itself, so the work is asked for one", async () => {
     const run = await task();
     try {
       operatorReply(run.operator, "first", marked(note));
       operatorFinish(run.operator, "run-1:completed");
-      await until(() => run.openAiRealtime.outputs.length === 1);
-      expect(run.recorded().map(({ payload }) => payload)).toEqual([
-        { turnId: "first", text: "", forVoice: note },
-        { forVoice: note },
-      ]);
-      expect(run.openAiRealtime.outputs[0]).toMatchObject({ output: { summary: toAnswer } });
+      await until(() => run.operator.actions.length === 2);
+      expect(run.types()).not.toContain("TaskCompleted");
+      operatorReply(run.operator, "second", "The courier comes at two.");
+      operatorFinish(run.operator, "run-2:completed");
+      await until(() => run.types().includes("TaskCompleted"));
+      expect(run.chat()).toEqual(["The courier comes at two."]);
+      await until(() => run.given().includes("The courier comes at two."));
     } finally {
       await run.close();
     }
   });
 
-  const replies = [
-    ["a note alone", marked(note), note],
-    ["words and a note", mixed, `Nora wrote about lunch.\n\n${note}`],
-  ] as const;
+  const words = `Nora wrote about lunch.\n\n${note}`;
   const hangUps = ["before the reply", "before the result", "before it is delivered"] as const;
 
-  describe.each(replies)("with %s", (_, reply, words) => {
+  describe("with words beside it", () => {
     test.each(hangUps)(
       "tells the owner and a later call each word once after a hangup %s",
       async (when) => {
@@ -172,7 +170,7 @@ describe("what the operator leaves for the voice", () => {
         try {
           if (when === "before the reply") await run.hangUp();
           if (when === "before it is delivered") run.openAiRealtime.connected = false;
-          operatorReply(run.operator, "first", reply);
+          operatorReply(run.operator, "first", mixed);
           await until(() => run.recorded().length === 1);
           if (when === "before the result") await run.hangUp();
           operatorFinish(run.operator, "run-1:completed");
@@ -192,7 +190,7 @@ describe("what the operator leaves for the voice", () => {
       const run = await task();
       try {
         await run.hangUp("media-recovery");
-        operatorReply(run.operator, "first", reply);
+        operatorReply(run.operator, "first", mixed);
         operatorFinish(run.operator, "run-1:completed");
         await until(() => run.late().length === 1 || run.errors.length > 0);
         expect(run.errors).toEqual([]);

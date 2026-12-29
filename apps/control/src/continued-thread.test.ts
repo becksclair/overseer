@@ -17,7 +17,7 @@ import { brainRunReceipt } from "@overseer/brain-operator";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { ApprovedCardStore } from "./approved-cards.ts";
 import { configureHindsight, startLedgerCapture } from "./hindsight-daemon.ts";
-import { CALENDAR_STOPPED, callCalendarContext } from "./call-calendars.ts";
+import { CALENDAR_STOPPED } from "./call-calendars.ts";
 import { shareHistory } from "./continued-thread.ts";
 import { Ledger } from "./ledger.ts";
 import { withdrawPointer } from "./leg-reads.ts";
@@ -695,10 +695,8 @@ test.each([
   onCleanup(() => ledger.close());
   startSession(ledger, CHAT);
   const tag = voiceNoteTag(CHAT);
-  const instruction = callCalendarContext(
-    { knowledge: () => ({ complete: ["calendar"], partial: [] }), withdrawn: () => false },
-    tag,
-  )!;
+  // Work that began before this was dropped still has it on record.
+  const instruction = `What only the voice assistant should read goes inside <${tag}> and </${tag}>.`;
   const asked = (...calendars: string[]) => [
     `What is <${tag}>?`,
     ["Device context: A phone.", ...calendars, "The end."].join("\n\n"),

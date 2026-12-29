@@ -610,7 +610,14 @@ export async function deleteHistory(
 /** The open requests that a prompt lists beside its message. */
 export const openRequestsIn = (prompt: string) =>
   (prompt.match(/\{"request_id":[^}]*\}/gu) ?? []).map(
-    (line) => JSON.parse(line) as { request_id: string; request: string; state: string },
+    (line) =>
+      JSON.parse(line) as {
+        request_id: string;
+        request: string;
+        state: string;
+        question?: string;
+        question_id?: string;
+      },
   );
 
 export const send = (to: string, reference: string): Call => [

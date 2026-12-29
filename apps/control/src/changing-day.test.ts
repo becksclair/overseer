@@ -950,16 +950,16 @@ test("a check of today's plans rests on what they are when it is answered", asyn
   expect(await day.delegate("Is my class still on?")).toContain("stopped sharing its calendar");
 });
 
-test("work handed over knows which calendar the voice has and can check it directly", async () => {
+/** Among what the work can look in by itself. */
+const SHARED = "own tools (calendar shared with the call";
+
+test("work handed over can check the calendar that the voice has directly", async () => {
   const day = await startDay({ calendarShared: false, calendarLookup: true });
   enrollPhone(day.ledger, "phone-a");
   await day.call();
   await day.told("Lunch with Nora");
   const told = await day.delegate("Am I free this afternoon?");
-  expect(told).toContain(
-    "already has the one Google calendar that the owner selected, as it was last read, for the 36 hours after.",
-  );
-  expect(told).toMatch(/<for-voice-[0-9a-f]{8}>/u);
+  expect(told).not.toContain("for-voice");
   expect(told).toContain("Out of reach: mail and notes, so what is there is unknown here");
   expect(told).toContain("The voice assistant on this call was given some of the owner's notes.");
   expect(told).toContain("own tools (calendar,");
@@ -967,20 +967,20 @@ test("work handed over knows which calendar the voice has and can check it direc
   expect(told).not.toContain("Lunch with Nora");
 });
 
-test("work she hands over leaves a calendar that the call shares to the voice", async () => {
+test("work she hands over can read a calendar that the call shares", async () => {
   const day = await startDay();
   enrollPhone(day.ledger, "phone-a");
   await day.call();
   await day.told("Lunch with Nora");
   const told = await day.delegate("Am I free this afternoon?");
-  expect(told).toContain("already has the calendars that this device shares");
-  // One of them says who has the answer. The other must not say that nobody here does.
+  expect(told).toContain(SHARED);
   expect(told).toContain("Out of reach: mail and notes, so what is there is unknown here");
 });
 
-test("a question about a time tomorrow is one that she can answer, and nobody is asked to check", async () => {
+test("a question about a time tomorrow is one that she can answer, and so can the work", async () => {
   const day = await startDay();
   day.world.google = [];
+  enrollPhone(day.ledger, "phone-a");
   await day.call();
   day.shareCalendar([
     { title: "Dentist", start: at("10:00", "2026-12-24"), endExclusive: at("10:45", "2026-12-24") },
@@ -994,20 +994,18 @@ test("a question about a time tomorrow is one that she can answer, and nobody is
   );
   expect(given).toMatch(/Read Wed 9:00\sAM\. In the 36 hours from then, the one Google calendar/u);
   const told = await day.delegate("Does the time that the roofer wrote work for me?");
-  expect(told).toContain("a request to check them leads nowhere");
-  expect(told).toContain("say openly that it cannot be looked up on this call");
+  expect(told).toContain(SHARED);
   expect(told).not.toContain("Dentist");
 });
 
 test("a shared calendar without plans is known to be empty", async () => {
   const day = await startDay();
+  enrollPhone(day.ledger, "phone-a");
   await day.call();
   day.shareCalendar([]);
   await day.told("they showed nothing besides the plans");
   expect(day.covered.at(-1)).toContain("calendar");
-  expect(await day.delegate("Am I free tomorrow?")).toContain(
-    "already has the calendars that this device shares",
-  );
+  expect(await day.delegate("Am I free tomorrow?")).toContain(SHARED);
 });
 
 test("a page that stops early does not send her to someone who cannot look either", async () => {
@@ -1022,7 +1020,6 @@ test("a page that stops early does not send her to someone who cannot look eithe
   const told = await day.delegate("Am I free tomorrow evening?");
   expect(told).toContain("Out of reach: calendar, mail, and notes, so what is there is unknown");
   expect(told).toContain("was given some of the owner's calendar and notes.");
-  expect(told).not.toContain("already has the one Google calendar");
 });
 
 test("a page that stops before any plan is not taken for an empty calendar", async () => {
@@ -1276,13 +1273,12 @@ test("work from a public persona is not told where the owner's things are", asyn
 test("work she hands over learns that the call has a calendar, not what is in it", async () => {
   const day = await startDay();
   day.world.google = [];
+  enrollPhone(day.ledger, "phone-a");
   await day.call();
   day.shareCalendar([{ title: "Pottery class", start: at("18:00"), endExclusive: at("19:00") }]);
   await day.told("Pottery class");
   const told = await day.delegate("Is my class still on?");
-  expect(told).toContain("already has the calendars that this device shares");
-  // Where what only she should read goes, so the owner's chat does not show it.
-  expect(told).toMatch(/<for-voice-[0-9a-f]{8}>/u);
+  expect(told).toContain(SHARED);
   expect(told).not.toContain("Pottery");
   // Background would keep what she says next out of her memory.
   expect(told).not.toContain('"background"');
@@ -1291,6 +1287,7 @@ test("work she hands over learns that the call has a calendar, not what is in it
 test("a calendar whose last event is cancelled is known to be empty", async () => {
   const day = await startDay();
   day.world.google = [];
+  enrollPhone(day.ledger, "phone-a");
   await day.call();
   day.shareCalendar([{ title: "Pottery class", start: at("18:00"), endExclusive: at("19:00") }]);
   await day.told("Pottery class");
@@ -1298,7 +1295,7 @@ test("a calendar whose last event is cancelled is known to be empty", async () =
   day.shareCalendar([]);
   await day.told("Cancelled");
   expect(day.covered.at(-1)).toContain("calendar");
-  expect(await day.delegate("So is my class off?")).toContain("already has the calendar");
+  expect(await day.delegate("So is my class off?")).toContain(SHARED);
 });
 
 test("a page that stops early does not vouch for what comes after it", async () => {

@@ -98,7 +98,7 @@ export function migrateRequests(database: Database): void {
 
     -- Only ever added to: "asked", a turn that asked for it; "work" that began, and the "end" of work
     -- whose own record does not keep it; "made" and "gone", what that left somewhere; "change", "stop",
-    -- "told" and "passing", their receipts; "news" of what is watched, and what was "heard" of it on a call.
+    -- "told", "passing" and "late", their receipts; "news" of what is watched, and what was "heard" of it on a call.
     -- No CHECK names them, as SQLite cannot change one.
     CREATE TABLE IF NOT EXISTS request_events (
       seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -401,11 +401,14 @@ const receiptRow = (id: string, type: string, { to, turn }: PassedOn) => [
   new Date().toISOString(),
 ];
 
-/** Writes the receipt of a stop, or of a change whose delivery has a record of its own. */
+/**
+ * Writes the receipt of a stop, or of a change whose delivery has a record of its own. "late": the
+ * words were to answer a question that was settled before them, so they went to nobody.
+ */
 export function noteReceipt(
   database: Database,
   id: string,
-  type: "change" | "stop",
+  type: "change" | "stop" | "late",
   about: PassedOn,
 ): void {
   add(database, `the ${type} of a request`, () => {
@@ -744,11 +747,11 @@ export class RequestStore {
   }
 
   /** Whether a worker or a question of this request has the words of this turn, or may have them. */
-  receiptOf(id: string, turn: string): "change" | "passing" | undefined {
+  receiptOf(id: string, turn: string): "change" | "passing" | "late" | undefined {
     return this.database
-      .query<{ type: "change" | "passing" }, [string, string]>(`
+      .query<{ type: "change" | "passing" | "late" }, [string, string]>(`
         SELECT type FROM request_events
-        WHERE request_id = ? AND type IN ('change', 'passing') AND turn = ? AND ref_kind <> 'steer'
+        WHERE request_id = ? AND type IN ('change', 'passing', 'late') AND turn = ? AND ref_kind <> 'steer'
         ORDER BY seq DESC LIMIT 1
       `)
       .get(id, turn)?.type;

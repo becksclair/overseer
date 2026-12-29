@@ -343,21 +343,18 @@ describe("the first thread of the chat", () => {
 
   test.each([
     ["beside a reply", `Teo said Corvid.\n${left}`, [], ["Teo said Corvid."]],
-    ["as the whole reply", left, [], []],
+    ["as a whole reply", "Teo said Corvid.", [{ says: left }], ["Teo said Corvid."]],
     ["beside a second tool call", "Teo said Corvid.", lookups, ["Let me see.", "Teo said Corvid."]],
   ] as const)(
     "does not learn from the work to leave notes for a voice (%s)",
     async (_, says, steps, replies) => {
       const { work, chatLane, typed, onCall } = await session({ isOn: false, googleCalendarRead });
       const asked = "Which paper did Teo name, and can the roofer come on Sunday at 10:15?";
-      const spoken = await onCall(asked, says, [...steps]);
-      expect(spoken).toContain("leave that question to the voice assistant");
-      expect(spoken).toContain(`<${tag}>`);
+      await onCall(asked, says, [...steps]);
 
       await work.restart(() => (chatLane.isOn = true));
       const first = await typed("Any news?", "None.");
       expect(first).not.toContain("for-voice");
-      expect(first).not.toContain("leave that question to the voice assistant");
       // All else that the request came with is still there, and what was left is told as a fact.
       expect(count(first, asked)).toBe(1);
       expect(count(first, "The owner said this on a call and speech recognition wrote")).toBe(1);
@@ -370,8 +367,8 @@ describe("the first thread of the chat", () => {
         expect.stringContaining("left to the voice assistant of the call, and was no part"),
       ]);
       // The tools that one request called are named together.
-      expect(count(first, "list_plugins (finished) x2")).toBe(steps.length ? 1 : 0);
-      expect(count(first, "Tools you called")).toBe(steps.length ? 1 : 0);
+      expect(count(first, "list_plugins (finished) x2")).toBe(steps === lookups ? 1 : 0);
+      expect(count(first, "Tools you called")).toBe(steps === lookups ? 1 : 0);
 
       // The work goes on with calls, so it keeps what it was told.
       const next = await onCall("Is that all?", "It is.");
