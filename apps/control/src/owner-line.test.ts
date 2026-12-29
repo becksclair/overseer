@@ -15,7 +15,6 @@ import { cardScreen } from "./card-screen-fixture.ts";
 import { working } from "./chat-lane-fixture.ts";
 import { exchange } from "./main-conversation-fixture.ts";
 import { PluginApprovals } from "./plugin-approvals.ts";
-import { liveContextFixtureSchema } from "./live-context-briefing.ts";
 import type { PluginManager } from "./plugin-manager.ts";
 import { task } from "./brain-driver-fixture.ts";
 import { openAiCall } from "./runtime-fixture.ts";
@@ -24,6 +23,7 @@ import { clockIn } from "./owner-clock.ts";
 import { PhoneReadings } from "./phone-readings.ts";
 import { AndroidHandoffs } from "./android-handoffs.ts";
 import {
+  dayWith,
   incoming,
   line,
   lineSession as sessionId,
@@ -850,20 +850,6 @@ test("as the line opens, she hears whether a screen can show the card of a messa
   expect(noted).toMatchObject([{ brief: expect.stringContaining("WhatsApp") }]);
   expect(work.runtime.sessionAuthState(sessionId)).toBe("owner_unlocked");
 });
-
-/** The owner's day as their calendar has it, and how often it was looked at. */
-function dayWith(title: string) {
-  const day = { title, start: "2030-05-14T16:00:00Z", looks: 0 };
-  const nowIso = "2030-05-14T09:00:00Z";
-  const liveContextFixture = {
-    ...liveContextFixtureSchema.parse({ nowIso }),
-    get calendarEvents() {
-      day.looks++;
-      return [{ title: day.title, start: day.start }];
-    },
-  };
-  return { day, extra: { liveContextFixture, phoneTimeZone: "Pacific/Kiritimati" } };
-}
 
 test("as the line opens, the owner's day reaches the call, and so does each change of it", async () => {
   const { day, extra } = dayWith("Choir rehearsal");

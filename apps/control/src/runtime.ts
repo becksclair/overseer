@@ -1267,6 +1267,7 @@ export type OperatorRuntimeOptions = Omit<
     /** Silent background for the voice model; see `prepare_context`. */
     addBackground?(input: {
       volatile?: boolean;
+      isDay?: boolean;
       withdraws?: boolean;
       isCurrent?: () => boolean;
       onPartial?: () => void;
@@ -15665,6 +15666,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           sources: withdraws ? [] : isNews ? sources : asCarried(sources),
           restsOn: withdraws ? NOTHING : () => ({ pieces: piecesOf(sessionId, source, items) }),
           volatile: !withdraws,
+          // The calendar is among the first things that the owner of a phone line asks about.
+          isDay: isLine && !isNews && !withdraws,
           withdraws,
           isCurrent: () => {
             const active = openAiConnections.get(sessionId);
@@ -16156,15 +16159,20 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       service.retellWaitingCards(call.voiceSessionId);
     }
     sendPointerIndex(call, true);
-    const connection = pointerConnection(call);
+    const line =
+      compacted?.providerSessionId === call.providerSessionId && unlockedLine(call.voiceSessionId)
+        ? compacted
+        : undefined;
+    const connection = line ?? pointerConnection(call);
     if (
+      closing ||
       !connection ||
       !options.openAiRealtime?.addBackground ||
       options.backgroundChecksEnabled === false ||
-      connection.sessionChannel === "phone_call"
+      (!line && connection.sessionChannel === "phone_call")
     )
       return;
-    restoreSurroundings(call, connection);
+    if (!line) restoreSurroundings(call, connection);
     const { ambient } = connection;
     if (!ambient) return;
     connection.briefed?.fading.clear();
@@ -16172,7 +16180,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     ambient.clockAtMs = 0;
     publishCoverage(connection);
     readAmbient(ambient, { fresh: true });
-    askWhatsAppAgain(call.voiceSessionId, connection);
+    if (!line) askWhatsAppAgain(call.voiceSessionId, connection);
     ambient.askedAtMs = Date.now();
   };
   /** The other legs read these pointers as they are, so work is recorded where it happens. */
