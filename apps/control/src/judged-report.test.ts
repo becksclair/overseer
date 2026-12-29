@@ -35,7 +35,11 @@ const WHICH = "Which courier do you mean?";
 const SESSION = "voice-1";
 
 /** She has answered a question herself, and the operator looks into it all the same. */
-async function call(timing: GatewayOptions["timing"] = {}, partialReplyDelayMs = 0) {
+async function call(
+  timing: GatewayOptions["timing"] = {},
+  partialReplyDelayMs = 0,
+  judgeQuiet?: GatewayOptions["judgeQuiet"],
+) {
   const operator = new FakeOperator();
   const ledger = t3Ledger(":memory:");
   const waiting: ((verdict: "awaited") => void)[] = [];
@@ -51,6 +55,8 @@ async function call(timing: GatewayOptions["timing"] = {}, partialReplyDelayMs =
       else waiting.push(resolve);
       return { verdicts: [await promise], mayBegin: false };
     },
+    judgeQuiet,
+    onOwnerBack: (back) => runtime.handleOwnerBack(back),
     onTurn: (turn) => runtime.recordVoiceTurn(turn),
     onAnalysisModeChanged: (change) => runtime.recordVoiceAnalysisMode(change),
     onStandby: (change) => runtime.recordVoiceStandby(change),
@@ -641,4 +647,94 @@ test("no Reset comes between a result and the call that waits to be given it", a
   expect(c.spoken().filter((text) => text.includes(RESULT))).toHaveLength(1);
   reset("late");
   await until(() => c.ledger.operatorGeneration(SESSION)?.threadGeneration === 2);
+});
+
+describe("while they have asked for a moment", () => {
+  const MOMENT = "Hold on, someone is at the door.";
+  /** They want quiet from the moment they ask for it until they speak again. */
+  const quietCall = async (partialReplyDelayMs = 0) => {
+    const c = await call(
+      {},
+      partialReplyDelayMs,
+      async (dialogue) => dialogue.findLast(({ role }) => role === "user")?.text === MOMENT,
+    );
+    const says = (delta: string, start_ms: number) =>
+      c.push("session.input_transcript.delta", { delta, start_ms, end_ms: start_ms + 500 });
+    const hasEnded = (words: string) =>
+      until(() =>
+        c.ledger
+          .replay(SESSION, 0)
+          .events.some(({ type, payload }) => type === "UserTurnFinal" && payload.text === words),
+      );
+    c.decide();
+    await hasEnded(QUESTION);
+    says(MOMENT, 60_000);
+    await hasEnded(MOMENT);
+    const given = c.sockets[0]!.sent.length;
+    return { ...c, says, sinceThen: () => c.sockets[0]!.sent.slice(given) };
+  };
+
+  test("a result waits, and she knows nothing of it until they are back", async () => {
+    await using c = await quietCall(2 ** 30);
+    operatorReply(c.operator, "reply", RESULT);
+    operatorFinish(c.operator, "done");
+    await until(() => c.callback() === "eligible");
+    expect(JSON.stringify(c.sinceThen())).not.toContain(RESULT);
+    c.says("I am back.", 90_000);
+    await until(() => c.callback() === "sent");
+    expect(c.spoken().filter((text) => text.includes(RESULT))).toHaveLength(1);
+    expect(c.errors).toEqual([]);
+  });
+
+  test("so does a failure", async () => {
+    await using c = await quietCall(2 ** 30);
+    operatorReply(c.operator, "reply", COURIERS);
+    operatorFail(c.operator, "failed", "The site is down.");
+    // It is tried once more before it is told.
+    await until(() => c.operator.actions.length === 2);
+    operatorFail(c.operator, "failed again", "The site is down.");
+    await until(() => c.callback() === "eligible");
+    expect(c.spoken()).toEqual([]);
+    c.says("I am back.", 90_000);
+    await until(() => c.callback() === "sent");
+    expect(c.spoken()).toEqual([expect.stringContaining("The site is down.")]);
+  });
+
+  test("a part of what still runs waits as well, and is told before the rest", async () => {
+    await using c = await quietCall();
+    const held = Promise.withResolvers<void>();
+    const give = c.gateway.sendFunctionOutput.bind(c.gateway);
+    c.gateway.sendFunctionOutput = async (input) => {
+      const outcome = await give(input);
+      if (outcome === "held_back") held.resolve();
+      return outcome;
+    };
+    operatorReply(c.operator, "first", COURIERS);
+    await held.promise;
+    expect(c.spoken()).toEqual([]);
+    c.says("I am back.", 90_000);
+    await until(() => c.spoken().length === 1);
+    expect(c.spoken()[0]).toContain(COURIERS);
+    operatorReply(c.operator, "second", RESULT);
+    operatorFinish(c.operator, "done");
+    await until(() => c.callback() === "sent");
+    expect(c.spoken().filter((text) => text.includes(COURIERS))).toHaveLength(1);
+    expect(c.spoken().filter((text) => text.includes(RESULT))).toHaveLength(1);
+  });
+
+  test("a question that the work cannot go on without is asked all the same", async () => {
+    await using c = await quietCall(2 ** 30);
+    await c.ask();
+    await until(() => c.spoken().some((text) => text.includes(WHICH)));
+  });
+
+  test("a result is kept for after the call if they never come back", async () => {
+    await using c = await quietCall(2 ** 30);
+    operatorReply(c.operator, "reply", RESULT);
+    operatorFinish(c.operator, "done");
+    await until(() => c.callback() === "eligible");
+    expect((await c.desktop.endCall()).ok).toBeTrue();
+    await until(() => c.ledger.database.query("SELECT 1 FROM late_outcome_candidates").get());
+    expect(c.spoken()).toEqual([]);
+  });
 });

@@ -5659,6 +5659,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     );
   };
 
+  /** They had asked for a moment, and results waited. Parts of what still runs come as well. */
+  const handleOwnerBack = async (call: {
+    voiceSessionId: string;
+    providerSessionId: string;
+  }): Promise<void> => {
+    await handleOpenAiSidebandReconnected(call);
+    if (closing) return;
+    for (const task of runningIn(call.voiceSessionId))
+      if (task.replies?.some(isUntold)) schedulePartial(task);
+  };
+
   /** Tells the owner what a caller asked for and has no answer to. Returns whether they have it. */
   const passOn = (
     task: TaskDispatch,
@@ -18892,6 +18903,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       jobAlerts.changed(sessionId);
     },
     handleOpenAiSidebandReconnected,
+    handleOwnerBack,
     broadcastCallCostUpdated: service.broadcastCallCostUpdated,
     broadcastWorkGraphChanged: service.broadcastWorkGraphChanged,
     analysisCompanion,

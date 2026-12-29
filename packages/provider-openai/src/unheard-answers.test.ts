@@ -6603,3 +6603,103 @@ describe("that a request came to nothing is open until they have heard it", () =
     expect(c.notes()).toEqual([]);
   });
 });
+
+/** Gives the call a result and says what became of it. */
+const give = (c: Awaited<ReturnType<typeof call>>, output: object = {}) =>
+  c.gateway.sendFunctionOutput({
+    voiceSessionId: "session",
+    providerSessionId: "provider",
+    providerCallId: "item_1",
+    output: { status: "completed", summary: TULIPS, ...output },
+    sources: [],
+  });
+
+describe("a result that comes while they have asked for a moment", () => {
+  const MOMENT = "Hold on, the door.";
+  const isMoment = async (dialogue: readonly { role: string; text: string }[]) =>
+    dialogue.findLast(({ role }) => role === "user")!.text.endsWith(MOMENT);
+  /** They have asked for a moment, `judgeQuiet` reads that, and a result has come. */
+  const held = async (options: Partial<LiveGatewayOptions> = {}) => {
+    const back = jest.fn();
+    const c = await call(() => "awaited", { judgeQuiet: isMoment, onOwnerBack: back, ...options });
+    c.owner(0, 500, MOMENT);
+    await turnEnds();
+    return { ...c, back, outcome: await give(c) };
+  };
+
+  test.each(["completed", "failed", "partial"])("waits as a whole (%s)", async (status) => {
+    const c = await call(() => "awaited", { judgeQuiet: isMoment });
+    c.owner(0, 500, MOMENT);
+    await turnEnds();
+    const before = c.sent().length;
+    expect(await give(c, { status, reason: "The shop is shut." })).toBe("held_back");
+    await longSilence();
+    expect(c.sent()).toHaveLength(before);
+  });
+
+  test("can be given once they have finished their next words, and is asked for once", async () => {
+    const c = await held();
+    expect(c.outcome).toBe("held_back");
+    c.owner(9_000, 9_500, "[hum] ");
+    c.owner(9_600, 9_900, MOMENT);
+    await turnEnds();
+    expect(c.back).not.toHaveBeenCalled();
+    c.owner(20_000, 20_500, "So, ");
+    await verdict();
+    expect(c.back).not.toHaveBeenCalled();
+    c.owner(20_600, 21_000, "here I am.");
+    await turnEnds();
+    expect(c.back.mock.calls).toEqual([
+      [{ voiceSessionId: "session", providerSessionId: "provider" }],
+    ]);
+    expect(await give(c)).toBeUndefined();
+    expect(c.contents("commentary")).toEqual([TULIPS]);
+    c.owner(30_000, 30_500, "Lovely.");
+    await turnEnds();
+    expect(c.back).toHaveBeenCalledTimes(1);
+  });
+
+  test("does not wait on what they said before if they are back by the time that is read", async () => {
+    const first = Promise.withResolvers<boolean>();
+    const c = await call(() => "awaited", {
+      judgeQuiet: (dialogue) => (dialogue.length === 1 ? first.promise : isMoment(dialogue)),
+    });
+    c.owner(0, 500, MOMENT);
+    await turnEnds();
+    const given = give(c);
+    c.owner(9_000, 9_500, "Go on.");
+    first.resolve(true);
+    expect(await given).toBeUndefined();
+    expect(c.contents("commentary")).toEqual([TULIPS]);
+  });
+
+  test.each<[string, LiveGatewayOptions["judgeQuiet"]]>([
+    ["it cannot be read", () => Promise.reject(new Error("offline"))],
+    ["it takes too long to read", () => Promise.withResolvers<boolean>().promise],
+    ["they want none", async () => false],
+  ])("is given if %s", async (_why, judgeQuiet) => {
+    const c = await held({ judgeQuiet });
+    expect(c.outcome).toBeUndefined();
+    expect(c.contents("commentary")).toEqual([TULIPS]);
+  });
+
+  test("is given if they have said nothing yet, or the call ends with it", async () => {
+    const judgeQuiet = jest.fn(async () => true);
+    const silent = await call(() => "awaited", { judgeQuiet });
+    expect(await give(silent)).toBeUndefined();
+    const ending = await call(() => "awaited", { judgeQuiet });
+    ending.owner(0, 500, MOMENT);
+    await turnEnds();
+    ending.gateway.requestCallEnd({ voiceSessionId: "session" }, { waitForResult: true });
+    expect(await give(ending)).toBeUndefined();
+    expect(judgeQuiet).not.toHaveBeenCalled();
+  });
+
+  test("a question that work cannot go on without does not wait", async () => {
+    const c = await call(() => "awaited", { judgeQuiet: async () => true });
+    c.owner(0, 500, MOMENT);
+    await turnEnds();
+    expect(await give(c, { status: "question", prompt: "Red or white?" })).toBeUndefined();
+    expect(c.contents("commentary")).toEqual([expect.stringContaining("Red or white?")]);
+  });
+});
