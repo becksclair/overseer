@@ -77,7 +77,7 @@ const reach = (own: string, files: string, ...plugins: string[]) =>
   [
     `Owner data in reach (no order): own tools (${own})`,
     ...(files ? [`general worker (${files})`] : []),
-    ...(plugins.length ? [`plugin worker (${plugins.join(", ")})`] : []),
+    ...(plugins.length ? [`plugin worker (${plugins.join("; ")})`] : []),
   ].join(", ") + ".";
 const beyond = (sources: string) => `Out of reach: ${sources}, ${NOT_EMPTY}`;
 const NO_CALENDAR =
@@ -433,6 +433,26 @@ describe("what a turn knows about the sources it has", () => {
     const { facts } = await asked("phone", { without: ["calendar", "mail"] });
     expect(facts).toContain(beyond("calendar and mail"));
     expect(facts).not.toContain("desktop app");
+  });
+
+  // She read an empty week there and still wrote down that nobody knew whether it was free.
+  test("a plugin that holds several of them puts each within reach", async () => {
+    const without = ["calendar", "mail"] as const;
+    const { facts } = await asked("desktop", {
+      without,
+      // A plugin can have any name, also one that every object has something under.
+      plugins: {
+        "fastmail-mcp": "connected",
+        "pigeon-post": "connected",
+        constructor: "connected" as const,
+      },
+    });
+    expect(facts).toContain("fastmail-mcp for calendar, contacts, and mail; pigeon-post");
+    expect(facts).toContain("constructor");
+    expect(facts).not.toContain(NOT_EMPTY);
+    expect(facts).not.toContain(NO_CALENDAR);
+    const expired = await asked("desktop", { without, plugins: { "fastmail-mcp": "expired" } });
+    expect(expired.facts).toContain(beyond("calendar and mail"));
   });
 
   // Asked about her afternoon with no calendar there, she once said that it was free.
