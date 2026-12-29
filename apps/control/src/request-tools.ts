@@ -27,7 +27,12 @@ export const changeRequestTool = {
     "it gets the message word for word and hears what it has already made for the request, such as a " +
     "saved draft. It gets nothing else from this thread, and no files. Their other requests go on as " +
     "they are. Open requests are listed with the message.",
-  inputSchema: z.strictObject({ request_id }),
+  inputSchema: z.strictObject({
+    request_id,
+    question_id: request_id
+      .optional()
+      .describe("If the message answers what the request asks: the question_id listed with it."),
+  }),
   validateRawArguments: true,
 } as const;
 
@@ -51,7 +56,7 @@ export type UseTool = (
 ) => Promise<unknown>;
 /** What a message of the owner's can do with their other requests. */
 export type RequestChanges = {
-  change(requestId: string, use: UseTool): Promise<RequestToolResult>;
+  change(requestId: string, use: UseTool, questionId?: string): Promise<RequestToolResult>;
   stop(requestId: string, use: UseTool): Promise<RequestToolResult>;
 };
 type Denied = { kind: "denied"; reason: string };
@@ -81,6 +86,17 @@ export const nothingDone = (why: string): Denied => ({
 });
 export const isDenied = (result: unknown): result is Denied =>
   (result as { kind?: unknown } | undefined)?.kind === "denied";
+/** The question had its answer first, or needs none any more. */
+export const CAME_LATE =
+  "What it had asked was settled before this message came, on a card, on a call or because it was stopped, and that stands. So the message does not go to it, neither as an answer nor as a change. Whatever else the message asks for is yours to do.";
+export const asksFirst = ({
+  requestId,
+  questions,
+}: {
+  requestId: string;
+  questions: readonly { question: string }[];
+}): string =>
+  `It waits for the owner to answer this: ${JSON.stringify(questions.map(({ question }) => question).join(" "))}. To give it the message, pass question_id ${JSON.stringify(requestId)} too.`;
 export const IS_OVER = "The work on it has ended meanwhile.";
 export const IS_OF_CALL =
   "It belongs to a call with somebody else and takes no messages from here. What the owner wants done or changed about it is a new request of theirs, which you see to yourself. You can still stop this one.";
@@ -182,9 +198,12 @@ export function bindRequestTools(
       if (!input?.success)
         return nothingDone(input ? z.prettifyError(input.error) : "There is no such tool.");
       if (!isCurrent()) return nothingDone("This request is over.");
+      const { request_id: id, question_id }: z.output<typeof changeRequestTool.inputSchema> =
+        input.data;
       return (tool === changeRequestTool ? change : stop)(
-        input.data.request_id,
+        id,
         async (other, given, passesOn) => use(other, given, { ...call, passesOn }),
+        question_id,
       );
     },
   };
@@ -225,6 +244,8 @@ function listOf(made: readonly MadeNow[]): string | undefined {
 /** An open request, with what the thread that gets the list may know of it. */
 export type ListedRequest = Pick<OpenWork, "what" | "sources" | "question"> & {
   id: string;
+  /** The ID of its question, which an answer names, as it can be settled or be another one by then. */
+  questionId?: string | undefined;
   state: OpenWork["state"];
   /** What still works on it, once the thread that began it is done. */
   by?: "a helper" | "a coding job" | "a phone call" | "a watch" | undefined;
@@ -245,7 +266,8 @@ export function describeRequests(requests: readonly ListedRequest[]): LateBackgr
     ),
   );
   const lines = requests.map((listed) => {
-    const { id, what, by, state, question, call, askedOn, onCall, takesChanges } = listed;
+    const { id, what, by, state, question, questionId, call, askedOn, onCall, takesChanges } =
+      listed;
     return JSON.stringify({
       request_id: id,
       request: what ?? "not shown here",
@@ -253,7 +275,7 @@ export function describeRequests(requests: readonly ListedRequest[]): LateBackgr
       ...(call && { asked_for: call === "up" ? "on the call that is up now" : "on a call" }),
       ...(askedOn && { on_device: askedOn.name ?? askedOn.kind ?? "another one" }),
       state: state === "held" ? "not_begun" : state,
-      ...(what !== undefined && question && { question }),
+      ...(what !== undefined && question && { question, question_id: questionId }),
       ...(by && { done_by: by }),
       takes_changes: takesChanges,
     });

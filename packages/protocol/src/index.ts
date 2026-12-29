@@ -147,6 +147,8 @@ export {
   PURCHASE_CARD_TOOL,
   SHORT_APPROVAL_SUMMARY,
   isDaemonApprovalId,
+  isParkedQuestionId,
+  newParkedQuestionId,
   outgoingMessageSchema,
   pluginMcpApprovalSchema,
 } from "./action-approval.ts";

@@ -51,6 +51,8 @@ export type AcknowledgedStatus =
   | "steer_unconfirmed"
   | "answer_unconfirmed"
   | "answered"
+  /** What the words answer was settled before they came, so they went to nobody for that. */
+  | "answered_already"
   | "queued"
   /** It waits for earlier work, which waits for the owner to answer a card. */
   | "queued_behind_card"
@@ -148,6 +150,8 @@ export type FunctionOutputPrompts = {
   readonly spokenReply: (words: string) => string;
   /** The job in the owner's words, if the call may say it. */
   readonly stopped: (what: string) => string;
+  /** What counts as the answer to a question that other words of hers were for too. */
+  readonly standingAnswer: (answer: string) => string;
   /** What she said is kept until work whose card she has just answered is done. */
   readonly keptAfterCard: (what: string) => string;
   /**
@@ -215,7 +219,10 @@ export type OpenAiLivePrompts = {
   /** For a handoff that started nothing, and is no part of work that ends now. */
   readonly folded: string;
   /** For one that went into work which ends now. What came of that work is told right after. */
-  readonly foldedInto: Record<"completed" | "failed" | "cancelled" | "not_started", string>;
+  readonly foldedInto: Record<
+    "completed" | "failed" | "cancelled" | "not_started" | "asked",
+    string
+  >;
   /** The same for an addition of which nobody knows yet whether the work still got it. */
   readonly additionOpen: string;
   /** `said` is her transcript, which has the `code` right, in her words. `heard` is what the line carried. */
@@ -289,6 +296,8 @@ export type OpenAiLivePrompts = {
   /** What she wants stopped is not in reach of the call. Followed by what is open. */
   readonly stopElsewhere: (canCancelThere: boolean) => string;
   readonly acknowledged: Readonly<Record<AcknowledgedStatus, string>>;
+  /** The same for words that ask for something else as well. */
+  readonly answeredAndMore: Readonly<Record<"answered" | "answered_already", string>>;
   readonly notWork: string;
   /** Stands for `notWork` where nothing was asked for, so it claims nothing about any work. */
   readonly answerHer: string;
@@ -521,6 +530,8 @@ const EN_PROMPTS: OpenAiLivePrompts = {
       "This was taken up together with the earlier request, and that work was stopped. What is known of it follows. No separate reply.",
     not_started:
       "This was taken up together with the earlier request, and that work was not started. The reason follows. No separate reply.",
+    asked:
+      "This was taken up together with the earlier request, and that work needs an answer before it can go on. Its question follows. No separate reply.",
   },
   additionOpen:
     "The work that this was to be added to has ended. Whether this still got there is not known yet, and you will be told if it did not. How the work ended follows. No separate reply.",
@@ -730,6 +741,12 @@ const EN_PROMPTS: OpenAiLivePrompts = {
     "She seems to want something stopped, and it is not clear which of the things below she means, or whether she means them at all. Nothing was stopped, and all of it goes on. Ask her briefly which one, or all of it. If there is only one, ask whether to stop it.",
   stopElsewhere: (canCancelThere) =>
     `At least one thing she wants stopped was asked for on another device, as the list below shows. This call cannot stop it, so it goes on. Tell her that${canCancelThere ? ", and that Cancel in the Overseer app on that device stops it" : ""}. Never say that it was stopped.`,
+  answeredAndMore: {
+    answered:
+      "Her answer was passed on and that work is going on. What else she asked for in the same words is a request of its own now, and its result comes by itself.",
+    answered_already:
+      "What a part of these words answers had been settled already, by another answer or because the work was stopped, so that part went to nobody and changed nothing. Tell her that briefly. What else she asked for in them is a request of its own now, and its result comes by itself.",
+  },
   acknowledged: {
     steered: "Her addition was passed on to the running work.",
     steer_refused:
@@ -739,6 +756,8 @@ const EN_PROMPTS: OpenAiLivePrompts = {
     answer_unconfirmed:
       "You could not confirm delivery of her answer. Tell her now. Do not assume it was accepted or repeat it.",
     answered: "Her answer was passed on and the work is going on.",
+    answered_already:
+      "What these words answer had been settled already, by another answer or because the work was stopped, so for that they went to nobody and changed nothing. Tell her that briefly. If she wants it another way, or something more, hand that over as a request of its own.",
     queued: "Tell her briefly that you're holding the request and will try when you can.",
     queued_behind_card: behindCard(false),
     queued_behind_card_elsewhere: behindCard(true),
@@ -964,6 +983,7 @@ facts>>>`,
 ${words.replace(/>{3,}/gu, ">")}
 speech>>>`,
     stopped,
+    standingAnswer: (answer) => `The answer that counts there is: “${answer}”.`,
     keptAfterCard,
     keptAfterWork,
     unavailable:

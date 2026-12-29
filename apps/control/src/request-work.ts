@@ -3,7 +3,7 @@
  * are whose request it belongs to and how it stands, so that an entry only has to name it.
  */
 import type { Database } from "bun:sqlite";
-import type { ObjectiveState, PhoneErrandState } from "@overseer/protocol";
+import { isParkedQuestionId, type ObjectiveState, type PhoneErrandState } from "@overseer/protocol";
 import { awaitsCodingEnd, isCodingAsking } from "./coding-ends.ts";
 import { openTaskRequest } from "./ledger-projections.ts";
 import type { TaskDispatchState } from "./ledger.ts";
@@ -74,8 +74,11 @@ function readTask(database: Database, work: TaskWork): WorkRecord | undefined {
     if (row.state === "completed") return "done";
     if (row.state === "failed") return "failed";
     if (isTaskStopped(database, sessionId, id)) return "stopped";
-    if (row.state === "queued" || row.state === "pending") return "asked";
-    return openTaskRequest(database, sessionId, id) ? "waiting" : "working";
+    const request = openTaskRequest(database, sessionId, id);
+    // One that left the operator with a question to the owner is queued until the answer is there.
+    if (row.state === "queued" || row.state === "pending")
+      return request && isParkedQuestionId(request.requestId) ? "waiting" : "asked";
+    return request ? "waiting" : "working";
   };
   return { ...record, state: standing() };
 }

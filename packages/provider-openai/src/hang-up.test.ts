@@ -119,6 +119,7 @@ test.each([
   await Bun.sleep(20);
   expect(c.requests).toEqual([
     {
+      beganAt: expect.any(Number),
       voiceSessionId: "session",
       providerSessionId: "provider",
       providerCallId: expect.any(String),

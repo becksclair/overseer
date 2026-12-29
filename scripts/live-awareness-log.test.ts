@@ -381,8 +381,10 @@ function ledgerOf({
   ledger.run("CREATE TABLE phone_inbox_items (kind, dedupe_key, state)");
   ledger.run("CREATE TABLE brain_worker_runs (seq INTEGER PRIMARY KEY, agent_id, task_id)");
   ledger.run("CREATE TABLE brain_subagents (agent_id, status)");
-  ledger.run("CREATE TABLE task_dispatches (state)");
-  for (const state of dispatches) ledger.run("INSERT INTO task_dispatches VALUES (?)", [state]);
+  ledger.run("CREATE TABLE task_dispatches (state, session_id, task_id)");
+  ledger.run("CREATE TABLE session_events (sequence, session_id, event_type, envelope_json)");
+  for (const [index, state] of dispatches.entries())
+    ledger.run("INSERT INTO task_dispatches VALUES (?, 'call', ?)", [state, `task-${index}`]);
   for (const job of jobs) ledger.run("INSERT INTO job_alerts VALUES (?)", [job]);
   for (const [index, task] of workers.entries()) {
     const agent = `agent-${index}`;
@@ -676,6 +678,25 @@ test("a live call shows how much quiet the line stayed awake through", () => {
     "unverified: Only a live call shows whether GPT-Live stays awake",
   ]);
   expect(awake(seen, [told(30_000, "one")], "live", false)).toEqual([]);
+});
+
+test("a request that waits for the owner's answer is not under way until they give it", () => {
+  using ledger = ledgerOf({ dispatches: ["queued"], jobs: ["task-0"], cards: 1 });
+  const isSettled = () =>
+    waitsOnlyForOwner(ledger, [hungUpAt(0)], { sessionId: "this-call", cardsUp: 0 });
+  const happens = (sequence: number, type: string) =>
+    ledger.run("INSERT INTO session_events VALUES (?, 'call', ?, ?)", [
+      sequence,
+      type,
+      JSON.stringify({ taskId: "task-0" }),
+    ]);
+  expect(isAtWork(ledger, [])).toBe(true);
+  happens(1, "TaskQuestion");
+  expect(isAtWork(ledger, [])).toBe(false);
+  expect(isSettled()).toBe(true);
+  happens(2, "TaskProgress");
+  expect(isAtWork(ledger, [])).toBe(true);
+  expect(isSettled()).toBe(false);
 });
 
 test("a look at a purchase counts as work, unless the reader leaves such looks out", () => {
