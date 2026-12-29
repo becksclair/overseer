@@ -95,7 +95,7 @@ test("a worker calls a saved draft pending, but the voice gets the real state an
   expect(updates).toEqual([]);
   expect(note()).toContain(saved);
   expect(note()).toContain(question);
-  const standing = `Draft 1 is saved in "Messenger" for "Nora". Its text, as saved: "${saved}". ${unsent}`;
+  const standing = `Draft 1 was saved in "Messenger" for "Nora". Its text, as saved: "${saved}". ${unsent}`;
   expect(note()).toContain(standing);
   expect(toolResult).toMatchObject({
     data: { messageApproval: expect.stringContaining(standing) },
@@ -225,12 +225,12 @@ for (const mode of ["approved", "direct", "full", "archive", "two"] as const) {
     for (const text of [JSON.stringify(result), note()!, work.requests.at(-1)!.text]) {
       expect(text).not.toContain("No message approval was requested");
       expect(text).not.toContain("This worker has no card waiting");
-      expect(text).not.toContain("Draft 1 is saved.");
+      expect(text).not.toContain("Draft 1 was saved.");
       // Its quotes are escaped where it is part of some JSON.
       const words = text.replaceAll(/\\+"/g, '"');
       if (mode === "two")
         expect(words).toContain(
-          `Draft 2 is saved in "Messenger" for "Nora". Its text, as saved: "${offered}". ${unsent}`,
+          `Draft 2 was saved in "Messenger" for "Nora". Its text, as saved: "${offered}". ${unsent}`,
         );
       else expect(words).not.toContain(unsent);
     }

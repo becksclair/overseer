@@ -1442,7 +1442,7 @@ const words = {
       const { app, to, subject, text, files, mayBeSent } = draftFacts(draft);
       const where = `${app ? ` in ${quotedLabel(app)}` : ""}${to ? ` for ${quotedLabel(to)}` : ""}${subject ? `, with the subject ${quotedLabel(subject)}` : ""}`;
       const says = `${text ? ` Its text, as saved: ${quotedLabel(text)}.` : ""}${files ? ` Attached: ${files}.` : ""}`;
-      return `Draft ${number} ${mayBeSent ? "was" : "is"} saved${where}.${says} ${mayBeSent ? "Nobody knows whether it still stands. It may have been sent already." : "It has not been sent from here, and goes out only when the owner sends it or asks for that."}`;
+      return `Draft ${number} was saved${where}.${says} ${mayBeSent ? "Nobody knows whether it still stands. It may have been sent already." : "It has not been sent from here, and goes out only when the owner sends it or asks for that."}`;
     },
     card: (card: WorkerCard) => {
       const { plugin, tool, sendsMessage, saysWhatSentMeans, to, isAsked, at, state } = card;
@@ -1533,7 +1533,7 @@ const words = {
       const { app, to, subject, text, files, mayBeSent } = draftFacts(draft);
       const where = `${app ? ` en ${quotedLabel(app)}` : ""}${to ? ` para ${quotedLabel(to)}` : ""}${subject ? `, con el asunto ${quotedLabel(subject)}` : ""}`;
       const says = `${text ? ` Su texto, tal como se guardó: ${quotedLabel(text)}.` : ""}${files ? ` Adjuntos: ${files}.` : ""}`;
-      return `El borrador ${number} ${mayBeSent ? "se guardó" : "está guardado"}${where}.${says} ${mayBeSent ? "No se sabe si sigue ahí. Puede que ya se haya enviado." : "Desde aquí no se ha enviado, y solo sale cuando ella lo envíe o lo pida."}`;
+      return `El borrador ${number} se guardó${where}.${says} ${mayBeSent ? "No se sabe si sigue ahí. Puede que ya se haya enviado." : "Desde aquí no se ha enviado, y solo sale cuando ella lo envíe o lo pida."}`;
     },
     card: (card: WorkerCard) => {
       const { plugin, tool, sendsMessage, saysWhatSentMeans, to, isAsked, at, state } = card;

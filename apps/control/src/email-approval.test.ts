@@ -355,7 +355,10 @@ async function mailbox(
     ...worker,
     /** Another worker at the same plugin. */
     startWorker,
-    coordinator(turns: Parameters<typeof makeFakeBrainFactory>[0]) {
+    coordinator(
+      turns: Parameters<typeof makeFakeBrainFactory>[0],
+      onChanged?: (voiceSessionId: string) => void,
+    ) {
       return new BrainSubagentCoordinator({
         brain: makeFakeBrainFactory(turns),
         store: ledger.subagents,
@@ -366,6 +369,7 @@ async function mailbox(
         resolveModel: () => ({ instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] }),
         ownerCardNews: (session, generation) => approvals.news(session, generation),
         allowResults: () => true,
+        onChanged,
       });
     },
     cards: (generation: number) => approvals.cards(sessionId, generation),
@@ -612,7 +616,7 @@ test.each<[string, Record<string, unknown> | undefined, string[]]>([
   ["is being sent there", { submissionStatus: "pending" }, ["Thursday works.", "Nobody knows"]],
   ["is not shown there any more", undefined, ["Thursday works.", "Nobody knows"]],
   ["was changed there", { digest: "v2", text: "Friday works." }, ["Friday works.", "from here"]],
-  ["cannot be read there now", { digest: "v2", complete: false }, ["1 is saved. It", "from here"]],
+  ["cannot be read there now", { digest: "v2", complete: false }, ["1 was saved. It", "from here"]],
 ])("a saved draft that %s is told as the app has it", async (_case, change, told) => {
   await using mail = await mailbox();
   const saver = await mail.startWorker();
@@ -949,6 +953,45 @@ test("a job only waits for the owner once none of its workers can go on without 
     mail.answer(card.approvalId, "approve");
     await until(() => !job().running);
     expect(job().onCard).toBe(false);
+  } finally {
+    await coordinator.close();
+  }
+});
+
+test("what became of a draft is news in every session that tells of it, and in no other", async () => {
+  await using mail = await mailbox();
+  const changed: string[] = [];
+  const coordinator = mail.coordinator(
+    async (_id, prompt, _turn, tools) => {
+      if (prompt !== "Look") {
+        const code = prompt === "Save" ? saveDraft : send;
+        await tools!.invoke("codemode", { code }, { toolCallId: prompt });
+        if (prompt === "Send") changed.push("sent");
+      }
+      return "done";
+    },
+    (session) => void changed.push(session),
+  );
+  const works = async (sessionId: string, message: string) => {
+    mail.ledger.startSessionConnection(sessionId, "openai", "desktop");
+    recordTaskSources(mail.ledger.database, sessionId, message, []);
+    await coordinator
+      .bind({ ...mail.binding, sessionId, taskId: message })
+      .invoke(
+        "spawn_agent",
+        { agent_type: "plugin", task_name: message, message, plugins: ["mail"] },
+        { toolCallId: message },
+      );
+  };
+  try {
+    await works("desk", "Save");
+    await works("kitchen", "Look");
+    changed.length = 0;
+    // The owner has sent it in the app, and the worker on the phone finds that out.
+    mail.state.draft = { ...syntheticDraft(), submissionStatus: "sent" };
+    await works("phone", "Send");
+    const untilSent = new Set(changed.slice(0, changed.indexOf("sent")));
+    expect(untilSent).toEqual(new Set(["phone", "desk"]));
   } finally {
     await coordinator.close();
   }

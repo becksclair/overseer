@@ -5065,15 +5065,15 @@ describe("a draft that a worker has saved", () => {
   test.each([
     [
       "en",
-      'Draft 1 is saved in "Messenger" for "Nora". Its text, as saved: "I\'ll listen for the bell at six". It has not been sent from here, and goes out only when the owner sends it or asks for that.',
-      'Draft 2 is saved for "Nora", with the subject "Samples". Its text, as saved: "Thank you!". Attached: "kiln.jpg". It has not been sent from here',
-      "Draft 3 is saved. It has not been sent from here",
+      'Draft 1 was saved in "Messenger" for "Nora". Its text, as saved: "I\'ll listen for the bell at six". It has not been sent from here, and goes out only when the owner sends it or asks for that.',
+      'Draft 2 was saved for "Nora", with the subject "Samples". Its text, as saved: "Thank you!". Attached: "kiln.jpg". It has not been sent from here',
+      "Draft 3 was saved. It has not been sent from here",
     ],
     [
       "es-ES",
-      'El borrador 1 está guardado en "Messenger" para "Nora". Su texto, tal como se guardó: "I\'ll listen for the bell at six". Desde aquí no se ha enviado, y solo sale cuando ella lo envíe o lo pida.',
-      'El borrador 2 está guardado para "Nora", con el asunto "Samples". Su texto, tal como se guardó: "Thank you!". Adjuntos: "kiln.jpg". Desde aquí no se ha enviado',
-      "El borrador 3 está guardado. Desde aquí no se ha enviado",
+      'El borrador 1 se guardó en "Messenger" para "Nora". Su texto, tal como se guardó: "I\'ll listen for the bell at six". Desde aquí no se ha enviado, y solo sale cuando ella lo envíe o lo pida.',
+      'El borrador 2 se guardó para "Nora", con el asunto "Samples". Su texto, tal como se guardó: "Thank you!". Adjuntos: "kiln.jpg". Desde aquí no se ha enviado',
+      "El borrador 3 se guardó. Desde aquí no se ha enviado",
     ],
   ] as const)("is told with where it is and what it says (%s)", (locale, chatted, mailed, bare) => {
     const drafts: PendingDraft[] = [

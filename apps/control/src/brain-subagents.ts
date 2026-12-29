@@ -1783,6 +1783,14 @@ export class BrainSubagentCoordinator {
     }
   }
 
+  /** A worker of another session can be the one that tells of this draft. */
+  #noteDraftNews(voiceSessionId: string, key: string): void {
+    const sessions = new Set([voiceSessionId]);
+    for (const live of this.#live.values())
+      if (live.pluginRuntime?.tellsOfDraft(key)) sessions.add(live.voiceSessionId);
+    for (const session of sessions) this.#notifyChanged(session);
+  }
+
   /**
    * Returns a 1-line Brain delta cue if the daemon's plugin catalog state changed since this
    * session generation's previous turn; otherwise returns `undefined`.
@@ -3041,7 +3049,7 @@ export class BrainSubagentCoordinator {
             authorizeCalls,
             () => this.#notifyChanged(sessionId),
           ),
-          draftsChanged: () => this.#notifyChanged(sessionId),
+          draftsChanged: (key) => this.#noteDraftNews(sessionId, key),
           noteUse: this.#notePluginUse(() => liveRef),
           noteDraft: this.#noteDraft(() => liveRef),
           noteStop: () => this.#noteStop(liveRef),
@@ -3516,7 +3524,7 @@ export class BrainSubagentCoordinator {
             authorizePluginCall,
             () => this.#notifyChanged(sessionId),
           ),
-          draftsChanged: () => this.#notifyChanged(sessionId),
+          draftsChanged: (key) => this.#noteDraftNews(sessionId, key),
           noteUse: this.#notePluginUse(() => liveRef),
           noteDraft: this.#noteDraft(() => liveRef),
           noteStop: () => this.#noteStop(liveRef),
