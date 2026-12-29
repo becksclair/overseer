@@ -177,9 +177,28 @@ test.each([
   ["a recording", "Hear [the chime](https://example.org/chime.mp3) now.", "Hear  now."],
   ["a formula", "So:\n\n$$\nx\n$$", "So:"],
   ["nothing but code", "```\nvoid 0\n```", ""],
+  ["an indented paragraph", "Like this:\n\n    void 0", "Like this:"],
+  ["a formula in a sentence", "So $a^2 + b$ is small.", "So  is small."],
+  ["a formula on its own line", "So:\n\n$$a^2$$", "So:"],
+  ["what is ticked", "- [x] Milk\n- [ ] Eggs", "Milk\n\nEggs"],
+  ["an attached file", "Here is [the report](overseer-asset:abc).", "Here is ."],
   ["a scene", "Your picks. [[apparition:" + crypto.randomUUID() + "]]", "Your picks."],
 ])("reading aloud says that %s was left out", (_, text, spoken) => {
   expect(readAloudText(text)).toEqual({ text: spoken, leftOut: true });
+});
+
+test.each([
+  ["a block of HTML", "Hello.\n\n<div>PRIVATE DRAFT</div>\n\nBye.", "Hello.\n\nBye."],
+  ["a comment", "Hello <!-- not yet -->there.", "Hello there."],
+  ["tags around words", "Really <b>great</b> news.", "Really great news."],
+  ["amounts", "Between $5 and $10 a day.", "Between $5 and $10 a day."],
+  [
+    "footnotes",
+    "One[^b] two[^a].\n\n[^a]: First.\n[^b]: Second.\n[^c]: Nobody sees it.\n\nEnd.",
+    "One two.\n\nEnd.\n\nSecond.\n\nFirst.",
+  ],
+])("of %s, only what the chat shows is read", (_, text, spoken) => {
+  expect(readAloudText(text)).toEqual({ text: spoken, leftOut: false });
 });
 
 test("words that are shown as they are are read as they are", () => {

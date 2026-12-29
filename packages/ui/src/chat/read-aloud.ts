@@ -4,7 +4,11 @@ import { fallSilent, isSounding, takeOver, type Sound } from "../sounding.ts";
 /** Asks the daemon. A `ReadAloudProblem` is its answer, and any other error is the connection. */
 export type RequestReading = (request: ReadAloudRequest) => Promise<ReadAloudChunk>;
 
-export type Spoken = Pick<ReadAloudRequest, "sessionId" | "text" | "verbatim"> & { rowId: string };
+export type Spoken = Pick<ReadAloudRequest, "sessionId" | "text" | "verbatim"> & {
+  rowId: string;
+  /** Files are shown with it that its text may not mention. */
+  hasFiles?: boolean;
+};
 
 export type ReadingState = {
   message: Spoken;
@@ -14,8 +18,16 @@ export type ReadingState = {
   problem?: string;
 };
 
-/** Why the daemon does not read a message, in words for the owner. */
-export class ReadAloudProblem extends Error {}
+/** Why a message is not read, in words for the owner. */
+export class ReadAloudProblem extends Error {
+  constructor(
+    message: string,
+    /** What came before it should not be heard to its end either. */
+    readonly endsNow = false,
+  ) {
+    super(message);
+  }
+}
 
 /** For an app that hears of the status of a refusal but not of its words. */
 export function readAloudProblem(status: number): ReadAloudProblem {
@@ -23,11 +35,14 @@ export function readAloudProblem(status: number): ReadAloudProblem {
     {
       402: "Your OpenAI account is out of credits.",
       404: "This conversation is gone, so its voice is not known.",
+      409: "The voice misread this message.",
+      410: "The reading was interrupted.",
       413: "This message is too long to read aloud.",
       422: "Nothing in this message can be read aloud.",
       429: "Too much is being read or said at once. Try again shortly.",
       503: "This Overseer cannot read aloud yet.",
     }[status] ?? "Could not read this message aloud.",
+    status === 409,
   );
 }
 
@@ -125,16 +140,24 @@ export class MessageReader {
 
   /** Reads a message from its beginning, instead of whatever plays now. */
   start(message: Spoken) {
+    const id = crypto.randomUUID();
     let from = 0;
     let isWhole = false;
     let problem: string | undefined;
+    /** While the system has paused it, nothing more is asked for, so nothing more is spoken. */
+    let pause: ReturnType<typeof Promise.withResolvers<void>> | undefined;
+    const goOn = () => {
+      pause?.resolve();
+      pause = undefined;
+    };
     const sound: Sound = {
       stop: () => {
         fallSilent(sound);
         stream.close();
+        goOn();
         this.#set(undefined);
         // Nobody has to pay for what nobody hears.
-        if (!isWhole) this.#ask(message, { from, stop: true }).catch(() => {});
+        if (!isWhole) this.#ask(id, message, { from, stop: true }).catch(() => {});
       },
     };
     takeOver(sound);
@@ -154,12 +177,20 @@ export class MessageReader {
       this.#set({ message, phase: "failed", leftOut, problem: why });
     };
     const cannotPlay = () => fail("This device could not play the voice.");
-    this.#set({ message, phase: "loading", leftOut: false });
+    const hasFiles = Boolean(message.hasFiles);
+    this.#set({ message, phase: "loading", leftOut: hasFiles });
 
-    audio.addEventListener("playing", () => update({ phase: "playing" }));
+    audio.addEventListener("playing", () => {
+      goOn();
+      update({ phase: "playing" });
+    });
     // By the system, for example when another app plays something.
     audio.addEventListener("pause", () => {
-      if (!audio.ended) update({ phase: "paused" });
+      if (audio.ended || !isCurrent()) return;
+      pause ??= Promise.withResolvers();
+      update({ phase: "paused" });
+      // Nobody would get to the end, where it is told otherwise.
+      if (problem) fail(problem);
     });
     audio.addEventListener("error", cannotPlay);
     audio.addEventListener("ended", () => {
@@ -167,6 +198,7 @@ export class MessageReader {
       else if (isCurrent()) sound.stop();
     });
 
+    let first: { start: true } | undefined = { start: true };
     let started = false;
     const play = () => {
       if (started || !isCurrent()) return;
@@ -175,11 +207,17 @@ export class MessageReader {
     };
     void (async () => {
       while (!isWhole && isCurrent()) {
-        const chunk = await this.#patiently(message, from, isCurrent);
+        if (pause) {
+          await pause.promise;
+          continue;
+        }
+        const chunk = await this.#patiently(id, message, { from, ...first }, isCurrent);
         if (!isCurrent()) return;
+        first = undefined;
         from = chunk.next;
         isWhole = chunk.done;
-        if (chunk.leftOut !== this.#state!.leftOut) update({ leftOut: chunk.leftOut });
+        const leftOut = chunk.leftOut || hasFiles;
+        if (leftOut !== this.#state!.leftOut) update({ leftOut });
         if (!chunk.audio) continue;
         stream
           .append(bytesOf(chunk.audio))
@@ -191,22 +229,32 @@ export class MessageReader {
         problem =
           error instanceof ReadAloudProblem ? error.message : "Could not reach your computer.";
         // What is here already is still played to its end.
-        if (!from) fail(problem);
+        const isHeard = from > 0 && !pause;
+        if (!isHeard || (error instanceof ReadAloudProblem && error.endsNow)) fail(problem);
       })
       .then(() => stream.end())
       .then(play)
       .catch(cannotPlay);
   }
 
-  #ask({ sessionId, text, verbatim }: Spoken, part: Pick<ReadAloudRequest, "from" | "stop">) {
-    return this.request({ sessionId, text, ...(verbatim && { verbatim }), ...part });
+  #ask(
+    reading: string,
+    { sessionId, text, verbatim }: Spoken,
+    part: Pick<ReadAloudRequest, "from" | "start" | "stop">,
+  ) {
+    return this.request({ reading, sessionId, text, ...(verbatim && { verbatim }), ...part });
   }
 
   /** Once it speaks, a phone that changes its network does not end it. */
-  async #patiently(message: Spoken, from: number, isCurrent: () => boolean) {
-    for (let left = from ? TRIES : 1; ;) {
+  async #patiently(
+    id: string,
+    message: Spoken,
+    part: Pick<ReadAloudRequest, "from" | "start">,
+    isCurrent: () => boolean,
+  ) {
+    for (let left = part.from ? TRIES : 1; ;) {
       try {
-        return await this.#ask(message, { from });
+        return await this.#ask(id, message, part);
       } catch (error) {
         left -= 1;
         if (error instanceof ReadAloudProblem || !left || !isCurrent()) throw error;

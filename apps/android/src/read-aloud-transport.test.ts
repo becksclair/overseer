@@ -12,6 +12,18 @@ describe("reading aloud", () => {
     const start = desktop.slice(desktop.indexOf("async function startSession()"));
     expect(start.slice(0, start.indexOf("\n}"))).toContain("chatTimeline.stopReading()");
     for (const app of [android, desktop]) expect(app).toContain('"Not during a call"');
+    // The microphone is let go a moment after the call has ended.
+    expect(desktop).toContain('blocked: () => (running || microphone ? "Not during a call"');
+  });
+
+  test("any call on this phone keeps it from being read, and a stop still arrives", async () => {
+    const plugin = await read(`${native}SecureCredentialPlugin.java`);
+    const method = plugin.slice(plugin.indexOf("public void readAloud(PluginCall call)"));
+    expect(method.slice(0, method.indexOf("\n    }"))).toContain(
+      'if (!Boolean.TRUE.equals(call.getBoolean("stop")) && isInCall()) throw new IllegalStateException("IN_CALL")',
+    );
+    expect(plugin).toContain("REMINDER_EXPIRED|IN_CALL");
+    expect(await read("./main.ts")).toContain('if (code === "IN_CALL")');
   });
 
   test("each app waits longer than the daemon does for something to be said", async () => {

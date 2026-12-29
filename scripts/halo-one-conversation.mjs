@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { createFakeConversation } from "../packages/ui/src/chat/conversation-fixture.ts";
 
 export const OWN = "sample";
-const OTHER = "other";
+export const OTHER = "other";
 const NEXT = "sample-2";
 export const PHONE = { kind: "phone", name: "Pixel" };
 export const MAC = { kind: "desktop", name: "Studio Mac" };

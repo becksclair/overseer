@@ -1683,7 +1683,8 @@ const chatTimeline = mountChatTimeline(timeline, {
       if (result.available) return readAloudChunkSchema.parse(result.body);
       throw result.status ? readAloudProblem(result.status) : new Error(result.reason);
     },
-    blocked: () => (running ? "Not during a call" : undefined),
+    // A call that ends still holds the microphone for a moment, and would hear the reading.
+    blocked: () => (running || microphone ? "Not during a call" : undefined),
   },
   assistantName: "Kate",
   onPinnedChange: (pinned) => {

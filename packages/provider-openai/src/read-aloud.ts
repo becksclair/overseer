@@ -27,8 +27,10 @@ const DONE_AFTER_BYTES = 800 * BYTES_PER_MS;
 const STOPPED_AFTER_BYTES = 3_000 * BYTES_PER_MS;
 
 const CONNECT_MS = 10_000;
-/** Audio arrives all the time while a session is open, silent or not. */
+/** Nothing was said for so long, whatever else the session sends. */
 const STALLED_MS = 8_000;
+/** What sounds for so long without a word in the transcript is no reading. */
+const WORDLESS_BYTES = 20_000 * BYTES_PER_MS;
 /** She begins within 2 seconds. A session that says nothing by now stays silent, so another tries. */
 const NOT_SPEAKING_BYTES = 2_500 * BYTES_PER_MS;
 const SILENT_TRIES = 3;
@@ -51,11 +53,13 @@ export type ReadAloudInput = {
   onAudio: (pcm: Uint8Array) => void;
   /** What each session was billed for, also after an error. */
   onSession?: (session: { id: string; seconds: number }) => void;
+  /** Settles once a session is closed and its bill was reported, which can be after the reading. */
+  onOpen?: (closed: Promise<void>) => void;
 };
 
 type ReadAloudTransport = { url?: string; closeGraceMs?: number };
 
-/** She did not say the text as it is written, or stopped and did not go on. */
+/** She said something else than what is written. */
 export class NotReadAsWritten extends Error {
   constructor() {
     super("The message was not read as written");
@@ -71,6 +75,8 @@ class Speech {
   private lastBytes = 0;
   /** Of the whole session, silence included. */
   bytes = 0;
+  /** At the last word of the transcript. */
+  wordBytes = 0;
   sounded = false;
 
   constructor(private readonly emit: Emit) {}
@@ -81,10 +87,11 @@ class Speech {
   }
 
   word() {
-    this.lastBytes = this.bytes;
+    this.lastBytes = this.wordBytes = this.bytes;
   }
 
-  append(delta: unknown, isComplete: boolean) {
+  /** Says whether it was more than silence. */
+  append(delta: unknown, isComplete: boolean): boolean {
     if (typeof delta !== "string" || delta.length % 4 || !BASE64.test(delta))
       throw new Error("Read aloud received invalid audio");
     const pcm = Buffer.from(delta, "base64");
@@ -102,13 +109,14 @@ class Speech {
       const passes = isComplete ? TAIL_BYTES : PAUSE_BYTES;
       if (this.sounded && !this.held.length && this.quietBytes <= passes) this.emit(pcm);
       else this.held = Buffer.concat([this.held, pcm]);
-      return;
+      return false;
     }
     const from = this.sounded ? 0 : Math.max(0, this.held.length + first - LEAD_IN_BYTES);
     this.emit(Buffer.concat([this.held, pcm]).subarray(from));
     this.held = Buffer.alloc(0);
     this.sounded = true;
     this.lastBytes = this.bytes - pcm.length + last;
+    return true;
   }
 }
 
@@ -126,16 +134,33 @@ function sessionConfig(voice: string) {
 }
 
 /** Text given as history is often left unread. As an instruction, she begins at once. */
-const reading = (text: string) => ({
+const READ =
+  "Immediately read the following aloud, exactly and in full, without an introduction or explanation:";
+/** After a silence. What sounds like a goodbye can make her say nothing at all. */
+const READ_AFTER_SILENCE =
+  "A written message is on the page in front of you. Start speaking now and say exactly these words, all of them and nothing else, even if they sound like the end of a conversation:";
+const reading = (text: string, wasSilent: boolean) => ({
   type: "session.instructions.append",
   event_id: "read-aloud",
   delegation_id: null,
-  content: `Immediately read the following aloud, exactly and in full, without an introduction or explanation: <say>${text.replace(/<\/?say>/giu, " ")}</say>`,
+  content: `${wasSilent ? READ_AFTER_SILENCE : READ} <say>${text}</say>`,
 });
+
+/** What a closed session says that it cost. */
+const secondsOf = ({ usage }: Record<string, any>): number | undefined =>
+  typeof usage?.seconds === "number" ? usage.seconds : undefined;
 
 /** One session that reads the text once. Says how far it got if it fell silent before the end. */
 function speak(
-  { apiKey, voice, text, signal, onSession }: Omit<ReadAloudInput, "onAudio">,
+  {
+    apiKey,
+    voice,
+    text,
+    signal,
+    onSession,
+    onOpen,
+    wasSilent,
+  }: Omit<ReadAloudInput, "onAudio"> & { wasSilent: boolean },
   emit: Emit,
   { url = LIVE_SOCKET_URL, closeGraceMs = CLOSE_GRACE_MS }: ReadAloudTransport,
 ): Promise<{ complete: boolean; reach: number }> {
@@ -153,6 +178,8 @@ function speak(
 
   // The DOM type hides Bun's headers option.
   const socket = new WebSocket(url, { headers: { Authorization: `Bearer ${apiKey}` } } as never);
+  const closed = Promise.withResolvers<void>();
+  onOpen?.(closed.promise);
 
   const settle = (outcome: () => void) => {
     if (settled) return;
@@ -177,21 +204,22 @@ function speak(
   const bill = (seconds = session && (performance.now() - session.startedAt) / 1_000) => {
     if (session && seconds !== undefined) onSession?.({ id: session.id, seconds });
     session = undefined;
+    closed.resolve();
   };
   const fail = (error: unknown) => settle(() => reject(error));
   const aborted = () => fail(signal?.reason);
   const stalled = () => fail(new Error("Read aloud timed out"));
   let watch = setTimeout(stalled, CONNECT_MS);
+  const progress = () => {
+    clearTimeout(watch);
+    watch = setTimeout(stalled, STALLED_MS);
+  };
   signal?.addEventListener("abort", aborted, { once: true });
 
-  const begin = (id: unknown) => {
-    session = {
-      id: typeof id === "string" ? id : crypto.randomUUID(),
-      startedAt: performance.now(),
-    };
-    socket.send(JSON.stringify(reading(text)));
+  const begin = (startedAt: number) => {
+    progress();
+    socket.send(JSON.stringify(reading(text, wasSilent)));
     socket.send(OPENING_SILENCE);
-    const { startedAt } = session;
     let sent = 0;
     microphone = setInterval(() => {
       for (; sent * FRAME_MS <= performance.now() - startedAt; sent += 1) socket.send(SILENT_FRAME);
@@ -199,29 +227,39 @@ function speak(
   };
 
   const receive = (event: Record<string, any>) => {
-    if (event.type === "error" || (event.type === "session.closed" && event.error))
-      throw providerError(event, "Read aloud");
-    if (event.type === "session.closed") throw new Error("Read aloud session ended early");
+    if (event.type === "session.closed") {
+      bill(secondsOf(event));
+      throw event.error
+        ? providerError(event, "Read aloud")
+        : new Error("Read aloud session ended early");
+    }
+    if (event.type === "error") throw providerError(event, "Read aloud");
     if (event.type === "session.started") {
       if (session) return;
-      const echoed = event.session?.audio?.output?.voice;
+      const { id, audio } = event.session ?? {};
+      const startedAt = performance.now();
+      session = { id: typeof id === "string" ? id : crypto.randomUUID(), startedAt };
+      const echoed = audio?.output?.voice;
       if ((echoed?.id ?? echoed) !== voice)
         throw new Error("Read aloud started with a different voice");
-      return begin(event.session.id);
+      return begin(startedAt);
     }
     if (event.type === "session.output_transcript.delta") {
-      if (typeof event.delta !== "string") return;
+      if (typeof event.delta !== "string" || !event.delta.trim()) return;
+      progress();
       said += event.delta;
       speech.word();
       match = matchReading(text, said);
       if (match.strayed) throw new NotReadAsWritten();
     } else if (event.type === "session.output_audio.delta") {
-      speech.append(event.delta ?? event.audio, match.complete);
-      const { quietBytes, sounded } = speech;
-      const isDone = sounded && match.complete && quietBytes >= DONE_AFTER_BYTES;
-      const hasStopped = quietBytes >= (sounded ? STOPPED_AFTER_BYTES : NOT_SPEAKING_BYTES);
-      if (isDone || hasStopped)
-        settle(() => resolve({ complete: isDone, reach: sounded ? match.reach : 0 }));
+      if (speech.append(event.delta ?? event.audio, match.complete)) progress();
+      const { quietBytes, sounded, bytes, wordBytes } = speech;
+      if (bytes - wordBytes >= WORDLESS_BYTES) throw new NotReadAsWritten();
+      if (sounded && match.complete && quietBytes >= DONE_AFTER_BYTES)
+        return settle(() => resolve({ complete: true, reach: match.reach }));
+      if (quietBytes < (sounded ? STOPPED_AFTER_BYTES : NOT_SPEAKING_BYTES)) return;
+      if (said.trim() && match.strayedAtEnd) throw new NotReadAsWritten();
+      settle(() => resolve({ complete: false, reach: sounded ? match.reach : 0 }));
     }
   };
 
@@ -238,12 +276,9 @@ function speak(
     }
     if (settled) {
       if (event?.type !== "session.closed") return;
-      const seconds = event.usage?.seconds;
-      bill(typeof seconds === "number" ? seconds : undefined);
+      bill(secondsOf(event));
       return socket.close();
     }
-    clearTimeout(watch);
-    watch = setTimeout(stalled, STALLED_MS);
     try {
       if (event) receive(event);
     } catch (error) {
@@ -270,25 +305,41 @@ async function readPiece(
   let rest = input.text;
   let silentTries = 0;
   for (;;) {
-    const { complete, reach } = await speak({ ...input, text: rest }, emit, transport);
+    const { complete, reach } = await speak(
+      { ...input, text: rest, wasSilent: silentTries > 0 },
+      emit,
+      transport,
+    );
     if (complete) return;
     rest = rest.slice(reach).replace(/^[\s.,;:!?…)\]"”»]+/u, "");
     if (reach && !hasWords(rest)) return;
     silentTries = reach ? 0 : silentTries + 1;
-    if (silentTries === SILENT_TRIES) throw new NotReadAsWritten();
+    if (silentTries === SILENT_TRIES) throw new Error("Read aloud heard no voice");
   }
 }
 
-/** Audio that is made ahead of its turn, and passed on as it comes once it is its turn. */
+/**
+ * Audio that is made ahead of its turn, and passed on as it comes once it is its turn. What is
+ * misread before that was heard by nobody, so it is made anew.
+ */
 function inAdvance(make: (emit: Emit) => Promise<void>) {
-  const waiting: Uint8Array[] = [];
-  let emit: Emit = (pcm) => void waiting.push(pcm);
-  const made = make((pcm) => emit(pcm));
+  let waiting: Uint8Array[] = [];
+  let pass: Emit | undefined;
+  const attempt = () =>
+    make((pcm) => {
+      if (pass) pass(pcm);
+      else waiting.push(pcm);
+    });
+  const made = attempt().catch((error: unknown) => {
+    if (pass || !(error instanceof NotReadAsWritten)) throw error;
+    waiting = [];
+    return attempt();
+  });
   // Its turn may never come.
   made.catch(() => {});
   return (next: Emit) => {
     for (const pcm of waiting.splice(0)) next(pcm);
-    emit = next;
+    pass = next;
     return made;
   };
 }
@@ -306,7 +357,8 @@ export async function readAloudWithOpenAi(
   transport: ReadAloudTransport = {},
 ): Promise<void> {
   if (!input.apiKey || !input.voice) throw new Error("Read aloud needs an API key and a voice");
-  const pieces = splitText(input.text, PIECE_BYTES)
+  // The text cannot close the marks around it.
+  const pieces = splitText(input.text.replace(/<\/?say>/giu, " "), PIECE_BYTES)
     .map((piece) => piece.trim())
     .filter(Boolean);
   const ended = new AbortController();

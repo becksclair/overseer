@@ -1,6 +1,7 @@
-import { afterEach, expect, mock, test } from "bun:test";
+import { afterEach, expect, jest, mock, test } from "bun:test";
 import { readAloudChunkSchema } from "@overseer/protocol";
 import { LiveCreditsExhausted, LiveSessionRateLimit } from "@overseer/provider-openai";
+import { NotReadAsWritten } from "@overseer/provider-openai/read-aloud";
 import { until } from "@overseer/test-support";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { Ledger } from "./ledger.ts";
@@ -14,7 +15,8 @@ import { createControlService } from "./service.ts";
 
 const KATE_VOICE = "voice_6b268b111f54819186c1060a73ff5165";
 const VOICE = { voice: "senda", outputGainDb: 0 };
-const ask = { sessionId: "chat", text: "See you at eight.", from: 0 };
+const more = { reading: "one", sessionId: "chat", text: "See you at eight.", from: 0 };
+const ask = { ...more, start: true };
 const tone = (ms: number) =>
   new Uint8Array(Int16Array.from({ length: 24 * ms }, (_, i) => Math.sin(i / 10) * 4_000).buffer);
 
@@ -48,26 +50,26 @@ test("audio is handed out while it is being said, and all of it adds up to the k
   expect(chunks[0]).toMatchObject({ done: false, leftOut: false });
   expect(Buffer.from(chunks[0]!.audio, "base64").readUInt16BE() & 0xffe0).toBe(0xffe0);
 
-  const second = reader.read({ ...ask, from: chunks[0]!.next }, VOICE);
+  const second = reader.read({ ...more, from: chunks[0]!.next }, VOICE);
   readings[0]!.onAudio(tone(400));
   readings[0]!.end();
   chunks.push(await second);
   while (!chunks.at(-1)!.done)
-    chunks.push(await reader.read({ ...ask, from: chunks.at(-1)!.next }, VOICE));
+    chunks.push(await reader.read({ ...more, from: chunks.at(-1)!.next }, VOICE));
 
-  const whole = await reader.read(ask, VOICE);
+  const whole = await reader.read({ ...ask, reading: "two" }, VOICE);
   expect(whole.done).toBe(true);
   const joined = Buffer.concat(chunks.map(({ audio }) => Buffer.from(audio, "base64")));
   expect(Buffer.from(whole.audio, "base64").equals(joined)).toBe(true);
   expect(generate).toHaveBeenCalledTimes(1);
-  reader.close();
+  await reader.close();
 });
 
 test("another voice, another loudness and other words are other readings", async () => {
   const { generate, readings } = voice();
   const reader = createReadings(generate);
   const read = async (text: string, as = VOICE) => {
-    const chunk = reader.read({ ...ask, text }, as);
+    const chunk = reader.read({ ...ask, reading: `${readings.length}`, text }, as);
     const reading = readings.at(-1)!;
     reading.onAudio(tone(400));
     reading.end();
@@ -79,42 +81,152 @@ test("another voice, another loudness and other words are other readings", async
   await read("Yes.", { ...VOICE, voice: "marin" });
   await read("No.");
   expect(generate).toHaveBeenCalledTimes(4);
-  reader.close();
+  await reader.close();
 });
 
-test("stopping ends the voice, and the next time it is read anew", async () => {
+test("stopping ends the voice, and only another reading begins anew", async () => {
   const { generate, readings } = voice();
   const reader = createReadings(generate);
   const waiting = failure(reader.read(ask, VOICE));
-  await reader.read({ ...ask, stop: true }, VOICE);
+  await reader.read({ ...more, stop: true }, VOICE);
   expect(readings[0]!.signal.aborted).toBe(true);
   expect(await waiting).toBeInstanceOf(ReadingGone);
+  // Its first request can come after the stop.
+  for (const late of [ask, more])
+    expect(await failure(reader.read(late, VOICE))).toBeInstanceOf(ReadingGone);
+  await reader.read({ ...more, reading: "early", stop: true }, VOICE);
+  expect(await failure(reader.read({ ...ask, reading: "early" }, VOICE))).toBeInstanceOf(
+    ReadingGone,
+  );
+  expect(generate).toHaveBeenCalledTimes(1);
 
-  const again = reader.read(ask, VOICE);
+  const again = reader.read({ ...ask, reading: "two" }, VOICE);
   readings[1]!.onAudio(tone(400));
   readings[1]!.end();
   expect((await again).audio).not.toBe("");
   // Stopping a finished one keeps it.
-  await reader.read({ ...ask, stop: true }, VOICE);
-  await reader.read(ask, VOICE);
+  await reader.read({ ...more, reading: "two", stop: true }, VOICE);
+  await reader.read({ ...ask, reading: "three" }, VOICE);
   expect(generate).toHaveBeenCalledTimes(2);
-  reader.close();
+  await reader.close();
 });
 
-test("what was said before a failure is still handed out, and trying again starts over", async () => {
+test("a stop ends only its own reading of the same words", async () => {
+  const { generate, readings } = voice();
+  const reader = createReadings(generate);
+  const phone = { ...ask, reading: "phone" };
+  const desktop = { ...ask, reading: "desktop" };
+  const late = { ...more, reading: "desktop" };
+  const waiting = [reader.read(phone, VOICE), reader.read(desktop, VOICE)];
+  expect(generate).toHaveBeenCalledTimes(1);
+
+  await reader.read({ ...phone, stop: true }, VOICE);
+  // Late, for a reading that is over, and once more.
+  await reader.read({ ...ask, reading: "earlier", stop: true }, VOICE);
+  await reader.read({ ...phone, stop: true }, VOICE);
+  expect(readings[0]!.signal.aborted).toBe(false);
+  readings[0]!.onAudio(tone(400));
+  const [, heard] = await Promise.all(waiting);
+  const { audio, next } = heard!;
+  expect(audio).not.toBe("");
+
+  const last = failure(reader.read({ ...late, from: next }, VOICE));
+  await reader.read({ ...late, stop: true }, VOICE);
+  expect(readings[0]!.signal.aborted).toBe(true);
+  expect(await last).toBeInstanceOf(ReadingGone);
+  await reader.close();
+});
+
+test("what was said before a failure is still handed out, and nothing but a new reading tries again", async () => {
   const { generate, readings } = voice();
   const reader = createReadings(generate);
   const first = reader.read(ask, VOICE);
   readings[0]!.onAudio(tone(400));
   const { next } = await first;
+  readings[0]!.onAudio(tone(100));
   readings[0]!.fail(new Error("broken"));
-  expect(await failure(reader.read({ ...ask, from: next }, VOICE))).toMatchObject({
-    message: "broken",
-  });
-  const again = failure(reader.read(ask, VOICE));
+  const rest = await reader.read({ ...more, from: next }, VOICE);
+  expect(rest.audio).not.toBe("");
+  for (const from of [rest.next, rest.next, rest.next])
+    expect(await failure(reader.read({ ...more, from }, VOICE))).toMatchObject({
+      message: "broken",
+    });
+  expect(generate).toHaveBeenCalledTimes(1);
+
+  const again = failure(reader.read({ ...ask, reading: "two" }, VOICE));
   expect(generate).toHaveBeenCalledTimes(2);
-  reader.close();
+  await reader.close();
   expect(await again).toBeInstanceOf(ReadingGone);
+});
+
+test("a failure before the first sound does not begin again when the app only goes on", async () => {
+  const { generate, readings } = voice();
+  const reader = createReadings(generate);
+  const first = failure(reader.read(ask, VOICE));
+  readings[0]!.fail(new Error("broken"));
+  expect(await first).toMatchObject({ message: "broken" });
+  for (const late of [more, more, ask])
+    expect(await failure(reader.read(late, VOICE))).toMatchObject({ message: "broken" });
+  expect(await failure(reader.read({ ...more, reading: "unknown" }, VOICE))).toBeInstanceOf(
+    ReadingGone,
+  );
+  expect(generate).toHaveBeenCalledTimes(1);
+  await reader.close();
+});
+
+test("a misreading is told at once, before the rest of what was said", async () => {
+  const { generate, readings } = voice();
+  const reader = createReadings(generate);
+  const first = reader.read(ask, VOICE);
+  readings[0]!.onAudio(tone(400));
+  const { next } = await first;
+  readings[0]!.onAudio(tone(400));
+  readings[0]!.fail(new NotReadAsWritten());
+  expect(await failure(reader.read({ ...more, from: next }, VOICE))).toBeInstanceOf(
+    NotReadAsWritten,
+  );
+  await reader.close();
+});
+
+test("a reading is kept for a day from when it was made, however often it is played", async () => {
+  using clock = stoppedClock();
+  const { generate, readings } = voice();
+  const reader = createReadings(generate);
+  const play = (reading: string) => reader.read({ ...ask, reading }, VOICE);
+  const first = play("first");
+  readings[0]!.onAudio(tone(400));
+  readings[0]!.end();
+  const { next } = await first;
+
+  const hour = 60 * 60 * 1_000;
+  jest.setSystemTime(Date.now() + 23 * hour);
+  expect((await play("later")).done).toBe(true);
+  expect(generate).toHaveBeenCalledTimes(1);
+  jest.setSystemTime(Date.now() + hour);
+  // What is left of it goes with the next look, for those who heard it as well.
+  jest.advanceTimersByTime(10 * 60 * 1_000);
+  expect(
+    await failure(reader.read({ ...more, reading: "later", from: next }, VOICE)),
+  ).toBeInstanceOf(ReadingGone);
+  const anew = failure(play("much later"));
+  expect(generate).toHaveBeenCalledTimes(2);
+  await clock.over(reader.close());
+  await anew;
+});
+
+test("closing waits until every session of the voice is billed", async () => {
+  const { generate, readings } = voice();
+  const reader = createReadings(generate);
+  const waiting = failure(reader.read(ask, VOICE));
+  const bill = Promise.withResolvers<void>();
+  readings[0]!.onOpen(bill.promise);
+  let isClosed = false;
+  const closing = reader.close().then(() => (isClosed = true));
+  expect(await waiting).toBeInstanceOf(ReadingGone);
+  await Bun.sleep(0);
+  expect(isClosed).toBe(false);
+  bill.resolve();
+  await closing;
 });
 
 test("deleting a conversation drops every reading", async () => {
@@ -125,8 +237,8 @@ test("deleting a conversation drops every reading", async () => {
   readings[0]!.end();
   const { next } = await first;
   reader.forget();
-  expect(await failure(reader.read({ ...ask, from: next }, VOICE))).toBeInstanceOf(ReadingGone);
-  reader.close();
+  expect(await failure(reader.read({ ...more, from: next }, VOICE))).toBeInstanceOf(ReadingGone);
+  await reader.close();
 });
 
 test("a message with nothing to say reaches no voice", async () => {
@@ -136,7 +248,7 @@ test("a message with nothing to say reaches no voice", async () => {
     NothingToRead,
   );
   expect(generate).not.toHaveBeenCalled();
-  reader.close();
+  await reader.close();
 });
 
 test("a voice that nobody listens to any more stops, and one that is slow does not", async () => {
@@ -145,11 +257,11 @@ test("a voice that nobody listens to any more stops, and one that is slow does n
   const reader = createReadings(generate);
   const slow = await clock.over(reader.read(ask, VOICE));
   expect(slow).toEqual({ audio: "", next: 0, done: false, leftOut: false });
-  await clock.over(reader.read(ask, VOICE));
+  await clock.over(reader.read(more, VOICE));
   expect(readings[0]!.signal.aborted).toBe(false);
   await clock.pass(30_000);
   expect(readings[0]!.signal.aborted).toBe(true);
-  reader.close();
+  await reader.close();
 });
 
 const services: Array<{ close(): Promise<void> }> = [];
@@ -202,7 +314,7 @@ test("a message is read in the voice that its own conversation has on calls", as
     ["coral", "coral"],
     ["marta", "senda"],
   ].entries()) {
-    const response = read({ ...ask, sessionId, text: "**Hola**, `see` you." });
+    const response = read({ ...ask, reading: sessionId, sessionId, text: "**Hola**, `see` you." });
     await until(() => readings[index], "the voice to be asked");
     expect(readings[index]).toMatchObject({ voice: expected, text: "Hola, see you." });
     readings[index]!.onAudio(tone(400));
@@ -230,6 +342,7 @@ test("only a paired app and a known conversation reach the voice", async () => {
 
 test.each([
   [402, new LiveCreditsExhausted()],
+  [409, new NotReadAsWritten()],
   [429, new LiveSessionRateLimit(null)],
   [502, new Error("sensitive provider message")],
 ])("a failure of the voice is a %i without its details", async (status, error) => {

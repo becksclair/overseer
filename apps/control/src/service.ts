@@ -58,6 +58,7 @@ import {
   type VoiceLocale,
 } from "@overseer/protocol";
 import { LiveCreditsExhausted, LiveSessionRateLimit } from "@overseer/provider-openai";
+import { NotReadAsWritten } from "@overseer/provider-openai/read-aloud";
 import { CallConnectLatencyStore } from "./call-latency-store.ts";
 import { asOfThread, type DeliveryThread } from "./delivery-thread.ts";
 import { goesOnStill, LANES } from "./operator-lanes.ts";
@@ -5384,6 +5385,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (error instanceof NothingToRead)
             return errorResponse("nothing_to_read", error.message, 422);
           if (error instanceof ReadingGone) return errorResponse("interrupted", error.message, 410);
+          if (error instanceof NotReadAsWritten)
+            return errorResponse("misread", error.message, 409);
           if (error instanceof LiveCreditsExhausted)
             return errorResponse("out_of_credits", error.message, 402);
           if (error instanceof LiveSessionRateLimit)
@@ -10422,7 +10425,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       if (closed) return;
       closed = true;
       liveVideoTelemetry.clear();
-      readings?.close();
+      const lastReadings = readings?.close();
       if (ownsPhoneLineControl) phoneLineControl.close();
       stopSessionPlanBroadcast();
       conversationFeed?.close();
@@ -10446,6 +10449,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
       bookmarks.clearAll();
       server.stop(true);
       await attachments.close();
+      // What the voice cost still goes into the ledger.
+      await lastReadings;
       if (ownsLedger) ledger.close();
       if (temporaryAttachmentRoot) await rm(attachmentRoot, { recursive: true, force: true });
       if (temporaryPhoneLineStateDir)

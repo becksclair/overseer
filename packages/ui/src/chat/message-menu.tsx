@@ -13,7 +13,7 @@ import type { MessageReader } from "./read-aloud.ts";
 
 /** How a menu was asked for, and where it goes. */
 export type MenuRequest = {
-  row: IdentifiedRow;
+  rowId: string;
   x: number;
   y: number;
   by: "touch" | "mouse" | "button";
@@ -55,19 +55,21 @@ export function MessageMenuButton({
 
 /** What can be done with one message. It opens where the message was pressed. */
 export function MessageMenu({
-  request,
+  request: { x, y, by, selected },
+  row,
   voice,
   onSelectText,
   onOpenChange,
   onClosed,
 }: {
   request: MenuRequest;
+  /** The message as it is now. It can change while the menu is open. */
+  row: IdentifiedRow;
   voice?: ReadingVoice;
   onSelectText: (rowId: string) => void;
   onOpenChange?: (open: boolean) => void;
   onClosed: () => void;
 }) {
-  const { row, x, y, by, selected } = request;
   const [open, setOpen] = useState(true);
   const [copyFailed, setCopyFailed] = useState(false);
   const opener = useRef(document.activeElement);

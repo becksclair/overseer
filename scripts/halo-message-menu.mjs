@@ -1,6 +1,7 @@
 // Presses messages in the built clients: the menu, reading aloud, and what ends either of them.
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import { OTHER } from "./halo-one-conversation.mjs";
 
 const CLIP = new URL("../packages/ui/src/media/voices/marin.mp3", import.meta.url);
 const LEAST = 12_000;
@@ -36,7 +37,8 @@ const watchAudio = () => {
   };
 };
 
-export async function proveMessageMenu(page, { theme, picture, name, reads = true }) {
+export async function proveMessageMenu(page, { served, theme, picture, name, reads = true }) {
+  const { daemon } = served;
   const byTouch = name !== "desktop";
   const chat = page.locator(".chat-timeline").first();
   const menu = page.getByRole("menu", { name: "Message actions" });
@@ -157,9 +159,48 @@ export async function proveMessageMenu(page, { theme, picture, name, reads = tru
     await page.keyboard.press("ArrowDown");
     await page.keyboard.press("Escape");
     await closed();
-    assert(await button.evaluate((element) => element === document.activeElement));
+    await page.waitForFunction(
+      (element) => element === document.activeElement,
+      await button.elementHandle(),
+    );
+    // It opens again at once, also while the last one is still going.
+    await page.keyboard.press("Enter");
+    await menu.waitFor();
+    await button.evaluate((element) => {
+      const escape = { key: "Escape", bubbles: true, cancelable: true };
+      document.activeElement.dispatchEvent(new KeyboardEvent("keydown", escape));
+      setTimeout(() => element.click());
+    });
+    await page.waitForTimeout(500);
+    assert(await menu.isVisible(), "The menu opens again");
+    await page.keyboard.press("Escape");
+    await closed();
   }
-  if (!reads) return;
+
+  /** The menu is about its message as it is now, and goes with it. */
+  const proveItsMessage = async () => {
+    const ferry = "Compare the two ferries to Islay";
+    const compared = chat.locator(".chat-row--assistant").filter({ hasText: "Port Ellen" });
+    await open(compared);
+    const text = "The one to Port Ellen is faster by bus.";
+    const { type, taskId, eventId } = daemon
+      .eventsOf(OTHER, 0)
+      .find((event) => event.type === "AssistantTurnFinal" && event.taskId === ferry);
+    daemon.add(OTHER, type, { turnId: ferry, text }, { taskId, eventId });
+    await compared.getByText("faster by bus").waitFor();
+    await item("Copy").click();
+    await closed();
+    assert.equal(await page.evaluate(() => window.copied), text);
+
+    await open(compared);
+    daemon.delete(OTHER);
+    await closed();
+    await compared.waitFor({ state: "detached" });
+    await open(reply);
+    await page.keyboard.press("Escape");
+    await closed();
+  };
+  if (!reads) return proveItsMessage();
 
   // The whole message is played from the first part on, and the way to stop is in view.
   const waiting = Promise.withResolvers();
@@ -170,7 +211,13 @@ export async function proveMessageMenu(page, { theme, picture, name, reads = tru
   await open(reply);
   await item("Read aloud").click();
   await pill.getByText("Reading aloud").waitFor();
-  assert.deepEqual(Object.keys(requests[0]).toSorted(), ["from", "sessionId", "text"]);
+  assert.deepEqual(Object.keys(requests[0]).toSorted(), [
+    "from",
+    "reading",
+    "sessionId",
+    "start",
+    "text",
+  ]);
   assert.equal(requests[0].text, "Nine o'clock from Kennacraig, back at six.");
   const stopButton = pill.getByRole("button", { name: "Stop reading" });
   const target = await stopButton.boundingBox();
@@ -207,6 +254,25 @@ export async function proveMessageMenu(page, { theme, picture, name, reads = tru
   await shot("reading-failed");
   answer = (request) => (request.from ? new Promise(() => {}) : speak(request));
   await pill.getByRole("button", { name: "Try again" }).click();
+  await pill.getByText("Reading aloud").waitFor();
+
+  // A misreading is cut off and told, and can be tried again as well.
+  answer = (request) => (request.from ? { status: 409 } : speak(request));
+  await open(asked);
+  await item("Read aloud").click();
+  await pill.getByText("The voice misread this message.").waitFor();
+  assert(await page.evaluate(() => window.qaAudio.every(({ paused }) => paused)));
+  await shot("reading-misread");
+  answer = (request) => (request.from ? new Promise(() => {}) : speak(request));
+  await pill.getByRole("button", { name: "Try again" }).click();
+  await pill.getByText("Reading aloud").waitFor();
+
+  // It ends when the conversation is read anew.
+  daemon.delete("nobody");
+  await pill.waitFor({ state: "detached" });
+  await proveItsMessage();
+  await open(reply);
+  await item("Read aloud").click();
   await pill.getByText("Reading aloud").waitFor();
 
   // A call ends it, and nothing is read into the call.

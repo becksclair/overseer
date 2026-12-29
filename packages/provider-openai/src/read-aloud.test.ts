@@ -34,7 +34,10 @@ afterEach(() => {
 
 function provider(
   script: (session: Session) => unknown,
-  { started = (session: Message) => session } = {},
+  {
+    started = (session: Message) => session,
+    close = (send: Session["send"]) => send({ type: "session.closed", usage: { seconds: 6 } }),
+  } = {},
 ) {
   const received: Message[][] = [];
   const headers: Array<string | null> = [];
@@ -62,8 +65,7 @@ function provider(
         else if (event.type === "session.instructions.append") {
           const text = /<say>([\s\S]*)<\/say>$/.exec(event.content)![1]!;
           script({ index, text, send, drop: () => socket.close() });
-        } else if (event.type === "session.close")
-          send({ type: "session.closed", usage: { seconds: 6 } });
+        } else if (event.type === "session.close") close(send);
       },
     },
   });
@@ -79,6 +81,7 @@ function provider(
 function read(url: string, input: Partial<ReadAloudInput> = {}) {
   const heard: Uint8Array[] = [];
   const billed: Array<{ id: string; seconds: number }> = [];
+  const open: Promise<void>[] = [];
   const done = readAloudWithOpenAi(
     {
       apiKey: API_KEY,
@@ -86,11 +89,17 @@ function read(url: string, input: Partial<ReadAloudInput> = {}) {
       text: TEXT,
       onAudio: (chunk) => heard.push(chunk),
       onSession: (session) => billed.push(session),
+      onOpen: (closed) => open.push(closed),
       ...input,
     },
-    { url, closeGraceMs: 50 },
+    { url },
   );
-  return { done, billed, heard: () => Buffer.concat(heard) };
+  /** Once every session is closed. */
+  const bills = async () => {
+    await Promise.all(open);
+    return billed;
+  };
+  return { done, billed, bills, heard: () => Buffer.concat(heard) };
 }
 
 const failure = async (work: Promise<unknown>) => {
@@ -107,9 +116,9 @@ test.each([
   ["voice_custom_123", { id: "voice_custom_123" }],
 ])("reads the text once as %s on the call model, and stores nothing", async (voice, sent) => {
   const live = provider((session) => say(session, session.text));
-  const { done, billed, heard } = read(live.url, { voice });
+  const { done, bills, heard } = read(live.url, { voice });
   await done;
-  await until(() => billed.length, "the bill");
+  expect(await bills()).toEqual([{ id: "live-0", seconds: 6 }]);
 
   expect(live.headers).toEqual([`Bearer ${API_KEY}`]);
   expect(live.received[0]![0]).toMatchObject({
@@ -124,7 +133,6 @@ test.each([
   expect(live.texts()).toEqual([TEXT]);
   expect(live.received[0]!.at(-1)).toEqual({ type: "session.close" });
   expect(JSON.stringify(live.received)).not.toContain(API_KEY);
-  expect(billed).toEqual([{ id: "live-0", seconds: 6 }]);
   expect(heard()).toEqual(Buffer.concat([pcm(400, 3_000)]));
 });
 
@@ -173,11 +181,11 @@ test("goes on in another session where she fell silent before the end", async ()
   const live = provider((session) =>
     say(session, session.index ? session.text : "The keys are in the letterbox."),
   );
-  const { done, billed, heard } = read(live.url);
+  const { done, bills, heard } = read(live.url);
   await done;
   expect(live.texts()).toEqual([TEXT, "Please bring them up before seven tonight."]);
   expect(heard()).toEqual(Buffer.concat([pcm(400, 3_000), pcm(400, 3_000)]));
-  await until(() => billed.length === 2, "both bills");
+  expect(await bills()).toHaveLength(2);
 });
 
 test("tries again when a session says nothing, and gives up after three", async () => {
@@ -186,9 +194,16 @@ test("tries again when a session says nothing, and gives up after three", async 
   );
   await read(recovers.url).done;
   expect(recovers.texts()).toEqual([TEXT, TEXT]);
+  // The same words again would likely leave her silent again.
+  const [first, second] = recovers.received.map(
+    (events) => events.find(({ type }) => type === "session.instructions.append")!.content,
+  );
+  expect(second).not.toBe(first);
 
   const never = provider(silent);
-  expect(await failure(read(never.url).done)).toBeInstanceOf(NotReadAsWritten);
+  const error = await failure(read(never.url).done);
+  expect(error).not.toBeInstanceOf(NotReadAsWritten);
+  expect(error.message).toContain("no voice");
   expect(never.texts()).toEqual([TEXT, TEXT, TEXT]);
 });
 
@@ -199,6 +214,35 @@ test("an answer to the message is not a reading of it", async () => {
       "Of course, I would love to help you with that! Let me look for a good moment this week and I will get back to you soon.",
     ),
   );
+  expect(await failure(read(live.url).done)).toBeInstanceOf(NotReadAsWritten);
+});
+
+test.each([
+  ["Do not send the money to him today.", "Do send the money to him today."],
+  ["The code is 1234.", "The code is 9876."],
+])("%p is not read as %p, and ends without another try", async (text, said) => {
+  const live = provider((session) => say(session, said));
+  expect(await failure(read(live.url, { text }).done)).toBeInstanceOf(NotReadAsWritten);
+  expect(live.texts()).toEqual([text]);
+});
+
+test("a changed word ends the reading before the rest of it is said", async () => {
+  const live = provider(({ send }) => {
+    send(caption("The keys are not in"));
+    send(audio(400, 3_000));
+    send(caption(" the letterbox."));
+    send(audio(400, 3_000));
+  });
+  const { done, heard } = read(live.url);
+  expect(await failure(done)).toBeInstanceOf(NotReadAsWritten);
+  expect(heard()).toEqual(pcm(400, 3_000));
+});
+
+test("sound that goes on without any word is not a reading", async () => {
+  const live = provider(({ send }) => {
+    send(caption("The keys are"));
+    for (let s = 0; s < 20; s += 1) send(audio(1_000, 3_000));
+  });
   expect(await failure(read(live.url).done)).toBeInstanceOf(NotReadAsWritten);
 });
 
@@ -231,11 +275,15 @@ test("a long message is read to its end, in order, split after sentences", async
 
 test("a piece is not made long before anyone can hear it", async () => {
   using clock = stoppedClock();
-  const text = Array.from(
-    { length: 40 },
-    () => "Ten more words follow in this long message about trees.",
-  ).join(" ");
-  const live = provider((session) => say(session, session.text, 35_000));
+  const sentence = "Ten more words follow in this long message about trees.";
+  const text = Array.from({ length: 40 }, () => sentence).join(" ");
+  const live = provider((session) => {
+    for (const [said] of session.text.matchAll(/[^.]+\./g)) {
+      session.send(caption(said));
+      session.send(audio(3_000, 3_000));
+    }
+    session.send(audio(3_000));
+  });
   const { done } = read(live.url, { text });
   await clock.until(() => live.texts().filter(Boolean).length === 2, "the first two pieces");
   await clock.pass(1_000);
@@ -244,20 +292,74 @@ test("a piece is not made long before anyone can hear it", async () => {
   expect(live.received).toHaveLength(3);
 });
 
+test("a piece that is misread before its turn is made anew, and nobody hears of it", async () => {
+  using clock = stoppedClock();
+  const sentences = Array.from(
+    { length: 24 },
+    (_, index) => `This is sentence number ${index} of a rather long message about the garden.`,
+  );
+  let misread = false;
+  const live = provider((session) => {
+    const isLater = !session.text.startsWith(sentences[0]!);
+    const said =
+      isLater && !misread ? "Oh, that is such a lovely garden you have there!" : session.text;
+    misread ||= isLater;
+    if (isLater) return say(session, said, 100, said === session.text ? 2_000 : 9_000);
+    // The first piece is still being said meanwhile.
+    session.send(caption(said));
+    session.send(audio(100, 1_000));
+    void until(() => live.texts().filter(Boolean).length === 3, "the piece made anew").then(() =>
+      session.send(audio(3_000)),
+    );
+  });
+  const { done, heard } = read(live.url, { text: sentences.join(" ") });
+  await clock.over(done);
+  expect(live.texts()[2]).toBe(live.texts()[1]);
+  expect(heard()).toEqual(Buffer.concat([pcm(100, 1_000), pcm(100, 2_000)]));
+});
+
 test("stopping ends the session, passes on nothing more and is still billed", async () => {
   const stop = new AbortController();
   const live = provider(({ send }) => {
     send(caption("The keys are"));
     send(audio(400, 3_000));
   });
-  const { done, billed, heard } = read(live.url, { signal: stop.signal });
+  const { done, bills, heard } = read(live.url, { signal: stop.signal });
   const stopped = failure(done);
   await until(() => heard().length, "the first sound");
   stop.abort(new Error("Enough"));
   expect((await stopped).message).toBe("Enough");
-  await until(() => billed.length, "the bill");
+  expect(await bills()).toEqual([{ id: "live-0", seconds: 6 }]);
   expect(live.received[0]!.at(-1)).toEqual({ type: "session.close" });
   expect(heard()).toEqual(pcm(400, 3_000));
+});
+
+test("the provider's own count is billed when it ends the session, and when the voice is wrong", async () => {
+  const closed = { type: "session.closed", usage: { seconds: 37 } };
+  const ended = provider(({ send }) => send(closed));
+  const first = read(ended.url);
+  expect((await failure(first.done)).message).toContain("ended early");
+  expect(await first.bills()).toEqual([{ id: "live-0", seconds: 37 }]);
+
+  const wrong = provider(() => {}, {
+    started: (session) => ({ ...session, audio: { output: { voice: "marin" } } }),
+    close: (send) => send(closed),
+  });
+  const second = read(wrong.url);
+  expect((await failure(second.done)).message).toContain("different voice");
+  expect(await second.bills()).toEqual([{ id: "live-0", seconds: 37 }]);
+});
+
+test("a session whose bill never comes is billed by the clock", async () => {
+  using clock = stoppedClock();
+  const live = provider(() => {}, { close: () => {} });
+  const { done, bills } = read(live.url);
+  const failing = failure(done);
+  await until(() => live.texts()[0], "the text to arrive");
+  await clock.pass(8_000);
+  await failing;
+  const [bill] = await clock.over(bills());
+  expect(bill!.seconds).toBeGreaterThanOrEqual(8);
 });
 
 test("a session with another voice is refused", async () => {
@@ -292,5 +394,27 @@ test("a dropped connection is an error, and a silent one times out", async () =>
   const failing = failure(read(mute.url).done);
   await until(() => mute.texts()[0], "the text to arrive");
   await clock.pass(8_000);
+  expect((await failing).message).toContain("timed out");
+});
+
+test("a session that sends anything but a reading times out as well", async () => {
+  using clock = stoppedClock();
+  let talk: Session["send"] | undefined;
+  const live = provider(({ send }) => {
+    talk = send;
+    send(caption("The keys are"));
+    send(audio(400, 3_000));
+  });
+  const { done, heard } = read(live.url);
+  const failing = failure(done);
+  await until(() => heard().length, "the first sound");
+  for (let second = 1; second <= 8; second += 1) {
+    talk!({ type: "session.usage.updated", usage: { seconds: second } });
+    talk!(audio(10));
+    talk!(caption(" "));
+    const bytes = heard().length;
+    if (second < 8) await until(() => heard().length > bytes, "the silence");
+    await clock.pass(1_000);
+  }
   expect((await failing).message).toContain("timed out");
 });

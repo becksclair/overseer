@@ -645,7 +645,7 @@ public class SecureCredentialPlugin extends Plugin {
     static String safeCode(Exception error) {
         if (error instanceof ComputerUnreachable) return "COMPUTER_UNREACHABLE";
         String value = error.getMessage();
-        return value != null && value.matches("HTTP_[0-9]{3}|REMINDER_EXPIRED") ? value : "TRANSPORT_ERROR";
+        return value != null && value.matches("HTTP_[0-9]{3}|REMINDER_EXPIRED|IN_CALL") ? value : "TRANSPORT_ERROR";
     }
 
     private synchronized void requireForegroundSession(String sessionId, Integer epoch) throws IOException {
@@ -1836,9 +1836,17 @@ public class SecureCredentialPlugin extends Plugin {
     /** Goes on while the screen is locked, because what is read aloud does. */
     @PluginMethod
     public void readAloud(PluginCall call) {
-        runHttp(call, previewIo, device ->
-            executeRequest(Clients.READ_ALOUD, device, "/v1/read-aloud", "POST",
-                new JSONObject(call.getData().toString()), null));
+        runHttp(call, previewIo, device -> {
+            if (!Boolean.TRUE.equals(call.getBoolean("stop")) && isInCall()) throw new IllegalStateException("IN_CALL");
+            return executeRequest(Clients.READ_ALOUD, device, "/v1/read-aloud", "POST",
+                new JSONObject(call.getData().toString()), null);
+        });
+    }
+
+    /** Any call on this phone, of any app. The other side would hear what is read. */
+    private boolean isInCall() {
+        int mode = ((AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE)).getMode();
+        return mode != AudioManager.MODE_NORMAL && mode != AudioManager.MODE_RINGTONE;
     }
 
     private void runPluginHttp(PluginCall call, String path, String method, JSONObject body) {

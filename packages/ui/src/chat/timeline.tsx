@@ -56,7 +56,7 @@ import { followDay } from "./day.ts";
 import { createPlace } from "./place.ts";
 import { useChatPreferences } from "./preferences.tsx";
 import { createRange } from "./range.ts";
-import { MessageReader } from "./read-aloud.ts";
+import { MessageReader, ReadAloudProblem } from "./read-aloud.ts";
 import { ReadingPill } from "./reading-pill.tsx";
 import { createRecords } from "./records.ts";
 import { SubagentRow } from "./subagent.tsx";
@@ -67,7 +67,7 @@ import "./timeline.css";
 
 export { mountChatPreferences, readChatPreferences } from "./preferences.tsx";
 
-export { readAloudProblem } from "./read-aloud.ts";
+export { ReadAloudProblem, readAloudProblem } from "./read-aloud.ts";
 export type { ChatAsset, ChatTimelineOptions, ChatTimelineRow, GithubPreview } from "./model.ts";
 
 const FRESH_ENTRY_WINDOW_MS = 15_000;
@@ -218,7 +218,7 @@ export const Message = memo(function Message({
     const { x, y } = press.current;
     ignoreClickOfThisPress();
     navigator.vibrate?.(10);
-    onMenu({ row, x, y, by: "touch" });
+    onMenu({ rowId: row.id, x, y, by: "touch" });
   }
 
   function handlePointerDown(event: ReactPointerEvent<HTMLElement>) {
@@ -257,7 +257,7 @@ export const Message = memo(function Message({
     const isKept = Boolean(selected) && (!pointerType || selected === press.current.selected);
     if (!isKept) selection?.removeAllRanges();
     onMenu({
-      row,
+      rowId: row.id,
       x: event.clientX,
       y: event.clientY,
       by: pointerType ? "mouse" : "button",
@@ -308,7 +308,7 @@ export const Message = memo(function Message({
         <div className="chat-message-meta">
           {copyMessage && <CopyButton label="Copy message" value={() => messageText(row)} />}
           {at !== undefined && <MessageTime at={at} />}
-          <MessageMenuButton onOpen={(place) => onMenu({ row, ...place })} />
+          <MessageMenuButton onOpen={(place) => onMenu({ rowId: row.id, ...place })} />
         </div>
       )}
     </article>
@@ -473,7 +473,15 @@ function Feed({
 }) {
   const preferences = useChatPreferences();
   const list = useRef<HTMLDivElement>(null);
-  const [menu, setMenu] = useState<MenuRequest>();
+  const [menu, setMenu] = useState<MenuRequest & { key: number }>();
+  /** Another menu, also when the last one is still closing. */
+  const openMenu = useCallback(
+    (request: MenuRequest) => setMenu((last) => ({ ...request, key: (last?.key ?? 0) + 1 })),
+    [],
+  );
+  const menuRow = menu && rows.find(({ id }) => id === menu.rowId);
+  // Its message is gone.
+  if (menu && !menuRow) setMenu(undefined);
   const [selectingId, setSelectingId] = useState<string>();
   const [dayKey, setDayKey] = useState(() => calendarDayIndex(new Date()));
 
@@ -558,7 +566,7 @@ function Feed({
       selecting={selectingId === row.id}
       found={found?.id === row.id}
       again={offered?.get(row.id)}
-      onMenu={setMenu}
+      onMenu={openMenu}
     />
   );
   return (
@@ -657,9 +665,11 @@ function Feed({
           <ArrowDown />
         </button>
       )}
-      {menu && (
+      {menu && menuRow && (
         <MessageMenu
+          key={menu.key}
           request={menu}
+          row={menuRow}
           voice={voice}
           onOpenChange={options.onMenuOpen}
           onSelectText={setSelectingId}
@@ -859,14 +869,22 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
   };
   let effectiveOptions = baseOptions;
   const { readAloud } = options;
-  const messageReader = readAloud && new MessageReader(readAloud.request);
+  const messageReader =
+    readAloud &&
+    new MessageReader(async (request) => {
+      // A call can begin after the menu was opened.
+      const why = request.stop ? undefined : readAloud.blocked?.();
+      if (why) throw new ReadAloudProblem(why, true);
+      return readAloud.request(request);
+    });
   const voice: ReadingVoice | undefined = messageReader && {
     reader: messageReader,
     blocked: (row) =>
       (row.sessionId ?? ownLeg) === undefined ? "Not connected yet" : readAloud.blocked?.(),
-    start({ id: rowId, sessionId = ownLeg!, text, verbatim }) {
+    start({ id: rowId, sessionId = ownLeg!, text, verbatim, assets }) {
       for (const media of document.querySelectorAll<HTMLMediaElement>(CHAT_MEDIA)) media.pause();
-      messageReader.start({ rowId, sessionId, text, verbatim });
+      const hasFiles = Boolean(assets?.length);
+      messageReader.start({ rowId, sessionId, text, verbatim, hasFiles });
     },
   };
   const readingHost = messageReader && document.createElement("div");
@@ -1321,6 +1339,7 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
     },
     /** Forgets what was shown, for the same conversation read anew. The reader stays in place. */
     forget() {
+      messageReader?.stop();
       records.clear();
       calls.clear();
       cards = undefined;

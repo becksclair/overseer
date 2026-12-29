@@ -71,7 +71,12 @@ import {
   AcceptanceTaskEventProjection,
   type AcceptanceTaskEvent,
 } from "./acceptance-task-events.ts";
-import { mountChatPreferences, mountChatTimeline, readAloudProblem } from "@overseer/ui/chat";
+import {
+  mountChatPreferences,
+  mountChatTimeline,
+  ReadAloudProblem,
+  readAloudProblem,
+} from "@overseer/ui/chat";
 import { createConversation, type Reach } from "@overseer/ui/conversation";
 import { createSeenReporter } from "@overseer/ui/seen-reporter";
 import { createAttentionReporter } from "@overseer/ui/attention";
@@ -1280,6 +1285,7 @@ function checkView() {
 document.addEventListener("overseer-panel-change", checkView);
 document.addEventListener("toggle", checkView, true);
 const isAndroid = Capacitor.getPlatform() === "android";
+const DURING_CALL = "Not during a call";
 function takeBack(open: boolean) {
   if (isAndroid) void Native.takeBack({ open });
 }
@@ -1304,7 +1310,7 @@ const chatTimeline = mountChatTimeline(conversation, {
   ...(isAndroid && {
     readAloud: {
       request: readAloud,
-      blocked: () => (voiceCall.phase === "idle" ? undefined : "Not during a call"),
+      blocked: () => (voiceCall.phase === "idle" ? undefined : DURING_CALL),
     },
   }),
   downloadAsset: (asset, sessionId) => {
@@ -1341,7 +1347,9 @@ async function readAloud(request: ReadAloudRequest) {
   try {
     return readAloudChunkSchema.parse(await Native.readAloud(request));
   } catch (error) {
-    const status = /^HTTP_(\d{3})$/.exec(String((error as { code?: unknown } | null)?.code))?.[1];
+    const code = String((error as { code?: unknown } | null)?.code);
+    if (code === "IN_CALL") throw new ReadAloudProblem(DURING_CALL, true);
+    const status = /^HTTP_(\d{3})$/.exec(code)?.[1];
     throw status ? readAloudProblem(Number(status)) : error;
   }
 }

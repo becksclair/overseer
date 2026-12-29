@@ -271,12 +271,16 @@ export const READ_ALOUD_REQUEST_BYTES = 1_048_576;
  * being spoken: ask again with `from` as the last answer's `next`, until it says `done`.
  */
 export const readAloudRequestSchema = z.strictObject({
+  /** Names this one time that it is listened to. Two apps can listen to the same words. */
+  reading: z.string().min(1).max(64),
   sessionId: z.string().min(1).max(256),
   text: z.string().min(1),
   /** The chat shows the text as it is, and not as Markdown. */
   verbatim: z.boolean().optional(),
   from: z.number().int().min(0),
-  /** Nobody listens any more. */
+  /** Only the first request begins a reading. Without it, one that ended or failed stays so. */
+  start: z.boolean().optional(),
+  /** This reading is not listened to any more. Another one of the same words goes on. */
   stop: z.boolean().optional(),
 });
 export type ReadAloudRequest = z.infer<typeof readAloudRequestSchema>;

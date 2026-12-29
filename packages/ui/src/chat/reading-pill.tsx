@@ -30,7 +30,7 @@ export function ReadingPill({ reader }: { reader: MessageReader }) {
       <Icon className="chat-reading-icon" aria-hidden="true" />
       <span className="chat-reading-label" role="status">
         {problem ?? label}
-        {leftOut && !hasFailed && <small>Without tables, code and files</small>}
+        {leftOut && !hasFailed && <small>Some of it is only shown</small>}
       </span>
       {phase === "paused" && (
         <button type="button" aria-label="Go on reading" onClick={() => reader.resume()}>

@@ -39,15 +39,26 @@ Before shipping a provider, check these on every client:
 
 The desktop and Android apps can read a message aloud outside a call, in the voice and at the gain of
 the persona of its session. `POST /v1/read-aloud` returns the clip in parts as it is spoken: each
-request names the position it has and waits for what follows. Nothing is added to the conversation,
-the memory or the tasks.
+request names its reading and the position it has, and waits for what follows. Only the first request of
+a reading, which says `start`, can begin a voice. One that failed or was stopped stays so, and trying
+again is another reading. Nothing is added to the conversation, the memory or the tasks.
+
+What is read is what the chat shows, by the same Markdown. Tables, code, formulas, files, scenes and
+ticks are only for the eye, and the app says that some of the message is only shown.
 
 [`read-aloud.ts`](../../packages/provider-openai/src/read-aloud.ts) opens a GPT-Live session for each
-piece of about a minute, because only the call model has the voices of the personas. It compares the
-transcript with the text while she speaks. A session that says something else ends the reading with an
-error, and one that falls silent is continued by another. GPT-Live speaks in real time, so the first
-sound takes two to three seconds and a reading costs as much as the same time on a call.
+piece of about a minute, because only the call model has the voices of the personas. GPT-Live speaks in
+real time, so the first sound takes two to three seconds and a reading costs as much as the same time on
+a call. A session has to speak: one that sends anything else for eight seconds is closed, and one that
+falls silent is continued by another.
+
+[`reading-match.ts`](../../packages/provider-openai/src/reading-match.ts) compares the transcript with
+the text while she speaks, without knowing the language. An ordinary word has to be the same, and none
+may be missing or added. Only digits and symbols can be said in other words, and digits are compared with
+digits. A number that the transcript spells out as words cannot be checked. A difference ends the reading
+at once and the app says that the voice misread the message. The words before it may have been heard.
 
 [`apps/control/src/read-aloud.ts`](../../apps/control/src/read-aloud.ts) keeps finished clips in
-memory only, for a day at most, and drops them when history is deleted. A reading that nobody asks
-for any more stops after 30 seconds.
+memory only, for a day after they were made, and drops them when history is deleted. A reading that
+nobody asks for any more stops after 30 seconds. An app that is paused does not ask. When the daemon
+stops, it waits until the last sessions are billed.

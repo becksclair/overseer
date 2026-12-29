@@ -119,11 +119,13 @@ test("plays once enough is there, asks for the rest, and is over with the last w
   reader.subscribe(() => seen.push(phase(reader)));
   reader.start(message);
   expect(reader.read()).toEqual({ message, phase: "loading", leftOut: false });
-  expect(asked[0]).toMatchObject({ sessionId: "chat", text: message.text, from: 0 });
+  expect(asked[0]).toMatchObject({ sessionId: "chat", text: message.text, from: 0, start: true });
 
   asked[0]!.answer(part(0, 20));
   const second = await next(2);
   expect(second.from).toBe(20);
+  // Only the first request begins it.
+  expect(second.start).toBeUndefined();
   expect(phase(reader)).toBe("loading");
   second.answer({ ...part(20, 40), leftOut: true });
   const third = await next(3);
@@ -167,6 +169,11 @@ test("another message, another sound and stopping each end the reading, also at 
   takeOver({ stop() {} });
   expect(reader.read()).toBeUndefined();
   expect(asked[4]).toMatchObject({ text: other.text, stop: true });
+  // Each stop names the reading that it ends.
+  expect(asked[1]!.reading).toBe(asked[0]!.reading);
+  expect(asked[2]!.reading).toBe(asked[0]!.reading);
+  expect(asked[3]!.reading).not.toBe(asked[0]!.reading);
+  expect(asked[4]!.reading).toBe(asked[3]!.reading);
 
   reader.start(message);
   reader.stop();
@@ -233,6 +240,81 @@ test("goes on after the system paused it", async () => {
   expect(phase(reader)).toBe("paused");
   reader.resume();
   expect(phase(reader)).toBe("playing");
+});
+
+test("while it is paused nothing more is asked for", async () => {
+  const { reader, asked, next } = daemon();
+  reader.start(message);
+  (await next(1)).answer(part(0, 60));
+  await until(() => phase(reader) === "playing", "the voice");
+  const second = await next(2);
+  FakeAudio.all[0]!.pause();
+  second.answer(part(60, 20));
+  await until(() => FakeSource.all[0]!.buffer!.bytes.length === 80, "what was still on its way");
+  await Bun.sleep(0);
+  expect(asked).toHaveLength(2);
+
+  reader.resume();
+  expect(await next(3)).toMatchObject({ from: 80 });
+  // Also when nothing was said for a while. And a paused one can be ended.
+  FakeAudio.all[0]!.pause();
+  asked[2]!.answer(part(80, 0));
+  await Bun.sleep(0);
+  expect(asked).toHaveLength(3);
+  reader.resume();
+  await next(4);
+  FakeAudio.all[0]!.pause();
+  asked[3]!.answer(part(80, 20));
+  await until(() => FakeSource.all[0]!.buffer!.bytes.length === 100, "the last part");
+  reader.stop();
+  await Bun.sleep(0);
+  expect(asked.slice(4)).toEqual([expect.objectContaining({ from: 100, stop: true })]);
+});
+
+test("what goes wrong while it is paused is told at once", async () => {
+  const { reader, next } = daemon();
+  reader.start(message);
+  (await next(1)).answer(part(0, 60));
+  await until(() => phase(reader) === "playing", "the voice");
+  FakeAudio.all[0]!.pause();
+  (await next(2)).refuse(readAloudProblem(402));
+  await until(() => phase(reader) === "failed", "the reason");
+  expect(reader.read()!.problem).toBe("Your OpenAI account is out of credits.");
+
+  // And what went wrong before, once it is paused.
+  reader.start(other);
+  (await next(4)).answer(part(0, 60));
+  (await next(5)).refuse(readAloudProblem(502));
+  await until(() => FakeSource.all[1]!.hasEnded, "the end of the audio");
+  expect(phase(reader)).toBe("playing");
+  FakeAudio.all[1]!.pause();
+  expect(phase(reader)).toBe("failed");
+});
+
+test("a misreading ends the voice at once, and trying again is another reading", async () => {
+  const { reader, asked, next } = daemon();
+  reader.start(message);
+  (await next(1)).answer(part(0, 60));
+  await until(() => phase(reader) === "playing", "the voice");
+  (await next(2)).refuse(readAloudProblem(409));
+  await until(() => phase(reader) === "failed", "the reason");
+  expect(FakeAudio.all[0]!.playing).toBe(false);
+  expect(reader.read()!.problem).toBe("The voice misread this message.");
+
+  reader.start(message);
+  const again = asked.at(-1)!;
+  expect(again).toMatchObject({ from: 0, start: true });
+  expect(again.reading).not.toBe(asked[0]!.reading);
+});
+
+test("files that are shown with a message are not read", async () => {
+  const { reader, asked, next } = daemon();
+  reader.start({ ...message, hasFiles: true });
+  expect(reader.read()!.leftOut).toBe(true);
+  (await next(1)).answer(part(0, 60));
+  await until(() => phase(reader) === "playing", "the voice");
+  expect(reader.read()!.leftOut).toBe(true);
+  expect(asked[0]).not.toHaveProperty("hasFiles");
 });
 
 test("nothing of a very long message is lost when the player is full", async () => {
