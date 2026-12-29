@@ -3,7 +3,7 @@ import { parseEventEnvelope, voiceTurnLeg, type EventEnvelope } from "@overseer/
 import type { HeardState } from "@overseer/provider-openai";
 import { readCleared } from "./call-limits.ts";
 import { legsOfCall, type Unheard } from "./call-records.ts";
-import type { Reply } from "./voice-note.ts";
+import { type Reply, wholeReply } from "./voice-note.ts";
 
 type Row = { id: string; envelope_json: string; isLate: number };
 /** Something that a call was given, and that the owner may not have heard. */
@@ -164,3 +164,28 @@ export function withoutParts(
     payload: { ...payload, ...(rest && { summary: rest }), ...(note && { forVoice: note }) },
   } as EventEnvelope;
 }
+
+/** What work without a result had said by its end and no call was given, whatever became of the call. */
+export const repliesNotGiven = (
+  database: Database,
+  { sessionId, taskId = "", sequence }: EventEnvelope,
+): string[] =>
+  database
+    .query<{ reply: string }, [string, string, number]>(`
+      SELECT e.envelope_json -> '$.payload' AS reply FROM session_events e
+      WHERE e.session_id = ?1 AND e.event_type = 'AssistantTurnFinal'
+        AND e.envelope_json ->> '$.taskId' = ?2
+        AND e.sequence BETWEEN (
+          SELECT max(sequence) FROM session_events WHERE session_id = ?1
+            AND event_type = 'TaskAccepted' AND envelope_json ->> '$.taskId' = ?2 AND sequence < ?3
+        ) AND ?3
+        AND e.event_id NOT IN (
+          SELECT key FROM call_records, json_each(given) WHERE voice_session_id = ?1
+        )
+      ORDER BY e.sequence
+    `)
+    .all(sessionId, taskId, sequence)
+    .flatMap(({ reply }) => {
+      const { text, forVoice } = JSON.parse(reply) as Reply;
+      return text ? [wholeReply(text, forVoice)] : [];
+    });

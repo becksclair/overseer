@@ -1269,6 +1269,9 @@ export async function openLab(options: {
         changed(note, what, reaches);
         await writeNote(note, text);
       },
+      /** What the lab's phone sends of its texts or contacts, as the app does. */
+      fromPhone: (kind: "texts" | "contacts", update: object) =>
+        request(`/v1/android/devices/self/${kind}`, "PUT", update, credential),
       /** The phone reads its calendar again and shares the whole of it, as on every change. */
       setCalendar(events: readonly LabEvent[], what: string, reaches: string[][]) {
         changed("deviceCalendar", what, reaches);

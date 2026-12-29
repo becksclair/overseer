@@ -18,7 +18,12 @@ import {
   roomWithin,
   type StillUnheard,
 } from "./index.ts";
-import { createHeardJudge, type HeardJudge, type HeardVerdict } from "./intent.ts";
+import {
+  createHeardJudge,
+  createQuietJudge,
+  type HeardJudge,
+  type HeardVerdict,
+} from "./intent.ts";
 import { splitText } from "./prompts/en.ts";
 import {
   precedingOwner,
@@ -6601,5 +6606,367 @@ describe("that a request came to nothing is open until they have heard it", () =
     isPending = false;
     await passedOver(c);
     expect(c.notes()).toEqual([]);
+  });
+});
+
+/** Gives the call a result and says what became of it. */
+const give = (c: Awaited<ReturnType<typeof call>>, output: object = {}) =>
+  c.gateway.sendFunctionOutput({
+    voiceSessionId: "session",
+    providerSessionId: "provider",
+    providerCallId: "item_1",
+    output: { status: "completed", summary: TULIPS, ...output },
+    sources: [],
+  });
+
+/** The judge of the quiet as it is in use. `answer` says what comes back for each request. */
+const quietJudgeOver = (answer: () => Response | Promise<Response>) =>
+  createQuietJudge({
+    apiKey: "fixture",
+    fetch: (async () => answer()) as unknown as typeof fetch,
+  });
+const finds = (choice: "quiet" | "open") =>
+  Response.json({
+    answers: [{ choice, confidence: 1, probabilities: [{ value: choice, probability: 1 }] }],
+  });
+const isDown = () => new Response("", { status: 503 });
+
+describe("a result that comes while they have asked for a moment", () => {
+  const MOMENT = "Hold on, the door.";
+  const isMoment = async (dialogue: readonly { role: string; text: string }[]) =>
+    dialogue.findLast(({ role }) => role === "user")!.text.endsWith(MOMENT);
+  /** They have asked for a moment, `judgeQuiet` reads that, and a result has come. */
+  const held = async (options: Partial<LiveGatewayOptions> = {}) => {
+    const back = jest.fn();
+    const c = await call(() => "awaited", { judgeQuiet: isMoment, onOwnerBack: back, ...options });
+    c.owner(0, 500, MOMENT);
+    await turnEnds();
+    return { ...c, back, outcome: await give(c) };
+  };
+
+  test.each(["completed", "failed", "partial"])("waits as a whole (%s)", async (status) => {
+    const c = await call(() => "awaited", { judgeQuiet: isMoment });
+    c.owner(0, 500, MOMENT);
+    await turnEnds();
+    const before = c.sent().length;
+    expect(await give(c, { status, reason: "The shop is shut." })).toBe("held_back");
+    await longSilence();
+    expect(c.sent()).toHaveLength(before);
+  });
+
+  test("can be given once they have finished their next words, and is asked for once", async () => {
+    const c = await held();
+    expect(c.outcome).toBe("held_back");
+    c.owner(9_000, 9_500, "[hum] ");
+    c.owner(9_600, 9_900, MOMENT);
+    await turnEnds();
+    expect(c.back).not.toHaveBeenCalled();
+    c.owner(20_000, 20_500, "So, ");
+    await verdict();
+    expect(c.back).not.toHaveBeenCalled();
+    c.owner(20_600, 21_000, "here I am.");
+    await turnEnds();
+    expect(c.back.mock.calls).toEqual([
+      [{ voiceSessionId: "session", providerSessionId: "provider" }],
+    ]);
+    expect(await give(c)).toBeUndefined();
+    expect(c.contents("commentary")).toEqual([TULIPS]);
+    c.owner(30_000, 30_500, "Lovely.");
+    await turnEnds();
+    expect(c.back).toHaveBeenCalledTimes(1);
+  });
+
+  test("does not wait on what they said before if they are back by the time that is read", async () => {
+    const first = Promise.withResolvers<boolean>();
+    const c = await call(() => "awaited", {
+      judgeQuiet: (dialogue) => (dialogue.length === 1 ? first.promise : isMoment(dialogue)),
+    });
+    c.owner(0, 500, MOMENT);
+    await turnEnds();
+    const given = give(c);
+    c.owner(9_000, 9_500, "Go on.");
+    first.resolve(true);
+    expect(await given).toBeUndefined();
+    expect(c.contents("commentary")).toEqual([TULIPS]);
+  });
+
+  test("waits if they asked for a moment while it was read what they had said before", async () => {
+    const first = Promise.withResolvers<boolean>();
+    const c = await call(() => "awaited", {
+      judgeQuiet: (dialogue) => (dialogue.length === 1 ? first.promise : isMoment(dialogue)),
+    });
+    c.owner(0, 500, "And the vase?");
+    await turnEnds();
+    const given = give(c);
+    c.owner(9_000, 9_500, MOMENT);
+    first.resolve(false);
+    expect(await given).toBe("held_back");
+    expect(c.contents("commentary")).toEqual([]);
+  });
+
+  test("still waits after a dozen hums, with what they had asked for before them", async () => {
+    const c = await held({
+      judgeQuiet: async (dialogue) => dialogue.some(({ text }) => text === MOMENT),
+    });
+    for (let i = 1; i <= 15; i++) {
+      c.owner(i * 3_000, i * 3_000 + 500, "[hum]");
+      await turnEnds();
+    }
+    expect(c.back).not.toHaveBeenCalled();
+    expect(await give(c)).toBe("held_back");
+  });
+
+  test.each(["before", "after"])(
+    "nor do hums take the place of that if it is read %s the first of them",
+    async (when) => {
+      const back = jest.fn();
+      const moment = Promise.withResolvers<boolean>();
+      const c = await call(() => "awaited", {
+        judgeQuiet: async (dialogue) =>
+          dialogue.length === 1 ? moment.promise : dialogue.some(({ text }) => text === MOMENT),
+        onOwnerBack: back,
+      });
+      c.owner(0, 500, MOMENT);
+      await turnEnds();
+      c.owner(3_000, 3_500, "[hum]");
+      if (when === "before") moment.resolve(true);
+      const given = give(c);
+      await verdict();
+      moment.resolve(true);
+      expect(await given).toBe("held_back");
+      for (let i = 2; i <= 15; i++) {
+        c.owner(i * 3_000, i * 3_000 + 500, "[hum]");
+        await turnEnds();
+      }
+      expect(back).not.toHaveBeenCalled();
+      expect(await give(c)).toBe("held_back");
+    },
+  );
+
+  test("waits also if the call is about to end, but not if it ends only with it", async () => {
+    const c = await held();
+    c.gateway.requestCallEnd({ voiceSessionId: "session" });
+    expect(await give(c)).toBe("held_back");
+    const staying = await held();
+    staying.gateway.requestCallEnd({ voiceSessionId: "session" }, { waitForResult: true });
+    await turnEnds();
+    expect(staying.back).toHaveBeenCalledTimes(1);
+    expect(await give(staying)).toBeUndefined();
+  });
+
+  test("is given if the call comes to wait for it while it is read whether they want quiet", async () => {
+    const quiet = Promise.withResolvers<boolean>();
+    const c = await call(() => "awaited", { judgeQuiet: () => quiet.promise });
+    c.owner(0, 500, MOMENT);
+    await turnEnds();
+    const given = give(c);
+    c.gateway.requestCallEnd({ voiceSessionId: "session" }, { waitForResult: true });
+    quiet.resolve(true);
+    expect(await given).toBeUndefined();
+    expect(c.contents("commentary")).toEqual([TULIPS]);
+  });
+
+  test.each<[string, LiveGatewayOptions["judgeQuiet"]]>([
+    ["it cannot be read", () => Promise.reject(new Error("offline"))],
+    ["it takes too long to read", () => Promise.withResolvers<boolean>().promise],
+    ["they want none", async () => false],
+  ])("is given if %s", async (_why, judgeQuiet) => {
+    const c = await held({ judgeQuiet });
+    expect(c.outcome).toBeUndefined();
+    expect(c.contents("commentary")).toEqual([TULIPS]);
+  });
+
+  test("is given if they have said nothing yet, or the call ends with it", async () => {
+    const judgeQuiet = jest.fn(async () => true);
+    const silent = await call(() => "awaited", { judgeQuiet });
+    expect(await give(silent)).toBeUndefined();
+    expect(judgeQuiet).not.toHaveBeenCalled();
+    const ending = await call(() => "awaited", { judgeQuiet });
+    ending.owner(0, 500, MOMENT);
+    await turnEnds();
+    ending.gateway.requestCallEnd({ voiceSessionId: "session" }, { waitForResult: true });
+    expect(await give(ending)).toBeUndefined();
+  });
+
+  describe("in the words that ask for the work", () => {
+    const BOTH = "Look in the stairwell chat, and then stay quiet until I say so.";
+    /**
+     * They ask for work, and `resultMs` after their words its result is there. Nothing runs yet as
+     * they finish. What they said before was no request for quiet. The verdict on this takes
+     * `judgeMs`.
+     */
+    const afterBoth = async (judgeMs: number, resultMs: number, isQuiet = true) => {
+      const c = await call(() => "awaited", {
+        judgeQuiet: async (dialogue) => {
+          if (dialogue.at(-1)?.text !== BOTH) return false;
+          await Bun.sleep(judgeMs);
+          return isQuiet;
+        },
+      });
+      c.owner(0, 500, "It is in the cellar, then.");
+      await longSilence();
+      expect(await give(c)).toBeUndefined();
+      c.owner(20_000, 28_000, BOTH);
+      const ended = Date.now();
+      await Bun.sleep(resultMs);
+      const outcome = await give(c);
+      return { outcome, waitedMs: Date.now() - ended - resultMs };
+    };
+
+    test.each([300, 2_000, 5_000])("it is read before the result is there (%i ms)", async (ms) => {
+      expect(await afterBoth(ms, 12_000)).toEqual({ outcome: "held_back", waitedMs: 0 });
+    });
+
+    test.each([300, 2_000, 5_000])("a result that is faster waits for it (%i ms)", async (ms) => {
+      const { outcome, waitedMs } = await afterBoth(ms, 100);
+      expect(outcome).toBe("held_back");
+      expect(waitedMs).toBeLessThanOrEqual(ms);
+    });
+
+    test("one that is never read holds up no result, or only one that is there at once", async () => {
+      expect(await afterBoth(2 ** 30, 12_000)).toEqual({ outcome: undefined, waitedMs: 0 });
+      const { outcome, waitedMs } = await afterBoth(2 ** 30, 100);
+      expect(outcome).toBeUndefined();
+      expect(waitedMs).toBeLessThan(7_000);
+    });
+
+    test.each([300, 2_000, 5_000])("a request without that is not slower (%i ms)", async (ms) => {
+      expect(await afterBoth(ms, 12_000, false)).toEqual({ outcome: undefined, waitedMs: 0 });
+    });
+  });
+
+  /** They have asked for a moment while work runs. Cues are due after 6, 20 and 30 s of silence. */
+  const working = async (judgeQuiet?: LiveGatewayOptions["judgeQuiet"]) => {
+    const onFunctionCall = jest.fn();
+    const back = jest.fn();
+    const c = await call(() => "awaited", {
+      classify: async () => "delegate",
+      onFunctionCall,
+      onOwnerBack: back,
+      ...(judgeQuiet && { judgeQuiet }),
+    });
+    c.owner(0, 900, MOMENT);
+    c.push("session.delegation.created", { delegation: { id: "item_1" } });
+    await turnEnds();
+    expect(onFunctionCall).toHaveBeenCalledTimes(1);
+    return { ...c, back };
+  };
+
+  test.each([
+    ["nothing runs", false],
+    ["work runs", true],
+  ])("so does an earlier answer that they have not heard, while %s", async (_, isWorking) => {
+    // The judge of what was heard finds that she may begin.
+    const c = await call(() => "awaited", {
+      judgeQuiet: isMoment,
+      classify: async () => (isWorking ? "delegate" : "none"),
+    });
+    await c.result(TULIPS, 1_000);
+    c.owner(5_000, 5_900, MOMENT);
+    if (isWorking) c.push("session.delegation.created", { delegation: { id: "item_1" } });
+    await turnEnds();
+    const before = c.contents("commentary").length;
+    await Bun.sleep(60_000);
+    expect(c.contents("commentary")).toHaveLength(before);
+    c.owner(70_000, 70_500, "Here I am.");
+    await longSilence();
+    expect(c.contents("commentary").slice(before).join()).toContain(`“${TULIPS}”`);
+  });
+
+  describe("so does a cue while work runs", () => {
+    const CUE = "try a little hum";
+    test("which comes once they are back", async () => {
+      const c = await working(isMoment);
+      await Bun.sleep(60_000);
+      expect(c.contents("commentary")).toEqual([]);
+      c.owner(70_000, 70_500, "Here I am.");
+      await Bun.sleep(13_000);
+      expect(c.contents("commentary")).toEqual([expect.stringContaining(CUE)]);
+    });
+
+    test.each<[string, () => Response | Promise<Response>]>([
+      ["fails", isDown],
+      ["answers nothing", () => Response.json({ answers: [] })],
+      ["never answers", () => Promise.withResolvers<Response>().promise],
+      ["is slow", () => Bun.sleep(5_000).then(() => finds("open"))],
+    ])("but there are as many as without a judge if it %s", async (_, answer) => {
+      const without = await working();
+      await Bun.sleep(65_000);
+      const cues = without.contents("commentary").length;
+      expect(cues).toBe(3);
+      const c = await working(quietJudgeOver(answer));
+      await Bun.sleep(65_000);
+      expect(c.contents("commentary")).toHaveLength(cues);
+    });
+
+    test("also if the judge fails after it has found that they want quiet", async () => {
+      const comes = { next: finds("quiet") };
+      const c = await working(quietJudgeOver(() => comes.next.clone()));
+      comes.next = isDown();
+      c.owner(4_000, 4_500, "Hm, hm.");
+      await Bun.sleep(60_000);
+      expect(c.contents("commentary")).toEqual([]);
+      expect(await give(c, { status: "partial" })).toBe("held_back");
+      expect(c.back).not.toHaveBeenCalled();
+      // It is read again without another word of theirs, and what waits is given then.
+      comes.next = finds("open");
+      await Bun.sleep(14_000);
+      expect(c.back).toHaveBeenCalledTimes(1);
+      expect(c.contents("commentary").at(0)).toContain(CUE);
+    });
+
+    test("also if that was found only after the judge had failed on their next words", async () => {
+      const first = Promise.withResolvers<Response>();
+      let isFirst = true;
+      const judgeQuiet = quietJudgeOver(() => {
+        if (!isFirst) return isDown();
+        isFirst = false;
+        return first.promise;
+      });
+      const c = await working(judgeQuiet);
+      c.owner(2_000, 2_400, "Hm, hm.");
+      await turnEnds();
+      first.resolve(finds("quiet"));
+      await Bun.sleep(60_000);
+      expect(c.contents("commentary")).toEqual([]);
+    });
+
+    test("and late news that came while it was read for a cue is given once it is read", async () => {
+      const again = Promise.withResolvers<Response>();
+      let isFirst = true;
+      const judgeQuiet = quietJudgeOver(() => {
+        if (!isFirst) return again.promise;
+        isFirst = false;
+        return isDown();
+      });
+      const c = await working(judgeQuiet);
+      await Bun.sleep(6_000);
+      expect(c.contents("commentary")).toHaveLength(1);
+      expect(c.gateway.holdsResults("session")).toBe(true);
+      again.resolve(finds("open"));
+      await verdict();
+      expect(c.gateway.holdsResults("session")).toBe(false);
+      expect(c.back).toHaveBeenCalledTimes(1);
+    });
+
+    test("and none comes if the result is there by the time that is read", async () => {
+      const reading = Promise.withResolvers<Response>();
+      const c = await working(quietJudgeOver(() => reading.promise));
+      await Bun.sleep(5_000);
+      const given = give(c);
+      await verdict();
+      reading.resolve(finds("open"));
+      await given;
+      await Bun.sleep(60_000);
+      expect(c.contents("commentary")).toEqual([TULIPS]);
+    });
+  });
+
+  test("a question that work cannot go on without does not wait", async () => {
+    const c = await call(() => "awaited", { judgeQuiet: async () => true });
+    c.owner(0, 500, MOMENT);
+    await turnEnds();
+    expect(await give(c, { status: "question", prompt: "Red or white?" })).toBeUndefined();
+    expect(c.contents("commentary")).toEqual([expect.stringContaining("Red or white?")]);
   });
 });

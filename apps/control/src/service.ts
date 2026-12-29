@@ -130,6 +130,14 @@ import { SQLiteError } from "bun:sqlite";
 import { bindOtherWorkTools, type OtherWork } from "./other-work.ts";
 import { PhoneActions, parseCallMotion } from "./phone-actions.ts";
 import { phoneReadNames, phoneUpdate, type PhoneReadings } from "./phone-readings.ts";
+import { contactsUpdate, phoneContactsTool, type PhoneContacts } from "./phone-contacts.ts";
+import {
+  phoneAccess,
+  phoneTextsTool,
+  textsAnswer,
+  textsUpdate,
+  type PhoneTexts,
+} from "./phone-texts.ts";
 import { AndroidHandoffs, type HandoffPush, type PhoneLineWakePush } from "./android-handoffs.ts";
 import { callEndedBeforeSave, paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
 import { PhoneInboxDelivery, type PhoneInboxPush } from "./phone-inbox-delivery.ts";
@@ -744,6 +752,8 @@ export type ControlServiceOptions = {
   obsidianRead?: () => ObsidianReadBinding | undefined;
   dashboardRead?: () => ObsidianReadBinding | undefined;
   phoneReadings?: PhoneReadings;
+  phoneTexts?: PhoneTexts;
+  phoneContacts?: PhoneContacts;
   fetchLocalWeather?: typeof fetchLocalWeather;
   findPlaces?: Parameters<typeof createDeviceActions>[0]["search"];
   resolveArea?: typeof resolveArea;
@@ -4667,9 +4677,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
       if (url.pathname === "/v1/android/devices" && request.method === "GET") {
         if (authenticated.kind !== "admin")
           return errorResponse("forbidden", "Administrator authorization required", 403);
-        return json(
-          androidDeviceListResponseSchema.parse({ devices: options.listAndroidDevices?.() ?? [] }),
-        );
+        const { devices } = androidDeviceListResponseSchema.parse({
+          devices: options.listAndroidDevices?.() ?? [],
+        });
+        if (!url.searchParams.has("access")) return json({ devices });
+        const access = phoneAccess(ledger.database);
+        return json({
+          devices: devices.map((device) => Object.assign({}, device, access.get(device.deviceId))),
+        });
       }
       if (url.pathname === "/v1/android/devices/activity" && request.method === "GET") {
         if (authenticated.kind !== "admin")
@@ -4737,6 +4752,41 @@ export function createControlService(options: ControlServiceOptions = {}) {
         )
           return errorResponse("forbidden", "Active owner device required", 403);
         return new Response(null, { status: 204 });
+      }
+      const textsMatch = /^\/v1\/android\/devices\/self\/texts(\/answer)?$/.exec(url.pathname);
+      if (textsMatch && request.method === (textsMatch[1] ? "POST" : "PUT") && options.phoneTexts) {
+        if (authenticated.kind !== "device" || !handoffs.active(authenticated.deviceId))
+          return errorResponse("forbidden", "Active Android device authorization required", 403);
+        const { deviceId } = authenticated;
+        const body: unknown = await request.json().catch(() => undefined);
+        if (textsMatch[1]) {
+          const answer = textsAnswer.safeParse(body);
+          if (!answer.success) return errorResponse("invalid_request", "Invalid texts", 400);
+          options.phoneTexts.answer(deviceId, answer.data);
+          return new Response(null, { status: 204 });
+        }
+        const update = textsUpdate.safeParse(body);
+        if (!update.success) return errorResponse("invalid_request", "Invalid texts", 400);
+        const asked = options.phoneTexts.accept(deviceId, update.data);
+        if (asked === "overtaken")
+          return errorResponse("conflict", "This phone has sent something newer", 409);
+        return asked
+          ? json({ asked })
+          : errorResponse("forbidden", "Active Android device authorization required", 403);
+      }
+      if (
+        url.pathname === "/v1/android/devices/self/contacts" &&
+        request.method === "PUT" &&
+        options.phoneContacts
+      ) {
+        if (authenticated.kind !== "device" || !handoffs.active(authenticated.deviceId))
+          return errorResponse("forbidden", "Active Android device authorization required", 403);
+        const update = contactsUpdate.safeParse(await request.json().catch(() => undefined));
+        if (!update.success) return errorResponse("invalid_request", "Invalid contacts", 400);
+        const reply = options.phoneContacts.accept(authenticated.deviceId, update.data);
+        return reply
+          ? json(reply)
+          : errorResponse("forbidden", "Active Android device authorization required", 403);
       }
       const handoffMatch =
         /^\/v1\/android\/devices\/self\/handoffs(?:\/([a-f0-9-]{36})(\/ack)?)?$/.exec(url.pathname);
@@ -8530,6 +8580,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
           name === googleCalendarReadToolName ||
           name === callCalendarTool.name ||
           phoneReadNames.has(name) ||
+          name === phoneTextsTool.name ||
+          name === phoneContactsTool.name ||
           name === googleDriveReadToolName ||
           name === googleContactsReadToolName ||
           name === skyCuaObserveToolName ||

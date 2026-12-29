@@ -87,6 +87,15 @@ test("names each source that answers, shows no contents and changes nothing", as
         events: [{ ...event, availability: "busy", responseStatus: "accepted" }],
       }),
     );
+    ledger.database
+      .query("INSERT INTO phone_text_access VALUES ('phone-1', 1, 'on', 0, ?)")
+      .run(at);
+    ledger.database
+      .query("INSERT INTO phone_texts VALUES (1, 'phone-1', 1, 1, '600', ?, NULL, NULL)")
+      .run(PRIVATE);
+    ledger.database
+      .query("INSERT INTO phone_contacts VALUES ('phone-1', 1, 'off', NULL, NULL, ?)")
+      .run(JSON.stringify([{ name: PRIVATE }]));
     ledger.close();
     const envFile = join(home, ".overseer/daemon.env");
     const { NODE_EXTRA_CA_CERTS, ...settings } = memory.env;
@@ -114,10 +123,16 @@ test("names each source that answers, shows no contents and changes nothing", as
     });
     const row = (source: string) => result.rows.find((entry) => entry.source === source)!;
     for (const direction of ["outbound", "inbound"] as const) {
-      for (const source of ["fastmail-mcp", "read_phone_calendar", "memory_recall"])
+      for (const source of [
+        "fastmail-mcp",
+        "read_phone_calendar",
+        "read_phone_texts",
+        "memory_recall",
+      ])
         expect(row(source)[direction]).toStartWith("answered, ");
       expect(row("whatsapp-mcp")[direction]).toBe("NO, no tool is marked as a read");
       expect(row("read_phone_location")[direction]).toBe("not there");
+      expect(row("read_phone_contacts")[direction]).toEndWith(" s: no phone shares them");
       for (const source of ["public_web_search", "public_web_fetch", "find_nearby_place"])
         expect(row(source)[direction]).toStartWith("NO, ");
       expect(row("read_file")[direction]).toBe("there, not asked");

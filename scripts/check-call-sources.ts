@@ -10,7 +10,7 @@
  * where held back requests were to go, and those can name an address or a file.
  *
  * Nothing is written to the installation. Its ledger is only read, for the enabled plugins and the
- * last calendar and location of the phone. Its memory gets nothing to save. `reads-only-preload.ts`
+ * last calendar and location of the phone, and for which phones share texts and contacts. Its memory gets nothing to save. `reads-only-preload.ts`
  * lets only known reads out. A sign-in is copied without what renews it, because a renewal here
  * could end the one of the running daemon. If one has run out, use the app there once and try again.
  * A local app server runs as it does there, and what it does by itself is not watched.
@@ -63,6 +63,8 @@ const QUESTIONS: readonly [tool: string, args: Record<string, unknown>][] = [
   ["read_errand_lists", {}],
   ["find_files", { folder: "~/" }],
   ["read_phone_location", {}],
+  ["read_phone_texts", {}],
+  ["read_phone_contacts", {}],
   ["find_nearby_place", { query: "pharmacy", center: { latitude: 48.8566, longitude: 2.3522 } }],
   ["public_web_search", { query: "opening hours of the Louvre" }],
 ];
@@ -111,6 +113,9 @@ function outcome({ output, ms }: { output: string; ms: number }, why: boolean) {
     error ??
     (own && (typeof data === "string" || kind !== undefined) ? (reason ?? data) : undefined);
   const time = `${(ms / 1000).toFixed(1)} s`;
+  const { phones } = (data ?? {}) as { phones?: { texts?: string; contacts?: string }[] };
+  if (phones?.every(({ texts, contacts }) => (texts ?? contacts) === "unavailable"))
+    return `NO, ${time}: no phone shares them`;
   if (problem === undefined) return `answered, ${time}`;
   return `NO, ${time}${why ? `: ${typeof problem === "string" ? problem : JSON.stringify(problem)}` : ""}`;
 }
@@ -167,14 +172,38 @@ async function copyInto(
   const line = from
     .query<{ id: string | null }, []>("SELECT full_line_device_id AS id FROM phone_line_settings")
     .get()?.id;
+  const addPhone = (id: string) =>
+    to
+      .query(
+        "INSERT OR IGNORE INTO android_devices VALUES (?, 'Phone', ?, 'active', '2026-01-01', NULL)",
+      )
+      .run(id, crypto.randomUUID());
   for (const { device_id: id, kind, reading } of readings) {
     // The phone line's own telephone is not the owner's.
     if (id === line) continue;
-    to.query(
-      "INSERT OR IGNORE INTO android_devices VALUES (?, 'Phone', ?, 'active', '2026-01-01', NULL)",
-    ).run(id, crypto.randomUUID());
+    addPhone(id);
     // It cannot be asked for a new one from here.
     to.query("INSERT INTO phone_readings VALUES (?, ?, 1, ?, 0)").run(id, kind, reading);
+  }
+  // Whether a phone shares its texts and contacts is enough here. None of them is copied.
+  for (const [table, columns] of [
+    ["phone_text_access", "device_id, revision, state, codes_held_back, since"],
+    ["phone_contacts", "device_id, revision, state, version, read_at"],
+  ] as const) {
+    // An installation from before these were read does not have the table.
+    if (!from.query("SELECT 1 FROM sqlite_schema WHERE name = ?").get(table)) continue;
+    const shared = from
+      .query<Record<string, string | number | null>, []>(
+        `SELECT ${columns} FROM ${table} JOIN android_devices USING(device_id) WHERE status = 'active'`,
+      )
+      .all();
+    for (const row of shared) {
+      const values = Object.values(row);
+      addPhone(String(row.device_id));
+      to.query(`INSERT INTO ${table}(${columns}) VALUES (${values.map(() => "?").join(", ")})`).run(
+        ...values,
+      );
+    }
   }
   copy.close();
   const plugins = from

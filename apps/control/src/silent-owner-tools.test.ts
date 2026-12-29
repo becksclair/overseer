@@ -8,7 +8,9 @@ import { afterEach, expect, test } from "bun:test";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import type { CodingWorkerHost } from "@overseer/t3-operator";
 import { ownerFiles } from "./owner-reads.ts";
+import { phoneContactsTool } from "./phone-contacts.ts";
 import { phoneTools } from "./phone-readings.ts";
+import { phoneTextsTool } from "./phone-texts.ts";
 import { connectedReads } from "./connected-reads.ts";
 import { callCalendarRead } from "./call-calendars.ts";
 import { until } from "@overseer/test-support";
@@ -148,7 +150,7 @@ async function everything(from: From) {
       }),
       codingWorkers: lane,
       ownerConnections: (current) => [
-        recorded(Object.values(phoneTools)),
+        recorded([...Object.values(phoneTools), phoneTextsTool, phoneContactsTool]),
         recorded(ownerFiles(current, ledger, directory).tools),
         recorded(connectedReads(workers, {} as never, current).tools),
       ],

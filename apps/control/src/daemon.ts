@@ -27,6 +27,7 @@ import {
   createPromiseJudge,
   createDecisionsClassifier,
   createOpenTurnJudge,
+  createQuietJudge,
   createPassphraseSpeller,
   createScreenJudge,
   createJobJudge,
@@ -149,8 +150,11 @@ import { LANES } from "./operator-lanes.ts";
 import { conversationOf } from "./script-sessions.ts";
 import { brainPointerIndex, refreshOpenPointers } from "./context-pointer-sources.ts";
 import { PhoneReadings } from "./phone-readings.ts";
+import { PhoneContacts } from "./phone-contacts.ts";
+import { PhoneTexts } from "./phone-texts.ts";
 import {
   fcmPhoneRefresh,
+  fcmPhoneTexts,
   fcmHandoffPush,
   fcmPhoneInboxPush,
   fcmPhoneLineWakePush,
@@ -1109,6 +1113,7 @@ async function startDaemon(
         | "handleOpenAiMemoryRecall"
         | "handleOpenAiContextCompacted"
         | "handleOpenAiSidebandReconnected"
+        | "handleOwnerBack"
         | "handleVisualQuestion"
         | "desktopMode"
         | "desktopWaiting"
@@ -1277,6 +1282,8 @@ async function startDaemon(
     judgePromise: withoutCredentialsIn(createPromiseJudge(decisions)),
     onRequestDropped: (request) => voice?.handleLastWordsDropped(request),
     onSidebandReconnected: (call) => voice?.handleOpenAiSidebandReconnected(call),
+    judgeQuiet: createQuietJudge(decisions),
+    onOwnerBack: (call) => voice?.handleOwnerBack(call),
     desktopMode: (sessionId, providerSessionId) => voice?.desktopMode(sessionId, providerSessionId),
     onSceneSpeechStarted: (edge) => voice?.sceneSpeechStarted(edge),
     onPhoneSceneCommand: (turn) => voice?.phoneSceneCommand(turn),
@@ -1638,6 +1645,13 @@ async function startDaemon(
       (id) => phoneLineControl.deviceRole(id) !== "full_line",
       process.env.OVERSEER_FCM_PROJECT_ID
         ? fcmPhoneRefresh(process.env.OVERSEER_FCM_PROJECT_ID)
+        : undefined,
+    ),
+    phoneContacts: new PhoneContacts(ledger.database),
+    phoneTexts: new PhoneTexts(
+      ledger.database,
+      process.env.OVERSEER_FCM_PROJECT_ID
+        ? fcmPhoneTexts(process.env.OVERSEER_FCM_PROJECT_ID)
         : undefined,
     ),
     ownerConnections: (current) => [

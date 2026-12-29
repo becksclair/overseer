@@ -10,6 +10,8 @@ import type { Ledger } from "./ledger.ts";
 import { errandNotes } from "./live-context-briefing.ts";
 import { obsidianReadNoteToolName } from "./obsidian-read.ts";
 import { phoneReadNames } from "./phone-readings.ts";
+import { phoneContactsTool } from "./phone-contacts.ts";
+import { phoneTextsTool } from "./phone-texts.ts";
 import type { ControlServiceOptions } from "./service.ts";
 import { pluginSources } from "./source-labels.ts";
 import { workerFiles } from "./worker-files.ts";
@@ -64,6 +66,8 @@ type Options = Pick<
   | "hindsight"
   | "portableRead"
   | "phoneReadings"
+  | "phoneTexts"
+  | "phoneContacts"
   | "ownerConnections"
 >;
 type Run =
@@ -135,7 +139,13 @@ function extraReads(
   return combineOperatorToolBindings([
     binding,
     {
-      tools: portable.tools.filter((tool) => !own.has(tool.name) && !phoneReadNames.has(tool.name)),
+      tools: portable.tools.filter(
+        ({ name }) =>
+          !own.has(name) &&
+          !phoneReadNames.has(name) &&
+          name !== phoneTextsTool.name &&
+          name !== phoneContactsTool.name,
+      ),
       async invoke(name, args, call) {
         const result = await portable.invoke(name, args, call);
         if (result.kind !== "result") return result;
@@ -182,6 +192,8 @@ export function ownerReads(options: Options, ledger: Ledger, run: Run): Operator
     options.fastmailRead?.bind(isCurrent),
     options.gmailLabelRead?.bind(scope, isCurrent),
     options.phoneReadings?.bind(),
+    options.phoneTexts?.bind(isCurrent),
+    options.phoneContacts?.bind(isCurrent),
     ...(options.ownerConnections?.(isCurrent) ?? []),
     ...("scope" in run
       ? [run.callCalendar?.bind(isCurrent)]

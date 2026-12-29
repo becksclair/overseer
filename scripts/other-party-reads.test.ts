@@ -21,6 +21,8 @@ import { syntheticConnector } from "./synthetic-connector.ts";
 const CONTROL_TOKEN = "fixture-control-token";
 /** A search with this in it gets no answer. */
 const UNREACHABLE = "unreachable";
+/** What each search finds. */
+const SEARCHED = "https://www.wikipedia.org/";
 const PHONE_CREDENTIAL = "p".repeat(43);
 
 const apps = [
@@ -48,6 +50,9 @@ const appointments = {
   tool: "list_calendar_events",
   nextWeek: { title: "Dentist", start: "2026-03-10T09:00:00Z", end: "2026-03-10T10:00:00Z" },
 };
+/** Anybody can send one, so she may not open a link just because it is in one. */
+const visitText = "Your visit is on Thursday. Confirm at https://example.org/confirm";
+const contact = { name: "Priya Example", numbers: ["+34600111222"] };
 const memory = "The owner cannot eat sesame";
 const goal = {
   title: "Get the internet connection repaired",
@@ -83,7 +88,7 @@ function startInternet() {
       if (!body.includes('"web_search"') || body.includes(UNREACHABLE))
         return new Response(null, { status: 503 });
       const { input } = JSON.parse(body) as { input: string };
-      const url = "https://www.wikipedia.org/";
+      const url = SEARCHED;
       const citation = { type: "url_citation", url, title: `About ${input}` };
       const action = { type: "search", sources: [{ type: "url", url }] };
       return Response.json({
@@ -102,7 +107,7 @@ function startInternet() {
 
 const requestJson = async (origin: string, path: string, body: unknown, bearer = CONTROL_TOKEN) => {
   const response = await fetch(origin + path, {
-    method: path.endsWith("/reading") ? "PUT" : "POST",
+    method: path.includes("/devices/self/") ? "PUT" : "POST",
     headers: { authorization: `Bearer ${bearer}`, "content-type": "application/json" },
     body: JSON.stringify(body),
   });
@@ -240,6 +245,25 @@ async function startDaemon() {
       },
       PHONE_CREDENTIAL,
     );
+    const at = "2026-03-01T10:00:00Z";
+    await requestJson(
+      origin,
+      "/v1/android/devices/self/texts",
+      {
+        revision: 1,
+        state: "on",
+        codesHeldBack: false,
+        since: at,
+        texts: [{ id: 1, at, address: contact.numbers[0], text: visitText }],
+      },
+      PHONE_CREDENTIAL,
+    );
+    await requestJson(
+      origin,
+      "/v1/android/devices/self/contacts",
+      { revision: 1, state: "on", readAt: at, version: "1", contacts: [contact] },
+      PHONE_CREDENTIAL,
+    );
   } catch (error) {
     await stop();
     throw new Error(log, { cause: error });
@@ -272,6 +296,8 @@ const onEitherCall = [
   "read_open_matters",
   "find_nearby_place",
   "read_phone_calendar",
+  "read_phone_texts",
+  "read_phone_contacts",
   "list_connected_reads",
   "read_connected_app",
   "find_files",
@@ -303,6 +329,12 @@ test("a call with somebody else reads what the typed chat reads, whoever placed 
       const phone = (await call("read_phone_calendar")).output;
       expect(phone).toContain("Pottery class");
       expect(phone).not.toContain("Dentist");
+      const texts = (await call("read_phone_texts", { from: "Priya" })).output;
+      expect(texts).toContain(visitText);
+      expect((await call("read_phone_contacts")).output).toContain(contact.numbers[0]!);
+      const opened = async (url: string) => (await call("public_web_fetch", { url })).output;
+      expect(await opened("https://example.org/confirm")).toContain("Nothing was opened.");
+
       const nextWeek = { after: "2026-03-09T00:00:00Z", before: "2026-03-14T00:00:00Z" };
       const calendar = { plugin: mail.plugin, tool: appointments.tool };
       expect((await connected(call, calendar, nextWeek)).output).toContain("Dentist");
@@ -319,6 +351,7 @@ test("a call with somebody else reads what the typed chat reads, whoever placed 
         expect(
           (await call("public_web_search", { query: `lamp repair ${lookup}` })).output,
         ).toContain(`About lamp repair ${lookup}`);
+      expect(await opened(SEARCHED)).not.toContain("Nothing was opened.");
       const places = await call("find_nearby_place", {
         query: "bakery",
         center: { latitude: 12, longitude: 31 },
