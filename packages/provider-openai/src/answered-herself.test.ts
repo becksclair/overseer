@@ -2,7 +2,7 @@
  * A question that the voice model answers without handing it off is looked into all the same, since
  * it may have guessed. These say what becomes of the result when it comes.
  */
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { until } from "@overseer/test-support";
 import { ownClock } from "@overseer/test-support/clock";
 import { FakeSocket } from "./gateway-fixture.ts";
@@ -107,7 +107,9 @@ async function asked(
         request?: string;
         providerCallId?: string;
         isPending?: () => boolean;
+        changedSince?: () => string | undefined;
         outcomeKnownAt?: number;
+        readyAt?: number;
       } = {},
     ) =>
       gateway.sendFunctionOutput({
@@ -283,19 +285,132 @@ test("no judge is asked if she said nothing to the question", async () => {
   expect(c.judged).toEqual([]);
 });
 
-test("nothing is asked and nothing waits if the voice model handed the question off", async () => {
-  const c = await asked({}, "");
+/** She says `reply` to it while it is looked into. */
+async function handedOff(heard: Heard, reply = HERS, options: Partial<LiveGatewayOptions> = {}) {
+  const c = await asked({ heard }, "", options);
   c.socket.emit({
     type: "session.delegation.created",
     event_id: "d",
     delegation: { id: "item_1" },
   });
   await until(() => c.calls.length > 0);
-  c.she(4_000, 6_000, "Let me look.");
+  c.she(4_000, 6_000, reply);
   await turnEnds();
-  void c.answer({ summary: RESULT });
-  expect(c.spoken()).toEqual([RESULT]);
-  expect(c.judged).toEqual([]);
+  const closing = () =>
+    c.socket.sent.filter(
+      (sent) => sent.type === "session.commentary.append" && sent.delegation_id === "item_1",
+    );
+  return { ...c, closing };
+}
+
+/** They ask for something else, which she hands off, before the first result reaches her. */
+async function asksMore(heard: Heard, reply?: string) {
+  const c = await handedOff(heard, reply, { classify: async () => "delegate" });
+  c.owner(8_000, 9_000, "And what is for dinner?");
+  c.socket.emit({
+    type: "session.delegation.created",
+    event_id: "d2",
+    delegation: { id: "item_2" },
+  });
+  await until(() => c.calls.length > 1);
+  return c;
+}
+
+describe("a question that the voice model handed off", () => {
+  test("is told if she has not said it", async () => {
+    const c = await handedOff(() => undefined, "Let me look.");
+    await c.answer({ summary: RESULT });
+    expect(c.judged).toHaveLength(1);
+    expect(c.closing()).toMatchObject([{ content: RESULT }]);
+  });
+
+  test("is not told again if she has, and its hand-off is closed all the same", async () => {
+    const c = await handedOff(() => "told");
+    await c.answer({ summary: RESULT });
+    expect(c.silent().filter((text) => text.includes(RESULT))).toHaveLength(1);
+    const { completedAlreadyGiven } = openAiPrompts("en").functionOutput;
+    expect(c.spoken()).toEqual([completedAlreadyGiven]);
+    expect(c.closing()).toMatchObject([{ content: completedAlreadyGiven }]);
+  });
+
+  test("is not told again either if they have asked for something else meanwhile", async () => {
+    const c = await asksMore(() => "told");
+    await c.answer({ summary: RESULT });
+    expect(c.silent().filter((text) => text.includes(RESULT))).toHaveLength(1);
+    const { completedAlreadyGiven } = openAiPrompts("en").functionOutput;
+    expect(c.closing()).toMatchObject([{ content: completedAlreadyGiven }]);
+
+    // What they asked for next goes on, and she has said nothing on it.
+    const request = "And what is for dinner?";
+    await c.answer({ summary: "Soup." }, { request, providerCallId: "item_2" });
+    expect(c.spoken()).toEqual([completedAlreadyGiven, "Soup."]);
+    expect(c.errors).toEqual([]);
+  });
+
+  test("is told, also after another request, if she has not said it", async () => {
+    const c = await asksMore(() => undefined, "Let me look.");
+    await c.answer({ summary: RESULT });
+    expect(c.judged).toHaveLength(1);
+    expect(c.closing()).toMatchObject([{ content: RESULT }]);
+  });
+
+  test("stays open after a part that she has told", async () => {
+    const c = await handedOff(() => "told");
+    await c.answer({ status: "partial", summary: RESULT });
+    expect([c.spoken(), c.closing()]).toEqual([[], []]);
+    await c.answer({ summary: "The driver is called Teo." });
+    expect(c.closing()).toHaveLength(1);
+  });
+});
+
+describe("a result that has waited", () => {
+  test("comes with how long ago it came in, if they went on talking since", async () => {
+    const c = await asked({ heard: () => undefined });
+    await handedOver();
+    const readyAt = Date.now();
+    c.owner(20_000, 21_000, "And what is for dinner?");
+    await turnEnds();
+    c.she(23_000, 24_000, "Soup.");
+    await turnEnds();
+    await c.answer({ summary: RESULT }, { readyAt });
+    expect(c.spoken()).toEqual([RESULT]);
+    const age = Math.round((Date.now() - readyAt) / 1000);
+    const { cameInBefore } = openAiPrompts("en").functionOutput;
+    expect(c.silent().filter((text) => text.includes(cameInBefore(age)))).toHaveLength(1);
+  });
+
+  test("does not, if that is no time at all", async () => {
+    const c = await asked({ heard: () => undefined });
+    await handedOver();
+    const readyAt = Date.now();
+    await Bun.sleep(300);
+    c.owner(20_000, 20_100, "And dinner?");
+    await c.answer({ summary: RESULT }, { readyAt });
+    expect(c.spoken()).toEqual([RESULT]);
+    expect(c.silent().join()).not.toContain("came in");
+  });
+
+  test("comes with it, also if they had the parts before it", async () => {
+    const c = await asked({ heard: () => undefined });
+    await handedOver();
+    const readyAt = Date.now();
+    await Bun.sleep(1_500);
+    c.owner(20_000, 21_000, "And what is for dinner?");
+    await turnEnds();
+    await c.answer({ summary: RESULT, earlierPartsTold: true }, { readyAt });
+    expect(c.spoken()).toEqual([expect.stringContaining(RESULT)]);
+    expect(c.silent().join()).toContain("came in");
+  });
+
+  test("does not, if nobody has said anything since", async () => {
+    const c = await asked({ heard: () => undefined });
+    await handedOver();
+    const readyAt = Date.now();
+    await turnEnds();
+    await c.answer({ summary: RESULT }, { readyAt });
+    expect(c.spoken()).toEqual([RESULT]);
+    expect(c.silent().join()).not.toContain("came in");
+  });
 });
 
 test("a question that was forgotten goes to no judge", async () => {
@@ -681,6 +796,34 @@ test("what they talked over is brought back, though she had begun to answer", as
   expect(read()).toHaveLength(2);
   expect(c.spoken()).toEqual([]);
 });
+
+test.each([
+  ["was withdrawn", { isPending: () => false }, 1],
+  ["has gone on", { changedSince: () => "The owner approved it." }, 2],
+] as const)(
+  "what they talked over is brought back as it is by then, if it %s",
+  async (_what, fate, times) => {
+    let now: HeardVerdict = "told";
+    let isLater = false;
+    const c = await asked({ heard: () => now }, "Let me think.");
+    await handedOver();
+    c.she(9_000, 10_000, HERS);
+    await c.answer(
+      { summary: RESULT },
+      {
+        isPending: () => !isLater || !("isPending" in fate),
+        changedSince: () => ("changedSince" in fate && isLater ? fate.changedSince() : undefined),
+      },
+    );
+    c.confirm();
+    isLater = true;
+    now = "awaited";
+    c.owner(20_000, 21_000, "Sorry, a van went by.");
+    await turnEnds();
+    expect(c.silent().filter((text) => text.includes(RESULT))).toHaveLength(times);
+    expect(c.silent().some((text) => text.includes("The owner approved it."))).toBe(times > 1);
+  },
+);
 
 test("one that stays open is with her three times in all, the first note included", async () => {
   let now: HeardVerdict = "told";

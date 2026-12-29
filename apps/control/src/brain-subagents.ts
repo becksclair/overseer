@@ -89,6 +89,7 @@ import { isTaskStopped } from "./stopped-tasks.ts";
 import { askedRule, ownerAskedSchema, type OwnerAsked } from "./owner-asked.ts";
 import {
   answerId,
+  draftLeft,
   draftText,
   forLaterReader,
   messageOutcome,
@@ -108,7 +109,7 @@ import {
   type JobTurns,
   type WorkerResult,
 } from "./worker-results.ts";
-import { noteGone, noteMade } from "./requests.ts";
+import { noteChanged, noteGone, noteMade } from "./requests.ts";
 import type { UseOutcome, WorkerPlace } from "./worker-uses.ts";
 import type { JobWorkers } from "./job-alerts.ts";
 import {
@@ -1204,15 +1205,19 @@ export class BrainSubagentCoordinator {
     };
   }
 
-  /** The same for a draft that a plugin of a worker saved for a request, sent or cancelled. */
+  /**
+   * The same for a draft that a plugin of a worker saved for a request, sent or cancelled, or found
+   * changed in its app.
+   */
   #noteDraft(live: () => LiveSubagent | undefined) {
     return () => {
       const { agentId, voiceSessionId, taskId } = live() ?? {};
-      return (draft: NotedDraft, state: "saved" | "gone") => {
+      return (draft: NotedDraft, state: "saved" | "changed" | "gone") => {
         const { database } = this.#options.store;
         const made = { kind: "draft", ...draft } as const;
         try {
           if (state === "gone") noteGone(database, made);
+          else if (state === "changed") noteChanged(database, made);
           else if (agentId && voiceSessionId)
             noteMade(
               database,
@@ -1540,7 +1545,7 @@ export class BrainSubagentCoordinator {
           // What came of a card since is not in what the job was told of that turn.
           const hasNews = turn && messages.some(({ settledAt }) => settledAt > (toldAt ?? ""));
           const text = [
-            ...(result.drafts ?? []).map(draftText),
+            ...(result.drafts ?? []).map((draft) => draftLeft(draft, locale)),
             result.decision ?? (result.outcome === "unfiled" ? summary : undefined),
             stillToDo(result, locale),
             result.uncertain,

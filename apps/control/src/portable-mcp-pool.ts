@@ -22,6 +22,7 @@ import {
   describeSendReviews,
   cancelledDraft,
   cancelSavedDraft,
+  draftInApp,
   draftSubject,
   hintsWithoutSending,
   MessageReviewError,
@@ -588,15 +589,33 @@ export type PluginDraft = { key: string; id: string };
 export type DraftWithdrawal = { server: string; tool: string; arguments: Record<string, unknown> };
 /** A draft as its connector has just saved it. */
 export type SavedDraft = PluginDraft & { withdrawal?: DraftWithdrawal };
-/** One that no call from here has ended. `mayBeGone`: a call to send or cancel it had no clear answer. */
-export type StandingDraft = SavedDraft & { mayBeGone?: true };
+/**
+ * One that no call from here has ended, with what it says, as a card would show it, once that was
+ * read. `mayBeGone`: a call to send or cancel it had no clear answer.
+ */
+export type StandingDraft = SavedDraft & { message?: OutgoingMessage; mayBeGone?: true };
+/**
+ * What came of a draft. "requested": a call that sends or cancels it took it up. "ended": this call
+ * saved it, and another one had ended it before the answer came. "changed": the app has another
+ * version than was known here. "doubted": the app is still sending it or no longer shows it, so
+ * nobody knows if it stands.
+ */
+export type DraftState = "saved" | "read" | "requested" | "changed" | "doubted" | "gone" | "ended";
 /**
  * What calls from here did to one draft. The numbers say in which order things happened. An answer
  * can come long after its call went out, so a save says nothing of what was done to the draft since.
  */
 type DraftRecord = {
-  /** The newest save, with the fields that the connector returned and when its call went out. */
-  saved?: { draft: SavedDraft; fields: Record<string, unknown>; began: number };
+  /**
+   * The newest save, with the fields that the connector returned, when its call went out, and what
+   * the draft says, once that was read.
+   */
+  saved?: {
+    draft: SavedDraft;
+    fields: Record<string, unknown>;
+    began: number;
+    message?: OutgoingMessage;
+  };
   /** When it was last sent or cancelled for certain, and when that was last unclear. */
   goneAt: number;
   doubtedAt: number;
@@ -747,7 +766,12 @@ export class PortableMcpPool {
   standingDraft(key: string): Readonly<StandingDraft> | undefined {
     const { saved, goneAt, doubtedAt } = this.#draftRecord(key);
     if (!saved || goneAt > saved.began) return;
-    return { ...saved.draft, ...(doubtedAt > saved.began && { mayBeGone: true }) };
+    const { draft, message, began } = saved;
+    return {
+      ...draft,
+      ...(message && { message }),
+      ...(doubtedAt > began && { mayBeGone: true }),
+    };
   }
 
   #draftRecord(key: string): DraftRecord {
@@ -1343,12 +1367,10 @@ export class PortableMcpPool {
       includeFile?: boolean;
       includeResources?: boolean;
       /**
-       * A connector identified a pending draft, or its send/cancel tool took it up or ended it.
-       * "ended": this call saved it, and another one had ended it before the answer came.
+       * A connector identified a pending draft, or something became of one. `isToldOf`: a call from
+       * here had saved it and none had ended it, so a job may be telling of it.
        */
-      onDraft?: (draft: StandingDraft, state: "saved" | "requested" | "gone" | "ended") => void;
-      /** What it says, as a card would show it. Follows "saved" if it could be read. */
-      onDraftRead?: (draft: SavedDraft, message: OutgoingMessage) => void;
+      onDraft?: (draft: StandingDraft, state: DraftState, isToldOf: boolean) => void;
       /**
        * A call that can save a draft goes out. What it returns is called once it is known what came of
        * the call, also when nobody waits for that any more.
@@ -1372,6 +1394,7 @@ export class PortableMcpPool {
     tool: Tool,
     args: Record<string, unknown>,
     limits: CallLimits,
+    onShown: (shown: ReturnType<typeof draftInApp>, digest: string) => void,
   ): Promise<
     (ReturnType<typeof outgoingMessage> & { subject: unknown[] | undefined }) | undefined
   > {
@@ -1381,7 +1404,15 @@ export class PortableMcpPool {
       throw new MessageReviewError(
         `It sends without a saved draft, so the owner cannot be shown the exact message first. Use "${review.instead}" with a saved draft instead.`,
       );
-    const shown = await this.#readReview(id, conn, review, args, limits, REVIEW_WITH_FILES);
+    const shown = await this.#readReview(
+      id,
+      conn,
+      review,
+      args,
+      limits,
+      REVIEW_WITH_FILES,
+      (meta) => onShown(draftInApp(meta), review.digest),
+    );
     if (!canSendMessage(shown["_meta"]))
       throw new MessageReviewError(
         `The plugin has no message to show the owner: ${extractToolText(shown as { content?: unknown[] })}`,
@@ -1414,6 +1445,7 @@ export class PortableMcpPool {
     args: Record<string, unknown>,
     limits: CallLimits,
     meta?: Record<string, unknown>,
+    onAnswer?: (meta: Record<string, unknown> | undefined) => void,
   ) {
     if (!onlyReads(conn.rawTools.get(review.tool)?.annotations))
       throw new MessageReviewError("The plugin has no way to show this to the owner.");
@@ -1436,6 +1468,7 @@ export class PortableMcpPool {
         `It could not be read to show the owner: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
+    onAnswer?.(shown["_meta"]);
     if (shown.isError)
       throw new MessageReviewError(
         `It could not be read to show the owner: ${extractToolText(shown as { content?: unknown[] })}`,
@@ -1518,15 +1551,37 @@ export class PortableMcpPool {
     // can need approval too, but the draft stays saved until the cancellation goes out.
     const noteDraft = (state: "requested" | "gone") => {
       if (!ownDraft) return;
+      const isToldOf = this.standingDraft(ownDraft.key) !== undefined;
       if (state === "gone")
         this.#drafts.set(ownDraft.key, { goneAt: ++this.#draftSteps, doubtedAt: 0 });
-      options.onDraft?.(ownDraft, state);
+      options.onDraft?.(ownDraft, state, isToldOf);
     };
     /** Until it is clear what came of a call that sends or cancels a draft, nobody knows if it stands. */
     const doubtDraft = () => {
       if (!ownDraft) return;
       const doubtedAt = ++this.#draftSteps;
       this.#drafts.set(ownDraft.key, { ...this.#draftRecord(ownDraft.key), doubtedAt });
+    };
+    /** What the app has of it as it is about to be sent. `named` is the field with the digest. */
+    const noteShown = (shown: ReturnType<typeof draftInApp>, named: string) => {
+      if (!ownDraft) return;
+      if (shown?.is === "sent") return noteDraft("gone");
+      const isToldOf = this.standingDraft(ownDraft.key) !== undefined;
+      if (shown?.is !== "saved") {
+        doubtDraft();
+        return options.onDraft?.(ownDraft, "doubted", isToldOf);
+      }
+      const { digest, message } = shown;
+      const { saved, ...record } = this.#draftRecord(ownDraft.key);
+      const isKnown = (saved?.fields ?? args.sent)[named] === digest;
+      if (isKnown && !message?.mayAlreadyBeSent) return;
+      if (saved) {
+        const { draft, began } = saved;
+        const fields = { ...saved.fields, [named]: digest };
+        const now = { draft, fields, began, ...(message && { message }) };
+        this.#drafts.set(ownDraft.key, { ...record, saved: now });
+      }
+      options.onDraft?.({ ...ownDraft, ...(message && { message }) }, "changed", isToldOf);
     };
     const otherHints = hintsWithoutSending(rawTool["_meta"], args.sent);
     const tool = otherHints
@@ -1562,7 +1617,7 @@ export class PortableMcpPool {
       if (options.isStopped?.()) throw new MessageReviewError(new JobStoppedError().message);
       const reviewed = otherHints
         ? undefined
-        : await this.#outgoingMessage(id, over, rawTool, args.sent, options);
+        : await this.#outgoingMessage(id, over, rawTool, args.sent, options, noteShown);
       if (reviewed) return { reviewed };
       const action = actionReviewOf(rawTool["_meta"]);
       if (!action) return {};
@@ -1804,20 +1859,20 @@ export class PortableMcpPool {
       const known = this.#draftRecord(key);
       const own = { draft: { ...saved, ...(withdrawal && { withdrawal }) }, fields, began };
       const newest = known.saved && known.saved.began > began ? known.saved : own;
-      if (known.goneAt > newest.began) return options.onDraft(saved, "ended");
+      if (known.goneAt > newest.began) return options.onDraft(saved, "ended", false);
       this.#drafts.set(key, { ...known, saved: newest });
-      options.onDraft(this.standingDraft(key)!, "saved");
-      if (!options.onDraftRead) return;
+      options.onDraft(this.standingDraft(key)!, "saved", true);
 
       // It is saved all the same if it cannot be read, and stays there if the job is stopped.
       const read = await this.#savedMessage(id, conn, send, newest.fields, {}).catch(
         () => undefined,
       );
-      const now = this.#draftRecord(key).saved;
+      const now = this.#draftRecord(key);
       // A newer save is read by its own call.
-      if (!read || (now && now !== newest)) return;
-      options.onDraftRead(newest.draft, read);
-      if (!now) options.onDraft(saved, "gone");
+      if (!read || (now.saved && now.saved !== newest)) return;
+      if (now.saved) this.#drafts.set(key, { ...now, saved: { ...newest, message: read } });
+      options.onDraft({ ...newest.draft, message: read }, "read", true);
+      if (!now.saved) options.onDraft(saved, "gone", true);
     };
     cameTo = "unknown";
     const owner = isAsked ? "The owner asked for this message" : "The owner approved this message";
