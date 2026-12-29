@@ -1736,7 +1736,6 @@ function factsOf(result: WorkerResult): string {
     sources: _,
     plugins: _p,
     number: _n,
-    attempt: _t,
     // The answer to the request brings what came of it. Only one that was left out is news.
     interim: _i,
     about: _a,

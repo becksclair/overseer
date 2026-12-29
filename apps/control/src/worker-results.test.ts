@@ -986,6 +986,19 @@ describe("the workers of one job", () => {
   );
 
   test.each(cameToNothing)(
+    "are news to a call each time that they %s, also in the same way",
+    async (_, end) => {
+      const { ends, next } = reused();
+      await ends("suitcase", end);
+      next()!.accepted();
+      expect(next()).toBeUndefined();
+      await ends("balcony", end);
+      next()!.accepted();
+      expect(next()).toBeUndefined();
+    },
+  );
+
+  test.each(cameToNothing)(
     "are known to have been heard when they %s, whatever they filed before and after",
     async (_, end) => {
       const { does, ends, job, heard } = reused();
@@ -999,6 +1012,28 @@ describe("the workers of one job", () => {
       expect(job("trains")[0]!.said).toBe("no");
     },
   );
+
+  test("have done the rest of their job if a change to it brought that", async () => {
+    const { does, job } = reused();
+    await does("suitcase", "The list is closed", { ...answered, undone: "Read the list" });
+    await does("balcony", "The charger is missing");
+    const wentOn = (tasks: string[]) => job("suitcase", tasks).map((one) => one.wentOn);
+    expect(wentOn(["suitcase"])).toEqual([false]);
+    expect(wentOn(["suitcase", "balcony"])).toEqual([true, false]);
+    // What they do for another job after that changes nothing.
+    await does("trains", "The 9:40", { ...answered, undone: "Book it" });
+    expect(wentOn(["suitcase", "balcony"])).toEqual([true, false]);
+  });
+
+  test("leave what they did last to be told when the thread is given what they did before", async () => {
+    const { ends, job, store } = reused();
+    await ends("suitcase", new Error("The list is closed"));
+    await ends("balcony", new Error("The calendar is down"));
+    store.tell(job("suitcase")[0]!.report!);
+    expect(job("balcony")[0]!.toldAt).toBeUndefined();
+    store.tell(job("balcony")[0]!.report!);
+    expect(job("balcony")[0]!.toldAt).toBeDefined();
+  });
 
   test("tell the thread nothing about the rest of what they did when it is given only one of them", async () => {
     const { does, ends, job, store, next, worker } = reused();
