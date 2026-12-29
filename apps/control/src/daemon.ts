@@ -1589,6 +1589,9 @@ async function startDaemon(
       modelPaths: [
         process.env.OVERSEER_IDENTITY_FACE_EMBEDDER_PATH ??
           process.env.OVERSEER_AFFECT_FACE_EMBEDDER_PATH,
+        // Beside the app that starts this service, where it looks first itself.
+        process.env.OVERSEER_APP_MODELS &&
+          join(process.env.OVERSEER_APP_MODELS, "face_recognition_sface_2021dec.onnx"),
         join(homedir(), ".overseer", "models", "face_recognition_sface_2021dec.onnx"),
       ].filter((path): path is string => Boolean(path)),
     },

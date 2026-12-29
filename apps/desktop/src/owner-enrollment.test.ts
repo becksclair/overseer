@@ -580,9 +580,10 @@ describe("createOwnerFaceController", () => {
   });
 
   test.each([
-    ["nobody knows of a copy, which stays shown", undefined, true],
-    ["there was no copy", false, false],
-  ])("removing the profile out of reach of the service when %s", async (_when, known, shown) => {
+    ["nobody knows of a copy", undefined],
+    // Another computer can have shared one since.
+    ["there was no copy before", false],
+  ])("removing the profile out of reach of the service when %s", async (_when, known) => {
     const h = createHarness({
       ownerProfileShared: async () => known,
       clearOwnerProfile: async () => ({ ok: true, copyRemains: true }),
@@ -591,7 +592,63 @@ describe("createOwnerFaceController", () => {
     await h.controller.load();
     expect(h.controller.statusView().shared).toBeFalse();
     expect(await h.controller.removeProfile()).toBeTrue();
-    expect(h.controller.statusView()).toMatchObject({ shared: shown, noteIsError: shown });
+    expect(h.controller.statusView()).toMatchObject({
+      shared: true,
+      noteIsError: true,
+      note: expect.stringContaining("Could not reach Overseer to delete a copy"),
+    });
+  });
+
+  test("sharing that got no answer is shown as possible until the service says", async () => {
+    let known: boolean | undefined = false;
+    const h = createHarness({
+      ownerProfileShared: async () => known,
+      shareOwnerProfile: async () => {
+        known = undefined;
+        return { ok: false };
+      },
+    });
+    h.setStoredProfile(enrolled);
+    await h.controller.load();
+    expect(await h.controller.setSharing(true)).toBeFalse();
+    const maybe = { shared: true, noteIsError: true } as const;
+    expect(h.controller.statusView()).toMatchObject({
+      ...maybe,
+      note: expect.stringContaining("may be shared now"),
+    });
+    await h.controller.load();
+    expect(h.controller.statusView()).toMatchObject({
+      ...maybe,
+      note: expect.stringContaining("Could not reach Overseer to see"),
+    });
+    known = false;
+    await h.controller.load();
+    expect(h.controller.statusView()).toMatchObject({ shared: false, noteIsError: false });
+  });
+
+  test("settings that are opened while a new enrollment is saved do not bring back the old one", async () => {
+    const before = Promise.withResolvers<boolean>();
+    const saved = Promise.withResolvers<{ ok: boolean }>();
+    const saving = Promise.withResolvers<void>();
+    let asked = 0;
+    const h = createHarness({
+      ownerProfileShared: async () => (asked++ ? before.promise : true),
+      saveOwnerProfile: () => {
+        saving.resolve();
+        return saved.promise;
+      },
+    });
+    h.setStoredProfile(enrolled);
+    await h.controller.load();
+    const enrolling = h.controller.startEnrollment();
+    await saving.promise;
+    const reloading = h.controller.load();
+    await until(() => asked === 2);
+    saved.resolve({ ok: true });
+    expect(await enrolling).toBeTrue();
+    before.resolve(true);
+    await reloading;
+    expect(h.controller.statusView().shared).toBeFalse();
   });
 
   test("settings that are opened during a change do not bring back what was before", async () => {

@@ -318,9 +318,9 @@ export function createOwnerFaceController(
   };
 
   const reportProfileChange = (message: string, result: ProfileWriteResult) => {
-    // The copy of an earlier enrollment stays shown until it is really gone, also where the service
-    // never said whether there is one.
-    shared = result.copyRemains === true && shared !== false;
+    // The copy of an earlier enrollment stays shown until it is really gone, whatever the service
+    // said before: another computer can have shared one since.
+    shared = result.copyRemains === true;
     statusNoteIsError = shared;
     statusNote = statusNoteIsError
       ? `${message} Could not reach Overseer to delete a copy that was shared. Once it is connected, reopen settings and turn sharing off.`
@@ -391,8 +391,13 @@ export function createOwnerFaceController(
         emitStatus();
         // The service can take long to answer, or be out of reach.
         const isShared = await ports.ownerProfileShared().catch(() => undefined);
-        if (epoch !== profileEpoch || isShared === undefined) return profile;
-        shared = isShared;
+        if (epoch !== profileEpoch) return profile;
+        if (isShared === undefined) {
+          statusNote = "Could not reach Overseer to see whether a face profile is shared.";
+          statusNoteIsError = true;
+        }
+        // One that was shared stays shown. That there was none may no longer be true.
+        shared = isShared ?? (shared || undefined);
         emitStatus();
         return profile;
       } catch {
@@ -438,7 +443,11 @@ export function createOwnerFaceController(
           ? "Could not share this profile. Check that Overseer is connected and try again."
           : "Could not turn sharing off. Check that Overseer is connected and try again.";
         // It can have done it all the same and only failed to say so.
-        shared = (await ports.ownerProfileShared().catch(() => undefined)) ?? shared;
+        const isShared = await ports.ownerProfileShared().catch(() => undefined);
+        if (enabled && isShared === undefined)
+          statusNote =
+            "Overseer did not answer, so this profile may be shared now. Once it is connected, reopen settings to see.";
+        shared = isShared ?? true;
         statusNoteIsError = true;
         return false;
       } finally {
@@ -706,7 +715,7 @@ export function createOwnerFaceController(
           open: true,
           phase: "saving",
           statusText: "Saving face profile…",
-          guidanceText: "Storing your face vector locally on this Mac.",
+          guidanceText: "Storing your face vector locally on this computer.",
           sampleCount: minSamples,
           requiredSamples: minSamples,
           faceState: "single",
@@ -719,6 +728,8 @@ export function createOwnerFaceController(
 
         profileEpoch += 1;
         const saved = await ports.saveOwnerProfile(embedding);
+        // What was read while this went on is out of date.
+        profileEpoch += 1;
         if (!saved.ok) {
           if (activeRun?.token === token) {
             showErrorDialog("Could not save face profile locally. Please try again.");

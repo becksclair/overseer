@@ -242,10 +242,15 @@ function changeEnrollment<T extends object>(change: () => Promise<T>) {
   );
 }
 /** The copy for the owner's phones is on the computer that the service runs on. */
-const sharedFace = (options?: ControlHttpInit) =>
-  controlHttpRequest("/v1/camera/owner-profile", options);
+async function sharedFace(options?: ControlHttpInit) {
+  const answer = await controlHttpRequest("/v1/camera/owner-profile", options);
+  // A page of something in between is no answer of the service.
+  return (answer.available ? answer.body : undefined) as
+    | { ok?: true; shared?: boolean }
+    | undefined;
+}
 const unshareFace = async () => ({
-  copyRemains: !(await sharedFace({ method: "DELETE" })).available,
+  copyRemains: (await sharedFace({ method: "DELETE" }))?.ok !== true,
 });
 // Chosen in settings and applied by relaunching. A source launch's OVERSEER_CONTROL_URL wins;
 // the packaged app ignores that variable, as it always has.
@@ -1498,8 +1503,8 @@ function createWindow() {
   });
   window.webContents.ipc.handle("camera-owner-profile-shared", async (event) => {
     if (!fromDesktopPage(event)) return;
-    const answer = await sharedFace();
-    if (answer.available) return (answer.body as { shared?: unknown } | undefined)?.shared === true;
+    const shared = (await sharedFace())?.shared;
+    return typeof shared === "boolean" ? shared : undefined;
   });
   window.webContents.ipc.handle("camera-owner-profile-share", (event, enrolledAt) => {
     if (!fromDesktopPage(event)) return { ok: false };
@@ -1511,7 +1516,7 @@ function createWindow() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(profile),
       });
-      if (!answer.available) throw new Error("The service did not take it");
+      if (answer?.ok !== true) throw new Error("The service did not take it");
       return {};
     });
   });
@@ -3047,7 +3052,10 @@ if (!primaryInstance) {
         daemon = startOwnedDaemon({
           executable: ownedDaemonExecutable,
           directory: daemonDirectory,
-          environment,
+          environment: {
+            ...environment,
+            OVERSEER_APP_MODELS: path.join(app.getPath("userData"), "models"),
+          },
           onUnexpectedExit: daemonFailed,
         });
         daemonEnvironment = undefined;
