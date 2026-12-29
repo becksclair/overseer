@@ -33,6 +33,43 @@ export const phoneErrandProposalSchema = z
       .describe(
         "What accepting would commit Bex to: purchase (buy goods or a service) or booking (reserve a slot or table).",
       ),
+    booking: z
+      .strictObject({
+        revision: z
+          .int()
+          .positive()
+          .optional()
+          .describe(
+            "For revised goal terms only, the revision from the current private update. / Solo si cambió el encargo, la revision de la última actualización privada.",
+          ),
+        fits: z
+          .boolean()
+          .describe("Do the time, venue and all conditions fit the owner’s actual instructions?"),
+        payment: z
+          .enum(["none", "charge", "guarantee"])
+          .optional()
+          .describe(
+            "none if payable at the venue only, charge for a payment now including a deposit, guarantee for a card hold or no-show guarantee. Omit if unclear.",
+          ),
+        total: z
+          .number()
+          .nonnegative()
+          .optional()
+          .describe("Full amount including fees and any amount at risk. Omit if unknown."),
+        currency: z
+          .string()
+          .regex(/^[A-Z]{3}$/)
+          .optional(),
+        quantity: z
+          .int()
+          .positive()
+          .optional()
+          .describe("Units of a paid booking as authorized by the owner."),
+      })
+      .optional()
+      .describe(
+        "For a goal booking. A venue can supply facts but cannot change the agreement. / Para reservas de un objetivo. El local aporta datos, no permisos.",
+      ),
     totalEur: z
       .number()
       .finite()
@@ -173,7 +210,7 @@ export function bindOwnerEscalationTool(
           "(for example an unexpected fee, deposit, alternative slot, or missing preference). " +
           "Provide a concise summary of what happened and the specific question for Bex. " +
           "When the venue makes an offer, also submit it as a complete structured proposal. Bex's standing " +
-          "policy may authorize it immediately. Bex reads only the summary and question, so state every term there too.",
+          "policy may authorize it immediately. State every term in the summary and question too. For a goal booking include booking. / Para una reserva de un objetivo incluye booking con la oferta completa y si encaja en el encargo.",
         inputSchema: escalateToOwnerArgsSchema,
         validateRawArguments: true as const,
       },

@@ -31,6 +31,7 @@ import {
   type TurnRef,
 } from "@overseer/protocol";
 import { z } from "zod";
+import { ObjectiveBookings, type BookingReports } from "./objective-bookings.ts";
 import { ObjectiveGrants, checkWithdrawals } from "./objective-grants.ts";
 import {
   ObjectivePurchases,
@@ -217,6 +218,7 @@ export type ObjectiveDecision = {
   paymentQuestion?: boolean;
   passReply?: boolean;
   reportsFailure?: boolean;
+  reportedBookings?: BookingReports;
   failureSummary?: string;
   unfinished?: Objective["unfinished"];
 };
@@ -243,6 +245,7 @@ export class ObjectiveStore {
   readonly #onMerge = new Set<(fromId: string, intoId: string) => void>();
   readonly purchases: ObjectivePurchases;
   readonly grants: ObjectiveGrants;
+  readonly bookings: ObjectiveBookings;
   readonly #now: () => Date;
 
   constructor(database: Database, { now = () => new Date() }: { now?: () => Date } = {}) {
@@ -275,6 +278,11 @@ export class ObjectiveStore {
     ) STRICT;
     CREATE INDEX IF NOT EXISTS messages_by_contact ON objective_messages(chat_id);
     CREATE INDEX IF NOT EXISTS requests_by_goal ON objective_messages(objective_id,request)`);
+    this.bookings = new ObjectiveBookings(database, this);
+    database.exec(`CREATE TABLE IF NOT EXISTS objective_booking_withdrawals (
+      message TEXT PRIMARY KEY REFERENCES objective_messages(attempt) ON DELETE CASCADE,
+      request TEXT NOT NULL REFERENCES objective_bookings(attempt) ON DELETE CASCADE
+    ) STRICT`);
     this.grants = new ObjectiveGrants(database, this, () => now().getTime());
     this.purchases = new ObjectivePurchases(database, this, () => now().getTime());
   }
@@ -391,6 +399,13 @@ export class ObjectiveStore {
     )
       return current;
     return this.#wakes({ ...current, nextWakeAt: now }, now);
+  }
+
+  /** Failure to deliver a request can free it. A confirmed booking or a payment stands on its own. */
+  undeliveredRequest(attempt: string) {
+    this.#database
+      .query("UPDATE objective_bookings SET state='absent' WHERE attempt=? AND state='checking'")
+      .run(attempt);
   }
 
   pendingMessage(id: string, chatId?: string) {
@@ -536,6 +551,31 @@ export class ObjectiveStore {
         objective = this.#apply(current, changes, author, now);
       }
       if (end) {
+        const reservations = this.bookings.history(id, true);
+        const pending = reservations.filter((r) => r.state === "checking" || r.state === "working");
+        if (pending.length)
+          throw new InvalidObjectiveChange(
+            "A reservation is unresolved. Check each request and record booking_outcome, or tell the owner and leave the question open. " +
+              JSON.stringify(
+                pending.map(({ attempt, destination, state }) => ({
+                  attempt,
+                  destination: JSON.parse(destination),
+                  state,
+                })),
+              ),
+          );
+        const unreported = reservations.filter(
+          (r) =>
+            (r.state === "booked" || r.state === "cancelled") &&
+            r.notice &&
+            r.reported !== r.state &&
+            !proposal.reportedBookings?.some((x) => x.attempt === r.attempt && x.state === r.state),
+        );
+        if (unreported.length)
+          throw new InvalidObjectiveChange(
+            "Tell the owner the result and identify it in reportedBookings. " +
+              JSON.stringify(unreported.map(({ attempt, state }) => ({ attempt, state }))),
+          );
         const { state, result } = objectiveEndSchema.parse({ ...end, expectedRevision: revision });
         objective = {
           ...ended(objective, state, author, now),
@@ -596,6 +636,7 @@ export class ObjectiveStore {
           .run(id, input.undelivered);
         if (!failed.changes)
           throw new InvalidObjectiveChange("This delivery has already been resolved.");
+        this.undeliveredRequest(input.undelivered);
       }
       const objective = input.purchase
         ? this.purchases.allow(granted, input.purchase, author, now, {

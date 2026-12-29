@@ -4,6 +4,9 @@ import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
 import type { ObjectiveGrants } from "./objective-grants.ts";
 import { goalCalendar, removeAppointment } from "./objective-calendar.ts";
 import type { Browse } from "./objective-browse.ts";
+import { BOOKING_RESULT, type ObjectiveBookings } from "./objective-bookings.ts";
+import { GOAL_CALL } from "./phone-errand-goal.ts";
+import type { OutboundErrandOrchestrator } from "./outbound-errand.ts";
 import { objectiveBrowser, OBJECTIVE_BROWSER_TOOLS } from "./objective-browser.ts";
 import type { ObjectivePurchases } from "./objective-purchase-store.ts";
 import { z } from "zod";
@@ -50,6 +53,8 @@ function places(search: PlaceSearch): OperatorToolBinding {
 // A portable reader may share a name with a built-in lookup or one of the run's own tools.
 const reserved = new Set<string>([
   ...PUBLIC_WEB_TOOL_NAMES,
+  BOOKING_RESULT,
+  GOAL_CALL,
   ...OBJECTIVE_BROWSER_TOOLS,
   ...OBJECTIVE_MESSAGE_TOOLS,
   paCalendarCreateEventToolName,
@@ -66,6 +71,8 @@ export function objectiveLookups(options: {
   web: (addresses: WebAddresses, maxLookups: number) => OperatorToolBinding;
   search?: PlaceSearch;
   browse?: Browse | undefined;
+  bookings?: ObjectiveBookings;
+  phone?: () => OutboundErrandOrchestrator | undefined;
   purchases?: ObjectivePurchases | undefined;
   messages?: ObjectiveMessages | undefined;
   grants?: ObjectiveGrants;
@@ -94,6 +101,11 @@ export function objectiveLookups(options: {
         binding: places(options.search),
         effectOf: (name) => (name === "find_nearby_place" ? "read" : undefined),
       });
+    if ("limits" in objective && options.bookings) {
+      offers.push(options.bookings.offer(objective));
+      const call = options.phone?.()?.goalOffer(objective, signal);
+      if (call) offers.push(call);
+    }
     if ("limits" in objective && options.browse && options.purchases)
       offers.push(
         objectiveBrowser(options.browse, options.purchases, objective, undefined, onSeen),

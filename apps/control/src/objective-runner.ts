@@ -25,6 +25,7 @@ import { PUBLIC_WEB_FETCH_TOOL_NAME, publicPageFingerprint } from "./public-web-
 import type { Browse } from "./objective-browse.ts";
 import type { ObjectiveMessages } from "./objective-messages.ts";
 import type { ObjectivePurchases } from "./objective-purchase-store.ts";
+import { bookingReports } from "./objective-bookings.ts";
 import { note } from "./diagnostic-note.ts";
 
 // A wake gets a bounded slice of work even when a provider stalls or calls tools in parallel.
@@ -48,6 +49,7 @@ const finishSchema = z.strictObject({
   message: words
     .optional()
     .describe("Only when there is news or something to discuss. Sent as you wrote it."),
+  reportedBookings: bookingReports,
   passReply: z
     .boolean()
     .optional()
@@ -151,6 +153,7 @@ function answer(
     message,
     paymentQuestion: input.paymentQuestion,
     passReply: input.passReply,
+    reportedBookings: input.reportedBookings,
     reportsFailure: input.reportsFailure,
     failureSummary: outcome === "failed" ? observation : undefined,
   };
@@ -546,6 +549,7 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
                 message: input.message,
                 next: input.next,
                 paymentQuestion: input.paymentQuestion,
+                reportedBookings: input.reportedBookings,
                 findings: input.findings,
                 end: input.end,
               },
