@@ -2,25 +2,27 @@
 
 The plan for [ADR 0007](../adr/0007-one-kate-on-calls.md) in its order of work. File and line references were checked against `main` at `2856ae6d5` (v18.3.0 and three commits). The ADR decides what is built. Where this plan and the ADR differ, the ADR holds.
 
-**The new path stays behind its flag, off for the owner's calls, until every gate of step 2 has passed.** Merging behind the flag needs none of them.
+**The call part is shelved since 2026-12-29: steps 2 to 4, and 5 and 6 that rest on them.** Nobody builds, probes or tests it. In 16 pairs of whole calls the prototype passed 7 against 8 on today's path, and an answer came about 10 s later ([results](../spikes/one-reader-2026-12-29.md#whole-calls-live)).
+
+**What would reopen it:** requests are still missed on real calls after the present fixes, or there is a way to be as fast as today.
+
+**What goes on:**
+
+- **Step 1,** the list, by itself. What is dropped from it stands in the [ADR](../adr/0007-one-kate-on-calls.md#what-is-shelved-and-what-stays) and is marked below.
+- **Kate as the part that thinks on the owner's own calls,** as a small change of its own on today's path (ADR §6). It needs nothing of step 2.
+
+**2a was merged before this decision** (PR 943). It writes to the log only, and nothing reads it.
 
 ## What can start now
 
-| Part                                              | Needs the live pairs? | Needs before it                  |
-| ------------------------------------------------- | --------------------- | -------------------------------- |
-| 1a. The tables, and code that writes them         | No                    | Nothing                          |
-| 1b. Comparison with today's open work             | No                    | 1a                               |
-| 1c. `change` and `stop` in the chat               | No                    | 1a                               |
-| 1d. The app shows the list                        | No                    | 1a, compared in 1b               |
-| 2a. The apps report that the owner speaks         | No                    | Nothing                          |
-| 2b to 2h. The new call path, merged with flag off | No                    | 1a, and 2a for its own live test |
-| Turning the flag on                               | **Yes**               | Every gate of step 2             |
-| 3. One helper per request                         | No, behind the flag   | 2e                               |
-| 4 to 6                                            | **Yes**               | The flag on for good             |
-
-**All of step 1 is independent of the pairs.** Two threads can begin at once: 1a and 2a share no file except `service.ts`. From 2b on only one thread at a time should work in `packages/provider-openai/src/index.ts` and `apps/control/src/runtime.ts`.
-
-The live pairs can still change four things in step 2, so these stay in one place each: the wording of the reading prompt, the line "they are not listening right now", the waits (1.5 s and 3 s), and whether a row stays open until she has begun another turn.
+| Part                                                  | State                    |
+| ----------------------------------------------------- | ------------------------ |
+| 1a. The tables, and code that writes them             | On main, watches to come |
+| 1b. Comparison with today's open work                 | On main                  |
+| 1c. `change` and `stop` in the chat                   | Being built              |
+| 1d. The app shows the list                            | After 1c                 |
+| Kate as the part that thinks on the owner's own calls | Being built, by itself   |
+| 2 to 6                                                | Shelved                  |
 
 ## Step 0. Goodbye without the push
 
@@ -34,7 +36,8 @@ Ships separately and is not part of this plan.
 
 - **New:** `apps/control/src/requests.ts` with `migrateRequests`, `RequestStore`, `requestState` and `purgeRequests`.
 - **Changed:** `ledger-schema.ts` (98 to 99) and `ledger.ts`: the migration, and one call each in `appendTaskEvent`, `claimTaskDispatch`, cancelling and settling after a restart. One call where work begins or ends in `brain-subagent-store.ts`, `objective-store.ts`, `reminders.ts` with `reminder-changes.ts`, `owner-cards.ts` with `approved-cards.ts`, and `phone-errand-store.ts`.
-- **Two tables:** `requests` (the fields of ADR §1) and `request_events`, which is only ever added to. A request points to its work by kind and ID. **Its state is derived from that work each time and never stored.**
+- **Watches are entries too.** An entry begins where a watch is saved (`T3WatchStore.save` in `t3-watch-store.ts`) or a rule for messages is made (`watch-rule-store.ts`), and it is done when the watch ends, not when its first news was told. Each question, approval and end that `t3-thread-watcher.ts` reports is a result of that entry, with the ID of its event. `T3WatchNews` (`t3-watch-news.ts`, PR 953) stays the judge of whether it was heard, and the entry shows what it found. **Tests:** a thread that asks twice and then ends is one entry with three results; news given on a call and not heard stays untold after it; a watch that is called off keeps its results and is no longer open; the same after a restart.
+- **Two tables:** `requests` (the fields of ADR §1, without those that the ADR names as dropped) and `request_events`, which is only ever added to. A request points to its work by kind and ID. **Its state is derived from that work each time and never stored.**
 - **`looked at`** comes from the receipts that `worker-results.ts` keeps for each place a helper used.
 - **`made`** comes from the receipts of tools that leave something behind: a draft and its ID, a reminder, a saved preference. A draft in a messaging app has no table of ours, so the entry is the only place that knows it belongs to this request.
 - **`results` only grows.** A row about something in `made` shows that thing as it stands: the words of the draft as saved, the present time of the reminder, or when it went off. Otherwise it shows the last answer, with the earlier ones below it. **Tests:** a draft that is changed more than once shows its last words, whatever the last answer said; a reminder that has gone off says so and is not shown as called off.
@@ -61,9 +64,9 @@ Ships separately and is not part of this plan.
 
 - **New:** `packages/protocol/src/requests.ts`, the shape in which the apps get the list.
 - **Changed:** `packages/ui/src/chat/call.tsx` (the card of a call), `packages/ui/src/phone-inbox.tsx`, `call-records.ts`, `job-items.ts` and `job-alerts.ts` in `apps/control/src`. Desktop and Android share this interface code, so it is one change.
-- Every result of a call is a row in its card. Until step 2, `call_records` still says whether an answer was told. That decides only whether the row is folded and whether there is an alert. **It never removes the row.**
+- Every result of a call is a row in its card. `call_records` says whether an answer was told. That decides only whether the row is folded and whether there is an alert. **It never removes the row.**
 
-**Tests, the five faults of ADR §5:** a question with no work (a written expectation now, fulfilled in step 2); the same thing fetched twice; advice from work that began in the chat; a dropped request, and a reminder that was changed; a result told only after the goodbye. Interface tests beside `phone-inbox.test.tsx` in light and dark, desktop and phone width.
+**Tests, four of the five faults of ADR §5** (the fifth, a question with no work, was for the reading and is dropped): the same thing fetched twice; advice from work that began in the chat; a dropped request, and a reminder that was changed; a result told only after the goodbye. Interface tests beside `phone-inbox.test.tsx` in light and dark, desktop and phone width.
 
 **Undo:** the apps go back to the present views. The list goes on being written.
 
@@ -71,11 +74,11 @@ Ships separately and is not part of this plan.
 
 **Size:** about 700 lines: 300 for 1a, 120 for 1c, 280 for 1d.
 
-## Step 2. The new call path, behind a flag
+## Step 2. The new call path, behind a flag (shelved)
 
 **What it gives by itself:** nothing until the flag is on. Then Kate herself reads what is said on a call, requests run by their own entries, and a result is told by one rule.
 
-The prototype on the local branch `bex/one-kate-prototype` shows each of these parts working together. **It is lab code and is not merged.** It is there to be read: `one-kate.ts` (about 850 lines), `kate-reader.ts` (62) and the few places where it touches `index.ts` and `runtime.ts`, each marked `LAB`.
+A prototype on a local branch shows each of these parts working together. **It is lab code and is not merged.** It is there to be read: `one-kate.ts` (about 850 lines), `kate-reader.ts` (62) and the few places where it touches `index.ts` and `runtime.ts`, each marked `LAB`.
 
 ### 2a. The apps report that the owner speaks
 
@@ -114,7 +117,7 @@ A setting of the daemon, read when a call starts and kept for the whole call. De
 
 **In the conversation that it reads,** code marks where her voice was cut off and which words of the owner lie over hers. Without these marks a reading can neither say `got it` (ADR §4) nor see that an answer she gave by herself is still owed (ADR §2).
 
-**The prompt** gains four things over the one that was replayed, before it is frozen for gate a: `got it`, an answer of her own that was cut off, a question that the owner hands back, and `later` for a result they do not want to hear yet. The written cases for the first come from the twelve in the ADR's Acceptance section. Three of them have ten invented moments on the local branch `bex/cue-faults-with-judge` (group `over` in `scripts/heard-judge-set.ts`). The others are written by a model that has not seen the design.
+**The prompt** gains four things over the one that was replayed, before it is frozen for gate a: `got it`, an answer of her own that was cut off, a question that the owner hands back, and `later` for a result they do not want to hear yet. The written cases for the first come from the twelve in the ADR's Acceptance section. Three of them have ten invented moments on a local branch (group `over` in `scripts/heard-judge-set.ts`). The others are written by a model that has not seen the design.
 
 **Tests:** each request is compared with the one before as it is sent, and nothing above the new part may differ, also after a void reading and a repeated one. Two answers to the same words start nothing twice. A forced slow reading and one that never answers.
 
@@ -125,7 +128,7 @@ A setting of the daemon, read when a call starts and kept for the whole call. De
 
 **Required, each found the hard way in the prototype:**
 
-1. **The list is her only source of news about what was asked.** Four side channels of today still brought it to her beside the list: the source `results` of `ambient-context.ts`, the receipts from `workDoneBrief` (`runtime.ts`), `noteAnswers`, and `recallSpeech`. All four are shut on a call with the flag. **A test** runs a whole call and fails if any text that holds a finding reaches the voice in any other way.
+1. **The list is her only source of news about what was asked.** The news of watches takes that way too, in place of the cue that `noteWatch` and `nudgeOwner` (`runtime.ts`) give a call today. Four side channels of today still brought news to her beside the list: the source `results` of `ambient-context.ts`, the receipts from `workDoneBrief` (`runtime.ts`), `noteAnswers`, and `recallSpeech`. All four are shut on a call with the flag. **A test** runs a whole call and fails if any text that holds a finding reaches the voice in any other way.
 2. **While the owner wants quiet nothing goes in.** That needs one gate in `append()`, because tone, time and memory come from places that know nothing of the list.
 3. **A hand-off stays open** as ADR §2 says, with both conditions.
 4. A sleeping line has no hand-off open, so nothing has to be flushed when it wakes.
@@ -159,17 +162,17 @@ Only a reading, and only for the conversation it was made on. The code that play
 
 The facts of ADR §4 are written to `request_events`: given, whether speech followed, interrupted, words of the owner over it, to nobody. `got it` is an event of its own kind, with the reading and the turn it rests on, so that the app and a later look can tell Kate's reading from a fact. For calls with the flag they take the place of the "told" judges.
 
-**Gates before the flag is on for the owner's calls. All of them:**
+**Gates before the flag is on for the owner's calls. All of them.** The pairs were run and are not passed, so finished product code needs pairs of its own:
 
-| Gate                                                                                       | Where it stands             |
-| ------------------------------------------------------------------------------------------ | --------------------------- |
-| a. **The final prompt, once, on calls that nobody has opened,** in both languages (below)  | Not run. It decides gate a. |
-| b. 16 pairs of live calls, blind listeners, app checked after each                         | Running next                |
-| b. The owner's condition for interruptions, and the share of results told before a goodbye | With the pairs              |
-| The written cases of the ADR's Acceptance section, against the product code                | With 2c to 2h               |
-| The speech report on the owner's phone                                                     | With 2a                     |
-| An independent review of 2c to 2h                                                          | After 2h                    |
-| Then a few real calls of the owner's, with the flag on for those calls                     | Last                        |
+| Gate                                                                                       | Where it stands                             |
+| ------------------------------------------------------------------------------------------ | ------------------------------------------- |
+| a. **The final prompt, once, on calls that nobody has opened,** in both languages (below)  | Not run. It decides gate a.                 |
+| b. 16 pairs of live calls, blind listeners, app checked after each                         | **Run, not passed**                         |
+| b. The owner's condition for interruptions, and the share of results told before a goodbye | **Not met,** 45 of 48 told against 47 of 49 |
+| The written cases of the ADR's Acceptance section, against the product code                | With 2c to 2h                               |
+| The speech report on the owner's phone                                                     | With 2a                                     |
+| An independent review of 2c to 2h                                                          | After 2h                                    |
+| Then a few real calls of the owner's, with the flag on for those calls                     | Last                                        |
 
 **What decides gate a.** Only the run of the final prompt on unopened calls. The two earlier runs were made with earlier prompts and count as evidence, not as a pass: they met the marks for missed requests and for wrong stops, and missed the one for talk taken as work in English (p = 0.07), while Spanish stayed undecided. The way of counting is fixed here, before that run:
 
@@ -185,7 +188,7 @@ The pairs judge the prototype. **The product code repeats eight of them, four in
 
 **Size:** the ADR says 1,300 lines. The prototype has about 1,050 without the store, the handlers or Android, so 1,500 to 1,700 is more likely.
 
-## Step 3. One helper per request
+## Step 3. One helper per request (shelved)
 
 **What it gives by itself:** a second request no longer waits for the first.
 
@@ -194,7 +197,7 @@ The pairs judge the prototype. **The product code repeats eight of them, four in
 - **Gate:** the flag's gates, and the live calls of step 2 for how long news waits in the lane.
 - **Undo:** the same flag. **Size:** about 200 lines.
 
-## Step 4. The present path goes
+## Step 4. The present path goes (shelved)
 
 **Begins** when the flag has been on for good for some days without a lost request. **Ends** within two weeks of that day.
 
@@ -217,11 +220,11 @@ In this order, each part a commit of its own so that a fault can be found by rev
 
 **Undo:** revert the release. There is no flag after this.
 
-## Step 5. Tidy the handlers
+## Step 5. Tidy the handlers (shelved)
 
 About 3,100 lines of `index.ts` move into modules for Mac control, screen and camera, Analysis Mode and the phone line. Moved only, no behavior. **Gate:** the suite, and a diff that shows moves. **Undo:** revert.
 
-## Step 6. Approvals on calls
+## Step 6. Approvals on calls (shelved)
 
 **What it gives by itself:** fewer needless questions.
 
@@ -231,6 +234,6 @@ About 3,100 lines of `index.ts` move into modules for Mac control, screen and ca
 
 ## While this is being built
 
-- **New features for the hand-off between voice and work pause until step 4.** Repairs of real faults on the present path go on, each with a written case that the new path must pass too.
+- Repairs of real faults on the present path go on.
 - Goals and bookings (PRs 916 and 929), the unlocked line (926) and public personas (928) are on `main` and are taken in by 1a. Their owners should know of `requests.ts` before they add a store of their own.
 - Personas and the live prompt are not touched by any step.
