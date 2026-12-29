@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { setImmediate } from "node:timers/promises";
 import type { LateBackground, OperatorLane } from "@overseer/operator-contract";
 import {
   areNamed,
@@ -38,6 +39,7 @@ import {
   HISTORY_EVENT_TYPES,
   isSharedEvent,
   KEEPS_TASK_OUT_OF_RECAPS,
+  MainConversation,
   readableConversation,
   tableExists,
 } from "./main-conversation.ts";
@@ -113,8 +115,6 @@ type Heard = z.infer<typeof heardSchema>;
 type Span = Heard["spans"][number];
 const markSchema = z.object({
   said: z.record(z.string(), heardSchema),
-  /** The times of the first and the last message that the text is about, if it is about any. */
-  times: z.object({ from: z.string(), to: z.string() }).optional(),
   /** The rules removed in Settings that it told of for the first time. */
   removed: z.array(sequenceSchema).optional(),
 });
@@ -190,6 +190,8 @@ type Entry = {
   /** Whether a note names its handle, because nobody recorded what it drew on. */
   isNamed?: true;
   isSpoken: boolean;
+  /** False for what the thread that reads it had itself. */
+  isOfOtherLane?: boolean;
   /** Without those of the owner's own words, which draw on nothing. */
   sources: Sources;
   /** The approvals that the note tells of. */
@@ -212,12 +214,17 @@ const keyOf = (sessionId: string) =>
 
 /**
  * A handle names a stretch of time and nothing else, so it stays good after a restart. One that goes
- * on from a page also names the first event of that page, because many can have the same time.
+ * on from a page also names the first event of that page, because many can have the same time. One
+ * for `all` also opens what the thread that asks had itself and lost to a summary.
  */
-const handleOf = (from: string, to: string, before?: { sessionId: string; sequence: number }) =>
-  `said_${Date.parse(from).toString(36)}_${Date.parse(to).toString(36)}` +
+const handleOf = (
+  from: string,
+  to: string,
+  { before, isAll }: { before?: { sessionId: string; sequence: number }; isAll?: boolean } = {},
+) =>
+  `said_${isAll ? "all_" : ""}${Date.parse(from).toString(36)}_${Date.parse(to).toString(36)}` +
   (before ? `_${before.sequence.toString(36)}_${keyOf(before.sessionId)}` : "");
-const HANDLE = /^said_([0-9a-z]{1,12})_([0-9a-z]{1,12})(?:_([0-9a-z]{1,12})_([\w-]{16}))?$/;
+const HANDLE = /^said_(all_)?([0-9a-z]{1,12})_([0-9a-z]{1,12})(?:_([0-9a-z]{1,12})_([\w-]{16}))?$/;
 export const isSaidHandle = (pointerId: string) => HANDLE.test(pointerId);
 
 const DEVICES: Readonly<Record<string, string>> = {
@@ -671,10 +678,15 @@ function givenIn(entries: readonly Pick<Entry, "sessionId" | "sequence" | "isGiv
 function recordGiven(
   database: Database,
   { sessionId, threadId, lane }: ThreadOf & { threadId: string },
-  entries: readonly Pick<Entry, "sessionId" | "sequence" | "isGiven" | "isSpoken">[],
+  entries: readonly Pick<
+    Entry,
+    "sessionId" | "sequence" | "isGiven" | "isSpoken" | "isOfOtherLane"
+  >[],
   others: readonly Opened[] = [],
 ): void {
-  const isOfOtherThread = entries.some((entry) => entry.sessionId === sessionId && !entry.isSpoken);
+  const isOfOtherThread = entries.some(
+    (entry) => entry.sessionId === sessionId && !entry.isSpoken && (entry.isOfOtherLane ?? true),
+  );
   recordLegReads(
     database,
     { sessionId, threadId },
@@ -1261,11 +1273,8 @@ export function readSaidElsewhere(
     return { text: "", sources: [], told: { said } satisfies SaidMark, untrusted: [], stated: [] };
   }
 
-  // Only what was said has a time that a handle can open.
-  const times = entries.length > 0 ? { from: entries[0]!.at, to: entries.at(-1)!.at } : omitted;
   const mark: SaidMark = {
     said,
-    ...(times && { times: omitted ? spanning(times, omitted) : times }),
     ...(untold.size > 0 && { removed: [...untold] }),
   };
   const recaps = omitted ? recapsIn(database, readerId, omitted) : [];
@@ -1326,18 +1335,22 @@ export function readSaidElsewhere(
 }
 
 /**
- * What stands beside the summary of a thread, for the texts that it covers. A summary can leave out
- * any part of them, and nothing tells them again.
+ * What stands beside a summary in a thread, for all that was said until then. A summary can leave
+ * out any part of it, and nothing tells that again.
  */
-export function describeSaid(
-  told: readonly unknown[],
-  timeZone: string | undefined,
+export function describeCovered(
+  database: Database,
+  threadId: string,
+  until: Date,
+  clock: Clock,
 ): string | undefined {
-  const all = told.flatMap((mark) => markSchema.safeParse(mark).data?.times ?? []);
-  if (all.length === 0) return;
-  const { from, to } = all.reduce(spanning);
-  const clock = clockIn(timeZone);
-  return `The summary may leave out some of what you were told earlier of what was said elsewhere, from ${clock.day(from)}, ${clock.time(from)}, to ${clock.day(to)}, ${clock.time(to)} (${clock.zone}). With ${handleOf(from, to)}, peek_context opens all of it.`;
+  const sessionId = threadId.slice(0, threadId.lastIndexOf("/"));
+  if (conversationOf(database, sessionId) === undefined) return;
+  // Nothing opens there while the conversation is kept out of memory.
+  if (new MainConversation(database).isWithheld(sessionId)) return;
+  const to = until.toISOString();
+  const handle = handleOf(new Date(0).toISOString(), to, { isAll: true });
+  return `The summary may leave out some of what was said before ${clock.day(to)}, ${clock.time(to)} (${clock.zone}), or its exact words. With ${handle}, peek_context opens all of it: what the owner and you wrote to each other here, and what was said on other devices and on calls. It starts from the newest, and \`focus\` finds words in any of it.`;
 }
 
 /**
@@ -2078,8 +2091,9 @@ function failedOutsideThread(database: Database, sessionId: string, lane?: Opera
     .query<Pick<Failure, "taskId" | "code"> & { sequence: number }, [string]>(`
       SELECT DISTINCT e.sequence, ${EVENT_TASK("e")} AS taskId,
         ended.envelope_json ->> '$.payload.code' AS code
+      -- In this order, because the other one compares every request with every end.
       FROM session_events ended INDEXED BY session_events_type
-      JOIN session_events e INDEXED BY session_events_task_projection
+      CROSS JOIN session_events e INDEXED BY session_events_task_projection
         ON e.session_id = ended.session_id AND e.event_type = 'TaskAccepted'
           AND ${EVENT_TASK("e")} = ${EVENT_TASK("ended")}
       WHERE ended.session_id = ? AND (ended.event_type = 'TaskFailed' OR ${STOPPED("ended")})
@@ -2098,19 +2112,17 @@ export function openableOwn(database: Database, sessionId: string, sequences: It
   return new Set(turns.map(({ event }) => event.sequence));
 }
 
-/** Opens a handle from the text above, for a thread that asks. Undefined if there is nothing. */
-export function openSaid(
+type Opener = Pick<SaidReader, "sessionId" | "lane" | "timeZone"> & {
+  threadId: string | undefined;
+};
+
+/** One page of a handle, and the handle for the page before it. */
+function readPage(
   database: Database,
-  {
-    sessionId: readerId,
-    lane = "work",
-    threadId,
-    timeZone,
-  }: Pick<SaidReader, "sessionId" | "lane" | "timeZone"> & { threadId: string | undefined },
+  { sessionId: readerId, lane = "work", timeZone }: Omit<Opener, "threadId">,
   handle: string,
-  cut: (text: string) => Cut,
-): (Cut & { sources: Sources }) | undefined {
-  const [, first, last, sequence, key] = HANDLE.exec(handle) ?? [];
+): (ReturnType<typeof render> & { earlier?: string }) | undefined {
+  const [, all, first, last, sequence, key] = HANDLE.exec(handle) ?? [];
   const conversationId = conversationOf(database, readerId);
   if (!first || !last || conversationId === undefined) return;
   const [from, to] = [first, last].map((time) => {
@@ -2119,18 +2131,19 @@ export function openSaid(
   }) as [string, string];
 
   const query = database.query<
-    Pick<Leg, "sessionId" | "isPhone"> & { sequence: number; at: string },
-    [string, string, string, number, string, string, string]
+    Pick<Leg, "sessionId" | "isPhone"> & { sequence: number; at: string; isOfOther: number },
+    [string, string, string, number, string, string, number, string]
   >(`
     SELECT e.session_id AS sessionId, e.sequence, e.created_at AS at,
-      s.android_device_id IS NOT NULL AS isPhone
+      s.android_device_id IS NOT NULL AS isPhone,
+      ${IS_IN_LANE("e", otherLane(lane))} AS isOfOther
     FROM session_events e INDEXED BY session_events_history
     CROSS JOIN conversation_legs leg ON leg.session_id = e.session_id
     CROSS JOIN sessions s ON s.session_id = e.session_id
     WHERE e.event_type IN (${HISTORY_EVENT_TYPES}) AND e.created_at >= ?
       AND (e.created_at, e.session_id, e.sequence) < (?, ?, ?)
       AND leg.conversation_id = ? AND leg.kind <> 'objective'
-      AND (e.session_id <> ? OR e.event_id GLOB 'voice:*' OR ${IS_IN_LANE("e", otherLane(lane))}
+      AND (e.session_id <> ? OR ? OR e.event_id GLOB 'voice:*' OR isOfOther
         OR e.sequence IN (SELECT value FROM json_each(?)))
       AND ${isShared(database)}
     ORDER BY e.created_at DESC, e.session_id DESC, e.sequence DESC LIMIT ${HANDLE_EVENTS + 1}
@@ -2144,52 +2157,104 @@ export function openSaid(
       .all(conversationId)
       .find(({ id }) => keyOf(id) === key)?.id;
   // Once that session is deleted, what was said at the same time in another is given again.
-  let position: [string, string, number] = goesOnFrom
+  const position: [string, string, number] = goesOnFrom
     ? [to, goesOnFrom, Number.parseInt(sequence!, 36)]
     : [to, LAST_ID, 0];
-  const ownRequests = JSON.stringify([
-    ...requestsToldAgain(database, readerId),
-    ...failedOutsideThread(database, readerId, lane),
-  ]);
-  let entries: Entry[] = [];
-  let isMore = true;
-  // Some events show no message.
-  while (isMore && entries.length === 0) {
-    const events = query.all(from, ...position, conversationId, readerId, ownRequests);
-    isMore = events.length > HANDLE_EVENTS;
-    const page = events.slice(0, HANDLE_EVENTS);
-    const oldest = page.at(-1);
-    if (!oldest) break;
-    position = [oldest.at, oldest.sessionId, oldest.sequence];
-    const legs = new Map(page.map((event) => [event.sessionId, event]));
-    entries = [...legs].flatMap(([sessionId, leg]) => {
-      const sequences = page.flatMap((event) =>
-        event.sessionId === sessionId ? event.sequence : [],
-      );
-      const { turns } = readSharedTurns(database, sessionId, { sequences });
-      return withEnds(
-        database,
-        toEntries(database, leg, turns, sessionId === readerId),
-        turns,
-        fullEnd(timeZone),
-      );
-    });
-  }
-  if (entries.length === 0) return;
+  const ownRequests = all
+    ? []
+    : [...requestsToldAgain(database, readerId), ...failedOutsideThread(database, readerId, lane)];
+  const events = query.all(
+    from,
+    ...position,
+    conversationId,
+    readerId,
+    Number(!!all),
+    JSON.stringify(ownRequests),
+  );
+  const page = events.slice(0, HANDLE_EVENTS);
+  const oldest = page.at(-1);
+  if (!oldest) return;
 
-  const [at, sessionId, oldest] = position;
-  const earlier = isMore
-    ? `Earlier messages are in ${handleOf(from, at, { sessionId, sequence: oldest })}\n`
-    : "";
   const clock = clockIn(timeZone);
-  const { text, spans } = render(withRuleLines(database, entries, ABOUT_RULES.brain, clock), clock);
-  const page = cut(earlier + text);
+  const legs = new Map(page.map((event) => [event.sessionId, event]));
+  const entries = [...legs].flatMap(([sessionId, leg]) => {
+    const own = page.filter((event) => event.sessionId === sessionId);
+    const isOfOther = new Map(own.map((event) => [event.sequence, event.isOfOther === 1]));
+    const { turns } = readSharedTurns(database, sessionId, { sequences: isOfOther.keys() });
+    return withEnds(
+      database,
+      toEntries(database, leg, turns, sessionId === readerId),
+      turns,
+      fullEnd(timeZone),
+    ).map((entry) =>
+      Object.assign(entry, { isOfOtherLane: isOfOther.get(entry.sequence) === true }),
+    );
+  });
+  return {
+    ...render(withRuleLines(database, entries, ABOUT_RULES.brain, clock), clock),
+    ...(events.length > HANDLE_EVENTS && {
+      earlier: handleOf(from, oldest.at, { before: oldest, isAll: !!all }),
+    }),
+  };
+}
+
+/**
+ * The handle of the newest page that has the most of what a reader looks for. `shareIn` says how
+ * much of it is together in a text, from 0 to 1. Others get their turn between the pages, so what
+ * may be read is decided again when the page is opened.
+ */
+export async function findSaid(
+  database: Database,
+  reader: Omit<Opener, "threadId">,
+  handle: string,
+  shareIn: (text: string) => number,
+  isOver: () => boolean,
+): Promise<string> {
+  let best = { handle, share: 0 };
+  for (let next: string | undefined = handle; next && best.share < 1 && !isOver();) {
+    const page = readPage(database, reader, next);
+    const share = page ? shareIn(page.text) : 0;
+    if (share > best.share) best = { handle: next, share };
+    next = page?.earlier;
+    await setImmediate();
+  }
+  return best.handle;
+}
+
+/**
+ * Opens a handle from the text above, for a thread that asks. Undefined if there is nothing.
+ * `pointerId` is the handle that opens the same page again, and `earlier` the one for what came
+ * before it.
+ */
+export function openSaid(
+  database: Database,
+  { threadId, ...reader }: Opener,
+  handle: string,
+  cut: (text: string) => Cut,
+): (Cut & { sources: Sources; pointerId: string; earlier?: string }) | undefined {
+  const { sessionId, lane = "work" } = reader;
+  let pointerId = handle;
+  let opened = readPage(database, reader, pointerId);
+  // Some events show no message.
+  while (opened?.spans.length === 0 && opened.earlier) {
+    pointerId = opened.earlier;
+    opened = readPage(database, reader, pointerId);
+  }
+  if (!opened || opened.spans.length === 0) return;
+
+  const { text, spans, earlier } = opened;
+  const lead = earlier ? `Earlier messages are in ${earlier}\n` : "";
+  const page = cut(lead + text);
   const shown = spans
     .filter(
-      (span) =>
-        span.to + earlier.length > page.range.from && span.from + earlier.length < page.range.to,
+      ({ from, to }) => to + lead.length > page.range.from && from + lead.length < page.range.to,
     )
     .flatMap(({ entry }) => (entry.sessionId === NO_SESSION ? [] : entry));
-  if (threadId) recordGiven(database, { sessionId: readerId, threadId, lane }, shown);
-  return { ...page, sources: sourcesFor(shown, readerId) };
+  if (threadId) recordGiven(database, { sessionId, threadId, lane }, shown);
+  return {
+    ...page,
+    pointerId,
+    ...(earlier && page.range.from > 0 && { earlier }),
+    sources: sourcesFor(shown, sessionId),
+  };
 }

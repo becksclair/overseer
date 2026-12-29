@@ -62,7 +62,6 @@ import {
 } from "@overseer/personas";
 import { parseThreadId } from "./brain-transcript-store.ts";
 import type { OwnerClock } from "./owner-clock.ts";
-import { describeSaid } from "./said-elsewhere.ts";
 import { PROCEDURE_DISCOVERY_PROMPT } from "./learning/discovery.ts";
 import { loadNodeReplSkillGuidance, NODE_REPL_GUIDANCE } from "./node-repl-worker.ts";
 
@@ -504,6 +503,8 @@ export function brainFromEnvironment(
   describeSaves?: BrainOperatorOptions["describeSaves"],
   /** Whether `memory_recall` is offered in a session, or without one, in the owner's own chat. */
   hasMemory: (voiceSessionId?: string) => boolean = () => false,
+  /** Where a thread finds the words that a summary in it covers. */
+  describeCovered?: BrainOperatorOptions["describeCovered"],
 ): BrainDriver {
   const fireworksKeyFile = fireworksKeyFromEnvironment(environment, allowFireworksPluginRoute);
   const anthropicKeyFile = anthropicBrainKeyFromEnvironment(environment);
@@ -522,7 +523,7 @@ export function brainFromEnvironment(
     ...(ownerClock && { localClock: () => ownerClock.describe() }),
     ...(describeSaves && { describeSaves }),
     ...(foregroundPointerIndex && { foregroundPointerIndex }),
-    describeTold: (told) => describeSaid(told, ownerClock?.timeZone),
+    ...(describeCovered && { describeCovered }),
     ...(sessionPersona && {
       foregroundSystemPrompt: (threadId, { trustTier, personaId, externalPhone }) => {
         const sessionId = parseThreadId(threadId).voiceSessionId;

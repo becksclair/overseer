@@ -35,7 +35,7 @@ export type CompactionRecordPayload = {
   tokensAfter: number;
   compactedAt: string;
   model?: string;
-  /** Where the host finds what it told in the messages that the summary covers. */
+  /** Where to find, word for word, what was said in the messages that the summary covers. */
   told?: string;
   /**
    * In a thread that goes on from another one: the commands of the prompts that the summary covers,
