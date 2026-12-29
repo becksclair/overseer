@@ -157,6 +157,14 @@ const reading = (text: string, wasSilent: boolean) => ({
 const secondsOf = ({ usage }: Record<string, any>): number | undefined =>
   typeof usage?.seconds === "number" ? usage.seconds : undefined;
 
+type Reading = {
+  complete: boolean;
+  /** How far it got in the text, by the last word that both have. */
+  reach: number;
+  /** Words were heard, whether the text has them or not. */
+  spoke: boolean;
+};
+
 /** One session that reads the text once. Says how far it got if it fell silent before the end. */
 function speak(
   {
@@ -171,12 +179,9 @@ function speak(
   }: Omit<ReadAloudInput, "onAudio"> & { wasSilent: boolean },
   emit: Emit,
   { url = LIVE_SOCKET_URL, closeGraceMs = CLOSE_GRACE_MS }: ReadAloudTransport,
-): Promise<{ complete: boolean; reach: number }> {
+): Promise<Reading> {
   signal?.throwIfAborted();
-  const { promise, resolve, reject } = Promise.withResolvers<{
-    complete: boolean;
-    reach: number;
-  }>();
+  const { promise, resolve, reject } = Promise.withResolvers<Reading>();
   const speech = new Speech(emit);
   let said = "";
   let match = matchReading(text, said);
@@ -226,7 +231,8 @@ function speak(
     onCompared?.({ ...match.counts, outcome });
     if (outcome === "misread") throw new NotReadAsWritten();
     const reach = speech.sounded ? match.reach : 0;
-    settle(() => resolve({ complete: outcome === "read", reach }));
+    const spoke = speech.sounded && match.counts.said > 0;
+    settle(() => resolve({ complete: outcome === "read", reach, spoke }));
   };
   const aborted = () => fail(signal?.reason);
   const stalled = () => fail(new Error("Read aloud timed out"));
@@ -330,7 +336,10 @@ function speak(
 
 const hasWords = (text: string) => /[\p{L}\p{N}]/u.test(text);
 
-/** Reads a piece to its end. Where she falls silent early, another session goes on from there. */
+/**
+ * Reads a piece to its end. Where she falls silent early, another session goes on from there. What
+ * was then said again without a word that the text has, like "month" for "mo", counts as read.
+ */
 async function readPiece(
   input: Omit<ReadAloudInput, "onAudio">,
   emit: Emit,
@@ -338,16 +347,18 @@ async function readPiece(
 ) {
   let rest = input.text;
   let silentTries = 0;
+  let isRepeat = false;
   for (;;) {
-    const { complete, reach } = await speak(
+    const { complete, reach, spoke } = await speak(
       { ...input, text: rest, wasSilent: silentTries > 0 },
       emit,
       transport,
     );
-    if (complete) return;
+    if (complete || (isRepeat && spoke && !reach)) return;
     rest = rest.slice(reach).replace(/^[\s.,;:!?…)\]"”»]+/u, "");
     if (reach && !hasWords(rest)) return;
-    silentTries = reach ? 0 : silentTries + 1;
+    isRepeat ||= spoke;
+    silentTries = spoke ? 0 : silentTries + 1;
     if (silentTries === SILENT_TRIES) throw new Error("Read aloud heard no voice");
   }
 }

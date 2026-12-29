@@ -286,12 +286,28 @@ test("goes on after a price in words when she stops before the end", async () =>
   expect(live.texts()).toEqual([text, "1.284,50 €. Págala antes del viernes."]);
 });
 
-test("an end that is always said in other words is repeated once at most", async () => {
+test.each([
+  ["See you at 8:00 p.m.", "See you at", "eight PM.", "8:00 p.m."],
+  [
+    "Price: $19.99 / mo (excl. VAT).",
+    "Price",
+    "nineteen dollars ninety-nine a month excluding value added tax.",
+    "$19.99 / mo (excl. VAT).",
+  ],
+  ["Mon/Tue/Wed", "", "Monday, Tuesday, Wednesday.", "Mon/Tue/Wed"],
+])("the end of %p is repeated only once in other words", async (text, start, end, rest) => {
+  const live = provider((session) => say(session, session.index ? end : `${start} ${end}`));
+  await read(live.url, { text }).done;
+  expect(live.texts()).toEqual([text, rest]);
+});
+
+test("a repeat that says nothing is tried again, and is no reading", async () => {
   const live = provider((session) =>
-    say(session, session.index ? "Eight PM." : "See you at eight PM."),
+    session.index ? silent(session) : say(session, "See you at eight PM."),
   );
-  await read(live.url, { text: "See you at 8:00 p.m." }).done;
-  expect(live.texts()).toEqual(["See you at 8:00 p.m.", "8:00 p.m."]);
+  const error = await failure(read(live.url, { text: "See you at 8:00 p.m." }).done);
+  expect(error.message).toContain("no voice");
+  expect(live.texts()).toHaveLength(4);
 });
 
 test("a price in other words is read once", async () => {
