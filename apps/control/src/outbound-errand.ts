@@ -193,7 +193,7 @@ export const placeOutboundPhoneErrandArgsSchema = z.strictObject({
     .enum([...CALL_LANGUAGES, "auto"])
     .optional()
     .describe(
-      "The language to speak on the call. Leave it out to go by the country of the number. Set it if the place is known to speak another one.",
+      "The language to speak on the call. With a phoneNumber it can be left out, to go by the country of the number. Name it when the number still has to be found, or the place is known to speak another one.",
     ),
   targetDeviceRole: z.enum(["auto", "full_line", "outbound_companion"]).optional(),
   contextNotes: boundedText(1_000).optional(),
