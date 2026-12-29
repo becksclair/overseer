@@ -6,7 +6,7 @@ import { phoneLine } from "./outbound-errand-fixture.ts";
 import { AFTER_CALL_WITH_OTHERS } from "./phone-call-tools.ts";
 import { FakePhoneLines, openCall, putPhoneLineSettings } from "./phone-runtime-fixture.ts";
 import { openAiCall } from "./runtime-fixture.ts";
-import { type Call, openRequestsIn, startTypedWork } from "./typed-work-fixture.ts";
+import { type Call, CARDS, openRequestsIn, startTypedWork } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
 
@@ -28,8 +28,9 @@ async function setup(callWorkWaitMs?: number) {
   });
   // The report of a call is then posted as it is.
   work.ledger.setOwnWriting(1, false);
-  const { socket: app } = await work.owner("mac", undefined, {
-    messageApprovalCards: 1,
+  const owner = await work.owner("mac", undefined, {
+    ...CARDS,
+    chatApprovalCards: 1,
     conversationCards: 1,
   });
   // What it is to do stands last, after where the job comes from.
@@ -62,7 +63,8 @@ async function setup(callWorkWaitMs?: number) {
     /** The reports of the calls that she placed. */
     reports: () => messages("errand-summary:"),
     calls: realtime,
-    screen: cardScreen(app, "mac", "desktop"),
+    owner,
+    screen: cardScreen(owner.socket, "mac", "desktop"),
     /** Somebody calls, or is called. */
     async rings(callDirection: Direction, callerNumber = NUMBER) {
       const { runtime, ledger } = work;
@@ -465,6 +467,80 @@ test("a helper that is still at work does not hold the report up, and is told of
   expect(told()).toEqual([expect.stringContaining("The boat is lifted at nine")]);
   expect(told()[0]).not.toContain(FOUND);
   expect(reports()).toHaveLength(1);
+});
+
+test("a report that was held alerts by itself, and nothing beside it alerts again", async () => {
+  const { work, owner, places, rings, reports } = await setup();
+  const store = work.ledger.phoneErrands;
+  /** What the Mac has to show by now, and what of it is new there. It then shows that. */
+  const onMac = async () => {
+    const alerts = `http://127.0.0.1:${work.runtime.port}/v1/alerts`;
+    const desktop = "desktop=5f0c1a52-6f3e-4b0a-9d0c-6f1f0f3f7a11";
+    const asked = await fetch(`${alerts}?${desktop}&cards=1&idle=1`);
+    const { current, items } = (await asked.json()) as {
+      current: string[];
+      items: { itemId: string }[];
+    };
+    const keys = items.map(({ itemId }) => `item:${itemId}`);
+    if (keys.length > 0)
+      await fetch(`${alerts}/ack?${desktop}`, { method: "POST", body: JSON.stringify({ keys }) });
+    return { current, isNew: keys };
+  };
+  const keyOf = (text: string) => {
+    const item = store.listInboxItems({ limit: 5 }).find(({ summary }) => summary.includes(text))!;
+    return `item:${item.itemId}`;
+  };
+
+  // Her answer comes while a message of the same request still waits for the owner.
+  await owner.say(
+    "open",
+    "When does the harbour open? Tell Nora too.",
+    [],
+    [has("send_message Hello"), { says: "It opens at eight." }],
+  );
+  const card = await owner.card();
+  await until(async () => (await onMac()).current.length === 2);
+  const answer = keyOf("It opens at eight.");
+  expect(await onMac()).toMatchObject({ current: expect.arrayContaining([answer]), isNew: [] });
+
+  await places();
+  const call = await rings("outbound");
+  let release: (() => void) | undefined;
+  const asked = call.ask("They can lift it at nine.", [
+    () => {
+      release = work.keepBusy();
+      return ["list_reminders"];
+    },
+    { says: FOUND },
+  ]);
+  await until(() => release !== undefined);
+  await call.hangUp();
+  await until(() => store.pendingOutcome("line") !== undefined);
+
+  // Meanwhile that message goes out, and its result takes the place of the answer in their row.
+  owner.approve(card);
+  await until(() => work.notes.length > 0);
+  await until(async () => (await onMac()).isNew.length > 0);
+  const { current: shown } = await onMac();
+  expect(shown).toHaveLength(1);
+  expect(shown).not.toContain(answer);
+  expect(reports()).toEqual([]);
+
+  release!();
+  await asked;
+  await until(() => reports().length > 0);
+  await until(async () => (await onMac()).isNew.length > 0);
+  const report = keyOf(FOUND);
+  const all = await onMac();
+  expect(all.isNew).toEqual([]);
+  expect(all.current.toSorted()).toEqual([...shown, report].toSorted());
+
+  // They read one after the other, and hear of nothing that they were alerted to.
+  const read = (key: string) => store.markInboxItemReviewed(key.slice("item:".length), "read");
+  read(report);
+  expect(await onMac()).toEqual({ current: shown, isNew: [] });
+  read(shown[0]!);
+  expect(await onMac()).toEqual({ current: [answer], isNew: [] });
 });
 
 test("a restart before the report has what she found leaves one report", async () => {
