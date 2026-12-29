@@ -411,6 +411,7 @@ import { createConversationFeed } from "./conversation-feed.ts";
 import { answeredCard, type CardListener, OwnerCards, withoutRepeats } from "./owner-cards.ts";
 import type { ConversationReader, Reader } from "./conversation-reader.ts";
 import { handleConversationRoute, matchConversationRoute } from "./conversation-routes.ts";
+import { isPhoneLineSession } from "./conversation-move.ts";
 import { readableConversation } from "./main-conversation.ts";
 import { type RequestProgress, RequestRecord } from "./request-progress.ts";
 import { type LiveCall, restartEndsWork } from "./restart-loss.ts";
@@ -840,7 +841,7 @@ export type ControlServiceOptions = {
   /** How far word of such a card has got on the call that is up. */
   cardOnCall?: CardOnCall;
   /** A screen of this conversation came or went. `messageApprovalScreen` says what is left. */
-  onApprovalScreen?: (sessionId: string) => void;
+  onApprovalScreen?: () => void;
   /** The sessions with a call that is up, starting or reconnecting. */
   callsUp?: () => readonly string[];
   /** The calls that a restart would end. One whose hang-up the provider has yet to confirm is none. */
@@ -947,7 +948,7 @@ export type ControlServiceOptions = {
   /** The owner had this conversation open in front of them, up to this event. */
   onSeen?: (sessionId: string, throughSequence: number) => void;
   /** An app closed its connection. */
-  onAppLeft?: () => void;
+  onAppLeft?: (sessionId: string) => void;
   /** Shows the owner files in this conversation, on the device they use for it. */
   showFiles?: (
     task: { sessionId: string; taskId: string },
@@ -2138,9 +2139,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
       ...desktopHolder(target.session),
     };
   }
-  /** Without the one conversation, no other device could show what the desktop asks. */
+  /**
+   * Without the one conversation, no other device could show what the desktop asks. The phone line is
+   * no part of it, and its bridge lets go once the call is over, but the owner's devices show the
+   * cards of what they asked for there.
+   */
   const desktopHolder = ({ sessionId, deviceId }: { sessionId: string; deviceId: string | null }) =>
-    !deviceId && readableConversation(ledger.database, sessionId)
+    !deviceId &&
+    (readableConversation(ledger.database, sessionId) ||
+      (ledger.conversation.id && isPhoneLineSession(ledger.database, sessionId)))
       ? { holder: "desktop" as const }
       : undefined;
   /** The same scope, as its session is held now. One from before its request was saved lacks that. */
@@ -2193,19 +2200,28 @@ export function createControlService(options: ControlServiceOptions = {}) {
   /**
    * Work that the owner asked for belongs to them and that part of their conversation, not to the
    * connection it came in on. Leaving the app, locking the screen or losing the network does not end
-   * it, and another of their devices can approve what it needs. A phone call in the same
-   * conversation is not its owner.
+   * it, and another of their devices can approve what it needs. The same goes for the phone line that
+   * they unlocked. Any other phone call in the same conversation is not its owner, and what a caller
+   * asked for on one is never theirs.
    */
   function keptRequestEpoch(sessionId: string, dispatchId: string): number | undefined {
     const session = ledger.actionSession(sessionId);
-    if (!session || !isOwnersSession(sessionId) || (!session.deviceId && !desktopHolder(session)))
+    if (
+      !session ||
+      !isOwners(sessionId) ||
+      ledger.isAskedByCaller(dispatchId) ||
+      (!session.deviceId && !desktopHolder(session))
+    )
       return;
     return ledger.ownerRequestEpoch(sessionId, dispatchId, session.owner);
   }
-  /** Not a phone call, and nobody else speaks in it. */
+  /** Nobody else speaks in it. A phone call is theirs once they have unlocked the line. */
+  const isOwners = (sessionId: string) =>
+    (options.sessionTrustTier?.(sessionId) ??
+      (options.isPhoneCallSession?.(sessionId) ? "external_phone" : "owner")) === "owner";
+  /** The same, and not a phone call. */
   const isOwnersSession = (sessionId: string) =>
-    options.isPhoneCallSession?.(sessionId) !== true &&
-    (options.sessionTrustTier?.(sessionId) ?? "owner") === "owner";
+    options.isPhoneCallSession?.(sessionId) !== true && isOwners(sessionId);
   /** The device that owns the conversation, while it is not connected. */
   function awayContext(sessionId: string, lane: OperatorLane): OpenAiCallRequest["toolContext"] {
     const session = ledger.actionSession(sessionId);
@@ -2446,6 +2462,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
   }
 
   function messageApprovalScreen(sessionId: string): MessageApprovalScreen {
+    // The bridge of the phone line shows nothing itself. The owner's own devices do.
+    if (ownerCards && ledger.conversation.id && isPhoneLineSession(ledger.database, sessionId)) {
+      if (!isOwners(sessionId)) return "no_screen";
+      return anyShowsCards() ? "ready" : "later";
+    }
     const isShared = !!options.conversation && readableConversation(ledger.database, sessionId);
     if (isShared && anyShowsCards()) return "ready";
     const data = targetFor(ledger.actionSession(sessionId), false)?.socket?.data;
@@ -3141,7 +3162,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           (socket as any).send(JSON.stringify({ type: "event", event }));
           if (event.type === "SessionOwnerChanged") {
             sendApprovalCards(socket);
-            options.onApprovalScreen?.(event.sessionId);
+            options.onApprovalScreen?.();
           }
         } catch {
           /* closed concurrently */
@@ -6307,9 +6328,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
           notifyDecisionWaiters();
           if (!closed) {
             cardAlerts.gone(socket);
-            options.onAppLeft?.();
+            options.onAppLeft?.(closedData.sessionId);
             cardsChanged(closedData.sessionId);
-            options.onApprovalScreen?.(closedData.sessionId);
+            options.onApprovalScreen?.();
           }
         }
         phoneActions.disconnect(socket);
@@ -6683,7 +6704,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             mark("session-ready-sent");
             attachDesktop(socket);
             cardsChanged(init.sessionId);
-            options.onApprovalScreen?.(init.sessionId);
+            options.onApprovalScreen?.();
             return;
           }
           if (value?.type === "client.computer-use" || value?.type === "client.desktop-speech") {

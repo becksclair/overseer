@@ -149,18 +149,19 @@ function workers(
 ) {
   const dir = mkdtempSync(join(tmpdir(), "overseer-worker-results-"));
   const pluginsRoot = join(dir, "plugins");
-  mkdirSync(join(pluginsRoot, "notes"), { recursive: true });
-  const installNotes = (phoneOnly = false) =>
+  const install = (name: string, phoneOnly = false) => {
+    mkdirSync(join(pluginsRoot, name), { recursive: true });
     writeFileSync(
-      join(pluginsRoot, "notes/plugin.json"),
+      join(pluginsRoot, name, "plugin.json"),
       JSON.stringify({
         $schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
-        name: "notes",
-        description: "Notes fixture",
+        name,
+        description: `${name} fixture`,
         ...(phoneOnly && { extensions: { overseer: { sessionScope: "phone-call-only" } } }),
       }),
     );
-  installNotes();
+  };
+  install("notes");
   const ledger = new Ledger(options.path ?? join(dir, "ledger.sqlite"));
   ledger.operatorDriver = "brain";
   ledger.plugins.upsertInstallation({ plugin: "notes", enabled: true });
@@ -250,7 +251,10 @@ function workers(
     results,
     disable,
     installChats,
-    phoneOnly: () => installNotes(true),
+    phoneOnly(name = "notes") {
+      install(name, true);
+      ledger.plugins.upsertInstallation({ plugin: name, enabled: true });
+    },
     pool,
   };
 }
@@ -296,6 +300,42 @@ function background() {
   });
   const next = () => made.coordinator.nextResults(SESSION, 1);
   return { ...made, turns, next };
+}
+
+/** Looks at a purchase from the unlocked phone line, where `handset` works only during a call. */
+function looksFromLine() {
+  const offered: string[][] = [];
+  const begun: string[][] = [];
+  const made = session(async (_id, _prompt, _turn, tools) => {
+    offered.push(tools!.tools.map(({ name }) => name));
+    await report(tools, answered);
+    return "Looked";
+  });
+  made.phoneOnly("handset");
+  const look = (plugins: string[]) =>
+    Object.assign(async () => true, {
+      taskId: "kiln",
+      mayOpen: () => [],
+      begin: () => (begun.push(plugins), () => {}),
+      joins: () => {},
+    });
+  const phone = made.coordinator.bind({
+    sessionId: SESSION,
+    threadGeneration: 1,
+    sessionChannel: "phone_call",
+    taskId: "kiln",
+    isCurrent: () => true,
+    authorizePluginCall: Object.assign(async () => true, {
+      lookAfter: (_approval: string, plugins: readonly string[]) => look([...plugins]),
+    }),
+  });
+  const starts = (plugins: string[]) =>
+    phone.invoke(
+      "spawn_agent",
+      { task_name: "Look", message: "Look", plugins, look_after_purchase: "approval-1" },
+      { toolCallId: "look" },
+    );
+  return { ...made, starts, offered, begun };
 }
 
 function slot() {
@@ -1442,6 +1482,31 @@ describe("a source still preparing the answer", () => {
     expect(offered).toHaveLength(1);
     expect(offered[0]).not.toContain(REPORT_RESULT_TOOL_NAME);
     expect(made.coordinator.results.pendingLookups()).toEqual([]);
+  });
+
+  describe("a look at a purchase from the unlocked phone line", () => {
+    test("goes without a plugin that works only during a call, and reports", async () => {
+      const { starts, offered, begun, coordinator } = looksFromLine();
+      expect(await starts(["handset", "notes"])).toMatchObject({
+        kind: "untrusted",
+        data: { plugins: ["notes"], pluginsLeftOut: expect.stringContaining("handset") },
+      });
+      await until(() => coordinator.jobWorkers(SESSION, 1, "kiln").finished.length === 1);
+      expect(coordinator.jobWorkers(SESSION, 1, "kiln").finished).toMatchObject([
+        { text: expect.stringContaining(answered.decision) },
+      ]);
+      expect(begun).toEqual([["notes"]]);
+      expect(offered[0]).toContain(REPORT_RESULT_TOOL_NAME);
+    });
+
+    test("does not begin with nothing but such a plugin", async () => {
+      const { starts, offered, begun } = looksFromLine();
+      expect(await starts(["handset"])).toMatchObject({
+        kind: "denied",
+        reason: expect.stringContaining("handset"),
+      });
+      expect([offered, begun]).toEqual([[], []]);
+    });
   });
 
   test("a source that became call-only gives the owner a reason without its private words", async () => {

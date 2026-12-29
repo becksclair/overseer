@@ -368,9 +368,12 @@ export function recordWhatsApp(
   update: WhatsAppUpdate,
   priority: boolean,
   wakes?: { offer(update: WhatsAppUpdate): void },
+  objective?: {
+    take(update: WhatsAppUpdate, priority: boolean, wake: boolean, expires: number): boolean;
+  },
 ) {
   const now = Date.now();
-  const { key: itemId, title, summary, time: createdAt } = update;
+  const { key: itemId, time: createdAt } = update;
   return ledger.database
     .transaction(() => {
       ledger.database.query("DELETE FROM whatsapp_deliveries WHERE expires_ms <= ?").run(now);
@@ -381,30 +384,42 @@ export function recordWhatsApp(
           .run(itemId, update.chatKey ?? null, Date.parse(createdAt), expires).changes
       )
         return false;
-      ledger.phoneErrands.upsertInboxItem({
-        itemId,
-        kind: "whatsapp",
-        whatsappMessage: update.whatsappMessage,
-        whatsappAudio: update.whatsappAudio,
-        priority: priority ? "high" : "normal",
-        state: "unread",
-        title: title.slice(0, 160).replace(/\p{Surrogate}/gu, "�"),
-        summary:
-          summary.length > 1200
-            ? summary.slice(0, 1199).replace(/\p{Surrogate}/gu, "�") + "…"
-            : summary,
-        lockScreenSummary: "Open Overseer to review a WhatsApp update.",
-        actions: [],
-        deepLink: "overseer://phone-inbox/" + itemId,
-        createdAt,
-        updatedAt: new Date(now).toISOString(),
-        expiresAt: new Date(expires).toISOString(),
-        dedupeKey: itemId,
-      });
-      wakes?.offer(update);
+      if (objective?.take(update, priority, !!wakes, expires)) return false;
+      notifyWhatsApp(ledger, update, priority, expires, wakes);
       return true;
     })
     .immediate();
+}
+
+export function notifyWhatsApp(
+  ledger: Ledger,
+  update: WhatsAppUpdate,
+  priority: boolean,
+  expires: number,
+  wakes?: { offer(update: WhatsAppUpdate): void },
+) {
+  const { key: itemId, title, summary, time: createdAt } = update;
+  ledger.phoneErrands.upsertInboxItem({
+    itemId,
+    kind: "whatsapp",
+    whatsappMessage: update.whatsappMessage,
+    whatsappAudio: update.whatsappAudio,
+    priority: priority ? "high" : "normal",
+    state: "unread",
+    title: title.slice(0, 160).replace(/\p{Surrogate}/gu, "�"),
+    summary:
+      summary.length > 1200
+        ? summary.slice(0, 1199).replace(/\p{Surrogate}/gu, "�") + "…"
+        : summary,
+    lockScreenSummary: "Open Overseer to review a WhatsApp update.",
+    actions: [],
+    deepLink: "overseer://phone-inbox/" + itemId,
+    createdAt,
+    updatedAt: new Date().toISOString(),
+    expiresAt: new Date(expires).toISOString(),
+    dedupeKey: itemId,
+  });
+  wakes?.offer(update);
 }
 
 export function startWhatsAppSubscriptions(

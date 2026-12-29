@@ -7,7 +7,7 @@ const DAY_MS = 86_400_000;
 const offsetFormats = new Map<string, Intl.DateTimeFormat>();
 
 /** How far a zone's clock is from UTC at a moment, such as "UTC+01:00". */
-function utcOffset(atMs: number, zone: string): string {
+export function utcOffset(atMs: number, zone: string): string {
   let format = offsetFormats.get(zone);
   if (!format) {
     format = new Intl.DateTimeFormat("en-US", { timeZone: zone, timeZoneName: "longOffset" });

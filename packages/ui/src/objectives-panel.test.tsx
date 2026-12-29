@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, expect, setSystemTime, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import type { Objective, ObjectiveResult } from "@overseer/protocol";
+import type { Objective, ObjectiveResult, ObjectiveGrant } from "@overseer/protocol";
 import { elementTree, mountComponent } from "./component-fixture.ts";
 import {
   lampDetail,
@@ -425,4 +425,54 @@ test("the view follows the shared palette", async () => {
   const css = await Bun.file(new URL("./objectives-panel.css", import.meta.url)).text();
   expect(css).toContain("var(--t3-foreground)");
   expect(css).not.toMatch(/#[0-9a-fA-F]{3,8}\b|\brgba?\(/);
+});
+
+test("the agreement stays visible after withdrawal without suggesting it is live", () => {
+  const grant: ObjectiveGrant = {
+    what: "Arrange dinner",
+    actions: ["message", "book"],
+    contacts: [
+      { name: "Ana", destination: { kind: "whatsapp", chatId: "ana-1" } },
+      { role: "a nearby restaurant" },
+    ],
+    sharing: "Only the first name",
+    condition: "Only if Ana can come",
+    spend: { currency: "EUR", max: 60 },
+  };
+  const display = (past: boolean) =>
+    plain(
+      mount(
+        {},
+        {
+          initialDetail: {
+            ...lampDetail,
+            objective: {
+              ...lampDetail.objective,
+              limits: [
+                {
+                  ...lampDetail.objective.plan,
+                  id: "dinner",
+                  text: grant.what,
+                  ...(past ? { previousGrant: grant } : { grant }),
+                },
+              ],
+            },
+          },
+        },
+      ),
+    );
+  const current = display(false);
+  for (const term of [
+    "Arrange dinner",
+    "Ana · ana-1",
+    "a nearby restaurant",
+    "Only the first name",
+    "Only if Ana can come",
+    "60",
+    "Pause",
+  ])
+    expect(current).toContain(term);
+  expect(current).not.toContain("Past agreement");
+  expect(display(true)).toContain("Past agreement");
+  expect(display(true)).toContain("Only if Ana can come");
 });

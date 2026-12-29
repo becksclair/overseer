@@ -72,6 +72,7 @@ import { summarizeFramePose, type SpatialTraceRing } from "./analysis-spatial-tr
 import { inOneTransaction, recordLegReads } from "./leg-reads.ts";
 import { requestPiece } from "./said-reads.ts";
 import { recordTaskSources, settleIngestion } from "./conversation-archive.ts";
+import { isPhoneLineSession } from "./conversation-move.ts";
 import { keepsTaskOutOfRecaps, linkWork, unlinkWork } from "./main-conversation.ts";
 import { LiveForkRegistry } from "./live-fork-registry.ts";
 import { createAnalysisReplay, type AnalysisReplayHooks } from "./analysis-replay.ts";
@@ -106,7 +107,7 @@ import {
   type OutboundResearchSources,
 } from "./outbound-errand.ts";
 import type { HindsightBackgroundItem, HindsightIntegration } from "./hindsight-capture.ts";
-import { callLimit, limitCall, readCleared } from "./call-limits.ts";
+import { callLimit, liftLimitAtUnlock, limitCall, readCleared } from "./call-limits.ts";
 import {
   type Basis,
   CallOffer,
@@ -425,6 +426,8 @@ import { brainObjectiveRunner, type ObjectiveBrain } from "./objective-runner.ts
 import { MessageWakes } from "./message-wakes.ts";
 import { considerMessages } from "./message-runner.ts";
 import { ownerReads } from "./owner-reads.ts";
+import { ObjectiveMessages } from "./objective-messages.ts";
+import { chooseObjectiveTools } from "./objective-authority.ts";
 import { objectiveLookups } from "./objective-lookups.ts";
 import { saveJobItem } from "./job-items.ts";
 import { type EndedWork, type MayWrite, OwnPosts } from "./own-posts.ts";
@@ -1238,6 +1241,8 @@ export type OperatorRuntimeOptions = Omit<
       scrubbedText: string,
       role?: "user" | "assistant",
     ): boolean;
+    /** The owner has unlocked the phone line, so the call begins to hold what is theirs. */
+    ownerUnlocked?(voiceSessionId: string): void;
     /** After a Reset, what was said on the call until then goes to no other model. */
     forgetConversation?(voiceSessionId: string): void;
     waitForTurnEligibility?(call: CallIdentity, signal: AbortSignal): Promise<void>;
@@ -1423,6 +1428,7 @@ export type OperatorRuntimeOptions = Omit<
   /** The zone the phone line's calendar is kept in. */
   phoneTimeZone?: string;
   whatsappRead?: WhatsAppRead;
+  whatsappCall?: import("./portable-mcp-pool.ts").PortableMcpPool["callTool"];
   whatsappEnabled?: () => boolean | undefined;
   readWhatsAppAudio?: (itemId: string) => Promise<Buffer>;
   backgroundChecksEnabled?: boolean;
@@ -3097,7 +3103,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const connection = openAiConnections.get(sessionId);
     if (connection?.providerSessionId !== providerSessionId) return;
     clearAnalysis(sessionId);
-    if (connection.isPhoneCall) connection.isLineDead = true;
+    if (connection.isPhoneCall) {
+      connection.isLineDead = true;
+      // The gateway still has to record the last turn.
+      queueMicrotask(() => endLostLine(sessionId));
+    }
     if (connection.state === "ready" && connection.sessionChannel !== "phone_call") {
       if (code === "out_of_credits") {
         const intent = androidCallIntents.get(sessionId);
@@ -4013,6 +4023,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const allSaved = async (sessionId: string) => {
     for (let words; (words = lastWords.get(sessionId));) await Promise.all(words.keys());
   };
+  /**
+   * What was said on a phone line is checked for the passphrase before it is saved, so the last words
+   * of a call get into the record only after its end.
+   */
+  const isSavingLine = (sessionId: string) =>
+    lastWords.has(sessionId) && isPhoneLineSession(ledger.database, sessionId);
   /** The call a session is on, for as long as its turns can change or more can follow. */
   const openCall = (sessionId: string): OpenCall | undefined => {
     const connection = openAiConnections.get(sessionId);
@@ -4153,10 +4169,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         };
       }
     }
+    const unlocked = openAiConnections.get(sessionId);
+    if (unlocked)
+      setLimit(() => liftLimitAtUnlock(ledger.database, sessionId, callIdForUsage(unlocked)));
+    options.openAiRealtime?.ownerUnlocked?.(sessionId);
     options.openAiRealtime?.updateSessionInstructions?.(
       sessionId,
       buildOwnerUnlockedHotSwapPrompt({ ownerPersona, locale }),
-      { assistantName: ownerPersona.displayName, language: locale },
+      { assistantName: ownerPersona.displayName, language: locale, sources: [] },
     );
     const status = {
       type: "phone_auth_unlocked" as const,
@@ -6400,6 +6420,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
 
   /**
+   * The bridge of the phone line went without hanging up, as when it lost the network. It has a new
+   * session for each call, so nobody comes back to this one.
+   */
+  const endLostLine = (sessionId: string) => {
+    if (closing || service.appConnected(sessionId)) return;
+    if (isPhoneLineSession(ledger.database, sessionId)) endDeadLine(sessionId);
+  };
+
+  /**
    * A request the owner types to the Brain while the operator is busy waits its turn, behind what
    * they already have waiting in the same conversation. While somebody else is on the phone in it, it
    * waits for the end of that call, so that it stays the owner's and the caller hears nothing of it.
@@ -7004,7 +7033,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     outcomeKnownAt,
     // Nor while somebody else's phone call has the session, when nobody may read what its workers
     // found: without that the outcome would be recorded short of it.
-    callActive: (sessionId) => isCallUp(sessionId) || !isOwnersSession(sessionId),
+    callActive: (sessionId) =>
+      isCallUp(sessionId) || !isOwnersSession(sessionId) || isSavingLine(sessionId),
     mayBeSeen: (sessionId) => service.mayBeSeen(sessionId),
     workers: (sessionId, jobId) =>
       options.brainSubagents?.jobWorkers(
@@ -7112,15 +7142,31 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   }
 
   const purchases = ledger.objectives.purchases;
+  const objectiveMessages =
+    options.objectiveBrain && options.whatsappRead && options.whatsappCall
+      ? new ObjectiveMessages(ledger, options.whatsappRead, options.whatsappCall, whatsappAvailable)
+      : undefined;
+  const goalCalendarBinding = (id: string, current: () => boolean) =>
+    options.phoneCalendar?.(id, ledger.phoneLineSettings(), current);
   const objectiveRunner =
     options.objectiveRunner ??
     (options.objectiveBrain &&
       brainObjectiveRunner({
         ...options.objectiveBrain,
         purchases,
+        messages: objectiveMessages,
+        timeZone: () => options.ownerClock?.timeZone,
+        inbox: () => messageWakes,
+        passReply(objective, receipt) {
+          objectiveMessages?.replies.pass(objective.id, receipt.receiptId, messageWakes);
+        },
         offers: objectiveLookups({
           ...options.objectiveBrain,
           purchases,
+          grants: ledger.objectives.grants,
+          messages: objectiveMessages,
+          timeZone: () => options.ownerClock?.timeZone,
+          calendar: goalCalendarBinding,
           reads: (sessionId, signal) => ownerReads(options, ledger, { sessionId, signal }),
         }),
         rules: () => ledger.standingInstructions.prompt(clockIn(options.ownerClock?.timeZone)),
@@ -7264,7 +7310,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const goOnAfterCall = (sessionId: string) =>
     // The caller finishes closing first, so the call no longer counts as up.
     queueMicrotask(() => {
-      jobAlerts.changed(sessionId);
+      if (isSavingLine(sessionId))
+        void allSaved(sessionId).then(() => jobAlerts.changed(sessionId), options.onError);
+      else jobAlerts.changed(sessionId);
       drainSoon();
     });
 
@@ -7956,6 +8004,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     service.checkingObjective,
                     options.objectiveBrain?.browse,
                     phoneRequest,
+                    goalCalendarBinding,
+                    (id, signal) => {
+                      const goal = ledger.objectives.readable(id);
+                      if (!goal || !objectiveRunner) return [];
+                      const offers = objectiveRunner.offers(
+                        goal,
+                        signal,
+                        ledger.objectives.origin(goal),
+                      );
+                      return chooseObjectiveTools(offers, goal).tools.map((t) => t.name);
+                    },
                   )
                 : undefined;
             claimed.objectives = objectives;
@@ -10377,7 +10436,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         service.cardsSeen(sessionId, throughSequence);
         for (const tell of seenListeners) tell(sessionId, throughSequence);
       },
-      onAppLeft: () => jobAlerts.appLeft(),
+      onAppLeft(sessionId) {
+        endLostLine(sessionId);
+        jobAlerts.appLeft();
+      },
       // One that is under way posts nothing once this is off, and what it was to tell goes out raw.
       onOwnWritingChanged() {
         messageWakes?.clear();
@@ -10551,9 +10613,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       onCardsMoved(waiting) {
         for (const change of waiting) noteApprovalCard(change, true);
       },
-      onApprovalScreen: (sessionId) => {
-        const connection = openAiConnections.get(sessionId);
-        if (connection)
+      // A call on the phone line has its cards on the screens of the app, which are other sessions.
+      onApprovalScreen: () => {
+        for (const [sessionId, connection] of openAiConnections)
           noteSendApproval(sessionId, connection).catch((error: unknown) =>
             options.onError?.(error),
           );
@@ -11496,7 +11558,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 const open = objectiveBrief(objectives, service.checkingObjective);
                 return {
                   text: [
-                    "You can use the Brain to start or change lasting work, look into it and answer here. A run can research and alert the owner. If asked to buy, explain up front that it cannot buy automatically yet.",
+                    "Use the Brain for lasting work and to stop it immediately on request. For one goal, explain what you will arrange and whom you will contact. A clear complete instruction or one confirmation covers work within those terms, including any authorized purchase. Check which tools are connected before promising a call or booking. Para un objetivo, explica qué vas a gestionar y con quién. Basta un encargo claro y completo o una confirmación. Si te piden parar, hazlo de inmediato.",
                     open,
                   ]
                     .filter(Boolean)
@@ -16343,6 +16405,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const calls = [...openAiConnections].filter(
       ([session, conn]) => conn.state === "ready" && isPrivateConversation(session),
     );
+    if (
+      eventName === "whatsapp.send_failed" &&
+      typeof data.proposal_id === "string" &&
+      current() &&
+      !signal.aborted &&
+      objectiveMessages?.failed(data.proposal_id)
+    )
+      return;
     const updates =
       eventName === "whatsapp.send_failed" && typeof data.proposal_id === "string"
         ? [whatsappFailure(data.proposal_id, timestamp)]
@@ -16356,6 +16426,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             calls.length ? whatsappSends : undefined,
           );
     if (closing || signal.aborted || !current() || !whatsappAvailable()) return;
+    if (data.chat_kind === "direct" && typeof data.chat_id === "string")
+      objectiveMessages?.activity(data.chat_id);
     const pending = unseenWhatsApp(ledger, updates);
     if (!pending.length) return;
     const plans = await Promise.all(
@@ -16435,6 +16507,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             data.chat_kind === "direct"
             ? messageWakes
             : undefined,
+          data.chat_kind === "direct" ? objectiveMessages?.replies : undefined,
         ),
     );
     if (!fresh.length || delivery === "badge") return;
@@ -17687,6 +17760,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     hiddenBefore?: TurnPlace;
     heardFrom?: number;
     sources?: Sources;
+    whileLocked?: true;
   }): Promise<void> => {
     if (turn.analysis) return Promise.resolve();
     // Snapshot the gate and locked state synchronously at enqueue time so unregister or unlock
@@ -17714,7 +17788,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         phoneTrustSessions.get(turn.voiceSessionId) === capturedEntry &&
         openAiConnections.get(turn.voiceSessionId)?.providerSessionId === turn.providerSessionId;
       let sanitizedText: string;
-      let forceExclude = lockedAtEnqueue || externalAtEnqueue || !capturedEntry;
+      let forceExclude =
+        lockedAtEnqueue || externalAtEnqueue || !capturedEntry || turn.whileLocked === true;
       if (turn.text.trim().length === 0) {
         sanitizedText = "";
       } else if (
@@ -18458,6 +18533,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       hiddenBefore?: TurnPlace;
       heardFrom?: number;
       sources?: Sources;
+      whileLocked?: true;
     }) {
       const connection = openAiConnections.get(turn.voiceSessionId);
       if (connection) connection.lastTurnAtMs = Date.now();
@@ -18801,8 +18877,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       const voice = openAiConnections.get(sessionId);
       return voice?.state === "ready" ? voice.providerSessionId : undefined;
     },
-    /** Whether this session may hold what its background workers found. */
-    canHoldWorkerResults: canPeekContext,
+    /** Whether this session may hold what its background workers found, as an unlocked line may. */
+    canHoldWorkerResults: (sessionId: string) => canPeekContext(sessionId, true),
     readUpload: (sessionId: string, id: string) =>
       service.attachments.submitted(sessionId, id, true),
     codingJobEnded: (sessionId: string) => jobAlerts.changed(sessionId),
