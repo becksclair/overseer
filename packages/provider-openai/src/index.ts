@@ -1512,24 +1512,42 @@ type Quiet = {
   words?: string;
   /** While that is being read. */
   reading?: Promise<void>;
-  /** What the last reading that came to anything found, and which one that was. */
-  isAsked: boolean;
-  knownAs: number;
-  /** With which words they asked for it, and in which reading, for as long as it lasts. */
-  request?: { words: string; readAs: number };
   /** How often it was read. */
   readings: number;
+  /**
+   * What the readings came to since they last wanted none, in the order in which they were asked for.
+   * The answers can come in any other. Those that failed are not in it.
+   */
+  found: QuietFound[];
   /** Results wait. It lasts until the end of the turn in which they are back. */
   holdsResults: boolean;
   /** The last reading failed or took too long. What was known before it still holds. */
   hasFailed?: boolean;
 };
-const newQuiet = (): Quiet => ({
-  isAsked: false,
-  knownAs: 0,
-  readings: 0,
-  holdsResults: false,
-});
+type QuietFound = { readAs: number; isAsked: boolean; last: string };
+const newQuiet = (): Quiet => ({ readings: 0, found: [], holdsResults: false });
+/** Whether they want it by the newest words of theirs that could be read. */
+const isQuietAsked = ({ found }: Quiet) => found.at(-1)?.isAsked === true;
+/**
+ * With which words they asked for it, for as long as it lasts. The first reading that finds it has
+ * them, or a later one of the same turn. After that one can end with a hum.
+ */
+const quietRequest = ({ found }: Quiet) =>
+  found.reduce<string | undefined>(
+    (words, { isAsked, last }) =>
+      isAsked && (words === undefined || last.includes(words)) ? last : words,
+    undefined,
+  );
+/** Whatever was found before words that want none is over, also if it is found only now. */
+function addQuietFound(quiet: Quiet, one: QuietFound): void {
+  const found = [...quiet.found, one].toSorted((a, b) => a.readAs - b.readAs);
+  quiet.found = found.slice(
+    Math.max(
+      0,
+      found.findLastIndex(({ isAsked }) => !isAsked),
+    ),
+  );
+}
 
 type ActiveCall = {
   ownerSpeech: OwnerSpeechLog;
@@ -5450,35 +5468,29 @@ export class OpenAiLiveGateway {
     if (said && quiet.words !== said) {
       quiet.words = said;
       const readAs = ++quiet.readings;
-      const request = quiet.request?.words;
+      const request = quietRequest(quiet);
       // It can be longer ago than what is read, or on the connection before.
       if (request && !theirs.some((text) => text.includes(request)))
         dialogue.unshift({ role: "user", text: request });
       const last = theirs.at(-1)!;
-      const reading = this.askForQuiet(call, judgeQuiet, dialogue).then((isAsked) => {
-        // The first reading that finds it has the words. A later one can end with a hum.
-        const { request: known } = quiet;
-        if (isAsked && (!known || last.includes(known.words) || readAs < known.readAs))
-          quiet.request = { words: last, readAs };
-        if (isAsked !== undefined && readAs > quiet.knownAs) {
-          quiet.knownAs = readAs;
-          quiet.isAsked = isAsked;
-          if (!isAsked) quiet.request = undefined;
-        }
-        if (quiet.reading === reading) {
-          quiet.reading = undefined;
-          quiet.hasFailed = isAsked === undefined;
-        }
-        // They have said more since, and that is being read.
-        if (quiet.reading) return;
-        quiet.holdsResults ||= quiet.isAsked;
+      const before = quiet.reading;
+      const reading = this.askForQuiet(call, judgeQuiet, dialogue).then(async (isAsked) => {
+        if (isAsked !== undefined) addQuietFound(quiet, { readAs, isAsked, last });
+        // Then what they said before decides, and that can still be being read.
+        else await before;
+        // They have said more since, and that is being read or has been.
+        if (quiet.reading !== reading) return;
+        quiet.reading = undefined;
+        quiet.hasFailed = isAsked === undefined;
+        const isWanted = isQuietAsked(quiet);
+        quiet.holdsResults ||= isWanted;
         // Results can have come to wait for this, whoever asked for it to be read.
         const now = this.calls.get(call.voiceSessionId);
-        if (!quiet.isAsked && now?.quiet === quiet) void this.releaseResults(now);
+        if (!isWanted && now?.quiet === quiet) void this.releaseResults(now);
       });
       quiet.reading = reading;
     }
-    return quiet.reading ? undefined : quiet.isAsked;
+    return quiet.reading ? undefined : isQuietAsked(quiet);
   }
 
   /** Reads it again until nothing was said meanwhile. */
