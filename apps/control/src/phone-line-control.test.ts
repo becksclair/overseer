@@ -420,6 +420,51 @@ describe("PhoneLineControlBridge command stream", () => {
     expect(await failedResponse.json()).toEqual(failedAck);
   });
 
+  test("counts a phone as gone once it leaves a ping unanswered", async () => {
+    const { bridge } = makeBridge({ keepaliveIntervalMs: 100, wakeWaitMs: 50 });
+    const { sse } = await openStream(bridge);
+    expect((await sse.nextEvent())?.event).toBe("connected");
+
+    // Apps from before the ping refuse it, as any command they do not know.
+    for (const answer of [{ ok: true }, { ok: false, error: "Unsupported command type: ping" }]) {
+      const ping = await readCommandEvent(sse);
+      expect(ping.type).toBe("ping");
+      const body = ackBody(String(ping.commandId), answer);
+      const response = await callRoute(bridge, "/v1/phone-line/commands/ack", { body });
+      expect(response.status).toBe(200);
+      expect(bridge.snapshot().connected).toBe(true);
+    }
+
+    // The network is gone: nothing closes the stream, and nothing comes back.
+    expect((await readCommandEvent(sse)).type).toBe("ping");
+    expect(bridge.snapshot().connected).toBe(true);
+    expect(await sse.nextEvent()).toBeNull();
+    expect(bridge.snapshot().connected).toBe(false);
+    expect(bridge.lineAwaySince()).toBeString();
+
+    const sent: string[] = [];
+    const call = bridge.placeCall(PHONE_NUMBER, { onSent: () => sent.push("sent") });
+    await expect(call).rejects.toMatchObject({
+      code: "device_offline",
+      message: "The phone that carries the calls cannot be reached.",
+      sent: false,
+    });
+    expect(sent).toEqual([]);
+
+    const again = await openStream(bridge);
+    expect(bridge.snapshot().connected).toBe(true);
+    await again.sse.cancel();
+  });
+
+  test("keeps the owner's own stream, which nobody answers", async () => {
+    const { bridge } = makeBridge({ keepaliveIntervalMs: 100 });
+    const principal: PhoneLinePrincipal = { kind: "admin" };
+    const response = await callRoute(bridge, "/v1/phone-line/commands/stream", { principal });
+    await Bun.sleep(1_000);
+    expect(bridge.snapshot().connected).toBe(true);
+    await response.body?.cancel();
+  });
+
   test("rejects non-admin command dispatch with 403", async () => {
     const { bridge } = makeBridge();
     const response = await callRoute(bridge, "/v1/phone-line/commands", {

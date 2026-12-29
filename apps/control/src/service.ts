@@ -201,6 +201,7 @@ import {
   isPhoneLineLiveWsMessage,
   type PhoneLineLiveEndpoint,
 } from "./phone-line-live-routes.ts";
+import { PhoneLineWatch } from "./phone-line-watch.ts";
 import {
   actionToJudge,
   judgedDispatch,
@@ -2125,6 +2126,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
     takeDownDelayMs: options.phoneInboxTakeDownDelayMs,
     onError: options.onError,
   });
+  // Isolated test doubles have no phone to watch.
+  const phoneLineWatch =
+    phoneLineControl instanceof PhoneLineControlBridge
+      ? new PhoneLineWatch(phoneLineControl, ledger.phoneErrands)
+      : undefined;
   const routineOwner =
     options.routineOwner ?? (options.objectiveRunner ? currentOwner() : undefined);
   const objectiveWakes =
@@ -10578,6 +10584,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       closed = true;
       liveVideoTelemetry.clear();
       const lastReadings = readings?.close();
+      phoneLineWatch?.close();
       if (ownsPhoneLineControl) phoneLineControl.close();
       stopSessionPlanBroadcast();
       conversationFeed?.close();

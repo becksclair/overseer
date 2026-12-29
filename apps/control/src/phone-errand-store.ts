@@ -1882,20 +1882,29 @@ export class PhoneErrandStore {
     });
   }
 
-  /** Puts what a device needs from the owner in the inbox once, or takes it out again. */
-  reportDeviceHealth({ key, alert }: DeviceHealthReport): void {
+  /**
+   * Puts what a device needs from the owner in the inbox once, or takes it out again. Returns
+   * whether that changed anything.
+   */
+  reportDeviceHealth({
+    key,
+    alert,
+    lockScreenSummary = "A device needs your attention.",
+  }: DeviceHealthReport & { lockScreenSummary?: string }): boolean {
     const dedupeKey = `device-health:${key}`;
-    this.#runTx(() => {
+    return this.#runTx(() => {
       if (!alert) {
-        this.#database.query("DELETE FROM phone_inbox_items WHERE dedupe_key = ?").run(dedupeKey);
-        this.#inboxChanged();
-        return;
+        const { changes } = this.#database
+          .query("DELETE FROM phone_inbox_items WHERE dedupe_key = ?")
+          .run(dedupeKey);
+        if (changes) this.#inboxChanged();
+        return changes > 0;
       }
       // Said again, it keeps what the owner did with it.
       const isThere = this.#database
         .query("SELECT 1 FROM phone_inbox_items WHERE dedupe_key = ?")
         .get(dedupeKey);
-      if (isThere) return;
+      if (isThere) return false;
       const itemId = `inbox_${randomUUID()}`;
       const now = new Date().toISOString();
       this.upsertInboxItem({
@@ -1904,13 +1913,14 @@ export class PhoneErrandStore {
         priority: "high",
         state: "unread",
         ...alert,
-        lockScreenSummary: "A device needs your attention.",
+        lockScreenSummary,
         actions: [],
         deepLink: `overseer://phone-inbox/${itemId}`,
         createdAt: now,
         updatedAt: now,
         dedupeKey,
       });
+      return true;
     });
   }
 

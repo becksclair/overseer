@@ -20,6 +20,7 @@ import type { PhoneCallControlAdapter } from "./phone-call-tools.ts";
 
 const MAX_PHONE_LINE_BODY_BYTES = 16_384;
 const DEFAULT_COMMAND_TIMEOUT_MS = 10_000;
+/** A phone that is gone is noticed after one to two of these. */
 const DEFAULT_KEEPALIVE_INTERVAL_MS = 20_000;
 /** Longer than the longest pause of a phone that reconnects by itself, which is 15 seconds. */
 const DEFAULT_WAKE_WAIT_MS = 20_000;
@@ -86,6 +87,8 @@ type Subscriber = {
   id: string;
   deviceId: string;
   connectedAtMs: number;
+  /** The phone was asked whether it is still there and has said nothing since. */
+  isAsked: boolean;
   send(chunk: string): boolean;
   close(): void;
 };
@@ -123,6 +126,13 @@ export class PhoneLineControlError extends Error {
   }
 }
 
+const phoneOffline = () =>
+  new PhoneLineControlError(
+    "device_offline",
+    "The phone that carries the calls cannot be reached.",
+    503,
+  );
+
 function unrefTimer(timer: ReturnType<typeof setTimeout> | ReturnType<typeof setInterval>): void {
   if (typeof timer === "object" && timer !== null && "unref" in timer) {
     (timer as { unref?: () => void }).unref?.();
@@ -135,6 +145,16 @@ function formatSseEvent(event: string, data: unknown, id?: string): string {
   lines.push(`event: ${event}`);
   lines.push(`data: ${JSON.stringify(data)}`);
   return `${lines.join("\n")}\n\n`;
+}
+
+/**
+ * Asks a phone whether it is still there. Apps that do not know this command refuse it like any
+ * other they do not know, and that is an answer too.
+ */
+function formatPing(now: Date): string {
+  const commandId = crypto.randomUUID();
+  const ping = { type: "ping", commandId, issuedAt: now.toISOString() };
+  return formatSseEvent("command", ping, commandId);
 }
 
 function callStatePriority(state: string | undefined): number {
@@ -224,6 +244,7 @@ export class PhoneLineControlBridge {
   readonly #sessionDevices = new Map<string, string>();
   readonly #pendingCommands = new Map<string, PendingCommand>();
   readonly #listeners = new Set<PhoneLineCallStateListener>();
+  readonly #reachListeners = new Set<() => void>();
   readonly #wakeWaiters = new Set<WakeWaiter>();
   /** When each phone's last stream ended. */
   readonly #leftAt = new Map<string, string>();
@@ -325,6 +346,7 @@ export class PhoneLineControlBridge {
       this.#activeDeviceId = null;
     }
     this.#notifyWakeWaiters();
+    this.#reachChanged();
   }
 
   /** Broadcasts updated phone-line settings (including per-device role and BT listen-in) to all subscribers. */
@@ -541,6 +563,24 @@ export class PhoneLineControlBridge {
     };
   }
 
+  /** Tells when a phone comes or goes, and when another phone may have become the line. */
+  onReachChange(listener: () => void): () => void {
+    this.#reachListeners.add(listener);
+    return () => {
+      this.#reachListeners.delete(listener);
+    };
+  }
+
+  #reachChanged(): void {
+    for (const listener of Array.from(this.#reachListeners)) {
+      try {
+        listener();
+      } catch (error) {
+        this.#onError?.(error);
+      }
+    }
+  }
+
   /**
    * Records an authoritative cellular call state event reported by the authorized Redmi client.
    * Discards stale out-of-order snapshots (by monotonic `sequence` when present, else `timestamp`).
@@ -632,6 +672,7 @@ export class PhoneLineControlBridge {
       if (current?.id === subscriberId) {
         this.#subscribers.delete(deviceId);
         this.#leftAt.set(deviceId, this.#now().toISOString());
+        this.#reachChanged();
       }
     };
 
@@ -641,6 +682,7 @@ export class PhoneLineControlBridge {
           id: subscriberId,
           deviceId,
           connectedAtMs: this.#now().getTime(),
+          isAsked: false,
           send: (chunk: string) => {
             if (streamClosed) return false;
             try {
@@ -712,12 +754,23 @@ export class PhoneLineControlBridge {
           );
         }
         this.#notifyWakeWaiters();
+        this.#reachChanged();
 
         if (this.#keepaliveIntervalMs > 0) {
           keepalive = setInterval(() => {
-            if (!subscriber.send(": keepalive\n\n")) {
-              cleanup();
+            // Whoever listens as the owner need not be a phone that answers.
+            if (deviceId === "admin") {
+              subscriber.send(": keepalive\n\n");
+              return;
             }
+            // A phone that lost its network, or was killed without one, never closes the stream,
+            // and what is sent to it seems to arrive. Only an answer shows that it is there.
+            if (subscriber.isAsked) {
+              subscriber.close();
+              return;
+            }
+            subscriber.isAsked = true;
+            subscriber.send(formatPing(this.#now()));
           }, this.#keepaliveIntervalMs);
           unrefTimer(keepalive);
         }
@@ -788,6 +841,8 @@ export class PhoneLineControlBridge {
       );
     }
     const ack = parsed.data;
+    const subscriber = this.#subscribers.get(principalDeviceId(principal));
+    if (subscriber) subscriber.isAsked = false;
     const pending = this.#pendingCommands.get(ack.commandId);
     if (!pending) {
       return ack;
@@ -850,11 +905,7 @@ export class PhoneLineControlBridge {
       }
     }
     if (!subscriber) {
-      throw new PhoneLineControlError(
-        "device_offline",
-        "No authorized phone-line Android device is connected to the command stream.",
-        503,
-      );
+      throw phoneOffline();
     }
     const commandId = this.#createCommandId();
     const wireRequest =
@@ -959,13 +1010,7 @@ export class PhoneLineControlBridge {
       else {
         clearTimeout(timer);
         this.#pendingCommands.delete(commandId);
-        reject(
-          new PhoneLineControlError(
-            "device_offline",
-            "Phone-line Android command stream disconnected while sending command.",
-            503,
-          ),
-        );
+        reject(phoneOffline());
       }
     });
   }
@@ -1141,11 +1186,7 @@ export class PhoneLineControlBridge {
           return;
         }
         if (strict && !current && (!targetDeviceId || !this.#subscribers.has(targetDeviceId))) {
-          throw new PhoneLineControlError(
-            "device_offline",
-            "No authorized phone-line Android device is connected to the command stream.",
-            503,
-          );
+          throw phoneOffline();
         }
         const ack = await this.endCallCommand({
           callId: current?.callId ?? undefined,
@@ -1168,11 +1209,7 @@ export class PhoneLineControlBridge {
           throw new Error(`Cannot send DTMF while cellular call state is ${current.state}.`);
         }
         if (strict && !current && (!targetDeviceId || !this.#subscribers.has(targetDeviceId))) {
-          throw new PhoneLineControlError(
-            "device_offline",
-            "No authorized phone-line Android device is connected to the command stream.",
-            503,
-          );
+          throw phoneOffline();
         }
         const ack = await this.sendDtmfCommand(digits, {
           callId: current?.callId ?? undefined,
