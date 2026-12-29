@@ -7,7 +7,7 @@ import { type HeardJudge, OpenAiLiveGateway } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { enrollPhone, useBrainDaemon } from "./brain-driver-daemon.ts";
-import { task } from "./brain-driver-fixture.ts";
+import { command, task } from "./brain-driver-fixture.ts";
 import { MAC, session } from "./chat-lane-fixture.ts";
 import { openCall } from "./phone-runtime-fixture.ts";
 import { openAiCall } from "./runtime-fixture.ts";
@@ -163,6 +163,8 @@ async function brisk(
     card,
     pocket,
     telling,
+    /** How far the news of what came of it has got on the call. */
+    news: () => gateway.reachOf(POCKET, "outcome:task-nora")?.state,
     owner: speaks("input"),
     async she(delta: string, afterMs?: number) {
       speaks("output")(delta, afterMs);
@@ -248,6 +250,7 @@ describe.each(OUTCOMES)("a call without a pause, and the message: %s", (what, _,
 
   test("she learns after the call that it ended on it, and that nothing shows they know", async () => {
     const c = await brisk(what);
+    await until(() => c.firstAnswer() === WAITS);
     c.desk.approve(c.card);
     await until(() => c.reached("thinking", fact).length > 0);
     // Whoever asked for something and approved it can seem to know the rest.
@@ -347,42 +350,72 @@ describe.each(OUTCOMES.map(([what, , fact]) => [what, fact] as const))(
   "a message approved while they are at the door: %s",
   (what, fact) => {
     type StoppedClock = ReturnType<typeof stoppedClock>;
+    /** The chat stays open without a word on what was read there. Only the news ends that wait. */
+    const isOpen = { jobAlertTiming: { seenWaitMs: NO_PAUSE_MS, startDelayMs: 0 } };
+
     async function atTheDoor(c: Awaited<ReturnType<typeof brisk>>, clock: StoppedClock) {
       c.owner(DOOR);
       c.desk.approve(c.card);
-      await clock.until(() => c.work.notes.length > 0);
+      await clock.until(() => c.news() === "waiting");
       // Longer than it takes to be tried again.
       await clock.pass(3 * USER_GAP_MS);
       // Neither what became of the card nor that the request has ended, however silent.
       for (const words of [fact, "The owner approved"])
         expect([...c.reached("thinking", words), ...c.reached("commentary", words)]).toEqual([]);
+      expect(c.news()).toBe("waiting");
+    }
+
+    async function isBack(c: Awaited<ReturnType<typeof brisk>>, clock: StoppedClock) {
+      c.owner("Here I am.");
+      await clock.pass(USER_GAP_MS);
     }
 
     test("she is given it once they are back", async () => {
-      const c = await brisk(what);
+      const c = await brisk(what, isOpen);
       using clock = stoppedClock();
       await atTheDoor(c, clock);
-      c.owner("Here I am.");
-      await clock.pass(3 * USER_GAP_MS);
-      expect(c.reached("thinking", fact)).not.toEqual([]);
+      await isBack(c, clock);
+      await clock.pass(2 * USER_GAP_MS);
+      expect(c.news()).toBe("given");
+      // The fact alone can also reach her as something that came while they were talking.
+      const [news, ...more] = c.reached("thinking", "It replaces what you were told");
+      expect(news!.text).toContain(fact);
+      expect(more).toEqual([]);
       // The owner takes it for done, so she is to tell them if it is not.
       const toSay = c.reached("commentary", "owner approved it").length;
       expect(toSay).toBe(what === "sent" ? 0 : 1);
     });
 
+    test("she is given it in time also if they read her answer in the chat there", async () => {
+      const c = await brisk(what, isOpen);
+      using clock = stoppedClock();
+      await atTheDoor(c, clock);
+      c.desk.socket.send({
+        ...command(MAC, c.desk.socket.epoch, "seen"),
+        type: "ClientAck",
+        payload: { throughSequence: c.work.ledger.sessionEventSequence(MAC), seen: true },
+      });
+      await clock.until(() => c.desk.socket.messages.some(({ type }) => type === "ack"));
+      await clock.pass(3 * USER_GAP_MS);
+      expect(c.news()).toBe("waiting");
+      await isBack(c, clock);
+      await clock.pass(2 * USER_GAP_MS);
+      expect(c.news()).toBe("given");
+      expect(c.reached("thinking", "It replaces what you were told")[0]!.text).toContain(fact);
+    });
+
     test("the silence there is no pause for her to begin in", async () => {
-      const c = await brisk(what, {}, undefined, LIVE_PAUSE_MS);
+      const c = await brisk(what, isOpen, undefined, LIVE_PAUSE_MS);
       using clock = stoppedClock();
       await atTheDoor(c, clock);
       await clock.pass(10 * LIVE_PAUSE_MS);
       expect(c.reached("commentary", "")).toEqual([]);
-      c.owner("Here I am.");
-      await clock.pass(3 * USER_GAP_MS);
-      expect(c.reached("commentary", "")).not.toEqual([]);
+      await isBack(c, clock);
+      await clock.until(() => c.reached("commentary", "").length > 0);
     });
 
     test("it reaches them after the call if they hang up there", async () => {
-      const c = await brisk(what);
+      const c = await brisk(what, isOpen);
       using clock = stoppedClock();
       await atTheDoor(c, clock);
       // Whoever approved something can seem to know the rest.

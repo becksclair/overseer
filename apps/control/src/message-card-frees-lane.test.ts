@@ -13,7 +13,6 @@ import { MAC, note as noting, session } from "./chat-lane-fixture.ts";
 import { addDiagnosticSink } from "./diagnostic-note.ts";
 import type { Realtime } from "./outbound-errand-fixture.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
-import { controlPrompts } from "./prompts/index.ts";
 import { openAiCall } from "./runtime-fixture.ts";
 import { recordSources } from "./source-labels.ts";
 import { type Call, send, type Step, waitsAgain, write } from "./typed-work-fixture.ts";
@@ -194,6 +193,11 @@ const toTell = (c: Awaited<ReturnType<typeof at>>) =>
     .filter(({ tools }) => tools.includes("write_to_owner"))
     .map(({ text }) => text.slice(text.lastIndexOf("BEGIN ENDED WORK")))
     .at(-1) ?? "";
+/** She writes nothing, because they would know all of it. */
+const takesForKnown: Step = (request) => [
+  "write_to_owner",
+  { already_known: [...request.matchAll(/\\"id\\":\\"(task-[^\\]+)\\"/gu)].map(([, id]) => id!) },
+];
 /** The same on a call, which is still up. */
 async function onCall(message = "See you at eight") {
   const c = await at();
@@ -772,12 +776,18 @@ test.each([
 
 /** What she says on a call that tells them what came of the approval. */
 const TELLS = "So, that is what came of it, and now you know all of it.";
+/** Something else that they asked for, of which she says nothing on the call. */
+const KITCHEN = "The kitchen has a new oven.";
 
 /** The owner is on a call on the phone. What she has to say goes out at once, and nobody hears it. */
-async function elsewhere() {
+async function elsewhere(options: Parameters<typeof session>[0] = {}) {
   // After the call it goes by what she said.
   const c = await at({
-    judgeJob: async ({ said }) => ({ told: said.includes(TELLS), stands: "done" }),
+    judgeJob: async ({ said, result }) => ({
+      told: said.includes(TELLS) && !result.includes(KITCHEN),
+      stands: "done",
+    }),
+    ...options,
   });
   const pocket = await c.work.owner("pocket", "phone");
   const { epoch } = pocket.socket;
@@ -822,54 +832,99 @@ describe("a call on another device", () => {
     await until(() => toTell(c).includes(toHer));
   });
 
-  test.each([
+  describe.each([
     ["sent", "that means accepted for sending"],
     ["refused", "No such chat"],
     ["unknown", "got no answer"],
-  ])("without a pause has it at once all the same: %s", async (what, toThem) => {
-    const c = await elsewhere();
-    const nudges: Nudge[] = [];
-    Object.assign(c.realtime, { enqueueIdleNudge: (nudge: Nudge) => nudges.push(nudge) > 0 });
-    if (what === "unknown") c.work.loseAnswers();
-    c.type("nora", "Tell Nora when it closes", [
-      write(what === "refused" ? "Refused at ten" : "It closes at ten"),
-      { says: "It waits." },
-    ]);
-    const card = await c.desk.card();
-    await c.isOver("nora");
-    c.desk.approve(card);
-    c.desk.socket.close();
-    await until(() => c.ended());
-    const { id, about, onTold, isPending } = c.ended()!;
-    const note = c.notes.find(({ key }) => key.startsWith("outcome:"))!;
-    expect(note).toMatchObject({ voiceSessionId: "pocket", bare: true });
-    expect(note.toSay).toBeUndefined();
-    for (const fact of [toThem, "It has been known since ", "It replaces what you were told"])
-      expect(note.brief).toContain(fact);
-    expect(about).toContain(toThem);
-    // What she tells by herself takes the place of the one that waits for a pause.
-    const [nudge] = nudges;
-    const words = () => (typeof nudge!.content === "function" ? nudge!.content() : nudge!.content);
-    expect([nudges.length, nudge!.follows, words()]).toEqual([1, id, about]);
-    c.runtime.recordVoiceTurn({
-      voiceSessionId: "pocket",
-      providerSessionId: "rtc_pocket",
-      role: "assistant",
-      text: TELLS,
-      startMs: 1_000,
-      sources: [],
-      heardFrom: Date.now(),
+  ])("without a pause: %s", (what, toThem) => {
+    /** They approve it in the chat while the answer there may still be unread, and close the app. */
+    async function approved(answer = "It waits.") {
+      const c = await elsewhere({
+        // Only what came of the message ends the wait for that answer to be read.
+        jobAlertTiming: { seenWaitMs: 3_600_000, reconnectWaitMs: 3_600_000, startDelayMs: 0 },
+      });
+      const nudges: Nudge[] = [];
+      Object.assign(c.realtime, { enqueueIdleNudge: (nudge: Nudge) => nudges.push(nudge) > 0 });
+      if (what === "unknown") c.work.loseAnswers();
+      c.type("nora", "Tell Nora when it closes", [
+        write(what === "refused" ? "Refused at ten" : "It closes at ten"),
+        { says: answer },
+      ]);
+      const card = await c.desk.card();
+      await c.isOver("nora");
+      c.desk.approve(card);
+      c.desk.socket.close();
+      await until(() => c.ended());
+      return {
+        ...c,
+        nudges,
+        she: (text: string) =>
+          c.runtime.recordVoiceTurn({
+            voiceSessionId: "pocket",
+            providerSessionId: "rtc_pocket",
+            role: "assistant",
+            text,
+            startMs: 1_000,
+            sources: [],
+            heardFrom: Date.now(),
+          }),
+        /** What the chat shows of her answer to the request. */
+        inChat: () =>
+          c.ledger
+            .replay(MAC, 0)
+            .events.flatMap(({ type, payload }) =>
+              type === "TaskCompleted" ? [payload.summary] : [],
+            ),
+      };
+    }
+
+    test("has it at once all the same, and nothing of it is left once it was told", async () => {
+      const c = await approved();
+      const { id, about, onTold, isPending } = c.ended()!;
+      const note = c.notes.find(({ key }) => key.startsWith("outcome:"))!;
+      expect(note).toMatchObject({ voiceSessionId: "pocket", bare: true });
+      expect(note.toSay).toBeUndefined();
+      for (const fact of [toThem, "It has been known since ", "It replaces what you were told"])
+        expect(note.brief).toContain(fact);
+      expect(about).toContain(toThem);
+      // What she tells by herself takes the place of the one that waits for a pause.
+      const [nudge] = c.nudges;
+      const words = () =>
+        typeof nudge!.content === "function" ? nudge!.content() : nudge!.content;
+      expect([c.nudges.length, nudge!.follows, words()]).toEqual([1, id, about]);
+      c.she(TELLS);
+      onTold!();
+      expect([isPending!(), note.isCurrent!(), words()]).toEqual([false, false, ""]);
+      await c.hangUp();
+      await until(() => !c.ledger.database.query("SELECT 1 FROM job_alerts").get());
+      // That it waits was out of date before anybody read it, and is still in the chat.
+      expect([toTell(c), c.inbox(), c.inChat()]).toEqual(["", [], ["It waits."]]);
     });
-    onTold!();
-    expect([isPending!(), note.isCurrent!(), words()]).toEqual([false, false, ""]);
-    await c.hangUp();
-    await Bun.sleep(300);
-    // The answer to the request itself is another matter.
-    const { endedSince } = controlPrompts("en");
-    expect([toTell(c), c.inbox()]).toEqual([
-      "",
-      [`Tell Nora when it closes: It waits.\n\n${endedSince}`],
-    ]);
+
+    test("leaves what else the answer says for after the call", async () => {
+      const c = await approved(`${KITCHEN} The message waits.`);
+      c.she(TELLS);
+      c.ended()!.onTold!();
+      c.work.follow([takesForKnown, takesForKnown]);
+      await c.hangUp();
+      await until(() => c.inbox().length > 0);
+      expect(c.inbox()).toEqual([expect.stringContaining(KITCHEN)]);
+    });
+
+    test.each(["nothing is said of it", "the call takes other words for it"])(
+      "has it in the inbox after the call if %s",
+      async (how) => {
+        const c = await approved();
+        c.she("The ferns look fine.");
+        if (how !== "nothing is said of it") c.ended()!.onTold!();
+        // She is wrong about what they know, so she writes nothing of it either.
+        c.work.follow([takesForKnown, takesForKnown]);
+        await c.hangUp();
+        await until(() => c.inbox().length > 0);
+        expect(c.inbox()).toEqual([expect.stringContaining(toThem)]);
+        expect(toTell(c)).toContain("clearly shows that they know what came of it");
+      },
+    );
   });
 
   test("goes on being asked whether they have heard it once it is given again", async () => {

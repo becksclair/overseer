@@ -851,6 +851,71 @@ test("an open app has half a minute to report the result as seen", async () => {
   expect(jobs(ledger)).toMatchObject([{ summary: RESULT, state: "unread" }]);
 });
 
+/** An answer that waits for an open app, from a job whose last worker has just ended. */
+async function waitingForCard(tell?: (work: EndedWork) => void) {
+  const all = await handedOn(() => true, tell);
+  // The answer is out while a worker still waits for a card.
+  Object.assign(all.workers, { running: true, onCard: true });
+  const clock = stoppedClock();
+  cleanups.push(() => clock[Symbol.dispose]());
+  all.alerts.changed("voice-1");
+  await clock.over(Bun.sleep(1_000));
+  expect([all.said, jobs(all.ledger)]).toEqual([[], []]);
+  Object.assign(all.workers, { running: false, onCard: false });
+  return { ...all, clock };
+}
+
+describe("an open app that has not reported the answer as seen", () => {
+  test("does not hold up what a worker found meanwhile, and that is told once", async () => {
+    const { ledger, workers, alerts, said, clock } = await waitingForCard();
+    const found = {
+      at: later(1),
+      text: "Hotel Luna has no rooms.",
+      said: "no",
+      sources: [],
+    } as const;
+    workers.finished = [found];
+    alerts.changed("voice-1");
+    alerts.changed("voice-1");
+    await clock.pass(100);
+    const told = `${found.text}\n\n${RESULT}`;
+    // The answer is from before that, and nobody has read it for what no longer holds.
+    expect(jobs(ledger)).toMatchObject([{ summary: `${told}\n\n${WORK_ENDED}` }]);
+    alerts.changed("voice-1");
+    await clock.over(Bun.sleep(60_000));
+    expect([said.flat(), jobs(ledger).length, open(ledger)]).toEqual([[told], 1, 0]);
+  });
+
+  test("leaves the result to be told once the answer is read", async () => {
+    const offered: EndedWork[] = [];
+    const { ledger, workers, alerts, clock } = await waitingForCard((work) => offered.push(work));
+    workers.finished = [
+      { at: later(1), text: "Hotel Luna has no rooms.", said: "no", sources: [] },
+    ];
+    alerts.changed("voice-1");
+    await clock.pass(100);
+    const [work] = offered;
+    expect(work!.forCall).toContain(RESULT);
+    alerts.seen("voice-1", 10_000);
+    // A call that has it would drop it otherwise.
+    expect(work!.isUntold()).toBeTrue();
+    expect(work!.forCall).toEndWith(": Hotel Luna has no rooms.");
+    expect(work!.ownAnswer).toBeUndefined();
+    work!.settle("alert");
+    expect(jobs(ledger)).toMatchObject([{ summary: "Hotel Luna has no rooms." }]);
+  });
+
+  test("still has the rest of its time after a change that brings nothing new", async () => {
+    const { ledger, alerts, clock } = await waitingForCard();
+    alerts.changed("voice-1");
+    await clock.over(Bun.sleep(28_000));
+    expect([jobs(ledger), open(ledger)]).toEqual([[], 1]);
+    alerts.seen("voice-1", 10_000);
+    await clock.until(() => open(ledger) === 0);
+    expect(jobs(ledger)).toEqual([]);
+  });
+});
+
 /** A result that waits for an open app, which can lose its connection. */
 async function waiting() {
   let isOpen = true;
@@ -1095,7 +1160,10 @@ describe("a job that left work to background workers", () => {
       ownAnswer: expect.stringContaining("your own answer"),
     });
     alerts.seen("voice-1", 10_000);
-    expect(offered[0]!.isUntold()).toBeFalse();
+    // What a worker found is news all the same, and she hears that the rest was read.
+    expect(offered[0]!.isUntold()).toBeTrue();
+    expect(offered[0]!.heardBefore).toEndWith('they know this: ["Mar is closed."]');
+    expect(offered[0]!.ownAnswer).toBeUndefined();
     alerts.changed("voice-1");
     await until(() => offered.length === 2);
     expect(offered[1]!.outcome).toBe("Mar is closed.");
@@ -1621,7 +1689,7 @@ describe("a job that left work to background workers", () => {
     ]);
     // The conversation has none of it.
     expect(items.map(({ summary }) => summary).join("")).toBe(
-      `${"🏨".repeat(30_000)}\n\n${RESULT}`,
+      `${"🏨".repeat(30_000)}\n\n${RESULT}\n\n${WORK_ENDED}`,
     );
   });
 

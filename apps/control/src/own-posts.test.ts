@@ -16,6 +16,7 @@ import { until } from "@overseer/test-support";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { connect, enrollPhone, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
+import { controlPrompts } from "./prompts/index.ts";
 import { addDiagnosticSink } from "./diagnostic-note.ts";
 import type { Ledger } from "./ledger.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
@@ -42,6 +43,10 @@ import {
 useBrainDaemon();
 
 const NOTE = "Note the bakery opens at nine";
+/** What the worker found and, below it, her answer from before that, marked as out of date. */
+const OUTCOME = expect.stringMatching(
+  new RegExp(`messenger.*\\n\\nDone\\n\\n${RegExp.escape(controlPrompts("en").endedSince)}$`, "su"),
+);
 /** An app that shows every card, those of chat messages as well. */
 const CARDS = {
   actionApprovalCards: 1,
@@ -457,7 +462,7 @@ describe("a worker that finishes while the owner is away", () => {
       {
         priority: "high",
         state: "unread",
-        summary: expect.stringMatching(/messenger.*\n\nDone$/su),
+        summary: OUTCOME,
       },
     ]);
     work.runtime.workerResultsChanged("mac");
@@ -488,7 +493,7 @@ describe("a worker that finishes while the owner is away", () => {
       {
         priority: "normal",
         state: "unread",
-        summary: expect.stringMatching(/messenger.*\n\nDone$/su),
+        summary: OUTCOME,
       },
     ]);
   });
@@ -1967,7 +1972,7 @@ describe("the owner comes first while she writes", () => {
       {
         priority: "high",
         state: "unread",
-        summary: expect.stringMatching(/messenger.*\n\nDone$/su),
+        summary: OUTCOME,
       },
     ]);
     // It is not told again once they have hung up.
@@ -2071,9 +2076,7 @@ test("while the owner has it turned off, no model runs and the outcome alerts th
   finish();
   await until(() => open().length === 0);
   expect([posts(), turns()]).toEqual([[], []]);
-  expect(items()).toMatchObject([
-    { priority: "high", state: "unread", summary: expect.stringMatching(/messenger.*\n\nDone$/su) },
-  ]);
+  expect(items()).toMatchObject([{ priority: "high", state: "unread", summary: OUTCOME }]);
 });
 
 /** She is at work on a request from the phone until `goOn`, and the worker is still at it. */
@@ -2095,9 +2098,7 @@ async function busy(steps: Step[] = [], options: Partial<OperatorRuntimeOptions>
 }
 
 describe("while something else has the operator", () => {
-  const raw = [
-    { priority: "high", state: "unread", summary: expect.stringMatching(/messenger.*\n\nDone$/su) },
-  ];
+  const raw = [{ priority: "high", state: "unread", summary: OUTCOME }];
 
   test.each(["before", "after"])(
     "an outcome that is ready %s a card appears does not wait with it",
