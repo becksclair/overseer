@@ -1,9 +1,12 @@
 import type { CodingQuestion } from "@overseer/t3-operator";
 import type { Database } from "bun:sqlite";
+import { awaitCodingEnd, awaited, awaitsCodingEnd } from "./coding-ends.ts";
 import { itemAlert } from "./job-alerts.ts";
 import { saveJobItem } from "./job-items.ts";
 import { inOneTransaction } from "./leg-reads.ts";
 import type { Ledger } from "./ledger.ts";
+import type { WorkEnd } from "./request-work.ts";
+import { noteEnd } from "./requests.ts";
 import { settleDelivery, tableExists } from "./main-conversation.ts";
 import { codingWorkSources } from "./source-labels.ts";
 import type { WatchEventRecord } from "./watch-rules.ts";
@@ -126,8 +129,6 @@ type StartedJob = {
   thread_generation: number;
 };
 
-/** The owner has to hear once of the end, so a row waits for it from when the worker is instructed. */
-const awaited = (jobId: string) => `coding:${jobId}`;
 /** The ID of a run holds that of its thread, which can be longer than a key may be. */
 const endedKey = (jobId: string, runId: string) =>
   `${awaited(jobId)}:${new Bun.CryptoHasher("sha256").update(runId).digest("hex")}`;
@@ -150,19 +151,6 @@ export function codingResultSources(database: Database, sessionId: string, dedup
   const thread = codingThreadOf(database, dedupeKey);
   return thread ? codingWorkSources(database, sessionId, thread) : undefined;
 }
-
-export function awaitCodingEnd(
-  database: Database,
-  job: Pick<StartedJob, "job_id" | "session_id">,
-): void {
-  database.run(
-    "INSERT OR IGNORE INTO job_alerts (task_id, session_id, created_at) VALUES (?, ?, ?)",
-    [awaited(job.job_id), job.session_id, new Date().toISOString()],
-  );
-}
-
-export const awaitsCodingEnd = (database: Database, jobId: string): boolean =>
-  database.query("SELECT 1 FROM job_alerts WHERE task_id = ?").get(awaited(jobId)) !== null;
 
 /** What a watch tells of a run that is over. */
 const RUN_ENDS = ["completed", "failed", "stopped"];
@@ -319,13 +307,22 @@ export function saveCodingEnd(
     )
     .get(sessionId, threadId);
   const dedupeKey = endedKey(job.job_id, runId ?? status);
+  const said = [CODING_END[status] ?? `It ended as ${status}.`, latest]
+    .filter(Boolean)
+    .join("\n\n");
   inOneTransaction(database, () => {
     forgetCodingEnd(database, job.job_id);
+    // The inbox keeps its beginning, and only for some days.
+    noteEnd(
+      database,
+      { kind: "coding", id: job.job_id },
+      { state: ENDED_AS[status] ?? "failed", text: said },
+    );
     saveJobItem(ledger.phoneErrands, {
       sessionId,
       dedupeKey,
       title: request?.instruction.trim() || "A coding job",
-      text: [CODING_END[status] ?? `It ended as ${status}.`, latest].filter(Boolean).join("\n\n"),
+      text: said,
       ...(status !== STOPPED_WITH_REQUEST &&
         status !== STOPPED_WITH_GOAL && {
           status:
@@ -355,6 +352,14 @@ const CODING_END: Record<string, string> = {
     "The coding job was stopped along with the request that had started it. Its thread in T3 Code and what it had done so far are still there, so it can be taken up again.",
   [MANUAL]:
     "The coding job can no longer be followed from here, so how it ended is not known. It is in T3 Code.",
+};
+
+/** Any other end is a failure for the request that the job was for. */
+const ENDED_AS: Record<string, WorkEnd["state"]> = {
+  completed: "done",
+  cancelled: "stopped",
+  [STOPPED_WITH_GOAL]: "stopped",
+  [STOPPED_WITH_REQUEST]: "stopped",
 };
 
 /** The jobs that were handed to the owner before they ended. */

@@ -21,6 +21,8 @@ test("a save that the ledger refuses is known to have changed nothing", async ()
   const vet = ledger.reminders.create({ title: "Vet", ...TIMES }, Date.now()).reminder;
   await invoke("add_standing_instruction", { text: "Use metric." });
   const [rule] = ledger.standingInstructions.list();
+  const listed = () => ledger.requests.open().flatMap(({ made }) => made);
+  expect(listed()).toEqual([{ kind: "rule", id: rule!.id, stands: true, text: rule!.text }]);
   const state = () => [ledger.reminders.scheduled(), ledger.standingInstructions.list()];
   const before = state();
 
@@ -30,12 +32,12 @@ test("a save that the ledger refuses is known to have changed nothing", async ()
         `CREATE TRIGGER no_${table}_${change} BEFORE ${change} ON ${table}
          BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END`,
       );
-  const listed = { reminderId: vet.id, revision: vet.revision };
+  const shown = { reminderId: vet.id, revision: vet.revision };
   const current = { id: rule!.id, revision: rule!.revision };
   for (const [name, args] of [
     ["save_reminder", { title: "Basil", ...TIMES, settledBy: "at six", asksFor: "new" }],
-    ["change_reminder", { ...listed, title: "Vet, with the cat" }],
-    ["delete_reminder", listed],
+    ["change_reminder", { ...shown, title: "Vet, with the cat" }],
+    ["delete_reminder", shown],
     ["add_standing_instruction", { text: "Use Celsius." }],
     ["update_standing_instruction", { ...current, text: "Use miles." }],
     ["delete_standing_instruction", current],
@@ -47,6 +49,7 @@ test("a save that the ledger refuses is known to have changed nothing", async ()
   expect(state()).toEqual(before);
   // Only the rule from before is noted as done.
   expect(done).toEqual(["rule saved"]);
+  expect(listed()).toHaveLength(1);
 });
 
 test("a lookup that breaks off changed nothing", async () => {

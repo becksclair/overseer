@@ -453,6 +453,7 @@ import {
 import { PlaceBookmarkStore } from "./place-bookmarks.ts";
 import { mayUsePrivateMemory } from "./private-memory.ts";
 import type { createVisionLane } from "./vision-lane.ts";
+import { listMissing } from "./requests.ts";
 import { helperNameSources, isVisualTask, mayName, nameOf, openWork } from "./open-work.ts";
 import { describeOtherWork, nothingDone, type OtherWork } from "./other-work.ts";
 import { OperatorSlot } from "./operator-slot.ts";
@@ -2227,6 +2228,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         return ledger.recoverTaskDispatches();
       },
     );
+    listMissing(ledger.database);
     recoveredActions = ledger.recoverOperatorActions();
     recoveredSteers = ledger.recoverDelegationSteers();
     if (new Set(recovered.map(({ lane }) => lane)).size < recovered.length)

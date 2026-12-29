@@ -42,6 +42,7 @@ import { ledgerHint } from "./ledger-hint.ts";
 import type { OutboundCallOutcome } from "./outbound-errand.ts";
 import { migratePhoneAuthThrottle } from "./phone-auth-throttle.ts";
 import { normalizeE164PhoneNumber } from "./phone-trust-gate.ts";
+import { noteWork } from "./requests.ts";
 
 export type CallbackMatchMode = "none" | "single_exact" | "ambiguous_multiple" | "no_number_match";
 
@@ -798,47 +799,51 @@ export class PhoneErrandStore {
       recordCalls: false,
     });
 
-    this.#database
-      .query(
-        `
-        INSERT INTO phone_errands (
-          errand_id, originating_session_id, venue_name, normalized_phone, alternate_phones_json,
-          goal, state, outcome_classification, brief_json, policy_json, accepted_terms_json,
-          pending_question, callback_expected_until, callback_window_text,
-          now_followup_id, now_followup_section, calendar_event_id,
-          commitment_locked, retry_count, next_retry_at, active_phone_session_id,
-          last_escalation_id, created_at, updated_at, completed_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `,
-      )
-      .run(
-        validated.errandId,
-        validated.originatingSessionId,
-        validated.venueName,
-        validated.normalizedPhone,
-        JSON.stringify(validated.alternatePhones),
-        validated.goal,
-        validated.state,
-        validated.outcomeClassification ?? null,
-        validated.brief ? JSON.stringify(validated.brief) : null,
-        validated.policy ? JSON.stringify(validated.policy) : null,
-        validated.acceptedTerms ? JSON.stringify(validated.acceptedTerms) : null,
-        validated.pendingQuestion ?? null,
-        validated.callbackExpectedUntil ?? null,
-        validated.callbackWindowText ?? null,
-        validated.nowFollowupId ?? null,
-        validated.nowFollowupSection ?? null,
-        validated.calendarEventId ?? null,
-        validated.commitmentLocked ? 1 : 0,
-        validated.retryCount,
-        validated.nextRetryAt ?? null,
-        validated.activePhoneSessionId ?? null,
-        validated.lastEscalationId ?? null,
-        validated.createdAt,
-        validated.updatedAt,
-        validated.completedAt ?? null,
-      );
+    this.#runTx(() => {
+      this.#database
+        .query(
+          `
+          INSERT INTO phone_errands (
+            errand_id, originating_session_id, venue_name, normalized_phone, alternate_phones_json,
+            goal, state, outcome_classification, brief_json, policy_json, accepted_terms_json,
+            pending_question, callback_expected_until, callback_window_text,
+            now_followup_id, now_followup_section, calendar_event_id,
+            commitment_locked, retry_count, next_retry_at, active_phone_session_id,
+            last_escalation_id, created_at, updated_at, completed_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `,
+        )
+        .run(
+          validated.errandId,
+          validated.originatingSessionId,
+          validated.venueName,
+          validated.normalizedPhone,
+          JSON.stringify(validated.alternatePhones),
+          validated.goal,
+          validated.state,
+          validated.outcomeClassification ?? null,
+          validated.brief ? JSON.stringify(validated.brief) : null,
+          validated.policy ? JSON.stringify(validated.policy) : null,
+          validated.acceptedTerms ? JSON.stringify(validated.acceptedTerms) : null,
+          validated.pendingQuestion ?? null,
+          validated.callbackExpectedUntil ?? null,
+          validated.callbackWindowText ?? null,
+          validated.nowFollowupId ?? null,
+          validated.nowFollowupSection ?? null,
+          validated.calendarEventId ?? null,
+          validated.commitmentLocked ? 1 : 0,
+          validated.retryCount,
+          validated.nextRetryAt ?? null,
+          validated.activePhoneSessionId ?? null,
+          validated.lastEscalationId ?? null,
+          validated.createdAt,
+          validated.updatedAt,
+          validated.completedAt ?? null,
+        );
 
+      if (!validated.brief?.rehearsal)
+        noteWork(this.#database, { kind: "errand", id: validated.errandId });
+    });
     this.#errandChanged(validated.originatingSessionId, validated.errandId);
     return validated;
   }
