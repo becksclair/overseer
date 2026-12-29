@@ -309,6 +309,21 @@ export function recordCallTold(
     .run(sessionId, as, JSON.stringify(given), readers, callId);
 }
 
+/** The tasks of which a call was told something. */
+export function tasksTold(
+  database: Database,
+  { sessionId, callId }: Call,
+): { sessionId: string; taskId: string }[] {
+  if (!hasCallTold(database)) return [];
+  return database
+    .query<{ sessionId: string; taskId: string }, [string, string]>(`
+      SELECT source_session_id AS sessionId,
+        substr(pointer_id, length('task:' || source_session_id || ':') + 1) AS taskId
+      FROM call_told WHERE session_id = ? AND call_id = ? AND pointer_id GLOB 'task:*'
+    `)
+    .all(sessionId, callId);
+}
+
 /** The part of these words of the session that was not said on this call. */
 function notSaidOnCall(
   database: Database,

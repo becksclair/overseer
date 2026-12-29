@@ -1,0 +1,224 @@
+/** What ended while a call was up, as the call may be reminded of it. */
+import { afterEach, expect, test } from "bun:test";
+import type { Sources } from "@overseer/protocol";
+import type { OpenWork } from "@overseer/provider-openai";
+import { until } from "@overseer/test-support";
+import { reset } from "./main-conversation-fixture.ts";
+import { workOfTask } from "./request-work.ts";
+import { noteWork } from "./requests.ts";
+import {
+  cleanUpRuntimeDatabases,
+  FakeOperator,
+  operatorFail,
+  operatorFinish,
+  operatorReply,
+  voiceTask,
+} from "./runtime-fixture.ts";
+import { helperSource, recordSources } from "./source-labels.ts";
+import { WorkerResultStore } from "./worker-results.ts";
+
+afterEach(cleanUpRuntimeDatabases);
+
+const REQUEST = "Count the files and name the branch";
+const SESSION = "voice-1";
+const LEG = "rtc_voice_1";
+const MAIL = { kind: "mail", ref: "gmail" } as const;
+const LONG_AGO = "2026-03-01T09:00:00.000Z";
+const DONE: OpenWork = {
+  what: REQUEST,
+  state: "done",
+  at: expect.any(Number),
+  result: "Three files",
+  sources: [],
+};
+
+/** A call that asked for something, before that has ended. */
+async function called(sources: Sources = []) {
+  const operator = new FakeOperator();
+  const call = await voiceTask(operator);
+  const { ledger } = call.runtime;
+  const [{ taskId }] = ledger.database
+    .query<{ taskId: string }, []>("SELECT task_id AS taskId FROM delegations")
+    .all() as [{ taskId: string }];
+  recordSources(ledger.database, SESSION, taskId, sources);
+  const isGiven = () =>
+    ledger.database.query("SELECT 1 FROM delegations WHERE callback_state = 'sent'").get() !== null;
+  return {
+    ...call,
+    operator,
+    ledger,
+    taskId,
+    isGiven,
+    finished: (leg = LEG) => call.runtime.finishedWork(SESSION, leg),
+    async answers() {
+      operatorReply(operator, "result", "Three files");
+      operatorFinish(operator, "finished");
+      await until(isGiven);
+    },
+  };
+}
+const running = async (check: (c: Awaited<ReturnType<typeof called>>) => Promise<void>) => {
+  const c = await called();
+  try {
+    await check(c);
+  } finally {
+    await c.close();
+  }
+};
+
+test("what a call asked for is on it once it has ended, on each connection of that call", () =>
+  running(async (c) => {
+    expect(c.finished()).toEqual([]);
+    await c.answers();
+    expect(c.finished()).toEqual([DONE]);
+    expect(c.runtime.openWork(SESSION)).toEqual([]);
+
+    expect(c.finished("rtc_voice_2")).toEqual([]);
+    for (const leg of [LEG, "rtc_voice_2"])
+      c.ledger.database.run(
+        `INSERT INTO voice_call_usage (voice_session_id, provider_session_id, logical_call_id,
+           pricing_version, first_seen_at, updated_at) VALUES (?1, ?2, ?3, '', ?4, ?4)
+         ON CONFLICT DO UPDATE SET logical_call_id = ?3`,
+        [SESSION, leg, LEG, LONG_AGO],
+      );
+    expect(c.finished("rtc_voice_2")).toEqual([DONE]);
+  }));
+
+test("what the call was not given yet is still open for it, and not finished", () =>
+  running(async (c) => {
+    await c.answers();
+    c.ledger.database.run("UPDATE delegations SET callback_state = 'eligible'");
+    expect(c.finished()).toEqual([]);
+    expect(c.runtime.openWork(SESSION)).toMatchObject([{ what: REQUEST, state: "ended" }]);
+  }));
+
+test("nothing from before the call or from before a Reset is on it", () =>
+  running(async (c) => {
+    await c.answers();
+    const { database } = c.ledger;
+    const [{ beganAt }] = database
+      .query<{ beganAt: string }, []>("SELECT started_at AS beganAt FROM call_records")
+      .all() as [{ beganAt: string }];
+    database.run("UPDATE call_records SET started_at = '2099-01-01T00:00:00.000Z'");
+    expect(c.finished()).toEqual([]);
+    database.run("UPDATE call_records SET started_at = ?", [beganAt]);
+    expect(c.finished()).toEqual([DONE]);
+    reset(c.ledger, SESSION);
+    expect(c.finished()).toEqual([]);
+  }));
+
+test("one that failed or was cancelled says so", () =>
+  running(async (c) => {
+    // The first failure is retried quietly.
+    operatorFail(c.operator, "failed");
+    await until(() => c.operator.actions.length === 2);
+    operatorFail(c.operator, "failed-again");
+    await until(c.isGiven);
+    const { result: _, ...failed } = DONE;
+    expect(c.finished()).toEqual([{ ...failed, state: "failed" }]);
+
+    const { taskId, ledger } = c;
+    ledger.database.run(
+      `INSERT INTO request_events (request_id, type, ref_kind, ref_id, ref_session, turn, created_at)
+       SELECT request_id, 'stop', 'task', ?1, ?2, 'a-turn', '2099-01-01T00:00:00.000Z'
+       FROM request_events WHERE type = 'work' AND ref_id = ?1`,
+      [taskId, SESSION],
+    );
+    expect(c.finished()).toEqual([{ ...failed, state: "cancelled" }]);
+  }));
+
+test("one that a helper is still at work for is not over, and its later answer is not repeated", () =>
+  running(async (c) => {
+    await c.answers();
+    const { subagents, database } = c.ledger;
+    subagents.create({
+      agentId: "rest",
+      voiceSessionId: SESSION,
+      threadGeneration: c.ledger.operatorGeneration(SESSION)!.threadGeneration,
+      taskName: "Count the rest",
+      agentType: "general",
+      plugins: [],
+      model: { instanceId: "test", model: "test-model", options: [] },
+    });
+    subagents.updateStatus("rest", "running");
+    noteWork(
+      database,
+      { kind: "helper", id: "rest" },
+      workOfTask({ sessionId: SESSION, taskId: c.taskId }),
+    );
+    expect(c.finished()).toEqual([]);
+
+    database.run(
+      "INSERT INTO work_sources (session_id, kind, ref_id, source) VALUES (?, 'subagent', 'rest', ?)",
+      [SESSION, c.taskId],
+    );
+    recordSources(database, SESSION, helperSource("rest"), []);
+    const results = new WorkerResultStore(database);
+    const run = results.begin(subagents.get("rest")!, { taskId: c.taskId });
+    results.file(run, { outcome: "answered", decision: "Nine more" }, []);
+    subagents.updateStatus("rest", "completed");
+    const { result: _, ...done } = DONE;
+    expect(c.finished()).toEqual([done]);
+  }));
+
+test.each([
+  ["from their mail, with that said", [MAIL], "Three files", [{ ...MAIL, isCarried: true }]],
+  ["that may not be named, without the words", "kept-out", undefined, []],
+] satisfies [string, Sources, string | undefined, Sources][])(
+  "the call is reminded of what came %s",
+  async (_, sources, result, named) => {
+    const c = await called(sources);
+    try {
+      await c.answers();
+      const { result: __, ...done } = DONE;
+      expect(c.finished()).toEqual([{ ...done, ...(result && { result }), sources: named }]);
+      // The request can be of the screen, and then has no words of the owner's.
+      c.ledger.database.run(
+        `UPDATE command_receipts SET envelope_json =
+           json_set(envelope_json, '$.requiresDesktopDispatch', json('true'))
+         WHERE command_id = (SELECT command_id FROM delegations)`,
+      );
+      expect(c.finished()).toEqual([{ state: "done", at: expect.any(Number), sources: [] }]);
+    } finally {
+      await c.close();
+    }
+  },
+);
+
+test("a request that another task went on with is one line, with the last that the call was given", () =>
+  running(async (c) => {
+    await c.answers();
+    const { database } = c.ledger;
+    await c.runtime.handleOpenAiFunctionCall({
+      voiceSessionId: SESSION,
+      providerSessionId: LEG,
+      providerCallId: "more",
+      name: "delegate_to_operator",
+      instruction: "Count the folders too",
+    });
+    operatorReply(c.operator, "more", "Three files, nine folders");
+    operatorFinish(c.operator, "more-finished");
+    await until(() => c.finished().length === 2);
+    const { at } = c.finished()[1]!;
+    database.run(
+      `UPDATE request_events SET request_id = (SELECT request_id FROM request_events WHERE ref_id = ?1)
+       WHERE type = 'work'`,
+      [c.taskId],
+    );
+    expect(c.finished()).toEqual([{ ...DONE, at, result: "Three files, nine folders" }]);
+
+    database.run("DELETE FROM call_told WHERE pointer_id NOT LIKE ?", [`%${c.taskId}`]);
+    const { result: _, ...done } = DONE;
+    expect(c.finished()).toEqual([done]);
+  }));
+
+test("what somebody else asked for on the call is not on it", () =>
+  running(async (c) => {
+    await c.answers();
+    expect(c.finished()).toEqual([DONE]);
+    c.ledger.database.run(
+      `UPDATE command_receipts
+       SET envelope_json = json_set(envelope_json, '$.payload.includeTranscriptTail', 0)`,
+    );
+    expect(c.finished()).toEqual([]);
+  }));

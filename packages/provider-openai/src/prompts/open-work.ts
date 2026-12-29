@@ -14,6 +14,9 @@ export type OpenWorkState =
   | "held"
   /** Its result has not reached the voice model. */
   | "ended"
+  /** It is over, and as far as is known the voice model was given word of it. */
+  | "done"
+  | "failed"
   /** The voice model is still to be told that it was stopped. */
   | "cancelled"
   /** The voice model is being given a result or a question of it. */
@@ -35,6 +38,10 @@ export type OpenWorkLine = {
   /** How long ago it was asked for or, for one that is over, ended or was given to her. */
   seconds?: number;
   question?: string;
+  /** What it has left for them somewhere, such as a reminder, as that is now. */
+  saved?: string;
+  /** What the voice model was told came of it. */
+  result?: string;
   /** How far the question has got, if the owner may not have heard it yet. */
   questionIs?: "arriving" | "unheard" | "maybe_told";
   step?: { text: string; seconds: number };
@@ -61,6 +68,8 @@ export type OpenWorkWords = {
   readonly something: string;
   readonly somethingPrivate: string;
   readonly step: (when: string, text: string) => string;
+  readonly saved: (text: string) => string;
+  readonly result: (text: string) => string;
   readonly unconfirmedJobs: (jobs: string) => string;
   readonly fromBeforeToday: (count: number) => string;
   readonly kinds: Readonly<Record<OpenWorkState, string>>;
@@ -107,7 +116,7 @@ export function openWorkText(
   )}`;
 
   function lineOf(work: OpenWorkLine): string {
-    const { what, by, askedOn, state, seconds, question, questionIs, step } = work;
+    const { what, by, askedOn, state, seconds, question, questionIs, step, saved, result } = work;
     const when = ago(seconds);
     const stands = words.states({
       // A worker counts from its last job, which it may have been given much later.
@@ -123,6 +132,8 @@ export function openWorkText(
       }: ${stands}.`,
       questionIs && words.question[questionIs],
       step && words.step(words.ago(step.seconds), JSON.stringify(step.text)),
+      saved && words.saved(JSON.stringify(saved)),
+      result && words.result(JSON.stringify(result)),
     ]
       .filter(Boolean)
       .join(" ");

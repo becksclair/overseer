@@ -4173,15 +4173,16 @@ describe("a question that she took on herself", () => {
   });
 
   test.each([
-    ["is hers if the judge leaned to work and then found it in what she was told", true, 1],
-    ["is not hers if the judge leaned to work and something else spoke against it", false, 0],
-  ])("%s", async (_, isKnown, cues) => {
+    ["is hers if the judge leaned to work and then found it in her day's plans", "onKnownPlans", 1],
+    ["is hers if it then found it in how her requests stand", "onKnownWork", 1],
+    ["is not hers if the judge leaned to work and something else spoke against it", undefined, 0],
+  ] as const)("%s", async (_, known, cues) => {
     const TODAY = "What have I still got on today?";
     const BYE = "That's all I need. Bye!";
     const c = await call(() => "awaited", {
-      classify: async ({ dialogue, onAnswer, onKnownPlans }) => {
-        const isIt = dialogue.at(-1)!.text === TODAY;
-        if (isIt && isKnown) onKnownPlans?.();
+      classify: async ({ onAnswer, ...input }) => {
+        const isIt = input.dialogue.at(-1)!.text === TODAY;
+        if (isIt && known) input[known]?.();
         const asked = { choice: isIt ? "yes" : "no", confidence: 0.9 };
         onAnswer?.({ choice: "delegate", confidence: 0.4, probabilities: {}, asked });
         return "none";

@@ -17,7 +17,7 @@ import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operat
 import type { OperatorContract, OperatorToolBinding } from "@overseer/operator-contract";
 import type { CodingWorkerHost } from "@overseer/t3-operator";
 import { z } from "zod";
-import { keptForOwner, withoutCredentialsIn } from "./kept-for-owner.ts";
+import { keptForOwner, withoutCredentialsIn, withoutCredentialsListed } from "./kept-for-owner.ts";
 import { command, task } from "./brain-driver-fixture.ts";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
 import type { DraftDelivery } from "./daemon-drafts.ts";
@@ -1337,6 +1337,16 @@ test("no judge is given a credential from a rule or the conversation", async () 
   expect(promises).toEqual([
     { said: "Use [REDACTED].", reply: "I'll use [REDACTED].", askedEarlier: ["[REDACTED]"] },
   ]);
+  // So is that of how the requests stand.
+  const turns: unknown[] = [];
+  const classify = withoutCredentialsListed(async (turn) => {
+    turns.push(turn);
+    return "none";
+  });
+  const dialogue = [{ role: "user" as const, text: "All sorted?" }];
+  await classify({ dialogue, standing: `Saved: ${token}.` });
+  await classify({ dialogue });
+  expect(turns).toEqual([{ dialogue, standing: "Saved: [REDACTED]." }, { dialogue }]);
 });
 
 test("a verdict is not used once the owner has said something else, or changed the rule", async () => {

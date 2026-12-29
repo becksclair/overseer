@@ -2,7 +2,7 @@
  * Work of the owner's phone line that asks them something as the call ends. The phone gives each call
  * a session of its own, so the answer always comes from another one.
  */
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { until } from "@overseer/test-support";
 import { stoppedClock } from "@overseer/test-support/clock";
 import {
@@ -10,6 +10,7 @@ import {
   type FunctionCall,
   type HeardJudge,
   OpenAiLiveGateway,
+  type OpenWork,
   type PurchaseJudge,
 } from "@overseer/provider-openai";
 import { connect, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
@@ -18,6 +19,7 @@ import { line, lineSession, passphrase, setup } from "./owner-line-fixture.ts";
 import { PhoneLineControlBridge } from "./phone-line-control.ts";
 import { openCall, settledTurn } from "./phone-runtime-fixture.ts";
 import { openAiCall } from "./runtime-fixture.ts";
+import { recordSources } from "./source-labels.ts";
 import { NO_GOODBYE } from "./spoken-conversation-fixture.ts";
 import { asks, passesOnTo, phoneClient, type Step, writes } from "./typed-work-fixture.ts";
 
@@ -163,6 +165,7 @@ async function asked({
       unlocks,
       says: (text: string) => speaks("assistant", text),
       open: () => work.runtime.openWork(sessionId),
+      finished: () => work.runtime.finishedWork(sessionId, providerSessionId),
       /** Their words go to her work, which then follows `steps`. */
       async asks(instruction: string, steps: Step[], more: Partial<FunctionCall> = {}) {
         const said = [await speaks("user", instruction)];
@@ -193,6 +196,7 @@ async function asked({
     await openCall(work.runtime, "mac", socket.epoch);
     let providerSessionId = "rtc_mac";
     return {
+      finished: () => work.runtime.finishedWork("mac", providerSessionId),
       /** The line drops, and the same call goes on with a new connection. */
       async reconnects() {
         const call = { sessionId: "mac", connectionEpoch: socket.epoch };
@@ -1220,4 +1224,121 @@ test.each([
       ]),
     },
   ]);
+});
+
+test("the call that gave the answer knows what ended with it, and the reminder as it is now", async () => {
+  const at = await asked();
+  const next = await at.ring();
+  expect(next.finished()).toEqual([]);
+  await next.asks("The dark green", [["save_reminder", PICK_UP], { says: "Green is ordered." }]);
+  await at.ended();
+
+  const [ended] = next.finished();
+  expect(ended).toEqual({
+    what: PAINT,
+    state: "done",
+    at: expect.any(Number),
+    saved: expect.stringMatching(/«Pick up the paint».*3 de enero de 2099, 18:00/u),
+    result: "Green is ordered.",
+    sources: [],
+  });
+  at.ledger.database.run("UPDATE routines SET title = 'Fetch the paint'");
+  expect(next.finished()[0]!.saved).toContain("«Fetch the paint»");
+  expect(next.open()).toEqual([]);
+});
+
+test("a call that did not give the answer is not told of the end", async () => {
+  const at = await asked();
+  const other = await at.callOnMac();
+  const next = await at.ring();
+  await next.asks("The dark green", [{ says: "Green is ordered." }]);
+  await at.ended();
+  expect(next.finished()).toHaveLength(1);
+  expect(other.finished()).toEqual([]);
+});
+
+test("a Reset takes what has ended on the call", async () => {
+  const at = await asked();
+  const mac = await at.callOnMac();
+  await mac.asks("The dark green", [{ says: "Green is ordered." }]);
+  await at.ended();
+  expect(mac.finished()).toMatchObject([{ what: PAINT, result: "Green is ordered." }]);
+  await mac.reset();
+  expect(mac.finished()).toEqual([]);
+});
+
+test("a Reset where it was asked for takes it from the call that has the answer", async () => {
+  const at = await asked({ matchAnswer: async () => ({ answered: [] }) });
+  const mac = await at.callOnMac();
+  await mac.asks("Order the tulips", [asks("How many?")]);
+  await until(() => at.ledger.waitingForAnswer("mac").length === 1, "the question");
+  await mac.hang();
+  at.matches(async ({ questions }) => ({
+    answered: [questions.findIndex(({ question }) => question === "How many?")],
+  }));
+  const next = await at.ring();
+  await next.asks("Ten", [{ says: "Ten tulips are ordered." }]);
+  await until(() => next.finished().length === 1, "the end");
+  expect(next.finished()).toMatchObject([{ what: "Order the tulips" }]);
+  await mac.reset();
+  expect(next.finished()).toEqual([]);
+});
+
+/** What a call has finished, and then another of their requests changes the reminder it left. */
+async function changedByAnother() {
+  const at = await asked();
+  const next = await at.ring();
+  await next.asks("The dark green", [["save_reminder", PICK_UP], { says: "Green is ordered." }]);
+  await at.ended();
+  const mac = await at.callOnMac();
+  at.matches(async () => ({ answered: [] }));
+  const { id: reminderId, revision } = at.ledger.reminders.scheduled()[0]!;
+  await mac.asks("Make that seven", [
+    ["change_reminder", { reminderId, revision, dueAt: "2099-01-03T19:00:00+01:00" }],
+    { says: "It is at seven now." },
+  ]);
+  await until(() => outcomes(at.ledger, "mac").length > 0, "the change");
+  return { ...at, finished: () => next.finished() as [OpenWork] };
+}
+
+describe("a reminder that another of their requests changed since", () => {
+  const RESULT = { what: PAINT, state: "done", result: "Green is ordered." } as const;
+
+  test("is told as it is now", async () => {
+    const { finished } = await changedByAnother();
+    expect(finished()).toMatchObject([{ ...RESULT, saved: expect.stringContaining("19:00") }]);
+  });
+
+  test("is not told if the other devices may not show that request", async () => {
+    const { ledger, finished } = await changedByAnother();
+    ledger.conversation.withhold("mac");
+    expect(finished()[0]).toHaveProperty("saved");
+    const { id } = ledger.database
+      .query<{ id: string }, []>(
+        `SELECT event_id AS id FROM session_events
+         WHERE session_id = 'mac' AND event_type LIKE 'Assistant%' ORDER BY sequence DESC`,
+      )
+      .get()!;
+    recordSources(ledger.database, "mac", id, "kept-out");
+    expect(finished()).toMatchObject([RESULT]);
+    expect(finished()[0]).not.toHaveProperty("saved");
+  });
+
+  test("is not told if something private is behind the change, and an account is not named elsewhere", async () => {
+    const { ledger, finished } = await changedByAnother();
+    for (const [sessionId, sources] of [
+      ["mac", "kept-out"],
+      [lineSession, [{ kind: "mail", ref: "gmail" }]],
+    ] as const) {
+      const { taskId } = ledger.database
+        .query<{ taskId: string }, [string]>(
+          "SELECT task_id AS taskId FROM task_dispatches WHERE session_id = ?",
+        )
+        .get(sessionId)!;
+      recordSources(ledger.database, sessionId, taskId, sources);
+    }
+    expect(finished()).toEqual([
+      { ...RESULT, at: expect.any(Number), sources: [{ kind: "mail", isCarried: true }] },
+    ]);
+  });
 });

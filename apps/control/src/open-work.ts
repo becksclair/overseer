@@ -1,5 +1,12 @@
 import type { OperatorLane } from "@overseer/operator-contract";
-import { areNamed, asCarried, type PhoneErrandState, type Sources } from "@overseer/protocol";
+import {
+  areNamed,
+  asCarried,
+  joinSources,
+  type PhoneErrandState,
+  type Sources,
+  type VoiceLocale,
+} from "@overseer/protocol";
 import {
   isUnconfirmedJob,
   type ActiveWork,
@@ -9,13 +16,22 @@ import {
   type OpenWorkState,
 } from "@overseer/provider-openai";
 import { readCleared } from "./call-limits.ts";
+import { tasksTold } from "./call-reads.ts";
 import type { ConversationReader } from "./conversation-reader.ts";
 import type { Ledger, TaskDispatch } from "./ledger.ts";
+import { asItIsNow } from "./made-now.ts";
 import { readableConversation } from "./main-conversation.ts";
-import { workOfTask } from "./request-work.ts";
+import { isOpenRequest, keyOf, type Work, workOfTask } from "./request-work.ts";
+import type { AppNames } from "./requests.ts";
 import { requestState } from "./said-elsewhere.ts";
 import type { ControlService } from "./service.ts";
-import { callOf, contributors, helperWorkSources } from "./source-labels.ts";
+import {
+  callOf,
+  contributors,
+  helperWorkSources,
+  lentSources,
+  recordedSources,
+} from "./source-labels.ts";
 import { openCodingJobs, sessionsWithCodingJobs } from "./worker-jobs.ts";
 
 /** The ledger only knows that a coding job was handed over, and not whether its agent works on it. */
@@ -162,25 +178,144 @@ export function doneWork(
     });
 }
 
+/**
+ * What ended since the call with this connection began, of what the call was given word of, oldest
+ * first. It can have been asked for on another one, as when its question was answered here. What it
+ * has left, such as a reminder, is told as it is now. Of what a Reset cleared, no model gets to know.
+ */
+export function finishedWork(
+  sessionId: string,
+  leg: string,
+  options: Pick<Options, "ledger" | "service" | "isOwnersTask"> & {
+    locale: VoiceLocale | undefined;
+    zone: string;
+    appName: AppNames;
+    /** When a call of this session began. */
+    beganAt: (callId: string) => string | undefined;
+  },
+): OpenWork[] {
+  const { ledger, service } = options;
+  const { database, requests } = ledger;
+  const callId = callOf(database, sessionId, leg);
+  const beganAt = options.beganAt(callId);
+  if (beganAt === undefined) return [];
+  // That of another session takes back what this call was told of its requests.
+  const { at: clearedAt } = readCleared(database, sessionId);
+  // Those are still open for the call.
+  const untold = new Set(ledger.untoldEndings(sessionId).map(({ taskId }) => taskId));
+  const told = tasksTold(database, { sessionId, callId }).filter(
+    (task) => task.sessionId !== sessionId || !untold.has(task.taskId),
+  );
+  const isTold = new Set(told.map((task) => keyOf(workOfTask(task))));
+
+  const ended = told
+    .flatMap((task) => requestOf(ledger, task.sessionId, task.taskId) ?? [])
+    .filter(
+      (task) =>
+        task.completedAt !== undefined &&
+        task.completedAt > beganAt &&
+        task.completedAt > clearedAt &&
+        options.isOwnersTask(task),
+    )
+    .toSorted((one, other) => one.createdAt.localeCompare(other.createdAt));
+  const isWaiting = (id: string, taskId: string) =>
+    service.waitingCards(id).some((card) => card.taskId === taskId);
+  const found = new Map<string, OpenWork & { at: number }>();
+  for (const task of ended) {
+    const entries = requests.of(workOfTask(task), { isWaiting });
+    if (!entries.length || entries.some(({ state }) => isOpenRequest(state))) continue;
+    const key = JSON.stringify(entries.map(({ id }) => id));
+    const at = Date.parse(task.completedAt!);
+    const before = found.get(key);
+    // Another task went on with the same request.
+    if (before) {
+      before.at = Math.max(before.at, at);
+      continue;
+    }
+    const isElsewhere = task.sessionId !== sessionId;
+    const isNamed = mayName(options, task.sessionId, task, isElsewhere);
+    const states = new Set(entries.map(({ state }) => state));
+    found.set(key, {
+      state: states.has("failed") ? "failed" : states.has("stopped") ? "cancelled" : "done",
+      at,
+      sources: [],
+      ...(isNamed && { what: task.instruction, ...wordsOn(task.sessionId, entries) }),
+    });
+  }
+  return [...found.values()].toSorted((one, other) => one.at - other.at);
+
+  function lent(from: string, sources: Sources) {
+    return from === sessionId ? sources : lentSources(sources);
+  }
+
+  /** What came of these, as far as all that is behind it is known and the call was told of it. */
+  function wordsOn(of: string, entries: readonly { id: string }[]) {
+    const ids = entries.map(({ id }) => id);
+    const sourcesOf = (work: Work): Sources => {
+      if (work.kind === "helper") return lent(of, helperWorkSources(database, of, work.id));
+      if (work.kind !== "task") return [];
+      return lent(work.sessionId, recordedSources(database, work.sessionId, work.id));
+    };
+    // Another request can have changed it since, and then what this call was told of it holds no more.
+    const writers = [...requests.drawnOn(ids).values()].flat();
+    const savedSources = joinSources(writers.map(sourcesOf));
+    const isShown = writers.every(
+      (work) =>
+        work.kind !== "task" ||
+        showsTask(options, work.sessionId, work.id, work.sessionId !== sessionId),
+    );
+    const saved =
+      isShown && areNamed(savedSources)
+        ? ids
+            .flatMap((id) => requests.made(id))
+            .map((made) => asItIsNow(made, options, false))
+            .join("\n")
+        : "";
+    const last = ids
+      .flatMap((id) => requests.results(id))
+      .toSorted((one, other) => one.at.localeCompare(other.at))
+      .at(-1);
+    // Nothing says whether the call was given what a worker found after its task had ended.
+    const isKnown = last?.by.kind === "task" && isTold.has(keyOf(last.by));
+    const resultSources = isKnown ? sourcesOf(last.by) : [];
+    const result = isKnown && areNamed(resultSources) ? last.text : "";
+    return {
+      ...(saved && { saved }),
+      ...(result && { result }),
+      sources: asCarried(joinSources([saved ? savedSources : [], result ? resultSources : []])),
+    };
+  }
+}
+
 /** Whether a session is a part of the owner's one conversation that the others may draw on. */
 const isLeg = ({ conversation, database }: Ledger, sessionId: string) =>
   conversation.id !== undefined && readableConversation(database, sessionId) === conversation.id;
+
+/** Whether a call may be given what a task holds, of its own session or from elsewhere. */
+function showsTask(
+  { service }: Pick<Options, "service">,
+  sessionId: string,
+  taskId: string,
+  isElsewhere: boolean,
+) {
+  const isShown = service.showsTask(sessionId, taskId);
+  return isElsewhere ? isShown === true : isShown !== false;
+}
 
 /**
  * Whether a request may be named where the call can say it. These names are given as the owner’s own
  * words. A visual task can instead have a host instruction, including an earlier offer.
  */
 export function mayName(
-  { service }: Pick<Options, "service">,
+  options: Pick<Options, "service">,
   sessionId: string,
   task: Request,
   isElsewhere: boolean,
 ) {
-  const isShown = service.showsTask(sessionId, task.taskId);
   return (
     !isVisualTask(task) &&
     task.ingestionPolicy === "eligible" &&
-    (isElsewhere ? isShown === true : isShown !== false)
+    showsTask(options, sessionId, task.taskId, isElsewhere)
   );
 }
 const requestOf = (ledger: Ledger, sessionId: string, taskId: string) => {
