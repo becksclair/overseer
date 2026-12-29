@@ -9,7 +9,6 @@ import type { BookingGoal } from "./objective-bookings.ts";
 import { goalCallPrompt, isGoalCall, type GoalCalls } from "./phone-errand-goal.ts";
 import type { BusinessCallChoice } from "./worker-profiles.ts";
 import { createHash, randomUUID } from "node:crypto";
-import { isDeepStrictEqual } from "node:util";
 import { DEFAULT_PUBLIC_SURNAMES } from "@overseer/personas";
 import { dictatedDigits, withMarkedCodes } from "@overseer/provider-openai";
 import type { OperatorModelSelection, OperatorToolBinding } from "@overseer/operator-contract";
@@ -2158,15 +2157,6 @@ function callerMatches(pool: readonly PhoneErrandRecord[], transcriptText: strin
 const pad = (n: number) => String(n).padStart(2, "0");
 const localDate = (d: Date) => [d.getFullYear(), pad(d.getMonth() + 1), pad(d.getDate())].join("-");
 
-/** Rome and Madrid are different names for the same clock. */
-function readsLikeHere(timeZone: string, ...instants: string[]): boolean {
-  const here = Intl.DateTimeFormat().resolvedOptions().timeZone;
-  return instants.every((instant) => {
-    const at = new Date(instant);
-    return isDeepStrictEqual(zonedClockParts(at, timeZone), zonedClockParts(at, here));
-  });
-}
-
 // A quote, a ready time, and even an affirmative answer to an assistant-invented
 // slot aren't calendar authority. Require an explicit interval from the caller.
 // Unsupported/ambiguous phrasings stay in the call record for owner review.
@@ -2180,7 +2170,7 @@ function callerConfirmedSlot(lastTurn: string, args: unknown, now: Date): boolea
     .safeParse(args);
   if (!slot.success) return false;
   const { start, end, timeZone } = slot.data;
-  if (timeZone && !readsLikeHere(timeZone, start, end)) return false;
+  if (timeZone && timeZone !== Intl.DateTimeFormat().resolvedOptions().timeZone) return false;
   const confirmed = confirmedInterval(lastTurn);
   if (!confirmed) return false;
   const [, day, from, to] = confirmed;

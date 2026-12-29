@@ -1463,16 +1463,16 @@ export function extractSpeakerAttributedOutcome(
       const statement = turns[i];
       if (statement?.speaker === "venue" && verdict === "answered")
         notesParts.push(
-          context.language !== "en"
-            ? "El local dijo: «" + statement.text + "»"
-            : "Venue: “" + statement.text + "”",
+          context.language === "en"
+            ? "Venue: “" + statement.text + "”"
+            : "El local dijo: «" + statement.text + "»",
         );
     }
     if (notesParts.length > 1 && verdict === "answered")
       notesParts.push(
-        context.language !== "en"
-          ? "Solo consulté, sin compromiso."
-          : "Information only. No new commitment.",
+        context.language === "en"
+          ? "Information only. No new commitment."
+          : "Solo consulté, sin compromiso.",
       );
   } else if (classification === "failed") {
     notesParts.push(
