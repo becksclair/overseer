@@ -401,6 +401,38 @@ test("a likely agreement counts once the commitment and its terms bear it out", 
     expect((await reviewBooking(outcome, commitment, source, terms))?.verdict).toBe("unverified");
 });
 
+test("a likely refusal or offer counts once the venue surely committed to nothing", async () => {
+  const none = ["none", 0.99] as [string, number];
+  for (const verdict of ["declined", "changed"] as const)
+    expect(await reviewBooking([verdict, 0.51], none)).toMatchObject({
+      verdict,
+      commitment: "none",
+      evidence: 1,
+    });
+  for (const [outcome, commitment, source] of [
+    [["declined", 0.49], none],
+    [
+      ["declined", 0.7],
+      ["none", 0.6],
+    ],
+    [
+      ["declined", 0.7],
+      ["unclear", 0.9],
+    ],
+    [
+      ["changed", 0.7],
+      ["made", 0.9],
+    ],
+    // Only the venue can refuse or offer.
+    [["declined", 0.7], none, "turn_0"],
+    [["declined", 0.7], none, "none"],
+    // An answer to something else must not pass for the booking.
+    [["answered", 0.7], none],
+    [["open", 0.7], none],
+  ] as [[string, number], [string, number], string?][])
+    expect((await reviewBooking(outcome, commitment, source))?.verdict).toBe("unverified");
+});
+
 test("an offer the owner accepted is judged as part of the goal", async () => {
   const requests: { input: { content: { text: string }[] }[]; questions: { name: string }[] }[] =
     [];

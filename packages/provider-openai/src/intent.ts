@@ -5494,7 +5494,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
             {
               value: "changed",
               description:
-                "A proposed deviation from the requested action requires an owner decision. No commitment was made. Merely stating conditions in response to an enquiry does not require a decision.",
+                "The venue proposed something other than the requested action, or will only do it on a condition the owner has not accepted, such as a deposit. The owner has to decide. No commitment was made. Merely stating conditions in response to an enquiry does not require a decision.",
             },
             {
               value: "answered",
@@ -5857,8 +5857,14 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
         terms?.choice === "match" &&
         // More likely than the other two answers together.
         terms.confidence >= 0.25;
+      // A refusal or an offer that awaits the owner leaves nothing standing. A sure "none" bears it out.
+      const nothingStands =
+        (verdict.choice === "declined" || verdict.choice === "changed") &&
+        verdict.confidence >= 0.5 &&
+        certain &&
+        standing.choice === "none";
       const grounded =
-        (verdict.confidence >= 0.75 || corroborated) &&
+        (verdict.confidence >= 0.75 || corroborated || nothingStands) &&
         turns[evidence] &&
         (turns[evidence]!.speaker === "venue" || verdict.choice === "possible");
       // Only a confident "none" clears the call. Any other doubtful answer is a sign
