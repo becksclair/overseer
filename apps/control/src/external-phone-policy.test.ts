@@ -46,9 +46,7 @@ const PRIVATE_TOOL_NAMES = [
   "phone_places",
   "get_call_weather",
   "camera_snapshot",
-  // Shell / node-repl / raw filesystem / Obsidian
-  "node_repl",
-  "node_repl_reset",
+  // Shell / raw filesystem / Obsidian
   "obsidian_read_note",
   "obsidian_find_notes",
   "exec_shell",

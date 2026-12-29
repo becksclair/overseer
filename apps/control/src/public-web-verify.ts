@@ -32,7 +32,6 @@ export const PUBLIC_WEB_TOOL_NAMES = [
 
 export const PUBLIC_WEB_MAX_QUERY_CHARS = 160;
 export const PUBLIC_WEB_MAX_URL_CHARS = 512;
-export const PUBLIC_WEB_DEFAULT_MAX_LOOKUPS_PER_CALL = 8;
 export const PUBLIC_WEB_DEFAULT_TIMEOUT_MS = 6_000;
 export const PUBLIC_WEB_MAX_REDIRECTS = 3;
 export const PUBLIC_WEB_MAX_RESPONSE_BYTES = 256 * 1024;
@@ -120,7 +119,7 @@ export type PublicWebVerifyOptions = {
   ownerPhoneNumbers?: readonly string[];
   /** What the public web gave earlier in the conversation. Without it, only this binding counts. */
   addresses?: WebAddresses;
-  /** Maximum combined search + fetch calls per call session (defaults to 8). */
+  /** The most searches and pages of this binding, for work that goes on in a later one. */
   maxLookupsPerCall?: number;
   /** Per-request timeout in ms (defaults to 6_000ms). */
   timeoutMs?: number;
@@ -1782,7 +1781,7 @@ export function createPublicWebVerifyBinding(
   if (openAiKey) protectText(openAiKey);
   const customFetch = options.fetch;
   const dnsLookup = options.dnsLookup ?? defaultDnsLookup;
-  const maxLookups = options.maxLookupsPerCall ?? PUBLIC_WEB_DEFAULT_MAX_LOOKUPS_PER_CALL;
+  const maxLookups = options.maxLookupsPerCall ?? Number.POSITIVE_INFINITY;
   const timeoutMs = options.timeoutMs ?? PUBLIC_WEB_DEFAULT_TIMEOUT_MS;
   const maxRedirects = options.maxRedirects ?? PUBLIC_WEB_MAX_REDIRECTS;
   const owner = options.ownerResearch === true;

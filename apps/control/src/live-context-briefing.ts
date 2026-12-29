@@ -566,6 +566,8 @@ export type BriefingCall = {
   personaId?: string;
   timeZone?: string;
   locale?: VoiceLocale;
+  /** What this call is told of. Without it, everything. */
+  sources?: readonly BriefingSource[];
 };
 
 function clean(value: string, maxChars: number): string {
@@ -1419,7 +1421,6 @@ export class LiveContextBriefingBuilder {
   read(
     call: BriefingCall & {
       signal?: AbortSignal;
-      sources?: readonly BriefingSource[];
       fresh?: boolean;
     },
     report: (state: AmbientState) => void,

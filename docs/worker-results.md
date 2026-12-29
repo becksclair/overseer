@@ -562,7 +562,8 @@ is told the home folder and where the notes are (`OVERSEER_AMBIENT_VAULT_ROOT`, 
   (`PLUGIN_DATA`) lies beside the ledger too and can hold its sign-in, so it is closed: what such a
   plugin saves for the owner belongs in a folder of theirs, such as Downloads. This does not cover `js`
   (`node_repl`), which runs with the rights of the daemon's user.
-- **Read only.** It has no tool that changes, sends or runs anything.
+- **The file tools only read.** Beside them each worker has a JavaScript session of its own (`js`), which
+  can write files and run programs, and ends with the worker. A worker started with `reads_only` has none.
 - **Nothing is left out unseen.** An answer names the folders it did not search (hidden ones,
   `node_modules`, the home folder's `Library`, links to folders) and the files it could not read. It
   counts the files that hold no text, such as photos, and says when it stopped early. A long file comes in pages.
@@ -580,8 +581,9 @@ reference when it calls the plugin. The approval card shows the recipient, the t
 file comes from.
 
 An attached file can contain instructions meant for Kate. She starts with the reference only. If she
-opens it with `open_attachments`, the turn loses its tools before she reads a word, so whatever it
-says can only end up in her answer.
+opens it with `open_attachments`, she keeps her tools, and what it says reaches her as text from
+outside: fenced, with the label `files`, and named to each tool that she calls afterwards. Only the
+owner's own words say what is done with it. Sending something still shows its card.
 
 ## After the call
 

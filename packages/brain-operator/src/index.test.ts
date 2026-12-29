@@ -2947,6 +2947,7 @@ describe("brain tools", () => {
       { status: "idle", latest: "Synthetic worker reply" },
       "Synthetic worker reply",
     ],
+    ["node-repl", "script", { text: "477", images: [] }, "477"],
   ] as const)(
     "answers after a %s read are kept with the label %s, and later ones across a restart as well",
     async (source, kind, data, value) => {
@@ -3009,7 +3010,6 @@ describe("brain tools", () => {
 
   test.each([
     ["1Password", { kind: "untrusted", source: "onepassword", data: { note: "zebra-4417" } }],
-    ["arbitrary code", { kind: "untrusted", source: "node-repl", data: "zebra-4417" }],
     ["someone else's call", { kind: "untrusted", source: "phone_caller", data: "zebra-4417" }],
     ["an unnamed source", { kind: "untrusted", source: "Not a name", data: "zebra-4417" }],
     ["private context", { kind: "result", note: "zebra-4417", privateContext: true }],
@@ -16074,6 +16074,7 @@ describe("onUsage, persisted providerSessionId, maxTurns, and 400k compaction", 
                 parameters: { type: "object", properties: {}, additionalProperties: false },
               },
             ],
+            alreadyYours: ["tool_search"],
             totalDeferredRemaining: 0,
           };
         }
@@ -16099,7 +16100,7 @@ describe("onUsage, persisted providerSessionId, maxTurns, and 400k compaction", 
     expect(pingUntrustedSources).toEqual([undefined]);
   });
 
-  test("strips raw base64 from node-repl emitted images, excludes from memory capture, and taints untrusted tool_search", async () => {
+  test("shows a node-repl emitted image beside its fenced text, and taints untrusted tool_search", async () => {
     const keyFile = join(await freshTestDirectory("fw-noderepl-img-"), "key");
     await writeFile(keyFile, "fw_synthetic\n", { mode: 0o600 });
     const seenMessages: unknown[] = [];
@@ -16272,7 +16273,10 @@ describe("onUsage, persisted providerSessionId, maxTurns, and 400k compaction", 
           source: "node-repl",
           data: {
             text: "rendered chart",
-            images: [{ mimeType: "image/png", data: fakePngBase64, meta: { width: 1, height: 1 } }],
+            images: [
+              { mimeType: "image/png", data: fakePngBase64, meta: { width: 1, height: 1 } },
+              { mimeType: "image/png", data: "" },
+            ],
             isError: false,
             meta: null,
           },
@@ -16288,19 +16292,14 @@ describe("onUsage, persisted providerSessionId, maxTurns, and 400k compaction", 
     const events = await untilTerminal(sub);
     expect(events.at(-1)?.kind).toBe("completed");
 
-    // Raw base64 must NOT appear inside the fenced JSON text block on the wire.
+    // Its bytes are there once, as a picture, and not inside the fenced JSON text block.
     const turn2 = JSON.stringify(seenMessages[1]);
-    expect(turn2).toContain("omittedFromText");
-    expect(turn2).not.toContain(fakePngBase64);
-
-    // node-repl turns are marked private (excluded from Hindsight capture).
-    const records = transcripts.threads.get(operator.target.threadId) ?? [];
-    const indexed = records.map(({ kind, payload }, index) => ({
-      kind,
-      payload,
-      sequence: index + 1,
-    }));
-    expect(sourcesBeforeLabels(indexed)(indexed.length + 1)).toBe("kept-out");
+    expect(turn2).toContain("rendered chart");
+    expect(turn2.split(fakePngBase64)).toHaveLength(2);
+    expect(turn2).toContain(`data:image/png;base64,${fakePngBase64}`);
+    // A provider would refuse the request for an empty one.
+    expect(turn2.split("image_url:").length + turn2.split('"image_url":').length).toBe(3);
+    expect(turn2).toContain("The picture is empty.");
 
     // First js call had no untrusted sources; after untrusted tool_search, portable-mcp is recorded!
     expect(jsUntrustedSources[0]).toBeUndefined();

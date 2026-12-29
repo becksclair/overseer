@@ -1373,6 +1373,7 @@ test("what a helper found reaches the Brain and its pointer with what the helper
   const coordinator = new BrainSubagentCoordinator({
     brain: makeFakeBrainFactory((agentId, prompt) => {
       if (prompt === "club") reads(agentId, "portable-mcp", { details: { sourceLabels: [club] } });
+      if (prompt === "script") reads(agentId, "node-repl");
       if (prompt === "screen") reads(agentId, "sky-cua");
       return "They meet on Tuesday";
     }),
@@ -1410,6 +1411,9 @@ test("what a helper found reaches the Brain and its pointer with what the helper
     expect(asked).toMatchObject({ sourceLabels: [club] });
     expect(pointerOf(asked.data.agentId)?.sources).toEqual([{ kind: "calendar" }, club]);
     expect(await invoke("list_agents", {})).toMatchObject({ sourceLabels: [club] });
+
+    // What a script printed keeps its label and leaves the memory of this conversation on.
+    expect(await spawn("script")).toMatchObject({ sourceLabels: [{ kind: "script" }] });
 
     const saw = await spawn("screen");
     expect(saw).toMatchObject({ sourceLabels: "kept-out" });

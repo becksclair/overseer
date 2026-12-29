@@ -17,6 +17,7 @@ import { workerLaneToolNames, type createCodingWorkerLane } from "./worker-lane.
 import type { ObjectiveToolOffer } from "./objective-authority.ts";
 import type { PlaceSearch } from "./phone-places.ts";
 import { PUBLIC_WEB_TOOL_NAMES, WebAddresses } from "./public-web-verify.ts";
+import { nodeReplToolNames, type NodeReplSessions } from "./node-repl-worker.ts";
 
 export const OBJECTIVE_LOOKUPS = 24;
 
@@ -64,6 +65,7 @@ const reserved = new Set<string>([
   paCalendarCreateEventToolName,
   removeAppointment,
   "find_nearby_place",
+  ...nodeReplToolNames,
   "open_evidence",
   "open_kept_out",
   "finish_check",
@@ -118,10 +120,15 @@ export function goalCoding(
   };
 }
 
-/** The shared owner binding admits only reads, including at the connected app boundary. */
+/**
+ * What a run has. The shared owner binding admits only reads, including at the connected app
+ * boundary.
+ */
 export function objectiveLookups(options: {
   web: (addresses: WebAddresses, maxLookups: number) => OperatorToolBinding;
   search?: PlaceSearch;
+  /** Gives the run a JavaScript session under its ID. Who runs it closes the session afterwards. */
+  nodeRepl?: NodeReplSessions;
   browse?: Browse | undefined;
   coding?: ReturnType<typeof goalCoding> | undefined;
   bookings?: ObjectiveBookings;
@@ -158,6 +165,8 @@ export function objectiveLookups(options: {
         binding: places(options.search),
         effectOf: (name) => (name === "find_nearby_place" ? "read" : undefined),
       });
+    const session = options.nodeRepl?.bind({ sessionId: id, isCurrent: () => !signal.aborted });
+    if (session) offers.push({ binding: session, effectOf: () => "own-session" });
     if ("limits" in objective && options.bookings) {
       offers.push(options.bookings.offer(objective));
       const call = options.phone?.()?.goalOffer(objective, signal);

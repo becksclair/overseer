@@ -20,6 +20,7 @@ import { endVoiceCallToolName } from "./voice-call-tools.ts";
 import { reminderChangeTools } from "./reminder-changes.ts";
 import { otherWorkTools } from "./other-work.ts";
 import { saveReminderTool } from "./voice-reminders.ts";
+import { nodeReplToolNames } from "./node-repl-worker.ts";
 import { showInConversation } from "./show-files.ts";
 
 export const TOOL_SEARCH_TOOL_NAME = "tool_search";
@@ -46,7 +47,7 @@ export const DEFAULT_CORE_BRAIN_TOOLS: ReadonlySet<string> = new Set([
   "list_agents",
   "read_agent",
   "close_agent",
-  "js",
+  ...nodeReplToolNames,
   // It has to be in sight wherever something could be bought.
   PURCHASE_CARD_TOOL,
   endPhoneCallToolName,
@@ -90,12 +91,14 @@ const CATEGORY_NAMESPACES: readonly CodeModeDiscoveryNamespace[] = [
   {
     name: "node_repl",
     description:
-      "Node REPL local JavaScript compute helpers: reset kernel state and add local node module directories.",
+      "Persistent JavaScript session (javascript, node_repl): run code or scripts, calculate, work with data, files, PDF documents and images, reset the session and add node module directories.",
   },
   { name: "general", description: "Additional Overseer tools and utilities." },
 ];
 
 type ToolDefinition = OperatorToolBinding["tools"][number];
+
+const MAX_ALREADY_YOURS = 5;
 
 const toolSearchArgsSchema = z.strictObject({
   query: z.string().trim().min(1).max(200),
@@ -124,7 +127,8 @@ const toolSearchTool = (deferred: readonly ToolDefinition[]) => ({
       .filter((name) => !PER_REQUEST_TOOLS.has(name))
       .toSorted()
       .join(", ")}. Some requests have more, such as the weather during a call, which a search ` +
-    "finds. Returns matching tools with parameter schemas; loaded tools can be called directly.",
+    "finds. Returns matching tools with parameter schemas; loaded tools can be called directly. " +
+    "`alreadyYours` names matching tools that you have without a search.",
   inputSchema: toolSearchArgsSchema,
   validateRawArguments: true as const,
 });
@@ -145,13 +149,7 @@ function categoryForTool(name: string): string {
   if (n.includes("weather")) return "weather";
   if (n.includes("t3_thread")) return "coding";
   if (n.includes("watch") || n.includes("connector_event")) return "watch_rules";
-  if (
-    n === "js_reset" ||
-    n.includes("node_module") ||
-    n.startsWith("node_repl") ||
-    n.includes("node_repl")
-  )
-    return "node_repl";
+  if ((nodeReplToolNames as readonly string[]).includes(name)) return "node_repl";
   if (n.includes("reminder") || n.includes("routine")) return "reminders";
   if (
     n.includes("draft") ||
@@ -206,6 +204,11 @@ function schemaOf(definition: ToolDefinition): Record<string, unknown> {
   return schema;
 }
 
+function catalogOf(tools: CodeModeDiscoveryTool[]): CodeModeDiscoveryCatalog {
+  const used = new Set(tools.map((tool) => tool.namespace));
+  return { tools, namespaces: CATEGORY_NAMESPACES.filter(({ name }) => used.has(name)) };
+}
+
 export class DeferredToolRegistry {
   readonly loadedByGeneration = new Map<string, Set<string>>();
   private keyOf(sessionId: string, threadGeneration: number): string {
@@ -253,11 +256,15 @@ export class DeferredToolRegistry {
         namespace: categoryForTool(tool.name),
       };
     });
-    const usedCategories = new Set(discoveryTools.map((tool) => tool.namespace));
-    const catalog: CodeModeDiscoveryCatalog = {
-      tools: discoveryTools,
-      namespaces: CATEGORY_NAMESPACES.filter((namespace) => usedCategories.has(namespace.name)),
-    };
+    const catalog = catalogOf(discoveryTools);
+    const ownCatalog = catalogOf(
+      alwaysOn.map((tool) => ({
+        name: tool.name,
+        description: tool.description,
+        inputSchema: {},
+        namespace: categoryForTool(tool.name),
+      })),
+    );
 
     const key = this.keyOf(options.sessionId, options.threadGeneration);
     let loadedSet = this.loadedByGeneration.get(key);
@@ -307,6 +314,17 @@ export class DeferredToolRegistry {
             parameters: schemas.get(match.name) ?? {},
           }));
           const totalDeferredRemaining = deferred.filter((tool) => !loaded.has(tool.name)).length;
+          // A search for a tool that is in sight anyway must not read as if there were none.
+          const alreadyYours = codeModeSearchCatalog(
+            ownCatalog,
+            parsed.data.query,
+            MAX_ALREADY_YOURS,
+          ).map((tool) => tool.name);
+          const found = {
+            loaded: loadedEntries,
+            ...(alreadyYours.length && { alreadyYours }),
+            totalDeferredRemaining,
+          };
           if (
             options.untrustedToolNames &&
             matched.some((match) => options.untrustedToolNames!.has(match.name))
@@ -315,17 +333,10 @@ export class DeferredToolRegistry {
               kind: "untrusted",
               source: "portable-mcp",
               sourceLabels: [],
-              data: {
-                loaded: loadedEntries,
-                totalDeferredRemaining,
-              },
+              data: found,
             };
           }
-          return {
-            kind: "result",
-            loaded: loadedEntries,
-            totalDeferredRemaining,
-          };
+          return { kind: "result", ...found };
         }
         if (coreTools.has(name) || (loaded.has(name) && deferredByName.has(name))) {
           return binding.invoke(name, args, call);

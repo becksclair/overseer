@@ -40,6 +40,8 @@ import {
   CONTROL_TAKEN_OVER,
   computerUseControlSchema,
   desktopSpeechSchema,
+  ownerSpeechSchema,
+  type OwnerSpeech,
   ownerMessageEventId,
   type CallConnectLatencySample,
   type CallConnectLatencySummary,
@@ -228,11 +230,8 @@ import {
 } from "./brain-subagents.ts";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import { TOOL_SEARCH_TOOL_NAME, type DeferredToolRegistry } from "./brain-tool-search.ts";
-import {
-  NODE_REPL_JS_TOOL_NAME,
-  nodeReplToolNames,
-  type NodeReplWorkerPool,
-} from "./node-repl-worker.ts";
+import { nodeReplToolNames } from "./node-repl-worker.ts";
+import { type NodeRepls, ScriptSessions } from "./script-sessions.ts";
 import type { WorkGraphApprovalInput, WorkGraphProjector } from "./work-graph.ts";
 import { PluginManagerError, type PluginManager } from "./plugin-manager.ts";
 import {
@@ -705,17 +704,6 @@ export type LiveVideoStatsReport = {
   outboundWebRtc: LiveVideoOutboundWebRtcStats | null;
 };
 
-/** Each lane has a kernel of its own, so that neither finds in it what the other has read. */
-export type NodeRepls = Readonly<
-  Record<
-    OperatorLane,
-    Pick<
-      NodeReplWorkerPool,
-      "available" | "bind" | "getStatus" | "endTurn" | "closeSession" | "close"
-    >
-  >
->;
-
 export type ControlServiceOptions = {
   desktopAccess?: DesktopAccess;
   /** Holds live camera frames in memory. Left out, the camera cannot be switched on. */
@@ -749,6 +737,7 @@ export type ControlServiceOptions = {
   }) => void;
   /** Whether a voice call is up on this session for a camera owned by `owner` to join. */
   canStartCamera?: (sessionId: string, owner: "desktop" | "android") => boolean;
+  onOwnerSpeech?: (report: OwnerSpeech) => void;
   onDesktopEdge?: (owner: DesktopOwner, phase: "start" | "end") => void;
   port?: number;
   hostname?: string;
@@ -787,7 +776,7 @@ export type ControlServiceOptions = {
     Partial<Pick<ReturnType<typeof createCodingWorkerLane>, "answerQuestion">>;
   /** General-purpose Brain subagents + live `list_plugins` connector runtime. */
   brainSubagents?: BrainSubagentCoordinator;
-  /** Privileged local `node_repl` worker pool, bound only to direct owner desktop Brain turns. */
+  /** Her JavaScript sessions (`node_repl`), bound wherever she works for the owner. */
   nodeRepl?: NodeRepls;
   /** Session-scoped deferred tool loader (`tool_search`). */
   deferredTools?: DeferredToolRegistry;
@@ -1783,6 +1772,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
   };
   const ownsLedger = options.ledger === undefined;
   const ledger = options.ledger ?? new Ledger(options.ledgerPath ?? ":memory:");
+  const scripts = new ScriptSessions(options.nodeRepl);
   const previewVoice =
     options.generateVoicePreview && createVoicePreviewer(options.generateVoicePreview);
   const callUsage = (sessionId: string, logicalCallId?: string) => {
@@ -2314,8 +2304,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
     );
   }
   function ownsCompanion(data: SocketData): boolean {
-    if (!data.sessionId || !data.epoch || data.sessionChannel === "phone_call" || closed)
-      return false;
+    return data.sessionChannel !== "phone_call" && ownsControlSession(data);
+  }
+
+  function ownsControlSession(data: SocketData): boolean {
+    if (!data.sessionId || !data.epoch || closed) return false;
     const principalOwnsSession =
       data.principal.kind === "device"
         ? data.owner === "android"
@@ -6596,6 +6589,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 type: "session",
                 sessionId: init.sessionId,
                 connectionEpoch: epoch,
+                // Older clients strictly validate this frame. Only acknowledge advertised capabilities.
+                ...(value.ownerSpeech === 1 && { ownerSpeech: 1 }),
                 ...(data.callCalendar && {
                   callCalendar: 1,
                   // Only then does the device send the owner's answers and what they declined.
@@ -6695,6 +6690,17 @@ export function createControlService(options: ControlServiceOptions = {}) {
             attachDesktop(socket);
             cardsChanged(init.sessionId);
             options.onApprovalScreen?.();
+            return;
+          }
+          if (value?.type === "client.owner-speech") {
+            const report = ownerSpeechSchema.safeParse(value);
+            if (
+              report.success &&
+              report.data.sessionId === data.sessionId &&
+              report.data.connectionEpoch === data.epoch &&
+              ownsControlSession(data)
+            )
+              options.onOwnerSpeech?.(report.data);
             return;
           }
           if (value?.type === "client.computer-use" || value?.type === "client.desktop-speech") {
@@ -7474,8 +7480,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               try {
                 void options.codingWorkers?.afterReset(command.sessionId);
                 void options.brainSubagents?.closeForSession(command.sessionId);
-                for (const lane of LANES)
-                  void options.nodeRepl?.[lane].closeSession(command.sessionId);
+                void scripts.close(command.sessionId);
                 options.deferredTools?.clearSession(command.sessionId);
                 options.desktopAccess?.close(command.sessionId);
                 notifyDecisionWaiters();
@@ -7859,6 +7864,18 @@ export function createControlService(options: ControlServiceOptions = {}) {
             }
         : undefined;
       const initialPhoneContext = readPhoneContext?.();
+      const stillBound = () => isCurrent() || jobRuns();
+      const nodeReplBinding = ephemeralReplay
+        ? undefined
+        : scripts.bind({
+            sessionId,
+            dispatchId,
+            lane: ledger.laneOf(dispatchId),
+            party:
+              initialPhoneContext?.authState ??
+              (initialPhoneContext?.trustTier === "external_phone" ? "external_public" : undefined),
+            isCurrent: stillBound,
+          });
       if (
         effectivePhoneTrust &&
         readPhoneContext &&
@@ -7866,7 +7883,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         isSandboxedPhoneContext(initialPhoneContext)
       ) {
         // Hard external-phone tool sandbox: never construct or advertise desktop, daemon,
-        // 1Password, coding, memory, node-repl, subagent, or portable MCP tools.
+        // 1Password, coding, memory, subagent, or portable MCP tools. Her JavaScript session is
+        // hers on these calls too, by the owner's decision.
         const denied = { kind: "denied", reason: "Tool binding is no longer active" } as const;
         const explicitBindings = effectivePhoneTrust.phoneBindings ?? [];
         const hasExplicitTool = (...names: string[]) =>
@@ -7935,6 +7953,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         const combined = combineOperatorToolBindings([
           ...explicitBindings,
           ...(configuredPhoneCall ? [configuredPhoneCall] : []),
+          ...(isExternalPublic && nodeReplBinding ? [nodeReplBinding] : []),
           ...(configuredPersonalReference ? [configuredPersonalReference] : []),
           ...(configuredPhoneCalendar ? [configuredPhoneCalendar] : []),
           ...(configuredNowFollowup ? [configuredNowFollowup] : []),
@@ -8007,7 +8026,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const ownerTrusted = () => !readPhoneContext || !isSandboxedPhoneContext(readPhoneContext());
       const isOwnerCurrent = () => isCurrent() && ownerTrusted();
       const jobContinues = () => isOwnerCurrent() || jobRuns();
-      const stillBound = () => isCurrent() || jobRuns();
       /** Also after another desktop app took over: what waits on a card, and what comes of it. */
       const reachesItsEnd = () => requestLives() || jobRuns();
       const cardsLive = () => (requestLives() && ownerTrusted()) || jobRuns();
@@ -8524,16 +8542,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
         }
         cardsChanged(sessionId);
       }
-      const nodeRepl = options.nodeRepl?.[ledger.laneOf(dispatchId)];
-      const nodeReplBinding =
-        !ephemeralReplay && !lookup && ownerBrain && nodeRepl?.available
-          ? nodeRepl.bind({
-              sessionId,
-              isCurrent: ownerBrainCurrent,
-              caller: { kind: "main-brain" },
-              turnId: () => dispatchId,
-            })
-          : undefined;
       // Phone-call controls bind only on explicitly marked SkyPhone sessions and only for typed
       // owner turns or live voice delegations (never read-only wakes or attachment-downgraded
       // turns). The runtime supplies one shared binding so operator and live/bridge paths share
@@ -8917,12 +8925,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
               Reminder: all.find((one) => one.id === reminderId)?.title,
             });
           }
-          case NODE_REPL_JS_TOOL_NAME: {
-            const labels = { title: "Title", code: "Script" };
-            const names = (["title", "code"] as const).filter((n) => typeof given[n] === "string");
-            const lines = Object.fromEntries(names.map((name) => [labels[name], given[name]]));
-            return names.length ? aboutCall(names, lines) : undefined;
-          }
           case "update_standing_instruction":
           case "delete_standing_instruction": {
             const now = ledger.standingInstructions.list().find((one) => one.id === id)?.text;
@@ -8967,6 +8969,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             ownerWeb,
             memory,
             subagentBinding,
+            nodeReplBinding,
             pointers,
             portable,
           ].some((group) => group?.tools.some((tool) => tool.name === name)));
@@ -9328,9 +9331,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return !isCurrent() ? denied : result;
           }
           if (nodeReplBinding?.tools.some((tool) => tool.name === name)) {
-            if (!ownerBrainCurrent()) return denied;
             const result = await nodeReplBinding.invoke(name, args, call);
-            if (call.signal?.aborted || !ownerBrainCurrent()) return denied;
+            if (call.signal?.aborted || !stillBound()) return denied;
             if (isUntrustedToolResult(result)) turnTainted = true;
             return result;
           }
@@ -9665,6 +9667,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     daemonToolScopeForDispatch,
     keptRequestEpoch,
     cardsMoved,
+    scripts,
     /** This session became a phone call, so what waits on its cards ends. */
     leftConversation(sessionId: string) {
       notifyDecisionWaiters();

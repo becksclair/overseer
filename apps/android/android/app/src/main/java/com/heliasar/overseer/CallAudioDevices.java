@@ -27,6 +27,9 @@ final class CallAudioDevices implements SensorEventListener {
     private final Runnable stateChanged;
     private Map<String, String> routes = Map.of();
     private String selection = "";
+    // The audio thread only reads the class of the active port. The UI groups both phone routes.
+    private volatile String speechRoute = "unknown";
+    String speechRoute() { return speechRoute; }
     private final AudioDeviceCallback devices = new AudioDeviceCallback() {
         @Override public void onAudioDevicesAdded(AudioDeviceInfo[] added) { refresh(null); }
         @Override public void onAudioDevicesRemoved(AudioDeviceInfo[] removed) { refresh(null); }
@@ -111,10 +114,9 @@ final class CallAudioDevices implements SensorEventListener {
         // A Bluetooth request can be accepted before hardware switches. Publish the actual
         // selection and update it again from the communication-device listener.
         String next = "";
-        if (routing.focused()) {
-            AudioDeviceInfo active = audio.getCommunicationDevice();
-            if (active != null) next = routing.key(describe(active));
-        }
+        AudioDeviceInfo active = routing.focused() ? audio.getCommunicationDevice() : null;
+        speechRoute = active == null ? "unknown" : CallAudioRouting.speechRoute(active.getType());
+        if (active != null) next = routing.key(describe(active));
         if (!routing.routes().containsKey(next)) next = "";
         if (!routes.equals(routing.routes()) || !selection.equals(next)) {
             routes = routing.routes();

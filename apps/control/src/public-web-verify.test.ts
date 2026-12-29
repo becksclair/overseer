@@ -6,7 +6,6 @@ import { onOwnClock } from "@overseer/test-support/clock";
 import { growth } from "@overseer/test-support";
 import { PUBLIC_WEB_UNTRUSTED_SOURCE } from "@overseer/protocol";
 import {
-  PUBLIC_WEB_DEFAULT_MAX_LOOKUPS_PER_CALL,
   PUBLIC_WEB_MAX_EXTRACTED_TEXT_BYTES,
   PUBLIC_WEB_MAX_QUERY_CHARS,
   PUBLIC_WEB_MAX_RESPONSE_BYTES,
@@ -637,35 +636,45 @@ test("public web tools enforce exfiltration guards and request limits before net
   expect(fetchCalls).toBe(0);
 });
 
-test("public web lookups share a per-binding budget of 8 calls", async () => {
-  expect(PUBLIC_WEB_DEFAULT_MAX_LOOKUPS_PER_CALL).toBe(8);
+test("searches and pages share the limit of a binding that has one", async () => {
   let backendCalls = 0;
   const binding = createPublicWebVerifyBinding({
+    maxLookupsPerCall: 2,
     dnsLookup: publicDns(),
     searchBackend: async () => {
       backendCalls += 1;
       return { backend: "custom", results: [] };
     },
   });
-  for (let i = 0; i < 8; i += 1) {
-    const result = await binding.invoke("public_web_search", { query: `public query ${i}` }, call);
-    expect(result).toMatchObject({ kind: "untrusted", source: PUBLIC_WEB_UNTRUSTED_SOURCE });
-  }
-  expect(backendCalls).toBe(8);
-  const ninth = await binding.invoke("public_web_search", { query: "public query 9" }, call);
-  expect(ninth).toMatchObject({
+  for (const query of ["first query", "second query"])
+    expect(await binding.invoke("public_web_search", { query }, call)).toMatchObject({
+      kind: "untrusted",
+      source: PUBLIC_WEB_UNTRUSTED_SOURCE,
+    });
+  expect(await binding.invoke("public_web_search", { query: "third query" }, call)).toMatchObject({
     kind: "denied",
-    reason: expect.stringContaining("lookup limit (8 per call)"),
+    reason: expect.stringContaining("lookup limit (2 per call)"),
   });
-  expect(backendCalls).toBe(8);
-
-  const ninthFetch = await binding.invoke(
-    "public_web_fetch",
-    { url: "https://example.com/" },
-    call,
-  );
-  expect(ninthFetch).toMatchObject({ kind: "denied" });
+  expect(
+    await binding.invoke("public_web_fetch", { url: "https://example.com/" }, call),
+  ).toMatchObject({ kind: "denied" });
+  expect(backendCalls).toBe(2);
 });
+
+test.each([true, false])(
+  "research does not stop after a number of lookups, for the owner: %p",
+  async (ownerResearch) => {
+    const binding = createPublicWebVerifyBinding({
+      ownerResearch,
+      dnsLookup: publicDns(),
+      searchBackend: async () => ({ backend: "custom", results: [] }),
+    });
+    for (let i = 0; i < 24; i += 1)
+      expect(
+        await binding.invoke("public_web_search", { query: `public query ${i}` }, call),
+      ).toMatchObject({ kind: "untrusted" });
+  },
+);
 
 test("public_web_fetch enforces timeoutMs and aborts in-flight requests", async () => {
   const binding = createPublicWebVerifyBinding({

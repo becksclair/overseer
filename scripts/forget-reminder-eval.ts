@@ -1,7 +1,7 @@
 /**
  * Counts, with the real classifier and no call, how often calling off a reminder that is set is
  * taken for stopping the work that runs, and how often a real stop is taken for such a request.
- * Costs a fraction of a cent a run.
+ * Costs about 11 cents a run.
  *
  * Usage: bun scripts/forget-reminder-eval.ts [--group tuning|held] [--verbose]
  */

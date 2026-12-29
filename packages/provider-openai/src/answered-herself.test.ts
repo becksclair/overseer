@@ -786,17 +786,17 @@ test("the judge knows if the result can answer several requests", async () => {
   expect(c.judged[0]!.results).toEqual([{ text: RESULT, answersOneOrMoreOf: request }]);
 });
 
-test("a call that ends while it is judged is told nothing, and that is reported", async () => {
+test("a call that ends while it is judged is told nothing, so it is still to be told", async () => {
   const verdict = Promise.withResolvers<HeardVerdict>();
   const c = await asked({ heard: () => verdict.promise });
   await handedOver();
   const sent = c.answer({ summary: RESULT }).then(
-    () => "sent",
+    (outcome) => outcome,
     (error: Error) => error.message,
   );
   void c.gateway.closeCall("session");
   verdict.resolve("told");
-  expect(await sent).toBe("voice session fencing failure");
+  expect(await sent).toBe("held_back");
 });
 
 test("a result that could not be sent to her after it was judged is not taken for told", async () => {

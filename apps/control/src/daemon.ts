@@ -27,6 +27,7 @@ import {
   createPromiseJudge,
   createDecisionsClassifier,
   createOpenTurnJudge,
+  createQuietJudge,
   createPassphraseSpeller,
   createScreenJudge,
   createEntryJudges,
@@ -150,6 +151,7 @@ import {
   ollamaCloudFromEnvironment,
 } from "./operator-drivers.ts";
 import { LANES } from "./operator-lanes.ts";
+import { conversationOf } from "./script-sessions.ts";
 import { brainPointerIndex, refreshOpenPointers } from "./context-pointer-sources.ts";
 import { PhoneReadings } from "./phone-readings.ts";
 import {
@@ -803,8 +805,11 @@ async function startDaemon(
     },
     listNodeRepls: (sessionId) =>
       LANES.flatMap((lane) => {
-        const status = nodeRepl?.[lane].getStatus(sessionId);
-        if (!status?.running) return [];
+        // The tree has room for one in each lane. The newest is that of the call that is up.
+        const status = nodeRepl?.[lane]
+          .listStatuses()
+          .findLast((one) => one.running && conversationOf(one.sessionId) === sessionId);
+        if (!status) return [];
         const thread = ledger.operatorGeneration(sessionId, lane)?.threadGeneration;
         return {
           running: true,
@@ -818,9 +823,11 @@ async function startDaemon(
   });
   const newNodeRepl = () =>
     new NodeReplWorkerPool({
-      onStatusChange: (status) => workGraph.markDirty(status.sessionId),
+      onStatusChange: (status) => workGraph.markDirty(conversationOf(status.sessionId)),
     });
   const nodeRepls = { work: newNodeRepl(), chat: newNodeRepl() };
+  /** For her workers, and for the runs that she starts by herself. */
+  const helperRepl = new NodeReplWorkerPool();
   nodeRepl = nodeRepls;
   let allowPointerIndex: ((sessionId: string) => boolean) | undefined;
   let resolveSessionTrustTier: ((sessionId: string) => "owner" | "external_phone") | undefined;
@@ -950,6 +957,7 @@ async function startDaemon(
       .unavailable(instanceId, model, AbortSignal.timeout(10_000))
       .catch(() => "unreachable" as const);
   const brainSubagents = new BrainSubagentCoordinator({
+    ...(helperRepl.available && { nodeRepl: helperRepl }),
     brain: brain.manager,
     store: ledger.subagents,
     stateStore: ledger.plugins,
@@ -1106,6 +1114,7 @@ async function startDaemon(
         | "handleOpenAiMemoryRecall"
         | "handleOpenAiContextCompacted"
         | "handleOpenAiSidebandReconnected"
+        | "handleOwnerBack"
         | "handleVisualQuestion"
         | "desktopMode"
         | "desktopWaiting"
@@ -1274,6 +1283,8 @@ async function startDaemon(
     judgePromise: withoutCredentialsIn(createPromiseJudge(decisions)),
     onRequestDropped: (request) => voice?.handleLastWordsDropped(request),
     onSidebandReconnected: (call) => voice?.handleOpenAiSidebandReconnected(call),
+    judgeQuiet: createQuietJudge(decisions),
+    onOwnerBack: (call) => voice?.handleOwnerBack(call),
     desktopMode: (sessionId, providerSessionId) => voice?.desktopMode(sessionId, providerSessionId),
     onSceneSpeechStarted: (edge) => voice?.sceneSpeechStarted(edge),
     onPhoneSceneCommand: (turn) => voice?.phoneSceneCommand(turn),
@@ -1529,6 +1540,7 @@ async function startDaemon(
     brain: brain.manager,
     model: () => operators.chatModel() ?? defaultGeneralSubagentModel,
     web: (addresses, limit) => ownerWeb(undefined, addresses, limit),
+    nodeRepl: helperRepl,
     ...(!phoneToolsFixture && {
       search: process.env.OVERSEER_GOOGLE_PLACES_API_KEY
         ? googlePlaceSearch(process.env.OVERSEER_GOOGLE_PLACES_API_KEY)
@@ -2150,7 +2162,9 @@ async function startDaemon(
             phoneLineControl.close();
             onePassword.close();
             await pluginMcpPool.close();
-            await Promise.all(LANES.map((lane) => nodeRepls[lane].close()));
+            await Promise.all(
+              [...LANES.map((lane) => nodeRepls[lane]), helperRepl].map((pool) => pool.close()),
+            );
             workGraph.close();
             // The quiet lane only starts discarding its child; wait for it to settle.
             await closeQuietPrepRoutes();

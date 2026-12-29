@@ -19,11 +19,12 @@ import { PluginApprovals } from "./plugin-approvals.ts";
 import type { PluginManager } from "./plugin-manager.ts";
 import { task } from "./brain-driver-fixture.ts";
 import { openAiCall } from "./runtime-fixture.ts";
-import { openCall, settledTurn } from "./phone-runtime-fixture.ts";
+import { openCall, putPhoneLineSettings, settledTurn } from "./phone-runtime-fixture.ts";
 import { clockIn } from "./owner-clock.ts";
 import { PhoneReadings } from "./phone-readings.ts";
 import { AndroidHandoffs } from "./android-handoffs.ts";
 import {
+  dayWith,
   incoming,
   line,
   lineSession as sessionId,
@@ -842,10 +843,11 @@ async function saveRule(
 }
 /** All that a call was given so far, one after the other. */
 function listenTo({ calls }: Pick<Awaited<ReturnType<typeof setup>>, "calls">) {
-  const updates: { text: string; sources?: unknown }[] = [];
+  type Given = { sources?: unknown; heldTo?: string };
+  const updates: (Given & { text: string })[] = [];
   Object.assign(calls, {
-    updateSessionInstructions: (_id: string, text: string, given?: { sources?: unknown }) =>
-      updates.push({ text, sources: given?.sources }) > 0,
+    updateSessionInstructions: (_: string, text: string, { sources, heldTo }: Given = {}) =>
+      updates.push({ text, sources, ...(heldTo !== undefined && { heldTo }) }) > 0,
   });
   const given = () => JSON.stringify([calls.created, calls.backgrounds, updates]);
   return { updates, given };
@@ -867,7 +869,7 @@ test.each([
     if (!onApp) {
       expect(given()).not.toContain(RULE);
       await say(passphrase);
-      expect(updates).toEqual([{ text: expect.stringContaining(RULE), sources: [] }]);
+      expect(updates).toMatchObject([{ text: expect.stringContaining(RULE), sources: [] }]);
     }
     expect(given()).toContain(RULE);
 
@@ -898,6 +900,9 @@ test("on an unlocked line, the call and its work read the rules in the same time
   const saved = clockIn(phoneTimeZone).full(rule!.updatedAt);
   await at.say(passphrase);
   expect(updates[0]!.text).toContain(saved);
+  // More of her persona would go while she greets them, and make her stumble.
+  expect(updates[0]!.heldTo).toContain(RULE);
+  expect(updates[0]!.text).toContain(updates[0]!.heldTo!);
   await at.ask("When does the ferry leave?", []);
   await until(() => at.finished() === 1);
   expect(at.work.requests[0]!.text).toContain(saved);
@@ -936,4 +941,52 @@ test("as the line opens, she hears whether a screen can show the card of a messa
   await until(() => noted.length > 0, "the note");
   expect(noted).toMatchObject([{ brief: expect.stringContaining("WhatsApp") }]);
   expect(work.runtime.sessionAuthState(sessionId)).toBe("owner_unlocked");
+});
+
+test("as the line opens, the owner's day reaches the call, and so does each change of it", async () => {
+  const { day, extra } = dayWith("Choir rehearsal");
+  const at = await setup({ unlock: false, extra });
+  const { calls, work, say, phone, sessionId: id } = at;
+  const covered: string[][] = [];
+  Object.assign(calls, {
+    setOwnerBriefingCoverage: (_: unknown, areas: string[]) => covered.push(areas),
+  });
+  const told = (text: string) => calls.backgrounds.findLast(({ brief }) => brief.includes(text));
+  await say("Who is this?");
+  expect(day.looks).toBe(0);
+
+  await say(passphrase);
+  await until(() => told("Choir rehearsal"), "the day");
+  const first = told("Choir rehearsal")!;
+  expect(first).toMatchObject({ volatile: true, sources: [{ kind: "calendar" }] });
+  // Six in the evening there is the next morning.
+  expect(first.brief).toContain("mié, 6:00: Choir rehearsal");
+  expect(first.isCurrent!()).toBe(true);
+  first.onSent!();
+  expect(covered.at(-1)).toContain("calendar");
+
+  day.start = "2030-05-14T17:30:00Z";
+  await putPhoneLineSettings(work.runtime, {});
+  await until(() => told("7:30: Choir"), "the change");
+  expect(told("7:30: Choir")!.brief).toContain("Ha cambiado desde la última vez");
+  told("7:30: Choir")!.onSent!();
+
+  // A line that drops comes back with it.
+  await openCall(work.runtime, id, phone.epoch, line);
+  expect(JSON.stringify(calls.created[1])).toContain("Choir rehearsal");
+  await at.hang();
+  expect(told("7:30: Choir")!.isCurrent!()).toBe(false);
+});
+
+test.each([
+  ["a line that is still locked", line.callerNumber],
+  ["another caller", "+12025550177"],
+])("%s has nothing looked up or told of the owner's day", async (_who, from) => {
+  const { day, extra } = dayWith("Choir rehearsal");
+  const { calls, work, say } = await setup({ unlock: false, from, extra });
+  const { given } = listenTo({ calls });
+  await say("What is on today?");
+  await putPhoneLineSettings(work.runtime, {});
+  expect(given()).not.toContain("Choir rehearsal");
+  expect(day.looks).toBe(0);
 });

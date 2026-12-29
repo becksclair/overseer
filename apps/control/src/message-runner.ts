@@ -46,12 +46,7 @@ export async function considerMessages(options: {
   const { brain, runId, reads, messages, rules } = options;
   const signal = AbortSignal.any([options.signal, AbortSignal.timeout(UNATTENDED_TIME_MS)]);
   signal.throwIfAborted();
-  const tools = chooseObjectiveTools(
-    objectiveLookups({ web: brain.web, ...(brain.search && { search: brain.search }), reads })(
-      { id: runId },
-      signal,
-    ),
-  );
+  const tools = chooseObjectiveTools(objectiveLookups({ ...brain, reads })({ id: runId }, signal));
   const sources: Sources[] = [[{ kind: "whatsapp" }]];
   const look = async (name: string, args: unknown, call: Parameters<typeof tools.invoke>[2]) => {
     const result = await tools.invoke(name, args, {
@@ -92,7 +87,7 @@ export async function considerMessages(options: {
   };
   trace.publish({ runId, at: Date.now(), key: messages.map((m) => m.key).join(","), background });
   let answer: z.output<typeof decision> | undefined;
-  await untilAborted(
+  const run = untilAborted(
     runUnattended({
       ...brain,
       runId,
@@ -123,10 +118,13 @@ export async function considerMessages(options: {
       },
     }),
     signal,
-  ).catch((error) => {
-    // The accepted tool call is final even if the stream breaks on its way out.
-    if (!answer) throw error;
-  });
+  );
+  await run
+    .catch((error) => {
+      // The accepted tool call is final even if the stream breaks on its way out.
+      if (!answer) throw error;
+    })
+    .finally(() => void brain.nodeRepl?.closeSession(runId).catch(() => undefined));
   options.signal.throwIfAborted();
   if (!answer) throw new Error("The wake ended without a decision");
   trace.publish({
