@@ -16,7 +16,7 @@ import { readCleared } from "./call-limits.ts";
 import type { EventDraft, Ledger, TaskDispatch } from "./ledger.ts";
 import { inOneTransaction } from "./leg-reads.ts";
 import { hasLegs, isShownLeg } from "./main-conversation.ts";
-import { recordedSources, recordSources } from "./source-labels.ts";
+import { callOf, recordedSources, recordSources } from "./source-labels.ts";
 
 /** One message is a sentence or two, as noted on the call. Longer ones are in the chat. */
 const MESSAGE_BYTES = 1_500;
@@ -229,6 +229,24 @@ export const legSources = (
       .map(({ id }) => callSources(database, id)),
   );
 
+/** Whether the line showed a number of the owner, so that what was said can be a try at the passphrase. */
+function canHoldPassphrase(database: Database, commandId: string): boolean {
+  const asked = database
+    .query<{ sessionId: string; leg: string }, [string]>(
+      "SELECT session_id AS sessionId, provider_session_id AS leg FROM delegations WHERE command_id = ?",
+    )
+    .get(commandId);
+  if (!asked) return false;
+  const { sessionId, leg } = asked;
+  return (
+    database
+      .query<unknown, [string, string]>(
+        "SELECT 1 FROM incoming_calls WHERE session_id = ? AND voice_call = ? AND is_locked = 1",
+      )
+      .get(sessionId, callOf(database, sessionId, leg)) !== null
+  );
+}
+
 /** Each request on a call brings all that was said on it. This leaves out what an earlier one had. */
 function newWords(instruction: string, before: string | undefined) {
   const dialogue = phoneHandoffDialogue(instruction);
@@ -253,8 +271,11 @@ function callerMessage(
     before,
     wasRunning,
     answer,
+    isWithheld,
   }: {
     number: string | null;
+    /** The message goes out without what was said and what was found. */
+    isWithheld: boolean;
     work: CallerWork;
     help: ReturnType<typeof helpBeside>;
     timeZone?: string;
@@ -282,11 +303,13 @@ function callerMessage(
     wasRunning && answer === undefined
       ? HELP_STOPPED
       : (help ? WORK_BESIDE_HELP[help] : WORK)[work];
-  const quote = isDialogue
-    ? words
-      ? `What was said on the call${before ? " since then" : ""}:`
-      : "None of their words were recorded."
-    : "What they wanted, as noted on the call:";
+  const quote = isWithheld
+    ? "That is one of your own numbers, but they did not give the passphrase. What was said is not shown, because it can hold attempts at it."
+    : isDialogue
+      ? words
+        ? `What was said on the call${before ? " since then" : ""}:`
+        : "None of their words were recorded."
+      : "What they wanted, as noted on the call:";
   return {
     eventId: ownerMessageEventId(turnId),
     source: "system",
@@ -296,8 +319,8 @@ function callerMessage(
       turnId,
       text: [
         `${lead} ${who} It was ${callClock(createdAt, timeZone)}. ${became}${words || !before ? ` ${quote}` : ""}`,
-        ...(words ? [quoted(words)] : []),
-        ...(answer ? ["What the work on it found:", quoted(answer)] : []),
+        ...(words && !isWithheld ? [quoted(words)] : []),
+        ...(answer && !isWithheld ? ["What the work on it found:", quoted(answer)] : []),
       ].join("\n\n"),
       displayed: true,
     },
@@ -350,7 +373,14 @@ export function tellOwnerOfCaller(
   const wasRunning = before?.isLater === 1;
   const message = callerMessage(
     { ...task, instruction },
-    { ...how, number, help, before: wasRunning ? undefined : before?.said, wasRunning },
+    {
+      ...how,
+      number,
+      isWithheld: canHoldPassphrase(database, task.commandId),
+      help,
+      before: wasRunning ? undefined : before?.said,
+      wasRunning,
+    },
   );
   if (!message || ledger.findSessionEventById(message.eventId)) return true;
   const chat = newestOwnerSession(database) ?? task.sessionId;

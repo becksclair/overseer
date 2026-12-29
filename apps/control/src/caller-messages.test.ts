@@ -743,6 +743,48 @@ test("a caller whose request fails hears that the owner has it, and not why", as
   expect(caller.heard()).not.toContain("provider returned");
 });
 
+test.each(["fails", "is answered after they hung up"])(
+  "a request that %s is told without its words if they can be tries at the passphrase",
+  async (how) => {
+    const line = await phoneLine({
+      phoneLinePassphrase: {
+        hasPassphrase: async () => true,
+        verifySpokenUtterance: async () => false,
+        scrubPassphrase: async (text: string) => text,
+      } as unknown as PhoneLinePassphraseStore,
+    });
+    const { revision, ...settings } = line.ledger.phoneLineSettings();
+    line.ledger.setPhoneLineSettings(revision, { ...settings, ownerPhoneNumbers: [NUMBER] });
+    // After five wrong ones no more are taken, and the call goes on as that of a stranger.
+    for (const [nth, tries] of [3, 2].entries()) {
+      const earlier = await line.ring(`try-${nth}`);
+      for (let guess = 0; guess < tries; guess++)
+        await line.runtime.phoneTrustGate(`try-${nth}`)!.handleCallerUtterance(`Guess ${guess}`);
+      await earlier.hangUp();
+    }
+    const caller = await line.ring("cooldown");
+    if (how === "fails") {
+      line.follow(["fails", "fails"]);
+      await caller.ask("Caller: Is it the purple teapot?");
+      await caller.ended();
+    } else {
+      const free = line.keepBusy();
+      const asked = caller.ask("Caller: Is it the purple teapot?");
+      await until(() => line.requests.length > 0);
+      await caller.hangUp();
+      free();
+      await asked;
+    }
+    await until(async () => (await line.chat()).length > 0);
+    const [notice, ...others] = await line.chat();
+    expect(others).toEqual([]);
+    expect(notice).toContain(`The call came from ${NUMBER}`);
+    expect(notice).toContain("What was said is not shown");
+    expect(notice).not.toContain("teapot");
+    expect(notice).not.toContain("What the work on it found");
+  },
+);
+
 test("the owner hears what the same caller says later, and nothing twice", async () => {
   const line = await phoneLine();
   rmSync(line.keyFile);
