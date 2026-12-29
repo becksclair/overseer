@@ -35,8 +35,8 @@ export const stopRequestTool = {
   name: "stop_request",
   description:
     "Stop one open request of the owner's when they no longer want it. Their other requests go on, " +
-    "also one that the same worker is at. What was made for the request until then stays, and the " +
-    "result names it. Open requests are listed with the message.",
+    "also one that the same worker is at. What was done or made for the request until then stays, and " +
+    "the result says what is on record of it. Open requests are listed with the message.",
   inputSchema: z.strictObject({ request_id }),
   validateRawArguments: true,
 } as const;
@@ -65,6 +65,8 @@ type Done = {
   note: string;
   /** Why each piece of the work that was not stopped goes on. */
   still_going?: string[];
+  /** What the work had done by then, such as a message that was sent. That is not taken back. */
+  done_before?: string;
 };
 export type RequestToolResult = Done | Denied;
 
@@ -93,6 +95,41 @@ export const goesOnAlone = ({ kind, id }: Work): string => {
   }
 };
 
+export const HAS_STOPPED: Done = {
+  status: "stopped",
+  note: "What it had done before stays done.",
+};
+export const IS_STOPPING: Done = {
+  status: "stop_requested",
+  note: "Nothing new begins in it. Something that the owner had approved can still be on its way.",
+};
+export const helperHasIt = (id: string): Done => ({
+  status: "added",
+  note: `Its helper ${id} has the message and goes on with it. If it had a card up, that was taken away before the owner answered it.`,
+});
+/** What a message to a coding job or its stop came to. Undefined if it had nothing to stop. */
+export const codingOutcome = (status: string | undefined): RequestToolResult => {
+  switch (status) {
+    case undefined:
+      return nothingDone("Its coding job is at nothing that could be stopped now.");
+    case "sent":
+      return { status: "added", note: "Its coding job has the message." };
+    case "stopped":
+      return HAS_STOPPED;
+    case "stopping":
+      return IS_STOPPING;
+    case "manual":
+      return nothingDone(
+        "Its coding job can no longer be reached from here and may still be running. Only the owner can stop it, in T3 Code.",
+      );
+    default:
+      return {
+        status: "unconfirmed",
+        note: "Nobody knows yet whether its coding job has the message. It is kept and sent again by itself, so do not pass it on a second time.",
+      };
+  }
+};
+
 /** Nothing new begins for the request any more. */
 export const ENDED: ReadonlySet<Done["status"]> = new Set(["stopped", "stop_requested"]);
 const ENDS = ["unconfirmed", "stop_requested", "dropped", "stopped"] as const;
@@ -100,19 +137,23 @@ const ENDS = ["unconfirmed", "stop_requested", "dropped", "stopped"] as const;
 export function stopOutcome(
   results: readonly RequestToolResult[],
   made: readonly MadeNow[],
+  doneBefore = "",
 ): RequestToolResult {
   const denied = results.flatMap((result) => (isDenied(result) ? result : []));
   const done = results.flatMap((result) => (isDenied(result) ? [] : result));
   if (done.length === 0) return denied[0] ?? nothingDone(IS_OVER);
   const worst = ENDS.find((end) => done.some(({ status }) => status === end)) ?? done[0]!.status;
   const left = whatStands(made);
+  const gone = listOf(made.filter(({ stands }) => !stands));
   return {
     status: denied.length > 0 ? "partly_stopped" : worst,
     note: [
       ...new Set(done.map(({ note }) => note)),
       ...(left ? [`This still stands from it: ${left}.`] : []),
+      ...(gone ? [`This was made for it too, and is no longer there: ${gone}.`] : []),
     ].join(" "),
     ...(denied.length > 0 && { still_going: denied.map(({ reason }) => reason) }),
+    ...(doneBefore && { done_before: doneBefore }),
   };
 }
 
@@ -138,15 +179,22 @@ export function bindRequestTools(
 }
 
 /** What a request has made and that is still there, by what its tools know it by. */
-export function whatStands(made: readonly MadeNow[]): string | undefined {
-  const lines = made.flatMap((one) => {
-    if (!one.stands) return [];
-    const { kind, id } = one;
+export const whatStands = (made: readonly MadeNow[]): string | undefined =>
+  listOf(made.filter(({ stands }) => stands));
+function listOf(made: readonly MadeNow[]): string | undefined {
+  const lines = made.map((one) => {
+    const { kind, id, stands } = one;
+    const wentOffAt = kind === "reminder" ? one.wentOffAt : undefined;
     return JSON.stringify({
       made: kind === "rule" ? "standing_instruction" : kind,
       id,
-      ...(kind === "draft" && { in: one.plugin, state: "saved, not sent" }),
-      ...(kind === "reminder" && one.dueAt && { due: one.dueAt }),
+      ...(kind === "draft" && {
+        in: one.plugin,
+        state: stands ? "saved, not sent" : "sent or cancelled",
+      }),
+      ...(kind === "reminder" && stands && one.dueAt && { due: one.dueAt }),
+      ...(wentOffAt && { went_off: wentOffAt }),
+      ...(kind !== "draft" && !stands && !wentOffAt && { state: "cancelled" }),
     });
   });
   return lines.length > 0 ? lines.join(", ") : undefined;

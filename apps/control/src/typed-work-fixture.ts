@@ -11,7 +11,7 @@ import {
   type OperatorToolBinding,
   OperatorUnavailableError,
 } from "@overseer/operator-contract";
-import type { CodingWorkerState } from "@overseer/t3-operator";
+import type { CodingWorkerHost, CodingWorkerState } from "@overseer/t3-operator";
 import { until } from "@overseer/test-support";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -633,6 +633,7 @@ export function codingLane(
   read = async (): Promise<CodingWorkerState> => ({ status: "idle", running: false }),
   onEnded?: (sessionId: string) => void,
   answer?: (answers: Record<string, string>) => void,
+  host: Partial<CodingWorkerHost> = {},
 ) {
   const lane = createCodingWorkerLane({
     ledger,
@@ -660,6 +661,7 @@ export function codingLane(
         jobs.push("stopped");
       },
       read,
+      ...host,
     },
   });
   onCleanup(() => lane[Symbol.dispose]());

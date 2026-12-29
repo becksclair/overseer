@@ -157,14 +157,6 @@ const draft = (text: string, stands: boolean) => ({
   message: expect.objectContaining({ recipient: expect.anything(), text }),
 });
 
-const withdrawalOf = ({ requests }: Ledger, id: string) =>
-  requests.withdrawalOf({ plugin: "messenger", id });
-const cancelling = (text: string) => ({
-  server: "messenger",
-  tool: "confirm_draft",
-  arguments: { text, proof: "v1", decision: "cancel" },
-});
-
 const saveFirst = `await tools.messenger.save_draft({ text: ${JSON.stringify(saved)} });`;
 const sendFirst = `await tools.messenger.send_message({text: ${JSON.stringify(saved)}, proof: "v1"});`;
 const saveSecond = `await tools.messenger.save_draft({ text: ${JSON.stringify(offered)} });`;
@@ -227,11 +219,6 @@ for (const mode of ["approved", "direct", "full", "archive", "two"] as const) {
       ...(mode === "archive" ? [] : [draft(saved, false)]),
       ...(mode === "two" ? [draft(offered, true)] : []),
     ]);
-    // What takes a draft back is kept for as long as there is one to take back, and shown to nobody.
-    expect(withdrawalOf(work.ledger, saved)).toBeUndefined();
-    expect(withdrawalOf(work.ledger, offered)).toEqual(
-      mode === "two" ? cancelling(offered) : undefined,
-    );
     expect(JSON.stringify(drafts(work.ledger))).not.toContain("proof");
   });
 }
@@ -260,9 +247,8 @@ test("what a plugin did as its request was stopped is on the list all the same",
   saves();
   await until(() => drafts(work.ledger).some((made) => "message" in made));
   expect<unknown>(drafts(work.ledger)).toEqual([draft(saved, true)]);
-  expect(withdrawalOf(work.ledger, saved)).toEqual(cancelling(saved));
 
-  const { arguments: cancel } = cancelling(saved);
+  const cancel = { text: saved, proof: "v1", decision: "cancel" };
   const cancels = await stopDuring(
     "discard",
     `await tools.messenger.confirm_draft(${JSON.stringify(cancel)});`,
@@ -270,7 +256,6 @@ test("what a plugin did as its request was stopped is on the list all the same",
   expect(drafts(work.ledger)).toMatchObject([{ stands: true }]);
   cancels();
   await until(() => drafts(work.ledger).every(({ stands }) => !stands));
-  expect(withdrawalOf(work.ledger, saved)).toBeUndefined();
   // Nothing more was begun for a request that is stopped.
   expect(work.notes).toEqual([`save_draft ${saved}`, `cancel ${saved}`]);
 });
@@ -309,7 +294,6 @@ test("a change that interrupts a helper as it saves leaves the draft on the list
   await until(() => drafts(work.ledger).some((made) => "message" in made));
   const first = { kind: "task", id: "task-first", sessionId: "desk" } as const;
   expect(work.ledger.requests.of(first)[0]!.made).toEqual([draft(saved, true)] as never);
-  expect(withdrawalOf(work.ledger, saved)).toEqual(cancelling(saved));
 });
 
 test("a message that went out counts as sent, also if the ledger cannot note that", async () => {

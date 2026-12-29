@@ -21,7 +21,6 @@ import {
   canSendMessage,
   describeSendReviews,
   cancelledDraft,
-  cancelSavedDraft,
   draftSubject,
   hintsWithoutSending,
   MessageReviewError,
@@ -584,10 +583,6 @@ export type PurchaseLook = PortableMcpCallAuthorization & {
 
 /** A draft in an app, by the fields with which its connector recognises it. */
 export type PluginDraft = { key: string; id: string };
-/** The call that takes a saved draft back. What is in it works like a key to that draft. */
-export type DraftWithdrawal = { server: string; tool: string; arguments: Record<string, unknown> };
-/** A draft as its connector has just saved it. */
-export type SavedDraft = PluginDraft & { withdrawal?: DraftWithdrawal };
 
 function draftOf({ plugin, server }: PortableMcpServerId, subject: string[]): PluginDraft {
   const [, ...fields] = subject;
@@ -1317,9 +1312,9 @@ export class PortableMcpPool {
       includeFile?: boolean;
       includeResources?: boolean;
       /** A connector identified a pending draft, or its send/cancel tool took it up or ended it. */
-      onDraft?: (draft: SavedDraft, state: "saved" | "requested" | "gone") => void;
+      onDraft?: (draft: PluginDraft, state: "saved" | "requested" | "gone") => void;
       /** What it says, as a card would show it. Follows "saved" if it could be read. */
-      onDraftRead?: (draft: SavedDraft, message: OutgoingMessage) => void;
+      onDraftRead?: (draft: PluginDraft, message: OutgoingMessage) => void;
       /** Files an argument may name by reference. Only the server receives their bytes. */
       files?: readonly HandedFile[];
       /** Whether the job that this call belongs to was stopped, so that it may begin nothing more. */
@@ -1744,15 +1739,10 @@ export class PortableMcpPool {
       // return a pending status and the same fields its message review takes.
       const saved = pendingDraft.safeParse(structuredContent).data;
       if (!options.onDraft || !mayChangeDrafts || !saved) return;
-      const senders = [...conn.rawTools.values()];
-      for (const send of senders) {
+      for (const send of conn.rawTools.values()) {
         const subject = draftSubject(send["_meta"], saved);
         if (!subject) continue;
-        const [withdrawal] = senders.flatMap((sender): DraftWithdrawal[] => {
-          const cancel = cancelSavedDraft(sender, saved);
-          return cancel ? [{ server: id.server, tool: sender.name, arguments: cancel }] : [];
-        });
-        const draft = { ...draftOf(id, subject), ...(withdrawal && { withdrawal }) };
+        const draft = draftOf(id, subject);
         options.onDraft(draft, "saved");
         // It is saved all the same if it cannot be read, and stays there if the job is stopped.
         const read =

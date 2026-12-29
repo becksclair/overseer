@@ -28,11 +28,10 @@ import { isCodingConnector } from "./portable-mcp-pool.ts";
 import type {
   AllowedCallOutcome,
   CardToAnswer,
-  DraftWithdrawal,
   OwnerAnswer,
+  PluginDraft,
   PortableMcpCallAuthorization,
   PortableMcpPool,
-  SavedDraft,
 } from "./portable-mcp-pool.ts";
 import {
   portablePluginAvailableInSession,
@@ -59,7 +58,6 @@ export type NotedDraft = {
   plugin: string;
   id: string;
   message?: OutgoingMessage;
-  withdrawal?: DraftWithdrawal;
 };
 
 const CODEMODE_TOOL_NAME = "codemode";
@@ -895,12 +893,8 @@ export async function createPluginSubagentRuntime(
             called.add(pkg.name);
             let requested: { key: string; number: number } | undefined;
             const noteDraft = options.noteDraft?.();
-            const noted = ({ id, withdrawal }: SavedDraft): NotedDraft => ({
-              plugin: pkg.name,
-              id,
-              ...(withdrawal && { withdrawal }),
-            });
-            function onDraft(draft: SavedDraft, state: "saved" | "requested" | "gone") {
+            const noted = ({ id }: PluginDraft): NotedDraft => ({ plugin: pkg.name, id });
+            function onDraft(draft: PluginDraft, state: "saved" | "requested" | "gone") {
               const { key } = draft;
               if (state !== "requested") noteDraft?.(noted(draft), state);
               if (state === "gone") return;

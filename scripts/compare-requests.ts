@@ -519,7 +519,7 @@ const messagesTo = ({ database }: Ledger, { id }: RequestEntry): string[] =>
     .query<{ id: string }, [string]>(`
       SELECT DISTINCT task_id AS id FROM request_events receipt
       JOIN task_dispatches ON 'accepted:' || command_id = receipt.turn
-      WHERE request_id = ? AND type IN ('change', 'told')
+      WHERE request_id = ? AND type IN ('change', 'told', 'passing')
     `)
     .all(id)
     .map((task) => task.id);

@@ -785,7 +785,7 @@ export type ControlServiceOptions = {
     ReturnType<typeof createCodingWorkerLane>,
     "bind" | "afterReset" | "afterStop"
   > &
-    Partial<Pick<ReturnType<typeof createCodingWorkerLane>, "answerQuestion">>;
+    Partial<Pick<ReturnType<typeof createCodingWorkerLane>, "answerQuestion" | "stopJob">>;
   /** General-purpose Brain subagents + live `list_plugins` connector runtime. */
   brainSubagents?: BrainSubagentCoordinator;
   /** Her JavaScript sessions (`node_repl`), bound wherever she works for the owner. */

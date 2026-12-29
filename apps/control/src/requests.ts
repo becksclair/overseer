@@ -27,7 +27,6 @@ import {
   type WorkRecord,
 } from "./request-work.ts";
 import { readResults, type RequestResult } from "./request-results.ts";
-import type { DraftWithdrawal } from "./portable-mcp-pool.ts";
 import type { Standing } from "./heard-on-call.ts";
 import { parseUses, type WorkerPlace } from "./worker-uses.ts";
 
@@ -55,17 +54,8 @@ export type RequestEntry = {
 
 /** Something that outlives the work that made it. */
 export type Made =
-  /**
-   * The app that has it keeps no record here, so its words are noted each time it is saved, and the
-   * call that takes it back.
-   */
-  | {
-      kind: "draft";
-      plugin: string;
-      id: string;
-      message?: OutgoingMessage;
-      withdrawal?: DraftWithdrawal;
-    }
+  /** The app that has it keeps no record here, so its words are noted each time it is saved. */
+  | { kind: "draft"; plugin: string; id: string; message?: OutgoingMessage }
   /** A reminder, or a wish of the owner's that is kept as a rule. */
   | { kind: "reminder" | "rule"; id: string };
 
@@ -106,8 +96,8 @@ export function migrateRequests(database: Database): void {
     CREATE INDEX IF NOT EXISTS requests_session ON requests (session_id);
 
     -- Only ever added to: "asked", a turn that asked for it; "work" that began, and the "end" of work
-    -- whose own record does not keep it; "made" and "gone", what that left somewhere; "change", "stop"
-    -- and "told", their receipts; "news" of what is watched, and what was "heard" of it on a call.
+    -- whose own record does not keep it; "made" and "gone", what that left somewhere; "change", "stop",
+    -- "told" and "passing", their receipts; "news" of what is watched, and what was "heard" of it on a call.
     -- No CHECK names them, as SQLite cannot change one.
     CREATE TABLE IF NOT EXISTS request_events (
       seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -122,8 +112,7 @@ export function migrateRequests(database: Database): void {
       turn TEXT,
       -- The words of a draft as it was saved, or how work ended and what it said then.
       content TEXT CHECK (json_valid(content)),
-      -- The call that takes a draft back, while it stands. It holds a key to that draft, so it never
-      -- leaves this ledger: no entry has it, and neither a model, an app nor a log gets to see it.
+      -- Empty, and nothing reads it. It can go with the next change of the schema.
       withdrawal TEXT CHECK (json_valid(withdrawal)),
       created_at TEXT NOT NULL
     ) STRICT;
@@ -175,6 +164,8 @@ function add(database: Database, about: string, write: () => void): void {
  */
 export function listMissing(database: Database): void {
   add(database, "the work that is missing", () => {
+    // 19.2.0 also saved the calls that take drafts back. They are keys, and nothing uses them.
+    database.run("UPDATE request_events SET withdrawal = NULL WHERE withdrawal IS NOT NULL");
     const listed = new Set(
       database
         .query<{ key: string }, []>(`
@@ -247,9 +238,7 @@ export function noteWork(database: Database, work: Work, startedBy?: Work): void
       return entriesOf(database, one);
     });
     if (from.length === 0 && known.length > 0) return;
-    // What goes on for another request is no longer for one that they called off.
-    const wanted = from.filter((id) => !isCalledOff(database, id));
-    const askedFor = wanted.length > 0 ? wanted : from;
+    const askedFor = stillWanted(database, from);
     const record = readWork(database, work);
     if (!record) return;
 
@@ -368,15 +357,14 @@ export function noteMade(database: Database, by: Work, made: Made): void {
   add(database, nameOf(made), () => {
     const save = database.query(`
       INSERT INTO request_events
-        (request_id, type, ref_kind, ref_id, place, content, withdrawal, created_at)
-      VALUES (?, 'made', ?, ?, ?, ?, ?, ?)
+        (request_id, type, ref_kind, ref_id, place, content, created_at)
+      VALUES (?, 'made', ?, ?, ?, ?, ?)
     `);
-    const { message, withdrawal } = made.kind === "draft" ? made : {};
+    const message = made.kind === "draft" && made.message;
     const words = message ? JSON.stringify(message) : null;
-    const back = withdrawal ? JSON.stringify(withdrawal) : null;
     const now = new Date().toISOString();
-    for (const id of entriesOf(database, by))
-      save.run(id, made.kind, made.id, placeOf(made), words, back, now);
+    for (const id of stillWanted(database, entriesOf(database, by)))
+      save.run(id, made.kind, made.id, placeOf(made), words, now);
   });
 }
 
@@ -390,21 +378,16 @@ export function noteGone(database: Database, made: Made): void {
         WHERE type = 'made' AND ref_kind = ?1 AND ref_id = ?2 AND place IS ?3 GROUP BY request_id
       `)
       .run(made.kind, made.id, placeOf(made), new Date().toISOString());
-    database
-      .query(`
-        UPDATE request_events SET withdrawal = NULL
-        WHERE type = 'made' AND ref_kind = ? AND ref_id = ? AND place IS ?
-      `)
-      .run(made.kind, made.id, placeOf(made));
   });
 }
 
 /**
  * The receipt of a change to a request, or of its end, that the owner asked for in a turn. "told":
- * the words were for another request, which the same worker is at.
+ * the words were for another request, which the same worker is at. "passing": they are on their way
+ * to a worker. It stays so if the daemon ends before that is settled, or nobody can tell.
  */
 export type RequestReceipt = {
-  type: "change" | "stop" | "told";
+  type: "change" | "stop" | "told" | "passing";
   /** What was told or ended. Words that were passed on to a task have a delivery record to go by. */
   to: Work | { kind: "steer"; id: string };
   turn: string;
@@ -434,6 +417,26 @@ export function noteReceipt(
   });
 }
 
+/** Settles the words that were on their way for a request: as what the worker has them, or not at all. */
+export function settleReceipt(
+  database: Database,
+  id: string,
+  { to, turn }: Pick<RequestReceipt, "to" | "turn">,
+  became: "change" | "stop" | undefined,
+): void {
+  add(database, "what became of words for a request", () => {
+    const passing = `FROM request_events WHERE request_id = ? AND type = 'passing' AND ref_kind = ?
+      AND ref_id = ? AND turn = ?`;
+    const which = [id, to.kind, to.id, turn];
+    if (became)
+      database.run(`UPDATE request_events SET type = ? WHERE seq IN (SELECT seq ${passing})`, [
+        became,
+        ...which,
+      ]);
+    else database.run(`DELETE ${passing}`, which);
+  });
+}
+
 /** For a log. What identifies a draft can be taken from it, so of that only its app is named. */
 const nameOf = (about: Work | Made) =>
   about.kind === "draft" ? `a draft in ${about.plugin}` : `${about.kind} ${about.id}`;
@@ -450,7 +453,7 @@ const IS_ANOTHERS = `EXISTS (
   CROSS JOIN request_events own ON own.ref_kind = 'task' AND own.ref_id = message.task_id
     AND own.ref_session = message.session_id AND own.type = 'work'
   WHERE receipt.ref_kind = event.ref_kind AND receipt.ref_id = event.ref_id
-    AND receipt.type IN ('change', 'stop') AND receipt.turn GLOB 'accepted:*'
+    AND receipt.type IN ('change', 'stop', 'passing') AND receipt.turn GLOB 'accepted:*'
     AND receipt.request_id <> event.request_id
     AND own.request_id = event.request_id)`;
 
@@ -459,7 +462,8 @@ const TASKS_OF = (request: string) => `
   SELECT ref_id AS id FROM request_events
     WHERE request_id = ${request} AND type = 'work' AND ref_kind = 'task'
   UNION SELECT task_id FROM request_events CROSS JOIN task_dispatches ON command_id = substr(turn, 10)
-    WHERE request_id = ${request} AND type IN ('change', 'told') AND turn GLOB 'accepted:*'`;
+    WHERE request_id = ${request} AND type IN ('change', 'told', 'passing')
+      AND turn GLOB 'accepted:*'`;
 
 /** The entries that some work is for. A helper can have several requests one after the other. */
 function entriesOf(database: Database, work: Work): string[] {
@@ -551,18 +555,23 @@ function askedWith(
 
 /**
  * Whether the owner called a request off. Work can still begin for it after that, by whoever had not
- * heard of the stop, and does not bring it back. Only a change of theirs does. Words that did not
- * reach the work changed and stopped nothing.
+ * heard of the stop, and does not bring it back. Only a change of theirs does.
  */
 const isCalledOff = (database: Database, id: string): boolean =>
   database
     .query<{ type: "stop" | "change" }, [string]>(`
       SELECT type FROM request_events WHERE request_id = ? AND type IN ('stop', 'change')
-        AND NOT (ref_kind = 'steer' AND EXISTS (SELECT 1 FROM delegation_steers
-          WHERE steer_id = ref_id AND state IN ('failed', 'indeterminate')))
       ORDER BY seq DESC LIMIT 1
     `)
     .get(id)?.type === "stop";
+/**
+ * Of the requests that some work is for, those that something new from it is for. It goes on for the
+ * others once one of them is called off. If all are, it is still what they have left behind.
+ */
+function stillWanted(database: Database, ids: string[]): string[] {
+  const wanted = ids.filter((id) => !isCalledOff(database, id));
+  return wanted.length > 0 ? wanted : ids;
+}
 
 function workOf(database: Database, id: string): Work[] {
   return database
@@ -683,21 +692,6 @@ export class RequestStore {
       .filter(({ state }) => isOpenRequest(state));
   }
 
-  /**
-   * The call that takes a draft back, while it stands. Only for the code that makes that call: what is
-   * in it is a key.
-   */
-  withdrawalOf({ plugin, id }: { plugin: string; id: string }): DraftWithdrawal | undefined {
-    if (!hasList(this.database)) return;
-    const last = this.database
-      .query<{ withdrawal: string | null }, [string, string]>(`
-        SELECT withdrawal FROM request_events
-        WHERE ref_kind = 'draft' AND ref_id = ? AND place = ? ORDER BY seq DESC LIMIT 1
-      `)
-      .get(id, plugin);
-    return last?.withdrawal ? (JSON.parse(last.withdrawal) as DraftWithdrawal) : undefined;
-  }
-
   /** What came of it, oldest first. A later answer replaces none. */
   results(id: string): RequestResult[] {
     if (!hasList(this.database)) return [];
@@ -705,28 +699,26 @@ export class RequestStore {
     return readResults(this.database, { entry: id, work, tasks: tasksOf(this.database, id) });
   }
 
-  /** The requests that the owner changed or called off with words that were passed on to a task. */
-  passedOnFor(steerId: string): { type: RequestReceipt["type"]; entry: RequestEntry }[] {
-    if (!hasList(this.database)) return [];
-    return this.database
-      .query<{ type: RequestReceipt["type"]; id: string }, [string]>(`
-        SELECT type, request_id AS id FROM request_events
-        WHERE ref_kind = 'steer' AND ref_id = ? ORDER BY seq
-      `)
-      .all(steerId)
-      .map(({ type, id }) => ({ type, entry: this.get(id)! }));
+  /** The request that the owner changed with words that were passed on to its task. */
+  passedOnFor(steerId: string): RequestEntry | undefined {
+    if (!hasList(this.database)) return;
+    const row = this.database
+      .query<{ id: string }, [string]>(
+        "SELECT request_id AS id FROM request_events WHERE ref_kind = 'steer' AND ref_id = ?",
+      )
+      .get(steerId);
+    return row ? this.get(row.id) : undefined;
   }
 
-  /** Whether a worker or a question of this request has the words of this turn. */
-  hasReceipt(id: string, turn: string): boolean {
-    return (
-      this.database
-        .query(`
-          SELECT 1 FROM request_events
-          WHERE request_id = ? AND type = 'change' AND turn = ? AND ref_kind <> 'steer'
-        `)
-        .get(id, turn) !== null
-    );
+  /** Whether a worker or a question of this request has the words of this turn, or may have them. */
+  receiptOf(id: string, turn: string): "change" | "passing" | undefined {
+    return this.database
+      .query<{ type: "change" | "passing" }, [string, string]>(`
+        SELECT type FROM request_events
+        WHERE request_id = ? AND type IN ('change', 'passing') AND turn = ? AND ref_kind <> 'steer'
+        ORDER BY seq DESC LIMIT 1
+      `)
+      .get(id, turn)?.type;
   }
 
   /** The words of the task that began for a request, or else the name of what is watched for it. */
@@ -737,6 +729,7 @@ export class RequestStore {
           SELECT task.instruction FROM request_events work JOIN task_dispatches task
             ON task.task_id = work.ref_id AND task.session_id = work.ref_session
           WHERE work.request_id = requests.request_id AND work.type = 'work'
+            AND work.ref_kind = 'task'
           ORDER BY work.seq, task.rowid DESC LIMIT 1), (
           SELECT coalesce(label, state_json ->> '$.title') FROM request_events work
           JOIN t3_watches ON work.ref_kind = 'watch' AND work.ref_id = ${WATCH_ID}

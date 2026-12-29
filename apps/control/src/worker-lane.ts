@@ -541,6 +541,12 @@ export function createCodingWorkerLane(options: {
     return "stopped";
   }
 
+  /** The same for a job that may never have begun, or is no longer at work. */
+  async function cancel(job: JobRow): Promise<"stopped" | "stopping" | "manual" | undefined> {
+    if (job.state === "launching") return;
+    return job.state === "stopped" || job.state === "manual" ? job.state : stop(job);
+  }
+
   /**
    * Interrupts what a job still does for requests that the owner has stopped. That is the run it is
    * at now. Once that one is over, or the owner has written in the thread, it is left alone.
@@ -709,6 +715,14 @@ export function createCodingWorkerLane(options: {
         const job = pending && row(pending.jobId);
         return job ? answer(job, pending.requestId, answers, current) : false;
       }),
+    /** Stops a job of any session. The caller knows that the owner may do that from where they are. */
+    stopJob(jobId: string, isWanted: () => boolean) {
+      dropWaiting(jobId, false);
+      return serial(async () => {
+        const job = disposed || !isWanted() ? undefined : row(jobId);
+        return job && cancel(job);
+      });
+    },
     /** Runs once at startup, before any tool is offered. */
     start,
     /** Queue cancellation as soon as Reset commits. The periodic sweep retries it. */
@@ -999,10 +1013,8 @@ export function createCodingWorkerLane(options: {
           case "coding_cancel": {
             const input = schemas.coding_cancel.safeParse(args);
             const job = input.success && owned(input.data.jobId);
-            if (!job || job.state === "launching") return denied("No such coding job");
-            if (job.state === "stopped" || job.state === "manual")
-              return { kind: "result", status: job.state };
-            return { kind: "result", status: await stop(job) };
+            const status = job && (await cancel(job));
+            return status ? { kind: "result", status } : denied("No such coding job");
           }
         }
         return denied("Unknown tool");
