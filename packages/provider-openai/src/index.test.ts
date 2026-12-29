@@ -2884,6 +2884,36 @@ describe("OpenAiLiveGateway", () => {
     });
   });
 
+  test("she knows how far each message is that she takes on, and hears nothing of other work", async () => {
+    const live = harness({ timing: { ackWindowMs: 60, missedDelegationMs: 20 } });
+    await live.start();
+    const fact = "No card for it is open yet.";
+    let isCardOpen = false;
+    live.gateway.noteWatch({
+      voiceSessionId: "voice-1",
+      providerSessionId: "live_1",
+      key: "send-approval",
+      brief: "Messages need an approval.",
+      standing: { asSending: () => (isCardOpen ? undefined : fact) },
+    });
+    const told = () => live.appends("thinking").filter(({ content }) => content === fact).length;
+    const ask = async (id: string, sends: boolean) => {
+      live.state.sendsMessage = sends;
+      live.say("Tell Nora I'm late.");
+      const before = live.calls.length;
+      live.delegate(id);
+      await until(() => live.calls.length > before);
+      return told();
+    };
+    expect(await ask("item_1", true)).toBe(1);
+    expect(await ask("item_2", false)).toBe(1);
+    expect(await ask("item_3", true)).toBe(2);
+    isCardOpen = true;
+    expect(await ask("item_4", true)).toBe(2);
+    expect(live.calls).toHaveLength(4);
+    expect(live.appends("commentary").filter(({ content }) => content === fact)).toBeEmpty();
+  });
+
   test("a message that cannot go out is not told over her words, nor once it can", async () => {
     const { live, note, told, ask } = await blocked();
     live.state.replyWhileJudging = "On it, ";

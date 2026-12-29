@@ -247,16 +247,23 @@ export function saveCodingQuestion(ledger: Ledger, job: StartedJob, question: Co
 }
 
 /**
- * The run ended and T3 did not say which questions are pending. The row stands for that and shows the
- * owner nothing. No question has a blank ID, so the first whole list closes it.
+ * This run has ended and can still have questions, or T3 did not say. The row names the run and shows
+ * the owner nothing. It has a blank request ID, which no question has, and goes once T3 lists none.
  */
-export function awaitQuestionList(database: Database, jobId: string): void {
+export function followQuestions(database: Database, jobId: string, runId = "unknown"): void {
   database.run(
-    `INSERT INTO coding_questions VALUES (?, ?, '', 'unknown')
+    `INSERT INTO coding_questions VALUES (?, ?, '', ?)
      ON CONFLICT DO UPDATE SET content = excluded.content`,
-    [endedKey(jobId, "questions"), jobId],
+    [endedKey(jobId, "questions"), jobId, runId],
   );
 }
+
+/** A run that T3 does not name can be another one of the thread, so it is never taken for this one. */
+export const followsQuestions = (database: Database, jobId: string, runId?: string): boolean =>
+  runId !== undefined &&
+  database
+    .query("SELECT 1 FROM coding_questions WHERE job_id = ? AND request_id = '' AND content = ?")
+    .get(jobId, runId) !== null;
 
 /** Whether a question of the job is pending, or can be for all that T3 has said. */
 export const hasOpenQuestions = (database: Database, jobId: string): boolean =>
