@@ -51,7 +51,7 @@ import { discoverPortablePluginPackages } from "./portable-plugins.ts";
 import { ObjectiveStore } from "./objective-store.ts";
 import { objectiveText, seenByOthers } from "./objective-changes.ts";
 import type { RoutineTranscriptStore } from "./routine-transcripts.ts";
-import { isSaidHandle, openSaid, readTypedSince } from "./said-elsewhere.ts";
+import { findSaid, isSaidHandle, openSaid, readTypedSince } from "./said-elsewhere.ts";
 import {
   callOf,
   isHiddenReply,
@@ -247,6 +247,13 @@ export type ContextPointerPeekResolvers = {
     handle: string,
     cut: Parameters<typeof openSaid>[3],
   ) => ReturnType<typeof openSaid>;
+  /** The handle of the page of `openSaid` that has the most of what is looked for. */
+  findSaid?: (
+    reader: Parameters<typeof findSaid>[1],
+    handle: string,
+    shareIn: Parameters<typeof findSaid>[3],
+    isOver: () => boolean,
+  ) => ReturnType<typeof findSaid>;
   /** All of an archived session that may be read now, in order. */
   readArchivedSession?: (pointer: ContextPointer) => string | undefined;
   /** As others than the owner may read it. */
@@ -1094,17 +1101,20 @@ const composeRoutineRun = (
     slice?.omitted,
   );
 
-/** Where an excerpt has to begin to show as many of the words as fit, with room on both sides. */
-function findFocus(text: string, focus: string, room: number): number | undefined {
+/**
+ * Where an excerpt has to begin to show as many of the words as fit, with room on both sides, and
+ * the share of the words that it then has.
+ */
+function findFocus(text: string, focus: string, room: number): { at?: number; share: number } {
   const terms = extractFtsTerms(focus);
+  if (terms.length === 0) return { share: 1 };
   const hits: { term: string; at: number; end: number }[] = [];
-  if (terms.length > 0)
-    for (const { 0: word, index: at } of text.matchAll(/\S+/gu)) {
-      const parts = foldPointerSearchText(word).split(/[^a-z0-9]+/u);
-      for (const term of terms)
-        if (parts.some((part) => (term.length < 3 ? part === term : part.startsWith(term))))
-          hits.push({ term, at, end: at + word.length });
-    }
+  for (const { 0: word, index: at } of text.matchAll(/\S+/gu)) {
+    const parts = foldPointerSearchText(word).split(/[^a-z0-9]+/u);
+    for (const term of terms)
+      if (parts.some((part) => (term.length < 3 ? part === term : part.startsWith(term))))
+        hits.push({ term, at, end: at + word.length });
+  }
 
   let best: { words: number; from: number; to: number } | undefined;
   const inside = new Map<string, number>();
@@ -1126,7 +1136,9 @@ function findFocus(text: string, focus: string, room: number): number | undefine
       (inside.size === best.words && hit.end - from < best.to - best.from);
     if (isBetter) best = { words: inside.size, from, to: hit.end };
   }
-  return best && Math.max(0, Math.floor((best.from + best.to - room) / 2));
+  if (!best) return { share: 0 };
+  const at = Math.max(0, Math.floor((best.from + best.to - room) / 2));
+  return { at, share: best.words / terms.length };
 }
 
 /** A passage of a long text, around the words in focus or from a given place, and what it leaves out. */
@@ -1142,7 +1154,7 @@ function cutPassage(
   let start = from ?? 0;
   if (from === undefined && total > maxChars)
     // Room for an ellipsis on each side, or only in front of the end.
-    start = Math.min(findFocus(text, focus ?? "", maxChars - 2) ?? 0, total - maxChars + 1);
+    start = Math.min(findFocus(text, focus ?? "", maxChars - 2).at ?? 0, total - maxChars + 1);
   if (isLowSurrogate(start)) start -= 1;
   const room = start > 0 ? maxChars - 1 : maxChars;
   let end = total;
@@ -1730,6 +1742,8 @@ export function createSqliteContextPointerResolvers(options: {
     },
     openSaid: (reader, handle, cut) =>
       openSaid(options.database, { ...reader, timeZone: options.timeZone?.() }, handle, cut),
+    findSaid: (reader, ...looked) =>
+      findSaid(options.database, { ...reader, timeZone: options.timeZone?.() }, ...looked),
     readArchivedSession: (pointer) => readArchivedText(options.database, pointer.parentSessionId),
     inspectSubagent: async (pointer) => {
       if (!options.subagents) return undefined;
@@ -1892,7 +1906,8 @@ export function createContextPointerToolBinding(
           "Read bounded details from a context pointer (`ptr_...`) of this session or of an earlier " +
           "one with the owner, including past call episodes, archived sessions, live forks, prior-generation subagents, T3 threads, " +
           "fenced phone calls, or routine runs. Re-warms the pointer on hit. If the result is `truncated`, " +
-          "`from: 0` reads it from the start, and `from: range.to` goes on after an excerpt. " +
+          "`from: 0` reads it from the start, and `from: range.to` goes on after an excerpt, both " +
+          "with the `pointerId` of the result. `earlier` is the pointer to what came before. " +
           "Nothing is left once `range.to` equals `range.total`.",
         inputSchema: peekContextArgsSchema,
         validateRawArguments: true,
@@ -1942,17 +1957,22 @@ export function createContextPointerToolBinding(
           reason: "Context pointer not found or inaccessible in this session.",
         };
         if (isSaidHandle(pointerId)) {
+          const reader = { sessionId: options.currentSessionId, lane: options.lane };
+          const shareIn = (text: string) => findFocus(text, focus ?? "", maxChars - 2).share;
+          const handle =
+            focus === undefined
+              ? pointerId
+              : await options.resolvers?.findSaid?.(reader, pointerId, shareIn, isOver);
           if (isOver()) return over;
           const said = options.resolvers?.openSaid?.(
-            { sessionId: options.currentSessionId, lane: options.lane, threadId },
-            pointerId,
+            { ...reader, threadId },
+            handle ?? pointerId,
             (text) => cutPassage(text, { from, focus, maxChars }),
           );
           if (!said) return inaccessible;
           const { sources: sourceLabels, ...page } = said;
           return {
             kind: "ok",
-            pointerId,
             ...page,
             preserveCapture: true,
             privateContext: false,
