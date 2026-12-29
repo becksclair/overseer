@@ -78,7 +78,6 @@ export async function allowPurchase(
     kind: "denied",
     reason: `The confirmation service could not check this request. Retry ${request.action} yourself. If it stays unavailable, tell the owner the check failed and nothing was authorized. Do not ask the owner to confirm again.`,
   };
-  if (!judge) return unavailable;
   const requestTurns = () => {
     const current = turn();
     return Array.isArray(current) ? current : current ? [current] : [];
@@ -112,13 +111,8 @@ export async function allowPurchase(
     },
   });
   if (terms && bought().length && !anotherOrder) return alreadyBought();
-  // Check connectivity concurrently, but even a stalled relay cannot delay the grant.
   let ready: boolean | undefined = browse ? undefined : false;
-  const probe = new AbortController();
-  if (browse && terms)
-    void browserReady(browse, AbortSignal.any([signal, probe.signal])).then((value) => {
-      ready = value;
-    });
+  let probe: AbortController | undefined;
   let turns: TurnRef[];
   let from: TurnRef;
   try {
@@ -140,6 +134,16 @@ export async function allowPurchase(
           )
         : turns.flatMap((origin) => ledger.objectives.origin({ origin }) ?? []);
       if (words.length !== turns.length) return phone ? missingPhoneTurn(phone) : refused;
+      // In chat Kate has the conversation. A call delegates only part of it, so the
+      // spoken request still needs to be checked against the recorded dialogue.
+      if (!phone && words.every((word) => "isSpoken" in word && !word.isSpoken)) break;
+      if (!judge) return unavailable;
+      if (browse && terms && !probe) {
+        probe = new AbortController();
+        void browserReady(browse, AbortSignal.any([signal, probe.signal])).then((value) => {
+          ready = value;
+        });
+      }
       const conversation = (lines = onLine()) =>
         lines?.map(({ role, text }) => ({ role, text: withoutCredentials(text) })) ??
         readConversation(ledger.database, last.sessionId).lines;
@@ -192,7 +196,7 @@ export async function allowPurchase(
       retry = false;
     }
   } finally {
-    probe.abort();
+    probe?.abort();
   }
   if (terms && bought().some((row) => !orders.some((order) => order.attempt === row.attempt)))
     return alreadyBought();

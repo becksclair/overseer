@@ -10,7 +10,6 @@ import {
   objectiveMergeSchema,
   objectiveSchema,
   objectiveUpdateSchema,
-  voiceTurnLeg,
   type Objective,
   type ObjectiveAffected,
   type ObjectiveCheck,
@@ -183,9 +182,9 @@ function availableSource(database: Database, turn: TurnRef): boolean {
 function ownerWords(database: Database, turn: TurnRef): ObjectiveOrigin | undefined {
   if (!isReadable(database, turn)) return undefined;
   const words = database
-    .query<{ eventId: string; at: string; text: string }, [string, string]>(`
+    .query<{ type: string; at: string; text: string }, [string, string]>(`
       SELECT * FROM (
-        SELECT e.event_id AS eventId, e.created_at AS at, json_extract(e.envelope_json,
+        SELECT e.event_type AS type, e.created_at AS at, json_extract(e.envelope_json,
           IIF(e.event_type = 'UserTurnFinal', '$.payload.text', '$.payload.submission.text')
         ) AS text
         FROM session_events e WHERE e.session_id = ?1 AND (
@@ -195,7 +194,7 @@ function ownerWords(database: Database, turn: TurnRef): ObjectiveOrigin | undefi
     `)
     .get(turn.sessionId, turn.id);
   return words
-    ? { text: words.text, at: words.at, isSpoken: voiceTurnLeg(words.eventId) !== undefined }
+    ? { text: words.text, at: words.at, isSpoken: words.type === "UserTurnFinal" }
     : undefined;
 }
 

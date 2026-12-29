@@ -422,14 +422,14 @@ async function tickets({ ask, ledger }: Pick<Awaited<ReturnType<typeof owner>>, 
   return { concert, id, read, permission };
 }
 
-test("an owner confirms in chat, refuses a change, then changes the ceiling on a call", async () => {
+test("a typed purchase uses the recorded owner turn and in-app calls still check the dialogue", async () => {
   const turns: string[] = [];
   const { ledger, ask, sessionId, chat, runtime } = await owner(
     true,
     undefined,
     async ({ turn }) => {
       turns.push(turn);
-      return turns.length !== 2;
+      return turns.length !== 1;
     },
   );
   const { read, permission } = await tickets({ ask, ledger });
@@ -441,12 +441,18 @@ test("an owner confirms in chat, refuses a change, then changes the ceiling on a
   const result = await ask(instructions[0]!, permission(90));
   expect(result.at(-1)!.toolOutputs.at(-1)).toContain("unavailable");
   expect(read().limits.at(-1)?.purchase?.maxTotal).toBe(90);
-  await ask(instructions[1]!, permission(120));
-  expect(read().limits.at(-1)?.purchase?.maxTotal).toBe(90);
+  expect(turns).toEqual([]);
+  const confirmed = read().limits.at(-1)!.from[0]!;
+  expect(ledger.objectives.origin({ origin: confirmed })).toMatchObject({
+    isSpoken: false,
+    text: instructions[0],
+  });
   await openCall(runtime, sessionId, chat.epoch);
+  await ask(instructions[1]!, permission(120), true);
+  expect(read().limits.at(-1)?.purchase?.maxTotal).toBe(90);
   await ask(instructions[2]!, permission(100), true);
   expect(read().limits.at(-1)?.purchase?.maxTotal).toBe(100);
-  expect(turns).toEqual(instructions);
+  expect(turns).toEqual(instructions.slice(1));
 });
 
 test.each(["before payment", "with an uncertain payment"])(
@@ -829,8 +835,11 @@ test.each([
         next: startRequest.next,
       });
       expect(ledger.objectives.purchases.permission(read())?.terms.maxTotal).toBe(95);
-      expect(turns).toHaveLength(2);
-      expect(JSON.stringify(turns[1]!.dialogue)).not.toContain(spoken);
+      expect(turns).toHaveLength(1);
+      expect(ledger.objectives.origin({ origin: read().limits.at(-1)!.from[0]! })).toMatchObject({
+        text: "Actually go to 95 euros total for both. All other terms still apply.",
+        isSpoken: false,
+      });
       return;
     }
     if (action === "reset") {

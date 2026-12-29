@@ -237,10 +237,9 @@ async function play(scene: Scene) {
     );
   }
   try {
-    await w.authorize(
-      async (request) =>
-        request.turn === dinnerRequest && Bun.deepEquals(request.grant, dinnerGrant),
-    );
+    const permission = await w.authorize();
+    if (!("data" in permission && "ok" in permission.data && permission.data.ok))
+      throw new Error("Missing dinner grant");
     wakes.start();
     await check();
     if (scene === "stop" && w.current().isPaused) await reported.promise;

@@ -20,30 +20,12 @@ afterEach(async () => {
 async function ready(options?: Parameters<typeof dinner>[0]) {
   const w = await dinner(options);
   cleanup.push(w.close);
-  expect(
-    await w.authorize(async (question) => {
-      expect(question.turn).toBe(w.request);
-      expect(question.grant).toEqual(options?.grant ?? dinnerGrant);
-      return true;
-    }),
-  ).toMatchObject({ data: { ok: true } });
+  expect(await w.authorize()).toMatchObject({ data: { ok: true } });
+  const limit = w.current().limits.find((item) => item.grant)!;
+  expect(limit.grant).toEqual(options?.grant ?? dinnerGrant);
+  expect(w.ledger.objectives.origin({ origin: limit.from[0]! })?.text).toBe(w.request);
   return w;
 }
-
-test("a confirmation outage is distinct from a refusal and a retry uses the same words", async () => {
-  const w = await dinner();
-  cleanup.push(w.close);
-  expect(await w.authorize(async () => undefined)).toMatchObject({
-    kind: "denied",
-    reason: expect.stringContaining("Retry allow_grant"),
-  });
-  expect(await w.authorize(async () => false)).toMatchObject({
-    kind: "denied",
-    reason: expect.stringContaining("did not establish"),
-  });
-  expect(w.current().limits).toEqual([]);
-  expect(await w.authorize(async () => true)).toMatchObject({ data: { ok: true } });
-});
 
 test("one Ana, two replies and an unrelated contact", async () => {
   const w = await ready();
@@ -264,7 +246,6 @@ test("an informed request can authorize a different order with a new grant", asy
       },
       [],
       false,
-      async (q) => q.previousOrders?.[0]?.total === 44,
     );
   expect(await grant(false)).toMatchObject({ data: { ok: false } });
   expect(await grant(true)).toMatchObject({ data: { ok: true } });
@@ -602,7 +583,7 @@ test("a fresh instruction can resolve the earlier send only on the owner's word"
     () => turn,
     () => false,
   );
-  const ask = (yes: boolean) =>
+  const ask = (silent: boolean) =>
     tool.invoke(
       {
         request: {
@@ -615,15 +596,11 @@ test("a fresh instruction can resolve the earlier send only on the owner's word"
         },
       },
       [],
-      false,
-      async (q) => {
-        expect(q.grant && q.undelivered).toEqual({ recipient: "Ana", text: "Dinner?" });
-        return yes;
-      },
+      silent,
     );
-  expect(await ask(false)).toMatchObject({ kind: "denied" });
+  expect(await ask(true)).toMatchObject({ kind: "denied" });
   expect(w.messages.pending(w.id)).toBeTruthy();
-  expect(await ask(true)).toMatchObject({ data: { ok: true } });
+  expect(await ask(false)).toMatchObject({ data: { ok: true } });
   expect(w.messages.pending(w.id)).toBeNull();
   const retry = w.open();
   await retry("ana");
@@ -711,7 +688,7 @@ test("a merge during dispatch carries the grant, message and later reply to the 
 test("granting a call tells Kate when it is unavailable", async () => {
   const w = await dinner({ grant: { ...dinnerGrant, actions: ["call"] } });
   cleanup.push(w.close);
-  expect(await w.authorize(async () => true)).toMatchObject({
+  expect(await w.authorize()).toMatchObject({
     data: { ok: true, unavailable: ["call"] },
   });
 });

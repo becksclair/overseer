@@ -191,7 +191,7 @@ export async function dinner(
   );
   if (!created.ok) throw new Error(created.reason);
   const { id, revision } = created.objective;
-  const authorize = (judge: Parameters<ObjectiveTool["invoke"]>[3]) =>
+  const authorize = () =>
     tool.invoke(
       {
         request: {
@@ -205,7 +205,6 @@ export async function dinner(
       },
       [],
       false,
-      judge,
     );
   const current = () => ledger.objectives.read(id)!;
   const open = (via = messages) => {
