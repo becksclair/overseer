@@ -1405,16 +1405,15 @@ async function callsOff(
 }
 const TAKEN_OUT = "I took the lift on Friday out of your calendar.";
 
+const strangerCalls = async ({ rings }: Awaited<ReturnType<typeof setup>>) => {
+  const stranger = await rings("inbound", "+34600555666");
+  stranger.says("user", "Put the lighthouse party down for Sunday.", 1_000);
+  await stranger.ask("They want the lighthouse party.", [{ says: "I will pass it on." }]);
+  await stranger.hangUp();
+};
+
 for (const way of ["placed", "that she ended", "placed after a restart", "made back to her"])
   test(`a call ${way} is looked at without the words of an earlier one`, async () => {
-    let earlier: number | undefined;
-    const strangerCalls = async ({ work, rings }: Awaited<ReturnType<typeof setup>>) => {
-      const stranger = await rings("inbound", "+34600555666");
-      stranger.says("user", "Put the lighthouse party down for Sunday.", 1_000);
-      await stranger.ask("They want the lighthouse party.", [{ says: "I will pass it on." }]);
-      earlier = work.ledger.operatorGeneration("line")?.threadGeneration;
-      await stranger.hangUp();
-    };
     const isBack = way === "made back to her";
     const line = isBack
       ? await callsOff({}, strangerCalls)
@@ -1426,8 +1425,8 @@ for (const way of ["placed", "that she ended", "placed after a restart", "made b
     const call = line.back ?? (await line.rings("outbound"));
     call.says("user", "Harbour yard, ticket Q-7731. That is all for Friday at five.", 2_000);
     const generation = () => work.ledger.operatorGeneration("line")?.threadGeneration;
-    expect(earlier).toBeDefined();
-    expect(generation()).toBe(earlier);
+    const earlier = generation();
+    expect(work.ledger.isCallersThread("line")).toBe(true);
 
     if (way === "that she ended") await call.ask("It is settled.", [HANG_UP, { says: "" }]);
     work.follow([{ says: TAKEN_OUT }]);
@@ -1443,6 +1442,30 @@ for (const way of ["placed", "that she ended", "placed after a restart", "made b
     // Nor does the owner read them as words of this call.
     const items = work.ledger.phoneErrands.listInboxItems({ limit: 9 });
     const report = items.find(({ kind }) => kind === (isBack ? "callback_update" : "call_summary"));
+    expect(JSON.stringify(report)).not.toContain("lighthouse");
+  });
+
+for (const isBack of [false, true])
+  test(`a report that a restart held up has only the words of its call${isBack ? " back" : ""}`, async () => {
+    const line = isBack
+      ? await callsOff({}, strangerCalls)
+      : { ...(await setup(AGREED)), back: undefined };
+    const { work } = line;
+    if (!isBack) {
+      await strangerCalls(line);
+      await line.places("en", { mandate: { action: "transaction" } });
+    }
+    const call = line.back ?? (await line.rings("outbound"));
+    call.says("user", "Harbour yard, ticket Q-7731. That is all for Friday at five.", 2_000);
+    const release = await occupied(line);
+    await call.hangUp();
+    await until(() => isWrappedUp(work));
+    await work.kill(undefined, () => void release());
+    await work.runtime.outboundErrands.processScheduledWork();
+    expect(isBack ? line.ofBacks() : line.reports()).toHaveLength(1);
+    const items = work.ledger.phoneErrands.listInboxItems({ limit: 9 });
+    const report = items.find(({ kind }) => kind === (isBack ? "callback_update" : "call_summary"));
+    expect(JSON.stringify(report)).toContain("That is all for Friday at five.");
     expect(JSON.stringify(report)).not.toContain("lighthouse");
   });
 
