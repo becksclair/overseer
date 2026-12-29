@@ -1,0 +1,537 @@
+/**
+ * What stands behind an entry of the request list. Each kind of work keeps its own record. Read here
+ * are whose request it belongs to and how it stands, so that an entry only has to name it.
+ */
+import type { Database } from "bun:sqlite";
+import { isParkedQuestionId, type ObjectiveState, type PhoneErrandState } from "@overseer/protocol";
+import { awaitsCodingEnd, isCodingAsking } from "./coding-ends.ts";
+import { openTaskRequest } from "./ledger-projections.ts";
+import type { TaskDispatchState } from "./ledger.ts";
+import { tableExists } from "./main-conversation.ts";
+import { isTaskStopped } from "./stopped-tasks.ts";
+
+/** "asked": nothing has begun yet. "waiting": the owner has to answer something first. */
+export type RequestState = "asked" | "working" | "waiting" | "done" | "failed" | "stopped";
+export const isOpenRequest = (state: RequestState) =>
+  state === "asked" || state === "working" || state === "waiting";
+
+type TaskWork = { kind: "task"; id: string; sessionId: string };
+type OtherKind = "helper" | "coding" | "reminder" | "objective" | "errand" | "card";
+/** Work by its own ID. That of a task only holds within its session. */
+export type Work = TaskWork | { kind: OtherKind; id: string };
+
+/** What the record of some work says. It says nothing of the state if that is not for it to say. */
+export type WorkRecord = {
+  /** When it began. */
+  at: string;
+  sessionId?: string | undefined;
+  state?: RequestState | undefined;
+  /** When it was over. Missing if nobody wrote that down, which says nothing of when it was. */
+  endedAt?: string | null | undefined;
+};
+/** The request that work is read for. The same helper or coding job can be on several. */
+export type ReadFor = { tasks: readonly string[]; entry?: string };
+/** How work ended that keeps no word of that itself, as its receipt on an entry has it. */
+export type WorkEnd = { state: "done" | "failed" | "stopped"; text?: string };
+
+const at = (ms: number) => new Date(ms).toISOString();
+
+type TaskRow = {
+  commandId: string;
+  state: TaskDispatchState;
+  createdAt: string;
+  completedAt: string | null;
+};
+/** A new command can reuse the ID of a task. The last one says how it stands. */
+export const taskRow = (database: Database, { sessionId, id }: TaskWork) =>
+  database
+    .query<TaskRow, [string, string]>(`
+      SELECT command_id AS commandId, state, created_at AS createdAt, completed_at AS completedAt
+      FROM task_dispatches WHERE session_id = ? AND task_id = ? ORDER BY rowid DESC LIMIT 1
+    `)
+    .get(sessionId, id);
+
+function readTask(database: Database, work: TaskWork): WorkRecord | undefined {
+  const row = taskRow(database, work);
+  if (!row) return;
+  const { sessionId, id } = work;
+  const record = { at: row.createdAt, sessionId, endedAt: row.completedAt };
+  const standing = (): RequestState => {
+    if (row.state === "completed") return "done";
+    if (row.state === "failed") return "failed";
+    if (isTaskStopped(database, sessionId, id)) return "stopped";
+    const request = openTaskRequest(database, sessionId, id);
+    // One that left the operator with a question to the owner is queued until the answer is there.
+    if (row.state === "queued" || row.state === "pending")
+      return request && isParkedQuestionId(request.requestId) ? "waiting" : "asked";
+    return request ? "waiting" : "working";
+  };
+  return { ...record, state: standing() };
+}
+
+// A sleeping read remains open for the owner, but holds neither the thread nor a model.
+export const HELPER_AT_WORK = `(status = 'running' OR (status = 'idle' AND EXISTS (
+  SELECT 1 FROM brain_subagent_events e WHERE e.agent_id = brain_subagents.agent_id
+  AND e.event_type = 'spawn' AND e.detail_json ->> 'lookupParent' IS NOT NULL)))`;
+
+type RunState = "running" | "answered" | "empty" | "unknown" | "unfiled" | "failed" | "cancelled";
+/** Nobody hears of what goes on for a thread that is over. */
+const IS_CURRENT = (table: string, session: string) => `EXISTS (
+  SELECT 1 FROM operator_thread_bindings thread
+  WHERE thread.voice_session_id = ${table}.${session} AND thread.status = 'active'
+    AND thread.thread_generation = ${table}.thread_generation)`;
+
+type HelperRow = {
+  sessionId: string;
+  status: string;
+  lastEnd: string | null;
+  createdAt: string;
+  updatedAt: string;
+  isAtWork: number;
+  isCurrent: number;
+  isAsking: number;
+};
+
+/** One helper can work for several requests, one after the other. This is how it stands for `tasks`. */
+function readHelper(database: Database, id: string, { tasks }: ReadFor): WorkRecord | undefined {
+  const row = database
+    .query<HelperRow, [string]>(`
+      SELECT voice_session_id AS sessionId, status, created_at AS createdAt, updated_at AS updatedAt,
+        ${HELPER_AT_WORK} AS isAtWork, ${IS_CURRENT("brain_subagents", "voice_session_id")} AS isCurrent,
+        (SELECT event_type FROM brain_subagent_events ended
+          WHERE ended.agent_id = brain_subagents.agent_id
+            AND event_type IN ('completed', 'failed', 'cancelled', 'interrupted')
+          ORDER BY seq DESC LIMIT 1) AS lastEnd,
+        EXISTS (SELECT 1 FROM brain_subagent_events card
+          WHERE card.agent_id = brain_subagents.agent_id AND card.event_type = 'owner_card'
+            -- One that is queued has the card of another request before it.
+            AND card.detail_json ->> 'state' = 'waiting'
+            AND NOT EXISTS (SELECT 1 FROM brain_subagent_events later
+              WHERE later.agent_id = card.agent_id AND later.seq > card.seq
+                AND later.event_type = 'owner_card'
+                AND later.detail_json ->> 'id' = card.detail_json ->> 'id')) AS isAsking
+      FROM brain_subagents WHERE agent_id = ?
+    `)
+    .get(id);
+  if (!row) return;
+  const run = tableExists(database, "brain_worker_runs")
+    ? database
+        .query<
+          { state: RunState; startedAt: string; finishedAt: string | null; isLast: number },
+          [string, string]
+        >(`
+          SELECT state, started_at AS startedAt, finished_at AS finishedAt,
+            NOT EXISTS (SELECT 1 FROM brain_worker_runs later
+              WHERE later.agent_id = run.agent_id AND later.seq > run.seq) AS isLast
+          FROM brain_worker_runs run
+          WHERE agent_id = ? AND task_id IN (SELECT value FROM json_each(?))
+          ORDER BY seq DESC LIMIT 1
+        `)
+        .get(id, JSON.stringify(tasks))
+    : null;
+
+  const { createdAt, updatedAt, sessionId, status, lastEnd } = row;
+  const began = { at: run?.startedAt ?? createdAt, sessionId };
+  if (row.isAtWork && (!run || run.isLast))
+    return {
+      ...began,
+      state: !row.isCurrent ? "stopped" : row.isAsking ? "waiting" : "working",
+    };
+  const isFiled = run && run.state !== "running";
+  // The daemon ended while it was at work, which files the turn as cancelled. Nobody had stopped it.
+  const isCutOff = run?.isLast && status === "interrupted" && run.state === "cancelled";
+  // One that was closed after it had finished was only put away.
+  const ended =
+    isFiled && !isCutOff ? run.state : status === "closed" && !run ? (lastEnd ?? status) : status;
+  return { ...began, state: HELPER_ENDS[ended] ?? "done", endedAt: run?.finishedAt ?? updatedAt };
+}
+const HELPER_ENDS: Partial<Record<string, RequestState>> = {
+  failed: "failed",
+  interrupted: "failed",
+  cancelled: "stopped",
+  closed: "stopped",
+};
+
+type CodingRow = {
+  sessionId: string;
+  state: string;
+  createdAt: number;
+  task: string | null;
+  isCurrent: number;
+};
+const CODING_ENDS: Partial<Record<string, RequestState>> = {
+  cancelling: "stopped",
+  stopped: "stopped",
+  // It can no longer be followed from here.
+  manual: "failed",
+};
+
+function readCoding(
+  database: Database,
+  id: string,
+  { tasks, entry }: ReadFor,
+): WorkRecord | undefined {
+  const row = database
+    .query<CodingRow, [string]>(`
+      SELECT session_id AS sessionId, state, created_at AS createdAt,
+        (SELECT task_id FROM task_dispatches WHERE command_id = send_task) AS task,
+        ${IS_CURRENT("coding_worker_jobs", "session_id")} AS isCurrent
+      FROM coding_worker_jobs WHERE job_id = ?
+    `)
+    .get(id);
+  if (!row) return;
+  const end =
+    entry !== undefined &&
+    database
+      .query<{ state: WorkEnd["state"]; endedAt: string }, [string, string]>(`
+        SELECT content ->> '$.state' AS state, created_at AS endedAt FROM request_events
+        WHERE request_id = ? AND type = 'end' AND ref_kind = 'coding' AND ref_id = ?
+        ORDER BY seq DESC LIMIT 1
+      `)
+      .get(entry, id);
+  const began = { at: at(row.createdAt), sessionId: row.sessionId };
+  // The goal that it is for was stopped, and its thread is told so.
+  const isStopping =
+    tableExists(database, "coding_job_starts") &&
+    database.query("SELECT 1 FROM coding_job_starts WHERE job_id = ? AND stopping = 1").get(id) !==
+      null;
+  const over = CODING_ENDS[row.state] ?? (isStopping ? "stopped" : undefined);
+  // Only T3 knows whether its agent works. Here is known whether the owner still has to hear an end,
+  // which is that of the request that wrote to it last, and of each that has not had one.
+  const isTheirs = row.task === null || tasks.includes(row.task) || !end;
+  const isAsking = isCodingAsking(database, id);
+  // A question can outlast the run that asked it, but not the conversation.
+  const isOpen = awaitsCodingEnd(database, id) || (isAsking && row.isCurrent === 1);
+  if (row.state === "launching" || (isTheirs && isOpen)) {
+    const now = !row.isCurrent ? "stopped" : isAsking ? "waiting" : "working";
+    return { ...began, state: over ?? now };
+  }
+  // What becomes of the job after that is not how this request ended.
+  return { ...began, ...(end || { state: over ?? "done" }) };
+}
+
+/** A reminder that is set is done as a request, and stays to be changed. */
+function readReminder(database: Database, id: string): WorkRecord | undefined {
+  const reminder = readSetReminder(database, id);
+  if (!reminder) return;
+  const { createdAt, stands, wentOffAt } = reminder;
+  return { at: createdAt, state: stands || wentOffAt !== undefined ? "done" : "stopped" };
+}
+
+/** A reminder as it is now. One that is no longer set can have gone off, or been called off. */
+export function readSetReminder(database: Database, id: string) {
+  const row = database
+    .query<
+      {
+        title: string;
+        createdAt: number;
+        dueAt: number | null;
+        stands: number;
+        wentOffAt: number | null;
+      },
+      [string]
+    >(`
+      SELECT title, created_at AS createdAt, next_due_at AS dueAt,
+        next_due_at IS NOT NULL OR paused_at IS NOT NULL AS stands,
+        (SELECT max(claimed_at) FROM routine_runs run
+          WHERE run.routine_id = routines.routine_id AND routines.kind = 'once'
+            AND run.due_at = routines.run_at AND run.state <> 'skipped') AS wentOffAt
+      FROM routines WHERE routine_id = ?
+    `)
+    .get(id);
+  if (!row) return;
+  const { title, dueAt, wentOffAt } = row;
+  return {
+    title,
+    createdAt: at(row.createdAt),
+    stands: row.stands === 1,
+    ...(dueAt !== null && { dueAt: at(dueAt) }),
+    ...(wentOffAt !== null && { wentOffAt: at(wentOffAt) }),
+  };
+}
+
+function readObjective(database: Database, id: string): WorkRecord | undefined {
+  const row = database
+    .query<
+      {
+        state: ObjectiveState;
+        createdAt: string;
+        endedAt: string | null;
+        waitsFor: string | null;
+        mergedInto: string | null;
+        askedIn: string | null;
+      },
+      [string]
+    >(`
+      SELECT state, body ->> '$.createdAt' AS createdAt, body ->> '$.endedAt' AS endedAt,
+        body ->> '$.waitingFor.kind' AS waitsFor, body ->> '$.mergedInto' AS mergedInto,
+        body ->> '$.origin.sessionId' AS askedIn
+      FROM objectives WHERE objective_id = ?
+    `)
+    .get(id);
+  if (!row) return;
+  // Its work goes on in the other one.
+  const other = row.mergedInto === null ? undefined : readObjective(database, row.mergedInto);
+  const { state, endedAt } = other ?? {
+    state:
+      row.state === "waiting"
+        ? row.waitsFor === "owner"
+          ? ("waiting" as const)
+          : ("working" as const)
+        : row.state === "active"
+          ? ("working" as const)
+          : row.state,
+    endedAt: row.endedAt,
+  };
+  return { at: row.createdAt, sessionId: row.askedIn ?? undefined, state, endedAt };
+}
+
+/** Those that take an answer of the owner's wait for one, also after a call that settled only a part. */
+const errandStates: Record<PhoneErrandState, RequestState> = {
+  pending_dial: "working",
+  dialing: "working",
+  active: "working",
+  awaiting_venue_callback: "working",
+  scheduled_retry: "working",
+  awaiting_owner_input: "waiting",
+  partial: "waiting",
+  uncertain: "waiting",
+  confirmed: "done",
+  declined: "done",
+  unanswered: "failed",
+  failed: "failed",
+  cancelled: "stopped",
+};
+
+/** The goal that a phone call is made for, if it is for one. */
+const goalOf = (database: Database, errandId: string) =>
+  tableExists(database, "objective_bookings")
+    ? database
+        .query<{ id: string }, [string]>(
+          "SELECT objective AS id FROM objective_bookings WHERE attempt = ?",
+        )
+        .get(errandId)
+    : null;
+
+function readErrand(database: Database, id: string): WorkRecord | undefined {
+  const row = database
+    .query<{ sessionId: string; state: PhoneErrandState; at: string; endedAt: string }, [string]>(`
+      SELECT originating_session_id AS sessionId, state, created_at AS at,
+        coalesce(completed_at, updated_at) AS endedAt
+      FROM phone_errands WHERE errand_id = ?
+    `)
+    .get(id);
+  if (!row) return;
+  const { endedAt, ...errand } = row;
+  // A goal decides what to do about a call of its that left something open.
+  if (goalOf(database, id) && (row.state === "partial" || row.state === "uncertain"))
+    return { ...errand, state: undefined };
+  const state = errandStates[row.state];
+  return { ...errand, state, ...(!isOpenRequest(state) && { endedAt }) };
+}
+
+/** What came of what they approved is told with the work that asked. */
+function readCard(database: Database, id: string): WorkRecord | undefined {
+  const row = database
+    .query<{ sessionId: string; at: number }, [string]>(`
+      SELECT voice_session_id AS sessionId, approved_at AS at FROM approved_cards
+      WHERE approval_id = ?
+    `)
+    .get(id);
+  return row ? { sessionId: row.sessionId, at: at(row.at) } : undefined;
+}
+
+/** How some work stands for a request. Undefined once it is deleted. */
+export function readWork(
+  database: Database,
+  work: Work,
+  request: ReadFor = { tasks: [] },
+): WorkRecord | undefined {
+  switch (work.kind) {
+    case "task":
+      return readTask(database, work);
+    case "helper":
+      return readHelper(database, work.id, request);
+    case "coding":
+      return readCoding(database, work.id, request);
+    case "reminder":
+      return readReminder(database, work.id);
+    case "objective":
+      return readObjective(database, work.id);
+    case "errand":
+      return readErrand(database, work.id);
+    case "card":
+      return readCard(database, work.id);
+  }
+}
+
+/** The work that this was started from, by its own record. */
+export function startedFrom(database: Database, work: Work): Work[] {
+  const all = (sql: string) => database.query<TaskWork, [string]>(sql).all(work.id);
+  const task = "'task' AS kind, task.task_id AS id, task.session_id AS sessionId";
+  // CROSS JOIN: from the work to its tasks, never through every task there is.
+  switch (work.kind) {
+    case "task": {
+      if (isObjective(database, work.sessionId)) return [{ kind: "objective", id: work.sessionId }];
+      // The same words, sent once more. They can come from another device, but one that has a task by
+      // that ID itself means its own.
+      return database
+        .query<TaskWork, [string, string]>(`
+          SELECT ${task} FROM task_dispatches sent
+          CROSS JOIN command_receipts again ON again.command_id = sent.command_id
+          CROSS JOIN task_dispatches task ON task.task_id = again.envelope_json ->> '$.payload.repeats'
+          WHERE sent.task_id = ? AND sent.session_id = ?
+          ORDER BY task.session_id = sent.session_id DESC LIMIT 1
+        `)
+        .all(work.id, work.sessionId);
+    }
+    case "helper":
+      return all(`
+        SELECT ${task} FROM brain_subagents helper
+        CROSS JOIN work_sources link ON link.session_id = helper.voice_session_id
+          AND link.kind = 'subagent' AND link.ref_id = helper.agent_id
+        CROSS JOIN task_dispatches task ON task.session_id = link.session_id AND task.task_id = link.source
+        WHERE helper.agent_id = ? ORDER BY task.created_at
+      `);
+    case "coding":
+      return [
+        ...all(`
+          SELECT ${task} FROM coding_worker_jobs job
+          CROSS JOIN work_sources link ON link.session_id = job.session_id AND link.kind = 't3_thread'
+            AND link.ref_id = job.thread_id
+          CROSS JOIN task_dispatches task ON task.session_id = link.session_id AND task.task_id = link.source
+          WHERE job.job_id = ? ORDER BY task.created_at
+        `),
+        // The last one that wrote to it can be of another device than the job.
+        ...all(`
+          SELECT ${task} FROM coding_worker_jobs job
+          CROSS JOIN task_dispatches task ON task.command_id = job.send_task WHERE job.job_id = ?
+        `),
+      ];
+    case "card":
+      return all(`
+        SELECT 'task' AS kind, task_id AS id, voice_session_id AS sessionId FROM approved_cards
+        WHERE approval_id = ?
+      `);
+    case "reminder":
+      // Its request ID says which command saved it: "request:<command>:<tool call>", or "voice:" on
+      // the calls before v16.5.2. One that was cancelled left that behind.
+      return all(`
+        SELECT ${task} FROM (
+          SELECT substr(request, instr(request, ':') + 1) AS saved FROM (
+            SELECT client_request_id AS request FROM routines WHERE routine_id = ?1
+            UNION ALL SELECT client_request_id FROM reminder_request_tombstones WHERE routine_id = ?1
+          ) WHERE request GLOB 'request:*' OR request GLOB 'voice:*'
+        ) JOIN task_dispatches task
+          ON task.command_id = substr(saved, 1, instr(saved, ':') - 1)
+      `);
+    case "objective":
+      return all(`
+        SELECT ${task} FROM objectives JOIN task_dispatches task
+          ON task.session_id = body ->> '$.origin.sessionId' AND task.task_id = body ->> '$.origin.id'
+        WHERE objective_id = ?
+      `);
+    case "errand": {
+      const goal = goalOf(database, work.id);
+      if (goal) return [{ kind: "objective", id: goal.id }];
+      return all(`
+        SELECT ${task} FROM phone_errands errand JOIN task_dispatches task
+          ON task.session_id = errand.originating_session_id
+          AND task.task_id = errand.brief_json ->> '$.originatingTaskId'
+        WHERE errand.errand_id = ?
+      `);
+    }
+  }
+}
+
+/** Whether some work comes from this other one, by whatever there is in between. */
+export function comesFrom(database: Database, work: Work, other: Work): boolean {
+  const seen = new Set<string>();
+  const isBehind = (one: Work): boolean =>
+    startedFrom(database, one).some((from) => {
+      const key = keyOf(from);
+      if (key === keyOf(other)) return true;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return isBehind(from);
+    });
+  return isBehind(work);
+}
+
+export const sessionOf = (work: Work) => ("sessionId" in work ? work.sessionId : null);
+export const keyOf = (work: Work) => JSON.stringify([work.kind, work.id, sessionOf(work)]);
+
+/** An objective works in a session of its own, by the same ID. */
+const isObjective = (database: Database, sessionId: string) =>
+  database.query("SELECT 1 FROM objectives WHERE objective_id = ?").get(sessionId) !== null;
+
+const ALL_WORK: Record<Work["kind"], { table: string; id: string; where?: string }> = {
+  task: { table: "task_dispatches", id: "task_id", where: "quarantined_session_id IS NULL" },
+  objective: { table: "objectives", id: "objective_id" },
+  helper: { table: "brain_subagents", id: "agent_id" },
+  // One that got no thread never began.
+  coding: { table: "coding_worker_jobs", id: "job_id", where: "thread_id IS NOT NULL" },
+  reminder: { table: "routines", id: "routine_id", where: "action IS NULL" },
+  errand: {
+    table: "phone_errands",
+    id: "errand_id",
+    where: "brief_json ->> '$.rehearsal' IS NULL",
+  },
+  card: { table: "approved_cards", id: "approval_id" },
+};
+
+/** Whether some work is a request of anybody's, by its own record. */
+export function isListed(database: Database, work: Work): boolean {
+  const { table, id, where = "true" } = ALL_WORK[work.kind];
+  const session = sessionOf(work);
+  return (
+    database
+      .query(
+        `SELECT 1 FROM ${table} WHERE ${id} = ? AND ${where}${session === null ? "" : " AND session_id = ?"}`,
+      )
+      .get(...(session === null ? [work.id] : [work.id, session])) !== null
+  );
+}
+
+/** All work of a ledger, each after what it was started from. */
+export function allWork(database: Database): Work[] {
+  const read = (kind: Work["kind"]): Work[] => {
+    const { table, id, where = "true" } = ALL_WORK[kind];
+    if (!tableExists(database, table)) return [];
+    const session = kind === "task" ? ", session_id AS sessionId" : "";
+    return database
+      .query<Work, [string]>(
+        `SELECT ? AS kind, ${id} AS id${session} FROM ${table} WHERE ${where} ORDER BY rowid`,
+      )
+      .all(kind);
+  };
+  const tasks = read("task") as TaskWork[];
+  const objectives = read("objective");
+  const sessions = new Set(objectives.map(({ id }) => id));
+  // Those that an objective runs join its entry, and it can come from one of the others.
+  const isGoals = ({ sessionId }: TaskWork) => sessions.has(sessionId);
+  const others = (["helper", "coding", "reminder", "errand", "card"] as const).flatMap(read);
+  return [
+    ...tasks.filter((task) => !isGoals(task)),
+    ...objectives,
+    ...tasks.filter(isGoals),
+    ...others,
+  ];
+}
+
+const isOneOf = (states: readonly string[]) => states.map((state) => `'${state}'`).join(", ");
+
+/** Selects the kind and ID of all work that can still be going on. */
+export const GOING_ON = `
+  SELECT 'task' AS kind, task_id AS id FROM task_dispatches
+    WHERE state NOT IN ('completed', 'failed', 'cancelled')
+  UNION ALL SELECT 'helper', agent_id FROM brain_subagents WHERE ${HELPER_AT_WORK}
+  UNION ALL SELECT 'coding', job_id FROM coding_worker_jobs WHERE state IN ('launching', 'open')
+  -- One that was merged goes on in the other.
+  UNION ALL SELECT 'objective', objective_id FROM objectives
+    WHERE state IN ('active', 'waiting') OR body ->> '$.mergedInto' IS NOT NULL
+  UNION ALL SELECT 'errand', errand_id FROM phone_errands WHERE state IN (${isOneOf(
+    Object.keys(errandStates).filter((state) =>
+      isOpenRequest(errandStates[state as PhoneErrandState]),
+    ),
+  )})`;

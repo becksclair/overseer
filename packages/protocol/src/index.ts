@@ -216,12 +216,16 @@ import { voiceLocaleSchema } from "./locale.ts";
 import { WAVEFORM_SLICES } from "./waveform.ts";
 export { loudnessLevels, WAVEFORM_SLICES } from "./waveform.ts";
 export {
+  CALL_LANGUAGES,
   DEFAULT_VOICE_LOCALE,
   SUPPORTED_VOICE_LOCALES,
   defineLocaleCatalog,
   forLocale,
+  resolveCallLanguage,
   resolveVoiceLocale,
   voiceLocaleSchema,
+  type CallLanguage,
+  type CallLanguageCatalog,
   type LocaleCatalog,
   type VoiceLocale,
 } from "./locale.ts";
@@ -1272,13 +1276,14 @@ export const DEFAULT_VOICE_SETTINGS = {
 } as const satisfies VoiceSettings;
 
 /**
- * The owner's own persona in the language of each public one. Public personas speak with other
- * people on the phone and are never the owner's choice for their own conversations.
+ * The owner's own persona for each public one, in its language where there is one. Public personas
+ * speak with other people on the phone and are never the owner's choice for their own conversations.
  */
 export const OWNER_PERSONA_FOR: Readonly<Record<string, { id: string; name: string } | undefined>> =
   {
     "kate-public": { id: "sky", name: "Kate" },
     "marta-public": { id: "marta", name: "Marta" },
+    "renata-public": { id: "sky", name: "Kate" },
   };
 
 export const SETTINGS_CAPABILITIES_BASE = {

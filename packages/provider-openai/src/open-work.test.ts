@@ -181,6 +181,7 @@ const EN = [
   ],
   [{ askedOn: {}, what: undefined }, `- Something (from another device): ${RUNNING}.`],
   [{ state: "ended" }, "ended 2 minutes ago, its result has not reached you yet."],
+  [{ state: "cancelled" }, "cancelled 2 minutes ago, so no result of it will come."],
   [{ what: undefined }, `- Something private: ${RUNNING}.`],
   [{ at: ago(90 * 24 * 60 * 60) }, "asked for 90 days ago"],
 ] as const;
@@ -191,6 +192,7 @@ const ES = [
   [{ step: 30 }, 'Último paso, iniciado hace 30 segundos: "Reading the timetable".'],
   [{ state: "waits_for_answer", question: "¿Qué día?" }, 'su respuesta a: "¿Qué día?".'],
   [{ state: "ended" }, "terminado hace 2 minutos, el resultado todavía no te ha llegado."],
+  [{ state: "cancelled" }, "cancelado hace 2 minutos, así que no llegará ningún resultado."],
 ] as const;
 
 describe("when she answers herself", () => {

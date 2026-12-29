@@ -7542,6 +7542,56 @@ describe("a result that comes while they have asked for a moment", () => {
     return { ...c, back };
   };
 
+  /** The part waits for it, and `quiet` ends that. */
+  const readingPart = async () => {
+    const quiet = Promise.withResolvers<boolean>();
+    const c = await working(() => quiet.promise);
+    const part = give(c, { status: "partial" });
+    await verdict();
+    const before = c.contents("commentary").length;
+    const told = () => c.contents("commentary").slice(before);
+    return { ...c, quiet, part, told };
+  };
+
+  describe("while that is still read for a part of its work,", () => {
+    const RED = "Red or white?";
+    test("a question goes ahead", async () => {
+      const c = await readingPart();
+      expect(await give(c, { status: "question", prompt: RED })).toBeUndefined();
+      expect(c.told()).toEqual([expect.stringContaining(RED)]);
+      c.quiet.resolve(false);
+      expect(await c.part).toBeUndefined();
+      expect(c.told().at(-1)).toContain(TULIPS);
+    });
+
+    test.each([
+      ["result", { status: "completed", summary: "All are planted." }, "All are planted."],
+      ["failure", { status: "failed", message: "The shop is shut." }, "The shop is shut."],
+      [
+        "end that they did not ask for",
+        { status: "cancelled", reason: "The shop is shut." },
+        "The shop is shut.",
+      ],
+    ])("its %s waits its turn", async (_, output, words) => {
+      const c = await readingPart();
+      const end = give(c, output);
+      await verdict();
+      expect(c.told()).toEqual([]);
+      c.quiet.resolve(false);
+      expect([await c.part, await end]).toEqual([undefined, undefined]);
+      expect(c.told()).toEqual([expect.stringContaining(TULIPS), expect.stringContaining(words)]);
+    });
+
+    test("a part of what they cancelled is not told as if the rest still ran", async () => {
+      const c = await readingPart();
+      const end = give(c, { status: "cancelled", summary: undefined });
+      await verdict();
+      c.quiet.resolve(false);
+      expect([await c.part, await end]).toEqual(["held_back", undefined]);
+      expect([...c.contents("commentary"), ...c.contents("thinking")].join()).not.toContain(TULIPS);
+    });
+  });
+
   test.each([
     ["nothing runs", false],
     ["work runs", true],

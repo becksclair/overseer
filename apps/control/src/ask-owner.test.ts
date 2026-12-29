@@ -73,6 +73,9 @@ async function onCall(options: Parameters<typeof session>[0] = {}) {
     questions,
     endOf,
     openWork,
+    /** How the list of requests has it. */
+    listed: (id: string) =>
+      work.ledger.requests.of({ kind: "task", id, sessionId: MAC }).map(({ state }) => state),
     waiting: () => openWork()?.filter(({ state }) => state === "waits_for_answer"),
     /** Has them ask for work that comes back with this question. */
     async asked(instruction: string, question: string, before: Step[] = []) {
@@ -128,6 +131,7 @@ test("its question keeps the request open, and the answer between other topics r
   await call.done("What is the weather?", "Sunny.");
   await call.done("And the news?", "Quiet.");
   expect(call.waiting()).toHaveLength(1);
+  expect(call.listed(paint.taskId)).toEqual(["waiting"]);
   expect(call.questions()).toHaveLength(1);
 
   const answer = await call.say("The dark green", [

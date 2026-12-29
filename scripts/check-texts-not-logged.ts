@@ -13,6 +13,7 @@ import { Database } from "bun:sqlite";
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
+import { isSameNumber } from "../apps/control/src/phone-records.ts";
 
 const { values } = parseArgs({
   options: {
@@ -27,29 +28,31 @@ const { values } = parseArgs({
 const { ledger: file, device, app, unit, folder: folders } = values;
 if (!file || !device) throw new Error("Give the ledger with --ledger and the phone with --device");
 
-type Row = { at: number; address: string; name: string | null; text: string };
+type Row = { at: number; address: string; text: string };
 function wanted() {
   using ledger = new Database(file, { readonly: true });
   const texts = ledger
-    .query<Row, [number]>(
-      "SELECT at, address, name, text FROM phone_texts ORDER BY at DESC LIMIT ?",
-    )
+    .query<Row, [number]>("SELECT at, address, text FROM phone_texts ORDER BY at DESC LIMIT ?")
     .all(Number(values.texts));
   if (!texts.length) throw new Error("No text has arrived yet");
   const contacts = ledger
-    .query<{ value: string }, []>(`
-      SELECT DISTINCT number.value FROM phone_contacts, json_each(contacts) AS person,
+    .query<{ name: string; number: string }, []>(`
+      SELECT DISTINCT json_extract(person.value, '$.name') AS name, number.value AS number
+      FROM phone_contacts, json_each(contacts) AS person,
         json_each(person.value, '$.numbers') AS number
     `)
     .all();
-  return { texts, numbers: contacts.map(({ value }) => value) };
+  if (!contacts.length) throw new Error("No contacts have arrived yet");
+  return { texts, contacts };
 }
 /** A log can have a number with or without its country, spaces and dashes. */
 const digits = (value: string) => value.replace(/\D/gu, "");
 const isLong = (value: string) => value.length >= 7;
 const escaped = (value: string) => [value, JSON.stringify(value).slice(1, -1)];
 
-const { texts, numbers } = wanted();
+const { texts, contacts } = wanted();
+/** Enough of a number to tell whose it is, with its country or without. */
+const ending = (number: string) => digits(number).slice(-9);
 const looksFor: Record<string, { in: "words" | "digits"; values: string[] }> = {
   "message text": { in: "words", values: texts.flatMap(({ text }) => escaped(text)) },
   "a number in it": {
@@ -58,15 +61,20 @@ const looksFor: Record<string, { in: "words" | "digits"; values: string[] }> = {
   },
   sender: {
     in: "words",
-    values: texts.flatMap(({ address, name }) => [address, name ?? ""]).flatMap(escaped),
+    values: [
+      ...texts.map(({ address }) => address),
+      ...contacts
+        .filter(({ number }) => texts.some(({ address }) => isSameNumber(number, address)))
+        .map(({ name }) => name),
+    ].flatMap(escaped),
   },
   "sender's number": {
     in: "digits",
-    values: texts.map(({ address }) => digits(address).slice(-9)).filter(isLong),
+    values: texts.map(({ address }) => ending(address)).filter(isLong),
   },
   "number of any contact": {
     in: "digits",
-    values: numbers.map((number) => digits(number).slice(-9)).filter(isLong),
+    values: contacts.map(({ number }) => ending(number)).filter(isLong),
   },
 };
 

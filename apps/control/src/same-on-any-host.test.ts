@@ -545,7 +545,7 @@ const DESK = [
   "op_list_items",
   "op_resolve_secret",
 ];
-const CALL = ["end_voice_call", "nearby_places"];
+const CALL = ["ask_owner", "end_voice_call", "nearby_places"];
 
 test.each([
   ["typed", { app: "phone" }, [...TYPED, ...ON_PHONE]],

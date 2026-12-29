@@ -134,8 +134,10 @@ import {
   type OwnWriting,
 } from "@overseer/protocol";
 import {
+  answerTo,
   latestSessionOwner,
-  pendingTaskRequest as projectPendingTaskRequest,
+  openTaskRequest,
+  pendingTaskRequest,
   projectSessionChatMessages,
 } from "./ledger-projections.ts";
 import {
@@ -240,6 +242,7 @@ import { purgeObjectiveWake } from "./objective-wakes.ts";
 import { purgeSessionPlans } from "./session-plan-store.ts";
 import { purgeCallEpisodes } from "./call-episodes.ts";
 import { purgeApprovedCards } from "./approved-cards.ts";
+import { listMissing, migrateRequests, noteWork, RequestStore } from "./requests.ts";
 import { clearUnheard, purgeCallRecords } from "./call-records.ts";
 import {
   ContextPointerStore,
@@ -1240,6 +1243,8 @@ export class Ledger {
   readonly standingInstructions: StandingInstructionStore;
   readonly conversation: MainConversation;
   readonly objectives: ObjectiveStore;
+  /** What the owner asked for, wherever they did. */
+  readonly requests: RequestStore;
   /** How the move to the main conversation went, when this start tried it and all is not well. */
   conversationMove: { error?: unknown; unreadableSessions?: string[] } = {};
   /** The driver new generations are created on (always "brain" in production). */
@@ -1288,6 +1293,7 @@ export class Ledger {
     markOutsideRecaps(this.database);
     this.conversation = new MainConversation(this.database);
     this.objectives = new ObjectiveStore(this.database);
+    this.requests = new RequestStore(this.database);
     this.standingInstructions = new StandingInstructionStore(this.database);
     this.assertPersonaRevisions();
   }
@@ -1898,6 +1904,11 @@ export class Ledger {
         migratePhoneTexts(this.database);
         migratePhoneContacts(this.database);
         this.database.exec("PRAGMA user_version = 99");
+      });
+    if (version < 100)
+      this.transaction(() => {
+        migrateRequests(this.database);
+        this.database.exec("PRAGMA user_version = 100");
       });
   }
 
@@ -5192,7 +5203,7 @@ export class Ledger {
           : command.type === "QuestionRespond"
             ? command.payload.questionId
             : undefined;
-      if (request && this.answerTo(command.sessionId, command.taskId!, request))
+      if (request && answerTo(this.database, command.sessionId, command.taskId!, request))
         throw new Error("This request was already answered");
       // A Cancel also calls off what the request still waits to tell a coding job.
       const dropped =
@@ -5279,6 +5290,7 @@ export class Ledger {
             queued ? completedAt : null,
             lane,
           );
+        noteWork(this.database, { kind: "task", id: taskId, sessionId: command.sessionId });
         if (finalDelegation) {
           if (
             finalDelegation.sessionId !== command.sessionId ||
@@ -5864,9 +5876,9 @@ export class Ledger {
 
   /** What a task asked the owner last by itself, and their answer if there is one. */
   askedOwner({ sessionId, taskId }: Pick<TaskDispatch, "sessionId" | "taskId">) {
-    const request = projectPendingTaskRequest(this.database, sessionId, taskId);
+    const request = pendingTaskRequest(this.database, sessionId, taskId);
     if (request?.event.type !== "TaskQuestion" || !isParkedQuestionId(request.requestId)) return;
-    const given = this.answerTo(sessionId, taskId, request.requestId);
+    const given = answerTo(this.database, sessionId, taskId, request.requestId);
     const { questionId, prompt, questions } = request.event.payload;
     return {
       questionId,
@@ -10059,19 +10071,7 @@ export class Ledger {
 
   /** The question or approval a task still waits on. */
   projectedTaskRequest(sessionId: string, taskId: string) {
-    const request = projectPendingTaskRequest(this.database, sessionId, taskId);
-    if (!request) return null;
-    return this.answerTo(sessionId, taskId, request.requestId) ? null : request;
-  }
-
-  /** The answer to a request of the operator. One that it refused is none. */
-  private answerTo(sessionId: string, taskId: string, requestId: string) {
-    return this.database
-      .query<{ command_id: string }, [string, string, string]>(`
-        SELECT command_id FROM operator_actions
-        WHERE session_id = ? AND task_id = ? AND request_id = ? AND state != 'failed' LIMIT 1
-      `)
-      .get(sessionId, taskId, requestId);
+    return openTaskRequest(this.database, sessionId, taskId);
   }
 
   private session(sessionId: string): SessionRow {
@@ -10311,6 +10311,7 @@ export class Ledger {
         );
       this.database.query("DELETE FROM sessions WHERE session_id = ?").run(expected.session_id);
     }
+    listMissing(this.database);
 
     this.database
       .query(`

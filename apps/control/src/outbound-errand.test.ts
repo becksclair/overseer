@@ -970,6 +970,7 @@ describe("multi-source pre-call research and zero approval friction", () => {
     });
     const binding = orchestrator.bindOwnerTool({
       sessionId: "owner-session",
+      taskId: "task-1",
       isCurrent: () => true,
       getPolicyContext: () => ({ trustTier: "owner" }),
     });
@@ -1000,6 +1001,8 @@ describe("multi-source pre-call research and zero approval friction", () => {
     const data = (result as { data: { errandId: string; commandId?: string } }).data;
     expect(data.errandId).toMatch(/^errand_/);
     expect(data.commandId).toBe("cmd-1");
+    // What asked for it is kept with it, so that it stands with that request.
+    expect(orchestrator.getErrand(data.errandId)?.brief?.originatingTaskId).toBe("task-1");
     expect(control.placeCalls).toEqual([KEBAB_NUMBER]);
     const pending = orchestrator.pendingCalls();
     expect(pending).toHaveLength(1);
@@ -1389,6 +1392,22 @@ describe("missing-info escalation before and during calls", () => {
       targetLanguage: "es-ES",
     });
     expect(callbacks[0]!.brief.renderedPrompt).not.toContain("Is vegetarian kebab acceptable?");
+  });
+
+  test("the owner is rung in the language of the settings, also on an Italian number", async () => {
+    const orchestrator = createOrchestrator({
+      getPhoneLineSettings: () => makeSettings({ ownerPhoneNumbers: ["+393330000000"] }),
+      phoneLineControl: new FakePhoneLineControl(),
+      researchSources: {},
+      deliverOwnerChat: async () => makeChatDelivery({ delivered: false, liveClients: 0 }),
+    });
+    activateErrandForEscalation(orchestrator, "phone-active");
+    await orchestrator.handleOwnerEscalation(
+      makeEscalation({ sessionId: "phone-active", summary: "They offer 20:30.", urgency: "high" }),
+    );
+    expect(
+      orchestrator.pendingCalls().find((pending) => pending.kind === "owner_callback"),
+    ).toMatchObject({ personaId: "marta-public", targetLanguage: "es-ES" });
   });
 
   test("mid-call escalation queues owner callback while Redmi is busy and dials it automatically after the call ends", async () => {

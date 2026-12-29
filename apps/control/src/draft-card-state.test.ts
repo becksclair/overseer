@@ -2,8 +2,10 @@
 import { expect, test } from "bun:test";
 import { until } from "@overseer/test-support";
 import { enrollPhone, useBrainDaemon } from "./brain-driver-daemon.ts";
+import { task } from "./brain-driver-fixture.ts";
 import { cardScreen } from "./card-screen-fixture.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
+import type { Ledger } from "./ledger.ts";
 import { WorkerResultStore } from "./worker-results.ts";
 import { CARDS, startTypedWork, write, type Step } from "./typed-work-fixture.ts";
 
@@ -140,6 +142,29 @@ test("the owner's own exact words on the call still go without a card", async ()
   expect(updates.every((text) => !text.includes("Waiting for an answer"))).toBe(true);
 });
 
+/** What the list of requests knows of drafts. */
+const drafts = ({ database, requests }: Ledger) =>
+  database
+    .query<{ id: string }, []>("SELECT request_id AS id FROM requests")
+    .all()
+    .flatMap(({ id }) => requests.get(id)!.made);
+
+const draft = (text: string, stands: boolean) => ({
+  kind: "draft",
+  plugin: "messenger",
+  id: text,
+  stands,
+  message: expect.objectContaining({ recipient: expect.anything(), text }),
+});
+
+const withdrawalOf = ({ requests }: Ledger, id: string) =>
+  requests.withdrawalOf({ plugin: "messenger", id });
+const cancelling = (text: string) => ({
+  server: "messenger",
+  tool: "confirm_draft",
+  arguments: { text, proof: "v1", decision: "cancel" },
+});
+
 const saveFirst = `await tools.messenger.save_draft({ text: ${JSON.stringify(saved)} });`;
 const sendFirst = `await tools.messenger.send_message({text: ${JSON.stringify(saved)}, proof: "v1"});`;
 const saveSecond = `await tools.messenger.save_draft({ text: ${JSON.stringify(offered)} });`;
@@ -197,8 +222,123 @@ for (const mode of ["approved", "direct", "full", "archive", "two"] as const) {
       if (mode === "two") expect(text).toContain(`Draft 2 is saved. ${noCard}`);
       else expect(text).not.toContain(noCard);
     }
+    // The request keeps what was left in the app, also what is no longer there.
+    expect<unknown>(drafts(work.ledger)).toEqual([
+      ...(mode === "archive" ? [] : [draft(saved, false)]),
+      ...(mode === "two" ? [draft(offered, true)] : []),
+    ]);
+    // What takes a draft back is kept for as long as there is one to take back, and shown to nobody.
+    expect(withdrawalOf(work.ledger, saved)).toBeUndefined();
+    expect(withdrawalOf(work.ledger, offered)).toEqual(
+      mode === "two" ? cancelling(offered) : undefined,
+    );
+    expect(JSON.stringify(drafts(work.ledger))).not.toContain("proof");
   });
 }
+
+test("what a plugin did as its request was stopped is on the list all the same", async () => {
+  const work = await startTypedWork();
+  const owner = await work.owner("desk", undefined, cards);
+  /** Stops a request once the plugin has done its part, and before it answers. */
+  async function stopDuring(id: string, code: string) {
+    const before = work.notes.length;
+    work.helpWith(async (tools, _given, signal) => {
+      await tools.invoke("codemode", { code }, { toolCallId: id, signal });
+      return "Done.";
+    });
+    work.follow([write(saved), "answers"]);
+    const release = work.holdAnswers();
+    owner.socket.send(task("desk", owner.socket.epoch, id, "Handle my messages."));
+    await until(() => work.notes.length > before);
+    owner.cancel(id);
+    await until(() => work.state(id) === "cancelled");
+    return release;
+  }
+
+  const saves = await stopDuring("write", saveFirst + saveSecond);
+  expect(drafts(work.ledger)).toEqual([]);
+  saves();
+  await until(() => drafts(work.ledger).some((made) => "message" in made));
+  expect<unknown>(drafts(work.ledger)).toEqual([draft(saved, true)]);
+  expect(withdrawalOf(work.ledger, saved)).toEqual(cancelling(saved));
+
+  const { arguments: cancel } = cancelling(saved);
+  const cancels = await stopDuring(
+    "discard",
+    `await tools.messenger.confirm_draft(${JSON.stringify(cancel)});`,
+  );
+  expect(drafts(work.ledger)).toMatchObject([{ stands: true }]);
+  cancels();
+  await until(() => drafts(work.ledger).every(({ stands }) => !stands));
+  expect(withdrawalOf(work.ledger, saved)).toBeUndefined();
+  // Nothing more was begun for a request that is stopped.
+  expect(work.notes).toEqual([`save_draft ${saved}`, `cancel ${saved}`]);
+});
+
+test("a change that interrupts a helper as it saves leaves the draft on the list", async () => {
+  const work = await startTypedWork();
+  const owner = await work.owner("desk", undefined, cards);
+  const [name, args] = write(saved);
+  let turns = 0;
+  work.helpWith(async (tools, _given, signal) => {
+    const code = (turns += 1) === 1 ? saveFirst : "return 1;";
+    await tools.invoke("codemode", { code }, { toolCallId: `turn-${turns}`, signal });
+    return "Done.";
+  });
+  const release = work.holdAnswers();
+  const steps: Step[] = [
+    [name, { ...args, wait: false }],
+    () => {
+      // Nothing begins for a request that is over.
+      void until(() => work.notes.length > 0).then(work.keepBusy());
+      return ["list_plugins"];
+    },
+    "answers",
+  ];
+  await owner.say("first", "Write to Nora.", [], steps);
+  const target = work.ledger.subagents.listForSession("desk")[0]!.agentId;
+  await owner.say(
+    "second",
+    "Make it shorter.",
+    [],
+    [["send_input", { target, message: "Shorter.", interrupt: true }], "answers"],
+  );
+  expect(turns).toBe(2);
+  expect(drafts(work.ledger)).toEqual([]);
+  release();
+  await until(() => drafts(work.ledger).some((made) => "message" in made));
+  const first = { kind: "task", id: "task-first", sessionId: "desk" } as const;
+  expect(work.ledger.requests.of(first)[0]!.made).toEqual([draft(saved, true)] as never);
+  expect(withdrawalOf(work.ledger, saved)).toEqual(cancelling(saved));
+});
+
+test("a message that went out counts as sent, also if the ledger cannot note that", async () => {
+  const { work, voice, say, ask } = await onCall();
+  work.ledger.plugins.upsertInstallation({
+    plugin: "messenger",
+    enabled: true,
+    permissionTier: "full_access",
+  });
+  work.ledger.database.run(
+    `CREATE TRIGGER full BEFORE INSERT ON request_events WHEN NEW.type IN ('made', 'gone')
+     BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END`,
+  );
+  let result: unknown;
+  work.helpWith(async (tools) => {
+    result = await tools.invoke(
+      "codemode",
+      { code: saveFirst + sendFirst },
+      { toolCallId: "work" },
+    );
+    return "Done.";
+  });
+  say("Handle my messages.");
+  await ask("Handle my messages.", [write(saved), "answers"]);
+  await until(() => voice.outputs.length > 0);
+  expect(work.notes).toEqual([`save_draft ${saved}`, `send_message ${saved}`]);
+  expect(JSON.stringify(result)).not.toContain("may or may not have been sent");
+  expect(JSON.stringify(result)).not.toContain("disk is full");
+});
 
 test("a filed result changes as the card opens and closes, without a second filing", async () => {
   const { work, owner, voice, say, ask } = await onCall();
@@ -235,6 +375,8 @@ test("a filed result changes as the card opens and closes, without a second fili
     expect(latest()).not.toContain("The send card for draft 1 is open.");
     expect(latest()).not.toContain(noCard);
     expect(work.notes).toEqual([`save_draft ${saved}`]);
+    // It was not sent, so it is still in the app.
+    expect(drafts(work.ledger)).toMatchObject([{ id: saved, stands: true }]);
   } finally {
     go.resolve();
     finish.resolve();
@@ -557,4 +699,15 @@ test("startup keeps an unfiled worker's telling visible after the live draft is 
   expect(item?.isHidden).toBeUndefined();
   expect(row().told_at).toBe(before.told_at);
   expect(store.toldAt(store.list("desk", 1)[0]!)).toBe(before.told_at);
+});
+
+test("each start puts on the list of requests what is missing there", async () => {
+  const work = await startTypedWork();
+  const owner = await work.owner("desk", undefined, cards);
+  await owner.say("ask", "What is new?", [], ["answers"]);
+  const entries = () =>
+    work.ledger.requests.of({ kind: "task", id: "task-ask", sessionId: "desk" });
+  expect(entries()).toMatchObject([{ state: "done" }]);
+  await work.restart(() => work.ledger.database.run("DELETE FROM requests"));
+  expect(entries()).toMatchObject([{ state: "done", turns: ["accepted:ask"] }]);
 });

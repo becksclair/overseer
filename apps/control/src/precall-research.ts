@@ -148,6 +148,17 @@ const PREMIUM_RATE_PREFIXES = [
   "+44845",
   "+1900",
   "+1976",
+  "+39144",
+  "+39163",
+  "+39164",
+  "+39166",
+  "+39178",
+  "+39199",
+  "+39892",
+  "+39893",
+  "+39894",
+  "+39895",
+  "+39899",
 ] as const;
 
 const VENUE_STOPWORDS = new Set([
@@ -223,6 +234,11 @@ function isDialableVenuePhone(
   return normalized;
 }
 
+function italianPremiumNumber(rawPhone: string | undefined): string | undefined {
+  const normalized = normalizeE164PhoneNumber(rawPhone);
+  return normalized?.startsWith("+39") && isPremiumRatePhone(normalized) ? normalized : undefined;
+}
+
 export function extractIndependentRegistrableDomain(
   rawUrl: string | undefined,
 ): string | undefined {
@@ -283,6 +299,11 @@ export type PreCallRawHit = {
   snippet: string;
   venueName?: string;
   phoneNumber?: string;
+  /**
+   * A number that a listing prints without a clear end, so it may carry a few digits too many. It is
+   * never dialled or shown, and only counts against another number found for the venue.
+   */
+  listedNumber?: string;
   orderDetails?: string;
   openingHours?: string;
   address?: string;
@@ -396,6 +417,8 @@ export type PreCallResearchResult = Readonly<{
   venueName?: ProvenancedFact<string>;
   /** Verified/trusted dialable phone number ONLY (`owner_instruction` or `independent_verification`). */
   phoneNumber?: ProvenancedFact<string>;
+  /** A trusted source or two independent sites give the venue a number other than `phoneNumber`. */
+  listedUnderAnotherNumber?: boolean;
   /** Unverified phone candidates (`external_claim` / `inference`) requiring owner confirmation. */
   unverifiedPhoneCandidates: readonly ProvenancedFact<string>[];
   /** Authoritative usual order (`owner_instruction` ONLY). */
@@ -481,6 +504,8 @@ function linkParentSignal(parent: AbortSignal | undefined, child: AbortControlle
 type FieldBuckets = {
   venueNames: ProvenancedFact<string>[];
   phones: ProvenancedFact<string>[];
+  /** Numbers that are never dialled or shown, kept to compare with the one that was found. */
+  listedNumbers: { source: string; number: string; trusted?: true }[];
   usualOrders: ProvenancedFact<string>[];
   openingHours: ProvenancedFact<string>[];
   addresses: ProvenancedFact<string>[];
@@ -509,6 +534,7 @@ async function scrubOptionalMetadata(
 function mergeBuckets(target: FieldBuckets, source: FieldBuckets): void {
   target.venueNames.push(...source.venueNames);
   target.phones.push(...source.phones);
+  target.listedNumbers.push(...source.listedNumbers);
   target.usualOrders.push(...source.usualOrders);
   target.openingHours.push(...source.openingHours);
   target.addresses.push(...source.addresses);
@@ -585,6 +611,7 @@ function createEmptyBuckets(): FieldBuckets {
   return {
     venueNames: [],
     phones: [],
+    listedNumbers: [],
     usualOrders: [],
     openingHours: [],
     addresses: [],
@@ -623,6 +650,9 @@ function ingestObsidianBusinessContext(
     if (safePhone) {
       buckets.phones.push({ value: safePhone, provenance: ctx.phoneNumber.provenance });
     }
+    const premium = italianPremiumNumber(ctx.phoneNumber.value);
+    if (premium && canVerifyVenueFact(ctx.phoneNumber.provenance))
+      buckets.listedNumbers.push({ source: ctx.path, number: premium, trusted: true });
   }
   if (ctx.usualOrder) {
     buckets.usualOrders.push(ctx.usualOrder);
@@ -941,6 +971,8 @@ async function ingestPublicWebHits(
       });
     }
 
+    if (raw.listedNumber && domain)
+      buckets.listedNumbers.push({ source: domain, number: raw.listedNumber });
     const safePhone = isDialableVenuePhone(raw.phoneNumber, ownerPhoneNumbers);
     if (safePhone && domain) {
       recordDomainFact(phoneDomains, safePhone, {
@@ -1273,6 +1305,12 @@ export async function runFastPreCallResearch(
       normalizeValue: (v) => normalizeE164PhoneNumber(v) ?? v,
     });
 
+    const found = phoneRes.winner?.value;
+    const disagreeing = buckets.listedNumbers.filter(({ number }) => found && number !== found);
+    const listedUnderAnotherNumber =
+      disagreeing.some(({ trusted }) => trusted) ||
+      new Set(disagreeing.map(({ source }) => source)).size >= 2;
+
     const usualRes = resolveFieldWithConflicts("usual_order", buckets.usualOrders, {
       requireVerifier: (f) => canAuthorizeStandingPreference(f.provenance),
       normalizeValue: normalizeComparisonText,
@@ -1369,6 +1407,7 @@ export async function runFastPreCallResearch(
       referencesTheUsual,
       ...(venueSorted[0] ? { venueName: venueSorted[0] } : {}),
       ...(phoneRes.winner ? { phoneNumber: phoneRes.winner } : {}),
+      ...(listedUnderAnotherNumber ? { listedUnderAnotherNumber } : {}),
       unverifiedPhoneCandidates: dedupeFactsDeterministically(
         phoneRes.unverified,
         (v) => normalizeE164PhoneNumber(v) ?? v,
@@ -1630,6 +1669,9 @@ export async function runFastPreCallResearch(
               ? collapseWhitespace(await scrubStrict(raw.address, scrubOpts))
               : undefined;
             const safePhone = isDialableVenuePhone(raw.phoneNumber, ownerPhoneNumbers);
+            const premium = italianPremiumNumber(raw.phoneNumber);
+            if (premium)
+              localBuckets.listedNumbers.push({ source: sourceId, number: premium, trusted: true });
 
             if (venue) {
               localBuckets.venueNames.push({
