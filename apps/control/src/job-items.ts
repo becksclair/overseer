@@ -15,6 +15,13 @@ const LOCK_SCREEN: Record<JobStatus, string> = {
   finished: "A job is finished.",
 };
 
+/**
+ * The task that an item with this key tells of. The rest of the key says what of it: a card, what its
+ * helpers found, or the answer in the conversation.
+ */
+export const taskOfItem = (key: string): string | undefined =>
+  /^job:(.+?):(?:card:|workers(?::|$)|\d+(?::aside)?$)/s.exec(key)?.[1];
+
 /** Puts what the owner has to know of a job into the inbox, from where it alerts their devices. */
 export function saveJobItem(
   store: PhoneErrandStore,
@@ -87,7 +94,7 @@ export function saveJobPages(
     .map(([index, text]) =>
       saveJobItem(store, {
         ...item,
-        dedupeKey: index ? `${item.dedupeKey}:${index + 1}` : item.dedupeKey,
+        dedupeKey: index ? pageKey(item.dedupeKey, index + 1) : item.dedupeKey,
         title: `(${index + 1}/${pages.length}) ${item.title}`,
         text,
         ...(index > 0 && { priority: "normal" as const }),
@@ -95,6 +102,11 @@ export function saveJobPages(
     )
     .toReversed();
 }
+
+const pageKey = (key: string, page: number) => `${key}:${page}`;
+/** Whether an item is only a part of its text. `keys` are those of all that there are. */
+export const isPageAmong = (key: string, keys: ReadonlySet<string>) =>
+  /:workers.*:\d+$/s.test(key) || keys.has(pageKey(key, 2));
 
 /** The text in pieces of at most this length, cut between lines or words where it can be. */
 function pagesOf(text: string, max: number): string[] {

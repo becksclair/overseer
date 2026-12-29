@@ -46,6 +46,7 @@ import type {
 import {
   actionApprovalControlMessageSchema,
   alertedCard,
+  inboxRowOf,
   assistantMessageSequence,
   analysisCompanionControlMessageSchema,
   analysisReadoutControlMessageSchema,
@@ -1973,11 +1974,12 @@ window.overseer.alerts.onOpen((target) => {
 async function openAlert(target: { itemId: string } | { cardId: string }) {
   if ("itemId" in target) {
     const snapshot = await desktopPhoneInboxApi.getSnapshot().catch(() => undefined);
-    const item = snapshot?.items.find(({ itemId }) => itemId === target.itemId);
+    const item = snapshot && inboxRowOf(snapshot.items, target.itemId);
     if (item?.kind === "assistant_message" && item.sessionId)
       return showInChat(item.sessionId, item);
     const cardId = item && alertedCard(item);
     if (cardId !== undefined && showWaitingCard(cardId)) return;
+    if (item) return phoneInbox.open({ itemId: item.itemId });
   }
   phoneInbox.open(target);
 }

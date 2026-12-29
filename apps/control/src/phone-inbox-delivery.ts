@@ -65,6 +65,8 @@ export class PhoneInboxDelivery {
       recipients: () => readonly Recipient[];
       /** Whether an entry alerts this device, and not only another one of the owner's. */
       isFor?: (item: PhoneInboxItem, deviceId: string) => boolean;
+      /** Leaves out what a newer entry stands for, which alerts the owner instead. */
+      newest?: (items: readonly PhoneInboxItem[]) => readonly PhoneInboxItem[];
       push?: PhoneInboxPush;
       takeDownDelayMs?: number;
       onError?: (error: unknown) => void;
@@ -84,7 +86,7 @@ export class PhoneInboxDelivery {
     const items = onlyCards
       ? snapshot.items.filter((item) => alertedCard(item) !== undefined)
       : snapshot.items;
-    const results = items.filter(
+    const unread = items.filter(
       (item) =>
         (item.errandId ||
           item.callSessionId ||
@@ -98,6 +100,7 @@ export class PhoneInboxDelivery {
           (alertedCard(item) === undefined && posted.has(itemKey(item)))) &&
         (item.priority === "high" || item.priority === "critical"),
     );
+    const results = this.options.newest?.(unread) ?? unread;
     return {
       /** The device takes down any of these notifications that is not listed here. */
       current: [

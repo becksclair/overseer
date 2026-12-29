@@ -47,6 +47,7 @@ export const PHONE_INBOX_JOB_STATUSES = ["finished", "failed", "needs_decision"]
 export type PhoneInboxJobStatus = (typeof PHONE_INBOX_JOB_STATUSES)[number];
 /** A longer result is cut where the item says so. The conversation keeps all of it. */
 export const PHONE_INBOX_SUMMARY_MAX = 40_000;
+const LINK_MAX = 300;
 
 export const phoneInboxItemKindSchema = z.enum(PHONE_INBOX_ITEM_KINDS);
 export type PhoneInboxItemKind = z.infer<typeof phoneInboxItemKindSchema>;
@@ -127,7 +128,7 @@ export const phoneInboxItemSchema = z
     linkedNowFollowupId: boundedSafeString(128).optional(),
     decisionCardId: boundedSafeString(128).optional(),
     actions: z.array(phoneInboxActionSchema).max(8),
-    deepLink: boundedSafeString(300),
+    deepLink: boundedSafeString(LINK_MAX),
     createdAt: z.iso.datetime({ offset: true }),
     updatedAt: z.iso.datetime({ offset: true }),
     expiresAt: z.iso.datetime({ offset: true }),
@@ -171,6 +172,28 @@ export function assistantMessageSequence(item: PhoneInboxItem): number | undefin
   )
     return sequence;
 }
+
+/**
+ * The link of a row that stands for several items, the one that it shows first. A device can still
+ * have the notification of another one, so the row says that it is the place for that as well, as far
+ * as there is room.
+ */
+export function inboxRowLink([shown, ...others]: readonly string[]): string {
+  let link = `overseer://phone-inbox/${shown}`;
+  for (const [index, id] of others.entries()) {
+    const longer = `${link}${index ? "," : "?also="}${id}`;
+    if (longer.length > LINK_MAX) break;
+    link = longer;
+  }
+  return link;
+}
+/** The row in which this item is to be read. */
+export const inboxRowOf = (
+  items: readonly PhoneInboxItem[],
+  itemId: string,
+): PhoneInboxItem | undefined =>
+  items.find((item) => item.itemId === itemId) ??
+  items.find(({ deepLink }) => deepLink.split("?also=")[1]?.split(",").includes(itemId));
 
 /** Decode the complete snapshot before rendering or passing it to a native app. */
 export function inboxForDisplay(snapshot: PhoneInboxSnapshot): PhoneInboxSnapshot {

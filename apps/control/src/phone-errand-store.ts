@@ -687,6 +687,11 @@ export class PhoneErrandStore {
   readonly #inboxListeners = new Set<() => void>();
   #inboxDirty = false;
 
+  /** Something that an item is shown with has changed, although no item has. */
+  inboxMoved(): void {
+    this.#inboxChanged();
+  }
+
   onInboxChange(listener: () => void) {
     this.#inboxListeners.add(listener);
     return () => this.#inboxListeners.delete(listener);

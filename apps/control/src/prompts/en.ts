@@ -183,6 +183,10 @@ export interface ControlPrompts {
   readonly endedSince: string;
   /** Tells the owner what became of a standing rule or a reminder, if nobody is known to have said it. */
   readonly savedForOwner: (saved: SavedThing) => string;
+  /** Above what a request has left somewhere, in a text that can say how it was before. */
+  readonly asItIsNow: string;
+  /** What became of something that a request has left. `savedForOwner` tells of what is still set. */
+  readonly leftBehind: (left: LeftBehind) => string;
   /** Said with a request's result: something that was added to it got lost on the way. */
   readonly additionUnconfirmed: string;
   readonly visualUnavailable: string;
@@ -194,6 +198,12 @@ export interface ControlPrompts {
   readonly visualCaptureFailed: string;
   readonly visualNoActiveCapture: string;
 }
+
+/** A draft in another app, or a rule or a reminder that is not set any more. */
+export type LeftBehind =
+  | { kind: "draft"; app: string; to: string; stands: boolean }
+  | { kind: "reminder"; title?: string | undefined; wentOff?: { at: string; timezone: string } }
+  | { kind: "rule" };
 
 /** Quoted: a plugin chooses its own name, and it stays a label in what she is told. */
 export const quotedNames = (locale: string, senders: readonly ApprovedSender[]) =>
@@ -819,6 +829,22 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     if ("pausedAt" in saved.reminder)
       return `Your reminder “${title}” is paused.${when ? ` Once resumed, it is set for ${when}.` : ""}`;
     return `Your reminder “${title}” ${cron ? `repeats${when ? `, next on ${when}` : ""}` : `is set for ${when}`}.`;
+  },
+  asItIsNow: "As it is now",
+  leftBehind: (left) => {
+    if (left.kind === "rule") return "A standing instruction that came of this no longer applies.";
+    if (left.kind === "draft") {
+      const { app, stands } = left;
+      const to = left.to && ` to ${left.to}`;
+      return stands
+        ? `A draft${to} is saved in ${app}. It has not been sent.`
+        : `The draft${to} in ${app} is no longer there.`;
+    }
+    const { title, wentOff } = left;
+    const reminder = title ? `Your reminder “${title}”` : "A reminder that came of this";
+    return wentOff
+      ? `${reminder} went off on ${spokenTime(Date.parse(wentOff.at), wentOff.timezone)}.`
+      : `${reminder} is no longer set.`;
   },
   additionUnconfirmed:
     "Something you added may not have been taken up. You can ask again for anything that is missing.",

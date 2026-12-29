@@ -723,6 +723,8 @@ export {
   assistantMessageLink,
   assistantMessageSequence,
   inboxForDisplay,
+  inboxRowLink,
+  inboxRowOf,
   cardItemKey,
   ownerMessageEventId,
   phoneInboxSnapshotSchema,

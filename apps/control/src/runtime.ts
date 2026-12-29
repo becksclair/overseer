@@ -3225,6 +3225,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     try {
       for (const [sessionId, callId] of callRecords.callsOf(requests))
         publishCall(sessionId, callId, true);
+      service.requestsMoved(requests);
     } catch (error) {
       options.onError?.(error);
     }
@@ -11244,7 +11245,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         noteApprovalCard(change);
       },
       onWorkDone: (done) => noteWorkDone(done),
-      onRemindersMoved: () => moveCards(),
+      onRemindersMoved() {
+        moveCards();
+        ledger.phoneErrands.inboxMoved();
+      },
       onCardsMoved(waiting) {
         for (const change of waiting) noteApprovalCard(change, true);
       },

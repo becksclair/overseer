@@ -720,6 +720,18 @@ export class RequestStore {
     return entriesOf(this.database, work).map((id) => this.get(id, live)!);
   }
 
+  /** The one request that this work is for, unless it is for several. */
+  onlyOneOf(work: Work): string | undefined {
+    const ids = hasList(this.database) ? entriesOf(this.database, work) : [];
+    return ids.length === 1 ? ids[0] : undefined;
+  }
+
+  /** Whether the owner has called off all that this work was for. */
+  isCalledOff(work: Work): boolean {
+    const ids = hasList(this.database) ? entriesOf(this.database, work) : [];
+    return ids.length > 0 && ids.every((id) => isCalledOff(this.database, id));
+  }
+
   /** What the owner asked for and that is not over, oldest first. */
   open(live?: Live): RequestEntry[] {
     if (!hasList(this.database)) return [];

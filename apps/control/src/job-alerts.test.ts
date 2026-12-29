@@ -13,6 +13,7 @@ import {
 import type { EntryJudges, JobJudge } from "@overseer/provider-openai";
 import { JobAlerts, type JobWorkers } from "./job-alerts.ts";
 import { saveJobItem } from "./job-items.ts";
+import { noteReceipt } from "./requests.ts";
 import type { SavedThing } from "./done-so-far.ts";
 import { Ledger } from "./ledger.ts";
 import { clockIn } from "./owner-clock.ts";
@@ -1740,6 +1741,7 @@ async function afterCall({
   answeredAfter,
   isRestarted = false,
   over,
+  isCalledOff = false,
 }: {
   replies: string[];
   /** Said in this order, on the first call unless they name another connection. */
@@ -1789,6 +1791,7 @@ async function afterCall({
     isUndone?: boolean;
     wentOn?: boolean;
     wasAtHand?: boolean;
+    isOwed?: boolean;
   }[];
   /** After how many turns it was known what came of something that they had approved. */
   knownAfter?: number;
@@ -1796,6 +1799,8 @@ async function afterCall({
   answeredAfter?: number;
   /** Nobody knows any more when what was said, and where anything came in. */
   isRestarted?: boolean;
+  /** They dropped what they had asked for before all of it was there. */
+  isCalledOff?: boolean;
 }) {
   // None of the replies is only narration, so the result holds all of them.
   const job = await delegated(undefined, { judgeNarration: async () => false });
@@ -1911,6 +1916,11 @@ async function afterCall({
     sources: [],
   }));
   Object.assign(workers, { running: isRunning, onCard: isRunning, finished });
+  if (isCalledOff) {
+    const to = { kind: "task", id: taskId, sessionId: "voice-1" } as const;
+    const [request] = ledger.requests.of(to);
+    noteReceipt(ledger.database, request!.id, "stop", { to, turn: "" });
+  }
   alerts.changed("voice-1");
   await until(() => (isRunning ? jobs(ledger).length > 0 : open(ledger) === 0));
   if (isWatchedLate)
@@ -1950,6 +1960,50 @@ async function watchEnds(ledger: Ledger, alerts: JobAlerts, outcome: string) {
 }
 
 const isNoraHeard = (part: string, said: string) => part === NORA && said.includes("Nora says");
+
+/** They told her on the call to leave it, and something came of it all the same. */
+describe("what came of a request that they dropped", () => {
+  const FOUND = "The charger is in the red bag.";
+  const dropped = {
+    replies: [FOUND],
+    turns: [["user", "Leave the charger, I have another one"]],
+    isCalledOff: true,
+  } satisfies Parameters<typeof afterCall>[0];
+  const silent = { priority: "normal", state: "read" } as const;
+
+  test("is there to look up and alerts nobody, whether she or a worker found it", async () => {
+    const { items } = await afterCall(dropped);
+    expect(items).toMatchObject([{ summary: FOUND, ...silent }]);
+    const shed = "It is in the shed after all.";
+    const withWorker = await afterCall({
+      ...dropped,
+      found: [{ text: shed, said: "no", cameAfter: 1 }],
+    });
+    expect(withWorker.items).toMatchObject([{ summary: `${shed}\n\n${FOUND}`, ...silent }]);
+  });
+
+  test("still alerts them if it is about a payment or about what they believe by mistake", async () => {
+    const paid = "The charger is paid, 14.90 euros.";
+    const { items } = await afterCall({
+      ...dropped,
+      found: [{ text: paid, said: "no", cameAfter: 1, isOwed: true }],
+    });
+    expect(items).toMatchObject([{ priority: "high", state: "unread" }]);
+    expect(items[0]!.summary).toContain(paid);
+
+    const wrong = await afterCall({
+      ...dropped,
+      turns: [["assistant", "There is no charger."], ...dropped.turns],
+      wrong: [FOUND],
+    });
+    expect(wrong.items).toMatchObject([{ priority: "critical", state: "unread" }]);
+  });
+
+  test("still tells them of what is set for them now", async () => {
+    const { items } = await afterCall({ ...dropped, saved: FRAMER });
+    expect(items).toMatchObject([{ priority: "high", state: "unread" }]);
+  });
+});
 
 /** As five recorded calls ended, on which the inbox contradicted itself or lacked something. */
 describe("what the inbox keeps of a job after the call", () => {

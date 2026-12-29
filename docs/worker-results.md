@@ -688,6 +688,13 @@ answer. The result then goes to the inbox as it was written.
 What the conversation does not show, such as a worker's report, is kept whole. If it is too long for one
 item, it goes on in the next, numbered in the title, and only the first one alerts.
 
+The inbox shows all items about one request as one row (`InboxRows` in `inbox-rows.ts`), and the ledger
+keeps each of them. The newest one that is unread is on top, and it alone alerts a device. If the request
+left a reminder, a rule or a draft, the row begins with how that is now. What waits for the owner's answer
+has a row of its own until it is answered, and so has work that was for several requests. What came of a request
+that the owner dropped is saved as read, unless it is about a payment, about something that is set for
+them or about something that they were told wrong.
+
 A worker that waits for the owner's answer to a card can wait for days. It holds back neither the
 answer to the job nor what the others found. What comes of it later is told by itself.
 The item saved until then can say that a message waits for approval. Once all workers of the job have

@@ -1,4 +1,5 @@
 import { codingQuestion } from "./coding-starts.ts";
+import { codingJobOf } from "./coding-ends.ts";
 import type { Database } from "bun:sqlite";
 import {
   assistantMessageSequence,
@@ -867,7 +868,7 @@ export class JobAlerts {
           ),
       ]);
     };
-    const save = (as?: "normal") => {
+    const save = (as?: "normal" | "read") => {
       if (!open.some(holds)) return;
       const priority = open.some((part) => wrong.has(part)) ? "critical" : as;
       this.#save(
@@ -883,6 +884,11 @@ export class JobAlerts {
     // They have probably heard it, so it is there to read, and no device alerts them. She keeps what
     // she has of it for the chat and the next call.
     if (isDoubtful() && status === "finished") return settle(() => save("normal"));
+    // They dropped it, so what still came of it is only there to look up. They have to hear of a
+    // payment, of what is set for them, and of what they believe by mistake.
+    const isOwed = open.some((part) => part.of?.isOwed || part.saved || wrong.has(part));
+    if (!isOwed && ledger.requests.isCalledOff({ kind: "task", id: key, sessionId }))
+      return settle(() => save("read"));
     // The chat does not show what came in after her answer. After a Reset no model may read it.
     const last = news.at(-1);
     if (!last || !this.options.tell || this.#isCleared(row)) return settle(save);
@@ -1375,6 +1381,10 @@ export class JobAlerts {
     const item = store.unreadInboxItem(dedupeKey);
     // They have read it there, or it expired.
     if (!item) return settle("inbox");
+    const codingJob = codingJobOf(dedupeKey);
+    // They dropped what it was for, so it is only there to look up.
+    if (codingJob && ledger.requests.isCalledOff({ kind: "coding", id: codingJob }))
+      return settle("told");
     const isTold = () => this.options.isToldByWatch?.(dedupeKey) === true;
     // That told them only how it ended, so what came of it stays for them to read.
     if (isTold()) return settle("inbox");

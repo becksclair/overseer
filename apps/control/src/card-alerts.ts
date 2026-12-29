@@ -16,7 +16,7 @@ import {
   reminderWaits,
   YOUR_REQUEST,
 } from "./card-reasons.ts";
-import { saveJobItem } from "./job-items.ts";
+import { saveJobItem, taskOfItem } from "./job-items.ts";
 import type { Ledger } from "./ledger.ts";
 import { isFreeOfSecrets } from "./main-conversation.ts";
 import { recipients as addressees, shownLine } from "./plugin-approvals.ts";
@@ -284,10 +284,8 @@ export class CardAlerts {
     const { ledger } = this.options;
     if (ledger.sessionDeviceId(sessionId) === (deviceId ?? null)) return true;
     const { database } = ledger;
-    const workers = key.lastIndexOf(":workers");
-    const taskId = key.startsWith("job:")
-      ? key.slice("job:".length, workers < 0 ? key.lastIndexOf(":") : workers)
-      : null;
+    const isCard = alertedCard({ kind: "job_result", dedupeKey: key }) !== undefined;
+    const taskId = isCard ? null : (taskOfItem(key) ?? null);
     // Reset lifts withholding for new work. A result can reach the inbox after Reset
     // even though the request and its words belong to the earlier conversation.
     const limited = database
@@ -303,6 +301,8 @@ export class CardAlerts {
       `)
       .get(sessionId, key, taskId);
     if (!limited) return true;
+    // Nothing says what a card draws on, so it stays with the devices that have its conversation.
+    if (isCard) return false;
     if (key.startsWith("post:"))
       return isFreeOfSecrets(database, sessionId, { eventId: key.slice("post:".length) });
     if (key.startsWith("coding:")) {
@@ -313,7 +313,7 @@ export class CardAlerts {
     // A worker's words need their own label. The request alone says nothing about them.
     return (
       isFreeOfSecrets(database, sessionId, { eventId: taskId }) &&
-      (workers < 0 || isFreeOfSecrets(database, sessionId, { eventId: key }))
+      (!key.includes(":workers") || isFreeOfSecrets(database, sessionId, { eventId: key }))
     );
   }
 
