@@ -2,8 +2,10 @@
 import { afterEach, expect, test } from "bun:test";
 import { join } from "node:path";
 import { priceLlmUsage } from "../apps/control/src/usage-pricing.ts";
+import { onOwnClock } from "../packages/test-support/src/clock.ts";
 import { until } from "../packages/test-support/src/index.ts";
 import { refusingClaude } from "./lab-refused-claude.ts";
+import { labTimeLimits } from "./lab-time-limits.ts";
 import { gated, mostUsd, spendDesk, type SpendDesk } from "./lab-spend-gate.ts";
 
 const BRAIN = "https://api.fireworks.ai/inference/v1/chat/completions";
@@ -301,6 +303,34 @@ test("a request waits for one under way, and goes out once that one's real cost 
 
   expect(sent).toHaveLength(2);
   expect(desk.spent.otherUsd).toBeCloseTo(2 * price(10, 10), 8);
+});
+
+test("the wait for its place in the books is not counted against a request", async () => {
+  await onOwnClock(async () => {
+    const clock = labTimeLimits();
+    const asked: string[] = [];
+    // The desk takes nine seconds each time, and the provider as long as it is told to.
+    const send = (providerMs: number) =>
+      gated(
+        (async (input: string, init?: RequestInit) => {
+          const path = input.replace("http://desk", "");
+          asked.push(path);
+          if (path === "/hold" || path === "/settle") {
+            await Bun.sleep(9_000);
+            return Response.json({ id: "one" });
+          }
+          const { promise, reject } = Promise.withResolvers<never>();
+          init!.signal!.addEventListener("abort", () => reject(init!.signal!.reason));
+          return await Promise.race([promise, Bun.sleep(providerMs).then(() => answered({}))]);
+        }) as typeof fetch,
+        "http://desk",
+        { clock },
+      )(BRAIN, { ...chat(), signal: clock.any([clock.timeout(4_000)]) });
+
+    expect(await (await send(3_900)).text()).toContain("[DONE]");
+    expect(asked).toEqual(["/hold", BRAIN, "/settle"]);
+    await expect(send(4_100)).rejects.toMatchObject({ name: "TimeoutError" });
+  });
 });
 
 test("an answer broken off stands at the most it could cost", async () => {

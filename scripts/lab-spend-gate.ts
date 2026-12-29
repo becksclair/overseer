@@ -11,6 +11,7 @@
  * tokens.
  */
 import { priceLlmUsage } from "../apps/control/src/usage-pricing.ts";
+import { labTimeLimits } from "./lab-time-limits.ts";
 
 type Provider = "openai" | "fireworks" | "anthropic";
 const HOSTS: Record<string, Provider> = {
@@ -155,11 +156,14 @@ function metered(
   return new Response(body, { status, statusText, headers });
 }
 
-/** `inner` with every request that costs money asked of the desk first. */
+/**
+ * `inner` with every request that costs money asked of the desk first. Time limits that `clock` made
+ * do not run while it is booked.
+ */
 export function gated(
   inner: typeof fetch,
   desk: string,
-  { chatGptPlan = false } = {},
+  { chatGptPlan = false, clock = labTimeLimits() } = {},
 ): typeof fetch {
   const tell = (path: string, body: unknown, signal?: AbortSignal | null) =>
     inner(desk + path, { method: "POST", body: JSON.stringify(body), ...(signal && { signal }) });
@@ -182,7 +186,7 @@ export function gated(
     if (!ask) return inner(input, init);
 
     const signal = init?.signal ?? request?.signal;
-    const room = await tell("/hold", ask, signal);
+    const room = await clock.stopped(signal, () => tell("/hold", ask, signal));
     // Thrown, because any response would be read as the provider's own.
     if (!room.ok) {
       const why = `The lab held a request to ${url.hostname} back, and it was not sent: ${await room.text()}`;
@@ -191,9 +195,11 @@ export function gated(
     }
     const { id } = (await room.json()) as { id: string };
     const done = (used: Used) =>
-      tell("/settle", { id, used }).then(
-        () => {},
-        () => {},
+      clock.stopped(signal, () =>
+        tell("/settle", { id, used }).then(
+          () => {},
+          () => {},
+        ),
       );
     let response: Response;
     try {
@@ -381,7 +387,11 @@ export function spendDesk({
 export type SpendDesk = ReturnType<typeof spendDesk>;
 
 const desk = process.env.OVERSEER_LAB_SPEND_URL;
-if (desk)
+if (desk) {
+  const clock = labTimeLimits();
+  Object.assign(AbortSignal, { timeout: clock.timeout, any: clock.any });
   globalThis.fetch = gated(globalThis.fetch, desk, {
     chatGptPlan: process.env.OVERSEER_LAB_CHATGPT_PLAN === "1",
+    clock,
   });
+}
