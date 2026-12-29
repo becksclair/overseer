@@ -3,7 +3,6 @@ import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { ledgerHint } from "./ledger-hint.ts";
 import { canonicalJson } from "./portable-mcp-target.ts";
-import { wordsDeleted } from "./ledger-log.ts";
 
 export type ConnectorEventHydrationMode = "pointer_only" | "read_only_summary";
 export type ConnectorEventDeliveryAction = "auto" | "nudge" | "badge" | "silent";
@@ -684,12 +683,9 @@ export class ConnectorEventStore {
 
   /** Hard-deletes a subscription and, by cascade, its receipts. */
   deleteSubscription(id: string): boolean {
-    const { changes } = this.#database.run(
-      "DELETE FROM connector_event_subscriptions WHERE id = ?",
-      [id],
+    return (
+      this.#database.run("DELETE FROM connector_event_subscriptions WHERE id = ?", [id]).changes > 0
     );
-    if (changes > 0) wordsDeleted(this.#database);
-    return changes > 0;
   }
 
   getSubscription(id: string): ConnectorEventSubscriptionRecord | undefined {

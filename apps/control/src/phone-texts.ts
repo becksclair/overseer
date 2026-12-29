@@ -5,7 +5,6 @@ import { z } from "zod";
 import { untilAborted } from "./live-context-briefing.ts";
 import { savedNames } from "./phone-contacts.ts";
 import { fitting, hasWords, isSameNumber, UNCHANGED } from "./phone-records.ts";
-import { wordsDeleted } from "./ledger-log.ts";
 
 const time = z.iso.datetime();
 const row = {
@@ -228,10 +227,7 @@ export class PhoneTexts {
       if (phone.revision !== revision) return "overtaken";
 
       if (state !== "on") {
-        const deleted = this.database
-          .query("DELETE FROM phone_texts WHERE device_id = ?")
-          .run(device);
-        if (deleted.changes > 0) wordsDeleted(this.database);
+        this.database.query("DELETE FROM phone_texts WHERE device_id = ?").run(device);
         return [];
       }
       const add = this.database.query(`

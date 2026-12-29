@@ -1,7 +1,6 @@
 import { Database } from "bun:sqlite";
 import type { RoutineOwner } from "./routine-transcripts.ts";
 import type { WatchEventRecord, WatchRule } from "./watch-rules.ts";
-import { wordsDeleted } from "./ledger-log.ts";
 
 const RETAINED_ALERTS = 1_000;
 const RETAINED_OTHER_EVENTS = 1_000;
@@ -68,9 +67,7 @@ export class WatchRuleStore {
   }
 
   removeRule(id: string): boolean {
-    const { changes } = this.database.query("DELETE FROM watch_rules WHERE id = ?").run(id);
-    if (changes > 0) wordsDeleted(this.database);
-    return changes > 0;
+    return this.database.query("DELETE FROM watch_rules WHERE id = ?").run(id).changes > 0;
   }
 
   findRule(id: string): WatchRule | undefined {

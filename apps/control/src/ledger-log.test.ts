@@ -1,9 +1,9 @@
 import { Database } from "bun:sqlite";
-import { afterEach, expect, jest, test } from "bun:test";
-import { copyFileSync, existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import { afterEach, expect, jest, spyOn, test } from "bun:test";
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { useLog, wordsDeleted } from "./ledger-log.ts";
+import { useLog } from "./ledger-log.ts";
 import { Ledger } from "./ledger.ts";
 import {
   beginDeletion,
@@ -16,6 +16,9 @@ import { PhoneTexts } from "./phone-texts.ts";
 
 const WORD = "tortoise";
 const FILES = ["", "-wal", "-shm"] as const;
+
+/** When the log is emptied. */
+const SOON_MS = 5_000;
 
 const folders: string[] = [];
 const ledgers: { close(): void }[] = [];
@@ -133,7 +136,22 @@ test.each<[string, (ledger: Ledger) => () => unknown]>([
       return () => ledger.revokeAndroidDevice("phone");
     },
   ],
-])("the words of %s are in no file once they are deleted", async (_, prepare) => {
+  [
+    "a phone's reading that a newer one replaced",
+    (ledger) => {
+      enrollPhone(ledger, "phone");
+      const read = (reading: string) =>
+        ledger.database.run(
+          `INSERT OR REPLACE INTO phone_readings(device_id, kind, revision, reading, can_refresh)
+           VALUES ('phone', 'location', 1, ?, 1)`,
+          [reading],
+        );
+      read(`At the ${WORD}.`);
+      return () => read("At the hare.");
+    },
+  ],
+])("the words of %s are in no file soon after they are deleted", (_, prepare) => {
+  jest.useFakeTimers();
   const { path, ledger } = open();
   for (const session of ["one", "other"]) startSession(ledger, session);
   const remove = prepare(ledger);
@@ -141,12 +159,13 @@ test.each<[string, (ledger: Ledger) => () => unknown]>([
   ledger.database.run("PRAGMA wal_checkpoint(PASSIVE)");
   expect(holding(path)).toEqual(["", "-wal"]);
   remove();
-  await Promise.resolve();
+  jest.advanceTimersByTime(SOON_MS);
   expect(holding(path)).toEqual([]);
   expect(logSize(path)).toBe(0);
 });
 
-test("a log that someone reads is emptied once they are done, and the daemon waits for nobody", async () => {
+test("a log that someone reads is emptied once they are done, and the daemon waits for nobody", () => {
+  jest.useFakeTimers();
   const { path, ledger } = open();
   startSession(ledger, "one");
   startSession(ledger, "other");
@@ -156,31 +175,66 @@ test("a log that someone reads is emptied once they are done, and the daemon wai
   reader.run("BEGIN");
   reader.query("SELECT count(*) FROM sessions").get();
 
-  jest.useFakeTimers();
   finish();
-  await Promise.resolve();
+  jest.advanceTimersByTime(SOON_MS);
   expect(holding(path)).toContain("-wal");
   // The daemon goes on, and waits for a writer as before.
   exchange(ledger, "other", "Hello.", "Hi.");
   expect(ledger.database.query("PRAGMA busy_timeout").get()).toEqual({ timeout: 5_000 });
-  jest.advanceTimersByTime(1_000);
+  jest.advanceTimersByTime(SOON_MS);
   expect(holding(path)).toContain("-wal");
 
   reader.run("COMMIT");
-  jest.advanceTimersByTime(1_000);
+  jest.advanceTimersByTime(SOON_MS);
   expect(holding(path)).toEqual([]);
+  ledger.close();
   expect(jest.getTimerCount()).toBe(0);
 });
 
-test("nothing is tried on a ledger that was closed right after a deletion", async () => {
+test("a clean end leaves nothing of what was deleted just before", () => {
   const { path, ledger } = open();
   startSession(ledger, "one");
   startSession(ledger, "other");
   exchange(ledger, "one", `The ${WORD}.`, "Noted.");
   beginDeletion(ledger, "other", "one")();
   ledger.close();
-  await Promise.resolve();
   expect(holding(path)).toEqual([]);
+});
+
+test("a log that cannot be emptied is told once, not every round", () => {
+  jest.useFakeTimers();
+  const told = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const { path, ledger } = open();
+    startSession(ledger, "one");
+    const query = spyOn(ledger.database, "query").mockImplementation(() => {
+      throw new Error("disk I/O error");
+    });
+    jest.advanceTimersByTime(3 * SOON_MS);
+    expect(query).toHaveBeenCalledTimes(3);
+    expect(told).toHaveBeenCalledTimes(1);
+
+    // It is emptied once that is over.
+    query.mockRestore();
+    jest.advanceTimersByTime(SOON_MS);
+    expect(logSize(path)).toBe(0);
+    expect(told).toHaveBeenCalledTimes(1);
+  } finally {
+    told.mockRestore();
+  }
+});
+
+test("an open ledger does not keep its process alive", () => {
+  const { exitCode, stderr } = Bun.spawnSync(
+    [
+      process.execPath,
+      "-e",
+      `const { Ledger } = await import("./ledger.ts");
+       new Ledger(${JSON.stringify(place())});`,
+    ],
+    { cwd: import.meta.dir, stderr: "pipe", timeout: 60_000 },
+  );
+  expect(exitCode, stderr.toString()).toBe(0);
 });
 
 /** Runs a daemon's part in a process that ends itself with SIGKILL. */
@@ -245,7 +299,7 @@ test("a daemon killed in the middle leaves all that was committed, and nothing o
   expect(said(again.database)).toEqual([`The ${WORD}.`]);
 });
 
-test("a daemon killed between a deletion and the emptying leaves that to the next one", async () => {
+test("a daemon killed between a deletion and the emptying leaves that to the next one", () => {
   const path = place();
   kill(
     path,
@@ -256,11 +310,26 @@ test("a daemon killed between a deletion and the emptying leaves that to the nex
   );
   expect(holding(path)).toEqual(["-wal"]);
   open(path);
-  await Promise.resolve();
   expect(holding(path)).toEqual([]);
 });
 
-test("a ledger that someone is in keeps its rollback journal until the next start", async () => {
+test("a start that is refused changes nothing about the ledger", () => {
+  const { path, ledger } = open();
+  startSession(ledger, "one");
+  ledger.database.run("PRAGMA user_version = 100000");
+  ledger.close();
+  for (const mode of ["wal", "delete"]) {
+    const database = new Database(path);
+    database.run(`PRAGMA journal_mode = ${mode}`);
+    database.close(true);
+    const before = readFileSync(path);
+    expect(() => new Ledger(path)).toThrow("newer than supported");
+    expect(readFileSync(path).equals(before)).toBeTrue();
+    expect(FILES.filter((suffix) => existsSync(path + suffix))).toEqual([""]);
+  }
+});
+
+test("a ledger that someone is in keeps its rollback journal until the next start", () => {
   const path = place();
   using reader = new Database(path);
   reader.run("CREATE TABLE said (words TEXT)");
@@ -270,21 +339,17 @@ test("a ledger that someone is in keeps its rollback journal until the next star
 
   const opened = () => {
     const database = new Database(path);
-    useLog(database, path, { patienceMs: 0 });
-    return database;
+    const endLog = useLog(database, path);
+    return { database, [Symbol.dispose]: () => (endLog(), database.close()) };
   };
   using first = opened();
-  expect(modeOf(first)).toBe("delete");
-  expect(first.query("PRAGMA synchronous").get()).toEqual({ synchronous: 3 });
+  expect(modeOf(first.database)).toBe("delete");
   reader.run("COMMIT");
-  first.run("DELETE FROM said");
-  wordsDeleted(first);
-  await Promise.resolve();
-  expect(first.query("SELECT count(*) AS n FROM said").get()).toEqual({ n: 0 });
+  first.database.run("DELETE FROM said");
 
   using second = opened();
-  expect(modeOf(second)).toBe("wal");
+  expect(modeOf(second.database)).toBe("wal");
   // The first one goes along with it.
-  first.run("INSERT INTO said VALUES ('hare')");
-  expect(second.query("SELECT words FROM said").get()).toEqual({ words: "hare" });
+  first.database.run("INSERT INTO said VALUES ('hare')");
+  expect(second.database.query("SELECT words FROM said").get()).toEqual({ words: "hare" });
 });

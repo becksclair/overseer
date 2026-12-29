@@ -288,7 +288,7 @@ import {
 } from "./source-labels.ts";
 import type { EarlierSaid } from "./owner-asked.ts";
 import { wholeReply } from "./voice-note.ts";
-import { closeLog, useLog, wordsDeleted } from "./ledger-log.ts";
+import { useLog } from "./ledger-log.ts";
 
 export { SCHEMA_VERSION };
 
@@ -1230,6 +1230,7 @@ export class Ledger {
   readonly #initialSettings: VoiceSettings;
   readonly #personas: PersonaRegistry;
   readonly #androidEnrollment: AndroidEnrollmentLedger;
+  readonly #endLog: (() => void) | undefined;
   readonly reminders: ReminderStore;
   readonly brainTranscripts: BrainTranscriptStore;
   readonly routineTranscripts: RoutineTranscriptStore;
@@ -1275,7 +1276,7 @@ export class Ledger {
     this.usage = new UsageStore(this.database);
     this.contextPointers = new ContextPointerStore(this.database, { ensureSchema: false });
     this.phoneErrands = new PhoneErrandStore(this.database);
-    this.configure(path);
+    this.configure();
     // An upgrade can take something back too.
     onWithdrawn(this.database, {
       leg: (sessionId) => {
@@ -1288,7 +1289,7 @@ export class Ledger {
     try {
       this.migrate(path);
     } catch (error) {
-      // The ledger stays as it was found, without the files of a log beside it.
+      // The ledger stays as it was found, also without the files of a log beside it.
       this.close();
       throw error;
     }
@@ -1301,15 +1302,20 @@ export class Ledger {
     this.requests = new RequestStore(this.database);
     this.standingInstructions = new StandingInstructionStore(this.database);
     this.assertPersonaRevisions();
+    // Last, so a start that is refused leaves the ledger as it was.
+    this.#endLog = useLog(this.database, path);
   }
 
   close(): void {
-    closeLog(this.database);
+    this.#endLog?.();
     this.database.close();
   }
 
-  private configure(path: string): void {
-    useLog(this.database, path);
+  private configure(): void {
+    this.database.exec("PRAGMA busy_timeout = 5000");
+    // Every commit is on the disk before it counts. With a log this is the same as FULL. A ledger
+    // that keeps its rollback journal needs EXTRA.
+    this.database.exec("PRAGMA synchronous = EXTRA");
     this.database.exec("PRAGMA foreign_keys = ON");
     this.database.exec("PRAGMA secure_delete = ON");
   }
@@ -3066,7 +3072,6 @@ export class Ledger {
   revokeAndroidDevice(deviceId: string, now = Date.now()): EnrolledAndroidDevice {
     return this.transaction(() => {
       const device = this.#androidEnrollment.revokeAndroidDevice(deviceId, now);
-      wordsDeleted(this.database);
       this.database.query("DELETE FROM phone_readings WHERE device_id = ?").run(deviceId);
       forgetPhoneTexts(this.database, deviceId);
       forgetPhoneContacts(this.database, deviceId);
@@ -4748,7 +4753,6 @@ export class Ledger {
       const now = new Date().toISOString();
       const begun = this.startOverInside(command.sessionId, current.threadGeneration, "reset", now);
       limitCallsAtReset(this.database, command.sessionId);
-      wordsDeleted(this.database);
       purgeApprovedCards(this.database, command.sessionId);
       clearUnheard(this.database, command.sessionId);
       // The phone line has no conversation leg to clear.
@@ -5420,7 +5424,6 @@ export class Ledger {
       )
         throw new Error("Attachment is missing, unauthorized, or already submitted");
       this.database.query("DELETE FROM attachments WHERE id = ?").run(id);
-      wordsDeleted(this.database);
       return this.mapAttachment(row);
     });
   }
@@ -10174,7 +10177,6 @@ export class Ledger {
         .run(JSON.stringify(["all", row.command_id]), generation - 1, row.command_id, now);
     }
 
-    wordsDeleted(this.database);
     purgeArchivedTranscripts(
       this.database,
       frozen.map((session) => session.session_id),

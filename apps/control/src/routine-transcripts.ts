@@ -3,7 +3,6 @@ import { readFileSync } from "node:fs";
 import { hostname } from "node:os";
 import type { BrainTranscriptRecord, BrainTranscripts } from "@overseer/brain-operator";
 import { ledgerHint } from "./ledger-hint.ts";
-import { wordsDeleted } from "./ledger-log.ts";
 
 /**
  * Brain transcripts of scheduled routine runs (ADR 0001, ADR 0004). They belong to their run, not
@@ -148,15 +147,13 @@ export class RoutineTranscriptStore {
   prune(now: number): number {
     const oldest = this.#oldestSettled();
     if (oldest === null || oldest >= now - ROUTINE_TRANSCRIPT_RETENTION_MS) return 0;
-    const { changes } = this.#database
+    return this.#database
       .query(
         `DELETE FROM routine_transcript_entries WHERE run_id IN (
            SELECT run_id FROM routine_executions
             WHERE state IN ('completed', 'failed') AND settled_at < ?)`,
       )
-      .run(now - ROUTINE_TRANSCRIPT_RETENTION_MS);
-    if (changes > 0) wordsDeleted(this.#database);
-    return changes;
+      .run(now - ROUTINE_TRANSCRIPT_RETENTION_MS).changes;
   }
 
   #commit(runId: string, record: BrainTranscriptRecord): void {

@@ -5,86 +5,60 @@ import { pathToFileURL } from "node:url";
 /**
  * The ledger's write-ahead log, the `-wal` file beside it. A commit is added to that file and synced
  * once, where a rollback journal had to be written, synced and removed for each. SQLite moves the
- * pages to the ledger from time to time, and leaves the file as it is, so what was deleted could
- * still be read there. It is emptied once words were deleted.
+ * pages to the ledger from time to time and leaves the file as it is, so words that were deleted or
+ * replaced could still be read there. That is why it is emptied soon after every write, whatever
+ * the write was. This takes about as long as one or two commits.
  */
+const EMPTIED_EVERY_MS = 5_000;
 
-/** How long a daemon waits for others that are in the ledger. */
-const PATIENCE_MS = 5_000;
-/** How long until a log is tried again that someone was still reading. */
-const AGAIN_MS = 1_000;
+/**
+ * Gives an open ledger its log. The function it returns belongs before the ledger is closed: SQLite
+ * empties the log for the last connection only if no statement is left on it, and Bun leaves some.
+ */
+export function useLog(database: Database, path: string): () => void {
+  try {
+    database.run("PRAGMA journal_mode = WAL");
+  } catch (error) {
+    // Someone is in the ledger. It keeps its rollback journal and works. The next start tries again.
+    if (!isInUse(error)) throw error;
+  }
 
-/** The open ledgers, and whether their log is to be emptied. */
-const logs = new WeakMap<Database, { isDue: boolean }>();
+  let hasFailed = false;
+  const empty = () => {
+    if (!statSync(`${path}-wal`, { throwIfNoEntry: false })?.size) return;
+    try {
+      emptyLog(database);
+      hasFailed = false;
+    } catch (error) {
+      // Every round may fail the same way, and is told once.
+      if (!hasFailed) console.error("The ledger's log could not be emptied:", error);
+      hasFailed = true;
+    }
+  };
+  // One that has something already was left by a daemon that was killed.
+  empty();
+  const timer = setInterval(empty, EMPTIED_EVERY_MS);
+  timer.unref();
+  return () => {
+    clearInterval(timer);
+    empty();
+  };
+}
 
 const isInUse = (error: unknown) =>
   /^SQLITE_(?:BUSY|LOCKED)/u.test(String((error as { code?: unknown }).code));
 
-/** Belongs before the first change to an open ledger. */
-export function useLog(database: Database, path: string, { patienceMs = PATIENCE_MS } = {}): void {
-  // The switch waits for whoever is in the ledger, so this comes first.
-  database.run(`PRAGMA busy_timeout = ${patienceMs}`);
-  // One that is there already was left by a daemon that was killed, or is in use by another process.
-  const hadLog = !!statSync(`${path}-wal`, { throwIfNoEntry: false })?.size;
-  try {
-    database.run("PRAGMA journal_mode = WAL");
-  } catch (error) {
-    // The next start tries again. Until then the ledger keeps its rollback journal and works.
-    if (!isInUse(error)) throw error;
-  }
-  // Every commit is on the disk before it counts. With the log this is the same as FULL. A process
-  // from before the log can still take the ledger back to a rollback journal, which needs EXTRA.
-  database.run("PRAGMA synchronous = EXTRA");
-  logs.set(database, { isDue: false });
-  if (hadLog) wordsDeleted(database);
-}
-
-/** Moves everything to the ledger and empties the log. False while someone is reading. */
-function emptyLog(database: Database): boolean {
-  if (database.inTransaction) return false;
+/** Moves everything to the ledger and empties the log, or leaves it while someone is reading. */
+function emptyLog(database: Database): void {
+  const { timeout } = database.query<{ timeout: number }, []>("PRAGMA busy_timeout").get()!;
   // The daemon stands still meanwhile, so it waits for nobody.
   database.run("PRAGMA busy_timeout = 0");
   try {
-    return (
-      database.query<{ busy: number }, []>("PRAGMA wal_checkpoint(TRUNCATE)").get()?.busy === 0
-    );
+    database.query("PRAGMA wal_checkpoint(TRUNCATE)").get();
   } catch (error) {
-    if (isInUse(error)) return false;
-    throw error;
+    if (!isInUse(error)) throw error;
   } finally {
-    database.run(`PRAGMA busy_timeout = ${PATIENCE_MS}`);
-  }
-}
-
-/**
- * Called where words are deleted, also inside the transaction that deletes them. The log is emptied
- * right after it, once for all that was deleted together.
- */
-export function wordsDeleted(database: Database): void {
-  const log = logs.get(database);
-  if (!log || log.isDue) return;
-  log.isDue = true;
-  const empty = () => {
-    // Closed in the meantime, which empties it too.
-    if (logs.get(database) !== log) return;
-    try {
-      if (!emptyLog(database)) return void setTimeout(empty, AGAIN_MS).unref();
-    } catch (error) {
-      // The words are deleted from the ledger. The next deletion or the end of the daemon tries again.
-      console.error("The ledger's log could not be emptied:", error);
-    }
-    log.isDue = false;
-  };
-  queueMicrotask(empty);
-}
-
-/** SQLite does this for the last connection only if no statement is left on it, and Bun leaves some. */
-export function closeLog(database: Database): void {
-  if (!logs.delete(database)) return;
-  try {
-    emptyLog(database);
-  } catch (error) {
-    console.error("The ledger's log could not be emptied:", error);
+    database.run(`PRAGMA busy_timeout = ${timeout}`);
   }
 }
 
@@ -110,6 +84,6 @@ export function openToRead(path: string): Database {
     url.href,
     constants.SQLITE_OPEN_READONLY | constants.SQLITE_OPEN_URI,
   );
-  database.run(`PRAGMA busy_timeout = ${PATIENCE_MS}`);
+  database.run("PRAGMA busy_timeout = 5000");
   return database;
 }

@@ -15,7 +15,6 @@ import type { HindsightProfile } from "./hindsight-profile.ts";
 import type { HindsightReceipts } from "./hindsight-receipts.ts";
 import type { OutdatedRules } from "./hindsight-rules.ts";
 import { WHOLE_MEMORY_CHARS, type Claim } from "./hindsight-recall.ts";
-import { wordsDeleted } from "./ledger-log.ts";
 
 type Role = "companion" | "capture";
 export type CollectiveFetch = (
@@ -349,10 +348,8 @@ export class CollectiveMemory {
       revision++;
       const alreadyEmpty = entries && serialized === undefined;
       entries = [];
-      if (!alreadyEmpty) {
+      if (!alreadyEmpty)
         database.query("DELETE FROM hindsight_owner_card WHERE scope = ?").run(scope);
-        wordsDeleted(database);
-      }
       serialized = undefined;
     };
     this.#revokeCard = clear;
