@@ -218,7 +218,7 @@ A request that is using the source at that moment stops and is not sent again. T
 
 ## What does not change
 
-- Calls with other people keep the `external_phone` fence. They receive a short task brief and return an outcome. Such a call starts with nothing of the owner's conversation, jobs or memory, also in a session the owner called from before. During it she can look up what the typed chat reads, whoever placed the call, and only read it (decided on 29 December 2026). She reads everything there, codes in a message too. Which of it she says is her judgement: on a call that came in no code, PIN, password or key, on one she placed the code that this errand needs. Password managers stay closed on both, and so do the owner's screen and cameras. The owner's passphrase counts for one call.
+- Calls with other people keep the `external_phone` fence. They receive a short task brief and return an outcome. Such a call starts with nothing of the owner's conversation, jobs or memory, also in a session the owner called from before. During it she can look up what the typed chat reads, whoever placed the call, and only read it (decided on 29 December 2026). She reads everything there, codes in a message too. Which of it she says is her judgement: on a call that came in no code, PIN, password or key, on one she placed the code that this errand needs. Password managers stay closed on both, and so does the owner's computer: its screen, mouse and keyboard. The owner's passphrase counts for one call.
 - Public personas learn nothing private.
 - One approval card covers one exact effect, on whichever device it was answered. A confirmed grant belongs to one goal.
 - A task reaches the operator at most once.
