@@ -11404,9 +11404,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   ) {
                     const phoneLine = ledger.phoneLineSettings();
                     const isInbound = effectiveInitDirection !== "outbound";
-                    // Renata rings Italian places, so she is the one they call back.
+                    // Renata rings Italian places, so she is the one they call back. The owner's own
+                    // Italian number still gets the persona from the settings.
                     const isItalianCaller =
                       isInbound &&
+                      sessionAuthState(sessionId) === "external_public" &&
                       inferLanguageFromPhoneNumber(callerNumber ?? existingMeta?.callerNumber) ===
                         "it-IT";
                     const configuredPersonaId = isItalianCaller

@@ -311,6 +311,27 @@ test("an app call does not go on with a phone call that lost its connection", as
   expect(remember()).toContain("My sister lands on Friday.");
 });
 
+test("Renata answers a stranger with an Italian number, never the owner with one", async () => {
+  const [ownNumber, stranger] = ["+393330000000", "+393330000001"];
+  for (const [callerNumber, authState] of [
+    [ownNumber, "owner_locked"],
+    [stranger, "external_public"],
+  ] as const) {
+    await using talk = await owner();
+    const { timers, runtime, sessionId, start } = talk;
+    await timers.through(
+      putPhoneLineSettings(runtime, {
+        ownerPhoneNumbers: [ownNumber],
+        ownerNumberTestBypass: false,
+        ownerPassphrase: PASSPHRASE,
+      }),
+    );
+    const call = await start({ ...phone, callerNumber });
+    expect(runtime.sessionAuthState(sessionId)).toBe(authState);
+    expect(call.opening().instructions.includes("Renata")).toBe(callerNumber === stranger);
+  }
+});
+
 /**
  * The owner calls the phone line after an app call, gives the passphrase and has a job under way.
  * `named` is what their device calls that phone call.

@@ -1391,6 +1391,22 @@ describe("missing-info escalation before and during calls", () => {
     expect(callbacks[0]!.brief.renderedPrompt).not.toContain("Is vegetarian kebab acceptable?");
   });
 
+  test("the owner is rung in the language of the settings, also on an Italian number", async () => {
+    const orchestrator = createOrchestrator({
+      getPhoneLineSettings: () => makeSettings({ ownerPhoneNumbers: ["+393330000000"] }),
+      phoneLineControl: new FakePhoneLineControl(),
+      researchSources: {},
+      deliverOwnerChat: async () => makeChatDelivery({ delivered: false, liveClients: 0 }),
+    });
+    activateErrandForEscalation(orchestrator, "phone-active");
+    await orchestrator.handleOwnerEscalation(
+      makeEscalation({ sessionId: "phone-active", summary: "They offer 20:30.", urgency: "high" }),
+    );
+    expect(
+      orchestrator.pendingCalls().find((pending) => pending.kind === "owner_callback"),
+    ).toMatchObject({ personaId: "marta-public", targetLanguage: "es-ES" });
+  });
+
   test("mid-call escalation queues owner callback while Redmi is busy and dials it automatically after the call ends", async () => {
     const control = new FakePhoneLineControl();
     const orchestrator = createOrchestrator({

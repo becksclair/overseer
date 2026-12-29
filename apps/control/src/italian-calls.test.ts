@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { applyPublicPersonaSurname, loadBundledPersonas } from "@overseer/personas";
 import { settingsCapabilitiesSchema } from "@overseer/protocol";
+import { ITALIAN_CALLBACK_HINT } from "./italian-calls.ts";
 import {
   extractVenuePhoneNumber,
   inferLanguageFromPhoneNumber,
@@ -121,6 +122,20 @@ test("she is told about her call in Italian, without Marta's or Kate's rules", (
   expect(applyPublicPersonaSurname("Sei Renata Valli.", "renata-public", "Conti")).toBe(
     "Sei Renata Conti.",
   );
+});
+
+test("she leaves an Italian call back as a follow-up, and is told nothing against it", () => {
+  const { instructions } = buildExternalPublicPhoneInstructions({
+    persona: personas.get("renata-public"),
+    phoneLine: { martaSurname: "Serrano", kateSurname: "Vance" },
+    callDirection: "inbound",
+    inboundCallbackHint: ITALIAN_CALLBACK_HINT,
+    skyphoneSkills: [],
+    allowOwnerEscalation: false,
+    now: new Date("2026-12-29T09:00:00Z"),
+  });
+  expect(instructions).toContain(ITALIAN_CALLBACK_HINT);
+  expect(instructions).not.toContain("do not create another note");
 });
 
 describe("what an Italian venue said", () => {

@@ -7609,9 +7609,11 @@ export class OutboundErrandOrchestrator {
       };
     }
     const settings = this.#options.getPhoneLineSettings();
+    // The owner is not spoken to in Italian, even on an Italian number.
+    const isItalian = inferLanguageFromPhoneNumber(callback.ownerNumber) === "it-IT";
     const target = resolveOutboundTargetPersona({
       targetLanguage: "auto",
-      phoneNumber: callback.ownerNumber,
+      phoneNumber: isItalian ? undefined : callback.ownerNumber,
       phoneLineSettings: settings,
     });
     const errandId = `callback_${randomUUID()}`;
