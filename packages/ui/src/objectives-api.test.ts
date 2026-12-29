@@ -74,3 +74,13 @@ test("a new summary field or an unreadable neighbour cannot hide known work", as
   }));
   expect(await feed.connect()).toEqual([lamp, objectiveList[0]!]);
 });
+
+test("the detail joins the full agreement to a limit that older readers can still display", async () => {
+  const limit = lampDetail.objective.limits[0]!;
+  const grant = { what: "Call the shop", actions: ["call" as const], contacts: [{ role: "shop" }] };
+  const feed = createObjectivesFeed(async () => ({
+    ...lampDetail,
+    agreements: [{ ...limit, grant }],
+  }));
+  expect((await feed.api.read("lamp")).objective.limits[0]?.grant).toEqual(grant);
+});

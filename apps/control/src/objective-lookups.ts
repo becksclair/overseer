@@ -1,4 +1,8 @@
 import type { OperatorToolBinding } from "@overseer/operator-contract";
+import { OBJECTIVE_MESSAGE_TOOLS, type ObjectiveMessages } from "./objective-messages.ts";
+import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
+import type { ObjectiveGrants } from "./objective-grants.ts";
+import { goalCalendar, removeAppointment } from "./objective-calendar.ts";
 import type { Browse } from "./objective-browse.ts";
 import { objectiveBrowser, OBJECTIVE_BROWSER_TOOLS } from "./objective-browser.ts";
 import type { ObjectivePurchases } from "./objective-purchase-store.ts";
@@ -47,6 +51,9 @@ function places(search: PlaceSearch): OperatorToolBinding {
 const reserved = new Set<string>([
   ...PUBLIC_WEB_TOOL_NAMES,
   ...OBJECTIVE_BROWSER_TOOLS,
+  ...OBJECTIVE_MESSAGE_TOOLS,
+  paCalendarCreateEventToolName,
+  removeAppointment,
   "find_nearby_place",
   "open_evidence",
   "open_kept_out",
@@ -60,6 +67,10 @@ export function objectiveLookups(options: {
   search?: PlaceSearch;
   browse?: Browse | undefined;
   purchases?: ObjectivePurchases | undefined;
+  messages?: ObjectiveMessages | undefined;
+  grants?: ObjectiveGrants;
+  timeZone?: () => string | undefined;
+  calendar?: (id: string, current: () => boolean) => OperatorToolBinding | undefined;
   reads?: (id: string, signal: AbortSignal) => OperatorToolBinding;
 }) {
   return (
@@ -87,6 +98,13 @@ export function objectiveLookups(options: {
       offers.push(
         objectiveBrowser(options.browse, options.purchases, objective, undefined, onSeen),
       );
+    if ("limits" in objective && options.messages) offers.push(options.messages.offer(objective));
+    if ("limits" in objective && objective.limits.some((limit) => limit.grant)) {
+      const current = () => !signal.aborted && !!options.grants?.permission(objective);
+      const calendar = current() && options.calendar?.(id, current);
+      if (calendar && options.grants)
+        offers.push(goalCalendar(id, calendar, current, options.timeZone?.(), options.grants));
+    }
     if (options.reads) {
       const binding = options.reads(id, signal);
       offers.push({

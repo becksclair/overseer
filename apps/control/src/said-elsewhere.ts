@@ -1,6 +1,13 @@
 import type { Database } from "bun:sqlite";
 import type { LateBackground, OperatorLane } from "@overseer/operator-contract";
-import { areNamed, asCarried, joinSources, voiceTurnLeg, type Sources } from "@overseer/protocol";
+import {
+  areNamed,
+  asCarried,
+  joinSources,
+  voiceTurnLeg,
+  type Sources,
+  type TurnRef,
+} from "@overseer/protocol";
 import type { KeptPromise, RuleChangeLine } from "@overseer/provider-openai";
 import { z } from "zod";
 import { endedSentence } from "./call-episodes.ts";
@@ -1781,27 +1788,11 @@ export type RequestWords = {
   passedOn?: readonly RuleWord[];
 };
 
-/**
- * The conversation that a session is part of, oldest first, for a judge of what the owner wants. Of
- * more than `SAID_BYTES` it is the newest that fit. A Reset, and what is kept out of memory, hide here
- * what they hide from every model, but it is told where the owner said something that is not shown.
- * What the owner did to their standing rules in Settings is in its place too, as it can outdate what
- * they said before.
- *
- * `shows` tells whether the owner's words for a request of the reader are among the lines, all of them.
- */
-export function readConversation(
+function recentDialogue(
   database: Database,
-  readerId: string,
-  byHand: readonly ChangeByHand[] = [],
-): {
-  lines: RuleChangeLine[];
-  sources: () => Sources;
-  shows: (taskId: string, said?: RequestWords) => boolean;
-} {
-  const nothing = { lines: [], sources: () => [], shows: () => false };
-  const conversationId = conversationOf(database, readerId);
-  if (conversationId === undefined) return nothing;
+  conversationId: string,
+  end?: { sessionId: string; at: string; sequence: number },
+) {
   let newest: {
     sessionId: string;
     event: SharedTurn["event"];
@@ -1815,7 +1806,22 @@ export function readConversation(
   const reader = new Newest(database, SAID_BYTES);
   for (const leg of readLegs(database, conversationId)) {
     if (isFull && leg.lastAt < newest[0]!.at) break;
-    const turns = reader.read(leg, [0, leg.last], {});
+    let through = leg.last;
+    if (end) {
+      through =
+        leg.sessionId === end.sessionId
+          ? end.sequence
+          : (database
+              .query<{ last: number | null }, [string, string]>(
+                "SELECT max(sequence) AS last FROM session_events WHERE session_id=? AND created_at < ?",
+              )
+              .get(leg.sessionId, end.at)?.last ?? 0);
+    }
+    const turns = reader
+      .read(leg, [0, through], {})
+      .filter(
+        ({ message }) => !end || leg.sessionId === end.sessionId || message.createdAt < end.at,
+      );
     for (const { event } of turns) shown.add(`${leg.sessionId}:${event.sequence}`);
     const all = [
       ...newest,
@@ -1835,13 +1841,134 @@ export function readConversation(
     // A last message that is too long alone still counts.
     newest = all.slice(Math.min(first, all.length - 1));
   }
+  return { newest, shown };
+}
+
+/** Resolve request identities, never the wording of potentially identical messages. */
+function ownerPosition(database: Database, turn: TurnRef) {
+  return database
+    .query<{ sequence: number; at: string }, [string, string]>(`
+      SELECT e.sequence, e.created_at AS at FROM session_events e
+      WHERE e.session_id = ?1 AND ((e.event_type = 'TaskAccepted' AND ${EVENT_TASK("e")} = ?2)
+        OR (e.event_type = 'UserTurnFinal' AND e.event_id = ?2))
+    `)
+    .get(turn.sessionId, turn.id);
+}
+
+/** Requests queued during a typed turn, including those from another device. */
+export function ownerTurnsAfter(database: Database, turn: TurnRef) {
+  const conversationId = conversationOf(database, turn.sessionId);
+  const position = ownerPosition(database, turn);
+  if (!conversationId || !position) return [];
+  const later = database
+    .query<{ sessionId: string; sequence: number }, [string, string, number, string]>(`
+    SELECT e.session_id AS sessionId,e.sequence
+    FROM session_events e JOIN conversation_legs leg ON leg.session_id=e.session_id
+    WHERE leg.conversation_id=?1 AND leg.kind <> 'objective'
+      AND e.event_type IN ('TaskAccepted','UserTurnFinal')
+      AND ((e.session_id=?2 AND e.sequence>?3) OR (e.session_id<>?2 AND e.created_at>?4))
+      AND ${isShared(database)}
+    ORDER BY e.created_at,e.session_id,e.sequence
+  `)
+    .all(conversationId, turn.sessionId, position.sequence, position.at);
+  return [...new Set(later.map((row) => row.sessionId))]
+    .flatMap((sessionId) =>
+      readSharedTurns(database, sessionId, {
+        sequences: later.flatMap((row) => (row.sessionId === sessionId ? [row.sequence] : [])),
+      }).turns.flatMap(({ message, event }) =>
+        message.role === "user"
+          ? [
+              {
+                eventId: event.eventId,
+                sessionId,
+                sequence: event.sequence,
+                at: message.createdAt,
+                text: withoutCredentials(message.text),
+              },
+            ]
+          : [],
+      ),
+    )
+    .toSorted(byTime);
+}
+
+/** The same readable window as in chat, ending at the owner's approval even on later wakes. */
+export function dialogueThrough(database: Database, turn: TurnRef) {
+  const conversationId = conversationOf(database, turn.sessionId);
+  if (!conversationId) return;
+  const end = ownerPosition(database, turn);
+  if (!end) return;
+  const { newest } = recentDialogue(database, conversationId, {
+    sessionId: turn.sessionId,
+    ...end,
+  });
+  if (
+    !newest.some(
+      (row) =>
+        row.sessionId === turn.sessionId &&
+        row.event.sequence === end.sequence &&
+        row.role === "user",
+    )
+  )
+    return;
+  return newest.flatMap(({ role, text, hidden, at, sessionId, event }) => {
+    if (hidden) return [];
+    const id =
+      event.type === "UserTurnFinal" || voiceTurnLeg(event.eventId) !== undefined
+        ? event.eventId
+        : (event.taskId ?? event.eventId);
+    const sources =
+      role === "assistant" ? lentSources(eventSources(database, sessionId, [event])) : [];
+    const outside = areNamed(sources) ? sources.map((label) => label.kind) : ["outside"];
+    return [
+      {
+        turn: { sessionId, id },
+        sources,
+        line: { role, text, at, ...(outside.length && { sources: outside }) },
+      },
+    ];
+  });
+}
+
+/**
+ * The conversation that a session is part of, oldest first, for a judge of what the owner wants. Of
+ * more than `SAID_BYTES` it is the newest that fit. A Reset, and what is kept out of memory, hide here
+ * what they hide from every model, but it is told where the owner said something that is not shown.
+ * What the owner did to their standing rules in Settings is in its place too, as it can outdate what
+ * they said before.
+ *
+ * `shows` tells whether the owner's words for a request of the reader are among the lines, all of them.
+ */
+export function readConversation(
+  database: Database,
+  readerId: string,
+  byHand: readonly ChangeByHand[] = [],
+  request: readonly TurnRef[] = [],
+): {
+  lines: (RuleChangeLine & { inRequest?: true })[];
+  sources: () => Sources;
+  shows: (taskId: string, said?: RequestWords) => boolean;
+} {
+  const nothing = { lines: [], sources: () => [], shows: () => false };
+  const conversationId = conversationOf(database, readerId);
+  if (conversationId === undefined) return nothing;
+  const { newest, shown } = recentDialogue(database, conversationId);
   const since = newest[0]?.at;
   if (since === undefined) return nothing;
   const notShown = ownersWordsSince(database, conversationId, since).filter(
     ({ sessionId, sequence }) => !shown.has(`${sessionId}:${sequence}`),
   );
   const lines: { at: string; line: RuleChangeLine }[] = [
-    ...newest.map(({ at, role, text }) => ({ at, line: { role, text } })),
+    ...newest.map(({ at, role, text, event, sessionId }) => {
+      const inRequest =
+        role === "user" &&
+        request.some(
+          (turn) =>
+            turn.sessionId === sessionId &&
+            turn.id === (event.type === "TaskAccepted" ? event.taskId : event.eventId),
+        );
+      return { at, line: { role, text, ...(inRequest && { inRequest: true as const }) } };
+    }),
     ...notShown.map(({ at }) => ({ at, line: { role: "not_shown" as const } })),
     ...byHand
       .filter(({ at }) => at >= since)

@@ -451,6 +451,12 @@ export type OperatorToolBinding = {
       readonly ownerAdded?: () => boolean;
       /** Stable host-generated Google Calendar event ID for replayable phone errands. */
       readonly calendarEventId?: string;
+      /** Host-owned goal entry. Its private marker must match before changing an existing event. */
+      readonly calendarEntry?: {
+        marker: (id: string) => string;
+        action: "save" | "remove";
+        replaceCancelled: (id: string) => string;
+      };
       /** Host-side evidence check repeated at the calendar HTTP boundary. */
       readonly calendarStillAuthorized?: () => boolean;
       /**

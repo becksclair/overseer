@@ -2323,6 +2323,28 @@ describe("if only what is saved cannot be judged", () => {
   });
 });
 
+test("the same judge sees the actual confirmation, goal and recipients", async () => {
+  const mock = answering([{ choice: "confirmed", confidence: 1 }]);
+  const question = {
+    dialogue: [{ role: "assistant" as const, text: "Shall I contact Ana and arrange dinner?" }],
+    turn: "Yes. Up to €60 for both.",
+    grant: {
+      what: "Arrange dinner",
+      actions: ["message" as const],
+      contacts: [{ name: "Ana", destination: { kind: "whatsapp" as const, chatId: "ana-1" } }],
+      spend: { max: 60, currency: "EUR" },
+    },
+    goal: "Dinner near Ana this week",
+    at: "2099-01-01T10:00:00Z",
+    timeZone: "UTC",
+  };
+  expect(await createPurchaseJudge({ apiKey: "dummy-key", fetch: mock.fetcher })(question)).toBe(
+    true,
+  );
+  for (const word of [question.goal, question.turn, "ana-1", question.dialogue[0]!.text])
+    expect(JSON.stringify(mock.bodies)).toContain(word);
+});
+
 test("purchase permission is judged against the owner's turn and terms, and stays unresolved without an answer", async () => {
   const question = {
     dialogue: [
@@ -2358,4 +2380,39 @@ test("purchase permission is judged against the owner's turn and terms, and stay
   expect(
     await createPurchaseJudge({ apiKey: "dummy-key", fetch: answering([], 503).fetcher })(question),
   ).toBeUndefined();
+});
+
+test("a call request stays in the dialogue before a later withdrawal", async () => {
+  const mock = answering([{ choice: "unclear", confidence: 1 }]);
+  const condition = "Solo si la tienen para recoger mañana";
+  const text = "Sí, pídela.";
+  const price = "Hasta 40 €.";
+  const stop = "Espera, no compres nada.";
+  expect(
+    await createPurchaseJudge({ apiKey: "fixture", fetch: mock.fetcher })({
+      dialogue: [
+        { role: "user", text, inRequest: true },
+        { role: "user", text: price, inRequest: true },
+        { role: "user", text: stop },
+      ],
+      turn: text + "\n" + price,
+      at: "2026-03-28T22:00:00Z",
+      timeZone: "Europe/Madrid",
+      terms: {
+        what: "Blue lamp",
+        condition,
+        quantity: 1,
+        maxTotal: 40,
+        currency: "EUR",
+        sellers: ["Vale"],
+        expires: "2026-03-30T00:00:00Z",
+      },
+    }),
+  ).toBe(false);
+  const input = JSON.stringify(mock.bodies);
+  expect(input).toContain(condition);
+  expect(input).toContain("inRequest");
+  expect(input.indexOf(text)).toBeGreaterThan(0);
+  expect(input.indexOf(price)).toBeGreaterThan(input.indexOf(text));
+  expect(input.indexOf(stop)).toBeGreaterThan(input.lastIndexOf(price));
 });

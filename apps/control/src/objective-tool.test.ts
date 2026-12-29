@@ -14,7 +14,7 @@ import {
 } from "./brain-driver-daemon.ts";
 import { openAiCall } from "./runtime-fixture.ts";
 import { readConversation } from "./said-elsewhere.ts";
-import { beginDeletion, reset } from "./main-conversation-fixture.ts";
+import { beginDeletion, reset, excludeTask } from "./main-conversation-fixture.ts";
 import { task } from "./brain-driver-fixture.ts";
 import {
   FakePhoneRealtime,
@@ -48,6 +48,7 @@ async function owner(
   judgePurchase?: PurchaseJudge,
   beforeThread?: (sessionId: string) => Promise<void>,
   beforeTool?: () => Promise<void>,
+  ownerRunner?: ObjectiveRunner,
 ) {
   const { fixture, openLedger, start } = await daemonParts(() => ({ kind: "admin" }));
   const ledger = openLedger("brain");
@@ -64,7 +65,7 @@ async function owner(
       manager.create = async (...args) => {
         await beforeThread?.(args[0]);
         const operator = await create(...args);
-        if (beforeTool && args[0] === "inbound") {
+        if (beforeTool && args[0] === (ownerRunner ? "owner" : "inbound")) {
           const dispatch = operator.dispatch.bind(operator);
           operator.dispatch = (action, context) => {
             if (context?.tools) {
@@ -82,7 +83,7 @@ async function owner(
     },
     {
       ownerWeb,
-      objectiveRunner: enabled ? idle : undefined,
+      objectiveRunner: enabled ? (ownerRunner ?? idle) : undefined,
       judgePurchase,
       openAiRealtime: calls,
     },
@@ -122,6 +123,78 @@ async function owner(
   };
   return { ledger, ask, sessionId, calls, chat, runtime, fixture };
 }
+
+test.each([true, false])(
+  "losing incidental context through an earlier goal preserves the second agreement (first ended: %s)",
+  async (endFirst) => {
+    const { ledger, ask, sessionId } = await owner(
+      true,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        offers: () => [],
+        run: async () => ({ outcome: "completed", saw: "Asked Ana about the wind.", sources: [] }),
+      },
+    );
+    const store = ledger.objectives;
+    await ask("How windy is it at the coast?");
+    const wind = outcomes(ledger, sessionId).at(-1)!.taskId!;
+    const later = "2099-01-01T10:00:00.000Z";
+    async function arrange(work: string, name: string, next: object) {
+      await ask(work, {
+        action: "start",
+        title: work,
+        goal: work,
+        next: { kind: "waiting", for: "owner", text: "Shall I?" },
+      });
+      const goal = store.list().find((o) => o.title === work)!;
+      await ask(`Yes, message ${name} and book it.`, {
+        action: "allow_grant",
+        id: goal.id,
+        expectedRevision: store.read(goal.id)!.revision,
+        grant: {
+          what: work,
+          actions: ["message", "book"],
+          contacts: [{ name, destination: { kind: "whatsapp", chatId: name } }],
+        },
+        next,
+      });
+      expect(store.grants.current(goal.id)).toBeDefined();
+      return goal.id;
+    }
+    const dinner = await arrange("Dinner with Ana", "Ana", { kind: "wake" });
+    await until(() => !!store.read(dinner)?.lastCheck);
+    const car = await arrange("Car service at Lind", "Lind", {
+      kind: "waiting",
+      for: "person",
+      text: "Lind to answer",
+      at: later,
+    });
+    expect(store.read(car)?.plan.from).toContainEqual({ sessionId: dinner, id: "*" });
+    if (endFirst)
+      expect(
+        store.end(
+          dinner,
+          {
+            expectedRevision: store.read(dinner)!.revision,
+            state: "done",
+            result: { text: "Settled" },
+          },
+          { by: "user" },
+        ).ok,
+      ).toBe(true);
+    excludeTask(ledger, sessionId, wind);
+    expect(store.read(dinner)?.lastCheck?.isRemoved).toBe(true);
+    expect(store.grants.current(car)).toBeDefined();
+    expect(store.read(car)).toMatchObject({
+      nextWakeAt: later,
+      waitingFor: { kind: "person", text: PART_NOT_SHOWN },
+    });
+    expect(store.read(car)?.isUnconfirmed).toBeUndefined();
+  },
+);
 
 test("the owner sees one continuing errand through chat, a call and a change of plans", async () => {
   const { ledger, ask, sessionId, calls, chat, runtime } = await owner();
@@ -422,14 +495,82 @@ async function tickets({ ask, ledger }: Pick<Awaited<ReturnType<typeof owner>>, 
   return { concert, id, read, permission };
 }
 
-test("an owner confirms in chat, refuses a change, then changes the ceiling on a call", async () => {
+test("a stop already queued in chat reaches Kate before a permission or a wake", async () => {
+  const held = Promise.withResolvers<void>();
+  const reached = Promise.withResolvers<void>();
+  let hold = false;
+  const runs: string[] = [];
+  const { ledger, ask, sessionId, chat, fixture } = await owner(
+    true,
+    undefined,
+    undefined,
+    undefined,
+    async () => {
+      if (hold) {
+        reached.resolve();
+        await held.promise;
+      }
+    },
+    {
+      offers: () => [],
+      run: async ({ objective }) => {
+        runs.push(objective.id);
+        return { outcome: "completed", saw: "Checked", sources: [] };
+      },
+    },
+  );
+  await ask("Dinner with Ana on Friday?", {
+    action: "start",
+    title: "Dinner",
+    goal: "Dinner with Ana",
+    next: { kind: "waiting", for: "owner", text: "Shall I?" },
+  });
+  const { id } = ledger.objectives.list()[0]!;
+  const n = outcomes(ledger, sessionId).length;
+  const yes = "Yes, message Ana and book it.";
+  const stop = "Stop, don't book anything, I changed my mind.";
+  fixture.callToolFor(yes, "objectives", {
+    request: {
+      action: "allow_grant",
+      id,
+      expectedRevision: ledger.objectives.read(id)!.revision,
+      grant: {
+        what: "Dinner with Ana",
+        contacts: [{ name: "Ana", destination: { kind: "whatsapp", chatId: "ana" } }],
+        actions: ["message", "book"],
+      },
+      next: { kind: "wake" },
+    },
+  });
+  hold = true;
+  chat.send(task(sessionId, chat.epoch, "turn-yes", yes));
+  try {
+    await reached.promise;
+    chat.send(task(sessionId, chat.epoch, "turn-stop", stop));
+    await until(() =>
+      readConversation(ledger.database, sessionId).lines.some(
+        (line) => line.role === "user" && line.text === stop,
+      ),
+    );
+  } finally {
+    hold = false;
+    held.resolve();
+  }
+  await until(() => outcomes(ledger, sessionId).length >= n + 2);
+  expect(fixture.requests.flatMap((r) => r.toolOutputs).join(" ")).toContain(stop);
+  expect(ledger.objectives.grants.current(id)).toBeUndefined();
+  expect(ledger.objectives.read(id)?.nextWakeAt).toBeUndefined();
+  expect(runs).toEqual([]);
+});
+
+test("a typed purchase uses the recorded owner turn and in-app calls still check the dialogue", async () => {
   const turns: string[] = [];
   const { ledger, ask, sessionId, chat, runtime } = await owner(
     true,
     undefined,
     async ({ turn }) => {
       turns.push(turn);
-      return turns.length !== 2;
+      return turns.length !== 1;
     },
   );
   const { read, permission } = await tickets({ ask, ledger });
@@ -441,12 +582,18 @@ test("an owner confirms in chat, refuses a change, then changes the ceiling on a
   const result = await ask(instructions[0]!, permission(90));
   expect(result.at(-1)!.toolOutputs.at(-1)).toContain("unavailable");
   expect(read().limits.at(-1)?.purchase?.maxTotal).toBe(90);
-  await ask(instructions[1]!, permission(120));
-  expect(read().limits.at(-1)?.purchase?.maxTotal).toBe(90);
+  expect(turns).toEqual([]);
+  const confirmed = read().limits.at(-1)!.from[0]!;
+  expect(ledger.objectives.origin({ origin: confirmed })).toMatchObject({
+    isSpoken: false,
+    text: instructions[0],
+  });
   await openCall(runtime, sessionId, chat.epoch);
+  await ask(instructions[1]!, permission(120), true);
+  expect(read().limits.at(-1)?.purchase?.maxTotal).toBe(90);
   await ask(instructions[2]!, permission(100), true);
   expect(read().limits.at(-1)?.purchase?.maxTotal).toBe(100);
-  expect(turns).toEqual(instructions);
+  expect(turns).toEqual(instructions.slice(1));
 });
 
 test.each(["before payment", "with an uncertain payment"])(
@@ -829,8 +976,11 @@ test.each([
         next: startRequest.next,
       });
       expect(ledger.objectives.purchases.permission(read())?.terms.maxTotal).toBe(95);
-      expect(turns).toHaveLength(2);
-      expect(JSON.stringify(turns[1]!.dialogue)).not.toContain(spoken);
+      expect(turns).toHaveLength(1);
+      expect(ledger.objectives.origin({ origin: read().limits.at(-1)!.from[0]! })).toMatchObject({
+        text: "Actually go to 95 euros total for both. All other terms still apply.",
+        isSpoken: false,
+      });
       return;
     }
     if (action === "reset") {
