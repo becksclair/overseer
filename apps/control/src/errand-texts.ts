@@ -39,7 +39,7 @@ const EN = {
     notes: "Notes",
     saidYes: (offer: string) => `You said yes to: ${offer}`,
     /** Nobody on the call heard it, so it must not read like something said or agreed there. */
-    unsaid: "Not said on the call, from the assistant's work on it:",
+    unsaid: "Not said on the call. I looked this up or did it myself:",
     looked: "What it says of the calendar comes from looking at it after the call.",
     restInChat: "The rest is in the chat, in the report of this call.",
     /** Stands in place of a report that a cut could turn into its opposite. */
@@ -241,7 +241,7 @@ const ES: ErrandTexts = {
     open: "Pendiente",
     notes: "Notas",
     saidYes: (offer) => `Dijiste que sí a: ${offer}`,
-    unsaid: "No se dijo en la llamada, viene del trabajo que se hizo para ella:",
+    unsaid: "No se dijo en la llamada. Lo miré o lo hice yo:",
     looked: "Lo que dice del calendario viene de haberlo mirado después de la llamada.",
     restInChat: "El resto está en el chat, en el informe de esta llamada.",
     wholeInInbox:
