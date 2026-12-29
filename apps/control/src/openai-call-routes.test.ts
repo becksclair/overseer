@@ -825,7 +825,7 @@ test("a refusal of background checks fails closed and logs once until a check su
   for (const check of [
     () => screen({ dialogue: [{ role: "user", text: "Check the tide" }] }),
     () => open({ said: "Check the tide", reply: "Which beach?" }),
-    () => ear({ pcm: new Uint8Array(48), said: "Code 1234", locale: "en", allowed: () => true }),
+    () => ear({ pcm: new Uint8Array(48), said: "Code 1234", language: "en", allowed: () => true }),
   ]) {
     const result = await check().catch((error: unknown) => {
       options.onError(error);

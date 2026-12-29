@@ -1,4 +1,5 @@
 import type {
+  CallLanguage,
   EventEnvelope,
   PhoneErrandMandate,
   PhoneErrandAcceptedTerms,
@@ -9,7 +10,8 @@ import type {
   SpeakerAttributedFact,
   SpeakerAttributedFactField,
 } from "@overseer/protocol";
-import { writtenCodes } from "@overseer/provider-openai";
+import { readableSigns, writtenCodes } from "@overseer/provider-openai";
+import { italianAmounts, italianWait } from "./italian-speech.ts";
 import { parseLocalizedEurAmount } from "./phone-errand-policy.ts";
 import type { NowFollowupSection } from "./now-followup-tool.ts";
 
@@ -26,7 +28,7 @@ export type PhoneOutcomeExtractionContext = Readonly<{
   phoneNumber: string;
   goal: string;
   mandate?: PhoneErrandMandate;
-  language?: "es-ES" | "en";
+  language?: CallLanguage;
   /** null means the post-call review failed. Never infer success in that case. */
   review?: import("@overseer/provider-openai").ErrandReview | null;
   /** Previously accepted answers from this same errand, never from model tool arguments. */
@@ -284,10 +286,12 @@ const PRICE_NUM_SRC =
   "(?:\\d{1,3}(?:\\.\\d{3})+(?:,\\d{1,2})?|\\d{1,3}(?:,\\d{3})+(?:\\.\\d{1,2})?|\\d{1,7}(?:[.,]\\d{1,2})?)";
 
 const PRICE_RE = new RegExp(
-  `(?:[€£$]\\s*${PRICE_NUM_SRC}(?![.,]?\\d)|(?<![\\d.,])${PRICE_NUM_SRC}(?![.,]?\\d)\\s*(?:€|£|\\$|euros?|eur\\b|pounds?|gbp\\b|dollars?|usd\\b))(?:\\s+(?:por (?:persona|comensal|cabeza)|per person))?`,
+  `(?:[€£$]\\s*${PRICE_NUM_SRC}(?![.,]?\\d)|(?<![\\d.,])${PRICE_NUM_SRC}(?![.,]?\\d)\\s*(?:€|£|\\$|euros?|eur\\b|pounds?|gbp\\b|dollars?|usd\\b))(?:\\s+(?:por (?:persona|comensal|cabeza)|per person|per kilo|per 100 g))?`,
   "giu",
 );
 
+/** A price by weight says nothing about the bill. */
+const weightPrice = / per (?:kilo|100 g)$/iu;
 const unitPrice = / (?:por (?:persona|comensal|cabeza)|per person)$/iu;
 const minimumDiners =
   /\bm[ií]nimo(?: de| son| es de| para)? (\d+|dos|tres|cuatro|cinco|seis)(?: (?:personas?|comensales|raciones)\b|(?=$|[,.:;?!]| (?:y|para|en|de marisco)\b))/iu;
@@ -308,6 +312,10 @@ function euroCents(price: string) {
   return Number.isSafeInteger(cents) ? cents : undefined;
 }
 
+/** Notes to the owner are in Spanish or English, so those about an Italian call are in English. */
+const inSpanish = ({ language }: Pick<PhoneOutcomeExtractionContext, "language">) =>
+  language === undefined || language === "es-ES";
+
 function groupPriceNotes(
   context: PhoneOutcomeExtractionContext,
   price: string,
@@ -323,7 +331,7 @@ function groupPriceNotes(
       ? /^[^\d.,;:!?]*\bdesde (\d+) raciones[.]?$/u.exec(normalized)?.[1]
       : undefined;
   const min = normalized ? Number(portions ?? minimumDiners.exec(normalized)?.[1]) : undefined;
-  const spanish = context.language !== "en";
+  const spanish = inSpanish(context);
   const clauses = [
     people && context.review?.priceBasis === "total"
       ? price + (spanish ? " en total para " : " total for ") + people
@@ -349,7 +357,11 @@ function groupPriceNotes(
   if (portions && spanish) clauses.push("mínimo " + portions + " raciones");
   else if (minimumText && minimum !== notice)
     clauses.push(minimumText.replace(/^mínimo (?:son|de|es de|para) /iu, "mínimo "));
-  else if (!minimum && context.mandate?.requested?.includes("minimum"))
+  else if (
+    !minimum &&
+    context.mandate?.requested?.includes("minimum") &&
+    context.language !== "it-IT"
+  )
     clauses.push(spanish ? "no pude confirmar el mínimo" : "minimum unconfirmed");
   if (notice) {
     const lead = notice.toLowerCase();
@@ -365,7 +377,7 @@ function groupPriceNotes(
             (lead.endsWith(" de antelación") && !lead.startsWith("con ") ? "con " : "") +
             lead,
     );
-  } else if (context.mandate?.requested?.includes("notice"))
+  } else if (context.mandate?.requested?.includes("notice") && context.language !== "it-IT")
     clauses.push(
       context.review?.noticeRequired
         ? spanish
@@ -624,7 +636,10 @@ type QuoteCandidate = { turn: number; value: string; segment: string; readbackTu
 export function quoteCandidates(
   turns: readonly Pick<TranscriptTurn, "speaker" | "text">[],
   mandate?: PhoneErrandMandate,
+  language?: CallLanguage,
 ) {
+  if (language === "it-IT")
+    turns = turns.map(({ speaker, text }) => ({ speaker, text: italianAmounts(text) }));
   const prices: QuoteCandidate[] = [];
   const readbacks =
     mandate?.action === "information" && mandate.requested?.includes("price")
@@ -717,7 +732,10 @@ export function conditionCandidates(
 
 const plainCode = (text = "") => text.toUpperCase().replaceAll(/[^A-Z0-9]/gu, "");
 
-type KnownCodes = Pick<PhoneOutcomeExtractionContext, "goal" | "orderOrDetails" | "previousTerms">;
+type KnownCodes = Pick<
+  PhoneOutcomeExtractionContext,
+  "goal" | "orderOrDetails" | "previousTerms" | "language"
+>;
 
 const ownersCodes = ({ goal, orderOrDetails }: KnownCodes) =>
   writtenCodes(`${goal}. ${orderOrDetails ?? ""}`);
@@ -738,7 +756,8 @@ function spokenCodes(
   let latest = earlier ? [earlier] : [];
   let dictated = "";
   let aside = true;
-  for (const { speaker, text } of turns) {
+  for (const { speaker, text: words } of turns) {
+    const text = readableSigns(words, known.language);
     const said = writtenCodes(text);
     if (speaker === "assistant") {
       const heard = writtenCodes(dictated, 1).at(-1);
@@ -844,7 +863,7 @@ export function extractSpeakerAttributedOutcome(
   ]);
   const selectedPrice = context.review?.price;
   const reviewed = context.review != null;
-  const candidates = reviewed ? quoteCandidates(turns, context.mandate) : [];
+  const candidates = reviewed ? quoteCandidates(turns, context.mandate, context.language) : [];
   const selectedOffer =
     selectedPrice &&
     candidates.find(
@@ -1017,7 +1036,7 @@ export function extractSpeakerAttributedOutcome(
         accepted &&
         review?.priceBasis === "each" &&
         !unitPrice.test(item.value)
-          ? item.value + (context.language === "en" ? " per person" : " por persona")
+          ? item.value + (inSpanish(context) ? " por persona" : " per person")
           : item.value;
       const prevNorm = lastAcceptedValueByField.get(item.field);
       const nextNorm = normalizeFactValue(value);
@@ -1109,10 +1128,19 @@ export function extractSpeakerAttributedOutcome(
     confirmationReference: reference ?? codes[0],
     partNumber: partNumberFact?.value,
   };
+  /**
+   * Only Spanish and English dates, times and conditions are found by their wording. When the review
+   * says that an Italian venue answered, one of those not being found does not make it missing.
+   */
+  const unreadLanguage =
+    context.language === "it-IT" && (verdict === "answered" || verdict === "agreed");
+  const unread = (key: AnswerKey) =>
+    unreadLanguage && (key === "date" || key === "etaOrTime" || key === "partNumber");
   const missing: string[] = requested
     .filter(
       (key) =>
         !answers[key] &&
+        !unread(key) &&
         (!context.previousTerms?.[key] || (referenceTakenBack && key === "confirmationReference")),
     )
     .map((key) =>
@@ -1122,8 +1150,8 @@ export function extractSpeakerAttributedOutcome(
           ? "confirmation code"
           : answerLabels[key],
     );
-  if (fields.includes("minimum") && !minimum) missing.push("minimum");
-  if (fields.includes("notice") && !notice) missing.push("advance notice");
+  if (fields.includes("minimum") && !minimum && !unreadLanguage) missing.push("minimum");
+  if (fields.includes("notice") && !notice && !unreadLanguage) missing.push("advance notice");
   // Rule 3: Rich classification.
   const classification: PhoneErrandOutcomeClassification =
     ((): PhoneErrandOutcomeClassification => {
@@ -1175,7 +1203,13 @@ export function extractSpeakerAttributedOutcome(
 
   const callbackTiming =
     classification === "pending_callback"
-      ? parseCallbackDeadline(latestCallbackText ?? "", observedAt, context.callbackDeadlineAt)
+      ? parseCallbackDeadline(
+          context.language === "it-IT"
+            ? italianWait(latestCallbackText ?? "")
+            : (latestCallbackText ?? ""),
+          observedAt,
+          context.callbackDeadlineAt,
+        )
       : {};
 
   // Rule 4: Concise natural readback summary built strictly from venue-accepted facts.
@@ -1185,7 +1219,7 @@ export function extractSpeakerAttributedOutcome(
   if (etaFact) summaryParts.push(etaFact.value);
   if (priceFact)
     summaryParts.push(
-      groupEnquiry || unitPrice.test(priceFact.value)
+      groupEnquiry || unitPrice.test(priceFact.value) || weightPrice.test(priceFact.value)
         ? priceFact.value
         : "total " + priceFact.value,
     );
@@ -1366,20 +1400,23 @@ export function extractSpeakerAttributedOutcome(
     priceFact
   ) {
     notesParts.push(groupPriceNotes(context, priceFact.value, perPerson, minimum, notice));
-    for (const i of review?.supportingTurns ?? []) {
+    // A condition that was not found by its wording is only in what the venue said.
+    const quoted = new Set(review?.supportingTurns);
+    if (unreadLanguage && evidence) quoted.add(evidence.turnIndex);
+    for (const i of quoted) {
       const statement = turns[i];
       if (statement?.speaker === "venue" && verdict === "answered")
         notesParts.push(
-          context.language === "en"
-            ? "Venue: “" + statement.text + "”"
-            : "El local dijo: «" + statement.text + "»",
+          inSpanish(context)
+            ? "El local dijo: «" + statement.text + "»"
+            : "Venue: “" + statement.text + "”",
         );
     }
     if (notesParts.length > 1 && verdict === "answered")
       notesParts.push(
-        context.language === "en"
-          ? "Information only. No new commitment."
-          : "Solo consulté, sin compromiso.",
+        inSpanish(context)
+          ? "Solo consulté, sin compromiso."
+          : "Information only. No new commitment.",
       );
   } else if (classification === "failed") {
     notesParts.push(

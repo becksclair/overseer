@@ -45,6 +45,7 @@ import {
   isPrivatePersona,
   isPublicPersona,
   personaContracts,
+  personaCallLanguage,
   personaLanguage,
   resolvePersonaVoice,
   resolvePersonaVoiceOutputGainDb,
@@ -102,6 +103,7 @@ import {
   type ActivePhoneCallRuntimeRecord,
 } from "./phone-line-live-routes.ts";
 import {
+  inferLanguageFromPhoneNumber,
   OutboundErrandOrchestrator,
   type OutboundErrandOrchestratorOptions,
   type OutboundResearchSources,
@@ -274,6 +276,7 @@ import {
   type PhoneAuthState,
   type PhoneCallDirection,
   type TrustTier,
+  type CallLanguage,
   type VoiceLocale,
   voiceTurnId,
   voiceTurnLeg,
@@ -1163,7 +1166,7 @@ export type OperatorRuntimeOptions = Omit<
         effectiveLiveInstructions: string;
         voice: string;
         assistantName?: string;
-        language?: VoiceLocale;
+        language?: CallLanguage;
       };
       /** The conversation so far. Only a call of the owner's has it. */
       contextSnapshot?: ContextSnapshot;
@@ -3851,7 +3854,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       return [];
     }
   };
-  const phoneOperatorLessons = (direction: PhoneCallDirection, locale: VoiceLocale) =>
+  const phoneOperatorLessons = (direction: PhoneCallDirection, locale: CallLanguage) =>
     buildValidatedPhoneCallLessonsSection(phoneLessons(direction), { direction, locale });
   const finishPhoneObservation = (
     connection: OpenAiConnection,
@@ -11434,14 +11437,22 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     !isPublicPersona(persona)
                   ) {
                     const phoneLine = ledger.phoneLineSettings();
-                    const configuredPersonaId =
-                      effectiveInitDirection === "outbound"
-                        ? phoneLine.outboundPersonaId
-                        : phoneLine.inboundPersonaId;
-                    const configuredVoice =
-                      effectiveInitDirection === "outbound"
-                        ? phoneLine.outboundVoice
-                        : phoneLine.inboundVoice;
+                    const isInbound = effectiveInitDirection !== "outbound";
+                    // Renata rings Italian places, so she is the one they call back.
+                    const isItalianCaller =
+                      isInbound &&
+                      inferLanguageFromPhoneNumber(callerNumber ?? existingMeta?.callerNumber) ===
+                        "it-IT";
+                    const configuredPersonaId = isItalianCaller
+                      ? "renata-public"
+                      : isInbound
+                        ? phoneLine.inboundPersonaId
+                        : phoneLine.outboundPersonaId;
+                    const configuredVoice = isItalianCaller
+                      ? undefined
+                      : isInbound
+                        ? phoneLine.inboundVoice
+                        : phoneLine.outboundVoice;
                     mergePhoneCallMeta(sessionId, {
                       personaIdOverride: configuredPersonaId,
                       ...(configuredVoice ? { voiceOverride: configuredVoice } : {}),
@@ -18461,7 +18472,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           ? meta.allowOwnerEscalation
           : entry?.allowOwnerEscalation || callDirection === "outbound",
       );
-      const locale = personaLanguage(snapshot);
+      const locale = personaCallLanguage(snapshot);
       const contextBlock = buildPhoneCallContextBlock({
         callDirection,
         courierCheckAvailable: hasCourierCheck(sessionId, callDirection),
@@ -18522,7 +18533,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           ? meta.allowOwnerEscalation
           : entry?.allowOwnerEscalation || callDirection === "outbound",
       );
-      const locale = personaLanguage(snapshot);
+      const locale = personaCallLanguage(snapshot);
       const contextBlock = buildPhoneCallContextBlock({
         callDirection,
         courierCheckAvailable: hasCourierCheck(sessionId, callDirection),

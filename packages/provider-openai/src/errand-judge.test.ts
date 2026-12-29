@@ -492,3 +492,29 @@ test("tells the codes the venue settled on from the ones it corrected or left in
     { code: "4821", sure: false },
   ]);
 });
+
+const reviewPointingAtHer = (choice: string) =>
+  createErrandJudge({
+    apiKey: "fixture",
+    fetch: (async () =>
+      Response.json({
+        answers: [
+          { choice, confidence: 0.99 },
+          { choice: "turn_2", confidence: 1 },
+          { choice: "no", confidence: 1 },
+        ],
+      })) as unknown as typeof fetch,
+  })({
+    goal: "Averigua a qué hora abren",
+    turns: [
+      { speaker: "assistant", text: "¿A qué hora abrís mañana?" },
+      { speaker: "venue", text: "De diez a dos. ¿Quién llama?" },
+      { speaker: "assistant", text: "Soy Marta. Muchas gracias, hasta luego." },
+    ],
+  });
+
+test("a certain answer that points at her own turn rests on what the venue said before it", async () => {
+  expect(await reviewPointingAtHer("answered")).toEqual({ verdict: "answered", evidence: 1 });
+  // An agreement still needs the venue's own words.
+  expect(await reviewPointingAtHer("agreed")).toMatchObject({ verdict: "unverified" });
+});

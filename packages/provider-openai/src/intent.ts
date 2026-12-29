@@ -5154,7 +5154,12 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
       const standing = extra.shift();
       const terms = authority === "transaction" ? extra.shift() : undefined;
       if (!verdict) return undefined;
-      const evidence = source && source.choice !== "none" ? Number(source.choice.slice(5)) : -1;
+      const chosen = source && source.choice !== "none" ? Number(source.choice.slice(5)) : -1;
+      // The caller's readback can win over the answer it repeats. What the venue said is what counts.
+      const evidence =
+        turns[chosen]?.speaker === "assistant" && verdict.choice === "answered"
+          ? (venueTurns.findLast((turn) => turn < chosen) ?? -1)
+          : chosen;
       const certain = standing && standing.confidence >= 0.75;
       // The outcome question weighs ten answers, so a plain agreement can fall short of its bar.
       // It counts when the venue surely committed and what it committed to matches the request.

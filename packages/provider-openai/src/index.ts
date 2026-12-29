@@ -39,11 +39,13 @@ import {
   formatOpenAiLiveVoice,
   holdsOutsideText,
   joinSources,
+  resolveCallLanguage,
   resolveVoiceLocale,
   type OPENAI_WEBRTC_DATA_CHANNEL_ID,
   type ContextSnapshot,
   type OpenAiSpeechEagerness,
   type Sources,
+  type CallLanguage,
   type VoiceLocale,
   type VoiceSettings,
   type RulesOutdated,
@@ -124,10 +126,11 @@ import {
   isOutOfCredits,
 } from "./live-session-rate-limit.ts";
 import { type CodeEar, codesIn } from "./code-ear.ts";
+import { readableSigns } from "./italian-signs.ts";
 import { withMarkedCodes, withSpokenCodes } from "./spoken-codes.ts";
 export { createCodeEar, writtenCodes } from "./code-ear.ts";
 export { createPassphraseSpeller } from "./passphrase-speller.ts";
-export { withMarkedCodes, withSpokenCodes };
+export { readableSigns, withMarkedCodes, withSpokenCodes };
 export { partsOf };
 export type { HeardState, LookKind, NoteToHer, StoredAnswer };
 export { LiveCreditsExhausted, LiveSessionRateLimit, liveSessionRefusal, isOutOfCredits };
@@ -1457,7 +1460,10 @@ type ActiveCall = {
   /** Per-call audio recording flag; strictly false for production SkyPhone calls and explicit opt-outs. */
   recordCall: boolean;
   onStored?: (providerSessionId: string) => void;
+  /** For the notes she is sent. They are worded in the owner's languages only. */
   locale: VoiceLocale;
+  /** What she speaks. An Italian call has its notes in English. */
+  language: CallLanguage;
   assistantName?: string;
   callDevice?: { kind: "desktop" | "phone" | "watch" | "ipad"; name?: string };
   initialTasks?: ContextSnapshot["tasks"];
@@ -2172,7 +2178,11 @@ type LooksObserver = (
 ) => void;
 
 /** What a result says, as she is given it to say. */
-const wordsOf = (output: Record<string, unknown>, locale: VoiceLocale, request?: string) =>
+const wordsOf = (
+  output: Record<string, unknown>,
+  { locale, language }: Pick<ActiveCall, "locale" | "language">,
+  request?: string,
+) =>
   withSpokenCodes(
     [
       failureOf(output, locale, request) ?? output.summary ?? output.prompt,
@@ -2181,7 +2191,7 @@ const wordsOf = (output: Record<string, unknown>, locale: VoiceLocale, request?:
       .filter(Boolean)
       .join("\n\n")
       .trim(),
-    locale,
+    language,
   );
 
 /** What to say of work that failed or that its owner did not cancel. Undefined for any other. */
@@ -2461,7 +2471,7 @@ export type OpenAiLiveStartupSessionInput = {
     effectiveLiveInstructions: string;
     voice: string;
     assistantName?: string;
-    language?: VoiceLocale;
+    language?: CallLanguage;
   };
   speechEagerness?: OpenAiSpeechEagerness;
   recordCall?: boolean;
@@ -2856,7 +2866,7 @@ export class OpenAiLiveGateway {
       effectiveLiveInstructions: string;
       voice: string;
       assistantName?: string;
-      language?: VoiceLocale;
+      language?: CallLanguage;
     };
     contextSnapshot?: ContextSnapshot;
     /** Optional short situational cue (time of day, recency, open loops) to shape the connect greeting. */
@@ -3262,6 +3272,7 @@ export class OpenAiLiveGateway {
         ...(effectiveSpeechEagerness ? { speechEagerness: effectiveSpeechEagerness } : {}),
         recordCall,
         locale,
+        language: resolveCallLanguage(input.persona.language),
         assistantName: input.persona.assistantName,
         callDevice: effectiveCallDevice,
         initialTasks: effectiveTasks,
@@ -4161,7 +4172,7 @@ export class OpenAiLiveGateway {
       ]);
     // It has to fit with its end marker. What is long of the results gives way first, then the
     // requests, then how codes are read out, and only then the rest of the results.
-    const spoken = (result: string) => withSpokenCodes(result, call.locale);
+    const spoken = (result: string) => withSpokenCodes(result, call.language);
     let content = state(spoken, 250, MAX_KEPT_RESULT_CHARS);
     const isTooLong = () => byteLength(content) > MAX_APPEND_CHARS;
     for (let room = MAX_KEPT_RESULT_CHARS; isTooLong() && room > KEPT_RESULT_CHARS;)
@@ -4697,7 +4708,7 @@ export class OpenAiLiveGateway {
     const startMs = Number(event.start_ms) || 0;
     const spoken = (call.spoken ??= { text: "", startMs });
     spoken.text += event.delta;
-    if (!spoken.code && codesIn(spoken.text).length) {
+    if (!spoken.code && codesIn(readableSigns(spoken.text, call.language)).length) {
       spoken.code = true;
       call.codeChecks += 1;
     }
@@ -4755,7 +4766,7 @@ export class OpenAiLiveGateway {
     const slip = await this.opts.codeEar!({
       pcm,
       said,
-      locale: call.locale,
+      language: call.language,
       allowed,
     });
     this.diagnose(call, "code_ear", {
@@ -4772,7 +4783,7 @@ export class OpenAiLiveGateway {
       await new Promise((resolve) => setTimeout(resolve, 200));
     const note = openAiPrompts(call.locale).codeSlip({
       said: said.trim(),
-      code: withSpokenCodes(slip.said, call.locale),
+      code: withSpokenCodes(slip.said, call.language),
       heard: slip.heard.trim(),
     });
     if (!allowed() || !this.append(call, "commentary", undefined, note, [])) return false;
@@ -5162,7 +5173,7 @@ export class OpenAiLiveGateway {
       const asked = requestsIn(requestOf(answer), REQUEST_CHARS);
       // As a failure does.
       const namesThem =
-        !isShort && asked.every((words) => text.includes(withSpokenCodes(words, call.locale)));
+        !isShort && asked.every((words) => text.includes(withSpokenCodes(words, call.language)));
       let of = "";
       if (task) of = forTask(clip(task, 150, ""), asked);
       else if ((isRestOfIt || isShort || answer.wanted) && !namesThem) of = forRequest(asked);
@@ -10423,7 +10434,7 @@ export class OpenAiLiveGateway {
   }
 
   private withWords(call: ActiveCall, { output, ...answer }: StillUnheard["answers"][number]) {
-    const about = wordsOf(output, call.locale, answer.request);
+    const about = wordsOf(output, call, answer.request);
     return about ? [{ ...answer, about }] : [];
   }
 
@@ -12429,13 +12440,13 @@ export class OpenAiLiveGateway {
       send(kind, id, content, []);
     const prompts = openAiPrompts(call.locale);
     const outputPrompts = prompts.functionOutput;
-    const spoken = (value: unknown) => withSpokenCodes(trimmed(value), call.locale);
+    const spoken = (value: unknown) => withSpokenCodes(trimmed(value), call.language);
     const { sources = "unknown", request, notesToHer, outcomeKnownAt } = input;
     const added = output.status === "partial" ? wordsInList(output.added) : [];
     const addedAfter =
       output.status === "partial" ? [...added, ...wordsInList(output.pendingAdditions)] : [];
     const finishedParts = trimmed(output.finishedParts);
-    const about = wordsOf(output, call.locale, request);
+    const about = wordsOf(output, call, request);
     const reply: UnheardAnswer = {
       about,
       sources,
@@ -13077,13 +13088,16 @@ export class OpenAiLiveGateway {
   updateSessionInstructions(
     voiceSessionId: string,
     content: string,
-    options?: { assistantName?: string; language?: VoiceLocale; sources?: Sources },
+    options?: { assistantName?: string; language?: CallLanguage; sources?: Sources },
   ): boolean {
     const call = this.calls.get(voiceSessionId);
     if (!call || call.closed || !content.trim()) return false;
     const sources = options?.sources;
     if (options?.assistantName !== undefined) call.assistantName = options.assistantName;
-    if (options?.language !== undefined) call.locale = resolveVoiceLocale(options.language);
+    if (options?.language !== undefined) {
+      call.language = options.language;
+      call.locale = resolveVoiceLocale(options.language);
+    }
     const chunks = chunkAppendText(content, MAX_APPEND_CHARS);
     let sentAll = true;
     for (let index = 0; index < chunks.length; index += 1) {
