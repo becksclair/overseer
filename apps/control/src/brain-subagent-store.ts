@@ -15,6 +15,11 @@ import type { PluginApprovalOutcome } from "./plugin-approvals.ts";
 import type { AllowedCallOutcome } from "./portable-mcp-pool.ts";
 import { helperSource, helperWorkSources, recordSources } from "./source-labels.ts";
 
+// A sleeping read remains open for the owner, but holds neither the thread nor a model.
+const OPEN_WORK = `(status = 'running' OR (status = 'idle' AND EXISTS (
+  SELECT 1 FROM brain_subagent_events e WHERE e.agent_id = brain_subagents.agent_id
+  AND e.event_type = 'spawn' AND e.detail_json ->> 'lookupParent' IS NOT NULL)))`;
+
 /** Largest scratchpad kept for one subagent, measured as serialized UTF-8 JSON. */
 export const MAX_SUBAGENT_SCRATCHPAD_BYTES = 256 * 1024;
 
@@ -505,7 +510,7 @@ export class BrainSubagentStore {
             WHERE event.agent_id = brain_subagents.agent_id AND event_type IN ('spawn', 'input')),
            created_at) AS since
          FROM brain_subagents
-         WHERE voice_session_id = ? AND thread_generation = ? AND status = 'running'
+         WHERE voice_session_id = ? AND thread_generation = ? AND ${OPEN_WORK}
          ORDER BY since`,
       )
       .all(voiceSessionId, threadGeneration);
@@ -516,7 +521,7 @@ export class BrainSubagentStore {
     return this.#ready()
       .query<{ sessionId: string }, []>(
         `SELECT DISTINCT voice_session_id AS sessionId FROM brain_subagents
-         WHERE status = 'running' ORDER BY sessionId`,
+         WHERE ${OPEN_WORK} ORDER BY sessionId`,
       )
       .all()
       .map(({ sessionId }) => sessionId);

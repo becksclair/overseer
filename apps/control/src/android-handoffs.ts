@@ -104,14 +104,18 @@ export class AndroidHandoffs {
     return changes > 0;
   }
 
-  async send({ kind, label, latitude, longitude }: WalkAction): Promise<HandoffResult> {
+  async send(
+    { kind, label, latitude, longitude }: WalkAction,
+    eligible: (deviceId: string) => boolean = () => true,
+  ): Promise<HandoffResult> {
     this.purgeExpired();
     const targets = this.database
       .query<{ device_id: string; token: string }, []>(
         `SELECT device_id, token FROM android_handoff_tokens JOIN android_devices USING (device_id)
-          WHERE status = 'active' AND walking_directions = 1 LIMIT 2`,
+          WHERE status = 'active' AND walking_directions = 1`,
       )
-      .all();
+      .all()
+      .filter(({ device_id }) => eligible(device_id));
     if (targets.length !== 1)
       return {
         status: "unavailable",

@@ -59,12 +59,19 @@ class Voice extends FakePhoneRealtime {
     return true;
   }
   /** What is followed until the owner has heard it, and since when she has had it. */
-  readonly followed: { result: Parameters<Follow>[1]; givenAtMs: number | undefined }[] = [];
+  readonly followed: {
+    result: Parameters<Follow>[1];
+    givenAtMs: number | undefined;
+    on: string;
+  }[] = [];
   /** The same of cards that wait for them, and on which call. */
   readonly cards: (Parameters<Follow>[1] & { on: string })[] = [];
-  followResult(...[{ voiceSessionId: on }, result, givenAtMs]: Parameters<Follow>) {
-    if (result.id!.startsWith("approval-card:")) this.cards.push({ ...result, on });
-    else this.followed.push({ result, givenAtMs });
+  followResult(...[call, result, givenAtMs]: Parameters<Follow>) {
+    const { voiceSessionId, providerSessionId: on } = call;
+    if (result.id!.startsWith("approval-card:")) this.cards.push({ ...result, on: voiceSessionId });
+    // A connection follows each once.
+    else if (!this.followed.some((one) => one.on === on && one.result.id === result.id))
+      this.followed.push({ result, givenAtMs, on });
   }
   /** Keys whose notes still wait to go out. */
   readonly waiting = new Set<string>();
@@ -139,16 +146,33 @@ const hasEnded = ({ work }: Awaited<ReturnType<typeof onCall>>) =>
 const taskOf = ({ work }: Awaited<ReturnType<typeof onCall>>) =>
   work.ledger.replay("mac", 0).events.findLast(({ type }) => type === "TaskAccepted")!.taskId!;
 
+const RECOVERY = { reason: "media-recovery" };
+
+/** A call on which the owner has a rule changed. */
+async function changing() {
+  const at = await onCall();
+  const { standingInstructions } = at.work.ledger;
+  return {
+    ...at,
+    changesTo: (text: string) => (): Call => {
+      const { id, revision } = standingInstructions.list()[0]!;
+      return ["update_standing_instruction", { id, revision, text: `Order the ${text}` }];
+    },
+    open: () =>
+      at.voice.followed.flatMap(({ result }) => (result.isPending!() ? [result.about] : [])),
+  };
+}
+
 describe("what a job that was asked for on the call has done", () => {
-  test("is followed by itself once the job has ended, whatever its result says", async () => {
+  test("is followed by itself from when it was done, whatever the result says", async () => {
     const at = await onCall();
     const { work, desk, voice, asks, waits, results, starts } = at;
     const before = Date.now();
     await asks([SAVE, MESSAGE, waitsAgain, { says: "Nora has her answer." }]);
     const card = await desk.card();
     await waits();
-    // Until then its result can still say it.
-    expect(voice.followed).toEqual([]);
+    // The rest can take long, and they may wait to hear of this.
+    expect(voice.followed).toHaveLength(1);
     const saved = Date.now();
     await until(() => Date.now() > saved);
     // Being told once more on a new connection does not make it any later.
@@ -157,6 +181,7 @@ describe("what a job that was asked for on the call has done", () => {
     desk.approve(card);
     await until(() => results().length > 0);
     expect(results()).toMatchObject([{ output: { summary: "Nora has her answer." } }]);
+    // The end of the job is no other news of it.
     const [{ result, givenAtMs }, ...more] = voice.followed as [Voice["followed"][number]];
     expect(more).toEqual([]);
     expect(result.changesRule).toBeUndefined();
@@ -190,13 +215,13 @@ describe("what a job that was asked for on the call has done", () => {
     ]);
     await until(() => results().length > 0);
     expect(results()).toMatchObject([{ sources: "kept-out" }]);
-    expect(voice.followed.map(({ result }) => result)).toMatchObject([
-      {
-        about:
-          'Done: the reminder "Water the tulips" was changed, and now it is due Saturday, 3 January 2099 at 19:00 and it is paused (Europe/Madrid).',
-        sources: "kept-out",
-      },
-    ]);
+    // How it stood in between is open no longer.
+    expect(voice.followed.map(({ result }) => result.isPending!())).toEqual([false, true]);
+    expect(voice.followed.at(-1)!.result).toMatchObject({
+      about:
+        'Done: the reminder "Water the tulips" was changed, and now it is due Saturday, 3 January 2099 at 19:00 and it is paused (Europe/Madrid).',
+      sources: "kept-out",
+    });
   });
 
   test("is told in the chat if they typed it, and nowhere once the call is over", async () => {
@@ -210,27 +235,32 @@ describe("what a job that was asked for on the call has done", () => {
     const card = await left.desk.card();
     await left.waits();
     await left.hangUp();
+    const { length } = left.voice.followed;
     left.desk.approve(card);
     await hasEnded(left);
-    expect(left.voice.followed).toEqual([]);
+    expect(left.voice.followed).toHaveLength(length);
   });
 
   test.each([
-    ["not on a new call after they hung up", {}, 0],
-    ["on the same call after it lost its connection", { reason: "media-recovery" }, 1],
-  ])("is followed only on the call that they asked on: %s", async (_, end, times) => {
+    ["not on a new call after they hung up", {}, [], []],
+    ["again on the same call after it lost its connection", RECOVERY, [], ["rtc_mac:1"]],
+    ["with how far they had heard it", RECOVERY, ["raised"] as const, ["rtc_mac:1"]],
+    ["not once they have heard it", RECOVERY, ["settled"] as const, []],
+  ])("is followed only on the call that they asked on: %s", async (_, end, heard, later) => {
     const at = await onCall(new Lines());
     const { desk, voice, asks, waits, hangUp, starts } = at;
     await asks([SAVE, MESSAGE, waitsAgain]);
     const card = await desk.card();
     await waits();
+    voice.followed[0]!.result.onHeard!(heard);
     await hangUp(end);
     await starts();
     expect(voice.created).toHaveLength(2);
 
     desk.approve(card);
     await hasEnded(at);
-    expect(voice.followed).toHaveLength(times);
+    expect(voice.followed.map(({ on }) => on)).toEqual(["rtc_mac", ...later]);
+    for (const { result } of voice.followed.slice(1)) expect(result.states).toEqual(heard);
   });
 
   test("comes with the coding threads as a source if it is about one", async () => {
@@ -270,57 +300,126 @@ describe("what a job that was asked for on the call has done", () => {
   });
 });
 
-describe("a standing rule that the result leaves out", () => {
-  const MARLIN = "Order the Marlin";
-  const NORA = "Nora has her answer.";
-  const KEPT = `Done: added to their standing rules, which now have "${MARLIN}".`;
-  type Judged = Parameters<NonNullable<OperatorRuntimeOptions["judgeJob"]>>[0];
+type Saved = {
+  step: Call;
+  /** Stands in all that tells of it. */
+  name: string;
+  /** What the judge gets of it, and what the owner reads. */
+  kept: string;
+  shown: string;
+  removeFrom(ledger: Ledger): void;
+};
+type Ledger = Awaited<ReturnType<typeof onCall>>["work"]["ledger"];
+const MARLIN = "Order the Marlin";
+const A_RULE: Saved = {
+  step: ["add_standing_instruction", { text: MARLIN }],
+  name: "Marlin",
+  kept: `Done: added to their standing rules, which now have "${MARLIN}".`,
+  shown: `Your standing instructions now say: “${MARLIN}”`,
+  removeFrom({ standingInstructions: rules }) {
+    for (const { id, revision } of rules.list())
+      rules.change({ action: "delete", id, revision }, "owner");
+  },
+};
+const A_REMINDER: Saved = {
+  step: SAVE,
+  name: "tulips",
+  kept: 'Done: the reminder "Water the tulips" was saved, and now it is due Saturday, 3 January 2099 at 17:00 (Europe/Madrid).',
+  shown:
+    "Your reminder “Water the tulips” is set for Saturday, 3 January 2099 at 17:00 (Europe/Madrid).",
+  removeFrom({ reminders }) {
+    for (const { id } of reminders.scheduled()) reminders.cancel(id, Date.now());
+  },
+};
+const comesUp = ({ reminders }: Ledger) =>
+  void reminders.fireDue(Date.parse(TULIPS.dueAt), Date.now());
 
-  /** She says this on the call, and it counts as told if she named what the part is about. */
-  async function saved(says: string, { ends = NORA, isHeard = false, isKept = true } = {}) {
-    const judged: Judged[] = [];
-    const at = await onCall(undefined, {
-      judgeJob: async (input) => {
-        judged.push(input);
-        const parts = input.parts ?? [input.result];
-        const said = input.said.join(" ");
-        const open = [...parts.keys()].filter(
-          (index) => !said.includes(parts[index]!.includes("Marlin") ? "Marlin" : "Nora"),
-        );
-        return { told: !open.length, open, stands: "done" };
-      },
-      jobAlertTiming: { seenWaitMs: 0, startDelayMs: 0 },
-    });
+/** Finds that they were told a part if she named what it is about: `name`, or else Nora. */
+function judging(name: string) {
+  const judged: Parameters<NonNullable<OperatorRuntimeOptions["judgeJob"]>>[0][] = [];
+  const options: Partial<OperatorRuntimeOptions> = {
+    judgeJob: async (input) => {
+      judged.push(input);
+      const parts = input.parts ?? [input.result];
+      const said = input.said.join(" ");
+      const open = [...parts.keys()].filter(
+        (index) => !said.includes(parts[index]!.includes(name) ? name : "Nora"),
+      );
+      return { told: !open.length, open, stands: "done" };
+    },
+    jobAlertTiming: { seenWaitMs: 0, startDelayMs: 0 },
+  };
+  return { judged, options };
+}
+const says = (
+  { work }: Pick<Awaited<ReturnType<typeof onCall>>, "work">,
+  text: string,
+  how: { spokenOver?: true } = {},
+) =>
+  work.runtime.recordVoiceTurn({
+    voiceSessionId: "mac",
+    providerSessionId: "rtc_mac",
+    role: "assistant",
+    text,
+    startMs: 1_000,
+    sources: [],
+    ...how,
+  });
+const inInbox = (ledger: Ledger) =>
+  ledger.phoneErrands.listInboxItems({ kind: "job_result" }).map(({ summary }) => summary);
+const allChecked = ({ work }: Pick<Awaited<ReturnType<typeof onCall>>, "work">) =>
+  until(() => !work.ledger.database.query("SELECT 1 FROM job_alerts").get());
+
+describe.each([
+  ["a standing rule", A_RULE],
+  ["a reminder", A_REMINDER],
+])("%s that the result leaves out", (_, thing) => {
+  const NORA = "Nora has her answer.";
+
+  /** She says this on the call. */
+  async function saved(
+    said: string,
+    {
+      ends = NORA,
+      isHeard = false,
+      since,
+      ...how
+    }: {
+      ends?: string;
+      isHeard?: boolean;
+      since?: (ledger: Ledger) => void;
+      spokenOver?: true;
+    } = {},
+  ) {
+    const { judged, options } = judging(thing.name);
+    const at = await onCall(undefined, options);
     const { work, voice, asks, results, hangUp } = at;
-    await asks([["add_standing_instruction", { text: MARLIN }], { says: ends }]);
+    await asks([thing.step, { says: ends }]);
     await until(() => results().length > 0);
-    work.runtime.recordVoiceTurn({
-      voiceSessionId: "mac",
-      providerSessionId: "rtc_mac",
-      role: "assistant",
-      text: says,
-      startMs: 1_000,
-      sources: [],
-    });
+    says(at, said, how);
     if (isHeard) voice.followed[0]!.result.onTold!();
-    const rules = work.ledger.standingInstructions;
-    if (!isKept)
-      for (const { id, revision } of rules.list())
-        rules.change({ action: "delete", id, revision }, "owner");
+    since?.(work.ledger);
     expect((await hangUp()).status).toBe(200);
-    await until(() => !work.ledger.database.query("SELECT 1 FROM job_alerts").get());
-    const items = work.ledger.phoneErrands.listInboxItems({ kind: "job_result" });
-    return { judged, items: items.map(({ summary }) => summary) };
+    await allChecked(at);
+    return { judged, items: inInbox(work.ledger) };
   }
 
   test("is in the inbox after the call if nobody spoke of it", async () => {
     const { judged, items } = await saved(NORA);
-    expect(items).toEqual([`Your standing instructions now say: “${MARLIN}”`]);
-    expect(judged.map(({ result }) => result)).toEqual([NORA, KEPT]);
+    expect(items).toEqual([thing.shown]);
+    expect(judged.map(({ result }) => result)).toEqual([NORA, thing.kept]);
   });
 
   test("is not if she said it", async () => {
-    expect((await saved(`${NORA} And from now on it is the Marlin.`)).items).toEqual([]);
+    expect((await saved(`${NORA} And that is done for the ${thing.name}.`)).items).toEqual([]);
+  });
+
+  test("is there if they talked over her as she said it, and no judge takes that for heard", async () => {
+    const { judged, items } = await saved(`${NORA} And that is done for the ${thing.name}.`, {
+      spokenOver: true,
+    });
+    expect(items).toEqual([thing.shown]);
+    expect(judged.map(({ result }) => result)).toEqual([NORA]);
   });
 
   test("is not if they had heard it on the call, and nobody asks again", async () => {
@@ -330,18 +429,113 @@ describe("a standing rule that the result leaves out", () => {
   });
 
   test("is there once if the result that they missed says it too", async () => {
-    const ends = "Nora has her answer, and the Marlin is your usual now.";
+    const ends = `Nora has her answer, and the ${thing.name} is seen to.`;
     expect((await saved("One moment.", { ends })).items).toEqual([ends]);
   });
 
   test("comes with a result that they missed as well", async () => {
-    expect((await saved("One moment.")).items).toEqual([
-      `Your standing instructions now say: “${MARLIN}”\n\n${NORA}`,
-    ]);
+    expect((await saved("One moment.")).items).toEqual([`${thing.shown}\n\n${NORA}`]);
   });
 
   test("is not if it is no longer kept", async () => {
-    expect((await saved(NORA, { isKept: false })).items).toEqual([]);
+    expect((await saved(NORA, { since: thing.removeFrom })).items).toEqual([]);
+  });
+
+  if (thing === A_REMINDER)
+    test("is not if it has come up, which told them", async () => {
+      expect((await saved(NORA, { since: comesUp })).items).toEqual([]);
+    });
+});
+
+describe("a reminder that nobody spoke of on the call", () => {
+  const AT_SEVEN = "2099-01-03T19:00:00+01:00";
+  test.each<[string, (listed: { reminderId: string; revision: number }) => Step[], string]>([
+    [
+      "as it is after all changes",
+      (listed) => [
+        ["change_reminder", { ...listed, dueAt: "2099-01-03T18:00:00+01:00" }],
+        ["change_reminder", { ...listed, revision: 2, dueAt: AT_SEVEN }],
+      ],
+      "Your reminder “Water the tulips” is set for Saturday, 3 January 2099 at 19:00 (Europe/Madrid).",
+    ],
+    [
+      "that it is paused, and the time it was moved to",
+      (listed) => [
+        ["change_reminder", { ...listed, paused: true }],
+        ["change_reminder", { ...listed, revision: 2, dueAt: AT_SEVEN }],
+      ],
+      "Your reminder “Water the tulips” is paused. Once resumed, it is set for Saturday, 3 January 2099 at 19:00 (Europe/Madrid).",
+    ],
+    [
+      "that it is deleted",
+      (listed) => [["delete_reminder", listed]],
+      "Your reminder “Water the tulips” is deleted.",
+    ],
+  ])("is told in the inbox %s", async (_, steps, shown) => {
+    const at = await onCall(undefined, judging("tulips").options);
+    await at.asks([...steps(at.saveTulips()), { says: "All set." }]);
+    await until(() => at.results().length > 0);
+    says(at, "Nora, too.");
+    await at.hangUp();
+    await allChecked(at);
+    expect(inInbox(at.work.ledger).join("\n\n")).toContain(shown);
+    expect(inInbox(at.work.ledger).join("").split("Your reminder")).toHaveLength(2);
+  });
+
+  test.each([
+    ["once, although a card waited as they left", undefined, 1],
+    ["once, also after a restart in the meantime", "restart", 1],
+    ["not if it came up while the daemon was down", "comes up", 0],
+  ] as const)("is told %s", async (_, meanwhile, times) => {
+    const at = await onCall(undefined, judging("tulips").options);
+    const { work, desk } = at;
+    await at.asks([SAVE, MESSAGE, waitsAgain, { says: "Nora has her answer." }]);
+    const card = await desk.card();
+    await at.waits();
+    // They talked over her, which nobody but the ledger knows after a restart.
+    says(at, "And the tulips are saved.", { spokenOver: true });
+    await at.hangUp();
+    const told = () => inInbox(work.ledger).filter((text) => text.includes("Water the tulips"));
+    // The request goes on, so what it says at its end can still tell them.
+    expect(told()).toEqual([]);
+    if (meanwhile)
+      await work.restart(() => {
+        work.follow([{ says: "Nora has no answer yet." }]);
+        if (meanwhile === "comes up") comesUp(work.ledger);
+      });
+    else desk.approve(card);
+    await allChecked(at);
+    // One more start finds nothing that is left to tell.
+    await work.restart();
+    await allChecked(at);
+    expect(told()).toHaveLength(times);
+  });
+
+  test("is left to the answer in the chat if they typed it", async () => {
+    const at = await onCall(undefined, judging("tulips").options);
+    await at.hangUp();
+    at.types([SAVE, { says: "All set." }]);
+    await hasEnded(at);
+    await allChecked(at);
+    expect(inInbox(at.work.ledger)).toEqual(["All set."]);
+  });
+
+  test("is told to them, and to no model, if the conversation is kept out", async () => {
+    const { judged, options } = judging("tulips");
+    const at = await onCall(undefined, options);
+    await at.asks([
+      () => {
+        recordTaskSources(at.work.ledger.database, "mac", taskOf(at), "kept-out");
+        return SAVE;
+      },
+      { says: "All set." },
+    ]);
+    await until(() => at.results().length > 0);
+    says(at, "Nora, too.");
+    await at.hangUp();
+    await allChecked(at);
+    expect(inInbox(at.work.ledger)).toEqual([`${A_REMINDER.shown}\n\nAll set.`]);
+    expect(judged).toEqual([]);
   });
 });
 
@@ -397,7 +591,7 @@ describe("a card that waits for what was asked for on the call", () => {
     expect(one!.isPending!()).toBe(false);
     expect(other!.isPending!()).toBe(true);
     expect(other).toMatchObject({
-      about: TO_NORA,
+      about: `${TO_NORA} Earlier in this request another message with a recipient in common may have gone out, so let them know that this one can be a repeat.`,
       sources: recordedSources(work.ledger.database, "mac", taskOf(at)),
       request: "Remind me of the tulips at five, and tell Nora that they are fine",
       states: [],
@@ -593,6 +787,16 @@ describe("a card that waits for what was asked for on the call", () => {
       { sendsMessage: true, to: "Nora", tool: "send_message" },
       TO_NORA,
       'Aún sin enviar: el mensaje para "Nora" por "messenger". Espera a que le dé un toque en una tarjeta que está abierta. Con esta tarjeta no se ha enviado nada.',
+    ],
+    [
+      {
+        sendsMessage: true,
+        to: "Nora",
+        tool: "send_message",
+        last: "unanswered",
+      },
+      `${TO_NORA} It is another card than the one before, which went away unanswered, and it can say something else.`,
+      'Aún sin enviar: el mensaje para "Nora" por "messenger". Espera a que le dé un toque en una tarjeta que está abierta. Con esta tarjeta no se ha enviado nada. No es la tarjeta de antes, que se fue sin respuesta, y puede decir otra cosa.',
     ],
     [
       { sendsMessage: false, isPurchase: true, to: "EUR 4.00 at Tulip Hall", tool: "ask_to_buy" },
@@ -867,7 +1071,7 @@ describe("a job that goes on after one part of it is done", () => {
       'added to their standing rules, which now have "Order the Marlin".',
     );
     for (const note of done()) expect(note.isCurrent!()).toBe(true);
-    // Only what was saved is still to be heard once it has ended.
+    // Only what was saved is still to be heard.
     expect(voice.followed.map(({ result }) => result)).toMatchObject([
       {
         about: 'Done: added to their standing rules, which now have "Order the Marlin".',
@@ -876,11 +1080,53 @@ describe("a job that goes on after one part of it is done", () => {
     ]);
   });
 
+  describe("a rule that ends as it had been in between", () => {
+    const [ADDED, CHANGED] = ["added to", "changed among"].map(
+      (how) => `Done: ${how} their standing rules, which now have "Order the Marlin".`,
+    ) as [string, string];
+    test("is to be heard once, while the request goes on and once it has ended", async () => {
+      const { asks, results, changesTo, open } = await changing();
+      let meanwhile: string[] = [];
+      await asks([
+        ["add_standing_instruction", { text: "Order the Starling" }],
+        changesTo("Marlin"),
+        changesTo("Heron"),
+        changesTo("Marlin"),
+        () => {
+          meanwhile = open();
+          return ["list_standing_instructions"];
+        },
+        { says: "All set." },
+      ]);
+      await until(() => results().length > 0);
+      expect(meanwhile).toEqual([CHANGED]);
+      expect(open()).toEqual([CHANGED]);
+    });
+
+    test("is to be heard of the request that did it last", async () => {
+      const { asks, results, changesTo, open } = await changing();
+      await asks([["add_standing_instruction", { text: "Order the Marlin" }], { says: "Saved." }]);
+      await until(() => results().length === 1);
+      expect(open()).toEqual([ADDED]);
+      await asks(
+        [
+          ["list_standing_instructions"],
+          changesTo("Heron"),
+          changesTo("Marlin"),
+          { says: "As before." },
+        ],
+        "back",
+      );
+      await until(() => results().length === 2);
+      expect(open()).toEqual([CHANGED]);
+    });
+  });
+
   describe("a rule that was saved, and then not changed", () => {
     const SAVED = 'added to their standing rules, which now have "Order the Marlin"';
     const STAYS = 'the standing rule "Order the Marlin", which stays as it is';
 
-    test("is still to be heard once the job has ended", async () => {
+    test("is still to be heard", async () => {
       const { voice, asks, done, results, steps } = await refusedChange();
       await asks([...steps, { says: "All set." }]);
       await until(() => results().length > 0);
@@ -1029,7 +1275,7 @@ const doing = (
   let now = before;
   const read = watchForDone(
     {
-      reminders: { list: () => ({ reminders: [], pausedReminders: [], items: [] }) },
+      reminders: { scheduled: () => [], paused: () => [] },
       rules: { list: () => (now.rules ?? []) as never },
       watcher: { listWatches: () => (now.watches ?? []) as never },
     },
@@ -1041,7 +1287,7 @@ const doing = (
 };
 const recordsOf = (paused: object[], rules: object[], watches: object[]) =>
   ({
-    reminders: { list: () => ({ reminders: [], pausedReminders: paused, items: [] }) },
+    reminders: { scheduled: () => [], paused: () => paused },
     rules: { list: () => rules },
     watcher: { listWatches: () => watches },
   }) as unknown as Parameters<typeof stillHolds>[0];
@@ -1506,6 +1752,48 @@ describe("what a tool has done", () => {
       doneFact({ kind: "rule", did, id: "r", text: "Go" }),
     );
     expect(became).toEqual([...told]);
+  });
+
+  test.each([
+    [
+      "en",
+      [
+        "Your reminder “Water the tulips” is set for Saturday, 3 January 2099 at 17:00 (Europe/Madrid).",
+        "Your reminder “Water the tulips” repeats, next on Saturday, 3 January 2099 at 17:00 (Europe/Madrid).",
+        "Your reminder “Water the tulips” is paused. Once resumed, it is set for Saturday, 3 January 2099 at 17:00 (Europe/Madrid).",
+        "Your reminder “Water the tulips” is paused.",
+        "Your reminder “Water the tulips” is deleted.",
+      ],
+    ],
+    [
+      "es-ES",
+      [
+        "Tu recordatorio «Water the tulips» está puesto para el sábado, 3 de enero de 2099, 17:00 (Europe/Madrid).",
+        "Tu recordatorio «Water the tulips» se repite, la próxima vez el sábado, 3 de enero de 2099, 17:00 (Europe/Madrid).",
+        "Tu recordatorio «Water the tulips» está en pausa. Cuando lo reanudes, quedará puesto para el sábado, 3 de enero de 2099, 17:00 (Europe/Madrid).",
+        "Tu recordatorio «Water the tulips» está en pausa.",
+        "Tu recordatorio «Water the tulips» está borrado.",
+      ],
+    ],
+  ] as const)("tells the owner in %s how a reminder stands", (locale, told) => {
+    const { savedForOwner } = controlPrompts(locale);
+    const once = {
+      ...TULIPS,
+      id: "tulips",
+      kind: "once",
+      createdAt: "2099-01-01T09:00:00.000Z",
+      revision: 1,
+      runCount: 0,
+    } as const;
+    const { dueAt: _next, ...every } = { ...once, kind: "recurring", cron: "0 17 * * *" } as const;
+    const stands = [
+      { did: "saved", reminder: once },
+      { did: "changed", reminder: { ...every, dueAt: once.dueAt } },
+      { did: "changed", reminder: { ...once, pausedAt: once.createdAt } },
+      { did: "changed", reminder: { ...every, pausedAt: once.createdAt } },
+      { did: "deleted", reminder: once },
+    ] as const;
+    expect(stands.map((one) => savedForOwner({ kind: "reminder", ...one }))).toEqual([...told]);
   });
 
   test.each([

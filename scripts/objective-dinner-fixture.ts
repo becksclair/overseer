@@ -78,21 +78,25 @@ export async function dinner(
     lines.push(row);
     return row;
   };
+  let reads = 0;
   const plugin = syntheticWhatsApp(
-    (_, args) => ({
-      chats: chats
-        .filter((c) => c.id === args.chat_id)
-        .map((c) =>
-          Object.assign(
-            { phone: null },
-            c,
-            options.group && { kind: "group" },
-            options.mismatch === "number" && { phone: "fixture-number" },
+    (tool, args) => {
+      if (tool === "read_messages") reads++;
+      return {
+        chats: chats
+          .filter((c) => c.id === args.chat_id)
+          .map((c) =>
+            Object.assign(
+              { phone: null },
+              c,
+              options.group && { kind: "group" },
+              options.mismatch === "number" && { phone: "fixture-number" },
+            ),
           ),
-        ),
-      ...(options.dynamicCursor && { next_cursor: crypto.randomUUID() }),
-      messages: lines.filter((m) => m.chat_id === args.chat_id).toReversed(),
-    }),
+        ...(options.dynamicCursor && { next_cursor: crypto.randomUUID() }),
+        messages: lines.filter((m) => m.chat_id === args.chat_id).toReversed(),
+      };
+    },
     {
       drafts: chats,
       proposalContract: options.outcome ?? "accepted",
@@ -126,7 +130,13 @@ export async function dinner(
       db,
       read,
       async (server, name, args, invoke) => {
-        if (name === "confirm_draft") {
+        if (
+          name === "confirm_draft" &&
+          args &&
+          typeof args === "object" &&
+          "decision" in args &&
+          args.decision === "send"
+        ) {
           options.beforeSend?.();
           const authorize = invoke?.authorize;
           if ((options.afterRecord || options.mismatch) && authorize) {
@@ -181,7 +191,7 @@ export async function dinner(
   );
   if (!created.ok) throw new Error(created.reason);
   const { id, revision } = created.objective;
-  const authorize = (judge: Parameters<ObjectiveTool["invoke"]>[3]) =>
+  const authorize = () =>
     tool.invoke(
       {
         request: {
@@ -195,7 +205,6 @@ export async function dinner(
       },
       [],
       false,
-      judge,
     );
   const current = () => ledger.objectives.read(id)!;
   const open = (via = messages) => {
@@ -235,6 +244,7 @@ export async function dinner(
     current,
     read,
     messages,
+    reads: () => reads,
     open,
     add,
     authorize,

@@ -15,13 +15,18 @@ import { seenByOthers } from "./objective-changes.ts";
 import type { ObjectiveToolOffer } from "./objective-authority.ts";
 import { another, type BookingGoal, type ObjectiveBookings } from "./objective-bookings.ts";
 import type { OutboundErrandOrchestrator } from "./outbound-errand.ts";
-import type { PhoneErrandStore } from "./phone-errand-store.ts";
+import { readPhoneErrand, type PhoneErrandStore } from "./phone-errand-store.ts";
 import type { OwnerPhoneEscalation, OwnerPhoneEscalationResult } from "./phone-escalation-tool.ts";
 
 export const isGoalCall = (id: string) => id.startsWith("goal_errand_");
 
 /** If the writer fails, the spoken exchange still belongs in evidence, never in the post. */
-export function callNotice(receiptId: string, sources: Sources) {
+export function callNotice(
+  bookings: ObjectiveBookings,
+  receiptId: string,
+  sources: Sources,
+  paid?: string,
+) {
   const [kind, attempt, state] = receiptId.split(":");
   if (
     !attempt ||
@@ -30,16 +35,28 @@ export function callNotice(receiptId: string, sources: Sources) {
     !sources.some((s) => s.kind === "phone")
   )
     return;
-  if (kind === "booking") {
-    if (state === "booked")
-      return "A booking was agreed on the call. Check the confirmation for details.";
-    if (state === "checking")
-      return "A reservation may exist. Check with the venue before booking again.";
+  const errand = readPhoneErrand(bookings.db, attempt);
+  const venue = errand?.venueName;
+  if (kind === "booking" && state === "booked") {
+    const terms = errand?.acceptedTerms;
+    const where = [venue, terms?.date, terms?.etaOrTime].filter(Boolean).join(", ");
+    const confirmed =
+      paid ?? "A booking was agreed on the call. Check the confirmation for details.";
+    return where ? where + ". " + confirmed : confirmed;
   }
-  if (kind === "phone")
-    return state === "declined"
-      ? "The venue declined the request."
-      : "The call ended without a confirmed booking.";
+  const place = venue ? venue + ". " : "";
+  if (kind === "booking" && state === "checking")
+    return place + "A reservation may exist. Check with the venue before booking again.";
+  if (kind === "phone") {
+    if (!bookings.get(attempt)?.booking || errand?.brief?.checkStatusFirst)
+      return place + "The answer is saved in the goal.";
+    return (
+      place +
+      (state === "declined"
+        ? "The venue declined the request."
+        : "The call ended without a confirmed booking.")
+    );
+  }
 }
 
 export const GOAL_CALL = "call_for_goal";
@@ -99,6 +116,10 @@ export class GoalCalls {
     bookings.db.exec(`CREATE TABLE IF NOT EXISTS objective_call_terms (
       attempt TEXT PRIMARY KEY REFERENCES objective_bookings(attempt) ON DELETE CASCADE,
       objective TEXT NOT NULL, revision INTEGER NOT NULL
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS objective_call_replacements (
+      attempt TEXT PRIMARY KEY REFERENCES objective_call_terms(attempt) ON DELETE CASCADE,
+      grant_id TEXT NOT NULL
     ) STRICT`);
   }
 
@@ -180,10 +201,8 @@ export class GoalCalls {
     };
   }
 
-  // Keep the permission that placed the call on the attempt. Only an ongoing conversation
-  // can continue on a replacement permission, never a later dial or a recovered attempt.
-  readonly #renewed = new Map<string, string>();
-
+  // The attempt keeps its original grant. A replacement covers the live call and
+  // a promised callback, including a restart during the wait. It cannot authorize a redial.
   renew(errand: PhoneErrandRecord) {
     if (errand.state !== "active" && errand.state !== "dialing") return;
     const id = errand.errandId;
@@ -205,7 +224,9 @@ export class GoalCalls {
       !store.grants.bind(goal, "call", contact, destination, new AbortController().signal)
     )
       return;
-    this.#renewed.set(id, live.id);
+    this.bookings.db
+      .query("INSERT OR REPLACE INTO objective_call_replacements VALUES(?,?)")
+      .run(id, live.id);
     return live.id;
   }
 
@@ -213,7 +234,14 @@ export class GoalCalls {
     const row = this.bookings.get(id);
     if (!row || row.state !== "working") return;
     const grant = this.bookings.store.grants.current(row.objective);
-    if (grant?.id === (this.#renewed.get(id) ?? row.grant_id)) return grant;
+    if (!grant) return;
+    if (
+      grant.id === row.grant_id ||
+      this.bookings.db
+        .query("SELECT 1 FROM objective_call_replacements WHERE attempt=? AND grant_id=?")
+        .get(id, grant.id)
+    )
+      return grant;
   }
 
   purchase(id: string) {
@@ -388,7 +416,6 @@ export class GoalCalls {
     const stored = this.errands.getErrand(id);
     const errand = deleted ? undefined : stored;
     if (errand && ["active", "dialing", "pending_dial"].includes(errand.state)) return;
-    this.#renewed.delete(id);
     const attempt = this.errands.listAttempts(id).at(-1);
     const last = deleted ? undefined : attempt;
     const queued =
@@ -437,6 +464,8 @@ export class GoalCalls {
       .filter(Boolean)
       .join(" · ");
     inOneTransaction(this.bookings.db, () => {
+      if (errand?.state !== "awaiting_venue_callback")
+        this.bookings.db.query("DELETE FROM objective_call_replacements WHERE attempt=?").run(id);
       const notice = state === "checking" || state === "booked" ? `booking:${id}:${state}` : null;
       this.bookings.db
         .query("UPDATE objective_bookings SET state=?, notice=? WHERE attempt=?")

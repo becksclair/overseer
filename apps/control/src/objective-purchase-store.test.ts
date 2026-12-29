@@ -169,6 +169,27 @@ test("pause then resume, ending and cancellation cannot revive a permission", ()
   for (const old of [again, ended]) expect(purchases.permission(old)).toBeUndefined();
 });
 
+test("the condition stays with the order across a restart and leaves with the permission", () => {
+  const path = mkdtempSync(join(tmpdir(), "objective-condition-"));
+  directories.push(path);
+  const { store, initial, author, connect } = setup(join(path, "ledger"));
+  const condition = "Once the public discount starts, no membership.";
+  const goal = ok(
+    store.allowPurchase(
+      initial.id,
+      {
+        expectedRevision: initial.revision,
+        terms: { ...terms, condition },
+      },
+      author,
+    ),
+  );
+  const purchases = connect();
+  expect(purchases.permission(goal)?.terms.condition).toBe(condition);
+  ok(store.pause(goal.id, { expectedRevision: goal.revision }, author));
+  expect(purchases.permission(goal)).toBeUndefined();
+});
+
 test("a lost answer stays open across connections until certain failure or success", () => {
   const path = mkdtempSync(join(tmpdir(), "objective-claim-"));
   directories.push(path);

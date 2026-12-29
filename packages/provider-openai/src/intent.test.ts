@@ -2381,3 +2381,38 @@ test("purchase permission is judged against the owner's turn and terms, and stay
     await createPurchaseJudge({ apiKey: "dummy-key", fetch: answering([], 503).fetcher })(question),
   ).toBeUndefined();
 });
+
+test("a call request stays in the dialogue before a later withdrawal", async () => {
+  const mock = answering([{ choice: "unclear", confidence: 1 }]);
+  const condition = "Solo si la tienen para recoger mañana";
+  const text = "Sí, pídela.";
+  const price = "Hasta 40 €.";
+  const stop = "Espera, no compres nada.";
+  expect(
+    await createPurchaseJudge({ apiKey: "fixture", fetch: mock.fetcher })({
+      dialogue: [
+        { role: "user", text, inRequest: true },
+        { role: "user", text: price, inRequest: true },
+        { role: "user", text: stop },
+      ],
+      turn: text + "\n" + price,
+      at: "2026-03-28T22:00:00Z",
+      timeZone: "Europe/Madrid",
+      terms: {
+        what: "Blue lamp",
+        condition,
+        quantity: 1,
+        maxTotal: 40,
+        currency: "EUR",
+        sellers: ["Vale"],
+        expires: "2026-03-30T00:00:00Z",
+      },
+    }),
+  ).toBe(false);
+  const input = JSON.stringify(mock.bodies);
+  expect(input).toContain(condition);
+  expect(input).toContain("inRequest");
+  expect(input.indexOf(text)).toBeGreaterThan(0);
+  expect(input.indexOf(price)).toBeGreaterThan(input.indexOf(text));
+  expect(input.indexOf(stop)).toBeGreaterThan(input.lastIndexOf(price));
+});

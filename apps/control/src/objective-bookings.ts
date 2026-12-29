@@ -226,7 +226,10 @@ export class ObjectiveBookings {
         if (purchases.attempt(goal.id)?.state === "checking")
           return denied("Check the outstanding payment first.");
       }
-      const payment = order === undefined ? undefined : purchases.claim(goal, order, signal);
+      const payment =
+        order === undefined
+          ? undefined
+          : purchases.claim(goal, order, signal, { independent: destination.kind === "whatsapp" });
       if (payment && payment.kind !== "claimed") return payment;
       this.db
         .query("INSERT INTO objective_bookings VALUES(?,?,?,?,?,?,?,?,NULL,NULL)")

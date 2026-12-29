@@ -5399,7 +5399,7 @@ export class OutboundErrandOrchestrator {
           extraction.classification === "unanswered" &&
           policy &&
           (isGoalCall(active.errandId)
-            ? this.#options.goalCalls?.live(active.errandId)
+            ? this.#options.goalCalls?.retry(persistedErrand)
             : policy.maxRetryAttempts !== undefined || policy.businessHoursWindow !== undefined) &&
           persistedErrand.retryCount < maxRetries
         ) {

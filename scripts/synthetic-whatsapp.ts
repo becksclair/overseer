@@ -26,6 +26,8 @@ type Draft = {
   chat: SyntheticChat;
   text: string;
   proof: string;
+  created: number;
+  closed?: number;
   status: string;
   /** How often it was told to send this one, and when it first was. */
   sends: number;
@@ -82,7 +84,10 @@ const draftTools = [
     description: "Send or cancel a prepared draft, by the proposal_id and proof of its result.",
     inputSchema: {
       type: "object",
-      properties: { ...draftArguments, decision: { type: "string", enum: ["cancel", "send"] } },
+      properties: {
+        ...draftArguments,
+        decision: { type: "string", enum: ["cancel", "send", "request_changes"] },
+      },
       required: ["proposal_id", "proof", "decision"],
     },
     annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
@@ -162,7 +167,33 @@ export function syntheticWhatsApp(
         return { data: { error: "recipient_unavailable", message: refuses[chat.id] } };
       const [id, proof] = [crypto.randomUUID(), crypto.randomUUID()];
       const text = String(args.text);
-      drafts.set(id, { chat, text, proof, status: "awaiting_confirmation", sends: 0 });
+      const created = Date.now();
+      if (proposalContract) {
+        let pending = 0,
+          here = 0;
+        for (const [key, prior] of drafts) {
+          if (prior.status === "awaiting_confirmation" && created - prior.created >= 3600000) {
+            prior.status = "expired";
+            prior.closed = prior.created + 3600000;
+          }
+          if (prior.status === "awaiting_confirmation") {
+            pending++;
+            if (prior.chat === chat) here++;
+            if (prior.chat === chat && prior.text === text)
+              return { data: { ...proposalStatus(key, prior, "pending"), deduplicated: true } };
+          }
+          if (
+            prior.chat === chat &&
+            prior.text === text &&
+            prior.closed &&
+            prior.status !== "changes_requested" &&
+            created - prior.closed <= 900000
+          )
+            return { data: { ...proposalStatus(key, prior, prior.status), deduplicated: true } };
+        }
+        if (pending >= 5 || here >= 3) return { data: { error: "proposal_limit" } };
+      }
+      drafts.set(id, { chat, text, proof, created, status: "awaiting_confirmation", sends: 0 });
       if (proposalContract) return { data: proposalStatus(id, drafts.get(id)!, "pending") };
       return {
         data: { status: "awaiting_confirmation", proposal_id: id, proof, chat: chat.name, text },
@@ -185,7 +216,8 @@ export function syntheticWhatsApp(
       }
       if (proposalContract) {
         const outcome = args.decision === "send" ? proposalContract : "cancelled";
-        draft.status = outcome;
+        draft.status = args.decision === "request_changes" ? "changes_requested" : outcome;
+        draft.closed = Date.now();
         if (outcome === "accepted" && !canGoUnanswered) onSent?.(draft.chat.id, draft.text);
         return { data: proposalStatus(args.proposal_id, draft, outcome) };
       }
@@ -376,6 +408,9 @@ export function syntheticWhatsApp(
     },
     /** How many calls found it out of reach. */
     refused: () => refused,
+    restore: () => {
+      sendFault = undefined;
+    },
     /** Every message she prepared, and whether it went out. */
     drafts: () =>
       [...drafts.values()].map(({ chat, text, status, sends, sentAt }): DraftKept =>

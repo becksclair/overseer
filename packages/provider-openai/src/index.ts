@@ -126,6 +126,7 @@ import {
 import { type CodeEar, codesIn } from "./code-ear.ts";
 import { withMarkedCodes, withSpokenCodes } from "./spoken-codes.ts";
 export { createCodeEar, writtenCodes } from "./code-ear.ts";
+export { createPassphraseSpeller } from "./passphrase-speller.ts";
 export { withMarkedCodes, withSpokenCodes };
 export { partsOf };
 export type { HeardState, LookKind, NoteToHer, StoredAnswer };
@@ -675,18 +676,21 @@ export const DEFAULT_TIMING = {
   reconnectMaxMs: 5_000,
   /** The recording is polled for at this interval after hang-up. */
   recordingPollMs: 3_000,
-  /** Quiet pause after assistant speech before a tool-requested hangup closes the call. */
-  callEndQuietMs: 1_600,
   /** Extra drain margin after estimated assistant playout end before hanging up. */
   callEndPlayoutBufferMs: 700,
-  /** Maximum wait for assistant speech to begin after a tool-requested hangup becomes ready. */
+  /**
+   * How long a line that is to close waits for her next words, to begin or to go on. In recorded
+   * goodbyes up to 2.1 s passed between two sentences.
+   */
   callEndNoSpeechMs: 2_500,
   /** A returned farewell may take two network legs before the first input delta. */
   phoneReplyWindowMs: 3800,
   /** Maximum wait for a pending operator result before draining a tool-requested hangup anyway. */
   callEndResultWaitMs: 8_000,
-  /** Hard ceiling after a tool-requested hangup becomes ready so a rambling reply still ends. */
+  /** Without a word from her for this long, nothing else holds a line that is to close. */
   callEndMaxWaitMs: 12_000,
+  /** No goodbye takes this long, with all the news before it. A voice that never stops is cut off. */
+  callEndLimitMs: 120_000,
 };
 
 /** One step of a call for the host's private, local log. It carries what was said. */
@@ -1327,6 +1331,8 @@ type OpenTurn = {
   inSight?: { camera: boolean };
   /** Where her words ran on into another exchange. */
   ranOn?: { length: number; startMs: number; endMs: number };
+  /** On a line that is to close: how much text came before each of her words, and when it is played. */
+  playing?: { length: number; startMs: number; until: number }[];
   text: string;
   startMs: number;
   endMs: number;
@@ -1535,7 +1541,6 @@ type ActiveCall = {
     waitingForResult: boolean;
     armedAt: number;
     readyAt?: number;
-    spokeAfterReady: boolean;
     timer?: Timer;
     onEnd?: () => void;
   };
@@ -4622,7 +4627,8 @@ export class OpenAiLiveGateway {
         basis: "first_words",
       });
     call.lastTranscriptAt = Date.now();
-    if (call.connected) {
+    // A space of hers is no speech.
+    if (call.connected && (role === "user" || event.delta.trim())) {
       // A caller's audio has already happened when its transcript arrives. Anchor the
       // session clock there so a short reply scheduled after a gap cannot close early.
       this.trackPlayout(
@@ -4641,10 +4647,8 @@ export class OpenAiLiveGateway {
       }
       if (role === "assistant") {
         call.lastAssistantTranscriptAt = call.lastTranscriptAt;
-        if (call.pendingEnd && !call.pendingEnd.waitingForResult) {
-          call.pendingEnd.spokeAfterReady = true;
+        if (call.pendingEnd && !call.pendingEnd.waitingForResult)
           this.schedulePendingEndCheck(call);
-        }
       }
     }
     // She is speaking, so any acknowledgement owed has started.
@@ -4873,6 +4877,12 @@ export class OpenAiLiveGateway {
     }
     if (role === "user" && this.maySeeOther(call))
       turn.inSight = { camera: turn.inSight?.camera || this.cameraOn(call) };
+    if (role === "assistant" && call.pendingEnd)
+      (turn.playing ??= []).push({
+        length: turn.text.length,
+        startMs: Number(event.start_ms) || turn.endMs,
+        until: call.outputPlayoutUntil ?? 0,
+      });
     turn.text += event.delta;
     turn.heardAt = Date.now();
     turn.endMs = Number(event.end_ms) || turn.endMs;
@@ -5622,7 +5632,12 @@ export class OpenAiLiveGateway {
   }
 
   /** What somebody waits for is told as `kind`. The rest is told silently, and once. */
-  private tellUnheard(call: ActiveCall, judged: Judged, kind: "thinking" | "commentary"): void {
+  private tellUnheard(
+    call: ActiveCall,
+    judged: Judged,
+    kind: "thinking" | "commentary",
+    isInPlaceOfSound = false,
+  ): void {
     const toAdd = call.open.user?.toAdd ?? [];
     const unheard = judged.unheard.filter(
       ({ answer, due }) => (kind === "commentary" || due) && !toAdd.includes(answer),
@@ -5637,8 +5652,8 @@ export class OpenAiLiveGateway {
     this.noteOpen(call, "thinking", news, (answer) => call.unheard.noted(answer, "soon"));
     for (const answer of minor) if (answer.isNoted) answer.isLeftToHer = true;
     const awaited = those("awaited");
-    // That something was done is no reason to break a silence.
-    if (kind === "thinking" || !isOnlyDone({ answers: awaited }))
+    // That something was done is no reason to break a silence that would last without it.
+    if (kind === "thinking" || isInPlaceOfSound || !isOnlyDone({ answers: awaited }))
       this.noteOpen(
         call,
         kind,
@@ -10185,7 +10200,8 @@ export class OpenAiLiveGateway {
    * While work runs, let her make a sound once the line has been quiet for a while. The quiet is
    * counted from the last word either of them said, so talk during a lookup postpones the sound
    * without starting the whole wait again. An answer that they have not heard goes before it: they
-   * wait for both, and a sound followed by quiet would only hide it.
+   * wait for both, and a sound followed by quiet would only hide it. So does a part of the work that
+   * is done already, which says more than a sound.
    */
   private scheduleNudge(
     call: ActiveCall,
@@ -10206,7 +10222,7 @@ export class OpenAiLiveGateway {
       const again = () => this.scheduleNudge(call, work, from);
       if (quietLeft() > 0) return again();
       const open = this.isSilent(call) ? this.openAnswers(call, Infinity, "wait") : [];
-      if (isOnlyDone({ answers: open })) {
+      if (!open.length) {
         if (!call.open.user && !call.open.assistant && call.userSpeechStopped !== false)
           this.cueWait(call, work, kind);
         return this.scheduleNudge(call, work);
@@ -10216,11 +10232,11 @@ export class OpenAiLiveGateway {
         if (isOver() || !this.isSilent(call) || call.lastTranscriptAt !== lastTranscriptAt)
           return again();
         const awaited = judged.unheard.filter(
-          ({ answer, verdict }) => judged.mayBegin && verdict === "awaited" && !answer.isDone,
+          ({ verdict }) => judged.mayBegin && verdict === "awaited",
         );
         if (awaited.some(({ answer }) => !answer.isRaised)) {
           const unheard = judged.unheard.filter(({ answer }) => !answer.isRaised);
-          this.tellUnheard(call, { ...judged, unheard }, "commentary");
+          this.tellUnheard(call, { ...judged, unheard }, "commentary", true);
           work.nudges += 1;
         } else {
           // Brought up once, and passed over. She reads of it again, and what she says is up to her.
@@ -12655,7 +12671,6 @@ export class OpenAiLiveGateway {
     if (call.pendingEnd?.waitingForResult && isEnd) {
       call.pendingEnd.waitingForResult = false;
       call.pendingEnd.readyAt = Date.now();
-      call.pendingEnd.spokeAfterReady = false;
       this.schedulePendingEndCheck(call);
     }
   }
@@ -12683,7 +12698,6 @@ export class OpenAiLiveGateway {
       if (!options?.waitForResult && call.pendingEnd.waitingForResult) {
         call.pendingEnd.waitingForResult = false;
         call.pendingEnd.readyAt = Date.now();
-        call.pendingEnd.spokeAfterReady = false;
         this.schedulePendingEndCheck(call);
       }
       return true;
@@ -12695,11 +12709,21 @@ export class OpenAiLiveGateway {
       waitingForResult: waitForResult,
       armedAt: now,
       ...(waitForResult ? {} : { readyAt: now }),
-      spokeAfterReady: false,
       onEnd: options?.onEnd,
     };
     this.schedulePendingEndCheck(call);
     return true;
+  }
+
+  /** The line is cut while she speaks. What was not played by then has told nobody anything. */
+  private dropUnplayed(call: ActiveCall): void {
+    const turn = call.open.assistant;
+    const from = turn?.playing?.find(
+      ({ until }) => until + this.timing.callEndPlayoutBufferMs > Date.now(),
+    );
+    if (!turn || !from) return;
+    turn.text = turn.text.slice(0, from.length);
+    turn.endMs = from.startMs;
   }
 
   private schedulePendingEndCheck(call: ActiveCall): void {
@@ -12718,16 +12742,17 @@ export class OpenAiLiveGateway {
       }
       pending.waitingForResult = false;
       pending.readyAt = now;
-      pending.spokeAfterReady = false;
     }
-    const readyAt = pending.readyAt ?? now;
-    const hardDeadline = readyAt + this.timing.callEndMaxWaitMs;
-    const playoutDoneAt = (call.outputPlayoutUntil ?? 0) + this.timing.callEndPlayoutBufferMs;
-    const lastOutputDoneAt = (call.lastAssistantTranscriptAt ?? 0) + this.timing.callEndQuietMs;
-    const desiredEndAt = pending.spokeAfterReady
-      ? Math.max(playoutDoneAt, lastOutputDoneAt)
-      : Math.max(playoutDoneAt, lastOutputDoneAt, readyAt + this.timing.callEndNoSpeechMs);
-    const dueAt = Math.min(hardDeadline, Math.max(desiredEndAt, codeHold(call)));
+    const { readyAt = now } = pending;
+    const limitAt = pending.armedAt + this.timing.callEndLimitMs;
+    const heardAt = (call.outputPlayoutUntil ?? 0) + this.timing.callEndPlayoutBufferMs;
+    const lastWordsAt = Math.max(readyAt, call.lastAssistantTranscriptAt ?? 0);
+    const finishedAt = Math.max(heardAt, lastWordsAt + this.timing.callEndNoSpeechMs);
+    const dueAt = Math.min(
+      Math.max(finishedAt, codeHold(call)),
+      lastWordsAt + this.timing.callEndMaxWaitMs,
+      limitAt,
+    );
     if (now < dueAt) {
       pending.timer = setTimeout(
         () => this.schedulePendingEndCheck(call),
@@ -12735,6 +12760,7 @@ export class OpenAiLiveGateway {
       );
       return;
     }
+    if (now >= limitAt) this.dropUnplayed(call);
     call.pendingEnd = undefined;
     this.diagnose(call, "call.end_requested", { reason: pending.reason });
     if (pending.onEnd) pending.onEnd();

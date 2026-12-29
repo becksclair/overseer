@@ -436,6 +436,7 @@ test("the agreement stays visible after withdrawal without suggesting it is live
       { role: "a nearby restaurant" },
     ],
     sharing: "Only the first name",
+    condition: "Only if Ana can come",
     spend: { currency: "EUR", max: 60 },
   };
   const display = (past: boolean) =>
@@ -466,10 +467,12 @@ test("the agreement stays visible after withdrawal without suggesting it is live
     "Ana · ana-1",
     "a nearby restaurant",
     "Only the first name",
+    "Only if Ana can come",
     "60",
     "Pause",
   ])
     expect(current).toContain(term);
   expect(current).not.toContain("Past agreement");
   expect(display(true)).toContain("Past agreement");
+  expect(display(true)).toContain("Only if Ana can come");
 });

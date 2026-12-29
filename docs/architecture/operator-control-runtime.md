@@ -135,6 +135,8 @@ An initial `OperatorHandoff`—currently implemented through the older `TaskStee
 5. commit and publish;
 6. only then begin the external operator call.
 
+A spoken correction follows the active job that the call started, including a job on the chat lane while the work lane is busy. This also applies when the last words reach the operator after hang-up.
+
 An active-episode `TaskSteer` is a separate idempotent action against the existing voice-session/`delegationId`/`taskId`. It appends no `TaskAccepted`, creates no delegation/task/dispatch row, and claims no task slot.
 
 OpenAI exposes this path as the dedicated typed `steer_operator` tool with one trimmed instruction capped at 2,000 characters. `overseerd` fences the current connection epoch and provider session, joins the new provider tool-call ID to the still-open delegation and active task, and persists one `delegation_steers` outbox action before a second prompt is sent to the same recorded operator thread. The steering tool-call ID must differ from the initial delegation call and is idempotent within that provider session. Pending actions are safe to claim; a restart quarantines an interrupted dispatch as `indeterminate`; mismatched, duplicate, stale, terminal, or no-longer-active actions fail closed.
@@ -237,7 +239,9 @@ Interim assistant text, arbitrary permission metadata, SDK envelopes, hidden rea
 
 A watch ends when its thread has moved to another machine, was archived or is gone, and the owner is told so. One that was made for the next result also ends with the next run. While T3 or the machine of a thread cannot be reached, the watch stays: the failure is reported once, and the list says since when. A run that ends and is followed by another one between two looks is not told.
 
-The owner starts and stops a watch by asking for it, typed on any device or on a call. `list_t3_threads`, `watch_t3_thread` and `stop_watching_t3_thread` are offered as the reminder changes are: not to callers, on the phone line, to a public persona or in work that no word of the owner started. They only read in T3 Code. The list has the 50 newest threads of T3 Code on the daemon's computer and says if there are more, and T3 itself searches the titles.
+The [owner's decision of 28 December 2026](../adr/0003-tool-plane-mcp-and-portable-plugins.md#decision) gives her the same access in chat and on calls. She can use `list_t3_threads`, `watch_t3_thread` and `stop_watching_t3_thread` in chat, on an app call or after unlocking the phone line. Other callers, public personas and work the owner did not request receive none of these tools. They only read in T3 Code. The list shows the 50 newest threads on the daemon's computer and indicates whether there are more. T3 searches the titles.
+
+The runtime checks whether the call is private or the line is unlocked both when it queues news and when it delivers it. Once the call reports the update as spoken, the inbox skips it. If the call ends before delivery, the next watch check saves the update in the owner's inbox once.
 
 `watch_t3_thread` looks at the thread first. It starts no watch if nothing runs there, or if the thread moved, was archived, is gone or cannot be reached, and its result says which. What the thread waits for at that moment is in the result and is not told again. A new watch ends with the next run, unless the owner wants it to go on. The end of a job from `delegate_coding` is told nowhere else, so a watch on its thread tells nothing twice.
 

@@ -77,6 +77,46 @@ Plugins that send messages rarely say what their answer leaves open. The WhatsAp
 means that WhatsApp accepted the message, and it reports no delivery or read receipts. So the record
 and `ownerApprovals` say what is known, and neither tells anyone how to word it.
 
+## When the source is still preparing an answer
+
+A worker can file what it knows now with `outcome: "unknown"` and `lookAgain`. It names the
+outstanding read in `about`, gives the question and where to look in `question`, and chooses
+`afterSeconds` for the next check and `withinSeconds` for the whole wait. It takes account of the
+source's estimate and how long the answer will be useful to the owner. An empty search alone says
+nothing about whether the source is still loading.
+
+Each distinct read gets its own worker, saved together with the report. It gets the question and
+the same sources and cannot send or order anything. The report names each handle once. Repeating
+the same name and question on the same worker for this request reuses an open read, even across
+turns and restarts. Two questions can share a name without either answer closing the other.
+
+A worker can report again in the same turn after the owner answers a card. If the read already
+answered, found nothing, reported that the records were inconclusive or was stopped, that report
+keeps the original handle. A new instruction can start a fresh read. After a failure or expiry,
+even the same turn can try again.
+
+Between checks the read remains visible in open work and can be stopped. It takes no worker place
+and does not prevent a model change. A full session waits for a place. A plugin update lets the read
+resume after the swap. A temporary failure to open the worker, use the model or hold results in
+the session uses the last delay the worker chose. Delays shorter than a second round up to a second
+so they cannot start paid turns milliseconds apart. A disabled source or one now limited to a phone
+line ends the read with a reason the owner can hear. A phone line itself cannot file a report.
+
+After a restart a due read can safely run again, even if the daemon stopped mid-read. The worker
+can file further findings with a fresh delay while the source is still getting ready. Its first
+deadline stands. If sleep or downtime skipped a scheduled check past that deadline, the worker gets
+the remaining time it would have had on schedule. It can retry temporary outages within that
+window. Its end is saved before the check and cannot move.
+
+Whether awake or just waking up, if the usual delay after an outage would use up the time left,
+the worker splits it between waiting and reading. Only the first outage on waking can shorten
+that delay below a second.
+
+A stop, withholding the conversation or an answer from another worker to the same part of this
+request ends the wait. Kate can also close the handle when the owner has the answer another way.
+An unrelated question leaves the read open. The call, or the usual job alert after it, brings the
+result or a final failure with what the worker learned.
+
 ## A later look at a purchase
 
 After an approved click a shop can take a while to say what became of the order. Kate can start a
@@ -282,17 +322,19 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
   that nobody knows if they had approved it already. The worker's events hold which cards it was
   waiting on (`owner_card` with the state `waiting` or `queued`).
 - **Done, and left out of the result.** The result of a request can leave out what it saved on the way.
-  So when a request from the call has ended, each thing that it has saved, changed or removed is
-  followed by itself until the owner has heard it: silently before Kate's next reply, and aloud once
-  in a silence. The text comes from the same records as the silent note, and not from the worker. She
-  can have told it from the moment that note went out, so a confirmation in passing counts. It has
-  the privacy marks of the request, and is let go once the thing no longer stands like that. What was
-  typed is answered in the chat. Not followed is what was refused, or what was done after a restart
-  of the daemon, on another call than the one they asked on, or by a request that had already ended.
-  It is still the same call if it only lost its connection. What became of a standing rule is also kept
-  with the job until they have heard it, and is told [after the call](#after-the-call) if nobody did.
-  Once Kate has probably said it, neither that nor the part of her answer that says the same comes
-  back to her during the call. If it is still open as they leave, it is hers to say then.
+  So each thing that a request from the call saves, changes or removes is followed by itself until the
+  owner has heard it, from when it is done and not only from when the request ends: silently before
+  Kate's next reply, and aloud once in a silence. While the request goes on it is said in place of a
+  sound that would fill the wait. Only what was last done to a thing is followed. The text comes from
+  the same records as the silent note, and not from the worker. She can have told it from the moment
+  that note went out, so a confirmation in passing counts. It has the privacy marks of the request, and
+  is let go once the thing no longer stands like that. What was typed is answered in the chat. Not
+  followed is what was refused, or what was done after a restart of the daemon, on another call than the
+  one they asked on, or by a request that had already ended. It is still the same call if it only lost
+  its connection. What became of a standing rule or a reminder is also kept with the job until
+  they have heard it, and is told [after the call](#after-the-call) if nobody did. Once Kate has
+  probably said it, neither that nor the part of her answer that says the same comes back to her during
+  the call. If it is still open as they leave, it is hers to say then.
 - **Asked for on another device.** If such a request ends during a call, typed or said on a call that
   is over, Kate gets it silently and once: the request, the device, and its answer or why it failed.
   It is only for her to know, and corrects what the call had as still open. Of something private she
@@ -540,17 +582,19 @@ she never got to. A part is settled only if the judge can quote the words from w
 the quote is found in what was said. It first names what the quote by itself leaves out of the part, so
 a promise to look does not count for what was found. It reads all of it twice. A part closes only if both
 readings agree that it was told. If they differ on all that is open, that waits in the inbox and alerts
-no device. A failure, a question that needs an answer, what came of an approval and a standing rule
-always alert.
+no device. A failure, a question that needs an answer, what came of an approval, and a standing rule or
+a reminder that the job saved, changed or removed always alert.
 One that asks them something is settled once they have answered it, and what else that part says only
 if they heard it. Whatever is unknown, unsure or missing from the verdict stays open, as an alert too many costs
 less than lost news. If a part cannot be understood by itself, the one before it comes with it. What is open is kept in one place, and all
 that tells the owner of it reads that: the alert, Kate as she writes, a later call, and the check of
 what they were told in the chat since, which can settle more of it. What was left for the voice counts
-as a part of its own. So does each standing rule that the job saved, changed or removed, from the
-records and not from the answer: it is told unless she said so on a call, or the answer that they have
-read or are about to get says it. Seeing the chat alone does not settle it, and it is let go once the
-rule no longer stands like that. The judge also says whether the result asks the owner something. It is not asked about a
+as a part of its own. So does each standing rule and each reminder that the job saved, changed or
+removed, from the records and not from the answer: it is told unless she said so on a call, or the answer
+that they have read or are about to get says it. Words of hers that they talked over do not count for it. Seeing the chat alone does not settle it, and it is let
+go once it no longer stands like that, as when a reminder has come up. The records are read again right
+before it is told. Only what Overseer keeps itself is told like this. What a plugin saved, such as a
+calendar entry or a note, is told by the answer. The judge also says whether the result asks the owner something. It is not asked about a
 job that the owner cancelled or saw, or about a failure if nothing was said on a call since. Whatever they were not told becomes one `job_result` item in
 the phone inbox. `CardAlerts` brings it to the device they are at, as it does with a card: the Mac
 or iPad in use at once, and the companion phone if the item is still unread 20 seconds later, or if
@@ -594,8 +638,8 @@ does, and so does an errand or a coding job that ended. Kate writes those to the
   owner knows something already, or leaves it in the inbox. If she thinks they already know, the
   result still stays unread in the inbox without an alert, just as when she decides it needs no
   message. Only ordinary news can wait there like that because she finds it not worth a message. A
-  failure, a decision, what came of an approval, a standing rule, and what both readings of a call
-  found untold reach them with an alert, as they are. Work that was asked for on a call
+  failure, a decision, what came of an approval, a standing rule or a reminder that the work saved,
+  and what both readings of a call found untold reach them with an alert, as they are. Work that was asked for on a call
   counts there also if nobody said a word after it, and typed work once she has spoken on one since.
   What they have probably heard does not come to her, unless it is longer than an inbox item can be:
   then she gets it to tell.
