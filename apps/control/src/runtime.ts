@@ -19895,15 +19895,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const askAfterCall =
     (sessionId: string, connection: OpenAiConnection): AskAfterCall =>
     async (turn, stands, waitMs) => {
-      const began = performance.now();
       const look = options.brainSubagents?.lookAtApps();
       if (!look) return undefined;
-      const apps = (await isSlowerThan(look, waitMs)) ? undefined : await look;
-      if (!apps) return false;
-      if (!appsOnCall(apps)) return undefined;
-      const leftMs = Math.max(0, waitMs - (performance.now() - began));
       if (!connection.externalPhone || !connection.toolContext) return false;
-      const { promise, resolve } = Promise.withResolvers<boolean>();
+      const { promise, resolve } = Promise.withResolvers<boolean | undefined>();
+      let isKnown = false;
       const isStillLast = () =>
         !closing &&
         openAiConnections.get(sessionId) === connection &&
@@ -19911,6 +19907,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         stands();
       const begin = () => {
         const mayBegin = isStillLast();
+        if (mayBegin && !isKnown) return;
         // What a helper of the call is still saving would be saved twice. A call that asked for
         // nothing still has the thread of the one before, with the words of whoever that was with.
         if (
@@ -19930,11 +19927,19 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         }
       };
       waitingLooks.add(begin);
-      const timer = setTimeout(() => {
+      const giveUp = (hasBegun: false | undefined) => {
         waitingLooks.delete(begin);
-        resolve(false);
-      }, leftMs);
+        resolve(hasBegun);
+      };
+      const timer = setTimeout(giveUp, waitMs, false);
       begin();
+      void look.then((apps) => {
+        if (!waitingLooks.has(begin)) return;
+        if (!apps) return giveUp(false);
+        if (isStillLast() && !appsOnCall(apps)) return giveUp(undefined);
+        isKnown = true;
+        begin();
+      });
       return promise.finally(() => clearTimeout(timer));
     };
 

@@ -1272,6 +1272,23 @@ test("a call that ends before anyone knows which apps are connected is looked at
   expect(reports()).toEqual([expect.stringContaining(TAKEN_OUT)]);
 });
 
+test.each(["is called off", "has a call after it"])(
+  "a look at the calendar is over at once if the errand %s before anyone knows which apps are connected",
+  async (what) => {
+    // The wait for it cannot run out.
+    using _ = stoppedClock();
+    const line = await books();
+    const { work, call, rings, reports } = line;
+    const looking = spyOn(work.coordinator, "lookAtApps").mockReturnValue(new Promise(() => {}));
+    await call.hangUp();
+    await until(() => looking.mock.calls.length > 0);
+    if (what === "is called off") callOff(work);
+    else await rings("inbound", "+34600555666");
+    await until(() => reports().length > 0);
+    expect(reports()).toEqual([expect.stringContaining(NOBODY)]);
+  },
+);
+
 test.each(["fails", "takes too long"])(
   "nobody has looked at the calendar if the look for connected apps %s",
   async (what) => {
