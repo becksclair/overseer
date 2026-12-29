@@ -70,7 +70,7 @@ describe("persona packages", () => {
       "kate-public:10": "baad1340cca2f6e79ea556d73e01dad163c5c0db3f36d1a3288e2790ca534d9d",
       "marta:10": "537ad5de6fca118dc23ff8a64de54668c9713ddc5cee1f208e51590a4b91d058",
       "marta-public:16": "515c30770f5536c53eee5db47de77ea7ce7530f19bd8d6e1288904686cead170",
-      "renata-public:1": "a9cefb012cf327234db431caed6ac4b0f7a77940861f95f277a465e5ef8de1bf",
+      "renata-public:2": "ca5c40904947a086553be28af103d446c4e59330a918f6bc7e38c3d85edd5eb0",
       "sky:21": "60e4f24265f92efe31ce682ea51445d322ec1609b9ea0573a6816d65d78553c4",
     };
     for (const persona of loadBundledPersonas().all()) {
@@ -104,7 +104,7 @@ describe("persona packages", () => {
       "kate-public:10": "ce7ab60e11fc10a26cac7ceceabb771f0462698bd65a3e7db1cc9828a63ffbe5",
       "marta:10": "00c1b07f3a3bf40271e69af5010a593a69a145f94e0824401438e7fc51a93a77",
       "marta-public:16": "57f7e42d871b241d688d0eaf1356a7fd82a22ad5e633f28b21079b198e510bf5",
-      "renata-public:1": "22a36a1c7b99384cf4079f9150f583d085af3543243f2ab169e17c2e2f56c851",
+      "renata-public:2": "bccc97d736fb52bbda1e48542952b18256dfcbcea2edb8a9373dcce561a5bc99",
       "sky:21": "3a6e81aa03735af27321446f16e79d7ab4cf4498463ac1902daf3909be0f7146",
     };
     const now = loadBundledPersonas()
@@ -140,7 +140,7 @@ describe("persona packages", () => {
       { id: "kate-public", revision: 10, audience: "public" },
       { id: "marta", revision: 10 },
       { id: "marta-public", revision: 16, audience: "public" },
-      { id: "renata-public", revision: 1, audience: "public" },
+      { id: "renata-public", revision: 2, audience: "public" },
       { id: "sky", revision: 21 },
     ]);
     const base = registry.get("base");
