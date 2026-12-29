@@ -126,7 +126,17 @@ The command accepts only an `emulator-NNNN` serial, so it can never reach a phon
 
 Schema 90 gives the typed chat its own operator thread, and no older version can open such a ledger. Before that step the daemon writes a copy next to the ledger, named `<ledger>.v89-before-operator-lanes` after the schema it had. If the copy fails, for example because the disk is full, the ledger stays as it was and the daemon stops with the reason. An older version still opens it. The next start tries again.
 
-To go back, quit Overseer, move the ledger aside, copy that file to its name and install the older version. What was recorded since the upgrade is only in the ledger that you moved aside. The copy also keeps conversations that are deleted after the upgrade, so remove it once you no longer need it.
+To go back, quit Overseer, move the ledger aside together with the `-wal` and `-shm` files beside it, copy that file to its name and install the older version. What was recorded since the upgrade is only in the ledger that you moved aside. The copy also keeps conversations that are deleted after the upgrade, so remove it once you no longer need it.
+
+## Copy, move or put back a ledger
+
+The daemon keeps a write-ahead log beside the ledger, in a file with the ledger's name and `-wal`. While the daemon runs, and after it was killed, the last changes are only in that file.
+
+- **Copy** a ledger with SQLite, which includes the log: `sqlite3 -readonly <ledger> "VACUUM INTO '<copy>'"`. This also works while the daemon runs. The [nightly backup](../deploy/vesper/backup/README.md) does the same.
+- **Move** a ledger only after the daemon has ended, with the `-wal` and `-shm` files that are beside it.
+- **Put back** a copy only after the daemon has ended. Move the old ledger aside first, with its `-wal` and `-shm`. A log that stays behind would be applied to the copy and damage it.
+
+An older version of the same schema needs no preparation. It turns the ledger back to a rollback journal when it starts and removes both files, also after a daemon was killed. No other program may have the ledger open at that moment.
 
 ## First installation and verification
 

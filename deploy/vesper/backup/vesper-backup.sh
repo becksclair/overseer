@@ -245,6 +245,7 @@ const [src, dest] = process.argv.slice(1);
 let source;
 try {
   source = new Database(src, { readonly: true });
+  source.run("PRAGMA busy_timeout = 30000");
   source.run("VACUUM INTO ?", [dest]);
 } finally {
   source?.close();
