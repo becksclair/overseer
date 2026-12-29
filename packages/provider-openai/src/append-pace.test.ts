@@ -256,11 +256,10 @@ test.each([false, true])(
     await until(() => textOf(c.sent).includes(LAST_RULE), "the last part");
     await Bun.sleep(READ_MS);
     if (speaks) c.says("Well, I was wondering");
-    const newer = `${PERSONA.replaceAll("Rule", "Habit")} And one more.`;
-    c.gateway.updateSessionInstructions("session", newer);
+    c.gateway.updateSessionInstructions("session", NEWER);
     await until(() => got(c, "And one more."), "the newer ones");
     // The part without an answer is given up as one, and not as a reason to stop.
-    expect(textOf(c.sent)).toBe(PERSONA + newer);
+    expect(textOf(c.sent)).toBe(PERSONA + NEWER);
   },
 );
 
@@ -346,6 +345,29 @@ test("while they speak only the first part goes, and the rest once they have fin
   clearInterval(words);
   await allIn(c);
   expect(textOf(c.taken)).toBe(PERSONA);
+});
+
+const NEWER = `${PERSONA.replaceAll("Rule", "Habit")} And one more.`;
+/** Longer than any sound of theirs goes on without a word of it. */
+const WORDLESS_MS = 10_000;
+test.each([
+  { ends: "never", waitsMs: WORDLESS_MS },
+  { ends: "with the connection", waitsMs: 2_000 },
+  { ends: "after a second", waitsMs: 1_000 },
+])("a sound without words, which ends $ends, does not keep her instructions", async (sound) => {
+  const c = await call();
+  c.push("session.input_audio.speech_started");
+  give(c);
+  await Bun.sleep(900);
+  expect(c.sent.filter(isRule)).toHaveLength(1);
+  if (sound.ends === "with the connection") c.disconnects();
+  await Bun.sleep(100);
+  if (sound.ends === "after a second") c.push("session.input_audio.speech_stopped");
+  await Bun.sleep(sound.waitsMs - 900);
+  expect(c.sent.filter(isRule).length).toBeGreaterThan(1);
+  c.gateway.updateSessionInstructions("session", NEWER);
+  await until(() => got(c, "And one more."), "the newer ones");
+  expect(textOf(c.taken)).toBe(PERSONA + NEWER);
 });
 
 test("as they begin to speak, no further part goes", async () => {

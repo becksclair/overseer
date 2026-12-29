@@ -3712,6 +3712,8 @@ export class OpenAiLiveGateway {
             if (!call.pendingSwap) call.exitSwapTakeaway = undefined;
             call.connected = false;
             call.socket = undefined;
+            // Nobody will say on the next one that they have stopped speaking.
+            call.userSpeechStopped = undefined;
             // Their answers are lost with the connection. Twice is better than not at all.
             for (const { part } of call.unansweredAppends.values())
               if (part && !this.isOutdated(call, part)) this.queueParts(call, part);
@@ -4008,6 +4010,7 @@ export class OpenAiLiveGateway {
           this.armTurn(call, "user", call.open.user);
         this.addAtGoodbye(call, call.open.user);
       }
+      this.giveNext(call);
     } else if (event.type === "session.input_transcript.delta") this.heard(call, "user", event);
     else if (event.type === "session.output_transcript.delta") {
       if (typeof event.delta === "string" && event.delta.trim().length > 0) {
@@ -12049,13 +12052,20 @@ export class OpenAiLiveGateway {
     );
   }
 
-  private isIdleNudgeBlocked(call: ActiveCall): boolean {
+  /** For how long they may still say something, although nothing of it has come in words. */
+  private wordlessFor(call: ActiveCall): number {
+    return (call.userSpeechAt ?? 0) + this.timing.wordlessSpeechMs - Date.now();
+  }
+
+  private isOwnerSaying(call: ActiveCall): boolean {
     // A sound that no words follow is none of theirs, or Live never said that it was over.
-    const isWordless =
-      !call.open.user && Date.now() - (call.userSpeechAt ?? 0) >= this.timing.wordlessSpeechMs;
+    return this.isOwnerSpeaking(call) && (!!call.open.user || this.wordlessFor(call) > 0);
+  }
+
+  private isIdleNudgeBlocked(call: ActiveCall): boolean {
     return Boolean(
       !call.connected ||
-      (this.isOwnerSpeaking(call) && !isWordless) ||
+      this.isOwnerSaying(call) ||
       this.isSheSpeaking(call) ||
       call.work ||
       this.isLooking(call) ||
@@ -12397,9 +12407,10 @@ export class OpenAiLiveGateway {
     )
       return;
     const { appendAnswerMs } = this.timing;
-    const waits = [...call.unansweredAppends.values()]
-      .map(({ sentAt }) => sentAt + appendAnswerMs - Date.now())
-      .filter((wait) => wait > 0);
+    const answers = [...call.unansweredAppends.values()].map(
+      ({ sentAt }) => sentAt + appendAnswerMs - Date.now(),
+    );
+    const waits = [...answers, this.wordlessFor(call)].filter((wait) => wait > 0);
     call.appendTimer = setTimeout(() => this.giveNext(call), Math.min(appendAnswerMs, ...waits));
     call.appendTimer.unref?.();
   }
@@ -12410,7 +12421,7 @@ export class OpenAiLiveGateway {
     if (!part) return false;
     // She does not hear them well while she is read something. But the first part says where she
     // stands now, so that one does not wait.
-    if (part.place !== part.first && this.isOwnerSpeaking(call)) return false;
+    if (part.place !== part.first && this.isOwnerSaying(call)) return false;
     // What was refused goes again first, and by itself.
     if (call.toGiveAgain.length || (part.isRefused && this.isAnswerDue(call))) return false;
     const ahead = this.partsAhead(call);
