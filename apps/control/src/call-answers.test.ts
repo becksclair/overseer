@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import type { SessionCall } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
 import { CallRecords } from "./call-records.ts";
+import { toldOn } from "./conversation-fixture.ts";
 import { BRAIN_PROJECT_ID } from "./operator-drivers.ts";
 import {
   createT3OperatorRuntime,
@@ -32,13 +33,15 @@ async function call(options: Parameters<typeof voiceTask>[1] = {}, driver = "t3"
   const host = await voiceTask(operator, { ledger, partialReplyDelayMs: 600_000, ...options });
   /** The answers in the card, by what was asked and the text of their events. */
   const inCard = (card: SessionCall | undefined) =>
-    card?.answers?.map(({ request, eventIds }) => [
-      request,
-      ...eventIds.map((id) => {
-        const event = ledger.replay("voice-1", 0).events.find(({ eventId }) => eventId === id);
-        return event?.type === "AssistantTurnFinal" ? event.payload.text : event?.type;
-      }),
-    ]);
+    card &&
+    toldOn(card)?.map(({ request, eventIds }) =>
+      [request].concat(
+        eventIds.map((id) => {
+          const event = ledger.replay("voice-1", 0).events.find(({ eventId }) => eventId === id);
+          return event?.type === "AssistantTurnFinal" ? event.payload.text : event?.type;
+        }),
+      ),
+    );
   let last: SessionCall | undefined;
   const records = new CallRecords(ledger.database);
   const given = () =>
@@ -217,7 +220,7 @@ test("a reply that is no part of what the voice was given stays in the chat", as
 });
 
 test.each(["t3", "brain"])(
-  "a table from %s has to be seen, so the chat keeps it",
+  "a table from %s has to be seen, so no words can have told it",
   async (driver) => {
     const live = await call({}, driver);
     try {
@@ -323,7 +326,7 @@ test.each([
   ["a table at the start", [TABLE, ROOMS]],
   ["a table, and a remark before the result", ["Let me look.", ROOMS, TABLE]],
   ["a recording that only its own message leads to", [PLAN, CHIME]],
-])("an answer in several messages stays in the chat whole with %s", async (_, texts) => {
+])("no words can have told an answer in several messages with %s", async (_, texts) => {
   const live = await call({
     partialReplyDelayMs: 30,
     judgeNarration: async (text) => text === "Let me look.",

@@ -75,7 +75,7 @@ export type MadeNow = { id: string; stands: boolean } & (
 export type LookedAt = { place: WorkerPlace; state: "reading" | "read" | "unread" };
 
 /** What the records do not know, as only the running daemon does. */
-type Live = {
+export type Live = {
   /** Whether a card of this task is up. None outlives the daemon that shows it. */
   isWaiting?: (sessionId: string, taskId: string) => boolean;
 };
@@ -800,15 +800,25 @@ export class RequestStore {
     return [...looked.values()];
   }
 
-  #entry({ sessionId, isVerified, ...row }: RequestRow, live?: Live): RequestEntry {
-    const standing = standingOf(this.database, row.id, live);
-    const made = this.database
+  /** What it has left somewhere, oldest first, as it is now. */
+  made(id: string): MadeNow[] {
+    return this.database
       .query<{ kind: Made["kind"]; id: string; plugin: string | null }, [string]>(`
         SELECT ref_kind AS kind, ref_id AS id, place AS plugin FROM request_events
         WHERE request_id = ? AND (type = 'made' OR (type = 'work' AND ref_kind = 'reminder'))
         GROUP BY ref_kind, ref_id, place ORDER BY min(seq)
       `)
-      .all(row.id);
+      .all(id)
+      .map((one) =>
+        one.kind === "draft"
+          ? this.#draft(one.id, one.plugin!)
+          : one.kind === "rule"
+            ? this.#rule(one.id)
+            : this.#reminder(one.id),
+      );
+  }
+
+  #entry({ sessionId, isVerified, ...row }: RequestRow, live?: Live): RequestEntry {
     const turns = this.database
       .query<{ id: string }, [string]>(`
         SELECT ref_id AS id FROM request_events
@@ -820,14 +830,8 @@ export class RequestStore {
       ...(sessionId !== null && { sessionId }),
       isVerified: isVerified === 1,
       turns: turns.map((turn) => turn.id),
-      ...standing,
-      made: made.map(({ kind, id, plugin }) =>
-        kind === "draft"
-          ? this.#draft(id, plugin!)
-          : kind === "rule"
-            ? this.#rule(id)
-            : this.#reminder(id),
-      ),
+      ...standingOf(this.database, row.id, live),
+      made: this.made(row.id),
     };
   }
 

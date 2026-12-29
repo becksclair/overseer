@@ -2,7 +2,12 @@ import { readFileSync } from "node:fs";
 import { expect, mock, test } from "bun:test";
 import type { ComponentProps } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { eventEnvelopeSchema, type EventEnvelope, type SessionCall } from "@overseer/protocol";
+import {
+  eventEnvelopeSchema,
+  type EventEnvelope,
+  type SessionCall,
+  type SessionRequest,
+} from "@overseer/protocol";
 import { createChatProjection } from "../chat-events.ts";
 import { elementTree, mountComponent } from "../component-fixture.ts";
 import { AudioChip, formatAudioTime, middleTruncateAttachmentName } from "./audio-chip.tsx";
@@ -13,7 +18,7 @@ import {
   groupRows,
   withCallCards,
   withTimeDividers,
-  type CallAnswer,
+  type CallRequest,
   type FeedEntry,
   type IdentifiedRow,
 } from "./model.ts";
@@ -307,16 +312,33 @@ const answers = (task: string, text = task) =>
   [`${task} answer`, "AssistantTurnFinal", { turnId: task, text }] as const;
 const ends = (task: string, summary = task) =>
   [`${task} ends`, "TaskCompleted", { summary }] as const;
-/** A call on which these answers were told, each named by its events. */
+const requestOf = (id: string, change: Partial<SessionRequest> = {}): SessionRequest => ({
+  id,
+  state: "done",
+  results: [],
+  made: [],
+  lookedAt: [],
+  ...change,
+});
+/** A call with a request for each of these answers, named by its events. She told them all. */
 const given = (...events: string[][]) =>
-  call("call", local(28, 9, 10), { answers: events.map((eventIds) => ({ eventIds })) });
+  call("call", local(28, 9, 10), {
+    requests: events.map((eventIds, index) =>
+      requestOf(`request ${index}`, {
+        isTold: true,
+        results: [{ at: local(28, 9, 11), by: "answer", eventIds }],
+      }),
+    ),
+  });
 /** What the chat shows, and the rows of each answer in the card. */
 const placed = (rows: readonly IdentifiedRow[], known: SessionCall) => {
   const entries = withCallCards(rows, [known]);
-  const inCard = entries.flatMap((entry) => ("answers" in entry ? entry.answers : []));
+  const inCard = entries
+    .flatMap((entry) => ("requests" in entry ? entry.requests : []))
+    .filter(({ isHere }) => isHere);
   return {
     chat: shape(entries).filter((id) => id !== "call:call"),
-    card: inCard.map((answer) => answer.rows.map(({ id }) => id)),
+    card: inCard.map(({ results }) => results.flatMap((result) => result.rows.map(({ id }) => id))),
   };
 };
 
@@ -459,6 +481,29 @@ test("a silence is measured from the end of a call, and a card divides grouped w
   expect(split.map((item) => item.kind)).toEqual(["work", "call", "work"]);
 });
 
+const cameAt = (minute: number, rows: IdentifiedRow[]) =>
+  rows.map((row) =>
+    Object.assign(row, { createdAt: local(28, 9, minute), firstCreatedAt: undefined }),
+  );
+const typedAt = (minute: number) => ({ ...say("typed"), createdAt: local(28, 9, minute) });
+
+test("an answer nobody heard is in the card, unless they had gone on in the chat before it came", () => {
+  const known = { ...given(["ferry answer", "ferry ends"]), endedAt: local(28, 9, 15) };
+  for (const request of known.requests!) request.isTold = false;
+  const ferry = stored(starts("ferry"), answers("ferry"), ends("ferry"));
+
+  expect(placed(cameAt(12, ferry), known)).toEqual({ chat: [], card: [["ferry answer"]] });
+  // It came after the call, and nothing else did.
+  expect(placed(cameAt(20, ferry), known)).toEqual({ chat: [], card: [["ferry answer"]] });
+  // What they typed during the call does not matter, and what they typed after it does.
+  expect(placed([typedAt(13), ...cameAt(20, ferry)], known).chat).toEqual(["typed"]);
+  const later = placed([typedAt(18), ...cameAt(20, ferry)], known);
+  expect(later).toEqual({ chat: ["typed", "ferry answer"], card: [] });
+  // The card has the request all the same.
+  const [card] = withCallCards([typedAt(18), ...cameAt(20, ferry)], [known]);
+  expect(card).toMatchObject({ requests: [{ isHere: false, results: [{ by: "answer" }] }] });
+});
+
 test("a row updated hours later keeps its first place in time", () => {
   const rows = [
     say("a", local(28, 9)),
@@ -502,7 +547,7 @@ test("a heading names the day in the language of the owner", () => {
 });
 
 const inFeed = {
-  answers: [],
+  requests: [],
   renderRow: (row: IdentifiedRow) => <p key={row.id}>{row.text}</p>,
   onResized() {},
   onShifted() {},
@@ -566,29 +611,40 @@ type Follower = Record<"follow" | "settle" | "jump", () => void> & {
   shift: (by: number) => void;
   pinned: () => boolean;
 };
-const answersOf = (count: number): CallAnswer[] =>
-  Array.from({ length: count }, (_, index) => ({
-    id: `answer ${index}`,
-    request: `Question ${index}?`,
-    rows: [{ ...say(`answer ${index}`), role: "assistant" }],
-  }));
+const withAnswer = (id: string, change: Partial<CallRequest> = {}): CallRequest => ({
+  ...requestOf(id),
+  words: `What of ${id}?`,
+  isTold: true,
+  isHere: true,
+  results: [
+    {
+      at: local(28, 9, 11),
+      by: "answer",
+      eventIds: [`answer ${id}`],
+      rows: [{ ...say(`answer ${id}`), role: "assistant" }],
+    },
+  ],
+  ...change,
+});
+const requestsOf = (count: number) =>
+  Array.from({ length: count }, (_, index) => withAnswer(`${index}`));
 
 test("a card shows the first answers and says how many there are", () => {
   const known = call("c1", local(28, 9));
   const card = mountComponent(CallCard, {
     ...inFeed,
     call: known,
-    answers: answersOf(4),
+    requests: requestsOf(4),
     onOpen() {},
   });
-  const questions = () => card.markup().match(/Question \d/g);
+  const questions = () => card.markup().match(/What of \d/g);
   expect(questions()).toHaveLength(4);
   expect(card.hasElement("chat-call-all")).toBe(false);
   // One more arriving on a live call leaves the rows that are there where they are.
-  card.setProps({ answers: answersOf(5) });
+  card.setProps({ requests: requestsOf(5) });
   expect(questions()).toHaveLength(4);
   expect(card.markup()).toContain("Show all 5");
-  card.setProps({ answers: answersOf(9) });
+  card.setProps({ requests: requestsOf(9) });
   expect(card.markup()).toContain("Show all 9");
   card.fire("chat-call-all", "onClick");
   expect(questions()).toHaveLength(9);
@@ -602,7 +658,7 @@ test("an answer opens in place, and says that it did", () => {
     {
       ...inFeed,
       call: call("c1", local(28, 9)),
-      answers: answersOf(1),
+      requests: requestsOf(1),
       onOpen() {},
       onResized: resized,
     },
@@ -613,17 +669,118 @@ test("an answer opens in place, and says that it did", () => {
   expect(row().props["aria-expanded"]).toBe(false);
   card.fire(row(), "onClick");
   expect(row().props["aria-expanded"]).toBe(true);
-  expect(card.element("chat-call-answer").props.children.key).toBe("answer 0");
+  expect(card.markup()).toContain("answer 0</p>");
   expect(resized).toHaveBeenCalledTimes(1);
   card.fire(row(), "onClick");
   expect(card.hasElement("chat-call-answer")).toBe(false);
+});
+
+test("what nothing shows that they heard stands open, and being told only folds it", () => {
+  const shown = (change: Partial<CallRequest>) => {
+    const request = withAnswer("ferry", change);
+    return renderToStaticMarkup(
+      <CallCard
+        {...inFeed}
+        call={call("c1", local(28, 9))}
+        requests={[request]}
+        onOpen={() => {}}
+      />,
+    );
+  };
+  for (const [change, isOpen] of [
+    [{ isTold: false }, true],
+    [{ isTold: true }, false],
+    // Until the call was read, the chat has the answer as well.
+    [{ isTold: undefined, isHere: false }, false],
+    [{ isTold: false, isHere: false }, false],
+    [{ isTold: false, state: "stopped" }, false],
+  ] as const) {
+    expect(shown(change)).toContain("What of ferry?");
+    expect(shown(change)).toContain(`aria-expanded="${isOpen}"`);
+  }
+  const found = { at: local(28, 9, 20), by: "helper", text: "The first one is full." } as const;
+  const results = [
+    ...withAnswer("ferry").results,
+    { ...found, rows: [{ id: "found", role: "assistant", text: found.text }] },
+  ] satisfies CallRequest["results"];
+  // The chat does not show what a helper found, so nothing but the card has it.
+  expect(shown({ isTold: false, isHere: false, results })).toContain(`<p>${found.text}</p>`);
+});
+
+test("what stands open or goes on is listed however many requests there are", () => {
+  const change: Record<number, Partial<CallRequest>> = {
+    6: { state: "waiting" },
+    7: { isTold: false },
+  };
+  const requests = requestsOf(9).map((request, index) => Object.assign(request, change[index]));
+  const card = mountComponent(CallCard, {
+    ...inFeed,
+    call: call("c1", local(28, 9)),
+    requests,
+    onOpen() {},
+  });
+  expect(Array.from(card.markup().matchAll(/What of \d/g), String)).toEqual(
+    [0, 1, 2, 3, 6, 7].map((one) => `What of ${one}`),
+  );
+  expect(card.markup()).toContain("Show all 9");
+});
+
+test("a request says how it stands, and what it left as that is now", () => {
+  const request = withAnswer("ferns", {
+    isTold: false,
+    results: [
+      {
+        at: local(28, 9, 1),
+        by: "helper",
+        text: "Two ferns.",
+        rows: [{ id: "f", role: "assistant", text: "Two ferns." }],
+      },
+      ...withAnswer("ferns").results,
+    ],
+    made: [
+      { kind: "reminder", stands: true, text: "Water the ferns", dueAt: local(28, 17, 30) },
+      { kind: "draft", stands: false, plugin: "mail" },
+    ],
+    lookedAt: [
+      { place: "notes", state: "read" },
+      { place: "mail", state: "unread" },
+    ],
+  });
+  const shown = (change: Partial<CallRequest>) =>
+    renderToStaticMarkup(
+      <CallCard
+        {...inFeed}
+        call={call("c1", local(28, 9))}
+        requests={[{ ...request, ...change }]}
+        onOpen={() => {}}
+      />,
+    );
+  const card = shown({});
+  expect(card).toContain("Water the ferns");
+  expect(card).toMatch(/5:30|17:30/);
+  expect(card).toContain("no longer there");
+  expect(card).toContain("Earlier (1)");
+  expect(card).toContain("Looked in notes. Could not read mail.");
+  // An earlier result is below the last one, and none is left out.
+  expect(card.indexOf("Two ferns.")).toBeGreaterThan(card.indexOf("answer ferns"));
+
+  for (const [state, words] of [
+    ["working", "Working on it"],
+    ["waiting", "Waits for you"],
+    ["failed", "Did not work"],
+    ["stopped", "Stopped"],
+  ] as const)
+    expect(shown({ state })).toContain(words);
+  // There is nothing to open yet.
+  const begun = { state: "working", results: [], made: [], lookedAt: [] } as const;
+  expect(shown({ ...begun, results: [], made: [], lookedAt: [] })).not.toContain("aria-expanded");
 });
 
 test("a search opens the answer it led to, also one that was not listed yet", () => {
   const card = mountComponent<ComponentProps<typeof CallCard>>(CallCard, {
     ...inFeed,
     call: call("c1", local(28, 9)),
-    answers: answersOf(6),
+    requests: requestsOf(6),
     onOpen() {},
   });
   expect(card.hasElement("chat-call-all")).toBe(true);
@@ -632,10 +789,10 @@ test("a search opens the answer it led to, also one that was not listed yet", ()
   card.render();
   expect(card.hasElement("chat-call-all")).toBe(false);
   const marked = () =>
-    [...elementTree(card.element("chat-call"))].flatMap(({ props: { answer, found } }) =>
-      answer && found ? [answer.id] : [],
+    [...elementTree(card.element("chat-call"))].flatMap(({ props: { request, found } }) =>
+      request && found ? [request.id] : [],
     );
-  expect(marked()).toEqual(["answer 5"]);
+  expect(marked()).toEqual(["5"]);
   expect(card.element("chat-call").props["data-found"]).toBeUndefined();
 
   // The brief is the card itself.

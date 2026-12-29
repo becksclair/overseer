@@ -599,7 +599,7 @@ function Feed({
             <CallCard
               key={item.id}
               call={item.call}
-              answers={item.answers}
+              requests={item.requests}
               entering={enteringIds.has(item.id)}
               found={found}
               onOpen={(callId) => onOpenCall?.(callId)}

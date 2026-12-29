@@ -1,12 +1,13 @@
 import type { Database } from "bun:sqlite";
 import { spyOn } from "bun:test";
-import type { EventEnvelope } from "@overseer/protocol";
+import type { EventEnvelope, SessionCall } from "@overseer/protocol";
 import { CallRecords } from "./call-records.ts";
 import { ConversationReader } from "./conversation-reader.ts";
 import type { UnsettledCall } from "./conversation-snapshot.ts";
 import type { Ledger } from "./ledger.ts";
 import { append, enrollPhone, startSession } from "./main-conversation-fixture.ts";
 import { OP_RESOLVE_SECRET_TOOL_NAME } from "./onepassword-secrets.ts";
+import { noteWork } from "./requests.ts";
 
 /** The reader as the runtime makes it, over the calls that the ledger has. */
 export function conversationReader(
@@ -67,7 +68,24 @@ export function delegate(
       VALUES (?1, ?2, ?1, ?1, ?3, ?1, iif(?4 IS NULL, 'eligible', 'sent'), ?4, NULL, '', '')
     `)
     .run(taskId, sessionId, leg, answered ?? null);
+  ledger.database
+    .query(`
+      INSERT OR IGNORE INTO task_dispatches (command_id, session_id, task_id, connection_epoch,
+        instruction, state, created_at, updated_at) VALUES (?1, ?2, ?1, 1, ?1, 'completed', '', '')
+    `)
+    .run(taskId, sessionId);
   ledger.database.exec("PRAGMA foreign_keys = ON");
+  noteWork(ledger.database, { kind: "task", id: taskId, sessionId });
+}
+
+/** What she told on a call: what was asked for, and the messages of the chat that have it. */
+export function toldOn({ requests = [] }: SessionCall) {
+  const told = requests.flatMap(({ words, isTold, results }) =>
+    results.flatMap(({ eventIds }) =>
+      isTold && eventIds ? [{ eventIds, ...(words && { request: words }) }] : [],
+    ),
+  );
+  return told.length ? told : undefined;
 }
 
 /** Records that the Brain asked for a secret, in the thread of now unless another one is named. */

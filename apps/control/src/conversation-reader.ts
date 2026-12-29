@@ -292,9 +292,12 @@ class Read {
   shownCall(leg: Leg, call: SessionCall): SessionCall {
     const view = this.view(leg);
     if (!view?.firstHidden(call.callId)) return call;
-    const { answers, ...card } = call;
-    const left = answers?.filter(({ eventIds }) => eventIds.every((id) => view.isShown(id)));
-    return { ...card, brief: { state: "none" }, ...(left?.length && { answers: left }) };
+    const { requests, ...card } = call;
+    // Nothing says what the rest of a request was read from.
+    const left = requests?.filter(({ results }) =>
+      results.every(({ eventIds }) => eventIds?.every((id) => view.isShown(id))),
+    );
+    return { ...card, brief: { state: "none" }, ...(left?.length && { requests: left }) };
   }
 
   snapshot(at: number): Snapshot {

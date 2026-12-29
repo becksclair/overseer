@@ -849,6 +849,8 @@ export type ControlServiceOptions = {
   onPluginApproval?: (change: PluginApprovalChange) => void;
   /** Hears what a tool has verifiably saved, changed or removed, while its request goes on. */
   onWorkDone?: (done: WorkDone) => void;
+  /** A reminder was set, changed or called off, or went off. */
+  onRemindersMoved?: () => void;
   /** Such cards wait, and another device may show them or no longer show them by now. */
   onCardsMoved?: (waiting: readonly PluginApprovalChange[]) => void;
   /** How far word of such a card has got on the call that is up. */
@@ -2126,7 +2128,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
         options.onError?.(error);
       }
     },
-    onSettled: () => routines.drain(),
+    onSettled: () => {
+      routines.drain();
+      options.onRemindersMoved?.();
+    },
     onError: options.onError,
   });
   function targetFor(session: ReturnType<Ledger["actionSession"]>, requireActionProvider = true) {

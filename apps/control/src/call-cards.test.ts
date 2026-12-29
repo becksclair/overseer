@@ -14,9 +14,11 @@ import { stoppedClock } from "@overseer/test-support/clock";
 import { CallEpisodeStore } from "./call-episodes.ts";
 import { CallRecords, purgeCallRecords } from "./call-records.ts";
 import { recordTaskSources } from "./conversation-archive.ts";
+import { toldOn } from "./conversation-fixture.ts";
 import { Ledger } from "./ledger.ts";
 import { IdleOperatorManager, openSocket } from "./live-context-test-support.ts";
 import { append, reset, tick } from "./main-conversation-fixture.ts";
+import { noteWork } from "./requests.ts";
 import { resetCommand } from "./runtime-fixture.ts";
 import { createOperatorRuntime } from "./runtime.ts";
 import { SAID_IN_PRIVATE } from "./source-labels.ts";
@@ -253,7 +255,14 @@ const giveAnswer = (
       INSERT INTO delegations VALUES (?1, ?2, ?1, ?1, ?3, ?1, 'sent', ?4, NULL, ?5, ?5)
     `)
     .run(taskId, SESSION, leg, sequence, new Date().toISOString());
+  ledger.database
+    .query(`
+      INSERT INTO task_dispatches (command_id, session_id, task_id, connection_epoch, instruction,
+        state, created_at, updated_at) VALUES (?1, ?2, ?1, ?3, ?1, 'completed', ?4, ?4)
+    `)
+    .run(taskId, SESSION, epoch, new Date().toISOString());
   ledger.database.exec("PRAGMA foreign_keys = ON");
+  noteWork(ledger.database, { kind: "task", id: taskId, sessionId: SESSION });
   return { eventIds: [...eventIds] };
 };
 
@@ -735,8 +744,8 @@ describe("call cards", () => {
 
       // Until then the chat has both, and the one she never told stays where it was.
       const [ready, ...before] = owner.cards().toReversed();
-      expect(before.filter((card) => card.answers)).toEqual([]);
-      expect(ready!.answers).toEqual([told]);
+      expect(before.filter((card) => toldOn(card))).toEqual([]);
+      expect(toldOn(ready!)).toEqual([told]);
       expect(ledger.sessionEventSequence(SESSION)).toBe(events);
       // Each is judged by what was said, and the brief knows of no answer but as a job.
       for (const [index, answer] of ["The nine o'clock ferry.", PRICE].entries()) {
@@ -780,7 +789,7 @@ describe("call cards", () => {
       await owner.call("DELETE");
       await until(() => host.judged.length === 2);
       const { through, calls } = conversationPageSchema.parse(await read(""));
-      expect(calls.map(({ call }) => call.answers)).toEqual([undefined]);
+      expect(calls.map(({ call }) => toldOn(call))).toEqual([undefined]);
 
       gate.resolve();
       const heard = () =>
@@ -788,11 +797,11 @@ describe("call cards", () => {
           | { call: SessionCall }
           | undefined;
       await until(() => heard()?.call.brief.state === "ready");
-      expect(heard()!.call.answers).toEqual([told]);
+      expect(toldOn(heard()!.call)).toEqual([told]);
       const updates = await read(`/updates?after=${encodeURIComponent(through)}`);
       expect(conversationUpdatesSchema.parse(updates)).toMatchObject({
         state: "current",
-        calls: [{ sessionId: SESSION, call: { brief: { state: "ready" }, answers: [told] } }],
+        calls: [{ sessionId: SESSION, call: heard()!.call }],
       });
     } finally {
       await stop(host);
@@ -824,14 +833,14 @@ describe("call cards", () => {
         await owner.call("DELETE");
         if (isRetried) {
           await until(() => owner.card()?.brief.state === "missing" && owner.card()!.endedAt);
-          expect(owner.card()!.answers).toBeUndefined();
+          expect(toldOn(owner.card()!)).toBeUndefined();
           host.judged.length = 0;
           host.replyWith(written);
           const { callId } = owner.card()!;
           owner.send({ type: "session.call.brief", sessionId: SESSION, callId });
         }
         await until(() => owner.card()?.brief.state === "ready");
-        expect(owner.card()!.answers).toEqual([told!]);
+        expect(toldOn(owner.card()!)).toEqual([told!]);
 
         // Only the owner sees the verdict, so it rests on the words that her recap must not have.
         expect(host.judged).toHaveLength(2);
@@ -909,7 +918,7 @@ describe("call cards", () => {
       host.told("nine o'clock", PRICE);
       await owner.call("DELETE");
       await until(() => owner.card()?.brief.state === "missing" && owner.card()!.endedAt);
-      expect(owner.card()!.answers).toBeUndefined();
+      expect(toldOn(owner.card()!)).toBeUndefined();
 
       const retry = async (state: SessionCall["brief"]["state"]) => {
         const before = owner.cards().length;
@@ -922,11 +931,11 @@ describe("call cards", () => {
       // Verdicts without a brief leave the card as it is.
       host.replyWith(async () => ({ summary: RECAP, ownerBrief: "" }));
       await retry("missing");
-      expect(owner.card()!.answers).toBeUndefined();
+      expect(toldOn(owner.card()!)).toBeUndefined();
       host.told("nine o'clock");
       host.replyWith(written);
       await retry("ready");
-      expect(owner.card()!.answers).toEqual([answers[0]!]);
+      expect(toldOn(owner.card()!)).toEqual([answers[0]!]);
 
       const calls = new CallRecords(host.ledger.database);
       const { callId } = owner.card()!;
@@ -958,7 +967,7 @@ describe("call cards", () => {
       await until(() => owner.card()?.brief.state === "ready");
       expect(host.judged).toHaveLength(1);
       expect([...host.requests, ...host.judged].join()).not.toContain("heron");
-      expect(owner.card()!.answers).toEqual([told]);
+      expect(toldOn(owner.card()!)).toEqual([told]);
     } finally {
       await stop(host);
     }
@@ -981,13 +990,14 @@ describe("call cards", () => {
 
       await owner.call("POST", { desktopAttemptId });
       await until(() => owner.card()?.endedAt === null);
-      expect(owner.card()!.answers).toEqual([answers[0]!]);
+      expect(toldOn(owner.card()!)).toEqual([answers[0]!]);
       host.say("user", "And what does it cost?");
       host.say("assistant", "Forty pounds.");
       host.told(PRICE);
       await owner.call("DELETE", { desktopAttemptId });
       await until(() => owner.card()?.brief.state === "ready");
-      expect(owner.card()).toMatchObject({ legs: ["live_1", "live_2"], answers });
+      expect(owner.card()!.legs).toEqual(["live_1", "live_2"]);
+      expect(toldOn(owner.card()!)).toEqual(answers);
     } finally {
       await stop(host);
     }
@@ -1025,8 +1035,8 @@ describe("call cards", () => {
           owner.send({ type: "session.call.brief", sessionId: SESSION, callId });
         }
         await until(() => owner.card()?.brief.state === "ready" && owner.card()!.endedAt);
-        const { answers, brief } = owner.card()!;
-        expect(answers).toEqual([answer]);
+        const { brief } = owner.card()!;
+        expect(toldOn(owner.card()!)).toEqual([answer]);
         expect(brief).toEqual({ state: "ready", text: BRIEF });
       } finally {
         await stop(host);
@@ -1056,7 +1066,8 @@ describe("call cards", () => {
       await back.call("DELETE", { desktopAttemptId });
       await until(() => back.card()?.brief.state === "ready");
       expect(new Set(back.cards().map((card) => card.callId))).toEqual(new Set([desktopAttemptId]));
-      expect(back.card()).toMatchObject({ legs: ["live_1", "live_2"], answers });
+      expect(back.card()!.legs).toEqual(["live_1", "live_2"]);
+      expect(toldOn(back.card()!)).toEqual(answers);
       expect(host.requests.at(-1)).toContain("Which ferry should I take");
       expect(host.requests.at(-1)).toContain("Booked for nine.");
     } finally {
@@ -1343,10 +1354,8 @@ describe("a daemon that stopped before a brief was written", () => {
       expect(next.requests).toEqual([]);
       jest.advanceTimersByTime(RECOVERY_MS);
       await timers.until(() => owner.card()!.brief.state === "ready");
-      expect(owner.card()).toMatchObject({
-        brief: { state: "ready", text: BRIEF },
-        answers: [price],
-      });
+      expect(owner.card()!.brief).toEqual({ state: "ready", text: BRIEF });
+      expect(toldOn(owner.card()!)).toEqual([price]);
       expect(next.requests).toHaveLength(1);
       expect(recaps()).toEqual([RECAP]);
     },
@@ -1712,7 +1721,7 @@ test("calls from before the cards show the recap she wrote, and never the quoted
     const second = giveAnswer(host.ledger, owner.epoch, "live_2");
 
     const old = (await host.connect("resume")).cards();
-    expect(old.map((card) => card.answers)).toEqual([[first], [second], undefined]);
+    expect(old.map((card) => toldOn(card))).toEqual([[first], [second], undefined]);
     expect(old.map((card) => card.legs)).toEqual([["live_1"], ["live_2"], ["live_3"]]);
     expect(old.map((card) => card.brief)).toEqual([
       { state: "ready", text: RECAP },
@@ -1725,17 +1734,16 @@ test("calls from before the cards show the recap she wrote, and never the quoted
     calls.adopt(SESSION, old[1]!);
     const ids = calls.given(SESSION, old[1]!.legs).map(({ id }) => [id, false]);
     calls.saveBrief(SESSION, old[1]!.callId, BRIEF, Object.fromEntries(ids));
-    expect(calls.list(SESSION, now)[1]).toMatchObject({
-      answers: [second],
-      brief: { state: "ready" },
-    });
+    const [, changed] = calls.list(SESSION, now);
+    expect(changed!.brief.state).toBe("ready");
+    expect(toldOn(changed!)).toEqual([second]);
 
     // A deleted session keeps nothing, and a late brief does not bring it back.
     purgeCallRecords(database, SESSION);
     calls.saveBrief(SESSION, old[1]!.callId, BRIEF);
     expect(database.query("SELECT * FROM call_records").all()).toEqual([]);
     database.query("DELETE FROM sessions WHERE session_id = ?").run(SESSION);
-    expect(calls.list(SESSION, now).filter((card) => card.answers)).toEqual([]);
+    expect(calls.list(SESSION, now).filter((card) => toldOn(card))).toEqual([]);
   } finally {
     await stop(host);
   }
@@ -1750,7 +1758,7 @@ test("the card of a call from before the verdicts keeps every answer it was give
   const answer = giveAnswer(ledger, owner.epoch, "live_1");
   await owner.call("DELETE");
   await until(() => owner.card()?.brief.state === "ready");
-  expect(owner.card()!.answers).toBeUndefined();
+  expect(toldOn(owner.card()!)).toBeUndefined();
   await host.runtime.close();
 
   // The table as an earlier daemon left it. Every start after that finds the column there.
@@ -1758,7 +1766,7 @@ test("the card of a call from before the verdicts keeps every answer it was give
   try {
     for (const _ of [1, 2]) {
       const next = await daemon(ledger);
-      expect((await next.connect("resume")).card()!.answers).toEqual([answer]);
+      expect(toldOn((await next.connect("resume")).card()!)).toEqual([answer]);
       await next.runtime.close();
     }
   } finally {
@@ -1952,7 +1960,7 @@ describe("after a Reset", () => {
       expect(host.requests).toEqual([]);
       expect(owner.card()!.brief).toEqual({ state: "ready", text: NOTE });
       // Nobody could tell whether she told it, so the chat has it.
-      expect(owner.card()!.answers).toBeUndefined();
+      expect(toldOn(owner.card()!)).toBeUndefined();
       const told = await nextCall(host);
       expect(told).toContain(NOTE);
       expect(told).not.toMatch(FERRY);

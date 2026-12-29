@@ -17,6 +17,7 @@ import {
 import {
   askForSecret,
   connectCall,
+  toldOn,
   conversationReader,
   converse,
   countReads,
@@ -557,7 +558,7 @@ describe("calls", () => {
     const answers = () => {
       const page = conversationReader(ledger).page(DESKTOP);
       return [
-        page.calls.flatMap(({ call }) => call.answers ?? []),
+        page.calls.flatMap(({ call }) => toldOn(call) ?? []),
         new CallRecords(ledger.database).given("desk-one", ["call"]).map(({ text }) => text),
       ];
     };

@@ -10,23 +10,27 @@ import {
   type RefObject,
 } from "react";
 import { flushSync } from "react-dom";
-import type { SessionCall } from "@overseer/protocol";
+import type { SessionCall, SessionRequest } from "@overseer/protocol";
 import { ArrowLeft, ChevronRight, Phone, PhoneCall } from "lucide-react";
 import { formatCallTime } from "../call-cost.ts";
 import {
   cardId,
-  type CallAnswer,
+  type CallRequest,
+  type CallResult,
   type Found,
   type IdentifiedRow,
+  latestResults,
+  messagesIn,
   type OutsideCall,
+  standsOpen,
 } from "./model.ts";
 
 const AnswerOpening = lazy(async () => ({
   default: (await import("./markdown.tsx")).AnswerOpening,
 }));
 
-/** How many answers a card shows before the owner asks for all of them. */
-const FIRST_ANSWERS = 4;
+/** How many requests a card shows before the owner asks for all of them. */
+const FIRST_REQUESTS = 4;
 
 function useNow(ticking: boolean) {
   const [now, setNow] = useState(() => Date.now());
@@ -119,25 +123,148 @@ export function OutsideCallCard({
   );
 }
 
-/** One answer on one line: what was asked if that fits there, otherwise how the answer begins. */
-function Answer({
-  answer: { request, rows },
+/** Nothing is said of what is done, as its result says it. */
+const STATES: Partial<Record<SessionRequest["state"], string>> = {
+  asked: "Not started yet",
+  working: "Working on it",
+  waiting: "Waits for you",
+  failed: "Did not work",
+  stopped: "Stopped",
+};
+const NOT_OVER: ReadonlySet<SessionRequest["state"]> = new Set(["asked", "working", "waiting"]);
+/** Where a result is from, if she did not write it to them herself. */
+const FROM: Partial<Record<CallResult["by"], string>> = {
+  helper: "Found by a helper",
+  coding: "From the coding job",
+  call: "From the phone call",
+  goal: "From the goal",
+  watch: "From what is watched",
+};
+const PLACES = new Map([
+  ["files", "files on the computer"],
+  ["notes", "notes"],
+]);
+const placeName = (place: string) => PLACES.get(place) ?? place.replaceAll("-", " ");
+const dayAndTime = (at: string) =>
+  new Date(at).toLocaleString(undefined, {
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  });
+
+type Made = SessionRequest["made"][number];
+/** Something that a request has left, as it is now and not as it was when it was told. */
+function describeMade(made: Made): { what: string; words?: string; now?: string } {
+  switch (made.kind) {
+    case "draft": {
+      const { message, stands, plugin } = made;
+      const to =
+        message && "to" in message
+          ? message.to.map(({ name, email }) => name ?? email).join(", ")
+          : (message?.recipient.name ?? message?.recipient.number);
+      return {
+        what: `Draft${to ? ` to ${to}` : ""} in ${placeName(plugin)}`,
+        ...(message?.text && { words: message.text }),
+        now: stands ? "saved, not sent" : "no longer there",
+      };
+    }
+    case "reminder": {
+      const { text, dueAt, wentOffAt, stands } = made;
+      const now = dueAt
+        ? dayAndTime(dueAt)
+        : wentOffAt
+          ? `went off ${dayAndTime(wentOffAt)}`
+          : stands
+            ? "paused"
+            : "called off";
+      return { what: "Reminder", ...(text && { words: text }), now };
+    }
+    case "rule":
+      return {
+        what: "Kept in mind",
+        ...(made.text && { words: made.text }),
+        ...(!made.stands && { now: "no longer" }),
+      };
+  }
+}
+const madeLine = (made: Made) => {
+  const { what, words, now } = describeMade(made);
+  return [what, words, now].filter(Boolean).join(" · ");
+};
+
+function MadeNow({ made }: { made: Made }) {
+  const { what, words, now } = describeMade(made);
+  return (
+    <p className="chat-call-made" data-gone={!made.stands || undefined}>
+      <strong>{what}</strong>
+      {words && <span dir="auto">{words}</span>}
+      {now && <small>{now}</small>}
+    </p>
+  );
+}
+
+function Results({
+  results,
+  renderRow,
+}: {
+  results: readonly CallResult[];
+  renderRow: (row: IdentifiedRow) => ReactNode;
+}) {
+  return results.map(({ by, at, rows, uncertain }) => (
+    <div className="chat-call-result" key={rows[0]!.id}>
+      <small>
+        {FROM[by] && `${FROM[by]} · `}
+        <time dateTime={at}>{dayAndTime(at)}</time>
+      </small>
+      {rows.map(renderRow)}
+      {uncertain && (
+        <p className="chat-call-note" dir="auto">
+          Still open: {uncertain}
+        </p>
+      )}
+    </div>
+  ));
+}
+
+/** Where it was looked for. An answer such as "there is nothing" rests on what could be read. */
+function LookedAt({ places }: { places: SessionRequest["lookedAt"] }) {
+  const named = (state: "read" | "unread" | "reading") =>
+    places.flatMap((one) => (one.state === state ? [placeName(one.place)] : [])).join(", ");
+  const lines = [
+    ["Looked in", named("read")],
+    ["Looking in", named("reading")],
+    ["Could not read", named("unread")],
+  ].filter(([, names]) => names);
+  if (!lines.length) return null;
+  return <p className="chat-call-note">{lines.map((line) => `${line.join(" ")}.`).join(" ")}</p>;
+}
+
+/** One request on one line: what was asked if that fits there, otherwise how its result begins. */
+function Request({
+  request,
   found,
   renderRow,
   onResized,
 }: {
-  answer: CallAnswer;
-  /** A search led to this answer. */
+  request: CallRequest;
+  /** A search led to one of its results. */
   found?: object;
   renderRow: (row: IdentifiedRow) => ReactNode;
   onResized: () => void;
 }) {
-  const [open, setOpen] = useState(false);
+  const { words, state, results, made, lookedAt } = request;
+  const isOpenByItself = standsOpen(request);
+  // Until they fold or unfold it themselves, it follows what is known of the request.
+  const [chosen, setOpen] = useState<boolean>();
   const [openedFor, setOpenedFor] = useState<object>();
   if (found && found !== openedFor) {
     setOpenedFor(found);
     setOpen(true);
   }
+  const hasMore = results.length > 0 || made.length > 0 || lookedAt.length > 0;
+  const open = hasMore && (chosen ?? isOpenByItself);
   const [fits, setFits] = useState(true);
   const asked = useRef<HTMLSpanElement>(null);
   useLayoutEffect(() => {
@@ -148,31 +275,66 @@ function Answer({
     const observer = new ResizeObserver(measure);
     observer.observe(element);
     return () => observer.disconnect();
-  }, [open, request]);
+  }, [open, words]);
 
   function toggle() {
     flushSync(() => setOpen(!open));
     onResized();
   }
 
-  const text = rows.map((row) => row.text).join("\n\n");
-  const showsRequest = Boolean(request) && (open || fits);
-  return (
-    <li>
-      <button type="button" aria-expanded={open} onClick={toggle}>
-        <ChevronRight aria-hidden="true" />
-        <span className="chat-call-line" data-asked={showsRequest || undefined}>
-          {request && (
-            <span className="chat-call-asked" dir="auto" ref={asked}>
-              {request}
-            </span>
-          )}
+  const text =
+    results
+      .at(-1)
+      ?.rows.map((row) => row.text)
+      .join("\n\n") || made.map(madeLine).join("\n\n");
+  const showsRequest = Boolean(words) && (open || fits || !text);
+  const latest = latestResults(request);
+  // What her last words rest on.
+  const earlier = results.slice(0, results.length - latest.length);
+  const line = (
+    <>
+      <span className="chat-call-line" data-asked={showsRequest || undefined}>
+        {words && (
+          <span className="chat-call-asked" dir="auto" ref={asked}>
+            {words}
+          </span>
+        )}
+        {text ? (
           <Suspense fallback={<span className="chat-call-begins">{text}</span>}>
             <AnswerOpening text={text} />
           </Suspense>
-        </span>
-      </button>
-      {open && <div className="chat-call-answer">{rows.map(renderRow)}</div>}
+        ) : (
+          !words && <span className="chat-call-asked">Request</span>
+        )}
+      </span>
+      {STATES[state] && <span className="chat-call-state">{STATES[state]}</span>}
+    </>
+  );
+  return (
+    <li data-state={state}>
+      {hasMore ? (
+        <button type="button" aria-expanded={open} onClick={toggle}>
+          <ChevronRight aria-hidden="true" />
+          {line}
+        </button>
+      ) : (
+        <div className="chat-call-request">{line}</div>
+      )}
+      {open && (
+        <div className="chat-call-answer">
+          {made.map((one, index) => (
+            <MadeNow key={index} made={one} />
+          ))}
+          <Results results={latest} renderRow={renderRow} />
+          {earlier.length > 0 && (
+            <details className="chat-call-earlier" onToggle={onResized}>
+              <summary>Earlier ({earlier.length})</summary>
+              <Results results={earlier} renderRow={renderRow} />
+            </details>
+          )}
+          <LookedAt places={lookedAt} />
+        </div>
+      )}
     </li>
   );
 }
@@ -213,17 +375,17 @@ export class AnswerList extends Component<AnswerListProps> {
 
   override render() {
     return (
-      <ul className="chat-call-answers" aria-label="Answers" ref={this.props.list}>
+      <ul className="chat-call-answers" aria-label="Requests" ref={this.props.list}>
         {this.props.children}
       </ul>
     );
   }
 }
 
-/** One voice call in the chat: how long it took, a brief in place of its transcript, its answers. */
+/** One voice call in the chat: how long it took, a brief in place of its transcript, what was asked for. */
 export function CallCard({
   call,
-  answers,
+  requests,
   entering,
   found,
   onOpen,
@@ -233,9 +395,9 @@ export function CallCard({
   onShifted,
 }: {
   call: SessionCall;
-  answers: readonly CallAnswer[];
+  requests: readonly CallRequest[];
   entering?: boolean;
-  /** Where a search led, which can be this card or an answer in it. */
+  /** Where a search led, which can be this card or a result in it. */
   found?: Found;
   onOpen: (callId: string) => void;
   onRetry?: (callId: string) => Promise<void>;
@@ -250,8 +412,10 @@ export function CallCard({
   const [failed, setFailed] = useState(false);
   const [showAll, setShowAll] = useState(false);
   const list = useRef<HTMLUListElement>(null);
-  const foundAt = answers.findIndex(({ rows }) => rows.some(({ id }) => id === found?.id));
-  if (foundAt >= FIRST_ANSWERS && !showAll) setShowAll(true);
+  const foundAt = requests.findIndex((request) =>
+    messagesIn({ requests: [request] }).some(({ id }) => id === found?.id),
+  );
+  if (foundAt >= FIRST_REQUESTS && !showAll) setShowAll(true);
   // Every answer from the daemon is a new call object, also when the brief failed again.
   useEffect(() => setAsking(false), [call]);
 
@@ -266,13 +430,18 @@ export function CallCard({
     }
   }
 
-  function showEveryAnswer() {
+  function showEveryRequest() {
     flushSync(() => setShowAll(true));
     onResized();
     // The button that had the focus is gone.
-    list.current?.children[FIRST_ANSWERS]?.querySelector("button")?.focus({ preventScroll: true });
+    list.current?.children[FIRST_REQUESTS]?.querySelector("button")?.focus({ preventScroll: true });
   }
 
+  // What stands open or is not over is never behind the button.
+  const shown = requests.filter(
+    (request, index) =>
+      showAll || index < FIRST_REQUESTS || standsOpen(request) || NOT_OVER.has(request.state),
+  );
   return (
     <article
       className="chat-call"
@@ -307,21 +476,21 @@ export function CallCard({
           )}
         </div>
       )}
-      {answers.length > 0 && (
+      {requests.length > 0 && (
         <AnswerList list={list} call={call} onShifted={onShifted}>
-          {(showAll ? answers : answers.slice(0, FIRST_ANSWERS)).map((answer, index) => (
-            <Answer
-              key={answer.id}
-              answer={answer}
-              found={index === foundAt ? found : undefined}
+          {shown.map((request) => (
+            <Request
+              key={request.id}
+              request={request}
+              found={request === requests[foundAt] ? found : undefined}
               renderRow={renderRow}
               onResized={onResized}
             />
           ))}
-          {!showAll && answers.length > FIRST_ANSWERS && (
+          {shown.length < requests.length && (
             <li>
-              <button type="button" className="chat-call-all" onClick={showEveryAnswer}>
-                Show all {answers.length}
+              <button type="button" className="chat-call-all" onClick={showEveryRequest}>
+                Show all {requests.length}
               </button>
             </li>
           )}
