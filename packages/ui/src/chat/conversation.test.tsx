@@ -1216,7 +1216,7 @@ test("the newest page can confirm an older cached page without downloading it ag
   const store = localHistory();
   const first = setup();
   const { daemon } = first;
-  for (let i = 0; i < 80; i++) daemon.ask("phone", `Check ${i}`, `Done ${i}`);
+  for (let i = 0; i < 120; i++) daemon.ask("phone", `Check ${i}`, `Done ${i}`);
   await first.conversation.restore("phone", store);
   await first.conversation.open();
   await first.conversation.older(true);
@@ -1227,10 +1227,11 @@ test("the newest page can confirm an older cached page without downloading it ag
   const second = setup({ daemon });
   await second.conversation.restore("phone", store);
   await second.conversation.open();
+  await second.conversation.older(false);
   await calm();
   expect(lines()[0]).toBe("Check 0");
   expect(lines().at(-1)).toBe("Current");
-  expect(daemon.requests).toEqual(["page 40", "updates"]);
+  expect(daemon.requests).toEqual(["page 40", "updates", "older 40"]);
 
   second.network.isUp = false;
   second.conversation.message({ type: "conversation.reload" });

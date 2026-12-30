@@ -260,6 +260,8 @@ export function createConversation(options: ConversationOptions) {
     const run = reading;
     if (saved && history) {
       const changes = await options.updates(saved.through).catch(() => undefined);
+      // The timeline asks for the next page as soon as the newest is there.
+      while (readingOlder) await readingOlder;
       if (run !== reading || since <= keepSince) return;
       if (
         changes?.state === "current" &&
