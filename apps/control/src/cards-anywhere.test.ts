@@ -22,6 +22,7 @@ import {
 } from "./brain-driver-daemon.ts";
 import { REQUEST_OVER } from "./brain-subagents.ts";
 import { cardAnswer, type CardAnswer, type RetiredCardKind } from "./card-answers.ts";
+import { cardWaitOf } from "./card-waits.ts";
 import { cardScreen } from "./card-screen-fixture.ts";
 import { command, task } from "./brain-driver-fixture.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
@@ -142,18 +143,61 @@ async function isDone(work: Work, id = "send") {
 }
 const quiet = () => Bun.sleep(150);
 
+const attachmentOutcomes = [
+  ["approve", "Ana", "The plugin answered the call.", "The menu went out."],
+  ["approve", "Nobody", "The plugin answered the call with an error.", "The attachment failed."],
+  ["deny", "Ana", "declined it.", "You declined the attachment."],
+] as const;
+
+test.each(attachmentOutcomes)(
+  "restart during wait_agent, then %s for %s",
+  async (decision, to, outcome, message) => {
+    const { work, mac, tablet } = await devices();
+    const { approvalId } = await ask(work, await mac(), "answer", to);
+    const wait = () => cardWaitOf(work.ledger.database, "send")?.state;
+    const answers = () =>
+      work.ledger
+        .replay("mac", 0)
+        .events.flatMap((event) =>
+          event.type === "AssistantTurnFinal" ? [event.payload.text] : [],
+        );
+
+    await nextStep(work, "wait_agent");
+    await until(() => wait() === "waiting", "the request to wait for the helper");
+    await work.restart();
+    await until(() => wait() === "parked", "the request to park");
+
+    const other = await tablet();
+    const card = await other.sees(approvalId);
+    expect(answers()).toEqual([]);
+    expect(work.attachmentAttempts).toEqual([]);
+
+    const before = work.requests.length;
+    work.follow([waitsAgain, { says: message }]);
+    other.elsewhere(other.approval(card, decision));
+    await isDone(work);
+    await until(
+      () =>
+        !work.ledger.database.query("SELECT 1 FROM job_alerts WHERE task_id = 'task-send'").get(),
+      "the job to settle",
+    );
+    expect(work.requests[before]!.text).toContain("is settled");
+    expect(work.requests[before]!.text).toContain(outcome);
+    expect(wait()).toBeUndefined();
+    expect(answers()).toEqual([message]);
+
+    await work.restart();
+    await (await mac()).say("next", "What time is it?", [], [{ says: "Noon." }]);
+    expect(answers()).toEqual([message, "Noon."]);
+    expect(work.requests.filter((r) => r.tools.includes("write_to_owner"))).toHaveLength(0);
+    expect(work.attachmentAttempts).toEqual(decision === "approve" ? [to] : []);
+    expect(work.received).toEqual(decision === "approve" && to === "Ana" ? [FILE] : []);
+  },
+);
+
 describe("a helper whose request ended with its card still up", () => {
   for (const restart of [false, true]) {
-    test.each([
-      ["approve", "Ana", "The plugin answered the call.", "The menu went out."],
-      [
-        "approve",
-        "Nobody",
-        "The plugin answered the call with an error.",
-        "The attachment failed.",
-      ],
-      ["deny", "Ana", "declined it.", "You declined the attachment."],
-    ] as const)(
+    test.each(attachmentOutcomes)(
       `%s for %s, ${restart ? "restart before the report" : "without a restart"}`,
       async (decision, to, outcome, message) => {
         const { work, mac, tablet } = await devices();
