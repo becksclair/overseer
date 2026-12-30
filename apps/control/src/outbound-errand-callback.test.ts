@@ -4621,7 +4621,7 @@ async function reviewUpdate({
   };
 }
 
-type Answers = Partial<Record<string, readonly [string, number]>>;
+type Answers = Partial<Record<string, readonly [string, number, Record<string, number>?]>>;
 function recordedReview(answers: Answers, asked = new Map<string, string[]>()) {
   return createErrandJudge({
     apiKey: "fixture",
@@ -4633,8 +4633,15 @@ function recordedReview(answers: Answers, asked = new Map<string, string[]>()) {
         answers: questions.map(({ name, choices }) => {
           const values = choices.map(({ value }) => value);
           asked.set(name, values);
-          const [choice, confidence] = answers[name] ?? ["none", 1];
-          return { choice, confidence };
+          const [choice, confidence, split] = answers[name] ?? ["none", 1];
+          return {
+            choice,
+            confidence,
+            probabilities: Object.entries(split ?? {}).map(([value, probability]) => ({
+              value,
+              probability,
+            })),
+          };
         }),
       });
     }) as typeof fetch,
@@ -4986,6 +4993,42 @@ describe("an answer belongs to its call", () => {
     },
   );
 
+  test.each([
+    ["en", "It is ready at 5 pm. I will ring with the price.", "It is £45."],
+    ["en", "It is ready at half past five.", "It is £45."],
+    ["es-ES", "Está lista mañana por la tarde.", "Son 45 euros."],
+    ["es-ES", "Está lista a las cinco y media.", "Son 45 euros."],
+    ["it-IT", "È pronta alle 17:30.", "Sono 45 euro."],
+    ["en", "It should be £35, ready at 5 pm, I'll check the price.", "Actually, it is £45."],
+  ] as const)(
+    "a time given in %s still counts on the call with the price (%#)",
+    async (language, one, two) => {
+      const { orch, ring, chats } = callbackFixture(
+        ["etaOrTime", "price"],
+        { one, two },
+        async (input) => {
+          if (input.turns[0]?.text === one)
+            return reviewed(language, "answered", { stated_etaOrTime: ["turn_0", 0.55] })(input);
+          expect(input.previousTerms?.etaOrTime).toContain(one);
+          return reviewed(language, "answered", {
+            quote: ["price_0", 1],
+            stated_etaOrTime: ["none", 0.6, { none: 0.6, unchanged: 0.4 }],
+          })(input);
+        },
+      );
+      await ring("one", language);
+      expect(orch.getErrand("job")?.state).toBe("awaiting_venue_callback");
+      expect(chats[0]?.text).toContain(one);
+      await ring("two", language);
+      const job = orch.getErrand("job");
+      expect(job?.state).toBe("confirmed");
+      expect(JSON.stringify(job?.acceptedTerms)).not.toContain(one);
+      expect(chats[1]?.text).toContain(two);
+      expect(chats[1]?.text).not.toContain(one);
+      expect(chats[1]?.text).not.toContain("£35");
+    },
+  );
+
   test.each(["withdrawn", "unchanged"])("an unsure %s leaves the time to check", async (choice) => {
     const { orch, ring, chats } = callbackFixture(
       ["etaOrTime"],
@@ -4995,9 +5038,9 @@ describe("an answer belongs to its call", () => {
     orch.store.updateErrand("job", { acceptedTerms: { etaOrTime: "17:00" } });
     await ring("one");
     expect(orch.getErrand("job")?.state).not.toBe("confirmed");
-    expect(orch.getErrand("job")?.acceptedTerms?.etaOrTime).toBeUndefined();
-    expect(chats[0]?.text).toContain("Please check");
-    expect(chats[0]?.text).not.toContain("17:00");
+    expect(orch.getErrand("job")?.acceptedTerms?.etaOrTime).toBe("17:00");
+    expect(chats[0]?.text).toContain("Please check: 17:00");
+    expect(chats[0]?.text).not.toContain("Details: 17:00");
   });
 
   test.each([
@@ -5023,7 +5066,8 @@ describe("an answer belongs to its call", () => {
         evidence: ["turn_0", 1],
         commitment: ["none", 1],
         venue_language: ["en", 1],
-        stated_price: ["unchanged", 1],
+        stated_price: ["unchanged", 0.6, { unchanged: 0.6, none: 0.4 }],
+        stated_confirmationReference: ["none", 0.6, { none: 0.6, unchanged: 0.4 }],
         stated_etaOrTime: ["turn_0", 1],
       },
       asked,

@@ -8978,7 +8978,9 @@ export class OutboundErrandOrchestrator {
       const { lockScreen, title } = errandTexts(locale);
       const { extraction, mergedTerms } = locale === ownLocale ? inOwn : readIn(locale);
       const reportedTerms =
-        !review || review.verdict === "unverified" ? extraction.acceptedTerms : mergedTerms;
+        !review || review.verdict === "unverified" || review.checkTerms
+          ? extraction.acceptedTerms
+          : mergedTerms;
       const rawOutcome = buildOutcomeFromExtraction(
         {
           errandId: matchedErrand.errandId,

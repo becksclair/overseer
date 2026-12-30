@@ -276,6 +276,13 @@ const timeWords = {
 type Appointment = Pick<PhoneOutcomeExtractionContext, "ownerLocale" | "zone">;
 const inZone = (hour: string, { zone }: Appointment) => (zone ? `${hour} (${zone})` : hour);
 
+// A time the review could cite but the clock reader could not render is evidence for the
+// next call only. The sentence can include other terms that have since changed.
+const quotedTime = (terms?: PhoneErrandAcceptedTerms | null) =>
+  terms?.facts?.find(
+    (f) => f.field === "eta_or_time" && f.provenance.sourceLabel === "quoted_time",
+  );
+
 /** Apply the same withdrawals when counting answers and when saving them. */
 function remainingTerms(
   earlier: PhoneErrandAcceptedTerms | null | undefined,
@@ -288,6 +295,8 @@ function remainingTerms(
   // Older summaries repeat the two conditions as a single string.
   if (kept.terms === [kept.minimum, kept.notice].filter(Boolean).join(" · ")) delete kept.terms;
   for (const field of withdrawnTerms ?? []) delete kept[field];
+  if (withdrawnTerms?.includes("etaOrTime"))
+    kept.facts = kept.facts?.filter((f) => f.field !== "eta_or_time");
   if (price ? !isSamePrice(price, earlier.price) : withdrawnTerms?.includes("price")) {
     for (const kind of conditionKinds) if (!unchanged?.includes(kind)) delete kept[kind];
   }
@@ -823,6 +832,8 @@ export function reviewEvidence(
     summary: _summary,
     ...previousTerms
   } = remainingTerms(context.previousTerms) ?? {};
+  const time = quotedTime(context.previousTerms);
+  if (time) previousTerms.etaOrTime = time.value;
   const fields = new Set([...(mandate?.requested ?? []), ...Object.keys(previousTerms)]) as Set<
     keyof typeof previousTerms
   >;
@@ -996,11 +1007,15 @@ export function extractSpeakerAttributedOutcome(
   })();
   const nothingAgreed = commitment === "none" && !concern && verdict !== "agreed";
   const agreed = verdict === "agreed" ? review : undefined;
-  const doubts = agreed?.doubts ?? (review?.checkTerms ? ["other" as const] : undefined);
+  const doubts = agreed?.doubts;
+  const toCheck = review?.checkTerms
+    ?.map((field) => context.previousTerms?.[field])
+    .filter(Boolean)
+    .join(" · ");
   const text = errandTexts(context.ownerLocale).outcome;
   // Where the review swayed, a question that nobody has answered is one more thing to check.
   const isUnanswered = agreed?.undecided && context.escalated && context.lastEscalationQuestion;
-  const isDoubted = !!(doubts || isUnanswered);
+  const isDoubted = !!(doubts || isUnanswered || review?.checkTerms);
   const differs = agreed?.mayDiffer && text.pleaseCheck(text.doubts.other);
   const wentAhead = isDoubted ? text.wentAhead : text.confirmed;
   const isVoicemail = verdict === "voicemail";
@@ -1278,6 +1293,7 @@ export function extractSpeakerAttributedOutcome(
     partNumber: partNumberFact?.value,
   };
   const quoted = cited.some((key) => !answers[key as AnswerKey]);
+  if (!answers.etaOrTime) answers.etaOrTime = quotedTime(previousTerms)?.value;
   const missing: MissingAnswer[] = requested
     .filter(
       (key) =>
@@ -1404,7 +1420,7 @@ export function extractSpeakerAttributedOutcome(
   }
 
   if (verdict === "agreed" && missing.length) openQuestion = text.agreedMissing(allMissing);
-  if (isDoubted)
+  if (doubts || isUnanswered)
     openQuestion = [
       doubts ? text.pleaseCheck(doubts.map((point) => text.doubts[point]).join("; ")) : differs,
       missing.length && `${text.stillMissing(allMissing)}.`,
@@ -1419,8 +1435,10 @@ export function extractSpeakerAttributedOutcome(
           ? (context.lastEscalationQuestion ?? text.changed)
           : text[concern === "made" ? "made" : "possible"];
 
-  if ((concern || verdict === "changed") && review?.checkTerms)
-    openQuestion = [openQuestion, text.pleaseCheck(text.doubts.other)].join(" ");
+  if (review?.checkTerms)
+    openQuestion = [text.pleaseCheck(toCheck || text.doubts.other), openQuestion]
+      .filter(Boolean)
+      .join(" ");
   if ((concern || isDoubted) && context.escalated && context.lastEscalationQuestion)
     openQuestion = [openQuestion, text.questionOpen(context.lastEscalationQuestion)]
       .filter(Boolean)
@@ -1615,6 +1633,29 @@ export function extractSpeakerAttributedOutcome(
     return none && !concern && verdict !== "callback" ? "none" : "possible";
   })();
 
+  if (
+    timeTurn?.speaker === "venue" &&
+    !etaOrTime &&
+    isReviewed &&
+    (classification === "pending_callback" || classification === "partial")
+  ) {
+    const sourceId = `${sessionTag}:turn:${timeTurn.turnIndex}`;
+    const quote = context.scrubbedTurns?.[timeTurn.turnIndex]?.text;
+    // A longer turn stays in full in the original report. Keep its citation in the bounded fact.
+    venueAcceptedFacts.push({
+      field: "eta_or_time",
+      value: quote && quote.length <= 400 ? quote : sourceId,
+      speaker: "venue",
+      turnIndex: timeTurn.turnIndex,
+      acceptedByVenue: true,
+      provenance: {
+        sourceKind: "external_claim",
+        sourceId,
+        sourceLabel: "quoted_time",
+        observedAt: timeTurn.observedAt,
+      },
+    });
+  }
   const acceptedTerms: PhoneErrandAcceptedTerms = {
     ...(reference ? { confirmationReference: reference } : {}),
     ...(etaOrTime ? { etaOrTime } : {}),
@@ -1703,7 +1744,11 @@ export function mergeAcceptedTerms(
   const current = {
     confirmation_ref: merged.confirmationReference,
     date: merged.date,
-    eta_or_time: merged.etaOrTime,
+    eta_or_time:
+      merged.etaOrTime ??
+      (incoming.classification === "confirmed" || incoming.classification === "declined"
+        ? undefined
+        : quotedTime(existing)?.value),
     price: merged.price,
     part_number: merged.partNumber,
     address: merged.address,

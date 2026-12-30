@@ -5912,7 +5912,7 @@ type EarlierTerm = Exclude<keyof PhoneErrandAcceptedTerms, "summary" | "facts">;
 export type ErrandReview = {
   /** Earlier answers this call invalidated, even if it offered no replacement. */
   withdrawnTerms?: EarlierTerm[];
-  checkTerms?: true;
+  checkTerms?: EarlierTerm[];
   unchangedConditions?: Condition["kind"][];
   /** The venue's language, or null if its words do not support one number and date reader. */
   venueLanguage?: CallLanguage | null;
@@ -6610,23 +6610,30 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
       const readback = turns.some((t) => t.speaker === "assistant") ? extra.shift() : undefined;
       const withdrawnTerms: EarlierTerm[] = [];
       const stated: NonNullable<ErrandReview["stated"]> = {};
-      let checkTerms = false;
+      const checkTerms: EarlierTerm[] = [];
       function applies(
         field: EarlierTerm,
         answer: typeof selected,
         confidence = answer?.confidence ?? 0,
       ) {
-        // Several turns giving the same answer can share the confidence.
-        const certain =
-          confidence >= 0.75 ||
-          (answer?.choice.startsWith("turn_") &&
-            (answer.probabilities.none ?? 1) +
-              (answer.probabilities.withdrawn ?? 0) +
-              (answer.probabilities.unchanged ?? 0) <=
-              0.25);
-        if (!certain) checkTerms = true;
-        if (!certain || answer?.choice === "withdrawn") withdrawnTerms.push(field);
-        return certain;
+        const p = answer?.probabilities;
+        const known = previousTerms?.[field] !== undefined;
+        // An unmentioned term and an unchanged one have the same effect.
+        const keep =
+          known &&
+          (answer?.choice === "none" || answer?.choice === "unchanged") &&
+          (p?.none ?? 0) + (p?.unchanged ?? 0) >= 0.75;
+        // Multiple turns can give the same answer. Replacing an existing one needs stronger evidence.
+        const cited =
+          answer?.choice.startsWith("turn_") &&
+          (p?.none ?? 1 - confidence) + (p?.withdrawn ?? 0) + (p?.unchanged ?? 0) <=
+            (known ? 0.25 : 0.5);
+        if (confidence < 0.75 && !keep && !cited) {
+          checkTerms.push(field);
+          return false;
+        }
+        if (answer?.choice === "withdrawn") withdrawnTerms.push(field);
+        return true;
       }
       const unchangedConditions: Condition["kind"][] = [];
       let noticeRequired = false;
@@ -6834,7 +6841,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
           ? quoted
           : undefined;
       if (price) stated.price = price.price.turn;
-      else if (selected?.choice.startsWith("turn_") && !withdrawnTerms.includes("price"))
+      else if (selected?.choice.startsWith("turn_") && !checkTerms.includes("price"))
         stated.price = Number(selected.choice.slice(5));
       const findings = {
         ...(spoken ? { venueLanguage: venueLanguage ?? null } : {}),
@@ -6845,7 +6852,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
         ...(noticeRequired ? { noticeRequired: true } : {}),
         ...(statedFields ? { stated } : {}),
         ...(withdrawnTerms.length ? { withdrawnTerms } : {}),
-        ...(checkTerms ? { checkTerms: true as const } : {}),
+        ...(checkTerms.length ? { checkTerms } : {}),
         ...(unchangedConditions.length ? { unchangedConditions } : {}),
         ...(supportingTurns.length ? { supportingTurns } : {}),
         ...(prices?.length ? { price: price?.price ?? null } : {}),
