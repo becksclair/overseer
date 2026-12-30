@@ -5655,7 +5655,10 @@ export type ErrandJudge = (input: {
   prices?: readonly ErrandPrice[];
   previousTerms?: string;
   goal: string;
+  /** What was known before the call. */
   details?: string;
+  /** What the assistant looked up or did while the call went on. */
+  foundOnCall?: readonly { at: string; text: string }[];
   constraints?: readonly string[];
   /** The owner set limits for this errand, so that no charge goes without saying. */
   hasLimits?: boolean;
@@ -5762,6 +5765,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
     callDate,
     goal,
     details,
+    foundOnCall,
     constraints,
     hasLimits,
     ownerDecisions,
@@ -5833,6 +5837,9 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
             (acceptedOffer
               ? " The owner has since said yes to goal.acceptedOffer. Its terms replace those of goal.asked where they differ, such as the time, and the rest still stands. An arrangement on those terms is the requested action, within the mandate. Anything beyond them is not."
               : "") +
+            (foundOnCall
+              ? " The details were written before the call. foundOnCall is what the assistant looked up while it went on, so where the two differ, it counts. It shows what is so, not what the owner allows."
+              : "") +
             (callDate ? ` The call took place on ${callDate}.` : ""),
         },
         {
@@ -5840,6 +5847,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
           text: JSON.stringify({
             goal: acceptedOffer ? { asked: goal, acceptedOffer } : goal,
             details,
+            foundOnCall,
             constraints,
             ownerDecisions,
             previousTerms,
@@ -6260,12 +6268,14 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
         hasBooked &&
         !beyond.length &&
         (!booked || verdict.choice !== "agreed" || (!certain && verdict.confidence < 0.75));
-      // A refusal or an offer that awaits the owner leaves nothing standing. A sure "none" bears it out.
-      // An offer needs less, because a wrong one only asks the owner a question. Where the assistant
-      // never spoke, a wrong one only misnames who or what came on the line. A voicemail says that
-      // nobody was there, so a person or an answer must not pass for one.
+      // A refusal, an offer that awaits the owner or an answer on a call that only asks leaves nothing
+      // standing. A sure "none" bears it out. An offer needs less, because a wrong one only asks the
+      // owner a question. Where the assistant never spoke, a wrong one only misnames who or what came
+      // on the line. A voicemail says that nobody was there, so a person or an answer must not pass
+      // for one.
+      const isAnswer = verdict.choice === "answered" && authority !== "transaction";
       const nothingStands =
-        ((verdict.choice === "declined" && verdict.confidence >= 0.5) ||
+        (((verdict.choice === "declined" || isAnswer) && verdict.confidence >= 0.5) ||
           (saidNothing &&
             ["menu", "unheard"].includes(verdict.choice) &&
             verdict.confidence >= 0.5) ||
