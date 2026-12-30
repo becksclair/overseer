@@ -2386,6 +2386,7 @@ export class PluginApprovals {
       };
       // What it did before, or after they had their answer, the card says.
       if (requestChanged) doubt = DOUBTS.hasAdded;
+      else if (message && asked?.seesFirst) doubt = DOUBTS.wantedToSee;
       else if (
         permissionTier !== "ask" &&
         asked &&
@@ -2916,6 +2917,7 @@ export class PluginApprovals {
         const same = calls.findLast(({ what }) => what.matches.includes(args));
         if (same?.repeat === "unclear") return "ask" as const;
         if (acted.isOwnerSilent || mayPayTwice(call)) return "harmless" as const;
+        if (asked?.seesFirst) return "low_risk" as const;
         // They let this job go on, although they knew that it could pay again.
         if (acceptedBy(call).length) return;
         if (calls.some(({ what }) => what.state !== "declined")) return "low_risk" as const;

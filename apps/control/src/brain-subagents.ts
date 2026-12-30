@@ -2696,7 +2696,11 @@ export class BrainSubagentCoordinator {
     const sessionContext = sessionContextOf(params);
     const takesAsked = params.authorizePluginCall?.takesAsked === true;
     const sending =
-      " A saved draft, even one marked pending, shows the owner nothing in Overseer. Only the send call can open the message card, so for a message the owner wants sent, ask the worker to send it. On a connector with approval, that call puts your own wording on a card and waits for a tap. With full access or a tool without approval it can go out at once, so if they want to review it first, get the exact words back for them instead. If the owner only wants a draft, saving it is enough." +
+      " A saved draft, even one marked pending, shows the owner nothing in Overseer. Only the send call can open the message card, so for a message the owner wants sent, ask the worker to send it. On a connector with approval, that call puts your own wording on a card and waits for a tap. " +
+      (takesAsked
+        ? "If they want to see it first, say so in owner_asked.see_first, and the call always puts it on a card, also with full access. "
+        : "With full access or a tool without approval it can go out at once, so if they want to review it first, get the exact words back for them instead. ") +
+      "If the owner only wants a draft, saving it is enough." +
       " Each request covers one send. If the outcome is unknown, tell the owner it may have arrived. If they ask again knowing that, have the worker send it without waiting for proof. Pass along what they were told and what they asked for, including any conditions." +
       (takesAsked
         ? " State each message that the owner clearly asked for in owner_asked.messages as soon as the person and the exact text are clear, also in a job with another one that you compose. Keep their wording rather than polishing it. If several people fit, ask which one: a recent message from one of them does not settle it. What they asked a plugin to do for themselves alone, such as an entry in their calendar, goes into owner_asked.actions."
@@ -2738,7 +2742,7 @@ export class BrainSubagentCoordinator {
       {
         name: WAIT_AGENT_TOOL_NAME,
         description:
-          "Wait for one or more running subagents (by agentId) to complete and return their summaries and statuses. approvalCard says whether a worker has a card on the owner's screen, whatever the summary says. While one is there, the action on it has not happened, and only the owner's answer there lets it. A card that shows a message to send stays up after your reply, and what came of it reaches you with the owner's next message. Any other card closes when your turn ends.",
+          "Wait for one or more running subagents (by agentId) to complete and return their summaries and statuses. approvalCard says whether a worker has a card on the owner's screen, whatever the summary says. While one is there, the action on it has not happened, and only the owner's answer there lets it. A card that shows a message to send stays up after your reply. While you wait here for its worker, you learn what came of it as soon as the owner has answered. Once you have replied, that reaches you only with the owner's next message. Any other card closes when your turn ends.",
         inputSchema: waitAgentArgsSchema,
         validateRawArguments: true as const,
       },

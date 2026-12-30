@@ -317,6 +317,11 @@ export const DOUBTS = {
     RISKS.destroys.en,
     RISKS.destroys["es-ES"],
   ),
+  wantedToSee: reason(
+    "You wanted to see this message first.",
+    "You wanted to see this before it goes out.",
+    "Querías verlo antes de que salga.",
+  ),
   hasAdded: reason(
     "You have added something since.",
     "You added something after your request, so please check that this still fits.",
