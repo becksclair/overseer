@@ -1429,10 +1429,11 @@ export class PluginApprovals {
     for (const card of this.cards(sessionId, from)) {
       card.threadGeneration = to;
       if (card.told?.by) this.#inherited.add(Object.assign(card.told, { isInDoubt: true }));
-      const open = this.#open.get(card.approvalId);
+      // One that has closed still says why.
+      const open = this.#open.get(card.approvalId) ?? this.#openStore.get(card.approvalId);
       if (!open) continue;
       // A yes makes the call for this scope, and so does a card that comes of it.
-      open.scope.threadGeneration = to;
+      open.scope.threadGeneration = open.shown.threadGeneration = to;
       this.#openStore.note(open);
     }
     for (const card of this.#closed.get(sessionId) ?? [])
@@ -2188,6 +2189,9 @@ export class PluginApprovals {
       };
       const draft = subject && { session, plugin: asksFor.plugin, fingerprint: matches[0]! };
       using _ = { [Symbol.dispose]: () => draft && this.#queuedDrafts.delete(draft) };
+      const repeatedCard = () =>
+        options.repeats ? this.#openStore.get(options.repeats) : undefined;
+      const wasClosed = repeatedCard()?.closed;
       const settle = (
         outcome: PluginApprovalOutcome,
         card?: Pick<PluginMcpApproval, "approvalId">,
@@ -2195,7 +2199,8 @@ export class PluginApprovals {
         why = outcome === "approved" ? "" : whyNot(outcome),
       ) => {
         const approved = outcome === "approved";
-        const before = options.repeats && this.#openStore.get(options.repeats);
+        // Only the call that this happened to is told so, and not what the worker tries after it.
+        const before = wasClosed ? undefined : repeatedCard();
         const unsent = before && notSent("en", { ...before.shown, closed: before.closed });
         const refusal = unsent ? `${unsent}. ${why}` : why;
         // An answer on a card was already recorded synchronously as the owner gave it.

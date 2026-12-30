@@ -307,6 +307,20 @@ describe("a yes counts only for what the card showed", () => {
     }
   });
 
+  test("only the call that this happens to hears why", async () => {
+    const its = await aside();
+    its.work.followInWorkers([script("See you at nine"), script("See you at ten"), "answers"]);
+    its.desk.approve(its.card);
+    await until(() => its.stands()?.state === "closed");
+    await until(() => its.status() === "completed");
+    expect(its.sent()).toEqual([]);
+    const ofHelper = its.work.requests.findLast(({ tools }) => tools.includes("report_result"))!;
+    const [first, second] = ofHelper.text.split("See you at ten");
+    expect(first).toContain("was not what they had approved");
+    expect(second).toContain("The owner has not answered yet.");
+    expect(second).not.toContain("was not what they had approved");
+  });
+
   test("and nobody is told of a new card that could not be put up", async () => {
     const its = await aside();
     noRoom(its.work);
@@ -370,6 +384,19 @@ test("a yes is still good once the conversation went on with another model", asy
   its.work.followInWorkers([...repeatsApproved(), "answers"]);
   await until(() => its.approved() === "done");
   expect(its.sent()).toEqual([EIGHT]);
+});
+
+test("why an approved card sent nothing is still known after another model and a restart", async () => {
+  const its = await aside();
+  its.work.followInWorkers([{ says: "Done." }]);
+  its.desk.approve(its.card);
+  await until(() => its.stands()?.state === "closed");
+  await until(() => its.status() === "completed");
+  await pick(its.work, FIREWORKS_GLM_MODEL);
+  await its.desk.say("time", "What time is it?", [], [{ says: "Noon." }]);
+  expect(its.work.ledger.operatorBinding("mac")?.threadGeneration).toBe(2);
+  await ENDS["a restart"](its);
+  expect(its.stands()?.closed).toBe("unused");
 });
 
 const inBase64 = (text: string) => Buffer.from(text).toString("base64");
