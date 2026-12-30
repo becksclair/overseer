@@ -46,6 +46,8 @@ async function ring(
   } = {},
 ) {
   const line = { voiceSessionId: "line", providerSessionId: "leg" };
+  /** The keys that the tool was asked for, whether they went out or not. */
+  const wanted: string[] = [];
   const sent: string[] = [];
   const handedOver: string[] = [];
   const asked: Heard[] = [];
@@ -84,6 +86,7 @@ async function ring(
     },
     onFunctionCall: async (call: FunctionCall) => {
       if (call.name === "send_dtmf") {
+        wanted.push(call.digits!);
         press(call.digits!, call.providerCallId, false, call.sendAs === "audio_tone");
         await taken;
         if (!failsToPress) return;
@@ -125,8 +128,10 @@ async function ring(
       end_ms: Date.now() + 200,
       delta,
     });
+  const turns = () => log.filter(({ type }) => type === "turn");
   return {
     gateway,
+    wanted,
     sent,
     handedOver,
     asked,
@@ -139,6 +144,16 @@ async function ring(
       press(keys, "work", isNumber, isTone),
     pause: (isPaused: boolean) => gateway.pauseMenuKeys(line, isPaused),
     say,
+    /** The other end has finished its turn. */
+    finishes: async () => {
+      const { length } = turns();
+      socket.emit({
+        type: "session.input_audio.speech_stopped",
+        event_id: `event-${++events}`,
+        audio_end_ms: Date.now(),
+      });
+      await until(() => turns().length > length);
+    },
     handOver: () =>
       socket.emit({
         type: "session.delegation.created",
@@ -382,6 +397,40 @@ test("a key that was only likely does not outlast one that went out meanwhile", 
   expect(call.sent).toEqual(["2"]);
 });
 
+test("a key that was only likely does not outlast its menu, or a reading that says nothing", async () => {
+  // As if the whole call still counted for the judge.
+  const holds: Verdict = { ...verdict(), holds: "2" };
+  using next = await ring(async ({ now }) => {
+    if (now.length > 1) return holds;
+    // The turn ends while the key still waits for more words.
+    await Bun.sleep(1_000);
+    return verdict("2");
+  });
+  next.say("Per gli orari, due.");
+  await next.finishes();
+  expect(next.wanted).toEqual([]);
+  next.say("Oggi siamo chiusi.");
+  await Bun.sleep(3_000);
+  expect(next.asked.length).toBeGreaterThan(1);
+  expect(next.wanted).toEqual([]);
+
+  for (const second of [async () => undefined, () => Promise.reject(new Error("No answer."))]) {
+    const first = Promise.withResolvers<Verdict>();
+    const readings: Array<() => Promise<Verdict | undefined>> = [() => first.promise, second];
+    using call = await ring(() => (readings.shift() ?? (async () => holds))());
+    call.say("Per gli orari,");
+    // This is said while the first reading runs, so the second follows it at once.
+    call.say(" due.");
+    first.resolve(verdict("2"));
+    await until(() => call.asked.length === 2);
+    await Bun.sleep(NO_MORE_WORDS_MS / 2);
+    call.say(" Oggi");
+    await Bun.sleep(3_000);
+    expect(call.asked.length).toBe(3);
+    expect(call.wanted).toEqual([]);
+  }
+});
+
 test("another key than the one that a menu turned down is left to her work", async () => {
   using call = await ring(async ({ before }) =>
     verdict(before.length ? "3" : undefined, "machine", true),
@@ -393,6 +442,28 @@ test("another key than the one that a menu turned down is left to her work", asy
   await Bun.sleep(3_000);
   expect(call.asked.length).toBeGreaterThan(1);
   expect(call.sent).toEqual(["2"]);
+});
+
+test("a refusal counts for the key that it was read with, though the next reading misses it", async () => {
+  for (const { isTone, key } of [
+    { isTone: false, key: "3" },
+    { isTone: true, key: "2" },
+  ] as const) {
+    using call = await ring(async ({ before, now }) => {
+      if (!before.length) return verdict();
+      const isFirst = now.at(-1)!.endsWith("Riprovi.");
+      return isFirst ? verdict(key, "machine", true) : { ...verdict(), holds: key };
+    });
+    call.say("Per gli orari, due. Per i prezzi, tre.");
+    await until(() => call.asked.length === 1);
+    call.press("2", "work", false, isTone);
+    call.say(" Scelta non corretta. Riprovi.");
+    await until(() => call.asked.length === 2);
+    call.say(" Per gli orari");
+    await Bun.sleep(3_000);
+    expect(call.asked.length).toBe(3);
+    expect(call.wanted).toEqual([]);
+  }
 });
 
 test("no key goes into a call that the owner is taking over, unless that fails", async () => {
@@ -409,6 +480,19 @@ test("no key goes into a call that the owner is taking over, unless that fails",
   call.pause(false);
   await until(() => call.sent.length > 0);
   expect(call.sent).toEqual(["2"]);
+});
+
+test("a key that was only likely is not asked for once the owner takes the call over", async () => {
+  using call = await ring(async () => verdict("2"));
+  call.say("Per gli orari, due.");
+  await until(() => call.asked.length === 1);
+  await Bun.sleep(NO_MORE_WORDS_MS / 2);
+  call.pause(true);
+  await Bun.sleep(3_000);
+  expect(call.wanted).toEqual([]);
+  call.pause(false);
+  await until(() => call.sent.length > 0);
+  expect(call.wanted).toEqual(["2"]);
 });
 
 test("the same key in the next menu is no second try", async () => {
