@@ -1399,6 +1399,37 @@ test("she is told that a machine is on the line, and that a person comes on afte
   expect(who()).toEqual(["machine", "person", "machine"]);
 });
 
+test("how her work stands is for a person who waits, and told in the language of the call", async () => {
+  using call = await ring(
+    async ({ now }) => verdict(undefined, now.at(-1)?.includes("Tullio") ? "person" : "machine"),
+    { intent: "delegate" },
+  );
+  const { stillWorking } = openAiPrompts("it-IT");
+  const [opening] = stillWorking({ seconds: 0, quietFor: 0, isWithOthers: true }).split(/\d/u);
+  const cues = () => call.given("commentary").filter((note) => note.startsWith(opening!));
+  const says = async (words: string) => {
+    const { length } = call.answered;
+    call.say(words);
+    await until(() => call.answered.length > length);
+    await call.finishes();
+  };
+
+  await says("Museo, sono Tullio.");
+  call.handOver();
+  await until(() => cues().length === 1);
+
+  // More than a minute of a recording that has nothing more to say.
+  await says("Per gli orari, due.");
+  const before = cues().length;
+  await Bun.sleep(70_000);
+  expect(cues()).toHaveLength(before);
+
+  // What she missed is not made up for.
+  await says("Sono di nuovo Tullio.");
+  expect(cues()).toHaveLength(before);
+  await until(() => cues().length === before + 1);
+});
+
 test("only with a person does Live ask her to say that she sees to it", async () => {
   using call = await ring(async ({ now }) =>
     verdict(undefined, now.at(-1)?.includes("Tullio") ? "person" : "machine"),
