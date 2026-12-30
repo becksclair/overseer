@@ -17,7 +17,7 @@ import { currentModelToolName, type OperatorToolBinding } from "@overseer/operat
 import { ContextSources, joinSources, type Sources } from "@overseer/protocol";
 import { isPlainRecord, NODE_REPL_JS_TOOL_NAME, nodeReplToolNames } from "./node-repl-worker.ts";
 import { onePasswordToolNames } from "./onepassword-secrets.ts";
-import { accessOf, type CallsLeft, type ScriptAccess } from "./session-script.ts";
+import { accessOf, type AtEnd, type ScriptAccess } from "./session-script.ts";
 
 type Call = Parameters<OperatorToolBinding["invoke"]>[2];
 type Tool = OperatorToolBinding["tools"][number];
@@ -80,9 +80,11 @@ type Running = {
 export class SessionTools {
   #server?: Promise<{ server: Server; path: string; directory: string }>;
   readonly #running = new Set<Running>();
-  /** For calls that come from a script after its end, by its key: where she is told of them. */
-  readonly #tooLate = new Map<string, Made[]>();
-  readonly #tooLateIn = new WeakMap<object, Made[]>();
+  /** For each session the keys of its ended scripts, and the calls that still came with one. */
+  readonly #ended = new Map<
+    NonNullable<ScriptAccess["session"]>,
+    { keys: Set<string>; tooLate: Made[] }
+  >();
 
   async #listen() {
     const directory = mkdtempSync(join(tmpdir(), "overseer-tools-"));
@@ -119,7 +121,9 @@ export class SessionTools {
     if (!script) {
       const why = "The script that made this call had already ended.";
       if (kind === "call")
-        this.#tooLate.get(String(key))?.push({ tool: String(name), args, outcome: "not run", why });
+        for (const { keys, tooLate } of this.#ended.values())
+          if (keys.has(String(key)))
+            tooLate.push({ tool: String(name), args, outcome: "not run", why });
       return "";
     }
     try {
@@ -173,9 +177,11 @@ export class SessionTools {
     const made: Made[] = [];
     const labels = new Set<string>();
     const reads = new ContextSources();
-    const open = new Set<Promise<unknown>>();
+    const open = new Map<number, Promise<unknown>>();
     const byNumber = new Map<number, Made>();
-    let end: CallsLeft | undefined;
+    /** One more than the highest number of a call that came. */
+    let known = 0;
+    let end: AtEnd | undefined;
     let isGone = false;
     let tooLate: Made[] = [];
     let kept: Sources | undefined;
@@ -200,6 +206,7 @@ export class SessionTools {
       if (call.ownerAdded?.() && !tool.readsOnly?.(args))
         throw new Error("Not started: the owner added something that you have not read yet.");
       made.push(entry);
+      entry.outcome = "unknown";
       const inner = Object.defineProperties(
         {},
         {
@@ -227,32 +234,38 @@ export class SessionTools {
       async answer(kind, name, args, n) {
         if (kind === "api") return describe(args);
         if (!open.size) onBusy(true);
-        const entry: Made = { tool: name, args, outcome: "unknown" };
+        const entry: Made = { tool: name, args, outcome: "not run" };
         byNumber.set(n, entry);
+        known = Math.max(known, n + 1);
         const work = use(entry);
-        open.add(work);
+        open.set(n, work);
         try {
           const value = await work;
           // Nobody would know any more where this in the session is from.
           if (isOver) throw new Error("The script was stopped before this ended.");
           return value;
+        } catch (error) {
+          if (entry.outcome === "not run") entry.why = messageOf(error);
+          throw error;
         } finally {
-          open.delete(work);
+          open.delete(n);
           if (!open.size) onBusy(false);
         }
       },
     };
-    const settled: ScriptAccess["settled"] = async (ask) => {
+    const settled: ScriptAccess["settled"] = async (ask, atEnd) => {
       if (!this.#running.has(running)) return;
+      // Where the session cannot say it, these are the ones that still run here.
+      end = atEnd ?? { open: [...open.keys()], count: known };
       const { signal } = call;
       const stopped = Promise.withResolvers<void>();
       const stop = () => stopped.resolve();
       signal?.addEventListener("abort", stop);
       if (signal?.aborted) stop();
-      const allEnded = () => Promise.race([Promise.allSettled(open), stopped.promise]);
+      const allEnded = () => Promise.race([Promise.allSettled(open.values()), stopped.promise]);
       try {
         for (let left = await ask?.(); left !== undefined; left = await ask?.()) {
-          end ??= left ?? undefined;
+          end = left ?? end;
           isGone = !left;
           if (!left || (left.isQuiet && !open.size)) break;
           await allEnded();
@@ -261,9 +274,14 @@ export class SessionTools {
       } finally {
         // From here it can begin nothing more. What it began has an outcome that she has to know.
         this.#running.delete(running);
-        tooLate = this.#tooLateIn.get(access.session ?? access) ?? [];
-        this.#tooLateIn.set(access.session ?? access, tooLate);
-        this.#tooLate.set(access.key, tooLate);
+        const { session } = access;
+        if (session) {
+          const ended = this.#ended.get(session) ?? { keys: new Set(), tooLate };
+          ({ tooLate } = ended);
+          ended.keys.add(access.key);
+          this.#ended.set(session, ended);
+        }
+        for (const one of this.#ended.keys()) if (!one.isAlive) this.#ended.delete(one);
         await allEnded();
         signal?.removeEventListener("abort", stop);
         isOver = true;
@@ -288,7 +306,6 @@ export class SessionTools {
       accessOf.delete(call);
     }
     await settled();
-    if (failure && !made.length) throw failure.error;
     if (!failure && !(isPlainRecord(result) && result.kind === "untrusted")) return result;
     const given = failure
       ? { text: `The script was cut off: ${messageOf(failure.error)}`, isError: true }
@@ -297,10 +314,11 @@ export class SessionTools {
       given.text = `${given.text}\n[After this, an error that nothing caught ended the session's process.]`;
     const isBroken = isGone || given.isError;
     const notWaitedFor = [...byNumber]
-      .filter(([n]) => isGone || (end && (n >= end.count || end.open.includes(n))))
+      .filter(([n]) => end && (n >= end.count || end.open.includes(n)))
       .map(([, entry]) => entry)
       .filter((entry) => !isBroken || !made.includes(entry))
       .concat(tooLate.splice(0));
+    if (failure && !made.length && !notWaitedFor.length) throw failure.error;
     const { current } = reads;
     return {
       ...(failure ? { kind: "untrusted", source: "node-repl" } : (result as object)),

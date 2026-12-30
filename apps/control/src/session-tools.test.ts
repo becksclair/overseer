@@ -69,7 +69,16 @@ function session(
   let n = 0;
   return (
     code: string,
-    { signal, ...more }: { timeout_ms?: number; title?: string; signal?: AbortSignal } = {},
+    {
+      signal,
+      ownerAdded,
+      ...more
+    }: {
+      timeout_ms?: number;
+      title?: string;
+      signal?: AbortSignal;
+      ownerAdded?: () => boolean;
+    } = {},
   ) =>
     binding.invoke(
       code ? "js" : "js_reset",
@@ -77,6 +86,7 @@ function session(
       {
         toolCallId: `call${++n}`,
         ...(signal && { signal }),
+        ...(ownerAdded && { ownerAdded }),
       },
     ) as Promise<any>;
 }
@@ -243,6 +253,77 @@ inRealSession("calls that begin after the last line run, and she is told of each
   `);
   expect(main.data.callsNotWaitedFor).toHaveLength(4);
   expect(sent).toEqual(["Tom", "Mira", "Ana", "Rui"]);
+});
+
+test("a call that was refused is told of as not run, with the reason", async () => {
+  const run = session({ find: () => ({ ok: true }), send: () => ({ ok: true }) });
+  const { data } = await run(
+    `try { await tools.open({ id: "one" }); } catch {}
+    for (const call of [tools.open({ id: "bad" }), tools.nothing(), tools.send({ to: "Mira" })])
+      call.catch(() => {});`,
+    { ownerAdded: () => true },
+  );
+  expect(data.callsNotWaitedFor).toEqual([
+    { tool: "open", args: { id: "bad" }, outcome: "not run", why: expect.stringContaining("id: ") },
+    { tool: "nothing", args: {}, outcome: "not run", why: expect.stringContaining("no such tool") },
+    {
+      tool: "send",
+      args: { to: "Mira" },
+      outcome: "not run",
+      why: expect.stringContaining("added"),
+    },
+  ]);
+});
+
+inRealSession("what she caught herself is not told of again when the session ends", async () => {
+  const run = session({ send: () => ({ kind: "denied", reason: "No such person." }) });
+  const { data } = await run(
+    'try { await tools.open({ id: "bad" }); } catch {} tools.send({ to: "Tom" });',
+  );
+  expect(data.callsAlreadyMade).toMatchObject([{ tool: "send", outcome: "failed" }]);
+  expect(data.callsNotWaitedFor).toBeUndefined();
+});
+
+inRealSession("a chain that nobody waits for has no more time than the script", async () => {
+  const run = session({ find: () => ({ ok: true }) });
+  const { data } = await run(
+    `function again() {
+      tools.find({ what: "a" }).then(() => {
+        const since = Date.now();
+        while (Date.now() - since < 50);
+        again();
+      });
+    }
+    again();`,
+    { timeout_ms: 1_000 },
+  );
+  expect(data).toMatchObject({ isError: true, text: expect.stringContaining("ran out of time") });
+  expect(data.callsAlreadyMade[0]).toMatchObject({ tool: "find", outcome: "done" });
+  expect((await run("nodeRepl.write(42)")).data.text).toBe("42");
+});
+
+inRealSession("the owner can stop what goes on after the last line at once", async () => {
+  // No time limit of ours can end it.
+  jest.useFakeTimers();
+  const stop = new AbortController();
+  const run = session({ find: () => ({ ok: true }) }, undefined, {
+    spawnProcess: (binary, args, options) => {
+      const child = spawn(binary, args, { ...options, stdio: "pipe" });
+      const { stdin } = child;
+      const write = stdin.write.bind(stdin) as (text: string) => boolean;
+      let asked = 0;
+      stdin.write = ((text: string) => {
+        if (text.includes("__overseer.left(") && ++asked === 1) queueMicrotask(() => stop.abort());
+        return write(text);
+      }) as typeof stdin.write;
+      return child;
+    },
+  });
+  const { data } = await run('tools.find({ what: "a" }).then(() => { for (;;); });', {
+    signal: stop.signal,
+  });
+  expect(data).toMatchObject({ isError: true, text: expect.stringContaining("cut off") });
+  expect((await run("nodeRepl.write(42)")).data.text).toBe("42");
 });
 
 inRealSession(
