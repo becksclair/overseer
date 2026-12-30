@@ -986,16 +986,24 @@ test("a recording that never pauses does not hold the line, though it goes on wh
   using call = await ring(async () => (await Bun.sleep(300), verdict()), {
     judgeHangup: async () => ((judged += 1), true),
   });
-  const going = (async () => {
-    for (let said = 0; said < 60; said += 1) {
+  const goOn = async (words = 60) => {
+    for (let said = 0; said < words; said += 1) {
       call.say(" parola");
       await Bun.sleep(250);
     }
-  })();
+  };
+  let going = goOn();
   await until(() => call.answered.length === 2);
-  const took = await call.finishSpeech();
+  expect(await call.finishSpeech()).toBeLessThan(1_000);
   await going;
-  expect({ judged, isSoon: took < 1_000 }).toEqual({ judged: 0, isSoon: true });
+
+  // Nor does it once she has said something to it herself.
+  going = goOn();
+  call.say("Grazie.", "output", 0, 2_000);
+  expect(await call.finishSpeech()).toBeWithin(2_700, 3_700);
+  expect(judged).toBe(0);
+  await going;
+
   // She learns of it too.
   expect(call.told()).toContain(ON_THE_LINE_NOW["it-IT"].machine);
 });
@@ -1026,10 +1034,35 @@ test("a person who begins while the recording before them is read is not hung up
   }
 });
 
+test("a person who begins while she says one thing more is not hung up on", async () => {
+  let judged = 0;
+  using call = await ring(
+    async ({ now }) => {
+      if (now.join().includes("Pronto")) return new Promise<undefined>(() => {});
+      if (now.join().includes("risponderemo")) await Bun.sleep(1_000);
+      return verdict();
+    },
+    { judgeHangup: async () => ((judged += 1), true) },
+  );
+  call.say("Attenda in linea,");
+  await until(() => call.answered.length === 1);
+  call.say(" le risponderemo.");
+  const closes = call.finishSpeech();
+  // Nothing but that reading holds the line, and then she speaks.
+  await Bun.sleep(500);
+  call.say("Grazie.", "output", 0, 2_000);
+  await Bun.sleep(1_000);
+  call.say(" Pronto?");
+  await closes;
+  expect(judged).toBeGreaterThan(0);
+});
+
 test("a person who begins as the line is about to close is not hung up on", async () => {
   for (const { isOwnTurn, answer } of [
     { isOwnTurn: true, answer: () => new Promise<undefined>(() => {}) },
-    // What they say is read, and that comes to nothing.
+    // Too soon for a turn of its own, and not read yet as she has finished.
+    { isOwnTurn: false, answer: () => new Promise<undefined>(() => {}) },
+    // It is read, and that comes to nothing.
     { isOwnTurn: false, answer: () => Promise.resolve(undefined) },
     { isOwnTurn: false, answer: () => Promise.reject(new Error("Nobody answered.")) },
   ]) {

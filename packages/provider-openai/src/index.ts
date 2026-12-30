@@ -14430,9 +14430,17 @@ export class OpenAiLiveGateway {
     const startedAt = Date.now();
     const deadline = startedAt + this.timing.callEndMaxWaitMs;
     const limitAt = startedAt + this.timing.callEndLimitMs;
-    // A recording that never pauses is always a few words ahead of what was read.
-    const heardByNow = call.phoneMenu?.heardThem;
-    const isMachine = () => call.phoneMenu?.isMachine(heardByNow) === true;
+    // A reading has to cover all that was heard until her own words were out. A recording that never
+    // pauses is always a few words ahead of what was read, so it does not have to cover more.
+    let isSheDone = false;
+    let heardByThen: number | undefined;
+    const isMachine = () => {
+      const heardAt = (call.lastPhoneWords?.playoutUntil ?? 0) + this.timing.callEndPlayoutBufferMs;
+      const isHerTurn = call.open.assistant !== undefined || heardAt > Date.now();
+      if (!isSheDone) heardByThen = call.phoneMenu?.heardThem;
+      isSheDone = !isHerTurn;
+      return call.phoneMenu?.isMachine(heardByThen) === true;
+    };
     for (;;) {
       await this.drainPhoneSpeech(call, deadline, limitAt, isMachine, target.evenIfWaiting);
       if (call.closed || target.evenIfWaiting || !this.opts.judgeHangup) return;

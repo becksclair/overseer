@@ -335,7 +335,6 @@ export class PhoneMenuReader {
       try {
         await this.ask();
       } catch (error) {
-        this.machineAt = undefined;
         if (!this.closed) this.options.onError(error);
       }
     } while (this.isBehind && !this.closed);
@@ -364,8 +363,6 @@ export class PhoneMenuReader {
       before: said.slice(0, lastKey),
       now: said.slice(lastKey),
     });
-    // Without an answer nobody knows who said the last words.
-    if (!verdict) this.machineAt = undefined;
     if (!verdict || !this.isStill({ presses, turns })) return;
 
     const line = verdict.lineConfidence >= LINE_CONFIDENCE ? verdict.line : "unknown";
