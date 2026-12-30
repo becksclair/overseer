@@ -7547,8 +7547,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     task.isOwnerSilent === true &&
     task.state === "active" &&
     !task.cancelledBy &&
-    // It came back to do what they have approved, which a new message does not undo.
-    !service.hasOwnToMake(ownWorker(task.commandId));
+    // A new message must not undo an approval or withdraw a second card already put aside.
+    !service.openCardsOf(ownWorker(task.commandId)).length;
 
   /** Whether `task` is the one the operator is working for. */
   const isActive = (task: TaskDispatch) => slotOf(task).task?.commandId === task.commandId;
@@ -9212,13 +9212,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           ]
             .filter(Boolean)
             .join("\n\n");
+          const returning =
+            resumed && baseAction.kind === "prompt"
+              ? textOnReturn(claimed, wait!.agentIds, hasAdded)
+              : undefined;
           const cued =
             baseAction.kind === "prompt"
               ? {
                   ...baseAction,
                   ...(hostNote && { hostNote }),
-                  ...(resumed && {
-                    text: textOnReturn(claimed, wait!.agentIds, hasAdded),
+                  ...(returning && {
+                    text: returning.text,
                     isHostText: true as const,
                   }),
                 }
@@ -9386,7 +9390,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       ...(canReachRequests && {
                         requestChanges: requestChangesOf(claimed, fromOwnerLine),
                       }),
-                      ownRequest: () => ownRequestOf(claimed),
+                      ownRequest: () => ownRequestOf(claimed, returning?.cards?.approved),
                       ...(claimed.canAsk && {
                         askOwner: (question) => askOwner(claimed, question),
                       }),
@@ -9569,6 +9573,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               });
               if (result.kind === "accepted") {
                 if (goesOn) claimed.acceptedFollowups = [sentId];
+                if (returning?.cards) service.ownCardsTold(returning.cards);
                 news?.accepted(cued.commandId);
                 facts?.accepted();
               }
@@ -10359,10 +10364,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 )
               : undefined;
           // Goes with what the request itself was told, which only Brain is.
+          const withdrawn = isBrain ? closedByAddition(task) : undefined;
           const heard = isBrain
             ? [
                 isTypedAddition(claimed) ? TYPED_TOO : HEARD_TOO,
-                closedByAddition(task),
+                withdrawn && ownCardsWithdrawn(withdrawn),
                 ...passedOnNotes(claimed),
                 isLasting && HEARD_LASTING,
                 stoppedMac && STOPPED_MAC,
@@ -10403,6 +10409,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             prompt,
             isLent ? () => typedWords(task, stillThere(claimed)) : undefined,
           );
+          if (withdrawn && result.kind === "accepted") {
+            service.ownCardsTold(withdrawn);
+            ownRequestOf(task)?.ends();
+          }
         }
       } catch {
         result = {
@@ -14798,7 +14808,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     ]);
 
   /** Lets the request go on after its run, once the owner has answered a card that it put up itself. */
-  const ownRequestOf = ({ sessionId, taskId: of }: ActiveTask): OwnRequest | undefined => {
+  const ownRequestOf = (
+    { sessionId, taskId: of }: ActiveTask,
+    approved: OwnRequest["approved"] = [],
+  ): OwnRequest | undefined => {
     const task = waiterOf(sessionId, of);
     if (!task) return;
     const id = ownWorker(task.commandId);
@@ -14810,6 +14823,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     };
     return {
       id,
+      approved,
       begins: () => waitOnCards(task, [...helpers(), id]),
       ends() {
         if (!helpers().length && !hasOwnCards(id)) endCardWait(ledger.database, task.commandId);
@@ -14827,13 +14841,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     service.withdrawOwnCards(ownWorker(task.commandId));
   };
   /** What an addition says beside it of the cards that it closed. */
-  const closedByAddition = (task: ActiveTask): string | undefined => {
+  const closedByAddition = (task: ActiveTask) => {
     const own = ownWorker(task.commandId);
-    if (!service.withdrawOwnCards(own)) return;
-    const cards = service.ownCards(own);
-    service.ownCardsTold(cards);
-    ownRequestOf(task)?.ends();
-    return ownCardsWithdrawn(cards);
+    service.withdrawOwnCards(own);
+    const { closed } = service.ownCards(own);
+    if (closed.length) return { closed, approved: [] };
   };
 
   /** What a request that waited with cards reads as it comes back. It waits on with those still open. */
@@ -14842,16 +14854,19 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const helpers = agentIds.filter((id) => id !== own && id !== UNASKED);
     const cards = service.ownCards(own);
     if (helpers.length && !cards.approved.length && !cards.closed.length)
-      return resumedPrompt(task.instruction, helpers, isSettled(helpers));
+      return { text: resumedPrompt(task.instruction, helpers, isSettled(helpers)) };
     const open = agentIds.filter(isUnsettled);
     if (open.length) waitOnCards(task, open);
-    service.ownCardsTold(cards);
-    return ownResumedPrompt(
-      task.instruction,
+    // A requeue or restart before acceptance needs the same answers on the next prompt.
+    return {
       cards,
-      helpers.filter((id) => !open.includes(id)),
-      { hasAdded, waitsOn: open.length > 0 },
-    );
+      text: ownResumedPrompt(
+        task.instruction,
+        cards,
+        helpers.filter((id) => !open.includes(id)),
+        { hasAdded, waitsOn: open.length > 0 },
+      ),
+    };
   };
 
   /** Asks it on the call, also later if she may not speak of it now. */

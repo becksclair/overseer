@@ -180,10 +180,15 @@ export const cardCall = (
   },
 ) => fingerprint({ salt, call });
 
+// Older releases treat every open_cards row as a helper with a foreign key in its event log.
+const tables = ["open_cards", "own_open_cards"] as const;
+const tableOf = (card: OpenCard) => (isOwnCard(card) ? "own_open_cards" : "open_cards");
+
 /** Forgets the open cards of a session at a Reset. Safe before the table exists. */
 export function purgeOpenCards(database: Database, sessionId: string): void {
-  if (tableExists(database, "open_cards"))
-    database.query("DELETE FROM open_cards WHERE voice_session_id = ?").run(sessionId);
+  for (const table of tables)
+    if (tableExists(database, table))
+      database.query(`DELETE FROM ${table} WHERE voice_session_id = ?`).run(sessionId);
 }
 
 /** Whether a helper's work for these tasks still waits for an answer to a card, or for its message. */
@@ -217,44 +222,45 @@ export function openCardStates(database: Database): ReadonlyMap<string, OpenCard
 }
 
 /**
- * The cards of helpers that wait for the owner, so that neither time nor a restart takes
- * them away. The exact call is not here: the helper's own transcript has it. The table is created
- * here, without a new ledger schema version, so an earlier build can still open the ledger and
- * leaves the rows alone, and it goes with its session.
+ * Cards that outlive their calls. A helper keeps the call in its transcript. A request
+ * that asked itself keeps its arguments with the card. Both tables go with the session.
  */
 export class OpenCardStore {
   constructor(private readonly database: Database) {
-    database.exec(`
-      CREATE TABLE IF NOT EXISTS open_cards (
-        approval_id TEXT PRIMARY KEY,
-        voice_session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
-        scope TEXT NOT NULL,
-        agent_id TEXT NOT NULL,
-        server TEXT NOT NULL,
-        shown TEXT NOT NULL,
-        text TEXT,
-        salt TEXT NOT NULL,
-        account TEXT NOT NULL,
-        call TEXT,
-        asked TEXT NOT NULL,
-        state TEXT NOT NULL,
-        closed TEXT,
-        since INTEGER NOT NULL
-      ) STRICT;
-      CREATE INDEX IF NOT EXISTS open_cards_session ON open_cards (voice_session_id);
-    `);
+    for (const table of tables)
+      database.exec(`
+        CREATE TABLE IF NOT EXISTS ${table} (
+          approval_id TEXT PRIMARY KEY,
+          voice_session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+          scope TEXT NOT NULL,
+          agent_id TEXT NOT NULL,
+          server TEXT NOT NULL,
+          shown TEXT NOT NULL,
+          text TEXT,
+          salt TEXT NOT NULL,
+          account TEXT NOT NULL,
+          call TEXT,
+          asked TEXT NOT NULL,
+          state TEXT NOT NULL,
+          closed TEXT,
+          since INTEGER NOT NULL
+        ) STRICT;
+        CREATE INDEX IF NOT EXISTS ${table}_session ON ${table} (voice_session_id);
+      `);
   }
 
   all(): OpenCard[] {
     return this.database
-      .query<Row, []>("SELECT * FROM open_cards ORDER BY rowid")
+      .query<Row, []>(`SELECT *, rowid FROM open_cards UNION ALL SELECT *, rowid FROM own_open_cards
+        ORDER BY rowid`)
       .all()
       .map(toCard);
   }
 
   get(approvalId: string): OpenCard | undefined {
     const row = this.database
-      .query<Row, [string]>("SELECT * FROM open_cards WHERE approval_id = ?")
+      .query<Row, [string]>(`SELECT * FROM open_cards WHERE approval_id = ?1
+          UNION ALL SELECT * FROM own_open_cards WHERE approval_id = ?1`)
       .get(approvalId);
     return row ? toCard(row) : undefined;
   }
@@ -262,7 +268,7 @@ export class OpenCardStore {
   add(card: OpenCard): void {
     this.database
       .query(`
-        INSERT INTO open_cards (approval_id, voice_session_id, scope, agent_id, server, shown, text,
+        INSERT INTO ${tableOf(card)} (approval_id, voice_session_id, scope, agent_id, server, shown, text,
           salt, account, call, asked, state, since)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
@@ -283,14 +289,16 @@ export class OpenCardStore {
       );
   }
 
-  forget(approvalId: string): void {
-    this.database.query("DELETE FROM open_cards WHERE approval_id = ?").run(approvalId);
+  forget(card: OpenCard): void {
+    this.database
+      .query(`DELETE FROM ${tableOf(card)} WHERE approval_id = ?`)
+      .run(card.shown.approvalId);
   }
 
   /** Keeps what the operator was told of a card, or that its conversation went on in another thread. */
   note(card: OpenCard): void {
     this.database
-      .query("UPDATE open_cards SET shown = ?, scope = ? WHERE approval_id = ?")
+      .query(`UPDATE ${tableOf(card)} SET shown = ?, scope = ? WHERE approval_id = ?`)
       .run(shownJson(card), JSON.stringify(card.scope), card.shown.approvalId);
   }
 
@@ -298,7 +306,7 @@ export class OpenCardStore {
   untold(agentId: string): OpenCard[] {
     return this.database
       .query<Row, [string]>(
-        `SELECT * FROM open_cards WHERE agent_id = ? AND state IN ('approved', 'closed')
+        `SELECT * FROM own_open_cards WHERE agent_id = ? AND state IN ('approved', 'closed')
            AND asked ->> 'isTold' IS NULL ORDER BY rowid`,
       )
       .all(agentId)
@@ -309,7 +317,7 @@ export class OpenCardStore {
   noteTold(approvalId: string): void {
     this.database
       .query(
-        "UPDATE open_cards SET asked = json_set(asked, '$.isTold', json('true')) WHERE approval_id = ?",
+        "UPDATE own_open_cards SET asked = json_set(asked, '$.isTold', json('true')) WHERE approval_id = ?",
       )
       .run(approvalId);
   }
@@ -318,7 +326,7 @@ export class OpenCardStore {
   tellAgain(agentId: string): void {
     this.database
       .query(
-        "UPDATE open_cards SET asked = json_remove(asked, '$.isTold') WHERE agent_id = ? AND state = 'approved'",
+        "UPDATE own_open_cards SET asked = json_remove(asked, '$.isTold') WHERE agent_id = ? AND state = 'approved'",
       )
       .run(agentId);
   }
@@ -330,7 +338,7 @@ export class OpenCardStore {
   move(card: OpenCard, state: OpenCardState, closed?: CardClosed): boolean {
     const { changes } = this.database
       .query(`
-        UPDATE open_cards SET state = ?1, closed = ?2, since = ?3, shown = ?4,
+        UPDATE ${tableOf(card)} SET state = ?1, closed = ?2, since = ?3, shown = ?4,
           text = CASE WHEN ?1 IN ('up', 'aside') THEN text END,
           asked = CASE WHEN ?1 IN ('used', 'closed') THEN json_remove(asked, '$.args') ELSE asked END
         WHERE approval_id = ?5 AND state = ?6

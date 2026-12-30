@@ -217,6 +217,7 @@ export async function startTypedWork(
   /** Conversations whose provider is out of reach. */
   const outages = new Set<string>();
   /** What a request waits for before its thread gets it. */
+  let beforeDispatch: (() => Promise<void>) | undefined;
   let mayStartRequest: Promise<void> | undefined;
   /** The tools that the last request got, as the daemon bound them. */
   let bound: OperatorToolBinding | undefined;
@@ -307,7 +308,8 @@ export async function startTypedWork(
     /** Marks what the thread of the chat asks, also once its model has changed. */
     const marked = (operator: OperatorContract) => {
       const dispatch = operator.dispatch.bind(operator);
-      operator.dispatch = (action, context) => {
+      operator.dispatch = async (action, context) => {
+        if (beforeDispatch) await beforeDispatch();
         const isOfChat = ledger.taskDispatchForCommand(action.commandId)?.lane === "chat";
         return dispatch(action, isOfChat ? markedAsChat(context) : context);
       };
@@ -587,6 +589,17 @@ export async function startTypedWork(
       });
     },
     loseReceipts: () => void (losesReceipts = true),
+    /** Pauses just the next prompt between preparation and its receipt, leaving other lanes free. */
+    holdNextDispatch() {
+      const paused = Promise.withResolvers<() => void>();
+      beforeDispatch = () => {
+        beforeDispatch = undefined;
+        const release = Promise.withResolvers<void>();
+        paused.resolve(release.resolve);
+        return release.promise;
+      };
+      return paused.promise;
+    },
     /** Keeps requests from reaching their threads until the returned function runs. */
     holdRequests() {
       const { promise, resolve } = Promise.withResolvers<void>();

@@ -1953,9 +1953,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
     () => ownerClock.timeZone,
     {
       isKept: isCardKept,
-      hasEnded: (dispatchId) => {
+      endedAs: (dispatchId) => {
         const state = ledger.taskDispatchForCommand(dispatchId)?.state;
-        return state === "completed" || state === "failed" || state === "cancelled";
+        if (state === "cancelled") return "withdrawn";
+        if (state === "completed" || state === "failed") return "unused";
       },
       isStopping: () => options.isClosing?.() === true,
       onChanged: cardsChanged,
@@ -9651,7 +9652,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       /** Whether the owner approved just this call after its card had outlived it. */
       const isApprovedOwn = (tool: string, args: unknown) => {
         const own = bindOptions?.ownRequest?.();
-        return own !== undefined && pluginApprovals.isOwnToMake(own.id, tool, args);
+        return own !== undefined && pluginApprovals.ownApproval(own, tool, args) !== undefined;
       };
       /** What an errand was asked for with, which its card does not show as it was. */
       const errandArgs = new AsyncLocalStorage<unknown>();
@@ -10546,7 +10547,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
     /** The cards that a request put up itself and has yet to act on or to hear of. */
     ownCards: (agentId: string) => pluginApprovals.ownCards(agentId),
     ownCardsTold: (cards: OwnCards) => pluginApprovals.ownCardsTold(cards),
-    hasOwnToMake: (agentId: string) => pluginApprovals.hasOwnToMake(agentId),
     tellOwnAgain: (agentId: string) => pluginApprovals.tellOwnAgain(agentId),
     withdrawOwnCards: (agentId: string) => pluginApprovals.withdrawOwn(agentId),
     retellWaitingCards: (sessionId: string) => pluginApprovals.retellWaiting(sessionId),

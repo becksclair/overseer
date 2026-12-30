@@ -248,6 +248,7 @@ import { purgeCallEpisodes } from "./call-episodes.ts";
 import { purgeApprovedCards } from "./approved-cards.ts";
 import { purgeOpenCards } from "./open-cards.ts";
 import {
+  allCardWaits,
   cardWaitOf,
   createCardWaits,
   forgetCardWait,
@@ -3857,7 +3858,7 @@ export class Ledger {
               SELECT 1 FROM session_events asked WHERE asked.session_id = request.session_id
                 AND asked.event_type = 'TaskQuestion'
                 AND json_extract(asked.envelope_json, '$.taskId') = request.task_id
-            ) OR EXISTS (SELECT 1 FROM card_waits w WHERE w.command_id = request.command_id))
+            ) OR EXISTS (SELECT 1 FROM ${allCardWaits} w WHERE w.command_id = request.command_id))
           JOIN delegations d ON d.session_id = request.session_id AND d.task_id = request.task_id
           WHERE b.voice_session_id = ? AND b.thread_generation = ? AND b.lane = 'chat' LIMIT 1
         `)
@@ -4284,8 +4285,8 @@ export class Ledger {
         .query<{ session_id: string }, string[]>(`
           SELECT session_id FROM task_dispatches
             WHERE state IN ('queued','pending','dispatching','active','indeterminate') AND session_id IN (${placeholders})
-              AND NOT EXISTS (SELECT 1 FROM card_waits WHERE card_waits.command_id = task_dispatches.command_id
-                AND card_waits.state = 'parked')
+              AND NOT EXISTS (SELECT 1 FROM ${allCardWaits} w WHERE w.command_id = task_dispatches.command_id
+                AND w.state = 'parked')
           UNION SELECT session_id FROM operator_actions
             WHERE state IN ('pending','dispatching','indeterminate') AND session_id IN (${placeholders})
           UNION SELECT session_id FROM delegation_steers

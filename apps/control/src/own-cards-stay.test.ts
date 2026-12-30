@@ -23,13 +23,20 @@ const card = (one: object) => one as Card;
 const summaryOf = (one: object) => (one as { args: { summary: string } }).args.summary;
 
 /** Her check of her own reply asks on a card whether to delete a reminder of the owner's. */
-async function asking(voice?: FakePhoneRealtime, options: Partial<OperatorRuntimeOptions> = {}) {
+async function asking(
+  voice?: FakePhoneRealtime,
+  options: Partial<OperatorRuntimeOptions> = {},
+  chatLane = false,
+) {
   const verdicts = ["partial" as const];
-  const work = await startTypedWork({
-    judgeReply: async () => verdicts.pop() ?? "complete",
-    ...(voice && { openAiRealtime: voice }),
-    ...options,
-  });
+  const work = await startTypedWork(
+    {
+      judgeReply: async () => verdicts.pop() ?? "complete",
+      ...(voice && { openAiRealtime: voice }),
+      ...options,
+    },
+    { isOn: chatLane },
+  );
   const desk = await work.owner("mac", undefined, CAN);
   const remind = (title: string) =>
     work.ledger.reminders.create(
@@ -65,11 +72,12 @@ async function asking(voice?: FakePhoneRealtime, options: Partial<OperatorRuntim
       .query<
         { id: string; state: string; closed: string | null; text: string | null; asked: string },
         []
-      >("SELECT approval_id AS id, state, closed, text, asked FROM open_cards ORDER BY rowid")
+      >("SELECT approval_id AS id, state, closed, text, asked FROM own_open_cards ORDER BY rowid")
       .all();
   const stands = (one: { approvalId: string }) => rows().find(({ id }) => id === one.approvalId);
   const waitRow = () =>
-    work.ledger.database.query<{ state: string }, []>("SELECT state FROM card_waits").get()?.state;
+    work.ledger.database.query<{ state: string }, []>("SELECT state FROM own_card_waits").get()
+      ?.state;
   const events = (type: string) =>
     work.ledger
       .replay("mac", 0)
@@ -234,9 +242,24 @@ describe("what a request asks on a card itself is done after a late yes", () => 
     expect(its.rows().map(({ state }) => state)).toEqual(["aside", "aside"]);
 
     const asked = work.requests.length;
-    work.follow([its.deletes(its.ticket), { says: "One is gone." }]);
+    const finishing = Promise.withResolvers<() => void>();
+    work.follow([
+      its.deletes(its.ticket),
+      () => {
+        finishing.resolve(work.keepBusy());
+        return undefined;
+      },
+      { says: "Noon." },
+    ]);
     its.desk.approve(second);
-    await until(() => its.left().length === 1);
+    const release = await finishing.promise;
+    try {
+      expect(its.left()).toHaveLength(1);
+      await its.desk.leave("time", "What time is it?", []);
+    } finally {
+      release();
+    }
+    await until(() => work.state("time") === "completed");
     await until(() => its.waitRow() === "parked");
     expect(its.left()).toEqual(["Ferry to the island"]);
     expect(textsSince(its, asked)).toContain("Another card of this request is still open");
@@ -244,6 +267,66 @@ describe("what a request asks on a card itself is done after a late yes", () => 
     its.desk.approve(first);
     await ended(its);
     expect(its.left()).toEqual([]);
+  });
+
+  test.each(["approve", "deny"] as const)(
+    "keeps %s across a kill before the resumed receipt",
+    async (decision) => {
+      const its = await waiting();
+      const { work, desk, up } = its;
+      const paused = work.holdNextDispatch();
+      work.follow([{ says: "Discard this turn." }]);
+      desk.approve(up, decision);
+      const release = await paused;
+      const copy = work.ledger.database.serialize();
+      release();
+      await ended(its);
+      const asked = work.requests.length;
+      await work.kill(copy, () => {
+        work.follow(
+          decision === "approve"
+            ? [its.deletes(its.ferry), { says: RESULT }]
+            : [{ says: "It stays." }],
+        );
+      });
+      await ended(its);
+      const back = textsSince(its, asked);
+      if (decision === "approve") {
+        expect(back).toContain("The owner approved this call");
+        expect(back).toContain(its.ferry.id);
+        expect(its.left()).toEqual(["Ferry ticket"]);
+        expect(its.answers().at(-1)).toBe(RESULT);
+      } else {
+        expect(back).toContain("the owner declined it");
+        expect(its.left()).toHaveLength(2);
+      }
+      expect(its.events("TaskCompleted")).toHaveLength(1);
+    },
+  );
+
+  test("rollback sees neither a helper card to close nor a helper wait to resume", async () => {
+    const { work } = await waiting();
+    const { database, subagents } = work.ledger;
+    // The previous release writes an event for every helper card it closes.
+    const cards = database
+      .query<{ agent_id: string; approval_id: string }, []>(
+        "SELECT agent_id, approval_id FROM open_cards WHERE state IN ('up', 'aside', 'approved')",
+      )
+      .all();
+    for (const { agent_id, approval_id } of cards)
+      subagents.noteOwnerCard(agent_id, "mac", {
+        id: approval_id,
+        tool: "delete_reminder",
+        plugin: "overseer",
+        sendsMessage: false,
+        state: "withdrawn",
+        at: new Date().toISOString(),
+      });
+    expect(cards).toEqual([]);
+    expect(database.query("SELECT agents FROM card_waits").all()).toEqual([]);
+    expect(
+      database.query("SELECT state FROM operator_actions WHERE command_id = 'tide'").get(),
+    ).toEqual({ state: "completed" });
   });
 
   test("once, with a kill between the yes and her going on", async () => {
@@ -354,6 +437,49 @@ describe("the card of a request follows what the owner says", () => {
     await its.desk.say("time", "What time is it?", [], [{ says: "Noon." }]);
     expect(its.work.requests.slice(asked)).toHaveLength(1);
     expect([its.left().length, its.waitRow()]).toEqual([2, undefined]);
+  });
+
+  test("Cancel withdraws a yes before the approved call begins", async () => {
+    const its = await waiting();
+    const { work, desk } = its;
+    const starting = Promise.withResolvers<() => void>();
+    work.follow([() => (starting.resolve(work.keepBusy()), its.deletes(its.ferry))]);
+    desk.approve(its.up);
+    const release = await starting.promise;
+    try {
+      desk.cancel("tide");
+      await ended(its, "cancelled");
+    } finally {
+      release();
+    }
+    await until(() => its.stands(its.up)?.state === "closed");
+    expect(its.stands(its.up)?.closed).toBe("withdrawn");
+    expect(its.left()).toHaveLength(2);
+  });
+
+  test("the chat does it while the approved call is on its way back to the other lane", async () => {
+    const its = await asking(new FakePhoneRealtime(), {}, true);
+    const { work, desk } = its;
+    const remove = its.deletes(its.ferry);
+    const up = await its.asks([remove, { says: WAITS }]);
+    setSystemTime(new Date(Date.now() + 1.1 * HOUR));
+    await until(() => its.waitRow() === "parked");
+    const paused = work.holdNextDispatch();
+    desk.approve(up);
+    const release = await paused;
+    try {
+      await desk.say("other", "Delete the ferry one", [], [remove, { says: RESULT }]);
+      expect(its.stands(up)?.closed).toBe("sent");
+    } finally {
+      work.follow([remove, { says: "It was done already." }]);
+      release();
+    }
+    await until(() => !its.waitRow());
+    expect(its.left()).toEqual(["Ferry ticket"]);
+    expect(its.rows()).toHaveLength(1);
+    expect(work.requests.at(-1)?.text).toContain(
+      "exactly this was already sent or done another way",
+    );
   });
 
   test("a Reset takes it along, with all that it was about", async () => {
