@@ -2405,6 +2405,12 @@ const newTalk = (): QuietTalk => ({
   visitsFound: [],
 });
 
+/** Nobody waits any more for what is looked up beside the talk. */
+const endLooks = ({ recall, visit }: QuietTalk) => {
+  recall?.abort.abort();
+  visit?.abort();
+};
+
 /** A model as Settings names it. */
 const namedModel = (provider: string, model: string) => ({
   model,
@@ -6835,7 +6841,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // What waits in WhatsApp, and a send that failed, are no part of the conversation.
     const lane = quietLanes.get(sessionId);
     if (lane) {
-      lane.talk.recall?.abort.abort();
+      endLooks(lane.talk);
       lane.talk = newTalk();
       if (lane.work?.kind === "context") lane.abort?.abort();
     }
@@ -17927,6 +17933,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         return { completed: false };
       }
     }
+    // A Reset replaces it, also while the reader is being closed.
+    const { talk } = lane;
     const idle = Promise.withResolvers<void>();
     lane.work = {
       kind,
@@ -17946,8 +17954,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         // A late or repeated completion after the call, its owner or this lane changed adds nothing.
         if (abort.signal.aborted || !current()) return { completed: false };
         if (result.completed && !result.unsent && context) {
-          lane.talk.completedContextKeys.add(context.contextKey);
-          if (context.callId) lane.talk.completedCallIds.add(context.callId);
+          talk.completedContextKeys.add(context.contextKey);
+          if (context.callId) talk.completedCallIds.add(context.callId);
         }
         return result;
       }
@@ -17957,8 +17965,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         current,
       );
       if (read.completed && context) {
-        lane.talk.completedContextKeys.add(context.contextKey);
-        if (context.callId) lane.talk.completedCallIds.add(context.callId);
+        talk.completedContextKeys.add(context.contextKey);
+        if (context.callId) talk.completedCallIds.add(context.callId);
       }
       return read;
     } catch (error) {
@@ -18958,17 +18966,21 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     );
   };
 
-  /** Holds a plan they told of against the opening hours of the place, and speaks up if it must. */
-  const handleOpenAiVisit = async ({
+  /**
+   * Holds a plan they told of against the opening hours of the place, and speaks up if it must. Gives
+   * nothing back if it does not look, so that she is not told that it does.
+   */
+  const handleOpenAiVisit = ({
     conversation,
     ...call
-  }: CallIdentity & { conversation: string }): Promise<void> => {
-    if (closing || !isPrivateConversation(call.voiceSessionId)) return;
+  }: CallIdentity & { conversation: string }): Promise<void> | undefined => {
+    if (closing || !mayHearOfWatches(call.voiceSessionId)) return;
     if (options.backgroundChecksEnabled === false || !options.backgroundReads?.visits) return;
     const connection = openAiConnections.get(call.voiceSessionId);
     if (!connection) return;
     const lane = quietLaneFor(call.voiceSessionId);
-    const isCurrent = quietTalkCurrent(call, lane);
+    const isSameTalk = quietTalkCurrent(call, lane);
+    const isCurrent = () => isSameTalk() && mayHearOfWatches(call.voiceSessionId);
     if (!isCurrent()) return;
     const { talk } = lane;
     // The newer remark comes with the one before it, so one look is enough for both.
@@ -18978,47 +18990,51 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       wanted.signal,
       AbortSignal.timeout(options.quietPrepTimeoutMs ?? QUIET_PREP_TIMEOUT_MS),
     ]);
-    try {
-      const { brief, sources = "unknown" } = await readInBackground(
-        {
-          call,
-          connectionEpoch: connection.connectionEpoch,
-          kind: "visit",
-          prompt: visitHoursPrompt({
-            conversation,
-            clock: controlPrompts("en").localClock(
-              localClock(Date.now(), {
-                timeZone: zoneOf(call.voiceSessionId, connection.callDevice),
-              }),
-            ),
-            location:
-              connection.surroundings?.location && locationBrief(connection.surroundings.location),
-            found: talk.visitsFound,
-          }),
-        },
-        signal,
-        isCurrent,
-      );
-      if (!brief || signal.aborted || !isCurrent()) return;
-      talk.visitsFound.push(brief);
-      const { visitChanged } = controlPrompts(sessionLocale(call.voiceSessionId));
-      options.openAiRealtime?.noteWatch?.({
-        ...call,
-        key: `visit:${talk.visitsFound.length}`,
-        brief: visitChanged(brief),
-        bare: true,
-        sources,
-        // It read a public map, and the words of the call itself.
-        restsOn: NOTHING,
-        isCurrent,
-        outcomeKnownAt: undefined,
-        toSay: () => (isCurrent() ? visitChanged(brief, "to say") : undefined),
-      });
-    } catch (error) {
-      if (!signal.aborted && !operatorUnreachable(error)) options.onError?.(error);
-    } finally {
-      if (talk.visit === wanted) delete talk.visit;
-    }
+    const look = async () => {
+      try {
+        const { brief, sources = "unknown" } = await readInBackground(
+          {
+            call,
+            connectionEpoch: connection.connectionEpoch,
+            kind: "visit",
+            prompt: visitHoursPrompt({
+              conversation,
+              clock: controlPrompts("en").localClock(
+                localClock(Date.now(), {
+                  timeZone: zoneOf(call.voiceSessionId, connection.callDevice),
+                }),
+              ),
+              location:
+                connection.surroundings?.location &&
+                locationBrief(connection.surroundings.location),
+              found: talk.visitsFound,
+            }),
+          },
+          signal,
+          isCurrent,
+        );
+        if (!brief || signal.aborted || !isCurrent()) return;
+        talk.visitsFound.push(brief);
+        const { visitChanged } = controlPrompts(sessionLocale(call.voiceSessionId));
+        options.openAiRealtime?.noteWatch?.({
+          ...call,
+          key: `visit:${talk.visitsFound.length}`,
+          brief: visitChanged(brief),
+          bare: true,
+          sources,
+          // It read a public map, and the words of the call itself.
+          restsOn: NOTHING,
+          isCurrent,
+          outcomeKnownAt: undefined,
+          toSay: () => (isCurrent() ? visitChanged(brief, "to say") : undefined),
+        });
+      } catch (error) {
+        if (!signal.aborted && !operatorUnreachable(error)) options.onError?.(error);
+      } finally {
+        if (talk.visit === wanted) delete talk.visit;
+      }
+    };
+    return look();
   };
 
   const prepareContext = async (call: FunctionCall, connectionEpoch: number) => {
@@ -19606,7 +19622,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (!quietLanes.size) whatsappSends.clear();
     if (lane) {
       delete lane.talk.pendingContext;
-      lane.talk.recall?.abort.abort();
+      endLooks(lane.talk);
     }
     lane?.abort?.abort();
   };

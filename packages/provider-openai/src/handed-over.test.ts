@@ -2061,13 +2061,16 @@ describe("words that are judged again as they hang up", () => {
 });
 
 /** A plan, and what the gateway asks to have looked into. */
-const visiting = (visit: Verdict) => {
+const visiting = (visit: Verdict, looks = true) => {
   const visits: unknown[] = [];
   return {
     visits,
     asked: NO,
     aboutScreen: { visit },
-    onVisit: (input: unknown) => void visits.push(input),
+    onVisit: (input: unknown) => {
+      visits.push(input);
+      return looks ? Promise.resolve() : undefined;
+    },
   };
 };
 
@@ -2083,6 +2086,22 @@ describe("a plan to go somewhere that keeps opening hours", () => {
     expect(visits).toMatchObject([{ conversation: `Her: ${PLAN}` }]);
   });
 
+  test.each([
+    ["offer", notAsked],
+    ["none", prompts.answerHer],
+  ] as const)(
+    "is a remark like any other where nobody looks, judged as %s",
+    async (intent, note) => {
+      const { visits, ...options } = visiting(YES, false);
+      const c = await call(verdict(intent, 0.8), options);
+      c.says(PLAN);
+      c.sheHandsOver();
+      await Bun.sleep(3_000);
+      expect(visits).toHaveLength(1);
+      expect(c.told()).toEqual([held(PLAN, note)]);
+    },
+  );
+
   test("is looked into though she does not hand it over", async () => {
     const { visits, ...options } = visiting(YES);
     const c = await call(TALK, options);
@@ -2090,6 +2109,45 @@ describe("a plan to go somewhere that keeps opening hours", () => {
     await Bun.sleep(6_000);
     expect(visits).toHaveLength(1);
     expect(c.told()).toEqual([]);
+  });
+
+  test.each([
+    ["none", TALK],
+    ["offer", verdict("offer", 0.9)],
+  ] as const)(
+    "is looked into once, however late she hands it over, judged as %s",
+    async (_, judged) => {
+      const { visits, ...options } = visiting(YES);
+      const c = await call(judged, options);
+      c.says(PLAN);
+      await Bun.sleep(5_500);
+      c.sheHandsOver();
+      await Bun.sleep(5_000);
+      expect(visits).toHaveLength(1);
+      expect(c.told()).toEqual([held(PLAN, prompts.visitToldOf)]);
+    },
+  );
+
+  test("is not looked into again after the words that put it right", async () => {
+    const { visits, ...options } = visiting(YES);
+    const c = await call(TALK, options);
+    c.says(PLAN);
+    await Bun.sleep(2_600);
+    c.says("No, I mean noon.");
+    c.sheHandsOver();
+    await Bun.sleep(7_000);
+    expect(visits).toMatchObject([{ conversation: `Her: ${PLAN}\nHer: No, I mean noon.` }]);
+  });
+
+  test("is looked into again with what they add to it", async () => {
+    const { visits, ...options } = visiting(YES);
+    const c = await call(TALK, options);
+    c.says(PLAN);
+    await Bun.sleep(6_000);
+    c.says("No, I mean noon.");
+    await Bun.sleep(6_000);
+    expect(visits).toHaveLength(2);
+    expect(visits[1]).toMatchObject({ conversation: `Her: ${PLAN}\nHer: No, I mean noon.` });
   });
 
   test("is left to the work that is started for the same words", async () => {

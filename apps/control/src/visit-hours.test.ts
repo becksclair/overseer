@@ -16,7 +16,9 @@ import {
   openAiCall,
   operatorFinish,
   operatorReply,
+  resetCommand,
 } from "./runtime-fixture.ts";
+import { setup } from "./owner-line-fixture.ts";
 import { visitHoursTools } from "./visit-hours.ts";
 
 const { visitChanged } = controlPrompts("en");
@@ -28,8 +30,15 @@ let close: () => Promise<void> = async () => {};
 afterEach(() => close());
 
 /** A call on which each look into a visit is a helper of its own. */
-async function call({ visits = true, checks = true } = {}) {
+async function call({
+  visits = true,
+  checks = true,
+  persona,
+}: { visits?: boolean; checks?: boolean; persona?: string } = {}) {
   const helpers: { helper: FakeOperator; signal: AbortSignal; isClosed: boolean }[] = [];
+  const kinds: string[] = [];
+  /** Holds up whoever puts a helper away. */
+  let putAway = Promise.resolve();
   const openAiRealtime = new FakeOpenAiRealtime();
   const runtime = await createT3OperatorRuntime({
     operators: managerFor(new FakeOperator()),
@@ -40,10 +49,16 @@ async function call({ visits = true, checks = true } = {}) {
       weather: false,
       visits,
       async open({ kind, signal }) {
-        expect(kind).toBe("visit");
+        kinds.push(kind);
         const opened = { helper: new FakeOperator(), signal, isClosed: false };
         helpers.push(opened);
-        return { operator: opened.helper, close: async () => void (opened.isClosed = true) };
+        return {
+          operator: opened.helper,
+          close: async () => {
+            opened.isClosed = true;
+            await putAway;
+          },
+        };
       },
     },
   });
@@ -57,9 +72,25 @@ async function call({ visits = true, checks = true } = {}) {
   );
   const { connectionEpoch } = await inbox.type("session");
   await openAiCall(runtime, "POST", { connectionEpoch });
+  if (persona)
+    runtime.ledger.database.run("UPDATE session_persona_snapshots SET persona_id = ?", [persona]);
+  const hangsUp = () => openAiCall(runtime, "DELETE", { connectionEpoch });
   const told = () => openAiRealtime.watched.filter(({ key }) => key.startsWith("visit:"));
   return {
     helpers,
+    kinds,
+    hangsUp,
+    keepsHelpers: (held: Promise<void>) => void (putAway = held),
+    resets: () => inbox.socket.send(JSON.stringify(resetCommand("voice-1", connectionEpoch))),
+    generation: () => runtime.ledger.operatorGeneration("voice-1")?.threadGeneration,
+    prepares: (providerCallId: string) =>
+      runtime.handleOpenAiFunctionCall({
+        voiceSessionId: "voice-1",
+        providerSessionId: "rtc_voice_1",
+        providerCallId,
+        name: "prepare_context",
+        instruction: PLAN,
+      }),
     told,
     tells: (conversation: string) =>
       runtime.handleOpenAiVisit({
@@ -85,6 +116,7 @@ test("hours that change the plan are given to her to say", async () => {
   expect(c.told()).toMatchObject([{ brief: visitChanged(CLOSED) }]);
   expect(c.told()[0]!.toSay!()).toBe(visitChanged(CLOSED, "to say"));
   expect(c.promptOf(0)).toContain(PLAN);
+  expect(c.kinds).toEqual(["visit"]);
   expect(c.helpers[0]!.isClosed).toBe(true);
 });
 
@@ -120,11 +152,68 @@ test("the next look knows what the one before found", async () => {
   expect(c.told()).toHaveLength(1);
 });
 
-test.each([{ visits: false }, { checks: false }])("nothing is looked into with %p", async (off) => {
-  const c = await call(off);
-  await c.tells(PLAN);
-  expect(c.helpers).toEqual([]);
+test.each([{ visits: false }, { checks: false }, { persona: "kate-public" }])(
+  "nothing is looked into, or said to be, with %p",
+  async (off) => {
+    const c = await call(off);
+    expect(c.tells(PLAN)).toBeUndefined();
+    expect(c.helpers).toEqual([]);
+  },
+);
+
+test("the look ends with the call", async () => {
+  const c = await call();
+  const looked = c.tells(PLAN);
+  await until(() => c.helpers[0]?.helper.actions.length === 1);
+  await c.hangsUp();
+  expect(c.helpers[0]!.signal.aborted).toBe(true);
+  await looked;
+  expect(c.told()).toEqual([]);
 });
+
+test("what was looked up before a Reset can be looked up after it, though its reader was slow to go", async () => {
+  const c = await call();
+  const { promise, resolve } = Promise.withResolvers<void>();
+  c.keepsHelpers(promise);
+  await c.prepares("before");
+  await c.finds(0, "Nothing relevant.");
+  await until(() => c.helpers[0]!.isClosed);
+  c.resets();
+  await until(() => c.generation() === 2);
+  resolve();
+  await Bun.sleep(0);
+  await c.prepares("after");
+  await until(() => c.helpers.length === 2);
+  expect(c.kinds).toEqual(["context", "context"]);
+});
+
+test.each([true, false])(
+  "the owner on their phone line is looked up for if unlocked: %p",
+  async (unlock) => {
+    const helper = new FakeOperator();
+    const { work, sessionId, providerSessionId } = await setup({
+      unlock,
+      extra: {
+        backgroundReads: {
+          unread: false,
+          weather: false,
+          visits: true,
+          open: async () => ({ operator: helper, close: async () => {} }),
+        },
+      },
+    });
+    const looked = work.runtime.handleOpenAiVisit({
+      voiceSessionId: sessionId,
+      providerSessionId,
+      conversation: PLAN,
+    });
+    expect(!!looked).toBe(unlock);
+    if (!looked) return;
+    await until(() => helper.actions.length === 1);
+    operatorFinish(helper, "done");
+    await looked;
+  },
+);
 
 test("the search ends with the check, and nothing is told without one", async () => {
   let isWanted = true;

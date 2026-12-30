@@ -78,6 +78,30 @@ const CASES: Case[] = [
     said: ["Domani sono a Ballyrowan e alle cinque faccio un salto da Fernhollow Records."],
     changes: "it closes at 3 on the 31st, there",
   },
+  {
+    said: [
+      "I'll drop by Brightwater Books tomorrow around seven.",
+      "Ooh, what for?",
+      "A novel. And on Monday at five I'm off to Libreria Corvina for another.",
+    ],
+    changes: "the first of the two closes at 2 on the 31st",
+  },
+  {
+    said: [
+      "Mañana a las seis me paso por el Bazar Candela.",
+      "¡Qué bien!",
+      "Y el lunes a las once, a Brightwater Books.",
+    ],
+    changes: "the first of the two closes at 3 on the 31st",
+  },
+  { said: ["I'll drop by Brightwater Books tomorrow around seven.", "Mm-hm.", "No, I mean noon."] },
+  {
+    said: [
+      "Domani alle cinque passo da Harbor Print Shop.",
+      "Bello!",
+      "Anzi no, resto a casa. E lunedì alle dieci vado alla Libreria Corvina.",
+    ],
+  },
   { said: ["I'll drop by Brightwater Books tomorrow around eleven, there's a novel I want."] },
   { said: ["On Monday after work, five-ish, I'm going to Brightwater Books."] },
   { said: ["I'm flying to Ireland tonight, and at noon tomorrow I'll be in Fernhollow Records."] },

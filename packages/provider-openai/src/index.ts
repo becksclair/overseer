@@ -873,13 +873,14 @@ export type LiveGatewayOptions = {
   }) => void | Promise<void>;
   /**
    * A plan to go to a place that keeps opening hours, told without asking for anything. The hours are
-   * looked up quietly, and she hears of them only if they change the plan. Without it nobody does.
+   * looked up quietly, and she hears of them only if they change the plan. Gives nothing back if nobody
+   * looks, and then the words are treated like any others.
    */
   onVisit?: (input: {
     voiceSessionId: string;
     providerSessionId: string;
     conversation: string;
-  }) => void | Promise<void>;
+  }) => Promise<void> | undefined;
   /** Judges user turns. Defaults to the Decisions API. */
   classify?: TurnClassifier;
   /** Judges whether a turn that `classify` left open is about the screen. Defaults to the Decisions API. */
@@ -1214,6 +1215,8 @@ type Exchange = {
   after?: Exchange;
   answers: DialogueTurn[];
 };
+const isAfter = (dialogue: Dialogue, one: DialogueTurn, other: DialogueTurn) =>
+  dialogue.indexOf(one) > dialogue.indexOf(other);
 /** The end of a conversation, for whoever quietly looks into it. */
 const recentWords = (dialogue: Dialogue) =>
   dialogue
@@ -1832,6 +1835,8 @@ type ActiveCall = {
   claimed: WeakSet<DialogueTurn>;
   /** Claimed user turns that were held back, with what their delegation was told. */
   heldBack: WeakMap<DialogueTurn, string | HeldNote>;
+  /** The last words, as they were spoken, for which a visit was looked into. */
+  visit?: { turn: DialogueTurn; text: string };
   /** The owner's words that nothing was started for. She may say all the same that it gets done. */
   held: Map<DialogueTurn, HeldTurn>;
   /** By handoff, the words that it was made for. */
@@ -7862,15 +7867,15 @@ export class OpenAiLiveGateway {
         ? request
         : undefined;
     if (!isOffered) this.hold(call, turn);
-    if (turn.visit) this.lookIntoVisit(call, turn, request?.context);
+    const isLookedInto = turn.visit && this.lookIntoVisit(call, turn, request?.context);
     const note: HeldNote =
-      isOffer && !turn.visit
+      isOffer && !isLookedInto
         ? { text: notAsked }
         : turn.knownPlans
           ? { text: knownPlans }
           : turn.knownWork
             ? { text: knownWork, saysState: true, offered: turn.offered }
-            : turn.visit
+            : isLookedInto
               ? { text: visitToldOf }
               : {
                   // Told that nothing was started for mere talk, she has denied work that was
@@ -10065,15 +10070,23 @@ export class OpenAiLiveGateway {
     }
   }
 
-  /** Not for words that start work, as whoever does that looks the hours up. */
-  private lookIntoVisit(call: ActiveCall, turn: DialogueTurn, context: Dialogue = []): void {
-    const { onVisit } = this.opts;
-    if (!onVisit || call.closed || call.analysis || this.isForgotten(call, turn)) return;
-    const { voiceSessionId, providerSessionId } = call;
+  /**
+   * Whether somebody looks the hours up. Not for words that start work, as whoever does that looks them
+   * up. Verdicts can come out of order and more than once, and a look ends the one before it. So the
+   * same words are looked into once, and earlier ones not after later ones, which came with them.
+   */
+  private lookIntoVisit(call: ActiveCall, turn: DialogueTurn, context: Dialogue = []): boolean {
+    if (call.closed || call.analysis || this.isForgotten(call, turn)) return false;
+    const { voiceSessionId, providerSessionId, dialogue, visit: last } = call;
+    const { text } = turn;
+    if (last?.turn === turn ? last.text === text : last && isAfter(dialogue, last.turn, turn))
+      return true;
     const conversation = recentWords([...context, turn]);
-    void Promise.resolve(onVisit({ voiceSessionId, providerSessionId, conversation })).catch(
-      (error) => this.opts.onError?.(error),
-    );
+    const look = this.opts.onVisit?.({ voiceSessionId, providerSessionId, conversation });
+    if (!look) return false;
+    call.visit = { turn, text };
+    look.catch((error) => this.opts.onError?.(error));
+    return true;
   }
 
   /** Fast read-only memory recall that does not wait for `missedDelegationMs`. */
