@@ -1,7 +1,8 @@
 import type { PhoneAuthState } from "@overseer/protocol";
 import { expect, test } from "bun:test";
 import { inBothLanes } from "./test-support.ts";
-import { conversationOf, ScriptSessions, type NodeRepls } from "./script-sessions.ts";
+import { Ledger } from "./ledger.ts";
+import { canComeBack, conversationOf, ScriptSessions, type NodeRepls } from "./script-sessions.ts";
 
 const PUBLIC = "external_public";
 const OWNER = "owner_unlocked";
@@ -88,4 +89,32 @@ test("a request that is over does not hold a session, and a reset closes them al
   await scripts.requestEnded("line", "after", "work");
   await scripts.lineEnded("line");
   expect(closed).toHaveLength(4);
+});
+
+test("a break ends no session of the owner's conversation, but one of a call or a removed phone", () => {
+  const ledger = new Ledger(":memory:");
+  const deviceId = crypto.randomUUID();
+  const { payload } = ledger.createAndroidEnrollmentTicket({
+    displayName: "Phone",
+    origin: "https://example.test",
+  });
+  ledger.enrollAndroidDevice({
+    deviceId,
+    displayName: "Phone",
+    credential: crypto.randomUUID(),
+    ticket: JSON.parse(payload).ticket,
+  });
+  ledger.startSessionConnection("computer", "openai", "desktop");
+  ledger.startSessionConnection("phone", "openai", "android", undefined, deviceId);
+  ledger.startSessionConnection("phone-line-1", "openai", "desktop", undefined, undefined, {
+    phoneCall: true,
+  });
+  const staying = () =>
+    ["computer", "phone", "phone-line-1", "computer#line-1", "unknown"].filter((key) =>
+      canComeBack(ledger, key),
+    );
+  expect(staying()).toEqual(["computer", "phone"]);
+  ledger.revokeAndroidDevice(deviceId);
+  expect(staying()).toEqual(["computer"]);
+  ledger.close();
 });

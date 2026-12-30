@@ -167,7 +167,7 @@ import {
   ollamaCloudFromEnvironment,
 } from "./operator-drivers.ts";
 import { LANES } from "./operator-lanes.ts";
-import { conversationOf } from "./script-sessions.ts";
+import { canComeBack, conversationOf } from "./script-sessions.ts";
 import { brainPointerIndex, refreshOpenPointers } from "./context-pointer-sources.ts";
 import { PhoneReadings } from "./phone-readings.ts";
 import { PhoneContacts } from "./phone-contacts.ts";
@@ -846,6 +846,7 @@ async function startDaemon(
   });
   const newNodeRepl = () =>
     new NodeReplWorkerPool({
+      staysOpen: (key) => canComeBack(ledger, key),
       onStatusChange: (status) => workGraph.markDirty(conversationOf(status.sessionId)),
     });
   const nodeRepls = { work: newNodeRepl(), chat: newNodeRepl() };
