@@ -15,6 +15,7 @@ import type { AmbientItem, AmbientSource } from "./ambient-context.ts";
 import { callLimit, keptOutLimits, liftLimit, replyLimit } from "./call-limits.ts";
 import { legChanged } from "./leg-changes.ts";
 import { withdrawPointer } from "./leg-reads.ts";
+import { isOwnPost } from "./own-post-events.ts";
 import { UsageStore } from "./usage-store.ts";
 
 /** What plugins read that have a kind of their own. */
@@ -456,8 +457,20 @@ export function hiddenReplies(database: Database, sessionId: string, forGood = f
 
 type SaidEvent = { eventId: string; taskId?: string | null };
 
-const saidSources = (database: Database, sessionId: string, { eventId, taskId }: SaidEvent) => {
+/**
+ * What an event drew on, for a reader that was given its words. The owner and she both know a post of
+ * her own, so it is told whatever it drew on. One that names nothing, as it holds what memory may not
+ * keep or nobody recorded its sources, says that it may repeat something from outside. With its own
+ * label the thread that reads it would keep nothing more in memory, and later wakes would not see
+ * what she answers there.
+ */
+const saidSources = (
+  database: Database,
+  sessionId: string,
+  { eventId, taskId }: SaidEvent,
+): Sources => {
   const sources = recordedSources(database, sessionId, eventId);
+  if (isOwnPost(eventId)) return areNamed(sources) ? sources : [{ kind: "outside" }];
   return sources === "unknown" && taskId ? recordedSources(database, sessionId, taskId) : sources;
 };
 

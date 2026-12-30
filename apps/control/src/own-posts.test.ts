@@ -359,7 +359,7 @@ describe("a worker that finishes while the owner is away", () => {
     expect(JSON.stringify(found())).not.toContain("marzipan submarine");
   });
 
-  test("stays out of what others are told if her thread holds something private", async () => {
+  test("is known on their other devices if her thread holds something private, and stays out of memory", async () => {
     const { work, desk, finish, leaves, posts, open } = await asked();
     const secret = task("mac", desk.socket.epoch, "secret", "Remember my marzipan submarine");
     desk.socket.send({ ...secret, ingestionPolicy: "exclude" });
@@ -375,7 +375,15 @@ describe("a worker that finishes while the owner is away", () => {
     );
     const pocket = await work.owner("pocket", "phone");
     const request = await followUp(pocket, "later", "Which bakery was that?");
-    expect(request.text).not.toContain("opens at nine tomorrow");
+    expect(request.text).toContain("The bakery opens at nine tomorrow.");
+    expect(request.text).not.toContain("marzipan submarine");
+    const offered = work.ledger.database
+      .query<{ text: string }, []>(
+        "SELECT capture_text AS text FROM brain_transcript_entries WHERE capture_text IS NOT NULL",
+      )
+      .all();
+    expect(JSON.stringify(offered)).toContain("Which bakery was that?");
+    expect(JSON.stringify(offered)).not.toContain("opens at nine tomorrow");
   });
 
   test("shares one turn and one message with others that ended by then", async () => {

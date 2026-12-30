@@ -8,6 +8,12 @@ export async function main(): Promise<void> {
     console.log(`overseerd ${projectPackage.version}`);
     return;
   }
+  if (args[0] === "display-webp") {
+    const { encodeDisplayPng } = await import("./image-fit.ts");
+    const webp = await encodeDisplayPng(Buffer.from(await Bun.stdin.bytes()));
+    if (webp) await Bun.write(Bun.stdout, webp);
+    return;
+  }
   if (args[0] === "sky-cua-cleanup") {
     // Internal: a window capture starts this child to remove its screenshot if the daemon dies.
     const { skyCuaCleanupCommand } = await import("./sky-cua-client-cleanup.ts");

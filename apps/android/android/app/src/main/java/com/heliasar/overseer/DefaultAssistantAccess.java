@@ -25,11 +25,20 @@ final class DefaultAssistantAccess {
             && roles.isRoleHeld(RoleManager.ROLE_ASSISTANT);
     }
 
+    static boolean unlockToCall(Context context) {
+        return context.getSharedPreferences("assistant", Context.MODE_PRIVATE).getBoolean("unlockToCall", false);
+    }
+
+    static void setUnlockToCall(Context context, boolean enabled) {
+        context.getSharedPreferences("assistant", Context.MODE_PRIVATE).edit().putBoolean("unlockToCall", enabled).apply();
+    }
+
     static JSObject status(Context context) {
         RoleManager roles = context.getSystemService(RoleManager.class);
         boolean available = roles != null && roles.isRoleAvailable(RoleManager.ROLE_ASSISTANT);
         return new JSObject()
             .put("available", available)
+            .put("unlockToCall", unlockToCall(context))
             .put("enabled", available && isAssistantRoleHeld(context));
     }
 

@@ -11,6 +11,7 @@ import {
 import type { OperatorAssetSource } from "@overseer/operator-contract";
 import palette from "../../../packages/ui/src/theme.css" with { type: "text" };
 import artifactTheme from "./artifact-theme.css" with { type: "text" };
+import type { DisplayImages } from "./display-images.ts";
 import type { Ledger } from "./ledger.ts";
 import { LANES } from "./operator-lanes.ts";
 
@@ -121,6 +122,7 @@ export async function importDisplayAsset(
   ledger: Ledger,
   roots: DisplayAssetRoots,
   { sessionId, threadSession = sessionId, threadId, source }: DisplayAssetImport,
+  images: DisplayImages,
 ): Promise<DisplayAsset> {
   // It names a folder or a file prefix below, except for bytes. The Brain's threads have a "/".
   if (source.type !== "bytes" && !/^[a-zA-Z0-9_][a-zA-Z0-9_:-]{0,255}$/.test(threadId))
@@ -202,6 +204,7 @@ export async function importDisplayAsset(
       "INSERT INTO display_assets(session_id,id,mime,content) VALUES (?,?,?,?) ON CONFLICT DO NOTHING",
     )
     .run(sessionId, id, mime, bytes);
+  if (mime === "image/png") void images.prepare(id, bytes.length, () => bytes);
   return {
     id,
     mime,
@@ -281,6 +284,7 @@ export async function sessionAssetResponse(
   id: string,
   range: string | null,
   imageCache?: { ifNoneMatch: string | null },
+  images?: DisplayImages,
 ): Promise<Response> {
   const generated = ledger.database
     .query<{ mime: string; size: number; html: Uint8Array | null }, [string, string]>(
@@ -300,7 +304,10 @@ export async function sessionAssetResponse(
     file = uploaded;
     metadata = { mime: record.mime, size: record.sizeBytes };
   }
-  const { mime } = metadata;
+  const display = range === null && metadata.mime === "image/png" ? images : undefined;
+  const copy = display?.get(id);
+  const mime = copy?.type ?? metadata.mime;
+  const webpTag = `W/"${id}.webp"`;
   // Imported images are addressed by a digest of session, MIME and bytes. Uploaded
   // files have a separate lifetime and HTML can be themed differently on each read.
   const validator =
@@ -310,13 +317,16 @@ export async function sessionAssetResponse(
     mime.startsWith("image/") &&
     /^[a-f0-9]{64}$/.test(id)
       ? {
-          ETag: `"${id}"`,
+          ETag: copy ? webpTag : `"${id}"`,
           "Cache-Control": "private, no-cache, must-revalidate",
-          Vary: "X-Overseer-Image-Cache",
+          Vary: "X-Overseer-Image-Cache, X-Overseer-Display",
         }
       : undefined;
-  if (validator && imageCache?.ifNoneMatch === validator.ETag)
-    return new Response(null, { status: 304, headers: validator });
+  // Either exact representation can still be displayed after server eviction or restart.
+  const tag = imageCache?.ifNoneMatch;
+  if (validator && (tag === `"${id}"` || (display && tag === webpTag)))
+    return new Response(null, { status: 304, headers: { ...validator, ETag: tag } });
+  if (copy) file = copy;
   const size = file?.size ?? metadata.size;
   const interval = range === null ? ([0, size] as const) : byteRange(range, size);
   if (!interval)
@@ -330,6 +340,8 @@ export async function sessionAssetResponse(
         )
         .get(start + 1, end - start, sessionId, id)?.chunk;
   if (!content) return new Response(null, { status: 404 });
+  if (display && !copy)
+    void display.prepare(id, size, () => (content instanceof Blob ? content.bytes() : content));
   return new Response(content, {
     status: range === null ? 200 : 206,
     headers: {

@@ -772,7 +772,11 @@ public class SecureCredentialPlugin extends Plugin {
             .url(endpoint(device, "/v1/sessions/" + encodePathComponent(sessionId) + "/assets/" + assetId))
             .header("Authorization", "Bearer " + device.credential())
             .header("X-Client-Id", "android:" + device.deviceId());
-        headers.forEach((key, value) -> { if (key.equalsIgnoreCase("Range")) request.header("Range", value); });
+        // Only WebView supplies request headers. Save and Share need the original file.
+        if (headers != null) {
+            request.header("X-Overseer-Display", "webp");
+            headers.forEach((key, value) -> { if (key.equalsIgnoreCase("Range")) request.header("Range", value); });
+        }
         Response response = Clients.ASSETS.newCall(request.build()).execute();
         ResponseBody body = response.body();
         if (!response.isSuccessful() || body == null || body.contentType() == null) {
@@ -816,7 +820,7 @@ public class SecureCredentialPlugin extends Plugin {
             return;
         }
         runHttp(call, device -> {
-            try (Response response = openChatAsset(device, call.getString("sessionId"), call.getString("assetId"), java.util.Map.of());
+            try (Response response = openChatAsset(device, call.getString("sessionId"), call.getString("assetId"), null);
                  OutputStream output = getContext().getContentResolver().openOutputStream(destination, "wt")) {
                 if (output == null) throw new IOException("Unable to open document");
                 InputStream input = response.body().byteStream();
@@ -829,7 +833,7 @@ public class SecureCredentialPlugin extends Plugin {
 
     /** The whole file. The caller closes the response. */
     Response openChatAsset(String sessionId, String assetId) throws Exception {
-        return openChatAsset(config(), sessionId, assetId, java.util.Map.of());
+        return openChatAsset(config(), sessionId, assetId, null);
     }
 
     android.webkit.WebResourceResponse chatAsset(String sessionId, String assetId,
@@ -1136,6 +1140,8 @@ public class SecureCredentialPlugin extends Plugin {
                     return;
                 }
             }
+            Boolean unlockToCall = call.getBoolean("unlockToCall");
+            if (unlockToCall != null) DefaultAssistantAccess.setUnlockToCall(getContext(), unlockToCall);
             call.resolve(DefaultAssistantAccess.status(getContext()));
         });
     }

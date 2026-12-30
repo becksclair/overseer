@@ -311,9 +311,11 @@ test.each([
   await until(() => on.done(PHONE) === 1);
   await on.settled();
   expect(on.accepted()).toBe(accepted);
-  const work = on.requests.find(({ text }) => text.includes("told the owner on the call"));
-  if (accepted) expect(work!.text).toContain(CALL_OVER);
-  else expect(on.requests).toHaveLength(1);
+  if (!accepted) return expect(on.requests).toHaveLength(1);
+  // The work is accepted a moment before the model is asked for it.
+  const work = () => on.requests.find(({ text }) => text.includes("told the owner on the call"));
+  await until(() => work() !== undefined);
+  expect(work()!.text).toContain(CALL_OVER);
 });
 
 test("a promise is no addition to work of the same call that ends with the daemon", async () => {

@@ -1,6 +1,5 @@
 import { kateTextPrompt } from "@overseer/personas";
 import { expect, jest, spyOn, test } from "bun:test";
-import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { assistantMessageSequence, inboxForDisplay } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
 import { stoppedClock } from "@overseer/test-support/clock";
@@ -12,10 +11,10 @@ import { goalTexts } from "./goal-texts.ts";
 import { Ledger } from "./ledger.ts";
 import { exchange, startSession } from "./main-conversation-fixture.ts";
 import { considerMessages } from "./message-runner.ts";
+import { dm, fixture, message, now } from "./message-wakes-fixture.ts";
 import { MessageWakes } from "./message-wakes.ts";
 import { fakeSessions, PICTURE } from "./node-repl-fixture.ts";
 import { OBJECTIVE_BROWSER_TOOLS } from "./objective-browser.ts";
-import type { ObjectiveBrain } from "./objective-runner.ts";
 import { OperatorSlot } from "./operator-slot.ts";
 import { createOperatorRuntime } from "./runtime.ts";
 import {
@@ -23,23 +22,11 @@ import {
   Inbox,
   localCallFixture,
   managerFor,
-  OPERATOR_MODEL,
   runtimeDatabasePath,
 } from "./runtime-fixture.ts";
 import { readConversation } from "./said-elsewhere.ts";
 import { controlPrompts } from "./prompts/index.ts";
 import { recordWhatsApp } from "./whatsapp-awareness.ts";
-
-const dm = { chat_id: "friend", chat_kind: "direct", kinds: ["message"] };
-const now = () => new Date().toISOString();
-const message = (id: string) => ({
-  id,
-  chat_id: "friend",
-  from_me: false,
-  kind: "text",
-  text: "Lunch? " + id,
-  time: now(),
-});
 
 test("a restart during the burst preserves the whole text, a restart after a decision never replays it", async () => {
   using clock = stoppedClock();
@@ -96,64 +83,6 @@ test("a restart during the burst preserves the whole text, a restart after a dec
   last.close();
   expect(runs).toHaveLength(1);
 });
-
-function fixture(events?: FakeOperator["events"]) {
-  const turns: { operator: FakeOperator; tools: OperatorToolBinding }[] = [];
-  const discarded: string[] = [];
-  const prompts: string[] = [];
-  const messageBrain: ObjectiveBrain = {
-    brain: {
-      async createEphemeral(id, _model, prompt) {
-        prompts.push(prompt);
-        const operator = new FakeOperator(id);
-        if (events) operator.events = events;
-        const dispatch = operator.dispatch.bind(operator);
-        operator.dispatch = async (action, context) => {
-          turns.push({ operator, tools: context!.tools! });
-          return dispatch(action, context);
-        };
-        return operator;
-      },
-      async discard(operator) {
-        discarded.push(operator.target.threadId);
-      },
-    },
-    model: () => OPERATOR_MODEL,
-    web: () => ({
-      tools: [{ name: "send", description: "A write", inputSchema: z.object({}) }],
-      async invoke() {
-        throw Error("A write reached dispatch");
-      },
-    }),
-  };
-  let id = "first";
-  const whatsappRead = async (tool: string) => {
-    const chat = { id: "friend", kind: "direct", name: "Ilo" };
-    return tool === "search_messages" ? { chats: [chat], messages: [message(id)] } : { chats: [] };
-  };
-  const options = { messageBrain, whatsappRead };
-  const finish = async (index: number, text?: string) => {
-    const { operator, tools } = turns[index]!;
-    const decided = await tools.invoke(
-      "write_to_owner",
-      { reason: "Observed", ...(text && { message: text }) },
-      { toolCallId: "end" },
-    );
-    operator.emit({ kind: "completed", threadId: operator.target.threadId, eventId: "done" });
-    await until(() => discarded.includes(operator.target.threadId));
-    return decided;
-  };
-  return {
-    options,
-    turns,
-    finish,
-    discarded,
-    prompts,
-    next: (value: string) => {
-      id = value;
-    },
-  };
-}
 
 for (const end of ["failed event", "stream error", "end of stream", "owner interruption"]) {
   test(`an accepted message survives all but an owner interruption: ${end}`, async () => {

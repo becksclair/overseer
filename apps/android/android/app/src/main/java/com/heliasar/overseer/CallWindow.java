@@ -85,6 +85,14 @@ final class CallWindow {
         refresh();
     }
 
+    static void afterUnlock(String id, String call) {
+        if (service == null) return;
+        Bundle args = new Bundle();
+        args.putString(AssistantUnlockActivity.REQUEST, id);
+        args.putString(CALL, call);
+        show(args, 0);
+    }
+
     /** The window that a second press needs, since Android ties the text of the screen to a new one. */
     static boolean renew(OverseerVoiceInteractionSession session) {
         if (service == null) return false;

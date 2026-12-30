@@ -72,7 +72,15 @@ type SharpInstance = {
   }): SharpInstance;
   png(options?: { compressionLevel?: number; palette?: boolean; quality?: number }): SharpInstance;
   jpeg(options?: { quality?: number; mozjpeg?: boolean }): SharpInstance;
-  webp(options?: { quality?: number }): SharpInstance;
+  webp(options?: {
+    quality?: number;
+    lossless?: boolean;
+    exact?: boolean;
+    effort?: number;
+  }): SharpInstance;
+  ensureAlpha(): SharpInstance;
+  raw(): SharpInstance;
+  toBuffer(): Promise<Buffer<ArrayBuffer>>;
   toBuffer(options: { resolveWithObject: true }): Promise<{ data: Buffer; info: SharpOutputInfo }>;
 };
 
@@ -121,7 +129,7 @@ export function resolveSharpModulePath(overridePath?: string): string | undefine
   return undefined;
 }
 
-function loadSharp(overridePath?: string): SharpConstructor | undefined {
+export function loadSharp(overridePath?: string): SharpConstructor | undefined {
   const modulePath = resolveSharpModulePath(overridePath);
   if (!modulePath) return undefined;
 
@@ -146,6 +154,21 @@ function loadSharp(overridePath?: string): SharpConstructor | undefined {
   } catch {
     return undefined;
   }
+}
+
+export async function encodeDisplayPng(png: Buffer) {
+  const sharp = loadSharp();
+  if (!sharp) return;
+  const webp = await sharp(png).webp({ lossless: true, exact: true, effort: 3 }).toBuffer();
+  if (webp.length >= png.length) return;
+  // Some encoder versions silently discard RGB under fully transparent pixels.
+  const pixels = (input: Buffer) =>
+    sharp(input).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+  const a = await pixels(png);
+  const b = await pixels(webp);
+  if (a.info.width !== b.info.width || a.info.height !== b.info.height || !a.data.equals(b.data))
+    return;
+  return webp;
 }
 
 function toUint8Array(buffer: Buffer): Uint8Array {

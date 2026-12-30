@@ -25,16 +25,17 @@ public class ChatImageCacheTest {
     private final List<Request> requests = new ArrayList<>();
     private int status = 200;
     private boolean legacy;
+    private boolean webp;
     private final OkHttpClient client = new OkHttpClient.Builder().addInterceptor(cache)
         .addInterceptor(chain -> {
             requests.add(chain.request());
             if (status == 0) throw new IOException("offline");
             var reply = new Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
                 .code(status).message("fixture").body(ResponseBody.create(
-                    status == 200 ? "picture" : "", MediaType.get("image/png")));
+                    status == 200 ? (webp ? "webp" : "picture") : "", MediaType.get(webp ? "image/webp" : "image/png")));
             if (legacy) return reply.header("Cache-Control", "private, no-store").build();
             return reply.header("Cache-Control", "private, no-cache, must-revalidate")
-                .header("ETag", TAG).build();
+                .header("ETag", webp ? "W/\"" + ID + ".webp\"" : TAG).build();
         }).build();
 
     private String read(Request request) throws IOException {
@@ -42,6 +43,33 @@ public class ChatImageCacheTest {
             assertEquals(200, response.code());
             return response.body().string();
         }
+    }
+
+    @Test public void displayCopiesNeverReplaceOriginalDownloads() throws Exception {
+        Request view = REQUEST.newBuilder().header("X-Overseer-Display", "webp").build();
+        webp = true;
+        assertEquals("webp", read(view));
+        status = 304;
+        assertEquals("webp", read(view));
+        assertEquals("W/\"" + ID + ".webp\"", requests.get(1).header("If-None-Match"));
+
+        status = 200;
+        webp = false;
+        assertEquals("picture", read(REQUEST));
+        assertNull(requests.get(2).header("If-None-Match"));
+        status = 304;
+        assertEquals("picture", read(REQUEST));
+        assertEquals(TAG, requests.get(3).header("If-None-Match"));
+        webp = true;
+        assertEquals("webp", read(view));
+
+        cache.clear();
+        status = 200;
+        webp = false;
+        assertEquals("picture", read(view));
+        status = 304;
+        assertEquals("picture", read(REQUEST));
+        assertEquals(TAG, requests.get(6).header("If-None-Match"));
     }
 
     @Test public void onlyAnAuthorizedRepeatCanUseTheBytes() throws Exception {
