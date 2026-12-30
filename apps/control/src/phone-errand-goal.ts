@@ -328,7 +328,7 @@ export class GoalCalls {
   // The attempt keeps its original grant. A replacement covers the live call and
   // a promised callback, including a restart during the wait. It cannot authorize a redial.
   renew(errand: PhoneErrandRecord) {
-    if (errand.state !== "active" && errand.state !== "dialing") return;
+    if (!["active", "dialing", "awaiting_venue_callback"].includes(errand.state)) return;
     const id = errand.errandId;
     const row = this.bookings.get(id);
     if (!row || row.state !== "working") return;
