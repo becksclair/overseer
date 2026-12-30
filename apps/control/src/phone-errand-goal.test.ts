@@ -29,7 +29,6 @@ import {
   OutboundErrandOrchestrator,
   type OutboundErrandOrchestratorOptions,
 } from "./outbound-errand.ts";
-import { buildPhoneCallContextBlock } from "./phone-call-prompt.ts";
 import { goalTexts } from "./goal-texts.ts";
 import { writtenTime } from "./owner-clock.ts";
 import {
@@ -282,24 +281,12 @@ test.each([
   ["en", "accept directly", "before you accept"],
   ["es-ES", "aceptar directamente", "antes de aceptar"],
   ["it-IT", "accettare tu, direttamente", "prima di accettare"],
-] as const)(
-  "the %s voice has one booking authority and leaves reporting and the calendar to the goal",
-  (locale, accepts, asksFirst) => {
-    const brief = goalCallPrompt(grant, locale, "transaction").join("\n");
-    const context = buildPhoneCallContextBlock({
-      callDirection: "outbound",
-      allowOwnerEscalation: true,
-      locale,
-      goalCall: true,
-      outboundBrief: brief,
-    });
-    expect(context).toContain(grant.what);
-    expect(context).toContain(accepts);
-    expect(context).toContain(asksFirst);
-    expect(context).not.toContain("pa_calendar_create_event");
-    expect(context).not.toContain("PA Calendar");
-  },
-);
+] as const)("the %s voice has one booking authority", (locale, accepts, asksFirst) => {
+  const brief = goalCallPrompt(grant, locale, "transaction").join("\n");
+  expect(brief).toContain(grant.what);
+  expect(brief).toContain(accepts);
+  expect(brief).toContain(asksFirst);
+});
 test.each(["en", "es-ES", "it-IT"] as const)(
   "the %s voice gives contact details for the goal's booking, never for a question",
   (locale) => {

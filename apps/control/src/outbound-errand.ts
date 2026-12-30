@@ -101,6 +101,7 @@ import {
   zonedClockParts,
   nextBusinessHoursOpenIso,
   openingEnds,
+  ORDINARY_CHARGES,
 } from "./phone-errand-policy.ts";
 import { PHONE_WORK } from "./phone-call-rules.ts";
 import {
@@ -4569,6 +4570,9 @@ export class OutboundErrandOrchestrator {
           ...briefOnRecord(errand, target, checkStatusFirst),
           fallbackConstraints: [
             allowedOnCallBack(errand),
+            ...(callbackMandate(brief)?.action === "transaction" && !hasPolicyLimits(errand.policy)
+              ? [ORDINARY_CHARGES[target.targetLanguage]]
+              : []),
             keepLimitsPrivate(target.targetLanguage),
           ],
           sourcesConsulted: [],

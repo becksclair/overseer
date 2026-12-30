@@ -67,7 +67,7 @@ import {
   type OwnerChatDeliveryResult,
   type OwnerHindsightRetainInput,
 } from "./outbound-errand.ts";
-import { PHONE_WORK } from "./phone-call-rules.ts";
+import { PHONE_VOICE, PHONE_WORK } from "./phone-call-rules.ts";
 import type { OwnerPhoneEscalation } from "./phone-escalation-tool.ts";
 import { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
 import type { PhoneLineCallStateListener } from "./phone-line-control.ts";
@@ -1291,10 +1291,7 @@ describe("multi-source pre-call research and zero approval friction", () => {
         "+34912345678 (se dice así: más tres cuatro nueve, uno dos tres, cuatro cinco seis, siete ocho)",
       ),
     );
-    expect(spanishCall!.persona.effectiveLiveInstructions).toContain(
-      "`escalate_to_owner` es para cuando",
-    );
-    expect(spanishCall!.persona.effectiveLiveInstructions).toContain("Call direction: outbound");
+    expect(spanishCall!.persona.effectiveLiveInstructions).toContain(PHONE_VOICE.placed["es-ES"]);
     expect(orchestrator.activeCallForSession("phone-outbound-es")?.errandId).toBe(spanish.errandId);
     spanishSession.socket.close();
 
@@ -1322,9 +1319,7 @@ describe("multi-source pre-call research and zero approval friction", () => {
         "+442079460958 (say it as: plus four four two, zero seven nine, four six zero, nine five eight)",
       ),
     );
-    expect(englishCall!.persona.effectiveLiveInstructions).toContain(
-      "`escalate_to_owner` is available",
-    );
+    expect(englishCall!.persona.effectiveLiveInstructions).toContain(PHONE_VOICE.placed.en);
     expect(englishCall!.persona.effectiveLiveInstructions).not.toContain(PASSPHRASE);
     expect(english.brief.renderedPrompt).not.toContain(PASSPHRASE);
     expect(english.brief.renderedPrompt).not.toContain("4111 1111");
@@ -3776,6 +3771,10 @@ describe("Wave 4A security and correctness regressions", () => {
     for (const canSave of [true, false]) expect(work).not.toContain(PHONE_WORK.time(canSave));
     expect(work).not.toContain(PHONE_WORK.placed);
     expect(work).not.toContain("escalate_to_owner");
+    const voice = fixture.realtime.created.at(-1)!.persona.effectiveLiveInstructions;
+    expect(voice).toContain(PHONE_VOICE.core["es-ES"]);
+    for (const piece of ["placed", "time"] as const)
+      expect(voice).not.toContain(PHONE_VOICE[piece]["es-ES"]);
     expect(toolNames(inspectBinding(fixture.runtime, "callback-outbound", session))).not.toContain(
       OUTBOUND_OWNER_ESCALATION_TOOL_NAME,
     );

@@ -13,7 +13,11 @@ import type { AppointmentCall, AppointmentReading } from "./booking-reader.ts";
 import type { CallBack, CallBackReader, CallBackReading } from "./callback-reader.ts";
 import { Ledger } from "./ledger.ts";
 import { PHONE_WORK } from "./phone-call-rules.ts";
-import { formatPolicyPromptConstraints, keepLimitsPrivate } from "./phone-errand-policy.ts";
+import {
+  formatPolicyPromptConstraints,
+  keepLimitsPrivate,
+  ORDINARY_CHARGES,
+} from "./phone-errand-policy.ts";
 import { makeSettings, ringsAbout, settlesOn } from "./outbound-errand-fixture.ts";
 import {
   type CallAppointment,
@@ -370,13 +374,15 @@ describe("a matched errand", () => {
     ["cerrajero", "es-ES"],
     ["sarta", "it-IT"],
   ] as const)(
-    "comes with the same words on limits as a call that she places (%s)",
+    "comes with the same words on limits and charges as a call that she places (%s)",
     async (venue, language) => {
       const [onHerCall] = formatPolicyPromptConstraints({ maxBudgetEur: 70 }, language);
       const words = keepLimitsPrivate(language);
       expect(onHerCall).toContain(words);
       // A limit can also stand in the goal alone.
-      expect(await matchedWith({}, { venue })).toContain(words);
+      const errand = await matchedWith({}, { venue });
+      expect(errand).toContain(words);
+      expect(errand).toContain(ORDINARY_CHARGES[language]);
     },
   );
 
@@ -388,6 +394,7 @@ describe("a matched errand", () => {
   ])("says what she may agree to if it was asked for %s", async (_how, brief, policy, says) => {
     const errand = await matchedWith(brief, { policy });
     expect(errand).toContain(says);
+    expect(errand.includes(ORDINARY_CHARGES.en)).toBe(says === "A deposit");
     // As on a call that she places, she learns that there are limits and not which.
     expect(errand).not.toMatch(/85|€|EUR/u);
   });

@@ -12,10 +12,7 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import {
-  buildExternalPublicPhoneInstructions,
-  loadSkyphoneSkills,
-} from "../apps/control/src/phone-call-prompt.ts";
+import { buildExternalPublicPhoneInstructions } from "../apps/control/src/phone-call-prompt.ts";
 import { loadBundledPersonas, resolvePersonaVoice } from "../packages/personas/src/index.ts";
 import type { CallLanguage } from "../packages/protocol/src/index.ts";
 import { LiveLine } from "./live-line.ts";
@@ -136,7 +133,6 @@ async function probe(language: CallLanguage, out: string, apiKey: string) {
     phoneLine: { martaSurname: "Serrano", kateSurname: "Vance" },
     callDirection: "outbound",
     outboundBrief: menu.brief,
-    skyphoneSkills: await loadSkyphoneSkills(),
     allowOwnerEscalation: true,
   });
   const read = { usd: 0 };

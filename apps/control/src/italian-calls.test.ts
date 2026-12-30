@@ -1,17 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import { applyPublicPersonaSurname, loadBundledPersonas } from "@overseer/personas";
 import { settingsCapabilitiesSchema } from "@overseer/protocol";
-import { ITALIAN_CALLBACK_HINTS, italianConstraints } from "./italian-calls.ts";
 import {
   extractVenuePhoneNumber,
   inferLanguageFromPhoneNumber,
   isPremiumRatePhoneNumber,
   resolveOutboundTargetPersona,
 } from "./outbound-errand.ts";
-import {
-  buildExternalPublicPhoneInstructions,
-  buildPhoneCallContextBlock,
-} from "./phone-call-prompt.ts";
+import { applyPhonePersonaSurname } from "./phone-call-prompt.ts";
 import {
   codeCandidates,
   conditionCandidates,
@@ -110,86 +106,14 @@ test("an app from before Renata can still read the settings that list her", () =
   expect(accepted.safeParse(catalog).success).toBe(true);
 });
 
-test("she is told about her call in Italian, without Marta's or Kate's rules", () => {
-  const { instructions, assistantName } = buildExternalPublicPhoneInstructions({
-    persona: personas.get("renata-public"),
-    phoneLine: { martaSurname: "Serrano", kateSurname: "Vance" },
-    callDirection: "outbound",
-    outboundBrief: "Obiettivo: chiedi gli orari di domani.",
-    skyphoneSkills: [],
-    allowOwnerEscalation: true,
-    now: new Date("2026-12-29T09:00:00Z"),
-  });
-  expect(assistantName).toBe("Renata Valli");
-  expect(instructions).toContain("Questa telefonata la fai tu");
-  expect(instructions).toContain("B come Bologna");
-  expect(instructions).not.toMatch(/\b(?:You placed|Esta llamada|Rebecca's|clienta)\b/u);
+test("she has her surname on a call, or the one that is set for her", () => {
+  const phoneLine = { martaSurname: "Serrano", kateSurname: "Vance" };
+  const { displayName } = applyPhonePersonaSurname(personas.get("renata-public"), phoneLine);
+  expect(displayName).toBe("Renata Valli");
   expect(applyPublicPersonaSurname("Sei Renata Valli.", "renata-public", "Conti")).toBe(
     "Sei Renata Conti.",
   );
 });
-
-test.each(["it-IT", "es-ES", "en"] as const)(
-  "a call in %s is told what it can look up, and who saves a time that was agreed",
-  (locale) => {
-    const words = {
-      "it-IT": [
-        "Cosa puoi consultare",
-        "Lo fa un subagente con l'app di calendario",
-        "I codici usa e getta",
-      ],
-      "es-ES": [
-        "Lo que puedes consultar",
-        "Lo hace un subagente con la aplicación de calendario",
-        "Los códigos de un solo uso",
-      ],
-      en: [
-        "What you can look up",
-        "A subagent does that with her connected calendar app",
-        "One-time codes",
-      ],
-    } as const;
-    const [reads, bySubagent, codes] = words[locale];
-    for (const callDirection of ["inbound", "outbound"] as const)
-      for (const canSaveToCalendar of [true, false])
-        for (const goalCall of [true, false]) {
-          const rules = buildPhoneCallContextBlock({
-            locale,
-            callDirection,
-            canSaveToCalendar,
-            goalCall,
-            allowOwnerEscalation: false,
-          });
-          expect(rules).toContain(reads);
-          // Whichever of them there is has any date, and one that is not named is not tried.
-          expect(rules).toContain("`read_phone_calendar`");
-          expect(rules).toContain("`phone_calendar_list`");
-          expect(rules.includes("pa_calendar_create_event")).toBe(canSaveToCalendar && !goalCall);
-          expect(rules.includes(bySubagent)).toBe(!canSaveToCalendar && !goalCall);
-          expect(rules.includes(codes)).toBe(callDirection === "inbound");
-        }
-  },
-);
-
-test.each(Object.values(ITALIAN_CALLBACK_HINTS))(
-  "she finds out which errand an Italian venue rings back about, and is told so in Italian only: %#",
-  (inboundCallbackHint) => {
-    const { instructions } = buildExternalPublicPhoneInstructions({
-      persona: personas.get("renata-public"),
-      phoneLine: { martaSurname: "Serrano", kateSurname: "Vance" },
-      callDirection: "inbound",
-      inboundCallbackHint,
-      skyphoneSkills: [],
-      allowOwnerEscalation: false,
-      now: new Date("2026-12-29T09:00:00Z"),
-    });
-    expect(instructions).toContain(inboundCallbackHint);
-    expect(instructions).not.toContain("do not create another note");
-    expect(instructions).not.toContain("prendi il messaggio e riferisci");
-    // The host keeps the errand up to date, so a second booking would only be a duplicate.
-    expect(instructions).toContain("non creare un altro appunto né un'altra prenotazione");
-  },
-);
 
 describe("what an Italian venue said", () => {
   const context: PhoneOutcomeExtractionContext = {
@@ -631,25 +555,4 @@ describe("what an Italian venue said", () => {
     ];
     expect(JSON.stringify(alone)).not.toContain("45");
   });
-});
-
-const errandRules = (action: "information" | "transaction", maxBudgetEur?: number) =>
-  italianConstraints(false, {
-    mandate: { action },
-    // Permission to book is there either way, and is no limit.
-    policy: { permittedActions: ["booking"], maxBudgetEur },
-  }).join("\n");
-
-test("ordinary charges are accepted only where the owner set no limits", () => {
-  expect(errandRules("transaction")).toContain("coperto");
-  expect(errandRules("transaction", 30)).not.toContain("coperto");
-  expect(errandRules("transaction", 30)).toContain("Prima di accettare un prezzo, un supplemento");
-  // An enquiry accepts nothing.
-  expect(errandRules("information")).not.toContain("coperto");
-});
-
-test("a booking may get the owner's contact details, an enquiry may not", () => {
-  expect(errandRules("transaction")).toContain("read_personal_reference");
-  expect(errandRules("transaction", 30)).toContain("read_personal_reference");
-  expect(errandRules("information")).not.toContain("read_personal_reference");
 });

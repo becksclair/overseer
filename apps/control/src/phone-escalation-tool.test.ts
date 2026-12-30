@@ -58,6 +58,8 @@ test.each([
     onEscalate: () => undefined,
   });
   expect(tools[0]!.description).toContain(`Bex reads all of it in ${language}`);
+  // It once sent a missing detail straight to the owner, without a look at the notes first.
+  expect(tools[0]!.description).toContain("in none of the places you can look");
 });
 
 describe("what the work behind the call reads after a question", () => {

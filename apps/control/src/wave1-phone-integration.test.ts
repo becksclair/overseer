@@ -12,9 +12,8 @@ import type { FunctionCall } from "@overseer/provider-openai";
 import type { AnalysisBrainFactory } from "./analysis-mode.ts";
 import type { CameraSessions } from "./camera-sessions.ts";
 import { clearRuntimeSecrets, sanitize as sanitizeDiagnostics } from "./diagnostic-sanitize.ts";
-import { PHONE_WORK } from "./phone-call-rules.ts";
+import { PHONE_VOICE, PHONE_WORK } from "./phone-call-rules.ts";
 import { bindOwnerEscalationTool } from "./phone-escalation-tool.ts";
-import { buildFallbackConstraints } from "./outbound-errand.ts";
 import { settlesOn } from "./outbound-errand-fixture.ts";
 import { Ledger } from "./ledger.ts";
 import { WITHOUT_VOICE } from "./main-conversation-fixture.ts";
@@ -59,7 +58,6 @@ import {
 } from "./phone-selftest-fixture.ts";
 import { createPublicWebVerifyBinding, type WebAddresses } from "./public-web-verify.ts";
 import { createOperatorRuntime, type OperatorRuntimeOptions } from "./runtime.ts";
-import { bundledPortablePluginRoots } from "./portable-plugins.ts";
 import {
   RecordingOperatorManager,
   ControlSocket,
@@ -69,7 +67,6 @@ import {
   putPhoneLineSettings,
   settledTurn,
   toolNames,
-  SKYPHONE_SKILLS,
 } from "./phone-runtime-fixture.ts";
 import { OPERATOR_MODEL } from "./runtime-fixture.ts";
 import { until } from "@overseer/test-support";
@@ -501,7 +498,6 @@ async function createWave1Fixture(options: Wave1FixtureOptions = {}) {
     camera,
     visionLane,
     analysisMode: { brain: analysisBrain, model: OPERATOR_MODEL },
-    skyphonePluginRoots: bundledPortablePluginRoots(),
     phoneLinePassphrase: passphraseStore,
     phoneDataScrubber,
     personalReference: () => personalReference,
@@ -755,13 +751,8 @@ describe("Wave 1 phone end-to-end integration", () => {
         const created = fixture.realtime.created[0]!;
         expect(created.persona.language).toBe("en");
         expect(created.persona.assistantName).toBe("Kate Mercer");
-        expect(created.persona.effectiveLiveInstructions).not.toContain("verify_expected_delivery");
-        expect(created.persona.effectiveLiveInstructions).toContain(
-          "This is an inbound call from an external caller.",
-        );
-        expect(created.persona.effectiveLiveInstructions).not.toContain(
-          "`escalate_to_owner` is available",
-        );
+        expect(created.persona.effectiveLiveInstructions).toContain(PHONE_VOICE.incoming.en);
+        expect(created.persona.effectiveLiveInstructions).not.toContain(PHONE_VOICE.placed.en);
 
         const operator = await delegateToOperator(
           fixture,
@@ -1037,19 +1028,12 @@ describe("Wave 1 phone end-to-end integration", () => {
         expect(fixture.runtime.sessionTrustTier(sessionId)).toBe("external_phone");
         expect(fixture.runtime.sessionAuthState(sessionId)).toBe("external_public");
         const created = fixture.realtime.created[0]!;
-        expect(created.persona.effectiveLiveInstructions).toContain("Call direction: outbound");
         // The voice also gets the number in words, because it can garble a block of digits.
         expect(created.persona.effectiveLiveInstructions).toContain(
           "Call Restaurante Menta at +34 910 555 123 (say it as: plus three four, nine one zero, five five five, one two three) to confirm Bex's dinner booking",
         );
-        expect(created.persona.effectiveLiveInstructions).toContain("end_phone_call");
-        expect(created.persona.effectiveLiveInstructions).toContain(
-          "`escalate_to_owner` is available",
-        );
-        expect(created.persona.effectiveLiveInstructions).toContain("You placed this call.");
-        expect(created.persona.effectiveLiveInstructions).not.toContain(
-          "This is an inbound call from an external caller.",
-        );
+        expect(created.persona.effectiveLiveInstructions).toContain(PHONE_VOICE.placed.en);
+        expect(created.persona.effectiveLiveInstructions).not.toContain(PHONE_VOICE.incoming.en);
         expect(created.persona.effectiveLiveInstructions).not.toContain(PASSPHRASE);
 
         const work = fixture.runtime.externalPhoneOperatorContext(sessionId);
@@ -1131,79 +1115,6 @@ describe("Wave 1 phone end-to-end integration", () => {
     }
   });
 
-  // The texts for a placed call are written in several files and three languages. Each of them once
-  // sent a missing detail straight to the owner while another one said to look for it first.
-  test.each([
-    [
-      "kate-public",
-      "en",
-      "in none of the places you can look",
-      "look up what they ask about Rebecca that belongs to the matter",
-    ],
-    [
-      "marta-public",
-      "es-ES",
-      "no está en ningún sitio donde puedas mirar",
-      "que es del asunto, como una preferencia o cuántos van, haz que lo miren",
-    ],
-    [
-      "renata-public",
-      "it-IT",
-      "non è in nessuno dei posti dove puoi guardare",
-      "che c'entra, come una preferenza o in quanti vengono, fallo guardare",
-    ],
-  ] as const)(
-    "%s is told on a placed call to look for a detail before asking the owner",
-    async (persona, language, nowhere, look) => {
-      const fixture = await createWave1Fixture({ phoneLinePersona: persona });
-      const sessionId = `wave1-look-first-${persona}`;
-      const goal = "Book an eye test at Example Opticians";
-      const session = await openPhoneSession(fixture, sessionId, {
-        sessionChannel: "phone_call",
-        callerNumber: "+34910000000",
-        callDirection: "outbound",
-        outboundBrief: [goal, ...buildFallbackConstraints(language, false, { goal })].join("\n- "),
-      });
-      try {
-        const voice = fixture.realtime.created.at(-1)!.persona.effectiveLiveInstructions;
-        const work = fixture.runtime.externalPhoneOperatorContext(sessionId)!;
-        const tool = bindOwnerEscalationTool({
-          sessionId,
-          isAuthorized: () => true,
-          ownerLanguage: "en",
-          onEscalate: async () => undefined,
-        });
-        const description = language === "en" ? [tool.tools[0]!.description] : [];
-        for (const told of [voice, work, ...description]) {
-          const aboutDetails = told
-            .split(/(?<=[.!?:])\s|\n/u)
-            .filter(
-              (sentence) =>
-                /escalat|check with (?:her|Rebecca)/iu.test(sentence) &&
-                /detail|preference|missing|not (?:given|provided)|dato/iu.test(sentence),
-            );
-          expect(aboutDetails).not.toBeEmpty();
-          expect(
-            aboutDetails.filter(
-              (sentence) =>
-                !/in none of (?:the places|them)/u.test(sentence) && !sentence.includes(nowhere),
-            ),
-          ).toEqual([]);
-        }
-        for (const told of [voice, work]) {
-          expect(told).toContain(nowhere);
-          // It once kept Spanish calls from looking while the place was glad to hold.
-          expect(told).not.toContain("esperar una respuesta");
-        }
-        expect(voice).toContain(look);
-        expect(voice.includes("Outbound errand escalation")).toBe(language === "en");
-      } finally {
-        session.socket.close();
-        await fixture.close();
-      }
-    },
-  );
-
   test.each([
     ["Italian", "renata", false],
     ["Spanish", "marta", false],
@@ -1264,7 +1175,7 @@ describe("Wave 1 phone end-to-end integration", () => {
     }
   });
 
-  test("public persona surnames and skyphone skills apply on phone_call sessions for marta-public/kate-public and never on standard sessions", async () => {
+  test("public persona surnames apply on phone_call sessions and never on standard sessions", async () => {
     const fixture = await createWave1Fixture({ phoneLinePersona: "marta-public" });
     try {
       await putPhoneLineSettings(fixture.runtime, {
@@ -1289,28 +1200,21 @@ describe("Wave 1 phone end-to-end integration", () => {
         expect(created.persona.language).toBe("es-ES");
         expect(created.persona.effectiveLiveInstructions).toContain("Marta Navarro");
         expect(created.persona.effectiveLiveInstructions).not.toContain("Marta Serrano");
-        expect(created.persona.effectiveLiveInstructions).not.toContain(
-          "## SkyPhone Call Playbooks",
-        );
         expect(created.persona.effectiveLiveInstructions).toContain("gloriosamente viva");
         expect(created.persona.effectiveLiveInstructions).not.toContain(PASSPHRASE);
       } finally {
         marta.socket.close();
       }
 
-      // 2. Standard session: no skyphone skills, surname not applied to snapshot/prompt.
+      // 2. Standard session: none of what belongs to a call with others.
       const standardSessionId = "wave1-standard-marta";
       const standard = await openPhoneSession(fixture, standardSessionId, {
         sessionChannel: "standard",
       });
       try {
         const created = fixture.realtime.created.at(-1)!;
-        expect(created.persona.effectiveLiveInstructions).not.toContain(
-          "## SkyPhone Call Playbooks",
-        );
-        for (const skill of SKYPHONE_SKILLS) {
-          expect(created.persona.effectiveLiveInstructions).not.toContain(skill);
-        }
+        expect(created.persona.effectiveLiveInstructions).not.toContain("Navarro");
+        expect(created.persona.effectiveLiveInstructions).not.toContain(PHONE_VOICE.core["es-ES"]);
         expect(fixture.runtime.externalPhoneOperatorContext(standardSessionId)).toBeUndefined();
       } finally {
         standard.socket.close();
@@ -1330,10 +1234,6 @@ describe("Wave 1 phone end-to-end integration", () => {
         expect(created.persona.language).toBe("en");
         expect(created.persona.effectiveLiveInstructions).toContain("Kate Mercer");
         expect(created.persona.effectiveLiveInstructions).not.toContain("Kate Vance");
-        expect(created.persona.effectiveLiveInstructions).toContain("## SkyPhone Call Playbooks");
-        for (const skill of SKYPHONE_SKILLS) {
-          expect(created.persona.effectiveLiveInstructions).toContain(skill);
-        }
       } finally {
         kate.socket.close();
       }
@@ -1351,9 +1251,7 @@ describe("Wave 1 phone end-to-end integration", () => {
           const { persona } = fixture.realtime.created.at(-1)!;
           expect(persona.language).toBe("it-IT");
           const rules = persona.effectiveLiveInstructions;
-          expect(rules).toContain("Cosa puoi consultare");
-          expect(rules).toContain("Lo fa `pa_calendar_create_event`");
-          expect(rules.includes("I codici usa e getta")).toBe(callDirection === "inbound");
+          expect(rules.includes(PHONE_VOICE.incoming["it-IT"])).toBe(callDirection === "inbound");
           const work = fixture.runtime.externalPhoneOperatorContext(renataSessionId)!;
           expect(work).toContain(PHONE_WORK.time(true));
           for (const told of [rules, work]) expect(told).not.toContain(PASSPHRASE);
@@ -1536,9 +1434,6 @@ describe("Wave 1 phone end-to-end integration", () => {
           "Check this delivery.",
         );
         const tools = operator.contexts[0]!.tools!;
-        expect(fixture.realtime.created[0]!.persona.effectiveLiveInstructions).toContain(
-          "verify_expected_delivery",
-        );
         expect(toolNames(tools)).not.toContain("fastmail_search_subjects");
         expect(toolNames(tools)).toContain("verify_expected_delivery");
         const result = await tools.invoke(
