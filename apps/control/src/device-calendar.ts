@@ -63,9 +63,27 @@ type Answered = { status?: string; responseStatus?: string; availability?: strin
 function marksOf({ status, responseStatus, availability }: Answered, locale: VoiceLocale) {
   const isEs = locale === "es-ES";
   return [
-    status === "tentative" ? (isEs ? "tentativo" : "tentative") : [],
-    responseStatus === "declined" ? (isEs ? "invitación rechazada" : "invitation declined") : [],
-    availability === "free" ? (isEs ? "marcado como libre" : "marked as free") : [],
+    status === "tentative"
+      ? locale === "it-IT"
+        ? "provvisorio"
+        : isEs
+          ? "tentativo"
+          : "tentative"
+      : [],
+    responseStatus === "declined"
+      ? locale === "it-IT"
+        ? "invito rifiutato"
+        : isEs
+          ? "invitación rechazada"
+          : "invitation declined"
+      : [],
+    availability === "free"
+      ? locale === "it-IT"
+        ? "segnato come libero"
+        : isEs
+          ? "marcado como libre"
+          : "marked as free"
+      : [],
   ].flat();
 }
 const inBrackets = (marks: string[]) => (marks.length ? ` (${marks.join("; ")})` : "");
@@ -106,6 +124,8 @@ const REACH: Record<VoiceLocale, (when: string) => string> = {
     `This device sent its shared calendars on ${when}. From two days before that to three days after it, they showed nothing besides the plans you have been told. A later change can be missing. Their other days are unknown here, and nothing on this call can look them up.`,
   "es-ES": (when) =>
     `Este dispositivo envió los calendarios que comparte el ${when}. Desde dos días antes hasta tres días después no mostraban nada aparte de los planes que ya te han dicho. Puede faltar un cambio posterior. Sus otros días no se saben aquí, y en esta llamada no hay nada con que consultarlos.`,
+  "it-IT": (when) =>
+    `Questo dispositivo ha inviato i calendari che condivide in data ${when}. Dai due giorni prima ai tre giorni dopo risultavano solo gli impegni già segnalati. Potrebbero esserci modifiche successive. Degli altri giorni non si sa nulla e in questa chiamata non c’è modo di consultarli.`,
 };
 /**
  * How far a calendar was read, or why nobody knows. It is no plan, so it is never told as new, moved
@@ -163,7 +183,7 @@ export function deviceCalendarItems(
     month: "2-digit",
     day: "2-digit",
   });
-  const clock = new Intl.DateTimeFormat(es ? "es-ES" : "en-GB", {
+  const clock = new Intl.DateTimeFormat(locale === "en" ? "en-GB" : locale, {
     timeZone,
     hour: "2-digit",
     minute: "2-digit",
@@ -216,14 +236,27 @@ export function deviceCalendarItems(
     const marked =
       inBrackets(all.filter((mark) => !partly.includes(mark))) +
       inBrackets(partly) +
-      (partly.length ? (es ? " (no en todos los calendarios)" : " (not in every calendar)") : "");
+      (partly.length
+        ? locale === "it-IT"
+          ? " (non in tutti i calendari)"
+          : es
+            ? " (no en todos los calendarios)"
+            : " (not in every calendar)"
+        : "");
     // A moved event keeps its title and day. A second one that day with that title needs its time.
     const name = first + "\n" + foldTitle(event.title);
     const key = items.has(name) ? name + "\n" + start : name;
-    const label = cleanTitle(event.title) || (es ? "Sin título" : "Untitled");
+    const label =
+      cleanTitle(event.title) ||
+      (locale === "it-IT" ? "Senza titolo" : es ? "Sin título" : "Untitled");
     items.set(key, {
       key,
-      text: (past ? (es ? "Ya pasó · " : "Past · ") : "") + when + " · " + label + marked,
+      text:
+        (past ? (locale === "it-IT" ? "Passato · " : es ? "Ya pasó · " : "Past · ") : "") +
+        when +
+        " · " +
+        label +
+        marked,
       version: fact + marked,
       ...(marked && { fact }),
       sinceMs: start - 3 * 86_400_000,

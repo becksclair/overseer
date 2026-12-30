@@ -68,7 +68,7 @@ describe("persona packages", () => {
 
   test("reading guidance belongs to the persona and respects the selected accent", () => {
     const registry = loadBundledPersonas();
-    for (const id of ["sky", "kate-public"]) {
+    for (const id of ["sky", "kate-public", "renata"]) {
       const persona = registry.get(id);
       expect(persona.readingStyle).toBeTruthy();
       for (const voice of persona.voiceOptions?.openai ?? []) {
@@ -92,6 +92,7 @@ describe("persona packages", () => {
       "kate-public:12": "c5be1b39e69ba9787f3b1458cd21598643e1afa9f5ce7acb03b537a4daa5747d",
       "marta:10": "537ad5de6fca118dc23ff8a64de54668c9713ddc5cee1f208e51590a4b91d058",
       "marta-public:16": "515c30770f5536c53eee5db47de77ea7ce7530f19bd8d6e1288904686cead170",
+      "renata:1": "c23e090dbae710fcf03b6c389eef070304489c2c33d8ab623deed999566819c3",
       "renata-public:3": "b8a82b165d8fca135ade7ccb0023d74891901787369a8b767769b88c1dd83e7d",
       "sky:22": "23d52e730778e6c1a6ab0baea4534a63babe8bc359b58fb8417343d98201773c",
     };
@@ -114,7 +115,6 @@ describe("persona packages", () => {
       const { id, name } = OWNER_PERSONA_FOR[persona.id]!;
       const own = registry.get(id);
       expect(isPublicPersona(own)).toBe(false);
-      // There is no private Renata, so Kate reports in the owner's own language.
       expect(personaLanguage(own)).toBe(personaLanguage(persona));
       expect(own.displayName).toBe(name);
     }
@@ -126,6 +126,7 @@ describe("persona packages", () => {
       "kate-public:12": "122bf9aef7ba37e7c27e3dc2e0ffc1a8495e54ac64a6b1f11577b917b5be6406",
       "marta:10": "00c1b07f3a3bf40271e69af5010a593a69a145f94e0824401438e7fc51a93a77",
       "marta-public:16": "57f7e42d871b241d688d0eaf1356a7fd82a22ad5e633f28b21079b198e510bf5",
+      "renata:1": "a538b862bb738211b14c1ca802149d5e6ab47753fcd389e0148bd65b6514911d",
       "renata-public:3": "a8d7ed4db622e7342ec6c7b9ba6133d9833d9b9e10caafe4fed89f8506e322ed",
       "sky:22": "3a6e81aa03735af27321446f16e79d7ab4cf4498463ac1902daf3909be0f7146",
     };
@@ -179,6 +180,7 @@ describe("persona packages", () => {
       { id: "kate-public", revision: 12, audience: "public" },
       { id: "marta", revision: 10 },
       { id: "marta-public", revision: 16, audience: "public" },
+      { id: "renata", revision: 1 },
       { id: "renata-public", revision: 3, audience: "public" },
       { id: "sky", revision: 22 },
     ]);

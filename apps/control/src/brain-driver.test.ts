@@ -2795,10 +2795,10 @@ describe("brain driver", () => {
     },
   );
 
-  test.each(["sky", "marta", "kate-public", "marta-public"])(
+  test.each(["sky", "marta", "renata", "kate-public", "marta-public", "renata-public"])(
     "only a private persona recalls memories, and is remembered (%s)",
     async (persona_id) => {
-      const isPrivate = persona_id === "sky" || persona_id === "marta";
+      const isPrivate = persona_id === "sky" || persona_id === "marta" || persona_id === "renata";
       const { fixture, openLedger, start } = await daemonParts(() => ({ kind: "admin" }));
       const ledger = openLedger("brain");
       ledger.startSessionConnection("typed", "openai", "desktop", { ...SETTINGS, persona_id });
@@ -2915,7 +2915,7 @@ describe("brain driver", () => {
     }
   });
 
-  test.each(["sky", "marta", "base"])(
+  test.each(["sky", "marta", "renata", "base"])(
     "she writes for the chat outside a call, and for her voice otherwise (%s)",
     async (persona_id) => {
       const { fixture, openLedger, start } = await daemonParts(() => ({ kind: "admin" }));
@@ -2958,8 +2958,9 @@ describe("brain driver", () => {
       // Base is a neutral voice with no one behind it, so it has the brain's own prompt everywhere.
       const operator = "You are Overseer's operator brain.";
       const isKate = persona_id !== "base";
-      const inChat = isKate ? kateTextPrompt() : operator;
-      const forCall = isKate ? kateOnCallPrompt(persona_id === "marta" ? "es-ES" : "en") : operator;
+      const language = persona_id === "renata" ? "it-IT" : persona_id === "marta" ? "es-ES" : "en";
+      const inChat = isKate ? kateTextPrompt(language) : operator;
+      const forCall = isKate ? kateOnCallPrompt(language) : operator;
       try {
         expect(await typed("before")).toStartWith(inChat);
         await signal("POST");
@@ -2974,7 +2975,7 @@ describe("brain driver", () => {
           }),
         );
         expect(spoken).toStartWith(forCall);
-        expect(spoken.includes("You are Kate")).toBe(isKate);
+        expect(spoken.includes("You are Kate")).toBe(isKate && persona_id !== "renata");
         await signal("DELETE");
         expect(await typed("after")).toStartWith(inChat);
       } finally {

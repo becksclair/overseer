@@ -168,6 +168,38 @@ const TEXTS = {
     wanted: "Lo que quería, según se anotó en la llamada:",
     found: "Lo que se ha encontrado:",
   },
+  "it-IT": {
+    first: "Ha chiamato qualcuno.",
+    again: "Chi ha chiamato ha chiesto anche un’altra cosa.",
+    later: "È una telefonata di cui ti ho già riferito.",
+    from: (number: string) =>
+      `La chiamata è arrivata dal numero ${number}, ma nessuno ha verificato chi fosse.`,
+    unknown: "Non si sa chi fosse né da che numero chiamasse.",
+    at: (clock: string) => `Quando: ${clock}.`,
+    work: {
+      untouched: "Nessuno se n’è occupato.",
+      unfinished: "Il lavoro si è interrotto prima della fine.",
+      call_ended: "L’assistente ha chiuso la chiamata e nessuno se n’è occupato.",
+      unheard: "Il lavoro è finito, ma la chiamata era già terminata.",
+      cut_off:
+        "Overseer si è riavviato mentre il lavoro era in corso. Ora è finito, ma chi ha chiamato non ha sentito la risposta.",
+    },
+    callEnded: "L’assistente ha chiuso la chiamata.",
+    help: {
+      done: "L’assistente si è già occupata di una parte precedente della telefonata. Potresti trovare la risposta qui sotto. Nessuno si è occupato del resto.",
+      underway:
+        "In quel momento l’assistente si stava ancora occupando di una parte precedente della telefonata. Potresti trovare la risposta qui sotto. Nessuno si è occupato del resto.",
+    },
+    helpStopped:
+      "L’assistente stava ancora lavorando a questa parte della telefonata quando è arrivata un’altra richiesta. Il lavoro si è interrotto prima della fine e non ci sarà una risposta.",
+    withheld:
+      "È uno dei tuoi numeri, ma chi ha chiamato non ha dato la password. La conversazione è nascosta perché potrebbe contenere tentativi di dirla.",
+    said: "Cosa si è detto al telefono:",
+    saidSince: "Cosa si è detto da allora al telefono:",
+    nothingSaid: "Non è rimasta traccia di quello che ha detto.",
+    wanted: "Cosa voleva, stando agli appunti della telefonata:",
+    found: "Cosa è emerso:",
+  },
 } satisfies Record<
   VoiceLocale,
   Record<string, unknown> & { work: Record<CallerWork, string>; help: Record<Help, string> }
@@ -548,6 +580,13 @@ export const CALL_NAMES = {
     from: (number: string | null) => (number ? `Llamada de ${number}` : "Llamada sin número"),
     to: (venue?: string) => (venue ? `Llamada a ${venue}` : "Una llamada que me encargaste"),
     addedTo: (call: string) => `${call}, añadido después de su informe:`,
+  },
+  "it-IT": {
+    from: (number: string | null) =>
+      number ? `Chiamata da ${number}` : "Chiamata da numero sconosciuto",
+    to: (venue?: string) =>
+      venue ? `Chiamata a ${venue}` : "Una telefonata che mi avevi chiesto di fare",
+    addedTo: (call: string) => `${call}, aggiunta dopo il resoconto:`,
   },
 } as const satisfies Record<VoiceLocale, unknown>;
 

@@ -52,9 +52,16 @@ export async function judgeToldAnswers(input: {
   usageCall?: OperatorDispatchContext["usageCall"];
 }): Promise<Told> {
   const locale = input.locale ?? "en";
-  const assistantName = input.assistantName?.trim() || (locale === "es-ES" ? "Marta" : "Kate");
+  const assistantName =
+    input.assistantName?.trim() ||
+    (locale === "it-IT" ? "Renata" : locale === "es-ES" ? "Marta" : "Kate");
   const systemPrompt = judgePrompt(assistantName, locale);
-  const [asked, answered] = locale === "es-ES" ? ["Encargo", "Respuesta"] : ["Request", "Answer"];
+  const [asked, answered] =
+    locale === "it-IT"
+      ? ["Richiesta", "Risposta"]
+      : locale === "es-ES"
+        ? ["Encargo", "Respuesta"]
+        : ["Request", "Answer"];
   const transcript = callTranscriptLines(input.turns, assistantName);
   const signal = AbortSignal.any([input.signal, AbortSignal.timeout(AFTER_CALL_LIMIT_MS)]);
 

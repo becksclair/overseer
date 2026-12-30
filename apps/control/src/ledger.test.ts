@@ -5518,6 +5518,14 @@ describe("SQLite ledger", () => {
         audience: "public",
       }),
       expect.objectContaining({
+        id: "renata",
+        revision: revisionOf("renata"),
+        language: "it-IT",
+        voices: [
+          { id: "voice_6b3305bc96b48191b9e3161f76fea45b", label: "Firenze Viva", outputGainDb: 4 },
+        ],
+      }),
+      expect.objectContaining({
         id: "renata-public",
         revision: revisionOf("renata-public"),
         audience: "public",

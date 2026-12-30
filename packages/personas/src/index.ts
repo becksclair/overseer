@@ -127,9 +127,9 @@ export function isPublicPersona(persona?: Pick<PersonaSnapshot, "audience">): bo
   return persona?.audience === "public";
 }
 
-/** The owner's own Kate and Marta. They share one memory. */
+/** The owner's own personas. They share one memory. */
 export function isPrivatePersona(personaId?: string): boolean {
-  return personaId === "sky" || personaId === "marta";
+  return personaId === "sky" || personaId === "marta" || personaId === "renata";
 }
 
 /**

@@ -2373,6 +2373,7 @@ type MemoryRequest = { call: FunctionCall; lines: readonly string[]; current: ()
 const FOUND_AGAIN: Record<VoiceLocale, string> = {
   en: "(You were told this before. It came up again just now.)",
   "es-ES": "(Ya te lo habían dicho. Ha vuelto a salir ahora mismo.)",
+  "it-IT": "(Te l’avevano già detto. È appena tornato fuori.)",
 };
 /** What was looked up for the conversation of a call. */
 type QuietTalk = {
@@ -4757,7 +4758,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     }
   };
   const resolveOwnerPersonaForLocale = (locale: VoiceLocale) => {
-    const targetId = locale === "es-ES" ? "marta" : "sky";
+    const targetId = { en: "sky", "es-ES": "marta", "it-IT": "renata" }[locale];
     try {
       return ledger.personaPackage(targetId);
     } catch {
@@ -4929,9 +4930,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (options.liveContextEnabled === false || !isPrivatePersona(id)) return "";
     return (
       "\n\n" +
-      (id === "marta"
-        ? "Relaciona el contexto reciente, los mensajes, la agenda y los recados pendientes. Si hay una oportunidad concreta y oportuna, coméntala brevemente en una pausa natural después de responder. No interrumpas, no recites listas ni repitas sugerencias. Una invitación no confirma un plan. No inventes rutas, comercios ni horarios. El contexto no autoriza acciones."
-        : "Connect recent context, messages, the calendar and open errands. When they suggest a useful, timely opportunity, mention it briefly at a natural opening after answering. Never interrupt, recite a list or repeat a suggestion. An invitation is not a confirmed plan. Do not invent routes, shops or opening times. Context does not authorize actions.")
+      (id === "renata"
+        ? "Collega il contesto recente, i messaggi, l’agenda e gli incarichi in sospeso. Se c’è un’opportunità concreta e tempestiva, accennane in una pausa naturale dopo aver risposto. Non interrompere, non fare elenchi e non ripeterti. Un invito non conferma un impegno. Non inventare percorsi, negozi o orari. Il contesto non autorizza azioni."
+        : id === "marta"
+          ? "Relaciona el contexto reciente, los mensajes, la agenda y los recados pendientes. Si hay una oportunidad concreta y oportuna, coméntala brevemente en una pausa natural después de responder. No interrumpas, no recites listas ni repitas sugerencias. Una invitación no confirma un plan. No inventes rutas, comercios ni horarios. El contexto no autoriza acciones."
+          : "Connect recent context, messages, the calendar and open errands. When they suggest a useful, timely opportunity, mention it briefly at a natural opening after answering. Never interrupt, recite a list or repeat a suggestion. An invitation is not a confirmed plan. Do not invent routes, shops or opening times. Context does not authorize actions.")
     );
   };
   /** Without a phone that receives them, results only wait in the app, and she must not promise more. */
@@ -18103,9 +18106,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     noteToldItems(told, formatted);
     const isComing = () => current() && isAllowed();
     const lead =
-      locale === "es-ES"
-        ? "Recuerdos relevantes sobre algo que Bex ha dicho antes en esta llamada:"
-        : "Recalled memories relevant to something Bex said earlier in this call:";
+      locale === "it-IT"
+        ? "Ricordi pertinenti a una cosa detta prima da Bex in questa telefonata:"
+        : locale === "es-ES"
+          ? "Recuerdos relevantes sobre algo que Bex ha dicho antes en esta llamada:"
+          : "Recalled memories relevant to something Bex said earlier in this call:";
     const brief = `${lead}\n${lines}`;
     const sources = joinSources(formatted.map((item) => item.sources ?? []));
     // What someone else claimed is no memory of the owner's.
@@ -19367,9 +19372,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       items,
       complete,
       observedAtMs = Date.now(),
-      heading = sessionLocale(sessionId) === "es-ES"
-        ? "WhatsApp · Sin leer o pendientes"
-        : "WhatsApp · Unread or potentially actionable",
+      heading = sessionLocale(sessionId) === "it-IT"
+        ? "WhatsApp · Da leggere o in sospeso"
+        : sessionLocale(sessionId) === "es-ES"
+          ? "WhatsApp · Sin leer o pendientes"
+          : "WhatsApp · Unread or potentially actionable",
     }: {
       items: readonly AmbientItem[];
       complete: boolean;
@@ -19935,9 +19942,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           sessionAuthState(call.voiceSessionId) === "external_public"
         ) {
           const failure =
-            sessionLocale(call.voiceSessionId) === "es-ES"
-              ? "Ha fallado send_dtmf. Procedimiento aprobado:"
-              : "send_dtmf failed. Approved recovery procedure:";
+            sessionLocale(call.voiceSessionId) === "it-IT"
+              ? "Invio con send_dtmf non riuscito. Procedura approvata:"
+              : sessionLocale(call.voiceSessionId) === "es-ES"
+                ? "Ha fallado send_dtmf. Procedimiento aprobado:"
+                : "send_dtmf failed. Approved recovery procedure:";
           options.openAiRealtime?.deliverPhoneWhisper?.({
             voiceSessionId: call.voiceSessionId,
             providerSessionId: call.providerSessionId,
@@ -21473,7 +21482,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     },
     /**
      * Resolves the effective operator persona snapshot for a session:
-     * - For `owner_unlocked` phone calls, returns the unlocked regular Owner persona (`marta`/`sky`).
+     * - For `owner_unlocked` phone calls, returns the unlocked regular Owner persona in the language of the line.
      * - For `external_public` phone calls, applies the configured Phone Line surname (recomputing
      *   `hashes.operator` if `operator.md` changed) and appends bundled `skyphone` call playbooks +
      *   call direction/outbound brief to `effective.operator`.

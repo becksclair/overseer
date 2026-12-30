@@ -24,6 +24,11 @@ const REASONS = defineLocaleCatalog<Record<VoiceTrouble, string>>({
     key: "OpenAI rechaza la clave de la API.",
     outage: "OpenAI no responde.",
   },
+  "it-IT": {
+    credit: "Il credito dell’account OpenAI è esaurito.",
+    key: "OpenAI rifiuta la chiave API.",
+    outage: "OpenAI non risponde.",
+  },
 });
 
 /** Why she has no voice, in one sentence for the owner. */
@@ -65,6 +70,24 @@ const TEXTS = defineLocaleCatalog({
       title: "Tu asistente vuelve a poder hablar",
       summary: "La línea de teléfono vuelve a contestar y saldrán las llamadas que esperaban.",
       lockScreen: "Tu asistente vuelve a poder hablar.",
+    },
+  },
+  "it-IT": {
+    down: {
+      title: "La tua assistente non può parlare",
+      lockScreen: "La tua assistente non può parlare.",
+      effect:
+        "Finché il problema persiste la tua assistente non può parlare. La linea non risponde, quindi chi chiama sentirà squillare o finirà in segreteria. Non partono nemmeno le chiamate in uscita. Quelle previste restano in attesa.",
+      remedy: {
+        credit: "Ricarica l’account e tornerà a funzionare.",
+        key: "Inserisci una chiave valida in Overseer e tornerà a funzionare.",
+        outage: "Tornerà a funzionare quando OpenAI risponderà.",
+      },
+    },
+    back: {
+      title: "La tua assistente può di nuovo parlare",
+      summary: "La linea risponde di nuovo e partiranno le chiamate in attesa.",
+      lockScreen: "La tua assistente può di nuovo parlare.",
     },
   },
 });

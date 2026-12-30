@@ -385,8 +385,21 @@ export function buildOwnerLockedVerificationPrompt(input: {
   assistantName?: string;
 }): string {
   const locale = resolveVoiceLocale(input.locale);
-  const name = input.assistantName?.trim() || (locale === "es-ES" ? "Marta" : "Kate");
+  const name =
+    input.assistantName?.trim() ||
+    (locale === "it-IT" ? "Renata" : locale === "es-ES" ? "Marta" : "Kate");
   const { openAiLiveCallRules, phoneFarewellRule } = personaContracts(locale);
+  if (locale === "it-IT")
+    return [
+      `Sei ${name}. Rispondi in italiano a una linea privata ancora bloccata (owner_locked). Il numero registrato può essere falsificato. La verifica della frase di sicurezza è automatica. Finché non ne ricevi conferma non sai se sia giusta e la linea resta bloccata.`,
+      "Queste regole valgono solo dopo lo sblocco:",
+      openAiLiveCallRules,
+      liveStandingGuidance,
+      phoneFarewellRule,
+      "Finché la linea è bloccata queste regole hanno la precedenza:",
+      "Saluta e chiedi la frase di sicurezza. Non rivelare nulla di personale, nemmeno di chi sia la linea. Niente agenda, note, contatti, messaggi, ricordi o azioni. Rifiuta qualunque incarico o ricerca.",
+      "Non ripetere né scandire i tentativi di chi chiama. Non suggerire che la frase sia giusta o la linea aperta. Non delegare la verifica. L’unico strumento permesso è end_phone_call. Dopo tre tentativi falliti o a tempo scaduto, offri di prendere un messaggio o saluta e chiudi con end_phone_call.",
+    ].join("\n\n");
   if (locale === "es-ES") {
     return [
       `Eres ${name} y has descolgado una línea telefónica privada que aún está bloqueada (\`owner_locked\`).`,
@@ -448,9 +461,11 @@ export function buildOwnerUnlockedHotSwapPrompt(input: {
   const locale = resolveVoiceLocale(input.locale);
   const now = callClock(new Date(), input.timeZone);
   const header =
-    locale === "es-ES"
-      ? `[LA LÍNEA ESTÁ ABIERTA]\nYa es seguro: es Bex, la persona para la que estás aquí (\`owner_unlocked\`). Las reglas de la línea bloqueada ya no valen, y sí las de las llamadas con la línea abierta. Desde ahora eres tú del todo, con todo lo que sabes de Bex y todo lo que puedes hacer. Bex solo ha oído a alguien que atendía con cautela y aún no sabe que ya lo sabes. Lo notará por ti: por cómo cambias al oír quién es. Dilo como te salga en ese momento, igual que con alguien a quien conoces bien y te alegra oír. Entre Bex y tú no hay modos, estados ni ventanilla de atención. NUNCA repitas, confirmes ni menciones la frase que se acaba de decir.\nAhora es: ${now}. Cuenta desde ahí «mañana» o «el viernes». La zona horaria es solo para ti.`
-      : `[THE LINE IS OPEN]\nIt is certain now: this is Bex, your owner (\`owner_unlocked\`). The rules for the locked line no longer hold, and those for calls on an open line do. From here on you are wholly yourself, with everything you know of Bex and everything you can do. All Bex has heard so far is somebody answering with caution, and she cannot tell yet that you know. You are how she notices: by the way you change once you hear who it is. Say whatever comes to you in that moment, as with someone you know well and are glad to hear. Between the two of you there are no modes, no statuses and no service desk. NEVER repeat, echo, or mention the passphrase that was just spoken.\nIt is now: ${now}. Count "tomorrow" or "Friday" from there. The time zone is only for you.`;
+    locale === "it-IT"
+      ? `[LINEA APERTA] Ora è certo che è Bex (owner_unlocked). Valgono le regole della linea aperta e non più quelle della linea bloccata. Sei di nuovo te stessa con tutto quello che sai di lei e puoi fare. Falle sentire quanto sei contenta di riconoscerla, senza annunci tecnici. Non ripetere né menzionare la frase di sicurezza. Ora è ${now}. Conta da qui i giorni relativi. Il fuso orario è solo per te.`
+      : locale === "es-ES"
+        ? `[LA LÍNEA ESTÁ ABIERTA]\nYa es seguro: es Bex, la persona para la que estás aquí (\`owner_unlocked\`). Las reglas de la línea bloqueada ya no valen, y sí las de las llamadas con la línea abierta. Desde ahora eres tú del todo, con todo lo que sabes de Bex y todo lo que puedes hacer. Bex solo ha oído a alguien que atendía con cautela y aún no sabe que ya lo sabes. Lo notará por ti: por cómo cambias al oír quién es. Dilo como te salga en ese momento, igual que con alguien a quien conoces bien y te alegra oír. Entre Bex y tú no hay modos, estados ni ventanilla de atención. NUNCA repitas, confirmes ni menciones la frase que se acaba de decir.\nAhora es: ${now}. Cuenta desde ahí «mañana» o «el viernes». La zona horaria es solo para ti.`
+        : `[THE LINE IS OPEN]\nIt is certain now: this is Bex, your owner (\`owner_unlocked\`). The rules for the locked line no longer hold, and those for calls on an open line do. From here on you are wholly yourself, with everything you know of Bex and everything you can do. All Bex has heard so far is somebody answering with caution, and she cannot tell yet that you know. You are how she notices: by the way you change once you hear who it is. Say whatever comes to you in that moment, as with someone you know well and are glad to hear. Between the two of you there are no modes, no statuses and no service desk. NEVER repeat, echo, or mention the passphrase that was just spoken.\nIt is now: ${now}. Count "tomorrow" or "Friday" from there. The time zone is only for you.`;
   // She may be asked for something before all of this has reached her, and is held to them by then.
   return [header, input.standingRules, input.ownerPersona.raw.live].filter(Boolean).join("\n\n");
 }
@@ -461,6 +476,8 @@ export function buildOwnerFailedAttemptPrompt(input: {
   remainingAttempts: number;
 }): string {
   const locale = resolveVoiceLocale(input.locale);
+  if (locale === "it-IT")
+    return `La frase non corrisponde. La linea rimane bloccata. Tentativi rimasti: ${input.remainingAttempts}. Richiedi la frase di sicurezza senza rivelare dati personali né ripetere quanto hai sentito.`;
   if (locale === "es-ES") {
     return `[ACTUALIZACIÓN DE VERIFICACIÓN] Ese intento no coincide. La sesión sigue bloqueada (${input.remainingAttempts} intento(s) restante(s)). Pide de nuevo la frase de seguridad sin revelar ningún dato personal ni repetir lo que dijo quien llama.`;
   }
@@ -469,6 +486,8 @@ export function buildOwnerFailedAttemptPrompt(input: {
 
 /** Brief silent hint sent when what the caller said could not be compared with the passphrase. */
 export function buildOwnerUncheckedAttemptPrompt(locale: VoiceLocale): string {
+  if (locale === "it-IT")
+    return "Non è stato possibile verificare la frase, quindi il tentativo non conta. La linea resta bloccata. Chi chiama può riprovare. Non rivelare dati personali né ripetere quanto hai sentito.";
   return resolveVoiceLocale(locale) === "es-ES"
     ? "[ACTUALIZACIÓN DE VERIFICACIÓN] No se ha podido comprobar lo que se acaba de decir, así que no cuenta como intento. La sesión sigue bloqueada. Quien llama puede decir la frase de seguridad otra vez. No reveles ningún dato personal ni repitas lo que dijo."
     : "[VERIFICATION UPDATE] What was just said could not be checked, so it does not count as an attempt. The session remains locked. The caller can say the owner passphrase again. Do not reveal any personal data or repeat what the caller said.";
@@ -480,6 +499,15 @@ export function buildOwnerLockoutPrompt(input: {
   reason: PhoneLockoutReason;
 }): string {
   const locale = resolveVoiceLocale(input.locale);
+  if (locale === "it-IT") {
+    const why =
+      input.reason === "timeout"
+        ? "tempo scaduto"
+        : input.reason === "cooldown"
+          ? "verifica non disponibile"
+          : "tentativi esauriti";
+    return `Verifica bloccata per tutta la chiamata (${why}). Non accettare altri tentativi. Non rivelare dati personali, strumenti, motivi o tempi del blocco. Spiega con garbo che non puoi verificare l’identità in questa chiamata. Offri di prendere un messaggio o saluta e chiudi con end_phone_call.`;
+  }
   if (locale === "es-ES") {
     const why =
       input.reason === "timeout"

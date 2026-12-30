@@ -225,8 +225,16 @@ export const brainChatPrompt = (
   offersPlugins = false,
   offersNodeRepl = false,
   hasMemory = false,
+  language?: ReturnType<typeof personaLanguage>,
 ): string =>
-  kateWith(kateTextPrompt(), rule, offersProcedures, offersPlugins, offersNodeRepl, hasMemory);
+  kateWith(
+    kateTextPrompt(language),
+    rule,
+    offersProcedures,
+    offersPlugins,
+    offersNodeRepl,
+    hasMemory,
+  );
 
 /**
  * Resolves the active Brain provider/model and its supported reasoning efforts from Pi's provider
@@ -540,8 +548,17 @@ export function brainFromEnvironment(
         );
       },
     }),
-    chatSystemPrompt: () =>
-      brainChatPrompt(foregroundRule, offersProcedures, offersPlugins, offersNodeRepl, hasMemory()),
+    chatSystemPrompt: (threadId) => {
+      const sessionId = parseThreadId(threadId).voiceSessionId;
+      return brainChatPrompt(
+        foregroundRule,
+        offersProcedures,
+        offersPlugins,
+        offersNodeRepl,
+        hasMemory(sessionId),
+        personaLanguage(sessionPersona?.(sessionId)),
+      );
+    },
     projectId: BRAIN_PROJECT_ID,
     transcripts,
     ...(routineTranscripts && { routineTranscripts }),

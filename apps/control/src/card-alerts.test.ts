@@ -467,6 +467,7 @@ describe("the note of a card", () => {
   const LOCK_SCREEN: Record<VoiceLocale, string> = {
     en: "A job needs your decision.",
     "es-ES": "Un trabajo necesita tu decisión.",
+    "it-IT": "Per un lavoro serve una tua decisione.",
   };
   const NO_NUMBER = notOnePerson({
     kind: "chat",
@@ -524,6 +525,7 @@ describe("the note of a card", () => {
       orderWaits({
         en: "EUR 14.00 at Tollgate Roasters",
         "es-ES": "EUR 14.00 en Tollgate Roasters",
+        "it-IT": "EUR 14.00 da Tollgate Roasters",
       }),
       "Buy this? An order is ready: EUR 14.00 at Tollgate Roasters. If you approve, it is placed once. If you do not, nothing is bought.",
     ],

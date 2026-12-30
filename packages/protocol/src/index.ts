@@ -1341,7 +1341,7 @@ export const OWNER_PERSONA_FOR: Readonly<Record<string, { id: string; name: stri
   {
     "kate-public": { id: "sky", name: "Kate" },
     "marta-public": { id: "marta", name: "Marta" },
-    "renata-public": { id: "sky", name: "Kate" },
+    "renata-public": { id: "renata", name: "Renata" },
   };
 
 export const SETTINGS_CAPABILITIES_BASE = {

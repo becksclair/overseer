@@ -35,6 +35,19 @@ const TEXTS = {
       lockScreen: undefined,
     },
   },
+  "it-IT": {
+    [BACK]: {
+      title: "La linea telefonica funziona di nuovo",
+      summary: "Il cellulare con la tua linea telefonica è di nuovo raggiungibile.",
+      lockScreen: "La linea telefonica funziona di nuovo.",
+    },
+    [DOWN]: {
+      title: "La linea telefonica non funziona",
+      summary:
+        "Il cellulare con la tua linea telefonica non è raggiungibile. La tua assistente non può usarlo per ricevere o fare chiamate. Controlla che sia acceso e collegato a Internet e apri Overseer sul telefono.",
+      lockScreen: undefined,
+    },
+  },
 } satisfies Record<VoiceLocale, unknown>;
 
 /** Tells the owner once that the phone line stays down, and once that it is back. */

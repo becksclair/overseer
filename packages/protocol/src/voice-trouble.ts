@@ -35,6 +35,13 @@ const TEXTS = defineLocaleCatalog<Record<VoiceTrouble, string>>({
     outage:
       "Las llamadas no funcionan porque OpenAI no responde. Inténtalo más tarde. Puedes seguir escribiendo.",
   },
+  "it-IT": {
+    credit:
+      "Le chiamate sono ferme perché hai esaurito il credito del tuo account OpenAI. Ricaricalo per tornare a chiamare. Puoi continuare a scrivere.",
+    key: "Le chiamate sono ferme perché OpenAI rifiuta la chiave API. Inserisci una chiave valida in Overseer per tornare a chiamare. Puoi continuare a scrivere.",
+    outage:
+      "Le chiamate sono ferme perché OpenAI non risponde. Riprova più tardi. Puoi continuare a scrivere.",
+  },
 });
 
 /** What an app shows when a call cannot start. */

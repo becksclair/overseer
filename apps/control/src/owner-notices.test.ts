@@ -12,7 +12,7 @@ import { saveCodingEnd, saveCodingQuestion } from "./worker-jobs.ts";
 
 useRequests();
 
-const PERSONA: Record<VoiceLocale, string> = { en: "sky", "es-ES": "marta" };
+const PERSONA: Record<VoiceLocale, string> = { en: "sky", "es-ES": "marta", "it-IT": "renata" };
 
 /** The owner last used a conversation in this language. */
 function used(language: VoiceLocale) {

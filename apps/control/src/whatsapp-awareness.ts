@@ -363,6 +363,11 @@ const TEXTS = {
     summary: "No se ha podido enviar un mensaje. Revisa el borrador antes de volver a intentarlo.",
     lockScreen: "Abre Overseer para ver una novedad de WhatsApp.",
   },
+  "it-IT": {
+    title: "WhatsApp · Invio non riuscito",
+    summary: "Non è stato possibile inviare un messaggio. Controlla la bozza prima di riprovare.",
+    lockScreen: "Apri Overseer per vedere una novità su WhatsApp.",
+  },
 } satisfies Record<VoiceLocale, unknown>;
 
 export function whatsappFailure(proposal: string, timestamp: string): WhatsAppUpdate {

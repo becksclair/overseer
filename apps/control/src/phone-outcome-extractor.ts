@@ -285,6 +285,7 @@ const englishHours = "one two three four five six seven eight nine ten eleven tw
 const timeWords = {
   en: { locale: "en-GB", on: "", open: ", morning or afternoon not clear" },
   "es-ES": { locale: "es-ES", on: "el ", open: ", mañana o tarde sin aclarar" },
+  "it-IT": { locale: "it-IT", on: "il ", open: ", non è chiaro se di mattina o di sera" },
 } as const satisfies Record<VoiceLocale, unknown>;
 
 type Appointment = Pick<PhoneOutcomeExtractionContext, "ownerLocale" | "zone">;
@@ -453,7 +454,8 @@ function groupPriceNotes(
       }
     }
   }
-  if (portions && isInSpanish) clauses.push("mínimo " + portions + " raciones");
+  if (portions && context.ownerLocale === "it-IT") clauses.push(`minimo ${portions} porzioni`);
+  else if (portions && isInSpanish) clauses.push("mínimo " + portions + " raciones");
   else if (minimumText && minimum !== notice)
     clauses.push(minimumText.replace(/^mínimo (?:son|de|es de|para) /iu, "mínimo "));
   else if (!minimum && context.mandate?.requested?.includes("minimum"))

@@ -31,6 +31,7 @@ export const OWNER_VERIFICATION_SPOKEN_PHRASES: Readonly<Record<VoiceLocale, str
   Object.freeze({
     en: "Owner mode verified.",
     "es-ES": "Modo propietario verificado.",
+    "it-IT": "Identità della proprietaria verificata.",
   });
 
 export type PhoneAuthUnlockMethod = "passphrase" | "enrolled_device";

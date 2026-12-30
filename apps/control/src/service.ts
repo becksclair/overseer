@@ -29,6 +29,7 @@ import {
 } from "./voice-scenes.ts";
 import { z } from "zod";
 import {
+  isPrivatePersona,
   personaLanguage,
   personaReadingStyle,
   resolvePersonaVoice,
@@ -7178,7 +7179,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               init.owner === "android" &&
               init.provider === "openai" &&
               !requestsPhoneCall &&
-              (persona.id === "sky" || persona.id === "marta") &&
+              isPrivatePersona(persona.id) &&
               !options.isPhoneCallSession?.(init.sessionId) &&
               options.sessionTrustTier?.(init.sessionId) === "owner";
             if (acceptsCalendar)

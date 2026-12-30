@@ -2,7 +2,11 @@ import type { VoiceLocale } from "@overseer/protocol";
 import type { BookingCall } from "./booking-reader.ts";
 import { ringVenueAgainToolName } from "./ring-venue-again-tool.ts";
 
-const LANGUAGES: Record<VoiceLocale, string> = { en: "English", "es-ES": "Spanish" };
+const LANGUAGES: Record<VoiceLocale, string> = {
+  en: "English",
+  "es-ES": "Spanish",
+  "it-IT": "Italian",
+};
 
 export type AfterCallTurn = Readonly<{
   /** What was said on the call and is known of it, which holds the words of others. */

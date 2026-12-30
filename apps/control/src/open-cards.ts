@@ -42,6 +42,13 @@ const NOT_SENT: Record<VoiceLocale, Partial<Record<CardClosed, string>>> = {
     file: "Un archivo que va con el mensaje ya no estaba o no se podía abrir",
     unused: "El trabajo no hizo la llamada aprobada",
   },
+  "it-IT": {
+    replaced: "Non si sapeva ancora se lo stesso messaggio fosse già partito per un’altra via",
+    changed: "Il messaggio che sarebbe partito era diverso da quello approvato",
+    account: "La sessione o le impostazioni del plugin erano cambiate dopo l’approvazione",
+    file: "Un allegato mancava o non si apriva più",
+    unused: "Il lavoro non ha effettuato la chiamata approvata",
+  },
 };
 
 /** Why nothing was sent although the owner had approved the card, and what it takes, for a model. */
