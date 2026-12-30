@@ -86,7 +86,7 @@ const standsFor = (output: string) =>
 const answeredBy = ({ requests }: { requests: FixtureRequest[] }) =>
   requests.map(({ instructions }) => {
     const prompt = instructions.join("\n");
-    if (prompt.startsWith(kateTextPrompt())) return "in the chat";
+    if (prompt.startsWith(kateTextPrompt("en"))) return "in the chat";
     return prompt.startsWith(kateOnCallPrompt("en")) ? "for the call" : prompt;
   });
 
@@ -978,7 +978,7 @@ describe("brain driver", () => {
       if (scenario === "admin") {
         expect(outcomes(ledger, sessionId)[0]?.type).toBe("TaskCompleted");
         // Typed in the chat, so Kate answers it like any other request.
-        expect(fixture.requests[0]!.instructions.join("\n")).toStartWith(kateTextPrompt());
+        expect(fixture.requests[0]!.instructions.join("\n")).toStartWith(kateTextPrompt("en"));
         const fence = /untrusted_data_[0-9a-f]{32}/.exec(
           fixture.requests[0]!.instructions.join("\n"),
         )?.[0];
@@ -2958,8 +2958,9 @@ describe("brain driver", () => {
       // Base is a neutral voice with no one behind it, so it has the brain's own prompt everywhere.
       const operator = "You are Overseer's operator brain.";
       const isKate = persona_id !== "base";
-      const inChat = isKate ? kateTextPrompt() : operator;
-      const forCall = isKate ? kateOnCallPrompt(persona_id === "marta" ? "es-ES" : "en") : operator;
+      const language = persona_id === "marta" ? "es-ES" : "en";
+      const inChat = isKate ? kateTextPrompt(language) : operator;
+      const forCall = isKate ? kateOnCallPrompt(language) : operator;
       try {
         expect(await typed("before")).toStartWith(inChat);
         await signal("POST");

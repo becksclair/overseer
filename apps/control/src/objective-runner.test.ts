@@ -1,3 +1,4 @@
+import { kateTextPrompt } from "@overseer/personas";
 import { expect, test, jest } from "bun:test";
 import { BRAIN_PROVIDER } from "@overseer/brain-operator";
 import { fixtureCredentials } from "@overseer/brain-operator/testing";
@@ -25,6 +26,7 @@ import { NODE_REPL_GUIDANCE, type NodeReplSessions } from "./node-repl-worker.ts
 import { ObjectiveWakes, type ObjectiveDelivery } from "./objective-wakes.ts";
 import { brainFromEnvironment } from "./operator-drivers.ts";
 import { createPublicWebVerifyBinding } from "./public-web-verify.ts";
+import { controlPrompts } from "./prompts/index.ts";
 import { currentOwner } from "./routine-transcripts.ts";
 
 useBrainDaemon();
@@ -213,6 +215,7 @@ async function shop(
     owner: currentOwner(),
     onArmed: () => {},
     now: () => time,
+    ownerLanguage: () => "es-ES",
     onError: (error) => errors.push(error),
   });
   wakes.start();
@@ -265,6 +268,9 @@ test("a check works in its own JavaScript session, and sees its picture", async 
 
   const [first] = w.provider.requests.map((request) => JSON.stringify(request));
   expect(first).toContain(JSON.stringify(NODE_REPL_GUIDANCE).slice(1, -1));
+  expect(first).toContain("You speak Spanish with the owner in this conversation");
+  expect(first).toContain(JSON.stringify(kateTextPrompt("es-ES")).slice(1, -1));
+  expect(first).toContain(controlPrompts("en").visitHours("browser"));
   const after = JSON.stringify(w.provider.requests.at(-2));
   expect(after).toContain(`42 from ${w.id}`);
   expect(after).toContain(PICTURE.data);
@@ -282,7 +288,8 @@ test.each(["with", "without"])("the end is explained %s the owner's request", as
   expect(message).toBe("La reserva se canceló.");
   const [asked] = w.provider.requests.map((request) => JSON.stringify(request));
   expect(asked).toContain(receipt);
-  expect(asked).toMatch(/ownerLanguage\W+es-ES/u);
+  expect(asked).toContain("You speak Spanish with the owner in this conversation");
+  expect(asked).toContain(JSON.stringify(kateTextPrompt("es-ES")).slice(1, -1));
   expect(asked!.includes("Every two hours, please.")).toBe(mode === "with");
 });
 

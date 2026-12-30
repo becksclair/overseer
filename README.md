@@ -361,7 +361,7 @@ Whether a ChatGPT account may use Astra, and at which efforts, [depends on its p
 
 **A new choice applies from your next message.** An answer that is being written is finished by the model and at the effort that it began with. What you typed in the meantime goes to the new model. It takes along the conversation, the plan, helpers' results, open work and answered approvals. While an approval card waits or a helper of the chat still runs, the chat keeps its present model until that is done. A call and its work do not hold it up.
 
-**Calls and what they ask for run on the Brain model,** also when you ask for something on the unlocked phone line while a call on another device has work in progress and the free thread of the chat takes it. Your next typed message goes to the chat model again.
+**Calls and what they ask for run on the Brain model,** also when you ask for something on your own call to the phone line while a call on another device has work in progress and the free thread of the chat takes it. Your next typed message goes to the chat model again.
 
 **Some work of her own follows this choice too:** the checks on your goals, and deciding whether an incoming message is worth telling you about. What she writes to you by herself follows the Brain model.
 
@@ -497,8 +497,8 @@ What the brain offers to memory capture (Hindsight) is narrower than its transcr
 
 ### Hear when a job is done
 
-Hand over a job on an app call or after you unlock the phone line. You can correct the request
-right up to hang-up, then lock your phone. A job from the unlocked line keeps its tools, including
+Hand over a job on an app call or on your own call to the phone line. You can correct the request
+right up to hang-up, then lock your phone. A job from your call on that line keeps its tools, including
 the session plan, after the call ends. A card that it needs waits in the app for up to an hour, also
 if the line dropped. You can also type a request on any device and close the app.
 
@@ -542,7 +542,7 @@ The phone that carries the public line stays silent, and so does the watch.
 
 ### Manage reminders
 
-Ask for a reminder in chat, on your own call in the app or after you unlock the phone line.
+Ask for a reminder in chat, on your own call in the app or on your own call to the phone line.
 For example, "remind me at six to call the vet". A one-off reminder is saved at once,
 without a card, and you are told what was saved (`save_reminder`).
 When it is due, [your devices alert you](#get-alerts-on-every-device), whichever one you set it on.
@@ -562,14 +562,14 @@ has passed, create a new reminder.
 
 ### Hear when a T3 Code thread is done
 
-Ask in chat, on your own call in the app or after you unlock the phone line. For example,
+Ask in chat, on your own call in the app or on your own call to the phone line. For example,
 "tell me when the one about the calendar is done". Overseer looks for the thread in T3 Code,
 asks if several fit, and then watches it until its next run ends. Say so if you want it to go
 on after that. You also hear when the thread waits for your answer or approval. Overseer
 only reads there. It never writes to the thread or approves anything. If nothing runs in it,
 you are told so at once.
 
-You can hear updates on your own app call or while the phone line is unlocked. Anything you
+You can hear updates on your own call, in the app or to the phone line. Anything you
 hear there stays out of the inbox. If you hang up before an update is spoken, or you have no
 private call, it goes to the inbox once and [your devices alert you](#get-alerts-on-every-device).
 
@@ -668,7 +668,7 @@ description = "Picks quotes from the conversation"
 tandem = "quiet-fast"
 ```
 
-- **What changes.** Opting in sends the most recent 4 KiB (UTF-8) of the conversation the voice model supplied to the tandem's model. A fresh brain thread with no tools picks exact quotes from it. The daemon keeps only quotes it finds in that excerpt and passes them to the voice model as untrusted background, labelled as coming from the conversation. The check no longer searches anything. If nothing qualifies, nothing is added.
+- **What changes.** The selected child picks exact quotes from the conversation excerpt. The daemon checks them against that excerpt and keeps them in memory for this call. Only when the gateway detects a substantial context drop, including a full compaction, does the voice receive earlier excerpts, marked as an untrusted machine transcript that may have misheard names or titles. The gateway reports the context drop without listing which turns survived, so each drop covers requests made before it. A replacement connection gets its own reminders at its first such drop. Delegated work can use the labelled excerpts immediately. Reset and hang-up discard them.
 - **What stays.** Weather summaries and unread-message checks run independently in their own Brain contexts. The child never sees the operator's transcript, persona or tools. On `openai-codex` it shares the brain's credential (`OVERSEER_BRAIN_CREDENTIALS`); on Ollama Cloud or Anthropic it uses only that route's own key file, described below. Without its credential the check is skipped; it never falls back to T3, or to another provider unless you configure a [fallback](#static-fallback). Nothing about the child is stored, apart from a fallback's claims, described there.
 - **Strict.** The tandem's provider is `openai-codex`, `ollama-cloud` or `anthropic`, with one static tandem for `quietPrep`, or the candidates of a [picked](#picked-per-check) route. The model must be one that provider offers here, and the effort one that model takes. An unknown key or subagent type stops startup. Unset or empty (`OVERSEER_SUBAGENTS_CONFIG=`) keeps the default; a path that cannot be read stops startup.
 
@@ -755,6 +755,7 @@ fallbackTandem = "quiet-backup"
 
 OpenAI voice runs on the GPT-Live API with `gpt-live-1.2`, a full-duplex voice and live video model that listens while it speaks and decides turn-taking itself. The client carries the audio over WebRTC; `overseerd` creates the Live session, attaches to it server-side, and does everything else there:
 
+- **Phone recordings.** In Phone line settings, turn on **Record phone calls** to keep both sides of incoming and outgoing calls from the next call onward. It starts off. Zero Data Retention disables recording. Open a transcript to play, save or delete the recording. **Phone inbox → Call recordings** also lists calls whose inbox entries have expired. The daemon uses FFmpeg with libmp3lame to mix the two channels from each Live session into 64 kbps MP3 (about 29 MB per hour). Back up the `phone-recordings` folder beside the ledger along with the ledger. A reconnect adds another part to the same call. Audio stays out of memory and worker tools. App voice calls, analysis and live forks keep their own settings.
 - **Transcript.** Live sends transcripts of both sides unasked. The daemon groups them into turns and stores each as a `UserTurnFinal` or `AssistantTurnFinal` event (source `openai`) in the session ledger. That is what the clients show, and what a resumed session is seeded with.
 - **Delegation.** A Live session has no tools. The voice model raises a delegation with no text, so the request is the user's spoken turn; the daemon starts an operator task with it and the recent conversation. The operator's reply goes back as commentary, which the voice model says in its own words.
 - **Judging turns.** The voice model raises nothing when the user cancels, and sometimes answers by itself what needed the computer. Each finished user turn is therefore also judged with OpenAI's Decisions API (`gpt-6-luna`): while work runs, it is a cancel, an addition, or just conversation; when nothing is running and no delegation came, it either needed the computer or did not. A cancel interrupts the operator; an addition steers it.
@@ -804,7 +805,7 @@ On first launch, the Android app requests precise location while the app is in u
 
 With background checks enabled, the daemon requests current conditions from Open-Meteo using coordinates rounded to a tenth of a degree. Kate receives the timestamped weather silently. With the WhatsApp plugin enabled, [WhatsApp awareness](docs/connector-events.md#whatsapp-during-a-call) silently supplies unread and potentially actionable DMs and owner mentions to Kate and the foreground operator at call startup. Set `OVERSEER_WHATSAPP_UNREAD=0` to skip this startup check without disabling live events. The call can start and continue while any startup lookup is pending or unavailable. Set `OVERSEER_BACKGROUND_CHECKS=0` to disable background checks, including weather and startup unread WhatsApp lookups. [Weather data by Open-Meteo](https://open-meteo.com/)
 
-Nearby business search uses Photon’s public OpenStreetMap service by default. A lookup sends the search location and a business name or category to the search provider. The operator gets named candidates, addresses, coordinates and straight-line distances, and can reuse the selected result ID for walking navigation. For Google Places Text Search instead, set `OVERSEER_GOOGLE_PLACES_API_KEY` on the daemon to a key restricted to Places API (New). Google bills those searches to the key’s project. Either one finds a business by name anywhere in the world, with or without the device’s location. OpenStreetMap looks for a category only within 10 km of the search location. Google Maps navigation works with either provider.
+Nearby business search uses Photon’s public OpenStreetMap service by default. A lookup sends the search location and a business name or category to the search provider. The operator gets named candidates, addresses, coordinates and straight-line distances, and can reuse the selected result ID for walking navigation. For Google Places Text Search instead, set `OVERSEER_GOOGLE_PLACES_API_KEY` on the daemon to a key restricted to Places API (New). Google bills those searches to the key’s project. Either one finds a business by name anywhere in the world, with or without the device’s location. OpenStreetMap looks for a category only within 10 km of the search location. Opening hours from Google come with the time at the place and until when it is open or closed. Google Maps navigation works with either provider.
 
 From a Mac conversation, “send those walking directions to my phone” sends the selected place to the single enrolled phone that has registered for handoffs. The phone posts a private notification. Tapping it opens walking directions. A queued response means the phone has up to ten minutes to collect the route. Kate can confirm the notification only after the phone acknowledges posting it.
 
@@ -1225,11 +1226,21 @@ The same page says whether the phone is ready. If something is missing, it names
 
 If you choose another phone while a call is going on, that call stays where it is. The new choice applies to the next one. A phone that you removed is no longer offered, and if no phone is left, the page says so.
 
+### Call from your own number
+
+Add your numbers under **Phone line** in Settings, on Android or the desktop. A call from one of them is yours from the first word: your assistant greets you as in your chat and has your calendar, notes, standing rules, helpers and memory.
+
+**Ask for the passphrase when I call from my own number** is off unless you switch it on. When it is on, such a call stays locked until you say your passphrase, or counts as anyone's if none is saved. The setting is the same on every device and counts from the next call. Every other number, and a hidden one, is treated as somebody else's.
+
+If your assistant uses your phone to call its own line, what is said there does not count as yours.
+
 ### Keep the phone line reachable
 
 The Android phone chosen as the full line, with Overseer as its default phone app, stays connected while the app is closed. It shows a quiet **Phone line on** notification for this and comes back by itself after a restart, an app update or a lost network. Phones from some makers also need **Autostart** on and no battery restriction for Overseer. Any other phone, also one that only places calls, holds no such connection and is woken by a push when a call is due. A call waits up to 20 seconds for a phone that is away.
 
 If the assistant has no sound when somebody picks up, or if Shizuku stops while the call is still ringing, a phone that only places calls hangs up, and the report says that they heard nothing or may have. If you hang up a call yourself, the assistant does not ring again unless you ask for it.
+
+You can take or place a call of your own on such a phone while the assistant is on hers. Hers waits on hold: she hears nothing of yours, the microphone is yours, and she goes on when her call is back. What the other side of her call said meanwhile is lost, and she knows that.
 
 While the connected phone is quiet, Overseer asks it every 40 seconds whether it is still there, and counts it as away after about two minutes without a word. If the line stays away for five minutes, for longer than an app update or a change of network takes, a **Phone line down** message appears in your inbox and alerts your devices. Another one follows when the line is back.
 
@@ -1464,7 +1475,7 @@ remove the old host and credential overrides and verify the three IDs on the ope
 Resolve unfinished restricted jobs manually in T3 Code. Overseer never replays them with full access.
 
 Kate checks, starts, steers, answers and stops coding threads without an approval card.
-This applies in chat, on an app call or the unlocked phone line, and when she follows up
+This applies in chat, on an app call or your own call to the phone line, and when she follows up
 on your behalf, including a scheduled goal. It also applies through the coding connector.
 She uses the conversation to decide what you want and tells you what she did. If a thread
 asks a question she can answer, she does. Otherwise she brings it to you in conversation.
@@ -1475,7 +1486,7 @@ during an update closes with its request. A late answer cannot start work. A dec
 already recorded keeps its receipt. Hindsight keeps Kate's replies about coding as
 [claims of coding work](#capture-boundaries).
 
-You can check, steer or stop a job from another device or an unlocked call. Ask Kate
+You can check, steer or stop a job from another device or on your own call. Ask Kate
 which jobs she started. She can see each new job's task, where it started, its ID and
 its state. Withheld conversations and private work stay separate.
 
@@ -1536,7 +1547,7 @@ without a card if you said who gets it and what it says: "Tell Ilse that Tuesday
 says what went to whom. "Tell Ilse Tuesday works and Oskar noon is fine" sends both. You see the exact
 message on a card first if she worded any of it, or if it is unclear who or what you meant. A group, a
 file, a copy, a quoted message or a reaction also shows the card. Sending without a card works
-in chat and on your own calls in the app. On the unlocked phone line, review the card in your
+in chat and on your own calls in the app. On your own call to the phone line, review the card in your
 app before the message goes out. If you choose **Ask every time** for the plugin, you get a
 card even for a clear message.
 

@@ -6,7 +6,7 @@ import {
   type VoiceLocale,
   type WhatsAppAudio,
 } from "@overseer/protocol";
-import { ownerLanguage } from "./caller-messages.ts";
+import { ownerLanguage } from "./card-language.ts";
 import type { Ledger } from "./ledger.ts";
 import { ledgerHint } from "./ledger-hint.ts";
 import { type Clock, clockIn } from "./owner-clock.ts";

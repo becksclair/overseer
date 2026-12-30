@@ -1,3 +1,4 @@
+import type { CallActions } from "@overseer/provider-openai";
 import { phoneInboxItemSchema, type VoiceLocale } from "@overseer/protocol";
 import { OWNER_NAME } from "@overseer/personas";
 import { z } from "zod";
@@ -12,6 +13,7 @@ export type SummarizedCall = Readonly<{
   goal: string;
   /** What was known before the call. */
   details?: string;
+  actions?: CallActions | undefined;
   /** What the assistant looked up or did while the call went on. */
   foundOnCall?: readonly { at: string; text: string }[];
   ownerDecisions?: readonly string[];
@@ -63,6 +65,8 @@ export type IncomingCall = Readonly<{
    * that it did not settle. They read that below the report.
    */
   hasOpenErrand?: boolean;
+  /** What became of the appointments that she asked to save. The owner reads it below the report. */
+  appointments?: readonly string[];
 }>;
 
 /** What somebody who rang wanted. An unwanted call takes no more than a sentence. */
@@ -83,6 +87,7 @@ export type CallFinding = Readonly<{
 
 /** What the work for a call came to that nobody on it was told, and what the owner knows of the call. */
 export type CallFindings = Readonly<{
+  actions?: CallActions | undefined;
   /** The owner had the call made. Otherwise somebody rang. */
   isPlaced: boolean;
   /** Where it was made to, or the number that rang, as far as that is on record. */
@@ -119,6 +124,8 @@ const writeIn = (locale: VoiceLocale) =>
   `Write in ${locale === "es-ES" ? "Spanish as spoken in Spain" : "English"}, to the owner as "you", in plain prose without formatting and as short as the call allows.`;
 const VALUES =
   "Give days, times, prices, conditions and codes as they stood at the end of the call, after every correction. Write codes and numbers in digits, and say what each one is for.";
+const ACTIONS =
+  'The phone recorded "actions" even where nobody spoke. Say what mattered to the goal, including failed attempts. network_key means the normal keypad and audio_tone means sound. Give the count and purpose, never infer the digits or an unreported method. Held means the action waited and did not go through. Sending does not establish acceptance. "endedBy" tells who ended the call. Only "assistant" means she hung up. "overseer" means a service command, "this_phone" a local disconnect of unknown origin and "voice" a voice connection failure.';
 const RECOGNITION =
   'Speech recognition wrote the words down and can have misheard or cut some. In Italian "sei" is both "six" and "you are". Where a value that matters was not clearly settled, say so and what was heard, and never choose one yourself.';
 
@@ -149,7 +156,16 @@ const UNCHECKED =
   "Nobody checked who they were or whether it is true, so give it as what they said.";
 
 const systemPrompt = (
-  { caller, isCallBack, foundOnCall, isAsked, isAnswered, officialName }: SummarizedCall,
+  {
+    caller,
+    isCallBack,
+    actions,
+    details,
+    foundOnCall,
+    isAsked,
+    isAnswered,
+    officialName,
+  }: SummarizedCall,
   locale: VoiceLocale,
 ) =>
   [
@@ -162,9 +178,15 @@ const systemPrompt = (
     `Say only what the call and "record" show. Keep what the venue confirmed apart from what ${caller} only said or asked, and what was offered or explained apart from what was agreed. A yes answers the question before it.`,
     ...(isCallBack ? [UNCHECKED] : []),
     RECOGNITION,
+    ...(actions ? [ACTIONS] : []),
+    ...(details
+      ? [
+          '"notesBeforeCall" is background from the errand. Attribute requests and instructions to the venue only when its own words in "turns" support them.',
+        ]
+      : []),
     ...(foundOnCall
       ? [
-          `"details" was written before the call. "foundOnCall" is what ${caller} looked up while it went on, so where the two differ, it counts.`,
+          `"foundOnCall" is what ${caller} looked up or did during this call. Where it differs from earlier notes, it counts.`,
         ]
       : []),
     ...(officialName
@@ -184,15 +206,17 @@ const reportIn = (reply: string | undefined) =>
 
 export const createCallSummarizer =
   (reader: CallReader): CallSummarizer =>
-  (call, locale, phoneSessionId) =>
-    readTwice(
+  (call, locale, phoneSessionId) => {
+    const { details, ...context } = call;
+    return readTwice(
       (prompt, input) => readCall(reader, "call-summary", prompt, input, phoneSessionId),
-      { prompt: systemPrompt(call, locale), call },
+      { prompt: systemPrompt(call, locale), call: { ...context, notesBeforeCall: details } },
       reportIn,
     );
+  };
 
 const incomingPrompt = (
-  { assistant, afterCall, hasOpenErrand }: IncomingCall,
+  { assistant, afterCall, hasOpenErrand, appointments }: IncomingCall,
   locale: VoiceLocale,
 ) =>
   [
@@ -218,6 +242,12 @@ const incomingPrompt = (
           "The owner still waits for an answer about something that they had asked for, and reads that right below your text.",
         ]
       : []),
+    ...(appointments
+      ? [
+          `"appointments" is what became of each appointment that ${assistant} wanted to save for the call. The owner reads it right below your text, so do not repeat it, and say nothing that it contradicts.`,
+        ]
+      : []),
+    `If ${assistant} chose or accepted something for the owner, and neither she nor a finding gives a reason why it suits them, such as a wish of theirs or a free time in their calendar, say what it was and leave it to them whether it does. That is open. Whether it can still be changed is known only if the call says so.`,
     `End with what is still open for the owner.${afterCall?.isStillAtWork || hasOpenErrand ? "" : " If nothing is, say plainly that they need do nothing and need not ring back."}`,
     'Return strict JSON only: {"isSpam":false,"report":"..."}',
     "isSpam is true only for a call that was plainly unwanted advertising, a scam or a recording. Its report is one short sentence. If in doubt, it is false.",
@@ -251,6 +281,7 @@ const workPrompt = (work: CallFindings, locale: VoiceLocale) => {
     `Your whole answer is one JSON object, with nothing before or after it: ${answer}. What follows is about the text of that report.`,
     EVIDENCE,
     OWNER,
+    ...(work.actions ? [ACTIONS] : []),
     writeIn(locale),
     isPartOfReport
       ? 'Your text stands right below "toldAlready", in the same report, under a heading which says that this was not said on the call but looked up or done by you. A finding often only repeats what the place itself said there. That is in "dialogue" and does not belong under this heading. Start with the finding that matters most to them. If none has anything of its own to add, "report" is "".'

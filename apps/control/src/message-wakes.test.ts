@@ -1,3 +1,4 @@
+import { kateTextPrompt } from "@overseer/personas";
 import { expect, jest, spyOn, test } from "bun:test";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { assistantMessageSequence, inboxForDisplay } from "@overseer/protocol";
@@ -5,8 +6,9 @@ import { until } from "@overseer/test-support";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { z } from "zod";
 import { task } from "./brain-driver-fixture.ts";
-import { ownerLanguage } from "./caller-messages.ts";
+import { ownerLanguage } from "./card-language.ts";
 import { addDiagnosticSink } from "./diagnostic-note.ts";
+import { goalTexts } from "./goal-texts.ts";
 import { Ledger } from "./ledger.ts";
 import { exchange, startSession } from "./main-conversation-fixture.ts";
 import { considerMessages } from "./message-runner.ts";
@@ -25,6 +27,7 @@ import {
   runtimeDatabasePath,
 } from "./runtime-fixture.ts";
 import { readConversation } from "./said-elsewhere.ts";
+import { controlPrompts } from "./prompts/index.ts";
 import { recordWhatsApp } from "./whatsapp-awareness.ts";
 
 const dm = { chat_id: "friend", chat_kind: "direct", kinds: ["message"] };
@@ -97,9 +100,11 @@ test("a restart during the burst preserves the whole text, a restart after a dec
 function fixture(events?: FakeOperator["events"]) {
   const turns: { operator: FakeOperator; tools: OperatorToolBinding }[] = [];
   const discarded: string[] = [];
+  const prompts: string[] = [];
   const messageBrain: ObjectiveBrain = {
     brain: {
-      async createEphemeral(id) {
+      async createEphemeral(id, _model, prompt) {
+        prompts.push(prompt);
         const operator = new FakeOperator(id);
         if (events) operator.events = events;
         const dispatch = operator.dispatch.bind(operator);
@@ -143,6 +148,7 @@ function fixture(events?: FakeOperator["events"]) {
     turns,
     finish,
     discarded,
+    prompts,
     next: (value: string) => {
       id = value;
     },
@@ -179,6 +185,7 @@ for (const end of ["failed event", "stream error", "end of stream", "owner inter
       messages: [{ key: "one", title: "Friend", summary: "Lunch?", time: now() }],
       conversation: () => ({ lines: [], sources: [] }),
       rules: () => undefined,
+      language: "en",
       reads: () => ({ tools: [], async invoke() {} }),
     });
     if (end === "owner interruption")
@@ -199,11 +206,15 @@ test("a wake for messages has a JavaScript session of its own, which ends with i
     messages: [{ key: "one", title: "Friend", summary: "Split the bill?", time: now() }],
     conversation: () => ({ lines: [], sources: [] }),
     rules: () => undefined,
+    language: "es-ES",
     reads: () => ({ tools: [], async invoke() {} }),
   });
   await until(() => f.turns[0]);
+  expect(f.prompts[0]).toContain("You speak Spanish with the owner in this conversation");
+  expect(f.prompts[0]).toContain(kateTextPrompt("es-ES"));
   const { tools } = f.turns[0]!;
   const call = { toolCallId: "split", untrustedSources: ["whatsapp"] };
+  expect(f.prompts[0]).toContain(controlPrompts("en").visitHours("browser"));
   expect(await tools.invoke("js", { code: "84 / 2" }, call)).toMatchObject({
     kind: "untrusted",
     data: { text: "42 from wake", images: [PICTURE] },
@@ -659,6 +670,7 @@ for (const stage of ["reading the calendar", "opening the thread"]) {
       messages: [{ key: "one", title: "Friend", summary: "Lunch?", time: now() }],
       conversation: () => ({ lines: [], sources: [] }),
       rules: () => undefined,
+      language: "en",
       reads: () => ({
         tools:
           stage === "reading the calendar"
@@ -773,6 +785,43 @@ test("she sees current checks and recent words even with conflicting installed t
     await clock.until(() => ledger.objectives.read(made.objective.id)?.lastCheck);
   } finally {
     finish.resolve();
+    await runtime.close();
+    ledger.close();
+  }
+});
+
+test("a goal that cannot be checked says so in the language of its chat", async () => {
+  using clock = stoppedClock();
+  const ledger = new Ledger(":memory:");
+  ledger.operatorDriver = "brain";
+  startSession(ledger, "owner", { persona: "marta" });
+  const f = fixture();
+  const runtime = await createOperatorRuntime({
+    ledger,
+    operators: managerFor(new FakeOperator()),
+    ...f.options,
+    objectiveBrain: {
+      ...f.options.messageBrain,
+      brain: {
+        createEphemeral: async () => {
+          throw new Error("No provider");
+        },
+        discard: async () => {},
+      },
+    },
+  });
+  try {
+    const turn = { sessionId: "owner", id: exchange(ledger, "owner", "Míralo.", "Lo miro.") };
+    const often = { every: { minutes: 60 }, next: { kind: "wake" as const } };
+    const made = ledger.objectives.create(
+      { title: "Entradas", goal: "Dos entradas", ...often, seenOpen: [] },
+      { by: "kate", sources: [], turn },
+    );
+    if (!made.ok) throw new Error(made.reason);
+    const alerts = () => ledger.phoneErrands.listInboxItems({ kind: "job_result" });
+    await clock.skip(2 * 60 * 60_000);
+    expect(alerts()[0]!.summary).toContain(goalTexts("es-ES").checksFailed);
+  } finally {
     await runtime.close();
     ledger.close();
   }

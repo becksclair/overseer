@@ -7,7 +7,8 @@ import {
   type ReminderClock,
   type ReminderDefinition,
 } from "./reminders.ts";
-import { offsetFault, spokenTime } from "./voice-reminders.ts";
+import { spokenTime } from "./spoken-clock.ts";
+import { offsetFault } from "./voice-reminders.ts";
 
 const listed = {
   reminderId: z.uuid(),

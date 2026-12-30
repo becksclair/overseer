@@ -45,7 +45,8 @@ Most of a bill is the same call placed again. Before dialling, ask what changed 
   Listen to its `call.wav` too: only digits are checked, not letters, and correct ones can sound odd.
 - **Count once, on the wording that will be merged.** A count says nothing about the next wording.
   `voice:probe --list` shows what was already counted on the current one, and the same codes are not
-  paid for twice. Take a `--seed` that was not used for tuning, and `--sessions 8` for 120 codes.
+  paid for twice. Take a `--seed` that was not used for tuning. One session is usually enough.
+  Use `--sessions 8` (120 codes) only when the error rate itself decides the merge.
 - **A probe is not a conversation.** Nothing on it reacts to her. It never replaces a live call
   between two voices, and neither do short scenes: the report lists the `beats` that were played.
 - **Send one call ahead.** `bun run voice:batch <calls.json> -- <shared options>` dials the rest only

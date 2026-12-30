@@ -272,6 +272,8 @@ export async function connect(
     if (message.type === "error") errors.push(message.error.message);
     for (const listener of listeners) listener(message);
   });
+  const closed = Promise.withResolvers<void>();
+  socket.addEventListener("close", () => closed.resolve(), { once: true });
   socket.send(JSON.stringify({ sessionId, provider: "openai", ...init }));
   const epoch = await session.promise;
   return {
@@ -282,6 +284,8 @@ export async function connect(
     listen: (listener: (typeof listeners)[number]) => void listeners.push(listener),
     send: (message: unknown) => socket.send(JSON.stringify(message)),
     close: () => socket.close(),
+    /** Once the daemon has seen it close too. */
+    closed: closed.promise,
   };
 }
 

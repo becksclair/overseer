@@ -21,6 +21,7 @@ import { task } from "./brain-driver-fixture.ts";
 import { cardScreen } from "./card-screen-fixture.ts";
 import { ownerSilent } from "./card-reasons.ts";
 import { addDiagnosticSink, type DiagnosticFields } from "./diagnostic-note.ts";
+import { settlesOn } from "./outbound-errand-fixture.ts";
 import { openCall } from "./phone-runtime-fixture.ts";
 import { createPublicWebVerifyBinding } from "./public-web-verify.ts";
 import { HEARD_IN_PUBLIC, NO_TOOLS } from "./source-facts.ts";
@@ -56,10 +57,8 @@ const waits: Step = (request) => [
   "wait_agent",
   { targets: [[...request.matchAll(/agentId\W+(ag_\w+)/gu)].at(-1)![1]] },
 ];
-const APPOINTMENT: Call = [
-  "pa_calendar_create_event",
-  { title: "Haircut", start: "2099-01-03T18:00:00+01:00", end: "2099-01-03T18:30:00+01:00" },
-];
+const SLOT = { start: "2099-01-03T18:00:00+01:00", end: "2099-01-03T18:30:00+01:00" };
+const APPOINTMENT: Call = ["pa_calendar_create_event", { title: "Haircut", ...SLOT }];
 
 async function conversation() {
   const sentDrafts: DraftMessage[] = [];
@@ -85,6 +84,7 @@ async function conversation() {
       tools: [{ name: APPOINTMENT[0], description: "Save it", inputSchema: z.looseObject({}) }],
       invoke: async (_name, args) => ({ kind: "saved", number: appointments.push(args) }),
     }),
+    readAppointment: settlesOn(SLOT),
     draftTransport: {
       channel: "Post",
       async send(draft) {
@@ -414,6 +414,13 @@ describe.each(ENDS)("a first run that %s", (_, ending) => {
     const at = await conversation();
     at.saveTulips();
     await at.phoneCall("mac", at.epoch);
+    await at.runtime.recordPhoneTurn({
+      voiceSessionId: "mac",
+      providerSessionId: "rtc_mac",
+      role: "user",
+      text: "Saturday from six to half past, then.",
+      startMs: 1_000,
+    });
     await at.ask(ending, [APPOINTMENT], [APPOINTMENT], "spoken");
     const requests = await at.over();
     const followUp = requests.find(({ tools }) => tools.length === 0)!;

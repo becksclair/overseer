@@ -139,7 +139,7 @@ export type PhoneLineDeviceHealth = z.infer<typeof phoneLineDeviceHealthSchema>;
 
 /**
  * Pure numeric zero-audio call latency & duplex reliability telemetry.
- * Enforces `recordCalls: false` and stores only bounded timing metrics and reason codes.
+ * The monitor keeps no audio, regardless of the daemon’s phone recording setting.
  */
 export const phoneLineCallLatencyMetricsSchema = z
   .object({

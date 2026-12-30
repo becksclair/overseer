@@ -465,9 +465,7 @@ export async function runMadrid(
       let end = page.find((n) => n.bundleId === app && n.label === "End");
       if (!end && events.all(0).length) {
         await ui("gesture", "pan", "530", "5", "0", "1700", "450", "--settle");
-        const shade = await nodes();
-        if (shade.some((n) => n.label === "Overseer voice call"))
-          end = shade.find((n) => n.label === "End call");
+        end = (await nodes()).find((n) => n.label?.includes("Hang Up"));
       }
       if (end) await ui("press", "@" + end.ref, "--settle");
       else console.warn("End control unavailable, stopping disposable daemon");

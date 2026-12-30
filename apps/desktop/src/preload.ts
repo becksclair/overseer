@@ -234,6 +234,7 @@ if (regionOverlay) {
       reply: (body: unknown) => ipcRenderer.invoke("phone-inbox-reply", body),
       review: (itemId: string) => ipcRenderer.invoke("phone-inbox-review", { itemId }),
       remove: (itemId: string) => ipcRenderer.invoke("phone-inbox-remove", { itemId }),
+      recording: (request: unknown) => ipcRenderer.invoke("phone-recording", request),
       audio: (itemId: string) => ipcRenderer.invoke("phone-inbox-audio", { itemId }),
     },
     devices: {

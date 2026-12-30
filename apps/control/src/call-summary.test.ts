@@ -56,7 +56,20 @@ test("what was looked up on the call goes before what was known earlier", async 
   await summarize(call, "en", "phone");
   await summarize(code, "en", "phone");
   expect(asked.map(({ system }) => system.includes("foundOnCall"))).toEqual([false, true]);
-  expect(JSON.parse(asked[1]!.prompt)).toEqual(code);
+  const { details, ...rest } = code;
+  expect(JSON.parse(asked[1]!.prompt)).toEqual({ ...rest, notesBeforeCall: details });
+});
+
+test("the venue's requests on a callback stay separate from the errand's earlier notes", async () => {
+  const details = "Porta le lenti a contatto.";
+  const turns = [{ speaker: "venue", text: "Porti la tessera, per favore." }] as const;
+  const { asked, summarize } = answering('{"report":"Bring your card."}');
+  await summarize({ ...call, isCallBack: true, details, turns }, "en", "phone");
+  const input = JSON.parse(asked[0]!.prompt);
+  expect(input.notesBeforeCall).toBe(details);
+  expect(input.details).toBeUndefined();
+  expect(input.turns).toEqual(turns);
+  expect(asked[0]!.system).not.toContain(details);
 });
 
 test("an answer that is no summary is asked for once more, and then there is none", async () => {

@@ -73,6 +73,8 @@ final class PhoneLineCallController {
     private static final long COMPANION_SHIZUKU_BIND_TIMEOUT_MS = 5_000L;
     private static final long FCM_WAKE_LOCK_TIMEOUT_MS = 20_000L;
     private static final long COMPANION_CAUSE_WAIT_MS = 500L;
+    /** The radio and Telecom are normally a few hundred milliseconds apart at most. */
+    private static final long LINE_SETTLE_MS = 2_000L;
     private static final long TAKE_OVER_TEARDOWN_TIMEOUT_MS = 2_000L;
     private static final long ENDED_STATE_MS = 350L;
     private static final String ANOTHER_CALL_MAY_BE_OPEN =
@@ -511,6 +513,7 @@ final class PhoneLineCallController {
     private volatile String takenOverFullLineCallId;
 
     private final Object nativeAudioLock = new Object();
+    private final Object lineLock = new Object();
     private volatile String audioBackendPreference = PhoneLineNativeAudioCapability.BACKEND_AUTO;
     private volatile boolean allowBluetoothListenIn = false;
     private volatile boolean companionModeEnabled = false;
@@ -2555,7 +2558,7 @@ final class PhoneLineCallController {
             return CommandOutcome.busy("Cannot place companion outbound call while a cellular call is active or taken over");
         }
 
-        String companionToken = companionCall.arm(callId, now);
+        String companionToken = companionCall.arm(callId);
         boolean dialed = false;
         String dialError = null;
         if (appContext.checkSelfPermission(Manifest.permission.CALL_PHONE)
@@ -2645,6 +2648,32 @@ final class PhoneLineCallController {
         closeCompanionCall(pairing, callId, current.callerNumber(), "dial_not_seen");
     }
 
+    /**
+     * Keeps the assistant out of a call of the owner that is in front of hers. Telecom and the radio
+     * report in any order and on their own threads, so each word of theirs looks at how it stands now.
+     * If they do not agree and nothing more comes, it looks once more.
+     */
+    private void followOwnLine() {
+        synchronized (lineLock) {
+            PhoneLineNativeWebRtcSession session = activeNativeSession;
+            String callId = companionGuard.activeCallId();
+            if (session == null || !session.callId().equals(callId)) return;
+            Integer telecomState = companionCall.stateOf(callId);
+            session.setInConference(companionCall.isInConference(callId));
+            boolean onHold = !companionGuard.hasLine(telecomState);
+            boolean isOver = telecomState != null && PhoneLineCallState.STATE_ENDED.equals(
+                PhoneLineCallState.mapInCallState(telecomState)
+            );
+            if (session.setOnHold(onHold) && !isOver) session.tellHold();
+
+            Integer word = companionGuard.wordToSettle(telecomState);
+            if (word == null) return;
+            onControlLater(SecureCredentialPlugin.pairing(appContext), () -> {
+                if (companionGuard.settleLine(word)) followOwnLine();
+            }, LINE_SETTLE_MS);
+        }
+    }
+
     private void onCompanionPreciseCallStateChanged(
         String pairing,
         int ringingState,
@@ -2709,6 +2738,7 @@ final class PhoneLineCallController {
             }
             case STOP_AND_END -> closeCompanionCall(pairing, transition);
         }
+        followOwnLine();
     }
 
     private void closeCompanionCall(String pairing, PhoneLineCompanionGuard.Transition end) {
@@ -2821,7 +2851,10 @@ final class PhoneLineCallController {
      * somebody picks up, and she could not speak to them.
      */
     private void keepWatchingCompanionCallAsync() {
-        if (!isCompanionObserverRegistered()) companionGuard.noteRadioOutOfSight();
+        if (!isCompanionObserverRegistered()) {
+            companionGuard.noteRadioOutOfSight();
+            followOwnLine();
+        }
         String pairing = SecureCredentialPlugin.pairing(appContext);
         companionAccessExecutor.execute(() -> {
             String callId = companionGuard.openCallId();
@@ -3106,16 +3139,14 @@ final class PhoneLineCallController {
         }
     }
 
-    boolean isCompanionCallExpectedOrLive() {
-        return companionCall.isExpectedOrLive(System.currentTimeMillis());
-    }
-
     String claimCompanionCall(
         PhoneLineCompanionInCallService service, String token, int telecomState, DisconnectCause cause
     ) {
         String callId = companionCall.claim(token, telecomState, cause);
         if (callId == null) return null;
         companionKeys = service;
+        companionGuard.onTelecomState(telecomState);
+        followOwnLine();
         onCompanionCallEnd(companionCall.status());
         return callId;
     }
@@ -3124,10 +3155,19 @@ final class PhoneLineCallController {
         if (companionKeys != service) return;
         companionKeys = null;
         companionCall.release();
+        followOwnLine();
+    }
+
+    void onCompanionConference(String callId, boolean isInConference) {
+        companionCall.setInConference(callId, isInConference);
+        followOwnLine();
     }
 
     void onCompanionCallUpdated(String callId, int telecomState, DisconnectCause cause) {
-        onCompanionCallEnd(companionCall.update(callId, telecomState, cause));
+        PhoneLineCompanionCall.Status status = companionCall.update(callId, telecomState, cause);
+        if (status != null) companionGuard.onTelecomState(telecomState);
+        followOwnLine();
+        onCompanionCallEnd(status);
     }
 
     private void onCompanionCallEnd(PhoneLineCompanionCall.Status status) {

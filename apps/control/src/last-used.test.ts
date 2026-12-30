@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import type { CommandEnvelope } from "@overseer/protocol";
-import { ownerLanguage, ownerSessions } from "./caller-messages.ts";
+import { ownerLanguage } from "./card-language.ts";
+import { ownerSessions } from "./owner-sessions.ts";
 import type { Ledger } from "./ledger.ts";
 import { inOneTransaction } from "./leg-reads.ts";
 import { append, epochOf, exchange, startSession } from "./main-conversation-fixture.ts";

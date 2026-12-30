@@ -197,8 +197,8 @@ export function mountCallShell(options: {
         renderLayout(true);
       } else if (wasInCall || inCall()) renderLayout();
 
-      if (phase === "active" && startedAt === undefined) {
-        startedAt = now();
+      if (phase === "active" && clock === undefined) {
+        startedAt ??= now();
         renderClock();
         options.meter.hidden = false;
         clock = setInterval(renderClock, 1000);
@@ -216,6 +216,11 @@ export function mountCallShell(options: {
         returnFocus = false;
         setCost();
       }
+    },
+
+    /** The call was already up before the app showed it. */
+    startedAgo(ms: number) {
+      startedAt = now() - ms;
     },
 
     trackCost(identity: UsageCurrentCall) {

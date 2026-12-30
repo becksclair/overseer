@@ -1,10 +1,12 @@
 import { channel } from "node:diagnostics_channel";
 import { outsideSources } from "@overseer/brain-operator";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
-import { joinSources, type Sources } from "@overseer/protocol";
+import { joinSources, type Sources, type VoiceLocale } from "@overseer/protocol";
 import { z } from "zod";
+import { spokenWithOwner } from "./card-language.ts";
 import { note } from "./diagnostic-note.ts";
 import { untilAborted } from "./live-context-briefing.ts";
+import { hoursGuidance } from "./device-tools.ts";
 import { messageWakeInstructions } from "./message-wake-instructions.ts";
 import type { Incoming } from "./message-wakes.ts";
 import { chooseObjectiveTools } from "./objective-authority.ts";
@@ -41,6 +43,8 @@ export async function considerMessages(options: {
   messages: Incoming[];
   conversation: () => { lines: unknown; checking?: unknown; sources: Sources };
   rules: () => string | undefined;
+  /** What she speaks with the owner in the conversation that a message would go to. */
+  language: VoiceLocale;
   timeZone?: string | undefined;
 }) {
   const { brain, runId, reads, messages, rules } = options;
@@ -90,10 +94,14 @@ export async function considerMessages(options: {
   const run = untilAborted(
     runUnattended({
       ...brain,
+      ownerLanguage: options.language,
       runId,
       signal,
       rules,
-      instructions: messageWakeInstructions,
+      instructions: [
+        messageWakeInstructions(hoursGuidance(tools.tools)),
+        spokenWithOwner(options.language),
+      ].join("\n\n"),
       background,
       sources: joinSources(sources),
       text: "Consider the incoming messages now and decide whether to write.",

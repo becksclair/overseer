@@ -67,6 +67,7 @@ android {
         }
     }
     sourceSets.main.java.srcDir '../shared/src/main/java'
+    sourceSets.main.res.srcDir layout.buildDirectory.dir("generated/persona/res").get().asFile
     sourceSets.arm64Debug.manifest.srcFile 'src/debug/AndroidManifest.xml'
 }
 
@@ -143,6 +144,13 @@ dependencies {
 }
 
 apply from: 'capacitor.build.gradle'
+
+// The call window and the call notification show the same portrait as the page.
+def copyPersonaPortrait = tasks.register("copyPersonaPortrait", Copy) {
+    from(rootProject.file("../../../packages/ui/src/media/kate.jpg")) { rename { "persona_portrait.jpg" } }
+    into layout.buildDirectory.dir("generated/persona/res/drawable-nodpi")
+}
+tasks.named("preBuild").configure { dependsOn(copyPersonaPortrait) }
 
 // Compile-time @SystemApi stubs (TelephonyCallback.PreciseCallStateListener / PreciseCallState).
 // Prepended to javac bootclasspath only; never packaged into APK/DEX.

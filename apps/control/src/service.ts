@@ -50,6 +50,8 @@ import {
   desktopSpeechSchema,
   ownerSpeechSchema,
   type OwnerSpeech,
+  phoneHoldSchema,
+  type PhoneHold,
   ownerMessageEventId,
   type CallConnectLatencySample,
   type CallConnectLatencySummary,
@@ -69,8 +71,7 @@ import {
   voiceTroubleOf,
 } from "@overseer/provider-openai";
 import { NotReadAsWritten } from "@overseer/provider-openai/read-aloud";
-import { ownerLanguage } from "./caller-messages.ts";
-import { cardLanguage } from "./card-language.ts";
+import { cardLanguage, chatAskedFrom, ownerLanguage } from "./card-language.ts";
 import { CallConnectLatencyStore } from "./call-latency-store.ts";
 import { asOfThread, type DeliveryThread } from "./delivery-thread.ts";
 import { goesOnStill, LANES } from "./operator-lanes.ts";
@@ -96,9 +97,11 @@ import {
 } from "./restaurant-rehearsal.ts";
 import { PhoneLineControlBridge, handlePhoneLineControlRoute } from "./phone-line-control.ts";
 import {
+  decidePhoneErrandToolName,
   phonesForCallsToolName,
   placeOutboundPhoneErrandToolName,
   type OutboundErrandToolBindingFactory,
+  type OwnerChat,
   type OwnerChatDeliveryInput,
   type OwnerChatDeliveryResult,
 } from "./outbound-errand.ts";
@@ -107,9 +110,9 @@ import { hindsightToolNames, type HindsightIntegration } from "./hindsight-captu
 import { ownerReads } from "./owner-reads.ts";
 import { followAddresses, toolsOnCall } from "./other-party-reads.ts";
 import { holdsPrivate, mayOpenUngiven, OWNERS_READING, sourcesRead } from "./private-reads.ts";
-import { openMatters } from "./open-matters.ts";
+import { openMatters, readOpenMattersToolName } from "./open-matters.ts";
 import { places } from "./objective-lookups.ts";
-import type { PlaceSearch } from "./phone-places.ts";
+import type { NamedPlaceSearch } from "./phone-places.ts";
 import { recalledSources } from "./hindsight-recall.ts";
 import { InboxRows } from "./inbox-rows.ts";
 import { fastmailReadToolName, type FastmailReadBinding } from "./fastmail-read.ts";
@@ -283,6 +286,7 @@ import { brainThreadId } from "./brain-transcript-store.ts";
 import { onlyThere } from "./only-there.ts";
 import { TOOL_SEARCH_TOOL_NAME, type DeferredToolRegistry } from "./brain-tool-search.ts";
 import { nodeReplToolNames } from "./node-repl-worker.ts";
+import { SessionTools } from "./session-tools.ts";
 import { type NodeRepls, ScriptSessions } from "./script-sessions.ts";
 import type { WorkGraphApprovalInput, WorkGraphProjector } from "./work-graph.ts";
 import { PluginManagerError, type PluginManager } from "./plugin-manager.ts";
@@ -389,6 +393,7 @@ import {
   inboxEntries,
   inboxRefSchema,
   isUnreadEntry,
+  recordingRequestSchema,
   phoneInboxWsRequestSchema,
   type PhoneInboxItem,
   type PhoneInboxSnapshot,
@@ -658,7 +663,7 @@ export type OpenAiCallRequest = {
   phoneLineDeviceId?: string;
   /** Optional outbound errand brief for SkyPhone outbound calls. */
   outboundBrief?: string;
-  /** Per-call audio recording opt-out; always forced `false` for production `phone_call` sessions. */
+  /** Phone calls follow the owner setting. Standard calls may opt out. */
   recordCalls?: boolean;
   /** The authenticated control owner and generation at signaling. */
   toolContext?: Omit<DaemonToolScope, "taskId" | "dispatchId">;
@@ -806,6 +811,7 @@ export type ControlServiceOptions = {
   /** Whether a voice call is up on this session for a camera owned by `owner` to join. */
   canStartCamera?: (sessionId: string, owner: "desktop" | "android") => boolean;
   onOwnerSpeech?: (report: OwnerSpeech) => void;
+  onPhoneHold?: (report: PhoneHold) => void;
   onDesktopEdge?: (owner: DesktopOwner, phase: "start" | "end") => void;
   port?: number;
   hostname?: string;
@@ -894,6 +900,8 @@ export type ControlServiceOptions = {
   onPhoneCallToolEvent?: (event: PhoneCallToolEvent) => void;
   /** Whether a standard Overseer voice call is active for this session. */
   isVoiceCallActive?: (sessionId: string) => boolean;
+  /** Tells from now on whether the voice call that is up in this session has ended. */
+  whetherCallOver?: (sessionId: string) => () => boolean;
   /** Schedules a graceful end for an active standard Overseer voice call. */
   requestVoiceCallEnd?: (
     input: VoiceCallEndRequest,
@@ -945,8 +953,8 @@ export type ControlServiceOptions = {
    * that the public web gave for the requests after it.
    */
   ownerWeb?: (voiceSessionId: string | undefined, addresses: WebAddresses) => OperatorToolBinding;
-  /** Finds places and businesses on a call with somebody else, near a point that she names. */
-  placeSearch?: PlaceSearch;
+  /** Finds places and businesses on a call with somebody else. */
+  placeSearch?: NamedPlaceSearch;
   /** The public web on a call with somebody else. It keeps the addresses that it gave. */
   publicWebVerify?:
     | OperatorToolBinding
@@ -965,11 +973,15 @@ export type ControlServiceOptions = {
   personalLookup?: (sessionId: string) => PersonalLookupSubagentBinding | undefined;
   /** Outbound errand escalation handler for `escalate_to_owner` (Wave 2 evals & Wave 4). */
   onOwnerEscalation?: OwnerPhoneEscalationHandler;
+  /** All that both sides have said so far on the call that is up in this session. */
+  saidOnPhoneCall?: (sessionId: string) => string;
   issuePhoneUnlock?: (deviceId: string, isCurrent: () => boolean) => PhoneUnlockOffer | undefined;
   answerPhoneDecision?: (
     reply: PhoneDecisionReplyRequest,
     isCurrent?: () => boolean,
   ) => Promise<PhoneDecisionReplyResponse>;
+  phoneRecordings?: import("./phone-recordings.ts").PhoneRecordings;
+  recordingUnavailable?: boolean;
   /** Original audio of a current WhatsApp inbox item. Rejects with a reason the owner can read. */
   readWhatsAppAudio?: (itemId: string) => Promise<Buffer>;
   /** Safe inbound callback corroboration tool (`match_pending_callback`), bound only when open callbacks exist. */
@@ -1884,6 +1896,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
   const ownsLedger = options.ledger === undefined;
   const ledger = options.ledger ?? new Ledger(options.ledgerPath ?? ":memory:");
   const scripts = new ScriptSessions(options.nodeRepl);
+  const sessionTools = new SessionTools();
   const previewVoice =
     options.generateVoicePreview && createVoicePreviewer(options.generateVoicePreview);
   const readings = options.generateReadAloud && createReadings(options.generateReadAloud);
@@ -3687,10 +3700,19 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const url = new URL(request.url);
       if (url.pathname === "/health" && request.method === "GET") {
         const operator = options.operatorAvailability?.();
-        return json({
+        const health = {
           ok: true,
           ...(operator ? { operator: operatorAvailabilitySchema.parse(operator) } : {}),
-        });
+        };
+        if (url.searchParams.get("authenticated") !== "1") return json(health);
+        if (!principal(await authenticate(request)))
+          return errorResponse("unauthorized", "Unauthorized", 401);
+        // Desktop previously verified both the token and a successful settings read.
+        ledger.defaultSettings();
+        return Response.json(
+          { ok: true, authenticated: true },
+          { headers: { "cache-control": "no-store" } },
+        );
       }
       if (url.pathname === "/v1/android/enroll" && request.method === "POST") {
         if (!options.exchangeAndroidEnrollment)
@@ -3802,7 +3824,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         });
       const conversationRoute = matchConversationRoute(url.pathname);
       if (conversationRoute)
-        return handleConversationRoute({
+        return await handleConversationRoute({
           request,
           match: conversationRoute,
           reader: readerOf(authenticated),
@@ -3826,6 +3848,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
             sessionId,
             assetId,
             request.headers.get("range"),
+            request.headers.get("x-overseer-image-cache") === "memory"
+              ? { ifNoneMatch: request.headers.get("if-none-match") }
+              : undefined,
           );
           // That can change while the file is looked for.
           assertMayOpen();
@@ -5878,6 +5903,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
             error instanceof RequestBodyTooLarge ? 413 : 400,
           );
         }
+        if (url.pathname === "/v1/phone-inbox/recording") {
+          const parsed = recordingRequestSchema.safeParse(body);
+          if (!parsed.success) return errorResponse("invalid_request", "Invalid recording request");
+          return privateJson(
+            (await options.phoneRecordings?.request(parsed.data)) ?? { status: "absent" },
+          );
+        }
         if (url.pathname === "/v1/phone-inbox/device-health") {
           const parsed = deviceHealthReportSchema.safeParse(body);
           if (!parsed.success) return errorResponse("invalid_request", "Invalid device report");
@@ -5934,7 +5966,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
           const hasOwnerPassphrase = await phoneLinePassphrase.hasPassphrase();
           const record = ledger.phoneLineSettings();
           return phoneLineSettingsSchema.parse({
+            ...(options.recordingUnavailable && { recordingUnavailable: true }),
             ...record,
+            askOwnerPassphrase: record.askOwnerPassphrase || undefined,
             routing:
               url.searchParams.has("pairing") || request.method === "POST"
                 ? pairingRouting(ledger, record, environmentId, caller, resolved)
@@ -6777,8 +6811,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 ? authenticated.deviceId
                 : (phoneLineControl.fullLineDeviceId() ?? "admin")
               : undefined;
-          const allowPhoneCallRecording =
-            process.env.OVERSEER_VOICE_SELFTEST_ALLOW_PHONE_RECORDING === "1";
           const forkPointerId = body.forkPointerId;
           if (
             forkPointerId !== undefined &&
@@ -6790,16 +6822,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
               body.analysisSwap !== undefined)
           )
             throw new Error("Invalid owner topic fork request");
-          const recordCalls =
-            sessionChannel === "phone_call"
-              ? allowPhoneCallRecording
-                ? body.recordCalls === false
-                  ? false
-                  : undefined
-                : false
-              : body.recordCalls === false
-                ? false
-                : undefined;
+          const recordCalls = requestsPhoneCall
+            ? !options.recordingUnavailable && ledger.phoneLineSettings().recordPhoneCalls === true
+            : body.recordCalls === false
+              ? false
+              : undefined;
           return json(
             await options.createOpenAiCall({
               desktopAttemptId: desktopAttemptId(body.desktopAttemptId, authenticated),
@@ -7204,6 +7231,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 connectionEpoch: epoch,
                 // Older clients strictly validate this frame. Only acknowledge advertised capabilities.
                 ...(value.ownerSpeech === 1 && { ownerSpeech: 1 }),
+                ...(value.phoneHold === 1 && { phoneHold: 1 }),
                 ...(data.callCalendar && {
                   callCalendar: 1,
                   // Only then does the device send the owner's answers and what they declined.
@@ -7322,6 +7350,17 @@ export function createControlService(options: ControlServiceOptions = {}) {
               ownsControlSession(data)
             )
               options.onOwnerSpeech?.(report.data);
+            return;
+          }
+          if (value?.type === "client.phone-hold") {
+            const report = phoneHoldSchema.safeParse(value);
+            if (
+              report.success &&
+              report.data.sessionId === data.sessionId &&
+              report.data.connectionEpoch === data.epoch &&
+              ownsControlSession(data)
+            )
+              options.onPhoneHold?.(report.data);
             return;
           }
           if (value?.type === "client.desktop-speech") {
@@ -7805,6 +7844,18 @@ export function createControlService(options: ControlServiceOptions = {}) {
               const { action } = command;
               const { deviceId } = data.principal;
               if (access === "whatsapp") {
+                if (action === "recording") {
+                  send({
+                    ...envelope,
+                    ok: true,
+                    action,
+                    result:
+                      command.request.kind === "list"
+                        ? { status: "list", calls: [] }
+                        : { status: "absent" },
+                  });
+                  return;
+                }
                 /** The cards that alert this phone. */
                 const cards = store
                   .getInboxSnapshot()
@@ -7868,6 +7919,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 )
                   return deny();
                 const result = await options.answerPhoneDecision(reply, isCurrent);
+                if (!isCurrent()) return deny();
+                send({ ...envelope, ok: true, action, result });
+              } else if (action === "recording") {
+                const result = (await options.phoneRecordings
+                  ?.request(command.request)
+                  .catch(() => ({ status: "failed" as const }))) ?? { status: "absent" as const };
                 if (!isCurrent()) return deny();
                 send({ ...envelope, ok: true, action, result });
               } else if (action === "audio") {
@@ -8346,6 +8403,52 @@ export function createControlService(options: ControlServiceOptions = {}) {
     return count;
   };
 
+  type OwnerChatTarget = { sessionId: string; connectionEpoch: number; liveClients: number };
+
+  /**
+   * The chat that gets a message to the owner now: the one that asked if an app is connected to it,
+   * else any other that has one, so that it reaches them at once. The one that asked keeps it if
+   * they are nowhere. `inboxOnly` says that only the full-line phone's chat could have taken it.
+   */
+  const ownerChatTarget = ({
+    sessionId: asked,
+    offFullLine,
+  }: OwnerChat): {
+    target?: OwnerChatTarget;
+    inboxOnly?: true;
+  } => {
+    let inboxOnly: true | undefined;
+    const read = (sessionId: string): OwnerChatTarget | undefined => {
+      if (!isEligibleOwnerChatSession(sessionId)) return undefined;
+      if (offFullLine && onFullLinePhone(sessionId)) {
+        inboxOnly = true;
+        return undefined;
+      }
+      const connectionEpoch = ledger.currentSessionConnection(sessionId)?.connectionEpoch;
+      return connectionEpoch === undefined
+        ? undefined
+        : {
+            sessionId,
+            connectionEpoch,
+            liveClients: countLiveOwnerChatClients(sessionId, connectionEpoch),
+          };
+    };
+    const own = asked ? read(asked) : undefined;
+    if (own?.liveClients) return { target: own };
+    for (const { sessionId, sessionChannel } of clients.values()) {
+      const other = sessionId && sessionChannel !== "phone_call" ? read(sessionId) : undefined;
+      if (other?.liveClients) return { target: other };
+    }
+    return own ? { target: own } : { ...(inboxOnly && { inboxOnly }) };
+  };
+
+  /**
+   * The language of the chat that would get this message now, for whoever writes it. A switch to
+   * another chat while it is being written comes too late for its words.
+   */
+  const ownerChatLanguage = (input: OwnerChat) =>
+    cardLanguage(ledger, ownerChatTarget(input).target?.sessionId ?? input.sessionId);
+
   return {
     server,
     ledger,
@@ -8583,7 +8686,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
             ? bindOwnerEscalationTool({
                 sessionId,
                 isAuthorized: isCurrent,
+                ownerLanguage: ownerChatLanguage({
+                  sessionId: chatAskedFrom(ledger, sessionId),
+                  offFullLine: true,
+                }),
                 onEscalate: options.onOwnerEscalation,
+                saidOnCall: () => options.saidOnPhoneCall?.(sessionId) ?? "",
                 asyncScrubber: options.phoneDataScrubber,
               })
             : undefined;
@@ -8684,9 +8792,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const result = await combined.invoke(name, args, call);
             // What became of an event that was sent stays true when the call ends.
             if (saves && !isDeniedToolResult(result)) return result;
-            if (call.signal?.aborted || !(isOwn || sameOwner())) return over;
-            // `end_phone_call` closes the live provider call synchronously, so `isCallActive()`
-            // inside `isCurrent()` is legitimately false after a successful hangup.
+            // So does that the line was closed. The phone can let go of it before it confirms that, and
+            // then nothing holds the session any more.
             if (
               name === "end_phone_call" &&
               result &&
@@ -8696,6 +8803,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             ) {
               return result;
             }
+            if (call.signal?.aborted || !(isOwn || sameOwner())) return over;
             return lives() ? result : denied;
           },
         };
@@ -8711,7 +8819,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             ? options.phoneCallbackMatchTool(sessionId, isCurrent)
             : undefined;
         if (!configuredCallbackMatch) {
-          return policyWrapped;
+          return sessionTools.wrap(policyWrapped);
         }
         const guardedCallbackMatch: OperatorToolBinding = {
           get tools() {
@@ -8733,7 +8841,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return !isCurrent() ? denied : result;
           },
         };
-        return combineOperatorToolBindings([policyWrapped, guardedCallbackMatch]);
+        return sessionTools.wrap(
+          combineOperatorToolBindings([policyWrapped, guardedCallbackMatch]),
+        );
       }
       const initialTrustTier: TrustTier = initialPhoneContext?.trustTier ?? "owner";
       const ownerTrusted = () => !readPhoneContext || !isSandboxedPhoneContext(readPhoneContext());
@@ -9293,7 +9403,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
           name === "end_phone_call" ||
           name === "send_dtmf" ||
           name === placeOutboundPhoneErrandToolName ||
+          name === decidePhoneErrandToolName ||
           name === phonesForCallsToolName ||
+          name === readOpenMattersToolName ||
           name === endVoiceCallToolName,
       )
         ? undefined
@@ -9344,12 +9456,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
         (trigger === "user" || allowVoicePlugins) &&
         options.isVoiceCallActive?.(sessionId) === true &&
         options.requestVoiceCallEnd !== undefined;
+      const isCallOver = voiceCallAllowed ? options.whetherCallOver?.(sessionId) : undefined;
       const voiceCallBinding = voiceCallAllowed
         ? bindVoiceCallTools({
             sessionId,
             isVoiceCallActive: () => options.isVoiceCallActive?.(sessionId) === true,
+            isCallOver,
             requestEnd: options.requestVoiceCallEnd!,
-            waitForResult: allowVoicePlugins,
+            isFromCall: allowVoicePlugins,
             onEvent: options.onVoiceCallToolEvent,
           })
         : undefined;
@@ -9656,6 +9770,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
       };
       /** What an errand was asked for with, which its card does not show as it was. */
       const errandArgs = new AsyncLocalStorage<unknown>();
+      const openMattersBinding =
+        !lookup && !ephemeralReplay && ownerRequest && isPrivate
+          ? openMatters(ledger, { sessionId, lane: ledger.laneOf(dispatchId) }, { readOnly: true })
+          : undefined;
       const outboundErrandBinding =
         !lookup &&
         !ephemeralReplay &&
@@ -9748,13 +9866,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const callReminders = isSpoken ? daemonTools.bindReminderRead() : undefined;
       const maySearch = () => ownerRun() || jobContinues();
       const hasFullTools = () => ownerRun() || lineJobAfterHangUp();
-      /** Only what acts on the call itself ends with it. The job keeps everything else. */
+      /**
+       * Only what acts on the call itself ends with it. The job keeps everything else, and learns
+       * that the call is over if it still wants to end it.
+       */
       const outlivesCall = (name: string) =>
         jobContinues() &&
         name !== sceneHostTool.name &&
-        ![phoneCallBinding, voiceCallBinding].some((group) =>
-          group?.tools.some((tool) => tool.name === name),
-        );
+        !phoneCallBinding?.tools.some((tool) => tool.name === name) &&
+        (!voiceCallBinding?.tools.some((tool) => tool.name === name) || isCallOver?.() === true);
       /** How each tool call under way ends, for the card it may show first. */
       const outcomes = new WeakMap<object, Promise<OwnCallOutcome>>();
       const registry: OperatorToolBinding = {
@@ -9803,6 +9923,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...(connectorEventBinding?.tools ?? []),
           ...(onlyThere("It acts on the phone call that is up.", phoneCallBinding)?.tools ?? []),
           ...(outboundErrandBinding?.tools ?? []),
+          ...(openMattersBinding?.tools ?? []),
           ...(onlyThere("It acts on the call in the app that is up.", voiceCallBinding)?.tools ??
             []),
           ...(nodeReplBinding?.tools ?? []),
@@ -10109,8 +10230,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
             );
             return call.signal?.aborted || !stillBound() ? denied : result;
           }
+          if (openMattersBinding?.tools.some((tool) => tool.name === name)) {
+            if (!stillBound()) return denied;
+            const result = await openMattersBinding.invoke(name, args, call);
+            if (call.signal?.aborted || !stillBound()) return denied;
+            if (isUntrustedToolResult(result)) turnTainted = true;
+            return result;
+          }
           if (voiceCallBinding?.tools.some((tool) => tool.name === name)) {
-            if (!isCurrent()) return denied;
+            if (!isCurrent() && !outlivesCall(name)) return denied;
             const result = await voiceCallBinding.invoke(name, args, call);
             if (call.signal?.aborted || !sameOwner()) return denied;
             if (
@@ -10212,11 +10340,35 @@ export function createControlService(options: ControlServiceOptions = {}) {
         if (heldByAsker(expected) || bindOptions.afterCall?.ownerHolds()) return "held";
         return sameOwner() ? "suspended" : "over";
       });
+      /** Notes what a tool gives before the next one can begin, also between two calls of a script. */
+      const noted =
+        (use: OperatorToolBinding["invoke"]): OperatorToolBinding["invoke"] =>
+        async (name, args, call) => {
+          const { untrustedSources = [] } = call;
+          for (const source of untrustedSources) readFrom.add(source);
+          hasReadBefore ??= untrustedSources.some((source) => !COMES_WITH_REQUEST.has(source));
+          if (hasReadPrivate()) webAddresses.wrote(args);
+          const result = await use(name, args, call);
+          if (isUntrustedToolResult(result)) {
+            noteRead(name);
+            readSources = joinSources([readSources, sourcesRead(result)]);
+          }
+          return result;
+        };
+      // Even when phoneTrust starts as owner, wrap with dynamic enforcement so a downgrade
+      // to external_phone / owner_locked immediately denies all owner tools.
+      const onThisLine = (tools: OperatorToolBinding) =>
+        readPhoneContext ? externalPhoneToolPolicy.wrapBinding(tools, readPhoneContext) : tools;
       // A selected lookup is personal, so nothing from its turn is evidence for a procedure.
-      const finalBinding =
+      const ownBinding =
         procedures && !lookup
           ? bindBrainEvidence(ledger.database, expected, registry, ownerBrainCurrent)
           : registry;
+      const inScript = onThisLine({ tools: ownBinding.tools, invoke: noted(ownBinding.invoke) });
+      const finalBinding = sessionTools.wrap(ownBinding, (name, args, call, kept) => {
+        readSources = joinSources([readSources, kept]);
+        return inScript.invoke(name, args, call);
+      });
       const wrappedBinding =
         options.deferredTools && !ephemeralReplay && !lookup && !bindOptions?.skipDeferredWrap
           ? options.deferredTools.wrap(finalBinding, {
@@ -10283,24 +10435,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
         ...(wrappedBinding.getSkillOverride
           ? { getSkillOverride: () => wrappedBinding.getSkillOverride?.() }
           : {}),
-        async invoke(name, args, call) {
-          const { untrustedSources = [] } = call;
-          for (const source of untrustedSources) readFrom.add(source);
-          hasReadBefore ??= untrustedSources.some((source) => !COMES_WITH_REQUEST.has(source));
-          if (hasReadPrivate()) webAddresses.wrote(args);
-          const result = await wrappedBinding.invoke(name, args, call);
-          if (isUntrustedToolResult(result)) {
-            noteRead(name);
-            readSources = joinSources([readSources, sourcesRead(result)]);
-          }
-          return result;
-        },
+        invoke: noted((name, args, call) => wrappedBinding.invoke(name, args, call)),
       };
-      // Even when phoneTrust starts as owner, wrap with dynamic enforcement so a downgrade
-      // to external_phone / owner_locked immediately denies all owner tools.
-      return readPhoneContext
-        ? externalPhoneToolPolicy.wrapBinding(taintTrackingBinding, readPhoneContext)
-        : taintTrackingBinding;
+      return onThisLine(taintTrackingBinding);
     },
     hasDesktopSnapshotCapability(sessionId: string): boolean {
       const current = ledger.currentSessionConnection(sessionId);
@@ -10675,66 +10812,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
      * when the event is persisted AND at least one live owner WebSocket is attached.
      */
     async deliverOwnerChatMessage(input: OwnerChatDeliveryInput): Promise<OwnerChatDeliveryResult> {
-      let inboxOnly: true | undefined;
-      const mayReceive = (sessionId: string): boolean => {
-        if (!isEligibleOwnerChatSession(sessionId)) return false;
-        if (!input.offFullLine || !onFullLinePhone(sessionId)) return true;
-        inboxOnly = true;
-        return false;
-      };
-      const findTargetSession = ():
-        | { sessionId: string; connectionEpoch: number; liveClients: number }
-        | undefined => {
-        let offlineOriginating:
-          | { sessionId: string; connectionEpoch: number; liveClients: number }
-          | undefined;
-
-        if (input.sessionId && mayReceive(input.sessionId)) {
-          const current = ledger.currentSessionConnection(input.sessionId);
-          if (current) {
-            const live = countLiveOwnerChatClients(input.sessionId, current.connectionEpoch);
-            if (live > 0) {
-              return {
-                sessionId: input.sessionId,
-                connectionEpoch: current.connectionEpoch,
-                liveClients: live,
-              };
-            }
-            offlineOriginating = {
-              sessionId: input.sessionId,
-              connectionEpoch: current.connectionEpoch,
-              liveClients: 0,
-            };
-          }
-        }
-
-        // Prefer another live connected owner session over an offline originating session so
-        // real-time escalations and summaries reach Bex immediately wherever she is connected.
-        for (const [socket, data] of clients) {
-          if (
-            (socket as any).readyState !== 1 ||
-            !data.sessionId ||
-            data.sessionChannel === "phone_call" ||
-            !mayReceive(data.sessionId)
-          ) {
-            continue;
-          }
-          const current = ledger.currentSessionConnection(data.sessionId);
-          if (current && current.connectionEpoch === data.epoch) {
-            const live = countLiveOwnerChatClients(data.sessionId, current.connectionEpoch);
-            if (live > 0) {
-              return {
-                sessionId: data.sessionId,
-                connectionEpoch: current.connectionEpoch,
-                liveClients: live,
-              };
-            }
-          }
-        }
-
-        return offlineOriginating;
-      };
-
       const deterministicEventId = input.turnId?.trim()
         ? ownerMessageEventId(input.turnId)
         : undefined;
@@ -10755,7 +10832,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         }
       }
 
-      const target = findTargetSession();
+      const { target, inboxOnly } = ownerChatTarget(input);
       let persisted = false;
       const liveClients = target?.liveClients ?? 0;
       if (target) {
@@ -10805,11 +10882,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
         delivered: persisted && liveClients > 0,
         persisted,
         ...(target ? { sessionId: target.sessionId } : {}),
-        ...(!target && inboxOnly ? { inboxOnly } : {}),
+        ...(inboxOnly && { inboxOnly }),
         liveClients,
         pushSent: false,
       };
     },
+    ownerChatLanguage,
     /** Tell the connected owner when the daemon or provider ends a call. */
     broadcastVoiceCallEnded(
       sessionId: string,
@@ -11016,6 +11094,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       bookmarks.clearAll();
       server.stop(true);
       await attachments.close();
+      await sessionTools.close();
       // What the voice cost still goes into the ledger.
       await lastReadings;
       if (ownsLedger) ledger.close();

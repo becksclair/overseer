@@ -135,6 +135,7 @@ export {
   desktopSpeechSchema,
 } from "./desktop-speech.ts";
 export { OWNER_SPEECH_INTERVAL_MS, ownerSpeechSchema, type OwnerSpeech } from "./owner-speech.ts";
+export { phoneHoldSchema, type PhoneHold } from "./phone-hold.ts";
 
 export {
   actionApprovalControlMessageSchema,
@@ -742,6 +743,11 @@ export {
   cardItemKey,
   ownerMessageEventId,
   phoneInboxSnapshotSchema,
+  recordingRequestSchema,
+  recordingResultSchema,
+  type RecordingApi,
+  type RecordingRequest,
+  type RecordingResult,
   phoneInboxWsRequestSchema,
   phoneInboxWsResponseSchema,
   deviceHealthReportSchema,
@@ -2476,6 +2482,8 @@ const eventPayloadSchemas = {
   TaskCompleted: z.object({
     summary: z.string().optional(),
     forVoice: z.string().min(1).optional(),
+    /** The work answered that it has nothing to tell the owner, so they get no word of its end. */
+    isSilent: z.literal(true).optional(),
   }),
   TaskFailed: z.object({
     code: z.string().min(1),
@@ -3171,6 +3179,7 @@ export const owningClientSessionSchema = z
     callCalendar: z.literal(1).optional(),
     callCalendarAnswers: z.literal(1).optional(),
     ownerSpeech: z.literal(1).optional(),
+    phoneHold: z.literal(1).optional(),
   })
   .strict();
 

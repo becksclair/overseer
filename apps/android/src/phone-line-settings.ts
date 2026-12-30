@@ -38,6 +38,7 @@ export type AndroidPhoneLineDraft = {
   kateSurname: string;
   ownerPhoneNumbers: string[];
   ownerNumberTestBypass: boolean;
+  askOwnerPassphrase?: boolean;
   paCalendarName: string;
   paCalendarId: string | null;
   answerRingDelay: number;
@@ -45,6 +46,7 @@ export type AndroidPhoneLineDraft = {
   fullLineDeviceId?: string | null;
   outboundCompanionDeviceId?: string | null;
   defaultOutboundDeviceRole?: PhoneLineOutboundDeviceRole;
+  recordPhoneCalls?: boolean;
   allowBluetoothListenIn?: boolean;
   passphraseInput: string;
 };
@@ -106,6 +108,7 @@ export function buildAndroidPhoneLineUpdate(
     kateSurname: draft.kateSurname,
     ownerPhoneNumbers: draft.ownerPhoneNumbers,
     ownerNumberTestBypass: draft.ownerNumberTestBypass,
+    askOwnerPassphrase: draft.askOwnerPassphrase,
     paCalendarName: draft.paCalendarName,
     paCalendarId: draft.paCalendarId,
     answerRingDelay: draft.answerRingDelay,
@@ -117,6 +120,7 @@ export function buildAndroidPhoneLineUpdate(
     ...(draft.defaultOutboundDeviceRole !== undefined
       ? { defaultOutboundDeviceRole: draft.defaultOutboundDeviceRole }
       : {}),
+    ...(draft.recordPhoneCalls !== undefined && { recordPhoneCalls: draft.recordPhoneCalls }),
     ...(draft.allowBluetoothListenIn !== undefined
       ? { allowBluetoothListenIn: draft.allowBluetoothListenIn }
       : {}),
@@ -403,6 +407,22 @@ export async function renderAndroidPhoneLineSettings(options: {
     passphraseRow.append(passphraseInput, clearButton);
     passphraseGroup.append(passphraseLabel, passphraseRow);
 
+    const askPassphraseInput = document.createElement("input");
+    askPassphraseInput.id = "android-phone-ask-passphrase";
+    askPassphraseInput.checked = !!current.askOwnerPassphrase;
+    const askPassphrase = document.createElement("div");
+    askPassphrase.className = "phone-line-toggle-group";
+    const askPassphraseHint = document.createElement("small");
+    askPassphraseHint.id = "android-phone-ask-passphrase-hint";
+    askPassphraseHint.className = "settings-note";
+    askPassphraseHint.textContent =
+      "Off: a call from your own number is yours from the first word. On: from the next call, it stays locked until you say your passphrase, or counts as anyone's if none is saved.";
+    askPassphraseInput.setAttribute("aria-describedby", askPassphraseHint.id);
+    askPassphrase.append(
+      toggleRow("Ask for the passphrase when I call from my own number", askPassphraseInput),
+      askPassphraseHint,
+    );
+
     const bypassInput = document.createElement("input");
     bypassInput.checked = current.ownerNumberTestBypass;
 
@@ -432,6 +452,21 @@ export async function renderAndroidPhoneLineSettings(options: {
         ),
       );
     }
+
+    const record = document.createElement("input");
+    record.id = "android-phone-record";
+    record.checked = !current.recordingUnavailable && !!current.recordPhoneCalls;
+    record.disabled = !!current.recordingUnavailable;
+    const recording = document.createElement("div");
+    recording.className = "phone-line-toggle-group";
+    const note = document.createElement("small");
+    note.id = "android-phone-record-note";
+    note.className = "settings-note";
+    note.textContent = current.recordingUnavailable
+      ? "Recording is unavailable with Zero Data Retention."
+      : "Starting with your next call, save both voices until you delete the recording.";
+    record.setAttribute("aria-describedby", note.id);
+    recording.append(toggleRow("Record phone calls", record), note);
 
     const bluetoothListenInInput = document.createElement("input");
     bluetoothListenInInput.id = "android-phone-allow-bluetooth-listen-in";
@@ -471,6 +506,7 @@ export async function renderAndroidPhoneLineSettings(options: {
         kateSurname: kateSurname.value,
         ownerPhoneNumbers: [...ownerNumbers],
         ownerNumberTestBypass: bypassInput.checked,
+        askOwnerPassphrase: askPassphraseInput.checked,
         paCalendarName: paCalendarName.value,
         paCalendarId: current.paCalendarId,
         answerRingDelay: Number.isNaN(parsedDelay) ? -1 : parsedDelay,
@@ -478,6 +514,7 @@ export async function renderAndroidPhoneLineSettings(options: {
         fullLineDeviceId: current.fullLineDeviceId,
         outboundCompanionDeviceId: current.outboundCompanionDeviceId,
         defaultOutboundDeviceRole: current.defaultOutboundDeviceRole,
+        ...(!current.recordingUnavailable && { recordPhoneCalls: record.checked }),
         allowBluetoothListenIn: bluetoothListenInInput.checked,
         passphraseInput: passphraseInput.value,
       };
@@ -495,10 +532,12 @@ export async function renderAndroidPhoneLineSettings(options: {
         addButton,
         passphraseInput,
         clearButton,
+        askPassphraseInput,
         bypassInput,
         paCalendarName,
         ringDelay,
         audioBackendSelect,
+        ...(!current.recordingUnavailable ? [record] : []),
         bluetoothListenInInput,
         saveButton,
       ]) {
@@ -516,10 +555,13 @@ export async function renderAndroidPhoneLineSettings(options: {
         payload = buildAndroidPhoneLineUpdate(current.revision, readDraft(), { clearPassphrase });
         // A phone choice can skip revisions. Preserve edits made elsewhere to untouched fields.
         if (initial !== current) {
+          // The service leaves this switch out while it is off.
+          const opened = { ...initial, askOwnerPassphrase: !!initial.askOwnerPassphrase };
+          const latest = { ...current, askOwnerPassphrase: !!current.askOwnerPassphrase };
           for (const key of Object.keys(payload) as (keyof PhoneLineSettingsUpdate)[]) {
             if (key === "expectedRevision" || key === "ownerPassphrase") continue;
-            const before = JSON.stringify(initial[key]);
-            const saved = JSON.stringify(current[key]);
+            const before = JSON.stringify(opened[key]);
+            const saved = JSON.stringify(latest[key]);
             const draft = JSON.stringify(payload[key]);
             if (before === saved || draft === saved) continue;
             if (draft !== before) {
@@ -529,7 +571,7 @@ export async function renderAndroidPhoneLineSettings(options: {
               );
               return;
             }
-            Object.assign(payload, { [key]: current[key] });
+            Object.assign(payload, { [key]: latest[key] });
           }
         }
       } catch (error) {
@@ -600,6 +642,7 @@ export async function renderAndroidPhoneLineSettings(options: {
         "android-phone-audio-title",
         "Call audio",
         labelledControl("Sound of calls", audioBackendSelect),
+        recording,
         bluetoothListenIn,
       ),
       settingsCard(
@@ -616,6 +659,7 @@ export async function renderAndroidPhoneLineSettings(options: {
         "android-phone-security-title",
         "Owner verification & testing",
         numbersGroup,
+        askPassphrase,
         passphraseGroup,
         toggleRow("Treat owner number as external caller (test mode)", bypassInput),
       ),

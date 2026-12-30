@@ -244,6 +244,7 @@ const NOT_ALONE = [
   "list_connector_events",
   "list_plugins",
   "read_agent",
+  "read_open_matters",
   // It has find_nearby_place, and the phone's location for the center.
   "nearby_places",
   // Passwords and codes are only for the owner's own request.
