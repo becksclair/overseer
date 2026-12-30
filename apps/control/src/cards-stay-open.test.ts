@@ -319,6 +319,27 @@ describe("a yes counts only for what the card showed", () => {
     expect(first).toContain("was not what they had approved");
     expect(second).toContain("The owner has not answered yet.");
     expect(second).not.toContain("was not what they had approved");
+    // The second one is no new version of what they had approved.
+    const anew = its.work.ledger.subagents
+      .listEvents(its.agentId, 200)
+      .filter(({ detail }) => detail.id === its.card.approvalId && detail.isAskedAnew);
+    expect(anew).toHaveLength(1);
+  });
+
+  test("the job is done once the new card has sent it", async () => {
+    const its = await aside();
+    its.work.followInWorkers([script("See you at nine"), "answers"]);
+    its.desk.approve(its.card);
+    const again = await its.desk.card(its.card);
+    await until(() => its.status() === "completed");
+    its.work.followInWorkers([...repeatsApproved(), "answers"]);
+    its.desk.approve(again);
+    await until(() => its.sent().length > 0);
+    await until(() => its.status() === "completed");
+    expect(its.sent()).toEqual(["send_message See you at nine"]);
+    const { finished } = its.work.coordinator!.jobWorkers("mac", 1, "task-nora");
+    expect(finished.map(({ failed }) => failed)).toEqual([false]);
+    expect(finished[0]!.outcome).not.toBe("not_done");
   });
 
   test("and nobody is told of a new card that could not be put up", async () => {
