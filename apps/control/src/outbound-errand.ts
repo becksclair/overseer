@@ -425,6 +425,8 @@ export type ActiveOutboundErrandSession = Omit<
     callId?: PendingOutboundCallContext["callId"];
     firstSoundMs?: number | null;
     keysPressed?: number;
+    /** They ended it from the live view of the call. */
+    isEndedByOwner?: boolean;
     escalated: boolean;
     escalationCount: number;
     lastEscalation?: OwnerPhoneEscalation;
@@ -4012,6 +4014,9 @@ export class OutboundErrandOrchestrator {
         // Whichever phone it was, a later call of this errand comes from the same one.
         const role = deviceId && this.#options.phoneLineControl?.deviceRole?.(deviceId);
         if (role && role !== "disabled" && dial.kind === "errand") this.#keepPhone(errandId, role);
+        const pending = this.#pendingByErrandId.get(errandId);
+        if (pending && !pending.callId && ack.callId)
+          this.#pendingByErrandId.set(errandId, { ...pending, callId: ack.callId });
         return { status: "placed", ack, deviceId };
       }
       if (ack.code !== "line_busy") return { status: "refused", ack, deviceId };
@@ -4266,6 +4271,12 @@ export class OutboundErrandOrchestrator {
 
   #endingOrActive() {
     return [...this.#activeByPhoneSessionId.values(), ...this.#endingCalls.keys()];
+  }
+
+  /** From Overseer, so the phone will only say that a command ended it. */
+  ownerEndsCall(phoneSessionId: string): void {
+    const active = this.#activeByPhoneSessionId.get(phoneSessionId);
+    if (active) active.isEndedByOwner = true;
   }
 
   /** She pressed keys on the call, as in a phone menu. No turn of hers shows that. */
@@ -5842,8 +5853,13 @@ export class OutboundErrandOrchestrator {
         connected &&
         (input.isVoiceMissing ||
           active.soundLost === "from_the_start" ||
+          endedBy(active.callEnd) === "voice" ||
           (input.voiceLostAtMs !== undefined && !spokenTurns && !keysPressed));
       const heard = isMute ? [] : events;
+      // They may have said something of use all the same.
+      const lastHeard = isMute
+        ? events.findLast((event) => event.type === "UserTurnFinal")?.payload.text
+        : undefined;
       const why = connected ? undefined : noPickup(active.callEnd);
 
       const nowDate = this.#now();
@@ -5937,14 +5953,16 @@ export class OutboundErrandOrchestrator {
       const { voiceTrouble = input.voiceTrouble } = active;
       const ending: CallEnding | undefined = connected
         ? {
-            by: input.isEndedByHer
-              ? "assistant"
-              : active.soundLost ||
-                  voiceTrouble ||
-                  input.isVoiceMissing ||
-                  input.voiceLostAtMs !== undefined
-                ? "voice"
-                : endedBy(active.callEnd),
+            by: active.isEndedByOwner
+              ? "owner"
+              : input.isEndedByHer
+                ? "assistant"
+                : active.soundLost ||
+                    voiceTrouble ||
+                    input.isVoiceMissing ||
+                    input.voiceLostAtMs !== undefined
+                  ? "voice"
+                  : endedBy(active.callEnd),
             voiceClosedBy: input.isEndedByHer
               ? "assistant"
               : input.isVoiceMissing
@@ -5965,6 +5983,8 @@ export class OutboundErrandOrchestrator {
         connected,
         ...(ending ?? { noPickup: why, phoneSaid: active.callEnd }),
       });
+      // They may not want this call any more, so it takes their word to ring again.
+      const isEndedHere = why === "by_owner" || why === "hung_up" || ending?.by === "owner";
       const noPerson = !connected
         ? (why ?? "unknown")
         : review?.verdict === "menu" && extraction.classification === "unanswered"
@@ -5973,6 +5993,7 @@ export class OutboundErrandOrchestrator {
       const notes = [
         rawOutcome.notes,
         isMute && voiceTrouble && voiceReason(voiceTrouble, locale),
+        lastHeard && errandTexts(locale).outcome.lastHeard(truncateChars(lastHeard, 300)),
         !isMute && ending && endNote(ending.by, extraction.classification, locale),
       ]
         .filter(Boolean)
@@ -6142,6 +6163,7 @@ export class OutboundErrandOrchestrator {
       if (attemptRecord.created && persistedErrand.state !== "cancelled") {
         if (
           extraction.classification === "unanswered" &&
+          !isEndedHere &&
           !isPhoneStuck(why) &&
           why !== "bad_number" &&
           policy &&
@@ -6170,6 +6192,7 @@ export class OutboundErrandOrchestrator {
           !persistedErrand.brief?.checkStatusFirst &&
           (extraction.classification === "declined" ||
             (extraction.classification === "unanswered" &&
+              !isEndedHere &&
               // The other number is worth a call only if this phone can place one.
               !isPhoneStuck(why) &&
               (why === "bad_number" || persistedErrand.retryCount >= maxRetries)))

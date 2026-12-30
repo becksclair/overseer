@@ -12351,6 +12351,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             activePhoneCalls.delete(sessionId);
             return { ok: false, ended: false, reason: "No active phone call to hang up." };
           }
+          outboundErrands?.ownerEndsCall(sessionId);
           let toolOutcome: unknown;
           try {
             if (options.phoneCallControl) {

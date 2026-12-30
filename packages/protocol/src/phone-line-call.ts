@@ -81,6 +81,11 @@ export const phoneLineCallEndSchema = z.object({
   disconnectCause: z.number().int().optional(),
   /** `android.telephony.PreciseDisconnectCause`, mostly the cause that the network gave. */
   networkCause: z.number().int().optional(),
+  /**
+   * Who hung up on this side. `owner` is a hand on the phone, `service` a command, and `app` the
+   * phone itself, because the assistant had no sound on the call. Absent if it ended elsewhere.
+   */
+  hungUpBy: z.enum(["owner", "service", "app"]).optional(),
 });
 export type PhoneLineCallEnd = z.infer<typeof phoneLineCallEndSchema>;
 
