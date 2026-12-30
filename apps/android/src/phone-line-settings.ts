@@ -5,156 +5,21 @@ import {
   phoneLinePassphraseInputSchema,
   phoneLineSettingsUpdateSchema,
   type PhoneLineAudioBackend,
-  type PhoneLineDeviceRole,
   type PhoneLineOutboundDeviceRole,
   type PhoneLineSettings,
   type PhoneLineSettingsUpdate,
 } from "@overseer/protocol";
 import { phoneLineDraftProblem, readPhoneLineSettings } from "@overseer/ui/phone-line-problem";
-import type {
-  CompanionModeStatus,
-  NativeAudioStatus,
-  PhoneLineController,
-} from "./phone-line-controller.ts";
-
-export async function finishPhoneSetup(
-  settings: PhoneLineSettings,
-  here: string,
-  storage: Pick<Storage, "getItem" | "removeItem">,
-  controller: Pick<PhoneLineController, "configureCompanionMode" | "getNativeAudioStatus">,
-) {
-  if (storage.getItem("phone-setup") !== here || settings.routing?.choices.length) return;
-  storage.removeItem("phone-setup");
-  if ((settings.fullLineDeviceId ?? settings.routing?.environmentFullLineDeviceId) === here)
-    return "This phone is selected for the full line.";
-  if (settings.outboundCompanionDeviceId !== here) return;
-  const mode = await controller.configureCompanionMode(true).catch(() => null);
-  if (!mode?.companionModeEnabled)
-    return "Phone selected. Turn on companion mode in Phone line settings.";
-  const audio = await controller.getNativeAudioStatus().catch(() => null);
-  if (audio && !audio.available) {
-    if (audio.reason === "shizuku_permission_required")
-      return "Phone selected. Grant Shizuku permission for call audio.";
-    if (audio.reason === "unsupported_device")
-      return "Phone selected. This device lacks native call audio.";
-    return "Phone selected. Call audio needs Shizuku or privileged access.";
-  }
-  return "This phone is selected for outgoing calls.";
-}
+import { phonesForCallsControls, type PhonesForCallsOptions } from "./phones-for-calls.ts";
 
 export const PHONE_LINE_AUDIO_BACKEND_OPTIONS: ReadonlyArray<{
   value: PhoneLineAudioBackend;
   label: string;
 }> = [
-  { value: "auto", label: "Auto (Native if available, else Vocalis)" },
-  { value: "native", label: "Native On-Device (Shizuku / Root)" },
-  { value: "vocalis", label: "SkyPhone via Vocalis" },
+  { value: "auto", label: "Automatic" },
+  { value: "native", label: "On this phone" },
+  { value: "vocalis", label: "Headset (SkyPhone via Vocalis)" },
 ];
-
-export type AndroidNativeAudioPresentation = {
-  title: string;
-  detail: string;
-  tone: "ready" | "action" | "fallback";
-  showGrantShizuku: boolean;
-};
-
-export function describeAndroidNativeAudioStatus(
-  status: NativeAudioStatus | null,
-): AndroidNativeAudioPresentation {
-  if (status?.available && status.mode === "priv_app") {
-    return {
-      title: "Native Audio Ready (Root / priv-app)",
-      detail:
-        "On-device cellular duplex audio is ready directly via priv-app permissions — no USB or Bluetooth bridge required.",
-      tone: "ready",
-      showGrantShizuku: false,
-    };
-  }
-  if (status?.available && status.mode === "shizuku") {
-    return {
-      title: "Native Audio Ready (Shizuku)",
-      detail:
-        "On-device cellular duplex audio is ready via Shizuku — no USB or Bluetooth bridge required.",
-      tone: "ready",
-      showGrantShizuku: false,
-    };
-  }
-  if (status?.reason === "shizuku_permission_required") {
-    return {
-      title: "Shizuku Permission Required",
-      detail:
-        "Shizuku is running on this phone. Grant permission for native on-device call audio, or use SkyPhone via Vocalis (USB/Bluetooth).",
-      tone: "action",
-      showGrantShizuku: true,
-    };
-  }
-  if (status?.reason === "unsupported_device") {
-    return {
-      title: "Native audio unavailable — recommend SkyPhone via Vocalis",
-      detail:
-        "This device does not expose cellular telephony audio routing for native duplex. Use SkyPhone via Vocalis (USB-C / Bluetooth bridge) for call audio.",
-      tone: "fallback",
-      showGrantShizuku: false,
-    };
-  }
-  return {
-    title: "Native audio unavailable — recommend SkyPhone via Vocalis",
-    detail:
-      "Start Shizuku (or install Overseer as a rooted priv-app) for native on-device call audio, or connect SkyPhone via Vocalis (USB-C / Bluetooth bridge).",
-    tone: "fallback",
-    showGrantShizuku: false,
-  };
-}
-
-export type AndroidDeviceModePresentation = {
-  title: string;
-  detail: string;
-  role: PhoneLineDeviceRole;
-  companionEnabled: boolean;
-};
-
-export function describeAndroidPhoneLineDeviceMode(input: {
-  companionStatus: CompanionModeStatus | null;
-  currentDeviceId?: string;
-  settings: Pick<PhoneLineSettings, "fullLineDeviceId" | "outboundCompanionDeviceId">;
-}): AndroidDeviceModePresentation {
-  const { companionStatus, currentDeviceId, settings } = input;
-  const configuredRole: PhoneLineDeviceRole =
-    companionStatus?.deviceRole === "full_line" ||
-    (currentDeviceId && settings.fullLineDeviceId === currentDeviceId)
-      ? "full_line"
-      : companionStatus?.deviceRole === "outbound_companion" ||
-          companionStatus?.companionModeEnabled ||
-          (currentDeviceId && settings.outboundCompanionDeviceId === currentDeviceId)
-        ? "outbound_companion"
-        : "disabled";
-  if (configuredRole === "full_line") {
-    return {
-      role: "full_line",
-      companionEnabled: false,
-      title: "Full Line (ROLE_DIALER)",
-      detail:
-        "Handles inbound and outbound assistant calls with Overseer as the default phone app.",
-    };
-  }
-  if (configuredRole === "outbound_companion") {
-    return {
-      role: "outbound_companion",
-      companionEnabled: companionStatus?.companionModeEnabled === true,
-      title: "Outbound-Only Companion (Shizuku / Root)",
-      detail: !companionStatus?.companionModeEnabled
-        ? "Assigned to this phone. Enable companion mode here to connect it without changing your dialer."
-        : "Keeps your stock Phone app untouched. Handles only Overseer-initiated outbound calls and never intercepts inbound or personal calls.",
-    };
-  }
-  return {
-    role: "disabled",
-    companionEnabled: false,
-    title: "Not assigned to Phone Line",
-    detail:
-      "Enable Outbound-Only Companion mode below (Shizuku / Root) or assign this phone in Desktop Phone Line settings.",
-  };
-}
 
 export type AndroidPhoneLinePersonaOption = {
   id: string;
@@ -303,25 +168,6 @@ function settingsCard(id: string, title: string, ...content: HTMLElement[]): HTM
   return card;
 }
 
-function statusBlock() {
-  const box = document.createElement("div");
-  box.className = "phone-audio-status";
-  box.setAttribute("role", "status");
-  const title = document.createElement("strong");
-  title.className = "phone-audio-status__title";
-  const detail = document.createElement("p");
-  detail.className = "phone-audio-status__detail";
-  box.append(title, detail);
-  return {
-    box,
-    show(state: { title: string; detail: string }, tone: AndroidNativeAudioPresentation["tone"]) {
-      box.dataset.tone = tone;
-      title.textContent = state.title;
-      detail.textContent = state.detail;
-    },
-  };
-}
-
 export async function renderAndroidPhoneLineSettings(options: {
   root: HTMLElement;
   resultOutput: HTMLElement;
@@ -330,16 +176,12 @@ export async function renderAndroidPhoneLineSettings(options: {
   enhance?(form: HTMLFormElement): void;
   get(): Promise<unknown>;
   put(body: PhoneLineSettingsUpdate): Promise<unknown>;
-  getNativeAudioStatus?: () => Promise<NativeAudioStatus | null>;
-  requestShizukuPermission?: () => Promise<NativeAudioStatus | null>;
-  getCompanionStatus?: () => Promise<CompanionModeStatus | null>;
-  configureCompanionMode?: (enabled: boolean) => Promise<CompanionModeStatus | null>;
+  /** Only on a phone that can place calls. */
+  phonesForCalls?: Omit<PhonesForCallsOptions, "report" | "isConflict">;
   configureAllowBluetoothListenIn?: (allow: boolean) => Promise<unknown>;
 }): Promise<((saved: PhoneLineSettings) => void) | undefined> {
   const { root, resultOutput, personas } = options;
   let current: PhoneLineSettings;
-  let nativeAudioStatus: NativeAudioStatus | null = null;
-  let companionStatus: CompanionModeStatus | null = null;
   try {
     current = readPhoneLineSettings(await options.get());
   } catch (error) {
@@ -350,21 +192,21 @@ export async function renderAndroidPhoneLineSettings(options: {
         : "Phone line settings unavailable.";
     return;
   }
-  if (options.getNativeAudioStatus) {
-    nativeAudioStatus = await options.getNativeAudioStatus().catch(() => null);
-  }
-  if (options.getCompanionStatus) {
-    companionStatus = await options.getCompanionStatus().catch(() => null);
-  }
 
   let ownerNumbers = [...current.ownerPhoneNumbers];
   let busy = false;
-  let refreshStatus: () => void;
 
   const setResult = (text: string, isError = false) => {
     resultOutput.textContent = text;
     resultOutput.dataset.error = isError ? "true" : "false";
   };
+  const phones =
+    options.phonesForCalls &&
+    phonesForCallsControls({
+      ...options.phonesForCalls,
+      report: setResult,
+      isConflict: isPhoneLineConflictError,
+    });
 
   const render = () => {
     const initial = current;
@@ -578,81 +420,6 @@ export async function renderAndroidPhoneLineSettings(options: {
     ringDelay.required = true;
     ringDelay.value = String(current.answerRingDelay);
 
-    const deviceStatus = statusBlock();
-    const companionInput = document.createElement("input");
-    companionInput.id = "android-phone-companion-mode";
-    const companionToggle = toggleRow("Outbound-Only Companion (Shizuku / Root)", companionInput);
-    companionToggle.hidden = !options.configureCompanionMode;
-    const showDeviceMode = () => {
-      const mode = describeAndroidPhoneLineDeviceMode({
-        companionStatus,
-        currentDeviceId: options.currentDeviceId,
-        settings: current,
-      });
-      deviceStatus.show(mode, mode.role === "disabled" ? "fallback" : "ready");
-      companionInput.checked = mode.companionEnabled;
-      companionInput.disabled =
-        busy || mode.role === "full_line" || !options.configureCompanionMode;
-    };
-    showDeviceMode();
-    companionInput.addEventListener("change", () => {
-      if (!options.configureCompanionMode || busy) return;
-      const nextEnabled = companionInput.checked;
-      companionInput.disabled = true;
-      void options
-        .configureCompanionMode(nextEnabled)
-        .then((nextStatus) => {
-          companionStatus = nextStatus;
-          setResult(
-            nextEnabled
-              ? "Outbound-Only Companion mode enabled (stock dialer untouched)."
-              : "Outbound-Only Companion mode disabled.",
-          );
-        })
-        .catch((error) => {
-          setResult(
-            error instanceof Error ? error.message : "Could not update companion mode.",
-            true,
-          );
-        })
-        .finally(() => refreshStatus());
-    });
-
-    const audioStatus = statusBlock();
-    const grantShizukuButton = document.createElement("button");
-    grantShizukuButton.type = "button";
-    grantShizukuButton.className = "phone-audio-status__action";
-    grantShizukuButton.textContent = "Grant Shizuku Permission";
-    const showAudioStatus = () => {
-      const presentation = describeAndroidNativeAudioStatus(nativeAudioStatus);
-      audioStatus.show(presentation, presentation.tone);
-      grantShizukuButton.hidden =
-        !presentation.showGrantShizuku || !options.requestShizukuPermission;
-      grantShizukuButton.disabled = busy;
-    };
-    showAudioStatus();
-    refreshStatus = () => {
-      showDeviceMode();
-      showAudioStatus();
-    };
-    grantShizukuButton.addEventListener("click", () => {
-      if (!options.requestShizukuPermission || busy) return;
-      grantShizukuButton.disabled = true;
-      void options
-        .requestShizukuPermission()
-        .then((nextStatus) => {
-          nativeAudioStatus = nextStatus;
-          setResult("");
-        })
-        .catch((error) => {
-          setResult(
-            error instanceof Error ? error.message : "Could not request Shizuku permission.",
-            true,
-          );
-        })
-        .finally(() => refreshStatus());
-    });
-
     const audioBackendSelect = document.createElement("select");
     audioBackendSelect.id = "android-phone-audio-backend";
     for (const choice of PHONE_LINE_AUDIO_BACKEND_OPTIONS) {
@@ -737,7 +504,6 @@ export async function renderAndroidPhoneLineSettings(options: {
       ]) {
         control.disabled = disabled;
       }
-      refreshStatus();
       for (const removeButton of numbersList.querySelectorAll("button")) {
         removeButton.disabled = disabled;
       }
@@ -827,13 +593,13 @@ export async function renderAndroidPhoneLineSettings(options: {
     });
 
     form.append(
-      settingsCard("android-phone-device-title", "This phone", deviceStatus.box, companionToggle),
+      ...(phones
+        ? [settingsCard("android-phone-calls-title", "Calls from your phones", ...phones.elements)]
+        : []),
       settingsCard(
         "android-phone-audio-title",
         "Call audio",
-        audioStatus.box,
-        grantShizukuButton,
-        labelledControl("Call audio backend", audioBackendSelect),
+        labelledControl("Sound of calls", audioBackendSelect),
         bluetoothListenIn,
       ),
       settingsCard(
@@ -866,9 +632,9 @@ export async function renderAndroidPhoneLineSettings(options: {
   };
 
   render();
+  await phones?.refresh();
   return (saved) => {
-    if (saved.revision <= current.revision) return;
-    current = saved;
-    refreshStatus();
+    if (saved.revision > current.revision) current = saved;
+    void phones?.refresh();
   };
 }
