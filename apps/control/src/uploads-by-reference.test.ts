@@ -14,7 +14,7 @@ import { HindsightReceipts } from "./hindsight-receipts.ts";
 import { excludeTask } from "./main-conversation-fixture.ts";
 import { PhoneFiles, phoneFileReference } from "./phone-files.ts";
 import { decodesHeic, HEIC_PHOTO, lookOf, phonePhoto, sharp } from "./photo-fixture.ts";
-import { type Call, send, startTypedWork } from "./typed-work-fixture.ts";
+import { type Call, send, startTypedWork, waitsAgain } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
 
@@ -38,6 +38,7 @@ test("an attached file goes where the owner says, unread, once they approve the 
     expect(shown).toContain(part);
   owner.approve(card);
   const requests = await turn;
+  await uploads.coordinator.whenDone("task-send");
 
   expect(uploads.received).toEqual([Buffer.from(HOSTILE).toString("base64")]);
   expect(uploads.workers).toMatchObject([{ task: "Ana" }]);
@@ -78,6 +79,7 @@ test.skipIf(!sharp)(
     expect(JSON.stringify(card)).toContain("PXL_7.jpg");
     owner.approve(card);
     await turn;
+    await uploads.coordinator.whenDone("task-phone");
     expect(uploads.received).toHaveLength(1);
     // As with any photo, the copy that is sent does not say where it was taken.
     expect(await lookOf(Buffer.from(uploads.received[0]!, "base64"))).toMatchObject({
@@ -169,6 +171,7 @@ test("a reference works only for a file the owner sent in this conversation", as
   const turn = owner.say("later", "Send it to Ana", [], [send("Ana", `overseer-file:${unsent}`)]);
   owner.approve(await owner.card());
   await turn;
+  await uploads.coordinator.whenDone("task-later");
   expect(uploads.received).toEqual([Buffer.from("Not sent yet").toString("base64")]);
 });
 
@@ -293,7 +296,12 @@ test("files in a message sent while she is busy go out when its turn comes", asy
   expect(uploads.requests).toHaveLength(1);
   expect(uploads.workers).toEqual([]);
 
-  uploads.follow([send("Ana", `overseer-file:${photo}`), send("Ana", `overseer-file:${plan}`)]);
+  uploads.follow([
+    send("Ana", `overseer-file:${photo}`),
+    waitsAgain,
+    send("Ana", `overseer-file:${plan}`),
+    waitsAgain,
+  ]);
   finish();
   const first = await owner.card();
   expect(uploads.received).toEqual([]);
@@ -365,6 +373,7 @@ test("a waiting message survives a restart and runs once its owner is back", asy
   const back = await uploads.owner("busy");
   back.approve(await back.card());
   await until(() => uploads.state("send") === "completed");
+  await uploads.coordinator.whenDone("task-send");
   expect(uploads.received).toEqual([Buffer.from("Menu").toString("base64")]);
 });
 
@@ -459,6 +468,7 @@ test("audio and video are passed on unread, and never opened", async () => {
   ]);
   owner.approve(await owner.card());
   const [first, opened] = await turn;
+  await uploads.coordinator.whenDone("task-send");
   expect(first?.text).toMatch(/song\.mp3.*audio\/mpeg.*clip\.mp4.*video\/mp4/u);
   expect(opened?.text).toContain("You cannot hear audio or watch video");
   expect(opened?.tools).toContain("spawn_agent");
@@ -481,6 +491,7 @@ test.skipIf(!sharp)(
     );
     owner.approve(card);
     const requests = await turn;
+    await uploads.coordinator.whenDone("task-photo");
     const sent = await lookOf(Buffer.from(uploads.received[0]!, "base64"));
     expect(sent).toMatchObject({ format: "jpeg", exif: undefined, redOnTop: true });
     expect(sent.width * sent.height).toBeLessThanOrEqual(8_000_000);
@@ -493,6 +504,7 @@ test.skipIf(!sharp)(
     const again = owner.say("whole", "In full quality", [], [send("Ana, the original", ref)]);
     owner.approve(await owner.card(card));
     await again;
+    await uploads.coordinator.whenDone("task-whole");
     expect(uploads.received[1]).toBe(photo.toString("base64"));
   },
 );
@@ -510,6 +522,7 @@ test.skipIf(!sharp || !decodesHeic)("a HEIC photo can go out as a photo or as it
   const card = await owner.card();
   owner.approve(card);
   await turn;
+  await uploads.coordinator.whenDone("task-heic");
   expect(uploads.workers[0]?.prompt).toContain(`${ref} is "IMG_2.HEIC" (image/heic`);
   // She writes the worker's job, so she has to know the photo by the same name and type.
   const { text } = uploads.requests[0]!;
@@ -519,6 +532,7 @@ test.skipIf(!sharp || !decodesHeic)("a HEIC photo can go out as a photo or as it
   const again = owner.say("whole", "In full quality", [], [send("Ana, the original", ref)]);
   owner.approve(await owner.card(card));
   await again;
+  await uploads.coordinator.whenDone("task-whole");
 
   const [photo, original] = uploads.received;
   expect(await lookOf(Buffer.from(photo!, "base64"))).toMatchObject({
