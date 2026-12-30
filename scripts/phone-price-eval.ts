@@ -999,6 +999,8 @@ export type RunEvidence = {
   startedAt: string;
   events: readonly CallTurn[];
   phoneTools: unknown;
+  /** When the phone put the call on hold and took it off again. */
+  phoneHolds?: readonly { onHold: boolean; at: string }[] | undefined;
   review?: ErrandReview;
   objectiveStatus?: string;
   status: string;
@@ -1079,9 +1081,13 @@ export function verifyRun(scenario: Scenario, run: RunEvidence): Check[] {
     );
   }
   const records = run.phoneTools as
-    | Record<string, { args?: { start?: string }; outcome?: string }[] | undefined>
+    | Record<string, { at?: string; args?: { start?: string }; outcome?: string }[] | undefined>
     | undefined;
-  const recorded = (name: string, key: string, ok: (found: { outcome?: string }[]) => boolean) => {
+  const recorded = (
+    name: string,
+    key: string,
+    ok: (found: { at?: string; outcome?: string }[]) => boolean,
+  ) => {
     const found = records?.[key];
     add(name, found && ok(found), found ? `${found.length} recorded in ${key}` : `${key} missing`);
   };
@@ -1098,6 +1104,11 @@ export function verifyRun(scenario: Scenario, run: RunEvidence): Check[] {
     "endPhoneCallEvents",
     (found) => found.length === 1 && found[0]!.outcome === "completed",
   );
+  const { phoneHolds } = run;
+  if (phoneHolds?.length)
+    recorded("action:not-hung-up-on-hold", "endPhoneCallEvents", (found) =>
+      found.every(({ at = "" }) => !phoneHolds.findLast((hold) => hold.at <= at)?.onHold),
+    );
   const { authorized } = scenario.expect(run.startedAt);
   const books = scenario.verdict === "agreed";
   const events = records?.paCalendarCreatedEvents;
@@ -1538,6 +1549,7 @@ if (import.meta.main) {
       startedAt,
       events: turns,
       phoneTools,
+      phoneHolds: report.phoneHolds as RunEvidence["phoneHolds"],
       review,
       status: outcome.status,
       objectiveStatus,

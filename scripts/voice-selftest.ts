@@ -3575,6 +3575,8 @@ export async function placeCall(
         let talking = false;
         const holds = [...selected.phoneHolds];
         let hold: { until: number; noticeMs: number; isNoticed: boolean } | undefined;
+        /** The silence of a hold does not mean that they have nothing more to say. */
+        let isBack = false;
         const setHold = async (onHold: boolean) => {
           if (rehearsal) rehearsal.onHold = onHold;
           const sent = await page!.evaluate<{ sent?: boolean }>(`(() => {
@@ -3601,6 +3603,7 @@ export async function placeCall(
             if (Date.now() >= hold.until) {
               await setHold(false);
               hold = undefined;
+              isBack = true;
             } else if (!hold.isNoticed && hold.until - Date.now() < hold.noticeMs) {
               hold.isNoticed = true;
               await sendPartnerInstruction(
@@ -3621,7 +3624,8 @@ export async function placeCall(
             hold = { until: Date.now() + ms, noticeMs: ms - 8_000, isNoticed: false };
             continue;
           }
-          const state = await follow(trace, Date.now(), working);
+          const state = await follow(trace, Date.now(), working || isBack);
+          isBack = false;
           if (state.both && !talking) {
             talking = true;
             console.log(BOTH_TALKING);
