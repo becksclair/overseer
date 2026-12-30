@@ -485,7 +485,7 @@ import { chooseObjectiveTools } from "./objective-authority.ts";
 import { goalCoding, objectiveLookups } from "./objective-lookups.ts";
 import { GoalCalls, isGoalCall } from "./phone-errand-goal.ts";
 import { saveJobItem } from "./job-items.ts";
-import { type EndedWork, type MayWrite, OwnPosts } from "./own-posts.ts";
+import { type EndedWork, GIVEN_ON_CALL, type MayWrite, OwnPosts } from "./own-posts.ts";
 import {
   codingEnd,
   codingQuestionOf,
@@ -2392,6 +2392,8 @@ const FOUND_AGAIN: Record<VoiceLocale, string> = {
   en: "(You were told this before. It came up again just now.)",
   "es-ES": "(Ya te lo habían dicho. Ha vuelto a salir ahora mismo.)",
 };
+/** Opening hours, found at `at`, that change a plan. It was told in the words `said`, before `since`. */
+type VisitFound = { said: string; found: string; sources: Sources; since: string; at: string };
 /** What was looked up for the conversation of a call. */
 type QuietTalk = {
   compaction: number;
@@ -2417,7 +2419,7 @@ type QuietTalk = {
   /** Ends the look into the visit they told of last, as a newer remark can add to it. */
   visit?: AbortController;
   /** What such looks found. */
-  visitsFound: string[];
+  visitsFound: VisitFound[];
   /** How many notes she was given on what came of them. */
   visitNotes: number;
   /** Last conversation key passed to `recallMidCallMemory` so immediate + delayed passes do not duplicate work. */
@@ -6969,6 +6971,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       lane.talk = newTalk();
       if (lane.work?.kind === "context") lane.abort?.abort();
     }
+    endLeftVisits(sessionId);
     // The call knows nothing any more of what it had answered.
     const answered = [...answeredOn].filter(([, { callSession }]) => callSession === sessionId);
     for (const [jobId] of answered) answeredOn.delete(jobId);
@@ -8641,7 +8644,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       };
     },
     replace: (sessionId, ids) => jobAlerts.replaceMessages(sessionId, ids),
-    post: postToOwner,
+    post(sessionId, text, sources, works) {
+      const asked = works.filter(({ isRemark }) => !isRemark);
+      return postToOwner(sessionId, text, sources, asked.length ? asked : undefined);
+    },
     recheck: (sessionId) => jobChanged(sessionId),
     tellCall,
     reachedAt: (callSession) => options.openAiRealtime?.downSince?.(callSession) ?? Date.now(),
@@ -8686,7 +8692,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
 
   /** Hang-up (call end or release): optionally settle the session's T3 thread once idle. */
   const settleOnHangup = (sessionId: string) => {
-    closeQuietLane(sessionId);
+    closeQuietLane(sessionId, !closing);
     goOnAfterCall(sessionId);
     queueMicrotask(() => service.callEnded(sessionId));
     const connection = openAiConnections.get(sessionId);
@@ -17883,6 +17889,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     };
   };
   const quietLanes = new Map<string, QuietLane>();
+  /** The talks of calls that are over, with their session, while a visit is still looked into. */
+  const leftVisits = new Map<QuietTalk, string>();
+  const endLeftVisits = (sessionId: string) => {
+    for (const [talk, left] of leftVisits)
+      if (left === sessionId) {
+        leftVisits.delete(talk);
+        endLooks(talk);
+      }
+  };
   const whatsappSends = new Map<string, { id: string; time: number; text: string }>();
 
   const quietLaneFor = (sessionId: string): QuietLane => {
@@ -17940,18 +17955,26 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     });
   }
 
+  /** The call goes on with the owner that it had on this connection, also on a later one. */
+  const isSameOwnersCall = (
+    sessionId: string,
+    { owner, ownerEventId }: OpenAiConnection,
+    lane: QuietLane,
+  ): boolean =>
+    // Shutdown ends every lane: no new look-up starts and none still running delivers.
+    !closing &&
+    quietLanes.get(sessionId) === lane &&
+    latestSessionOwner(ledger.database, sessionId) === owner &&
+    // Handing the call away and back is a new owner.
+    ownsSessionSince(ledger.database, sessionId, ownerEventId);
+
   const quietCallCurrent = (call: CallIdentity, lane: QuietLane): (() => boolean) => {
     const connection = openAiConnections.get(call.voiceSessionId);
-    // Shutdown ends every lane: no new look-up starts and none still running delivers.
     return () =>
-      !closing &&
       connection?.state === "ready" &&
       connection.providerSessionId === call.providerSessionId &&
       openAiConnections.get(call.voiceSessionId) === connection &&
-      quietLanes.get(call.voiceSessionId) === lane &&
-      latestSessionOwner(ledger.database, call.voiceSessionId) === connection.owner &&
-      // Handing the call away and back is a new owner.
-      ownsSessionSince(ledger.database, call.voiceSessionId, connection.ownerEventId);
+      isSameOwnersCall(call.voiceSessionId, connection, lane);
   };
 
   /** The same for what is looked up for the conversation: a Reset leaves it behind. */
@@ -19254,23 +19277,71 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
 
   /**
+   * Has her write to the owner of opening hours that change a plan of theirs, once the call that it
+   * was told on is over. If she was given them there, only what they surely heard is left out.
+   */
+  const writeOfVisit = async (
+    sessionId: string,
+    { said, found, sources, since, at }: VisitFound,
+    wasGiven = false,
+  ): Promise<void> => {
+    try {
+      await allSaved(sessionId);
+      const news = { request: said, result: found };
+      if (wasGiven && (await readHeardOn(sessionId, at, news)).standing === "heard") return;
+      const own = ownPartOf(sessionId);
+      const chat = own && ownerSession(own);
+      if (closing || !chat) return;
+      const id = `visit:${crypto.randomUUID()}`;
+      let isOpen = true;
+      ownPosts.offer({
+        id,
+        sessionId: chat,
+        about: said,
+        isRemark: true,
+        status: "finished",
+        outcome: found,
+        forCall: found,
+        sources,
+        endedAt: at,
+        ...(wasGiven && { heardBefore: GIVEN_ON_CALL }),
+        isUntold: () =>
+          isOpen &&
+          [sessionId, chat].every((part) => readCleared(ledger.database, part).at < since),
+        settle(as) {
+          isOpen = false;
+          if (as !== "alert") return;
+          saveJobItem(ledger, { sessionId: chat, dedupeKey: id, title: said, text: found });
+          queueMicrotask(() => service.resultSaved(chat, id));
+        },
+      });
+    } catch (error) {
+      options.onError?.(error);
+    }
+  };
+
+  /**
    * Holds a plan they told of against the opening hours of the place, and speaks up if it must. If the
    * plan holds or no hours are found, she gets to know it silently: she may have said that she looks,
    * and would wait for it. Gives nothing back if it does not look, so that she is not told that it does.
    */
   const handleOpenAiVisit = ({
     conversation,
+    said,
     ...call
-  }: CallIdentity & { conversation: () => string }): Promise<void> | undefined => {
+  }: CallIdentity & { conversation: () => string; said: string }): Promise<void> | undefined => {
     if (closing || !mayHearOfWatches(call.voiceSessionId)) return;
     if (options.backgroundChecksEnabled === false || !options.backgroundReads?.visits) return;
     const connection = openAiConnections.get(call.voiceSessionId);
     if (!connection) return;
     const lane = quietLaneFor(call.voiceSessionId);
-    const isSameTalk = quietTalkCurrent(call, lane);
-    const isCurrent = () => isSameTalk() && mayHearOfWatches(call.voiceSessionId);
-    if (!isCurrent()) return;
+    if (!quietCallCurrent(call, lane)()) return;
     const { talk } = lane;
+    // A plan outlives the connection that it was told on.
+    const isCurrent = () =>
+      lane.talk === talk &&
+      isSameOwnersCall(call.voiceSessionId, connection, lane) &&
+      mayHearOfWatches(call.voiceSessionId);
     // The newer remark comes with the one before it, so one look is enough for both.
     talk.visit?.abort();
     const wanted = (talk.visit = new AbortController());
@@ -19278,10 +19349,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       wanted.signal,
       AbortSignal.timeout(options.quietPrepTimeoutMs ?? QUIET_PREP_TIMEOUT_MS),
     ]);
+    const since = new Date().toISOString();
     const look = async () => {
       // One that fails or takes too long is over as well, and she may have said that she looks.
       let finding: VisitFinding | undefined = { kind: "unknown" };
       let sources: Sources = [];
+      let isHungUp = false;
       try {
         const { reply, ...read } = await readInBackground(
           {
@@ -19299,11 +19372,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               location:
                 connection.surroundings?.location &&
                 locationBrief(connection.surroundings.location),
-              found: talk.visitsFound,
+              found: talk.visitsFound.map(({ found }) => found),
             }),
           },
           signal,
-          isCurrent,
+          () => isCurrent() || leftVisits.has(talk),
         );
         if (reply) {
           finding = visitFinding(reply.text, reply.isBacked);
@@ -19312,16 +19385,29 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       } catch (error) {
         if (!signal.aborted && !operatorUnreachable(error)) options.onError?.(error);
       } finally {
-        if (talk.visit === wanted) delete talk.visit;
+        if (talk.visit === wanted) {
+          delete talk.visit;
+          isHungUp = leftVisits.delete(talk);
+        }
       }
-      if (!finding || wanted.signal.aborted || !isCurrent()) return;
+      if (!finding || wanted.signal.aborted) return;
+      const { voiceSessionId } = call;
       const { kind, found } = finding;
+      const news = kind === "changes" &&
+        found && { said, found, sources, since, at: new Date().toISOString() };
+      if (isHungUp) {
+        if (news) await writeOfVisit(voiceSessionId, news);
+        return;
+      }
+      if (!isCurrent()) return;
       const { visitChanged, visitHolds, visitUnknown } = controlPrompts(
-        sessionLocale(call.voiceSessionId),
+        sessionLocale(voiceSessionId),
       );
+      const { providerSessionId } = openAiConnections.get(voiceSessionId) ?? call;
       const at = ++talk.visitNotes;
       const heard = {
-        ...call,
+        voiceSessionId,
+        providerSessionId,
         // Its own each time: one with the words of the last is news as well, if she waits for it.
         key: `visit:${at}`,
         bare: true,
@@ -19331,7 +19417,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         isCurrent,
         outcomeKnownAt: undefined,
       };
-      if (kind !== "changes" || !found) {
+      if (!news) {
         const brief = kind === "holds" && found ? visitHolds(found) : visitUnknown(found);
         options.openAiRealtime?.noteWatch?.({
           ...heard,
@@ -19342,11 +19428,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         });
         return;
       }
-      talk.visitsFound.push(found);
+      talk.visitsFound.push(news);
       options.openAiRealtime?.noteWatch?.({
         ...heard,
-        brief: visitChanged(found),
-        toSay: () => (isCurrent() ? visitChanged(found, "to say") : undefined),
+        brief: visitChanged(news.found),
+        toSay: () => (isCurrent() ? visitChanged(news.found, "to say") : undefined),
       });
     };
     return look();
@@ -19955,14 +20041,21 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     };
   };
 
-  const closeQuietLane = (sessionId: string) => {
+  /** After a hang-up the look into a visit goes on, and what it finds goes to the chat. */
+  const closeQuietLane = (sessionId: string, isHungUp = false) => {
     const lane = quietLanes.get(sessionId);
     quietLanes.delete(sessionId);
     if (!quietLanes.size) whatsappSends.clear();
     if (lane) {
-      delete lane.talk.pendingContext;
-      endLooks(lane.talk);
+      const { talk } = lane;
+      delete talk.pendingContext;
+      if (isHungUp) {
+        talk.recall?.abort.abort();
+        if (talk.visit) leftVisits.set(talk, sessionId);
+        for (const found of talk.visitsFound) void writeOfVisit(sessionId, found, true);
+      } else endLooks(talk);
     }
+    if (!isHungUp) endLeftVisits(sessionId);
     lane?.abort?.abort();
   };
 
@@ -22421,6 +22514,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       // Before the ledger closes: a stopping run may still commit what it finished.
       await options.operators.close?.().catch((error: unknown) => options.onError?.(error));
       for (const sessionId of quietLanes.keys()) closeQuietLane(sessionId);
+      for (const sessionId of leftVisits.values()) endLeftVisits(sessionId);
       const settling = options.openAiRealtime?.closeAll();
       if (settling || lastWords.size || callerRequests.size) {
         options.onStopDelayed?.(STOP_LAST_WORDS_WAIT_MS);

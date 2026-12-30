@@ -42,6 +42,8 @@ export type EndedWork = {
     /** Whether they were given a typed answer since, which nobody has checked for it. */
     mayHaveRead: () => boolean;
   };
+  /** Set if they asked for nothing, so that her message is titled as hers and not as a job. */
+  isRemark?: true;
   /** What of it has not ended. */
   stillOpen?: string;
   /** The session that it ended in, if she tells it in another one. */
@@ -175,7 +177,7 @@ const PATIENCE_MS = 2 * 60_000;
 /** One slip is put right with what the refusal says. After some it will not be. */
 const MAX_REFUSALS = 3;
 
-const GIVEN_ON_CALL =
+export const GIVEN_ON_CALL =
   "You were given this to say on a call. Whether they heard it there is not known.";
 const APPROVED =
   "The owner approved something for this. That does not show that they know what came of it.";

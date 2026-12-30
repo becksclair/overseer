@@ -891,6 +891,8 @@ export type LiveGatewayOptions = {
     providerSessionId: string;
     /** As it stands when it is asked for, with what is still being said. */
     conversation: () => string;
+    /** The words that tell of it. */
+    said: string;
   }) => Promise<void> | undefined;
   /** Judges user turns. Defaults to the Decisions API. */
   classify?: TurnClassifier;
@@ -10165,10 +10167,17 @@ export class OpenAiLiveGateway {
       return true;
     const { startedAt: toldAt = Infinity } = turn;
     const conversation = () => {
-      const since = this.saidByNow(call).filter(({ startedAt = 0 }) => startedAt > toldAt);
+      // The call can have gone on to another connection meanwhile.
+      const now = this.saidByNow(this.calls.get(voiceSessionId) ?? call);
+      const since = now.filter(({ startedAt = 0 }) => startedAt > toldAt);
       return [recentWords([...context, turn]), asLines(since)].filter(Boolean).join("\n");
     };
-    const look = this.opts.onVisit?.({ voiceSessionId, providerSessionId, conversation });
+    const look = this.opts.onVisit?.({
+      voiceSessionId,
+      providerSessionId,
+      conversation,
+      said: text,
+    });
     if (!look) return false;
     call.visit = { turn, text };
     look.catch((error) => this.opts.onError?.(error));

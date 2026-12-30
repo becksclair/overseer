@@ -168,9 +168,10 @@ const SITES: { what: string; pattern: RegExp; within?: RegExp; sites: Site[] }[]
       site("whatsapp-awareness", 1, "kept", "a message"),
       site(
         "runtime",
-        2,
+        3,
         "kept",
-        "a sign-in that is needed, and an objective nobody could write of",
+        "a sign-in that is needed, an objective nobody could write of, and opening hours that she " +
+          "could not write of after the call",
       ),
     ],
   },
@@ -209,7 +210,13 @@ const SITES: { what: string; pattern: RegExp; within?: RegExp; sites: Site[] }[]
           "owner had called off what it was for; `ofIncomingCall`, whose caller runs it as it " +
           "saves the report of the call",
       ),
-      site("runtime", 1, "kept", "another `settle`, of how much effort a task takes"),
+      site(
+        "runtime",
+        2,
+        ["over", "kept"],
+        "opening hours that `OwnPosts` posted or that are in the inbox instead; another `settle`, of " +
+          "how much effort a task takes",
+      ),
       site("live-context-briefing", 1, "kept", "another `settle`, of a source that loads"),
     ],
   },
@@ -242,10 +249,10 @@ const SITES: { what: string; pattern: RegExp; within?: RegExp; sites: Site[] }[]
       ),
       site(
         "runtime",
-        6,
+        7,
         "read",
         "itself and `heardSince`; ended work for `OwnPosts`, work whose question they answered on " +
-          "another call, updates of T3 and of other watches",
+          "another call, updates of T3 and of other watches, opening hours for a plan of theirs",
       ),
     ],
   },

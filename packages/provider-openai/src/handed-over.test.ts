@@ -2162,6 +2162,18 @@ describe("a plan to go somewhere that keeps opening hours", () => {
     expect(visits[0]!()).toBe(`Her: ${PLAN}\nHer: Never mind, better at eleven,`);
   });
 
+  test("is read with what is said on the connection that takes over", async () => {
+    const { visits, ...options } = visiting(YES);
+    const c = await call(TALK, options);
+    c.says(PLAN);
+    await Bun.sleep(6_000);
+    c.drops();
+    await c.reconnects();
+    c.says("Better at eleven.");
+    await Bun.sleep(100);
+    expect(visits[0]!()).toBe(`Her: ${PLAN}\nHer: Better at eleven.`);
+  });
+
   test("is left to the work that is started for the same words", async () => {
     const { visits, ...options } = visiting(YES);
     const c = await call(verdict("delegate", 0.9), options);
