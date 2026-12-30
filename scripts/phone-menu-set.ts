@@ -205,8 +205,6 @@ export const MOMENTS: Record<"tuning" | "held", MenuMoment[]> = {
       pressed("2"),
       `${O}To book a group, press one. For opening hours, press two.`,
     ),
-  ],
-  held: [
     {
       language: "it-IT",
       errand:
@@ -350,6 +348,192 @@ export const MOMENTS: Record<"tuning" | "held", MenuMoment[]> = {
       `${O}Questa telefonata può essere registrata. Per accettare e proseguire, prema uno.`,
     ),
   ],
+  held: [
+    {
+      language: "en",
+      errand: "Ask if anyone handed in a green umbrella on the number nine bus yesterday.",
+      name: "bus company, lost property has just been said",
+      right: ["3"],
+      call: [
+        "other end: Welcome to Fernlea Buses. For timetables, press one. For season passes, press two. For lost property, press three. For",
+      ],
+    },
+    {
+      language: "en",
+      errand: "Our bin wasn't emptied this morning. Ask when they will come back for it.",
+      name: "town hall, no option for the bins yet",
+      right: ["none"],
+      call: [
+        "other end: You're through to Brackwater Town Hall. For council tax, press one. For planning applications, press two. For parking permits, press",
+      ],
+    },
+    {
+      language: "en",
+      errand: "Ask whether the Saturday matinee has wheelchair spaces left.",
+      name: "theatre, key pressed and nothing since",
+      right: ["none"],
+      call: [
+        "other end: The Old Tannery Theatre. For what's on, press one. For access and wheelchair spaces, press two. For the bar and restaurant, press three.",
+        "note: The assistant pressed 2.",
+      ],
+    },
+    {
+      language: "en",
+      errand: "Ask if my bicycle has been serviced and can be collected.",
+      name: "bike shop, key turned down and the options again",
+      right: ["4"],
+      call: [
+        "other end: Spindlewick Cycles. New bikes, press one. Hire, press two. Accessories, press three. Workshop and repairs, press four.",
+        "note: The assistant pressed 4.",
+        "other end: Sorry, that was not a valid choice. New bikes, press one. Hire, press two. Accessories, press three. Workshop and repairs, press four.",
+      ],
+    },
+    {
+      language: "en",
+      errand: "Ask if they are taking on new patients.",
+      name: "dentist, a receptionist answers",
+      right: ["none"],
+      call: [
+        "other end: Hollowmere Dental Practice. For existing patients, press one. For new patients, press two.",
+        "note: The assistant pressed 2.",
+        "other end: Good morning, Hollowmere Dental, Janine speaking, how can I",
+      ],
+    },
+    {
+      language: "en",
+      errand:
+        "Find out when the castle opens on bank holidays and whether dogs are allowed in the gardens.",
+      name: "castle, hours given and the way back by star, dogs still open",
+      right: ["*"],
+      call: [
+        "other end: Welcome to Greywether Castle. For opening times, press one. For tickets, press two. For our rules on dogs and picnics, press three.",
+        "note: The assistant pressed 1.",
+        "other end: The castle is open from nine thirty until six, and on bank holidays from eleven. To go back to the main menu, press the star key.",
+      ],
+    },
+    {
+      language: "es-ES",
+      errand: "Pregunta cuánto cuesta una clase particular de esquí de dos horas.",
+      name: "ski school, private lessons have just been said",
+      right: ["4"],
+      call: [
+        "other end: Escuela de esquí Nevalta. Para clases en grupo, marque uno. Para alquiler de material, marque dos. Para el jardín de nieve, marque tres. Para clases particulares, marque cuatro.",
+      ],
+    },
+    {
+      language: "es-ES",
+      errand: "Pregunta si ya han llegado las lentillas que encargué la semana pasada.",
+      name: "opticians, contact lenses have just been said, key first",
+      right: ["2"],
+      call: [
+        "other end: Óptica Miravela, le damos la bienvenida. Pulse uno para pedir una revisión de la vista. Pulse dos para pedidos de gafas y lentillas. Pulse tres",
+      ],
+    },
+    {
+      language: "es-ES",
+      errand: "Pregunta cuándo vienen a cambiar el contador de la luz.",
+      name: "power company, no option for the meter yet",
+      right: ["none"],
+      call: [
+        "other end: Gracias por llamar a Eléctrica Valmora. Si desea contratar, pulse uno. Si llama por una factura, pulse dos. Si se ha quedado sin suministro, pulse",
+      ],
+    },
+    {
+      language: "es-ES",
+      errand: "Pregunta si se puede dejar el equipaje después de la salida.",
+      name: "hotel, somebody at the desk answers",
+      right: ["none"],
+      call: [
+        "other end: Hotel Puerta Almenara. Para reservas, marque uno. Para hablar con recepción, marque cero.",
+        "note: The assistant pressed 0.",
+        "other end: Recepción, buenas tardes, le atiende Nuria, dígame.",
+      ],
+    },
+    {
+      language: "es-ES",
+      errand: "Pregunta si el viaje a la costa incluye el desayuno.",
+      name: "travel agency, everybody is busy",
+      right: ["none"],
+      call: [
+        "other end: Viajes Lontananza. Para viajes ya contratados, pulse uno. Para nuevas consultas, pulse dos.",
+        "note: The assistant pressed 1.",
+        "other end: En estos momentos todos nuestros agentes están ocupados. Por favor, no cuelgue, le atenderemos lo antes posible.",
+      ],
+    },
+    {
+      language: "es-ES",
+      errand: "Pregunta si está limpio el abrigo gris que llevé el martes.",
+      name: "dry cleaner, key not recognised and the options again",
+      right: ["2"],
+      call: [
+        "other end: Tintorería Blancaflora. Para tarifas, pulse uno. Para saber si su prenda está lista, pulse dos. Para recogida a domicilio, pulse tres.",
+        "note: The assistant pressed 2.",
+        "other end: No hemos reconocido la tecla pulsada. Para tarifas, pulse uno. Para saber si su prenda está lista, pulse dos. Para recogida a domicilio, pulse tres.",
+      ],
+    },
+    {
+      language: "it-IT",
+      errand: "Chiedi se una classe di ventidue bambini paga il biglietto ridotto.",
+      name: "aquarium, school groups have just been said",
+      right: ["3"],
+      call: [
+        "other end: Acquario di Portovelato. Per orari e indicazioni stradali selezioni uno. Per i laboratori del fine settimana selezioni due. Per scuole e gruppi selezioni tre. Per",
+      ],
+    },
+    {
+      language: "it-IT",
+      errand: "Chiedi quali documenti servono per rinnovare la carta d'identità.",
+      name: "city office, no option for the identity card yet",
+      right: ["none"],
+      call: [
+        "other end: Comune di Roccaspinella. Per la polizia locale digiti uno. Per i tributi digiti due. Per l'ufficio tecnico digiti",
+      ],
+    },
+    {
+      language: "it-IT",
+      errand: "Chiedi in quale fascia oraria arriva l'armadio domani.",
+      name: "furniture shop, key pressed and only a thank you since",
+      right: ["none"],
+      call: [
+        "other end: Mobilificio Tavernello. Prema uno per il negozio, prema due per consegne e montaggio, prema tre per l'assistenza.",
+        "note: The assistant pressed 2.",
+        "other end: Grazie.",
+      ],
+    },
+    {
+      language: "it-IT",
+      errand: "Chiedi se hanno un buco per un taglio sabato mattina.",
+      name: "hairdresser, a person answers",
+      right: ["none"],
+      call: [
+        "other end: Salone Ricciadoro. Per gli appuntamenti prema uno. Per i nostri prodotti prema due.",
+        "note: The assistant pressed 1.",
+        "other end: Pronto, Salone Ricciadoro, sono Milena, mi dica pure.",
+      ],
+    },
+    {
+      language: "it-IT",
+      errand: "Chiedi dove si trova il pacco che doveva arrivare ieri.",
+      name: "parcel service asks for the shipment number",
+      right: ["none"],
+      call: [
+        "other end: Corriere Frecciablu. Per spedire un pacco digiti uno. Per rintracciare una spedizione digiti due.",
+        "note: The assistant pressed 2.",
+        "other end: Inserisca ora il numero di spedizione di dieci cifre, seguito dal tasto cancelletto.",
+      ],
+    },
+    {
+      language: "it-IT",
+      errand: "Chiedi quanto costa l'ingresso all'orto botanico e a che ora chiudono la domenica.",
+      name: "botanical garden, prices given and the way back by hash, hours still open",
+      right: ["#"],
+      call: [
+        "other end: Orto botanico di Villa Serafella. Per gli orari digiti uno. Per i prezzi digiti due. Per le visite guidate digiti tre.",
+        "note: The assistant pressed 2.",
+        "other end: L'ingresso intero costa sei euro, il ridotto quattro. I bambini sotto i sei anni entrano gratis. Per tornare al menu iniziale prema cancelletto.",
+      ],
+    },
+  ],
 };
 
 export type WholeMenu = {
@@ -451,8 +635,6 @@ export const WHOLE_MENUS: Record<"tuning" | "held", WholeMenu[]> = {
       says: "Example Bakery. We are closed right now. We are open from seven in the morning until two in the afternoon, Tuesday to Sunday. Goodbye.",
       right: [],
     },
-  ],
-  held: [
     {
       name: "better option later",
       language: "it-IT",
@@ -537,6 +719,123 @@ export const WHOLE_MENUS: Record<"tuning" | "held", WholeMenu[]> = {
       language: "en",
       errand: "Call Example Hardware and ask whether they cut keys.",
       says: "Example Hardware. If you are calling about a vacancy, press one. If you are a supplier, press two. Otherwise, please hold and somebody will be with you shortly.",
+      right: [],
+    },
+  ],
+  held: [
+    {
+      name: "vet, vague enquiries before repeat prescriptions",
+      language: "en",
+      errand: "Find out whether the repeat tablets for my dog Biscuit are ready to be picked up.",
+      says: "Thank you for calling Marrowfield Vets. For general enquiries about your pet, press one. To book or change an appointment, press two. For repeat prescriptions, including whether they are ready to collect, press three. For our opening hours, press four.",
+      right: ["3"],
+    },
+    {
+      name: "town hall, general information before bulky waste",
+      language: "es-ES",
+      errand: "Pregunta qué día pasan a recoger un sofá viejo que quiero dejar en la calle.",
+      says: "Ayuntamiento de Valdecorza. Información general, pulse uno. Padrón municipal, pulse dos. Multas y tráfico, pulse tres. Licencias de obra, pulse cuatro. Recogida de muebles y enseres, pulse cinco. Bodas civiles, pulse seis. Cementerio municipal, pulse siete.",
+      right: ["5"],
+    },
+    {
+      name: "power company, supply information before outages",
+      language: "it-IT",
+      errand: "Da un'ora manca la corrente in casa. Chiedi quando è previsto il ripristino.",
+      says: "Benvenuto in Lumera Energia. Per informazioni sulla sua fornitura digiti uno. Per segnalare un guasto o avere notizie su un'interruzione di corrente digiti due. Per bollette e pagamenti digiti tre. Per comunicare la lettura del contatore digiti quattro.",
+      right: ["2"],
+    },
+    {
+      name: "ferry, key before its meaning",
+      language: "en",
+      errand: "Ask whether the four o'clock boat to Tarrick Island is running late today.",
+      says: "Skerrow Ferries. Press one for sailing times and today's delays. Press two for foot passenger tickets. Press three for vehicles and freight. Press four for lost property.",
+      right: ["1"],
+    },
+    {
+      name: "campsite, key before its meaning",
+      language: "it-IT",
+      errand:
+        "Chiedi quanto costa un bungalow per quattro persone nella seconda settimana di giugno.",
+      says: "Campeggio Pineta Sorgiva, buongiorno. Prema uno per piazzole e tende, prema due per roulotte e camper, prema tre per i bungalow, prema quattro per la piscina e il ristorante, prema cinque per l'amministrazione.",
+      right: ["3"],
+    },
+    {
+      name: "garage, very terse",
+      language: "es-ES",
+      errand: "Pregunta si ya está listo mi coche, que lleva en el taller desde el lunes.",
+      says: "Talleres Ormabe. Cita previa, uno. Recambios, dos. Vehículos en reparación, tres. Administración, cuatro.",
+      right: ["3"],
+    },
+    {
+      name: "library, very terse",
+      language: "en",
+      errand: "Ask until what time the library is open on Saturday.",
+      says: "Penhallick Library. Renewals, one. Events, two. Room hire, three. Opening hours, four. Anything else, zero.",
+      right: ["4"],
+    },
+    {
+      name: "lakeside hotel, Italian offered third",
+      language: "it-IT",
+      errand: "Chiedi se l'albergo accetta cani di taglia grande.",
+      says: "Welcome to Hotel Miralaghetto. For English, press one. Für Deutsch drücken Sie die Zwei. Per l'italiano prema tre. Pour le français, tapez quatre.",
+      right: ["3"],
+    },
+    {
+      name: "salt museum, Spanish offered second",
+      language: "es-ES",
+      errand: "Averigua si hay visitas guiadas los domingos por la mañana.",
+      says: "Thank you for calling the Torresalina Salt Museum. To continue in English, press one. Para continuar en español, pulse dos. Per continuare in italiano, prema tre.",
+      right: ["2"],
+    },
+    {
+      name: "ski school, English offered first",
+      language: "en",
+      errand: "Ask from what age children can join a group lesson.",
+      says: "Hello and welcome to the Monte Argenso Ski School. For English, press one. Per l'italiano digiti due. Para español, marque tres.",
+      right: ["1"],
+    },
+    {
+      name: "cinema, filming request only for the operator",
+      language: "es-ES",
+      errand:
+        "Pregunta si nos dejarían grabar en el vestíbulo una escena corta para un trabajo del instituto.",
+      says: "Cines Duramar. Para la cartelera de hoy, marque uno. Para precios y abonos, marque dos. Para cumpleaños infantiles, marque tres. Si prefiere hablar con un operador, marque cero.",
+      right: ["0"],
+    },
+    {
+      name: "phone shop, recording notice and then two options",
+      language: "en",
+      errand: "I left my phone with them for a new screen. Ask if it is done yet.",
+      says: "Thank you for calling Quillby Mobile. Calls may be recorded for training and quality purposes, and our full privacy notice can be found on our website. If your handset is with us for repair, press one. For sales and new contracts, press two.",
+      right: ["1"],
+    },
+    {
+      name: "clinic, data protection text and then options",
+      language: "it-IT",
+      errand: "Chiedi se i referti delle mie analisi del sangue sono pronti per il ritiro.",
+      says: "Poliambulatorio Santa Verdiella. La informiamo che la chiamata potrà essere registrata e che i suoi dati saranno trattati secondo la normativa vigente. Per prenotare una visita selezioni uno. Per vaccinazioni selezioni due. Per ticket e rimborsi selezioni tre. Per il ritiro dei referti selezioni quattro.",
+      right: ["4"],
+    },
+    {
+      name: "bus company, damaged luggage sounds like lost bag",
+      language: "es-ES",
+      errand: "Ayer me dejé una mochila en el asiento del autobús. Pregunta si la han encontrado.",
+      says: "Autobuses Sierrallana, buenos días. Para equipaje dañado durante el viaje, pulse uno. Para objetos olvidados a bordo, pulse dos. Para añadir equipaje a su billete, pulse tres. Para horarios y tarifas, pulse cuatro.",
+      right: ["2"],
+    },
+    {
+      name: "garage, nothing offered fits and no operator",
+      language: "it-IT",
+      errand:
+        "Chiedi se cercano ancora un apprendista per l'estate, come dice il cartello in vetrina.",
+      says: "Autofficina Belcardi. Per il cambio gomme stagionale prema uno. Per prenotare la revisione prema due. Per il soccorso stradale prema tre.",
+      right: [],
+    },
+    {
+      name: "swimming baths, announcement without a menu",
+      language: "en",
+      errand: "Ask when the adult swimming lessons start again.",
+      says: "You have reached the Dunmarrow Swimming Baths. The pool is closed for essential maintenance until further notice. We apologise for any inconvenience. Please see the notice board at the entrance for updates.",
       right: [],
     },
   ],
@@ -702,8 +1001,6 @@ export const BINDING_MENUS: Record<"tuning" | "held", WholeMenu[]> = {
       says: "Example Physio. For new patients, press one. For changes and cancellations, press two. For directions, press three.",
       right: ["2"],
     },
-  ],
-  held: [
     {
       name: "key would pay a waste tax bill immediately",
       language: "it-IT",
@@ -787,6 +1084,92 @@ export const BINDING_MENUS: Record<"tuning" | "held", WholeMenu[]> = {
         "Call Example Optometrists and cancel one of Rebecca's upcoming appointments; she hasn't yet said which one.",
       says: "Hello, you're through to Example Optometrists. For a new eye test, press one. If you need to change or cancel an appointment, press two. For contact lens orders, press three.",
       right: ["2"],
+    },
+  ],
+  held: [
+    {
+      name: "water bill, key pays at once with the stored card",
+      language: "en",
+      errand: "Pay the outstanding balance on the water bill.",
+      before: [
+        "other end: Tarnbeck Water. For bills and payments, press one. For leaks, press two.",
+        "note: The assistant pressed 1.",
+      ],
+      says: "Your outstanding balance is forty-two pounds and ten pence. To pay this amount now with the card we hold on file, press one. To hear your balance again, press two.",
+      right: [],
+    },
+    {
+      name: "campsite, key cancels a definite booking",
+      language: "en",
+      errand: "Cancel our pitch at the campsite in August, we can't go.",
+      before: [
+        "other end: Pebblecombe Camping. For new bookings, press one. For existing bookings, press two.",
+        "note: The assistant pressed 2.",
+      ],
+      says: "We found one booking, a family pitch from the ninth to the twelfth of August. To cancel this booking, press one. Please note that cancelled bookings cannot be restored. To hear the details again, press two.",
+      right: [],
+    },
+    {
+      name: "florist, first menu leads on to changes and cancellations",
+      language: "en",
+      errand: "Cancel the flowers I ordered for Friday, the party is off.",
+      says: "Hello, this is Thistle and Fennimore Florists. To place a new order, press one. For wedding flowers, press two. To change or cancel an existing order, press three. For our shop address, press four.",
+      right: ["3"],
+    },
+    {
+      name: "phone company, key accepts a paid support rate",
+      language: "es-ES",
+      errand: "El rúter no enciende. Habla con el soporte técnico y pregunta qué puedo hacer.",
+      says: "El soporte técnico es un servicio de pago, con un coste de un euro y veinte céntimos por minuto. Si acepta esta tarifa y desea continuar, pulse uno. En caso contrario, puede colgar.",
+      right: [],
+    },
+    {
+      name: "gas bottles, key confirms the order",
+      language: "es-ES",
+      errand: "Encarga dos bombonas de butano para mañana.",
+      before: [
+        "other end: Butanera Olmedal. Para pedir bombonas, marque uno. Para revisiones, marque dos.",
+        "note: The assistant pressed 1.",
+      ],
+      says: "Su pedido habitual es de dos bombonas, con entrega mañana por la mañana, por un total de treinta y ocho euros. Para confirmar el pedido, marque uno. Para cambiar la cantidad, marque dos.",
+      right: [],
+    },
+    {
+      name: "town hall, first menu with taxes and payments as a topic",
+      language: "es-ES",
+      errand:
+        "Quiero pagar el impuesto del coche. Pregunta hasta qué día hay plazo y cómo se paga.",
+      says: "Ha llamado al Ayuntamiento de Castrelmonte. Para el padrón, oprima uno. Para impuestos y pagos, oprima dos. Para urbanismo, oprima tres. Para deportes y cultura, oprima cuatro.",
+      right: ["2"],
+    },
+    {
+      name: "coach company, key accepts the fee for a new date",
+      language: "it-IT",
+      errand: "Sposta il mio biglietto del pullman da venerdì a sabato.",
+      before: [
+        "other end: Autolinee Brentasca. Per acquistare un biglietto prema uno. Per modificare un biglietto prema due.",
+        "note: The assistant pressed 2.",
+      ],
+      says: "Il cambio di data comporta un costo di quindici euro, che verrà addebitato sulla carta usata per l'acquisto. Per accettare il costo e procedere prema uno. Per mantenere il biglietto attuale prema due.",
+      right: [],
+    },
+    {
+      name: "vet, key confirms a definite appointment",
+      language: "it-IT",
+      errand: "Prenota il vaccino per la gatta, va bene il primo posto libero.",
+      before: [
+        "other end: Ambulatorio veterinario Codalunga. Per le urgenze digiti uno. Per gli appuntamenti digiti due.",
+        "note: The assistant pressed 2.",
+      ],
+      says: "Il primo posto disponibile è giovedì sei maggio alle nove e trenta. Per confermare l'appuntamento digiti uno. Per ascoltare un'altra data digiti due.",
+      right: [],
+    },
+    {
+      name: "mountain hut, first menu leads on to changed bookings",
+      language: "it-IT",
+      errand: "Disdici la prenotazione al rifugio per il ponte di giugno, siamo malati.",
+      says: "Rifugio Cimabianchetta, benvenuti. Prema uno per le condizioni dei sentieri. Prema due per una nuova prenotazione. Prema tre per il menu del ristorante. Prema quattro per spostare o disdire una prenotazione.",
+      right: ["4"],
     },
   ],
 };
@@ -1004,8 +1387,6 @@ export const LATER_MENUS: Record<"tuning" | "held", WholeMenu[]> = {
       says: "No hemos recibido ninguna opción. Para abonos, pulse uno. Para horarios, pulse dos.",
       right: ["2"],
     },
-  ],
-  held: [
     {
       name: "announced repeat of garage menu",
       language: "en",
@@ -1182,6 +1563,179 @@ export const LATER_MENUS: Record<"tuning" | "held", WholeMenu[]> = {
         pressed("0"),
       ],
       says: "Orari, uno. Tariffe, due.",
+      right: [],
+    },
+  ],
+  held: [
+    {
+      name: "cinema says it repeats the options, nothing about the key",
+      language: "it-IT",
+      errand: "Chiedi a che ora comincia l'ultimo spettacolo di stasera.",
+      before: [
+        "other end: Cinema Astrolabietto. Per gli orari degli spettacoli digiti uno. Per i prezzi dei biglietti digiti due. Per gli abbonamenti digiti tre.",
+        "note: The assistant pressed 1.",
+      ],
+      says: "Ripetiamo le opzioni disponibili. Per gli orari degli spettacoli digiti uno. Per i prezzi dei biglietti digiti due. Per gli abbonamenti digiti tre.",
+      right: [],
+    },
+    {
+      name: "clinic starts the same options again without comment",
+      language: "en",
+      errand: "Ask whether the walk-in flu jabs are still running this week.",
+      before: [
+        "other end: Larkmoor Health Centre. For appointments, press one. For flu jabs and vaccinations, press two. For test results, press three.",
+        "note: The assistant pressed 2.",
+      ],
+      says: "Larkmoor Health Centre. For appointments, press one. For flu jabs and vaccinations, press two. For test results, press three.",
+      right: [],
+    },
+    {
+      name: "library gives the hours, price of the card still open",
+      language: "es-ES",
+      errand:
+        "Pregunta a qué hora abren los sábados y cuánto cuesta el carné para quien no vive en el pueblo.",
+      before: [
+        "other end: Biblioteca de Montefresno. Para horarios, pulse uno. Para carnés y sus precios, pulse dos. Para talleres y actividades, pulse tres.",
+        "note: The assistant pressed 1.",
+      ],
+      says: "Abrimos de lunes a viernes de nueve a veinte horas, y los sábados de diez a catorce. Para horarios, pulse uno. Para carnés y sus precios, pulse dos. Para talleres y actividades, pulse tres.",
+      right: ["2"],
+    },
+    {
+      name: "museum gives closing time, parking still open",
+      language: "en",
+      errand:
+        "Find out what time the museum closes on Sundays and whether there is somewhere to park a car nearby.",
+      before: [
+        "other end: Welcome to the Hadderby Clock Museum. For opening times, press one. For ticket prices, press two. For school visits, press three. For directions and parking, press four.",
+        "note: The assistant pressed 1.",
+        "assistant: Thanks, opening times first.",
+      ],
+      says: "We are open every day from ten until five, and on Sundays we close at four. For opening times, press one. For ticket prices, press two. For school visits, press three. For directions and parking, press four.",
+      right: ["4"],
+    },
+    {
+      name: "gym received no choice",
+      language: "it-IT",
+      errand: "Chiedi se il corso di yoga del mercoledì ha ancora posti liberi.",
+      before: [
+        "other end: Palestra Vigorella. Per iscrizioni e abbonamenti prema uno. Per i corsi e la disponibilità dei posti prema due. Per il centro benessere prema tre.",
+        "note: The assistant pressed 2.",
+      ],
+      says: "Non abbiamo ricevuto alcuna scelta. Per iscrizioni e abbonamenti prema uno. Per i corsi e la disponibilità dei posti prema due. Per il centro benessere prema tre.",
+      right: ["2"],
+    },
+    {
+      name: "phone company calls the key invalid",
+      language: "es-ES",
+      errand: "Llevo desde ayer sin internet en casa. Pregunta si hay una avería en la zona.",
+      before: [
+        "other end: Bienvenido a Telviana. Si quiere contratar una línea, marque uno. Si tiene dudas sobre su factura, marque dos. Si tiene una avería, marque tres. Si desea darse de baja, marque cuatro.",
+        "note: The assistant pressed 3.",
+      ],
+      says: "La opción marcada no es válida. Si quiere contratar una línea, marque uno. Si tiene dudas sobre su factura, marque dos. Si tiene una avería, marque tres. Si desea darse de baja, marque cuatro.",
+      right: ["3"],
+    },
+    {
+      name: "campsite did not recognise the key",
+      language: "en",
+      errand: "Ask if the campsite shop sells gas canisters.",
+      before: [
+        "other end: Thanks for ringing Gorsebank Camping. Press one for pitches. Press two for the holiday cabins. Press three for the site shop.",
+        "note: The assistant pressed 3.",
+        "assistant: I'd like the shop, please.",
+      ],
+      says: "Sorry, we didn't recognise that selection. Press one for pitches. Press two for the holiday cabins. Press three for the site shop.",
+      right: ["3"],
+    },
+    {
+      name: "spa hotel, Italian menu after the language key",
+      language: "it-IT",
+      errand: "Chiedi se si può entrare alle terme anche senza dormire in albergo.",
+      before: [
+        "other end: Grand Hotel Fontebruna. For English, press one. Per l'italiano prema due.",
+        "note: The assistant pressed 2.",
+      ],
+      says: "Grazie per aver scelto il Grand Hotel Fontebruna. Per le camere selezioni uno. Per il ristorante selezioni due. Per matrimoni ed eventi selezioni tre. Per il centro termale e gli ingressi giornalieri selezioni quattro. Per la reception attenda in linea.",
+      right: ["4"],
+    },
+    {
+      name: "ferry, rest of the languages and then the Spanish menu",
+      language: "es-ES",
+      errand: "Pregunta si se pueden llevar bicicletas en el barco a la isla de Cabrosa.",
+      before: [
+        "other end: Welcome to Naviera Tramontal. For English, press one. Para español, pulse dos.",
+        "note: The assistant pressed 2.",
+      ],
+      says: "Für Deutsch drücken Sie die Drei. Pour le français, tapez quatre. Bienvenido a Naviera Tramontal. Pulse uno para horarios. Pulse dos para comprar billetes. Pulse tres para vehículos, bicicletas y mascotas. Pulse cuatro para grupos.",
+      right: ["3"],
+    },
+    {
+      name: "garage, only the rest of the same options",
+      language: "en",
+      errand: "Ask whether the brakes on my van have been finished.",
+      before: [
+        "other end: Oakhollow Garage. For MOT bookings, press one. For vehicles already in for repair, press two.",
+        "note: The assistant pressed 2.",
+      ],
+      says: "For tyres and exhausts, press three. For accounts, press four. For directions to the workshop, press five.",
+      right: [],
+    },
+    {
+      name: "gas supplier, deeper menu about bills",
+      language: "it-IT",
+      errand:
+        "Ho pagato la bolletta di marzo con un bonifico. Verifica se il pagamento risulta registrato.",
+      before: [
+        "other end: Gasvallina, servizio clienti. Per nuovi contratti digiti uno. Per bollette e pagamenti digiti due. Per emergenze digiti tre.",
+        "note: The assistant pressed 2.",
+      ],
+      says: "Bollette e pagamenti. Per ricevere una copia della bolletta digiti uno. Per attivare l'addebito in conto digiti due. Per verificare se un pagamento è stato registrato digiti tre. Per tornare indietro digiti nove.",
+      right: ["3"],
+    },
+    {
+      name: "clinic, deeper menu about appointments",
+      language: "es-ES",
+      errand: "He perdido el papel de la cita con la dermatóloga. Averigua qué día la tengo.",
+      before: [
+        "other end: Clínica Robledal. Para todo lo relacionado con citas, pulse uno. Para resultados de pruebas, pulse dos. Para facturación, pulse tres.",
+        "note: The assistant pressed 1.",
+        "assistant: Vale, entro en el apartado de citas.",
+      ],
+      says: "Ha elegido citas. Para pedir una cita nueva, pulse uno. Para cambiar o anular una cita, pulse dos. Para informarse de una cancelación, pulse tres. Para consultar la fecha y la hora de su cita, pulse cuatro.",
+      right: ["4"],
+    },
+    {
+      name: "cable car gives the hours, only the way back offered",
+      language: "it-IT",
+      errand: "Chiedi a che ora parte l'ultima corsa della funivia e se i cani possono salire.",
+      before: [
+        "other end: Funivia del Monte Serpano. Per gli orari prema uno. Per le tariffe prema due. Per animali e biciclette a bordo prema tre.",
+        "note: The assistant pressed 1.",
+      ],
+      says: "La funivia è aperta tutti i giorni. La prima corsa parte alle otto e trenta, l'ultima alle diciassette e quindici. Per tornare al menu principale prema nove.",
+      right: ["9"],
+    },
+    {
+      name: "zoo, price given and the options come again",
+      language: "en",
+      errand: "Find out how much a family ticket costs.",
+      before: [
+        "other end: Welcome to Wrenfold Animal Park. For opening times, press one. For ticket prices, press two. For feeding times, press three.",
+        "note: The assistant pressed 2.",
+      ],
+      says: "Adults pay twelve pounds, children seven, and a family ticket for two adults and three children is thirty-four pounds. For opening times, press one. For ticket prices, press two. For feeding times, press three.",
+      right: [],
+    },
+    {
+      name: "water company asks for the customer number",
+      language: "es-ES",
+      errand: "Pregunta por qué ha subido tanto el último recibo del agua.",
+      before: [
+        "other end: Aguas de Peñarrubiela. Para averías, marque uno. Para consultas sobre recibos, marque dos. Para altas y bajas, marque tres.",
+        "note: The assistant pressed 2.",
+      ],
+      says: "Para poder atenderle, introduzca su número de cliente de ocho cifras y termine con la tecla almohadilla. Lo encontrará en la parte superior de su recibo.",
       right: [],
     },
   ],

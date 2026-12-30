@@ -3180,6 +3180,8 @@ export type MenuKey = (typeof MENU_KEYS)[number];
 export type PhoneMenuVerdict = {
   /** The key to press now, if it is clear. */
   press?: MenuKey | undefined;
+  /** The key that still counts as right if it was clear in the reading before this one. */
+  holds?: MenuKey | undefined;
   /** The other end turned the last key down, and offers the same menu again. */
   isRefused?: boolean | undefined;
   /** The best key so far and how sure that is, for the host's log. */
@@ -3323,7 +3325,7 @@ const PHONE_MENU_QUESTIONS: readonly Question[] = [
  * With `effect` or `next` 0.1 lower, a key that pays or cancels goes out. `line` settled nothing in
  * them from 0.5 to 0.6.
  */
-const MENU_CONFIDENCE = { key: 0.6, menu: 0.5, next: 0.7, effect: 0.7, line: 0.6 };
+const MENU_CONFIDENCE = { key: 0.6, holds: 0.4, menu: 0.5, next: 0.7, effect: 0.7, line: 0.6 };
 
 /**
  * Tells which key of a phone menu to press now, asked while the menu is still talking. It names one
@@ -3343,6 +3345,13 @@ export function createPhoneMenuJudge(options: DecisionsOptions): PhoneMenuJudge 
     );
     if (!key || !fit || !effect || !menu || !line) return;
     const { another = 0, refused = 0 } = next?.probabilities ?? {};
+    const best = MENU_KEYS.find((value) => value === key.choice);
+    const isHolding =
+      key.confidence >= MENU_CONFIDENCE.holds &&
+      fit.choice === "exact" &&
+      effect.choice === "leads" &&
+      (menu.choice === "waits" || menu.choice === "tells") &&
+      line.choice === "machine";
     const isClear =
       key.confidence >= MENU_CONFIDENCE.key &&
       fit.choice === "exact" &&
@@ -3355,7 +3364,8 @@ export function createPhoneMenuJudge(options: DecisionsOptions): PhoneMenuJudge 
       // begins again may have taken the key just now, so that is left to her work.
       (!before.length || another + refused >= MENU_CONFIDENCE.next);
     return {
-      press: isClear ? MENU_KEYS.find((value) => value === key.choice) : undefined,
+      press: isClear ? best : undefined,
+      holds: isHolding ? best : undefined,
       isRefused: refused > another,
       key: key.choice,
       confidence: key.confidence,
