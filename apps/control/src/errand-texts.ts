@@ -396,17 +396,17 @@ const ES: ErrandTexts = {
     phoneRefused: (error) =>
       `El teléfono no pudo hacer la llamada.${error ? ` Respondió: «${error}».` : ""}`,
     noModel: (reason) =>
-      `No se ha llamado, porque el modelo para llamar a los negocios no puede funcionar. ${reason} Puedes elegir otro en Settings, en «Worker models».`,
+      `No se ha llamado porque el modelo para llamar a los negocios no puede usarse. ${reason} Puedes elegir otro en los ajustes, en «Worker models».`,
     whyNoModel: {
       "no-access": (model) => `Overseer no tiene acceso a ${model} ahora mismo.`,
       "no-effort": (model, effort) => `${model} no tiene el nivel de esfuerzo «${effort}».`,
       "no-fast-tier": (model) => `${model} no admite el modo rápido.`,
       "credential-missing": (model) =>
-        `Falta la credencial de ${model}. Se arregla iniciando sesión otra vez en su proveedor o cambiando la clave.`,
+        `Falta la credencial de ${model}. Se arregla volviendo a iniciar sesión en su proveedor o cambiando la clave.`,
       "credential-expired": (model) =>
-        `La credencial de ${model} ha caducado. Se arregla iniciando sesión otra vez en su proveedor o cambiando la clave.`,
+        `La credencial de ${model} ha caducado. Se arregla volviendo a iniciar sesión en su proveedor o cambiando la clave.`,
       "credential-invalid": (model) =>
-        `La credencial de ${model} no es válida. Se arregla iniciando sesión otra vez en su proveedor o cambiando la clave.`,
+        `La credencial de ${model} no es válida. Se arregla volviendo a iniciar sesión en su proveedor o cambiando la clave.`,
       unreachable: (model) =>
         `El proveedor de ${model} no respondió. Puede que funcione más tarde.`,
     },

@@ -40,6 +40,14 @@ test("what belongs to no conversation is in the language of the one that they us
   expect(ownerLanguage(made.ledger)).toBe("en");
 });
 
+test("what belongs to one is in its language for as long as it can go there", () => {
+  const { ledger } = used("es-ES");
+  expect(ownerLanguage(ledger, SESSION)).toBe("en");
+  expect(ownerLanguage(ledger, "never seen")).toBe("es-ES");
+  ledger.database.run("UPDATE conversation_legs SET withheld = 1 WHERE session_id = ?", [SESSION]);
+  expect(ownerLanguage(ledger, SESSION)).toBe("es-ES");
+});
+
 test("or of the voice for new conversations, before there is one", () => {
   const { ledger, database } = world();
   database.run("DELETE FROM conversation_legs");

@@ -19,9 +19,10 @@ export type SummarizedCall = Readonly<{
     result: string;
     /** What stands now, also from earlier calls. */
     terms?: string | undefined;
+    /** What earlier calls about the same matter had come to, before this one. */
     earlierTerms?: string | undefined;
     ownerSaidYesTo?: string | undefined;
-    /** What is in doubt or still open. */
+    /** What is in doubt or still open, with the codes that cannot be relied on. */
     open?: string | undefined;
     calendar?: string | undefined;
     notes: string;
@@ -108,10 +109,10 @@ const systemPrompt = ({ caller, isCallBack }: SummarizedCall, locale: VoiceLocal
     OWNER,
     `${writeIn(locale)} Your first sentence is the result: the answer to what they wanted, or that there is none. It names the place, which is "venueName", and the day and time of anything that was booked. Then what they have to do, bring or pay, and what is still open.`,
     VALUES,
-    `Say only what the call shows. Keep what the venue confirmed apart from what ${caller} only said or asked, and what was offered or explained apart from what was agreed. A yes answers the question before it.`,
+    `Say only what the call and "record" show. Keep what the venue confirmed apart from what ${caller} only said or asked, and what was offered or explained apart from what was agreed. A yes answers the question before it.`,
     ...(isCallBack ? [UNCHECKED] : []),
     RECOGNITION,
-    '"record" is what the review of the whole call came to. Your text takes the place of "notes", so it agrees with the record and has every code that "notes" calls uncertain or taken back. The owner reads "open" and "calendar" right below it, so leave out what they say. If something may not be as the owner asked for it, say what differs, as far as the call shows it.',
+    '"record" is what the review of the whole call came to. Your text takes the place of "notes" and agrees with the record. "earlierTerms" were agreed on an earlier call about the same matter: what of them still holds belongs in the report too, and so does what this call changed. The owner reads "open" and "calendar" right below it, so leave out what they say. If something may not be as the owner asked for it, say what differs, as far as the call shows it.',
     `Answer with the JSON object alone: ${SUMMARY}`,
   ].join("\n");
 const summarySchema = z.object({ report: z.string().trim().min(1) });

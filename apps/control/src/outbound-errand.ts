@@ -450,6 +450,8 @@ export type OutboundCallOutcome = Readonly<{
   openQuestion?: string;
   /** What the owner should know of a result that stands. */
   remark?: string;
+  /** Codes of this call that they cannot rely on. Notes that quote the call name them too. */
+  unsureCodes?: string;
   extractedFacts: readonly SpeakerAttributedFact[];
   notes: string;
   /** The notes tell the owner what came of the call. Otherwise they quote what was said on it. */
@@ -1586,6 +1588,7 @@ function buildOutcomeFromExtraction(
       : {}),
     ...(extraction.openQuestion ? { openQuestion: extraction.openQuestion } : {}),
     ...(extraction.remark ? { remark: extraction.remark } : {}),
+    ...(extraction.unsureCodes ? { unsureCodes: extraction.unsureCodes } : {}),
     extractedFacts: extraction.facts,
     notes: extraction.notes,
     followupNeeded: extraction.followupNeeded,
@@ -1748,8 +1751,7 @@ function inboxReport(
   language: string | undefined,
   locale: VoiceLocale | undefined,
 ): string {
-  const { acceptedOffer, agreement, classification, openQuestion, remark, notes, isWritten } =
-    outcome;
+  const { acceptedOffer, agreement, classification, openQuestion, notes, isWritten } = outcome;
   const open =
     classification === "uncertain" || classification === "escalated" || agreement === "doubted";
   const terms = agreedTerms(outcome)?.replaceAll(" · ", ", ");
@@ -1762,7 +1764,9 @@ function inboxReport(
     acceptedOffer && errandTexts(locale).report.saidYes(acceptedOffer),
     isOffer && question,
     isWritten ? notes : settled,
-    !isOffer && (question ?? remark),
+    !isOffer && question,
+    outcome.remark,
+    isWritten && outcome.unsureCodes,
     calendar,
     !isWritten && notes,
   ]
@@ -1823,13 +1827,25 @@ function reportWithin(
 
 const labelled = (label: string, value: string | undefined) => value && `${label}: ${value}`;
 
+/** Whatever of a call is in doubt or unanswered. */
+const openPoints = ({ openQuestion, remark, unsureCodes }: OutboundCallOutcome) =>
+  [openQuestion, remark, unsureCodes].filter((point) => point !== undefined);
+
+/** The same beside the notes. Notes that quote the call have its codes already. */
+const openBesideNotes = (outcome: OutboundCallOutcome) =>
+  openPoints(outcome.isWritten ? outcome : { ...outcome, unsureCodes: undefined });
+
+/** What a call that only asked something came to. */
+export const formatAnswer = (outcome: OutboundCallOutcome) =>
+  [`${outcome.venueName} — ${outcome.notes}`, ...openBesideNotes(outcome)].join("\n");
+
 function formatOwnerSummaryMessage(
   outcome: OutboundCallOutcome,
   locale: VoiceLocale | undefined,
   options?: { isCallback?: boolean },
 ): string {
   if (!options?.isCallback && outcome.status === "confirmed" && outcome.informationOnly) {
-    return withUnsaid(`${outcome.venueName} — ${outcome.notes}`, outcome);
+    return withUnsaid(formatAnswer(outcome), outcome);
   }
   const text = errandTexts(locale).report;
   const heading = options?.isCallback ? text.callback : text.summary;
@@ -1848,7 +1864,7 @@ function formatOwnerSummaryMessage(
     options?.isCallback && labelled(text.details, summary),
     labelled(text.callbackWindow, outcome.callbackWindowText),
     calendarNews(outcome, locale),
-    labelled(text.open, outcome.openQuestion ?? outcome.remark),
+    ...openBesideNotes(outcome).map((point) => labelled(text.open, point)),
     labelled(text.notes, outcome.notes),
   ];
   return withUnsaid(
@@ -5862,6 +5878,9 @@ export class OutboundErrandOrchestrator {
       const scrubbedSummary = rawOutcome.acceptedTermsSummary
         ? collapseWhitespace(await scrubStrict(rawOutcome.acceptedTermsSummary, scrubOpts))
         : undefined;
+      const scrubbedUnsureCodes =
+        rawOutcome.unsureCodes &&
+        collapseWhitespace(await scrubStrict(rawOutcome.unsureCodes, scrubOpts));
       const scrubbedOpenQuestion = rawOutcome.openQuestion
         ? collapseWhitespace(await scrubStrict(rawOutcome.openQuestion, scrubOpts))
         : undefined;
@@ -5902,6 +5921,7 @@ export class OutboundErrandOrchestrator {
         ...(scrubbedPrice ? { price: scrubbedPrice } : {}),
         ...(scrubbedSummary ? { acceptedTermsSummary: scrubbedSummary } : {}),
         ...(scrubbedOpenQuestion ? { openQuestion: scrubbedOpenQuestion } : {}),
+        ...(scrubbedUnsureCodes ? { unsureCodes: scrubbedUnsureCodes } : {}),
         notes: scrubbedNotes,
         ...(scrubbedFollowupEntry ? { followupEntry: scrubbedFollowupEntry } : {}),
         ...(cleanLearnedMemory
@@ -6142,7 +6162,7 @@ export class OutboundErrandOrchestrator {
               ? lockScreen.confirmed
               : lockScreen.update,
         agreements: agreed ? [agreed] : [],
-        openItems: outcome.openQuestion ? [outcome.openQuestion] : [],
+        openItems: [outcome.openQuestion, outcome.unsureCodes].filter((open) => open !== undefined),
         scrubbedTranscript,
       });
       if (!inboxResult.complete) allEffectsComplete = false;
@@ -6256,29 +6276,34 @@ export class OutboundErrandOrchestrator {
     const waitMs = this.#options.callWorkWaitMs ?? CALL_WORK_WAIT_MS;
     const began = performance.now();
     const locale = this.#ownerLocale({ originatingSessionId }) ?? "en";
-    const summing = outcome.isWritten
-      ? undefined
-      : this.#summarize(
-          {
-            ...call,
-            record: {
-              result: outcomeLabel(outcome, locale),
-              terms: agreedTerms(outcome),
-              earlierTerms,
-              ownerSaidYesTo: outcome.acceptedOffer,
-              open: outcome.openQuestion ?? outcome.remark,
-              calendar: calendarNews(outcome, locale),
-              notes: outcome.notes,
+    const stands = () => this.#stillStands(outcome.errandId, connectedAt);
+    const asksAfter = askAfter && outcome.calendar?.status === "unseen" && stands();
+    // A goal is told what its calls came to by the attempt itself, and nobody reads a report of one.
+    const summing =
+      outcome.isWritten || isGoalCall(outcome.errandId)
+        ? undefined
+        : this.#summarize(
+            {
+              ...call,
+              record: {
+                result: outcomeLabel(outcome, locale),
+                terms: agreedTerms(outcome),
+                earlierTerms,
+                ownerSaidYesTo: outcome.acceptedOffer,
+                open: openPoints(outcome).join("\n") || undefined,
+                calendar: calendarNews(
+                  asksAfter ? { ...outcome, calendar: { status: "looking" } } : outcome,
+                  locale,
+                ),
+                notes: outcome.notes,
+              },
             },
-          },
-          locale,
-          phoneSessionId,
-        );
+            locale,
+            phoneSessionId,
+          );
     let { unsaid } = outcome;
     let reported = outcome;
-    const stands = () => this.#stillStands(outcome.errandId, connectedAt);
-    const { calendar } = outcome;
-    if (askAfter && calendar?.status === "unseen" && stands()) {
+    if (asksAfter) {
       const hasBegun = await askAfter(
         calendarTurn({ turns: call.turns, leftOpen: outcome.openQuestion, locale }),
         stands,
@@ -6315,6 +6340,7 @@ export class OutboundErrandOrchestrator {
     if (callWork && unsaid === undefined) return undefined;
 
     const summary = await summing;
+    if (this.#closed) return undefined;
     if (summary) {
       reported = { ...reported, notes: summary, isWritten: true };
       this.#store.updatePendingOutcome(
@@ -6325,7 +6351,7 @@ export class OutboundErrandOrchestrator {
           errandId: outcome.errandId,
         }),
       );
-    } else if (summing && this.#closed) return undefined;
+    }
     if (!unsaid?.findings) return reported;
 
     const { findings, ...found } = unsaid;
@@ -6690,6 +6716,9 @@ export class OutboundErrandOrchestrator {
       const scrubbedSummary = rawOutcome.acceptedTermsSummary
         ? collapseWhitespace(await scrubStrict(rawOutcome.acceptedTermsSummary, scrubOpts))
         : undefined;
+      const scrubbedUnsureCodes =
+        rawOutcome.unsureCodes &&
+        collapseWhitespace(await scrubStrict(rawOutcome.unsureCodes, scrubOpts));
       const scrubbedOpenQuestion = rawOutcome.openQuestion
         ? collapseWhitespace(await scrubStrict(rawOutcome.openQuestion, scrubOpts))
         : undefined;
@@ -6726,6 +6755,7 @@ export class OutboundErrandOrchestrator {
         ...(scrubbedPrice ? { price: scrubbedPrice } : {}),
         ...(scrubbedSummary ? { acceptedTermsSummary: scrubbedSummary } : {}),
         ...(scrubbedOpenQuestion ? { openQuestion: scrubbedOpenQuestion } : {}),
+        ...(scrubbedUnsureCodes ? { unsureCodes: scrubbedUnsureCodes } : {}),
         notes: scrubbedNotes,
         ...(cleanLearnedMemory
           ? { learnedMemory: cleanLearnedMemory }
@@ -6912,7 +6942,9 @@ export class OutboundErrandOrchestrator {
             ? lockScreen.callbackConfirmed
             : lockScreen.callback,
         agreements: agreed ? [agreed] : [],
-        openItems: isResolved ? [] : outcome.openQuestion ? [outcome.openQuestion] : [],
+        openItems: [isResolved ? undefined : outcome.openQuestion, outcome.unsureCodes].filter(
+          (open) => open !== undefined,
+        ),
         scrubbedTranscript,
       });
       if (!inboxRes.complete) allEffectsComplete = false;

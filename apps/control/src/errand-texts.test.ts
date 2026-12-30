@@ -26,6 +26,8 @@ function written(texts: object, path = ""): [string, string][] {
     if (typeof text !== "function") return written(text, `${at}.`);
     const isOfList = at === "outcome.and" || at === "outcome.quotes";
     if (isOfList) return [[at, text(["uno", "dos", "tres"])]];
+    if (at === "payment.checking")
+      return [true, false].map((isBooked) => [`${at} ${isBooked}`, text("uno", { isBooked })]);
     return [[at, at === "call.state" ? text("failed") : text("uno", "dos", "tres")]];
   });
 }

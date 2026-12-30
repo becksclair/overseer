@@ -508,6 +508,10 @@ test("a booking that is likely beyond the owner's word stands, with a word on it
   const asked = await finish({ ...call, asked: "It is on the patio. All right?" });
   expect(asked.report).toContain(`${check} `);
   expect(asked.report).toContain("still open: It is on the patio.");
+  // Nor does an answer that is missing take its place.
+  const missing = await finish({ ...call, mandate: { ...transaction, requested: ["price"] } });
+  expect(missing.message).toContain("- Open: Action agreed, still missing price\n");
+  for (const text of [missing.message, missing.inbox]) expect(text).toContain(check);
 });
 
 test("a later chat never reads that a booking failed when it may stand", async () => {
