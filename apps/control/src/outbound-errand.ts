@@ -195,7 +195,7 @@ const DEFAULT_SCHEDULER_INTERVAL_MS = 30_000;
 /** A calendar request gives up after 10 seconds, so a save has answered by then. */
 const CALENDAR_SAVE_WAIT_MS = 12_000;
 /** The report has the outcome of the call, which must not wait for work that takes long or never ends. */
-const CALL_WORK_WAIT_MS = 60_000;
+export const CALL_WORK_WAIT_MS = 60_000;
 /** Somebody is on the line, so she goes on without an answer that takes longer. */
 const CALL_BACK_WAIT_MS = 10_000;
 const DEFAULT_MAX_RETRY_ATTEMPTS = 2;

@@ -112,8 +112,7 @@ const TEXTS = {
       untouched: "Nobody has worked on it.",
       unfinished: "The work on it stopped before it was finished.",
       call_ended: "The assistant ended the call, and nobody has worked on it.",
-      unheard:
-        "The work on it is finished, but the call was over before the caller heard the answer.",
+      unheard: "The work on it is finished, but the call was over by then.",
       cut_off:
         "Overseer restarted while it was being worked on. The work is finished now, but the caller has not heard the answer.",
     },
@@ -149,8 +148,7 @@ const TEXTS = {
       untouched: "Nadie se ha ocupado de ello.",
       unfinished: "Se dejó de trabajar en ello antes de terminar.",
       call_ended: "La asistente terminó la llamada, y nadie se ha ocupado de ello.",
-      unheard:
-        "Ya se ha terminado de trabajar en ello, pero la llamada acabó antes de que quien llamó oyera la respuesta.",
+      unheard: "Ya se ha terminado de trabajar en ello, pero la llamada ya había acabado.",
       cut_off:
         "Overseer se reinició mientras se trabajaba en ello. El trabajo ya ha terminado, pero quien llamó no ha oído la respuesta.",
     },
@@ -174,6 +172,17 @@ const TEXTS = {
   VoiceLocale,
   Record<string, unknown> & { work: Record<CallerWork, string>; help: Record<Help, string> }
 >;
+
+/** Why a caller's request has no result, for the owner. Undefined if it has one or was called off. */
+export function whyStopped(
+  end: EventEnvelope | undefined,
+  locale: VoiceLocale,
+): string | undefined {
+  const { work } = TEXTS[locale];
+  if (end?.type === "TaskFailed")
+    return end.payload.code === "operator_unavailable" ? work.untouched : work.unfinished;
+  return end?.type === "TaskCancelled" && end.payload.reason ? work.unfinished : undefined;
+}
 
 /** How a request ended that went to the owner instead of the operator. */
 export const passedOnEventId = (commandId: string) => `passed-on:${commandId}`;
@@ -290,23 +299,38 @@ export const legSources = (
       .map(({ id }) => callSources(database, id)),
   );
 
-/** Whether the line showed a number of the owner, so that what was said can be a try at the passphrase. */
-function canHoldPassphrase(database: Database, commandId: string): boolean {
+/** The call on which this was asked for, if it came in. */
+function incomingCallOf(database: Database, commandId: string): { isLocked: number } | undefined {
   const asked = database
     .query<{ sessionId: string; leg: string }, [string]>(
       "SELECT session_id AS sessionId, provider_session_id AS leg FROM delegations WHERE command_id = ?",
     )
     .get(commandId);
-  if (!asked) return false;
+  if (!asked) return undefined;
   const { sessionId, leg } = asked;
   return (
     database
-      .query<unknown, [string, string]>(
-        "SELECT 1 FROM incoming_calls WHERE session_id = ? AND voice_call = ? AND is_locked = 1",
+      .query<{ isLocked: number }, [string, string]>(
+        "SELECT is_locked AS isLocked FROM incoming_calls WHERE session_id = ? AND voice_call = ?",
       )
-      .get(sessionId, callOf(database, sessionId, leg)) !== null
+      .get(sessionId, callOf(database, sessionId, leg)) ?? undefined
   );
 }
+
+/** Whether the line showed a number of the owner, so that what was said can be a try at the passphrase. */
+const canHoldPassphrase = (database: Database, commandId: string): boolean =>
+  incomingCallOf(database, commandId)?.isLocked === 1;
+
+/**
+ * Whether it was asked for on a call that came in and whose report has what nobody on it was told. A
+ * call that can hold tries at the passphrase is reported without anything of it.
+ */
+export const isInCallersReport = (database: Database, commandId: string): boolean =>
+  incomingCallOf(database, commandId)?.isLocked === 0;
+
+/** Whether the owner has a message about this request alone, or it ended with one that adds nothing. */
+export const isPassedOn = (ledger: Ledger, commandId: string): boolean =>
+  [passedOnEventId(commandId), EVENT_IDS + commandId].some((id) => ledger.findSessionEventById(id));
 
 /** Each request on a call brings all that was said on it. This leaves out what an earlier one had. */
 function newWords(instruction: string, before: string | undefined) {
@@ -580,6 +604,12 @@ function requestsOfCall(database: Database, { sessionId, commandIds }: CallWork)
   return all.filter(({ leg }) => callOf(database, sessionId, leg) === call);
 }
 
+/** The last request on the call, which brings all that was said until then. */
+export function lastRequest(database: Database, work: CallWork): string | undefined {
+  const last = requestsOfCall(database, work).at(-1);
+  return last && saidWith(database, last.commandId);
+}
+
 /** All that the owner was sent about this call: its report, and each message about its work. */
 function toldOfCall(records: CallRecords, work: CallWork): string[] {
   const { database, phoneErrands } = records;
@@ -618,8 +648,7 @@ export function findingsOfCall(ledger: Ledger, work: CallWork): CallFindings {
   const { number, isOutbound } = callerRequest(database, commandId);
   const errand = isOutbound ? errandOf(ledger, work.sessionId, commandId) : undefined;
   // A caller can have tried the passphrase, and has a report of their own that says what they said.
-  const last = isOutbound ? requestsOfCall(database, work).at(-1) : undefined;
-  const words = last && saidWith(database, last.commandId);
+  const words = isOutbound ? lastRequest(database, work) : undefined;
   return {
     isPlaced: isOutbound,
     place: isOutbound ? errand?.venueName : (number ?? undefined),
@@ -691,7 +720,8 @@ export function endUnsent<T>(
     const ended = end();
     for (const { id } of open) {
       const task = ledger.taskDispatchForCommand(id);
-      if (task?.state !== "failed") continue;
+      // The report of a call that came in has it, which is still to come or is added to.
+      if (task?.state !== "failed" || isInCallersReport(ledger.database, id)) continue;
       try {
         tellOwnerOfCaller(ledger, task, { work: "untouched", timeZone });
       } catch (error) {
