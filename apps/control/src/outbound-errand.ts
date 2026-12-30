@@ -6355,6 +6355,14 @@ export class OutboundErrandOrchestrator {
           matchedErrand = this.#store.getErrand(foundOnCall);
         if (foundOnCall && matchedErrand && foundOnCall !== matchedErrand.errandId)
           return undefined;
+        // Nobody would hear of an appointment that this call saved for another errand.
+        if (
+          matchedErrand &&
+          this.#store
+            .openWithEventSince(startedAt)
+            .some(({ errandId }) => errandId !== matchedErrand?.errandId)
+        )
+          return undefined;
 
         const { numberMatched } = this.#store.findPendingCallbackCandidates(
           effectiveCaller,

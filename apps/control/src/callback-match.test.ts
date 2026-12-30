@@ -509,6 +509,27 @@ describe("a reading that comes after its time", () => {
     if (!settled) isWaiting(line, "optician");
   });
 
+  test.each<Venue | undefined>(["tuner", undefined])(
+    "leaves both errands open if an appointment was saved for the one before (whole call: %s)",
+    async (after) => {
+      const line = answersByHand(EYE_TEST);
+      await savesEyeTest(line);
+
+      line.says(PIANO);
+      const other = line.match();
+      await line.answer(1, "tuner");
+      expect(await other).toMatchObject({ data: { matched: true } });
+      const ended = line.end();
+      await line.answer(2, after);
+      // The call is reported by itself then, and the report names the appointment.
+      expect(await ended).toBeUndefined();
+      isWaiting(line, "optician", "tuner");
+      expect(line.orch.store.openWithEventSince(NOW.toISOString())).toMatchObject([
+        { errandId: "optician" },
+      ]);
+    },
+  );
+
   test("counts for nobody once they have said more, and is stopped then", async () => {
     const line = answersByHand(EYE_TEST);
     const first = line.match();
