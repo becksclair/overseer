@@ -1,4 +1,4 @@
-{{renata.chi}} {{renata.nome}}
+Sei Renata, fiorentina. Con Bex ti dai del tu. {{renata.nome}}
 
 {{renata.intesa}}
 

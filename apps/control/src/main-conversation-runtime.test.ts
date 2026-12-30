@@ -1286,6 +1286,34 @@ test("a task still running from another call brings its title into the next one 
   expect(next.startup?.sources).toEqual([]);
 });
 
+test("an outdated session that its work keeps in use calls with her words of now", async () => {
+  const { settings, revision } = ledger.defaultSettings();
+  ledger.updateDefaultSettings(revision, { ...settings, persona_id: "marta" });
+  const legNow = async () =>
+    (await (await fetch(`http://127.0.0.1:${runtime.port}/v1/conversation`)).json()).leg;
+  const { sessionId } = await legNow();
+  let connectionEpoch = await connect(sessionId);
+  sockets[0]!.socket.send(JSON.stringify(taskCommand(sessionId, connectionEpoch, "typed")));
+  await until(() => ledger.taskDispatchForCommand("typed")?.state === "active");
+
+  const now = ledger.personaSnapshot(sessionId);
+  const before = { ...now, revision: 1, raw: { ...now.raw, live: "Habla siempre en español." } };
+  ledger.database.run(
+    `UPDATE session_persona_snapshots SET persona_revision = 1, package_hash = ?, snapshot_json = ?
+     WHERE session_id = ?`,
+    ["0".repeat(64), JSON.stringify(before), sessionId],
+  );
+  expect(await legNow()).toMatchObject({ sessionId, mode: "resume" });
+  connectionEpoch = await connect(sessionId, { type: "resume" });
+  await openAiCall(runtime, "POST", { sessionId, connectionEpoch });
+
+  const told = realtime.created.at(-1)!.persona.effectiveLiveInstructions;
+  expect(told).toContain(now.raw.live);
+  expect(told).not.toContain(before.raw.live);
+  expect(ledger.taskDispatchForCommand("typed")?.state).toBe("active");
+  expect(operator.actions).toHaveLength(1);
+});
+
 test("work from before labels is told as before, and keeps her replies out of memory only", async () => {
   let connectionEpoch = await connect("voice-1");
   const jars = "There are two walrus jars.";

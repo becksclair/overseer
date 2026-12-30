@@ -264,14 +264,21 @@ test("a caller takes its turn when something happens on its side", async () => {
   await saysOnly(caller, "Connecting you.");
 });
 
-test("a reply without a message is asked for again", async () => {
+test("a reply without a message is asked for again once it is booked", async () => {
   const text = JSON.stringify(says("Hello."));
   const outputs = [[], [{ content: [{ type: "output_text", text }] }]];
-  const fetching = spyOn(globalThis, "fetch").mockImplementation((async () =>
-    Response.json({ output: outputs.shift() })) as unknown as typeof fetch);
+  const usage = { input_tokens: 1_000, output_tokens: 100 };
+  const purse = { usd: 0 };
+  const booked: number[] = [];
+  const fetching = spyOn(globalThis, "fetch").mockImplementation((async () => {
+    booked.push(purse.usd);
+    return Response.json({ output: outputs.shift(), usage });
+  }) as unknown as typeof fetch);
   closers.push(() => fetching.mockRestore());
-  expect(await createReader("key").read("", [])).toEqual(says("Hello."));
-  expect(fetching).toHaveBeenCalledTimes(2);
+  expect(await createReader("key", undefined, purse).read("", [])).toEqual(says("Hello."));
+  expect(booked).toHaveLength(2);
+  expect(booked[1]).toBeGreaterThan(0);
+  expect(purse.usd).toBeCloseTo(2 * booked[1]!, 10);
 });
 
 test("an answer that broke off is counted at the most it could cost, limit or not", async () => {
