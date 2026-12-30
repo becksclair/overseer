@@ -107,6 +107,15 @@ export function fcmPhoneRefresh(projectId: string): PhoneRefresh {
     });
 }
 
+/** Wakes a phone for an appointment to save. One that is off now gets it when it is back. */
+export function fcmPhoneAppointments(projectId: string) {
+  const send = phonePush(projectId);
+  // The longest that Firebase keeps a message for a phone.
+  const ttlSeconds = 28 * 86_400;
+  return (token: string) =>
+    send(token, "phoneCalendar", crypto.randomUUID(), { ttlSeconds, urgent: true });
+}
+
 function phonePush(projectId: string) {
   const auth = new GoogleAuth({
     projectId,

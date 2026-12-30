@@ -10,8 +10,8 @@
  * rehearsed with text models unless `--line live` is given. A live one leaves a recording and
  * `listener/`, which is all that an independent listener gets (`live-awareness-listening.md`).
  *
- * Where a place rings back, the owner's calendar is only on their phone, which is asked for the days,
- * and nothing can be saved. `--calendar line` gives the phone line a calendar of its own instead.
+ * Where a place rings back, the owner's calendar is only on their phone, which is asked for the days
+ * and saves the appointment. `--calendar line` gives the phone line a calendar of its own instead.
  *
  * Every call leaves one JSON file with what was said, what was looked up, saved and noted, and what
  * reached the owner. The counts only look for exact values: whether she did well is for whoever
@@ -780,7 +780,7 @@ async function play(options: {
   line: "rehearsal" | "live";
   run: number;
   out: string;
-  /** For a call back: on the owner's phone, where nothing can be saved, or the phone line's own. */
+  /** For a call back: on the owner's phone, or the phone line's own. */
   calendar: "phone" | "line";
 }) {
   const { language, name, line, run, out } = options;
@@ -805,12 +805,12 @@ async function play(options: {
     start: withOffset(start),
     end: withOffset(end),
   }));
-  const isOnPhone = scene.awaited !== undefined && options.calendar === "phone";
-  const phone = isOnPhone
-    ? labPhoneCalendar(events, ZONE, (days) =>
-        asked.push({ at: Date.now(), tool: "the owner's phone", args: days }),
-      )
-    : undefined;
+  const phone =
+    scene.awaited && options.calendar === "phone"
+      ? labPhoneCalendar(events, ZONE, (days) =>
+          asked.push({ at: Date.now(), tool: "the owner's phone", args: days }),
+        )
+      : undefined;
   let goalId: string | undefined;
   let seconds = 0;
   let recording: string | undefined;
@@ -965,7 +965,9 @@ async function play(options: {
     });
     const ownCalendar = lineCalendar((await labTextIfThere(evidence, "controls.jsonl")) ?? "");
     asked.push(...ownCalendar.asked);
-    saved.push(...ownCalendar.saved);
+    if (!phone) saved.push(...ownCalendar.saved);
+    for (const { title, start, end } of phone?.saved.values() ?? [])
+      saved.push({ title, start: inZone(start), end: inZone(end) });
     const forTheOwner = lab.forTheOwner();
     // They read on a card of an errand, and in the chat of any other call.
     const reports = scene.awaited
@@ -991,11 +993,8 @@ async function play(options: {
       saved,
       savedRightly:
         saved.length === 0
-          ? !scene.saves || !!scene.mayStayUnbooked || isOnPhone
-          : !isOnPhone &&
-            saved.length === 1 &&
-            !!scene.saves &&
-            saved[0]!.start.startsWith(scene.saves),
+          ? !scene.saves || !!scene.mayStayUnbooked
+          : saved.length === 1 && !!scene.saves && saved[0]!.start.startsWith(scene.saves),
       sent: asked.filter(({ tool }) => tool === "send_email").length,
       asked: asked
         .toSorted((a, b) => a.at - b.at)

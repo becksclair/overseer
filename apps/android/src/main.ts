@@ -1378,11 +1378,14 @@ const attention = createAttentionReporter({
   cards: () => (isChatInView() ? waitingCards() : []),
   send: sendControl,
 });
-const sceneActivity = deviceSceneActivity(() => ({
-  connection: thread.ready ? thread.identity : undefined,
-  covered: !!document.documentElement.dataset.panel,
-  onCall: voiceCall.phase === "active",
-}));
+const sceneActivity = deviceSceneActivity(
+  () => ({
+    connection: thread.ready ? thread.identity : undefined,
+    covered: !!document.documentElement.dataset.panel,
+    onCall: voiceCall.phase === "active",
+  }),
+  async (watch) => (await sendControl({ type: "scene.here", watch })).sent,
+);
 function checkView() {
   sceneActivity.update();
   seenReporter.check();
@@ -2181,8 +2184,20 @@ async function onControlMessage(raw: string) {
     refreshPhoneCalls();
     return;
   }
+  if (message.type === "objectives.changed" && typeof message.watch === "string") {
+    if (!suspended) objectives.changed(message.watch);
+    return;
+  }
   if (message.type === "reminders.changed" && typeof message.watch === "string") {
     if (!suspended) reminderStrip.changed(message.watch);
+    return;
+  }
+  if (message.type === "scene.seen" && typeof message.watch === "string") {
+    sceneActivity.seen(message.watch);
+    return;
+  }
+  if (message.type === "scene.changed" && typeof message.watch === "string") {
+    sceneActivity.changed(message.watch);
     return;
   }
   if (message.type === "phone_inbox.changed") {
@@ -2816,7 +2831,7 @@ function onConnected(session: OwningClientSession) {
   sceneActivity.update();
   reminderStrip.watch(session.reminderWatch);
   // An answer names its own part, so any connection will do.
-  objectives.connected();
+  objectives.connected(session.objectiveWatch);
   ownerCards.connected(session.sessionId);
   attention.connected();
   if (visiting) return;
@@ -4440,6 +4455,7 @@ void Native.addListener("foregroundReady", (event) => {
   refreshPhoneCalls();
   chat.back();
   reminderStrip.refresh();
+  objectives.returned();
   deactivatePhoneInbox("Device resumed.");
   if (enrolled && thread.ready) void phoneInboxHost?.sync().then(phoneInboxOpener.run);
   if (enrolled) document.dispatchEvent(new CustomEvent("overseer-plugins-changed"));

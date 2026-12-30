@@ -8,7 +8,8 @@ import {
 } from "./android-acceptance-enrollment.ts";
 
 const RELEASE_APPLICATION_ID = "com.heliasar.overseer";
-const CALENDAR = "android.permission.READ_CALENDAR";
+/** Android asks for both at once. */
+const CALENDAR = ["android.permission.READ_CALENDAR", "android.permission.WRITE_CALENDAR"];
 const MIB = 2 ** 20;
 const mib = (bytes: number) => `${Math.round(bytes / MIB)} MiB`;
 
@@ -401,7 +402,7 @@ type CalendarSetting = { checked: boolean; disabled: boolean; label: string };
 
 /** The calendar setting, once the page has replaced its placeholder with Android's answer. */
 export function calendarState(setting: CalendarSetting | undefined): string | undefined {
-  const permission = /^Android calendar permission · (allowed|off)$/.exec(
+  const permission = /^Android calendar permission · (allowed|reading only|off)$/.exec(
     setting?.label ?? "",
   )?.[1];
   if (!setting || setting.disabled || !permission) return undefined;
@@ -506,14 +507,17 @@ export async function checkCalendarConsent(
   await toggle();
   await answerPrompt("deny");
   await expectState("After denying", "sharing off, permission off");
-  if ((await grants()).includes(CALENDAR)) throw new Error("A denial still granted the calendar");
+  if ((await grants()).some((name) => CALENDAR.includes(name)))
+    throw new Error("A denial still granted the calendar");
 
   await toggle();
   await answerPrompt("allow");
   await expectState("After granting", "sharing on, permission allowed");
   const added = (await grants()).filter((name) => !before.includes(name));
-  if (added.join() !== CALENDAR)
-    throw new Error(`Opting in granted ${added.join(", ") || "nothing"}, expected ${CALENDAR}`);
+  if (added.toSorted().join() !== CALENDAR.join())
+    throw new Error(
+      `Opting in granted ${added.join(", ") || "nothing"}, expected ${CALENDAR.join(", ")}`,
+    );
 
   await emulator.adb(["shell", "am", "force-stop", ANDROID_DEBUG_APPLICATION_ID]);
   await openSetting();
@@ -521,6 +525,8 @@ export async function checkCalendarConsent(
 
   await toggle();
   await expectState("After opting out", "sharing off, permission allowed");
-  if (!(await grants()).includes(CALENDAR)) throw new Error("Opting out revoked Android's grant");
-  return "off by default, prompt only on opt-in, denial, READ_CALENDAR grant, relaunch and opt-out";
+  const kept = await grants();
+  if (!CALENDAR.every((name) => kept.includes(name)))
+    throw new Error("Opting out revoked Android's grant");
+  return "off by default, prompt only on opt-in, denial, calendar grant, relaunch and opt-out";
 }

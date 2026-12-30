@@ -181,6 +181,8 @@ async function call(
     /** The line drops. The app comes back for the same call with `reconnects`. */
     drops: (code?: "out_of_credits") => gateway.closeCall("session", { ...(code && { code }) }),
     reconnects: () => connect(true),
+    /** Another call in the same session. */
+    redials: () => connect(),
     /** Overseer itself stops. */
     stops: () => gateway.closeAll(),
     /** Goes to Analysis Mode and back, each time on another connection. */
@@ -2069,7 +2071,8 @@ const visiting = (visit: Verdict, looks = true) => {
     aboutScreen: { visit },
     onVisit: ({ conversation }: { conversation: () => string }) => {
       visits.push(conversation);
-      return looks ? Promise.resolve() : undefined;
+      // It goes on for as long as a test lasts.
+      return looks ? new Promise<void>(() => {}) : undefined;
     },
   };
 };
@@ -2160,6 +2163,45 @@ describe("a plan to go somewhere that keeps opening hours", () => {
     c.says("Never mind, better at eleven,");
     await Bun.sleep(100);
     expect(visits[0]!()).toBe(`Her: ${PLAN}\nHer: Never mind, better at eleven,`);
+  });
+
+  test("is read with all that is said on its call, whatever the connection", async () => {
+    const { visits, ...options } = visiting(YES);
+    const c = await call(TALK, options);
+    c.says(PLAN);
+    await Bun.sleep(6_000);
+    c.says("Better at eleven.");
+    await Bun.sleep(100);
+    c.drops();
+    await c.reconnects();
+    const now = () => visits[0]!().split("\n").slice(1);
+    expect(now()).toEqual(["Her: Better at eleven."]);
+    c.says("Or at noon.");
+    await Bun.sleep(100);
+    c.drops();
+    await c.reconnects();
+    c.says("No, at one.");
+    await Bun.sleep(100);
+    const all = ["Her: Better at eleven.", "Her: Or at noon.", "Her: No, at one."];
+    expect(now()).toEqual(all);
+    c.hangsUp();
+    expect(now()).toEqual(all);
+  });
+
+  test("is not read with what is said on the next call", async () => {
+    const { visits, ...options } = visiting(YES);
+    const c = await call(TALK, options);
+    c.says(PLAN);
+    await Bun.sleep(6_000);
+    c.hangsUp();
+    await c.redials();
+    c.says("The dentist is at noon.");
+    await Bun.sleep(100);
+    c.drops();
+    await c.reconnects();
+    c.says("Not at one.");
+    await Bun.sleep(100);
+    expect(visits[0]!()).toBe(`Her: ${PLAN}`);
   });
 
   test("is left to the work that is started for the same words", async () => {

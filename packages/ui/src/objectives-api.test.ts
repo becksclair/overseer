@@ -84,3 +84,44 @@ test("the detail joins the full agreement to a limit that older readers can stil
   }));
   expect((await feed.api.read("lamp")).objective.limits[0]?.grant).toEqual(grant);
 });
+
+test("only a matching objectives list stops polling and stale replies cannot disarm recovery", async () => {
+  const polls: boolean[] = [];
+  const requests: ObjectiveRequest[] = [];
+  const late = Promise.withResolvers<unknown>();
+  const current = { enabled: true, objectives: objectiveList };
+  const feed = createObjectivesFeed(
+    async (request) => {
+      requests.push(request);
+      if (requests.length === 2) return late.promise;
+      if (requests.length === 3) throw new Error("restart");
+      if (requests.length === 5) return current;
+      return { ...current, watch: "a" };
+    },
+    (needed) => polls.push(needed),
+  );
+  await feed.connect("a");
+  expect(polls.at(-1)).toBe(false);
+  feed.changed("old");
+  expect(requests).toHaveLength(1);
+  const old = feed.poll();
+  await feed.poll();
+  expect(polls.at(-1)).toBe(true);
+  late.resolve({ ...current, objectives: [], watch: "a" });
+  await old;
+  expect(polls.at(-1)).toBe(true);
+  expect(feed.snapshot()).toEqual(objectiveList);
+  await feed.poll();
+  expect(polls.at(-1)).toBe(false);
+  await feed.poll();
+  expect(polls.at(-1)).toBe(true);
+  feed.changed("a");
+  feed.returned();
+  expect(requests).toEqual(
+    Array.from({ length: 7 }, (_, i) => ({ action: "list", watch: "a", read: i + 1 })),
+  );
+  feed.disconnect();
+  feed.changed("a");
+  feed.returned();
+  expect(requests).toHaveLength(7);
+});

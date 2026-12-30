@@ -33,6 +33,7 @@ test("whoever sums a call up knows what is on record of it, and takes no word of
   // Its name can come from a search result.
   expect(asked[0]!.system).not.toContain(call.venueName);
   expect(asked[0]!.system).toContain("Spanish");
+  expect(asked[0]!.system).toContain("what the place asked and got no answer to");
 });
 
 test("only a call back says that nobody checked who it was", async () => {
