@@ -387,6 +387,12 @@ export const DOUBTS = {
     "Querías verlo antes de que salga.",
     "Volevi vederlo prima dell’invio.",
   ),
+  approvedOne: reason(
+    "You approved an earlier card of this work.",
+    "You approved an earlier card of this work, so please check that you want this to go out too.",
+    "Ya aprobaste otra tarjeta de este trabajo, así que comprueba que también quieres enviar esto.",
+    "Hai già approvato un’altra scheda di questo lavoro. Controlla di voler inviare anche questo.",
+  ),
   hasAdded: reason(
     "You have added something since.",
     "You added something after your request, so please check that this still fits.",

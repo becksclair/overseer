@@ -355,34 +355,6 @@ test("the startup sweep leaves no approved call under way, whatever became of it
   }
 });
 
-test.each([
-  ["approved after that", { waiting: "10:00", approved: "10:02", done: "10:03" }, true],
-  ["still under way", { waiting: "09:00", approved: "10:00" }, true],
-  ["under way until after that", { waiting: "09:00", approved: "10:00", done: "10:02" }, true],
-  ["under way until nobody heard", { waiting: "09:00", approved: "10:00", unknown: "10:02" }, true],
-  ["sent before that", { waiting: "09:00", approved: "09:30", done: "10:00" }, false],
-  ["approved and never sent", { waiting: "09:00", approved: "10:02", not_run: "10:03" }, false],
-  ["declined", { waiting: "09:00", declined: "10:02" }, false],
-] as const)("whether a message went out on a card as they wrote, if it was %s", (_, noted, is) => {
-  using ctx = withSession();
-  const store = ctx.ledger.subagents;
-  store.create({
-    agentId: "ag_test1",
-    voiceSessionId: ctx.sessionId,
-    threadGeneration: 1,
-    agentType: "plugin",
-    taskName: "Write to Nora",
-    plugins: ["messenger"],
-    model: { instanceId: "fireworks", model: "any", options: [] },
-  });
-  const shown = { id: "one", plugin: "messenger", tool: "send_message", sendsMessage: true };
-  for (const [state, time] of Object.entries(noted)) {
-    const at = `2030-01-01T${time}:00.000Z`;
-    store.appendEvent("ag_test1", ctx.sessionId, "owner_card", { ...shown, state, at }, at);
-  }
-  expect(store.sentOnCardSince("ag_test1", "2030-01-01T10:01:00.000Z")).toBe(is);
-});
-
 test("a scratchpad persists, refuses oversize writes whole, and never keeps a secret", () => {
   using ctx = withSession();
   const store = ctx.ledger.subagents;

@@ -984,6 +984,24 @@ test("while the owner is silent, only a tool that says it is harmless runs witho
         "stays_here",
         "leaves_out_the_world",
       ]);
+
+    // The owner approves an earlier card while a call is about to go out without one.
+    for (const [name, decisions] of [
+      ["sends", ["allow", "require_approval"]],
+      ["reads", ["allow"]],
+    ] as const) {
+      const made: string[] = [];
+      const hasApproved = () => made.length > 0;
+      const authorize = Object.assign(
+        ({ decision }: Parameters<PortableMcpCallAuthorization>[0]) => made.push(decision) > 0,
+        {
+          followUpLimit: () => (hasApproved() ? ("low_risk" as const) : undefined),
+          showsNext: hasApproved,
+        },
+      );
+      await pool.callTool(id, name, {}, { authorize });
+      expect(made).toEqual([...decisions]);
+    }
   } finally {
     await pool.close();
     ledger.close();

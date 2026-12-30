@@ -119,12 +119,6 @@ export type UnansweredCard = Omit<WorkerCard, "state"> & { state: "waiting" | "q
 export const isUnanswered = (card: WorkerCard | UnansweredCard): card is UnansweredCard =>
   card.state === "waiting" || card.state === "queued";
 
-/** How a card stands whose message went out, or can have, once its call is over. */
-const MAY_BE_SENT: ReadonlySet<(WorkerCard | UnansweredCard)["state"]> = new Set([
-  "done",
-  "unknown",
-  "unreadable",
-]);
 /** How a card stands that its worker was stopped at. */
 const TAKEN_AWAY: ReadonlySet<WorkerCard["state"]> = new Set(["withdrawn", "away", "over"]);
 
@@ -788,37 +782,24 @@ export class BrainSubagentStore {
     this.appendEvent(agentId, voiceSessionId, "owner_card", card);
   }
 
-  /** Every card that this helper has put up, as it stands now, and since when that is on record. */
-  #ownerCards(agentId: string): { card: WorkerCard | UnansweredCard; since: string }[] {
-    const cards = new Map<string, { card: WorkerCard | UnansweredCard; since: string }>();
-    for (const { detail, since } of this.#ready()
-      .query<{ detail: string; since: string }, [string]>(
-        `SELECT detail_json AS detail, created_at AS since FROM brain_subagent_events
+  /** Every card that this helper has put up, as it stands now. */
+  #ownerCards(agentId: string): (WorkerCard | UnansweredCard)[] {
+    const cards = new Map<string, WorkerCard | UnansweredCard>();
+    for (const { detail } of this.#ready()
+      .query<{ detail: string }, [string]>(
+        `SELECT detail_json AS detail FROM brain_subagent_events
          WHERE agent_id = ? AND event_type = 'owner_card' ORDER BY seq`,
       )
       .all(agentId)) {
       const card = JSON.parse(detail) as WorkerCard | UnansweredCard;
-      cards.set(card.id, { card, since });
+      cards.set(card.id, card);
     }
     return [...cards.values()];
   }
 
-  /**
-   * Whether a message of this helper went out, or can have, on a card that the owner approved, and
-   * nobody could know that yet at this time: they had not approved it, or it was still under way.
-   */
-  sentOnCardSince(agentId: string, time: string): boolean {
-    return this.#ownerCards(agentId).some(
-      ({ card: { sendsMessage, isAsked, state }, since }) =>
-        sendsMessage &&
-        !isAsked &&
-        (state === "approved" || (MAY_BE_SENT.has(state) && since >= time)),
-    );
-  }
-
   /** The cards of this helper that wait for an answer. */
   unansweredCards(agentId: string): string[] {
-    return this.#ownerCards(agentId).flatMap(({ card }) => (isUnanswered(card) ? [card.id] : []));
+    return this.#ownerCards(agentId).flatMap((card) => (isUnanswered(card) ? [card.id] : []));
   }
 
   /**
@@ -831,7 +812,7 @@ export class BrainSubagentStore {
     ids: readonly string[],
     replacedBy: string,
   ): boolean {
-    const taken = this.#ownerCards(agentId).flatMap(({ card }) =>
+    const taken = this.#ownerCards(agentId).flatMap((card) =>
       !ids.includes(card.id) || isUnanswered(card) || !TAKEN_AWAY.has(card.state) ? [] : [card],
     );
     for (const card of taken) this.noteOwnerCard(agentId, voiceSessionId, { ...card, replacedBy });

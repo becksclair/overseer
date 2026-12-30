@@ -65,7 +65,6 @@ export type UseTool = (
   name: string,
   args: unknown,
   passesOn: "change" | "stop",
-  saidAt: string,
 ) => Promise<unknown>;
 /** What a message of the owner's can do with their other requests. */
 export type RequestChanges = {
@@ -142,17 +141,14 @@ export const IS_STOPPING: Done = {
   status: "stop_requested",
   note: "Nothing new begins in it. Something that the owner had approved can still be on its way.",
 };
-/**
- * `seeFirst` is false if it may send by itself now, which ends with the request that says so, and
- * "kept" if it may not after all, because the owner has approved its card since they said so.
- */
-export const helperHasIt = (id: string, seeFirst?: boolean | "kept"): Done => ({
+/** `seeFirst` is false if it may send by itself now, which ends with the request that says so. */
+export const helperHasIt = (id: string, seeFirst?: boolean): Done => ({
   status: "added",
-  note: `Its helper ${id} has the message and goes on with it. ${
-    seeFirst === "kept"
-      ? "But the owner approved the card that it had up as well, so the message on that card went out or may have. Whatever else it sends comes up on a new card for them first."
-      : "If it had a card up, that was taken away before the owner answered it."
-  }${seeFirst === false ? " Without a card it can only send while you are at this request, so wait for it with wait_agent before you answer." : ""}`,
+  note: `Its helper ${id} has the message and goes on with it. If it had a card up that the owner had not answered, that was taken away.${
+    seeFirst === false
+      ? " If they had approved one of its cards before, that message went out or may have, and the next one comes up on a new card. Without a card it can only send while you are at this request, so wait for it with wait_agent before you answer."
+      : ""
+  }`,
 });
 /** What a message to a coding job or its stop came to. Undefined if it had nothing to stop. */
 export const codingOutcome = (status: string | undefined): RequestToolResult => {
@@ -232,7 +228,7 @@ export function bindRequestTools(
       }: z.output<typeof changeRequestTool.inputSchema> = input.data;
       return (name === changeRequestTool.name ? change : stop)(
         id,
-        async (other, given, passesOn, saidAt) => use(other, given, { ...call, passesOn, saidAt }),
+        async (other, given, passesOn) => use(other, given, { ...call, passesOn }),
         { questionId, seeFirst },
       );
     },

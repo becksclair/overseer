@@ -151,6 +151,30 @@ export class ApprovedCardStore {
     });
   }
 
+  /**
+   * Whether the owner has approved a card of this helper and had wanted, at any time, to see what it
+   * sends first. What came of that yes does not matter, nor since when: it is written with the yes.
+   */
+  showsNext(agentId: string): boolean {
+    return (
+      this.database
+        .query(`
+          SELECT 1 FROM brain_subagent_events
+          WHERE agent_id = ?1 AND event_type IN ('spawn', 'input') AND detail_json ->> 'seesFirst'
+            AND (
+              EXISTS (SELECT 1 FROM open_cards WHERE agent_id = ?1 AND state = 'approved')
+              OR EXISTS (
+                SELECT 1 FROM brain_subagent_events noted
+                  JOIN approved_cards card ON card.approval_id = noted.detail_json ->> 'id'
+                WHERE noted.agent_id = ?1 AND noted.event_type = 'owner_card' AND NOT card.is_asked
+              )
+            )
+          LIMIT 1
+        `)
+        .get(agentId) !== null
+    );
+  }
+
   /** Does nothing for a card that a Reset or a deletion has taken since. */
   update(card: OwnerCard): void {
     this.database

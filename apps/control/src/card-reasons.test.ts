@@ -174,6 +174,7 @@ const REASONS: [Reason, string][] = [
   ],
   [DOUBTS.conversationGone, "That conversation is gone."],
   [DOUBTS.wantedToSee, "You wanted to see this message first."],
+  [DOUBTS.approvedOne, "You approved an earlier card of this work."],
   [DOUBTS.sentOrRefused, "This request has already sent it, tried to, or had your no."],
   [DOUBTS.triedToWrite, "This request already tried to send them a message."],
   [DOUBTS.earlierUnclear, "It is not certain that an earlier message to them came through."],
