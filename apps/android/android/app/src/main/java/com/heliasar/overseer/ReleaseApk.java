@@ -88,6 +88,10 @@ record ReleaseApk(long version, String name, HttpUrl url, String digest) {
         new File(directory, INSTALLER_PIN).delete();
     }
 
+    static final class DigestMismatch extends IOException {
+        DigestMismatch() { super("Incorrect APK digest"); }
+    }
+
     /** Publish the marker last. A failed transfer must leave the previous verified release usable. */
     void publish(File directory, Verifier verifier) throws Exception {
         File apk = file(directory);
@@ -98,7 +102,7 @@ record ReleaseApk(long version, String name, HttpUrl url, String digest) {
             while ((count = input.read(buffer)) != -1) hash.update(buffer, 0, count);
             if (!digest.equals(HexFormat.of().formatHex(hash.digest()))) {
                 Files.delete(apk.toPath());
-                throw new IOException("Incorrect APK digest");
+                throw new DigestMismatch();
             }
         }
         verifier.verify(apk, version, name);

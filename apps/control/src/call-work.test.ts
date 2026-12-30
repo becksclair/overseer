@@ -18,6 +18,7 @@ import {
 } from "./call-summary.ts";
 import { cardScreen } from "./card-screen-fixture.ts";
 import { LIST_CONNECTED_READS } from "./connected-reads.ts";
+import { addDiagnosticSink } from "./diagnostic-note.ts";
 import { phoneLine, ringsAbout } from "./outbound-errand-fixture.ts";
 import { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
 import { AFTER_CALL_WITH_OTHERS, AFTER_CALL_WITHOUT_SUMMARY } from "./phone-call-tools.ts";
@@ -1053,7 +1054,8 @@ async function voiceOn(
     hangUpFailed: voice.hangUpFailed.bind(voice),
     sendFunctionOutput(input: Parameters<typeof voice.sendFunctionOutput>[0]) {
       const kept = voice.sendFunctionOutput(input);
-      first.resolve(kept);
+      // How the work gets on is told in between, and is no result.
+      if ((input.output as { summary?: string }).summary) first.resolve(kept);
       return kept;
     },
   });
@@ -1128,9 +1130,22 @@ test("a part that was held back as a call was to end does not wait for the work 
   const closing = Promise.withResolvers<void>();
   const isClosing = Promise.withResolvers<void>();
   let addition: Promise<unknown> | undefined;
+  const isDue = Promise.withResolvers<void>();
+  onCleanup(
+    addDiagnosticSink({
+      record: (type) => void (type === "part.outcome" && isDue.resolve()),
+      protect() {},
+    }),
+  );
   const line = await setup({
     partialReplyDelayMs: 1,
-    judgeReply: async () => (addition ? "complete" : "partial"),
+    judgeReply: async () => {
+      if (addition) return "complete";
+      // Often the part is due only as its reply is judged. It is then left to the end, and the work
+      // goes on.
+      await isDue.promise;
+      return "partial";
+    },
     phoneCallControl: {
       async endCall() {
         isClosing.resolve();

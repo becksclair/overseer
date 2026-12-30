@@ -1157,6 +1157,11 @@ async function startDaemon(
     savedOperatorOptions,
   );
   void operators.probe().catch(() => undefined);
+  // Only Google Maps knows opening hours, so without a key for it no visit is looked into.
+  const visits =
+    !phoneToolsFixture && process.env.OVERSEER_GOOGLE_PLACES_API_KEY
+      ? configuredPlaceSearch()
+      : undefined;
   // The gateway and the runtime need each other; the runtime is bound once it exists.
   let voice:
     | Pick<
@@ -1165,6 +1170,7 @@ async function startDaemon(
         | "handleOpenAiFunctionCall"
         | "handleLastWordsDropped"
         | "handleOpenAiMemoryRecall"
+        | "handleOpenAiVisit"
         | "handleOpenAiContextDropped"
         | "handleOpenAiContextCompacted"
         | "handleOpenAiSidebandReconnected"
@@ -1425,6 +1431,7 @@ async function startDaemon(
       : {
           judgeBackground: createBackgroundJudge(decisions),
           onMemoryRecall: (input) => voice?.handleOpenAiMemoryRecall(input),
+          ...(visits && { onVisit: (input) => voice?.handleOpenAiVisit(input) }),
         }),
     // On unless OVERSEER_CODE_EAR=0: listens to codes she says aloud, so she can put a slip right.
     ...(process.env.OVERSEER_CODE_EAR === "0"
@@ -2094,6 +2101,7 @@ async function startDaemon(
           process.env.OVERSEER_WHATSAPP_UNREAD !== "0" &&
           !process.env.OVERSEER_SELFTEST_LIVE_CONTEXT_FIXTURE,
         weather: process.env.OVERSEER_WEATHER_SUMMARY === "1",
+        ...(visits && { visits }),
       },
     ),
     taskEffort: subagents?.foreground && {
