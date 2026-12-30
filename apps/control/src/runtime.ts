@@ -5330,7 +5330,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     forkRegistry?.revision(sessionId, [
       OPENAI_LIVE_MODEL,
       persona.id,
-      persona.raw.live,
+      ledger.privateLivePrompt(persona),
       liveRules(sessionId, timeZone),
       personaContracts(personaLanguage(persona)),
       settings,
