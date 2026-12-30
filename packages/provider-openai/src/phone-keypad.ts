@@ -20,11 +20,18 @@ export const NO_MORE_WORDS_MS = 1_000;
 type Side = "other end" | "assistant";
 /** A reading that found a machine: how much of the other end it covers, up to when, and in which turn. */
 type Machine = { heardThem: number; saidAt: number; turns: number };
-/** `machineAt` is what was known before a key, which counts again if the phone cannot press it. */
+/**
+ * `at` is when a key went out, `isOwn` that the reader chose it, and `isRefused` that the menu then
+ * turned it down. `machineAt` is what was known before it, which counts again if the phone cannot
+ * press it.
+ */
 type Line = {
   who: Side | "note";
   text: string;
   press?: KeyPress;
+  at?: number | undefined;
+  isOwn?: boolean;
+  isRefused?: boolean;
   machineAt?: Machine | undefined;
 };
 
@@ -115,12 +122,17 @@ export class PhoneMenuReader {
   ) {}
 
   /** Words of either side, as they are transcribed, and when they were said if that is known. */
-  heard(who: Side, delta: string, saidAt = -Infinity): void {
+  heard(who: Side, delta: string, saidAt?: number): void {
     if (this.closed) return;
+    // The transcript comes a second or more after the words, so a key can overtake the end of what
+    // led to it. Read as what came of the key, that would look like the rest of the menu.
+    const key = this.lines.findIndex(({ at }) => at !== undefined && at > (saidAt ?? Date.now()));
+    if (who === "other end" && key >= 0) return this.heardBefore(key, delta);
+
     const isTheirs = who === "other end" && delta.trim() !== "";
     if (isTheirs) {
       this.heardThem += 1;
-      this.saidAt = saidAt;
+      this.saidAt = saidAt ?? -Infinity;
     }
     if (isTheirs && !this.isTheirTurn) {
       this.isTheirTurn = true;
@@ -136,6 +148,13 @@ export class PhoneMenuReader {
     }
     const isDue = !this.isPerson || Date.now() - this.readAt >= READ_PERSON_EVERY_MS;
     if (isTheirs && isDue) void this.read();
+  }
+
+  private heardBefore(key: number, delta: string): void {
+    const from = this.lines.findLastIndex(({ who }, index) => who === "note" && index < key) + 1;
+    const line = this.lines.slice(from, key).findLast(({ who }) => who === "other end");
+    if (line) line.text += delta;
+    else if (delta.trim()) this.lines.splice(key, 0, { who: "other end", text: delta.trimStart() });
   }
 
   /** The other end makes itself heard, and what it says is not transcribed yet. */
@@ -214,6 +233,8 @@ export class PhoneMenuReader {
     const line: Line = {
       who: "note",
       press,
+      at: Date.now(),
+      isOwn,
       machineAt: this.machineAt,
       text: menuKeys
         ? `The assistant pressed ${menuKeys}${isTone ? ", as a tone in the call" : ""}.`
@@ -240,6 +261,8 @@ export class PhoneMenuReader {
     this.tried = this.tried.filter((one) => one !== line.press);
     this.reportNotTaken();
     if (line === this.lines.findLast(({ press }) => press)) this.machineAt ??= line.machineAt;
+    line.at = undefined;
+    line.isRefused = false;
     line.text = `The phone could not press ${menuKeys ?? "the keys"}.`;
     this.untold = this.untold.filter((one) => one !== line);
   }
@@ -274,9 +297,14 @@ export class PhoneMenuReader {
 
   /** What the other end made of the last key, as far as that is clear by now. */
   private noteNext({ next }: PhoneMenuVerdict): void {
+    const last = this.lines.findLast(({ press }) => press);
     if (this.isPerson || next === "another") this.tried = [];
     else if ((next === "refused" || next === "repeat") && this.tried.at(-1) !== next)
       this.tried.push(next);
+    // One that only begins again may have taken the key, so that settles nothing.
+    const isSettled = next === "refused" || next === "another" || next === "rest";
+    if (last?.at !== undefined && last.press?.menuKeys && !this.isPerson && isSettled)
+      last.isRefused = next === "refused";
     this.reportNotTaken();
   }
 
@@ -319,7 +347,9 @@ export class PhoneMenuReader {
       .findLast(({ who }) => who === "other end");
     const text = this.isGoingOut(note)
       ? `${note.text} The phone has not confirmed it yet.`
-      : note.text;
+      : note.isRefused
+        ? `${note.text} The menu turned it down, so it had no effect.`
+        : note.text;
     return before ? `${text} It was right after: "${before.text.trim()}"` : text;
   }
 
@@ -344,6 +374,7 @@ export class PhoneMenuReader {
   private async ask(): Promise<void> {
     const { errand, language, judge, onVerdict } = this.options;
     const { presses, turns, heardThem, saidAt, machineAt } = this;
+    const last = this.lines.findLast(({ press }) => press);
     const startedAt = Date.now();
     this.readAt = startedAt;
     const wanted = errand();
@@ -362,6 +393,7 @@ export class PhoneMenuReader {
       language,
       before: said.slice(0, lastKey),
       now: said.slice(lastKey),
+      pressed: last?.isOwn ? last.press?.menuKeys : undefined,
     });
     if (!verdict || !this.isStill({ presses, turns })) return;
 
