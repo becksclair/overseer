@@ -117,6 +117,7 @@ type MessageLike = {
   toolName?: unknown;
   toolsAdded?: unknown;
   toolsRemoved?: unknown;
+  sections?: unknown;
   usage?: {
     input?: unknown;
     output?: unknown;
@@ -298,24 +299,65 @@ function asSent(messages: readonly unknown[]): readonly unknown[] {
   });
 }
 
-/** The tools at the end of `messages`, in one message, as they lead what is kept after a cut there. */
-function toolsAfter(messages: readonly unknown[]): MessageLike {
-  const tools = new Map<unknown, ToolLike>();
-  for (const message of messages) {
-    if (!changesTools(message)) continue;
-    const { toolsAdded, toolsRemoved } = message as MessageLike;
-    for (const tool of (toolsRemoved ?? []) as ToolLike[]) tools.delete(tool?.name);
-    for (const tool of (toolsAdded ?? []) as ToolLike[]) tools.set(tool?.name, tool);
+/**
+ * `messages` with one list of tools in front, wherever the provider begins its cache anew: behind a
+ * summary, and at a request that comes `forgottenAfterMs` after the one before. All of it is written
+ * again there, so the changes to the tools up to that request need not be. In front are its own
+ * tools and those of the request before, as either may return, and the last change says which are
+ * gone. The times alone decide, so each later request begins as this one did, also after a restart.
+ */
+export function withToolsInFront<T extends object>(
+  messages: readonly T[],
+  forgottenAfterMs = Infinity,
+  now = Date.now(),
+): readonly T[] {
+  const [lead, ...others] = messages;
+  if (asMessage(lead)?.role !== "system") return messages;
+  const summarizedAt = Number(asMessage(messages.find(isCompactionSummaryMessage))?.timestamp ?? 0);
+  let isSummarySent = !summarizedAt;
+  let sentAt = Infinity;
+  let end = 0;
+  const request = (index: number, at: number) => {
+    const isFirst = !isSummarySent && at >= summarizedAt;
+    if (isFirst || at - sentAt >= forgottenAfterMs) end = index;
+    isSummarySent ||= isFirst;
+    sentAt = at;
+  };
+  for (const [index, message] of others.entries()) {
+    const { role, timestamp } = asMessage(message)!;
+    if (role === "assistant") request(index, Number(timestamp));
   }
-  return { role: "system", toolsAdded: [...tools.values()] };
-}
+  if (asMessage(others.at(-1))?.role !== "assistant")
+    request(others.length, Math.max(now, summarizedAt));
+  const last = others.slice(0, end).findLastIndex(changesTools);
+  if (last < 0) return messages;
 
-/** What the messages from `index` on take once all before them is cut. */
-function keptTokensFrom(messages: readonly unknown[], index: number): number {
-  const lead = toolsAfter(messages.slice(0, index));
-  return asSent([lead, ...messages.slice(index)])
-    .slice(1)
-    .reduce<number>((total, message) => total + estimateMessageTokens(message), 0);
+  const defined = new Map<unknown, ToolLike>();
+  const current = new Set<unknown>();
+  let before = new Set<unknown>();
+  for (const message of [lead!, ...others.slice(0, end)]) {
+    const { role, toolsAdded, toolsRemoved } = asMessage(message)!;
+    if (role === "assistant") before = new Set(current);
+    if (role !== "system") continue;
+    for (const tool of (toolsRemoved ?? []) as ToolLike[]) current.delete(tool?.name);
+    for (const tool of (toolsAdded ?? []) as ToolLike[]) {
+      defined.set(tool?.name, tool);
+      current.add(tool?.name);
+    }
+  }
+  const toolsAdded = [...defined].flatMap(([name, tool]) =>
+    current.has(name) || before.has(name) ? [tool] : [],
+  );
+  const gone = [...before].filter((name) => !current.has(name)).map((name) => ({ name }));
+  return [
+    { ...lead!, toolsAdded },
+    ...others.flatMap((message, index) => {
+      if (index > last || !changesTools(message)) return [message];
+      const { toolsAdded: _, toolsRemoved: __, ...rest } = message as T & MessageLike;
+      if (index === last && gone.length) return [{ ...rest, toolsRemoved: gone } as unknown as T];
+      return rest.content || rest.sections ? [rest as unknown as T] : [];
+    }),
+  ];
 }
 
 const sum = (tokens: readonly number[]) => tokens.reduce((total, more) => total + more, 0);
@@ -363,6 +405,10 @@ export function estimateMessagesTokens(messages: readonly unknown[]): number {
   const left = sum(estimates.slice(0, lastUsageIndex + 1));
   return Math.min(reported, Math.max(reported - replaced, left)) + after;
 }
+
+/** Estimates what `messages` would take once the provider has forgotten all of them. */
+export const estimateColdTokens = (messages: readonly object[]): number =>
+  sum(asSent(withToolsInFront(messages, 0, Infinity)).map(estimateMessageTokens));
 
 function toolCallIdsOf(message: unknown): string[] {
   const msg = asMessage(message);
@@ -453,20 +499,12 @@ export function selectCut<T>(
 
   const budget = Math.max(0, keepRecentTokens);
   let keptTokens = 0;
-  // Without the messages that change the tools, so it only grows on the way back.
-  let saidTokens = 0;
   let cutIndex = messages.length;
   for (let i = messages.length - 1; i >= startIndex; i--) {
-    if (changesTools(messages[i])) {
-      // Another list before the cut changes which of the later tools are defined again.
-      keptTokens = keptTokensFrom(messages, i);
-    } else {
-      const tokens = estimateMessageTokens(messages[i]);
-      keptTokens += tokens;
-      saidTokens += tokens;
-    }
-    if (cutIndex < messages.length && saidTokens > budget) break;
-    if (cutIndex === messages.length || keptTokens <= budget) cutIndex = i;
+    // Behind a summary the tools are in front, and take no room from what was said.
+    if (!changesTools(messages[i])) keptTokens += estimateMessageTokens(messages[i]);
+    if (cutIndex < messages.length && keptTokens > budget) break;
+    cutIndex = i;
   }
 
   // Index toolCallId -> assistant message index for O(1) lookup.

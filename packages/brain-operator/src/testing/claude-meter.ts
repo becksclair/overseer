@@ -1,0 +1,107 @@
+/**
+ * Counts what each request to Claude would take, and what of it Anthropic would have cached, as it
+ * bills it: the cache holds what came before a mark for five minutes, and each use begins those anew.
+ * It looks for what it holds at most 20 blocks before a mark.
+ */
+import { createHash } from "node:crypto";
+import { type Fields, isFields, listOf } from "../tools-again.ts";
+import type { MessagesRequest } from "./anthropic-fixture.ts";
+
+const KEPT_MS = 5 * 60_000;
+const LOOK_BACK = 20;
+/** From what Claude counted in a real chat with tools of these sizes. */
+const CHARS_PER_TOKEN = { tool: 2.55, words: 3.5 };
+
+type Block = { key: string; tokens: number; isMarked: boolean };
+
+export type Metered = {
+  at: number;
+  /** What the cache had, what was written to it, and what came after the last mark. */
+  read: number;
+  write: number;
+  input: number;
+  total: number;
+  /** The tool definitions in it, wherever they stand. */
+  definitions: readonly { name: string; text: string }[];
+  definitionTokens: number;
+};
+
+/** The definition that a block of a message brings, if any. A reference to a tool is none. */
+function definitionIn({ type, tool }: Fields): Fields[] {
+  const definition = type === "tool_addition" && isFields(tool) && tool.definition;
+  return isFields(definition) ? [definition] : [];
+}
+
+const isSent = (tool: Fields) => !tool.defer_loading;
+
+const listed = (content: unknown): Fields[] =>
+  typeof content === "string" ? [{ type: "text", text: content }] : listOf(content);
+
+function blockOf(where: string, content: Fields): Block {
+  const { cache_control: mark, signature: _, ...rest } = content;
+  const isTool = where === "tool" || definitionIn(content).length > 0;
+  const said = isTool ? JSON.stringify(rest) : Object.values(rest).map(textOf).join(" ");
+  return {
+    key: `${where} ${JSON.stringify(rest)}`,
+    tokens: Math.ceil(said.length / CHARS_PER_TOKEN[isTool ? "tool" : "words"]),
+    isMarked: !!mark,
+  };
+}
+
+const blocksOf = ({ tools, system, messages }: MessagesRequest): Block[] => [
+  ...listOf(tools)
+    .filter(isSent)
+    .map((tool) => blockOf("tool", tool)),
+  ...listed(system).map((part) => blockOf("system", part)),
+  ...messages.flatMap(({ role, content }) =>
+    listed(content).map((part) => blockOf(String(role), part)),
+  ),
+];
+const textOf = (value: unknown) => (typeof value === "string" ? value : JSON.stringify(value));
+
+export function claudeMeter() {
+  /** When each beginning of a request is forgotten. */
+  const kept = new Map<string, number>();
+
+  return (request: MessagesRequest): Metered => {
+    const at = Date.now();
+    const blocks = blocksOf(request);
+    const hash = createHash("sha256");
+    let sum = 0;
+    const ends = blocks.map(({ key, tokens, isMarked }) => {
+      hash.update(key).update("\0");
+      sum += tokens;
+      return { upTo: sum, isMarked, prefix: hash.copy().digest("hex") };
+    });
+    const marks = ends.flatMap(({ isMarked }, index) => (isMarked ? [index] : []));
+    const found = marks
+      .flatMap((mark) => ends.slice(Math.max(0, mark - LOOK_BACK), mark + 1))
+      .filter(({ prefix }) => (kept.get(prefix) ?? 0) > at)
+      .toSorted((a, b) => b.upTo - a.upTo)[0];
+    const read = found?.upTo ?? 0;
+    const marked = marks.length ? ends[marks.at(-1)!]!.upTo : 0;
+    for (const { prefix } of [...marks.map((mark) => ends[mark]!), ...(found ? [found] : [])])
+      kept.set(prefix, at + KEPT_MS);
+
+    const tools = [
+      ...listOf(request.tools).filter(isSent),
+      ...request.messages.flatMap(({ content }) => listOf(content).flatMap(definitionIn)),
+    ];
+    const definitions = tools.map((tool) => ({
+      name: String(tool.name),
+      text: JSON.stringify({ ...tool, cache_control: undefined }),
+    }));
+    return {
+      at,
+      read,
+      write: Math.max(0, marked - read),
+      input: sum - Math.max(read, marked),
+      total: sum,
+      definitions,
+      definitionTokens: definitions.reduce(
+        (all, { text }) => all + Math.ceil(text.length / CHARS_PER_TOKEN.tool),
+        0,
+      ),
+    };
+  };
+}
