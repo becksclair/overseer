@@ -9,7 +9,7 @@ import {
   type DaemonOutboundResearchDeps,
 } from "./outbound-errand.ts";
 import { makeSettings, OWNER_SYNTHETIC_NUMBER } from "./outbound-errand-fixture.ts";
-import type { PlaceSearch } from "./phone-places.ts";
+import type { NamedPlaceSearch } from "./phone-places.ts";
 import { runFastPreCallResearch } from "./precall-research.ts";
 
 ownClock();
@@ -90,11 +90,11 @@ describe("createDaemonPreCallSources", () => {
   test("splits structured Places from public_web and preserves independent web URLs without duplicate queries", async () => {
     const placeQueries: string[] = [];
     const webQueries: string[] = [];
-    const placeSearch: PlaceSearch = async (query, center, _tag, signal) => {
+    const placeSearch: NamedPlaceSearch = async (query, center, _tag, signal) => {
       placeQueries.push(query);
       expect(center).toEqual({ latitude: 40.416, longitude: -3.703 });
       expect(signal).toBeInstanceOf(AbortSignal);
-      return [{ name: VENUE, address: "Calle Mayor 5, Madrid", ...center }];
+      return [{ name: VENUE, address: "Calle Mayor 5, Madrid", ...center! }];
     };
     const publicWebBinding = makeToolBinding("public_web_search", async (name, args, call) => {
       expect(name).toBe("public_web_search");

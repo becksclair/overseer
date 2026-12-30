@@ -143,7 +143,7 @@ import {
   googlePlaceHours,
   type Coordinates,
   type GooglePlaceHours,
-  type PlaceSearch,
+  type NamedPlaceSearch,
 } from "./phone-places.ts";
 import { isEnrolledOwnerNumber, normalizeE164PhoneNumber } from "./phone-trust-gate.ts";
 import {
@@ -2276,7 +2276,7 @@ async function readBoundedResponseJson(
  */
 export function createPlacesWebResearchSource(options: {
   googlePlacesApiKey?: string;
-  placeSearch?: PlaceSearch;
+  placeSearch?: NamedPlaceSearch;
   defaultCenter?: Coordinates | (() => Coordinates | undefined);
   getOwnerPhoneNumbers?: () => readonly string[];
   publicWebSearch?: (
@@ -2371,9 +2371,16 @@ export function createPlacesWebResearchSource(options: {
       }
     }
 
-    if (hits.length === 0 && options.placeSearch && center) {
+    if (hits.length === 0 && options.placeSearch) {
       try {
-        const places = await options.placeSearch(rawLookupQuery, center, undefined, signal);
+        const places = await options.placeSearch(
+          rawLookupQuery,
+          center,
+          undefined,
+          signal,
+          false,
+          true,
+        );
         for (const place of places.slice(0, 3)) {
           hits.push({
             source: "places_web",
@@ -9482,7 +9489,7 @@ export type DaemonOutboundResearchDeps = {
   whatsappToolBinding?: (isCurrent: () => boolean) => OperatorToolBinding | undefined;
   hindsightToolBinding?: (isCurrent: () => boolean) => OperatorToolBinding | undefined;
   googlePlacesApiKey?: string;
-  placeSearch?: PlaceSearch;
+  placeSearch?: NamedPlaceSearch;
   defaultCenter?: Coordinates | (() => Coordinates | undefined);
   getOwnerPhoneNumbers?: () => readonly string[];
   publicWebBinding?: () => OperatorToolBinding | undefined;

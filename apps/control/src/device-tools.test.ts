@@ -456,6 +456,31 @@ describe("operator phone tools", () => {
     }
   });
 
+  test("what is open now goes by the clock of the place, also past midnight there", async () => {
+    // Last night's special hours, until 3, are no longer in the week that begins today.
+    const bar = {
+      displayName: { text: "Loom Bar" },
+      location: coords,
+      timeZone: { id: "Pacific/Auckland" },
+      regularOpeningHours: { weekdayDescriptions: ["Friday: 6:00 PM – 1:00 AM"] },
+      currentOpeningHours: { openNow: true, nextCloseTime: "2026-12-31T14:00:00Z" },
+    };
+    const shut = { openNow: false, nextOpenTime: "2027-01-02T05:00:00Z" };
+    const search = googlePlaceSearch(
+      "fixture",
+      (async () =>
+        Response.json({
+          places: [bar, { ...bar, currentOpeningHours: shut }],
+        })) as unknown as typeof fetch,
+      () => Date.parse("2026-12-31T12:30:00Z"),
+    );
+    const there = { timeZone: "Pacific/Auckland", localTime: "Friday 2027-01-01 01:30" };
+    expect(await search("Loom Bar", undefined, undefined, undefined, true)).toMatchObject([
+      { ...there, openNow: "Open until Friday 2027-01-01 03:00" },
+      { ...there, openNow: "Closed until Saturday 2027-01-02 18:00" },
+    ]);
+  });
+
   test("a special date without listed hours is not an ordinary Monday", () => {
     expect(
       googlePlaceHours({

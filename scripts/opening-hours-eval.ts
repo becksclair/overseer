@@ -172,7 +172,7 @@ function toolsFor(
 ): OperatorToolBinding {
   const act = createDeviceActions({
     search: hasGoogle
-      ? googlePlaceSearch("stand-in", without === "google" ? googleIsDown : google)
+      ? googlePlaceSearch("stand-in", without === "google" ? googleIsDown : google, () => ASKED_AT)
       : openStreetMap,
     dispatch: async (_asker: undefined, { kind }) => {
       if (kind !== "location") return { status: "opened" };

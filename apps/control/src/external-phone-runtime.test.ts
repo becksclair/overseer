@@ -59,6 +59,7 @@ import { AFTER_CALL_WITH_OTHERS } from "./phone-call-tools.ts";
 import { HEARD, HEARD_IN_PUBLIC } from "./source-facts.ts";
 import { VOICE_SPEAKS_WITH_THEM } from "./voice-note.ts";
 import { until } from "@overseer/test-support";
+import { controlPrompts } from "./prompts/index.ts";
 import { inBothLanes } from "./test-support.ts";
 
 const OWNER_NUMBER = "+34669910242";
@@ -1796,6 +1797,11 @@ describe("external phone runtime integration", () => {
             operatorFinish(operator, crypto.randomUUID());
             return given.at(-1)!;
           },
+          /** What stood beside the last request. */
+          told() {
+            const action = operators.at(-1)!.actions.at(-1)!;
+            return action.kind === "prompt" ? action.hostNote : undefined;
+          },
           endings: {
             "the caller hangs up": async () => {
               const response = await fetch(`http://127.0.0.1:${runtime.port!}/v1/openai/calls`, {
@@ -1817,6 +1823,18 @@ describe("external phone runtime integration", () => {
           },
         };
       }
+
+      test("come with where opening hours are looked up, but not from the place on the line", async () => {
+        const phone = await phoneSession();
+        try {
+          await phone.dial();
+          await phone.ask();
+          const { visitHours, hoursOnTheLine } = controlPrompts("es-ES");
+          expect(phone.told()).toStartWith(`${visitHours("web")} ${hoursOnTheLine}`);
+        } finally {
+          await phone.close();
+        }
+      });
 
       test.each(["the caller hangs up", "the line drops"] as const)(
         "are gone once %s, also for a call that reuses the session",

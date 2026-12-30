@@ -4,7 +4,9 @@ export type NearbyPlace = Coordinates & {
   address: string;
   googlePlaceId?: string;
   openingHours?: string;
-};
+} & PlaceClock;
+/** By the clock where the place is, which can be on another day than the owner's. */
+type PlaceClock = { timeZone?: string; localTime?: string; openNow?: string };
 export type PlaceSearch = (
   query: string,
   center: Coordinates,
@@ -30,7 +32,7 @@ const PHOTON_LIMIT = 15;
 
 /** Opening hours raise the Google Text Search billing tier. Request them only when needed. */
 export const GOOGLE_HOURS_FIELDS =
-  "places.businessStatus,places.regularOpeningHours,places.currentOpeningHours";
+  "places.businessStatus,places.regularOpeningHours,places.currentOpeningHours,places.timeZone";
 
 export type GooglePlaceHours = {
   businessStatus?: string;
@@ -39,8 +41,35 @@ export type GooglePlaceHours = {
   currentOpeningHours?: {
     weekdayDescriptions?: string[];
     specialDays?: { date?: { year?: number; month?: number; day?: number } }[];
+    openNow?: boolean;
+    nextOpenTime?: string;
+    nextCloseTime?: string;
   };
+  timeZone?: { id?: string };
 };
+
+/**
+ * The time at the place, and whether it is open. Google's week begins today, so only its next closing
+ * time still knows the special hours of last night at a bar that is open past midnight.
+ */
+export function googlePlaceClock(place: GooglePlaceHours, atMs: number): PlaceClock {
+  const { openNow, nextOpenTime, nextCloseTime } = place.currentOpeningHours ?? {};
+  const timeZone = place.timeZone?.id;
+  const there = (at: string | number) => {
+    const date = new Date(at);
+    const weekday = date.toLocaleDateString("en", { weekday: "long", timeZone });
+    const time = date.toLocaleString("sv-SE", { dateStyle: "short", timeStyle: "short", timeZone });
+    return `${weekday} ${time}`;
+  };
+  const changes = openNow ? nextCloseTime : nextOpenTime;
+  return {
+    ...(timeZone && { timeZone, localTime: there(atMs) }),
+    ...(openNow !== undefined && {
+      openNow:
+        (openNow ? "Open" : "Closed") + (timeZone && changes ? ` until ${there(changes)}` : ""),
+    }),
+  };
+}
 
 const splitWeekday = (description: string): [day: string | undefined, hours: string] => {
   const [, day, hours] = /^(\w+):\s+(.+)$/u.exec(description.trim()) ?? [];
@@ -113,7 +142,11 @@ function providerSignal(signal?: AbortSignal): AbortSignal {
   return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
 
-export function googlePlaceSearch(key: string, fetcher: typeof fetch = fetch): NamedPlaceSearch {
+export function googlePlaceSearch(
+  key: string,
+  fetcher: typeof fetch = fetch,
+  now = Date.now,
+): NamedPlaceSearch {
   return async (query, center, _osmTag, signal, includeHours, isName) => {
     const response = await fetcher("https://places.googleapis.com/v1/places:searchText", {
       method: "POST",
@@ -159,6 +192,7 @@ export function googlePlaceSearch(key: string, fetcher: typeof fetch = fetch): N
               latitude: location.latitude,
               longitude: location.longitude,
               ...(openingHours && { openingHours }),
+              ...(includeHours && googlePlaceClock(hours, now())),
             },
           ]
         : [];
@@ -238,3 +272,18 @@ export function photonPlaceSearch(fetcher: typeof fetch = fetch): NamedPlaceSear
     return data.features.length === PHOTON_LIMIT ? Object.assign(found, { hasMore: true }) : found;
   };
 }
+
+/** Google Maps where the daemon has a key for it, or else OpenStreetMap. */
+export function configuredPlaceSearch(): NamedPlaceSearch {
+  const key = process.env.OVERSEER_GOOGLE_PLACES_API_KEY;
+  return key ? googlePlaceSearch(key) : photonPlaceSearch();
+}
+export const placeSource = () =>
+  process.env.OVERSEER_GOOGLE_PLACES_API_KEY
+    ? "Google Maps"
+    : "© OpenStreetMap contributors (Photon)";
+
+export const MORE_PLACES = "There are more matches than these. A more exact query brings others.";
+/** What every search for places says of itself, whoever has it. */
+export const PLACE_HOURS_HELP =
+  "Set includeHours to request Google Maps opening hours: the usual week, and before it the special hours of the next seven days, each with its date. Those confirm that date. The usual week alone does not confirm a holiday or a day next to one. The days are those at the place: localTime is the time there, and openNow says until when it is open or closed. OpenStreetMap has no hours here, and looks for a category only within 10 km of the center.";

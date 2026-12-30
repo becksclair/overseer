@@ -31,7 +31,15 @@ import type {
 import { spokenFailureReason } from "./brain-failure.ts";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import { note } from "./diagnostic-note.ts";
-import { NODE_REPL_GUIDANCE, type NodeReplSessions } from "./node-repl-worker.ts";
+import { hoursGuidance } from "./device-tools.ts";
+import { combineOperatorToolBindings } from "./external-phone-policy.ts";
+import {
+  NODE_REPL_GUIDANCE,
+  NODE_REPL_JS_TOOL_NAME,
+  type NodeReplSessions,
+} from "./node-repl-worker.ts";
+import { places } from "./objective-lookups.ts";
+import type { NamedPlaceSearch } from "./phone-places.ts";
 import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
 import { onLegChanged } from "./leg-changes.ts";
 import { MainConversation, linkWork } from "./main-conversation.ts";
@@ -523,6 +531,8 @@ export type BrainSubagentCoordinatorOptions = {
   isOwnerIn?: (voiceSessionId: string) => boolean;
   /** Gives each worker a JavaScript session of its own. */
   nodeRepl?: NodeReplSessions;
+  /** Lets a general worker look places and their opening hours up. */
+  placeSearch?: NamedPlaceSearch;
   /** What the main Brain has not heard about the cards on the owner's screen. */
   ownerCardNews?: (voiceSessionId: string, threadGeneration: number) => OwnerCardNews | undefined;
   /** The cards of a worker that wait on after its call, with those whose message is yet to go out. */
@@ -1450,12 +1460,24 @@ export class BrainSubagentCoordinator {
   /** A general worker of the owner's private session reads files. A plugin worker has its plugins. */
   #reads(live: LiveSubagent) {
     if (live.pluginRuntime) return live.pluginRuntime.binding;
-    return workerFiles(
+    const files = workerFiles(
       () => !live.closing && this.#options.allowResults?.(live.voiceSessionId) === true,
       this.#closedPlaces,
       this.#options.notesFolder,
       this.#noteUse(live),
     );
+    const { placeSearch } = this.#options;
+    return placeSearch ? combineOperatorToolBindings([files, places(placeSearch)]) : files;
+  }
+
+  /** What a general worker is told of opening hours, by what it can look them up with. */
+  #hoursRule(live: Pick<LiveSubagent, "readsOnly" | "look">) {
+    const tools = [
+      ...(this.#options.placeSearch ? [{ name: "find_nearby_place" }] : []),
+      ...(this.#hasSession(live) ? [{ name: NODE_REPL_JS_TOOL_NAME }] : []),
+    ];
+    const guidance = hoursGuidance(tools);
+    return guidance && `\n\n${guidance}`;
   }
 
   /** One that may only look has no session: a script could change anything. */
@@ -3501,6 +3523,7 @@ export class BrainSubagentCoordinator {
         systemPrompt = pluginRuntime.systemPrompt;
       }
       if (this.#hasSession({ readsOnly, look })) systemPrompt += `\n\n${NODE_REPL_GUIDANCE}`;
+      if (agentType === "general") systemPrompt += this.#hoursRule({ readsOnly, look });
       if (files) systemPrompt += this.#ownerRules(agentType);
       if (handed.length) systemPrompt += `\n\n${handedFilesRule(handed)}`;
 
@@ -3994,6 +4017,7 @@ export class BrainSubagentCoordinator {
       }
       const files = this.#filesResults(sessionId) && !phoneCallOnlyPlugins.size;
       if (this.#hasSession({ readsOnly })) systemPrompt += `\n\n${NODE_REPL_GUIDANCE}`;
+      if (record.agentType === "general") systemPrompt += this.#hoursRule({ readsOnly });
       if (files) systemPrompt += this.#ownerRules(record.agentType);
 
       // Pi restores the subagent's whole transcript from brain_subagent_entries.

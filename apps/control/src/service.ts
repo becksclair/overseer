@@ -108,7 +108,7 @@ import { followAddresses, toolsOnCall } from "./other-party-reads.ts";
 import { holdsPrivate, mayOpenUngiven, OWNERS_READING, sourcesRead } from "./private-reads.ts";
 import { openMatters } from "./open-matters.ts";
 import { places } from "./objective-lookups.ts";
-import type { PlaceSearch } from "./phone-places.ts";
+import type { NamedPlaceSearch } from "./phone-places.ts";
 import { recalledSources } from "./hindsight-recall.ts";
 import { InboxRows } from "./inbox-rows.ts";
 import { fastmailReadToolName, type FastmailReadBinding } from "./fastmail-read.ts";
@@ -942,8 +942,8 @@ export type ControlServiceOptions = {
    * that the public web gave for the requests after it.
    */
   ownerWeb?: (voiceSessionId: string | undefined, addresses: WebAddresses) => OperatorToolBinding;
-  /** Finds places and businesses on a call with somebody else, near a point that she names. */
-  placeSearch?: PlaceSearch;
+  /** Finds places and businesses on a call with somebody else. */
+  placeSearch?: NamedPlaceSearch;
   /** The public web on a call with somebody else. It keeps the addresses that it gave. */
   publicWebVerify?:
     | OperatorToolBinding

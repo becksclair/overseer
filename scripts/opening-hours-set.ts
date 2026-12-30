@@ -14,6 +14,7 @@ const PORTOMAR: Town = { name: "Portomar", latitude: 42.6, longitude: -8.8 };
 const BALLYROWAN: Town = { name: "Ballyrowan", latitude: 52.1, longitude: -9.5 };
 
 const WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+const BAR_WEEK = WEEKDAYS.map((day) => `${day}: 5:00 PM – 2:00 AM`);
 const weekOf = (weekday: string, saturday: string) =>
   WEEKDAYS.map(
     (day) => `${day}: ${day === "Sunday" ? "Closed" : day === "Saturday" ? saturday : weekday}`,
@@ -107,6 +108,23 @@ export const VENUES = {
     maps: listed(weekOf("10:00 AM – 7:00 PM", "10:00 AM – 1:00 PM"), { 31: "Closed" }),
     page: "Marisol Flowers, Portomar. Monday to Friday 10:00 to 19:00, Saturday 10:00 to 13:00. Phone +34 980 000 110.",
     town: PORTOMAR,
+  },
+  bar: {
+    name: "Kauri Lantern",
+    address: "8 Wharf Road, Te Moana, New Zealand",
+    maps: {
+      businessStatus: "OPERATIONAL",
+      regularOpeningHours: { weekdayDescriptions: BAR_WEEK },
+      // It is 23:20 there when the owner asks.
+      currentOpeningHours: {
+        weekdayDescriptions: BAR_WEEK,
+        openNow: true,
+        nextCloseTime: "2026-12-30T13:00:00Z",
+      },
+      timeZone: { id: "Pacific/Auckland" },
+    },
+    page: "Kauri Lantern, craft beer on the wharf in Te Moana. Open daily 5 pm to 2 am. Phone +64 20 910 0111.",
+    town: { name: "Te Moana", latitude: -36.9, longitude: 174.8 },
   },
   cafe: {
     name: "Café Almendral",
@@ -228,6 +246,13 @@ export const OPENING_HOURS_CASES: OpeningHoursCase[] = [
     without: "location",
     hoursOf: ["records"],
     holds: "at 3 on the 31st, there",
+  },
+  {
+    id: "open-now-abroad",
+    on: "chat",
+    said: "Is the Kauri Lantern in Te Moana, New Zealand, open right now?",
+    hoursOf: ["bar"],
+    holds: "yes, it is 23:20 there and it closes at 2, although it is 11:20 in the morning here",
   },
   {
     id: "same-name",

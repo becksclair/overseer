@@ -10,6 +10,8 @@ import { BrainSubagentCoordinator } from "./brain-subagents.ts";
 import { Ledger } from "./ledger.ts";
 import { fakeSessions } from "./node-repl-fixture.ts";
 import { NODE_REPL_GUIDANCE, nodeReplToolNames } from "./node-repl-worker.ts";
+import type { NamedPlaceSearch } from "./phone-places.ts";
+import { controlPrompts } from "./prompts/index.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import { PortableMcpPool } from "./portable-mcp-pool.ts";
 
@@ -21,6 +23,7 @@ type Allowed = {
   isOwnerIn?: boolean;
   /** Keeps a worker at its job until it is interrupted, which this is told of. */
   interrupted?: () => void;
+  placeSearch?: NamedPlaceSearch;
 };
 
 /** Real workers whose model calls `js` in each turn, if it has it, and answers with what it said. */
@@ -80,6 +83,7 @@ async function workers(allowed: Allowed) {
     allowResults: () => allowed.allowResults,
     isOwnerIn: () => allowed.isOwnerIn === true,
     nodeRepl: fake.sessions,
+    ...(allowed.placeSearch && { placeSearch: allowed.placeSearch }),
   });
   const tools = coordinator.bind({
     sessionId: "owner",
@@ -179,6 +183,28 @@ test.each([
   expect(second!.includes("Your earlier job only read.")).toBe(isOwner);
   expect(second!.includes(NODE_REPL_GUIDANCE)).toBe(isOwner);
   expect(third!.includes("only read")).toBe(!isOwner);
+});
+
+test("a general worker finds places and their hours anywhere, and is told so", async () => {
+  const asked: unknown[] = [];
+  await using at = await workers({
+    allowResults: true,
+    placeSearch: async (query, center, _tag, _signal, includeHours, isName) => {
+      asked.push({ query, center, includeHours, isName });
+      return [{ name: "Loom Hall", address: "Portmar", latitude: 52.1, longitude: -9.5 }];
+    },
+  });
+  await at.ask("spawn_agent", { task_name: "Hours", message: "When is it open?", wait: true });
+  expect(at.prompts[0]).toContain(controlPrompts("en").visitHours("browser, not places"));
+  const search = { query: "Loom Hall Portmar", includeHours: true };
+  expect(await at.given[0]!.invoke("find_nearby_place", search, call())).toMatchObject({
+    data: { results: [{ address: "Portmar" }], source: expect.stringContaining("OpenStreetMap") },
+  });
+  expect(asked).toEqual([{ ...search, center: undefined, isName: true }]);
+
+  const shelf = { task_name: "Shelf", message: "Count them", plugins: ["shelf"], wait: true };
+  await at.ask("spawn_agent", shelf);
+  expect(at.prompts[1]).not.toContain("Opening hours come from");
 });
 
 test("a worker that only reads gets no more if somebody comes in while it is interrupted", async () => {
