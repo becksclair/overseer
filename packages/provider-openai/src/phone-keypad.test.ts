@@ -179,6 +179,9 @@ async function ring(
     },
     log,
     press,
+    /** The phone could not press them after all. */
+    fails: (keys: string) =>
+      gateway.keysFailed(line, { toolCallId: "work", digits: keys, menuKeys: keys }),
     /** As the tool does it, which waits for a key that is just being pressed. */
     pressInTurn: async (keys: string, isNumber = false, isTone = false) =>
       (await gateway.keysSettled(line, { toolCallId: "work", digits: keys, isNumber, isTone })) ??
@@ -564,6 +567,25 @@ test("the judge learns which key the reader chose, and her work that a key was t
   }
 });
 
+test("a key that the phone could not press is not told as turned down by the menu", async () => {
+  for (const isReadFirst of [true, false]) {
+    using call = await ring(async ({ before }) =>
+      verdict(undefined, "machine", before.length ? "refused" : undefined),
+    );
+    call.say("Per gli orari, due.");
+    await until(() => call.answered.length === 1);
+    call.press("2");
+    if (!isReadFirst) call.fails("2");
+    call.say(" Non abbiamo ricevuto la scelta. Per gli orari, due.");
+    await until(() => call.answered.length === 2);
+    if (isReadFirst) call.fails("2");
+    call.handOver();
+    await until(() => call.handedOver.length === 1);
+    expect(call.handedOver[0]).toContain("The phone could not press 2.");
+    expect(call.handedOver[0]).not.toContain("turned it down");
+  }
+});
+
 test("only a key that was turned down is told as having had no effect", async () => {
   for (const { next, isTold } of [
     { next: ["refused"], isTold: true },
@@ -572,6 +594,7 @@ test("only a key that was turned down is told as having had no effect", async ()
     { next: ["another"], isTold: false },
     // More words can show that it was another menu after all.
     { next: ["refused", "another"], isTold: false },
+    { next: ["refused", "rest"], isTold: false },
     { next: ["refused", "repeat"], isTold: true },
   ]) {
     let read = 0;

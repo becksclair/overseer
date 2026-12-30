@@ -261,6 +261,8 @@ export class PhoneMenuReader {
     this.tried = this.tried.filter((one) => one !== line.press);
     this.reportNotTaken();
     if (line === this.lines.findLast(({ press }) => press)) this.machineAt ??= line.machineAt;
+    line.at = undefined;
+    line.isRefused = false;
     line.text = `The phone could not press ${menuKeys ?? "the keys"}.`;
     this.untold = this.untold.filter((one) => one !== line);
   }
@@ -299,8 +301,9 @@ export class PhoneMenuReader {
     if (this.isPerson || next === "another") this.tried = [];
     else if ((next === "refused" || next === "repeat") && this.tried.at(-1) !== next)
       this.tried.push(next);
-    // One that only begins again may have taken the key.
-    if (last?.press?.menuKeys && !this.isPerson && (next === "refused" || next === "another"))
+    // One that only begins again may have taken the key, so that settles nothing.
+    const isSettled = next === "refused" || next === "another" || next === "rest";
+    if (last?.at !== undefined && last.press?.menuKeys && !this.isPerson && isSettled)
       last.isRefused = next === "refused";
     this.reportNotTaken();
   }
