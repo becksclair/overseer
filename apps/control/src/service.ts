@@ -3688,10 +3688,19 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const url = new URL(request.url);
       if (url.pathname === "/health" && request.method === "GET") {
         const operator = options.operatorAvailability?.();
-        return json({
+        const health = {
           ok: true,
           ...(operator ? { operator: operatorAvailabilitySchema.parse(operator) } : {}),
-        });
+        };
+        if (url.searchParams.get("authenticated") !== "1") return json(health);
+        if (!principal(await authenticate(request)))
+          return errorResponse("unauthorized", "Unauthorized", 401);
+        // Desktop previously verified both the token and a successful settings read.
+        ledger.defaultSettings();
+        return Response.json(
+          { ok: true, authenticated: true },
+          { headers: { "cache-control": "no-store" } },
+        );
       }
       if (url.pathname === "/v1/android/enroll" && request.method === "POST") {
         if (!options.exchangeAndroidEnrollment)
