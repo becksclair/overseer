@@ -437,7 +437,12 @@ test.each<[string, Prepare]>([
     async ({ work, owner }) => {
       const [name, args] = write("One works.");
       const statement = { owner_asked: { messages: [{ to, text: "One works" }] } };
-      const asking = owner.say("request", wrong, [], [[name, { ...args, ...statement }]]);
+      const asking = owner.say(
+        "request",
+        wrong,
+        [],
+        [[name, { ...args, ...statement }], waitsAgain],
+      );
       owner.approve(await owner.card(), "deny");
       await asking;
       expect(work.notes).toEqual([]);
