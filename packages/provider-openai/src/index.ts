@@ -14317,6 +14317,7 @@ export class OpenAiLiveGateway {
       const upTo = later ?? trimmed(output.upTo);
       const scope = {
         isOpen,
+        isRest: output.earlierPartsTold === true,
         // Their last words are enough to tell which ones they were.
         upTo: upTo.length > 80 ? `…${upTo.slice(-80).trimStart()}` : upTo,
       };

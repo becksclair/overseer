@@ -31,27 +31,32 @@ export type ResultScope = {
   upTo?: string | undefined;
   /** Whether the work goes on. */
   isOpen?: boolean;
+  /** Whether she was given a part of it before, which is not in it again. */
+  isRest?: boolean;
 };
 
 const SCOPE: CallLanguageCatalog<(scope: ResultScope) => string> = {
-  en: ({ upTo, isOpen }) =>
-    upTo
+  en: ({ upTo, isOpen, isRest }) =>
+    (isRest ? " It adds to what your work gave you before and does not repeat it." : "") +
+    (upTo
       ? ` It answers what was said up to “${upTo}”. What you have handed over since then is still being worked on.`
       : isOpen
         ? " The work goes on, and more may follow."
-        : "",
-  "es-ES": ({ upTo, isOpen }) =>
-    upTo
+        : ""),
+  "es-ES": ({ upTo, isOpen, isRest }) =>
+    (isRest ? " Se añade a lo que tu trabajo ya te había dado y no lo repite." : "") +
+    (upTo
       ? ` Responde a lo que se había dicho hasta «${upTo}». En lo que has pasado después todavía se está trabajando.`
       : isOpen
         ? " El trabajo sigue, y puede llegar algo más."
-        : "",
-  "it-IT": ({ upTo, isOpen }) =>
-    upTo
+        : ""),
+  "it-IT": ({ upTo, isOpen, isRest }) =>
+    (isRest ? " Si aggiunge a quello che il tuo lavoro ti ha già dato e non lo ripete." : "") +
+    (upTo
       ? ` Risponde a quello che si era detto fino a «${upTo}». Su quello che hai passato dopo si sta ancora lavorando.`
       : isOpen
         ? " Il lavoro continua, e può arrivare altro."
-        : "",
+        : ""),
 };
 
 /**

@@ -10653,8 +10653,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // The operator is answering more now, so a finished round's replies are parts again.
     if (isActive(task)) {
       task.finishing = false;
+      tellOwedPart(task);
       if (task.hasFinishedAnswer) tellAnswer(task);
-      else tellOwedPart(task);
     }
     await notify("steered");
     return "steered";
@@ -15333,8 +15333,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     task.partialTimer.unref?.();
   }
 
-  /** An answer is there and the task goes on with what was added, so it is told at once. */
+  /**
+   * An answer is there and the task goes on with what was added. Somebody else on the line may wait
+   * for it, so it is told at once. The owner gets it as any other part, or with the result.
+   */
   function tellAnswer(task: ActiveTask) {
+    if (taskTrustTier(task) !== "external_phone") return;
     void (task.replyChecks ?? Promise.resolve()).then(() => {
       if (isActive(task) && task.replies?.some(isUntold)) schedulePartial(task, 0);
     });

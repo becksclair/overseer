@@ -1258,9 +1258,60 @@ test("the answer of a run that is over does not wait for the next one, and says 
   expect(work.requests.at(-1)!.text).toContain("is passed on to the voice assistant by itself");
   release!();
   await asked;
-  await until(() => voice.notes().includes(RESULT_WITH_A_PERSON.en("A hundred at most.")));
+  const isLast = RESULT_WITH_A_PERSON.en("A hundred at most.", { isRest: true });
+  expect(isLast).toContain("adds to what your work gave you before");
+  await until(() => voice.notes().includes(isLast));
   expect(voice.given().split("Saturday is free.")).toHaveLength(2);
 });
+
+test.each(["the narration", "the whole reply"])(
+  "a finished answer is told once, and at once if they add something while %s is still judged",
+  async (what) => {
+    const judging = Promise.withResolvers<void>();
+    const verdict = Promise.withResolvers<void>();
+    const judged = async () => {
+      judging.resolve();
+      await verdict.promise;
+    };
+    const line = await setup({
+      partialReplyDelayMs: 2 ** 30,
+      ...(what === "the narration"
+        ? { judgeNarration: () => judged().then(() => false) }
+        : { judgeReply: () => judged().then(() => "complete" as const) }),
+    });
+    const { work, places, rings } = line;
+    const voice = await voiceOn(line, "outbound");
+    await places();
+    const call = await rings("outbound");
+    const first = "Caller: Is Saturday at three fine?";
+    const second = "Caller: And what may it cost?";
+    let release: (() => void) | undefined;
+    const asked = call.ask(phoneHandoff([first]), [
+      { says: "Saturday is free." },
+      () => {
+        release = work.keepBusy();
+        return ["list_reminders"];
+      },
+      { says: "A hundred at most." },
+    ]);
+    await judging.promise;
+    await call.adds(phoneHandoff([first, second]));
+    // Only the narration has to be known first.
+    if (what === "the narration") verdict.resolve();
+    const scope = { upTo: "Is Saturday at three fine?", isOpen: true };
+    const isTold = RESULT_WITH_A_PERSON.en("Saturday is free.", scope);
+    await until(() => voice.notes().includes(isTold));
+    await until(() => release !== undefined);
+
+    // The result has only what is new, and says that there was more before it.
+    verdict.resolve();
+    release!();
+    await asked;
+    const isLast = RESULT_WITH_A_PERSON.en("A hundred at most.", { isRest: true });
+    await until(() => voice.notes().includes(isLast));
+    expect(voice.given().split("Saturday is free.")).toHaveLength(2);
+  },
+);
 
 test("the report of a call does not wait for good, and what it lacks is told after it", async () => {
   const { work, places, rings, reports, told } = await setup({ callWorkWaitMs: 1 });
