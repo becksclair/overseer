@@ -294,7 +294,7 @@ type NativeBridge = {
     includeBrain?: boolean;
   }): Promise<SettingsCapabilities>;
   getProblemReportDefaultModel(): Promise<unknown>;
-  getReminders(): Promise<unknown>;
+  getReminders(options?: { watch: string }): Promise<unknown>;
   ackReminderItem(options: { itemId: string }): Promise<unknown>;
   resumeReminder(options: { reminderId: string; revision: number }): Promise<unknown>;
   sendProblemReport(report: ProblemReportRequest): Promise<unknown>;
@@ -555,6 +555,7 @@ const thread = new AndroidThreadConnection({
     sceneActivity.update();
     isCaughtUp = false;
     chat.lost();
+    reminderStrip.watch(undefined);
     objectives.disconnected();
     ownerCards.disconnected();
     attention.disconnected();
@@ -1733,10 +1734,10 @@ const pausedReminders = mountPausedReminders($("#paused-reminders-root"), {
   refresh: () => reminderStrip.refresh(),
 });
 const reminderStrip = mountReminderStrip($("#reminders-root"), {
-  load: async () => {
+  load: async (watch) => {
     if (!enrolled || suspended) throw new Error("Not connected");
     const read = pausedReminders.beginRead();
-    const body = await Native.getReminders();
+    const body = await Native.getReminders(watch ? { watch } : undefined);
     // The same read shows paused reminders, so the panel adds no polling of its own.
     pausedReminders.update(body, read);
     return body;
@@ -2143,6 +2144,10 @@ async function onControlMessage(raw: string) {
     return;
   }
   if (phoneCallLiveClient.handleMessage(message)) return;
+  if (message.type === "reminders.changed" && typeof message.watch === "string") {
+    if (!suspended) reminderStrip.changed(message.watch);
+    return;
+  }
   if (message.type === "phone_inbox.changed") {
     if (!suspended) void phoneInboxHost?.sync();
     return;
@@ -2770,6 +2775,7 @@ function connectedVoiceLabel() {
 /** The connection is ready, whoever made it. */
 function onConnected(session: OwningClientSession) {
   sceneActivity.update();
+  reminderStrip.watch(session.reminderWatch);
   // An answer names its own part, so any connection will do.
   objectives.connected();
   ownerCards.connected(session.sessionId);

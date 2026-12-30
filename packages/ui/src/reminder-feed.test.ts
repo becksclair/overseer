@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { stoppedClock } from "@overseer/test-support/clock";
 import { ReminderFeed, reminderDueLabel } from "./reminder-feed.ts";
 
 const item = (id: string, dueAt = "2026-12-11T15:00:00.000Z") => ({
@@ -132,4 +133,77 @@ test("labels the original due time in the reminder's zone", () => {
   expect(due).toContain("8:00");
   expect(reminderDueLabel(first)).toBe(`Overdue · due ${due}`);
   expect(reminderDueLabel({ ...first, overdue: false })).toBe(`Due ${due}`);
+});
+
+test("the strip stops polling only after a confirmed watch and recovers after a failed read", async () => {
+  using clock = stoppedClock();
+  let visible = true;
+  let loads = 0;
+  let online = true;
+  let supportsWatch = true;
+  const feed = new ReminderFeed({
+    load: async (watch) => {
+      loads++;
+      if (!online) throw new Error("offline");
+      return { reminders: [], items: [], ...(supportsWatch && { watch }) };
+    },
+    acknowledge: async () => {},
+  });
+  const control = feed.reconcile(() => visible, 5000);
+  await clock.pass(60_000);
+  expect(loads).toBe(12);
+  control.watch("first");
+  await clock.pass(60_000);
+  expect(loads).toBe(13);
+  visible = false;
+  control.changed("first");
+  await clock.pass(60_000);
+  expect(loads).toBe(13);
+  visible = true;
+  control.refresh();
+  await clock.pass(1);
+  expect(loads).toBe(14);
+
+  online = false;
+  control.changed("first");
+  await clock.pass(1);
+  online = true;
+  await clock.pass(60_000);
+  expect(loads).toBe(16);
+  control.watch(undefined);
+  control.changed("first");
+  await clock.pass(5000);
+  expect(loads).toBe(17);
+  supportsWatch = false;
+  control.watch("reconnected");
+  await clock.pass(5000);
+  expect(loads).toBe(19);
+  supportsWatch = true;
+  control.changed("reconnected");
+  await clock.pass(60_000);
+  expect(loads).toBe(20);
+});
+
+test("a stale reply cannot stop recovery on a replacement connection", async () => {
+  using clock = stoppedClock();
+  const slow = Promise.withResolvers<unknown>();
+  const calls: (string | undefined)[] = [];
+  const feed = new ReminderFeed({
+    load: async (watch) => {
+      calls.push(watch);
+      if (watch === "a") return slow.promise;
+      if (calls.length === 2) throw new Error("service restarting");
+      return { watch, reminders: [], items: [second] };
+    },
+    acknowledge: async () => {},
+  });
+  const control = feed.reconcile(() => true, 5000);
+  control.watch("a");
+  control.watch("b");
+  slow.resolve({ watch: "a", reminders: [], items: [first] });
+  await clock.pass(5001);
+  expect(calls).toEqual(["a", "b", "b"]);
+  expect(feed.state.items).toEqual([second]);
+  await clock.pass(60_000);
+  expect(calls).toHaveLength(3);
 });

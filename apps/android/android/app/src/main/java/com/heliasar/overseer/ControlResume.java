@@ -51,6 +51,7 @@ final class ControlResume {
             .put("messageApprovalReasons", 1)
             .put("longApprovalCards", 1).put("approvalFilePreviews", 2).put("draftCards", 1).put("conversationCards", 1)
             .put("phoneActions", 1).put("intentActions", 1).put("callLocality", 1);
+        if (!visit) message.put("reminderWatch", 1);
         message.put("ownerSpeech", 1);
         if (visit) message.put("visit", true);
         // The phone can join for text and actions while the same call still uses wrist audio.

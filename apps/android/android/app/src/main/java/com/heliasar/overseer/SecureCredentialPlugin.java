@@ -1755,7 +1755,9 @@ public class SecureCredentialPlugin extends Plugin {
 
     @PluginMethod
     public void getReminders(PluginCall call) {
-        runHttp(call, reminderIo, device -> execute(device, "/v1/reminders", "GET", null));
+        String watch = call.getString("watch");
+        String path = watch == null ? "/v1/reminders" : "/v1/reminders?watch=" + encodePathComponent(watch);
+        runHttp(call, reminderIo, device -> execute(device, path, "GET", null));
     }
 
     @PluginMethod
