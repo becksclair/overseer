@@ -2050,6 +2050,17 @@ describe("codes given on the call", () => {
     expect(report(lines, doubtful("QF3085"), ticket).notes).toStartWith(
       "Codes they gave: 7741-LM. Codes to check with them: QF-3085.",
     );
+    // An earlier call wrote it without.
+    const readBack = [turn("AssistantTurnFinal", "Is it still QF-3085?")];
+    expect(
+      extractSpeakerAttributedOutcome(readBack, true, {
+        ...baseContext,
+        goal,
+        language: "en",
+        previousTerms: { confirmationReference: "QF3085" },
+        review: { verdict: "answered", evidence: 0, codes: [doubtful("QF3085")] },
+      }).notes,
+    ).toStartWith("Codes to check with them: QF-3085.");
     expect(report(lines, { ...takenBack, code: "QF3085" }, ticket).notes).toStartWith(
       "Codes they gave: 7741-LM. Codes they took back: QF-3085.",
     );
@@ -2083,6 +2094,10 @@ describe("codes given on the call", () => {
     }));
     expect(codeCandidates(spoken, { goal, orderOrDetails: text })).toEqual([]);
     expect(listed(call, codes, { workAnswers: [{ text, turnIndex: 1 }] })).toBeUndefined();
+    // A shorter one of theirs is not hers because the same figures stand in it.
+    expect(listed(call, [doubtful("5502")], { workAnswers: [{ text, turnIndex: 1 }] })).toBe(
+      "5502",
+    );
     // They wrote down another one.
     const other = turn("UserTurnFinal", "Yes, SN-55072.");
     expect(
@@ -2134,6 +2149,14 @@ describe("codes given on the call", () => {
         }).confirmationReference,
     );
     expect(given).toEqual([undefined, undefined, "sn-55027"]);
+    // "10-12" is a time.
+    expect(
+      extractSpeakerAttributedOutcome([turn("UserTurnFinal", "Your ticket is 1012.")], true, {
+        ...baseContext,
+        goal: "Ring between 10-12 and ask for the ticket",
+        language: "en",
+      }).confirmationReference,
+    ).toBe("1012");
   });
 
   test("tell which ones the venue took back, whatever was said since", () => {

@@ -851,6 +851,9 @@ function exchange(turns: readonly TranscriptTurn[], text: ErrandTexts["outcome"]
 
 const plainCode = (text = "") => text.toUpperCase().replaceAll(/[^A-Z0-9]/gu, "");
 
+/** Without its hyphens a ticket is still the same. "10-12" is a time and not the ticket 1012. */
+const sameTicket = (text: string) => (/[a-z]/iu.test(text) ? plainCode(text) : text);
+
 type KnownCodes = Pick<PhoneOutcomeExtractionContext, "goal" | "orderOrDetails" | "previousTerms">;
 
 const ownersCodes = ({ goal, orderOrDetails }: KnownCodes) =>
@@ -878,7 +881,8 @@ function spokenCodes(
       const written = codesAsWritten(words);
       // Theirs counts before the way she reads it back.
       for (const [code, form] of written)
-        if (form.includes("-") && (speaker === "venue" || !forms.has(code))) forms.set(code, form);
+        if (form.includes("-") && (speaker === "venue" || !forms.get(code)?.includes("-")))
+          forms.set(code, form);
       return written.keys();
     };
     const said = [...read(text)];
@@ -985,7 +989,7 @@ function reviewedCodes(
   return {
     codes: settled.filter((code) => !isPiece(code, settled.concat(longer, unsure))),
     doubtful: doubtful
-      .filter((code) => !found.includes(code) && !isPiece(code, found))
+      .filter((code) => !found.includes(code))
       .concat(unsure)
       .filter((code, _, all) => !isPiece(code, all.concat(settled, owners))),
     takenBack: takenBack.filter(
@@ -1019,7 +1023,7 @@ export function extractSpeakerAttributedOutcome(
     (Boolean(context.mandate?.partySize && requested.includes("price")) ||
       (!context.mandate && context.review?.verdict === "answered"));
   const knownCodes = new Set(
-    [...context.goal.split(/[^a-z0-9-]+/iu), ...jobTickets(context.goal)].map(plainCode),
+    [...context.goal.split(/[^a-z0-9-]+/iu), ...jobTickets(context.goal)].map(sameTicket),
   );
   const selectedPrice = context.review?.price;
   const reviewed = context.review != null;
@@ -1225,7 +1229,7 @@ export function extractSpeakerAttributedOutcome(
     for (const item of rawFacts) {
       // A caller repeating the owner's ticket identifies the job; it is not
       // a new confirmation code and must not replace one given earlier.
-      if (item.field === "confirmation_ref" && knownCodes.has(plainCode(item.value))) continue;
+      if (item.field === "confirmation_ref" && knownCodes.has(sameTicket(item.value))) continue;
       const accepted = item.field !== "price" || item.selected === true;
       const value =
         item.field === "price" &&
