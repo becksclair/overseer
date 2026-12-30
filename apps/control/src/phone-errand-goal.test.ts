@@ -26,6 +26,7 @@ import { chooseObjectiveTools } from "./objective-authority.ts";
 import { dialogueBehind, PART_NOT_SHOWN, seenByOthers } from "./objective-changes.ts";
 import { BOOKING_RESULT } from "./objective-bookings.ts";
 import {
+  matchPendingCallbackToolName,
   OutboundErrandOrchestrator,
   type OutboundErrandOrchestratorOptions,
 } from "./outbound-errand.ts";
@@ -125,6 +126,8 @@ function setup(terms = grant, paid = false, bridge?: PhoneLineControlBridge) {
     retained: 0,
     calendar: 0,
     summed: 0,
+    /** What the caller has said so far on a call back that is up. */
+    said: [] as EventEnvelope[],
     now: new Date("2027-01-08T10:00:00Z"),
   };
   const line: NonNullable<OutboundErrandOrchestratorOptions["phoneLineControl"]> = {
@@ -154,6 +157,7 @@ function setup(terms = grant, paid = false, bridge?: PhoneLineControlBridge) {
       phoneLineControl: bridge ?? line,
       now: () => sim.now,
       getPhoneLineSettings: () => ledger.phoneLineSettings(),
+      readSessionEvents: () => sim.said,
       judgeErrand: async () => sim.review,
       readCallBack: async (...call) => {
         sim.onRead();
@@ -2298,14 +2302,109 @@ test("losing the second dial acknowledgement leaves the booking in doubt", async
   expect(f.dials).toEqual([number, number]);
 });
 
+/** What she knows of the errand when the venue rings back, from its own number or from another. */
+async function toldOnCallBack(f: ReturnType<typeof setup>, from: "its number" | "another number") {
+  const call = {
+    phoneSessionId: "return",
+    callerNumber: from === "its number" ? number : "+12025550199",
+  };
+  const context = f.calls.matchInboundCallbackContext({ ...call, locale: "en" });
+  if (from === "its number") return context!.promptHint();
+  expect(await context!.promptHint()).not.toContain("Copper Plum");
+  f.sim.said = [
+    {
+      eventId: "hello",
+      type: "UserTurnFinal",
+      payload: { text: "It's Copper Plum, about your table for two on Friday." },
+    } as EventEnvelope,
+  ];
+  const tool = f.calls.bindPendingCallbackTool({ sessionId: "return", isCurrent: () => true })!;
+  const found = await tool.invoke(
+    matchPendingCallbackToolName,
+    { venueName: "Copper Plum" },
+    { toolCallId },
+  );
+  return (found as { data: { theErrand: string } }).data.theErrand;
+}
+const callBack = async (f: ReturnType<typeof setup>) => {
+  f.sim.review = { verdict: "callback", evidence: 0 };
+  await f.end("I will call back in 30 minutes.");
+};
+
+describe.each(["its number", "another number"] as const)("a call back from %s", (from) => {
+  test("goes by the terms that the owner set for the goal", async () => {
+    const what = `${grant.what}. No cover charge.`;
+    const f = setup({ ...grant, what, sharing: "Say that it is a birthday." });
+    await f.dial({ goal: "Book a table for two." });
+    f.connect();
+    await callBack(f);
+    const told = await toldOnCallBack(f, from);
+    expect(told).toContain(what);
+    expect(told).toContain("Say that it is a birthday.");
+    expect(told).toContain('"max":60');
+    expect(told).toContain("what they asked for may be agreed on this call. They set limits");
+  });
+
+  test("goes by a permission that was cut to a question while the first call was up", async () => {
+    const f = setup();
+    await f.dial();
+    f.connect();
+    replaceGrant(f, { ...grant, what: "Only ask about options and prices.", actions: ["call"] });
+    await Promise.resolve();
+    await callBack(f);
+    const told = await toldOnCallBack(f, from);
+    expect(told).toContain("Only ask about options and prices.");
+    expect(told).toContain("Information only. No client names, orders, bookings or commitments.");
+    expect(told).toContain("The owner asked for information only");
+    expect(told).not.toContain("may be agreed");
+  });
+
+  test("goes by what the owner added while it was waited for, and hears what they add on it", async () => {
+    const f = setup();
+    await f.dial();
+    f.connect();
+    await callBack(f);
+    const add = (text: string) =>
+      ok(
+        f.store.update(
+          f.read().id,
+          { expectedRevision: f.read().revision, limits: [{ op: "add", text }] },
+          { by: "user" },
+        ),
+      );
+    add("Only the terrace.");
+    await Promise.resolve();
+    expect(f.updates).toEqual([]);
+    expect(await toldOnCallBack(f, from)).toContain("Only the terrace.");
+    add("Not next to the kitchen.");
+    await Promise.resolve();
+    expect(f.updates).toEqual([expect.stringContaining("Not next to the kitchen.")]);
+  });
+});
+
+test("a call back about a goal that was stopped meanwhile agrees to nothing", async () => {
+  const f = setup();
+  await f.dial();
+  f.connect();
+  await callBack(f);
+  const context = f.calls.matchInboundCallbackContext({
+    phoneSessionId: "return",
+    callerNumber: number,
+    locale: "en",
+  });
+  f.stop();
+  const told = await context!.promptHint();
+  expect(told).toContain("The owner asked for information only");
+  expect(told).not.toContain("may be agreed");
+});
+
 test("a stored replacement must match the current grant for a promised callback", async () => {
   const f = setup();
   await f.dial();
   const id = f.connect()!.errandId;
   replaceGrant(f, { ...grant, what: "A later dinner." });
   await Promise.resolve();
-  f.sim.review = { verdict: "callback", evidence: 0 };
-  await f.end("I will call back in 30 minutes.");
+  await callBack(f);
   expect(f.goals.live(id)).toBeDefined();
   replaceGrant(f, { ...grant, what: "Another dinner." });
   expect(f.goals.live(id)).toBeUndefined();

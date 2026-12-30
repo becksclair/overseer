@@ -1976,11 +1976,14 @@ const callbackMandate = (brief: PhoneErrandRecord["brief"]) =>
   brief?.checkStatusFirst ? statusMandate(brief.mandate) : brief?.mandate;
 
 /** The facts by which she can judge what to agree to on a call back. */
-function allowedOnCallBack({ brief, policy }: PhoneErrandRecord): string {
-  if (callbackMandate(brief)?.action !== "transaction")
+function allowedOnCallBack(
+  action: PhoneErrandMandate["action"] | undefined,
+  hasLimits: boolean,
+): string {
+  if (action !== "transaction")
     return "The owner asked for information only and has not asked for anything to be agreed.";
   return `The owner asked for this to be arranged, so what they asked for may be agreed on this call. ${
-    hasPolicyLimits(policy)
+    hasLimits
       ? "They set limits, so every price, fee and replacement is theirs to decide."
       : "A deposit, a card guarantee, a cancellation charge, an unexpected fee or a replacement is theirs to decide."
   }`;
@@ -3238,6 +3241,16 @@ export class OutboundErrandOrchestrator {
       () => {
         const session = this.#store.getErrand(id)?.activePhoneSessionId;
         if (session) this.refreshGoalCall(session);
+        const now = goals.onCallBack(id, errand.brief?.targetLanguage ?? "en");
+        if (!now) return;
+        for (const callback of this.#inboundCallbacksBySessionId.values())
+          if (this.#callbackGoal(callback) === id)
+            this.#options.injectLiveCallContext?.({
+              phoneSessionId: callback.phoneSessionId,
+              brief: now.terms.join("\n"),
+              trust: "daemon",
+              withdraws: true,
+            });
       },
     );
     if (goals.live(id)) this.#withdrawals.set(id, stop);
@@ -4560,17 +4573,28 @@ export class OutboundErrandOrchestrator {
       phoneLineSettings: this.#options.getPhoneLineSettings(),
     });
     const { details, ...told } = forLaterCall(errand, target.targetLanguage, { checkStatusFirst });
+    const asked = callbackMandate(brief);
+    const goalNow = this.#options.goalCalls?.onCallBack(errandId, target.targetLanguage);
+    // Without a word of the owner's that still holds, a goal's call agrees to nothing.
+    const mandate =
+      asked && isGoalCall(errandId)
+        ? { ...asked, action: goalNow?.action ?? ("information" as const) }
+        : asked;
     return scrubStrict(
       renderOutboundBriefPrompt(
         {
           errandId,
-          mandate: callbackMandate(brief),
+          mandate,
           goal: told.goal,
           orderOrDetails: details,
           ...briefOnRecord(errand, target, checkStatusFirst),
           fallbackConstraints: [
-            allowedOnCallBack(errand),
-            ...(callbackMandate(brief)?.action === "transaction" && !hasPolicyLimits(errand.policy)
+            allowedOnCallBack(
+              mandate?.action,
+              goalNow?.hasLimits ?? hasPolicyLimits(errand.policy),
+            ),
+            ...(goalNow?.terms ?? []),
+            ...(mandate?.action === "transaction" && !hasPolicyLimits(errand.policy)
               ? [ORDINARY_CHARGES[target.targetLanguage]]
               : []),
             keepLimitsPrivate(target.targetLanguage),
