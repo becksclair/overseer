@@ -14843,15 +14843,19 @@ export class OpenAiLiveGateway {
       // must not postpone hangup. Once the other side replies, drain that reply.
       const last = call.lastPhoneWords;
       const heardAt = (last?.playoutUntil ?? 0) + this.timing.callEndPlayoutBufferMs;
-      const isReplyDue = !isAnswered() || evenIfWaiting;
+      // Where no reply is due, she can still pause between two sentences of her own.
+      const afterHersMs =
+        !isAnswered() || evenIfWaiting
+          ? this.timing.phoneReplyWindowMs
+          : this.timing.callEndNoSpeechMs;
       const theirsUntil = () =>
         Math.min(
           theirLimit,
           Math.max(
             last?.role === "user"
               ? last.at + herReplyMs
-              : last && isReplyDue
-                ? Math.max(last.playoutUntil, last.at) + this.timing.phoneReplyWindowMs
+              : last
+                ? Math.max(last.playoutUntil, last.at) + afterHersMs
                 : 0,
             call.userSpeechStopped === false ? Date.now() + 100 : 0,
           ),

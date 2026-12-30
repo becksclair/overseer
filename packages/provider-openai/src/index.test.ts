@@ -6582,20 +6582,38 @@ describe("Decisions judges", () => {
       she: "answers it at once",
       next: [{ at: 400, role: "output", text: "Ciao." }],
       waits: [false],
-      closesAt: 400 + 1_000 + 700,
+      closesAt: 400 + 1_000 + 2_500,
     },
     {
       she: "answers it while it is judged",
       next: [{ at: 800, role: "output", text: "Grazie, arrivederci." }],
       waits: [false, false],
-      closesAt: 800 + 1_000 + 700,
+      closesAt: 800 + 1_000 + 2_500,
     },
     {
       she: "answers it as late as she may",
       // Shorter than her turn stays open, which is not to hold the line.
       next: [{ at: 2_400, role: "output", text: "Ciao.", lasts: 100 }],
       waits: [false, false],
-      closesAt: 2_400 + 100 + 700,
+      closesAt: 2_400 + 100 + 2_500,
+    },
+    {
+      she: "answers it in two sentences with a long pause between them",
+      next: [
+        { at: 400, role: "output", text: "Grazie mille." },
+        { at: 400 + 1_000 + 2_100, role: "output", text: "Buona giornata, arrivederci." },
+      ],
+      waits: [false],
+      closesAt: 3_500 + 1_000 + 2_500,
+    },
+    {
+      she: "answers it, and they speak again",
+      next: [
+        { at: 400, role: "output", text: "Ciao." },
+        { at: 3_300, role: "input", text: "Oh, bring the old key." },
+      ],
+      waits: [true],
+      closesAt: undefined,
     },
     {
       she: "asks something else",
@@ -6643,7 +6661,7 @@ describe("Decisions judges", () => {
     const all = ["Arrivederci.", ...scene.next.map(({ text }) => text)];
     expect(heard).toEqual(all.slice(-scene.waits.length));
     if (scene.closesAt === undefined) {
-      expect(lastWords?.at(-1)).toEndWith(scene.next[0]!.text);
+      expect(lastWords?.at(-1)).toEndWith(scene.next.at(-1)!.text);
     } else {
       expect(lastWords).toBeUndefined();
       // The second verdict takes its time as well.
