@@ -9,7 +9,7 @@ import { enrollPhone, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts"
 import { command, task } from "./brain-driver-fixture.ts";
 import { startSession } from "./main-conversation-fixture.ts";
 import { openCall } from "./phone-runtime-fixture.ts";
-import { type Card, send, startTypedWork } from "./typed-work-fixture.ts";
+import { type Card, send, startTypedWork, type Step, waitsAgain } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
 afterEach(() => void setSystemTime());
@@ -33,12 +33,12 @@ async function phoneWork(sessionId = "trip") {
   };
   /**
    * Asks to send a file to Ana, which needs a card, and waits until the model has the request. The
-   * model waits for its helper, for `waitMs` if that is given.
+   * model waits for its helper, for `waitMs` if that is given, and then does what is in `more`.
    */
-  const ask = async (owner: Owner, waitMs?: number) => {
+  const ask = async (owner: Owner, waitMs?: number, more: Step[] = []) => {
     const id = await owner.upload("menu.txt", "Menu");
     const [tool, input] = send("Ana", `overseer-file:${id}`);
-    work.follow([[tool, { ...input, ...(waitMs && { timeout_ms: waitMs }) }]]);
+    work.follow([[tool, { ...input, ...(waitMs && { timeout_ms: waitMs }) }], ...more]);
     const asked = task(sessionId, owner.socket.epoch, "send", "Send this to Ana");
     asked.payload.attachmentIds.push(id);
     owner.socket.send({ ...asked, source: "android" });
@@ -91,7 +91,7 @@ describe("typed work while the owner is away", () => {
     const card = await back.card();
     expect(card).toMatchObject({ approvalId: away.waiting()?.approvalId, taskId: "task-send" });
     back.approve(card);
-    await until(() => away.state("send") === "completed");
+    await until(() => away.received.length > 0);
     expect(away.received).toEqual([FILE]);
     expect(away.alerts().filter(({ job }) => job?.status === "needs_decision")).toMatchObject([
       { state: "acted" },
@@ -128,7 +128,7 @@ describe("typed work while the owner is away", () => {
   test("an open card survives several lost connections, and Deny on return stops the send", async () => {
     const away = await phoneWork();
     let owner = await away.open();
-    await away.ask(owner);
+    await away.ask(owner, undefined, [waitsAgain]);
     const first = await owner.card();
     // A cue on a call would say that, and not that the work goes on.
     expect(away.runtime.activeWork(away.sessionId)?.waitsFor).toBe("approval");
@@ -148,33 +148,22 @@ describe("typed work while the owner is away", () => {
     expect(away.lastRequest()).toContain("chose not to go ahead");
   });
 
-  test("a card nobody came back to expires as unanswered, never as approved", async () => {
-    const away = await phoneWork();
-    const owner = await away.open();
-    await away.ask(owner);
-    await owner.card();
-    await away.gone(owner);
-    // Longer than a card waited before, and still short of its limit.
-    setSystemTime(new Date(Date.now() + 0.9 * HOUR));
-    await Bun.sleep(300);
-    expect(away.waiting()).toBeDefined();
-    setSystemTime(new Date(Date.now() + 0.2 * HOUR));
-    await until(() => away.state("send") === "completed");
-    expect(away.received).toEqual([]);
-    expect(away.lastRequest()).toContain("The owner was away from the app");
-    expect(away.lastRequest()).toContain("Nothing was done");
-  });
-
-  test("a card they had in front of them says that it was shown when it expires", async () => {
-    const away = await phoneWork();
-    const owner = await away.open();
-    await away.ask(owner);
-    await owner.card();
-    setSystemTime(new Date(Date.now() + 1.1 * HOUR));
-    await until(() => away.state("send") === "completed");
-    expect(away.received).toEqual([]);
-    expect(away.lastRequest()).toContain("was shown an approval card and it closed with no answer");
-  });
+  test.each(["away", "in the app"])(
+    "a card that they leave alone %s stays after its hour, and is never taken for approved",
+    async (where) => {
+      const away = await phoneWork();
+      const owner = await away.open();
+      await away.ask(owner);
+      const first = await owner.card();
+      if (where === "away") await away.gone(owner);
+      setSystemTime(new Date(Date.now() + 1.1 * HOUR));
+      await until(() => away.state("send") === "completed");
+      await until(() => away.waiting() === undefined);
+      expect(away.received).toEqual([]);
+      const back = where === "away" ? await away.open() : owner;
+      expect((await back.card()).approvalId).toBe(first.approvalId);
+    },
+  );
 
   test.each(["while the daemon runs", "across a restart"])(
     "a waiting message starts in its turn without the app, once, %s",
@@ -250,7 +239,7 @@ test("a watch call in the same conversation shows no cards, and leaves the card 
   const card = await back.card();
   expect(card.approvalId).toBe(away.card.approvalId);
   back.approve(card);
-  await until(() => away.state("send") === "completed");
+  await until(() => away.received.length > 0);
   expect(away.received).toEqual([FILE]);
 });
 
@@ -403,7 +392,7 @@ describe("what still ends typed work or its card while the owner is away", () =>
     expect((await back.card()).approvalId).toBe(card.approvalId);
     expect(away.received).toEqual([]);
     back.approve(card);
-    await until(() => away.state("send") === "completed");
+    await until(() => away.received.length > 0);
     expect(away.received).toEqual([FILE]);
   });
 });

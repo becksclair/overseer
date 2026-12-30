@@ -246,7 +246,8 @@ describe("a message of the owner while the check waits at a card", () => {
     expect(at.received).toEqual([FILE]);
     // It was withdrawn, and nobody declined it.
     await other.noneOpen();
-    expect(other.shown().decided).toEqual([{ sessionId: from, cardId, outcome: "closed" }]);
+    const reason = expect.stringContaining("Nothing was done on it.");
+    expect(other.shown().decided).toEqual([{ sessionId: from, cardId, outcome: "closed", reason }]);
     // The reply stands, and she was asked nothing else for that request.
     expect(at.results(from).filter(([, taskId]) => taskId === "task-ask")).toEqual([
       ["TaskCompleted", "task-ask", ASKS.says],
