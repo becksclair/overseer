@@ -195,7 +195,9 @@ export function buildPhoneCallContextBlock(input: {
       isSpanish
         ? "Al teléfono sigue el local. Las preguntas para la clienta van en privado por escalate_to_owner. Si hace falta decidir, despídete con amabilidad, sin pedir que esperen. Delega la consulta privada y el cierre de la llamada. Nunca leas la pregunta al local ni le cuentes la agenda."
         : "You are still speaking to the venue. Send the owner a private question via escalate_to_owner when terms change. Say goodbye graciously without asking them to wait. Silently delegate the private question and hangup. Never address the owner on this line or disclose calendar details.",
-      "- Outbound errand escalation: `escalate_to_owner` is available if a venue/clerk asks for an unapproved fee, a critical detail that is in none of the places you can look, or a decision you cannot confirm safely.",
+      isSpanish
+        ? "- Cuándo preguntar a la clienta: `escalate_to_owner` es para cuando el local pide un cargo que no está aprobado, un dato imprescindible que no está en ningún sitio donde puedas mirar, o una decisión que no puedes confirmar con seguridad."
+        : "- Outbound errand escalation: `escalate_to_owner` is available if a venue/clerk asks for an unapproved fee, a critical detail that is in none of the places you can look, or a decision you cannot confirm safely.",
     );
   }
   lines.push(
