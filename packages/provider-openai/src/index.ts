@@ -750,6 +750,8 @@ export const DEFAULT_TIMING = {
 /** One step of a call for the host's private, local log. It carries what was said. */
 export type LiveDiagnostic = { type: string; voiceSessionId: string } & Record<string, unknown>;
 
+export type BackgroundTrust = "untrusted" | "owner_memory" | "daemon" | "transcript";
+
 export type LiveGatewayOptions = {
   onCausalTurn?: CausalObserver;
   apiKey: string;
@@ -933,6 +935,8 @@ export type LiveGatewayOptions = {
   }) => void;
   /** Confirmed by the provider, never inferred from local teardown. */
   onProviderClosed?: () => void;
+  /** A large context drop outside a full compaction, e.g. a standby engine replacement. */
+  onContextDropped?: (call: { voiceSessionId: string; providerSessionId: string }) => void;
   /** Live compacted the conversation (see `LiveContextMeter`); state was re-seeded. */
   onContextCompacted?: (compaction: {
     voiceSessionId: string;
@@ -4431,7 +4435,14 @@ export class OpenAiLiveGateway {
       call.unheard.forgetNotes();
       if (call.capabilitiesTracked || this.isVideoActive(call)) this.syncCapabilities(call, true);
     }
-    if (!compaction) return;
+    if (!compaction) {
+      if (contextDropped)
+        this.opts.onContextDropped?.({
+          voiceSessionId: call.voiceSessionId,
+          providerSessionId: call.providerSessionId,
+        });
+      return;
+    }
     // Appended instructions survive a compaction; thinking and commentary may not, and the
     // replacement engine keeps only about 8,000 tokens of history. Restate what she must not lose.
     call.background.push(
@@ -10684,10 +10695,11 @@ export class OpenAiLiveGateway {
     brief: string;
     /**
      * `"untrusted"` (default) is private or third-party data.
+     * `"transcript"` is untrusted speech recognition from before a compaction.
      * `"owner_memory"` is reserved for facts already in the owner's own memory/dossier.
      * `"daemon"` is the daemon's own wording, such as the time, and needs no fence around it.
      */
-    trust?: "untrusted" | "owner_memory" | "daemon";
+    trust?: BackgroundTrust;
     /** Where it comes from. Untrusted text without this ends the capture of her replies. */
     sources?: Sources;
   }): void {
@@ -10705,12 +10717,14 @@ export class OpenAiLiveGateway {
         ? ["", ""]
         : isTrusted
           ? [prompts.addMemoryHeader, prompts.addMemoryFooter]
-          : [prompts.addBackgroundHeader, prompts.addBackgroundFooter];
+          : input.trust === "transcript"
+            ? [prompts.addTranscriptHeader, "\ntranscript>>>"]
+            : [prompts.addBackgroundHeader, prompts.addBackgroundFooter];
     const room = MAX_APPEND_CHARS - byteLength(header + end);
     // Pointer payloads have already been scrubbed and nonce-fenced. Escape
     // the outer wrapper only, not the inner opening and closing delimiters.
     const safe = input.volatile
-      ? brief.replace(/(facts|memory)>{3,}/giu, "$1>")
+      ? brief.replace(/(facts|memory|transcript)>{3,}/giu, "$1>")
       : brief.replace(/>{3,}/gu, ">");
     const parts = splitBrief(safe, room);
     if (input.isDay) {
