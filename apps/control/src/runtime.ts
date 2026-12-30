@@ -1174,6 +1174,7 @@ export type OperatorRuntimeOptions = Omit<
   | "onDeletionPreviewCreated"
   | "desktopAccess"
   | "onOwnerSpeech"
+  | "onPhoneHold"
   | "onDesktopEdge"
   | "onOwnWritingChanged"
   | "onCardsChanged"
@@ -3046,6 +3047,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     /** Direct live/bridge phone-call tool binding, shared with runtime.invokePhoneCallTool. */
     phoneCallTools?: OperatorToolBinding;
     phoneObservation?: PhoneCallObservation;
+    /** Since when the phone has had this call on hold. */
+    onHoldSinceMs?: number | undefined;
     pendingMediaReplacement?: boolean;
     /** Runs from when the media dropped until the call ends or can no longer recover. */
     recovery?: ReturnType<typeof setTimeout>;
@@ -12200,6 +12203,26 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         const call = openAiConnections.get(report.sessionId);
         if (call?.state === "ready" && call.connectionEpoch === report.connectionEpoch)
           options.openAiRealtime?.ownerSpeech?.(report, call.providerSessionId);
+      },
+      onPhoneHold({ sessionId, connectionEpoch, onHold }) {
+        const call = openAiConnections.get(sessionId);
+        if (call?.state !== "ready" || call.connectionEpoch !== connectionEpoch) return;
+        const { onHoldSinceMs } = call;
+        if (onHold === (onHoldSinceMs !== undefined)) return;
+        call.onHoldSinceMs = onHold ? Date.now() : undefined;
+        const prompts = controlPrompts(sessionLocale(sessionId));
+        options.openAiRealtime?.noteWatch?.({
+          voiceSessionId: sessionId,
+          providerSessionId: call.providerSessionId,
+          key: "phone-hold",
+          brief:
+            onHoldSinceMs === undefined
+              ? prompts.phoneOnHold
+              : prompts.phoneOffHold(Math.max(1, Math.round((Date.now() - onHoldSinceMs) / 1_000))),
+          sources: [],
+          restsOn: NOTHING,
+          bare: true,
+        });
       },
       onDesktopEdge(owner, phase) {
         const c = openAiConnections.get(owner.sessionId);

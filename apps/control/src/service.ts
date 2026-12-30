@@ -49,6 +49,8 @@ import {
   desktopSpeechSchema,
   ownerSpeechSchema,
   type OwnerSpeech,
+  phoneHoldSchema,
+  type PhoneHold,
   ownerMessageEventId,
   type CallConnectLatencySample,
   type CallConnectLatencySummary,
@@ -803,6 +805,7 @@ export type ControlServiceOptions = {
   /** Whether a voice call is up on this session for a camera owned by `owner` to join. */
   canStartCamera?: (sessionId: string, owner: "desktop" | "android") => boolean;
   onOwnerSpeech?: (report: OwnerSpeech) => void;
+  onPhoneHold?: (report: PhoneHold) => void;
   onDesktopEdge?: (owner: DesktopOwner, phase: "start" | "end") => void;
   port?: number;
   hostname?: string;
@@ -7192,6 +7195,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 connectionEpoch: epoch,
                 // Older clients strictly validate this frame. Only acknowledge advertised capabilities.
                 ...(value.ownerSpeech === 1 && { ownerSpeech: 1 }),
+                ...(value.phoneHold === 1 && { phoneHold: 1 }),
                 ...(data.callCalendar && {
                   callCalendar: 1,
                   // Only then does the device send the owner's answers and what they declined.
@@ -7310,6 +7314,17 @@ export function createControlService(options: ControlServiceOptions = {}) {
               ownsControlSession(data)
             )
               options.onOwnerSpeech?.(report.data);
+            return;
+          }
+          if (value?.type === "client.phone-hold") {
+            const report = phoneHoldSchema.safeParse(value);
+            if (
+              report.success &&
+              report.data.sessionId === data.sessionId &&
+              report.data.connectionEpoch === data.epoch &&
+              ownsControlSession(data)
+            )
+              options.onPhoneHold?.(report.data);
             return;
           }
           if (value?.type === "client.desktop-speech") {

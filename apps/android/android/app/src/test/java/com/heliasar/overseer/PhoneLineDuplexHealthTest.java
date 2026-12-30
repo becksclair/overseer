@@ -249,4 +249,43 @@ public final class PhoneLineDuplexHealthTest {
         );
         monitor.stop();
     }
+
+    @Test
+    public void aHoldIsNoDeadLineHoweverLongItTakes() {
+        for (boolean isHeard : new boolean[] { false, true }) {
+            var monitor = hangingUpUnheard();
+            monitor.markMediaConnected(10_000L);
+            if (isHeard) monitor.onTxFrameWritten(960, 500.0, 10_100L);
+            monitor.onRxFrame(960, 0.0, 10_200L);
+            monitor.onTxFrameQueued(10_200L);
+
+            monitor.pause();
+            assertNull(monitor.checkHealth(3_600_000L));
+            assertFalse(monitor.onAudioRecordError(-32, 3_600_000L));
+            assertFalse(monitor.onAudioTrackError(-32, 3_600_000L));
+            assertNull(monitor.onRxFrame(960, 500.0, 3_600_000L));
+
+            monitor.resume(3_600_000L);
+            assertNull(monitor.checkHealth(3_603_999L));
+            long limit = isHeard
+                ? PhoneLineDuplexMonitor.DEFAULT_RX_STALL_THRESHOLD_MS
+                : PhoneLineDuplexMonitor.UNHEARD_STALL_THRESHOLD_MS;
+            assertNull(monitor.checkHealth(3_600_000L + limit - 1));
+            assertEquals(
+                PhoneLineDuplexMonitor.REASON_DUPLEX_RX_STALLED,
+                monitor.checkHealth(3_600_000L + limit)
+            );
+        }
+    }
+
+    @Test
+    public void aHoldCountsInNoAnswerTime() {
+        var monitor = hangingUpUnheard();
+        monitor.onRxFrame(960, 500.0, 10_100L);
+        monitor.onRxFrame(960, 0.0, 11_000L);
+        monitor.pause();
+        monitor.resume(600_000L);
+        monitor.onTxFrameWritten(960, 500.0, 600_100L);
+        assertEquals(List.of(), monitor.snapshotMetrics(600_200L).turnLatencyMs());
+    }
 }

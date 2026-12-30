@@ -1231,6 +1231,8 @@ The Android phone chosen as the full line, with Overseer as its default phone ap
 
 If the assistant has no sound when somebody picks up, or if Shizuku stops while the call is still ringing, a phone that only places calls hangs up, and the report says that they heard nothing or may have. If you hang up a call yourself, the assistant does not ring again unless you ask for it.
 
+You can take or place a call of your own on such a phone while the assistant is on hers. Hers waits on hold: she hears nothing of yours, the microphone is yours, and she goes on when her call is back. What the other side of her call said meanwhile is lost, and she knows that.
+
 While the connected phone is quiet, Overseer asks it every 40 seconds whether it is still there, and counts it as away after about two minutes without a word. If the line stays away for five minutes, for longer than an app update or a change of network takes, a **Phone line down** message appears in your inbox and alerts your devices. Another one follows when the line is back.
 
 ### Book by phone for a goal
