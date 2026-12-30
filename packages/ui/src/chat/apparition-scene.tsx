@@ -73,7 +73,7 @@ export function ApparitionScene({
   const interaction = useRef<AbortController | null>(null);
   const nextRead = useRef(0);
   const watched = useRef<{ revision: number; since: number } | undefined>(undefined);
-  const changed = useRef<(() => void) | undefined>(undefined);
+  const changed = useRef<((immediate: boolean) => void) | undefined>(undefined);
   useEffect(() => () => interaction.current?.abort(), []);
   const [closed, setClosed] = useState(false);
   const mobile = useSyncExternalStore(
@@ -190,9 +190,9 @@ export function ApparitionScene({
         timer = setTimeout(poll, delay);
       else schedule();
     }
-    changed.current = () => {
+    changed.current = (immediate) => {
       if (retrying || stopped) return;
-      nextRead.current = 0;
+      if (immediate) nextRead.current = 0;
       if (timer === undefined) wakeAfterRead = true;
       else schedule();
     };
@@ -218,17 +218,19 @@ export function ApparitionScene({
     const { revision, scene } = snapshot;
     let stopped = false;
     let sent = 0;
+    let awaitingReceipt = false;
     let last: string | undefined;
     let lease: { renew(): Promise<boolean>; stop(): void } | undefined;
     function release() {
       lease?.stop();
       lease = undefined;
+      awaitingReceipt = false;
       watched.current = undefined;
     }
-    function lost() {
+    function lost(immediate = true) {
       if (stopped || !lease) return;
       release();
-      changed.current?.();
+      changed.current?.(immediate);
     }
     const report = (clear = false) => {
       const items = clear
@@ -253,14 +255,18 @@ export function ApparitionScene({
           });
       // Measure again even for a stationary scene. A covered item or a scroll can
       // change what the caller is pointing at without changing the scene revision.
-      const bounds = JSON.stringify(items);
+      const bounds = activity?.watchLayout ? JSON.stringify(items) : undefined;
+      // A successful send may only mean that the frame was queued. If the
+      // previous measurement is unconfirmed, use HTTP again at this same tick.
+      if (!clear && awaitingReceipt) lost(false);
       if (!clear && lease && last === bounds) {
         const active = lease;
+        awaitingReceipt = true;
         void active
           .renew()
           .catch(() => false)
           .then((ok) => {
-            if (!ok && lease === active) lost();
+            if (!ok && lease === active) lost(false);
           });
         return;
       }
@@ -280,7 +286,9 @@ export function ApparitionScene({
             typeof result.watch !== "string"
           )
             return;
-          lease = activity.watchLayout(result.watch, lost);
+          lease = activity.watchLayout(result.watch, lost, () => {
+            awaitingReceipt = false;
+          });
           watched.current = { revision, since: performance.now() };
         },
         (error) => {

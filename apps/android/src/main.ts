@@ -2193,6 +2193,10 @@ async function onControlMessage(raw: string) {
     if (!suspended) reminderStrip.changed(message.watch);
     return;
   }
+  if (message.type === "scene.seen" && typeof message.watch === "string") {
+    sceneActivity.seen(message.watch);
+    return;
+  }
   if (message.type === "scene.changed" && typeof message.watch === "string") {
     sceneActivity.changed(message.watch);
     return;

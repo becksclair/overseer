@@ -4055,6 +4055,7 @@ test("only the holder can renew an inline layout and the phone re-reads on a cha
     const renew = (token: string) =>
       client.socket.send(JSON.stringify({ type: "scene.here", watch: token }));
     renew(watch);
+    expect(await client.next("scene.seen")).toEqual({ type: "scene.seen", watch });
     await clock.pass(2000, client.socket);
     expect(observed).toHaveBeenCalledTimes(2);
     expect(reads).toEqual([{ id, revision: 1 }]);

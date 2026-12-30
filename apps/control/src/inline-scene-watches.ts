@@ -1,7 +1,9 @@
+import { randomBytes } from "node:crypto";
+
 /** A short reference to one immutable layout on one authenticated control socket.
  * Only another observation from the phone can renew it. Reads never extend visibility. */
 export class InlineSceneWatches {
-  readonly #entries = new Map<string, { id: string; renew(): void; stop(): void }>();
+  readonly #entries = new Map<string, { id: string; renew(): boolean; stop(): void }>();
 
   constructor(private readonly changed: (watch: string) => void) {}
 
@@ -15,7 +17,7 @@ export class InlineSceneWatches {
     observe: () => void,
     unchanged: (signal: AbortSignal) => Promise<boolean>,
   ) {
-    const watch = crypto.randomUUID();
+    const watch = randomBytes(16).toString("base64url");
     const abort = new AbortController();
     let seen = Date.now();
     let timer: ReturnType<typeof setTimeout>;
@@ -49,12 +51,13 @@ export class InlineSceneWatches {
           seen = Date.now();
           clearTimeout(expiry);
           expiry = setTimeout(stop, 5000).unref();
-          return;
+          return true;
         }
       } catch {
         // Access or the active call may change between successive observations.
       }
       invalidate();
+      return false;
     };
     this.#entries.set(watch, { id, renew, stop });
     timer = setTimeout(check, 2000).unref();
@@ -65,8 +68,9 @@ export class InlineSceneWatches {
   here(watch: string) {
     const entry = this.#entries.get(watch);
     // A dropped hint must not silence the phone on an otherwise healthy connection.
-    if (!entry) this.changed(watch);
-    else entry.renew();
+    if (entry) return entry.renew();
+    this.changed(watch);
+    return false;
   }
 
   close() {

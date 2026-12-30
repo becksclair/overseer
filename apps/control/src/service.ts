@@ -7569,8 +7569,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return;
           }
           if (value?.type === "scene.here") {
-            if (typeof value.watch === "string" && value.watch.length === 36)
-              data.sceneWatches?.here(value.watch);
+            if (
+              typeof value.watch === "string" &&
+              value.watch.length === 22 &&
+              data.sceneWatches?.here(value.watch)
+            )
+              socket.send(JSON.stringify({ type: "scene.seen", watch: value.watch }));
             return;
           }
           if (value?.type === "client.desktop-speech") {

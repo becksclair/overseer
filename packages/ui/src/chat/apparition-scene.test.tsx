@@ -144,16 +144,18 @@ test("one static in-call layout replaces both HTTP polls, with immediate change 
     renewals = 0,
     online = true;
   let changed!: () => void;
+  let acknowledge = true;
   const activity: ChatTimelineOptions["sceneActivity"] = {
     read: () => state,
     subscribe: () => () => {},
     onConversationChange: () => () => {},
     refused: () => false,
-    watchLayout(_, notify) {
+    watchLayout(_, notify, seen) {
       changed = notify;
       return {
         renew: async () => {
           renewals++;
+          if (acknowledge) seen?.();
           return online;
         },
         stop() {},
@@ -212,6 +214,13 @@ test("one static in-call layout replaces both HTTP polls, with immediate change 
     left = 30;
     await pass(2000);
     expect(layouts).toBe(3);
+    // A black-holed socket can accept sends indefinitely. Go back to a
+    // full layout by the next measurement, before the 5s observation expires.
+    acknowledge = false;
+    await pass(2000);
+    expect(layouts).toBe(3);
+    await pass(2000);
+    expect(layouts).toBe(4);
     online = false;
     const before = reads;
     await pass(2000);
