@@ -26,7 +26,10 @@ export type PersonalDataScrubOptions = {
    * stands alone. What is redacted takes only the secret, and not the rest of its line.
    */
   matterCodes?: readonly string[];
-  /** For the same: details of a card stand near this text, so a short code can be one of them. */
+  /**
+   * For the same: whether details of a card stand in what this text belongs to, so that a short code
+   * can be one of them. Without it, the text itself tells.
+   */
   isNearCard?: boolean;
   /**
    * For what the owner reads of a call: the cards that were talked of on it. Codes, account numbers
@@ -522,19 +525,18 @@ const replaceIbans = (text: string, replacement: (iban: string) => string) =>
     return (end ? replacement(match.slice(0, end)) : "") + match.slice(end);
   });
 
-/** The cards in all that was said on a call. An offer can expire too, so a date alone is none. */
-export function cardsIn(said: string) {
+/** Whether `text` has details of a payment card. A date alone is none, since an offer expires too. */
+export function hasCardDetails(text: string): boolean {
   // Some groups of an account number look like a card.
-  const text = replaceIbans(said, blank);
-  const hasCard =
-    CARD_DETAILS.some((detail) => text.search(detail) >= 0) ||
-    !!text.match(CARD_CANDIDATE_RE)?.some(isCardNumber);
-  return { hasCard };
+  const searched = replaceIbans(text, blank);
+  return (
+    CARD_DETAILS.some((detail) => searched.search(detail) >= 0) ||
+    !!searched.match(CARD_CANDIDATE_RE)?.some(isCardNumber)
+  );
 }
 
-/** Whether `text` has details of a payment card. */
-export const hasCardDetails = (text: string) =>
-  text.search(LABELED_EXPIRY_RE) >= 0 || cardsIn(text).hasCard;
+/** The cards that were talked of in all that was said on a call. */
+export const cardsIn = (said: string) => ({ hasCard: hasCardDetails(said) });
 
 /** `code`, however it is grouped on its line. A brief keeps the groups together with a word joiner. */
 const grouped = (code: string) =>
@@ -575,7 +577,7 @@ function hideCodes(
   const hide = (value: string) => `\uE000${hidden.push(value) - 1}\uE000`;
   let text = input.replaceAll("\uE000", "");
   if (reportOf) text = replaceIbans(text, hide);
-  const hasCard = reportOf ? reportOf.hasCard : isNearCard || hasCardDetails(text);
+  const hasCard = reportOf?.hasCard ?? isNearCard ?? hasCardDetails(text);
   // A group of a longer number is no code either.
   const searched = replaceIbans(text, blank)
     .replace(LABELED_CARD_RE, blank)
