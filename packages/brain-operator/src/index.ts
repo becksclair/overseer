@@ -91,6 +91,7 @@ import {
   DEFAULT_AWAY_TIMES,
   DEFAULT_COMPACTION_CONFIG,
   effectiveCompactionThresholds,
+  estimateColdTokens,
   estimateMessagesTokens,
   extractiveCompactionSummary,
   extractPreviousCompactionSummary,
@@ -101,6 +102,7 @@ import {
   requestTokens,
   selectCut,
   transcriptLines,
+  withToolsInFront,
   type AwayTimes,
   type CompactionConfig,
   type CompactionRecordPayload,
@@ -3541,7 +3543,7 @@ class BrainOperator implements OperatorContract {
     const already = this.#preparedCompaction;
     const before =
       (already && this.#cutAt(messages, already.firstKeptSequence, already.summary)?.tokens) ??
-      estimateMessagesTokens(messages);
+      estimateColdTokens(messages);
     const isWorth = (summary: string) => {
       const after = this.#cutAt(messages, sequence, summary);
       return !!after && before - after.tokens >= minFreedTokens;
@@ -3610,7 +3612,7 @@ class BrainOperator implements OperatorContract {
     const toKeep = messages.slice(cutIndex);
     const system = getCurrentSystemMessage(messages.slice(0, cutIndex));
     const at = Math.max(Date.now(), maxAssistantTimestamp(toKeep) + 1);
-    const tokens = estimateMessagesTokens([
+    const tokens = estimateColdTokens([
       ...(system ? [system] : []),
       syntheticCompactionMessage(summary, this.#nonce, at),
       ...toKeep,
@@ -3940,7 +3942,7 @@ class BrainOperator implements OperatorContract {
       ...(whole === undefined ? [] : [daemonNote(whole, compactedMs)]),
       ...toKeep,
     ];
-    const tokensAfter = estimateMessagesTokens(compacted);
+    const tokensAfter = estimateColdTokens(compacted);
     const payload: CompactionRecordPayload = {
       summary,
       firstKeptSequence,
@@ -4077,7 +4079,11 @@ class BrainOperator implements OperatorContract {
 
   /** The context with what only the request has: the dialogue, and the files the owner attached. */
   #asSent(model: Model<any>, context: Parameters<MutableModels["streamSimple"]>[1]) {
-    const said = this.#withDialogue(model, context);
+    const messages = withToolsInFront<AgentMessage>(
+      context.messages,
+      model.provider === ANTHROPIC_PROVIDER ? CLAUDE_FORGETS_MS : undefined,
+    );
+    const said = this.#withDialogue(model, { ...context, messages: [...messages] });
     if (!this.#attachments) return said;
     const { blocks, tokens } = this.#attachments;
     // A call to a tool this turn does not have leaves its refusal after the owner's message.
@@ -4093,8 +4099,8 @@ class BrainOperator implements OperatorContract {
       typeof asked.content === "string"
         ? [{ type: "text" as const, text: asked.content }]
         : asked.content;
-    const messages = said.messages.with(at, { ...asked, content: [...content, ...blocks] });
-    return { ...said, messages };
+    const withFiles = said.messages.with(at, { ...asked, content: [...content, ...blocks] });
+    return { ...said, messages: withFiles };
   }
 
   /** Why a prompt cannot be sent now. For what the owner typed, another model can stand in. */
@@ -5863,6 +5869,12 @@ type Trace = {
 };
 
 const noTrace = (): Trace => ({ calls: [], isStopped: false, isMoved: false });
+
+/**
+ * Claude keeps what it has cached for five minutes after each request, and the one for a summary can
+ * come four minutes after the last that is on record.
+ */
+const CLAUDE_FORGETS_MS = 10 * 60_000;
 
 /** The messages in a context that carry a trace. */
 const traces = new WeakMap<AgentMessage, Trace>();
