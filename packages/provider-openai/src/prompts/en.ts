@@ -201,7 +201,7 @@ export type ReconnectUpdate = {
 export type WorkState = {
   /** Since it started, or since it was asked for if it waits for its turn. */
   seconds: number;
-  /** It waits for its turn on a call with somebody else. */
+  /** It waits for its turn. */
   isQueued?: boolean | undefined;
   /** For so many seconds nobody has said anything. */
   quietFor: number;

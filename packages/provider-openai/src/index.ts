@@ -119,6 +119,7 @@ import {
   isUnconfirmedJob,
   openAiPrompts,
   openWorkText,
+  type AcknowledgedStatus,
   type DesktopHostLabelInput,
   type CallWorkFailure,
   type OpenAiLivePrompts,
@@ -2096,6 +2097,14 @@ const failedAddition = (
   status: unknown,
 ): status is "steer_refused" | "steer_unconfirmed" | "answer_unconfirmed" =>
   status === "steer_refused" || status === "steer_unconfirmed" || status === "answer_unconfirmed";
+/** A request with one of these is kept, and the operator has not taken it on. */
+const KEPT_FOR_LATER: ReadonlySet<unknown> = new Set<AcknowledgedStatus>([
+  "queued",
+  "queued_behind_card",
+  "queued_behind_card_elsewhere",
+  "queued_after_card",
+  "queued_after_work",
+]);
 /** The last thing she said that whoever reads these words is not shown. It can turn out to be shown. */
 const hiddenReply = ({ hiddenReplies }: DialogueTurn) =>
   hiddenReplies?.findLast((reply) => !isKept(reply));
@@ -13892,6 +13901,7 @@ export class OpenAiLiveGateway {
     // A newer request can have taken its place before this one was told.
     const current = call.work?.callId === id ? call.work : undefined;
     const work = current ?? call.earlierWork?.get(id);
+    if (work && KEPT_FOR_LATER.has(output.status)) work.isQueued = true;
     const summary = trimmed(output.summary);
     const asked =
       summary && (output.status === "completed" || output.status === "partial")
@@ -14045,10 +14055,9 @@ export class OpenAiLiveGateway {
         // By their next words the offer to hold it can be over, or taken.
         this.followNews(call, named(prompts.notStartedYet));
       }
-    } else if (output.status === "queued" && this.isExternalPhone(call)) {
-      if (work) work.isQueued = true;
+    } else if (output.status === "queued" && this.isExternalPhone(call))
       deliver("commentary", prompts.callWorkWaits);
-    } else if (
+    else if (
       output.status === "queued" ||
       output.status === "queued_behind_card" ||
       output.status === "queued_behind_card_elsewhere"
