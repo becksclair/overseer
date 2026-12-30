@@ -1,3 +1,4 @@
+import type { AppointmentReader } from "./booking-reader.ts";
 import type { CallBackReader } from "./callback-reader.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { DEFAULT_PHONE_LINE_SETTINGS } from "@overseer/protocol";
@@ -74,6 +75,16 @@ const line: Partial<PhoneLineControlBridge> = {
 };
 /** A line that takes every call she places, for a daemon whose calls are opened by hand. */
 export const phoneLine = line as PhoneLineControlBridge;
+
+/** Stands in for the model that tells which appointment a call settled, by the caller's last word. */
+export const settlesOn =
+  (slot: { start: string; end: string }, isEndEstimated = false): AppointmentReader =>
+  async ({ turns }) => ({
+    appointment: "settled",
+    ...slot,
+    isEndEstimated,
+    callerTurn: turns.findLast(({ speaker }) => speaker === "caller")!.turn,
+  });
 
 /**
  * Stands in for the model that tells which errand a caller rings back about. It is the one whose

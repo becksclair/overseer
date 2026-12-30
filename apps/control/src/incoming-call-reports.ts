@@ -64,6 +64,8 @@ export function createIncomingCalls(database: Database): void {
     "ended_by",
     // Null while it goes on. What the next call saves is not of this one, however late its report is.
     "ended_at",
+    // The end of an appointment that was saved on the call, if nobody had said when it is over.
+    "estimated_end",
   ])
     if (!columns.some(({ name }) => name === column))
       database.exec(`ALTER TABLE incoming_calls ADD COLUMN ${column} TEXT`);
@@ -80,6 +82,7 @@ type IncomingCall = {
   after: number;
   endedBy: "assistant" | null;
   endedAt: string | null;
+  estimatedEnd: string | null;
 };
 
 const openCalls = (database: Database, callId?: string) =>
@@ -87,7 +90,8 @@ const openCalls = (database: Database, callId?: string) =>
     .query<IncomingCall, [string | null]>(`
       SELECT call_id AS callId, session_id AS sessionId, voice_call AS voiceCall, number, assistant,
         is_locked AS isLocked, started_at AS startedAt, after_sequence AS after,
-        ended_by AS endedBy, ended_at AS endedAt
+        ended_by AS endedBy, ended_at AS endedAt,
+        estimated_end AS estimatedEnd
       FROM incoming_calls WHERE reported IS NULL AND (?1 IS NULL OR call_id = ?1)
       ORDER BY started_at
     `)
@@ -159,6 +163,8 @@ const TEXTS = {
     assistant: "Assistant",
     found: "What was done for the call, which nobody on it was told:",
     atWork: "I am still working on something from this call and will tell you what comes of it.",
+    endEstimated: (end: string) =>
+      `Nobody on the call said when the appointment ends, so the end in your calendar, ${end}, is an estimate.`,
     due: "You are still waiting for an answer from this number. The inbox says which. This call has not settled it.",
     errand: (venue: string, goal: string) =>
       `The number belongs to ${venue}, and an answer from there is still due. This call has not settled it. You wanted: “${goal}”`,
@@ -185,6 +191,8 @@ const TEXTS = {
     assistant: "Asistente",
     found: "Lo que se hizo para la llamada, que a nadie se le dijo en ella:",
     atWork: "Sigo ocupándome de algo de esta llamada y te diré en qué queda.",
+    endEstimated: (end: string) =>
+      `En la llamada nadie dijo cuándo termina la cita, así que la hora de fin de tu calendario, las ${end}, es una estimación.`,
     due: "Sigues esperando una respuesta de este número. En la bandeja pone cuál. Esta llamada no lo ha cerrado.",
     errand: (venue: string, goal: string) =>
       `El número es de ${venue}, y sigue pendiente su respuesta. Esta llamada no lo ha cerrado. Querías: «${goal}»`,
@@ -236,7 +244,10 @@ export class IncomingCallReports {
     assistant,
     isLocked,
     startedAt,
-  }: Omit<IncomingCall, "callId" | "isLocked" | "after" | "endedBy" | "endedAt"> & {
+  }: Omit<
+    IncomingCall,
+    "callId" | "isLocked" | "after" | "endedBy" | "endedAt" | "estimatedEnd"
+  > & {
     isLocked: boolean;
   }): string {
     const callId = `call:${crypto.randomUUID()}`;
@@ -264,6 +275,13 @@ export class IncomingCallReports {
     return openCalls(this.#database).some(
       (call) => call.sessionId === sessionId && call.voiceCall === voiceCall,
     );
+  }
+
+  /** She chose the end of an appointment herself, so the owner is told. */
+  endEstimated(callId: string, end: string): void {
+    this.#database
+      .query("UPDATE incoming_calls SET estimated_end = ? WHERE call_id = ?")
+      .run(end, callId);
   }
 
   /** She hung up, and not the caller. */
@@ -339,7 +357,7 @@ export class IncomingCallReports {
     // The next daemon goes on with it.
     if (!done || isClosing()) return;
     const { work, isOpen } = done;
-    const { endedBy, endedAt } = openCalls(this.#database, callId)[0] ?? call;
+    const { endedBy, endedAt, estimatedEnd } = openCalls(this.#database, callId)[0] ?? call;
     const spoken = saidOnCall(ledger, sessionId, voiceCall, after);
     const transcript = isLocked
       ? []
@@ -385,11 +403,14 @@ export class IncomingCallReports {
     if (isClosing() || !openCalls(this.#database, callId).length) return;
 
     const text = TEXTS[locale];
-    const at = new Intl.DateTimeFormat(locale === "en" ? "en-GB" : locale, {
-      dateStyle: "full",
-      timeStyle: "short",
-      timeZone: this.options.timeZone,
-    }).format(new Date(startedAt));
+    const { timeZone } = this.options;
+    const clock = (time: string, style: Intl.DateTimeFormatOptions) =>
+      new Intl.DateTimeFormat(locale === "en" ? "en-GB" : locale, {
+        ...style,
+        timeStyle: "short",
+        timeZone,
+      }).format(new Date(time));
+    const at = clock(startedAt, { dateStyle: "full" });
     const dialogue = transcript.map(({ role, text: words }) =>
       quoted(`${role === "caller" ? text.caller : text.assistant}: ${words}`),
     );
@@ -419,6 +440,7 @@ export class IncomingCallReports {
       isQuoted,
       // Without a reader they get it as it is.
       found: work && !isRead ? [text.found, quoted(work.text)].join("\n\n") : undefined,
+      endEstimated: estimatedEnd ? text.endEstimated(clock(estimatedEnd, {})) : undefined,
       errands,
       dues: [
         ...(saved.some(({ isConfirmed }) => isConfirmed) ? [text.savedDue] : []),
@@ -443,6 +465,7 @@ export class IncomingCallReports {
     outcome,
     isQuoted,
     found,
+    endEstimated,
     errands,
     dues,
     transcript,
@@ -459,6 +482,7 @@ export class IncomingCallReports {
     isQuoted: boolean;
     /** What came of the work for the call, where the outcome does not have it. */
     found: string | undefined;
+    endEstimated: string | undefined;
     done: IncomingCallWork;
     /**
      * What the owner has asked for goes to the inbox alone. The conversation is also on the phone
@@ -480,10 +504,10 @@ export class IncomingCallReports {
     const at = now.toISOString();
     const text = TEXTS[locale];
     // The inbox can cut a conversation short, so nothing else stands behind one.
-    const atWork = done.isOpen ? [text.atWork] : [];
+    const below = [...(endEstimated ? [endEstimated] : []), ...(done.isOpen ? [text.atWork] : [])];
     const body = [
       ...(found ? [found] : []),
-      ...(found || isQuoted ? [...atWork, outcome] : [outcome, ...atWork]),
+      ...(found || isQuoted ? [...below, outcome] : [outcome, ...below]),
     ];
 
     let event: EventEnvelope | undefined;

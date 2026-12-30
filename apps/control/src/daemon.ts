@@ -61,7 +61,7 @@ import { priceVoiceUsage } from "./usage-pricing.ts";
 import { resolveUsageVoiceSessionId } from "./usage-store.ts";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
-import { createBookingReader } from "./booking-reader.ts";
+import { createAppointmentReader, createBookingReader } from "./booking-reader.ts";
 import type { CallReader } from "./brain-reply.ts";
 import {
   createCallSummarizer,
@@ -1709,6 +1709,7 @@ async function startDaemon(
     judgeCallEnd: createCallEndJudge(decisions),
     readBooking: createBookingReader(callReader),
     readCallBack: createCallBackReader(callReader),
+    readAppointment: createAppointmentReader(callReader),
     summarizeCall: createCallSummarizer(callReader),
     readIncomingCall: createIncomingCallReader(callReader),
     writeCallWork: createCallWorkWriter(callReader),

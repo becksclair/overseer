@@ -1,9 +1,15 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { type EventEnvelope, voiceTurnId } from "@overseer/protocol";
+import {
+  type EventEnvelope,
+  type PhoneErrandBriefSnapshot,
+  type PhoneErrandPolicy,
+  voiceTurnId,
+} from "@overseer/protocol";
 import { until } from "@overseer/test-support";
 import { stoppedClock } from "@overseer/test-support/clock";
+import type { AppointmentCall, AppointmentReading } from "./booking-reader.ts";
 import type { CallBack, CallBackReader, CallBackReading } from "./callback-reader.ts";
-import { makeSettings, ringsAbout } from "./outbound-errand-fixture.ts";
+import { makeSettings, ringsAbout, settlesOn } from "./outbound-errand-fixture.ts";
 import {
   matchPendingCallbackToolName,
   OutboundErrandOrchestrator,
@@ -84,6 +90,7 @@ function ring(
   const errors: unknown[] = [];
   const saved: unknown[] = [];
   let calendarAnswers: Promise<void> | undefined;
+  let mayStillSave: (() => boolean) | undefined;
   const { readCallBack } = options;
   const orch = new OutboundErrandOrchestrator({
     getPhoneLineSettings: () => makeSettings(),
@@ -131,10 +138,12 @@ function ring(
   const tool = orch.bindPendingCallbackTool({ sessionId: "line", isCurrent: () => true })!;
   const calendar = orch.wrapPhoneCalendarBinding("line", {
     tools: [],
-    invoke: async (_name, args) => {
+    invoke: async (_name, args, { calendarStillAuthorized }) => {
       saved.push(args);
+      mayStillSave = calendarStillAuthorized;
       await calendarAnswers;
-      return { kind: "untrusted", source: "pa_calendar", data: { eventId: "saved" } };
+      const { start, end } = args as typeof SLOT;
+      return { kind: "untrusted", source: "pa_calendar", data: { eventId: "saved", start, end } };
     },
   });
   return {
@@ -142,6 +151,8 @@ function ring(
     read,
     errors,
     saved,
+    /** Whether a save that is under way may still reach the calendar. */
+    mayStillSave: () => mayStillSave?.(),
     /** The calendar keeps its answer back until the returned function runs. */
     holdCalendar() {
       const { promise, resolve } = Promise.withResolvers<void>();
@@ -260,6 +271,33 @@ describe("a caller whose words show which errand they ring about", () => {
     // An earlier call had that.
     expect(cues[0]).not.toMatch(/price|35/u);
   });
+});
+
+describe("what the owner allowed for a matched errand", () => {
+  test.each<[string, Partial<PhoneErrandBriefSnapshot>, PhoneErrandPolicy | undefined, string[]]>([
+    [
+      "a time",
+      { preferredTime: "Tuesday morning" },
+      undefined,
+      ["may be agreed on this call", "in mind: Tuesday morning.", "A deposit"],
+    ],
+    ["no time", {}, undefined, ["may be agreed on this call", "is not given here"]],
+    ["a limit", {}, { maxBudgetEur: 85, maxFeeEur: 12 }, ["every price, fee and replacement"]],
+    ["only a question", { mandate: { action: "information" } }, undefined, ["information only"]],
+    ["a look at how it stands", { checkStatusFirst: true }, undefined, ["information only"]],
+  ])(
+    "is told as facts if they gave %s, without the limits",
+    async (_what, brief, policy, facts) => {
+      const line = ring(["optician"], { readCallBack: ringsAbout() }, EYE_TEST);
+      line.orch.store.updateErrand("optician", {
+        brief: { ...line.orch.getErrand("optician")!.brief!, ...brief },
+        ...(policy && { policy }),
+      });
+      const { data } = (await line.match()) as { data: { whatTheOwnerAllowed: string } };
+      for (const fact of facts) expect(data.whatTheOwnerAllowed).toContain(fact);
+      expect(data.whatTheOwnerAllowed).not.toMatch(/85|12/u);
+    },
+  );
 });
 
 describe("a caller whose words do not show it", () => {
@@ -422,6 +460,7 @@ describe("a reading that comes after its time", () => {
       ["optician", "tuner"],
       {
         callBackWaitMs: 1,
+        readAppointment: settlesOn(SLOT),
         readCallBack: ({ errands }, _id, signal) => {
           const reading = Promise.withResolvers<CallBackReading>();
           signals.push(signal);
@@ -465,12 +504,8 @@ describe("a reading that comes after its time", () => {
 
   /** The optician is matched and confirms the appointment. */
   const matchesEyeTest = async (line: ReturnType<typeof answersByHand>) => {
-    const confirmed = "C: Yes, tomorrow from 17:00 to 17:30 it is.";
-    line.says(confirmed);
-    const matched = line.match({
-      topic: "their call",
-      confirmedAppointmentStatement: confirmed.slice(3),
-    });
+    line.says("C: Yes, tomorrow from 17:00 to 17:30 it is.");
+    const matched = line.match();
     await line.answer(0, "optician");
     expect(await matched).toMatchObject({ data: { matched: true } });
   };
@@ -585,53 +620,252 @@ describe("a reading that comes after its time", () => {
   });
 });
 
-describe("an appointment that a caller wants saved", () => {
-  test.each([
-    ["en", "optician", "Yes, tomorrow from 17:00 to 17:30."],
-    ["es-ES", "cerrajero", "Sí, mañana de 17:00 a 17:30."],
-    ["it-IT", "sarta", "Sì, domani dalle 17:00 alle 17:30."],
-  ] as const)("is saved for the errand they ring about, in %s", async (locale, venue, said) => {
-    const line = ring([venue], { locale, readCallBack: ringsAbout() }, `C: ${said}`);
-    const args = { topic: "their call", confirmedAppointmentStatement: said };
-    expect(await line.match(args)).toMatchObject({ data: { matched: true } });
-    // Only at the time that they said.
-    expect(
-      await line.save({ ...SLOT, end: new Date(2026, 11, 31, 19).toISOString() }),
-    ).toMatchObject({ kind: "denied" });
-    expect(await line.save(SLOT)).toMatchObject({ data: { eventId: "saved" } });
-    expect(line.orch.getErrand(venue)?.calendarEventId).toBe("saved");
-  });
+/** Says something while the first reading is under way. */
+const talkingOver = (words: string, ...readings: AppointmentReading[]) => {
+  const seen: number[] = [];
+  const line = ring(
+    ["optician"],
+    {
+      readCallBack: ringsAbout(),
+      readAppointment: async ({ turns }) => {
+        seen.push(turns.length);
+        if (seen.length === 1) line.says(words);
+        return readings[seen.length - 1];
+      },
+    },
+    "A: Would tomorrow from five to half past suit you?",
+    "C: Yes.",
+  );
+  return { ...line, seen };
+};
 
-  test.each([STRANGE_NUMBER, "+390550000009"])(
-    "is saved like any other if they ring about no errand (%s)",
-    async (number) => {
+describe("an appointment that a caller wants saved", () => {
+  const OFFER = "A: Would tomorrow from five to half past suit you?";
+  const settled = settlesOn(SLOT);
+
+  test.each([
+    ["en", "optician", "A: Tomorrow at five, then?", "C: Yes, lovely."],
+    ["es-ES", "cerrajero", "A: ¿Mañana a las cinco, entonces?", "C: Venga, vale."],
+    ["it-IT", "sarta", "A: Domani alle cinque, allora?", "C: Sì, perfetto."],
+  ] as const)(
+    "is saved in %s for the errand they ring about, whatever words they agreed in",
+    async (locale, venue, offer, yes) => {
+      const asked: AppointmentCall[] = [];
       const line = ring(
-        ["optician"],
-        { number, readCallBack: async () => null },
-        "C: Can I see the flat on Thursday at five?",
+        [venue],
+        {
+          locale,
+          readCallBack: ringsAbout(),
+          readAppointment: async (call) => {
+            asked.push(call);
+            return {
+              appointment: "settled",
+              ...SLOT,
+              isEndEstimated: false,
+              callerTurn: 2,
+              offerTurn: 1,
+            };
+          },
+        },
+        offer,
+        yes,
       );
-      expect(await line.save()).toMatchObject({ data: { eventId: "saved" } });
-      expect(line.saved).toHaveLength(1);
-      expect(line.orch.getErrand("optician")?.calendarEventId).toBeFalsy();
+      expect(await line.save(SLOT)).toMatchObject({ data: { eventId: "saved" } });
+      expect(line.orch.getErrand(venue)?.calendarEventId).toBe("saved");
+      expect(asked).toEqual([
+        {
+          callClock: expect.stringContaining("30 December 2026"),
+          turns: [
+            { turn: 1, speaker: "assistant", text: offer.slice(3) },
+            { turn: 2, speaker: "caller", text: yes.slice(3) },
+          ],
+        },
+      ]);
     },
   );
 
-  test.each<[string, CallBackReader, string]>([
-    ["they ring about one", ringsAbout(), "Verify the callback"],
-    ["it could be several", async () => "several", "Verify the callback"],
-    ["nobody could tell", async () => undefined, "could not be checked"],
-    ["it takes too long to tell", () => new Promise(() => {}), "could not be checked"],
-  ])("is not saved past the errands that wait if %s", async (what, readCallBack, reason) => {
-    const isSlow = what === "it takes too long to tell";
+  test.each<[string, readonly Venue[], string]>([
+    ["about none of the errands that wait", ["optician"], STRANGE_NUMBER],
+    ["while no errand waits", [], "+390550000009"],
+  ])("is read and saved in the same way if they ring %s", async (_when, open, number) => {
+    let reading: AppointmentReading = { appointment: "unclear", missing: "The hour." };
+    const line = ring(
+      open,
+      { number, readCallBack: async () => null, readAppointment: async () => reading },
+      "C: Can I see the flat tomorrow?",
+    );
+    expect(await line.save(SLOT)).toMatchObject({ data: { saved: false, missing: "The hour." } });
+    expect(line.saved).toEqual([]);
+
+    line.says("C: From five to half past.");
+    reading = { appointment: "settled", ...SLOT, isEndEstimated: false, callerTurn: 2 };
+    expect(await line.save(SLOT)).toMatchObject({ data: { eventId: "saved" } });
+    expect(line.saved).toHaveLength(1);
+    for (const venue of open) expect(line.orch.getErrand(venue)?.calendarEventId).toBeFalsy();
+  });
+
+  test("is saved only at the time that they settled on, and she hears which one that is", async () => {
     const line = ring(
       ["optician"],
-      { ...(isSlow && { callBackWaitMs: 1 }), readCallBack },
-      EYE_TEST,
+      { readCallBack: ringsAbout(), readAppointment: settled },
+      OFFER,
     );
-    expect(await line.save()).toMatchObject({
-      kind: "denied",
-      reason: expect.stringContaining(reason),
-    });
+    line.says("C: Yes.");
+    const hourLater = {
+      start: new Date(2026, 11, 31, 18).toISOString(),
+      end: new Date(2026, 11, 31, 18, 30).toISOString(),
+    };
+    for (const slot of [hourLater, { ...SLOT, end: hourLater.end }])
+      expect(await line.save(slot)).toMatchObject({ data: { saved: false, settled: SLOT } });
     expect(line.saved).toEqual([]);
+    // The same moment can be written in another way.
+    const [start, end] = [SLOT.start, SLOT.end].map((time) => time.replace("Z", "+00:00"));
+    expect(await line.save({ start: start!, end: end! })).toMatchObject({
+      data: { eventId: "saved" },
+    });
+  });
+
+  const evidence = (reading: object) => async () =>
+    ({
+      appointment: "settled",
+      ...SLOT,
+      isEndEstimated: false,
+      callerTurn: 2,
+      ...reading,
+    }) as AppointmentReading;
+  test.each<[string, Partial<OutboundErrandOrchestratorOptions>, string]>([
+    ["none was made", { readAppointment: async () => ({ appointment: "none" }) }, "No appointment"],
+    ["she named the time herself", { readAppointment: evidence({ callerTurn: 1 }) }, "clear word"],
+    ["nobody said that", { readAppointment: evidence({ callerTurn: 9 }) }, "clear word"],
+    ["the offer came later", { readAppointment: evidence({ offerTurn: 3 }) }, "clear word"],
+    [
+      "that time is over",
+      { readAppointment: evidence({ start: "2026-12-29T17:00:00Z", end: "2026-12-29T18:00:00Z" }) },
+      "is over",
+    ],
+    ["it could be several errands", { readCallBack: async () => "several" }, "Which of several"],
+    [
+      "nobody could tell the errand",
+      { readCallBack: async () => undefined },
+      "not be read in time",
+    ],
+    [
+      "telling the errand takes too long",
+      { callBackWaitMs: 1, readCallBack: () => new Promise(() => {}) },
+      "not be read in time",
+    ],
+    ["nobody could tell", { readAppointment: async () => undefined }, "not be read in time"],
+    [
+      "telling takes too long",
+      { callBackWaitMs: 1, readAppointment: () => new Promise(() => {}) },
+      "not be read in time",
+    ],
+    ["nobody can read it", { readAppointment: undefined }, "not be read in time"],
+  ])("is not saved if %s", async (_what, options, why) => {
+    const line = ring(
+      ["optician"],
+      { readCallBack: ringsAbout(), readAppointment: settled, ...options },
+      OFFER,
+      EYE_TEST,
+      "A: One moment.",
+    );
+    expect(JSON.stringify(await line.save(SLOT))).toContain(why);
+    expect(line.saved).toEqual([]);
+    expect(line.orch.getErrand("optician")?.calendarEventId).toBeFalsy();
+  });
+
+  test("is not saved for an errand that only asks something", async () => {
+    const line = ring(
+      ["optician"],
+      { readCallBack: ringsAbout(), readAppointment: settled },
+      OFFER,
+    );
+    line.says("C: Yes.");
+    const { brief } = line.orch.getErrand("optician")!;
+    line.orch.store.updateErrand("optician", {
+      brief: { ...brief!, mandate: { action: "information" } },
+      updatedAt: NOW.toISOString(),
+    });
+    expect(await line.save(SLOT)).toMatchObject({ kind: "denied" });
+    expect(line.saved).toEqual([]);
+  });
+
+  test("an error of the reader is told to the daemon and saves nothing", async () => {
+    const failure = new Error("The model is down.");
+    const readAppointment = () => Promise.reject(failure);
+    const line = ring(["optician"], { readCallBack: async () => null, readAppointment }, EYE_TEST);
+    expect(await line.save(SLOT)).toMatchObject({ kind: "denied" });
+    expect(line.errors).toEqual([failure]);
+    expect(line.saved).toEqual([]);
+  });
+
+  describe("while they go on talking", () => {
+    const first = {
+      appointment: "settled",
+      ...SLOT,
+      isEndEstimated: false,
+      callerTurn: 2,
+      offerTurn: 1,
+    } as const;
+
+    test("a word of thanks is read as well and keeps nothing from being saved", async () => {
+      const line = talkingOver("C: Okay, thanks.", first, first);
+      expect(await line.save(SLOT)).toMatchObject({ data: { eventId: "saved" } });
+      expect(line.seen).toEqual([2, 3]);
+    });
+
+    test("a change of mind counts", async () => {
+      const line = talkingOver("C: Actually, no, leave it.", first, { appointment: "none" });
+      expect(await line.save(SLOT)).toMatchObject({ data: { saved: false } });
+      expect(line.saved).toEqual([]);
+    });
+
+    test("her own words need no second reading", async () => {
+      const line = talkingOver("A: One moment.", first);
+      expect(await line.save(SLOT)).toMatchObject({ data: { eventId: "saved" } });
+      expect(line.seen).toEqual([2]);
+    });
+
+    test("nothing said during the save itself stops it, but the end of the call does", async () => {
+      const line = ring(
+        ["optician"],
+        { readCallBack: ringsAbout(), readAppointment: settled },
+        OFFER,
+        "C: Yes.",
+      );
+      const answer = line.holdCalendar();
+      const saving = line.save(SLOT);
+      await until(() => line.saved.length === 1);
+      line.says("C: Okay, thanks.");
+      await line.match();
+      expect(line.mayStillSave()).toBe(true);
+      const ended = line.end();
+      await until(() => !line.mayStillSave());
+      answer();
+      await saving;
+      await ended;
+    });
+  });
+
+  test("an end that nobody named is hers to choose, and the owner is told that it is an estimate", async () => {
+    const estimates: unknown[] = [];
+    const line = ring(
+      ["optician"],
+      {
+        readCallBack: ringsAbout(),
+        readAppointment: settlesOn({ ...SLOT, end: SLOT.start }, true),
+        endEstimates: (sessionId) => (end) => estimates.push([sessionId, end]),
+      },
+      OFFER,
+      "C: Yes.",
+    );
+    expect(await line.save({ start: SLOT.start, end: SLOT.start })).toMatchObject({
+      data: { saved: false },
+    });
+    expect(await line.save(SLOT)).toMatchObject({ data: { eventId: "saved" } });
+    expect(estimates).toEqual([["line", SLOT.end]]);
+    await line.end();
+    const report = line.orch.store.listInboxItems({ nowIso: NOW.toISOString() })[0];
+    expect(report?.summary).toContain("Nobody said when it ends, so the end is an estimate.");
   });
 });

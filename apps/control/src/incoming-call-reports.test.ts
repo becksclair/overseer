@@ -11,7 +11,8 @@ import type { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { openAiCall } from "./runtime-fixture.ts";
 import { startTypedWork } from "./typed-work-fixture.ts";
-import { ringsAbout } from "./outbound-errand-fixture.ts";
+import { ringsAbout, settlesOn } from "./outbound-errand-fixture.ts";
+import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
 
 useBrainDaemon();
 
@@ -326,6 +327,42 @@ test.each(["hangUp", "hangUpWhileReconnecting", "hangUpAfterReconnectFailed"] as
     expect(line.items()).toMatchObject([{ kind: "callback_update", errandId: "repair" }]);
     await line.restart();
     expect(line.items()).toHaveLength(1);
+  },
+);
+
+test.each([
+  ["sky", true, "Nobody on the call said when the appointment ends", "18:30"],
+  ["sky", false, "", ""],
+  ["marta", true, "En la llamada nadie dijo cuándo termina la cita", "18:30"],
+])(
+  "an appointment saved on the call for the owner of %s, its end an estimate: %p",
+  async (persona, isEndEstimated, says, end) => {
+    const slot = { start: "2099-01-07T17:00:00Z", end: "2099-01-07T18:30:00Z" };
+    const line = await phoneLine(readsAs(REPORT), {
+      persona,
+      phoneTimeZone: "UTC",
+      readAppointment: settlesOn(slot, isEndEstimated),
+    });
+    const call = await line.ring();
+    await call.say(...SAID);
+    const calendar = line.runtime.outboundErrands.wrapPhoneCalendarBinding("phone-line-1", {
+      tools: [],
+      invoke: async () => ({
+        kind: "untrusted",
+        source: "pa_calendar",
+        data: { eventId: "event-1", ...slot },
+      }),
+    });
+    expect(
+      await calendar.invoke(paCalendarCreateEventToolName, slot, { toolCallId: "save" }),
+    ).toMatchObject({ data: { eventId: "event-1" } });
+    await call.hangUp();
+    await isReported(line);
+    for (const text of [line.items()[0]!.summary, line.told()[0]!]) {
+      expect(text).toContain(REPORT);
+      if (isEndEstimated) for (const part of [says, end]) expect(text).toContain(part);
+      else expect(text).not.toContain("estimate");
+    }
   },
 );
 

@@ -1621,6 +1621,7 @@ export type OperatorRuntimeOptions = Omit<
   judgeCallEnd?: import("@overseer/provider-openai").CallEndJudge;
   readBooking?: import("./booking-reader.ts").BookingReader;
   readCallBack?: import("./callback-reader.ts").CallBackReader;
+  readAppointment?: import("./booking-reader.ts").AppointmentReader;
   summarizeCall?: import("./call-summary.ts").CallSummarizer;
   readIncomingCall?: import("./call-summary.ts").IncomingCallReader;
   writeCallWork?: import("./call-summary.ts").CallWorkWriter;
@@ -14320,6 +14321,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       preCallResearch: options.preCallResearch,
       readBooking: options.readBooking,
       readCallBack: options.readCallBack,
+      readAppointment: options.readAppointment,
+      endEstimates: (sessionId) => {
+        const callId = openAiConnections.get(sessionId)?.incomingCallId;
+        return callId === undefined ? undefined : (end) => incomingCalls.endEstimated(callId, end);
+      },
       summarizeCall: options.summarizeCall,
       writeCallWork: options.writeCallWork,
       ownerLocale: sessionLocale,

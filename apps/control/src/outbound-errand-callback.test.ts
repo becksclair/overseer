@@ -14,6 +14,7 @@ import {
   voiceTurnId,
 } from "@overseer/protocol";
 import type { ErrandJudge } from "@overseer/provider-openai";
+import type { AppointmentReader } from "./booking-reader.ts";
 import type { CallBack, CallBackReader } from "./callback-reader.ts";
 import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
 import { renderPointerIndex } from "./context-pointers.ts";
@@ -36,7 +37,12 @@ import {
 import type { CallSummarizer } from "./call-summary.ts";
 import { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
 import { createOperatorRuntime } from "./runtime.ts";
-import { makeSettings, OWNER_SYNTHETIC_NUMBER, ringsAbout } from "./outbound-errand-fixture.ts";
+import {
+  makeSettings,
+  OWNER_SYNTHETIC_NUMBER,
+  ringsAbout,
+  settlesOn,
+} from "./outbound-errand-fixture.ts";
 import type { BusinessCallChoice } from "./worker-profiles.ts";
 
 // Strictly synthetic RFC / fictional numbers (zero real phone numbers).
@@ -575,8 +581,14 @@ describe("Inbound callback edge cases: ambiguous switchboard, unrelated caller, 
   test("caller ID cannot break a tie and operator guesses cannot replace caller evidence", async () => {
     const transcript: EventEnvelope[] = [];
     let read = tie;
+    const slot = {
+      start: new Date(2026, 11, 20, 18).toISOString(),
+      end: new Date(2026, 11, 20, 18, 30).toISOString(),
+    };
+    let readAppointment: AppointmentReader = settlesOn(slot);
     const orch = new OutboundErrandOrchestrator({
       readCallBack: (...call) => read(...call),
+      readAppointment: (...call) => readAppointment(...call),
       readSessionEvents: () => transcript,
       getPhoneLineSettings: () => makeSettings(),
       phoneLineControl: new FakePhoneLineControl(),
@@ -644,11 +656,7 @@ describe("Inbound callback edge cases: ambiguous switchboard, unrelated caller, 
       },
     };
     const wrapped = orch.wrapPhoneCalendarBinding(second.phoneSessionId, calendar);
-    const args = {
-      title: "Pickup",
-      start: new Date(2026, 11, 20, 18).toISOString(),
-      end: new Date(2026, 11, 20, 18, 30).toISOString(),
-    };
+    const args = { title: "Pickup", ...slot };
     const create = () =>
       wrapped.invoke(paCalendarCreateEventToolName, args, { toolCallId: "wrong-ticket" });
     transcript.push(
@@ -673,9 +681,10 @@ describe("Inbound callback edge cases: ambiguous switchboard, unrelated caller, 
       ),
       makeTurnEvent("UserTurnFinal", "No, cancel that."),
     );
-    read = ringsAbout("BK-4821");
-    expect(await create()).toMatchObject({ kind: "denied" });
     read = noCallBack;
+    readAppointment = async () => ({ appointment: "none" });
+    expect(await create()).toMatchObject({ data: { saved: false } });
+    readAppointment = settlesOn(slot);
     expect(
       await orch.handleInboundCallEnded({
         ...second,
@@ -701,6 +710,10 @@ describe("Inbound callback edge cases: ambiguous switchboard, unrelated caller, 
     let isSameCall = true;
     const orch = new OutboundErrandOrchestrator({
       readCallBack: ringsAbout("", "BK-4820"),
+      readAppointment: settlesOn({
+        start: "2026-12-20T17:00:00.000Z",
+        end: "2026-12-20T17:30:00.000Z",
+      }),
       readSessionEvents: (_, call) => (call === "current" && !isSameCall ? [own] : [earlier, own]),
       getPhoneLineSettings: () => makeSettings(),
       schedulerIntervalMs: 0,
@@ -734,7 +747,7 @@ describe("Inbound callback edge cases: ambiguous switchboard, unrelated caller, 
     };
     const save = () =>
       calendar.invoke(paCalendarCreateEventToolName, slot, { toolCallId: "viewing" });
-    // Somebody who names the errand on this call has to be matched to it first.
+    // The errand that they name gives no leave to book.
     expect(await save()).toMatchObject({ kind: "denied" });
     isSameCall = false;
     expect(await save()).toEqual(saved);
