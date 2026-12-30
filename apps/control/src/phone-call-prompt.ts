@@ -379,7 +379,8 @@ export function buildExternalPublicPhoneInstructions(input: {
       now: input.now,
     }),
   ];
-  if (input.persona.id !== "marta-public" && input.persona.id !== "renata-public") {
+  // They are written in English.
+  if (locale === "en") {
     const skillsBlock = formatSkyphoneSkillsPrompt(input.skyphoneSkills);
     if (skillsBlock) blocks.push(skillsBlock);
   }
