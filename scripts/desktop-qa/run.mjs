@@ -26,6 +26,7 @@ const phoneInbox = process.argv.includes("--phone-inbox");
 const look = process.argv.includes("--look");
 const apparition = process.argv.includes("--apparition");
 const permissions = process.argv.includes("--permissions");
+const personas = process.argv.includes("--personas");
 const shell = process.argv.includes("--shell");
 const camera = process.argv.includes("--camera");
 const simulate = process.argv.includes("--camera-sim");
@@ -35,6 +36,7 @@ const waylandBubble = process.argv.includes("--wayland-bubble");
 const carryOn = process.argv.includes("--carry-on");
 const lock = process.argv.includes("--lock");
 const conversation = ![
+  personas,
   shell,
   workers,
   attachments,
@@ -758,6 +760,28 @@ try {
   if (!interactive) await resize(520, 720);
   // Hold each verified state long enough to read in the recording.
   if (!interactive) await delay(800);
+  if (personas) {
+    await mkdir("test-results", { recursive: true });
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
+    const picker = page.locator("#settings-persona-trigger");
+    for (const colorScheme of ["light", "dark"]) {
+      await page.emulateMedia({ colorScheme });
+      await picker.click();
+      const sheet = page.locator('.ui-select-content[data-layout="sheet"]');
+      await sheet.waitFor();
+      const faces = sheet.locator(".ui-persona-face");
+      assert.deepEqual(
+        await faces.evaluateAll((items) => items.map((item) => item.dataset.persona).sort()),
+        ["marta", "renata", "sky"],
+      );
+      await page.screenshot({
+        path: `test-results/personas-${colorScheme}.png`,
+        animations: "disabled",
+      });
+      await sheet.getByRole("option", { name: /Renata/ }).click();
+      await picker.getByText("Renata").first().waitFor();
+    }
+  }
   if (shell) {
     await mkdir("test-results", { recursive: true });
     const voice = page.locator("#start-session");

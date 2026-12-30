@@ -319,7 +319,6 @@ describe("control service", () => {
       const personas = loadBundledPersonas();
       const revisionOf = (id: string) => personas.get(id).revision;
       expect((await personaCapabilities.json()).personas).toEqual([
-        expect.objectContaining({ id: "base", revision: revisionOf("base") }),
         expect.objectContaining({
           id: "kate-public",
           revision: revisionOf("kate-public"),

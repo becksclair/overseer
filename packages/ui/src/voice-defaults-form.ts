@@ -223,7 +223,7 @@ export function bindVoiceDefaults(options: {
     fill(
       persona,
       capabilities.personas
-        .filter(({ audience }) => audience !== "public")
+        .filter(({ audience, id }) => audience !== "public" && id !== "base")
         .map((item) => ({ id: item.id, label: `${item.displayName} · r${item.revision}` })),
       picked.persona_id,
     );
@@ -244,8 +244,7 @@ export function bindVoiceDefaults(options: {
       picked.realtime.speech_eagerness ?? speech.default,
     );
     const speaker = capabilities.personas.find((item) => item.id === picked.persona_id);
-    pacing.dataset.speaker =
-      speaker?.id === "base" ? "Overseer" : (speaker?.displayName ?? "Reply");
+    pacing.dataset.speaker = speaker?.displayName ?? "Kate";
     for (const [index, option] of Array.from(pacing.options).entries()) {
       const description = speech.options[index]?.description;
       if (description && option.dataset.description !== description)

@@ -75,7 +75,7 @@ export function applyPhonePersonaSurname(
   return {
     livePrompt: persona.raw.live,
     operatorPrompt: persona.raw.operator,
-    displayName: persona.id === "base" ? "Overseer" : persona.displayName,
+    displayName: persona.displayName,
   };
 }
 

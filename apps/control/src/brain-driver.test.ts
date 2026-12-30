@@ -287,7 +287,7 @@ describe("brain driver", () => {
         const defaults = ledger.defaultSettings();
         ledger.updateDefaultSettings(defaults.revision, {
           ...defaults.settings,
-          persona_id: defaults.settings.persona_id === "sky" ? "base" : "sky",
+          persona_id: defaults.settings.persona_id === "sky" ? "marta" : "sky",
         });
       }
       const { runtime, t3 } = await start(ledger, undefined, true, undefined, undefined, {
@@ -2955,12 +2955,9 @@ describe("brain driver", () => {
       };
       const typed = (id: string) =>
         promptOf(() => owner.send(task(sessionId, owner.epoch, id, "Say done")));
-      // Base is a neutral voice with no one behind it, so it has the brain's own prompt everywhere.
-      const operator = "You are Overseer's operator brain.";
-      const isKate = persona_id !== "base";
       const language = persona_id === "renata" ? "it-IT" : persona_id === "marta" ? "es-ES" : "en";
-      const inChat = isKate ? kateTextPrompt(language) : operator;
-      const forCall = isKate ? kateOnCallPrompt(language) : operator;
+      const inChat = kateTextPrompt(language);
+      const forCall = kateOnCallPrompt(language);
       try {
         expect(await typed("before")).toStartWith(inChat);
         await signal("POST");
@@ -2975,7 +2972,7 @@ describe("brain driver", () => {
           }),
         );
         expect(spoken).toStartWith(forCall);
-        expect(spoken.includes("You are Kate")).toBe(isKate && persona_id !== "renata");
+        expect(spoken.includes("You are Kate")).toBe(persona_id !== "renata");
         await signal("DELETE");
         expect(await typed("after")).toStartWith(inChat);
       } finally {

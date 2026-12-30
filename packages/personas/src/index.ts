@@ -466,6 +466,9 @@ export class PersonaRegistry {
     if (!this.#byId.has("base") || !this.#byId.has("sky"))
       throw new Error("Bundled Base and Sky personas are required");
   }
+  has(id: string): boolean {
+    return this.#byId.has(id);
+  }
   get(id: string): PersonaSnapshot {
     const value = this.#byId.get(id);
     if (!value) throw new Error(`Unknown persona ${id}`);

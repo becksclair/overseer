@@ -13418,8 +13418,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     resolvedSessionChannel === "phone_call" &&
                     currentAuthState === "owner_locked"
                   ) {
-                    const lockedName =
-                      effectivePersona.id === "base" ? "Overseer" : effectivePersona.displayName;
+                    const lockedName = effectivePersona.displayName;
                     return {
                       effectiveLiveInstructions: buildOwnerLockedVerificationPrompt({
                         locale,
@@ -13472,7 +13471,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     effectiveLiveInstructions: isOwnerSession
                       ? ownerInstructions()
                       : `${persona.raw.live}\n\n${contracts.openAiLiveCallRules}\n\n${contracts.spokenFarewellRule}`,
-                    assistantName: persona.id === "base" ? "Overseer" : persona.displayName,
+                    assistantName: persona.displayName,
                     voice,
                     language: locale,
                   };

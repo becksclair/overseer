@@ -681,10 +681,11 @@ export class JobAlerts {
     const { wrote, assistant } = this.#texts(sessionId);
     try {
       const persona = this.options.ledger.personaSnapshot(sessionId);
-      const name = persona.id === "base" ? "Overseer" : persona.displayName;
+      const name = persona.displayName;
       if (name.trim() && name.length <= 145 && !/\p{Cc}/u.test(name)) return wrote(name);
     } catch {
       // A conversation can predate persona snapshots.
+      return wrote(this.options.ledger.defaultPersona().displayName);
     }
     return wrote(assistant);
   }
