@@ -1751,10 +1751,12 @@ function extractStructuredOutcomeFromTranscript(
   zone: string | undefined,
   why: NoPickup | undefined,
   workAnswers: PhoneOutcomeExtractionContext["workAnswers"],
+  scrubbedTurns: PhoneOutcomeExtractionContext["scrubbedTurns"],
 ): { outcome: OutboundCallOutcome; extraction: PhoneOutcomeExtraction } {
   const extraction = extractSpeakerAttributedOutcome(events, connected, {
     review,
     workAnswers,
+    scrubbedTurns,
     reading,
     zone,
     noPickup: why,
@@ -2350,10 +2352,12 @@ function callbackAnswers(
   reading?: BookingReading,
   zone?: string,
   workAnswers?: PhoneOutcomeExtractionContext["workAnswers"],
+  scrubbedTurns?: PhoneOutcomeExtractionContext["scrubbedTurns"],
 ) {
   const extraction = extractSpeakerAttributedOutcome(events, true, {
     review,
     workAnswers,
+    scrubbedTurns,
     reading,
     zone,
     errandId: matchedErrand.errandId,
@@ -6970,6 +6974,7 @@ export class OutboundErrandOrchestrator {
           this.#zoneOf(reading, active.connectedAt),
           why,
           workAnswersOf(recorded),
+          turns,
         );
       note("outbound_errand.call_ended", {
         errandId: active.errandId,
@@ -8130,6 +8135,7 @@ export class OutboundErrandOrchestrator {
           reading,
           this.#zoneOf(reading, startedAt),
           workAnswersOf(recorded),
+          turns,
         );
       const ownLocale = this.#ownerLocale(called);
       const inOwn = readIn(ownLocale);

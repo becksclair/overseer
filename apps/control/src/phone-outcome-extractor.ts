@@ -49,6 +49,8 @@ export type PhoneOutcomeExtractionContext = Readonly<{
   review?: ErrandReview | null;
   /** What her work on the call told the assistant, before the turn with this index. */
   workAnswers?: readonly Readonly<{ text: string; turnIndex: number }>[];
+  /** What was said, turn by turn, as a report may tell it. */
+  scrubbedTurns?: readonly Readonly<{ text: string }>[];
   /** Previously accepted answers from this same errand, never from model tool arguments. */
   previousTerms?: PhoneErrandAcceptedTerms | null;
   /** Which appointment the whole finished call settled. */
@@ -86,6 +88,8 @@ export type PhoneOutcomeExtraction = Readonly<{
   referenceTakenBack?: boolean;
   /** An appointment was made on this call, but nobody can tell from it for when exactly. */
   isHourOpen?: boolean;
+  /** The time that they gave stands in their words, and no earlier one holds any more. */
+  isTimeQuoted?: boolean;
   etaOrTime?: string;
   date?: string;
   price?: string;
@@ -139,6 +143,9 @@ function collapseWhitespace(value: string): string {
     .replace(/\s+/g, " ")
     .trim();
 }
+
+/** What the saved terms hold of a time. */
+const MAX_TIME_CHARS = 160;
 
 function truncateChars(value: string, maxChars: number): string {
   if (value.length <= maxChars) return value;
@@ -1343,20 +1350,30 @@ export function extractSpeakerAttributedOutcome(
   const stated = review && review.verdict !== "unverified" ? review.stated : undefined;
   const timeTurn = turns[stated?.etaOrTime ?? -1];
   // The review looked for the time. What a pattern takes for one in another turn is something else,
-  // or was corrected since. An appointment has a reading of its own.
-  const isTimeReviewed = !!stated && requested.includes("etaOrTime") && !appointment;
+  // or was corrected since. An appointment has a reading of its own, also if only its time is asked.
+  const isTimeReviewed =
+    !!stated &&
+    requested.includes("etaOrTime") &&
+    !appointment &&
+    (!reading || reading.appointment === "none");
   if (isTimeReviewed)
     for (const fact of facts)
       if (fact.field === "eta_or_time" && fact.turnIndex !== timeTurn?.turnIndex)
         fact.acceptedByVenue = false;
   const etaFact = latestAccepted("eta_or_time");
-  // One that no pattern finds is kept in the venue's words, unless it was only offered.
-  const isTimeSettled = verdict === "agreed" || (verdict === "answered" && !transactional);
+  // One that no pattern finds is kept in the venue's words, unless it was only offered. It is saved
+  // beside the report, so it comes from what was scrubbed for it. What is too long to be saved as a
+  // time stands in the notes alone, and an earlier time still gives way to it.
+  const isTimeQuoted =
+    !!timeTurn &&
+    !etaFact &&
+    isTimeReviewed &&
+    !isItalian &&
+    (verdict === "agreed" || (verdict === "answered" && !transactional));
+  const timeSaid = isTimeQuoted && context.scrubbedTurns?.[timeTurn.turnIndex]?.text;
+  const timeQuote = timeSaid ? text.quotes([timeSaid]) : undefined;
   const etaOrTime =
-    etaFact?.value ??
-    (timeTurn && isTimeReviewed && isTimeSettled && !isItalian
-      ? text.quotes([truncateChars(timeTurn.text, 150)])
-      : undefined);
+    etaFact?.value ?? (timeQuote && timeQuote.length <= MAX_TIME_CHARS ? timeQuote : undefined);
   const dateFact = latestAccepted("date");
   const priceFact = latestAccepted("price");
   const perPerson = groupEnquiry
@@ -1704,8 +1721,8 @@ export function extractSpeakerAttributedOutcome(
     notesParts.push(text.finished);
   }
 
-  // A time that no pattern finds reaches the owner in the venue's words.
-  if (timeTurn && !etaFact && !notesParts.some((part) => part.includes(timeTurn.text)))
+  // The owner reads the time in the venue's words. A pattern may have taken another one from them.
+  if (timeTurn && !notesParts.some((part) => part.includes(timeTurn.text)))
     notesParts.push(`${text.venue}: ${text.quotes([timeTurn.text])}`);
 
   const listed = (all: string[]) => all.map(asWritten).join(" · ");
@@ -1798,6 +1815,7 @@ export function extractSpeakerAttributedOutcome(
     ...(reference ? { confirmationReference: reference } : {}),
     ...(referenceTakenBack ? { referenceTakenBack } : {}),
     ...(isHourOpen ? { isHourOpen } : {}),
+    ...(isTimeQuoted ? { isTimeQuoted } : {}),
     ...(etaOrTime ? { etaOrTime } : {}),
     ...(dateFact ? { date: dateFact.value } : {}),
     ...(priceFact ? { price: priceFact.value } : {}),
@@ -1861,13 +1879,12 @@ export function mergeAcceptedTerms(
     incoming.confirmationReference ??
     (incoming.referenceTakenBack ? undefined : existing?.confirmationReference);
   const price = incoming.price ?? carriedPrice(existing?.price, language, ownerLocale);
+  const etaOrTime = incoming.etaOrTime ?? (incoming.isTimeQuoted ? undefined : existing?.etaOrTime);
   const merged: PhoneErrandAcceptedTerms = {
     ...(minimum ? { minimum } : {}),
     ...(notice ? { notice } : {}),
     ...(confirmationReference ? { confirmationReference } : {}),
-    ...(existing?.etaOrTime || incoming.etaOrTime
-      ? { etaOrTime: incoming.etaOrTime ?? existing?.etaOrTime }
-      : {}),
+    ...(etaOrTime ? { etaOrTime } : {}),
     ...(existing?.date || incoming.date ? { date: incoming.date ?? existing?.date } : {}),
     ...(price ? { price } : {}),
     ...(conditions ? { terms: conditions } : {}),

@@ -751,6 +751,7 @@ const moved = (
         commitment: verdict === "agreed" ? "made" : "none",
         stated,
       },
+      scrubbedTurns: lines.map((text) => ({ text })),
       ...context,
     },
   );
@@ -794,6 +795,27 @@ describe("the time that was asked for", () => {
     }
   });
 
+  test("is told in the venue's words though a pattern took another one from them", () => {
+    const said = `The other parcel is ready at 9:00. ${yours}`;
+    const outcome = moved("en", [said, "Confirmed."], { etaOrTime: 0 });
+    expect(outcome).toMatchObject({ classification: "confirmed" });
+    expect(outcome.notes).toContain(said);
+  });
+
+  test("comes from the appointment that was read, though only the time was asked for", () => {
+    const said = ["At five.", "On Thursday.", "Yes."];
+    const event = { title: "Visit", start: "2027-01-07T17:00", end: "2027-01-07T17:30" };
+    const settled = moved(
+      "en",
+      said,
+      { etaOrTime: 0 },
+      { reading: { appointment: "settled", event } },
+    );
+    expect(settled.etaOrTime).toBe("17:00");
+    const reading = { appointment: "unclear", day: "2027-01-07" } as const;
+    expect(moved("en", said, { etaOrTime: 0 }, { reading }).etaOrTime).toBeUndefined();
+  });
+
   test("replaces the one from an earlier call once it is agreed, and not when it is only offered", () => {
     const earlier = { etaOrTime: "ready at 9:00", price: "45 euros" };
     const callback = { isCallback: true, previousTerms: earlier };
@@ -801,6 +823,13 @@ describe("the time that was asked for", () => {
     const merged = mergeAcceptedTerms(earlier, given, "en");
     expect(merged).toMatchObject({ etaOrTime: `“Actually, no. ${yours}”`, price: "45 euros" });
     expect(merged.summary).not.toContain("9:00");
+
+    // One that is too long to save as a time still ends the earlier one.
+    const long = `Actually, no. ${"The van starts in the north of the town. ".repeat(4)}${yours}`;
+    const late = moved("en", [long], { etaOrTime: 0 }, callback);
+    expect(late.notes).toContain(long);
+    expect(late.missingAnswers).toEqual([]);
+    expect(mergeAcceptedTerms(earlier, late, "en").etaOrTime).toBeUndefined();
 
     const said = "We could also bring it between ten and twelve.";
     const offered = moved("en", [said], { etaOrTime: 0 }, callback, "changed");
