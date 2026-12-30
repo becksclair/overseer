@@ -4968,6 +4968,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   /** Without a phone that receives them, results only wait in the app, and she must not promise more. */
   const afterCallGuidance = (id: string, contracts: PersonaContracts) =>
     isPrivatePersona(id) && service.reachesPhone() ? `\n\n${contracts.afterCallRules}` : "";
+  /** She has said that she would look while it was being looked up already. */
+  const visitGuidance = (id: string, contracts: PersonaContracts) =>
+    isPrivatePersona(id) &&
+    options.backgroundChecksEnabled !== false &&
+    options.backgroundReads?.visits
+      ? `\n\n${contracts.visitChecks}`
+      : "";
   const liveRules = (sessionId: string, timeZone: string | undefined) => {
     const rules = ownerRules(sessionId, timeZone);
     return rules ? "\n\n" + liveStandingGuidance + "\n" + rules : "";
@@ -13273,7 +13280,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               const ownerInstructions = () => {
                 const locale = personaLanguage(persona);
                 const contracts = personaContracts(locale);
-                const base = `${ledger.privateLivePrompt(persona)}${rules}\n\n${contracts.openAiLiveCallRules}${desktopAccess?.mode(effectiveToolContext) ? `\n\n${contracts.openAiLiveDesktopRules}` : ""}\n\n${contracts.spokenFarewellRule}\n\n${localDeviceContext(service.conversationDeviceContext(sessionId, undefined, callDevice), surroundings, locale)}${ambientGuidance(persona.id)}${afterCallGuidance(persona.id, contracts)}`;
+                const base = `${ledger.privateLivePrompt(persona)}${rules}\n\n${contracts.openAiLiveCallRules}${desktopAccess?.mode(effectiveToolContext) ? `\n\n${contracts.openAiLiveDesktopRules}` : ""}\n\n${contracts.spokenFarewellRule}\n\n${localDeviceContext(service.conversationDeviceContext(sessionId, undefined, callDevice), surroundings, locale)}${ambientGuidance(persona.id)}${visitGuidance(persona.id, contracts)}${afterCallGuidance(persona.id, contracts)}`;
                 return [base, ...startBriefing()].join("\n\n");
               };
               const startBriefing = () =>

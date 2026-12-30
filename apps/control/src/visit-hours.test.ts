@@ -2,6 +2,7 @@
  * A plan told in passing on a call is held against the opening hours of the place. The owner hears of
  * it only if it changes the plan. Whatever comes of it, the voice gets to know.
  */
+import { personaContracts } from "@overseer/personas";
 import { until } from "@overseer/test-support";
 import { afterEach, expect, test } from "bun:test";
 import { brainBackgroundReads } from "./brain-background-reads.ts";
@@ -83,6 +84,7 @@ async function call({
   return {
     helpers,
     kinds,
+    instructions: openAiRealtime.created[0]!.persona.effectiveLiveInstructions,
     hangsUp,
     entersAnalysis: () =>
       runtime.recordVoiceAnalysisMode({
@@ -223,6 +225,15 @@ test.each([{ visits: false }, { checks: false }, { persona: "kate-public" }])(
     const c = await call(off);
     expect(c.tells(PLAN)).toBeUndefined();
     expect(c.helpers).toEqual([]);
+  },
+);
+
+test.each([{}, { visits: false }, { checks: false }])(
+  "she knows from the start that plans are looked into only if they are: %p",
+  async (options) => {
+    const c = await call(options);
+    const { visitChecks } = personaContracts("en");
+    expect(c.instructions.includes(visitChecks)).toBe(!Object.keys(options).length);
   },
 );
 
