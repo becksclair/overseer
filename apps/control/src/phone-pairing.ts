@@ -2,6 +2,7 @@ import type {
   AndroidEnrollmentExchange,
   MainPhoneChoice,
   PhoneLineSettings,
+  PhonesForCallsUpdate,
 } from "@overseer/protocol";
 import type { Ledger } from "./ledger.ts";
 import type { PhoneLineSettingsRecord } from "./phone-line-settings.ts";
@@ -21,6 +22,16 @@ function phones(ledger: Ledger) {
     `)
     .all();
 }
+
+/** Whether the owner has this phone paired. One that they removed keeps its place in the settings. */
+export const isPaired = (ledger: Ledger, deviceId: string) =>
+  ledger
+    .androidDevices()
+    .some((device) => device.deviceId === deviceId && device.status === "active");
+
+/** Unlike a tablet. A phone that has not said either is taken for one that can. */
+export const canPlaceCalls = (ledger: Ledger, deviceId: string) =>
+  phones(ledger).some((phone) => phone.deviceId === deviceId);
 
 export function pairingRouting(
   ledger: Ledger,
@@ -107,6 +118,48 @@ export function chooseMainPhone(
         ? retirePhone(ledger, choice.replaceDeviceId, choice.deviceId, Date.now())
         : undefined;
       return { previous, saved, replaced };
+    })
+    .immediate();
+}
+
+/**
+ * One phone offers itself for outgoing calls or stops doing so, and says which phone is the usual
+ * one. It cannot give a role to another phone or change the phone line.
+ */
+export function choosePhoneForCalls(
+  ledger: Ledger,
+  deviceId: string,
+  { expectedRevision, callsFromHere, usual }: PhonesForCallsUpdate,
+  environmentId: string | null,
+) {
+  return ledger.database
+    .transaction(() => {
+      const previous = ledger.phoneLineSettings();
+      const fullLine = previous.fullLineDeviceId ?? environmentId;
+      const hasLine = !!fullLine && isPaired(ledger, fullLine);
+      const isLine = deviceId === fullLine;
+      let companion = previous.outboundCompanionDeviceId;
+      let role = previous.defaultOutboundDeviceRole;
+
+      if (callsFromHere) {
+        if (!canPlaceCalls(ledger, deviceId)) return;
+        if (!isLine) companion = deviceId;
+        role = isLine ? "full_line" : "outbound_companion";
+      } else if (callsFromHere === false && companion === deviceId) {
+        companion = null;
+        if (role === "outbound_companion") role = hasLine ? "full_line" : "auto";
+      }
+      if (usual) role = usual;
+      if (usual === "full_line" && !hasLine) return;
+      if (usual === "outbound_companion" && !(companion && isPaired(ledger, companion))) return;
+
+      const saved = ledger.setPhoneLineSettings(expectedRevision, {
+        ...previous,
+        outboundCompanionDeviceId: companion,
+        defaultOutboundDeviceRole: role,
+      });
+      if (callsFromHere) clearPhoneChoice(ledger, deviceId);
+      return { previous, saved };
     })
     .immediate();
 }

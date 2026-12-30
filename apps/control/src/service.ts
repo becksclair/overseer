@@ -397,6 +397,7 @@ import {
   type PhoneDecisionReplyRequest,
   type PhoneDecisionReplyResponse,
   phoneLineSettingsUpdateSchema,
+  phonesForCallsUpdateSchema,
   problemReportRequestSchema,
   MAX_ATTACHMENT_TOTAL_BYTES,
   draftMessageSchema,
@@ -532,6 +533,7 @@ import type { NowFollowupWriteBinding } from "./now-followup-tool.ts";
 import type { PersonalLookupSubagentBinding } from "./personal-lookup-subagent.ts";
 import {
   chooseMainPhone,
+  choosePhoneForCalls,
   clearPhoneChoice,
   pairingRouting,
   reportPhoneCapabilities,
@@ -1951,9 +1953,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
     () => ownerClock.timeZone,
     {
       isKept: isCardKept,
-      hasEnded: (dispatchId) => {
+      endedAs: (dispatchId) => {
         const state = ledger.taskDispatchForCommand(dispatchId)?.state;
-        return state === "completed" || state === "failed" || state === "cancelled";
+        if (state === "cancelled") return "withdrawn";
+        if (state === "completed" || state === "failed") return "unused";
       },
       isStopping: () => options.isClosing?.() === true,
       onChanged: cardsChanged,
@@ -6111,6 +6114,36 @@ export function createControlService(options: ControlServiceOptions = {}) {
           );
         }
       }
+      if (url.pathname === "/v1/phone-line/phones") {
+        if (authenticated.kind !== "device" || !callPhones)
+          return errorResponse("forbidden", "Only a phone of the owner can ask this.", 403);
+        const { deviceId } = authenticated;
+        if (request.method === "GET") return privateJson(callPhones.forApp(deviceId));
+        if (request.method !== "POST")
+          return errorResponse("method_not_allowed", "Unsupported request.", 405);
+        try {
+          const change = choosePhoneForCalls(
+            ledger,
+            deviceId,
+            phonesForCallsUpdateSchema.parse(
+              JSON.parse(await readBoundedRequestBody(request, 1024)),
+            ),
+            phoneLineControl.environmentFullLineDeviceId?.() ?? null,
+          );
+          if (!change)
+            return settingsErrorResponse("forbidden", "That phone cannot be chosen.", 403);
+          publishPhoneSettings(change.previous, change.saved);
+          return privateJson(callPhones.forApp(deviceId));
+        } catch (error) {
+          if (errorCode(error) === "revision_conflict")
+            return settingsErrorResponse(
+              "revision_conflict",
+              "Phone settings changed. Choose again.",
+              409,
+            );
+          return requestFailure(error, "invalid_request", 400);
+        }
+      }
       if (url.pathname.startsWith("/v1/phone-line/")) {
         const handled = await handlePhoneLineControlRoute(request, url, phoneLineControl, {
           principal: authenticated,
@@ -6724,7 +6757,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (!requestsPhoneCall) followSettings(body.sessionId, ASKED_IN_APP);
           const toolContext = daemonToolContext(body.sessionId, undefined, authenticated);
           if (requestsPhoneCall && authenticated.kind === "device") {
-            const role = phoneLineControl.deviceRole(authenticated.deviceId);
+            const role = phoneLineControl.roleOnCall(authenticated.deviceId);
             if (role === "disabled") {
               return errorResponse(
                 "forbidden",
@@ -6956,7 +6989,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               init.callDirection !== undefined ||
               init.outboundBrief !== undefined;
             if (requestsPhoneCall && data.principal.kind === "device") {
-              const role = phoneLineControl.deviceRole(data.principal.deviceId);
+              const role = phoneLineControl.roleOnCall(data.principal.deviceId);
               if (role === "disabled") {
                 throw new Error(
                   !phoneLineControl.hasAnyAuthorizedDevice()
@@ -9626,7 +9659,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       /** Whether the owner approved just this call after its card had outlived it. */
       const isApprovedOwn = (tool: string, args: unknown) => {
         const own = bindOptions?.ownRequest?.();
-        return own !== undefined && pluginApprovals.isOwnToMake(own.id, tool, args);
+        return own !== undefined && pluginApprovals.ownApproval(own, tool, args) !== undefined;
       };
       /** What an errand was asked for with, which its card does not show as it was. */
       const errandArgs = new AsyncLocalStorage<unknown>();
@@ -10521,7 +10554,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
     /** The cards that a request put up itself and has yet to act on or to hear of. */
     ownCards: (agentId: string) => pluginApprovals.ownCards(agentId),
     ownCardsTold: (cards: OwnCards) => pluginApprovals.ownCardsTold(cards),
-    hasOwnToMake: (agentId: string) => pluginApprovals.hasOwnToMake(agentId),
     tellOwnAgain: (agentId: string) => pluginApprovals.tellOwnAgain(agentId),
     withdrawOwnCards: (agentId: string) => pluginApprovals.withdrawOwn(agentId),
     retellWaitingCards: (sessionId: string) => pluginApprovals.retellWaiting(sessionId),

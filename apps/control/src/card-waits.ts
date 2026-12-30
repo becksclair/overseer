@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { PURCHASE_CARD_TOOL } from "@overseer/protocol";
 import { tableExists } from "./main-conversation.ts";
-import type { CardClosed } from "./open-cards.ts";
+import { type CardClosed, ownWorker } from "./open-cards.ts";
 import type { OwnCards } from "./plugin-approvals.ts";
 import { ORDER_AGAIN } from "./purchase-order.ts";
 
@@ -31,29 +31,33 @@ export type CardWait = {
  */
 export const UNASKED = "unasked";
 
-/**
- * Created without a new ledger schema version, so an earlier build can still open the ledger. That
- * knows nothing of these rows and takes a parked request for one that was never sent. It must not
- * send it, as the thread has it already. So a parked request also has the row of an action with its
- * own ID, which makes such a build end it as not sent.
- */
+// A release that knows only helper waits must never ask a helper for a request's own answer.
+const tables = ["card_waits", "own_card_waits"] as const;
+export const allCardWaits = "(SELECT * FROM card_waits UNION ALL SELECT * FROM own_card_waits)";
+const tableFor = (commandId: string, agentIds: readonly string[]) =>
+  agentIds.includes(ownWorker(commandId)) || agentIds.includes(UNASKED)
+    ? "own_card_waits"
+    : "card_waits";
+
+/** The completed action in parkCardWait keeps earlier releases from sending a request twice. */
 export function createCardWaits(database: Database): void {
-  database.exec(`
-    CREATE TABLE IF NOT EXISTS card_waits (
-      command_id TEXT PRIMARY KEY REFERENCES command_receipts(command_id) ON DELETE CASCADE,
-      voice_session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
-      agents TEXT NOT NULL,
-      state TEXT NOT NULL,
-      prompt TEXT
-    ) STRICT;
-    CREATE INDEX IF NOT EXISTS card_waits_session ON card_waits (voice_session_id);
-  `);
+  for (const table of tables)
+    database.exec(`
+      CREATE TABLE IF NOT EXISTS ${table} (
+        command_id TEXT PRIMARY KEY REFERENCES command_receipts(command_id) ON DELETE CASCADE,
+        voice_session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+        agents TEXT NOT NULL,
+        state TEXT NOT NULL,
+        prompt TEXT
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS ${table}_session ON ${table} (voice_session_id);
+    `);
 }
 
 export function cardWaitOf(database: Database, commandId: string): CardWait | undefined {
   const row = database
     .query<{ agents: string; state: WaitState; prompt: string | null }, [string]>(
-      "SELECT agents, state, prompt FROM card_waits WHERE command_id = ?",
+      `SELECT agents, state, prompt FROM ${allCardWaits} WHERE command_id = ?`,
     )
     .get(commandId);
   return row
@@ -67,13 +71,19 @@ export function cardWaitOf(database: Database, commandId: string): CardWait | un
 
 /** Whether a request waits in the queue for the owner's answer to a card. Safe before the table exists. */
 export const waitsOnCard = (database: Database, commandId: string) =>
-  tableExists(database, "card_waits") && cardWaitOf(database, commandId)?.state === "parked";
+  tables.some(
+    (table) =>
+      tableExists(database, table) &&
+      database
+        .query(`SELECT 1 FROM ${table} WHERE command_id = ? AND state = 'parked'`)
+        .get(commandId) !== null,
+  );
 
 /** The tasks that wait in the queue for the owner's answers to cards, of one session or of all. */
 export const tasksOnCards = (database: Database, sessionId?: string): string[] =>
   database
     .query<{ task_id: string }, [string | null]>(`
-      SELECT task.task_id FROM card_waits wait JOIN task_dispatches task USING (command_id)
+      SELECT task.task_id FROM ${allCardWaits} wait JOIN task_dispatches task USING (command_id)
       WHERE wait.state = 'parked' AND task.state = 'queued'
         AND wait.voice_session_id = ifnull(?, wait.voice_session_id)
     `)
@@ -85,12 +95,26 @@ export function beginCardWait(
   { commandId, sessionId }: { commandId: string; sessionId: string },
   agentIds: readonly string[],
 ): void {
+  // Helpers may join or leave a wait. Carry the in-flight prompt across that change, even
+  // when this is the first card of the request itself.
+  const table = tableFor(commandId, agentIds);
   database
-    .query(`
-      INSERT INTO card_waits (command_id, voice_session_id, agents, state) VALUES (?, ?, ?, 'waiting')
-      ON CONFLICT (command_id) DO UPDATE SET agents = excluded.agents, state = 'waiting'
-    `)
-    .run(commandId, sessionId, JSON.stringify(agentIds));
+    .transaction(() => {
+      const other = table === "card_waits" ? "own_card_waits" : "card_waits";
+      const previous = database
+        .query<{ prompt: string | null }, [string]>(
+          `DELETE FROM ${other} WHERE command_id = ? RETURNING prompt`,
+        )
+        .get(commandId);
+      database
+        .query(`
+          INSERT INTO ${table} (command_id, voice_session_id, agents, state, prompt)
+          VALUES (?, ?, ?, 'waiting', ?)
+          ON CONFLICT (command_id) DO UPDATE SET agents = excluded.agents, state = 'waiting'
+        `)
+        .run(commandId, sessionId, JSON.stringify(agentIds), previous?.prompt ?? null);
+    })
+    .immediate();
 }
 
 /** The owner has said something, so what the request does from here on is no longer unasked. */
@@ -98,23 +122,25 @@ export function noteOwnerSpoke(database: Database, commandId: string): void {
   const wait = cardWaitOf(database, commandId);
   if (!wait?.agentIds.includes(UNASKED)) return;
   database
-    .query("UPDATE card_waits SET agents = ? WHERE command_id = ?")
+    .query("UPDATE own_card_waits SET agents = ? WHERE command_id = ?")
     .run(JSON.stringify(wait.agentIds.filter((id) => id !== UNASKED)), commandId);
 }
 
 /** The run has what it waited for, or was given something else to go by. */
 export function endCardWait(database: Database, commandId: string): void {
-  database
-    .query("UPDATE card_waits SET state = 'over' WHERE command_id = ? AND state = 'waiting'")
-    .run(commandId);
+  for (const table of tables)
+    database
+      .query(`UPDATE ${table} SET state = 'over' WHERE command_id = ? AND state = 'waiting'`)
+      .run(commandId);
 }
 
 /** Beside the move of the request into the queue. */
 export function parkCardWait(database: Database, commandId: string): void {
   const now = new Date().toISOString();
-  database
-    .query("UPDATE card_waits SET state = 'parked', prompt = NULL WHERE command_id = ?")
-    .run(commandId);
+  for (const table of tables)
+    database
+      .query(`UPDATE ${table} SET state = 'parked', prompt = NULL WHERE command_id = ?`)
+      .run(commandId);
   database
     .query(`
       INSERT OR IGNORE INTO operator_actions (command_id, session_id, task_id, kind, state, created_at,
@@ -133,11 +159,20 @@ export function parkCardWait(database: Database, commandId: string): void {
 export function resumeCardWait(database: Database, commandId: string): string | undefined {
   if (cardWaitOf(database, commandId)?.state !== "parked") return;
   const prompt = `resumed:${crypto.randomUUID()}`;
-  database
-    .query("UPDATE card_waits SET state = 'over', prompt = ? WHERE command_id = ?")
-    .run(prompt, commandId);
+  for (const table of tables)
+    database
+      .query(`UPDATE ${table} SET state = 'over', prompt = ? WHERE command_id = ?`)
+      .run(prompt, commandId);
   database.query("DELETE FROM operator_actions WHERE command_id = ?").run(commandId);
   return prompt;
+}
+
+/** The question decides when to come back. Its answer must carry any cards of the request too. */
+export function waitWithQuestion(database: Database, commandId: string): void {
+  const wait = cardWaitOf(database, commandId);
+  if (wait?.state === "waiting" && wait.agentIds.includes(ownWorker(commandId)))
+    database.query("UPDATE own_card_waits SET prompt = NULL WHERE command_id = ?").run(commandId);
+  else forgetCardWait(database, commandId);
 }
 
 /** The request is over, or goes on with something else. */
@@ -146,11 +181,13 @@ export function forgetCardWait(database: Database, commandId: string): void {
   if (!wait) return;
   if (wait.state === "parked")
     database.query("DELETE FROM operator_actions WHERE command_id = ?").run(commandId);
-  database.query("DELETE FROM card_waits WHERE command_id = ?").run(commandId);
+  for (const table of tables)
+    database.query(`DELETE FROM ${table} WHERE command_id = ?`).run(commandId);
 }
 
 export function purgeCardWaits(database: Database, sessionId: string): void {
-  database.query("DELETE FROM card_waits WHERE voice_session_id = ?").run(sessionId);
+  for (const table of tables)
+    database.query(`DELETE FROM ${table} WHERE voice_session_id = ?`).run(sessionId);
 }
 
 /** Why a card of the request's own closed without a yes that it can act on, for the request. */

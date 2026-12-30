@@ -244,7 +244,7 @@ test("a watch call in the same conversation shows no cards, and leaves the card 
 });
 
 test("what is asked elsewhere meanwhile learns that the phone's approval holds it up", async () => {
-  const away = await leftWithCard();
+  const away = await leftWithCard([waitsAgain]);
   const { runtime, ledger } = away;
   const desk = await away.work.owner("desk");
   await openCall(runtime, "desk", desk.socket.epoch);
@@ -275,10 +275,10 @@ test("what is asked elsewhere meanwhile learns that the phone's approval holds i
 });
 
 /** A card is open and the owner has left. */
-async function leftWithCard() {
+async function leftWithCard(more: Step[] = []) {
   const away = await phoneWork();
   const owner = await away.open();
-  await away.ask(owner);
+  await away.ask(owner, undefined, more);
   const card = await owner.card();
   await away.gone(owner);
   expect(away.waiting()).toMatchObject({ approvalId: card.approvalId });
