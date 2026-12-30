@@ -1501,16 +1501,19 @@ export class PhoneErrandStore {
     });
   }
 
-  /** Errands that got their calendar event since then and still wait for the venue to ring back. */
-  openWithEventSince(from: string): PhoneErrandRecord[] {
+  /**
+   * Errands whose calendar event was sent off in this time, and which still wait for the venue to ring
+   * back. The calendar can have answered later.
+   */
+  openWithEventFrom(from: string, to: string): PhoneErrandRecord[] {
     return this.#database
-      .query<PhoneErrandRow, [string]>(`
+      .query<PhoneErrandRow, [string, string]>(`
         SELECT errand.* FROM phone_errands errand
         JOIN phone_errand_effects saved ON saved.errand_id = errand.errand_id
         WHERE saved.effect_type = 'calendar_upsert' AND saved.status = 'completed'
-          AND saved.completed_at >= ? AND errand.state = 'awaiting_venue_callback'
+          AND saved.created_at BETWEEN ? AND ? AND errand.state = 'awaiting_venue_callback'
       `)
-      .all(toCanonicalUtcIso(from))
+      .all(toCanonicalUtcIso(from), toCanonicalUtcIso(to))
       .map(rowToErrand);
   }
 

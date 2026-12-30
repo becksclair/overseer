@@ -3,6 +3,7 @@ import { loadBundledPersonas } from "@overseer/personas";
 import { PHONE_INBOX_SUMMARY_MAX, type PhoneInboxItem } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
 import { connect, enrollPhone, onCleanup, useBrainDaemon } from "./brain-driver-daemon.ts";
+import { isInCallersReport } from "./caller-messages.ts";
 import { createIncomingCallReader, type IncomingCallReader } from "./call-summary.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { buildPhoneCallContextBlock } from "./phone-call-prompt.ts";
@@ -335,7 +336,11 @@ test.each([
 ] as const)(
   "an appointment saved %s for an errand that the call did not settle (%s)",
   async (when, number) => {
-    const line = await phoneLine(readsAs(REPORT, true), { readCallBack: async () => null });
+    const given: unknown[] = [];
+    const read = readsAs(REPORT, true);
+    const line = await phoneLine((...call) => (given.push(call[0].hasOpenErrand), read(...call)), {
+      readCallBack: async () => null,
+    });
     const { phoneErrands } = line.ledger;
     repair(line);
     const save = (at: string) => {
@@ -350,6 +355,7 @@ test.each([
     await isReported(line);
 
     const isSaved = when === "during it";
+    expect(given).toEqual([isSaved || undefined]);
     const [report] = line.items();
     expect(
       report!.summary.includes("saved to your calendar on this call for Talleres Quebrada"),
@@ -612,6 +618,16 @@ test("the owner reads it in the language of their conversation", async () => {
   expect(line.items()[0]!.title).toBe(`Llamada de ${NUMBER}`);
 });
 
+test("what the owner asks for themselves is not put down as asked by a caller", async () => {
+  const { ledger } = await phoneLine();
+  const own = ledger.database
+    .query<{ id: string }, []>("SELECT command_id AS id FROM task_dispatches")
+    .all();
+  expect(own).toHaveLength(1);
+  expect(isInCallersReport(ledger.database, own[0]!.id)).toBe(false);
+  expect(ledger.database.query("SELECT * FROM caller_requests").all()).toEqual([]);
+});
+
 test("the reader is asked in the owner's language and answers in JSON", async () => {
   const asked: string[] = [];
   const answers: (string | undefined)[] = ['```json\n{"isSpam":false,"report":" Ready. "}\n```'];
@@ -630,8 +646,8 @@ test("the reader is asked in the owner's language and answers in JSON", async ()
   // An answer in another form is asked for once more, with its own words.
   answers.push("It is ready.", '{"isSpam":false,"report":"It is ready."}');
   expect(await read(call, "en", "phone")).toEqual({ isSpam: false, report: "It is ready." });
-  expect(asked[2]).not.toContain("It is ready.");
-  expect(asked[4]).toContain('"It is ready."');
+  expect([asked[2], asked[4]].join()).not.toContain("It is ready.");
+  expect(JSON.parse(asked[5]!)).toEqual({ ...call, earlierAnswer: "It is ready." });
   // After that there is no summary, and the call itself is shown.
   for (const reply of ["Ready.", '{"isSpam":false,"report":"\\u0000"}']) {
     answers.push(reply, reply, '{"isSpam":false,"report":"Too late."}');
@@ -659,9 +675,13 @@ test("the reader knows what came of the work for a call, and who hung up", async
     "en",
     "phone",
   );
+  await read({ ...call, hasOpenErrand: true }, "en", "phone");
   const says = (words: string) => asked.map((system) => system.includes(words));
-  expect(says('"afterCall"')).toEqual([false, true, true]);
-  expect(says("Renata Valli hung up")).toEqual([false, true, false]);
-  expect(says("The caller hung up, or the line dropped")).toEqual([false, false, true]);
-  expect(says("still at some of the work")).toEqual([false, false, true]);
+  expect(says('"afterCall"')).toEqual([false, true, true, false]);
+  expect(says("Renata Valli hung up")).toEqual([false, true, false, false]);
+  expect(says("The caller hung up, or the line dropped")).toEqual([false, false, true, false]);
+  expect(says("still at some of the work")).toEqual([false, false, true, false]);
+  expect(says("still waits for an answer")).toEqual([false, false, false, true]);
+  // What the owner reads below it would say otherwise.
+  expect(says("they need do nothing")).toEqual([true, true, false, false]);
 });

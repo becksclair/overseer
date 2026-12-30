@@ -436,6 +436,24 @@ describe("the report of a call that came in", () => {
     expect(ofCallers()).toHaveLength(1);
   });
 
+  test("says it before the conversation if nobody could sum that up", async () => {
+    const { work, rings, ofCallers } = await setup({ callWorkWaitMs: 1 });
+    const call = await rings("inbound");
+    work.holdWorkers();
+    call.says("user", SAID, 1_000);
+    await call.ask("They say when they come.", [has(VISIT)]);
+    await call.hangUp();
+    await until(() => ofCallers().length > 0);
+    expect(ofCallers()).toEqual([
+      expect.stringMatching(
+        new RegExp(
+          `I am still working on something.*This is what was said:\\n\\n> Caller: ${SAID}$`,
+          "su",
+        ),
+      ),
+    ]);
+  });
+
   test("says so if the work for it fails", async () => {
     const { work, rings, told, ofCallers } = await setup();
     const call = await rings("inbound");
@@ -505,8 +523,94 @@ describe("the report of a call that came in", () => {
   });
 });
 
+test.each([
+  ["what it found", [{ says: "They lift it at nine." }], "They lift it at nine."],
+  ["that it failed", ["fails", "fails"], "before it was finished"],
+] as const)(
+  "once she has hung up, the report has %s, also while the line is still up",
+  async (_, ending, words) => {
+    const ended: string[] = [];
+    const { work, rings, told, ofCallers, calls } = await setup({
+      phoneCallControl: {
+        endCall: async ({ sessionId }) => void ended.push(sessionId),
+        async sendDtmf() {},
+      },
+    });
+    const call = await rings("inbound");
+    call.says("user", "When can you lift it?", 1_000);
+    await call.ask("They ask when it is lifted.", [HANG_UP, ...ending]);
+    expect(ended).toEqual(["line"]);
+    expect(calls.isCallActive({ voiceSessionId: "line", providerSessionId: "line-1" })).toBe(true);
+    await call.hangUp();
+    await until(() => ofCallers().length > 0);
+    // That it tries again is no result.
+    const given = calls.outputs.map(({ output }) => output);
+    expect(given.filter((output) => !Bun.deepEquals(output, { status: "retrying" }))).toEqual([]);
+    expect(ofCallers()).toEqual([expect.stringContaining(words)]);
+    expect(told()).toEqual([]);
+    expect(work.exchange().join("\n")).toContain(AFTER_CALL_WITH_OTHERS);
+  },
+);
+
+const now = () => new Date().toISOString();
+test.each(["as it runs", "after a restart"])(
+  "an appointment is in the report of the call that saved it (%s)",
+  async (when) => {
+    using timers = stoppedClock();
+    const { work, rings, ofCallers, inbox } = await setup({ readCallBack: async () => null });
+    const errands = work.ledger.phoneErrands;
+    const venues = ["Marina Alba", "Velas Norte"] as const;
+    for (const venueName of venues)
+      errands.createErrand({
+        errandId: venueName,
+        originatingSessionId: "mac",
+        venueName,
+        normalizedPhone: "+34600999888",
+        goal: "Ask when the boat can be lifted.",
+        state: "awaiting_venue_callback",
+        createdAt: now(),
+      });
+    const sends = (venue: string) =>
+      errands.claimEffect(`calendar_upsert:${venue}`, venue, "calendar_upsert", "visit", now());
+    const isKept = (venue: string) =>
+      errands.completeEffect(`calendar_upsert:${venue}`, `event of ${venue}`, now());
+
+    const first = await rings("inbound");
+    const release = work.holdWorkers();
+    await timers.through(first.ask("They want the tide.", [has("remember The tide is high")]));
+    sends(venues[0]);
+    await first.hangUp();
+    await timers.pass(1);
+    // The calendar answers only now.
+    isKept(venues[0]);
+    const second = await rings("inbound");
+    await timers.pass(1);
+    sends(venues[1]);
+    isKept(venues[1]);
+    await timers.pass(1);
+    await second.hangUp();
+    await timers.until(() => ofCallers().length > 0);
+    if (when === "after a restart") await timers.through(work.kill());
+    release();
+    await timers.until(() => ofCallers().length > 1);
+    const reports = work.ledger.phoneErrands
+      .listInboxItems({ limit: 50 })
+      .flatMap(({ kind, summary }) => (kind === "call_summary" ? summary : []));
+    expect(reports.map((report) => timesIn([report], venues))).toEqual(
+      expect.arrayContaining([
+        [1, 0],
+        [0, 1],
+      ]),
+    );
+    expect(reports).toHaveLength(2);
+    expect(inbox()).toEqual([]);
+  },
+);
+
 test("the report of a call does not wait for the passphrase, and what nobody could read follows it", async () => {
-  const { work, rings, told, ofCallers } = await setup({ callWorkWaitMs: 1 });
+  using timers = stoppedClock();
+  const waitMs = 20;
+  const { work, rings, told, ofCallers } = await setup({ callWorkWaitMs: waitMs });
   await putPhoneLineSettings(work.runtime, {
     ownerPhoneNumbers: [OWNER_NUMBER],
     ownerNumberTestBypass: false,
@@ -517,10 +621,14 @@ test("the report of a call does not wait for the passphrase, and what nobody cou
   await stranger.ask("They say the mill is shut.", [has("remember The mill is shut")]);
   await stranger.hangUp();
   const locked = await rings("inbound", OWNER_NUMBER);
-  await until(() => ofCallers().length > 0);
-  expect(ofCallers()).toEqual([expect.stringContaining("I am still working on something")]);
   release();
   await until(() => areDone(work));
+  // It is done, but the line is one on which nobody may read what it found.
+  expect(ofCallers()).toEqual([]);
+  await timers.pass(waitMs);
+  await until(() => ofCallers().length > 0);
+  expect(ofCallers()).toEqual([expect.stringContaining("I am still working on something")]);
+  expect(ofCallers()[0]).not.toContain("The mill is shut");
   expect(told()).toEqual([]);
   await locked.hangUp();
   await until(() => told().length > 0);

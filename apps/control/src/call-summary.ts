@@ -58,6 +58,11 @@ export type IncomingCall = Readonly<{
     /** Otherwise the caller hung up, or the line dropped. */
     hasAssistantHungUp: boolean;
   }>;
+  /**
+   * The owner waits for an answer from this number, or the call saved an appointment for something
+   * that it did not settle. They read that below the report.
+   */
+  hasOpenErrand?: boolean;
 }>;
 
 /** What somebody who rang wanted. An unwanted call takes no more than a sentence. */
@@ -121,11 +126,25 @@ const ASKED =
   "The owner has already been asked for the decision that this waits for. If they say yes, their assistant rings the place again, so they need not ring themselves.";
 
 const SUMMARY = '{"report":"..."}';
-/** The prompt for a reader whose first answer could not be read, if it gave one. */
-const askedAgain = (prompt: string, reply: string | undefined) =>
-  reply
-    ? `${prompt}\nYou have answered this once already, but without the JSON object, so nobody could read it: ${JSON.stringify(reply)}. If that is the report, give it again inside the object.`
-    : prompt;
+/**
+ * Asks once more where the answer could not be read. Now and then the text stands alone, and then it
+ * cannot be told from a refusal. It can repeat what was said on the call, so it goes with the evidence.
+ */
+async function readTwice<T>(
+  ask: (prompt: string, input: object) => Promise<string | undefined>,
+  { prompt, call }: { prompt: string; call: object },
+  read: (reply: string | undefined) => T,
+): Promise<T> {
+  let earlierAnswer: string | undefined;
+  try {
+    earlierAnswer = await ask(prompt, call);
+    return read(earlierAnswer);
+  } catch {
+    if (!earlierAnswer) return read(await ask(prompt, call));
+    const again = `${prompt}\n"earlierAnswer" is what you answered to this before, but without the JSON object, so nobody could read it. If that is the report, give it again inside the object.`;
+    return read(await ask(again, { ...call, earlierAnswer }));
+  }
+}
 const UNCHECKED =
   "Nobody checked who they were or whether it is true, so give it as what they said.";
 
@@ -165,21 +184,17 @@ const reportIn = (reply: string | undefined) =>
 
 export const createCallSummarizer =
   (reader: CallReader): CallSummarizer =>
-  async (call, locale, phoneSessionId) => {
-    const prompt = systemPrompt(call, locale);
-    const ask = (system: string) => readCall(reader, "call-summary", system, call, phoneSessionId);
+  (call, locale, phoneSessionId) =>
+    readTwice(
+      (prompt, input) => readCall(reader, "call-summary", prompt, input, phoneSessionId),
+      { prompt: systemPrompt(call, locale), call },
+      reportIn,
+    );
 
-    let reply: string | undefined;
-    try {
-      reply = await ask(prompt);
-      return reportIn(reply);
-    } catch {
-      // Now and then the text stands alone, and then it cannot be told from a refusal.
-      return reportIn(await ask(askedAgain(prompt, reply)));
-    }
-  };
-
-const incomingPrompt = ({ assistant, afterCall }: IncomingCall, locale: VoiceLocale) =>
+const incomingPrompt = (
+  { assistant, afterCall, hasOpenErrand }: IncomingCall,
+  locale: VoiceLocale,
+) =>
   [
     `Somebody rang the owner's phone line, ${assistant} answered for the owner, and the call has ended. Tell the owner about it. They read this in place of the transcript, which they can open below it.`,
     EVIDENCE,
@@ -198,7 +213,12 @@ const incomingPrompt = ({ assistant, afterCall }: IncomingCall, locale: VoiceLoc
             : []),
         ]
       : []),
-    "End with what is still open for the owner. If nothing is, say plainly that they need do nothing and need not ring back.",
+    ...(hasOpenErrand
+      ? [
+          "The owner still waits for an answer about something that they had asked for, and reads that right below your text.",
+        ]
+      : []),
+    `End with what is still open for the owner.${afterCall?.isStillAtWork || hasOpenErrand ? "" : " If nothing is, say plainly that they need do nothing and need not ring back."}`,
     'Return strict JSON only: {"isSpam":false,"report":"..."}',
     "isSpam is true only for a call that was plainly unwanted advertising, a scam or a recording. Its report is one short sentence. If in doubt, it is false.",
   ].join("\n");
@@ -213,18 +233,12 @@ const incomingIn = (reply: string | undefined) =>
 
 export const createIncomingCallReader =
   (reader: CallReader): IncomingCallReader =>
-  async (call, locale, phoneSessionId) => {
-    const prompt = incomingPrompt(call, locale);
-    const ask = (system: string) => readCall(reader, "incoming-call", system, call, phoneSessionId);
-
-    const reply = await ask(prompt);
-    try {
-      return incomingIn(reply);
-    } catch {
-      // Now and then the text stands alone, and then it cannot be told from a refusal.
-      return incomingIn(await ask(askedAgain(prompt, reply)));
-    }
-  };
+  (call, locale, phoneSessionId) =>
+    readTwice(
+      (prompt, input) => readCall(reader, "incoming-call", prompt, input, phoneSessionId),
+      { prompt: incomingPrompt(call, locale), call },
+      incomingIn,
+    );
 
 const tellsCalendar = ({ isPartOfReport, findings }: CallFindings) =>
   !!isPartOfReport && findings.some(({ isLastLook }) => isLastLook);

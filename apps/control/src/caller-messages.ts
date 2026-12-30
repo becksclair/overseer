@@ -326,7 +326,7 @@ const canHoldPassphrase = (database: Database, commandId: string): boolean =>
  * call that can hold tries at the passphrase is reported without anything of it.
  */
 export const isInCallersReport = (database: Database, commandId: string): boolean =>
-  !isCallToOthers(database, commandId) && incomingCallOf(database, commandId)?.isLocked === 0;
+  incomingCallOf(database, commandId)?.isLocked === 0;
 
 /** Whether the owner has a message about this request alone, or it ended with one that adds nothing. */
 export const isPassedOn = (ledger: Ledger, commandId: string): boolean =>

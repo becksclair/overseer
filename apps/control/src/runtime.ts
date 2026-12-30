@@ -6227,7 +6227,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       openAiConnections.get(event.sessionId) !== openAi ||
       openAi.state === "closed" ||
       closedOpenAiCalls.has(delegation.providerSessionId) ||
-      realtime?.isCallActive?.(recipient) === false;
+      realtime?.isCallActive?.(recipient) === false ||
+      // The line can stay up for a moment, but nobody is told anything on it any more.
+      incomingCalls.hasHungUp(
+        event.sessionId,
+        callIdOfLeg(event.sessionId, delegation.providerSessionId),
+      );
     if (callExpired()) {
       materializeExpiredTerminal(event);
       return;

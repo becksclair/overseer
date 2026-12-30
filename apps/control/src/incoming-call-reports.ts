@@ -58,10 +58,15 @@ export function createIncomingCalls(database: Database): void {
       told_by TEXT
     ) STRICT;
   `);
-  // 'assistant' if she hung up. Null if the caller did or the line dropped, and for older calls.
   const columns = database.query<{ name: string }, []>("PRAGMA table_info(incoming_calls)").all();
-  if (!columns.some(({ name }) => name === "ended_by"))
-    database.exec("ALTER TABLE incoming_calls ADD COLUMN ended_by TEXT");
+  for (const column of [
+    // 'assistant' if she hung up. Null if the caller did or the line dropped, and for older calls.
+    "ended_by",
+    // Null while it goes on. What the next call saves is not of this one, however late its report is.
+    "ended_at",
+  ])
+    if (!columns.some(({ name }) => name === column))
+      database.exec(`ALTER TABLE incoming_calls ADD COLUMN ${column} TEXT`);
 }
 
 type IncomingCall = {
@@ -74,6 +79,7 @@ type IncomingCall = {
   startedAt: string;
   after: number;
   endedBy: "assistant" | null;
+  endedAt: string | null;
 };
 
 const openCalls = (database: Database, callId?: string) =>
@@ -81,7 +87,7 @@ const openCalls = (database: Database, callId?: string) =>
     .query<IncomingCall, [string | null]>(`
       SELECT call_id AS callId, session_id AS sessionId, voice_call AS voiceCall, number, assistant,
         is_locked AS isLocked, started_at AS startedAt, after_sequence AS after,
-        ended_by AS endedBy
+        ended_by AS endedBy, ended_at AS endedAt
       FROM incoming_calls WHERE reported IS NULL AND (?1 IS NULL OR call_id = ?1)
       ORDER BY started_at
     `)
@@ -222,7 +228,7 @@ export class IncomingCallReports {
     assistant,
     isLocked,
     startedAt,
-  }: Omit<IncomingCall, "callId" | "isLocked" | "after" | "endedBy"> & {
+  }: Omit<IncomingCall, "callId" | "isLocked" | "after" | "endedBy" | "endedAt"> & {
     isLocked: boolean;
   }): string {
     const callId = `call:${crypto.randomUUID()}`;
@@ -270,12 +276,23 @@ export class IncomingCallReports {
 
   /** `settled` ends once the last words are saved and an errand has taken what it wanted. */
   async ended(callId: string, settled: Promise<unknown>, trouble?: VoiceTrouble): Promise<void> {
+    this.#over(callId);
     await settled;
     for (const call of openCalls(this.#database, callId)) await this.#report(call, trouble);
   }
 
+  /** Without an ID it is every call that is not known to be over. */
+  #over(callId: string | null = null): void {
+    this.#database
+      .query(
+        "UPDATE incoming_calls SET ended_at = ?1 WHERE ended_at IS NULL AND (?2 IS NULL OR call_id = ?2)",
+      )
+      .run(new Date().toISOString(), callId);
+  }
+
   /** Whatever an earlier run of the daemon left untold. No call outlives that. */
   async recover(): Promise<void> {
+    this.#over();
     await Promise.all(
       openCalls(this.#database).map((call) => {
         // It can have ended after an errand took the call and before that was written here.
@@ -314,13 +331,16 @@ export class IncomingCallReports {
     // The next daemon goes on with it.
     if (!done || isClosing()) return;
     const { work, isOpen } = done;
-    const { endedBy } = openCalls(this.#database, callId)[0] ?? call;
+    const { endedBy, endedAt } = openCalls(this.#database, callId)[0] ?? call;
     const spoken = saidOnCall(ledger, sessionId, voiceCall, after);
     const transcript = isLocked
       ? []
       : buildScrubbedTranscriptEntries(spoken, this.options.scrub, startedAt);
-    // Only one call has the line at a time, so what was saved since this one began was saved on it.
-    const saved = ledger.phoneErrands.openWithEventSince(startedAt);
+    // Only one call has the line at a time, so what was saved while this one went on was saved on it.
+    const saved = ledger.phoneErrands.openWithEventFrom(startedAt, endedAt ?? startedAt);
+    const due = ledger.phoneErrands
+      .findPendingCallbackCandidates(number)
+      .numberMatched.filter(({ errandId }) => !saved.some((one) => one.errandId === errandId));
     const isHeard = transcript.some(({ role }) => role === "caller");
     const isUnspoken = !!trouble && !spoken.some(({ type }) => type === "AssistantTurnFinal");
 
@@ -344,6 +364,7 @@ export class IncomingCallReports {
                   hasAssistantHungUp: endedBy === "assistant",
                 },
               }),
+              ...((saved.length || due.length) && { hasOpenErrand: true }),
             },
             locale,
             sessionId,
@@ -368,9 +389,7 @@ export class IncomingCallReports {
       ? quoted(this.options.scrub(phoneHandoffDialogue(asked) ?? asked))
       : dialogue.join("\n");
     const isRead = reading !== undefined && !isUnspoken;
-    const due = ledger.phoneErrands
-      .findPendingCallbackCandidates(number)
-      .numberMatched.filter(({ errandId }) => !saved.some((one) => one.errandId === errandId));
+    const isQuoted = !reading && !isUnspoken && !isLocked && (isHeard || !!asked);
     const errands = [
       ...saved.map(({ venueName, goal }) => text.saved(venueName, goal)),
       ...due.map(({ venueName, goal }) => text.errand(venueName, goal)),
@@ -384,8 +403,8 @@ export class IncomingCallReports {
         ? text.unspoken(voiceReason(trouble, locale))
         : isLocked
           ? text.locked
-          : (reading?.report ??
-            (isHeard || asked ? [text.unread, words].join("\n\n") : text.nothingSaid)),
+          : (reading?.report ?? (isQuoted ? [text.unread, words].join("\n\n") : text.nothingSaid)),
+      isQuoted,
       // Without a reader they get it as it is.
       found: work && !isRead ? [text.found, quoted(work.text)].join("\n\n") : undefined,
       errands,
@@ -406,6 +425,7 @@ export class IncomingCallReports {
     title,
     lead,
     outcome,
+    isQuoted,
     found,
     errands,
     dues,
@@ -419,6 +439,8 @@ export class IncomingCallReports {
     title: string;
     lead: string;
     outcome: string;
+    /** It is the conversation itself. */
+    isQuoted: boolean;
     /** What came of the work for the call, where the outcome does not have it. */
     found: string | undefined;
     done: IncomingCallWork;
@@ -443,7 +465,10 @@ export class IncomingCallReports {
     const text = TEXTS[locale];
     // The inbox can cut a conversation short, so nothing else stands behind one.
     const atWork = done.isOpen ? [text.atWork] : [];
-    const body = found ? [found, ...atWork, outcome] : [outcome, ...atWork];
+    const body = [
+      ...(found ? [found] : []),
+      ...(found || isQuoted ? [...atWork, outcome] : [outcome, ...atWork]),
+    ];
 
     let event: EventEnvelope | undefined;
     const save = () => {
