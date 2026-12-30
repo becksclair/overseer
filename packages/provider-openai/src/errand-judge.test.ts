@@ -16,7 +16,7 @@ test("one request selects an outcome and a real source turn, without tool access
       fetch: (async (_url, opts) => {
         calls++;
         const body = JSON.parse(String(opts?.body));
-        expect(body.questions).toHaveLength(5);
+        expect(body.questions).toHaveLength(6);
         expect(body.tools).toBeUndefined();
         return Response.json({
           answers: [
@@ -62,6 +62,7 @@ test("one review chooses a specific offer within a venue turn", async () => {
         "quote",
         "commitment",
         "callback_within",
+        "venue_language",
       ]);
       return Response.json({
         answers: ["answered", "turn_0", "price_0"].map((choice) => ({ choice, confidence: 1 })),
@@ -156,6 +157,7 @@ test("one request selects the price and conditions independently of punctuation 
         "objective",
         "commitment",
         "callback_within",
+        "venue_language",
       ]);
       return Response.json({
         answers: ["answered", "turn_0", "price_0", "term_0", "term_2", "continue"].map(
@@ -201,6 +203,7 @@ test("an advance order can be required without a usable duration", async () => {
         "notice",
         "commitment",
         "callback_within",
+        "venue_language",
       ]);
       return Response.json({
         answers: ["answered", "turn_0", "required"].map((choice) => ({ choice, confidence: 1 })),
@@ -307,6 +310,7 @@ test.each([
           "objective",
           "commitment",
           "callback_within",
+          "venue_language",
         ]);
         return Response.json({
           answers: ["answered", "turn_0", "term_0", choice, "resolved"].map((item, i) => ({

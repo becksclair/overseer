@@ -226,6 +226,7 @@ describe("First Acceptance Slice E2E: Repair shop outbound -> callback across si
     const orch1 = new OutboundErrandOrchestrator({
       judgeErrand: async ({ turns }) => ({
         verdict: "callback",
+        callbackWithin: 120,
         evidence: turns.findLastIndex((t) => t.speaker === "venue"),
       }),
       store: ledger1.phoneErrands,
@@ -280,6 +281,7 @@ describe("First Acceptance Slice E2E: Repair shop outbound -> callback across si
     expect(initialWrapUp!.outcome.classification).toBe("pending_callback");
     expect(initialWrapUp!.outcome.errandState).toBe("awaiting_venue_callback");
     expect(initialWrapUp!.ownerChatPosted).toBe(true);
+    expect(chats[0]?.text).toContain("Callback window: en un par de horas");
     expect(initialWrapUp!.nowFollowupAppended).toBe(true);
     expect(initialWrapUp!.nowFollowupSection).toBe("Waiting");
     expect(initialWrapUp!.hindsightRetained).toBe(false);
@@ -457,10 +459,14 @@ describe("First Acceptance Slice E2E: Repair shop outbound -> callback across si
     expect(cbInboxItem.summary).toContain("TK-402");
     expect(wrapUps).toMatchObject([
       {
-        summary: expect.stringContaining(errandTexts("en").report.wholeInInbox),
+        summary: chats[1]!.text,
         originatingGeneration: 3,
       },
     ]);
+    const shown = wrapUps[0]!.summary.slice(0, 180);
+    expect(shown).toContain("52,50 euros");
+    expect(shown).toContain("TK-402");
+    expect(shown).toContain("18:00");
     expect(retainedMemories).toHaveLength(1);
     expect(retainedMemories[0]?.scope.threadGeneration).toBe(3);
 
@@ -2846,7 +2852,6 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
         ],
       },
     } as const;
-    type Answers = Record<string, readonly [string, number]>;
     /**
      * What the review answered on a rehearsed Italian call that settled an appointment. The numbers
      * of the turns are those of the shorter calls here.
@@ -2883,11 +2888,13 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
         phone = calls[language].phone,
         callerNumber = phone,
         assistant = "Renata",
+        voice = language,
         original = language,
       }: {
         phone?: string;
         callerNumber?: string;
         assistant?: string;
+        voice?: keyof typeof calls;
         original?: keyof typeof calls;
       } = {},
     ) {
@@ -2905,23 +2912,7 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
               "2026-12-30T13:20:00.000Z",
             );
           }),
-        judgeCallback: createErrandJudge({
-          apiKey: "fixture",
-          fetch: (async (_, request) => {
-            const { questions } = JSON.parse(String(request?.body)) as {
-              questions: { name: string; choices: { value: string }[] }[];
-            };
-            return Response.json({
-              answers: questions.map(({ name, choices }) => {
-                // Here the price is one that a pattern found, which the recorded call has no question for.
-                const found = name === "quote" && choices.find(({ value }) => value !== "none");
-                const [choice, confidence] = answers[name] ??
-                  recorded[name] ?? [found ? found.value : "none", 1];
-                return { choice, confidence };
-              }),
-            });
-          }) as typeof fetch,
-        }),
+        judgeCallback: recordedReview({ ...recorded, venue_language: [language, 1], ...answers }),
         readCallBack: async () => 1,
         readBooking: async () => reading,
         getPhoneLineSettings: () => makeSettings(),
@@ -2955,7 +2946,7 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
         createdAt: "2026-12-29T12:00:00.000Z",
       });
       const call = { phoneSessionId: "eyes-back", callerNumber, assistant };
-      orch.matchInboundCallbackContext({ ...call, locale: language });
+      orch.matchInboundCallbackContext({ ...call, locale: voice });
       const result = await orch.handleInboundCallEnded(call);
       const items = orch.store.listInboxItems({ nowIso: "2026-12-30T13:22:00.000Z" });
       return { outcome: result?.outcome, state: orch.getErrand("eyes")?.state, chats, items };
@@ -3017,9 +3008,9 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
           { phone },
           { callerNumber: phone },
           { phone: calls.en.phone, callerNumber: calls["es-ES"].phone, original: "en" },
-          { assistant: "Kate" },
-          { assistant: "Marta" },
-          { assistant: "Noor Haddad" },
+          { assistant: "Kate", voice: "en" },
+          { assistant: "Marta", voice: "es-ES" },
+          { assistant: "Noor Haddad", voice: "es-ES" },
         ] as const) {
           const summaries: Parameters<CallSummarizer>[] = [];
           const { outcome, state, chats } = await ring(
@@ -4627,3 +4618,199 @@ async function reviewUpdate({
     price: prices?.at(-1),
   };
 }
+
+type Answers = Record<string, readonly [string, number]>;
+function recordedReview(answers: Answers, asked = new Map<string, string[]>()) {
+  return createErrandJudge({
+    apiKey: "fixture",
+    fetch: (async (_, request) => {
+      const { questions } = JSON.parse(String(request?.body)) as {
+        questions: { name: string; choices: { value: string }[] }[];
+      };
+      return Response.json({
+        answers: questions.map(({ name, choices }) => {
+          const values = choices.map(({ value }) => value);
+          asked.set(name, values);
+          const found = name === "quote" && values.find((value) => value !== "none");
+          const [choice, confidence] = answers[name] ?? [found || "none", 1];
+          return { choice, confidence };
+        }),
+      });
+    }) as typeof fetch,
+  });
+}
+
+function callbackFixture(
+  requested: ("price" | "etaOrTime" | "confirmationReference")[],
+  lines: Record<string, string>,
+  judgeCallback: ErrandJudge,
+) {
+  const chats: OwnerChatDeliveryInput[] = [];
+  let offline = false;
+  const orch = new OutboundErrandOrchestrator({
+    now: () => new Date("2026-12-30T13:22:00Z"),
+    readSessionEvents: (id) => [makeTurnEvent("UserTurnFinal", lines[id]!)],
+    judgeCallback,
+    readCallBack: async () => 1,
+    readBooking: async () => ({ appointment: "none" }),
+    getPhoneLineSettings: () => makeSettings(),
+    schedulerIntervalMs: 0,
+    deliverOwnerChat: async (input) => {
+      if (offline) throw new Error("Chat offline");
+      chats.push(input);
+      return deliveredChat();
+    },
+  });
+  cleanups.push(() => orch.close());
+  const job = {
+    goal: "Ask about the repair",
+    venueName: "Example Cycles",
+    phoneNumber: "+442079460001",
+  };
+  orch.store.createErrand({
+    errandId: "job",
+    originatingSessionId: "owner",
+    venueName: job.venueName,
+    normalizedPhone: job.phoneNumber,
+    goal: job.goal,
+    state: "awaiting_venue_callback",
+    brief: {
+      ...job,
+      targetLanguage: "en",
+      personaId: "kate-public",
+      personaDisplayName: "Kate",
+      orderOrDetails: "Blue bike",
+      clientNameForExternalParty: "Rebecca",
+      mandate: { action: "information", requested },
+      officialBusiness: false,
+    },
+    createdAt: "2026-12-29T12:00:00.000Z",
+  });
+  async function ring(id: string, locale: "en" | "es-ES" | "it-IT" = "en") {
+    const call = {
+      phoneSessionId: id,
+      callerNumber: null,
+      assistant: locale === "es-ES" ? "Marta" : "Kate",
+    };
+    orch.matchInboundCallbackContext({ ...call, locale });
+    return orch.handleInboundCallEnded(call);
+  }
+  return {
+    orch,
+    ring,
+    chats,
+    setOffline: (value: boolean) => {
+      offline = value;
+    },
+  };
+}
+describe("an answer belongs to its call", () => {
+  test.each([
+    ["en", "it-IT"],
+    ["es-ES", "it-IT"],
+    ["en", "unknown"],
+    ["es-ES", "es-ES"],
+  ] as const)(
+    "an Italian delivery charge is not a reference on a call answered in %s (language review %s)",
+    async (locale, venueLanguage) => {
+      const asked = new Map<string, string[]>();
+      const judge = recordedReview(
+        {
+          outcome: ["answered", 1],
+          evidence: ["turn_0", 1],
+          commitment: ["none", 1],
+          venue_language: [venueLanguage, 1],
+        },
+        asked,
+      );
+      const line =
+        "Example Cycles. Sono quaranta euro, a parte 3 euro di consegna. Il codice ve lo mando domani.";
+      const { orch, ring, chats } = callbackFixture(
+        ["confirmationReference"],
+        { one: line },
+        judge,
+      );
+      await ring("one", locale);
+      expect(orch.getErrand("job")?.state).toBe("awaiting_venue_callback");
+      expect(asked.get("venue_language")).toContain("it-IT");
+      expect(asked.get("stated_confirmationReference")).toContain("turn_0");
+      expect(chats[0]?.text).toContain(line);
+      expect(chats[0]?.text).not.toContain("ref 3");
+    },
+  );
+  test("a venue can reaffirm the existing price without saying the amount again", async () => {
+    const asked = new Map<string, string[]>();
+    const judge = recordedReview(
+      {
+        outcome: ["answered", 1],
+        evidence: ["turn_0", 1],
+        commitment: ["none", 1],
+        venue_language: ["en", 1],
+        stated_price: ["unchanged", 1],
+        stated_etaOrTime: ["turn_0", 1],
+      },
+      asked,
+    );
+    const line = "Example Cycles here. Same price as before and pickup at 17:30.";
+    const { orch, ring, chats } = callbackFixture(["price", "etaOrTime"], { one: line }, judge);
+    orch.store.updateErrand("job", {
+      acceptedTerms: { price: "45 euros", confirmationReference: "TK-402" },
+    });
+    await ring("one", "es-ES");
+    expect(asked.get("stated_price")).toContain("unchanged");
+    expect(orch.getErrand("job")).toMatchObject({
+      state: "confirmed",
+      acceptedTerms: { price: "45 euros", confirmationReference: "TK-402" },
+    });
+    expect(chats[0]?.text).toContain("17:30");
+    expect(chats[0]?.text).toContain("45 euros");
+  });
+  test("an unreviewed correction is reported without the earlier time as a current term", async () => {
+    const line = "Example Cycles. Non alle cinque, è pronta alle sette.";
+    const { orch, ring, chats } = callbackFixture(
+      ["price", "etaOrTime"],
+      { one: line },
+      async () => undefined,
+    );
+    orch.store.updateErrand("job", { acceptedTerms: { etaOrTime: "È pronta alle cinque." } });
+    await ring("one", "it-IT");
+    expect(chats[0]?.text).toContain(line);
+    expect(chats[0]?.text).not.toContain("È pronta alle cinque.");
+    expect(orch.getErrand("job")?.state).toBe("awaiting_venue_callback");
+  });
+  test.each([true, false])(
+    "pending news and resolution each survive chat recovery (second offline %s)",
+    async (second) => {
+      const lines = {
+        one: "Example Cycles. The repair costs £45. We are still checking when it will be ready.",
+        two: "Example Cycles again. It is ready, pickup at 17:30, and £45.",
+      };
+      const { orch, ring, chats, setOffline } = callbackFixture(
+        ["price", "etaOrTime"],
+        lines,
+        async ({ turns }) => ({
+          verdict: "answered",
+          evidence: 0,
+          commitment: "none",
+          price: { turn: 0, value: "£45" },
+          stated: turns[0]!.text === lines.one ? { price: 0 } : { price: 0, etaOrTime: 0 },
+        }),
+      );
+      setOffline(true);
+      await ring("one");
+      expect(orch.getErrand("job")?.state).toBe("awaiting_venue_callback");
+      setOffline(second);
+      await ring("two");
+      expect(orch.getErrand("job")?.state).toBe("confirmed");
+      setOffline(false);
+      await orch.processScheduledWork();
+      await orch.processScheduledWork();
+      expect(orch.store.pendingWrapups()).toHaveLength(0);
+      expect(chats.find((c) => c.turnId === "errand-callback:job:resolved")?.text).toContain(
+        "17:30",
+      );
+      expect(chats.find((c) => c.turnId === "errand-callback:job:one")?.text).toContain(lines.one);
+      expect(chats).toHaveLength(2);
+    },
+  );
+});

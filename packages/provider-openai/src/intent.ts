@@ -1,5 +1,7 @@
 import {
   TASK_STEER_TRANSCRIPT_TAIL_LIMITS,
+  CALL_LANGUAGES,
+  type CallLanguage,
   type ObjectiveGrant,
   type PhoneLineDtmfSentAs,
   type PurchaseTerms,
@@ -5880,7 +5882,8 @@ const STATED = {
   etaOrTime: "the time of what was asked about or agreed, such as when to come or when it is ready",
   partNumber: "the part or model number that was asked for",
   price: "the price of what was asked for",
-  confirmationReference: "the confirmation code or reference that was asked for",
+  confirmationReference:
+    "the requested confirmation code or reference, excluding a ticket already supplied by the owner and any code the venue only promised to send",
 };
 export type StatedField = keyof typeof STATED;
 
@@ -5903,6 +5906,8 @@ const CALLBACK_WAITS = {
 } as const;
 
 export type ErrandReview = {
+  /** The venue's language, or null if its words do not support one number and date reader. */
+  venueLanguage?: CallLanguage | null;
   /** Absent when the reviewer could not tell. That is not a sign of a commitment. */
   commitment?: ErrandCommitment;
   /** On a status call (`authority: "status"`), whether the venue holds an existing booking or order. */
@@ -5966,7 +5971,7 @@ export type ErrandJudge = (input: {
   callDate?: string;
   partySize?: number;
   noticeRequested?: boolean;
-  /** Requested facts that no pattern looks for in the language of this call. */
+  /** Answers to locate in the venue’s own words, including ones no number reader can parse. */
   statedFields?: readonly StatedField[];
   /** Legacy input from call-reach-eval. Review no longer depends on the evidence reader. */
   onlyQuoted?: boolean;
@@ -6471,6 +6476,15 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
               value: "none",
               description: "The venue did not give it, could not say, or left it open",
             },
+            ...(field === "price" && previousTerms
+              ? [
+                  {
+                    value: "unchanged",
+                    description:
+                      "The venue explicitly confirmed the earlier price without restating the amount.",
+                  },
+                ]
+              : []),
             ...venueTurns.map((index) => ({
               value: "turn_" + index,
               description: "venue turn " + index,
@@ -6572,6 +6586,15 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
             })),
           ],
         },
+        {
+          name: "venue_language",
+          instructions:
+            "Which language did the venue use to give the material details, especially amounts, references and dates? Go by the venue's own words, regardless of the assistant or the request.",
+          choices: [
+            { value: "unknown", description: "Unclear, mixed, or another language" },
+            ...CALL_LANGUAGES.map((value) => ({ value, description: value })),
+          ],
+        },
       ]);
       const selected = prices?.length ? extra.shift() : undefined;
       /**
@@ -6622,7 +6645,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
         // Two turns that both give it share the confidence.
         if (
           turn &&
-          turn.choice !== "none" &&
+          turn.choice.startsWith("turn_") &&
           (turn.probabilities.none ?? 1 - turn.confidence) <= 0.5
         )
           stated[field] = Number(turn.choice.slice(5));
@@ -6655,6 +6678,11 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
       const [when, cost, more, subject, permission] =
         authority === "transaction" ? extra.splice(0, BEYOND_QUESTIONS.length) : [];
       const wait = extra.shift();
+      const spoken = extra.shift();
+      const venueLanguage =
+        spoken && spoken.confidence >= 0.75
+          ? CALL_LANGUAGES.find((language) => language === spoken.choice)
+          : undefined;
       const callbackWithin =
         // Neighbouring ranges share the confidence, and either serves better than the usual wait.
         wait && wait.confidence >= 0.4
@@ -6803,6 +6831,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
       const quoted = quoteOptions?.find(({ value }) => value === selected?.choice);
       const price = quoted && confidenceInPrice(quoted) >= 0.75 ? quoted : null;
       const findings = {
+        ...(spoken ? { venueLanguage: venueLanguage ?? null } : {}),
         ...(commitment ? { commitment } : {}),
         ...(venueHolds ? { venueHolds } : {}),
         ...(codes.length ? { codes: given } : {}),

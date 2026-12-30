@@ -18,7 +18,6 @@ import {
   extractSpeakerAttributedOutcome,
   mergeAcceptedTerms,
   quoteCandidates,
-  statedFields,
   type PhoneOutcomeExtractionContext,
 } from "./phone-outcome-extractor.ts";
 
@@ -276,21 +275,6 @@ describe("what an Italian venue said", () => {
       expect(notes).toContain(box);
       expect(notes).not.toContain("318");
     }
-  });
-
-  test("what an earlier call was told is not repeated beside a correction", () => {
-    const earlier = {
-      price: "45 euros",
-      minimum: "almeno quattro persone a 45 euro a testa",
-      confirmationReference: "AB12",
-    };
-    const corrected = outcomeOf(["Mi correggo, sono 35 euro."], {
-      verdict: "answered",
-      stated: { price: 0 },
-    });
-    expect(mergeAcceptedTerms(earlier, corrected, "it-IT")).toEqual({});
-    const unanswered = { ...corrected, classification: "unanswered" as const };
-    expect(mergeAcceptedTerms(earlier, unanswered, "it-IT").price).toBe("45 euros");
   });
 
   test("a minimum is only one that the review chose, in the venue's words", () => {
@@ -638,44 +622,6 @@ describe("what an Italian venue said", () => {
       partial.followupEntry,
     ];
     expect(JSON.stringify(alone)).not.toContain("45");
-  });
-
-  const awaited = (callbackWithin?: number) =>
-    outcomeOf(["Il codice è 4702. La richiamo tra venti minuti."], {
-      verdict: "callback",
-      ...(callbackWithin ? { callbackWithin } : {}),
-    });
-
-  test("a promised call back is awaited for as long as the review says", () => {
-    const soon = awaited(20);
-    expect(soon).toMatchObject({
-      classification: "pending_callback",
-      callbackExpectedUntil: "2026-12-29T09:20:00.000Z",
-    });
-    // The minutes are an estimate, so the owner reads what the venue said and no promise of ours.
-    expect(soon.callbackWindowText).toBeUndefined();
-    expect(soon.notes).toContain("La richiamo tra venti minuti.");
-    expect(`${soon.openQuestion} ${soon.followupEntry}`).not.toMatch(/\d|within/u);
-    expect(awaited(90).callbackExpectedUntil).toBe("2026-12-29T10:30:00.000Z");
-    // Without a time from the venue the usual wait applies.
-    expect(awaited().callbackExpectedUntil).toBe("2026-12-29T13:00:00.000Z");
-  });
-
-  test("the review looks for what no pattern finds in Italian", () => {
-    const mandate = {
-      action: "status",
-      requested: ["date", "price", "partNumber", "confirmationReference"],
-    } as const;
-    expect(statedFields({ ...mandate, requested: [...mandate.requested] }, "it-IT")).toEqual([
-      "date",
-      "price",
-      "partNumber",
-      "confirmationReference",
-    ]);
-    // In the other languages it looks only for the day and the time.
-    expect(
-      statedFields({ ...mandate, requested: [...mandate.requested, "etaOrTime"] }, "es-ES"),
-    ).toEqual(["date", "etaOrTime"]);
   });
 });
 

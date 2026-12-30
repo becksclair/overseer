@@ -430,40 +430,6 @@ describe("extractSpeakerAttributedOutcome", () => {
     expect(result.learnedMemory).toBeUndefined();
   });
 
-  test("Rule 3: classifies pending_callback with parsed callback window and expected deadline", () => {
-    const esEvents = [
-      turn(
-        "AssistantTurnFinal",
-        "Llamo por la bicicleta de Rebecca para saber precio y hora de recogida.",
-      ),
-      turn(
-        "UserTurnFinal",
-        "Ahora mismo está en el banco; te llamamos en un par de horas cuando lo revisemos.",
-      ),
-    ];
-    const esOutcome = extractSpeakerAttributedOutcome(esEvents, true, {
-      ...baseContext,
-      review: { verdict: "callback", evidence: 1 },
-    });
-    expect(esOutcome.classification).toBe("pending_callback");
-    expect(esOutcome.errandState).toBe("awaiting_venue_callback");
-    expect(esOutcome.callbackWindowText?.toLowerCase()).toContain("un par de horas");
-    expect(esOutcome.callbackExpectedUntil).toBe("2026-12-19T12:00:00.000Z");
-    expect(esOutcome.followupSection).toBe("Waiting");
-    expect(esOutcome.openQuestion).toContain("Taller Norte");
-    expect(esOutcome.learnedMemory).toBeUndefined();
-
-    const enEvents = [
-      turn("UserTurnFinal", "We'll check the part and call you back in 30 minutes."),
-    ];
-    const enOutcome = extractSpeakerAttributedOutcome(enEvents, true, {
-      ...baseContext,
-      review: { verdict: "callback", evidence: 0 },
-    });
-    expect(enOutcome.classification).toBe("pending_callback");
-    expect(enOutcome.callbackExpectedUntil).toBe("2026-12-19T10:30:00.000Z");
-  });
-
   test("Rule 3: classifies partial confirmation cleanly", () => {
     const events = [
       turn(
@@ -997,7 +963,8 @@ describe("the day that was asked for", () => {
     const booked = moved("en", said, { date: 0, etaOrTime: 1 }, { mandate, reading });
     expect(booked).toMatchObject({ classification: "confirmed", etaOrTime: "17:00" });
     expect(booked.date).toContain("7 January");
-    expect(booked.notes).not.toContain(said[0]!);
+    expect(booked.acceptedTermsSummary).not.toContain(said[0]!);
+    expect(booked.notes).toContain(said.join(" "));
   });
 
   test("stays open while an appointment is unclear", () => {
@@ -1636,30 +1603,6 @@ test.each([16, 22, 18])(
     ).not.toBe("confirmed");
   },
 );
-test.each(["en", "es-ES", "it-IT"] as const)(
-  "a correction that can only be quoted supersedes the earlier price in %s",
-  (language) => {
-    const earlier = { price: "45 euros", minimum: "minimum four at 45 euros" };
-    const lines = ["The rate is forty-five francs.", "Correction, it is fifty Swiss francs."];
-    const call = { ...baseContext, language, mandate: priceMandate, previousTerms: earlier };
-    const evidence = reviewEvidence(
-      lines.map((text) => ({ speaker: "venue", text })),
-      call.mandate,
-      call,
-    );
-    expect(evidence.prices).toEqual([]);
-    expect(evidence.statedFields).toContain("price");
-    const result = extractSpeakerAttributedOutcome(
-      lines.map((line) => turn("UserTurnFinal", line)),
-      true,
-      { ...call, review: { verdict: "answered", evidence: 1, stated: { price: 1 } } },
-    );
-    expect(result.notes).toContain(lines.join(" "));
-    expect(mergeAcceptedTerms(earlier, result, language)).not.toHaveProperty("price");
-    expect(mergeAcceptedTerms(earlier, result, language)).not.toHaveProperty("minimum");
-  },
-);
-
 test("a callback resolves only the missing terms of the same offer", () => {
   const context: PhoneOutcomeExtractionContext = {
     ...spanishOwner,
@@ -2553,3 +2496,215 @@ describe("codes given on the call", () => {
     expect(report(lines, { code: "4821", sure: true }).confirmationReference).toBe("K72");
   });
 });
+
+describe("answers that only the venue's own words can give", () => {
+  const prior = { confirmationReference: "TK-402", etaOrTime: "ready at 17:00", date: "Thursday" };
+  test.each([
+    ["en", "The repair comes to forty-five pounds."],
+    ["es-ES", "Son ciento veinte euros."],
+    ["it-IT", "Sono quarantacinque euro."],
+    ["it-IT", "Mi correggo, sono 35 euro."],
+    ["en", "The rate is forty-five francs. Correction, it is fifty Swiss francs."],
+  ] as const)(
+    "a quoted price completes the %s callback without losing unrelated details (%#)",
+    (language, line) => {
+      const earlier = { ...prior, price: "45 euros", minimum: "minimum four at 45 euros" };
+      const context: PhoneOutcomeExtractionContext = {
+        ...baseContext,
+        language,
+        isCallback: true,
+        previousTerms: earlier,
+        mandate: {
+          action: "information",
+          requested: ["price", "etaOrTime", "confirmationReference"],
+        },
+        review: { verdict: "answered", evidence: 0, stated: { price: 0 } },
+      };
+      const evidence = reviewEvidence([{ speaker: "venue", text: line }], context.mandate, context);
+      expect(evidence.statedFields).toEqual(["price", "etaOrTime", "confirmationReference"]);
+      const result = extractSpeakerAttributedOutcome([turn("UserTurnFinal", line)], true, context);
+      expect(result.notes).toContain(line);
+      expect(result.classification).toBe("confirmed");
+      const merged = mergeAcceptedTerms(earlier, result, language);
+      expect(merged).toMatchObject(prior);
+      expect(merged.price).toBeUndefined();
+      expect(merged.minimum).toBeUndefined();
+      expect(
+        mergeAcceptedTerms(earlier, { ...result, classification: "unanswered" }, language),
+      ).toMatchObject(earlier);
+    },
+  );
+
+  test("a quoted reference replaces only the previous reference", () => {
+    const earlier = { ...prior, price: "45 euros", minimum: "minimum four" };
+    const line = "Your claim reference is blue umbrella.";
+    const context: PhoneOutcomeExtractionContext = {
+      ...baseContext,
+      language: "en",
+      isCallback: true,
+      previousTerms: earlier,
+      mandate: { action: "information", requested: ["price", "confirmationReference"] },
+    };
+    const questions = reviewEvidence([{ speaker: "venue", text: line }], context.mandate, context);
+    expect(questions.statedFields).toContain("confirmationReference");
+    const result = extractSpeakerAttributedOutcome([turn("UserTurnFinal", line)], true, {
+      ...context,
+      review: { verdict: "answered", evidence: 0, stated: { confirmationReference: 0 } },
+    });
+    expect(result.classification).toBe("confirmed");
+    expect(result.notes).toContain(line);
+    const merged = mergeAcceptedTerms(earlier, result);
+    expect(merged.confirmationReference).toBeUndefined();
+    expect(merged).toMatchObject({
+      price: earlier.price,
+      minimum: earlier.minimum,
+      date: prior.date,
+    });
+  });
+
+  test("a quoted price and a quoted collection window can both be answers", () => {
+    const lines = ["The repair comes to forty-five pounds.", "Collect it after the school run."];
+    const result = extractSpeakerAttributedOutcome(
+      lines.map((line) => turn("UserTurnFinal", line)),
+      true,
+      {
+        ...baseContext,
+        scrubbedTurns: lines.map((text) => ({ text })),
+        review: { verdict: "answered", evidence: 0, stated: { price: 0, etaOrTime: 1 } },
+      },
+    );
+    expect(result.etaOrTime).toContain(lines[1]!);
+    expect(result.notes).toContain(lines.join(" "));
+  });
+
+  test.each(["en", "it-IT"] as const)(
+    "a settled %s booking retains the table return time",
+    (language) => {
+      const lines =
+        language === "en"
+          ? ["Yes, but we need the table back at 22:30.", "Confirmed for tomorrow at 21:00."]
+          : ["Dobbiamo riavere il tavolo alle 22:30.", "Confermato per domani alle 21."];
+      const result = extractSpeakerAttributedOutcome(
+        lines.map((line) => turn("UserTurnFinal", line)),
+        true,
+        {
+          ...baseContext,
+          language,
+          mandate: { action: "transaction", requested: ["date", "etaOrTime"] },
+          reading: {
+            appointment: "settled",
+            event: {
+              title: "Dinner",
+              start: "2026-12-31T21:00:00+01:00",
+              end: "2026-12-31T22:30:00+01:00",
+            },
+          },
+          review: {
+            verdict: "agreed",
+            evidence: 1,
+            commitment: "made",
+            stated: { date: 1, etaOrTime: 1 },
+            supportingTurns: [0, 1],
+          },
+        },
+      );
+      expect(result.classification).toBe("confirmed");
+      expect(result.notes).toContain(lines.join(" "));
+    },
+  );
+
+  test.each([
+    "You could come from half past seven.",
+    "You could come any time between half past ten in the morning and a quarter to one, or if that does not suit you then from five until we close at eight in the evening, but not on Friday because we are shut all day.",
+  ])("a group price leaves room for the whole time answer (%#)", (time) => {
+    const lines = ["It is 20 euros per person.", time];
+    const result = extractSpeakerAttributedOutcome(
+      lines.map((line) => turn("UserTurnFinal", line)),
+      true,
+      {
+        ...baseContext,
+        mandate: { action: "information", requested: ["price", "etaOrTime"], partySize: 4 },
+        scrubbedTurns: lines.map((text) => ({ text })),
+        review: {
+          verdict: "answered",
+          evidence: 0,
+          price: { turn: 0, value: "20 euros per person" },
+          priceBasis: "each",
+          stated: { etaOrTime: 1 },
+        },
+      },
+    );
+    expect(result.notes).toContain(time);
+    expect(result.notes).toContain("€80");
+  });
+
+  test("a condition cannot put an earlier price back into accepted terms", () => {
+    const minimum = "Il minimo è quattro persone a quaranta euro.";
+    const correction = "No scusi, cinquanta euro a testa.";
+    const result = extractSpeakerAttributedOutcome(
+      [turn("UserTurnFinal", minimum), turn("UserTurnFinal", correction)],
+      true,
+      {
+        ...baseContext,
+        language: "it-IT",
+        mandate: { action: "information", requested: ["minimum"] },
+        review: {
+          verdict: "answered",
+          evidence: 0,
+          conditions: { minimum: { turn: 0, value: minimum } },
+        },
+      },
+    );
+    expect(result.notes).toContain(minimum + " " + correction);
+    expect(JSON.stringify(result.acceptedTerms)).not.toContain("quaranta");
+  });
+});
+
+test.each([
+  [
+    "en",
+    "We'll check the part and call you back in 30 minutes.",
+    undefined,
+    "10:30",
+    "in 30 minutes",
+  ],
+  [
+    "es-ES",
+    "Ahora mismo está en el banco; te llamamos en un par de horas cuando lo revisemos.",
+    undefined,
+    "12:00",
+    "en un par de horas",
+  ],
+  ["it-IT", "Il codice è 4702. La richiamo tra venti minuti.", 20, "10:20", "tra venti minuti"],
+  ["it-IT", "Verifico e poi la richiamo.", undefined, "14:00", undefined],
+  ["it-IT", "La richiamo tra un'ora e mezza.", 90, "11:30", "La richiamo tra un'ora e mezza."],
+  ["en", "I will call back in 20 minutes.", 30, "10:20", "in 20 minutes"],
+  ["es-ES", "Llamaré en 20 minutos.", 30, "10:20", "en 20 minutos"],
+  ["it-IT", "La richiamo tra 20 minuti.", 30, "10:20", "tra 20 minuti"],
+  ["en", "I will call you tomorrow.", 2880, "10:00", "tomorrow"],
+  ["es-ES", "Llamaré mañana.", 2880, "10:00", "mañana"],
+  ["it-IT", "Chiamo domani.", 2880, "10:00", "domani"],
+  ["en", "I'll call this afternoon.", 1440, "14:00", "this afternoon"],
+] as const)(
+  "the reviewed %s callback keeps the earlier check and the promise (%#)",
+  (language, line, callbackWithin, time, window) => {
+    const result = extractSpeakerAttributedOutcome([turn("UserTurnFinal", line)], true, {
+      ...baseContext,
+      language,
+      scrubbedTurns: [{ text: line }],
+      review: { verdict: "callback", evidence: 0, callbackWithin },
+    });
+    const day = callbackWithin === 2880 ? "20" : "19";
+    expect(result.callbackExpectedUntil).toBe(`2026-12-${day}T${time}:00.000Z`);
+    expect(result.callbackWindowText).toEqual(window);
+    expect(result).toMatchObject({
+      classification: "pending_callback",
+      errandState: "awaiting_venue_callback",
+      followupSection: "Waiting",
+    });
+    expect(result.openQuestion).toContain("Taller Norte");
+    expect(result.learnedMemory).toBeUndefined();
+    expect(result.notes).toContain(line);
+    expect(result.followupEntry).not.toContain("4702");
+  },
+);

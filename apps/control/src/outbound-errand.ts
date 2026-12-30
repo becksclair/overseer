@@ -53,7 +53,10 @@ import {
   type VoiceTrouble,
 } from "@overseer/protocol";
 import { z } from "zod";
-import { CONTEXT_POINTER_SHOWN_SUMMARY_CHARS } from "./context-pointers.ts";
+import {
+  CONTEXT_POINTER_MAX_SUMMARY_CHARS,
+  CONTEXT_POINTER_SHOWN_SUMMARY_CHARS,
+} from "./context-pointers.ts";
 import { note } from "./diagnostic-note.ts";
 import {
   isSandboxedPhoneContext,
@@ -2231,7 +2234,26 @@ function reportWithin(
   if (report.length <= maxChars) return report;
   const { wholeWithGoal, wholeInInbox } = errandTexts(locale).report;
   const place = isGoalCall(outcome.errandId) ? wholeWithGoal : wholeInInbox;
-  return `${outcomeLabel(outcome, locale)}. ${place}`;
+  const result = outcomeLabel(outcome, locale);
+  if (maxChars === CONTEXT_POINTER_SHOWN_SUMMARY_CHARS) {
+    const terms = agreedTerms(outcome);
+    if (
+      terms &&
+      report.length <= CONTEXT_POINTER_MAX_SUMMARY_CHARS &&
+      report.slice(0, maxChars).includes(terms)
+    )
+      return report;
+    const details = [terms, outcome.openQuestion, outcome.isWritten && outcome.notes].filter(
+      Boolean,
+    );
+    let shown = result;
+    for (const detail of details) {
+      const next = `${shown} · ${detail}`;
+      if (`${next}. ${place}`.length <= maxChars) shown = next;
+    }
+    return `${shown}. ${place}`;
+  }
+  return `${result}. ${place}`;
 }
 
 /** Who ended the call, where that can matter to the owner. */
@@ -2279,6 +2301,7 @@ function formatOwnerSummaryMessage(
   const terms: Partial<OutboundCallOutcome> =
     outcome.classification === "declined" || (options?.isCallback && summary) ? {} : outcome;
   const lines = [
+    options?.isCallback && labelled(text.details, summary),
     labelled(text.goal, outcome.goal),
     outcome.acceptedOffer && text.saidYes(outcome.acceptedOffer),
     labelled(text.number, outcome.phoneNumber),
@@ -2287,7 +2310,6 @@ function formatOwnerSummaryMessage(
     labelled(text.date, terms.date),
     labelled(text.time, terms.etaOrTime),
     labelled(text.price, terms.price),
-    options?.isCallback && labelled(text.details, summary),
     labelled(text.callbackWindow, outcome.callbackWindowText),
     calendarNews(outcome, locale),
     labelled(text.open, ringsAgainNews(outcome, locale)),
@@ -2527,7 +2549,12 @@ function callbackAnswers(
   });
   return {
     extraction,
-    mergedTerms: mergeAcceptedTerms(matchedErrand.acceptedTerms, extraction, language, ownerLocale),
+    mergedTerms: mergeAcceptedTerms(
+      matchedErrand.acceptedTerms,
+      extraction,
+      review?.venueLanguage ?? language,
+      ownerLocale,
+    ),
   };
 }
 
@@ -2962,8 +2989,6 @@ type JudgedAppointment = {
 } & (ReadAppointment | { refused: Awaited<ReturnType<OperatorToolBinding["invoke"]>> });
 
 type InboundCallbackSessionState = CalendarSaves & {
-  /** Present on a live call, absent when recovering calendar saves after restart. */
-  language?: CallLanguage;
   /** The owner went on with the venue themselves. */
   isTakenOver?: boolean;
   phoneSessionId: string;
@@ -4414,7 +4439,6 @@ export class OutboundErrandOrchestrator {
     ).map((e) => e.errandId);
 
     this.#inboundCallbacksBySessionId.set(input.phoneSessionId, {
-      language: input.locale,
       phoneSessionId: input.phoneSessionId,
       ...(normalizedCaller ? { callerNumberNormalized: normalizedCaller } : {}),
       matchMode: candidates.matchMode,
@@ -7642,7 +7666,6 @@ export class OutboundErrandOrchestrator {
             turns,
             ...reviewEvidence(turns, active.brief.mandate, {
               goal: active.brief.goal,
-              language: active.brief.targetLanguage,
               orderOrDetails: active.brief.orderOrDetails,
               previousTerms: this.#store.getErrand(active.errandId)?.acceptedTerms,
             }),
@@ -7832,7 +7855,7 @@ export class OutboundErrandOrchestrator {
       const mergedTerms = mergeAcceptedTerms(
         existingErrand.acceptedTerms,
         extraction,
-        active.brief.targetLanguage,
+        review?.venueLanguage ?? active.brief.targetLanguage,
         locale,
       );
       const earlierCommitment = standingAfterCall(
@@ -8855,7 +8878,7 @@ export class OutboundErrandOrchestrator {
         (!isReconcilingReplay && matchedErrand.state !== "awaiting_venue_callback")
       )
         return undefined;
-      const language = inboundState?.language ?? matchedErrand.brief?.targetLanguage;
+      const language = matchedErrand.brief?.targetLanguage;
       const { state } = matchedErrand;
       /** The owner or the daemon ended it while the call was being read. */
       const hasEnded = () =>
@@ -8911,7 +8934,6 @@ export class OutboundErrandOrchestrator {
             turns,
             ...reviewEvidence(turns, matchedErrand.brief?.mandate, {
               goal: matchedErrand.goal,
-              language,
               orderOrDetails: matchedErrand.brief?.orderOrDetails,
               previousTerms: matchedErrand.acceptedTerms,
             }),
@@ -8955,6 +8977,8 @@ export class OutboundErrandOrchestrator {
       const locale = savedOutcome?.locale ?? this.#chatLocale(called, { inOwnChat });
       const { lockScreen, title } = errandTexts(locale);
       const { extraction, mergedTerms } = locale === ownLocale ? inOwn : readIn(locale);
+      const reportedTerms =
+        !review || review.verdict === "unverified" ? extraction.acceptedTerms : mergedTerms;
       const rawOutcome = buildOutcomeFromExtraction(
         {
           errandId: matchedErrand.errandId,
@@ -8964,11 +8988,11 @@ export class OutboundErrandOrchestrator {
         },
         {
           ...extraction,
-          confirmationReference: mergedTerms.confirmationReference,
-          price: mergedTerms.price,
-          etaOrTime: mergedTerms.etaOrTime,
-          date: mergedTerms.date,
-          acceptedTermsSummary: mergedTerms.summary,
+          confirmationReference: reportedTerms.confirmationReference,
+          price: reportedTerms.price,
+          etaOrTime: reportedTerms.etaOrTime,
+          date: reportedTerms.date,
+          acceptedTermsSummary: reportedTerms.summary,
         },
       );
 
@@ -9238,7 +9262,10 @@ export class OutboundErrandOrchestrator {
       // The daemon is closing. The next one goes on from here.
       if (!outcome) return undefined;
       const reopened = this.#store.getErrand(updatedErrand.errandId) ?? updatedErrand;
-      const isSettled = isResolved && !isLeftOpen(outcome);
+      const isSettled =
+        isResolved &&
+        (outcome.classification === "confirmed" || outcome.classification === "declined") &&
+        !isLeftOpen(outcome);
       const legacyReplay = isReconcilingReplay && !savedOutcome;
       const effectSuffix = `callback:${matchedErrand.errandId}:${input.phoneSessionId}`;
       let allEffectsComplete = true;
@@ -9259,7 +9286,7 @@ export class OutboundErrandOrchestrator {
         );
         nowFollowupClosed = closed.executed;
         if (!closed.complete) allEffectsComplete = false;
-      } else if (outcome.followupSection && outcome.followupEntry) {
+      } else if (!isResolved && outcome.followupSection && outcome.followupEntry) {
         const updated = await this.#upsertNowFollowupIdempotent(
           updatedErrand,
           effectSuffix,
@@ -9287,7 +9314,7 @@ export class OutboundErrandOrchestrator {
             isSettling ? "resolved" : input.phoneSessionId,
           ),
           urgency: isSettled ? "normal" : "high",
-          hasEnded: priority === "high" && fitsInbox,
+          hasEnded: isSettled && priority === "high" && fitsInbox,
           sources: outcome.unsaid?.sources,
         },
       );
