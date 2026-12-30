@@ -1765,7 +1765,9 @@ public class SecureCredentialPlugin extends Plugin {
 
     @PluginMethod
     public void getReminders(PluginCall call) {
-        runHttp(call, reminderIo, device -> execute(device, "/v1/reminders", "GET", null));
+        String watch = call.getString("watch");
+        String path = watch == null ? "/v1/reminders" : "/v1/reminders?watch=" + encodePathComponent(watch);
+        runHttp(call, reminderIo, device -> execute(device, path, "GET", null));
     }
 
     @PluginMethod
@@ -2605,6 +2607,11 @@ public class SecureCredentialPlugin extends Plugin {
                         }
                         try {
                             JSONObject value = new JSONObject(text);
+                            JSONObject deferred = ControlResume.deferReminders(foreground, value);
+                            if (deferred != null) {
+                                socket.send(deferred.toString());
+                                return;
+                            }
                             String type = value.optString("type");
                             if (heartbeat != null && heartbeat.received(type, value.optString("requestId"))) return;
                             if ("phone.action".equals(type)) {

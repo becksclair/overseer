@@ -51,7 +51,7 @@ function ReminderStrip({ feed, onRendered }: { feed: ReminderFeed; onRendered: (
 
 /**
  * Show fired reminders in `host` and clear them on acknowledgement. The strip refreshes on mount,
- * every {@link REMINDER_POLL_MS} while the page is visible, and whenever the app calls `refresh`
+ * on change (or every {@link REMINDER_POLL_MS} without a watch), and when the app calls `refresh`
  * (for example after reconnecting to the daemon).
  */
 export function mountReminderStrip(host: HTMLElement, transport: ReminderTransport) {
@@ -68,13 +68,12 @@ export function mountReminderStrip(host: HTMLElement, transport: ReminderTranspo
       }
   };
   createRoot(host).render(<ReminderStrip feed={feed} onRendered={focusWanted} />);
-  const refresh = () => {
-    if (document.visibilityState === "visible") void feed.refresh();
-  };
-  window.setInterval(refresh, REMINDER_POLL_MS);
-  document.addEventListener("visibilitychange", refresh);
+  const watch = feed.reconcile(() => document.visibilityState === "visible", REMINDER_POLL_MS);
+  document.addEventListener("visibilitychange", watch.refresh);
   void feed.refresh();
   return {
+    watch: watch.watch,
+    changed: watch.changed,
     refresh: () => void feed.refresh(),
     /**
      * Brings a due reminder into view, if it is not done yet. A notification that was scheduled
