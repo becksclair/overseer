@@ -114,6 +114,7 @@ import {
   extractTranscriptTurns,
   confirmedInterval,
   mergeAcceptedTerms,
+  openAnswers,
   statedFields,
   type PhoneOutcomeExtraction,
 } from "./phone-outcome-extractor.ts";
@@ -262,7 +263,6 @@ const matchPendingCallbackArgsSchema = z
     reference: boundedText(120).optional(),
     topic: boundedText(240).optional(),
     confirmedAppointmentStatement: boundedText(1000).optional(),
-    updateStatement: boundedText(2000).optional(),
   })
   .superRefine((val, ctx) => {
     if (!val.venueName && !val.reference && !val.topic) {
@@ -1912,7 +1912,7 @@ function callbackAnswers(
   nowIso: string,
   ownerLocale: VoiceLocale | undefined,
   review?: import("@overseer/provider-openai").ErrandReview,
-  language = matchedErrand.brief?.targetLanguage,
+  language?: CallLanguage,
   reading?: BookingReading,
   zone?: string,
 ) {
@@ -1961,16 +1961,13 @@ function callerTurns(events: readonly EventEnvelope[]): string[] {
     .filter(Boolean);
 }
 
-/**
- * Whether patterns can read what the venue answers on this call back. Whoever rings from or for an
- * Italian number speaks Italian to Renata, which none of them can. She takes a message instead, and
- * the answer is read after the call.
- */
-const canReadByPattern = (errand: PhoneErrandRecord, callerNumber?: string | null) =>
-  errand.brief?.targetLanguage !== "it-IT" &&
-  [callerNumber, errand.normalizedPhone].every(
-    (number) => inferLanguageFromPhoneNumber(number) !== "it-IT",
-  );
+/** What the venue speaks as it rings back. Whoever does so from or for an Italian number gets Renata. */
+const callBackLanguage = (errand: PhoneErrandRecord, callerNumber?: string | null) =>
+  [callerNumber, errand.normalizedPhone].some(
+    (number) => inferLanguageFromPhoneNumber(number) === "it-IT",
+  )
+    ? "it-IT"
+    : errand.brief?.targetLanguage;
 
 const pad = (n: number) => String(n).padStart(2, "0");
 const localDate = (d: Date) => [d.getFullYear(), pad(d.getMonth() + 1), pad(d.getDate())].join("-");
@@ -1994,7 +1991,7 @@ function callerConfirmedSlot(lastTurn: string, args: unknown, now: Date): boolea
   const [, day, from, to] = confirmed;
   // Interpret the caller's civil time in the host's local zone, not a model-supplied offset.
   const date = new Date(now);
-  if (/^(mañana|tomorrow)$/iu.test(day!)) date.setDate(date.getDate() + 1);
+  if (/^(mañana|tomorrow|domani)$/iu.test(day!)) date.setDate(date.getDate() + 1);
   const wanted = /^\d/u.test(day!) ? day : localDate(date);
   const matches = (timestamp: string, time: string) => {
     const d = new Date(timestamp);
@@ -2828,7 +2825,6 @@ export class OutboundErrandOrchestrator {
               !found ||
               found === "several" ||
               found.errandId !== inbound.matchedErrandId ||
-              !canReadByPattern(found, inbound.callerNumberNormalized) ||
               callbackMandate(found.brief)?.action !== "transaction" ||
               !inbound.confirmedAppointmentStatement ||
               inbound.confirmedAppointmentStatement !== lastTurn ||
@@ -3177,7 +3173,7 @@ export class OutboundErrandOrchestrator {
           name: matchPendingCallbackToolName,
           description:
             "Corroborate whether an inbound caller who identified themselves is returning a call for an open pending errand. " +
-            "Pass ONLY caller details (venueName, reference, or topic). If the caller explicitly confirms an appointment with exact date, start and end, call again with the entire last caller turn verbatim in confirmedAppointmentStatement. Exclude offers, questions, business hours and uncertain or cancelled appointments. For an update include the entire latest caller statement verbatim as updateStatement to check remaining questions. Never volunteer private information before matching.",
+            "Pass ONLY caller details (venueName, reference, or topic). If the caller explicitly confirms an appointment with exact date, start and end, call again with the entire last caller turn verbatim in confirmedAppointmentStatement. Exclude offers, questions, business hours and uncertain or cancelled appointments. Never volunteer private information before matching.",
           inputSchema: matchPendingCallbackArgsSchema,
           validateRawArguments: true as const,
         },
@@ -3222,34 +3218,14 @@ export class OutboundErrandOrchestrator {
 
         state.confirmedAppointmentStatement = parsed.data.confirmedAppointmentStatement;
 
-        const nowIso = this.#now().toISOString();
-        let cue = "Ask the caller for their update without volunteering any private details.";
-        if (!canReadByPattern(matched, state.callerNumberNormalized))
-          cue =
-            "Find out the caller's full answer without volunteering any private details. Agree to nothing. The owner gets a report of the call after it ends.";
-        else {
-          // A provisional cue may narrow a follow-up question, never settle the errand.
-          const turns = extractTranscriptTurns(events, nowIso);
-          const evidence = turns.findLastIndex((t) => t.speaker === "venue");
-          const update = parsed.data.updateStatement;
-          const provisional =
-            update && turns[evidence]?.text === update
-              ? { verdict: "answered" as const, evidence }
-              : undefined;
-          const { extraction } = callbackAnswers(
-            matched,
-            events,
-            input.sessionId,
-            nowIso,
-            this.#ownerLocale(matched),
-            provisional,
-          );
-          const missing = extraction.missingAnswers;
-          if (missing.length)
-            cue = `Ask only for the ${missing.join(" and ")}. Confirm the answer without disclosing any private details.`;
-          else if (extraction.classification === "confirmed")
-            cue = "Confirm the caller's update and end the call without making any new commitment.";
-        }
+        // She has heard what they said, so she can tell what of this is still missing.
+        const asked = openAnswers(
+          callbackMandate(matched.brief)?.requested ?? [],
+          matched.acceptedTerms,
+        );
+        const cue = asked.length
+          ? `The owner wants to know the ${asked.join(" and the ")}. Ask only for what the caller has not said yet, and confirm their answer without disclosing any private details.`
+          : "Ask the caller for their update without volunteering any private details.";
 
         // STRICT SERVER-SIDE PRIVACY BOUNDARY:
         // NEVER return budgets (`maxBudgetEur`, `maxFeeEur`), `approvedSubstitutions`, full `goal`,
@@ -6416,9 +6392,7 @@ export class OutboundErrandOrchestrator {
         (!isReconcilingReplay && matchedErrand.state !== "awaiting_venue_callback")
       )
         return undefined;
-      const language = canReadByPattern(matchedErrand, effectiveCaller)
-        ? matchedErrand.brief?.targetLanguage
-        : "it-IT";
+      const language = callBackLanguage(matchedErrand, effectiveCaller);
       const isItalian = language === "it-IT";
       const locale = this.#ownerLocale(matchedErrand);
       const { lockScreen, title } = errandTexts(locale);
@@ -6453,7 +6427,7 @@ export class OutboundErrandOrchestrator {
             noticeRequested: matchedErrand.brief?.mandate?.requested?.includes("notice"),
             statedFields: statedFields(matchedErrand.brief?.mandate, language),
             onlyQuoted: isItalian,
-            onlyTookMessage: isItalian,
+            venueRangBack: isItalian,
             previousTerms: matchedErrand.acceptedTerms?.summary,
             turns,
             prices: quoteCandidates(turns, matchedErrand.brief?.mandate, language),

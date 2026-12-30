@@ -2397,7 +2397,7 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
       const calendar = orch.wrapPhoneCalendarBinding(call.phoneSessionId, {
         tools: [],
         invoke: async () => {
-          throw new Error("What an Italian venue proposes stays out of the calendar.");
+          throw new Error("What nobody could match stays out of the calendar.");
         },
       });
       const slot = { title: "Cena", start: "2027-01-02T19:00:00Z", end: "2027-01-02T21:00:00Z" };
@@ -2543,7 +2543,7 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
         stillOpen: "Is there a table?",
         isItsNumber: callerNumber === italianPhone,
       });
-      expect(judged).toMatchObject([{ onlyQuoted: true, onlyTookMessage: true }]);
+      expect(judged).toMatchObject([{ onlyQuoted: true, venueRangBack: true }]);
       expect(summed).toMatchObject([
         [{ isCallBack: true, caller: "Marta" }, "es-ES", "civetta-back"],
       ]);
