@@ -106,7 +106,6 @@ async function setup({
       return {
         /** Has her do these on the call, and waits for her answer. */
         async ask(instruction: string, steps: Parameters<typeof work.follow>[0]) {
-          const before = outcomes(work.ledger, "line").length;
           work.follow(steps);
           await runtime.handleOpenAiFunctionCall({
             voiceSessionId: "line",
@@ -115,7 +114,15 @@ async function setup({
             name: "delegate_to_operator",
             instruction,
           });
-          await until(() => outcomes(work.ledger, "line").length > before);
+          // The look at the calendar after an earlier call can end meanwhile, in the same session.
+          await until(() => {
+            const own = work.ledger.delegationForProviderCall(
+              "line",
+              providerSessionId,
+              instruction,
+            );
+            return outcomes(work.ledger, "line").some(({ taskId }) => taskId === own?.taskId);
+          });
         },
         says(role: "user" | "assistant", text: string, startMs: number) {
           runtime.recordVoiceTurn({
@@ -1644,7 +1651,11 @@ test("what an earlier caller said matches no later caller to an open errand", as
     expect(/matched\\+":(true|false)/u.exec(heard)?.[1]).toBe(String(isMatched));
   };
   await matches(back, true);
+  // While the look after their call goes on, the next caller's request would only be passed on.
+  const before = outcomes(work.ledger, "line").length;
+  work.follow([{ says: "There is nothing to change." }]);
   await back.hangUp();
+  await until(() => outcomes(work.ledger, "line").length > before);
   const other = await rings("inbound", "+34600555666");
   other.says("user", "Is anybody there?", 2_000);
   await matches(other, false);
