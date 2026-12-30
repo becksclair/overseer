@@ -10302,7 +10302,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         ended.resolve(ownOutcome(result, call.signal));
         if (!isPortable(name))
           void ended.promise.then((outcome) => {
-            if (outcome === "done") pluginApprovals.doneWithoutCard(sessionId, name, args);
+            if (outcome === "done")
+              pluginApprovals.doneWithoutCard(sessionId, name, args, bindOptions?.ownRequest?.());
           });
         const told = result.catch((error: unknown) => {
           throw isPortable(name) ? error : brokenOff(name, error);

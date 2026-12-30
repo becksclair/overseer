@@ -676,3 +676,24 @@ test("a card used in the run that asked is no longer described as open", async (
       .some((r) => r.text.includes("The card of this request is still open")),
   ).toBe(false);
 });
+
+test("the answer carries out the open card in the same request without another turn", async () => {
+  const its = await withQuestion("Which one is to go?");
+  const before = its.work.requests.length;
+  its.work.follow([its.deletes(its.ferry), { says: RESULT }, { says: "Unexpected extra turn." }]);
+  its.answer("Delete the reminder for the ferry to the island.");
+  await until(its.ends);
+  expect(its.left()).toEqual(["Ferry ticket"]);
+  expect(its.stands(its.up)).toMatchObject({ state: "closed", closed: "sent" });
+  expect(
+    its.work.ledger
+      .replay("mac", 0)
+      .events.some(
+        (e) =>
+          e.type === "TaskProgress" &&
+          e.payload.message === "The rest follows once you have answered the card.",
+      ),
+  ).toBe(false);
+  expect(its.answers().at(-1)).toBe(RESULT);
+  expect(textsSince(its, before)).not.toContain("Closed, with nothing done");
+});
