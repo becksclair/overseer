@@ -2478,6 +2478,10 @@ class BrainOperator implements OperatorContract {
           uploads && this.#nonce
             ? `${UPLOADS_NOTE}\n${fence(this.#nonce, "attachment", uploads.files)}`
             : undefined;
+        const hostData =
+          action.hostData && this.#nonce
+            ? `${action.hostData.note}\n${fence(this.#nonce, action.hostData.source, action.hostData.data)}`
+            : undefined;
         const hostBackground =
           late || listed ? joined(action.background, late?.text, listed) : action.background;
         const deviceContext =
@@ -2496,7 +2500,7 @@ class BrainOperator implements OperatorContract {
           promptText,
           deviceContext,
           effectiveTrustTier === "external_phone" ? undefined : hostBackground,
-          joined(action.hostNote, pointerCue),
+          joined(action.hostNote, hostData, pointerCue),
           cutOff,
         );
         if (late)
@@ -2506,7 +2510,7 @@ class BrainOperator implements OperatorContract {
               promptText,
               deviceContext,
               joined(action.background, late.kept, listed),
-              action.hostNote,
+              joined(action.hostNote, hostData),
               cutOff,
             ),
           );
