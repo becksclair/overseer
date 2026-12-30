@@ -971,7 +971,8 @@ function authorizeWorker(
   return Object.assign(authorize, {
     followUpLimit: (call: Parameters<NonNullable<typeof authorize.followUpLimit>>[0]) =>
       (live()?.currentAuthorize ?? spawnedWith)?.followUpLimit?.(call),
-    showsNext: (by?: string) => (live()?.currentAuthorize ?? spawnedWith)?.showsNext?.(by),
+    showsNext: (call: Parameters<NonNullable<typeof authorize.showsNext>>[0]) =>
+      (live()?.currentAuthorize ?? spawnedWith)?.showsNext?.(call),
     askedByOwner: () => (live()?.currentAuthorize ?? spawnedWith)?.askedByOwner?.(),
   });
 }

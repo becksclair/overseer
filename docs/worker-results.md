@@ -428,9 +428,15 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
   that returns, so no result counts as told by them. With `see_first`, `change_request` also says
   whether the owner still wants to see what the worker sends before it goes out. What needs no card
   ends with the request, so after a no the operator waits for the worker with `wait_agent`. A no
-  spares the owner the next card only while they have approved no card of that worker. Once they
-  have, whatever came of it, the next message goes on a card. That is looked up right before a call
-  goes out without one, so it does not matter which came first.
+  spares the owner the next card unless that call can be one they approved, going out again: the same
+  tool of the same plugin, and a yes that was not settled when their message came in. Settled means
+  that the outcome is known and the worker's turn for that request is over, so an unknown outcome
+  never is. `owner_words` numbers the messages of the owner as they come in, and `settled_by` in
+  `approved_cards` has the first one that came once an approval was settled. A message counts from an
+  earlier one if it was sent again, or if those before it in the thread had not come to an end.
+  Without a note of the message, every approval counts. All of this is looked up right before a call
+  goes out without a card. What the owner began to say before they tapped, and what reaches the
+  daemon only once all is settled, counts as a new wish.
 - **After the answer to its request.** What comes in later is followed until the owner has heard it,
   like an answer: silently before Kate's next reply, and aloud once in a silence. It comes under its
   `about`, and between markers as text from outside. It is not followed if the owner called the

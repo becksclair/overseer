@@ -1,6 +1,7 @@
 /**
  * The owner writes that they need not see the message any more, and approves the old card of it at
- * about the same time. Whatever comes first, one yes sends one message.
+ * about the same time. Whatever comes first, one yes sends one message. Only what they write once
+ * all of that is over is a new wish, and goes out on their word alone.
  */
 import { describe, expect, test } from "bun:test";
 import { until } from "@overseer/test-support";
@@ -53,10 +54,13 @@ const ordersOf = (left: readonly Happens[], so: readonly Happens[] = []): (reado
         return ordersOf(others, [...so, next]);
       })
     : [so];
-/** The helper has not told anyone of the answer as they write, but for the last one. */
+/** The helper is at work on their yes until it reports, which it does in the last four only. */
 const ORDERS = [
   ...ordersOf(EVENTS),
   ["taps", "is called", "answers", "reports", "writes", "changes"] as const,
+  ["taps", "is called", "answers", "writes", "reports", "changes"] as const,
+  ["taps", "is called", "writes", "answers", "reports", "changes"] as const,
+  ["writes", "taps", "is called", "answers", "reports", "changes"] as const,
 ];
 
 /** What the helper sends after the change, and how the change reaches it. */
@@ -65,7 +69,7 @@ const tells: Change["says"] = (target) => () => [
   "send_input",
   { target, message: "About second", interrupt: true, owner_asked: { see_first: false } },
 ];
-/** A request that has ended is not listed as open any more, and then she tells the helper herself. */
+/** One that waits for a card since a restart is not listed, and then she tells the helper herself. */
 const passesOn: Change["says"] = (target) => (request) => {
   const [open] = openRequestsIn(request.replaceAll('\\"', '"'));
   if (!open) return tells(target)(request);
@@ -131,7 +135,8 @@ async function inThisOrder(
   const has = (one: Happens, by: Happens) => order.indexOf(one) < order.indexOf(by);
   const isApproved = has("taps", "changes");
   const count = (rows: string) => database.query(`SELECT 1 FROM ${rows}`).all().length;
-  const passes = says(agentId);
+  // The request is over with the report, so all she can do is tell the helper herself.
+  const passes = (order.includes("reports") ? tells : says)(agentId);
   const decides: Step = (request) => {
     if (!happened.has("changes")) {
       work.follow([decides]);
@@ -206,6 +211,11 @@ describe.each([
 ] as const)("with the old card sent %s %s", (_, _and, orders, text, says, how) => {
   test.each(named(orders))("%s", async (_name, order) => {
     const { isApproved, unseen, cards, sent } = await inThisOrder(order, { text, says }, how);
+    // The first message is known to be out and its helper is done. What they write then can only be
+    // about another one, as when they add "and tell her this too, just send it". To ask about that
+    // would be a card that nobody needs. If nobody knows whether the first is out, one is needed.
+    if (order.indexOf("reports") === 3 && !("isLost" in how))
+      return expect({ unseen, cards, sent }).toEqual({ unseen: 2, cards: 1, sent: 2 });
     // A card that was taken away before they tapped it approves nothing.
     expect(cards).toBe(isApproved ? 2 : 1);
     expect(unseen).toBeLessThanOrEqual(1);
