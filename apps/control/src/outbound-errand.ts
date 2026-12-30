@@ -9538,7 +9538,10 @@ export class OutboundErrandOrchestrator {
     const signal = AbortSignal.any([this.#closing.signal, look.stop.signal]);
     const now = callClock(this.#now(), this.#ownerZone());
     void Promise.try(this.#options.lookAgain!, { now, ...this.#laterCall(errand) }, signal)
-      .then((notes) => void (look.notes = notes))
+      .then(async (notes) => {
+        const matterCodes = this.#matterCodes(errand.errandId);
+        look.notes = notes && (await scrubStrict(notes, { ...this.#options, matterCodes }));
+      })
       .catch((error: unknown) => {
         if (!signal.aborted) this.#options.onError?.(error);
       })

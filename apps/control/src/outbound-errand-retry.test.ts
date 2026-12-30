@@ -1543,6 +1543,20 @@ describe.each([
     expect(renderedPrompt).not.toContain(known);
   });
 
+  test("bring nothing of a card when they are looked up again", async () => {
+    const { place, followUp, clock, errands, dialed } = line(
+      async () => "Card 4111 1111 1111 1111, verification code: 7391. The door code is on the bill",
+    );
+    clock.now = "2026-12-23T22:00:00.000Z";
+    await place();
+    clock.now = "2026-12-24T09:00:00.000Z";
+    await errands.processScheduledWork();
+    await until(() => dialed.length, "the call");
+    const { renderedPrompt } = followUp().brief;
+    expect(renderedPrompt).toContain("The door code is on the bill");
+    for (const secret of ["4111", "7391"]) expect(renderedPrompt).not.toContain(secret);
+  });
+
   test("are looked up again before it goes out in the morning", async () => {
     const asks: LaterCall[] = [];
     const { place, followUp, clock, errands, dialed } = line(async (ask) => {

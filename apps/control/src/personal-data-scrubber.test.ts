@@ -659,6 +659,9 @@ test("a card's own numbers stay out of a report, however they are labeled", () =
     ["Card PIN: 123456", "123456"],
     ["ATM pin code: 1111", "1111"],
     ["Card PIN: 4802, expires 12/27", "12/27"],
+    ["Card **PIN:** 4802, expires 12/27", "4802"],
+    ["Card **PIN:** 4802, expires 12/27", "12/27"],
+    ["**ATM** *PIN* 4802", "4802"],
   ] as const)
     // What was looked up can have a card that nobody spoke of on the call.
     for (const heard of [said, "We open on Thursday."])

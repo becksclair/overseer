@@ -214,8 +214,10 @@ const LABELED_PIN_SEPARATOR_RE =
   /\b(pin(?:[ \t]+code)?|c[oó]digo[ \t]+pin|clave[ \t]+pin)[*_`"']{0,3}[ \t]*[:=#-][ \t]*[*_`"']{0,3}[ \t]*\d{4,8}\b/gi;
 /** A PIN of one of these is no code that a place gives. */
 const PRIVATE_PIN = "card|atm|sim|bank|debit|credit|phone|account|login";
+/** Between two words of a label, either of which can be marked up. */
+const LABEL_GAP = "[*_`\"' \\t]{1,8}";
 const LABELED_PIN_CONTEXT_RE = new RegExp(
-  `((?:^|[\\r\\n([,;|])[ \\t]*(?:[-*][ \\t]+)?|\\b(?:${PRIVATE_PIN})[ \\t]+)[*_\`"']{0,3}(pin(?:[ \\t]+code)?|c[oó]digo[ \\t]+pin|clave[ \\t]+pin)[*_\`"']{0,3}[ \\t]*[:=#-]?[ \\t]*[*_\`"']{0,3}[ \\t]*\\d{4,8}\\b`,
+  `((?:^|[\\r\\n([,;|])[ \\t]*(?:[-*][ \\t]+)?|\\b(?:${PRIVATE_PIN})${LABEL_GAP})[*_\`"']{0,3}(pin(?:[ \\t]+code)?|c[oó]digo[ \\t]+pin|clave[ \\t]+pin)[*_\`"']{0,3}[ \\t]*[:=#-]?[ \\t]*[*_\`"']{0,3}[ \\t]*\\d{4,8}\\b`,
   "gi",
 );
 
@@ -521,7 +523,7 @@ const ONE_TIME_LABEL =
 
 const CARD_DETAILS = [
   LABELED_CARD_RE,
-  /\b(?:cvv|cvc)2?\b|\bcard[ \t]+(?:pin|verification|security)\b/i,
+  new RegExp(`\\b(?:cvv|cvc)2?\\b|\\bcard${LABEL_GAP}(?:pin|verification|security)\\b`, "i"),
 ];
 
 const blank = (match: string) => " ".repeat(match.length);
@@ -583,7 +585,7 @@ const ONE_CODE_NEAR_CARD = "\\d{5,8}";
 const loneOneTimeCode = (code: string) =>
   `(?<=\\b(?:${ONE_TIME_LABEL})[*_\`"' \\t:=#-]{0,12})(?:${code})(?=[${MARKUP}]{0,3}(?:[ \\t]*$|(?:[ \\t]*\\r?\\n|(?:[.;:!?]|[ \\t]+[—–-])[${MARKUP}]{0,3}(?:$|\\s))(?!\\s*\\S*\\d{3})|,?\\s+["'(]?\\p{L}+(?![\\p{L}\\p{N}-])))`;
 
-const PLACE_PIN = `(?<!\\b(?:${PRIVATE_PIN})[ \\t]{1,8})pin(?:[ \\t]+code)?`;
+const PLACE_PIN = `(?<!\\b(?:${PRIVATE_PIN})${LABEL_GAP})pin(?:[ \\t]+code)?`;
 const SAID_CODE = "\\d(?:[ -]?\\d){2,7}";
 /** What a place gives: "447", "4471, 5582", and after a label for a one-time code also "QF-3085". */
 const saidCodes = (code: string) =>
