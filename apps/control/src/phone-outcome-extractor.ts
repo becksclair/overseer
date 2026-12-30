@@ -90,8 +90,8 @@ export type PhoneOutcomeExtraction = Readonly<{
   isHourOpen?: boolean;
   /** The time that they gave stands in their words, and no earlier one holds any more. */
   isTimeQuoted?: boolean;
-  /** So does the day that they gave. An earlier time was for the earlier day, so it ends as well. */
-  isDayQuoted?: boolean;
+  /** They settled a day. An earlier one ends, and so does its time. */
+  isDaySettled?: boolean;
   etaOrTime?: string;
   date?: string;
   price?: string;
@@ -1358,8 +1358,13 @@ export function extractSpeakerAttributedOutcome(
       if (fact.field === "eta_or_time" && fact.turnIndex !== timeTurn?.turnIndex)
         fact.acceptedByVenue = false;
   const etaFact = latestAccepted("eta_or_time");
+  const dayTurn = turns[stated?.date ?? -1];
+  // Once the review has found the day, a date in another turn is something else too.
+  if (dayTurn && isReviewed)
+    for (const fact of facts)
+      if (fact.field === "date" && fact.turnIndex !== dayTurn.turnIndex)
+        fact.acceptedByVenue = false;
   const dateFact = latestAccepted("date");
-  const dayTurn = dateFact ? undefined : turns[stated?.date ?? -1];
   // What no pattern finds is kept in the venue's words, unless it was only offered. It is saved
   // beside the report, so it comes from what was scrubbed for it. What is too long to be saved
   // stands in the notes alone, and what was known earlier still gives way to it.
@@ -1367,7 +1372,8 @@ export function extractSpeakerAttributedOutcome(
     isReviewed &&
     !isItalian &&
     (verdict === "agreed" || (verdict === "answered" && !transactional));
-  const isDayQuoted = isQuotable && !!dayTurn;
+  const isDaySettled = isQuotable && !!dayTurn;
+  const isDayQuoted = isDaySettled && !dateFact;
   // A sentence with the day and the time is kept whole, as the time.
   const isOneSentence = isDayQuoted && dayTurn === timeTurn;
   const isTimeQuoted = isQuotable && isTimeReviewed && !!timeTurn && (!etaFact || isOneSentence);
@@ -1381,7 +1387,7 @@ export function extractSpeakerAttributedOutcome(
     dateFact?.value ??
     (isDayQuoted && !isOneSentence ? quoteOf(dayTurn, MAX_DATE_CHARS) : undefined);
   const previousTerms =
-    context.previousTerms && (isHourOpen || isDayQuoted)
+    context.previousTerms && (isHourOpen || isDaySettled)
       ? withoutTime(context.previousTerms)
       : context.previousTerms;
   const priceFact = latestAccepted("price");
@@ -1431,7 +1437,7 @@ export function extractSpeakerAttributedOutcome(
     .map((key) => answerLabel(key, appointment));
   if (isHourOpen)
     for (const answer of ["appointment date", "appointment time"] as const)
-      if (!(answer === "appointment date" && dateFact) && !missing.includes(answer))
+      if (!(answer === "appointment date" && date) && !missing.includes(answer))
         missing.push(answer);
   if (fields.includes("minimum") && !minimum) missing.push("minimum");
   if (fields.includes("notice") && !notice) missing.push("advance notice");
@@ -1617,7 +1623,7 @@ export function extractSpeakerAttributedOutcome(
     followupEntry = followup.review(context.venueName, reasonLabel, context.goal);
   } else if (
     classification === "confirmed" &&
-    Boolean(etaOrTime || dateFact || context.preferredTime)
+    Boolean(etaOrTime || date || context.preferredTime)
   ) {
     followupNeeded = true;
     followupSection = "Waiting";
@@ -1625,7 +1631,7 @@ export function extractSpeakerAttributedOutcome(
       context.venueName,
       context.goal,
       reference ? text.reference(reference) : undefined,
-      dateFact ? followup.date(dateFact.value) : undefined,
+      date ? followup.date(date) : undefined,
       etaOrTime ? followup.time(etaOrTime) : undefined,
       priceFact ? followup.price(priceFact.value) : undefined,
     ]
@@ -1732,7 +1738,7 @@ export function extractSpeakerAttributedOutcome(
 
   // The owner reads the time in the venue's words. A pattern may have taken another one from them.
   // So with a day that has no other source.
-  for (const said of [dayTurn, timeTurn])
+  for (const said of [dateFact ? undefined : dayTurn, timeTurn])
     if (said && !notesParts.some((part) => part.includes(said.text)))
       notesParts.push(`${text.venue}: ${text.quotes([said.text])}`);
 
@@ -1827,7 +1833,7 @@ export function extractSpeakerAttributedOutcome(
     ...(referenceTakenBack ? { referenceTakenBack } : {}),
     ...(isHourOpen ? { isHourOpen } : {}),
     ...(isTimeQuoted ? { isTimeQuoted } : {}),
-    ...(isDayQuoted ? { isDayQuoted } : {}),
+    ...(isDaySettled ? { isDaySettled } : {}),
     ...(etaOrTime ? { etaOrTime } : {}),
     ...(date ? { date } : {}),
     ...(priceFact ? { price: priceFact.value } : {}),
@@ -1872,7 +1878,7 @@ export function mergeAcceptedTerms(
   const existing: typeof earlier =
     language === "it-IT" && spoke
       ? { facts: earlier?.facts }
-      : earlier && (incoming.isHourOpen || incoming.isDayQuoted)
+      : earlier && (incoming.isHourOpen || incoming.isDaySettled)
         ? withoutTime(earlier)
         : earlier;
   const prevFacts = existing?.facts ?? [];

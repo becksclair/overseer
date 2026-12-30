@@ -913,6 +913,35 @@ describe("the day that was asked for", () => {
       expect(terms.summary).toBe(`“${said}”`);
     });
 
+    test.each([
+      ["It comes on January 7.", "january 7", undefined],
+      ["No longer January 6.", "“It comes on Thursday.”", "It comes on Thursday."],
+    ])("replaces them on a call that only asks: %s", (first, date, second) => {
+      const lines = [first, ...(second ? [second] : [])];
+      const outcome = moved("en", lines, undefined, {
+        mandate: { action: "information", requested: ["date", "etaOrTime"] },
+        reading: { appointment: "none" },
+        isCallback: true,
+        previousTerms: inOne,
+        review: {
+          verdict: "answered",
+          commitment: "none",
+          evidence: lines.length - 1,
+          stated: { date: lines.length - 1 },
+        },
+      });
+      expect(outcome.missingAnswers).toEqual(["appointment time"]);
+      const terms = mergeAcceptedTerms(inOne, outcome, "en");
+      expect(terms).toMatchObject({ date, summary: date });
+      expect(terms.etaOrTime).toBeUndefined();
+    });
+
+    test("stands in the follow-up, also if it is quoted", () => {
+      const lines = ["It comes on Thursday 7 January.", "Between ten and twelve.", "Confirmed."];
+      const { outcome } = later(inOne, lines, { date: 0, etaOrTime: 1 });
+      for (const line of lines.slice(0, 2)) expect(outcome.followupEntry).toContain(line);
+    });
+
     test("ends the earlier ones also if it is too long to be saved", () => {
       const { outcome, terms } = later(inOne, [long, "Confirmed."], { date: 0, etaOrTime: 0 });
       expect(outcome.classification).toBe("confirmed");
