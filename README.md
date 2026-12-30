@@ -1217,6 +1217,14 @@ be free of symlinks. Desktop imports allow 64 commands per package and a total o
 import is running before removing an empty `~/.overseer/plugins/.overseer-desktop-import`
 directory with `rmdir`.
 
+### Choose the phone that calls go out from
+
+Your assistant can place calls from the phone with your phone line, or from the Android phone that you carry. On that phone, open Overseer, go to **Phone line** in Settings and switch on **Your assistant may call from this phone**. Calls then go out from it, and its own phone app stays as it is. **Phone for outgoing calls** switches between the two phones, from either of them.
+
+The same page says whether the phone is ready. If something is missing, it names one thing at a time and offers a button for it, such as opening Shizuku, which stops whenever the phone restarts. A phone that gives no app the sound of its calls cannot be used.
+
+If you choose another phone while a call is going on, that call stays where it is. The new choice applies to the next one. A phone that you removed is no longer offered, and if no phone is left, the page says so.
+
 ### Keep the phone line reachable
 
 The Android phone chosen as the full line, with Overseer as its default phone app, stays connected while the app is closed. It shows a quiet **Phone line on** notification for this and comes back by itself after a restart, an app update or a lost network. Phones from some makers also need **Autostart** on and no battery restriction for Overseer. Any other phone, also one that only places calls, holds no such connection and is woken by a push when a call is due. A call waits up to 20 seconds for a phone that is away.

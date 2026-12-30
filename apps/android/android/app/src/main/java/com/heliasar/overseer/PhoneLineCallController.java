@@ -26,6 +26,7 @@ import android.provider.Settings;
 import android.telecom.DisconnectCause;
 import android.telecom.PhoneAccountHandle;
 import android.telecom.TelecomManager;
+import android.telephony.ServiceState;
 import android.telephony.TelephonyCallback;
 import android.telephony.TelephonyManager;
 import android.util.Log;
@@ -87,7 +88,9 @@ final class PhoneLineCallController {
         boolean activeCompanionCall,
         String activeCompanionCallId,
         boolean manualFallbackActive,
-        String manualFallbackReason
+        String manualFallbackReason,
+        /** Chosen during a call, and taken once that is over. */
+        String waitingDeviceRole
     ) {}
 
     interface TelemetryListener {
@@ -239,6 +242,7 @@ final class PhoneLineCallController {
     }
 
     static CompanionStatus resolveCompanionStatus(
+        String waitingDeviceRole,
         String configuredRole,
         boolean companionModeEnabled,
         boolean dialerRoleHeld,
@@ -272,7 +276,8 @@ final class PhoneLineCallController {
             activeCall,
             activeCallId,
             effectiveFallbackActive,
-            effectiveFallbackReason
+            effectiveFallbackReason,
+            waitingDeviceRole
         );
     }
 
@@ -485,7 +490,7 @@ final class PhoneLineCallController {
     private final CopyOnWriteArrayList<TelemetryListener> telemetryListeners = new CopyOnWriteArrayList<>();
 
     private final PhoneLineCallState.Tracker stateTracker;
-    private final PhoneLineCompanionGuard companionGuard = new PhoneLineCompanionGuard();
+    final PhoneLineCompanionGuard companionGuard = new PhoneLineCompanionGuard();
     private final PhoneLineAutoAnswerScheduler.SystemTimerScheduler timerScheduler =
         new PhoneLineAutoAnswerScheduler.SystemTimerScheduler();
     private final PhoneLineAutoAnswerScheduler autoAnswerScheduler;
@@ -504,6 +509,7 @@ final class PhoneLineCallController {
     private volatile String audioBackendPreference = PhoneLineNativeAudioCapability.BACKEND_AUTO;
     private volatile boolean allowBluetoothListenIn = false;
     private volatile boolean companionModeEnabled = false;
+    private volatile String waitingDeviceRole;
     private volatile String remoteDeviceRole = DEVICE_ROLE_DISABLED;
     private volatile PhoneLineNativeWebRtcSession activeNativeSession;
     private volatile String activeNativeCallId;
@@ -533,6 +539,7 @@ final class PhoneLineCallController {
             ensureCompanionObserverAsync();
         }
         refreshAudioAndRoleMetadata();
+        publishDeviceHealthAsync();
         notifyListeners(true);
     };
 
@@ -645,6 +652,7 @@ final class PhoneLineCallController {
             .remove(PREF_AUDIO_BACKEND)
             .remove(PREF_ALLOW_BLUETOOTH_LISTEN_IN)
             .apply();
+        waitingDeviceRole = null;
         syncCompanionPreferences();
         syncAudioBackendFromPreferences();
         vocalisGatewayHealthy = false;
@@ -775,7 +783,27 @@ final class PhoneLineCallController {
     }
 
     PhoneLineReadinessGate.ReadinessSnapshot getDeviceHealthSnapshot() {
-        return PhoneLineReadinessGate.evaluate(buildReadinessInputs());
+        TelephonyManager telephony = appContext.getSystemService(TelephonyManager.class);
+        return PhoneLineReadinessGate.withoutNetwork(
+            PhoneLineReadinessGate.evaluate(buildReadinessInputs()),
+            telephony == null || telephony.getSimState() != TelephonyManager.SIM_STATE_ABSENT,
+            isInFlight(telephony)
+        );
+    }
+
+    /** In airplane mode, and without the Wi-Fi calling that works in it. */
+    @SuppressLint("MissingPermission")
+    private boolean isInFlight(TelephonyManager telephony) {
+        if (Settings.Global.getInt(
+                appContext.getContentResolver(), Settings.Global.AIRPLANE_MODE_ON, 0) == 0) {
+            return false;
+        }
+        try {
+            ServiceState service = telephony != null ? telephony.getServiceState() : null;
+            return service == null || service.getState() != ServiceState.STATE_IN_SERVICE;
+        } catch (SecurityException notAllowed) {
+            return true;
+        }
     }
 
     void publishDeviceHealthAsync() {
@@ -788,10 +816,22 @@ final class PhoneLineCallController {
             }
         }
         try {
-            daemonTransport.postDeviceHealthAsync(health.toDeviceHealthJson());
+            JSONObject report = health.toDeviceHealthJson();
+            String country = simCountryIso();
+            if (country != null) report.put("simCountryIso", country);
+            daemonTransport.postDeviceHealthAsync(report);
         } catch (Exception err) {
             Log.w(TAG, "Unable to serialize device health snapshot: " + err.getMessage());
         }
+    }
+
+    /** Of the SIM and not of the network, which abroad is another one. */
+    private String simCountryIso() {
+        TelephonyManager telephony = appContext.getSystemService(TelephonyManager.class);
+        String country = telephony != null
+            ? PhoneLineNumberNormalizer.normalizeCountryIso(telephony.getSimCountryIso())
+            : null;
+        return country != null ? country.toLowerCase(Locale.ROOT) : null;
     }
 
     private void emitReadinessAlert(
@@ -1000,6 +1040,7 @@ final class PhoneLineCallController {
 
     CompanionStatus getCompanionStatus() {
         return resolveCompanionStatus(
+            waitingDeviceRole,
             remoteDeviceRole,
             companionModeEnabled,
             isDialerRoleHeld(appContext),
@@ -1008,39 +1049,6 @@ final class PhoneLineCallController {
             manualFallbackActive,
             manualFallbackReason
         );
-    }
-
-    CompanionStatus configureCompanionMode(boolean enabled) {
-        companionModeEnabled = enabled;
-        String nextRole = enabled ? DEVICE_ROLE_OUTBOUND_COMPANION : DEVICE_ROLE_DISABLED;
-        remoteDeviceRole = nextRole;
-        appContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putBoolean(PREF_COMPANION_MODE_ENABLED, enabled)
-            .putString(PREF_DEVICE_ROLE, nextRole)
-            .apply();
-        syncAutoAnswerFromPreferences();
-        if (isRoleConflict()) {
-            handleRoleConflictEnforcement();
-        } else if (isPhoneLineTransportEligible()) {
-            daemonTransport.start();
-            if (isOutboundCompanionActive()) {
-                ensureCompanionObserverAsync();
-            }
-        } else if (!isDialerRoleHeld(appContext)) {
-            stopNativeAudioSession("companion_mode_disabled");
-            companionGuard.disarmIfCallMatches(null);
-            PhoneLineCompanionService.stop(appContext);
-            releaseWakeLock();
-            teardownCompanionPreciseCallObserver();
-            daemonTransport.stop();
-        }
-        syncStandby();
-        refreshAudioAndRoleMetadata();
-        publishDeviceHealthAsync();
-        notifyListeners(true);
-        return getCompanionStatus();
     }
 
     boolean configureAllowBluetoothListenIn(boolean allow) {
@@ -1061,8 +1069,16 @@ final class PhoneLineCallController {
         return DEVICE_ROLE_DISABLED;
     }
 
+    /**
+     * The daemon keeps which role each phone has, and this one follows. During a call it would take
+     * the sound away and leave the line open, so then the new role waits for the end of the call.
+     */
     void applyRemoteDeviceRole(String rawRole) {
         String normalized = normalizeDeviceRole(rawRole);
+        // Noted before the look at the call, so that a call which ends meanwhile finds it.
+        waitingDeviceRole = normalized.equals(remoteDeviceRole) ? null : normalized;
+        if (waitingDeviceRole != null && isAssistantsCallOpen()) return;
+        waitingDeviceRole = null;
         remoteDeviceRole = normalized;
         boolean nextCompanion = DEVICE_ROLE_OUTBOUND_COMPANION.equals(normalized);
         companionModeEnabled = nextCompanion;
@@ -1093,6 +1109,17 @@ final class PhoneLineCallController {
         notifyListeners(false);
     }
 
+    private boolean isAssistantsCallOpen() {
+        return companionGuard.hasActiveOrTakenOverCall()
+            || !PhoneLineCallState.STATE_IDLE.equals(stateTracker.snapshot().state());
+    }
+
+    /** The daemon knows of the end of a call by then, which a role that ends the connection could stop. */
+    void onCallStatesSent() {
+        String role = waitingDeviceRole;
+        if (role != null && !isAssistantsCallOpen()) applyRemoteDeviceRole(role);
+    }
+
     private void handleRoleConflictEnforcement() {
         autoAnswerScheduler.cancelForCall(null, PhoneLineReadinessGate.REASON_ROLE_CONFLICT);
         abortPrewarmedSessionForCall(null, PhoneLineReadinessGate.REASON_ROLE_CONFLICT);
@@ -1107,15 +1134,14 @@ final class PhoneLineCallController {
     }
 
     /**
+     * A phone that has no role yet connects too, because the owner may have given it one since then.
+     * The daemon tells it, or turns it away.
+     *
      * Invoked by {@link HandoffMessagingService} on a strict zero-PII {@code phoneLineWake} FCM
      * push to wake a Doze-sleeping phone and immediately reconnect the SSE command stream.
      */
     void onFcmWakeReceived() {
         if (!SecureCredentialPlugin.hasStoredEnrollment(appContext)) return;
-        if (!isPhoneLineTransportEligible()) {
-            Log.i(TAG, "Ignoring FCM phoneLineWake on unassigned device");
-            return;
-        }
         acquireWakeLockBounded(FCM_WAKE_LOCK_TIMEOUT_MS);
         Log.i(TAG, "FCM phoneLineWake received; nudging daemon transport immediately");
         daemonTransport.nudgeForWake();
@@ -1198,6 +1224,7 @@ final class PhoneLineCallController {
             }
             if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
                 refreshAudioAndRoleMetadata();
+                publishDeviceHealthAsync();
                 notifyListeners(true);
                 callback.accept(getNativeAudioStatus());
                 return;
@@ -1210,6 +1237,7 @@ final class PhoneLineCallController {
                     // Listener already removed.
                 }
                 refreshAudioAndRoleMetadata();
+                publishDeviceHealthAsync();
                 notifyListeners(true);
                 callback.accept(getNativeAudioStatus());
             };
@@ -3109,6 +3137,8 @@ final class PhoneLineCallController {
 
         if (protocolStateMayHaveChanged && daemonTransport.isRunning()) {
             daemonTransport.queueCallStateUpload(callSnap, false);
+        } else if (protocolStateMayHaveChanged) {
+            onCallStatesSent();
         }
 
         for (StateListener listener : listeners) {

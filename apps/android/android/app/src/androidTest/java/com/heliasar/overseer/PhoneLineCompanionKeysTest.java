@@ -67,6 +67,27 @@ public class PhoneLineCompanionKeysTest {
         until(() -> line.companionKeys == null);
     }
 
+    /** The assistant would lose her sound at once, and the other side would hear nothing. */
+    @Test
+    public void aNewRoleWaitsForTheEndOfTheCall() throws Exception {
+        PhoneLineCallController line = companionPhone();
+        line.applyRemoteDeviceRole(PhoneLineCallController.DEVICE_ROLE_OUTBOUND_COMPANION);
+        assertTrue(line.companionGuard.armOutboundCall("companion-test", NUMBER, System.currentTimeMillis()));
+        try {
+            line.applyRemoteDeviceRole(PhoneLineCallController.DEVICE_ROLE_DISABLED);
+            assertTrue(line.getCompanionStatus().companionModeEnabled());
+            assertEquals(PhoneLineCallController.DEVICE_ROLE_DISABLED, line.getCompanionStatus().waitingDeviceRole());
+
+            line.onCallStatesSent();
+            assertTrue(line.getCompanionStatus().companionModeEnabled());
+        } finally {
+            line.companionGuard.disarmIfCallMatches("companion-test");
+        }
+        line.onCallStatesSent();
+        assertFalse(line.getCompanionStatus().companionModeEnabled());
+        assertNull(line.getCompanionStatus().waitingDeviceRole());
+    }
+
     @Test
     public void theOwnersCallIsLeftAlone() throws Exception {
         PhoneLineCallController line = companionPhone();
