@@ -211,6 +211,15 @@ export const phoneLineCallCommandRequestSchema = z.discriminatedUnion("type", [
 
 export type PhoneLineCallCommandRequest = z.infer<typeof phoneLineCallCommandRequestSchema>;
 
+/**
+ * The way key presses left the phone. `network_key`: the phone's own dialling, carried apart from the
+ * call audio. `audio_tone`: a tone in the call audio, which speech processing on the way can damage.
+ * Neither reports back, so this never says that the other end recognized a key.
+ */
+export const phoneLineDtmfSentAsSchema = z.enum(["network_key", "audio_tone"]);
+
+export type PhoneLineDtmfSentAs = z.infer<typeof phoneLineDtmfSentAsSchema>;
+
 export const phoneLineCallCommandAckSchema = z
   .object({
     commandId: phoneLineIdSchema,
@@ -226,6 +235,7 @@ export const phoneLineCallCommandAckSchema = z
     code: z.enum(["line_busy"]).optional(),
     callId: phoneLineIdSchema.optional(),
     dtmfDigitsSent: z.string().regex(PHONE_LINE_DTMF_PATTERN).optional(),
+    dtmfSentAs: phoneLineDtmfSentAsSchema.optional(),
     timestamp: z.iso.datetime({ offset: true }),
   })
   .strict();

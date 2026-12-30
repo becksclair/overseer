@@ -665,7 +665,7 @@ final class PhoneLineDaemonTransport {
             String digits = cmd.optString("digits", "");
             int pauseMs = cmd.optInt("pauseMs", PhoneLineDtmfPlayer.DEFAULT_PAUSE_MS);
             controller.executeDtmfAsync(callId, digits, pauseMs, () -> current(pairing), result -> {
-                JSONObject ack = buildAckJson(commandId, result.ok(), result.error(), result.digitsSent());
+                JSONObject ack = buildDtmfAck(commandId, result);
                 cacheAndSendAck(pairing, commandId, ack);
             });
             return;
@@ -745,6 +745,16 @@ final class PhoneLineDaemonTransport {
                 ack.put("callId", outcome.callId());
             }
             if (outcome.code() != null) ack.put("code", outcome.code());
+        } catch (JSONException impossible) {
+            throw new IllegalStateException(impossible);
+        }
+        return ack;
+    }
+
+    static JSONObject buildDtmfAck(String commandId, PhoneLineDtmfPlayer.Result result) {
+        JSONObject ack = buildAckJson(commandId, result.ok(), result.error(), result.digitsSent());
+        try {
+            if (result.sentAs() != null) ack.put("dtmfSentAs", result.sentAs());
         } catch (JSONException impossible) {
             throw new IllegalStateException(impossible);
         }

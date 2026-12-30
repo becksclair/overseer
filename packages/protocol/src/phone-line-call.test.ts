@@ -398,6 +398,19 @@ describe("phoneLineCallCommandAckSchema", () => {
     });
   });
 
+  test("says which way key presses left the phone, and nothing it does not know", () => {
+    const ack = { commandId: COMMAND_ID, ok: true, dtmfDigitsSent: "2", timestamp: TIMESTAMP };
+    for (const dtmfSentAs of ["network_key", "audio_tone"] as const) {
+      expect(phoneLineCallCommandAckSchema.parse({ ...ack, dtmfSentAs }).dtmfSentAs).toBe(
+        dtmfSentAs,
+      );
+    }
+    expect(phoneLineCallCommandAckSchema.parse(ack)).not.toHaveProperty("dtmfSentAs");
+    expect(
+      phoneLineCallCommandAckSchema.safeParse({ ...ack, dtmfSentAs: "recognized" }).success,
+    ).toBe(false);
+  });
+
   test("rejects invalid digits, control characters, and extra fields", () => {
     expect(
       phoneLineCallCommandAckSchema.safeParse({

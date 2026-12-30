@@ -292,28 +292,35 @@ public final class PhoneLineInCallService extends InCallService {
         Call call = target.getValue();
         Object callLock = dtmfLocks.computeIfAbsent(callId, key -> new Object());
         synchronized (callLock) {
-            return PhoneLineDtmfPlayer.playSequence(
-                digits,
-                toneDurationMs,
-                pauseMs,
-                () -> {
-                    int s = callStateOf(call);
-                    return !cancelled.getAsBoolean() && (s == Call.STATE_ACTIVE || s == Call.STATE_DIALING);
-                },
-                new PhoneLineDtmfPlayer.ToneSink() {
-                    @Override
-                    public void playTone(char digit) {
-                        call.playDtmfTone(digit);
-                    }
-
-                    @Override
-                    public void stopTone() {
-                        call.stopDtmfTone();
-                    }
-                },
-                Thread::sleep
-            );
+            return pressKeys(call, digits, toneDurationMs, pauseMs, cancelled);
         }
+    }
+
+    /** Presses keys through Telecom, which the network carries apart from the call audio. */
+    static PhoneLineDtmfPlayer.Result pressKeys(
+        Call call, String digits, long toneDurationMs, int pauseMs, BooleanSupplier cancelled
+    ) {
+        return PhoneLineDtmfPlayer.playSequence(
+            digits,
+            toneDurationMs,
+            pauseMs,
+            () -> {
+                int s = callStateOf(call);
+                return !cancelled.getAsBoolean() && (s == Call.STATE_ACTIVE || s == Call.STATE_DIALING);
+            },
+            new PhoneLineDtmfPlayer.ToneSink() {
+                @Override
+                public void playTone(char digit) {
+                    call.playDtmfTone(digit);
+                }
+
+                @Override
+                public void stopTone() {
+                    call.stopDtmfTone();
+                }
+            },
+            Thread::sleep
+        ).via(PhoneLineDtmfPlayer.SENT_AS_NETWORK_KEY);
     }
 
     PhoneLineCallController.CommandOutcome requestAudioRoute(String targetRoute) {

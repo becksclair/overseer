@@ -1,4 +1,5 @@
 import type { OperatorToolBinding } from "@overseer/operator-contract";
+import type { PhoneLineDtmfSentAs } from "@overseer/protocol";
 import { z } from "zod";
 
 /**
@@ -58,6 +59,9 @@ export type PhoneCallDtmfInput = {
   pauseMs: number;
 };
 
+/** `sentAs` is missing when the phone did not say which way the keys went. */
+export type PhoneCallDtmfSent = { sentAs?: PhoneLineDtmfSentAs };
+
 /**
  * Bound by Wave 3's bridge to the Redmi `InCallService` (or by the voice self-test harness).
  * Implementations should tolerate a repeated end call for the same session.
@@ -66,7 +70,7 @@ export interface PhoneCallControlAdapter {
   /** The call that the line of a session has now, if that is known. */
   callId?(sessionId: string): string | undefined;
   endCall(input: PhoneCallEndInput): void | Promise<void>;
-  sendDtmf(input: PhoneCallDtmfInput): void | Promise<void>;
+  sendDtmf(input: PhoneCallDtmfInput): PhoneCallDtmfSent | void | Promise<PhoneCallDtmfSent | void>;
 }
 
 export type PhoneCallToolEvent = {
@@ -306,8 +310,9 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
         });
         return denied("There is no active phone call for DTMF.");
       }
+      let sent: PhoneCallDtmfSent | void;
       try {
-        await adapter.sendDtmf({ sessionId, digits, pauseMs });
+        sent = await adapter.sendDtmf({ sessionId, digits, pauseMs });
       } catch {
         emit({
           name: sendDtmfToolName,
@@ -323,7 +328,13 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
         };
       }
       emit({ name: sendDtmfToolName, outcome: "completed", digits, pauseMs });
-      return { ok: true as const, sent: true as const, digits, pauseMs };
+      return {
+        ok: true as const,
+        sent: true as const,
+        ...(sent?.sentAs ? { sentAs: sent.sentAs } : {}),
+        digits,
+        pauseMs,
+      };
     }
 
     return denied(`Unknown phone-call tool "${name}".`);

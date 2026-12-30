@@ -8,6 +8,7 @@ import {
   type PhoneLineCallCommandAck,
   type PhoneLineCallStateEvent,
   type PhoneLineDeviceRole,
+  type PhoneLineDtmfSentAs,
   type PhoneLineNativeAudioMode,
   type PhoneLineNativeAudioTxStrategy,
   type PhoneLineSettings,
@@ -60,6 +61,7 @@ export type NativePhoneLineCommandOutcome = {
   callId?: string;
   error?: string;
   dtmfDigitsSent?: string;
+  dtmfSentAs?: PhoneLineDtmfSentAs;
   timestamp?: string;
 };
 
@@ -644,6 +646,7 @@ export class PhoneLineController {
           ? { callId: outcome.callId }
           : {}),
         ...(outcome.dtmfDigitsSent ? { dtmfDigitsSent: outcome.dtmfDigitsSent } : {}),
+        ...(outcome.dtmfSentAs ? { dtmfSentAs: outcome.dtmfSentAs } : {}),
         timestamp: outcome.timestamp ?? this.#now().toISOString(),
       };
       const validated = phoneLineCallCommandAckSchema.safeParse(candidate);

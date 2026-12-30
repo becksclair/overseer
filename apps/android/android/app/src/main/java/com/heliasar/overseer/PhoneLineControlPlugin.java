@@ -372,6 +372,9 @@ public final class PhoneLineControlPlugin extends Plugin {
             if (!result.digitsSent().isEmpty()) {
                 out.put("dtmfDigitsSent", result.digitsSent());
             }
+            if (result.sentAs() != null) {
+                out.put("dtmfSentAs", result.sentAs());
+            }
             if (result.error() != null) {
                 out.put("error", PhoneLineDaemonTransport.sanitizeError(result.error()));
             }

@@ -1315,6 +1315,7 @@ export class PhoneLineControlBridge {
         if (!ack.ok) {
           throw new Error(ack.error ?? "Phone-line send_dtmf command was rejected.");
         }
+        return ack.dtmfSentAs ? { sentAs: ack.dtmfSentAs } : undefined;
       },
     };
   }

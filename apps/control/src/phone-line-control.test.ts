@@ -918,12 +918,13 @@ describe("PhoneLineControlBridge asPhoneCallControlAdapter", () => {
     expect(resolved).toBe(false);
 
     const ackResponse = await callRoute(bridge, "/v1/phone-line/commands/ack", {
-      body: ackBody("cmd-dtmf-1", { dtmfDigitsSent: "123#" }),
+      body: ackBody("cmd-dtmf-1", { dtmfDigitsSent: "123#", dtmfSentAs: "audio_tone" }),
     });
     expect(ackResponse.status).toBe(200);
     expect(await resultPromise).toEqual({
       ok: true,
       sent: true,
+      sentAs: "audio_tone",
       digits: "123#",
       pauseMs: 400,
     });

@@ -44,7 +44,11 @@ function createMockPlugin(options: MockPluginOptions = {}) {
     answer: { ok: true, callId: "call-1" } as NativePhoneLineCommandOutcome,
     endCall: { ok: true } as NativePhoneLineCommandOutcome,
     placeCall: { ok: true, callId: "companion-1" } as NativePhoneLineCommandOutcome,
-    sendDtmf: { ok: true, dtmfDigitsSent: "123#" } as NativePhoneLineCommandOutcome,
+    sendDtmf: {
+      ok: true,
+      dtmfDigitsSent: "123#",
+      dtmfSentAs: "network_key",
+    } as NativePhoneLineCommandOutcome,
     routeAudio: { ok: true } as NativePhoneLineCommandOutcome,
     ...options.outcomes,
   };
@@ -329,6 +333,7 @@ describe("PhoneLineController inbound daemon commands", () => {
       commandId: "cmd-dtmf",
       ok: true,
       dtmfDigitsSent: "123#",
+      dtmfSentAs: "network_key",
       timestamp: TIMESTAMP,
     });
 

@@ -3,6 +3,7 @@ package com.heliasar.overseer;
 import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
+import android.app.AppOpsManager;
 import android.app.role.RoleManager;
 import android.content.ActivityNotFoundException;
 import android.content.ComponentName;
@@ -20,7 +21,9 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.os.Process;
 import android.provider.Settings;
+import android.telecom.DisconnectCause;
 import android.telecom.PhoneAccountHandle;
 import android.telecom.TelecomManager;
 import android.telephony.TelephonyCallback;
@@ -68,6 +71,7 @@ final class PhoneLineCallController {
     private static final long COMPANION_SHIZUKU_BIND_TIMEOUT_MS = 5_000L;
     private static final long FCM_WAKE_LOCK_TIMEOUT_MS = 20_000L;
     private static final long TAKE_OVER_TEARDOWN_TIMEOUT_MS = 2_000L;
+    private static final String OP_MANAGE_ONGOING_CALLS = "android:manage_ongoing_calls";
     private static final String PERMISSION_READ_PRECISE_PHONE_STATE =
         "android.permission.READ_PRECISE_PHONE_STATE";
 
@@ -430,6 +434,11 @@ final class PhoneLineCallController {
 
     private static volatile PhoneLineCallController instance;
 
+    /** The controller if this process has one, without starting it. */
+    static PhoneLineCallController existingInstance() {
+        return instance;
+    }
+
     static PhoneLineCallController getInstance(Context context) {
         PhoneLineCallController current = instance;
         if (current != null) return current;
@@ -475,6 +484,8 @@ final class PhoneLineCallController {
     private final PhoneLineDaemonTransport daemonTransport;
 
     private volatile PhoneLineInCallService boundService;
+    final PhoneLineCompanionCall companionCall = new PhoneLineCompanionCall();
+    volatile PhoneLineCompanionInCallService companionKeys;
     private volatile boolean muted;
     private volatile List<PhoneLineAudioRouteSelector.EndpointInfo> availableEndpoints = List.of();
     private volatile PhoneLineAudioRouteSelector.EndpointInfo activeEndpoint;
@@ -609,6 +620,7 @@ final class PhoneLineCallController {
         autoAnswerScheduler.forgetPairing();
         cancelActiveDtmf(null);
         companionGuard.disarmIfCallMatches(null);
+        companionCall.disarm();
         manuallyRoutedCallId = null;
         takenOverFullLineCallId = null;
         stopNativeAudioSession("pairing_ended");
@@ -2442,6 +2454,7 @@ final class PhoneLineCallController {
         }
 
         clearManualFallbackState();
+        allowCompanionKeys(pairing);
 
         String callId = "companion-" + companionCallSeq.incrementAndGet();
         long now = System.currentTimeMillis();
@@ -2449,6 +2462,7 @@ final class PhoneLineCallController {
             return CommandOutcome.busy("Cannot place companion outbound call while a cellular call is active or taken over");
         }
 
+        String companionToken = companionCall.arm(callId, now);
         boolean dialed = false;
         String dialError = null;
         if (appContext.checkSelfPermission(Manifest.permission.CALL_PHONE)
@@ -2456,7 +2470,7 @@ final class PhoneLineCallController {
             TelecomManager telecom = appContext.getSystemService(TelecomManager.class);
             if (telecom != null) {
                 try {
-                    telecom.placeCall(Uri.fromParts("tel", normalizedE164, null), new Bundle());
+                    telecom.placeCall(Uri.fromParts("tel", normalizedE164, null), PhoneLineCompanionCall.dialExtras(companionToken));
                     dialed = true;
                 } catch (RuntimeException err) {
                     dialError = "TelecomManager.placeCall failed: " + err.getMessage();
@@ -2464,7 +2478,7 @@ final class PhoneLineCallController {
             }
         }
         if (!dialed) {
-            CommandOutcome shizukuDial = placeCallViaShizuku(normalizedE164, pairing);
+            CommandOutcome shizukuDial = placeCallViaShizuku(normalizedE164, companionToken, pairing);
             if (shizukuDial.ok()) {
                 dialed = true;
             } else {
@@ -2477,6 +2491,7 @@ final class PhoneLineCallController {
         if (!daemonTransport.current(pairing)) return CommandOutcome.failure("Pairing changed");
         if (!dialed) {
             companionGuard.disarmIfCallMatches(callId);
+            companionCall.disarm();
             return CommandOutcome.failure(
                 dialError != null ? dialError : "Failed to dial outbound companion call"
             );
@@ -2589,6 +2604,7 @@ final class PhoneLineCallController {
         controlExecutor.execute(() -> {
             if (daemonTransport.current(pairing) && isOutboundCompanionActive()) {
                 ensureCompanionPreciseCallObserver(pairing);
+                allowCompanionKeys(pairing);
             }
         });
     }
@@ -2795,14 +2811,66 @@ final class PhoneLineCallController {
         }
     }
 
-    private CommandOutcome placeCallViaShizuku(String normalizedE164, String pairing) {
+    /**
+     * Lets Telecom bind {@link PhoneLineCompanionInCallService}. A phone that refuses still dials,
+     * and its keys go out as tones in the call audio.
+     */
+    void allowCompanionKeys(String pairing) {
+        try {
+            int mode = appContext.getSystemService(AppOpsManager.class).unsafeCheckOpNoThrow(
+                OP_MANAGE_ONGOING_CALLS, Process.myUid(), appContext.getPackageName()
+            );
+            if (mode == AppOpsManager.MODE_ALLOWED) return;
+            IPhoneLineNativeAudioService svc = bindCompanionShizukuService();
+            if (svc == null || !daemonTransport.current(pairing)) return;
+            JSONObject res = new JSONObject(svc.allowOngoingCallAccess());
+            if (!res.optBoolean("ok", false)) {
+                Log.w(TAG, "No access to ongoing calls: " + res.optString("error"));
+            }
+        } catch (Throwable err) {
+            Log.w(TAG, "No access to ongoing calls: " + err.getMessage());
+        }
+    }
+
+    boolean isCompanionCallExpectedOrLive() {
+        return companionCall.isExpectedOrLive(System.currentTimeMillis());
+    }
+
+    String claimCompanionCall(PhoneLineCompanionInCallService service, String token, int telecomState) {
+        String callId = companionCall.claim(token, telecomState);
+        if (callId != null) companionKeys = service;
+        return callId;
+    }
+
+    void releaseCompanionKeys(PhoneLineCompanionInCallService service) {
+        if (companionKeys != service) return;
+        companionKeys = null;
+        companionCall.release();
+    }
+
+    void onCompanionCallUpdated(String callId, int telecomState, DisconnectCause cause) {
+        PhoneLineCompanionCall.Status status = companionCall.update(callId, telecomState, cause);
+        if (status != null && status.ended()) {
+            Log.i(TAG, "Companion call " + callId + " ended, cause=" + cause);
+        }
+    }
+
+    /**
+     * What Telecom says about the assistant's current or last call on a phone where another app is
+     * the phone app, with the reason it ended. Null if Telecom did not hand the call over.
+     */
+    PhoneLineCompanionCall.Status companionCallStatus() {
+        return companionCall.status();
+    }
+
+    private CommandOutcome placeCallViaShizuku(String normalizedE164, String callToken, String pairing) {
         try {
             IPhoneLineNativeAudioService svc = bindCompanionShizukuService();
             if (svc == null) {
                 return CommandOutcome.failure("Shizuku service unavailable for privileged dialing");
             }
             if (!daemonTransport.current(pairing)) return CommandOutcome.failure("Pairing changed");
-            JSONObject res = new JSONObject(svc.placeCallPrivileged(normalizedE164));
+            JSONObject res = new JSONObject(svc.placeCallPrivileged(normalizedE164, callToken));
             if (res.optBoolean("ok", false)) {
                 return CommandOutcome.success(null);
             }
@@ -2865,6 +2933,10 @@ final class PhoneLineCallController {
                     "",
                     "Requested callId does not match the active native cellular call"
                 );
+            }
+            PhoneLineCompanionInCallService keys = companionKeys;
+            if (keys != null && keys.holds(nativeCallId)) {
+                return keys.playDtmf(nativeCallId, digits, pauseMs, cancelled);
             }
             return nativeSession.sendInBandDtmf(
                 digits,
