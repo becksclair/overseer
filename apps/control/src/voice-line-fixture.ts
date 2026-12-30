@@ -1,10 +1,11 @@
 import { onTestFinished } from "bun:test";
-import type { VoiceLocale } from "@overseer/protocol";
-import { OpenAiLiveGateway } from "@overseer/provider-openai";
+import type { PhoneErrandPolicy, VoiceLocale, VoiceTrouble } from "@overseer/protocol";
+import { createOpenAiCheck, OpenAiLiveGateway } from "@overseer/provider-openai";
 import { FakeSocket } from "@overseer/provider-openai/testing";
 import { roundTrip, until } from "@overseer/test-support";
 import { Ledger } from "./ledger.ts";
 import { enrollPhone, startSession } from "./main-conversation-fixture.ts";
+import { OpenAiChecks } from "./openai-checks.ts";
 import { OutboundErrandOrchestrator } from "./outbound-errand.ts";
 import { PhoneLineControlBridge } from "./phone-line-control.ts";
 import { FakeOperator, managerFor } from "./runtime-fixture.ts";
@@ -32,17 +33,37 @@ export const REFUSALS = {
 };
 export type Refusal = keyof typeof REFUSALS;
 
+type Setup = {
+  locale?: VoiceLocale;
+  /** The phone is the owner's own instead of the line's. */
+  isCompanion?: boolean;
+  /** Something asks OpenAI before the line is up. */
+  isAskedEarly?: boolean;
+  /** What an earlier run of the daemon noticed. */
+  known?: VoiceTrouble;
+  refusal?: Refusal;
+};
+
 /** The whole daemon side of the phone line, with a voice service that can turn calls down. */
-export async function voiceLine({ locale = "en" }: { locale?: VoiceLocale } = {}) {
+export async function voiceLine({
+  locale = "en",
+  isCompanion,
+  isAskedEarly,
+  known,
+  refusal,
+}: Setup = {}) {
   const cleanups: Array<() => unknown> = [];
   onTestFinished(async () => {
     for (const cleanup of cleanups.splice(0).toReversed()) await cleanup();
   });
   const service = {
-    refusal: undefined as Refusal | undefined,
+    refusal,
     /** Holds the next answer back. */
     hold: undefined as Promise<void> | undefined,
+    /** Requests for a voice. */
     asked: 0,
+    /** Requests that only ask whether there could be one. */
+    checked: 0,
     sidebands: [] as FakeSocket[],
   };
   const ledger = new Ledger(":memory:");
@@ -50,21 +71,49 @@ export async function voiceLine({ locale = "en" }: { locale?: VoiceLocale } = {}
   ledger.operatorDriver = "brain";
   enrollPhone(ledger, "line");
   startSession(ledger, "owner");
+  ledger.database.run(
+    "UPDATE session_persona_snapshots SET snapshot_json = json_set(snapshot_json, '$.language', ?)",
+    [locale],
+  );
 
-  const bridge = new PhoneLineControlBridge();
-  bridge.setAuthorizedDeviceId("line");
+  const clock = { ahead: 0 };
+  const openAi = async (body: () => unknown) => {
+    await service.hold;
+    return service.refusal ? REFUSALS[service.refusal]() : Response.json(body());
+  };
+  if (known) new OpenAiChecks({ log: () => {}, database: ledger.database }).failed(known);
+  const checks: OpenAiChecks = new OpenAiChecks({
+    log: () => {},
+    database: ledger.database,
+    ask: () => ask(),
+    now: () => Date.now() + clock.ahead,
+  });
+  const ask = createOpenAiCheck({
+    apiKey: "fixture",
+    fetch: checks.wrap(
+      Object.assign(() => {
+        service.checked++;
+        return openAi(() => ({}));
+      }, fetch) as typeof fetch,
+    ),
+  });
+  if (isAskedEarly) await ask().catch(() => undefined);
+  if (isCompanion)
+    ledger.database.run("UPDATE phone_line_settings SET outbound_companion_device_id = 'line'");
+  const bridge = new PhoneLineControlBridge({ authorizedDeviceId: isCompanion ? "other" : "line" });
   const gateway = new OpenAiLiveGateway({
     apiKey: "fixture",
     onFunctionCall: () => {},
-    fetch: Object.assign(async () => {
-      service.asked++;
-      await service.hold;
-      if (service.refusal) return REFUSALS[service.refusal]();
-      return Response.json({
-        session: { id: `live_${service.asked}` },
-        transport: { sdp: "v=0\r\n" },
-      });
-    }, fetch) as typeof fetch,
+    fetch: checks.wrap(
+      Object.assign(() => {
+        service.asked++;
+        return openAi(() => ({
+          session: { id: `live_${service.asked}` },
+          transport: { sdp: "v=0\r\n" },
+        }));
+      }, fetch) as typeof fetch,
+      { isSession: true },
+    ),
     socketFactory: async () => {
       const sideband = new FakeSocket();
       service.sidebands.push(sideband);
@@ -72,7 +121,6 @@ export async function voiceLine({ locale = "en" }: { locale?: VoiceLocale } = {}
       return sideband;
     },
   });
-  const clock = { ahead: 0 };
   const errands = new OutboundErrandOrchestrator({
     phoneLineControl: bridge,
     store: ledger.phoneErrands,
@@ -80,6 +128,7 @@ export async function voiceLine({ locale = "en" }: { locale?: VoiceLocale } = {}
     getPhoneLineSettings: () => ledger.phoneLineSettings(),
     asyncScrubber: async (text) => text,
     ownerLocale: () => locale,
+    openAiChecks: checks,
     schedulerIntervalMs: 0,
     now: () => new Date(Date.now() + clock.ahead),
   });
@@ -90,6 +139,7 @@ export async function voiceLine({ locale = "en" }: { locale?: VoiceLocale } = {}
     openAiRealtime: gateway,
     phoneLineControl: bridge,
     outboundErrands: errands,
+    openAiChecks: checks,
     authenticate: () => ({ kind: "device", deviceId: "line" }),
   });
   cleanups.push(
@@ -138,7 +188,7 @@ export async function voiceLine({ locale = "en" }: { locale?: VoiceLocale } = {}
             commandId,
             ok: true,
             timestamp: new Date().toISOString(),
-          });
+          }).catch(() => undefined);
         }
       }
     })().catch(() => undefined);
@@ -206,12 +256,16 @@ export async function voiceLine({ locale = "en" }: { locale?: VoiceLocale } = {}
     bridge,
     errands,
     runtime,
+    checks,
+    /** Something else asks OpenAI, such as a judge in a typed chat. */
+    judge: () => ask().catch(() => undefined),
     clock,
     phone,
     cellular,
     connectVoice,
-    async placeErrand() {
+    async placeErrand(policy?: PhoneErrandPolicy) {
       const placed = await errands.executeOutboundErrand("owner", {
+        policy,
         goal: "Book a table for two",
         venueName: "Bar Alba",
         phoneNumber: NUMBER,

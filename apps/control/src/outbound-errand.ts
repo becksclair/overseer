@@ -47,6 +47,7 @@ import {
   type SpeakerAttributedFact,
   type TrustTier,
   type VoiceLocale,
+  type VoiceTrouble,
 } from "@overseer/protocol";
 import { z } from "zod";
 import { CONTEXT_POINTER_SHOWN_SUMMARY_CHARS } from "./context-pointers.ts";
@@ -98,7 +99,9 @@ import { type RequestProgress, RequestRecord } from "./request-progress.ts";
 import { errandTexts, type ErrandTexts } from "./errand-texts.ts";
 import { CALLS_STOPPED } from "./goal-texts.ts";
 import { utcOffset, writtenTime } from "./owner-clock.ts";
+import type { OpenAiChecks } from "./openai-checks.ts";
 import { PhoneLineControlError, type PhoneLineControlBridge } from "./phone-line-control.ts";
+import { voiceReason } from "./voice-watch.ts";
 import type { PhoneLineSettingsRecord } from "./phone-line-settings.ts";
 import {
   extractSpeakerAttributedOutcome,
@@ -359,6 +362,8 @@ export type PendingOutboundCallContext = Readonly<{
   callModel?: OperatorModelSelection;
   /** The venue picked up and the voice did not start, so the call will not end unanswered. */
   isPickedUp?: boolean;
+  /** Why it did not start, if that is known. */
+  voiceTrouble?: VoiceTrouble | undefined;
 }>;
 
 /** The slot as the calendar returned it after saving, never as the caller requested it. */
@@ -587,6 +592,8 @@ export type OutboundErrandOrchestratorOptions = {
   };
   /** How long the report of a finished call waits for the answer to a request of it. */
   callWorkWaitMs?: number;
+  /** Whether a voice can start at all. While none can, no call goes out. */
+  openAiChecks?: OpenAiChecks | undefined;
   deliverOwnerChat?: (input: OwnerChatDeliveryInput) => Promise<OwnerChatDeliveryResult>;
   /** She tells the owner herself how an errand ended, if she may write to them unasked now. */
   ownPosts?: {
@@ -2640,6 +2647,9 @@ export class OutboundErrandOrchestrator {
   /** Takes back a dial that waits for the phone. Gone once the dial may have gone out. */
   readonly #unsentDials = new Map<string, () => void>();
   #unsubscribeCallState?: () => void;
+  #stopVoiceNews?: (() => void) | undefined;
+  /** The waiting calls for which OpenAI was asked again since the voice went away. */
+  readonly #askedForVoice = new Set<string>();
   #schedulerTimer?: ReturnType<typeof setInterval>;
   #scheduledWorkChain: Promise<void> = Promise.resolve();
   #scheduledWorkQueued = false;
@@ -2695,6 +2705,11 @@ export class OutboundErrandOrchestrator {
       this.recoverOnStartup();
     }
 
+    this.#stopVoiceNews = options.openAiChecks?.onChange((trouble) => {
+      if (trouble) return;
+      this.#askedForVoice.clear();
+      this.#triggerScheduledWork();
+    });
     if (options.phoneLineControl?.onCallStateChange) {
       this.#unsubscribeCallState = options.phoneLineControl.onCallStateChange((event, previous) => {
         this.#handleCellularCallStateChange(event, previous);
@@ -2920,6 +2935,7 @@ export class OutboundErrandOrchestrator {
       clearInterval(this.#schedulerTimer);
       this.#schedulerTimer = undefined;
     }
+    this.#stopVoiceNews?.();
     this.#unsubscribeCallState?.();
     this.#unsubscribeCallState = undefined;
     for (const waiters of this.#replyWaitersBySessionId.values()) {
@@ -4300,7 +4316,11 @@ export class OutboundErrandOrchestrator {
    * before establishing the live WebRTC call. The phone can try again for as long as the venue is
    * on the line, and the end of the call reports what is still pending then.
    */
-  releaseClaimedOutboundCall(phoneSessionId: string, errandId?: string): void {
+  releaseClaimedOutboundCall(
+    phoneSessionId: string,
+    errandId?: string,
+    voiceTrouble?: VoiceTrouble,
+  ): void {
     const active = this.#activeByPhoneSessionId.get(phoneSessionId);
     if (!active) return;
     if (errandId && active.errandId !== errandId) return;
@@ -4319,7 +4339,7 @@ export class OutboundErrandOrchestrator {
       if (!isHungUp) this.#pendingByErrandId.set(pending.errandId, pending);
       return;
     }
-    this.#pendingByErrandId.set(pending.errandId, { ...pending, isPickedUp: true });
+    this.#pendingByErrandId.set(pending.errandId, { ...pending, isPickedUp: true, voiceTrouble });
     this.#store.updateErrand(pending.errandId, {
       state: "dialing",
       outcomeClassification: null,
@@ -5135,6 +5155,8 @@ export class OutboundErrandOrchestrator {
     if (chosen && "refused" in chosen)
       return { status: "unavailable", errandId, reason: chosen.refused, brief };
 
+    const trouble = await this.#options.openAiChecks?.recheck();
+
     // Final TOCTOU check immediately before committing irreversible PSTN dialing.
     if (!isStillAllowed()) {
       return { status: "aborted", errandId };
@@ -5208,6 +5230,14 @@ export class OutboundErrandOrchestrator {
         status: "unavailable",
         errandId,
         reason: "Phone-line call control is not configured on this daemon.",
+        brief,
+      };
+    }
+    if (trouble) {
+      return {
+        status: "unavailable",
+        errandId,
+        reason: `No call was placed, because no voice can start: ${voiceReason(trouble)} The call can be placed once that is over.`,
         brief,
       };
     }
@@ -5627,6 +5657,8 @@ export class OutboundErrandOrchestrator {
     connected?: boolean;
     /** The voice never started, or its provider ended it. */
     isVoiceLost?: boolean;
+    /** Why, if that is known. */
+    voiceTrouble?: VoiceTrouble | undefined;
     /** Only the daemon that had the call can give its work another turn. */
     askAfter?: AskAfterCall | undefined;
   }): Promise<OutboundErrandWrapUpResult | undefined> {
@@ -5879,7 +5911,12 @@ export class OutboundErrandOrchestrator {
         reading,
         this.#zoneOf(reading, active.connectedAt),
       );
-      const scrubbedNotes = collapseWhitespace(await scrubStrict(rawOutcome.notes, scrubOpts));
+      const { voiceTrouble = input.voiceTrouble } = active;
+      const notes =
+        isMute && voiceTrouble
+          ? `${rawOutcome.notes} ${voiceReason(voiceTrouble, locale)}`
+          : rawOutcome.notes;
+      const scrubbedNotes = collapseWhitespace(await scrubStrict(notes, scrubOpts));
       const scrubbedFollowupEntry = rawOutcome.followupEntry
         ? truncateChars(
             collapseWhitespace(await scrubStrict(rawOutcome.followupEntry, scrubOpts)),
@@ -7374,9 +7411,14 @@ export class OutboundErrandOrchestrator {
     const { errandId } = errand;
     const { inbox, title } = this.#texts(errand);
     const awaySince = this.#lineAwaySince();
+    const trouble = this.#options.openAiChecks?.trouble;
     const text = [
       inbox.notPlacedYet,
-      awaySince ? inbox.lineAway(this.#when(errand, awaySince)) : inbox.notInTime,
+      trouble
+        ? inbox.noVoice(voiceReason(trouble, this.#ownerLocale(errand)))
+        : awaySince
+          ? inbox.lineAway(this.#when(errand, awaySince))
+          : inbox.notInTime,
       inbox.plannedFor(this.#when(errand, plannedAt)),
     ].join(" ");
     if (isGoalCall(errandId)) {
@@ -7388,7 +7430,7 @@ export class OutboundErrandOrchestrator {
     await this.#reportNotCalled(
       errand,
       `waiting:${errandId}:${calls}`,
-      `${text} ${inbox.stillGoesOut}`,
+      `${text} ${trouble ? inbox.goesOutWithVoice : inbox.stillGoesOut}`,
       title.notCalledYet,
     );
   }
@@ -7409,6 +7451,20 @@ export class OutboundErrandOrchestrator {
 
   #timeZone() {
     return this.#options.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
+  }
+
+  /**
+   * A call that waits has OpenAI asked again once, not each time its turn comes round. If the voice
+   * is back, that starts the scheduled work again.
+   */
+  #isVoiceAway(errandId: string) {
+    const checks = this.#options.openAiChecks;
+    if (!checks?.trouble) return false;
+    if (!this.#askedForVoice.has(errandId)) {
+      this.#askedForVoice.add(errandId);
+      void checks.recheck();
+    }
+    return true;
   }
 
   #lineAwaySince() {
@@ -8004,7 +8060,7 @@ export class OutboundErrandOrchestrator {
       return "busy";
     }
 
-    if (this.#isLineTaken()) {
+    if (this.#isVoiceAway(errand.errandId) || this.#isLineTaken()) {
       return "busy";
     }
 
@@ -8668,6 +8724,7 @@ export class OutboundErrandOrchestrator {
 
   /** The turn of a queued callback. One whose question was answered has left the queue. */
   async #callOwnerBack(callback: QueuedOwnerCallback) {
+    if (this.#options.openAiChecks?.trouble) return;
     const control = this.#options.phoneLineControl;
     if (!control || !this.queuedOwnerCallbacks().includes(callback) || this.#isLineTaken()) return;
     if (!control.snapshot().connected) {

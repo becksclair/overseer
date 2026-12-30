@@ -142,6 +142,8 @@ const EN = {
     notInTime: "The phone could not place it in time.",
     plannedFor: (at: string) => `The call was planned for ${at}.`,
     stillGoesOut: "It still goes out when the phone and the venue can both be reached.",
+    noVoice: (reason: string) => `I cannot speak at the moment. ${reason}`,
+    goesOutWithVoice: "It still goes out once I can speak again and the venue can be reached.",
     stopped: "Overseer stopped before the call went out, so it was not placed.",
     planChanged: "The plan changed. Reassess the objective and dependencies before calling again.",
     phoneRefused: (error?: string) =>
@@ -393,6 +395,8 @@ const ES: ErrandTexts = {
     notInTime: "El teléfono no pudo hacer la llamada a tiempo.",
     plannedFor: (at) => `La llamada estaba prevista para el ${at}.`,
     stillGoesOut: "Se hará cuando el teléfono esté disponible y el local abierto.",
+    noVoice: (reason) => `Ahora mismo no puedo hablar. ${reason}`,
+    goesOutWithVoice: "Se hará cuando pueda volver a hablar y el local esté abierto.",
     stopped: "Overseer se detuvo antes de que saliera la llamada, así que no se hizo.",
     planChanged:
       "El plan ha cambiado. Hay que revisar el objetivo y de qué depende antes de volver a llamar.",
