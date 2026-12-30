@@ -25,7 +25,10 @@ export async function growth<Input>(
   };
   // Long enough, in microseconds, that a burst of another thread is a small part of it.
   let times = 1;
-  while ((await spent(fourTimes, times)) < 20_000) times *= 2;
+  while ((await spent(fourTimes, times)) < 20_000) {
+    times *= 2;
+    if (times > 2 ** 20) throw new Error("This work takes no processor time of its own to compare");
+  }
 
   // The fastest runs count: the first ones are not compiled yet, and memory is cleaned up now and
   // then. Work that is clearly linear needs no more of them.
