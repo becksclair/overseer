@@ -75,6 +75,68 @@ test("one review chooses a specific offer within a venue turn", async () => {
   expect(result?.price).toEqual(prices[0]);
   expect(calls).toBe(1);
 });
+test.each<[string, string[], number[], string | undefined, number | undefined]>([
+  // Measured on a call that named its price before it booked, and again when it had.
+  ["the same price said twice", ["€45", "€45"], [0, 0.48, 0.52], "price_1", undefined],
+  [
+    "the same price beside another",
+    ["€45", "€60", "€45"],
+    [0.02, 0.45, 0.05, 0.48],
+    "price_2",
+    undefined,
+  ],
+  ["two prices", ["€45", "€60"], [0, 0.48, 0.52], undefined, undefined],
+  ["the same price twice, and doubt", ["€45", "€45"], [0.3, 0.3, 0.4], undefined, undefined],
+  // Doubt stays as it is, however often the other price was named.
+  ["another price", ["€45", "€45", "€60"], [0, 0.42, 0.4, 0.18], undefined, undefined],
+  [
+    "another price twice",
+    ["€45", "€45", "€60", "€60"],
+    [0, 0.42, 0.4, 0.09, 0.09],
+    undefined,
+    undefined,
+  ],
+  ["for each of two", ["€45", "€45"], [0, 0.48, 0.02, 0.48, 0.02], "price_0_each", 2],
+  ["for each, or for both", ["€45", "€45"], [0, 0.42, 0.09, 0.4, 0.09], undefined, 2],
+])("a price counts by its amount: %s", async (_said, values, chances, counted, partySize) => {
+  const prices = values.map((value, turn) => ({
+    turn,
+    value,
+    segment: `It is ${value}, ${turn}.`,
+  }));
+  const choices = prices.flatMap((_price, index) =>
+    (partySize ? ["_each", "_total"] : [""]).map((basis) => `price_${index}${basis}`),
+  );
+  const probabilities = ["none", ...choices].map((value, index) => ({
+    value,
+    probability: chances[index],
+  }));
+  const judge = createErrandJudge({
+    apiKey: "fixture",
+    fetch: (async () =>
+      Response.json({
+        answers: [
+          { choice: "agreed", confidence: 1 },
+          { choice: "turn_0", confidence: 1 },
+          {
+            choice: ["none", ...choices][chances.indexOf(Math.max(...chances))],
+            confidence: 0.28,
+            probabilities,
+          },
+        ],
+      })) as unknown as typeof fetch,
+  });
+  const review = await judge({
+    goal: "Book an eye test.",
+    turns: prices.map(({ segment }) => ({ speaker: "venue", text: segment })),
+    prices,
+    ...(partySize ? { partySize } : {}),
+  });
+  const [, index, basis] = counted?.split("_") ?? [];
+  expect(review?.price ?? undefined).toEqual(index ? prices[Number(index)] : undefined);
+  expect<string | undefined>(review?.priceBasis ?? undefined).toBe(basis);
+});
+
 test("one request selects the price and conditions independently of punctuation and broader plans", async () => {
   const segment =
     "Marisco 22 euros mínimo dos con una hora de aviso y valenciana 22 euros mínimo cuatro con tres horas de aviso";

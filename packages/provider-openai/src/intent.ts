@@ -6536,6 +6536,23 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
         ...(authority === "transaction" ? BEYOND_QUESTIONS : []),
       ]);
       const selected = prices?.length ? extra.shift() : undefined;
+      /**
+       * A venue that names a price twice is asked about both, for the words around them differ. The
+       * model can then not say which one it is, though it is sure of the price.
+       */
+      const confidenceInPrice = (quoted: NonNullable<typeof quoteOptions>[number]) => {
+        const amountOf = ({ price, basis }: typeof quoted) => JSON.stringify([price.value, basis]);
+        const same = quoteOptions!.filter((option) => amountOf(option) === amountOf(quoted));
+        if (same.length === 1) return selected!.confidence;
+        // As the model counts its own: nothing for a guess among the answers, and one if it is sure.
+        // However often an amount was named, it is one answer, and "none" is one.
+        const guess = 1 / (new Set(quoteOptions!.map(amountOf)).size + 1);
+        const chance = same.reduce(
+          (sum, { value }) => sum + (selected!.probabilities[value] ?? 0),
+          0,
+        );
+        return Math.max(selected!.confidence, (chance - guess) / (1 - guess));
+      };
       const readback = turns.some((t) => t.speaker === "assistant") ? extra.shift() : undefined;
       let noticeRequired = false;
       const selectedConditions: ErrandReview["conditions"] = {};
@@ -6746,10 +6763,8 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
           !turn || turn.choice === "include" || (grounded && answers && turn.confidence < 0.75)
         );
       });
-      const price =
-        selected && selected.confidence >= 0.75 && selected.choice !== "none"
-          ? quoteOptions?.find((option) => option.value === selected.choice)
-          : null;
+      const quoted = quoteOptions?.find(({ value }) => value === selected?.choice);
+      const price = quoted && confidenceInPrice(quoted) >= 0.75 ? quoted : null;
       const findings = {
         ...(commitment ? { commitment } : {}),
         ...(venueHolds ? { venueHolds } : {}),
