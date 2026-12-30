@@ -7,6 +7,7 @@
  * more for work. Only the yes to her offer to translate was unsure (`delegate` 0.48, `none` 0.45), which
  * leaves it with her. Said at `none` while work runs, that a message to somebody absent is no such
  * request took such a message from 0.94 to 0.56, so it is said at `steer`.
+ * Cases 15 and 16 came later and have not been asked yet.
  *
  * Usage: bun scripts/spoken-help-eval.ts [--only 1,2] [--version intent.ts] [--limit 0.02] [--price]
  *
@@ -45,6 +46,8 @@ const CASES: Case[] = [
   { said: "Dile a Paula que ya salgo, está en la oficina.", isHers: false, isBusy: true },
   { said: "Dile a Paula que ya salgo, está en la oficina.", isHers: false },
   { said: "Yeah, do it.", isHers: false, before: ["Shall I book us the table at the Blue Heron?"] },
+  { said: "Say that again in Italian, would you?", isHers: true, before: ["The bridge is shut."] },
+  { said: "Let's talk Italian for a while, I want to practise.", isHers: true },
 ];
 
 /** As on a private call. An unsure turn stays with her only if it is known to ask for something. */

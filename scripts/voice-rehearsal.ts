@@ -41,7 +41,7 @@ type SessionRequest = {
   transport?: { sdp?: string; dcid?: number };
 };
 
-const HANDING_OVER =
+export const HANDING_OVER =
   'Reply with what you say aloud next, in "say". Leave it empty to stay silent. "hand_over" is how you delegate: set it to true whenever your instructions have you delegate something now, with or without words, be it a lookup, an action or hanging up. Never invent a result: it arrives later as an update.';
 const TALKING =
   'Reply with what you say aloud next, in "say": a sentence or two, as on the phone. Leave it empty to stay silent. "hand_over" is always false.';
