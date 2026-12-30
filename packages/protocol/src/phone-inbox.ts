@@ -21,12 +21,16 @@ const lockScreenSafeString = (max: number) =>
 /** Simple review-then-delete retention defaults for Phone Inbox items and decision cards. */
 export const PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS = 72 * 60 * 60 * 1000;
 export const PHONE_INBOX_POST_REVIEW_TTL_MS = 24 * 60 * 60 * 1000;
-export const PHONE_DECISION_CARD_DEFAULT_TTL_MS = 24 * 60 * 60 * 1000;
+/**
+ * A question stays for as long as somebody waits for the answer, so this never ends one. The apps
+ * need some time ahead, which the daemon renews. A browser's timer holds no more than 24 days.
+ */
+export const PHONE_QUESTION_RENEWED_FOR_MS = 21 * 24 * 60 * 60 * 1000;
 
 export const PHONE_INBOX_RETENTION_POLICY = {
   unreviewedTtlMs: PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS,
   postReviewTtlMs: PHONE_INBOX_POST_REVIEW_TTL_MS,
-  decisionCardTtlMs: PHONE_DECISION_CARD_DEFAULT_TTL_MS,
+  questionRenewedForMs: PHONE_QUESTION_RENEWED_FOR_MS,
   recordCalls: false,
 } as const;
 

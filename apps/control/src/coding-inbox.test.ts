@@ -434,6 +434,41 @@ describe("an answer", () => {
   });
 });
 
+describe("a question that waits for weeks", () => {
+  const DAY = 24 * 60 * 60 * 1000;
+  /** The rounds of the daemon, once a day. */
+  const live = ({ phoneErrands }: Ledger, days: number) => {
+    for (let day = 1; day <= days; day += 1) {
+      const now = new Date(Date.now() + day * DAY).toISOString();
+      if (phoneErrands.scheduledWorkDue(now).purge) phoneErrands.purgeExpiredInboxItems(now);
+    }
+  };
+
+  test.each(["unread", "read"])("is still there and takes its answer, %s", async (state) => {
+    const at = await asked(FINISH);
+    const { itemId, createdAt } = at.item();
+    if (state === "read") at.ledger.phoneErrands.markInboxItemReviewed(itemId, "read");
+    live(at.ledger, 60);
+    at.restart();
+    expect(at.item()).toMatchObject({ itemId, state, createdAt });
+    expect(Date.parse(at.item().expiresAt)).toBeGreaterThan(Date.now() + 60 * DAY);
+    expect(await at.say(at.command([["Steel"]], "late"))).toBe("succeeded");
+    expect(at.t3.got).toEqual([{ finish: "steel-01" }]);
+  });
+
+  test("goes once T3 no longer waits, and a late answer reads that", async () => {
+    const at = await asked(FINISH);
+    const late = at.command([["Brass"]], "late");
+    live(at.ledger, 30);
+    at.t3.waiting = [];
+    await at.look();
+    expect(at.item().summary).toStartWith("This no longer waits for an answer.");
+    expect(await at.say(late)).toBe(CLOSED);
+    live(at.ledger, 2);
+    expect(at.items()).toEqual([]);
+  });
+});
+
 describe("a question that is over", () => {
   test("was answered in T3 or replaced there, and a late answer goes nowhere", async () => {
     const at = await asked(FINISH);
