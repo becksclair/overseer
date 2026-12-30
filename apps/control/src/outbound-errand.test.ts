@@ -1823,7 +1823,10 @@ describe("missing-info escalation before and during calls", () => {
     };
     expect(orch.recordOwnerChatReply("owner-origin", "yes")).toBe(false);
     await reply("shop-first", "yes");
-    expect((await first).note).toContain("Yes, proceed");
+    expect(await first).toMatchObject({
+      isPending: false,
+      note: expect.stringContaining("Yes, proceed"),
+    });
     expect(injections).toEqual(["shop-first"]);
     await reply("shop-second", "no");
     expect((await second).note).toContain("No, cancel");
@@ -1877,6 +1880,7 @@ describe("missing-info escalation before and during calls", () => {
       delivered: true,
       status: "delivered",
       channel: "overseer_owner_chat",
+      isPending: false,
     });
     expect(delivery.note).toContain("Owner replied in Overseer chat: Yes, pay it.");
     expect(delivery.note).not.toContain(PASSPHRASE);
@@ -4958,6 +4962,7 @@ describe("Wave 4A security and correctness regressions", () => {
         delivered: true,
         status: "delivered",
         channel: "overseer_owner_chat",
+        isPending: true,
       });
     }
     expect(chats).toHaveLength(3);
@@ -4980,6 +4985,7 @@ describe("Wave 4A security and correctness regressions", () => {
       status: "recorded",
       channel: "none",
     });
+    expect(fourth.isPending).toBeUndefined();
     expect(fourth.note).toContain("Escalation limit (3) reached");
     expect(chats).toHaveLength(3);
     expect(control.placeCalls).toEqual([]);

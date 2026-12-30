@@ -1,4 +1,4 @@
-import { expect, spyOn, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { loadBundledPersonas } from "@overseer/personas";
 import { phoneHandoff } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
@@ -20,6 +20,7 @@ import { FakePhoneLines, openCall, putPhoneLineSettings } from "./phone-runtime-
 import { openAiCall } from "./runtime-fixture.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { type Call, CARDS, openRequestsIn, startTypedWork } from "./typed-work-fixture.ts";
+import { VOICE_SPEAKS_WITH_THEM } from "./voice-note.ts";
 
 useBrainDaemon();
 
@@ -489,6 +490,112 @@ for (const [kind, direction, language, isAsked] of [
     expect(read.includes(AFTER_CALL_WITHOUT_SUMMARY)).toBe(isAsked);
   });
 
+/** Somebody has called, and this happens while a hang-up waits for what is still being said. */
+async function calledBy(
+  from: string | undefined,
+  meanwhile: () => Promise<string[] | undefined> | string[] | undefined,
+) {
+  const ended: string[] = [];
+  let isLockedOut = false;
+  const line = await setup({
+    onPhoneAuthEvent: ({ type }) => void (isLockedOut ||= type === "phone_auth_locked_out"),
+    phoneCallControl: {
+      async endCall({ sessionId }) {
+        ended.push(sessionId);
+        line.calls.closeCall(sessionId);
+      },
+      async sendDtmf() {},
+    },
+  });
+  let waits = 0;
+  line.calls.finishPhoneSpeech = async () => {
+    waits += 1;
+    return meanwhile();
+  };
+  await putPhoneLineSettings(line.work.runtime, {
+    ownerPhoneNumbers: [OWNER_NUMBER],
+    ownerNumberTestBypass: false,
+    ownerPassphrase: "quiet harbour lantern",
+  });
+  const call = await line.rings("inbound", from);
+  const { runtime } = line.work;
+  return {
+    ...line,
+    call,
+    ended,
+    waits: () => waits,
+    isLockedOut: () => isLockedOut,
+    state: () => runtime.sessionAuthState("line"),
+    end: () =>
+      runtime.invokePhoneCallTool({
+        sessionId: "line",
+        name: "end_phone_call",
+        arguments: { reason: "Done" },
+      }),
+  };
+}
+
+describe("hanging up on somebody who called", () => {
+  test("waits for them, and she can still end it if they never stop asking", async () => {
+    const WANTS = "Caller: Just the long number on the front.";
+    const { work, call, ended, waits } = await calledBy(undefined, () => [WANTS]);
+    await call.ask("They want the number of a bank card.", [
+      HANG_UP,
+      (told) => {
+        expect(told).toContain(WANTS);
+        expect(ended).toEqual([]);
+        return ["end_phone_call", { reason: "Spam", evenIfWaiting: true }];
+      },
+      { says: "" },
+    ]);
+    expect(work.exchange().join("\n")).toContain("The line is still open");
+    expect(ended).toEqual(["line"]);
+    expect(waits()).toBe(2);
+  });
+
+  test("does nothing if they hang up meanwhile, and what she found is told once", async () => {
+    const line = await calledBy(undefined, async () => {
+      await line.call.hangUp();
+      return undefined;
+    });
+    await line.call.ask("They can lift it at nine.", [HANG_UP, { says: FOUND }]);
+    const messages = () => [...line.ofCallers(), ...line.told()].join("\n");
+    await until(() => messages().includes(FOUND));
+    expect(line.ended).toEqual([]);
+    expect(line.work.exchange().join("\n")).toContain("There is no active phone call to end.");
+    expect(messages().split(FOUND)).toHaveLength(2);
+  });
+
+  test("leaves the line alone that came back meanwhile", async () => {
+    const line = await calledBy(undefined, async () => {
+      await line.rings("inbound");
+      return undefined;
+    });
+    expect(await line.end()).toMatchObject({ kind: "denied" });
+    expect(line.ended).toEqual([]);
+  });
+
+  test("does not wait for anybody if it is the owner who asks", async () => {
+    const { call, state, end, ended, waits } = await calledBy(OWNER_NUMBER, () => ["Caller: So?"]);
+    call.says("user", "quiet harbour lantern", 1_000);
+    await until(() => state() === "owner_unlocked");
+    expect(await end()).toMatchObject({ ok: true, ended: true });
+    expect([ended, waits()]).toEqual([["line"], 0]);
+  });
+
+  test("works after the wrong passphrase", async () => {
+    // Nobody judges what is said on a locked line, so nothing holds it.
+    const line = await calledBy(OWNER_NUMBER, () => undefined);
+    const { call, end, ended } = line;
+    for (const [n, guess] of ["loud", "green", "empty"].entries())
+      call.says("user", `${guess} harbour lantern`, 1_000 * (n + 1));
+    await until(line.isLockedOut);
+    expect(line.state()).toBe("owner_locked");
+    expect(await end()).toMatchObject({ ok: true, ended: true });
+    expect([ended, line.waits()]).toEqual([["line"], 1]);
+  });
+});
+
 for (const direction of ["inbound", "outbound"] as const)
   test(`an ${direction} call that the other person ends has her answer in what the owner is told`, async () => {
     const { work, places, rings, reports, told, ofCallers } = await setup();
@@ -737,6 +844,53 @@ for (const [language, locale, part, late, title, heading] of [
     expect(given[0]!.toldAlready).toContain("Harbour yard");
     expect(given[1]!.toldAlready).toContain(part);
   });
+
+for (const [who, direction] of [
+  ["the other person on a call she placed", "outbound"],
+  ["somebody who called", "inbound"],
+  ["a place that called back", "back"],
+] as const)
+  test.each([false, true])(
+    `the last words of ${who} are read for the owner, also if they are saved after it (a hang-up waits: %s)`,
+    async (isWaiting) => {
+      const LAST = "The key hangs in the harbour office.";
+      const read: string[] = [];
+      const judge = async ({ turns }: { turns: readonly { text: string }[] }) => {
+        read.push(turns.map(({ text }) => text).join("\n"));
+        return { verdict: "declined", commitment: "none", evidence: 0 } as const;
+      };
+      const back = direction === "back" ? await callsOff({ judgeCallback: judge }) : undefined;
+      const line = back ?? (await setup());
+      if (direction === "outbound") await line.places();
+      const call = back?.back ?? (await line.rings(direction as Direction));
+      call.says("user", "It is about the boat.", 1_000);
+      // The gateway settles them only once the line has ended.
+      const settled = Promise.withResolvers<void>();
+      line.calls.closeCall = async () => {
+        await settled.promise;
+        call.says("user", LAST, 2_000);
+      };
+      const wait = Promise.withResolvers<undefined>();
+      let isAsked = false;
+      line.calls.finishPhoneSpeech = () => ((isAsked = true), wait.promise);
+      const ended =
+        isWaiting &&
+        line.work.runtime.invokePhoneCallTool({
+          sessionId: "line",
+          name: "end_phone_call",
+          arguments: { reason: "Done" },
+        });
+      expect(isAsked).toBe(isWaiting);
+      await call.hangUp();
+      wait.resolve(undefined);
+      if (ended) expect(await ended).toMatchObject({ kind: "denied" });
+      settled.resolve();
+      const messages = () => [...line.reports(), ...line.ofBacks(), ...line.ofCallers()];
+      await until(() => messages().length > 0);
+      expect(messages()).toHaveLength(1);
+      expect(direction === "back" ? read : messages()).toEqual([expect.stringContaining(LAST)]);
+    },
+  );
 
 test("the report of a call without an errand is written from what was said on it", async () => {
   const report = "The Harbour yard lifts the boat at nine.";
@@ -1924,6 +2078,10 @@ for (const way of ["placed", "that she ended", "placed after a restart", "made b
     expect(looked).toContain("The call is over");
     expect(looked).toContain("That is all for Friday at five.");
     expect(looked).not.toContain("lighthouse");
+    // Its work was told who speaks, as far as there was any. Afterwards nobody does.
+    const [during, after] = looked.split("The call is over");
+    expect(during!.includes(VOICE_SPEAKS_WITH_THEM)).toBe(way === "that she ended");
+    expect(after).not.toContain(VOICE_SPEAKS_WITH_THEM);
     // Nor does the owner read them as words of this call.
     const items = work.ledger.phoneErrands.listInboxItems({ limit: 9 });
     const report = items.find(({ kind }) => kind === (isBack ? "callback_update" : "call_summary"));
@@ -1969,6 +2127,19 @@ test("a call back that calls the booking off has the calendar brought up to date
     }),
   ]);
   expect([told(), inbox()]).toEqual([[], []]);
+});
+
+test("a call back that ends while a hang-up waits is looked at once and reported once", async () => {
+  const { work, calls, back, ofBacks } = await callsOff();
+  calls.finishPhoneSpeech = async () => {
+    await back.hangUp();
+    return undefined;
+  };
+  const look = { says: TAKEN_OUT };
+  await back.ask("They call the lift off.", [HANG_UP, look, look, look]);
+  await until(() => ofBacks().length > 0);
+  expect(ofBacks()).toEqual([expect.stringContaining(TAKEN_OUT)]);
+  expect(work.exchange().filter((turn) => turn.includes("The call is over"))).toHaveLength(1);
 });
 
 test("a slow look does not hold up the report of a call back, and is told of after it", async () => {
