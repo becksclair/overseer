@@ -166,6 +166,10 @@ const TEXTS = {
       "An appointment was saved to your calendar on this call, but it is not clear what the call was about. The inbox says what it was saved for.",
     saved: (venue: string, goal: string) =>
       `An appointment was saved to your calendar on this call for ${venue}, but it is not clear that the call was about that, so please check it. An answer from there is still due. You wanted: “${goal}”`,
+    unconfirmedDue:
+      "On this call I tried to save an appointment to your calendar, but the calendar has not confirmed it, so please check whether it is there. The inbox says what it was for.",
+    unconfirmed: (venue: string, goal: string) =>
+      `On this call I tried to save an appointment to your calendar for ${venue}, but the calendar has not confirmed it, so please check whether it is there. An answer from there is still due. You wanted: “${goal}”`,
   },
   "es-ES": {
     lead: (number: string | null, at: string) =>
@@ -188,6 +192,10 @@ const TEXTS = {
       "En esta llamada se guardó una cita en tu calendario, pero no está claro de qué era la llamada. En la bandeja pone para qué se guardó.",
     saved: (venue: string, goal: string) =>
       `En esta llamada se guardó una cita en tu calendario para ${venue}, pero no está claro que la llamada fuera de eso, así que compruébala. Sigue pendiente su respuesta. Querías: «${goal}»`,
+    unconfirmedDue:
+      "En esta llamada intenté guardar una cita en tu calendario, pero el calendario no lo ha confirmado, así que comprueba si está. En la bandeja pone para qué era.",
+    unconfirmed: (venue: string, goal: string) =>
+      `En esta llamada intenté guardar una cita en tu calendario para ${venue}, pero el calendario no lo ha confirmado, así que comprueba si está. Sigue pendiente su respuesta. Querías: «${goal}»`,
   },
 } as const;
 
@@ -340,7 +348,9 @@ export class IncomingCallReports {
     const saved = ledger.phoneErrands.openWithEventFrom(startedAt, endedAt ?? startedAt);
     const due = ledger.phoneErrands
       .findPendingCallbackCandidates(number)
-      .numberMatched.filter(({ errandId }) => !saved.some((one) => one.errandId === errandId));
+      .numberMatched.filter(
+        ({ errandId }) => !saved.some(({ errand }) => errand.errandId === errandId),
+      );
     const isHeard = transcript.some(({ role }) => role === "caller");
     const isUnspoken = !!trouble && !spoken.some(({ type }) => type === "AssistantTurnFinal");
 
@@ -391,7 +401,9 @@ export class IncomingCallReports {
     const isRead = reading !== undefined && !isUnspoken;
     const isQuoted = !reading && !isUnspoken && !isLocked && (isHeard || !!asked);
     const errands = [
-      ...saved.map(({ venueName, goal }) => text.saved(venueName, goal)),
+      ...saved.map(({ errand: { venueName, goal }, isConfirmed }) =>
+        text[isConfirmed ? "saved" : "unconfirmed"](venueName, goal),
+      ),
       ...due.map(({ venueName, goal }) => text.errand(venueName, goal)),
     ];
     this.#save({
@@ -408,7 +420,11 @@ export class IncomingCallReports {
       // Without a reader they get it as it is.
       found: work && !isRead ? [text.found, quoted(work.text)].join("\n\n") : undefined,
       errands,
-      dues: [...(saved.length ? [text.savedDue] : []), ...(due.length ? [text.due] : [])],
+      dues: [
+        ...(saved.some(({ isConfirmed }) => isConfirmed) ? [text.savedDue] : []),
+        ...(saved.some(({ isConfirmed }) => !isConfirmed) ? [text.unconfirmedDue] : []),
+        ...(due.length ? [text.due] : []),
+      ],
       transcript,
       done,
       // The owner waits for a call from the number of an open errand, whatever came of it.

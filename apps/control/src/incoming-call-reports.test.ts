@@ -330,11 +330,13 @@ test.each(["hangUp", "hangUpWhileReconnecting", "hangUpAfterReconnectFailed"] as
 );
 
 test.each([
-  ["during it", NUMBER],
-  ["during it", null],
-  ["before it", NUMBER],
+  ["saved during it", NUMBER],
+  ["saved during it", null],
+  ["saved before it", NUMBER],
+  ["turned down", NUMBER],
+  ["sent and not answered", NUMBER],
 ] as const)(
-  "an appointment saved %s for an errand that the call did not settle (%s)",
+  "an appointment %s for an errand that the call did not settle (%s)",
   async (when, number) => {
     const given: unknown[] = [];
     const read = readsAs(REPORT, true);
@@ -343,27 +345,36 @@ test.each([
     });
     const { phoneErrands } = line.ledger;
     repair(line);
+    const effect = "calendar_upsert:repair";
     const save = (at: string) => {
-      phoneErrands.claimEffect("calendar_upsert:repair", "repair", "calendar_upsert", "visit", at);
-      phoneErrands.completeEffect("calendar_upsert:repair", "event-1", at);
+      phoneErrands.claimEffect(effect, "repair", "calendar_upsert", "visit", at);
+      // Otherwise the calendar has yet to answer.
+      if (when === "turned down") phoneErrands.failEffect(effect);
+      else if (when !== "sent and not answered") phoneErrands.completeEffect(effect, "event-1", at);
     };
-    if (when === "before it") save(new Date(Date.now() - 60_000).toISOString());
+    if (when === "saved before it") save(new Date(Date.now() - 60_000).toISOString());
     const call = await line.ring({ number });
     await call.say(...SAID);
-    if (when === "during it") save(new Date().toISOString());
+    if (when !== "saved before it") save(new Date().toISOString());
     await call.hangUp();
     await isReported(line);
 
-    const isSaved = when === "during it";
-    expect(given).toEqual([isSaved || undefined]);
+    const isSaved = when === "saved during it";
+    const isTried = when !== "saved before it";
+    expect(given).toEqual([isTried || undefined]);
     const [report] = line.items();
     expect(
       report!.summary.includes("saved to your calendar on this call for Talleres Quebrada"),
     ).toBe(isSaved);
     expect(line.told()[0]!.includes("An appointment was saved to your calendar")).toBe(isSaved);
+    const isUnconfirmed = isTried && !isSaved;
+    expect(report!.summary.includes("for Talleres Quebrada, but the calendar has not")).toBe(
+      isUnconfirmed,
+    );
+    expect(line.told()[0]!.includes("the calendar has not confirmed it")).toBe(isUnconfirmed);
     expect(line.told()[0]).not.toContain("Quebrada");
     // It alerts them, also if the call itself was unwanted.
-    expect(report!.priority === "high").toBe(isSaved);
+    expect(report!.priority === "high").toBe(isTried);
     expect(phoneErrands.getErrand("repair")?.state).toBe("awaiting_venue_callback");
   },
 );

@@ -538,7 +538,7 @@ describe("a reading that comes after its time", () => {
       expect(await ended).toBeUndefined();
       isWaiting(line, "optician", "tuner");
       expect(line.orch.store.openWithEventFrom(...DURING)).toMatchObject([
-        { errandId: "optician" },
+        { errand: { errandId: "optician" }, isConfirmed: true },
       ]);
     },
   );
@@ -561,7 +561,7 @@ describe("a reading that comes after its time", () => {
     await Bun.sleep(0);
     release();
     expect(await ended).toBeUndefined();
-    expect(await named).toMatchObject([{ errandId: "optician" }]);
+    expect(await named).toMatchObject([{ errand: { errandId: "optician" }, isConfirmed: true }]);
     await saving;
     isWaiting(line, "optician", "tuner");
     expect(line.orch.getErrand("tuner")?.brief?.earlierCommitment).toBeUndefined();
