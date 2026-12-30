@@ -677,7 +677,8 @@ test("a callback that could not be verified still reports what the venue did", a
     ...ringBack,
     callback: { turns: [taken], review: { verdict: "unverified" } },
   });
-  expect(quiet.message).toBe("");
+  expect(quiet.message).toContain("(Awaiting callback)");
+  expect(quiet.message).toContain(taken.slice(2));
   expect(quiet.errand.state).toBe("awaiting_venue_callback");
 });
 
