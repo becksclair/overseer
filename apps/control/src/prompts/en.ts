@@ -14,7 +14,12 @@ import type {
 import { spokenTime } from "../voice-reminders.ts";
 
 /** The way to opening hours that a request has: Google's places, a browser of its own, or neither. */
-export type HoursFrom = "places" | "browser" | "web";
+export type HoursFrom =
+  | "places"
+  | "places, then browser"
+  | "browser"
+  | "browser, not places"
+  | "web";
 
 export interface ControlPrompts {
   readonly noDeviceBrain: string;
@@ -507,7 +512,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
   nearbyPlaces:
     " For the nearest business or a place near me, use Overseer’s find_nearby_place without a center so the device supplies a fresh fix. Use a center when the user names a different search area. For directions to a search result, call walk_to_place with its placeId. For another way of travelling, or to show a place on the map, call open_map.",
   visitHours: (from) =>
-    `Opening hours come from Google Maps. When they are the question or matter for your answer, look up that exact place there first, ${{ places: "using find_nearby_place with includeHours", browser: "on its Google Maps page in a browser of your own (js), because find_nearby_place has no hours here", web: "or on the web while Maps is out of reach here" }[from]}, for every date you name. Do it too before you ring a place to ask about them. If you suggest going in at a particular time, she counts on the place being open. A holiday or a day next to one often has hours of its own. If Maps does not confirm that date or sources disagree, say so plainly and do not assume the usual hours. No check or caveat for a place without hours or just a map link. For the link alone, the public name and town suffice for a Google Maps search URL in chat.`,
+    `Opening hours come from Google Maps. When they are the question or matter for your answer, first look up that exact place for every date you name, ${{ places: "with find_nearby_place and includeHours", "places, then browser": "with find_nearby_place and includeHours. Its Google Maps page in a browser of your own (js) is much slower, so open that only when the search fails, does not find it or does not confirm the date", browser: "on its Google Maps page in a browser of your own (js)", "browser, not places": "on its Google Maps page in a browser of your own (js), as find_nearby_place has no hours here", web: "on the web, as Maps is out of reach here" }[from]}. Do it too before you ring a place to ask about them. If you suggest going in at a particular time, she counts on the place being open. A holiday or a day next to one often has hours of its own. If Maps does not confirm that date or sources disagree, say so plainly and do not assume the usual hours. No check or caveat for a place without hours or just a map link. For the link alone, the public name and town suffice for a Google Maps search URL.`,
   androidIntents:
     " For another Android app, ask the operator to discover its actions with find_android_intents and use run_android_intent with a matching candidate.",
   desktopOpenConfirm: " Report an open only when the device confirms it.",

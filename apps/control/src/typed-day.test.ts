@@ -27,8 +27,9 @@ import {
 } from "./obsidian-read.ts";
 import { FakePhoneRealtime, openCall, RecordingOperator } from "./phone-runtime-fixture.ts";
 import { NodeReplWorkerPool } from "./node-repl-worker.ts";
+import type { HoursFrom } from "./prompts/en.ts";
 import { controlPrompts } from "./prompts/index.ts";
-import type { PhoneResult } from "./device-tools.ts";
+import { hoursFrom, type PhoneResult } from "./device-tools.ts";
 import { recordedSources } from "./source-labels.ts";
 import { inBothLanes } from "./test-support.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
@@ -227,7 +228,7 @@ test("what is typed on any device is told to get opening hours from Google Maps"
 const runsNoCode = () => {
   throw new Error("Nothing here runs code");
 };
-test("without a Google key, opening hours are not said to come from the search for places", async () => {
+test("opening hours are said to come only from where this computer can look them up", async () => {
   const { chat } = await day("phone", { chatLane: true });
   const [alone] = await chat.say("alone", "When does the bakery open?", [], []);
   expect(alone!.text).toContain(controlPrompts("en").visitHours("web"));
@@ -237,16 +238,39 @@ test("without a Google key, opening hours are not said to come from the search f
   );
   const withBrowser = await day("phone", { chatLane: true, runtime: { nodeRepl } });
   const [browsing] = await withBrowser.chat.say("browsing", "When does the bakery open?", [], []);
-  expect(browsing!.text).toContain(controlPrompts("en").visitHours("browser"));
+  expect(browsing!.text).toContain(controlPrompts("en").visitHours("browser, not places"));
+
+  withGoogleKey();
+  const [both] = await withBrowser.chat.say("both", "And the florist?", [], []);
+  expect(both!.text).toContain(controlPrompts("en").visitHours("places, then browser"));
 });
 
+const waysWith = (...tools: string[]) => hoursFrom(new Set(tools));
 test("each way to opening hours is named only where it is there", () => {
+  expect([waysWith(), waysWith("find_nearby_place"), waysWith("public_web_fetch")]).toEqual([
+    undefined,
+    undefined,
+    "web",
+  ]);
+  expect(waysWith("js", "public_web_search")).toBe("browser");
+  expect(waysWith("js", "find_nearby_place")).toBe("browser, not places");
+  withGoogleKey();
+  expect([
+    waysWith("js"),
+    waysWith("find_nearby_place"),
+    waysWith("find_nearby_place", "js"),
+  ]).toEqual(["browser", "places", "places, then browser"]);
+
   for (const locale of ["en", "es-ES"] as const) {
     const { visitHours } = controlPrompts(locale);
-    const ways = (["places", "browser", "web"] as const).map(visitHours);
-    for (const words of ways) expect(words).toContain("Google Maps");
-    expect(ways.map((words) => words.includes("includeHours"))).toEqual([true, false, false]);
-    expect(ways.map((words) => words.includes("(js)"))).toEqual([false, true, false]);
+    const namedBy = (...ways: HoursFrom[]) =>
+      ways.map((way) => ["includeHours", "(js)"].map((name) => visitHours(way).includes(name)));
+    expect(namedBy("places", "places, then browser", "browser", "web")).toEqual([
+      [true, false],
+      [true, true],
+      [false, true],
+      [false, false],
+    ]);
   }
 });
 
