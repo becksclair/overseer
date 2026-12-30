@@ -6592,9 +6592,10 @@ describe("Decisions judges", () => {
     },
     {
       she: "answers it as late as she may",
-      next: [{ at: 2_400, role: "output", text: "Grazie, arrivederci." }],
+      // Shorter than her turn stays open, which is not to hold the line.
+      next: [{ at: 2_400, role: "output", text: "Ciao.", lasts: 100 }],
       waits: [false, false],
-      closesAt: 2_400 + 1_000 + 700,
+      closesAt: 2_400 + 100 + 700,
     },
     {
       she: "asks something else",
@@ -6623,17 +6624,19 @@ describe("Decisions judges", () => {
     const { providerSessionId } = await live.start();
     const target = { voiceSessionId: "voice-1", providerSessionId };
     await live.gateway.waitUntilConnected(target);
-    const words = (role: string, delta: string, start_ms: number) =>
+    const words = (role: string, delta: string, start_ms: number, lasts = 1_000) =>
       live.push({
         type: `session.${role}_transcript.delta`,
         delta,
         start_ms,
-        end_ms: start_ms + 1_000,
+        end_ms: start_ms + lasts,
       });
     words("input", "Arrivederci.", 0);
     const saidAt = Date.now();
-    for (const { at, role, text } of scene.next)
-      setTimeout(() => words(role, text, 1_000 + at), at);
+    for (const said of scene.next) {
+      const lasts = "lasts" in said ? said.lasts : undefined;
+      setTimeout(() => words(said.role, said.text, 1_000 + said.at, lasts), said.at);
+    }
 
     const lastWords = await live.gateway.finishPhoneSpeech(target);
     // What she says before it is judged is judged with it.
