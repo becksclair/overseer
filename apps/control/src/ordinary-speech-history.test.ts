@@ -250,7 +250,7 @@ test("a phone call cannot take the session of an app call before its last words 
 
 /** Until the function it returns is called, it is open whether words hold the passphrase. */
 const holdCheck = () => {
-  const checked = Promise.withResolvers<void>();
+  let checked = Promise.withResolvers<void>();
   let isAsked = false;
   const check = spyOn(PhoneLinePassphraseStore.prototype, "scrubPassphrase");
   check.mockImplementation(async (text) => {
@@ -262,7 +262,14 @@ const holdCheck = () => {
     checked.resolve();
     check.mockRestore();
   });
-  return { finish: () => checked.resolve(), isAsked: () => isAsked };
+  /** Ends the check that is held, and holds the next one. */
+  const finishOne = () => {
+    const { resolve } = checked;
+    checked = Promise.withResolvers<void>();
+    isAsked = false;
+    resolve();
+  };
+  return { finish: () => checked.resolve(), finishOne, isAsked: () => isAsked };
 };
 
 test("an app call cannot take the session of a phone call before its last words are settled", async () => {
@@ -402,6 +409,37 @@ test("an app call that waits for last words goes on once they are checked and sa
     check.finish();
     expect((await timers.through(next)).ok).toBe(true);
     expect(saidIn(talk)).toEqual([["The code is on the blue card.", "exclude"]]);
+  } finally {
+    check.finish();
+    await close();
+  }
+});
+
+test("an app call waits as well for what is said on the phone while it already waits", async () => {
+  using timers = stoppedClock();
+  const check = holdCheck();
+  const talk = await conversation({ judgeScreen: async () => "ordinary" });
+  const { call, say, end, close } = talk;
+  try {
+    expect((await timers.through(call("POST", inbound))).ok).toBe(true);
+    say("input", "The code is on the blue card.", 100);
+    await timers.until(check.isAsked);
+    const sleep = spyOn(Bun, "sleep");
+    onTestFinished(() => sleep.mockRestore());
+    const next = call("POST");
+    await timers.until(() => sleep.mock.calls.some(([ms]) => ms === 1_000));
+    // The line is still up. They add something and hang up.
+    say("input", "It is under the lamp.", 2_000);
+    end();
+    check.finishOne();
+    await timers.until(check.isAsked);
+    await timers.pass(5);
+    check.finish();
+    expect((await timers.through(next)).ok).toBe(true);
+    expect(saidIn(talk)).toEqual([
+      ["The code is on the blue card.", "exclude"],
+      ["It is under the lamp.", "exclude"],
+    ]);
   } finally {
     check.finish();
     await close();
