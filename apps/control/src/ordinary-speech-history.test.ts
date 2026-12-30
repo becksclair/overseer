@@ -1047,6 +1047,43 @@ test("a daemon stop during judgment leaves later replies eligible", async () => 
   }
 });
 
+test.each([
+  ["is known only as the daemon stops", true],
+  ["is not known by then", false],
+])(
+  "what she promised to words is handed over at a stop only with what they are about: it %s",
+  async (_, isKnown) => {
+    using timers = stoppedClock();
+    const judged = Promise.withResolvers<"ordinary">();
+    const said = ["What does COBALT cost by the crate?", "I'll look that up for you."] as const;
+    const options: Parameters<typeof conversation>[0] = {
+      judgeScreen: ({ dialogue }) =>
+        dialogue.at(-1)!.text === said[0] ? judged.promise : Promise.resolve("ordinary"),
+      classify: async () => "none",
+      judgePromise: async () => true,
+    };
+    let host = await conversation(options);
+    const requests = () =>
+      host.ledger
+        .replay(host.ids().voiceSessionId, 0)
+        .events.filter(({ type }) => type === "TaskAccepted").length;
+    const attempt = { desktopAttemptId: crypto.randomUUID() };
+    try {
+      expect((await timers.through(host.call("POST", attempt))).ok).toBe(true);
+      host.say("input", said[0], 100);
+      host.say("output", said[1], 200);
+      const stopped = host.stop();
+      if (isKnown) judged.resolve("ordinary");
+      await timers.over(stopped);
+      expect(requests()).toBe(isKnown ? 1 : 0);
+      host = await conversation({ ...options, goesOn: host });
+      expect(host.remember()).toEqual(isKnown ? [...said] : []);
+    } finally {
+      await host.close();
+    }
+  },
+);
+
 test.each(["ordinary", "screen", "unsure"] as const)(
   "what she says waits for a verdict and is kept for ordinary speech and resolved looks (%s)",
   async (verdict) => {

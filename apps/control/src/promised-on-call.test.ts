@@ -539,6 +539,17 @@ describe.each(["withheld", "excluded"] as const)("on a call that is %s", (how) =
     expect(on.judged).toEqual([]);
   });
 
+  test("nor does it if the daemon stopped meanwhile", async () => {
+    const on = await correctedInPrivate(how);
+    on.triesMarlin();
+    await on.restart();
+    // Outside the main conversation it waits for the app that it was asked in.
+    await on.owner(MAC);
+    await until(() => on.done(MAC) === 1);
+    expect(on.rule()).toBe(ofCoffee("Finch"));
+    expect(on.judged).toEqual([]);
+  });
+
   test("nor does it as an addition to work asked for since", async () => {
     const on = await correctedInPrivate(how);
     // Its first call is not started, because it has not read the addition yet.

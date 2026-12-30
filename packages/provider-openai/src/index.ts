@@ -14916,6 +14916,17 @@ export class OpenAiLiveGateway {
     this.lastWords.set(voiceSessionId, { ...ended, timer });
   }
 
+  /** Words that are still judged are not settled by this. What she promised counts only after it. */
+  private async passPromises({ call, settled }: LastWords): Promise<void> {
+    try {
+      await settled;
+      await this.routeAfterHangUp(call, []);
+      await call.passing;
+    } catch (error) {
+      this.opts.onError?.(error);
+    }
+  }
+
   private takeLastWords(voiceSessionId: string) {
     const ended = this.lastWords.get(voiceSessionId);
     clearTimeout(ended?.timer);
@@ -15218,9 +15229,9 @@ export class OpenAiLiveGateway {
     const ids = new Set([...this.creating.keys(), ...this.calls.keys()]);
     const settling = [...ids].flatMap((id) => this.closeCall(id) ?? []);
     // Nobody here is left to see whether the owner comes back, and no other process knows of it.
-    for (const [id, { call }] of this.lastWords) {
+    for (const [id, ended] of this.lastWords) {
       this.takeLastWords(id);
-      if (call.held.size) settling.push(this.finishCall(call, [], true).then(() => call.passing));
+      settling.push(this.passPromises(ended));
     }
     for (const socket of this.closeDrains.keys()) this.finishCloseDrain(socket);
     for (const pending of queued) void pending.retry().catch((error) => this.opts.onError?.(error));
