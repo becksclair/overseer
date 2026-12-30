@@ -1487,10 +1487,14 @@ export type OperatorRuntimeOptions = Omit<
       trust?: BackgroundTrust;
       sources?: Sources;
     }): void;
-    /** What the work of a call with somebody else has just read, given to her silently. */
+    /**
+     * What the work of a call with somebody else has just read, given to her silently.
+     * `providerCallId` is the hand-over that it reads it for.
+     */
     giveReading?(input: {
       voiceSessionId: string;
       providerSessionId: string;
+      providerCallId: string | undefined;
       reading: string;
       sources: Sources;
     }): boolean;
@@ -12241,7 +12245,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         return connection ? phoneCallBindingForConnection(sessionId, connection) : undefined;
       },
       onPhoneCallToolEvent: emitPhoneCallToolEvent,
-      givenToVoice: (sessionId, tool, data) => {
+      givenToVoice: (sessionId, forTask, tool, data) => {
         const connection = openAiConnections.get(sessionId);
         if (connection?.state !== "ready") return false;
         const locale = sessionLocale(sessionId) ?? "en";
@@ -12251,6 +12255,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           options.openAiRealtime?.giveReading?.({
             voiceSessionId: sessionId,
             providerSessionId: connection.providerSessionId,
+            providerCallId: ledger.delegationForTask(sessionId, forTask)?.providerCallId,
             reading,
             sources: [{ kind: "calendar" }],
             restsOn: NOTHING,

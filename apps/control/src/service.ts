@@ -918,7 +918,7 @@ export type ControlServiceOptions = {
    * What the work of a call with somebody else has just read. Returns whether the voice on it has
    * that now, so that the work does not have to write it down for her.
    */
-  givenToVoice?: (sessionId: string, tool: string, data: unknown) => boolean;
+  givenToVoice?: (sessionId: string, taskId: string, tool: string, data: unknown) => boolean;
   /** Whether a standard Overseer voice call is active for this session. */
   isVoiceCallActive?: (sessionId: string) => boolean;
   /** Tells from now on whether the voice call that is up in this session has ended. */
@@ -9097,7 +9097,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return isExternalPublic && isCurrent()
               ? markedIfGiven(
                   result,
-                  (data) => options.givenToVoice?.(sessionId, name, data) === true,
+                  (data) => options.givenToVoice?.(sessionId, expected.taskId, name, data) === true,
                 )
               : result;
           },

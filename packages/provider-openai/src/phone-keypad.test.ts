@@ -249,8 +249,8 @@ async function ring(
     /** A hand-over from now on goes into this work. */
     isAtWork: (task: string) => void (activeTask = task),
     /** What her work has just read. */
-    reads: (reading: string) =>
-      gateway.giveReading({ ...line, reading, sources: [{ kind: "calendar" }] }),
+    reads: (providerCallId: string, reading: string) =>
+      gateway.giveReading({ ...line, providerCallId, reading, sources: [{ kind: "calendar" }] }),
     owed,
     /** The same, and Live has read it. */
     answers: async (providerCallId: string, output: unknown) => {
@@ -1796,7 +1796,7 @@ test("what her work reads for a call reaches her at once, and does not make her 
   using call = await withPerson();
   const { id } = call;
   const before = call.given("commentary").length;
-  expect(call.reads(AGENDA)).toBe(true);
+  expect(call.reads(call.id, AGENDA)).toBe(true);
   await until(() => call.given("thinking").includes(JUST_READ["it-IT"](AGENDA)));
   expect(call.given("commentary")).toHaveLength(before);
   expect(call.isReleased(id)).toBe(false);
@@ -1819,13 +1819,13 @@ test("a reading that Live refused is given once more, and one after the call to 
   using call = await withPerson();
   const framed = JUST_READ["it-IT"](AGENDA);
   const times = () => call.given("thinking").filter((text) => text === framed).length;
-  call.reads(AGENDA);
+  call.reads(call.id, AGENDA);
   await until(() => times() === 1);
   call.takesAllBut(framed);
   await until(() => times() === 2);
 
   call.hangUp();
-  expect(call.reads(AGENDA)).toBe(false);
+  expect(call.reads(call.id, AGENDA)).toBe(false);
   expect(times()).toBe(2);
 });
 
@@ -1833,7 +1833,7 @@ test("what the work read is with her before the word that it is in, however soon
   using call = await withPerson();
   const before = call.sentTexts().length;
   // Live may still ask her to acknowledge the hand-over, and a silent note would call that off.
-  call.reads(AGENDA);
+  call.reads(call.id, AGENDA);
   await call.answers(call.id, { status: "completed", summary: "", isSilent: true });
   expect(call.sentTexts().slice(before)).toEqual([
     JUST_READ["it-IT"](AGENDA),
@@ -1849,9 +1849,9 @@ test.each(["was down as it came", "was lost before Live had taken it"])(
     const times = () => call.given("thinking").filter((text) => text === framed).length;
     if (when === "was down as it came") {
       call.drops();
-      expect(call.reads(AGENDA)).toBe(true);
+      expect(call.reads(call.id, AGENDA)).toBe(true);
     } else {
-      call.reads(AGENDA);
+      call.reads(call.id, AGENDA);
       await until(() => times() === 1);
       call.drops();
     }
@@ -1870,10 +1870,11 @@ test.each(["was down as it came", "was lost before Live had taken it"])(
 
 test("a reading is told of when the work ends that made it, and not when another one does", async () => {
   using call = await withPerson();
-  call.reads(AGENDA);
   call.say(" E quanto costa?");
   const second = call.handOver();
   await until(() => call.handedOver.length === 2);
+  // The first goes on while the second waits for its turn.
+  call.reads(call.id, AGENDA);
   const cues = () => call.given("commentary").filter((text) => text === RESULT_IS_IN["it-IT"]);
   await call.answers(second, { status: "completed", summary: "", isSilent: true });
   expect(cues()).toHaveLength(0);
@@ -1885,7 +1886,7 @@ test("a long reading comes in notes that fit, each of which says what it is", as
   using call = await withPerson();
   const lines = Array.from({ length: 40 }, (_line, at) => `- 15:30–16:15: Dentista ${at}`);
   const [before, after] = JUST_READ["it-IT"]("|").split("|") as [string, string];
-  call.reads(lines.join("\n"));
+  call.reads(call.id, lines.join("\n"));
   const notes = () => call.given("thinking").filter((text) => text.startsWith(before));
   await until(() => notes().at(-1)?.includes("Dentista 39") === true);
   expect(notes().every((text) => text.endsWith(after))).toBe(true);

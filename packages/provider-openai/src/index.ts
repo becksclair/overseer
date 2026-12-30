@@ -10943,10 +10943,16 @@ export class OpenAiLiveGateway {
   /**
    * Gives her what her work has just read on a call with somebody else, so that she has it for her
    * next words and not only once the work has written about it. It does not make her speak: that the
-   * result is in is said when the work ends. Returns whether she has it, or gets it once the line is
+   * result is in is said when the work on `providerCallId` ends. Returns whether she has it, or gets it once the line is
    * back.
    */
-  giveReading(input: SessionIds & { reading: string; sources: Sources }): boolean {
+  giveReading(
+    input: SessionIds & {
+      providerCallId: string | undefined;
+      reading: string;
+      sources: Sources;
+    },
+  ): boolean {
     const call = this.calls.get(input.voiceSessionId);
     const reading = withSpokenCodes(trimmed(input.reading), call?.language ?? "en");
     if (
@@ -10960,11 +10966,11 @@ export class OpenAiLiveGateway {
     )
       return false;
     const inFrame = JUST_READ[call.language];
-    const { sources } = input;
+    const { sources, providerCallId } = input;
     for (const part of splitText(reading, APPEND_TOKENS - byteLength(inFrame(""))))
       (call.readings ??= []).push({ content: inFrame(part), sources });
     this.afterAcknowledgement(call, () => this.flushReadings(call));
-    if (call.work) (call.silentReadingOf ??= new Set()).add(call.work.callId);
+    if (providerCallId) (call.silentReadingOf ??= new Set()).add(providerCallId);
     call.results.push({ text: reading, isPartial: true });
     if (call.results.length > MAX_RESULTS_KEPT) call.results.shift();
     return true;
