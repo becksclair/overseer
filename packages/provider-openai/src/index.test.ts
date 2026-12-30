@@ -64,6 +64,8 @@ const stillWorkingCue = expect.stringMatching(
 function harness(
   options: {
     language?: "en" | "es-ES";
+    onContextDropped?: LiveGatewayOptions["onContextDropped"];
+    onContextCompacted?: LiveGatewayOptions["onContextCompacted"];
     judgeHeard?: LiveGatewayOptions["judgeHeard"];
     openWork?: LiveGatewayOptions["openWork"];
     onPhoneSceneCommand?: LiveGatewayOptions["onPhoneSceneCommand"];
@@ -177,6 +179,8 @@ function harness(
     judgeHeard: options.judgeHeard,
     openWork: options.openWork,
     onStandby: (change) => standby.push(change),
+    onContextDropped: options.onContextDropped,
+    onContextCompacted: options.onContextCompacted,
     onUsage: (sample) => usage.push(sample),
     onProviderClosed: providerClosed,
     ...(options.onDiagnostic ? { onDiagnostic: options.onDiagnostic } : {}),
@@ -3261,6 +3265,28 @@ describe("OpenAiLiveGateway", () => {
     const [reseed] = live.appends("instructions");
     expect(reseed?.content).toContain("No work is in progress.");
     expect(reseed?.content).toContain("There are 67 files.");
+  });
+
+  test("a large context drop below the compaction threshold signals only the loss of history", async () => {
+    const dropped = jest.fn(() => {});
+    const compacted = jest.fn(() => {});
+    const live = harness({ onContextDropped: dropped, onContextCompacted: compacted });
+    await live.start();
+    const usage = (usage_ratio: number) =>
+      live.push({ type: "session.usage.updated", context_window: { usage_ratio } });
+    usage(0.23);
+    usage(0.21);
+    expect(dropped).not.toHaveBeenCalled();
+    usage(0.068);
+    expect(dropped).toHaveBeenCalledWith({
+      voiceSessionId: "voice-1",
+      providerSessionId: "live_1",
+    });
+    expect(compacted).not.toHaveBeenCalled();
+    usage(0.92);
+    usage(0.31);
+    expect(compacted).toHaveBeenCalledTimes(1);
+    expect(dropped).toHaveBeenCalledTimes(1);
   });
 
   test("LiveContextMeter reports a compaction only for a large drop from near the limit", () => {

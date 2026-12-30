@@ -747,6 +747,28 @@ test("only earlier transcript excerpts return on compaction, once and on their o
   }
 });
 
+test("a smaller context drop releases held quotes without restating the full call", async () => {
+  const call = await quietPrepCall();
+  quoted(call);
+  try {
+    await call.prepare("Her: The surprise is a kayak.");
+    await until(() => call.fixture.requests.length === 1);
+    await call.prepare("Her: The surprise is a kayak. Remember that.");
+    await until(() => call.fixture.requests.length === 2);
+    expect(call.openAiRealtime.backgrounds).toEqual([]);
+    call.runtime.handleOpenAiContextDropped({
+      voiceSessionId: "voice-1",
+      providerSessionId: "rtc_voice_1",
+    });
+    expect(call.openAiRealtime.backgrounds).toHaveLength(1);
+    expect(call.quotes()[0]?.brief).toContain("The surprise is a kayak.");
+    call.compact();
+    expect(call.quotes()).toHaveLength(1);
+  } finally {
+    await call.close();
+  }
+});
+
 test("a recovered connection gets both held and previously released quotes at its own compaction", async () => {
   const call = await quietPrepCall();
   quoted(call);

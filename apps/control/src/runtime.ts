@@ -18850,21 +18850,25 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (motion && hasMotion())
       sendFact(motionBrief(motion, locale), hasMotion, "owner_memory", given("location"));
   };
+  // Neither full compaction nor a smaller engine replacement identifies the lost turns.
+  // Release only excerpts requested before this boundary. Earlier instructions survive it.
+  const handleOpenAiContextDropped = (call: CallIdentity) => {
+    const lane = quietLanes.get(call.voiceSessionId);
+    if (!lane) return;
+    const current = quietTalkCurrent(call, lane);
+    if (!current()) return;
+    lane.talk.compaction++;
+    for (const quote of transcriptFor(call.voiceSessionId, lane.talk)?.quotes ?? []) {
+      if (quote.toldOn === call.providerSessionId) continue;
+      quote.toldOn = call.providerSessionId;
+      deliverContextBrief(call, lane, current, quote, true);
+    }
+  };
+
   const handleOpenAiContextCompacted = (call: CallIdentity) => {
     const compacted = openAiConnections.get(call.voiceSessionId);
     if (!closing && compacted?.providerSessionId === call.providerSessionId) {
-      // Live reports a context drop without saying which turns survived. Release only
-      // excerpts requested before this boundary. Instructions already sent survive it.
-      const lane = quietLanes.get(call.voiceSessionId);
-      const current = lane && quietTalkCurrent(call, lane);
-      if (lane && current?.()) {
-        lane.talk.compaction++;
-        for (const quote of transcriptFor(call.voiceSessionId, lane.talk)?.quotes ?? []) {
-          if (quote.toldOn === call.providerSessionId) continue;
-          quote.toldOn = call.providerSessionId;
-          deliverContextBrief(call, lane, current, quote, true);
-        }
-      }
+      handleOpenAiContextDropped(call);
       delete compacted.cardTexts;
       service.retellWaitingCards(call.voiceSessionId);
     }
@@ -21896,6 +21900,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     handleOpenAiFunctionCall,
     handleLastWordsDropped,
     handleOpenAiMemoryRecall,
+    handleOpenAiContextDropped,
     handleOpenAiContextCompacted,
     canPeekContext,
     isThreadAtRest,

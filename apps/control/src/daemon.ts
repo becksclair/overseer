@@ -1162,6 +1162,7 @@ async function startDaemon(
         | "handleOpenAiFunctionCall"
         | "handleLastWordsDropped"
         | "handleOpenAiMemoryRecall"
+        | "handleOpenAiContextDropped"
         | "handleOpenAiContextCompacted"
         | "handleOpenAiSidebandReconnected"
         | "handleOwnerBack"
@@ -1467,6 +1468,7 @@ async function startDaemon(
         }
       }
     },
+    onContextDropped: (call) => voice?.handleOpenAiContextDropped(call),
     onContextCompacted({ voiceSessionId: session, providerSessionId, before, after }) {
       voice?.handleOpenAiContextCompacted({ voiceSessionId: session, providerSessionId });
       note("call.compacted", { session, before, after });

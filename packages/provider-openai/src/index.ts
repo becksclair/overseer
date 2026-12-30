@@ -933,6 +933,8 @@ export type LiveGatewayOptions = {
   }) => void;
   /** Confirmed by the provider, never inferred from local teardown. */
   onProviderClosed?: () => void;
+  /** A large context drop outside a full compaction, e.g. a standby engine replacement. */
+  onContextDropped?: (call: { voiceSessionId: string; providerSessionId: string }) => void;
   /** Live compacted the conversation (see `LiveContextMeter`); state was re-seeded. */
   onContextCompacted?: (compaction: {
     voiceSessionId: string;
@@ -4416,7 +4418,14 @@ export class OpenAiLiveGateway {
       call.unheard.forgetNotes();
       if (call.capabilitiesTracked || this.isVideoActive(call)) this.syncCapabilities(call, true);
     }
-    if (!compaction) return;
+    if (!compaction) {
+      if (contextDropped)
+        this.opts.onContextDropped?.({
+          voiceSessionId: call.voiceSessionId,
+          providerSessionId: call.providerSessionId,
+        });
+      return;
+    }
     // Appended instructions survive a compaction; thinking and commentary may not, and the
     // replacement engine keeps only about 8,000 tokens of history. Restate what she must not lose.
     call.background.push(
