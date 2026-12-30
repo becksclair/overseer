@@ -1,4 +1,4 @@
-import { expect, spyOn, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import type { SessionCall } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
 import { stoppedClock } from "@overseer/test-support/clock";
@@ -182,25 +182,55 @@ test("a failure the voice was told about is no answer", async () => {
   }
 });
 
-test("the log shows when a part was due and what became of it, without its words", async () => {
-  const noted: [string, DiagnosticFields][] = [];
-  const stopNoting = addDiagnosticSink({
-    record: (type, fields) => void (type.startsWith("part.") && noted.push([type, fields])),
+/** What the log says of the parts of a result. */
+function partsLogged() {
+  const parts: [string, DiagnosticFields][] = [];
+  const stop = addDiagnosticSink({
+    record: (type, fields) => void (type.startsWith("part.") && parts.push([type, fields])),
     protect() {},
   });
-  const live = await call({ partialReplyDelayMs: 0 });
-  try {
-    operatorReply(live.operator, "one", "It opens at nine.");
-    await until(() => noted.length === 2);
-    const scope = { session: "voice-1", task: expect.any(String) };
-    expect(noted).toEqual([
-      ["part.due", { ...scope, isOver: false }],
-      ["part.told", { ...scope, outcome: "told" }],
-    ]);
-  } finally {
-    stopNoting();
-    await live.stop();
-  }
+  return { parts, [Symbol.dispose]: stop };
+}
+/** What it has of the one that was due first, second and so on. */
+const logged = (nth: number, outcome: string): [string, DiagnosticFields][] => {
+  const part = { session: "voice-1", task: expect.any(String), part: nth };
+  return [
+    ["part.due", part],
+    ["part.outcome", { ...part, outcome }],
+  ];
+};
+
+describe("the log has each time that a part was due and what became of it, without its words:", () => {
+  test("told", async () => {
+    using log = partsLogged();
+    const live = await call({ partialReplyDelayMs: 0 });
+    try {
+      operatorReply(live.operator, "one", "It opens at nine.");
+      await until(() => log.parts.length === 2);
+      operatorReply(live.operator, "two", "It closes at five.");
+      await until(() => log.parts.length === 4);
+      expect(log.parts).toEqual([...logged(1, "told"), ...logged(2, "told")]);
+    } finally {
+      await live.stop();
+    }
+  });
+
+  test("left to the end, as the work was over by then", async () => {
+    using log = partsLogged();
+    const isWhole = Promise.withResolvers<"complete">();
+    const live = await call({ partialReplyDelayMs: 0, judgeReply: () => isWhole.promise });
+    try {
+      operatorReply(live.operator, "one", "It opens at nine.");
+      operatorFinish(live.operator, "run-1:completed");
+      await until(() => log.parts.length === 2);
+      expect(live.outputs).toEqual([]);
+      isWhole.resolve("complete");
+      await until(() => live.outputs.length === 1);
+      expect(log.parts).toEqual(logged(1, "work_over"));
+    } finally {
+      await live.stop();
+    }
+  });
 });
 
 test("a result given in parts is one answer, once all of it was given", async () => {
