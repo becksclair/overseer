@@ -3795,7 +3795,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         });
       const conversationRoute = matchConversationRoute(url.pathname);
       if (conversationRoute)
-        return handleConversationRoute({
+        return await handleConversationRoute({
           request,
           match: conversationRoute,
           reader: readerOf(authenticated),
