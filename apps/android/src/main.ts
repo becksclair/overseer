@@ -344,7 +344,11 @@ type NativeBridge = {
     mime?: string;
   }): Promise<void>;
   sendScreenControl(options: ScreenControl): Promise<{ sent: boolean }>;
-  controlBusy(options: { sessionId: string; connectionEpoch: number; busy: boolean }): Promise<void>;
+  controlBusy(options: {
+    sessionId: string;
+    connectionEpoch: number;
+    busy: boolean;
+  }): Promise<void>;
   sendControl(options: { message: string }): Promise<{ sent: boolean }>;
   disconnectControl(options?: { afterVoice: boolean }): Promise<{ closed: boolean }>;
   /** iPad only. */
