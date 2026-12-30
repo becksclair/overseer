@@ -385,6 +385,36 @@ test("a commitment is judged apart from an outcome that could not be verified", 
   expect((await reviewBooking(["declined", 0.99], ["unclear", 0.8]))?.commitment).toBe("possible");
 });
 
+const ifSettled = async (...input: Parameters<typeof reviewBooking>) => {
+  const review = await reviewBooking(...input);
+  expect(review?.verdict).toBe("unverified");
+  return review?.verdict === "unverified" ? review.ifSettled : undefined;
+};
+test("an unsure review tells what to go by if another reading finds the booking settled", async () => {
+  const swayed: [string, number] = ["changed", 0.24];
+  const doubtful: [string, number] = ["none", 0.63];
+  expect(await ifSettled(swayed, doubtful)).toEqual({
+    verdict: "agreed",
+    evidence: 1,
+    undecided: "changed",
+    supportingTurns: [1],
+  });
+  // Every point that it found on the owner's limits goes with it.
+  expect(
+    await ifSettled(swayed, doubtful, "turn_1", { time: ["ruled_out", 0.4], cost: ["yes", 0.4] }),
+  ).toMatchObject({ doubts: ["time", "cost"] });
+  expect(await ifSettled(["outside", 0.6], doubtful)).toMatchObject({ mayDiffer: true });
+  // It rests on the venue's words, also if the assistant's were chosen.
+  expect(await ifSettled(["agreed", 0.9], doubtful, "turn_2")).toMatchObject({ evidence: 1 });
+  for (const [outcome, commitment, authority] of [
+    [swayed, ["none", 0.9]],
+    [["changed", 0.5], doubtful],
+    [["callback", 0.7], doubtful],
+    [swayed, doubtful, "information"],
+  ] as [[string, number], [string, number], "information"?][])
+    expect(await ifSettled(outcome, commitment, "turn_1", {}, authority)).toBeUndefined();
+});
+
 test("a sure booking counts as agreed, whatever the doubt about what the owner allowed", async () => {
   const made = ["made", 0.99] as [string, number];
   for (const [outcome, commitment] of [

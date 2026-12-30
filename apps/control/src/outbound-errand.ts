@@ -8834,7 +8834,6 @@ export class OutboundErrandOrchestrator {
               ? conditionCandidates(turns, true, true, language)
               : [],
           }).catch(() => undefined);
-        noteUndecided(review, input.phoneSessionId);
         if (hasEnded()) return undefined;
       }
       const reading = savedOutcome
@@ -8847,6 +8846,11 @@ export class OutboundErrandOrchestrator {
             turns,
           });
       if (hasEnded()) return undefined;
+      // The review was not sure and the reading of the same call is. What the review found on the
+      // owner's limits still counts.
+      if (review?.verdict === "unverified" && reading?.appointment === "settled")
+        review = review.ifSettled ?? review;
+      noteUndecided(review, input.phoneSessionId);
       const called = matchedErrand;
       const readIn = (locale: VoiceLocale | undefined) =>
         callbackAnswers(
@@ -8869,17 +8873,6 @@ export class OutboundErrandOrchestrator {
       const locale = savedOutcome?.locale ?? this.#chatLocale(called, { inOwnChat });
       const { lockScreen, title } = errandTexts(locale);
       const { extraction, mergedTerms } = locale === ownLocale ? inOwn : readIn(locale);
-      // Nobody could tell what the venue answered, so the call goes to its report, which has all that
-      // was said and does not claim to have settled anything. A goal reads the call itself.
-      if (
-        isItalian &&
-        !isGoalCall(id) &&
-        // Its outcome was saved, and only the delivery is left.
-        !isReconcilingReplay &&
-        extraction.isUnverified &&
-        extraction.classification === "pending_callback"
-      )
-        return undefined;
       const rawOutcome = buildOutcomeFromExtraction(
         {
           errandId: matchedErrand.errandId,
