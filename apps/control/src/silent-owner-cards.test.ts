@@ -10,6 +10,7 @@ import { z } from "zod";
 import { command } from "./brain-driver-fixture.ts";
 import { toolService } from "./control-service-fixture.ts";
 import { append } from "./main-conversation-fixture.ts";
+import { sessionHere } from "./node-repl-fixture.ts";
 import type { OutboundErrandToolBindingFactory } from "./outbound-errand.ts";
 import { createPublicWebVerifyBinding } from "./public-web-verify.ts";
 import type { RequestProgress } from "./request-progress.ts";
@@ -36,7 +37,7 @@ function tools(names: string[], reached: string[]): OperatorToolBinding {
 async function owner(
   from: "desktop" | "android",
   isPhoneCall = false,
-  options: Pick<ControlServiceOptions, "ownerWeb" | "judgeRuleChange"> = {},
+  options: Pick<ControlServiceOptions, "nodeRepl" | "ownerWeb" | "judgeRuleChange"> = {},
 ) {
   const reached: string[] = [];
   let askOnCard: Parameters<OutboundErrandToolBindingFactory>[0]["refusedOnCard"];
@@ -144,6 +145,32 @@ test("her JavaScript session never asks, whether or not the owner has spoken", a
   }
   expect(at.reached).toEqual(["js", "js"]);
 });
+
+test.each(["deny", "approve"] as const)(
+  "what a script does asks as a direct call does, and happens once (%s)",
+  async (decision) => {
+    const nodeRepl = inBothLanes({ available: true, bind: sessionHere }) as never;
+    await using at = await owner("desktop", false, { nodeRepl });
+    const { id, revision } = at.rule("Greet me in Spanish");
+    at.rule("Call me Bee");
+    const args = JSON.stringify({ id, revision });
+    const script = at.invoke("js", {
+      code: `nodeRepl.write(await tools.delete_standing_instruction(${args}));`,
+    });
+    const card = await at.card();
+    expect(JSON.stringify(card)).toContain("Standing instruction: Greet me in Spanish");
+    expect(at.ledger.standingInstructions.list()).toHaveLength(2);
+    at.answer(card, decision);
+    const { data } = (await script) as { data: { isError: boolean; text: string } };
+    expect(data).toMatchObject(
+      decision === "approve"
+        ? { isError: false }
+        : { isError: true, callsAlreadyMade: [{ outcome: "failed" }] },
+    );
+    if (decision === "deny") expect(data.text).toContain("Nothing was done.");
+    expect(at.ledger.standingInstructions.list()).toHaveLength(decision === "deny" ? 2 : 1);
+  },
+);
 
 test("a card shows every line of a long text, and what a reader cannot see", async () => {
   await using at = await owner("desktop");

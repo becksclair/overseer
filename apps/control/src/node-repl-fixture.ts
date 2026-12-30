@@ -1,3 +1,4 @@
+import { inspect } from "node:util";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import {
   NODE_REPL_JS_TOOL_NAME,
@@ -5,6 +6,7 @@ import {
   type NodeReplEmittedImage,
   type NodeReplSessions,
 } from "./node-repl-worker.ts";
+import { accessOf, beginScript, SESSION_TOOLS_SETUP } from "./session-script.ts";
 
 /** The real definitions of the session's tools. Nothing is started. */
 const definitions = new NodeReplWorkerPool({
@@ -41,3 +43,30 @@ export function fakeSessions() {
   };
   return { sessions, ran, closed };
 }
+
+const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
+/** Her session where there is no node_repl: scripts run here, and nothing stays for the next one. */
+export const sessionHere = (): OperatorToolBinding => ({
+  tools: definitions,
+  async invoke(name, args, call) {
+    if (name !== NODE_REPL_JS_TOOL_NAME) return { kind: "denied", reason: "Not here" };
+    const written: string[] = [];
+    const nodeRepl = {
+      write: (value: unknown) =>
+        void written.push(typeof value === "string" ? value : inspect(value)),
+    };
+    const script = new AsyncFunction(
+      "globalThis",
+      `with (globalThis) { ${SESSION_TOOLS_SETUP} ${beginScript(accessOf.get(call)!)} ${(args as { code: string }).code} }`,
+    );
+    let isError = false;
+    try {
+      await script({ nodeRepl });
+    } catch (error) {
+      isError = true;
+      written.push(String(error));
+    }
+    const data = { text: written.join("\n"), images: [], isError };
+    return { kind: "untrusted", source: "node-repl", data };
+  },
+});

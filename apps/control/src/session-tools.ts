@@ -1,0 +1,247 @@
+/**
+ * Her own tools inside her JavaScript session. A script gets a key for as long as it runs, and calls
+ * them over a local socket. Each call takes the way of a direct one, so its cards, checks and records
+ * are the same. Only what the script writes reaches the conversation.
+ */
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import { chmodSync, mkdtempSync, rmSync } from "node:fs";
+import { createServer, type Server } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { outsideSources, toolParameters } from "@overseer/brain-operator";
+import {
+  createCodeModeDiscoveryGlobals,
+  type CodeModeDiscoveryCatalog,
+} from "@overseer/brain-operator/codemode";
+import { currentModelToolName, type OperatorToolBinding } from "@overseer/operator-contract";
+import { ContextSources, joinSources, type Sources } from "@overseer/protocol";
+import { isPlainRecord, NODE_REPL_JS_TOOL_NAME, nodeReplToolNames } from "./node-repl-worker.ts";
+import { onePasswordToolNames } from "./onepassword-secrets.ts";
+import { accessOf } from "./session-script.ts";
+
+type Call = Parameters<OperatorToolBinding["invoke"]>[2];
+type Tool = OperatorToolBinding["tools"][number];
+/** What became of a call. One that was cut off can have done its work. */
+type Made = { tool: string; args: unknown; outcome: "done" | "failed" | "unknown" };
+
+/**
+ * These are only called directly. The Brain itself adds something to the first two, and where a
+ * secret was opened is told by a call with its name.
+ */
+const DIRECT_ONLY: ReadonlySet<string> = new Set([
+  currentModelToolName,
+  "peek_context",
+  ...onePasswordToolNames,
+  ...nodeReplToolNames,
+]);
+const canBeInScript = ({ name, withoutSecrets, endsRun }: Tool) =>
+  !DIRECT_ONLY.has(name) && !withoutSecrets && !endsRun;
+
+/** What a result comes from. One of the daemon's own has no source in it. */
+const sourcesOf = (result: Record<string, unknown>): Sources =>
+  outsideSources({
+    ...result,
+    source: result.kind === "untrusted" ? String(result.source) : "daemon",
+  });
+
+/** What a script gets of a result: as much as she would see of it. */
+const valueOf = (result: Record<string, unknown>) => {
+  const { sourceLabels: _, kind, ...told } = result;
+  if (kind === "untrusted") return told.data;
+  return "value" in told && Object.keys(told).length === 1 ? told.value : told;
+};
+const nobodyWaits = () => undefined;
+
+const IN_SCRIPTS =
+  ' Your Overseer tools are in there too, also those behind tool_search, without a search: `await tools.<name>({...})` gives a tool\'s result or throws why it has none, `nodeRepl.write(await api("name", "other"))` shows how to call them, with their rules, and `api({ query: "what you want to do" })` finds one by meaning. A direct call is simplest for one small result. Use a script where a job takes many calls, or where you need only a part, a count or a sum of what comes back: chain calls, run independent ones with Promise.all, and go on to the answer in the same script if you can. What you write stays in the conversation from then on. What you keep in a variable stays in the session, so work on it there and write only what you need next. Of a large value, nodeRepl.write shows the size and the first entries, and of a very long text how it begins and ends, which is enough to see how it is built. `whole(value)` writes all of it, for when you have to read it yourself.';
+
+const catalogOf = (tools: readonly Tool[]): CodeModeDiscoveryCatalog => ({
+  namespaces: [],
+  tools: tools.map(({ name, description, inputSchema }) => ({
+    name,
+    description,
+    inputSchema: toolParameters(inputSchema),
+  })),
+});
+
+type Running = {
+  key: Buffer;
+  answer: (kind: string, name: string, args: unknown) => Promise<unknown>;
+};
+
+export class SessionTools {
+  #server?: Promise<{ server: Server; path: string; directory: string }>;
+  readonly #running = new Set<Running>();
+
+  async #listen() {
+    const directory = mkdtempSync(join(tmpdir(), "overseer-tools-"));
+    chmodSync(directory, 0o700);
+    const path = join(directory, "s");
+    const server = createServer((socket) => {
+      let text = "";
+      socket.setEncoding("utf8");
+      socket.on("error", () => undefined);
+      socket.on("data", (more: string) => {
+        text += more;
+        if (!text.endsWith("\n")) return;
+        void this.#answer(text).then(
+          (reply) => void (reply ? socket.end(JSON.stringify(reply)) : socket.end()),
+          () => socket.end(),
+        );
+      });
+    });
+    await new Promise<void>((resolve, reject) =>
+      server.once("error", reject).listen(path, resolve),
+    );
+    server.unref();
+    return { server, path, directory };
+  }
+
+  async #answer(text: string) {
+    const { key, kind, name, args } = JSON.parse(text) as Record<string, unknown>;
+    const given = Buffer.from(String(key));
+    const script = [...this.#running].find(
+      (one) => one.key.length === given.length && timingSafeEqual(one.key, given),
+    );
+    if (!script) return undefined;
+    try {
+      return { value: (await script.answer(String(kind), String(name), args)) ?? null };
+    } catch (error) {
+      return { error: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
+  /** The same tools, with those that can be in a script also in her JavaScript session. */
+  wrap(binding: OperatorToolBinding): OperatorToolBinding {
+    const js = binding.tools.find(({ name }) => name === NODE_REPL_JS_TOOL_NAME);
+    if (!js || binding.desktop || binding.verifyObservation) return binding;
+    return {
+      ...binding,
+      tools: binding.tools.map((tool) =>
+        tool === js ? { ...js, description: js.description + IN_SCRIPTS } : tool,
+      ),
+      invoke: (name, args, call) =>
+        name === js.name
+          ? this.run(binding.tools.filter(canBeInScript), binding.invoke, call, (script) =>
+              binding.invoke(name, args, script),
+            )
+          : binding.invoke(name, args, call),
+    };
+  }
+
+  /** Runs one script with `tools`, each through `invoke`, as if she had called it herself. */
+  async run(
+    tools: readonly Tool[],
+    invoke: OperatorToolBinding["invoke"],
+    call: Call,
+    script: (call: Call) => Promise<unknown>,
+  ): Promise<unknown> {
+    const { path } = await (this.#server ??= this.#listen());
+    const byName = new Map(tools.map((tool) => [tool.name, tool]));
+    const [api] = createCodeModeDiscoveryGlobals(() => catalogOf(tools));
+    const describe = (names: unknown) => api!.execute(names, {} as never);
+    const made: Made[] = [];
+    const labels = new Set<string>();
+    const reads = new ContextSources();
+    const open = new Set<Promise<unknown>>();
+    let onBusy: (busy: boolean) => void = nobodyWaits;
+
+    const use = async (name: string, args: unknown) => {
+      const tool = byName.get(name);
+      if (!tool) throw new Error("There is no such tool. Look with api({ query }).");
+      const checked = tool.inputSchema.safeParse(args);
+      if (!checked.success) {
+        const issues = checked.error.issues.map(
+          ({ path: at, message }) => `${at.join(".") || "arguments"}: ${message}`,
+        );
+        throw new Error(`${issues.join("; ")}\n${String(await describe([name]))}`);
+      }
+      if (call.ownerAdded?.() && !tool.readsOnly?.(args))
+        throw new Error("Not started: the owner added something that you have not read yet.");
+      const entry: Made = { tool: name, args, outcome: "unknown" };
+      made.push(entry);
+      const inner = Object.defineProperties({}, Object.getOwnPropertyDescriptors(call)) as Call;
+      Object.defineProperty(inner, "toolCallId", {
+        value: `${call.toolCallId}/${made.length}`,
+        enumerable: true,
+      });
+      Object.defineProperty(inner, "untrustedSources", {
+        value: [...new Set([...(call.untrustedSources ?? []), ...labels])],
+      });
+      const result = await invoke(name, args, inner);
+      if (isPlainRecord(result) && result.kind === "denied") {
+        entry.outcome = "failed";
+        throw new Error(String(result.reason));
+      }
+      entry.outcome = "done";
+      if (!isPlainRecord(result)) return result;
+      reads.add(sourcesOf(result));
+      if (result.kind === "untrusted") labels.add(String(result.source));
+      return valueOf(result);
+    };
+
+    const running: Running = {
+      key: Buffer.from(randomBytes(32).toString("hex")),
+      async answer(kind, name, args) {
+        if (kind === "api") return describe(args);
+        if (!open.size) onBusy(true);
+        const work = use(name, args);
+        open.add(work);
+        try {
+          return await work;
+        } finally {
+          open.delete(work);
+          if (!open.size) onBusy(false);
+        }
+      },
+    };
+    accessOf.set(call, {
+      socket: path,
+      key: String(running.key),
+      onBusy: (listener) => (onBusy = listener),
+      reads,
+    });
+    this.#running.add(running);
+    let result: unknown;
+    let failure: { error: unknown } | undefined;
+    try {
+      result = await script(call);
+    } catch (error) {
+      failure = { error };
+    } finally {
+      // From here it can begin nothing more. What it began has an outcome that she has to know.
+      this.#running.delete(running);
+      accessOf.delete(call);
+    }
+    if (!call.signal?.aborted) await Promise.allSettled(open);
+    const isBroken =
+      failure || (isPlainRecord(result) && isPlainRecord(result.data) && result.data.isError);
+    if (failure && !made.length) throw failure.error;
+    const { current } = reads;
+    const sources = current.length > 0 && {
+      sourceLabels: joinSources([[{ kind: "script" }], current]),
+    };
+    if (!isBroken || !made.length)
+      return sources && isPlainRecord(result) && result.kind === "untrusted"
+        ? { ...result, ...sources }
+        : result;
+    const data = failure
+      ? {
+          text: `The script was cut off: ${String((failure.error as Error).message)}`,
+          isError: true,
+        }
+      : ((result as { data: object }).data ?? {});
+    return {
+      kind: "untrusted",
+      source: "node-repl",
+      ...sources,
+      data: { ...data, callsAlreadyMade: made },
+    };
+  }
+
+  async close() {
+    const listening = await this.#server?.catch(() => undefined);
+    listening?.server.close();
+    if (listening) rmSync(listening.directory, { recursive: true, force: true });
+  }
+}

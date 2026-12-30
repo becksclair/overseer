@@ -280,6 +280,7 @@ import { brainThreadId } from "./brain-transcript-store.ts";
 import { onlyThere } from "./only-there.ts";
 import { TOOL_SEARCH_TOOL_NAME, type DeferredToolRegistry } from "./brain-tool-search.ts";
 import { nodeReplToolNames } from "./node-repl-worker.ts";
+import { SessionTools } from "./session-tools.ts";
 import { type NodeRepls, ScriptSessions } from "./script-sessions.ts";
 import type { WorkGraphApprovalInput, WorkGraphProjector } from "./work-graph.ts";
 import { PluginManagerError, type PluginManager } from "./plugin-manager.ts";
@@ -1875,6 +1876,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
   const ownsLedger = options.ledger === undefined;
   const ledger = options.ledger ?? new Ledger(options.ledgerPath ?? ":memory:");
   const scripts = new ScriptSessions(options.nodeRepl);
+  const sessionTools = new SessionTools();
   const previewVoice =
     options.generateVoicePreview && createVoicePreviewer(options.generateVoicePreview);
   const readings = options.generateReadAloud && createReadings(options.generateReadAloud);
@@ -10131,10 +10133,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
         return sameOwner() ? "suspended" : "over";
       });
       // A selected lookup is personal, so nothing from its turn is evidence for a procedure.
-      const finalBinding =
+      const finalBinding = sessionTools.wrap(
         procedures && !lookup
           ? bindBrainEvidence(ledger.database, expected, registry, ownerBrainCurrent)
-          : registry;
+          : registry,
+      );
       const wrappedBinding =
         options.deferredTools && !ephemeralReplay && !lookup && !bindOptions?.skipDeferredWrap
           ? options.deferredTools.wrap(finalBinding, {
@@ -10929,6 +10932,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       bookmarks.clearAll();
       server.stop(true);
       await attachments.close();
+      await sessionTools.close();
       // What the voice cost still goes into the ledger.
       await lastReadings;
       if (ownsLedger) ledger.close();
