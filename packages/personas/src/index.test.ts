@@ -89,7 +89,7 @@ describe("persona packages", () => {
   test("bundled package hashes stay fixed for a given revision so installed ledgers can reopen", () => {
     const released: Record<string, string> = {
       "base:7": "73bca91ae7624d8ef6316f01f3d0fb0a31585aa3f649fe216dab1184e4fff17d",
-      "kate-public:13": "c06b5c4c50f4b9cfe7eb64fea03ccc8b50a63cb9bebc4a39d755552e958e83e1",
+      "kate-public:14": "66f241a57cc9685e9565ef542ff3c18ac6e26ed14c61be669f99178708498237",
       "marta:10": "537ad5de6fca118dc23ff8a64de54668c9713ddc5cee1f208e51590a4b91d058",
       "marta-public:18": "f644ab62dda2a05dbbb40754474530af6640b4bf35f865f476469365569d698a",
       "renata:1": "c23e090dbae710fcf03b6c389eef070304489c2c33d8ab623deed999566819c3",
@@ -123,7 +123,7 @@ describe("persona packages", () => {
   test("voice prompts are what they were before Kate's identity was shared with her text prompt", () => {
     const spoken: Record<string, string> = {
       "base:7": "14bf633e0f4303f40aabc9bd91918527e37e30d554e7b4ea70095731a8c87b70",
-      "kate-public:13": "9e8611c67c1e2982f056b7b33602cacd78c296e2d9c69c2523a493107fee198d",
+      "kate-public:14": "68d80d0e524b21a1532a64e9d05a265a14322f14659ebae22f06def05ddfc98a",
       "marta:10": "00c1b07f3a3bf40271e69af5010a593a69a145f94e0824401438e7fc51a93a77",
       "marta-public:18": "0edcf8cec7f3436e6b7a4d3fae4832fc530db94473117bfda4c5fe91045296d3",
       "renata:1": "a538b862bb738211b14c1ca802149d5e6ab47753fcd389e0148bd65b6514911d",
@@ -195,7 +195,7 @@ describe("persona packages", () => {
         .toSorted((a, b) => a.id.localeCompare(b.id)),
     ).toEqual([
       { id: "base", revision: 7 },
-      { id: "kate-public", revision: 13, audience: "public" },
+      { id: "kate-public", revision: 14, audience: "public" },
       { id: "marta", revision: 10 },
       { id: "marta-public", revision: 18, audience: "public" },
       { id: "renata", revision: 1 },
@@ -369,6 +369,8 @@ describe("persona packages", () => {
     );
     expect(katePublic.raw.live).toContain("end_phone_call");
     expect(katePublic.raw.live).toMatch(/Never reply "Yes"/i);
+    // Told to answer such a question with one of her own, she left a courier's "is that Rebecca?" open.
+    expect(katePublic.raw.live).toContain("The question still gets its answer");
     expect(katePublic.raw.live).toMatch(/calendar event titles/i);
     expect(katePublic.raw.live).toMatch(/delivery address/i);
     expect(katePublic.raw.live).not.toMatch(/\b(fuck|shit|bullshit|filthy|joder|mierda)\b/i);
