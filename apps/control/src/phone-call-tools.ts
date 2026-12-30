@@ -336,6 +336,7 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
       const press = {
         toolCallId: call.toolCallId,
         isNumber: purpose === "number",
+        isTone: sendAs !== undefined,
         ...(menuKeys && { menuKeys }),
       };
       const pressed = options.keypad?.pressing(press);

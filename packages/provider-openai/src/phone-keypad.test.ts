@@ -15,8 +15,13 @@ ownClock();
 type Heard = Parameters<PhoneMenuJudge>[0];
 type Verdict = NonNullable<Awaited<ReturnType<PhoneMenuJudge>>>;
 
-const verdict = (press?: Verdict["press"], line: Verdict["line"] = "machine"): Verdict => ({
+const verdict = (
+  press?: Verdict["press"],
+  line: Verdict["line"] = "machine",
+  isAgain = false,
+): Verdict => ({
   press,
+  isAgain,
   key: press ?? "none",
   confidence: 0.9,
   line,
@@ -43,15 +48,15 @@ async function ring(
   const socket = new FakeSocket();
 
   /** Returns what whoever asked is told if the keys did not go out. */
-  const press = (keys: string, toolCallId = "work", isNumber = false) => {
-    const wants = { toolCallId, isNumber, ...(!isNumber && { menuKeys: keys }) };
+  const press = (keys: string, toolCallId = "work", isNumber = false, isTone = false) => {
+    const wants = { toolCallId, isNumber, isTone, ...(!isNumber && { menuKeys: keys }) };
     const pressed = gateway.pressingKeys(line, wants);
     if (pressed) return pressed;
     if (failsToPress) {
       gateway.keysFailed(line, wants);
       throw new Error("The phone did not answer.");
     }
-    sent.push(keys);
+    sent.push(isTone ? `${keys} as a tone` : keys);
   };
 
   const gateway: OpenAiLiveGateway = new OpenAiLiveGateway({
@@ -64,7 +69,7 @@ async function ring(
     },
     onFunctionCall: async (call: FunctionCall) => {
       if (call.name === "send_dtmf") {
-        press(call.digits!, call.providerCallId);
+        press(call.digits!, call.providerCallId, false, call.sendAs === "audio_tone");
         await taken;
       } else handedOver.push(phoneHandoffDialogue(call.instruction!)!);
     },
@@ -249,6 +254,38 @@ test("a menu that did not take the key is read again, with what it said about it
     "note: The assistant pressed 2.",
     "other end: Scelta non corretta. Per gli orari, due.",
   ]);
+});
+
+test("a key that a menu turns down goes out as a tone, and then her work decides", async () => {
+  using call = await ring(async ({ before, now }) =>
+    verdict(
+      now.some((line) => line.endsWith("Per gli orari, due.")) ? "2" : undefined,
+      "machine",
+      before.length > 0,
+    ),
+  );
+  call.say("Per gli orari, due.");
+  await until(() => call.sent.length === 1);
+  call.say(" Scelta non corretta. Per gli orari, due.");
+  await until(() => call.sent.length === 2);
+  expect(call.sent).toEqual(["2", "2 as a tone"]);
+
+  call.say(" Scelta non corretta. Per gli orari, due.");
+  call.handOver();
+  await until(() => call.handedOver.length > 0);
+  expect(call.sent).toHaveLength(2);
+  expect(call.handedOver[0]).toContain("Keypad: The assistant pressed 2. It was right after");
+  expect(call.handedOver[0]).toContain("Keypad: The assistant pressed 2, as a tone in the call.");
+  expect(call.press("4")).toBeUndefined();
+});
+
+test("the same key in the next menu is no second try", async () => {
+  using call = await ring(heardAll("due."));
+  call.say("Per l'italiano, due.");
+  await until(() => call.sent.length === 1);
+  call.say(" Per gli orari, due.");
+  await until(() => call.sent.length === 2);
+  expect(call.sent).toEqual(["2", "2"]);
 });
 
 test("it goes on listening while the phone presses a key, and presses the next one after that", async () => {

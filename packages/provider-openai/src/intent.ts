@@ -3180,6 +3180,8 @@ export type MenuKey = (typeof MENU_KEYS)[number];
 export type PhoneMenuVerdict = {
   /** The key to press now, if it is clear. */
   press?: MenuKey | undefined;
+  /** The menu that had the last key has begun again. */
+  isAgain?: boolean | undefined;
   /** The best key so far and how sure that is, for the host's log. */
   key: string;
   confidence: number;
@@ -3309,7 +3311,7 @@ export function createPhoneMenuJudge(options: DecisionsOptions): PhoneMenuJudge 
       before.length ? [...PHONE_MENU_QUESTIONS, PHONE_MENU_NEXT] : PHONE_MENU_QUESTIONS,
     );
     if (!key || !fit || !menu || !line) return;
-    const isNew = (next?.probabilities.another ?? 0) + (next?.probabilities.again ?? 0);
+    const { another = 0, again = 0 } = next?.probabilities ?? {};
     const isClear =
       key.confidence >= MENU_CONFIDENCE.key &&
       fit.choice === "exact" &&
@@ -3318,9 +3320,10 @@ export function createPhoneMenuJudge(options: DecisionsOptions): PhoneMenuJudge 
       menu.confidence >= MENU_CONFIDENCE.menu &&
       line.choice === "machine" &&
       // The rest of a menu that had its key can hold the option for the next question.
-      (!before.length || isNew >= MENU_CONFIDENCE.next);
+      (!before.length || another + again >= MENU_CONFIDENCE.next);
     return {
       press: isClear ? MENU_KEYS.find((value) => value === key.choice) : undefined,
+      isAgain: again > another,
       key: key.choice,
       confidence: key.confidence,
       line: line.choice as PhoneMenuVerdict["line"],

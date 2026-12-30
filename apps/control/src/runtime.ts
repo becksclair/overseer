@@ -19730,6 +19730,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               digits: call.digits,
               ...(call.pauseMs !== undefined && { pauseMs: call.pauseMs }),
               ...(call.purpose !== undefined && { purpose: call.purpose }),
+              ...(call.sendAs !== undefined && { sendAs: call.sendAs }),
             };
       const result = await invokePhoneCallToolFor(
         call.voiceSessionId,

@@ -12,7 +12,7 @@ import type { MenuKey, PhoneMenuJudge, PhoneMenuVerdict } from "./intent.ts";
 const PERSON_CONFIDENCE = 0.8;
 
 type Side = "other end" | "assistant";
-type Line = { who: Side | "note"; text: string; toolCallId?: string };
+type Line = { who: Side | "note"; text: string; press?: KeyPress };
 
 /** Keys that are about to go to the phone, whoever decided it. */
 export type KeyPress = {
@@ -21,6 +21,8 @@ export type KeyPress = {
   menuKeys?: string | undefined;
   /** A number that was asked for, such as a code. */
   isNumber?: boolean | undefined;
+  /** As a tone in the sound of the call, where the phone would press its own key by itself. */
+  isTone?: boolean | undefined;
 };
 
 export class PhoneMenuReader {
@@ -47,7 +49,7 @@ export class PhoneMenuReader {
       language: string;
       judge: PhoneMenuJudge;
       /** Has the phone press it. This asks `pressing` first, as for all others. */
-      press: (key: MenuKey, toolCallId: string) => Promise<void>;
+      press: (key: MenuKey, toolCallId: string, isTone: boolean) => Promise<void>;
       onVerdict: (verdict: PhoneMenuVerdict & { latencyMs: number }) => void;
       onPressed: (key: MenuKey) => void;
       onError: (error: unknown) => void;
@@ -77,7 +79,8 @@ export class PhoneMenuReader {
    * Asked right before keys go out. They do not if a key for the same menu went out that whoever
    * asks could not know of. Then this returns what was pressed, and the next time they do.
    */
-  pressing({ toolCallId, menuKeys, isNumber }: KeyPress): readonly string[] | undefined {
+  pressing(press: KeyPress): readonly string[] | undefined {
+    const { toolCallId, menuKeys, isNumber, isTone } = press;
     const isOwn = toolCallId === this.own?.toolCallId;
     if (isOwn && this.own?.presses !== this.presses) return [];
     if (!isOwn && !isNumber && this.untold.length > 0)
@@ -85,9 +88,9 @@ export class PhoneMenuReader {
 
     const line: Line = {
       who: "note",
-      toolCallId,
+      press,
       text: menuKeys
-        ? `The assistant pressed ${menuKeys}.`
+        ? `The assistant pressed ${menuKeys}${isTone ? ", as a tone in the call" : ""}.`
         : "The assistant entered something on the keypad.",
     };
     this.presses += 1;
@@ -100,7 +103,7 @@ export class PhoneMenuReader {
 
   /** The phone could not press them. */
   failed({ toolCallId, menuKeys }: KeyPress): void {
-    const line = this.lines.findLast((one) => one.toolCallId === toolCallId);
+    const line = this.lines.findLast(({ press }) => press?.toolCallId === toolCallId);
     if (!line) return;
     line.text = `The phone could not press ${menuKeys ?? "the keys"}.`;
     this.untold = this.untold.filter((one) => one !== line);
@@ -160,17 +163,26 @@ export class PhoneMenuReader {
     this.isPerson = verdict.line === "person" && verdict.lineConfidence >= PERSON_CONFIDENCE;
     onVerdict({ ...verdict, latencyMs: Date.now() - startedAt });
     // It goes on listening while the phone presses a key, and presses the next one after that.
-    if (verdict.press && !this.own) void this.press(verdict.press);
+    if (!verdict.press || this.own) return;
+    const tries = verdict.isAgain ? this.triesOf(verdict.press) : 0;
+    // Neither way got through. What to do about it is up to her work, which sees both.
+    if (tries < 2) void this.press(verdict.press, tries > 0);
   }
 
-  private async press(key: MenuKey): Promise<void> {
+  /** How often this key went out last, one time after the other. */
+  private triesOf(key: MenuKey): number {
+    const presses = this.lines.flatMap(({ press }) => press ?? []);
+    return presses.length - 1 - presses.findLastIndex(({ menuKeys }) => menuKeys !== key);
+  }
+
+  private async press(key: MenuKey, isTone: boolean): Promise<void> {
     const { press, onPressed, onError } = this.options;
     const own = { toolCallId: `menu_${crypto.randomUUID()}`, presses: this.presses };
     this.own = own;
     try {
-      await press(key, own.toolCallId);
+      await press(key, own.toolCallId, isTone);
       // Not if somebody else was first after all.
-      if (this.lines.some(({ toolCallId }) => toolCallId === own.toolCallId)) onPressed(key);
+      if (this.lines.some((line) => line.press?.toolCallId === own.toolCallId)) onPressed(key);
     } catch (error) {
       if (!this.closed) onError(error);
     } finally {

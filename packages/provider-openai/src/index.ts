@@ -391,6 +391,7 @@ export type FunctionCall = {
   digits?: string;
   /** The same. Only the choice from a menu is readable in the log. */
   purpose?: string;
+  sendAs?: "audio_tone";
   pauseMs?: number;
   /**
    * For `queue_operator_task`, and a `cancel_operator_task` that answers an offer: the offer her
@@ -10916,7 +10917,7 @@ export class OpenAiLiveGateway {
       errand,
       language: call.language,
       judge: (heard) => judgePhoneMenu({ ...heard, owner: { voiceSessionId, providerSessionId } }),
-      press: async (key, providerCallId) =>
+      press: async (key, providerCallId, isTone) =>
         this.opts.onFunctionCall({
           voiceSessionId,
           providerSessionId,
@@ -10924,6 +10925,7 @@ export class OpenAiLiveGateway {
           name: "send_dtmf",
           digits: key,
           purpose: "menu",
+          ...(isTone && { sendAs: "audio_tone" as const }),
         }),
       onVerdict: ({ latencyMs, ...verdict }) => {
         // It is asked for every few words, so only what is new gets into the log.
