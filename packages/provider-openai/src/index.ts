@@ -14749,7 +14749,9 @@ export class OpenAiLiveGateway {
       const choices = Array.isArray(output.choices)
         ? output.choices.map(spoken).filter(Boolean)
         : [];
-      deliverResult(outputPrompts.questionPrompt({ prompt: spoken(output.prompt), choices }));
+      deliverResult(
+        outputPrompts.questionPrompt({ prompt: spoken(output.prompt), choices, isWithOthers }),
+      );
     }
     if (call.pendingEnd?.waitingForResult && isEnd && !input.isElsewhere) {
       this.stopWaitingForResult(call, call.pendingEnd);

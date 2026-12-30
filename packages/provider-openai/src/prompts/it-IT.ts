@@ -566,8 +566,8 @@ export const IT_OPENAI_LIVE_PROMPTS: OpenAiLivePrompts = {
       "Il primo tentativo non è arrivato in fondo, quindi se ne sta facendo un altro. Un risultato ancora non c’è. Dillo solo se ti chiede come va.",
     finishing:
       "È arrivata una prima risposta. Un controllo automatico pensa che manchi un pezzo di quello che ha chiesto, quindi la si sta riguardando. Aspetta il risultato intero prima di raccontarle qualcosa.",
-    questionPrompt: ({ prompt, choices }) =>
-      `Il lavoro non può andare avanti finché non risponde a questo. Chiediglielo come verrebbe a te${
+    questionPrompt: ({ prompt, choices, isWithOthers }) =>
+      `${isWithOthers ? "Il lavoro non può andare avanti finché non si sa questo. Se chi è in linea può dirtelo, chiedi" : "Il lavoro non può andare avanti finché non risponde a questo. Chiediglielo"} come verrebbe a te${
         choices.length > 0 ? ", con le scelte dentro la domanda" : ""
       }: ${prompt}${choices.length > 0 ? ` (Scelte: ${choices.join("; ")}.)` : ""}`,
   },

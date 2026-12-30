@@ -174,7 +174,12 @@ export type FunctionOutputPrompts = {
   readonly answerUnclear: string;
   readonly retrying: string;
   readonly finishing: string;
-  readonly questionPrompt: (input: { prompt: string; choices: readonly string[] }) => string;
+  /** The owner is asked, or on a call with others whoever is on the line. */
+  readonly questionPrompt: (input: {
+    prompt: string;
+    choices: readonly string[];
+    isWithOthers?: boolean;
+  }) => string;
 };
 
 export type CapabilitiesParts = {
@@ -1100,8 +1105,8 @@ speech>>>`,
       "The first try at this did not finish, so it is being tried again. There is no result yet. Say so only if she asks how it is going.",
     finishing:
       "A first answer came back. An automatic check thinks that part of what she asked may be missing from it, so it is being looked at once more. Wait for the whole result before telling her any of it.",
-    questionPrompt: ({ prompt, choices }) =>
-      `The work cannot go on until she answers this. Ask her conversationally, in your own words${
+    questionPrompt: ({ prompt, choices, isWithOthers }) =>
+      `${isWithOthers ? "The work cannot go on until it knows this. If the person on the line can say, ask them" : "The work cannot go on until she answers this. Ask her"} conversationally, in your own words${
         choices.length > 0 ? ", with the choices folded into the question" : ""
       }: ${prompt}${choices.length > 0 ? ` (Choices: ${choices.join("; ")}.)` : ""}`,
   },
