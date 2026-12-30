@@ -368,9 +368,9 @@ describe("First Acceptance Slice E2E: Repair shop outbound -> callback across si
       },
     });
     const matchJson = JSON.stringify(matchRes);
+    // From here on she knows the errand as on a call that she places.
+    expect(matchJson).toContain("Calle Privada 99");
     expect(matchJson).not.toMatch(/\bBex\b/iu);
-    expect(matchJson).not.toContain("Calle Privada 99");
-    expect(matchJson).not.toContain("Rebecca");
     expect(matchJson).not.toContain(dialed.errandId);
     expect(matchJson).not.toContain("maxBudgetEur");
     expect(matchJson).not.toContain("approvedSubstitutions");
@@ -3434,7 +3434,7 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
 });
 
 describe("Round 1 Review, Security & Crash-Reconciliation Regressions (S1-S18 + Bugbot #1-#4)", () => {
-  test("S6 + Bugbot #3 + S11: callback corroboration takes nothing from tool arguments or a caller ID, never offers an errand in awaiting_owner_input, and strips all private terms from tool output", async () => {
+  test("S6 + Bugbot #3 + S11: callback corroboration takes nothing from tool arguments or a caller ID, never offers an errand in awaiting_owner_input, and keeps limits and other errands out of tool output", async () => {
     const chats: OwnerChatDeliveryInput[] = [];
     const offered = new Set<string>();
     const orch = new OutboundErrandOrchestrator({
@@ -3454,7 +3454,7 @@ describe("Round 1 Review, Security & Crash-Reconciliation Regressions (S1-S18 + 
     });
     cleanups.push(() => orch.close());
 
-    // 1. Errand in awaiting_venue_callback with rich private terms that MUST stay strictly server-side!
+    // 1. Errand in awaiting_venue_callback with private terms that nobody hears of before a match!
     orch.store.createErrand({
       errandId: "errand_sec_cb",
       originatingSessionId: "owner-1",
@@ -3594,7 +3594,7 @@ describe("Round 1 Review, Security & Crash-Reconciliation Regressions (S1-S18 + 
         ],
       }),
     ).toBeUndefined();
-    // (e) Exact stored ticket code BK-4821 corroborates cleanly, AND returned tool payload leaks ZERO private terms!
+    // (e) Exact stored ticket code BK-4821 corroborates cleanly, AND the payload has this errand only, without the owner's limits!
     orch.matchInboundCallbackContext({
       callerNumber: REPAIR_SHOP_NUMBER,
       phoneSessionId: "phone-real-cb",
@@ -3618,16 +3618,14 @@ describe("Round 1 Review, Security & Crash-Reconciliation Regressions (S1-S18 + 
       },
     });
     const payloadJson = JSON.stringify(corroborated);
+    for (const known of ["Rebecca's commuter bike", "invoice to Calle Privada 99"])
+      expect(payloadJson).toContain(known);
     for (const forbidden of [
       "maxBudgetEur",
       "maxFeeEur",
       "approvedSubstitutions",
       "organic ceramic pads",
       "85",
-      "12",
-      "Calle Privada 99",
-      "commuter bike",
-      "Rebecca",
       "Bex",
       "errand_sec_cb",
       "Farmacia Central",

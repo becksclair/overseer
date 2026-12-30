@@ -195,9 +195,10 @@ describe("a caller whose words show which errand they ring about", () => {
     );
     const matched = await line.match();
     expect(matched).toMatchObject({ data: { matched: true, matchStatus: "corroborated" } });
-    for (const { venueName, goal } of Object.values(VENUES))
-      for (const secret of [venueName, goal, venue])
-        expect(JSON.stringify(matched)).not.toContain(secret);
+    // She knows the errand that they ring about, and hears of no other.
+    for (const [id, { venueName, goal }] of Object.entries(VENUES))
+      for (const words of [venueName, goal])
+        expect(JSON.stringify(matched).includes(words)).toBe(id === venue);
     expect(await line.end()).toMatchObject({
       errandId: venue,
       matchConfidence: "corroborated_tool",
@@ -273,31 +274,65 @@ describe("a caller whose words show which errand they ring about", () => {
   });
 });
 
-describe("what the owner allowed for a matched errand", () => {
-  test.each<[string, Partial<PhoneErrandBriefSnapshot>, PhoneErrandPolicy | undefined, string[]]>([
-    [
-      "a time",
-      { preferredTime: "Tuesday morning" },
-      undefined,
-      ["may be agreed on this call", "in mind: Tuesday morning.", "A deposit"],
-    ],
-    ["no time", {}, undefined, ["may be agreed on this call", "is not given here"]],
-    ["a limit", {}, { maxBudgetEur: 85, maxFeeEur: 12 }, ["every price, fee and replacement"]],
-    ["only a question", { mandate: { action: "information" } }, undefined, ["information only"]],
-    ["a look at how it stands", { checkStatusFirst: true }, undefined, ["information only"]],
-  ])(
-    "is told as facts if they gave %s, without the limits",
-    async (_what, brief, policy, facts) => {
-      const line = ring(["optician"], { readCallBack: ringsAbout() }, EYE_TEST);
-      line.orch.store.updateErrand("optician", {
-        brief: { ...line.orch.getErrand("optician")!.brief!, ...brief },
-        ...(policy && { policy }),
-      });
-      const { data } = (await line.match()) as { data: { whatTheOwnerAllowed: string } };
-      for (const fact of facts) expect(data.whatTheOwnerAllowed).toContain(fact);
-      expect(data.whatTheOwnerAllowed).not.toMatch(/85|12/u);
-    },
-  );
+/** What she hears of an errand with this brief once its venue has rung back. */
+const matchedWith = async (
+  brief: Partial<PhoneErrandBriefSnapshot>,
+  policy?: PhoneErrandPolicy,
+  venue: Venue = "optician",
+) => {
+  const locale = venue === "optician" ? "en" : venue === "sarta" ? "it-IT" : "es-ES";
+  const line = ring([venue], { locale, readCallBack: ringsAbout() }, "C: About your request.");
+  line.orch.store.updateErrand(venue, {
+    brief: { ...line.orch.getErrand(venue)!.brief!, ...brief },
+    ...(policy && { policy }),
+  });
+  const { data } = (await line.match()) as { data: { theErrand: string } };
+  return data.theErrand;
+};
+
+describe("a matched errand", () => {
+  test("is known to her as on a call that she places: goal, wanted time, notes and what came since", async () => {
+    const errand = await matchedWith({
+      preferredTime: "Tuesday morning",
+      orderOrDetails: "The left lens of the old pair is scratched.",
+      ownerInstructions: ["Thursday is fine too."],
+    });
+    for (const part of [
+      "Book an eye test for Tuesday.",
+      "Preferred time: Tuesday morning",
+      "The left lens of the old pair is scratched.",
+      "Owner confirmed instructions: Thursday is fine too.",
+      "They will ring back",
+      "may be agreed on this call",
+    ])
+      expect(errand).toContain(part);
+  });
+
+  test.each([
+    ["optician", "keep what remains to yourself"],
+    ["cerrajero", "el resto te lo guardas"],
+    ["sarta", "quello che avanza lo tieni per te"],
+  ] as const)("leaves to her what the caller needs to hear of it (%s)", async (venue, words) => {
+    expect(await matchedWith({}, undefined, venue)).toContain(words);
+  });
+
+  test.each<[string, Partial<PhoneErrandBriefSnapshot>, PhoneErrandPolicy | undefined, string]>([
+    ["with a limit", {}, { maxBudgetEur: 85, maxFeeEur: 12 }, "every price, fee and replacement"],
+    ["with no limit", {}, undefined, "A deposit"],
+    ["as a question", { mandate: { action: "information" } }, undefined, "information only"],
+    ["to see how it stands", { checkStatusFirst: true }, undefined, "information only"],
+  ])("says what she may agree to if it was asked for %s", async (_how, brief, policy, says) => {
+    const errand = await matchedWith(brief, policy);
+    expect(errand).toContain(says);
+    // As on a call that she places, she learns that there are limits and not which.
+    expect(errand).not.toMatch(/85|€|EUR/u);
+  });
+
+  test("keeps the private name out, like every call with somebody else", async () => {
+    const errand = await matchedWith({ orderOrDetails: "Bex wants the thin frames." });
+    expect(errand).toContain("Rebecca wants the thin frames.");
+    expect(errand).not.toContain("Bex wants");
+  });
 });
 
 describe("a caller whose words do not show it", () => {

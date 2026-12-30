@@ -1424,6 +1424,80 @@ function renderOutboundBriefPrompt(
   return `${headerText}\n${spelledBody}\n${footerText}`;
 }
 
+/** What a later call about an errand is told, whoever rings whom: what was asked for, and since. */
+function forLaterCall(
+  errand: PhoneErrandRecord,
+  language: OutboundTargetLanguage,
+  {
+    checkStatusFirst,
+    extraInstruction,
+    freshNotes,
+  }: {
+    checkStatusFirst?: boolean | undefined;
+    extraInstruction?: string | undefined;
+    freshNotes?: string | undefined;
+  },
+) {
+  const { brief, goal, acceptedTerms: terms } = errand;
+  const officialBusiness = brief?.officialBusiness ?? false;
+  const clean = (value: string) => sanitizeClientNameForExternalParty(value, officialBusiness);
+  const ownerNotes = [
+    ...(brief?.ownerInstructions ?? []),
+    ...(extraInstruction ? [extraInstruction] : []),
+  ];
+  const outstanding = remainingFacts(errand);
+  const text = LATER_CALL[language];
+  const details = checkStatusFirst
+    ? [
+        text.verifyOnly,
+        terms?.confirmationReference,
+        ...ownerNotes.map((instruction) => text.reference + instruction),
+      ]
+    : [
+        freshNotes ?? brief?.orderOrDetails ?? goal,
+        terms?.summary && text.evidence + terms.summary,
+        outstanding.length && text.unresolved + outstanding.join(", "),
+      ];
+  return {
+    goal: checkStatusFirst ? text.statusOnly : clean(goal),
+    details: clean(details.filter(Boolean).join(" — ")),
+    ownerSaid:
+      ownerNotes.length && !checkStatusFirst
+        ? clean(text.instructions + ownerNotes.join("; "))
+        : undefined,
+    // It is asked for as at first, and nothing else says that it stands there already.
+    toPutRight:
+      brief?.toPutRight && !checkStatusFirst
+        ? clean(text.toPutRight + brief.toPutRight)
+        : undefined,
+  };
+}
+
+/** The part of the brief of a later call that stays as it was. */
+function briefOnRecord(
+  { venueName, normalizedPhone, brief }: PhoneErrandRecord,
+  target: Pick<OutboundCallBrief, "targetLanguage" | "personaId" | "personaDisplayName" | "voice">,
+  checkStatusFirst: boolean | undefined,
+) {
+  const officialBusiness = brief?.officialBusiness ?? false;
+  return {
+    venueName: sanitizeClientNameForExternalParty(venueName, officialBusiness),
+    phoneNumber: normalizedPhone,
+    targetLanguage: target.targetLanguage,
+    personaId: target.personaId,
+    personaDisplayName: target.personaDisplayName,
+    voice: target.voice,
+    ...(!checkStatusFirst && brief?.theUsual ? { theUsual: brief.theUsual } : {}),
+    ...(brief?.preferredTime ? { preferredTime: brief.preferredTime } : {}),
+    ...(brief?.openingHours ? { openingHours: brief.openingHours } : {}),
+    ...(brief?.venueAddress ? { venueAddress: brief.venueAddress } : {}),
+    officialBusiness,
+    clientNameForExternalParty:
+      brief?.clientNameForExternalParty ??
+      (officialBusiness ? EXTERNAL_OFFICIAL_CLIENT_FULL_NAME : EXTERNAL_EVERYDAY_CLIENT_FULL_NAME),
+  };
+}
+
 export function buildFallbackConstraints(
   targetLanguage: OutboundTargetLanguage,
   officialBusiness: boolean,
@@ -1701,20 +1775,15 @@ const statusMandate = (mandate: PhoneErrandMandate | undefined): PhoneErrandMand
 const callbackMandate = (brief: PhoneErrandRecord["brief"]) =>
   brief?.checkStatusFirst ? statusMandate(brief.mandate) : brief?.mandate;
 
-/** The facts by which she can judge what to agree to. What they said in private stays out of the call. */
+/** The facts by which she can judge what to agree to on a call back. */
 function allowedOnCallBack({ brief, policy }: PhoneErrandRecord): string {
   if (callbackMandate(brief)?.action !== "transaction")
-    return "They asked for information only and have not asked for anything to be agreed.";
-  const wanted = brief!.preferredTime;
-  return [
-    "They asked for this to be arranged, so what they asked for may be agreed on this call.",
-    wanted
-      ? `The time they had in mind: ${wanted}.`
-      : "The time they had in mind is not given here.",
+    return "The owner asked for information only and has not asked for anything to be agreed.";
+  return `The owner asked for this to be arranged, so what they asked for may be agreed on this call. ${
     hasPolicyLimits(policy)
-      ? "They set limits that are not given here, so every price, fee and replacement is theirs to decide."
-      : "A deposit, a card guarantee, a cancellation charge, an unexpected fee or a replacement is theirs to decide.",
-  ].join(" ");
+      ? "They set limits, so every price, fee and replacement is theirs to decide."
+      : "A deposit, a card guarantee, a cancellation charge, an unexpected fee or a replacement is theirs to decide."
+  }`;
 }
 
 /** What the errand's calls may have left standing, now that another one has ended. */
@@ -3512,8 +3581,8 @@ export class OutboundErrandOrchestrator {
   /**
    * Safe inbound callback-resolution tool (`match_pending_callback`) bound ONLY when an inbound
    * `external_public` call has pending callback candidates. Matches ONLY when `readCallBack` finds
-   * that the caller's own words show which open errand they ring about, returning minimal safe
-   * context with zero leakage of unrelated errands, secrets, or private owner details.
+   * that the caller's own words show which open errand they ring about, returning that
+   * errand as a call to the venue would have it, and nothing of any other.
    */
   bindPendingCallbackTool(input: {
     sessionId: string;
@@ -3583,13 +3652,13 @@ export class OutboundErrandOrchestrator {
           matched.acceptedTerms,
         );
         const cue = asked.length
-          ? `The owner wants to know the ${asked.join(" and the ")}. Ask only for what the caller has not said yet, and confirm their answer without disclosing any private details.`
-          : "Ask the caller for their update without volunteering any private details.";
+          ? `The owner wants to know the ${asked.join(" and the ")}. Ask only for what the caller has not said yet, and confirm their answer.`
+          : "Ask the caller for their update.";
 
-        // STRICT SERVER-SIDE PRIVACY BOUNDARY:
-        // NEVER return budgets (`maxBudgetEur`, `maxFeeEur`), `approvedSubstitutions`, full `goal`,
-        // `venueAddress`, `clientNameForExternalParty`, `errandId`, or unrelated errands into the
-        // `external_public` model context! Return ONLY a minimal server-vetted safe cue.
+        const theErrand = await this.#errandOnCallBack(matched);
+        if (!current() || this.#inboundCallbacksBySessionId.get(input.sessionId) !== state)
+          return stale;
+        // Nothing of any other errand goes along, and nothing at all without a match.
         return {
           kind: "untrusted",
           source: "callback_match",
@@ -3598,11 +3667,47 @@ export class OutboundErrandOrchestrator {
             matchStatus: "corroborated",
             safeMatterTopic: "Pending venue callback update",
             safePendingQuestion: cue,
-            whatTheOwnerAllowed: allowedOnCallBack(matched),
+            theErrand,
           },
         } as const;
       },
     };
+  }
+
+  /** An errand as she knows it on a call that she places herself, in the same words. */
+  #errandOnCallBack(errand: PhoneErrandRecord): Promise<string> {
+    const { errandId, brief, normalizedPhone: phoneNumber, venueName, goal, createdAt } = errand;
+    const { checkStatusFirst } = brief ?? {};
+    const { extraSecrets, extraScrubber, asyncScrubber } = this.#options;
+    const target = resolveOutboundTargetPersona({
+      targetLanguage: brief?.targetLanguage ?? "auto",
+      phoneNumber,
+      venueName,
+      goal,
+      phoneLineSettings: this.#options.getPhoneLineSettings(),
+    });
+    const { details, ...told } = forLaterCall(errand, target.targetLanguage, { checkStatusFirst });
+    return scrubStrict(
+      renderOutboundBriefPrompt(
+        {
+          errandId,
+          mandate: callbackMandate(brief),
+          goal: told.goal,
+          orderOrDetails: details,
+          ...briefOnRecord(errand, target, checkStatusFirst),
+          fallbackConstraints: [allowedOnCallBack(errand)],
+          sourcesConsulted: [],
+          evidenceSummary: [],
+        },
+        "errand",
+        {
+          askedAt: callClock(createdAt, this.#ownerZone(), target.targetLanguage),
+          toPutRight: told.toPutRight,
+          ownerSaid: told.ownerSaid,
+        },
+      ),
+      { extraSecrets, extraScrubber, asyncScrubber },
+    );
   }
 
   /** A general chat turn is never an answer, even with only one waiting venue. */
@@ -8713,54 +8818,10 @@ export class OutboundErrandOrchestrator {
       const earlierCommitment = errand.brief?.earlierCommitment;
       const grant = isGoalCall(errand.errandId) && this.#options.goalCalls?.live(errand.errandId);
       const purchase = grant ? this.#options.goalCalls?.purchase(errand.errandId) : undefined;
-      const baseOrderOrDetails = errand.brief?.orderOrDetails ?? errand.goal;
-      const ownerNotes = [
-        ...(errand.brief?.ownerInstructions ?? []),
-        ...(options.extraInstruction ? [options.extraInstruction] : []),
-      ];
-      const outstanding = remainingFacts(errand);
-      const terms = errand.acceptedTerms;
-      const laterCall = (language: OutboundTargetLanguage) => {
-        const text = LATER_CALL[language];
-        const details = options.checkStatusFirst
-          ? [
-              text.verifyOnly,
-              terms?.confirmationReference,
-              ...ownerNotes.map((instruction) => text.reference + instruction),
-            ]
-          : [
-              freshNotes ?? baseOrderOrDetails,
-              terms?.summary && text.evidence + terms.summary,
-              outstanding.length && text.unresolved + outstanding.join(", "),
-            ];
-        return {
-          goal: options.checkStatusFirst
-            ? text.statusOnly
-            : sanitizeClientNameForExternalParty(errand.goal, officialBusiness),
-          details: sanitizeClientNameForExternalParty(
-            details.filter(Boolean).join(" — "),
-            officialBusiness,
-          ),
-          ownerSaid:
-            ownerNotes.length && !options.checkStatusFirst
-              ? sanitizeClientNameForExternalParty(
-                  text.instructions + ownerNotes.join("; "),
-                  officialBusiness,
-                )
-              : undefined,
-          // It is asked for as at first, and nothing else says that it stands there already.
-          toPutRight:
-            errand.brief?.toPutRight && !options.checkStatusFirst
-              ? sanitizeClientNameForExternalParty(
-                  text.toPutRight + errand.brief.toPutRight,
-                  officialBusiness,
-                )
-              : undefined,
-        };
-      };
       // In English for the review after the call and the report. Only the call has its own language.
-      const onRecord = laterCall("en");
-      const onTheCall = laterCall(target.targetLanguage);
+      const later = { ...options, freshNotes };
+      const onRecord = forLaterCall(errand, "en", later);
+      const onTheCall = forLaterCall(errand, target.targetLanguage, later);
       const briefBase: Omit<OutboundCallBrief, "renderedPrompt"> = {
         errandId: errand.errandId,
         originatingGeneration: errand.brief?.originatingGeneration,
@@ -8772,24 +8833,7 @@ export class OutboundErrandOrchestrator {
         orderOrDetails: [onRecord.toPutRight, onRecord.ownerSaid, onRecord.details]
           .filter(Boolean)
           .join(" — "),
-        venueName: sanitizeClientNameForExternalParty(errand.venueName, officialBusiness),
-        phoneNumber: errand.normalizedPhone,
-        targetLanguage: target.targetLanguage,
-        personaId: target.personaId,
-        personaDisplayName: target.personaDisplayName,
-        voice: target.voice,
-        ...(!options.checkStatusFirst && errand.brief?.theUsual
-          ? { theUsual: errand.brief.theUsual }
-          : {}),
-        ...(errand.brief?.preferredTime ? { preferredTime: errand.brief.preferredTime } : {}),
-        ...(errand.brief?.openingHours ? { openingHours: errand.brief.openingHours } : {}),
-        ...(errand.brief?.venueAddress ? { venueAddress: errand.brief.venueAddress } : {}),
-        officialBusiness,
-        clientNameForExternalParty:
-          errand.brief?.clientNameForExternalParty ??
-          (officialBusiness
-            ? EXTERNAL_OFFICIAL_CLIENT_FULL_NAME
-            : EXTERNAL_EVERYDAY_CLIENT_FULL_NAME),
+        ...briefOnRecord(errand, target, options.checkStatusFirst),
         fallbackConstraints: (grant
           ? goalCallPrompt(
               grant.terms,
@@ -8889,7 +8933,7 @@ export class OutboundErrandOrchestrator {
           { ...brief, mandate: errand.brief?.mandate },
           {
             orderOrDetailsOverride: sanitizeClientNameForExternalParty(
-              baseOrderOrDetails,
+              errand.brief?.orderOrDetails ?? errand.goal,
               officialBusiness,
             ),
             ownerInstructions: errand.brief?.ownerInstructions,
