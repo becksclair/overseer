@@ -43,6 +43,17 @@ final class AssistantVoiceControl extends WebSocketListener {
         return "session.closed".equals(type) ? "Voice call ended." : null;
     }
 
+    /** Whether the media says that the call is over. */
+    static boolean endsCall(String event, JSONObject data) {
+        if ("state".equals(event)) return "closed".equals(data.optString("state")) || "failed".equals(data.optString("state"));
+        if (!"event".equals(event)) return false;
+        try {
+            return mediaEndReason(new JSONObject(data.optString("message"))) != null;
+        } catch (JSONException invalid) {
+            return false;
+        }
+    }
+
     private static final String CALLS = "/v1/openai/calls";
     private static final int DCID = 4;
     private static final int MAX_CONTROL_BYTES = 256 * 1024;

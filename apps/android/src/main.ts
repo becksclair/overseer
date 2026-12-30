@@ -1793,10 +1793,20 @@ async function showInChat(sessionId: string, item: PhoneInboxItem) {
     setResult("Could not load that far back. Try again once you are connected.");
 }
 
+/** A call that already runs can be ended from the first moment, also while the app connects to it. */
+function canToggleVoice() {
+  if (lifecycleBusy || voiceCall.ending) return false;
+  const { phase } = voiceCall;
+  return (
+    phase === "idle" ||
+    phase === "active" ||
+    (phase === "connecting" && joined === voiceCall.generation)
+  );
+}
+
 function renderControls() {
   publishSettingsScope();
-  voiceToggle.disabled =
-    lifecycleBusy || (voiceCall.phase !== "idle" && voiceCall.phase !== "active");
+  voiceToggle.disabled = !canToggleVoice();
   revokeButton.disabled = lifecycleBusy || revoking;
   updateComposer();
 }
@@ -2865,16 +2875,21 @@ async function runCall(
 
 /** While it is set, the call is not up yet or the app is not in front, so the phone still runs it. */
 let joining: AssistantCall | undefined;
+/** The start of voice that goes into a call that runs already. */
+let joined: number | undefined;
 
 /** The call that the phone's assistant button started goes on in the app, as the same call. */
 async function joinAssistantCall(call: AssistantCall) {
   if (!enrolled || lifecycleBusy || voiceCall.phase !== "idle") return;
   closePanel();
   joining = call;
+  let wasStopped = false;
   try {
     await voiceCall.start(
       async () => {},
       async (generation) => {
+        joined = generation;
+        renderControls();
         dismissCallReceipt();
         setResult("");
         setActivity("connecting");
@@ -2882,15 +2897,26 @@ async function joinAssistantCall(call: AssistantCall) {
         const running = await callAudio.takeOver(call.id).finally(() => (joining = undefined));
         voiceCall.assertCurrent(generation);
         callShell.startedAgo(running.connectedForMs);
-        const current = await connectToCall(call);
-        voiceCall.assertCurrent(generation);
-        await runCall(current, generation, call.id, { assistant: true }, running);
+        // Hanging up tells the daemon from here on, before there is a connection to it.
+        activeOpenAiCallId = call.id;
+        openAiSignalingIdentity = {
+          sessionId: call.sessionId,
+          connectionEpoch: running.connectionEpoch,
+        };
+        try {
+          const current = await connectToCall(call);
+          voiceCall.assertCurrent(generation);
+          await runCall(current, generation, call.id, { assistant: true }, running);
+        } catch (error) {
+          wasStopped = !voiceCall.isCurrent(generation);
+          throw error;
+        }
       },
       () => releaseVoice(true, false),
     );
   } catch (error) {
     // The owner hung up, or the voice did.
-    if ((error as { code?: unknown } | null)?.code !== "CALL_ENDED") throw error;
+    if (!wasStopped && (error as { code?: unknown } | null)?.code !== "CALL_ENDED") throw error;
   } finally {
     syncVoiceUiAfterAction();
   }
@@ -3887,14 +3913,8 @@ function connectPhone(pair: () => Promise<EnrollmentStatus>) {
     });
 }
 function toggleVoice() {
-  if (
-    voiceCall.phase === "connecting" ||
-    voiceCall.ending ||
-    voiceCall.phase === "permission" ||
-    lifecycleBusy
-  )
-    return;
-  void (voiceCall.phase === "active" ? finishConversation() : startVoice())
+  if (!canToggleVoice()) return;
+  void (voiceCall.phase === "idle" ? startVoice() : finishConversation())
     .catch(showError)
     .finally(syncVoiceUiAfterAction);
 }

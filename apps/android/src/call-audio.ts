@@ -10,6 +10,7 @@ export type CallAudioState = {
 export type RunningCallAudio = CallAudioState & {
   mediaId: string;
   inputEnabled: boolean;
+  connectionEpoch: number;
   connectedForMs: number;
 };
 type NativeCallAudio = {

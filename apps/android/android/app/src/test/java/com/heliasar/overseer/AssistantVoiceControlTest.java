@@ -60,6 +60,18 @@ public final class AssistantVoiceControlTest {
         assertTrue(given.session("thread", "android", "openai", 3));
     }
 
+    @Test public void onlyTheEndOfTheMediaEndsACallThatThePageDoesNotHearYet() throws Exception {
+        assertTrue(AssistantVoiceControl.endsCall("state", new JSONObject().put("state", "closed")));
+        assertTrue(AssistantVoiceControl.endsCall("state", new JSONObject().put("state", "failed")));
+        assertFalse(AssistantVoiceControl.endsCall("state", new JSONObject().put("state", "open")));
+        assertTrue(AssistantVoiceControl.endsCall("event",
+            new JSONObject().put("message", "{\"type\":\"session.closed\"}")));
+        assertFalse(AssistantVoiceControl.endsCall("event",
+            new JSONObject().put("message", "{\"type\":\"session.input_transcript.delta\"}")));
+        assertFalse(AssistantVoiceControl.endsCall("event", new JSONObject().put("message", "not JSON")));
+        assertFalse(AssistantVoiceControl.endsCall("connection", new JSONObject().put("state", "closed")));
+    }
+
     @Test public void bootstrapRequiresPairedRecipientAndNegotiatedMediaChannel() throws Exception {
         JSONObject session = new JSONObject().put("recipientId", "android:phone")
             .put("openaiDataChannelId", 4);

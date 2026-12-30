@@ -104,6 +104,7 @@ public final class CallAudioPlugin extends Plugin {
                     receive(running);
                     call.resolve(state().put("mediaId", running.peer().id)
                         .put("inputEnabled", running.peer().inputEnabled)
+                        .put("connectionEpoch", running.binding().epoch())
                         .put("connectedForMs", Math.max(0, System.currentTimeMillis() - VoiceCallService.connectedAt())));
                 }
                 @Override public void ended(String reason) {

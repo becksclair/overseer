@@ -49,6 +49,11 @@ final class CallWindow {
 
     static boolean isCallRunning() { return AssistantVoice.hasCall() || CallAudioPlugin.protectsVoice(); }
 
+    /** The app is in front and its call view is up. While it only prepares that, the window stays. */
+    private static boolean isInApp() {
+        return appShown && CallAudioPlugin.protectsVoice() && !NativeOpenAiMediaPlugin.isPreparing();
+    }
+
     /** Whether the owner made the window small. It stays that way until they open it or the call ends. */
     static boolean isSmall() { return small; }
 
@@ -100,7 +105,7 @@ final class CallWindow {
             losses = 0;
             return;
         }
-        if (appShown && CallAudioPlugin.protectsVoice()) {
+        if (isInApp()) {
             VoiceCallService.alert(false);
             if (window != null) window.hide();
             return;
@@ -131,7 +136,12 @@ final class CallWindow {
 
     /** The window was asked for. Nobody says whether the owner sees it, so look. */
     private static void check() {
-        if (!isCallRunning() || (appShown && CallAudioPlugin.protectsVoice())) return;
+        if (!isCallRunning()) return;
+        if (isInApp()) {
+            // The button was pressed there. The window answers, and then leaves the call view free.
+            refresh();
+            return;
+        }
         boolean isSeen = window != null && window.isSeen();
         if (isSeen) losses = 0;
         VoiceCallService.alert(!isSeen && isUnlocked());

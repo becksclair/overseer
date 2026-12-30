@@ -240,7 +240,11 @@ final class AssistantVoice {
         stopLocalWork();
         control.close();
         next.take(new Running(live, control.sequence(), service, devices, peer, focused));
-        if (window != null) window.accept(LISTENING);
+        // The window stays until the page shows the call, and can still end it.
+        if (window != null) {
+            follow(app, live, window);
+            window.accept(LISTENING);
+        }
         CallWindow.refresh();
     }
 

@@ -49,7 +49,13 @@ function setup(select?: (id: string, route: string) => Promise<CallAudioState>) 
       async takeOver(request) {
         if (request.id === "gone") throw new Error("Voice call ended.");
         id = request.id;
-        return { ...state(false), mediaId: "media", inputEnabled: false, connectedForMs: 42_000 };
+        return {
+          ...state(false),
+          mediaId: "media",
+          inputEnabled: false,
+          connectionEpoch: 1,
+          connectedForMs: 42_000,
+        };
       },
       async selectRoute(request) {
         if (!select) throw new Error("Unexpected route selection");

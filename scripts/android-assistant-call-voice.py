@@ -57,12 +57,6 @@ async def offer(request: web.Request) -> web.Response:
     return web.json_response({"sdp": peer.localDescription.sdp})
 
 
-async def send(request: web.Request) -> web.Response:
-    body = await request.json()
-    peers[body["call"]][1].send(json.dumps(body["event"]))
-    return web.json_response({})
-
-
 async def state(_: web.Request) -> web.Response:
     return web.json_response(
         {
@@ -76,6 +70,15 @@ async def state(_: web.Request) -> web.Response:
     )
 
 
+async def close(request: web.Request) -> web.Response:
+    """The provider ends the session."""
+    peer, channel = peers[(await request.json())["call"]]
+    channel.send(json.dumps({"type": "session.closed"}))
+    await asyncio.sleep(0.2)
+    await peer.close()
+    return web.json_response({})
+
+
 async def stop_with_lab(_: web.Application) -> None:
     """The lab holds our input open, so a lab that crashed does not leave us on its port."""
     asyncio.get_running_loop().add_reader(sys.stdin, lambda: signal.raise_signal(signal.SIGTERM))
@@ -84,7 +87,7 @@ async def stop_with_lab(_: web.Application) -> None:
 app = web.Application()
 app.on_startup.append(stop_with_lab)
 app.add_routes(
-    [web.post("/offer", offer), web.post("/send", send), web.get("/state", state)]
+    [web.post("/offer", offer), web.get("/state", state), web.post("/close", close)]
 )
 asyncio.set_event_loop(asyncio.new_event_loop())
 web.run_app(app, host="127.0.0.1", port=int(sys.argv[1]), print=lambda _: print("listening", flush=True))

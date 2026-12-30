@@ -104,25 +104,27 @@ test("assistant call lab", async () => {
       const { pathname } = new URL(request.url);
       const call = calls.at(-1);
       if (pathname === "/state")
-        return Response.json({ media: await ask("/state"), connections: connections() });
+        return Response.json({
+          media: await ask("/state"),
+          connections: connections(),
+        });
       if (!call?.sideband) return new Response("There was no call yet", { status: 409 });
       if (pathname === "/say") {
-        const { role, text } = (await request.json()) as { role: string; text: string };
-        const kind = role === "user" ? "input" : "output";
-        const event = {
-          type: `session.${kind}_transcript.delta`,
-          delta: text,
-          start_ms: call.saidMs,
-          end_ms: (call.saidMs += 1_000),
+        // The gateway keeps a turn until a judge has read it, and the lab has none.
+        const { role, text } = (await request.json()) as {
+          role: "user" | "assistant";
+          text: string;
         };
-        call.sideband.emit(event);
-        await ask("/send", { call: call.id, event });
+        const said = { startMs: (call.saidMs += 1_000), sources: [], role, text };
+        const voiceSessionId = connections().at(-1)!.session;
+        runtime.recordVoiceTurn({ ...said, voiceSessionId, providerSessionId: call.id });
         return Response.json({});
       }
       if (pathname === "/hangup") {
-        // What the daemon tells the phone when her goodbye has been heard.
+        // What the daemon tells the phone when her goodbye has been heard. The session ends with it.
         const { session, epoch } = connections().at(-1)!;
         runtime.broadcastVoiceCallEnded(session, { connectionEpoch: epoch, reason: "Goodbye" });
+        await ask("/close", { call: call.id });
         return Response.json({});
       }
       return new Response("Unknown", { status: 404 });
