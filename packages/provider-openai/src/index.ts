@@ -14029,7 +14029,9 @@ export class OpenAiLiveGateway {
         // By their next words the offer to hold it can be over, or taken.
         this.followNews(call, named(prompts.notStartedYet));
       }
-    } else if (
+    } else if (output.status === "queued" && this.isExternalPhone(call))
+      deliver("commentary", prompts.callWorkWaits);
+    else if (
       output.status === "queued" ||
       output.status === "queued_behind_card" ||
       output.status === "queued_behind_card_elsewhere"

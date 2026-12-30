@@ -376,6 +376,8 @@ export type OpenAiLivePrompts = {
   readonly delegateFailed: (isBusy: boolean) => string;
   /** The same while an offer to hold the request may still be taken. */
   readonly notStartedYet: string;
+  /** That what she handed over on a call with somebody else has to wait for a moment. */
+  readonly callWorkWaits: string;
   /** What became of work behind a call with somebody else. `keepOffLine` goes after it. */
   readonly callWorkFailed: (failure: CallWorkFailure) => string;
   /**
@@ -1164,6 +1166,8 @@ speech>>>`,
     "That did not reach the work that is running, and nothing new was started. Tell her so in a few words, and that she can ask again once it is done.",
   delegateFailed: (isBusy) =>
     `This was taken for a new request, and nothing was started for it${isBusy ? ", because other work was still going on" : ". No reason was given"}. It is not kept and will not be tried later.`,
+  callWorkWaits:
+    "What you handed over is kept, but it has not started yet. It goes on by itself, and you will hear what comes of it, so don't hand it over again. Until then nothing of it is done, and the owner doesn't have it either. This is only for you: if the person on the line is waiting, ask them for a moment. Give them no reason, and tell them nothing of any other work or call.",
   callWorkFailed: ({ outcome, reason }) =>
     `${
       {

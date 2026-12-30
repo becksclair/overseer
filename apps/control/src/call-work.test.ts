@@ -13,6 +13,7 @@ import {
 } from "./call-summary.ts";
 import { cardScreen } from "./card-screen-fixture.ts";
 import { phoneLine } from "./outbound-errand-fixture.ts";
+import { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
 import { AFTER_CALL_WITH_OTHERS, AFTER_CALL_WITHOUT_SUMMARY } from "./phone-call-tools.ts";
 import { FakePhoneLines, openCall, putPhoneLineSettings } from "./phone-runtime-fixture.ts";
 import { openAiCall } from "./runtime-fixture.ts";
@@ -1038,11 +1039,15 @@ test("the writer sets how the calendar stands apart, but only for the report of 
 });
 
 /** A call on which the yard agrees to a slot, with an app at hand that could save it. */
-async function books(options: Partial<OperatorRuntimeOptions> = {}) {
+async function books(
+  options: Partial<OperatorRuntimeOptions> = {},
+  before?: (line: Awaited<ReturnType<typeof setup>>) => Promise<void>,
+) {
   const line = await setup({
     ...AGREED,
     ...options,
   });
+  await before?.(line);
   await line.places("en", { mandate: { action: "transaction" } });
   const call = await line.rings("outbound");
   call.says("user", "Friday at five is booked for you.", 1_000);
@@ -1369,6 +1374,280 @@ test("a call that comes during the look works in a thread of its own", async () 
   await second.hangUp();
 });
 
+/** A booking call is over, and the look at the calendar after it goes on once it is released. */
+async function looks(
+  options: Partial<OperatorRuntimeOptions> = {},
+  then: Script = [{ says: SAVED }],
+  before?: (line: Awaited<ReturnType<typeof setup>>) => Promise<void>,
+) {
+  const line = await books(options, before);
+  const { work, call } = line;
+  let release: (() => void) | undefined;
+  work.follow([
+    () => {
+      release = work.keepBusy();
+      return ["list_reminders"];
+    },
+    ...then,
+  ]);
+  await call.hangUp();
+  await until(() => release !== undefined);
+  return { ...line, release: () => release!() };
+}
+const TIDE = "Caller: When is the tide high?";
+/** Somebody else calls on that line, or on another one, and what they hear of a request. */
+async function strangerOn(
+  { work: { runtime }, calls }: Awaited<ReturnType<typeof setup>>,
+  voiceSessionId = "line",
+  callerNumber = "+34600555666",
+) {
+  const line = {
+    sessionChannel: "phone_call" as const,
+    callerNumber,
+    callDirection: "inbound" as const,
+  };
+  const type = voiceSessionId === "line" ? "resume" : "start";
+  const socket = await connect(runtime.port!, voiceSessionId, { type, owner: "desktop", ...line });
+  onCleanup(() => socket.close());
+  await openCall(runtime, voiceSessionId, socket.epoch, line);
+  const legs = calls.created.filter((created) => created.voiceSessionId === voiceSessionId);
+  const providerSessionId = `${voiceSessionId}-${legs.length}`;
+  return {
+    /** Hands this over, and does not wait for what comes of it. */
+    asks(instruction = TIDE) {
+      void runtime.handleOpenAiFunctionCall({
+        voiceSessionId,
+        providerSessionId,
+        providerCallId: instruction,
+        name: "delegate_to_operator",
+        instruction,
+      });
+    },
+    says: (text: string) =>
+      runtime.recordVoiceTurn({
+        voiceSessionId,
+        providerSessionId,
+        role: "user",
+        text,
+        startMs: 1_000,
+      }),
+    hears: () =>
+      calls.outputs.flatMap((sent) =>
+        sent.providerSessionId === providerSessionId && sent.voiceSessionId === voiceSessionId
+          ? [sent.output as { status: string; summary?: string }]
+          : [],
+      ),
+    hangUp: () =>
+      openAiCall(runtime, "DELETE", { sessionId: voiceSessionId, connectionEpoch: socket.epoch }),
+  };
+}
+const WAITS = { status: "queued" };
+
+for (const where of ["line", "other"])
+  test(`what a caller asks for during the look begins once it is over (${where})`, async () => {
+    const line = await looks({}, [{ says: SAVED }, { says: "High at noon." }]);
+    const caller = await strangerOn(line, where);
+    caller.asks();
+    await until(() => caller.hears().length > 0);
+    expect(caller.hears()).toEqual([WAITS]);
+
+    line.release();
+    await until(() => caller.hears().length > 1);
+    expect(caller.hears()).toEqual([
+      WAITS,
+      expect.objectContaining({ status: "completed", summary: "High at noon." }),
+    ]);
+    expect(line.ofCallers()).toEqual([]);
+    expect(lastThread(line.work)).toContain(TIDE);
+    for (const word of ["Friday at five is booked", SAVED])
+      expect(lastThread(line.work)).not.toContain(word);
+    await until(() => line.reports().length > 0);
+    expect(line.reports()).toEqual([expect.stringContaining(`> ${SAVED}`)]);
+  });
+
+const PASSED_ON = {
+  status: "completed",
+  summary: expect.stringContaining("This was passed on to the owner as a message."),
+};
+const hasHeard = (caller: Awaited<ReturnType<typeof strangerOn>>, count = 2) =>
+  until(() => caller.hears().length >= count);
+const ASKED = [expect.stringContaining(`> ${TIDE}`)];
+/** Beside the report that every call gets once it is over. */
+const ofRequest = ({ ofCallers }: Awaited<ReturnType<typeof setup>>) =>
+  ofCallers().filter((message) => message.includes(TIDE));
+
+test("a look that fails is over as well, and the caller's request begins", async () => {
+  const line = await looks({}, ["fails", { says: "High at noon." }]);
+  const caller = await strangerOn(line);
+  caller.asks();
+  await hasHeard(caller, 1);
+  line.release();
+  await hasHeard(caller);
+  expect(caller.hears()).toEqual([WAITS, expect.objectContaining({ summary: "High at noon." })]);
+  expect(line.ofCallers()).toEqual([]);
+});
+
+test("a caller waits no longer than the report of the call before does", async () => {
+  // No time passes until the caller has asked, so the look can begin.
+  using timers = stoppedClock();
+  const line = await looks({ callWorkWaitMs: 50 });
+  const caller = await strangerOn(line);
+  caller.asks();
+  await hasHeard(caller, 1);
+  await timers.pass(20);
+  expect(caller.hears()).toEqual([WAITS]);
+  await timers.until(() => caller.hears().length > 1);
+  expect(caller.hears()).toEqual([WAITS, expect.objectContaining(PASSED_ON)]);
+  expect(line.ofCallers()).toEqual(ASKED);
+  // The look goes on, and nobody waits for it any more.
+  caller.asks("Caller: And when is it low?");
+  await hasHeard(caller, 3);
+  expect(caller.hears().slice(2)).toEqual([expect.objectContaining(PASSED_ON)]);
+  line.release();
+  await timers.until(() => line.told().length > 0);
+  expect(line.told()).toEqual([expect.stringContaining(SAVED)]);
+});
+
+const ASKS_FIRST: Call = [
+  "spawn_agent",
+  { task_name: "Word", message: "send_message See you", plugins: ["messenger"], wait: true },
+];
+for (const isUp of [false, true])
+  test(`a caller does not wait for the owner's approval (${isUp ? "asked for before" : "asked for meanwhile"})`, async () => {
+    const line = await looks({}, [ASKS_FIRST, { says: SAVED }]);
+    const caller = await strangerOn(line);
+    if (isUp) {
+      line.release();
+      await line.screen.sees();
+      caller.asks();
+    } else {
+      caller.asks();
+      await hasHeard(caller, 1);
+      expect(caller.hears()).toEqual([WAITS]);
+      line.release();
+    }
+    await hasHeard(caller, isUp ? 1 : 2);
+    expect(caller.hears()).toEqual([...(isUp ? [] : [WAITS]), expect.objectContaining(PASSED_ON)]);
+    expect(line.ofCallers()).toEqual(ASKED);
+    // The look still has its answer.
+    expect(line.work.notes).toEqual([]);
+    line.screen.elsewhere(line.screen.approval(await line.screen.sees()));
+    await until(() => line.reports().length > 0);
+    expect(line.work.notes).toEqual(["send_message See you"]);
+    expect(line.reports()).toEqual([expect.stringContaining(SAVED)]);
+  });
+
+test("a caller does not wait for a card that has to wait for another one either", async () => {
+  const line = await looks({}, [ASKS_FIRST, { says: SAVED }], async ({ rings, screen }) => {
+    const first = await rings("inbound");
+    await first.ask("They ask for the proofs.", [has("send_message The proofs are done")]);
+    await screen.sees();
+    await first.hangUp();
+  });
+  const caller = await strangerOn(line);
+  caller.asks();
+  await hasHeard(caller, 1);
+  line.release();
+  await hasHeard(caller);
+  expect(caller.hears()).toEqual([WAITS, expect.objectContaining(PASSED_ON)]);
+  // Only the card of the call before is up.
+  expect(line.screen.shown().open).toHaveLength(1);
+});
+
+test("another look that waits for its turn does not come before the caller", async () => {
+  const line = await looks(
+    { judgeCallback: CALLED_OFF.judgeCallback },
+    [{ says: SAVED }, { says: "High at noon." }, { says: TAKEN_OUT }],
+    async ({ work }) => expectBack(work),
+  );
+  const back = await strangerOn(line, "back", NUMBER);
+  back.says(NO_LIFT);
+  await back.hangUp();
+  await until(() => line.work.ledger.phoneErrands.pendingOutcome("back") !== undefined);
+  const caller = await strangerOn(line, "other");
+  caller.asks();
+  await hasHeard(caller, 1);
+  line.release();
+  await hasHeard(caller);
+  expect(caller.hears()).toEqual([WAITS, expect.objectContaining({ summary: "High at noon." })]);
+  await until(() => line.ofBacks().length > 0);
+  expect(line.ofBacks()).toEqual([expect.stringContaining(TAKEN_OUT)]);
+});
+
+test("a caller who hangs up while they wait leaves one message, and nothing begins", async () => {
+  const line = await looks({}, [{ says: SAVED }, { says: "High at noon." }]);
+  const caller = await strangerOn(line);
+  caller.asks();
+  await hasHeard(caller, 1);
+  await caller.hangUp();
+  await until(() => ofRequest(line).length > 0);
+  line.release();
+  await until(() => line.reports().length > 0);
+  expect(ofRequest(line)).toHaveLength(1);
+  expect(line.work.exchange().join("\n")).not.toContain(TIDE);
+});
+
+test("a caller does not wait for other work, also if there was a look before it", async () => {
+  const line = await looks();
+  line.release();
+  await until(() => line.reports().length > 0);
+  const release = await occupied(line);
+  const caller = await strangerOn(line);
+  caller.asks();
+  await hasHeard(caller, 1);
+  expect(caller.hears()).toEqual([expect.objectContaining(PASSED_ON)]);
+  await release();
+});
+
+test("a caller whose call ends with a goodbye does not wait for the look", async () => {
+  const line = await looks({ judgeCallEnd: async () => true });
+  const caller = await strangerOn(line);
+  caller.asks(phoneHandoff([TIDE, "Assistant: I don't know. Goodbye."]));
+  await until(() => ofRequest(line).length > 0);
+  expect(caller.hears()).not.toContainEqual(WAITS);
+  line.release();
+});
+
+test("a daemon that stops passes on what waits for the look", async () => {
+  const line = await looks();
+  const caller = await strangerOn(line);
+  caller.asks();
+  await hasHeard(caller, 1);
+  await line.work.restart(line.release);
+  expect(ofRequest(line)).toHaveLength(1);
+  expect(line.work.exchange().join("\n")).not.toContain(TIDE);
+});
+
+test("what waits for its turn does not come before the caller", async () => {
+  const line = await looks({}, [{ says: SAVED }, { says: "High at noon." }, { says: "Tidied." }]);
+  await line.owner.leave("tidy", "Tidy the list.", []);
+  line.calls.phoneRequest = () => () => phoneHandoff([TIDE]);
+  const caller = await strangerOn(line);
+  caller.asks();
+  await hasHeard(caller, 1);
+  // The operator is free for a while before their request is ready for it.
+  using scrub = spyOn(PhoneLinePassphraseStore.prototype, "scrubPassphrase");
+  scrub.mockImplementation(async (text) => (await Bun.sleep(200), text));
+  line.release();
+  await hasHeard(caller);
+  expect(caller.hears()).toEqual([WAITS, expect.objectContaining({ summary: "High at noon." })]);
+  await until(() => outcomes(line.work.ledger, "mac").length > 0);
+  expect(lastThread(line.work)).toContain("Tidy the list.");
+});
+
+test("what a caller says while they wait belongs to their request", async () => {
+  const line = await looks({}, [{ says: SAVED }, { says: "High at noon." }]);
+  const said = [TIDE];
+  line.calls.phoneRequest = () => () => phoneHandoff(said);
+  const caller = await strangerOn(line);
+  caller.asks();
+  await hasHeard(caller, 1);
+  said.push("Caller: I mean on Sunday.");
+  line.release();
+  await hasHeard(caller);
+  expect(lastThread(line.work)).toContain("I mean on Sunday.");
+});
+
 test("a call that has come and gone while the first is judged does not lend it its name", async () => {
   const judged = Promise.withResolvers<void>();
   let isJudging = false;
@@ -1491,24 +1770,20 @@ test("a helper of the look writes nothing once the errand is called off", async 
   expect(reports()[0]).not.toContain("Done: Lift on Friday");
 });
 
-/** The yard rings back about a slot that it had given, and calls it off. */
-async function callsOff(
-  options: Partial<OperatorRuntimeOptions> = {},
-  before?: (line: Awaited<ReturnType<typeof setup>>) => Promise<void>,
-) {
-  const line = await setup({
-    judgeCallback: async () => ({ verdict: "declined", commitment: "none", evidence: 0 }),
-    readBooking: async () => ({ appointment: "none" }),
-    ...options,
-  });
-  await before?.(line);
+const CALLED_OFF: Partial<OperatorRuntimeOptions> = {
+  judgeCallback: async () => ({ verdict: "declined", commitment: "none", evidence: 0 }),
+  readBooking: async () => ({ appointment: "none" }),
+};
+const NO_LIFT = "Harbour yard, about ticket Q-7731. The boat cannot be lifted on Friday.";
+/** The yard had given a slot, and will ring back. */
+function expectBack({ ledger }: Awaited<ReturnType<typeof startTypedWork>>) {
   const errand = {
     goal: "Ask when the boat, ticket Q-7731, can be lifted.",
     venueName: "Harbour yard",
     phoneNumber: NUMBER,
     targetLanguage: "en" as const,
   };
-  line.work.ledger.phoneErrands.createErrand({
+  ledger.phoneErrands.createErrand({
     ...errand,
     errandId: "lift",
     originatingSessionId: "mac",
@@ -1526,12 +1801,21 @@ async function callsOff(
     },
     createdAt: new Date().toISOString(),
   });
+}
+
+/** The yard rings back about a slot that it had given, and calls it off. */
+async function callsOff(
+  options: Partial<OperatorRuntimeOptions> = {},
+  before?: (line: Awaited<ReturnType<typeof setup>>) => Promise<void>,
+) {
+  const line = await setup({
+    ...CALLED_OFF,
+    ...options,
+  });
+  await before?.(line);
+  expectBack(line.work);
   const back = await line.rings("inbound");
-  back.says(
-    "user",
-    "Harbour yard, about ticket Q-7731. The boat cannot be lifted on Friday.",
-    1_000,
-  );
+  back.says("user", NO_LIFT, 1_000);
   return { ...line, back };
 }
 const TAKEN_OUT = "I took the lift on Friday out of your calendar.";

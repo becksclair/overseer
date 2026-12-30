@@ -244,7 +244,7 @@ export class FakePhoneLines extends FakePhoneRealtime {
 
   #name({ voiceSessionId }: { voiceSessionId: string }) {
     const lines = this.created.filter((one) => one.voiceSessionId === voiceSessionId);
-    return `line-${lines.length}`;
+    return `${voiceSessionId}-${lines.length}`;
   }
 }
 
