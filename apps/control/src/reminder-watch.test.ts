@@ -65,6 +65,8 @@ test("the reminder watch retries lost hints and only a matching phone read settl
     await clock.pass(60_000, ws);
     expect(hints).toEqual([]);
 
+    // Clearing chat history can remove this session without closing the device socket.
+    ledger.database.run("DELETE FROM sessions WHERE session_id = ?", ["owner"]);
     const now = Date.now();
     const { reminder } = ledger.reminders.create(
       { title: "Test", dueAt: new Date(now + 60_000).toISOString() },

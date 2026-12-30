@@ -2278,18 +2278,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
     }),
   );
   let reminderTimer: ReturnType<typeof setInterval> | undefined;
+  // The list belongs to the enrolled owner device. Deleting its chat history can
+  // remove a session while the same socket and the right to read reminders survive.
   function canWatchReminders(data: SocketData) {
-    if (
-      closed ||
-      data.isReleased ||
-      !data.sessionId ||
-      data.principal.kind !== "device" ||
-      data.sessionChannel === "phone_call" ||
-      !isOwnersDevice(data.principal.deviceId)
-    )
-      return false;
-    ledger.assertSessionAuthorized(data.sessionId, data.principal.deviceId);
-    return ledger.currentSessionConnection(data.sessionId)?.connectionEpoch === data.epoch;
+    return (
+      !closed &&
+      data.principal.kind === "device" &&
+      data.sessionChannel !== "phone_call" &&
+      isOwnersDevice(data.principal.deviceId)
+    );
   }
   // Most changes are known here. The five-second backstop also covers another writer
   // and a lost notification. Coalesce changes made in one turn before reading the ledger.
@@ -2307,7 +2304,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     let version: string | undefined;
     for (const [socket, data] of clients) {
       const watch = data.reminderWatch;
-      if (!watch?.seen || data.isReleased || socket.readyState !== 1) continue;
+      if (!watch?.seen || socket.readyState !== 1) continue;
       watching = true;
       try {
         version ??= reminderVersion();
@@ -4986,8 +4983,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const list = reminders.list();
             const watch = url.searchParams.get("watch");
             if (watch && authenticated.kind === "device") {
-              for (const data of clients.values()) {
+              for (const [socket, data] of clients) {
                 if (
+                  socket.readyState !== 1 ||
                   data.reminderWatch?.id !== watch ||
                   data.principal.kind !== "device" ||
                   data.principal.deviceId !== authenticated.deviceId ||

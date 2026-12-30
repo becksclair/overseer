@@ -156,32 +156,35 @@ test("the strip stops polling only after a confirmed watch and recovers after a 
   await clock.pass(60_000);
   expect(loads).toBe(13);
   visible = false;
-  control.changed("first");
   await clock.pass(60_000);
   expect(loads).toBe(13);
+  // The socket stays open in a background call, so settle its one hint.
+  control.changed("first");
+  await clock.pass(60_000);
+  expect(loads).toBe(14);
   visible = true;
   control.refresh();
   await clock.pass(1);
-  expect(loads).toBe(14);
+  expect(loads).toBe(15);
 
   online = false;
   control.changed("first");
   await clock.pass(1);
   online = true;
   await clock.pass(60_000);
-  expect(loads).toBe(16);
+  expect(loads).toBe(17);
   control.watch(undefined);
   control.changed("first");
   await clock.pass(5000);
-  expect(loads).toBe(17);
+  expect(loads).toBe(18);
   supportsWatch = false;
   control.watch("reconnected");
   await clock.pass(5000);
-  expect(loads).toBe(19);
+  expect(loads).toBe(20);
   supportsWatch = true;
   control.changed("reconnected");
   await clock.pass(60_000);
-  expect(loads).toBe(20);
+  expect(loads).toBe(21);
 });
 
 test("a stale reply cannot stop recovery on a replacement connection", async () => {

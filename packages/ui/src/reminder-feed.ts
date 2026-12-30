@@ -59,7 +59,9 @@ export class ReminderFeed {
         if (id) refresh();
       },
       changed: (id: string) => {
-        if (id && id === this.#watch) refresh();
+        // The socket stays up during a background call. Settle this hint once even
+        // while hidden, or the service will keep retrying it until the page returns.
+        if (id && id === this.#watch) void this.refresh();
       },
     };
   }
