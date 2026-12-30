@@ -91,6 +91,7 @@ import {
 } from "./restaurant-rehearsal.ts";
 import { PhoneLineControlBridge, handlePhoneLineControlRoute } from "./phone-line-control.ts";
 import {
+  phonesForCallsToolName,
   placeOutboundPhoneErrandToolName,
   type OutboundErrandToolBindingFactory,
   type OwnerChatDeliveryInput,
@@ -9186,6 +9187,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           name === "end_phone_call" ||
           name === "send_dtmf" ||
           name === placeOutboundPhoneErrandToolName ||
+          name === phonesForCallsToolName ||
           name === endVoiceCallToolName,
       )
         ? undefined

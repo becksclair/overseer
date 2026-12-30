@@ -787,3 +787,42 @@ test("the wait for a call back is chosen by the review, and only where it is ask
   expect(result).not.toHaveProperty("callbackWithin");
   expect(result?.codes).toEqual([{ code: "4702", sure: true }]);
 });
+
+test("the reviewer learns of the keys, and may find that nobody was there or that nobody was answered", async () => {
+  const menu = { speaker: "venue" as const, text: "For bookings press one. Please hold." };
+  const person = { speaker: "venue" as const, text: "Good morning. Hello? Anybody there?" };
+  const her = { speaker: "assistant" as const, text: "Hello, is there a table?" };
+  let asked: { choices: string[]; assistantOnTheCall?: object } | undefined;
+  const judge = (choice: string) =>
+    createErrandJudge({
+      apiKey: "fixture",
+      fetch: (async (_, opts) => {
+        const body = JSON.parse(String(opts?.body));
+        asked = {
+          choices: body.questions[0].choices.map(({ value }: { value: string }) => value),
+          assistantOnTheCall: JSON.parse(body.input.at(-1).content[0].text).assistantOnTheCall,
+        };
+        // No single sentence shows either of them.
+        return Response.json({
+          answers: [choice, "none", "none"].map((one) => ({ choice: one, confidence: 1 })),
+        });
+      }) as typeof fetch,
+    });
+  const goal = "Ask for a table";
+
+  expect(await judge("menu")({ goal, turns: [menu], keysPressed: 2 })).toMatchObject({
+    verdict: "menu",
+    evidence: 0,
+  });
+  expect(asked?.assistantOnTheCall).toEqual({ turnsSpoken: 0, keysPressed: 2 });
+  expect(await judge("unheard")({ goal, turns: [menu, person], keysPressed: 1 })).toMatchObject({
+    verdict: "unheard",
+    evidence: 1,
+  });
+
+  // Whoever was spoken to was not left without an answer.
+  await judge("open")({ goal, turns: [person, her] });
+  expect(asked?.choices).toContain("menu");
+  expect(asked?.choices).not.toContain("unheard");
+  expect(asked?.assistantOnTheCall).toBeUndefined();
+});

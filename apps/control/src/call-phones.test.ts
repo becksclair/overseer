@@ -140,8 +140,8 @@ describe("the phones that place calls", () => {
 describe("what goes wrong on a phone", () => {
   test("reaches the owner once for each call", () => {
     const { phones, inbox } = start();
-    const lost: Array<[string, boolean]> = [];
-    phones.onSoundLost((...what) => lost.push(what));
+    const lost: unknown[] = [];
+    phones.onCallNews((news) => lost.push(news));
 
     phones.alerted(OWN, alert("companion_native_audio_attach_failed"));
     phones.alerted(OWN, alert("companion_native_audio_attach_failed"));
@@ -151,9 +151,9 @@ describe("what goes wrong on a phone", () => {
     phones.alerted(OWN, alert("duplex_manual_fallback", { callId: "call-2" }));
     expect(inbox()).toHaveLength(2);
     expect(lost).toEqual([
-      [OWN, false],
-      [OWN, false],
-      [OWN, true],
+      { deviceId: OWN, soundLost: "from_the_start" },
+      { deviceId: OWN, soundLost: "from_the_start" },
+      { deviceId: OWN, soundLost: "on_the_way" },
     ]);
   });
 
@@ -204,6 +204,12 @@ test("a phone reports over HTTP, for itself only", async () => {
   );
   expect(await post("alerts", alert("duplex_manual_fallback"))).toBe(200);
   expect(ledger.phoneErrands.getInboxSnapshot().items).toHaveLength(1);
+
+  const measures = { turnLatencyMs: [], bargeInLatencyMs: [], duplexFallbackTriggered: false };
+  const news: unknown[] = [];
+  service.callPhones!.onCallNews((one) => news.push(one));
+  expect(await post("call-metrics", { ...measures, activeToFirstGreetingMs: 640 })).toBe(200);
+  expect(news).toEqual([{ deviceId: OWN, firstSoundMs: 640 }]);
 
   expect(await post("device-health", { ...health(), location: "somewhere" })).toBe(400);
   expect(await post("device-health", health(), "a-stranger")).toBe(403);

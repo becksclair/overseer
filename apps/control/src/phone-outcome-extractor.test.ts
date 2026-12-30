@@ -1443,7 +1443,7 @@ describe.each([
     unconfirmed:
       "Taller Norte: Call could not be confirmed — goal: Check bike brake replacement quote and ready time",
     unanswered:
-      "Taller Norte: Call went unanswered — goal: Check bike brake replacement quote and ready time",
+      "Taller Norte: Nobody picked up — goal: Check bike brake replacement quote and ready time",
     partial:
       "Taller Norte: Partially confirmed (total 45 €) — goal: Check bike brake replacement quote and ready time",
     confirmed:

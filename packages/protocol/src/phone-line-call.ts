@@ -58,6 +58,32 @@ const phoneLineAudioRouteFieldSchema = z
   .max(128)
   .refine((value) => !hasControlChars(value), "Audio route must not contain control characters");
 
+/** How a cellular call ended, as Android tells it. Later apps may add to it. */
+export const phoneLineCallEndSchema = z.object({
+  /** Whether it rang at the other end. Null or absent if the phone could not tell. */
+  rang: z.boolean().nullable().optional(),
+  /** `android.telecom.DisconnectCause`, which only the phone app is told. */
+  cause: z
+    .enum([
+      "local",
+      "remote",
+      "canceled",
+      "missed",
+      "rejected",
+      "busy",
+      "restricted",
+      "error",
+      "other",
+      "unknown",
+    ])
+    .optional(),
+  /** `android.telephony.DisconnectCause` */
+  disconnectCause: z.number().int().optional(),
+  /** `android.telephony.PreciseDisconnectCause`, mostly the cause that the network gave. */
+  networkCause: z.number().int().optional(),
+});
+export type PhoneLineCallEnd = z.infer<typeof phoneLineCallEndSchema>;
+
 /**
  * Authoritative cellular call state event emitted strictly from Android `InCallService` /
  * `TelephonyCallback` cellular call lifecycle (never from USB audio endpoint activity).
@@ -74,6 +100,8 @@ export const phoneLineCallStateEventSchema = z
     nativeAudio: phoneLineNativeAudioStatusSchema.nullable().optional(),
     /** Optional monotonic per-device sequence number used to discard out-of-order uploads. */
     sequence: z.number().int().nonnegative().optional(),
+    /** Also on the idle state that follows, because that can overtake the end of the call. */
+    callEnd: phoneLineCallEndSchema.optional(),
     timestamp: z.iso.datetime({ offset: true }),
   })
   .strict();

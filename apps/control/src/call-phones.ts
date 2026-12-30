@@ -1,5 +1,6 @@
 import {
   PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS,
+  phoneLineCallLatencyMetricsSchema,
   type PhoneLineDeviceHealth,
   phoneLineDeviceHealthSchema,
   type PhoneLineReadinessAlertEvent,
@@ -7,6 +8,7 @@ import {
   type VoiceLocale,
 } from "@overseer/protocol";
 import { ownerLanguage } from "./caller-messages.ts";
+import { note } from "./diagnostic-note.ts";
 import type { Ledger } from "./ledger.ts";
 import { type PhoneLineControlBridge, PhoneLineControlError } from "./phone-line-control.ts";
 
@@ -125,11 +127,17 @@ const MEANING = {
   not_known: "It has not said whether it is ready. It says so when a call is placed.",
 };
 
+export type CallNews = { deviceId: string } & (
+  | { soundLost: "from_the_start" | "on_the_way" }
+  /** Null if nothing was ever played into the call. */
+  | { firstSoundMs: number | null }
+);
+
 type Report = { health: PhoneLineDeviceHealth; at: string };
 
 /** The phones that place calls: which there are, and what they last said of themselves. */
 export class CallPhones {
-  readonly #soundLost = new Set<(deviceId: string, wasHeard: boolean) => void>();
+  readonly #listeners = new Set<(news: CallNews) => void>();
 
   constructor(
     private readonly ledger: Ledger,
@@ -162,7 +170,7 @@ export class CallPhones {
     const alert = parsed(phoneLineReadinessAlertEventSchema.safeParse(raw));
     const isUnheard = alert.eventType === "companion_native_audio_attach_failed";
     if (isUnheard || alert.eventType === "duplex_manual_fallback")
-      for (const listener of this.#soundLost) listener(deviceId, !isUnheard);
+      this.#tell({ deviceId, soundLost: isUnheard ? "from_the_start" : "on_the_way" });
 
     const locale = ownerLanguage(this.ledger);
     const notice = this.#noticeOf(deviceId, alert, locale);
@@ -173,10 +181,22 @@ export class CallPhones {
     this.ledger.phoneErrands.reportDeviceHealth({ key, alert: { ...notice, expiresAt } }, locale);
   }
 
-  /** Told when the assistant has no sound on a call, and whether the other side ever heard her. */
-  onSoundLost(listener: (deviceId: string, wasHeard: boolean) => void): () => void {
-    this.#soundLost.add(listener);
-    return () => this.#soundLost.delete(listener);
+  /** What the phone measured on a call that is over. */
+  measured(deviceId: string, raw: unknown): void {
+    const metrics = parsed(phoneLineCallLatencyMetricsSchema.safeParse(raw));
+    note("phone_call.measured", { ...metrics });
+    if (metrics.activeToFirstGreetingMs !== undefined)
+      this.#tell({ deviceId, firstSoundMs: metrics.activeToFirstGreetingMs });
+  }
+
+  /** Told what a phone says of the sound of its call. */
+  onCallNews(listener: (news: CallNews) => void): () => void {
+    this.#listeners.add(listener);
+    return () => this.#listeners.delete(listener);
+  }
+
+  #tell(news: CallNews) {
+    for (const listener of this.#listeners) listener(news);
   }
 
   forget(deviceId: string): void {
@@ -209,7 +229,7 @@ export class CallPhones {
 
   #describe(role: Role, deviceId: string, usual: string): CallPhone {
     const report = this.#reportOf(deviceId);
-    const missing = this.#missingOf(deviceId, report);
+    const missing = this.missing(deviceId, "en", report);
     const isConnected = this.#isConnected(deviceId);
     const isKnown = report ?? this.bridge.currentCallState(deviceId)?.nativeAudio;
     const readiness = missing.length
@@ -237,15 +257,16 @@ export class CallPhones {
     return this.bridge.snapshot({ kind: "device", deviceId }).connected;
   }
 
-  #missingOf(deviceId: string, report: Report | undefined) {
+  /** What keeps this phone from placing calls, each with what the owner does about it. */
+  missing(deviceId: string, locale: VoiceLocale = "en", report = this.#reportOf(deviceId)) {
     const { nativeAudio } = this.bridge.currentCallState(deviceId) ?? {};
     const texts = report
-      ? causes(report.health)
+      ? causes(report.health, locale)
       : nativeAudio?.available === false
-        ? [MISSING.en.native_audio_unavailable]
+        ? [MISSING[locale].native_audio_unavailable]
         : [];
     const isReachable = this.#isConnected(deviceId) || this.canWake(deviceId);
-    return isReachable ? texts : [...texts, MISSING.en.unreachable];
+    return isReachable ? texts : [...texts, MISSING[locale].unreachable];
   }
 
   #reportOf(deviceId: string): Report | undefined {

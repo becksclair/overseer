@@ -1537,11 +1537,22 @@ export class PhoneLineControlBridge {
   }
 }
 
+const PHONE_REPORTS = {
+  "/v1/phone-line/device-health": "reported",
+  "/v1/phone-line/alerts": "alerted",
+  "/v1/phone-line/call-metrics": "measured",
+} as const;
+type PhoneReport = (typeof PHONE_REPORTS)[keyof typeof PHONE_REPORTS];
+const phoneReport = (path: string): PhoneReport | undefined =>
+  Object.hasOwn(PHONE_REPORTS, path)
+    ? PHONE_REPORTS[path as keyof typeof PHONE_REPORTS]
+    : undefined;
+
 export type PhoneLineControlRouteOptions = {
   principal: PhoneLinePrincipal;
   disableRequestTimeout?: () => void;
-  /** Takes what a phone says of itself. */
-  phones?: { [part in "reported" | "alerted"]: (deviceId: string, body: unknown) => void };
+  /** Takes what a phone says of itself and of its calls. */
+  phones?: { [part in PhoneReport]: (deviceId: string, body: unknown) => void };
 };
 
 const jsonResponse = (value: unknown, status = 200) => Response.json(value, { status });
@@ -1568,8 +1579,7 @@ export async function handlePhoneLineControlRoute(
     path !== "/v1/phone-line/commands/stream" &&
     path !== "/v1/phone-line/commands/ack" &&
     path !== "/v1/phone-line/commands" &&
-    path !== "/v1/phone-line/device-health" &&
-    path !== "/v1/phone-line/alerts"
+    !phoneReport(path)
   ) {
     return undefined;
   }
@@ -1620,7 +1630,8 @@ export async function handlePhoneLineControlRoute(
       return jsonResponse({ ok: true, ack });
     }
 
-    if (path === "/v1/phone-line/device-health" || path === "/v1/phone-line/alerts") {
+    const report = phoneReport(path);
+    if (report) {
       if (request.method !== "POST")
         return errorResponse("method_not_allowed", "Unsupported phone report.", 405);
       const { principal, phones } = options;
@@ -1628,7 +1639,7 @@ export async function handlePhoneLineControlRoute(
       if (principal.kind !== "device" || !phones)
         return errorResponse("forbidden", "Only a phone reports how it is.", 403);
       const body = await readBoundedJson(request, MAX_PHONE_LINE_BODY_BYTES);
-      phones[path === "/v1/phone-line/alerts" ? "alerted" : "reported"](principal.deviceId, body);
+      phones[report](principal.deviceId, body);
       return jsonResponse({ ok: true });
     }
 

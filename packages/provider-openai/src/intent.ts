@@ -5540,6 +5540,10 @@ export type ErrandVerdict =
   | "declined"
   | "callback"
   | "voicemail"
+  /** Only recorded voices, and nobody came on the line. */
+  | "menu"
+  /** Somebody came on the line and the assistant said nothing to them. */
+  | "unheard"
   | "partial";
 type ErrandPrice = {
   turn: number;
@@ -5646,6 +5650,8 @@ export type ErrandJudge = (input: {
   mayAlreadyStand?: boolean;
   /** The venue rang back, and the assistant only took a message, because it may accept nothing. */
   onlyTookMessage?: boolean;
+  /** Keys that the assistant pressed on the call, as for a phone menu. No turn shows them. */
+  keysPressed?: number | undefined;
   prices?: readonly ErrandPrice[];
   previousTerms?: string;
   goal: string;
@@ -5772,6 +5778,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
     authority,
     mayAlreadyStand,
     onlyTookMessage,
+    keysPressed,
     privateObjective,
   }) => {
     if (!turns.length) return undefined;
@@ -5808,6 +5815,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
         }));
       });
       const deciding = { ...options, timeoutMs: options.timeoutMs ?? 15000 };
+      const saidNothing = !turns.some((t) => t.speaker === "assistant");
       const call: Parameters<typeof decideWithConfidence>[1] = [
         {
           role: "developer",
@@ -5840,6 +5848,12 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
             conditions,
             authority,
             privateObjective,
+            ...((keysPressed || saidNothing) && {
+              assistantOnTheCall: {
+                turnsSpoken: turns.filter((t) => t.speaker === "assistant").length,
+                keysPressed: keysPressed ?? 0,
+              },
+            }),
             turns: turns.map(({ speaker, text }, index) => ({ index, speaker, text })),
           }),
         },
@@ -5890,6 +5904,20 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
                 "A requested fact is actually missing. Do not select solely because of an unfinished sentence after the requested facts were given.",
             },
             { value: "voicemail", description: "Voicemail rather than a live exchange." },
+            {
+              value: "menu",
+              description:
+                "A phone menu, a queue or another recording, and nobody ever came on the line. Not if the recording itself answered the question or settled the matter.",
+            },
+            ...(saidNothing
+              ? [
+                  {
+                    value: "unheard",
+                    description:
+                      "A person came on the line, also after a menu, and the assistant said nothing to them, so nothing was settled.",
+                  },
+                ]
+              : []),
             { value: "open", description: "The objective is unresolved or unclear." },
           ],
         },
@@ -6196,6 +6224,9 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
         evidence =
           own && own.choice !== "none" && own.confidence >= 0.5 ? Number(own.choice.slice(5)) : -1;
       }
+      // Neither rests on one sentence, so the last thing that was heard stands for it.
+      if (verdict.choice === "menu" || verdict.choice === "unheard")
+        evidence = turns[chosen]?.speaker === "venue" ? chosen : (venueTurns.at(-1) ?? -1);
       const certain = standing && standing.confidence >= 0.75;
       const beyond: ErrandBeyond[] = [
         ...(when?.choice === "ruled_out" ? (["time"] as const) : []),

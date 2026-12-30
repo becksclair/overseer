@@ -1,0 +1,43 @@
+import { expect, test } from "bun:test";
+import type { PhoneLineCallEnd } from "@overseer/protocol";
+import { type EndedBy, endedBy, isPhoneStuck, type NoPickup, noPickup } from "./call-end.ts";
+
+test.each<[string, PhoneLineCallEnd | undefined, NoPickup | undefined]>([
+  ["nothing is known of it", undefined, undefined],
+  ["the phone knows nothing", {}, undefined],
+  ["the phone could not tell whether it rang", { rang: null, cause: "error" }, undefined],
+  ["it rang out", { rang: true, disconnectCause: 2 }, "no_answer"],
+  ["the network says that nobody answered", { networkCause: 19 }, "no_answer"],
+  ["they were on the phone", { rang: false, disconnectCause: 4 }, "busy"],
+  ["the network says busy", { networkCause: 17 }, "busy"],
+  ["they turned it down while it rang", { rang: true, networkCause: 21 }, "rejected"],
+  ["the number does not exist", { rang: false, networkCause: 1 }, "bad_number"],
+  ["it was hung up here while it rang", { rang: true, cause: "local" }, "hung_up"],
+  // A SIM without credit: an announcement, no ringing, then a normal and unspecified end.
+  [
+    "the network ended it first",
+    { rang: false, disconnectCause: 65, networkCause: 31 },
+    "network_ended",
+  ],
+  ["there was no service", { rang: false, disconnectCause: 18 }, "not_sent"],
+  ["the SIM may not call", { rang: false, cause: "restricted" }, "not_sent"],
+])("a call that nobody picked up: %s", (_, end, why) => {
+  expect(noPickup(end)).toBe(why);
+});
+
+test("only a phone that gets no call out makes another try pointless", () => {
+  expect(isPhoneStuck("network_ended")).toBe(true);
+  expect(isPhoneStuck("no_answer")).toBe(false);
+  expect(isPhoneStuck(undefined)).toBe(false);
+});
+
+test.each<[PhoneLineCallEnd | undefined, EndedBy]>([
+  [undefined, "unknown"],
+  [{ rang: true }, "unknown"],
+  [{ cause: "remote" }, "other_side"],
+  [{ disconnectCause: 2 }, "other_side"],
+  [{ disconnectCause: 3 }, "this_phone"],
+  [{ disconnectCause: 14 }, "network"],
+])("a call that was picked up and ended with %p", (end, by) => {
+  expect(endedBy(end)).toBe(by);
+});

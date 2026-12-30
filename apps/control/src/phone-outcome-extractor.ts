@@ -13,6 +13,7 @@ import type {
 } from "@overseer/protocol";
 import { writtenCodes, type ErrandReview, type StatedField } from "@overseer/provider-openai";
 import type { BookingReading } from "./booking-reader.ts";
+import type { NoPickup } from "./call-end.ts";
 import { errandTexts, type ErrandTexts, type MissingAnswer } from "./errand-texts.ts";
 import { parseLocalizedEurAmount } from "./phone-errand-policy.ts";
 import type { NowFollowupSection } from "./now-followup-tool.ts";
@@ -33,6 +34,10 @@ export type PhoneOutcomeExtractionContext = Readonly<{
   language?: CallLanguage;
   /** What the owner reads is in their language, whatever the call was in. */
   ownerLocale?: VoiceLocale | undefined;
+  /** Of a call that nobody picked up: what the phone said of it. */
+  noPickup?: NoPickup | undefined;
+  /** Keys that the assistant pressed on the call. */
+  keysPressed?: number | undefined;
   /** null means the post-call review failed. Never infer success in that case. */
   review?: ErrandReview | null;
   /** Previously accepted answers from this same errand, never from model tool arguments. */
@@ -1055,7 +1060,12 @@ export function extractSpeakerAttributedOutcome(
   const differs = agreed?.mayDiffer && text.pleaseCheck(text.doubts.other);
   const wentAhead = isDoubted ? text.wentAhead : text.confirmed;
   const isVoicemail = verdict === "voicemail";
-  const statesNothing = verdict === "unverified" || verdict === "open" || isVoicemail;
+  const isMenu = verdict === "menu";
+  const unanswered = errandTexts(context.ownerLocale).noPickup[context.noPickup ?? "unknown"];
+  // Somebody was there and heard nothing of her, on a voice that worked or on none.
+  const isUnheard = verdict === "unheard";
+  const statesNothing =
+    verdict === "unverified" || verdict === "open" || isVoicemail || isMenu || isUnheard;
   const latestCallbackText = verdict === "callback" && evidence ? evidence.text : undefined;
   const latestDeclineText = verdict === "declined" && evidence ? evidence.text : undefined;
   // On its own, a turn of an Italian call can hold a price that was corrected later.
@@ -1334,9 +1344,10 @@ export function extractSpeakerAttributedOutcome(
           : context.isCallback
             ? "pending_callback"
             : "uncertain";
-      if (isVoicemail) {
+      if (isVoicemail || isMenu) {
         return "unanswered";
       }
+      if (isUnheard) return "failed";
       if (verdict === "agreed")
         return missing.length || conflictingOffer || isDoubted ? "partial" : "confirmed";
       if (verdict === "changed") return "escalated";
@@ -1485,7 +1496,9 @@ export function extractSpeakerAttributedOutcome(
       classification === "unanswered"
         ? isVoicemail
           ? followup.voicemail
-          : followup.unanswered
+          : isMenu
+            ? followup.menu
+            : unanswered.followup
         : classification === "escalated"
           ? followup.escalated(context.lastEscalationQuestion ?? undefined)
           : classification === "partial"
@@ -1494,7 +1507,7 @@ export function extractSpeakerAttributedOutcome(
               ? followup.declined
               : nothingAgreed
                 ? followup.leftOpen
-                : connected === "mute"
+                : connected === "mute" || isUnheard
                   ? followup.mute
                   : followup.unconfirmed;
     followupEntry = followup.review(context.venueName, reasonLabel, context.goal);
@@ -1581,9 +1594,17 @@ export function extractSpeakerAttributedOutcome(
     }
     if (notesParts.length > 1 && verdict === "answered") notesParts.push(text.onlyAsked);
   } else if (classification === "failed") {
-    notesParts.push(connected === "mute" ? text.mute : text.noTranscript);
+    notesParts.push(
+      connected === "mute" ? text.mute : isUnheard ? text.unheard : text.noTranscript,
+    );
+    if (isUnheard) notesParts.push(venueQuotes()!);
   } else if (classification === "unanswered") {
-    notesParts.push(isVoicemail ? text.voicemail : text.unanswered);
+    if (isMenu)
+      notesParts.push(
+        text.menu(context.keysPressed ?? 0),
+        text.menuLast(truncateChars(evidence!.text, 300)),
+      );
+    else notesParts.push(isVoicemail ? text.voicemail : unanswered.notes);
   } else if (classification === "escalated" || (classification === "uncertain" && evidence)) {
     notesParts.push(venueQuotes() ?? text.endedWaiting);
   } else if (classification === "pending_callback" && latestCallbackText) {
@@ -1640,7 +1661,10 @@ export function extractSpeakerAttributedOutcome(
   }
 
   const standing = (() => {
-    if (classification === "unanswered" || connected === "mute") return undefined;
+    // Nobody there heard anything that they could act on.
+    if (connected === "mute") return "none";
+    if (isMenu || isUnheard) return commitment && commitment !== "none" ? "possible" : "none";
+    if (classification === "unanswered") return undefined;
     if (verdict === "agreed" || commitment === "made" || (concern && concern !== "possible"))
       return "made";
     // These outcomes say that nothing was settled, so they need no separate confirmation.

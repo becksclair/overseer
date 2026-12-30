@@ -2643,7 +2643,7 @@ describe("post-call wrap-up, Now.md follow-up, and Hindsight retention", () => {
     expect(wrapUp!.outcome.status).toBe("unanswered");
     expect(wrapUp!.outcome.learnedMemory).toBeUndefined();
     expect(wrapUp!.outcome.followupSection).toBe("Needs review");
-    expect(wrapUp!.outcome.followupEntry).toContain("Call went unanswered");
+    expect(wrapUp!.outcome.followupEntry).toContain("Nobody picked up");
     expect(wrapUp).toMatchObject({
       ownerChatPosted: true,
       nowFollowupAppended: true,
@@ -2652,7 +2652,7 @@ describe("post-call wrap-up, Now.md follow-up, and Hindsight retention", () => {
     });
     expect(chats).toHaveLength(1);
     expect(chats[0]!.text).toContain("Outbound call summary — Kebab El Sol (Unanswered)");
-    expect(chats[0]!.text).toContain("The call did not connect or went unanswered.");
+    expect(chats[0]!.text).toContain("The call ended before anybody picked up.");
     expect(memories).toEqual([]);
 
     const nowText = readFileSync(join(vault, NOW_FOLLOWUP_NOTE_PATH), "utf8");
@@ -2661,9 +2661,7 @@ describe("post-call wrap-up, Now.md follow-up, and Hindsight retention", () => {
       nowText.indexOf("## Waiting"),
     );
     expect(needsReview).toContain("- existing review");
-    expect(needsReview).toContain(
-      "Kebab El Sol: Call went unanswered — goal: Call the kebab place",
-    );
+    expect(needsReview).toContain("Kebab El Sol: Nobody picked up — goal: Call the kebab place");
   });
 
   test("failed and escalated calls append Needs review and never retain unconfirmed info in Hindsight", async () => {
