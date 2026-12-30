@@ -2,17 +2,22 @@ package com.heliasar.overseer;
 
 import android.app.Activity;
 import android.app.KeyguardManager;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.os.Bundle;
-import android.os.Handler;
-import android.os.Looper;
 
 /** Android needs a visible activity to dismiss the keyguard. Only the assistant panel can start voice. */
 public final class AssistantUnlockActivity extends Activity {
     static final String REQUEST = "com.heliasar.overseer.ASSISTANT_UNLOCK";
     private static final AssistantUnlockState state = new AssistantUnlockState();
-    private final Handler main = new Handler(Looper.getMainLooper());
+    private final BroadcastReceiver screen = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            if (Intent.ACTION_SCREEN_OFF.equals(intent.getAction())) cancel();
+            else finishIfUnlocked();
+        }
+    };
     private String request;
     private boolean asked;
 
@@ -39,39 +44,41 @@ public final class AssistantUnlockActivity extends Activity {
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
         request = getIntent().getStringExtra(REQUEST);
-        long remaining = state.remaining(request, CallWindow.now());
-        if (saved != null || remaining == 0) {
+        IntentFilter filter = new IntentFilter(Intent.ACTION_SCREEN_OFF);
+        filter.addAction(Intent.ACTION_USER_PRESENT);
+        registerReceiver(screen, filter, RECEIVER_NOT_EXPORTED);
+        if (saved != null || !state.open(request, CallWindow.now())) {
             cancel();
-            return;
         }
-        main.postDelayed(this::cancel, remaining);
     }
 
     @Override public void onEnterAnimationComplete() {
         super.onEnterAnimationComplete();
         // Occluding the keyguard cancels any prompt already on screen.
-        if (asked || isFinishing()) return;
+        if (asked || isFinishing() || finishIfUnlocked()) return;
         asked = true;
         try {
             getSystemService(KeyguardManager.class).requestDismissKeyguard(this,
                 new KeyguardManager.KeyguardDismissCallback() {
                     @Override public void onDismissCancelled() { cancel(); }
-                    @Override public void onDismissError() { cancel(); }
-
-                    @Override public void onDismissSucceeded() {
-                        if (isFinishing() || !state.succeeded(request, CallWindow.now())) {
-                            cancel();
-                            return;
-                        }
-                        String id = request;
-                        request = null;
-                        finish();
-                        CallWindow.afterUnlock(id, getIntent().getStringExtra(CallWindow.CALL));
+                    @Override public void onDismissError() {
+                        if (!finishIfUnlocked()) cancel();
                     }
+                    @Override public void onDismissSucceeded() { finishIfUnlocked(); }
                 });
         } catch (RuntimeException unavailable) {
             cancel();
         }
+    }
+
+    // A fingerprint can beat the dismissal request. Android may report an error or no callback.
+    private boolean finishIfUnlocked() {
+        if (isFinishing() || !state.unlocked(request, AssistantVoice.unlocked(this), CallWindow.now())) return false;
+        String id = request;
+        request = null;
+        finish();
+        CallWindow.afterUnlock(id, getIntent().getStringExtra(CallWindow.CALL));
+        return true;
     }
 
     private void cancel() {
@@ -80,7 +87,7 @@ public final class AssistantUnlockActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
-        main.removeCallbacksAndMessages(null);
+        unregisterReceiver(screen);
         state.cancel(request);
         super.onDestroy();
     }

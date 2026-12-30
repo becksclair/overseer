@@ -2,7 +2,7 @@
 
 The phone's assistant button starts a call over whatever is on the screen, without opening the app. The owner must always see that a call is on, whom they talk to, and how to end it with one tap.
 
-On a locked phone the button asks the owner to unlock first. An optional switch next to **Default digital assistant** lets the same press start the call after Android confirms the unlock. A second press during the prompt keeps the same request and its original ten-second deadline. Cancellation, an error or expiry discards the request. The panel gets no screen text from a locked press.
+On a locked phone the button asks the owner to unlock first. An optional switch next to **Default digital assistant** lets the same press start the call after Android confirms the unlock. A fingerprint can unlock the phone before the prompt appears. The request stays valid while the prompt is open, even if the owner presses again. Cancelling, turning the screen off or getting an error while still locked discards the request. The panel gets no screen text from a locked press.
 
 ## What shows the call
 

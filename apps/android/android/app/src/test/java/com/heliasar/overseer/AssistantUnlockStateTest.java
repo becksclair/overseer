@@ -8,52 +8,71 @@ public class AssistantUnlockStateTest {
     private static final long PRESS = 100;
     private static final long TIMEOUT = PRESS + AssistantLaunchState.TTL_MILLIS;
 
+    private String prompt(long now) {
+        String id = state.begin(true, now);
+        assertTrue(state.open(id, now));
+        return id;
+    }
+
     @Test public void disabledDoesNotArmUnlock() {
         assertNull(state.begin(false, PRESS));
-        assertFalse(state.succeeded(null, PRESS));
+        assertFalse(state.unlocked(null, true, PRESS));
         assertFalse(state.claim(null, PRESS));
     }
 
-    @Test public void onlySuccessfulDismissalCanOpenOnePanel() {
-        String id = state.begin(true, PRESS);
+    @Test public void fingerprintBeforeDismissalOrWithoutCallbackOpensOnePanel() {
+        String id = prompt(PRESS);
         assertFalse(state.claim(id, PRESS));
-        assertTrue(state.succeeded(id, PRESS + 1));
-        assertFalse(state.succeeded(id, PRESS + 2));
+        assertTrue(state.unlocked(id, true, PRESS + 1));
+        assertFalse(state.unlocked(id, true, PRESS + 2));
         assertTrue(state.claim(id, PRESS + 3));
         assertFalse(state.claim(id, PRESS + 4));
     }
 
-    @Test public void cancelThenManualUnlockCannotOpenThePanel() {
+    @Test public void lockedWhileOpeningThenUserPresentDoesNotNeedADismissalCallback() {
+        String id = prompt(PRESS);
+        assertFalse(state.unlocked(id, false, PRESS + 1));
+        assertFalse(state.claim(id, PRESS + 1));
+        assertTrue(state.unlocked(id, true, PRESS + 2));
+        assertTrue(state.claim(id, PRESS + 3));
+    }
+
+    @Test public void anActivityThatNeverOpenedCannotBlockTheNextPress() {
         String id = state.begin(true, PRESS);
+        assertFalse(state.open(id, TIMEOUT));
+        assertNotNull(prompt(TIMEOUT));
+    }
+
+    @Test public void cancelThenManualUnlockCannotOpenThePanel() {
+        String id = prompt(PRESS);
         state.cancel(id);
-        assertFalse(state.succeeded(id, PRESS + 1));
+        assertFalse(state.unlocked(id, true, PRESS + 1));
         assertFalse(state.claim(id, PRESS + 2));
     }
 
     @Test public void dismissalErrorDiscardsOnlyThatPress() {
-        String failed = state.begin(true, PRESS);
+        String failed = prompt(PRESS);
+        assertFalse(state.unlocked(failed, false, PRESS));
         state.cancel(failed);
-        String retry = state.begin(true, PRESS + 1);
+        String retry = prompt(PRESS + 1);
         assertNotNull(retry);
         state.cancel(failed);
-        assertFalse(state.succeeded(failed, PRESS + 2));
-        assertTrue(state.succeeded(retry, PRESS + 3));
+        assertFalse(state.unlocked(failed, true, PRESS + 2));
+        assertTrue(state.unlocked(retry, true, PRESS + 3));
         assertFalse(state.claim(failed, PRESS + 4));
         assertTrue(state.claim(retry, PRESS + 4));
     }
 
-    @Test public void secondPressDoesNotReplaceThePromptOrExtendItsDeadline() {
-        String id = state.begin(true, PRESS);
-        assertNull(state.begin(true, TIMEOUT - 1));
-        assertEquals(1, state.remaining(id, TIMEOUT - 1));
-        assertFalse(state.succeeded(id, TIMEOUT));
-        assertFalse(state.claim(id, TIMEOUT + 1));
-        assertNotNull(state.begin(true, TIMEOUT + 1));
+    @Test public void aSlowPinAndASecondPressKeepTheSameOpenPrompt() {
+        String id = prompt(PRESS);
+        assertNull(state.begin(true, PRESS + 15_000));
+        assertTrue(state.unlocked(id, true, PRESS + 16_000));
+        assertTrue(state.claim(id, PRESS + 16_001));
     }
 
-    @Test public void aLatePanelCannotStartVoiceEvenWhenUnlockWasInTime() {
-        String id = state.begin(true, PRESS);
-        assertTrue(state.succeeded(id, TIMEOUT - 1));
-        assertFalse(state.claim(id, TIMEOUT));
+    @Test public void panelDeadlineRunsFromUnlock() {
+        String id = prompt(PRESS);
+        assertTrue(state.unlocked(id, true, TIMEOUT - 1));
+        assertFalse(state.claim(id, TIMEOUT + AssistantLaunchState.TTL_MILLIS));
     }
 }
