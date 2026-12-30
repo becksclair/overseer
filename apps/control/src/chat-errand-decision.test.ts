@@ -44,6 +44,11 @@ function createHarness(
     locales?: Record<string, VoiceLocale>;
     busy?: () => boolean;
     review?: () => ErrandReview | undefined;
+    callbackReview?: () => ErrandReview | undefined;
+    readCallBack?: OutboundErrandOrchestratorOptions["readCallBack"];
+    asyncScrubber?: OutboundErrandOrchestratorOptions["asyncScrubber"];
+    disableLiveInjection?: boolean;
+    liveInjectionReturns?: () => boolean;
     businessCallModel?: OutboundErrandOrchestratorOptions["businessCallModel"];
     lookAgain?: OutboundErrandOrchestratorOptions["lookAgain"];
   } = {},
@@ -51,7 +56,7 @@ function createHarness(
   const ledger = new Ledger(":memory:");
   let at = options.nowIso ?? NOW;
   const dialed: string[] = [];
-  const liveInjections: Array<{ phoneSessionId: string; brief: string }> = [];
+  const liveInjections: Array<{ phoneSessionId: string; brief: string; withdraws?: boolean }> = [];
   const nowClosed: string[] = [];
 
   const errands = new OutboundErrandOrchestrator({
@@ -63,11 +68,24 @@ function createHarness(
     researchSources: {},
     getPhoneLineSettings: () => ledger.phoneLineSettings(),
     judgeErrand: async () => options.review?.(),
+    judgeCallback: options.callbackReview ? async () => options.callbackReview?.() : undefined,
+    readCallBack: options.readCallBack,
+    asyncScrubber: options.asyncScrubber,
     businessCallModel: options.businessCallModel,
     lookAgain: options.lookAgain,
-    injectLiveCallContext: (injection) => {
-      liveInjections.push({ phoneSessionId: injection.phoneSessionId, brief: injection.brief });
-    },
+    ...(options.disableLiveInjection
+      ? {}
+      : {
+          injectLiveCallContext: (injection) => {
+            if (options.liveInjectionReturns && !options.liveInjectionReturns()) return false;
+            liveInjections.push({
+              phoneSessionId: injection.phoneSessionId,
+              brief: injection.brief,
+              ...(injection.withdraws ? { withdraws: true } : {}),
+            });
+            return true;
+          },
+        }),
     nowFollowup: () => ({
       bind: () => undefined,
       upsertFollowup: async ({ section, entry }) => ({
@@ -120,7 +138,7 @@ function createHarness(
   const decide = async (
     args: { errandId: string; decision: "resume" | "cancel" | "status"; answer: string },
     sessionId = "owner",
-    toolCallId = crypto.randomUUID(),
+    toolCallId: string = crypto.randomUUID(),
   ) => {
     const binding = bindTool(sessionId);
     return (await binding.invoke(decidePhoneErrandToolName, args, { toolCallId })) as {
@@ -255,7 +273,7 @@ describe("decide_phone_errand across every errand state and exit", () => {
   );
 
   test.each(["pending_dial", "dialing"] as const)(
-    "in-progress state %s ignores decisions without placing a duplicate call",
+    "in-progress state %s without a reachable pending call tells the owner it cannot reach the call",
     async (state) => {
       const h = createHarness();
       h.seedErrand(`errand_${state}`, state);
@@ -268,14 +286,42 @@ describe("decide_phone_errand across every errand state and exit", () => {
         expect(res.data).toMatchObject({
           status: "ignored",
           resumed: false,
-          note: expect.stringContaining("already in progress"),
+          note: expect.stringContaining(
+            decision === "status" ? "still active" : "already in progress",
+          ),
         });
       }
       expect(h.dialed).toEqual([]);
     },
   );
 
-  test("active live call without a pending card ignores decisions; with a pending card injects live and settles the card", async () => {
+  test("dialing call still in pending queue carries a new instruction into the live call once claimed", async () => {
+    const h = createHarness();
+    const placed = await h.errands.executeOutboundErrand("owner", {
+      goal: "Book table for two on Wednesday",
+      venueName: VENUE_NAME,
+      phoneNumber: VENUE_PHONE,
+      mandate: { action: "transaction" },
+    });
+    if (placed.status !== "dialing") throw new Error("expected dialing");
+
+    const updated = await h.decide({
+      errandId: placed.errandId,
+      decision: "resume",
+      answer: "Make it Thursday at 19:00 instead",
+    });
+    expect(updated.data).toMatchObject({ status: "updated", resumed: true });
+    expect(h.dialed).toEqual([VENUE_PHONE]);
+
+    const active = h.errands.claimPendingOutboundCall({
+      phoneSessionId: "phone-dialing-updated",
+      dialedNumber: VENUE_PHONE,
+      callDirection: "outbound",
+    });
+    expect(active?.brief.renderedPrompt).toContain("Make it Thursday at 19:00 instead");
+  });
+
+  test("active live call injects decisions with or without a pending card, and tells owner if unreachable", async () => {
     const h = createHarness();
     const placed = await h.errands.executeOutboundErrand("owner", {
       goal: "Book table for two",
@@ -290,13 +336,29 @@ describe("decide_phone_errand across every errand state and exit", () => {
       callDirection: "outbound",
     });
 
-    // Without a pending card -> ignored.
+    // Without a pending card -> injected live into the active call (no second dial!).
     const noCard = await h.decide({
       errandId: placed.errandId,
       decision: "resume",
-      answer: "Take 19:00",
+      answer: "Make it Thursday instead",
     });
-    expect(noCard.data).toMatchObject({ status: "ignored", resumed: false });
+    expect(noCard.data).toMatchObject({ status: "updated", resumed: true });
+    expect(h.liveInjections).toHaveLength(1);
+    expect(h.liveInjections[0]!.brief).toContain("Make it Thursday instead");
+    expect(h.dialed).toEqual([VENUE_PHONE]);
+
+    // Cancel without a card injects a withdrawal into the live call.
+    const cancelLive = await h.decide({
+      errandId: placed.errandId,
+      decision: "cancel",
+      answer: "Forget it, hang up",
+    });
+    expect(cancelLive.data).toMatchObject({ status: "updated", resumed: true });
+    expect(h.liveInjections).toHaveLength(2);
+    expect(h.liveInjections[1]).toMatchObject({
+      brief: expect.stringContaining("Forget it, hang up"),
+      withdraws: true,
+    });
 
     // Create a live escalation card.
     const card = h.seedCard(placed.errandId);
@@ -326,9 +388,34 @@ describe("decide_phone_errand across every errand state and exit", () => {
       settledCardId: card.cardId,
     });
     expect(h.ledger.phoneErrands.getDecisionCard(card.cardId)?.state).toBe("answered");
-    expect(h.liveInjections).toHaveLength(1);
-    expect(h.liveInjections[0]!.brief).toContain("Yes, take 19:00");
+    expect(h.liveInjections).toHaveLength(3);
+    expect(h.liveInjections[2]!.brief).toContain("Yes, take 19:00");
     expect(h.dialed).toEqual([VENUE_PHONE]);
+
+    // When live injection cannot reach the call (no hook), the owner is told.
+    const unreachable = createHarness({ disableLiveInjection: true });
+    const placed2 = await unreachable.errands.executeOutboundErrand("owner", {
+      goal: "Book table for two",
+      venueName: VENUE_NAME,
+      phoneNumber: VENUE_PHONE,
+      mandate: { action: "transaction" },
+    });
+    if (placed2.status !== "dialing") throw new Error("expected dialing");
+    unreachable.errands.claimPendingOutboundCall({
+      phoneSessionId: "phone-live-2",
+      dialedNumber: VENUE_PHONE,
+      callDirection: "outbound",
+    });
+    const cannotReach = await unreachable.decide({
+      errandId: placed2.errandId,
+      decision: "resume",
+      answer: "Make it Thursday instead",
+    });
+    expect(cannotReach.data).toMatchObject({
+      status: "ignored",
+      resumed: false,
+      note: expect.stringContaining("already in progress"),
+    });
   });
 
   test("awaiting_venue_callback enforces doubt first on resume, allows status, and cancels cleanly", async () => {
@@ -392,31 +479,63 @@ describe("decide_phone_errand across every errand state and exit", () => {
     );
   });
 
-  test("scheduled_retry ignores resume/status without a card, and cancels cleanly on cancel", async () => {
+  test("scheduled_retry carries resume/status instructions into the queued retry, and cancels cleanly on cancel", async () => {
     const h = createHarness();
     h.seedErrand("e_sched", "scheduled_retry", {
       nextRetryAt: "2026-12-23T17:00:00.000Z",
     });
-    const ignored = await h.decide({
+    const updated = await h.decide({
       errandId: "e_sched",
       decision: "resume",
-      answer: "Call them",
+      answer: "Make it Thursday at 19:00 instead",
     });
-    expect(ignored.data).toMatchObject({
-      status: "ignored",
-      resumed: false,
-      note: expect.stringContaining("already planned"),
+    expect(updated.data).toMatchObject({
+      status: "updated",
+      resumed: true,
+      nextRetryAt: "2026-12-23T17:00:00.000Z",
+      checkStatusFirst: false,
     });
     expect(h.dialed).toEqual([]);
 
+    // When the queued retry fires, it carries the new instruction into the brief.
+    h.setNow("2026-12-23T17:00:00.000Z");
+    await h.errands.processScheduledWork();
+    expect(h.dialed).toEqual([VENUE_PHONE]);
+    expect(h.errands.pendingCalls().at(-1)?.brief.renderedPrompt).toContain(
+      "Make it Thursday at 19:00 instead",
+    );
+
+    // Status-only update on a queued retry turns that retry into a status check.
+    h.seedErrand("e_sched_status", "scheduled_retry", {
+      nextRetryAt: "2026-12-23T18:00:00.000Z",
+    });
+    const statusUpdated = await h.decide({
+      errandId: "e_sched_status",
+      decision: "status",
+      answer: "Only check whether they already booked it",
+    });
+    expect(statusUpdated.data).toMatchObject({
+      status: "updated",
+      resumed: true,
+      checkStatusFirst: true,
+    });
+    h.setNow("2026-12-23T18:00:00.000Z");
+    await h.errands.processScheduledWork();
+    expect(h.errands.pendingCalls().at(-1)?.checkStatusFirst).toBe(true);
+    expect(h.errands.pendingCalls().at(-1)?.brief.mandate?.action).toBe("status");
+
+    // Cancel closes the queued retry without dialing.
+    h.seedErrand("e_sched_cancel", "scheduled_retry", {
+      nextRetryAt: "2026-12-23T19:00:00.000Z",
+    });
     const cancelled = await h.decide({
-      errandId: "e_sched",
+      errandId: "e_sched_cancel",
       decision: "cancel",
       answer: "Forget it",
     });
     expect(cancelled.data).toMatchObject({ status: "cancelled", resumed: true });
-    expect(h.ledger.phoneErrands.getErrand("e_sched")?.state).toBe("cancelled");
-    expect(h.dialed).toEqual([]);
+    expect(h.ledger.phoneErrands.getErrand("e_sched_cancel")?.state).toBe("cancelled");
+    expect(h.ledger.phoneErrands.getErrand("e_sched_cancel")?.nextRetryAt).toBeNull();
   });
 
   test("partial with toPutRight changes booking without doubt, asks first under doubt, and tells what stands on cancel", async () => {
@@ -735,13 +854,13 @@ describe("decide_phone_errand across every errand state and exit", () => {
     expect(tapAfter).toMatchObject({ ok: true, status: "already_answered" });
     expect(h.dialed).toEqual([VENUE_PHONE]);
 
-    // Calling decide_phone_errand again does nothing.
+    // Calling decide_phone_errand again while dialing carries the instruction without a second dial.
     const dupTool = await h.decide({
       errandId: "e_card",
       decision: "resume",
       answer: "Yes, take 19:00",
     });
-    expect(dupTool.data).toMatchObject({ status: "ignored", resumed: false });
+    expect(dupTool.data).toMatchObject({ status: "updated", resumed: true });
     expect(h.dialed).toEqual([VENUE_PHONE]);
 
     // 2. Concurrent chat decision + card tap -> exactly ONE call.
@@ -1008,5 +1127,577 @@ describe("decide_phone_errand across every errand state and exit", () => {
       expect(names).toContain(decidePhoneErrandToolName);
       expect(names).not.toContain("note_on_open_goal");
     }
+  });
+
+  test("S2: live inbound callback and suspended post-hangup matching block chat decisions so callback is never dropped", async () => {
+    const matching = Promise.withResolvers<number | "several" | null | undefined>();
+    const matchStarted = Promise.withResolvers<void>();
+    const h = createHarness({
+      callbackReview: () => ({ verdict: "agreed", commitment: "made", evidence: 0 }),
+      readCallBack: async () => {
+        matchStarted.resolve();
+        return matching.promise;
+      },
+    });
+    h.seedErrand("e_live_cb", "awaiting_venue_callback");
+    const card = h.seedCard("e_live_cb");
+
+    // 1. Live inbound callback (not yet hung up): chat decisions must be ignored without settling card or mutating state.
+    h.errands.matchInboundCallbackContext({
+      phoneSessionId: "cb-live-1",
+      callerNumber: VENUE_PHONE,
+      locale: "en",
+    });
+    for (const decision of ["resume", "status", "cancel"] as const) {
+      const res = await h.decide({
+        errandId: "e_live_cb",
+        decision,
+        answer: "Try again",
+      });
+      expect(res.data).toMatchObject({
+        status: "ignored",
+        resumed: false,
+        note: expect.stringContaining("wrapping up"),
+      });
+    }
+    expect(h.ledger.phoneErrands.getErrand("e_live_cb")?.state).toBe("awaiting_venue_callback");
+    expect(h.ledger.phoneErrands.getDecisionCard(card.cardId)?.state).toBe("pending");
+
+    // 2. Callback hangs up and post-hangup matching is suspended (absent from #callbackQueues & #isReportingOn).
+    const wrap = h.errands.handleInboundCallEnded({
+      phoneSessionId: "cb-live-1",
+      callerNumber: VENUE_PHONE,
+      events: [turnEvent("cb1", "cb-live-1", "Confirmado, mesa para dos el jueves.")],
+    });
+    await matchStarted.promise;
+
+    for (const decision of ["resume", "cancel"] as const) {
+      const res = await h.decide({
+        errandId: "e_live_cb",
+        decision,
+        answer: decision === "cancel" ? "Forget it" : "Check now",
+      });
+      expect(res.data).toMatchObject({
+        status: "ignored",
+        resumed: false,
+        note: expect.stringContaining("wrapping up"),
+      });
+    }
+    expect(h.ledger.phoneErrands.getErrand("e_live_cb")?.state).toBe("awaiting_venue_callback");
+
+    // 3. Matching finishes: callback is NOT dropped and resolves the errand.
+    matching.resolve(1);
+    const wrapped = await wrap;
+    expect(wrapped?.errandId).toBe("e_live_cb");
+    expect(h.ledger.phoneErrands.getErrand("e_live_cb")?.state).toBe("confirmed");
+  });
+
+  test("S3: full 600-char owner instructions preserve final conditions in persisted brief, card answer, and live injection", async () => {
+    const h = createHarness();
+    const tailCondition = "only if no deposit is required";
+    const padding =
+      "Please confirm the quiet corner table near the terrace and note the menu timing. ".repeat(6);
+    const longAnswer = `${padding}${tailCondition}`;
+    expect(longAnswer.length).toBeGreaterThan(450);
+    expect(longAnswer.length).toBeLessThanOrEqual(600);
+
+    // 1. Disconnected without a card -> rendered outbound prompt contains tailCondition.
+    h.seedErrand("e_long_plain", "awaiting_owner_input");
+    const plain = await h.decide({
+      errandId: "e_long_plain",
+      decision: "resume",
+      answer: longAnswer,
+    });
+    expect(plain.data).toMatchObject({ status: "dialing", resumed: true });
+    expect(h.errands.pendingCalls().at(-1)?.brief.renderedPrompt).toContain(tailCondition);
+
+    // 2. Disconnected with a pending card -> rendered outbound prompt contains tailCondition.
+    const hCard = createHarness();
+    hCard.seedErrand("e_long_card", "awaiting_owner_input");
+    hCard.seedCard(
+      "e_long_card",
+      "They can offer Thursday at 19:30 on the inner patio or 20:15 inside near the kitchen window, depending on party preferences.",
+    );
+    const withCard = await hCard.decide({
+      errandId: "e_long_card",
+      decision: "resume",
+      answer: longAnswer,
+    });
+    expect(withCard.data).toMatchObject({ status: "dialing", resumed: true });
+    expect(hCard.errands.pendingCalls().at(-1)?.brief.renderedPrompt).toContain(tailCondition);
+
+    // 3. Live call injection -> injected brief contains tailCondition.
+    const hLive = createHarness();
+    const placed = await hLive.errands.executeOutboundErrand("owner", {
+      goal: "Book table for two",
+      venueName: VENUE_NAME,
+      phoneNumber: VENUE_PHONE,
+      mandate: { action: "transaction" },
+    });
+    if (placed.status !== "dialing") throw new Error("expected dialing");
+    hLive.errands.claimPendingOutboundCall({
+      phoneSessionId: "phone-long-live",
+      dialedNumber: VENUE_PHONE,
+      callDirection: "outbound",
+    });
+    hLive.seedCard(placed.errandId);
+    const live = await hLive.decide({
+      errandId: placed.errandId,
+      decision: "resume",
+      answer: longAnswer,
+    });
+    expect(live.data).toMatchObject({ status: "updated", resumed: true });
+    expect(hLive.liveInjections.at(-1)?.brief).toContain(tailCondition);
+  });
+
+  test("S5: aborted turn during async scrub or queue wait causes no card settlement or dial, and hangup during scrub does not falsely report live injection", async () => {
+    // 1. Aborted while awaiting asyncScrubber -> denied, card still pending, no dial.
+    const scrubGate = Promise.withResolvers<void>();
+    const scrubEntered = Promise.withResolvers<void>();
+    const h = createHarness({
+      asyncScrubber: async (text) => {
+        scrubEntered.resolve();
+        await scrubGate.promise;
+        return text;
+      },
+    });
+    h.seedErrand("e_abort", "awaiting_owner_input");
+    const card = h.seedCard("e_abort");
+    const binding = h.bindTool("owner");
+    const ac = new AbortController();
+    const pendingTool = binding.invoke(
+      decidePhoneErrandToolName,
+      { errandId: "e_abort", decision: "resume", answer: "Yes, book it" },
+      { signal: ac.signal, toolCallId: "tc-abort" },
+    );
+    await scrubEntered.promise;
+    ac.abort();
+    scrubGate.resolve();
+    const result = await pendingTool;
+    expect(result).toMatchObject({ kind: "denied" });
+    expect(h.ledger.phoneErrands.getDecisionCard(card.cardId)?.state).toBe("pending");
+    expect(h.ledger.phoneErrands.getErrand("e_abort")?.state).toBe("awaiting_owner_input");
+    expect(h.dialed).toEqual([]);
+
+    // 2. Live call hangs up while asyncScrubber is paused -> does NOT produce false live "updated".
+    const liveScrubGate = Promise.withResolvers<void>();
+    let pauseNextScrub = false;
+    const liveScrubEntered = Promise.withResolvers<void>();
+    const h2 = createHarness({
+      review: () => ({ verdict: "changed", commitment: "none", evidence: 0 }),
+      asyncScrubber: async (text) => {
+        if (pauseNextScrub) {
+          pauseNextScrub = false;
+          liveScrubEntered.resolve();
+          await liveScrubGate.promise;
+        }
+        return text;
+      },
+    });
+    const placed = await h2.errands.executeOutboundErrand("owner", {
+      goal: "Book table for two",
+      venueName: VENUE_NAME,
+      phoneNumber: VENUE_PHONE,
+      mandate: { action: "transaction" },
+    });
+    if (placed.status !== "dialing") throw new Error("expected dialing");
+    h2.errands.claimPendingOutboundCall({
+      phoneSessionId: "phone-hangup-scrub",
+      dialedNumber: VENUE_PHONE,
+      callDirection: "outbound",
+    });
+    h2.seedCard(placed.errandId);
+
+    pauseNextScrub = true;
+    const liveDecision = h2.decide({
+      errandId: placed.errandId,
+      decision: "resume",
+      answer: "Yes, take 21:00",
+    });
+    await liveScrubEntered.promise;
+    await h2.errands.handlePhoneCallEnded({
+      phoneSessionId: "phone-hangup-scrub",
+      connected: true,
+      events: [turnEvent("hs1", "phone-hangup-scrub", "Solo queda a las nueve.")],
+    });
+    liveScrubGate.resolve();
+    const afterHangup = await liveDecision;
+    expect(h2.liveInjections).toHaveLength(0);
+    expect(afterHangup.data).toMatchObject({ status: "dialing", resumed: true });
+    expect(h2.dialed).toEqual([VENUE_PHONE, VENUE_PHONE]);
+  });
+
+  test("S7 & S8: repeated identical status request across turns dials again, and long sessionId + toolCallId settles cards cleanly", async () => {
+    let review: ErrandReview = {
+      verdict: "answered",
+      commitment: "none",
+      venueHolds: "unclear",
+      evidence: 0,
+    };
+    const h = createHarness({ review: () => review });
+
+    // S7: Repeated "Check again" without a card across separate tool calls.
+    h.seedErrand("e_repeat_status", "uncertain", {
+      commitmentLocked: true,
+      brief: {
+        goal: "Book dinner",
+        venueName: VENUE_NAME,
+        phoneNumber: VENUE_PHONE,
+        targetLanguage: "es-ES",
+        personaId: "marta-public",
+        personaDisplayName: "Marta",
+        orderOrDetails: "Table for two",
+        officialBusiness: false,
+        clientNameForExternalParty: "Rebecca",
+        mandate: { action: "transaction" },
+        checkStatusFirst: true,
+        earlierCommitment: "possible",
+      },
+    });
+    const first = await h.decide(
+      { errandId: "e_repeat_status", decision: "status", answer: "Check again" },
+      "owner",
+      "tool-call-1",
+    );
+    expect(first.data).toMatchObject({ status: "dialing", resumed: true });
+    h.errands.claimPendingOutboundCall({
+      phoneSessionId: "phone-rep-1",
+      dialedNumber: VENUE_PHONE,
+      callDirection: "outbound",
+    });
+    await h.errands.handlePhoneCallEnded({
+      phoneSessionId: "phone-rep-1",
+      connected: true,
+      events: [turnEvent("rep1", "phone-rep-1", "No lo encuentro ahora mismo.")],
+    });
+
+    // Second turn with identical text "Check again" and a new toolCallId MUST dial again!
+    const second = await h.decide(
+      { errandId: "e_repeat_status", decision: "status", answer: "Check again" },
+      "owner",
+      "tool-call-2",
+    );
+    expect(second.data).toMatchObject({ status: "dialing", resumed: true });
+    expect(h.dialed).toEqual([VENUE_PHONE, VENUE_PHONE]);
+
+    // S8: 47-char phone-line-<uuid> sessionId + 78-char call_<24>|fc_<48> toolCallId (>134 chars raw).
+    const hLong = createHarness();
+    hLong.seedErrand("e_long_id", "awaiting_owner_input");
+    const card = hLong.seedCard("e_long_id");
+    const longSessionId = "phone-line-12345678-1234-4123-8123-123456789abc";
+    const longToolCallId = `call_${"a".repeat(24)}|fc_${"b".repeat(48)}`;
+    expect(`tool:${longSessionId}:${longToolCallId}`.length).toBeGreaterThan(128);
+    const settled = await hLong.decide(
+      { errandId: "e_long_id", decision: "resume", answer: "Yes, go ahead" },
+      longSessionId,
+      longToolCallId,
+    );
+    expect(settled.data).toMatchObject({
+      status: "dialing",
+      resumed: true,
+      settledCardId: card.cardId,
+    });
+    expect(hLong.ledger.phoneErrands.getDecisionCard(card.cardId)?.state).toBe("answered");
+  });
+
+  test("live delivery failure (connection not ready or call taken over) tells owner instead of claiming success, and reverse live race injects only once", async () => {
+    // 1. Live injection returns false (simulating conn.state !== "ready") -> tells owner and leaves card pending.
+    let ready = false;
+    const h = createHarness({ liveInjectionReturns: () => ready });
+    const placed = await h.errands.executeOutboundErrand("owner", {
+      goal: "Book table for two",
+      venueName: VENUE_NAME,
+      phoneNumber: VENUE_PHONE,
+      mandate: { action: "transaction" },
+    });
+    if (placed.status !== "dialing") throw new Error("expected dialing");
+    h.errands.claimPendingOutboundCall({
+      phoneSessionId: "phone-not-ready",
+      dialedNumber: VENUE_PHONE,
+      callDirection: "outbound",
+    });
+
+    const noCardNotReady = await h.decide({
+      errandId: placed.errandId,
+      decision: "resume",
+      answer: "Make it Thursday instead",
+    });
+    expect(noCardNotReady.data).toMatchObject({
+      status: "ignored",
+      resumed: false,
+      note: expect.stringContaining("already in progress"),
+    });
+    expect(h.liveInjections).toHaveLength(0);
+
+    const card = h.seedCard(placed.errandId);
+    const withCardNotReady = await h.decide({
+      errandId: placed.errandId,
+      decision: "resume",
+      answer: "Yes, take 19:00",
+    });
+    expect(withCardNotReady.data).toMatchObject({
+      status: "ignored",
+      resumed: false,
+      note: expect.stringContaining("already in progress"),
+    });
+    expect(h.ledger.phoneErrands.getDecisionCard(card.cardId)?.state).toBe("pending");
+    expect(h.liveInjections).toHaveLength(0);
+
+    // 2. Active call taken over by owner -> cannot inject live even when connection is ready.
+    ready = true;
+    h.errands.markTakenOver("phone-not-ready");
+    const takenOverRes = await h.decide({
+      errandId: placed.errandId,
+      decision: "resume",
+      answer: "Yes, take 19:00",
+    });
+    expect(takenOverRes.data).toMatchObject({ status: "ignored", resumed: false });
+    expect(h.ledger.phoneErrands.getDecisionCard(card.cardId)?.state).toBe("pending");
+    expect(h.liveInjections).toHaveLength(0);
+
+    // 3. Reverse live race: card tap wins first, queued chat decision must NOT inject a second time.
+    const h2 = createHarness();
+    const placed2 = await h2.errands.executeOutboundErrand("owner", {
+      goal: "Book table for two",
+      venueName: VENUE_NAME,
+      phoneNumber: VENUE_PHONE,
+      mandate: { action: "transaction" },
+    });
+    if (placed2.status !== "dialing") throw new Error("expected dialing");
+    h2.errands.claimPendingOutboundCall({
+      phoneSessionId: "phone-race-live",
+      dialedNumber: VENUE_PHONE,
+      callDirection: "outbound",
+    });
+    const liveCard = h2.seedCard(placed2.errandId);
+
+    const [tapRes, chatRes] = await Promise.all([
+      h2.errands.answerDecisionCard({
+        cardId: liveCard.cardId,
+        revision: liveCard.revision,
+        singleUseNonce: liveCard.singleUseNonce,
+        clientRequestId: "tap-live-race",
+        selectedOptionId: "yes",
+      }),
+      h2.decide({
+        errandId: placed2.errandId,
+        decision: "resume",
+        answer: "Yes, take 19:00",
+      }),
+    ]);
+    expect(tapRes.status).toBe("accepted");
+    expect(chatRes.data).toMatchObject({
+      status: "ignored",
+      resumed: false,
+      note: expect.stringContaining("already answered"),
+    });
+    expect(h2.liveInjections).toHaveLength(1);
+
+    // 4. Newer question card supersedes revision 1 while chat decision is queued -> stale decision does NOT settle revision 2.
+    const scrubGate = Promise.withResolvers<void>();
+    const scrubEntered = Promise.withResolvers<void>();
+    const h3 = createHarness({
+      asyncScrubber: async (text) => {
+        scrubEntered.resolve();
+        await scrubGate.promise;
+        return text;
+      },
+    });
+    h3.seedErrand("e_supersede", "awaiting_owner_input");
+    const rev1 = h3.seedCard("e_supersede", "First offer 19:00?");
+    const queuedChat = h3.decide({
+      errandId: "e_supersede",
+      decision: "resume",
+      answer: "Yes, take 19:00",
+    });
+    await scrubEntered.promise;
+    const rev2 = h3.seedCard("e_supersede", "Actually only 22:00 is left?");
+    expect(rev2.revision).toBeGreaterThan(rev1.revision);
+    scrubGate.resolve();
+    const supersededRes = await queuedChat;
+    expect(supersededRes.data).toMatchObject({
+      status: "ignored",
+      resumed: false,
+      note: expect.stringContaining("newer question"),
+    });
+    expect(h3.ledger.phoneErrands.getDecisionCard(rev2.cardId)?.state).toBe("pending");
+    expect(h3.dialed).toEqual([]);
+  });
+
+  test("live or dialing cancel stops automatic retries and alternate venues while preserving the call report, and explicit status survives unanswered retry", async () => {
+    // 1. Active cancel ("forget it") then venue declines with authorized alternate -> NO alternate dial, report preserved.
+    let review: ErrandReview = { verdict: "declined", commitment: "none", evidence: 0 };
+    const hAlt = createHarness({ review: () => review });
+    const placed = await hAlt.errands.executeOutboundErrand("owner", {
+      goal: "Book table for two",
+      venueName: VENUE_NAME,
+      phoneNumber: VENUE_PHONE,
+      mandate: { action: "transaction" },
+      policy: {
+        allowAlternateVenues: true,
+        alternateVenues: [{ venueName: ALT_NAME, phoneNumber: ALT_PHONE, priority: 1 }],
+      },
+    });
+    if (placed.status !== "dialing") throw new Error("expected dialing");
+    hAlt.errands.claimPendingOutboundCall({
+      phoneSessionId: "phone-cancel-alt",
+      dialedNumber: VENUE_PHONE,
+      callDirection: "outbound",
+    });
+    const cancelledLive = await hAlt.decide({
+      errandId: placed.errandId,
+      decision: "cancel",
+      answer: "Forget it",
+    });
+    expect(cancelledLive.data).toMatchObject({ status: "updated", resumed: true });
+
+    const wrapAlt = await hAlt.errands.handlePhoneCallEnded({
+      phoneSessionId: "phone-cancel-alt",
+      connected: true,
+      events: [turnEvent("ca1", "phone-cancel-alt", "Lo sentimos, estamos completos.")],
+    });
+    expect(wrapAlt?.outcome.classification).toBe("declined");
+    expect(hAlt.dialed).toEqual([VENUE_PHONE]);
+
+    // 2. Pending dial cancel ("forget it") then call goes unanswered -> NO retry scheduled, NO alternate dialed, errand cancelled.
+    const hDial = createHarness();
+    const placed2 = await hDial.errands.executeOutboundErrand("owner", {
+      goal: "Book table for two",
+      venueName: VENUE_NAME,
+      phoneNumber: VENUE_PHONE,
+      mandate: { action: "transaction" },
+      policy: {
+        maxRetryAttempts: 2,
+        allowAlternateVenues: true,
+        alternateVenues: [{ venueName: ALT_NAME, phoneNumber: ALT_PHONE, priority: 1 }],
+      },
+    });
+    if (placed2.status !== "dialing") throw new Error("expected dialing");
+    const cancelledDial = await hDial.decide({
+      errandId: placed2.errandId,
+      decision: "cancel",
+      answer: "Forget it",
+    });
+    expect(cancelledDial.data).toMatchObject({ status: "updated", resumed: true });
+
+    await hDial.errands.handlePhoneCallEnded({
+      errandId: placed2.errandId,
+      connected: false,
+      events: [],
+    });
+    expect(hDial.ledger.phoneErrands.getErrand(placed2.errandId)).toMatchObject({
+      state: "cancelled",
+      nextRetryAt: null,
+    });
+    expect(hDial.dialed).toEqual([VENUE_PHONE]);
+
+    // 2b. Active cancel ("forget it") then venue promises callback or changed offer -> errand closes cancelled (never pursued), report keeps actual outcome.
+    for (const [label, venueReview] of [
+      ["callback", { verdict: "callback", commitment: "none", evidence: 0 } as ErrandReview],
+      ["changed", { verdict: "changed", commitment: "none", evidence: 0 } as ErrandReview],
+    ] as const) {
+      const hClose = createHarness({ review: () => venueReview });
+      const placedClose = await hClose.errands.executeOutboundErrand("owner", {
+        goal: "Book table for two",
+        venueName: VENUE_NAME,
+        phoneNumber: VENUE_PHONE,
+        mandate: { action: "transaction" },
+      });
+      if (placedClose.status !== "dialing") throw new Error("expected dialing");
+      hClose.errands.claimPendingOutboundCall({
+        phoneSessionId: `phone-cancel-${label}`,
+        dialedNumber: VENUE_PHONE,
+        callDirection: "outbound",
+      });
+      expect(
+        (
+          await hClose.decide({
+            errandId: placedClose.errandId,
+            decision: "cancel",
+            answer: "Forget it",
+          })
+        ).data,
+      ).toMatchObject({ status: "updated", resumed: true });
+
+      const wrapped = await hClose.errands.handlePhoneCallEnded({
+        phoneSessionId: `phone-cancel-${label}`,
+        connected: true,
+        events: [
+          turnEvent(`c-${label}`, `phone-cancel-${label}`, "Luego os llamo / solo a las 22."),
+        ],
+      });
+      expect(wrapped?.outcome.classification).toBe(
+        label === "callback" ? "pending_callback" : "escalated",
+      );
+      expect(hClose.ledger.phoneErrands.getErrand(placedClose.errandId)).toMatchObject({
+        state: "cancelled",
+        callbackExpectedUntil: null,
+        pendingQuestion: null,
+      });
+      // Neither scheduler deadline nor inbound callback matcher pursues the cancelled errand.
+      expect(
+        hClose.ledger.phoneErrands.findPendingCallbackCandidates(VENUE_PHONE).numberMatched,
+      ).toEqual([]);
+      hClose.setNow("2026-12-24T12:00:00.000Z");
+      await hClose.errands.processScheduledWork();
+      expect(hClose.dialed).toEqual([VENUE_PHONE]);
+    }
+
+    // 3. Explicit status call goes unanswered -> automatic retry STILL keeps status-only so a decline + venueHolds:no does NOT book the alternate.
+    let retryReview: ErrandReview | undefined;
+    const hStat = createHarness({ review: () => retryReview });
+    hStat.seedErrand("e_stat_retry", "uncertain", {
+      commitmentLocked: true,
+      policy: {
+        maxRetryAttempts: 1,
+        allowAlternateVenues: true,
+        alternateVenues: [{ venueName: ALT_NAME, phoneNumber: ALT_PHONE, priority: 1 }],
+      },
+      brief: {
+        goal: "Book dinner",
+        venueName: VENUE_NAME,
+        phoneNumber: VENUE_PHONE,
+        targetLanguage: "es-ES",
+        personaId: "marta-public",
+        personaDisplayName: "Marta",
+        orderOrDetails: "Table for two",
+        officialBusiness: false,
+        clientNameForExternalParty: "Rebecca",
+        mandate: { action: "transaction" },
+        checkStatusFirst: true,
+        earlierCommitment: "possible",
+      },
+    });
+    const statDial = await hStat.decide({
+      errandId: "e_stat_retry",
+      decision: "status",
+      answer: "Only check whether they have it",
+    });
+    expect(statDial.data).toMatchObject({ status: "dialing", resumed: true });
+    await hStat.errands.handlePhoneCallEnded({
+      errandId: "e_stat_retry",
+      connected: false,
+      events: [],
+    });
+    expect(hStat.ledger.phoneErrands.getErrand("e_stat_retry")?.state).toBe("scheduled_retry");
+
+    // Advance clock to fire the automatic retry -> venue declines with venueHolds:no -> MUST NOT switch to alternate!
+    const nextAt = hStat.ledger.phoneErrands.getErrand("e_stat_retry")!.nextRetryAt!;
+    hStat.setNow(nextAt);
+    await hStat.errands.processScheduledWork();
+    expect(hStat.dialed).toEqual([VENUE_PHONE, VENUE_PHONE]);
+    hStat.errands.claimPendingOutboundCall({
+      phoneSessionId: "phone-stat-retry-2",
+      dialedNumber: VENUE_PHONE,
+      callDirection: "outbound",
+    });
+    retryReview = { verdict: "declined", commitment: "none", venueHolds: "no", evidence: 0 };
+    await hStat.errands.handlePhoneCallEnded({
+      phoneSessionId: "phone-stat-retry-2",
+      connected: true,
+      events: [turnEvent("sr2", "phone-stat-retry-2", "No hay reserva y estamos llenos.")],
+    });
+    expect(hStat.dialed).toEqual([VENUE_PHONE, VENUE_PHONE]);
+    expect(hStat.ledger.phoneErrands.getErrand("e_stat_retry")?.venueName).toBe(VENUE_NAME);
   });
 });

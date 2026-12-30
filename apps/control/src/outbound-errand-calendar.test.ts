@@ -941,15 +941,70 @@ describe("when what was booked does not suit the owner after all", () => {
     expectToChange(await call.nextCall("2026-12-23T18:03:00.000Z"));
   });
 
+  test("an explicit status-only request on a change reports back without ringing to change it", async () => {
+    const call = await secondCall({ asks: true, review: UNCLEAR });
+    expect(await call.resume("status", "Solo comprueba cómo está.")).toMatchObject({
+      action: "dialing",
+    });
+    await call.nextCall(AGAIN);
+    call.join();
+    call.judge(OPEN);
+    const report = await call.hangUp();
+    expect(report).not.toContain(RINGS);
+    expect(call.errand()).toMatchObject({ state: "partial", completedAt: null });
+    expect(await call.nextCall("2026-12-23T18:03:00.000Z")).toBeUndefined();
+  });
+
+  test("an explicit status check that confirms a booking keeps status-only through reporting so ringAgain cannot auto-change it", async () => {
+    let isLeftToOwner = true;
+    const call = await ringsAgain({
+      isLeftToOwner: () => isLeftToOwner,
+      review: UNCLEAR,
+    });
+    await call.hangUp();
+    expect(await call.resume("status", "Solo pregunta si la tienen apuntada.")).toMatchObject({
+      action: "dialing",
+    });
+    await call.nextCall(AGAIN);
+    call.join();
+    isLeftToOwner = false;
+    call.judge({
+      verdict: "answered",
+      commitment: "none",
+      venueHolds: "yes",
+      evidence: 0,
+    });
+    const report = await call.hangUp();
+    expect(report).not.toContain(RINGS);
+    expect(call.answers.at(-1)).toMatchObject({
+      refused: expect.stringContaining("only to ask how things stand"),
+    });
+    expect(call.errand()).toMatchObject({ state: "confirmed" });
+  });
+
   test.each<[string, ErrandReview]>([
     ["nobody could tell what they said", UNCLEAR],
     ["it could not be told whether they agreed something", { verdict: "answered", evidence: 0 }],
+    [
+      "the venue was unsure whether anything stood",
+      { verdict: "answered", commitment: "none", venueHolds: "unclear", evidence: 0 },
+    ],
     ["they told only a part of it", { verdict: "partial", commitment: "none", evidence: 0 }],
   ])("it stays in doubt if %s when they were asked", async (_what, answered) => {
     const call = await statusCall(answered);
     expect(call.report).not.toContain(RINGS);
     expect(await call.resume("resume")).toMatchObject({ action: "dialing" });
     expectToAskFirst(await call.nextCall("2026-12-23T18:03:00.000Z"));
+  });
+
+  test("a call back that says the venue is unsure keeps doubt on a change", async () => {
+    const call = await secondCall({ asks: true, review: BACK, saves: true });
+    expect(call.errand().brief).toMatchObject({ toPutRight: WRONG, checkStatusFirst: true });
+    call.judgeBack({ verdict: "answered", commitment: "none", venueHolds: "unclear", evidence: 0 });
+    expect(await call.ringsBack()).toMatchObject({ nowFollowupClosed: false });
+    expect(call.errand().brief).toMatchObject({ toPutRight: WRONG, checkStatusFirst: true });
+    await call.answer("yes");
+    expectToAskFirst(await call.nextCall(AGAIN));
   });
 
   test("a call back can say how it stands as well, and leaves it to be changed", async () => {
@@ -1868,7 +1923,7 @@ describe("an ordinary errand after take-over, an unclear call, or a status check
     expect(call.pending()?.checkStatusFirst).toBe(true);
   });
 
-  test("after an unclear call, a status check that proves nothing stands ends doubt and lets a chat yes book", async () => {
+  test("after an unclear call, a status check that proves nothing stands ends doubt, keeps Now open, and lets a chat yes book", async () => {
     const call = await bookingCall({ review: UNCLEAR });
     await call.hangUp();
     expect(call.ledger.phoneErrands.getErrand(call.errandId)).toMatchObject({
@@ -1886,7 +1941,15 @@ describe("an ordinary errand after take-over, an unclear call, or a status check
       venueHolds: "no",
       evidence: 0,
     });
-    await call.nextEnds(["No tenemos ninguna reserva apuntada a ese nombre."]);
+    call.ledger.phoneErrands.updateErrand(call.errandId, {
+      nowFollowupId: "nf-status-no",
+      nowFollowupSection: "Needs review",
+      updatedAt: "2026-12-23T18:01:00.000Z",
+    });
+    call.noted.length = 0;
+    const report = await call.nextEnds(["No tenemos ninguna reserva apuntada a ese nombre."]);
+    expect(call.noted).not.toContain("closed");
+    expect(report).not.toContain("(Confirmed)");
     expect(call.ledger.phoneErrands.getErrand(call.errandId)).toMatchObject({
       state: "partial",
       commitmentLocked: false,
@@ -1902,12 +1965,12 @@ describe("an ordinary errand after take-over, an unclear call, or a status check
     expect(call.pending()?.brief.mandate?.action).toBe("transaction");
   });
 
-  test("after an unclear call, a status check proving nothing stands plus decline switches to the alternate venue", async () => {
+  test("after an unclear call, a resume under doubt switches to the alternate venue once the venue proves nothing stands and declines", async () => {
     const call = await bookingCall({ review: UNCLEAR, policy: withAlt });
     await call.hangUp();
     expect(call.dialedNumbers).toEqual([phoneNumber]);
 
-    expect(await call.resume("status", "Comprueba cómo está.")).toMatchObject({
+    expect(await call.resume("resume", "Sigue adelante y consíguelo.")).toMatchObject({
       action: "dialing",
     });
     expect(call.pending()?.checkStatusFirst).toBe(true);
@@ -1921,6 +1984,27 @@ describe("an ordinary errand after take-over, an unclear call, or a status check
     await call.nextEnds(["No hay ninguna reserva y estamos completos."]);
     expect(call.dialedNumbers).toEqual([phoneNumber, phoneNumber, ALT]);
     expect(call.ledger.phoneErrands.getErrand(call.errandId)?.venueName).toBe("Casa Norte");
+  });
+
+  test("after an unclear call, an explicit status request reports back and does not switch to an alternate venue", async () => {
+    const call = await bookingCall({ review: UNCLEAR, policy: withAlt });
+    await call.hangUp();
+    expect(call.dialedNumbers).toEqual([phoneNumber]);
+
+    expect(await call.resume("status", "Comprueba solo cómo está.")).toMatchObject({
+      action: "dialing",
+    });
+    expect(call.pending()?.checkStatusFirst).toBe(true);
+
+    call.judge({
+      verdict: "declined",
+      commitment: "none",
+      venueHolds: "no",
+      evidence: 0,
+    });
+    await call.nextEnds(["No hay ninguna reserva y estamos completos."]);
+    expect(call.dialedNumbers).toEqual([phoneNumber, phoneNumber]);
+    expect(call.ledger.phoneErrands.getErrand(call.errandId)?.venueName).toBe(venueName);
   });
 
   test("after an unclear call, a status check confirming the venue holds a booking reports it as confirmed", async () => {
@@ -1944,7 +2028,7 @@ describe("an ordinary errand after take-over, an unclear call, or a status check
     });
   });
 
-  test("after an unclear call, a status check that stays unclear keeps the doubt", async () => {
+  test("after an unclear call, a status check that stays unclear keeps doubt and leaves Now open", async () => {
     const call = await bookingCall({ review: UNCLEAR });
     await call.hangUp();
     expect(await call.resume("status", "Pregunta cómo está.")).toMatchObject({ action: "dialing" });
@@ -1955,7 +2039,15 @@ describe("an ordinary errand after take-over, an unclear call, or a status check
       venueHolds: "unclear",
       evidence: 0,
     });
-    await call.nextEnds(["Ahora mismo no puedo mirarlo en el libro."]);
+    call.ledger.phoneErrands.updateErrand(call.errandId, {
+      nowFollowupId: "nf-status-unclear",
+      nowFollowupSection: "Needs review",
+      updatedAt: "2026-12-23T18:01:00.000Z",
+    });
+    call.noted.length = 0;
+    const report = await call.nextEnds(["Ahora mismo no puedo mirarlo en el libro."]);
+    expect(call.noted).not.toContain("closed");
+    expect(report).not.toContain("(Confirmed)");
     expect(call.ledger.phoneErrands.getErrand(call.errandId)).toMatchObject({
       state: "uncertain",
       commitmentLocked: true,
@@ -1965,6 +2057,114 @@ describe("an ordinary errand after take-over, an unclear call, or a status check
 
     expect(await call.resume("resume", "Inténtalo otra vez.")).toMatchObject({ action: "dialing" });
     expect(call.pending()?.checkStatusFirst).toBe(true);
+  });
+
+  test("taking over after pre-takeover confirmation keeps the errand uncertain and leaves Now open", async () => {
+    const call = await bookingCall({
+      review: { verdict: "agreed", commitment: "made", evidence: 0 },
+    });
+    // Seed an existing open Now follow-up to prove hang-up does not close it after take-over.
+    call.ledger.phoneErrands.updateErrand(call.errandId, {
+      nowFollowupId: "nf-takeover-confirm",
+      nowFollowupSection: "Waiting",
+      updatedAt: "2026-12-23T18:00:01.000Z",
+    });
+    call.takeOver();
+    call.noted.length = 0;
+    const report = await call.hangUp();
+    expect(call.noted).not.toContain("closed");
+    expect(report).not.toContain("(Confirmed)");
+    expect(call.ledger.phoneErrands.getErrand(call.errandId)).toMatchObject({
+      state: "uncertain",
+      brief: { checkStatusFirst: true },
+    });
+  });
+
+  test.each(["chat", "card"] as const)(
+    "pending escalation card surviving owner take-over still requires a status check on %s yes",
+    async (via) => {
+      const call = await bookingCall({
+        review: { verdict: "changed", commitment: "none", evidence: 0 },
+      });
+      await call.ask();
+      call.takeOver();
+      await call.hangUp();
+      expect(call.ledger.phoneErrands.getErrand(call.errandId)?.brief).toMatchObject({
+        checkStatusFirst: true,
+        earlierCommitment: "possible",
+      });
+
+      if (via === "chat") {
+        expect(await call.resume("resume", "Sí, adelante.")).toMatchObject({ action: "dialing" });
+      } else {
+        await call.answer("yes");
+      }
+      expect(call.pending()?.checkStatusFirst).toBe(true);
+      expect(call.pending()?.brief.mandate?.action).toBe("status");
+    },
+  );
+
+  test.each<
+    [
+      string,
+      {
+        language?: "it-IT";
+        judged?: ErrandReview;
+        finds?: () => Promise<number | "several" | null | undefined>;
+        isTakenOver?: boolean;
+      },
+    ]
+  >([
+    ["taken over before transcript (finds: null)", { finds: async () => null, isTakenOver: true }],
+    ["unreadable callback match (finds: undefined)", { finds: async () => undefined }],
+    ["Italian unverified early return", { language: "it-IT", judged: UNCLEAR }],
+  ])(
+    "ordinary errand waiting for callback keeps status-only doubt after %s",
+    async (_what, back) => {
+      const call = await bookingCall({
+        language: back.language,
+        review: { verdict: "callback", commitment: "none", evidence: 0 },
+        finds: back.finds,
+      });
+      await call.ask();
+      await call.hangUp();
+      if (back.judged) call.judgeBack(back.judged);
+      call.picksUp(back.isTakenOver);
+      await call.ringsBack();
+
+      expect(call.ledger.phoneErrands.getErrand(call.errandId)).toMatchObject({
+        commitmentLocked: true,
+        brief: { checkStatusFirst: true, earlierCommitment: "possible" },
+      });
+      expect(await call.resume("resume", "Sí, sigue adelante.")).toMatchObject({
+        action: "dialing",
+      });
+      expect(call.pending()?.checkStatusFirst).toBe(true);
+      expect(call.pending()?.brief.mandate?.action).toBe("status");
+    },
+  );
+
+  test("ordinary errand keeps status-only doubt after restart interrupts an active or being-read callback", async () => {
+    const reading = Promise.withResolvers<null>();
+    const call = await bookingCall({
+      review: { verdict: "callback", commitment: "none", evidence: 0 },
+      finds: () => reading.promise,
+    });
+    await call.ask();
+    await call.hangUp();
+    call.picksUp(false);
+    const ended = call.ringsBack();
+    call.restart();
+    reading.resolve(null);
+    await ended;
+
+    expect(call.ledger.phoneErrands.getErrand(call.errandId)).toMatchObject({
+      commitmentLocked: true,
+      brief: { checkStatusFirst: true, earlierCommitment: "possible" },
+    });
+    expect(await call.resume("resume", "Sí, adelante.")).toMatchObject({ action: "dialing" });
+    expect(call.pending()?.checkStatusFirst).toBe(true);
+    expect(call.pending()?.brief.mandate?.action).toBe("status");
   });
 
   test("a chat yes on a partial ordinary errand with no standing commitment keeps booking authority", async () => {

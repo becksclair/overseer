@@ -14459,8 +14459,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       nowFollowup: () => options.nowFollowup?.(),
       injectLiveCallContext: ({ phoneSessionId, brief, trust, withdraws }) => {
         const conn = openAiConnections.get(phoneSessionId);
-        if (conn?.state !== "ready") return;
-        options.openAiRealtime?.addBackground?.({
+        if (conn?.state !== "ready" || !options.openAiRealtime?.addBackground) return false;
+        options.openAiRealtime.addBackground({
           voiceSessionId: phoneSessionId,
           providerSessionId: conn.providerSessionId,
           brief,
@@ -14468,6 +14468,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           withdraws,
           restsOn: NOTHING,
         });
+        return true;
       },
       isSessionExcludedFromHindsight: options.isSessionExcludedFromHindsight,
       retainHindsight: options.hindsight?.retainLearnedFact

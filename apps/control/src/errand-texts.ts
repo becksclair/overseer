@@ -280,6 +280,10 @@ const EN = {
     wrappingUp: "The last call is still wrapping up. Try again once it finishes.",
     alreadyScheduled: (venue: string, at: string) =>
       `A call to ${venue} is already planned for ${at}.`,
+    updatedScheduled: (venue: string, at: string) =>
+      `I updated the planned call to ${venue} (${at}) with your instructions.`,
+    updatedRetry: (venue: string) =>
+      `I updated the queued retry to ${venue} with your instructions.`,
     sentToLiveCall: (venue: string) => `I passed your answer on to the active call with ${venue}.`,
   },
   outcome: {
@@ -648,6 +652,9 @@ const ES: ErrandTexts = {
       "La llamada con el local sigue activa. Espera a que termine para pedir que consulten el estado.",
     wrappingUp: "La última llamada aún se está cerrando. Vuelve a intentarlo cuando termine.",
     alreadyScheduled: (venue, at) => `Ya hay una llamada programada a ${venue} para el ${at}.`,
+    updatedScheduled: (venue, at) =>
+      `He actualizado la llamada programada a ${venue} (${at}) con tus indicaciones.`,
+    updatedRetry: (venue) => `He actualizado el reintento en cola a ${venue} con tus indicaciones.`,
     sentToLiveCall: (venue) => `He pasado tu respuesta a la llamada en curso con ${venue}.`,
   },
   outcome: {

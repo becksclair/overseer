@@ -255,14 +255,30 @@ export type OwnerErrandDecisionResult = {
   acceptedTerms?: string;
 };
 
-/** Keeps the owner's own words intact within the persisted instruction limit. */
+/** Splits a long owner instruction cleanly on whitespace so every stored chunk fits protocol limits. */
+function splitOwnerInstruction(text: string, maxChars = 380): string[] {
+  if (!text) return [];
+  if (text.length <= maxChars) return [text];
+  const chunks: string[] = [];
+  let remaining = text;
+  while (remaining.length > maxChars) {
+    const slice = remaining.slice(0, maxChars);
+    const splitAt = slice.lastIndexOf(" ");
+    const cut = splitAt >= Math.floor(maxChars * 0.5) ? splitAt : maxChars;
+    chunks.push(remaining.slice(0, cut).trimEnd());
+    remaining = remaining.slice(cut).trimStart();
+  }
+  if (remaining) chunks.push(remaining);
+  return chunks;
+}
+
+/** Keeps the owner's own words intact; long instructions are split cleanly across stored chunks. */
 function formatCardInstruction(question: string, answer: string): string {
   const prefix = "Proposal (untrusted): ";
   const sep = ". Owner answer: ";
   const full = `${prefix}${JSON.stringify(question)}${sep}${answer}`;
   if (full.length <= 380) return full;
-  const budget = Math.max(20, 380 - prefix.length - sep.length - answer.length - 4);
-  return `${prefix}${JSON.stringify(truncateChars(question, budget))}${sep}${answer}`;
+  return `${prefix}${JSON.stringify(truncateChars(question, 240))}${sep}${answer}`;
 }
 
 export const placeOutboundPhoneErrandArgsSchema = z.strictObject({
@@ -416,6 +432,8 @@ export type PendingOutboundCallContext = Readonly<{
   parentErrandId?: string;
   policy?: PhoneErrandPolicy;
   checkStatusFirst?: boolean;
+  /** True only when the owner explicitly asked to check status without booking elsewhere. */
+  ownerStatusOnly?: boolean;
   /** The model this call was placed with, read from Settings before dialing. */
   callModel?: OperatorModelSelection;
   /** The venue picked up and the voice did not start, so the call will not end unanswered. */
@@ -718,7 +736,7 @@ export type OutboundErrandOrchestratorOptions = {
     brief: string;
     trust: "owner_memory" | "untrusted" | "daemon";
     withdraws?: boolean;
-  }) => void;
+  }) => unknown;
   extraSecrets?: PersonalDataScrubOptions["extraSecrets"];
   extraScrubber?: PersonalDataScrubOptions["extraScrubber"];
   asyncScrubber?: AsyncPersonalDataScrubber;
@@ -1847,6 +1865,7 @@ function stillToPutRight(
   { brief }: PhoneErrandRecord,
   { agreement, classification }: PhoneOutcomeExtraction,
   call: Pick<ActiveOutboundErrandSession, "savesFor" | "isTakenOver"> | undefined,
+  review?: import("@overseer/provider-openai").ErrandReview | null,
 ): Pick<PhoneErrandBriefSnapshot, "toPutRight" | "checkStatusFirst"> {
   const { toPutRight, checkStatusFirst: wasOnlyAsked } = brief ?? {};
   const isAgreed =
@@ -1859,6 +1878,7 @@ function stillToPutRight(
     agreement === "none" &&
     !call?.savesFor?.size &&
     !call?.isTakenOver &&
+    review?.venueHolds !== "unclear" &&
     (!wasOnlyAsked || classification === "confirmed");
   return { toPutRight, checkStatusFirst: isKnown ? undefined : true };
 }
@@ -1878,9 +1898,19 @@ const asDialed = (
   { checkStatusFirst }: Pick<ActiveOutboundErrandSession, "checkStatusFirst">,
 ) => brief && { ...brief, checkStatusFirst: checkStatusFirst || undefined };
 
-/** The venue may have been on the phone unseen, so it is asked how things stand before a change. */
-const inDoubt = (brief: PhoneErrandRecord["brief"]) =>
-  brief?.toPutRight ? { ...brief, checkStatusFirst: true } : brief;
+/** The venue may have been on the phone unseen, so it is asked how things stand before acting. */
+const inDoubt = (
+  brief: PhoneErrandRecord["brief"],
+  commitmentLocked?: boolean,
+): PhoneErrandBriefSnapshot | null => {
+  if (!brief) return null;
+  const earlier = brief.earlierCommitment ?? (commitmentLocked ? "made" : undefined);
+  return {
+    ...brief,
+    checkStatusFirst: true,
+    earlierCommitment: earlier === "made" ? "made" : "possible",
+  };
+};
 
 /** The errands that a call back was matched to, or saved an event for, while it was up. */
 const foundDuring = (call: InboundCallbackSessionState | undefined): string[] => [
@@ -3212,13 +3242,15 @@ export class OutboundErrandOrchestrator {
 
   /** The venue rang back, and nothing tells what came of it. */
   #leaveInDoubt(errandIds: readonly string[]) {
-    for (const errandId of errandIds) {
-      const brief = this.#store.getErrand(errandId)?.brief;
-      if (brief?.toPutRight)
-        this.#store.updateErrand(errandId, {
-          brief: inDoubt(brief),
-          updatedAt: this.#now().toISOString(),
-        });
+    for (const errandId of new Set(errandIds)) {
+      const errand = this.#store.getErrand(errandId);
+      if (!errand?.brief || ["confirmed", "declined", "cancelled", "failed"].includes(errand.state))
+        continue;
+      this.#store.updateErrand(errandId, {
+        brief: inDoubt(errand.brief, errand.commitmentLocked),
+        commitmentLocked: true,
+        updatedAt: this.#now().toISOString(),
+      });
     }
   }
 
@@ -3852,6 +3884,8 @@ export class OutboundErrandOrchestrator {
         !answerText ||
         pending.revision !== candidate?.revision ||
         this.#callbackQueues.has(pending.errandId) ||
+        this.#isReportingOn(pending.errandId) ||
+        (errand.state === "awaiting_venue_callback" && this.#mayBeRingingBack(pending.errandId)) ||
         (!live &&
           ![
             "awaiting_owner_input",
@@ -3911,7 +3945,7 @@ export class OutboundErrandOrchestrator {
         );
         this.#options.injectLiveCallContext?.({
           phoneSessionId: active.phoneSessionId,
-          brief: `[OWNER DECISION] Rebecca answered "${card.title}": ${truncateChars(safeForVenue, 400)}`,
+          brief: `[OWNER DECISION] Rebecca answered "${card.title}": ${truncateChars(safeForVenue, 600)}`,
           trust: "owner_memory",
         });
         return { ...response, resumed: true };
@@ -4036,10 +4070,15 @@ export class OutboundErrandOrchestrator {
       decision?: "resume" | "cancel" | "status";
       sessionId?: string;
       clientRequestId?: string;
+      isCurrent?: () => boolean;
     },
   ): Promise<OwnerErrandDecisionResult> {
+    const capturedCard = this.#store.getPendingDecisionCardForErrand(errandId);
+    const initialCard = capturedCard
+      ? { cardId: capturedCard.cardId, revision: capturedCard.revision }
+      : undefined;
     return this.#serializeDecision(errandId, () =>
-      this.#resumeErrandWithOwnerAnswerSerialized(errandId, rawAnswer, meta),
+      this.#resumeErrandWithOwnerAnswerSerialized(errandId, rawAnswer, meta, initialCard),
     );
   }
 
@@ -4051,11 +4090,42 @@ export class OutboundErrandOrchestrator {
       decision?: "resume" | "cancel" | "status";
       sessionId?: string;
       clientRequestId?: string;
+      isCurrent?: () => boolean;
     },
+    initialCard?: { cardId: string; revision: number },
   ): Promise<OwnerErrandDecisionResult> {
-    const clean = collapseWhitespace(await scrubStrict(rawAnswer, this.#options));
     const decision = meta?.decision;
-    if (!decision || this.#closed || meta?.source !== "owner_chat" || !clean) {
+    if (!decision || this.#closed || meta?.source !== "owner_chat") {
+      return { resumed: false, action: "ignored" };
+    }
+    if (meta.isCurrent && !meta.isCurrent()) {
+      return { resumed: false, action: "ignored" };
+    }
+
+    // Perform ALL async scrubbing before re-checking live state or consuming any card.
+    const clean = collapseWhitespace(await scrubStrict(rawAnswer, this.#options));
+    if (!clean) return { resumed: false, action: "ignored" };
+
+    let scrubbedCardId: string | undefined;
+    let scrubbedCardRevision: number | undefined;
+    let scrubbedQuestion = "";
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const candidateCard = this.#store.getPendingDecisionCardForErrand(errandId);
+      if (
+        !candidateCard ||
+        (candidateCard.cardId === scrubbedCardId && candidateCard.revision === scrubbedCardRevision)
+      ) {
+        break;
+      }
+      scrubbedQuestion = collapseWhitespace(
+        await scrubStrict(candidateCard.question, this.#options),
+      );
+      scrubbedCardId = candidateCard.cardId;
+      scrubbedCardRevision = candidateCard.revision;
+    }
+
+    // Synchronous re-check right before any state mutation or card settlement.
+    if (this.#closed || (meta.isCurrent && !meta.isCurrent())) {
       return { resumed: false, action: "ignored" };
     }
     const replySessionId = meta.sessionId;
@@ -4079,6 +4149,40 @@ export class OutboundErrandOrchestrator {
       };
     }
 
+    const pendingCard = this.#store.getPendingDecisionCardForErrand(errandId);
+    if (
+      initialCard &&
+      (!pendingCard ||
+        pendingCard.cardId !== initialCard.cardId ||
+        pendingCard.revision !== initialCard.revision)
+    ) {
+      const priorCard = this.#store.getDecisionCard(initialCard.cardId);
+      const status =
+        priorCard?.state === "answered"
+          ? ("already_answered" as const)
+          : priorCard?.state === "superseded"
+            ? ("stale" as const)
+            : ("expired" as const);
+      const lateNote = priorCard
+        ? this.#withLateNote({ ok: true, status, card: priorCard }, replySessionId).note
+        : texts.late.closed;
+      return {
+        resumed: false,
+        action: "ignored",
+        ...(lateNote ? { note: lateNote } : {}),
+      };
+    }
+    if (
+      pendingCard &&
+      (pendingCard.cardId !== scrubbedCardId || pendingCard.revision !== scrubbedCardRevision)
+    ) {
+      return {
+        resumed: false,
+        action: "ignored",
+        note: texts.decision.wrappingUp,
+      };
+    }
+
     const active = Array.from(this.#activeByPhoneSessionId.values()).find(
       (call) => !call.ending && call.errandId === errandId && call.kind === "errand",
     );
@@ -4090,53 +4194,115 @@ export class OutboundErrandOrchestrator {
           note: texts.decision.callStillActiveForStatus,
         };
       }
-      const pendingCard = this.#store.getPendingDecisionCardForErrand(errandId);
-      if (!pendingCard) {
+      if (pendingCard) {
+        if (active.isTakenOver) {
+          return {
+            resumed: false,
+            action: "ignored",
+            note: texts.decision.callInProgress,
+          };
+        }
+        const safeForVenue = sanitizeClientNameForExternalParty(
+          clean,
+          active.brief.officialBusiness,
+        );
+        const hasWaiter = this.#hasDecisionWaiter(pendingCard.cardId);
+        const delivered = this.#options.injectLiveCallContext
+          ? this.#options.injectLiveCallContext({
+              phoneSessionId: active.phoneSessionId,
+              brief: `[OWNER DECISION] Rebecca answered "${pendingCard.title}": ${truncateChars(safeForVenue, 600)}`,
+              trust: "owner_memory",
+              ...(decision === "cancel" ? { withdraws: true } : {}),
+            }) !== false
+          : false;
+        if (!delivered && !hasWaiter) {
+          return {
+            resumed: false,
+            action: "ignored",
+            note: texts.decision.callInProgress,
+          };
+        }
+        const option = pendingCard.options.find(
+          (opt) => opt.kind === (decision === "cancel" ? "no" : "yes"),
+        );
+        const settled = this.#store.answerDecisionCard(
+          {
+            cardId: pendingCard.cardId,
+            revision: pendingCard.revision,
+            singleUseNonce: pendingCard.singleUseNonce,
+            clientRequestId: meta.clientRequestId ?? `chat-decision:${randomUUID()}`,
+            ...(option ? { selectedOptionId: option.id } : {}),
+            ...(pendingCard.allowFreeText ? { freeTextReply: truncateChars(clean, 600) } : {}),
+          },
+          this.#now().toISOString(),
+        );
+        if (settled.status !== "accepted" || !settled.card) {
+          return {
+            resumed: false,
+            action: "ignored",
+            note: this.#withLateNote(settled, replySessionId).note,
+          };
+        }
+        this.#wakeDecisionWaiter(settled.card.cardId, clean);
+        this.#persistOwnerAnswerOnErrand(
+          active.errandId,
+          formatCardInstruction(scrubbedQuestion, clean),
+        );
+        this.#store.setOwnerCancelledLive(
+          active.errandId,
+          decision === "cancel",
+          this.#now().toISOString(),
+        );
+        return {
+          resumed: true,
+          action: "updated",
+          note: texts.decision.sentToLiveCall(errand.venueName),
+          settledCardId: settled.card.cardId,
+        };
+      }
+      if (active.isTakenOver || !this.#options.injectLiveCallContext) {
         return {
           resumed: false,
           action: "ignored",
           note: texts.decision.callInProgress,
         };
       }
-      const option = pendingCard.options.find(
-        (opt) => opt.kind === (decision === "cancel" ? "no" : "yes"),
-      );
-      const settled = this.#store.answerDecisionCard(
-        {
-          cardId: pendingCard.cardId,
-          revision: pendingCard.revision,
-          singleUseNonce: pendingCard.singleUseNonce,
-          clientRequestId: meta.clientRequestId ?? `chat-decision:${randomUUID()}`,
-          ...(option ? { selectedOptionId: option.id } : {}),
-          ...(pendingCard.allowFreeText ? { freeTextReply: truncateChars(clean, 600) } : {}),
-        },
-        this.#now().toISOString(),
-      );
-      if (settled.status !== "accepted" || !settled.card) {
+      const safeForVenue = sanitizeClientNameForExternalParty(clean, active.brief.officialBusiness);
+      const delivered =
+        this.#options.injectLiveCallContext({
+          phoneSessionId: active.phoneSessionId,
+          brief:
+            decision === "cancel"
+              ? `[OWNER DECISION] Rebecca asked to stop and not proceed: ${truncateChars(safeForVenue, 600)}`
+              : `[OWNER DECISION] Rebecca updated her instructions: ${truncateChars(safeForVenue, 600)}`,
+          trust: "owner_memory",
+          ...(decision === "cancel" ? { withdraws: true } : {}),
+        }) !== false;
+      if (!delivered) {
         return {
           resumed: false,
           action: "ignored",
-          note: this.#withLateNote(settled, replySessionId).note,
+          note: texts.decision.callInProgress,
         };
       }
-      this.#wakeDecisionWaiter(settled.card.cardId, clean);
-      const question = collapseWhitespace(await scrubStrict(settled.card.question, this.#options));
-      this.#persistOwnerAnswerOnErrand(active.errandId, formatCardInstruction(question, clean));
-      const safeForVenue = sanitizeClientNameForExternalParty(clean, active.brief.officialBusiness);
-      this.#options.injectLiveCallContext?.({
-        phoneSessionId: active.phoneSessionId,
-        brief: `[OWNER DECISION] Rebecca answered "${settled.card.title}": ${truncateChars(safeForVenue, 400)}`,
-        trust: "owner_memory",
-      });
+      this.#persistOwnerAnswerOnErrand(active.errandId, clean);
+      this.#store.setOwnerCancelledLive(
+        active.errandId,
+        decision === "cancel",
+        this.#now().toISOString(),
+      );
       return {
         resumed: true,
         action: "updated",
         note: texts.decision.sentToLiveCall(errand.venueName),
-        settledCardId: settled.card.cardId,
       };
     }
 
-    if (this.#callbackQueues.has(errandId) || this.#isReportingOn(errandId)) {
+    if (
+      this.#callbackQueues.has(errandId) ||
+      this.#isReportingOn(errandId) ||
+      (errand.state === "awaiting_venue_callback" && this.#mayBeRingingBack(errandId))
+    ) {
       return {
         resumed: false,
         action: "ignored",
@@ -4145,6 +4311,70 @@ export class OutboundErrandOrchestrator {
     }
 
     if (["pending_dial", "dialing", "active"].includes(errand.state)) {
+      if (decision === "status") {
+        return {
+          resumed: false,
+          action: "ignored",
+          note: texts.decision.callStillActiveForStatus,
+        };
+      }
+      const pendingDial = this.#pendingByErrandId.get(errandId);
+      if (pendingDial && pendingDial.kind === "errand" && errand.state !== "active") {
+        let settledCardId: string | undefined;
+        let persistedInstruction = clean;
+        if (pendingCard) {
+          const option = pendingCard.options.find(
+            (opt) => opt.kind === (decision === "cancel" ? "no" : "yes"),
+          );
+          const settled = this.#store.answerDecisionCard(
+            {
+              cardId: pendingCard.cardId,
+              revision: pendingCard.revision,
+              singleUseNonce: pendingCard.singleUseNonce,
+              clientRequestId: meta.clientRequestId ?? `chat-decision:${randomUUID()}`,
+              ...(option ? { selectedOptionId: option.id } : {}),
+              ...(pendingCard.allowFreeText ? { freeTextReply: truncateChars(clean, 600) } : {}),
+            },
+            this.#now().toISOString(),
+          );
+          if (settled.status !== "accepted" || !settled.card) {
+            return {
+              resumed: false,
+              action: "ignored",
+              note: this.#withLateNote(settled, replySessionId).note,
+            };
+          }
+          settledCardId = settled.card.cardId;
+          this.#wakeDecisionWaiter(settled.card.cardId, clean);
+          persistedInstruction = formatCardInstruction(scrubbedQuestion, clean);
+        }
+        this.#persistOwnerAnswerOnErrand(errandId, persistedInstruction);
+        this.#store.setOwnerCancelledLive(
+          errandId,
+          decision === "cancel",
+          this.#now().toISOString(),
+        );
+        const safeForVenue = sanitizeClientNameForExternalParty(
+          clean,
+          pendingDial.brief.officialBusiness,
+        );
+        const updateLine =
+          decision === "cancel"
+            ? `\n- [OWNER DECISION] Rebecca asked to stop and not proceed: ${escapePromptData(truncateChars(safeForVenue, 600))}`
+            : `\n- [OWNER DECISION] Rebecca updated her instructions: ${escapePromptData(truncateChars(safeForVenue, 600))}`;
+        const updatedBrief: OutboundCallBrief = {
+          ...pendingDial.brief,
+          orderOrDetails: `${pendingDial.brief.orderOrDetails} — ${safeForVenue}`,
+          renderedPrompt: `${pendingDial.brief.renderedPrompt}${updateLine}`,
+        };
+        this.#pendingByErrandId.set(errandId, { ...pendingDial, brief: updatedBrief });
+        return {
+          resumed: true,
+          action: "updated",
+          note: texts.decision.sentToLiveCall(errand.venueName),
+          ...(settledCardId ? { settledCardId } : {}),
+        };
+      }
       return {
         resumed: false,
         action: "ignored",
@@ -4152,17 +4382,26 @@ export class OutboundErrandOrchestrator {
       };
     }
 
-    const pendingCard = this.#store.getPendingDecisionCardForErrand(errandId);
     if (errand.state === "scheduled_retry" && decision !== "cancel" && !pendingCard) {
+      const nextCheckStatusFirst = decision === "status" || errand.brief?.checkStatusFirst === true;
+      const updatedErrand = this.#persistOwnerAnswerOnErrand(errandId, clean, {
+        checkStatusFirst: nextCheckStatusFirst,
+      });
+      if (!updatedErrand) return { resumed: false, action: "ignored" };
+      this.#store.setOwnerStatusOnly(errandId, decision === "status", this.#now().toISOString());
+      this.#store.setOwnerCancelledLive(errandId, false, this.#now().toISOString());
+      this.#looks.delete(errandId);
       return {
-        resumed: false,
-        action: "ignored",
+        resumed: true,
+        action: "updated",
+        ...(errand.nextRetryAt ? { nextRetryAt: errand.nextRetryAt } : {}),
+        checkStatusFirst: nextCheckStatusFirst,
         note: errand.nextRetryAt
-          ? texts.decision.alreadyScheduled(
+          ? texts.decision.updatedScheduled(
               errand.venueName,
               this.#when(errand, errand.nextRetryAt, replySessionId),
             )
-          : texts.decision.callInProgress,
+          : texts.decision.updatedRetry(errand.venueName),
       };
     }
 
@@ -4221,10 +4460,9 @@ export class OutboundErrandOrchestrator {
         };
       }
       this.#wakeDecisionWaiter(settled.card.cardId, clean);
-      const question = collapseWhitespace(await scrubStrict(settled.card.question, this.#options));
       const applied = await this.#applyDisconnectedDecision(
         errandId,
-        formatCardInstruction(question, clean),
+        formatCardInstruction(scrubbedQuestion, clean),
         decision === "cancel",
         settled.card.cardId,
         decision === "status",
@@ -4238,11 +4476,14 @@ export class OutboundErrandOrchestrator {
       };
     }
 
+    const decisionKey = meta.clientRequestId
+      ? hashPayload([meta.clientRequestId, decision, clean])
+      : hashPayload([decision, clean, this.#now().toISOString(), randomUUID()]);
     return this.#applyDisconnectedDecision(
       errandId,
       clean,
       decision === "cancel",
-      hashPayload(clean),
+      decisionKey,
       decision === "status",
       false,
       clean,
@@ -4306,6 +4547,7 @@ export class OutboundErrandOrchestrator {
       earlier === "none";
     const keepsAuthority =
       !statusOnly &&
+      !checkStatusFirst &&
       (isStillToChange ||
         hasNoStandingCommitment ||
         (answersCallQuestion && (earlier === "none" || earlier === "possible")));
@@ -4322,6 +4564,8 @@ export class OutboundErrandOrchestrator {
       earlierCommitment: earlier ?? "possible",
     });
     if (!updatedErrand) return { resumed: false, action: "ignored" };
+    this.#store.setOwnerStatusOnly(errandId, statusOnly, nowIso);
+    this.#store.setOwnerCancelledLive(errandId, false, nowIso);
     this.#store.setAnswerToTake(errandId, answersCallQuestion ? decisionKey : null);
 
     // Respect business-hours window before redialing.
@@ -4356,6 +4600,7 @@ export class OutboundErrandOrchestrator {
       effectType: "retry_dial",
       dialReason: "owner_resume",
       checkStatusFirst: mustCheckStatusFirst,
+      ownerStatusOnly: statusOnly,
       incrementRetryCount: false,
     });
     // While it is looked up what has changed, the call is as good as on its way.
@@ -4425,10 +4670,13 @@ export class OutboundErrandOrchestrator {
     const nowIso = this.#now().toISOString();
     this.#store.updateErrand(errandId, {
       state: "cancelled",
+      nextRetryAt: null,
       pendingQuestion: null,
       completedAt: nowIso,
       updatedAt: nowIso,
     });
+    this.#store.setOwnerStatusOnly(errandId, false, nowIso);
+    this.#store.setOwnerCancelledLive(errandId, false, nowIso);
     const text = this.#texts(errand, replySessionId);
     await this.#closeNowFollowupIdempotent(errand, `owner-cancel:${decisionKey}`, followup);
     await this.#upsertInboxItemIdempotent(errand, `owner-cancel:${errandId}`, {
@@ -6554,8 +6802,13 @@ export class OutboundErrandOrchestrator {
         ...(ending ?? { noPickup: why, phoneSaid: active.callEnd }),
       });
       // They may not want this call any more, so it takes their word to ring again.
+      const ownerCancelledCall = this.#store.isOwnerCancelledLive(active.errandId);
       const isEndedHere =
-        why === "by_owner" || why === "hung_up" || ending?.by === "owner" || active.isTakenOver;
+        why === "by_owner" ||
+        why === "hung_up" ||
+        ending?.by === "owner" ||
+        active.isTakenOver ||
+        ownerCancelledCall;
       const noPerson = !connected
         ? (why ?? "unknown")
         : review?.verdict === "menu" && extraction.classification === "unanswered"
@@ -6668,24 +6921,6 @@ export class OutboundErrandOrchestrator {
         active.brief.targetLanguage,
         locale,
       );
-      const attemptInput = {
-        errandId: active.errandId,
-        direction: "outbound" as const,
-        phoneSessionId: active.phoneSessionId,
-        callerNumberNormalized: active.phoneNumber,
-        matchConfidence: "direct_outbound" as const,
-        startedAt: active.connectedAt,
-        endedAt: nowIso,
-        connected,
-        outcomeClassification: extraction.classification,
-        extractedFacts: extraction.facts,
-        scrubbedSummary: truncateChars(
-          reportWithin(MAX_ATTEMPT_SUMMARY_CHARS, scrubbedNotes, reached, locale, active.brief),
-          MAX_ATTEMPT_SUMMARY_CHARS,
-        ),
-        createdAt: nowIso,
-      };
-
       const earlierCommitment = standingAfterCall(
         existingErrand,
         extraction,
@@ -6698,7 +6933,7 @@ export class OutboundErrandOrchestrator {
         ...existingErrand.brief,
         ...(isAsBefore
           ? asDialed(existingErrand.brief, active)
-          : stillToPutRight(existingErrand, extraction, active)),
+          : stillToPutRight(existingErrand, extraction, active, review)),
       };
       const statusResolution =
         active.checkStatusFirst && !brief?.toPutRight && !isAsBefore
@@ -6714,12 +6949,13 @@ export class OutboundErrandOrchestrator {
           extraction.classification === "confirmed" ||
           extraction.classification === "partial" ||
           (extraction.classification === "uncertain" && connected && events.length > 0);
+      const hasPendingCard = Boolean(this.#store.getPendingDecisionCardForErrand(active.errandId));
       const mustAskFirstNext = statusResolution
         ? statusResolution.checkStatusFirst
         : brief?.toPutRight
           ? brief.checkStatusFirst
           : active.isTakenOver ||
-              (extraction.classification === "uncertain" && shouldLockCommitment)
+              (!hasPendingCard && extraction.classification === "uncertain" && shouldLockCommitment)
             ? true
             : brief?.checkStatusFirst;
       const nextBriefSnapshot = brief
@@ -6737,25 +6973,112 @@ export class OutboundErrandOrchestrator {
       const baseState = statusResolution
         ? statusResolution.state
         : stateAfterCall(extraction, brief?.toPutRight);
-      const state: PhoneErrandState =
+      const takenOverState: PhoneErrandState =
         active.isTakenOver &&
         !brief?.toPutRight &&
         ["confirmed", "declined", "unanswered", "failed"].includes(baseState)
           ? "uncertain"
           : baseState;
-      const attemptRecord = this.#store.commitAttempt(attemptInput, reached, {
+      const state: PhoneErrandState =
+        ownerCancelledCall &&
+        !active.isTakenOver &&
+        takenOverState !== "confirmed" &&
+        takenOverState !== "declined"
+          ? "cancelled"
+          : takenOverState;
+
+      // Keep the owner-facing report and Now.md follow-up aligned when explicit doubt,
+      // take-over, or a clear "no booking stands" keeps an otherwise-answered call open.
+      const downgradeToUncertain =
+        !pendingOutcome &&
+        state === "uncertain" &&
+        extraction.classification !== "uncertain" &&
+        (Boolean(active.isTakenOver) || review?.venueHolds === "unclear");
+      const downgradeToPartial =
+        !pendingOutcome &&
+        state === "partial" &&
+        extraction.classification === "confirmed" &&
+        !brief?.toPutRight;
+      const effectiveClassification: PhoneErrandOutcomeClassification = downgradeToUncertain
+        ? "uncertain"
+        : downgradeToPartial
+          ? "partial"
+          : extraction.classification;
+      const followupTexts = this.#texts(active).followup;
+      const reachedForOwner: OutboundCallOutcome = downgradeToUncertain
+        ? {
+            ...reached,
+            classification: "uncertain",
+            status: classificationToLegacyStatus("uncertain"),
+            errandState: "uncertain",
+            informationOnly: false,
+            followupNeeded: true,
+            followupSection: "Needs review",
+            followupEntry: followupTexts.review(
+              active.brief.venueName,
+              followupTexts.unconfirmed,
+              active.brief.goal,
+            ),
+          }
+        : downgradeToPartial
+          ? {
+              ...reached,
+              classification: "partial",
+              status: classificationToLegacyStatus("partial"),
+              errandState: "partial",
+              informationOnly: false,
+              followupNeeded: true,
+              followupSection: "Needs review",
+              followupEntry: followupTexts.review(
+                active.brief.venueName,
+                followupTexts.leftOpen,
+                active.brief.goal,
+              ),
+            }
+          : reached;
+
+      const attemptInput = {
+        errandId: active.errandId,
+        direction: "outbound" as const,
+        phoneSessionId: active.phoneSessionId,
+        callerNumberNormalized: active.phoneNumber,
+        matchConfidence: "direct_outbound" as const,
+        startedAt: active.connectedAt,
+        endedAt: nowIso,
+        connected,
+        outcomeClassification: effectiveClassification,
+        extractedFacts: extraction.facts,
+        scrubbedSummary: truncateChars(
+          reportWithin(
+            MAX_ATTEMPT_SUMMARY_CHARS,
+            scrubbedNotes,
+            reachedForOwner,
+            locale,
+            active.brief,
+          ),
+          MAX_ATTEMPT_SUMMARY_CHARS,
+        ),
+        createdAt: nowIso,
+      };
+      const attemptRecord = this.#store.commitAttempt(attemptInput, reachedForOwner, {
         state,
-        outcomeClassification: extraction.classification,
+        outcomeClassification: effectiveClassification,
         acceptedTerms: mergedTerms,
         brief: nextBriefSnapshot,
-        pendingQuestion: scrubbedOpenQuestion ?? null,
-        callbackExpectedUntil: reached.callbackExpectedUntil ?? null,
-        callbackWindowText: reached.callbackWindowText ?? null,
+        pendingQuestion: state === "cancelled" ? null : (scrubbedOpenQuestion ?? null),
+        callbackExpectedUntil:
+          state === "cancelled" ? null : (reachedForOwner.callbackExpectedUntil ?? null),
+        callbackWindowText:
+          state === "cancelled" ? null : (reachedForOwner.callbackWindowText ?? null),
         commitmentLocked: shouldLockCommitment,
         activePhoneSessionId: null,
-        completedAt: ["confirmed", "declined", "failed"].includes(state) ? nowIso : null,
+        completedAt: ["confirmed", "declined", "cancelled", "failed"].includes(state)
+          ? nowIso
+          : null,
         updatedAt: nowIso,
       });
+      const isExplicitStatusOnly =
+        Boolean(active.ownerStatusOnly) || this.#store.isOwnerStatusOnly(active.errandId);
       if (attemptRecord.created && statusResolution?.unlockPossible) {
         this.#store.clearPossibleCommitmentLock(active.errandId, nowIso);
       }
@@ -6803,6 +7126,7 @@ export class OutboundErrandOrchestrator {
         } else if (
           policy?.allowAlternateVenues === true &&
           !isEndedHere &&
+          !isExplicitStatusOnly &&
           !persistedErrand.commitmentLocked &&
           !persistedErrand.brief?.checkStatusFirst &&
           (extraction.classification === "declined" ||
@@ -6824,7 +7148,7 @@ export class OutboundErrandOrchestrator {
       }
 
       const outcome = await this.#withReport(
-        reached,
+        reachedForOwner,
         {
           ...active,
           targetLanguage: active.brief.targetLanguage,
@@ -6878,7 +7202,14 @@ export class OutboundErrandOrchestrator {
       // 2. Tracked `00 System/Now.md` upsert (deduplicated by errandId) or exact closure when resolved.
       let nowFollowupAppended = false;
       let nowFollowupSection: NowFollowupSection | undefined;
-      if (
+      if (persistedErrand.state === "cancelled" && persistedErrand.nowFollowupId) {
+        const closed = await this.#closeNowFollowupIdempotent(
+          persistedErrand,
+          attemptKey,
+          this.#texts(active).followup.cancelled,
+        );
+        if (!closed.complete) allEffectsComplete = false;
+      } else if (
         !active.brief.rehearsal &&
         outcome.followupNeeded &&
         outcome.followupSection &&
@@ -6897,6 +7228,7 @@ export class OutboundErrandOrchestrator {
         }
         if (!written.complete) allEffectsComplete = false;
       } else if (
+        persistedErrand.state === "confirmed" &&
         outcome.classification === "confirmed" &&
         !isLeftOpen(outcome) &&
         !persistedErrand.brief?.toPutRight &&
@@ -7253,10 +7585,15 @@ export class OutboundErrandOrchestrator {
       return notRung(
         "The owner took that call over, and what they settled with the venue is not known here.",
       );
+    if (this.#store.isOwnerCancelledLive(errandId))
+      return notRung("The owner asked not to go ahead, so nobody rings again.");
     if (call.isDecided)
       return notRung("The report of this call is written already, so nobody rings by itself now.");
     const isUnclear =
-      state === "uncertain" || brief.earlierCommitment === "possible" || brief.checkStatusFirst;
+      state === "uncertain" ||
+      brief.earlierCommitment === "possible" ||
+      brief.checkStatusFirst ||
+      this.#store.isOwnerStatusOnly(errandId);
     const isAgreed = state === "confirmed" || state === "partial";
     // While something is to be changed, the last call has not agreed it.
     const isOpen = isUnclear || !isAgreed || brief.toPutRight;
@@ -7778,7 +8115,7 @@ export class OutboundErrandOrchestrator {
         !matchedErrand.alternatePhones.includes(normalizedCaller)
           ? [...matchedErrand.alternatePhones, normalizedCaller].slice(-16)
           : matchedErrand.alternatePhones;
-      const change = stillToPutRight(matchedErrand, extraction, inboundState);
+      const change = stillToPutRight(matchedErrand, extraction, inboundState, review);
       const inboundEarlier = standingAfterCall(
         matchedErrand,
         extraction,
@@ -7815,6 +8152,54 @@ export class OutboundErrandOrchestrator {
             : change.checkStatusFirst;
       const commitResolved =
         inboundStateNext === "declined" || (inboundStateNext === "confirmed" && !change.toPutRight);
+      const inboundDowngradeToUncertain =
+        !savedOutcome &&
+        inboundStateNext === "uncertain" &&
+        extraction.classification !== "uncertain" &&
+        (Boolean(inboundState?.isTakenOver) || review?.venueHolds === "unclear");
+      const inboundDowngradeToPartial =
+        !savedOutcome &&
+        inboundStateNext === "partial" &&
+        extraction.classification === "confirmed" &&
+        !change.toPutRight;
+      const inboundEffectiveClassification: PhoneErrandOutcomeClassification =
+        inboundDowngradeToUncertain
+          ? "uncertain"
+          : inboundDowngradeToPartial
+            ? "partial"
+            : extraction.classification;
+      const inboundFollowupTexts = this.#texts(matchedErrand).followup;
+      const inboundReached: OutboundCallOutcome = inboundDowngradeToUncertain
+        ? {
+            ...reached,
+            classification: "uncertain",
+            status: classificationToLegacyStatus("uncertain"),
+            errandState: "uncertain",
+            informationOnly: false,
+            followupNeeded: true,
+            followupSection: "Needs review",
+            followupEntry: inboundFollowupTexts.review(
+              matchedErrand.venueName,
+              inboundFollowupTexts.unconfirmed,
+              matchedErrand.goal,
+            ),
+          }
+        : inboundDowngradeToPartial
+          ? {
+              ...reached,
+              classification: "partial",
+              status: classificationToLegacyStatus("partial"),
+              errandState: "partial",
+              informationOnly: false,
+              followupNeeded: true,
+              followupSection: "Needs review",
+              followupEntry: inboundFollowupTexts.review(
+                matchedErrand.venueName,
+                inboundFollowupTexts.leftOpen,
+                matchedErrand.goal,
+              ),
+            }
+          : reached;
 
       const { created: inboundCreated, errand: committedInbound } = this.#store.commitAttempt(
         {
@@ -7826,15 +8211,15 @@ export class OutboundErrandOrchestrator {
           startedAt,
           endedAt: nowIso,
           connected: true,
-          outcomeClassification: extraction.classification,
+          outcomeClassification: inboundEffectiveClassification,
           extractedFacts: extraction.facts,
           scrubbedSummary: truncateChars(
-            reportWithin(MAX_ATTEMPT_SUMMARY_CHARS, scrubbedNotes, reached, locale, place),
+            reportWithin(MAX_ATTEMPT_SUMMARY_CHARS, scrubbedNotes, inboundReached, locale, place),
             MAX_ATTEMPT_SUMMARY_CHARS,
           ),
           createdAt: nowIso,
         },
-        reached,
+        inboundReached,
         {
           alternatePhones: updatedAltPhones,
           ...(matchedErrand.brief && {
@@ -7846,18 +8231,18 @@ export class OutboundErrandOrchestrator {
             },
           }),
           state: inboundStateNext,
-          outcomeClassification: extraction.classification,
+          outcomeClassification: inboundEffectiveClassification,
           acceptedTerms: mergedTerms,
           pendingQuestion: commitResolved
             ? null
             : (scrubbedOpenQuestion ?? matchedErrand.pendingQuestion),
           callbackExpectedUntil:
             extraction.classification === "pending_callback"
-              ? (reached.callbackExpectedUntil ?? matchedErrand.callbackExpectedUntil)
+              ? (inboundReached.callbackExpectedUntil ?? matchedErrand.callbackExpectedUntil)
               : null,
           callbackWindowText:
             extraction.classification === "pending_callback"
-              ? (reached.callbackWindowText ?? matchedErrand.callbackWindowText)
+              ? (inboundReached.callbackWindowText ?? matchedErrand.callbackWindowText)
               : null,
           commitmentLocked: inboundStatus
             ? (matchedErrand.commitmentLocked && !inboundStatus.unlockPossible) ||
@@ -7885,7 +8270,7 @@ export class OutboundErrandOrchestrator {
         : this.#applyObjective(updatedErrand, snapshot, review?.objectiveResolved);
       const outcome = await this.#withReport(
         // The report of a call back for a goal has nothing of its work.
-        isGoalCall(id) ? { ...reached, unsaid: null } : reached,
+        isGoalCall(id) ? { ...inboundReached, unsaid: null } : inboundReached,
         {
           phoneSessionId: input.phoneSessionId,
           originatingSessionId: updatedErrand.originatingSessionId,
@@ -8331,6 +8716,7 @@ export class OutboundErrandOrchestrator {
           (!errand.brief?.toPutRight &&
             errand.commitmentLocked &&
             (errand.brief?.earlierCommitment ?? "made") === "made"),
+        ownerStatusOnly: this.#store.isOwnerStatusOnly(errand.errandId),
         incrementRetryCount: !isNonRetryDial,
       });
       if (dialStatus === "dialed") {
@@ -8616,7 +9002,8 @@ export class OutboundErrandOrchestrator {
             source: "owner_chat",
             decision,
             sessionId: input.sessionId,
-            clientRequestId: `tool:${input.sessionId}:${toolCallId}`,
+            clientRequestId: `tool:${hashPayload([input.sessionId, toolCallId])}`,
+            isCurrent: () => current() && isOwnerAuthorized(),
           });
           if (!current()) return stale;
           if (!isOwnerAuthorized()) return ownerOnlyDenied;
@@ -8825,20 +9212,25 @@ export class OutboundErrandOrchestrator {
     cleanAnswer: string,
     options?: {
       checkStatusFirst: boolean;
-      earlierCommitment: PhoneErrandBriefSnapshot["earlierCommitment"];
+      earlierCommitment?: PhoneErrandBriefSnapshot["earlierCommitment"];
     },
   ): PhoneErrandRecord | undefined {
     const existing = this.#store.getErrand(errandId);
     if (!existing) return undefined;
     const prevInstructions = existing.brief?.ownerInstructions ?? [];
-    const nextInstructions = [...prevInstructions, truncateChars(cleanAnswer, 380)].slice(-16);
+    const nextInstructions = [
+      ...prevInstructions,
+      ...splitOwnerInstruction(cleanAnswer, 380),
+    ].slice(-16);
     const nextBrief = existing.brief
       ? {
           ...existing.brief,
           ownerInstructions: nextInstructions,
           ...(options && {
             checkStatusFirst: options.checkStatusFirst || undefined,
-            earlierCommitment: options.earlierCommitment,
+            ...(options.earlierCommitment !== undefined
+              ? { earlierCommitment: options.earlierCommitment }
+              : {}),
           }),
         }
       : existing.brief;
@@ -9205,6 +9597,7 @@ export class OutboundErrandOrchestrator {
       /** Kept with the errand when the call has to wait for opening time after all. */
       dialReason: NonNullable<PhoneErrandBriefSnapshot["pendingDialReason"]>;
       checkStatusFirst: boolean;
+      ownerStatusOnly?: boolean;
       incrementRetryCount: boolean;
       extraInstruction?: string;
     },
@@ -9501,6 +9894,7 @@ export class OutboundErrandOrchestrator {
         brief,
         ...(errand.policy ? { policy: errand.policy } : {}),
         checkStatusFirst: options.checkStatusFirst,
+        ...(options.ownerStatusOnly ? { ownerStatusOnly: true } : {}),
       });
 
       if (isGoalCall(errand.errandId) && !this.#options.goalCalls?.live(errand.errandId)) {
@@ -9961,6 +10355,15 @@ export class OutboundErrandOrchestrator {
 
   #isPendingDecision(cardId: string): boolean {
     return this.#store.getDecisionCard(cardId)?.state === "pending";
+  }
+
+  #hasDecisionWaiter(cardId: string): boolean {
+    for (const waiters of this.#replyWaitersBySessionId.values()) {
+      for (const waiter of waiters) {
+        if (waiter.decisionCardId === cardId) return true;
+      }
+    }
+    return false;
   }
 
   #wakeDecisionWaiter(cardId: string, answer: string): void {
