@@ -1283,6 +1283,8 @@ export type FactReach = {
 );
 /** The operator's own work for a call. */
 export type ActiveWork = {
+  /** When the operator took it on, if that is known. */
+  startedAt?: number | undefined;
   /** What it last said it was doing, and since when. */
   step?: { text: string; at: number };
   /** The owner has not answered its question yet, or has not decided what it asked approval for. */
@@ -1859,6 +1861,8 @@ type ActiveCall = {
       said?: Spoken;
     };
     startedAt: number;
+    /** The operator had not taken it on when that was last heard of. */
+    isQueued?: true;
     timer?: Timer;
     /** The words behind it, unless more was added. She may have told the answer to them already. */
     asked?: DialogueTurn;
@@ -11233,12 +11237,23 @@ export class OpenAiLiveGateway {
     const isEnding = call.pendingEnd?.waitingForResult === false;
     if (this.isLeaving(call) || isEnding || confirmedMuted || desiredMuted) return;
     const active = this.opts.activeWork?.(call.voiceSessionId, work.callId);
+    if (active && work.isQueued) {
+      delete work.isQueued;
+      work.startedAt = active.startedAt ?? Date.now();
+    }
+    const { isQueued } = work;
     const { waitsFor } = active ?? {};
     // A step and the name of a helper can say what is private, and are not worded for other people.
     const isWithOthers = this.isExternalPhone(call);
     const { step, helpers } = isWithOthers ? {} : (active ?? {});
     const { cued } = work;
-    const about = JSON.stringify([waitsFor, step?.at, helpers?.running, helpers?.unnamed]);
+    const about = JSON.stringify([
+      isQueued,
+      waitsFor,
+      step?.at,
+      helpers?.running,
+      helpers?.unnamed,
+    ]);
     const isSame = !!cued?.said && cued.about === about;
     const running = helpers?.running ?? [];
     /** Names the first `count` of what still runs. The others are counted. */
@@ -11249,6 +11264,7 @@ export class OpenAiLiveGateway {
         isUnanswered: call.dialogue.at(-1)?.role === "user",
         isWithOthers,
         isSame,
+        isQueued,
         ...(waitsFor && { waitsFor }),
         ...(step ? { step: { text, seconds: secondsSince(step.at) } } : text && { asked: text }),
         ...(helpers && {
@@ -14029,9 +14045,10 @@ export class OpenAiLiveGateway {
         // By their next words the offer to hold it can be over, or taken.
         this.followNews(call, named(prompts.notStartedYet));
       }
-    } else if (output.status === "queued" && this.isExternalPhone(call))
+    } else if (output.status === "queued" && this.isExternalPhone(call)) {
+      if (work) work.isQueued = true;
       deliver("commentary", prompts.callWorkWaits);
-    else if (
+    } else if (
       output.status === "queued" ||
       output.status === "queued_behind_card" ||
       output.status === "queued_behind_card_elsewhere"

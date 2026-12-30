@@ -7,10 +7,12 @@ import {
   openAiPrompts,
   OpenAiLiveGateway,
   phoneHandoffDialogue,
+  type ActiveWork,
   type CallWorkFailure,
   type FunctionCall,
   type LiveDiagnostic,
 } from "./index.ts";
+import type { WorkState } from "./prompts/index.ts";
 
 ownClock();
 
@@ -55,6 +57,8 @@ type TestCallOptions = {
   isPhoneAuthLockedOut?: GatewayOptions["isPhoneAuthLockedOut"];
   isExternalPhoneSession?: GatewayOptions["isExternalPhoneSession"];
   activeTask?: GatewayOptions["activeTask"];
+  activeWork?: GatewayOptions["activeWork"];
+  locale?: "en" | "es-ES";
   classify?: GatewayOptions["classify"];
   judgeRegister?: GatewayOptions["judgeRegister"];
   judgeBackground?: GatewayOptions["judgeBackground"];
@@ -92,6 +96,7 @@ async function setupCall(options: TestCallOptions = {}) {
       ? { isExternalPhoneSession: options.isExternalPhoneSession }
       : {}),
     ...(options.activeTask ? { activeTask: options.activeTask } : {}),
+    ...(options.activeWork ? { activeWork: options.activeWork } : {}),
     ...(options.classify ? { classify: options.classify } : {}),
     ...(options.judgeRegister ? { judgeRegister: options.judgeRegister } : {}),
     ...(options.judgeBackground ? { judgeBackground: options.judgeBackground } : {}),
@@ -156,6 +161,7 @@ async function setupCall(options: TestCallOptions = {}) {
       effectiveLiveInstructions: "Be concise.",
       voice: "marin",
       assistantName: "Kate",
+      ...(options.locale ? { language: options.locale } : {}),
     },
   });
   await Bun.sleep(5);
@@ -1070,6 +1076,47 @@ describe("direct phone-call function events", () => {
       gateway.closeAll();
     }
   });
+
+  test.each(["en", "es-ES"] as const)(
+    "says that it has started only once it has, and since when (%s)",
+    async (locale) => {
+      let active: ActiveWork | undefined;
+      const { gateway, socket } = await handOver({
+        locale,
+        timing: { workingNudgeMs: Array.from({ length: 50 }, () => 20) },
+        activeWork: () => active,
+      });
+      const cues = () =>
+        socket.sent
+          .filter(({ type }) => type === "session.commentary.append")
+          .map(({ content }) => String(content))
+          .slice(1);
+      const { stillWorking } = openAiPrompts(locale);
+      const opening = (state: Partial<WorkState>) =>
+        stillWorking({ seconds: 0, quietFor: 0, isWithOthers: true, ...state }).split(". ")[0]!;
+      try {
+        await gateway.sendFunctionOutput({
+          voiceSessionId: "sess-phone",
+          providerSessionId: "live_phone_1",
+          providerCallId: "del-failed",
+          output: { status: "queued" },
+        });
+        await until(() => cues().length > 1);
+        const waits = cues();
+        expect(waits.length).toBeGreaterThan(1);
+        for (const cue of waits) {
+          expect(cue).toStartWith(opening({ isQueued: true }));
+          expect(cue).not.toMatch(/was started|empezó/u);
+        }
+        active = { startedAt: Date.now() - 40_000, sources: [] };
+        const before = cues().length;
+        await until(() => cues().length > before + 1);
+        expect(cues().at(-1)).toStartWith(opening({ seconds: 40 }));
+      } finally {
+        gateway.closeAll();
+      }
+    },
+  );
 
   test("restates it as private once the call was compacted, also with what had come in", async () => {
     const { gateway, socket, told } = await handOver({ activeTask: () => task });
