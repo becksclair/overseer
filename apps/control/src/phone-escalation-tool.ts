@@ -114,7 +114,7 @@ export const escalateToOwnerArgsSchema = z.strictObject({
     .max(40)
     .optional()
     .describe(
-      "Bex may answer days later. When a yes would come too late, as local time of the venue (YYYY-MM-DDTHH:mm): the start of the table or appointment, or the end of the day if there is no hour. Omit if the question is not about a date.",
+      "Bex may answer days later. The last moment a yes could still be used, as local time of the venue (YYYY-MM-DDTHH:mm): the start of the table or appointment, of the latest one if several are offered, or the end of the day if there is no hour. Omit if the question is not about a date.",
     ),
 });
 
