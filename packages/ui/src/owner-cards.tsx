@@ -47,11 +47,16 @@ const REPLY_MS = 10_000;
 /** As long as an approval waits for its answer. */
 const APPROVAL_MS = 60 * 60_000;
 
+/** Overseer keeps the card, however long it takes, so a restart of the app does not lose it. */
+const staysOpen = ({ kind, card }: ConversationCard) =>
+  kind === "action" && card.state === "pending" && card.expiresAt - Date.now() > 24 * APPROVAL_MS;
+
 /** A draft that was changed back has the text and the hash from before, but not the number. */
 const revisionOf = (card: ConversationCard) => (card.kind === "draft" ? card.card.revision : 0);
 
 /** What the owner decided and, if it was not here, where. */
-function decisionText({ outcome, device }: CardDecision, isHere: boolean): string {
+function decisionText({ outcome, device, reason }: CardDecision, isHere: boolean): string {
+  if (reason) return reason;
   const at = isHere ? "" : ` ${placeOf(device)}`;
   switch (outcome) {
     case "approved":
@@ -385,7 +390,7 @@ export function mountOwnerCards(
     if (card) return void closed.set(cardId, { card, decision });
     const mine = ownCards.get(cardId);
     // The app says itself what became of its own cards that were answered here or ran out.
-    if (!mine || !decision.device || isHere(decision)) return;
+    if (!mine || (!decision.reason && (!decision.device || isHere(decision)))) return;
     ownCards.delete(cardId);
     closed.set(cardId, {
       card: { ...mine, sessionId, taskId: "own", connectionEpoch: 1 } as ConversationCard,
@@ -524,7 +529,7 @@ export function mountOwnerCards(
     holdsApp: () =>
       unsaved.size > 0 ||
       (!isAway &&
-        (open.length > 0 ||
+        (!open.every(staysOpen) ||
           [...withheldSince.values()].some((since) => Date.now() - since < APPROVAL_MS))),
     /** This app belongs to nobody or to another Overseer now. */
     reset() {

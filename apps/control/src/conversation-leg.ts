@@ -134,7 +134,7 @@ export function chooseLeg(
   const resume = ({ sessionId }: Candidate) => ({ sessionId, provider, mode: "resume" as const });
 
   // One that only waits for the owner's answer gets it from any leg.
-  const waiting = new Set(ledger.waitingForAnswer().map(({ taskId }) => taskId));
+  const waiting = new Set(ledger.tasksWithOwner());
   const hasTurn = ({ sessionId, work }: Candidate) =>
     work === 1 &&
     ledger

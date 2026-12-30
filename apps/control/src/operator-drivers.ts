@@ -63,7 +63,7 @@ import {
 import { parseThreadId } from "./brain-transcript-store.ts";
 import type { OwnerClock } from "./owner-clock.ts";
 import { PROCEDURE_DISCOVERY_PROMPT } from "./learning/discovery.ts";
-import { loadNodeReplSkillGuidance, NODE_REPL_GUIDANCE } from "./node-repl-worker.ts";
+import { loadNodeReplSkillGuidance, OWN_NODE_REPL_GUIDANCE } from "./node-repl-worker.ts";
 
 /** The driver a generation was created on, recorded as its binding's `agent`. */
 export type OperatorDriver = "t3" | "brain";
@@ -133,7 +133,7 @@ export const pluginDiscoveryPrompt = (hasMemory: boolean) =>
 
 let cachedNodeReplGuidance: string | undefined;
 function nodeReplPromptBlock(): string {
-  cachedNodeReplGuidance ??= `${NODE_REPL_GUIDANCE}\n\n${loadNodeReplSkillGuidance()}`;
+  cachedNodeReplGuidance ??= `${OWN_NODE_REPL_GUIDANCE}\n\n${loadNodeReplSkillGuidance()}`;
   return cachedNodeReplGuidance;
 }
 

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, jest, spyOn, test } from "bun:test";
 import {
   alertedCard,
   type ConversationCard,
@@ -104,6 +104,7 @@ function setup(given: { phones?: readonly string[]; ledger?: Ledger } = {}) {
       open.set(card.cardId, card);
       alerts.changed(sessionId);
     },
+    isOpen: () => open.size > 0,
     settle(sessionId = "mac") {
       open.clear();
       alerts.changed(sessionId);
@@ -726,6 +727,74 @@ test("a question that was only read on the Mac alerts the phone after a restart"
   after.raise("mac", question);
   await Bun.sleep(SEEN);
   expect(after.on()).toEqual(["phone"]);
+});
+
+describe("a card that stays open", () => {
+  const DAY = 24 * 60 * 60 * SECOND;
+  /** Its date lies 14 days ahead and moves on, as `PluginApprovals` gives it. */
+  const putUp = (c: ReturnType<typeof setup>) =>
+    c.raise("mac", {
+      card: {
+        state: "pending",
+        tool: "plugin_mcp_call",
+        args: { plugin: "messenger", server: "messenger", mcpTool: "send_message" },
+        reason: "Write to Nora.",
+        expiresAt: Date.now() + 14 * DAY,
+      },
+    } as Partial<ConversationCard>);
+  /** Days go by, with the daily tidying of the inbox. */
+  const pass = (c: ReturnType<typeof setup>, days: number) => {
+    for (let day = 0; day < days; day++) {
+      for (let hour = 0; hour < 24; hour++) {
+        jest.advanceTimersByTime(DAY / 24);
+        if (c.isOpen()) putUp(c);
+      }
+      c.ledger.phoneErrands.purgeExpiredInboxItems();
+    }
+  };
+
+  test("keeps its note for as long, also once that was read, and alerts them once", async () => {
+    const c = setup();
+    putUp(c);
+    await Bun.sleep(SEEN);
+    const [note] = c.items();
+    expect(c.on()).toEqual(["phone"]);
+    pass(c, 20);
+    expect(c.items()).toMatchObject([{ itemId: note!.itemId, state: "unread" }]);
+    // A phone forgets a note at the date that it was first given.
+    expect(Date.parse(note!.expiresAt)).toBeGreaterThan(Date.parse(note!.createdAt) + 13 * DAY);
+    c.read();
+    pass(c, 20);
+    expect(c.items()).toMatchObject([{ itemId: note!.itemId, state: "read" }]);
+    expect(c.on()).toEqual([]);
+  });
+
+  test("has a note like any other after its answer, also if that comes after a restart", async () => {
+    const first = setup();
+    putUp(first);
+    await Bun.sleep(SEEN);
+    first.read();
+    pass(first, 5);
+    first.alerts.close();
+    const c = setup({ ledger: first.ledger });
+    putUp(c);
+    c.alerts.start();
+    expect(c.items()).toMatchObject([{ state: "read" }]);
+    c.settle();
+    expect(c.items()).toMatchObject([{ state: "acted" }]);
+    pass(c, 2);
+    expect(c.items()).toEqual([]);
+  });
+
+  test("differs from one with an end of its own, whose note goes after 72 hours", async () => {
+    const c = setup();
+    c.raise();
+    await Bun.sleep(SEEN);
+    jest.advanceTimersByTime(2 * DAY);
+    expect(c.items()).toHaveLength(1);
+    jest.advanceTimersByTime(DAY);
+    expect(c.items()).toEqual([]);
+  });
 });
 
 describe("the result of a job alerts", () => {
