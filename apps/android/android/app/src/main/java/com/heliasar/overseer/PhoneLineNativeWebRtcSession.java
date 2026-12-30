@@ -606,6 +606,8 @@ final class PhoneLineNativeWebRtcSession {
     private volatile OutputStream txOutputStream;
     private volatile Thread txWriterThread;
     private volatile NativePhoneRtcPeer rtcPeer;
+    /** Only the capture thread uses it. Null unless its log is on. */
+    private PhoneLineHeardKeys heardKeys;
 
     PhoneLineNativeWebRtcSession(
         Context appContext,
@@ -1559,6 +1561,12 @@ final class PhoneLineNativeWebRtcSession {
 
         if (drainedInitialRxBacklog.compareAndSet(false, true)) {
             drainStalePipeBytes(in, MAX_INITIAL_RX_BACKLOG_BYTES);
+            if (Log.isLoggable(PhoneLineHeardKeys.LOG_TAG, Log.DEBUG)) {
+                Log.d(PhoneLineHeardKeys.LOG_TAG, "Listening for keys");
+                heardKeys = new PhoneLineHeardKeys(
+                    SAMPLE_RATE, key -> Log.d(PhoneLineHeardKeys.LOG_TAG, key.toString())
+                );
+            }
         }
 
         byte[] chunk = new byte[capacity];
@@ -1580,6 +1588,7 @@ final class PhoneLineNativeWebRtcSession {
             }
         }
         if (offset > 0) {
+            if (heardKeys != null) heardKeys.accept(chunk, offset);
             double rms = PhoneLineDuplexMonitor.computePcm16Rms(chunk, 0, offset);
             OwnerSpeech event = duplexMonitor.onRxFrame(offset, rms, System.currentTimeMillis());
             if (ownerSpeech && event != null) mainHandler.post(() -> {
