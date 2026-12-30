@@ -1,0 +1,314 @@
+import { expect, test } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
+import { until } from "@overseer/test-support";
+import { FakeSocket } from "./gateway-fixture.ts";
+import {
+  type FunctionCall,
+  type LiveDiagnostic,
+  OpenAiLiveGateway,
+  type PhoneMenuJudge,
+  phoneHandoffDialogue,
+} from "./index.ts";
+
+ownClock();
+
+type Heard = Parameters<PhoneMenuJudge>[0];
+type Verdict = NonNullable<Awaited<ReturnType<PhoneMenuJudge>>>;
+
+const verdict = (press?: Verdict["press"], line: Verdict["line"] = "machine"): Verdict => ({
+  press,
+  key: press ?? "none",
+  confidence: 0.9,
+  line,
+  lineConfidence: 0.9,
+});
+
+/** A call to a menu. `judge` reads it, and the phone takes keys as the runtime does. */
+async function ring(
+  judge: PhoneMenuJudge,
+  {
+    errand = "Ask for the opening hours.",
+    isExternal = true,
+    failsToPress = false,
+    /** Until the phone has said that it pressed a key. */
+    taken = Promise.resolve(),
+  } = {},
+) {
+  const line = { voiceSessionId: "line", providerSessionId: "leg" };
+  const sent: string[] = [];
+  const handedOver: string[] = [];
+  const asked: Heard[] = [];
+  const errors: unknown[] = [];
+  const log: LiveDiagnostic[] = [];
+  const socket = new FakeSocket();
+
+  /** Returns what whoever asked is told if the keys did not go out. */
+  const press = (keys: string, toolCallId = "work", isNumber = false) => {
+    const wants = { toolCallId, isNumber, ...(!isNumber && { menuKeys: keys }) };
+    const pressed = gateway.pressingKeys(line, wants);
+    if (pressed) return pressed;
+    if (failsToPress) {
+      gateway.keysFailed(line, wants);
+      throw new Error("The phone did not answer.");
+    }
+    sent.push(keys);
+  };
+
+  const gateway: OpenAiLiveGateway = new OpenAiLiveGateway({
+    apiKey: "test-key",
+    isExternalPhoneSession: () => isExternal,
+    classify: async () => "none",
+    judgePhoneMenu: (heard) => {
+      asked.push(heard);
+      return judge(heard);
+    },
+    onFunctionCall: async (call: FunctionCall) => {
+      if (call.name === "send_dtmf") {
+        press(call.digits!, call.providerCallId);
+        await taken;
+      } else handedOver.push(phoneHandoffDialogue(call.instruction!)!);
+    },
+    onDiagnostic: (event) => log.push(event),
+    onError: (error) => errors.push(error),
+    fetch: async () =>
+      Response.json({ session: { id: "leg" }, transport: { sdp: "v=0\r\nanswer" } }),
+    socketFactory: async () => {
+      setTimeout(() => socket.onopen?.(), 0);
+      return socket;
+    },
+  });
+  await gateway.createCall({
+    voiceSessionId: "line",
+    sdp: "v=0\r\n",
+    sessionChannel: "phone_call",
+    callDirection: "outbound",
+    ...(errand && { errand: () => errand }),
+    persona: { effectiveLiveInstructions: "Be concise.", voice: "marin", language: "it-IT" },
+  });
+  await gateway.waitUntilConnected(line);
+
+  let events = 0;
+  const say = (delta: string, who: "input" | "output" = "input") =>
+    socket.emit({
+      type: `session.${who}_transcript.delta`,
+      event_id: `event-${++events}`,
+      start_ms: Date.now(),
+      end_ms: Date.now() + 200,
+      delta,
+    });
+  return {
+    gateway,
+    sent,
+    handedOver,
+    asked,
+    errors,
+    log,
+    press,
+    say,
+    handOver: () =>
+      socket.emit({
+        type: "session.delegation.created",
+        event_id: `event-${++events}`,
+        delegation: { id: `handover-${events}` },
+      }),
+    told: () => JSON.stringify(socket.sent),
+    [Symbol.dispose]: () => gateway.closeAll(),
+  };
+}
+
+const callOf = ({ before, now }: Heard) => [...before, ...now];
+/** Presses 2 once a line that came since the last key ends with these words. */
+const heardAll =
+  (words: string): PhoneMenuJudge =>
+  async ({ now }) =>
+    verdict(now.some((line) => line.endsWith(words)) ? "2" : undefined);
+
+test("the key goes out while the menu still talks", async () => {
+  using call = await ring(heardAll("Per gli orari, due."));
+  call.say("Per i biglietti, uno.");
+  await until(() => call.asked.length === 1);
+  expect(call.sent).toEqual([]);
+
+  call.say(" Per gli orari, due.");
+  await until(() => call.sent.length > 0);
+  expect(call.sent).toEqual(["2"]);
+  expect(call.asked.at(-1)).toMatchObject({
+    errand: "Ask for the opening hours.",
+    language: "it-IT",
+    before: [],
+    now: ["other end: Per i biglietti, uno. Per gli orari, due."],
+  });
+
+  // She learns it without having to say anything, and the log can be checked.
+  await until(() => call.told().includes("Key 2 was just pressed"));
+  expect(call.log).toContainEqual(
+    expect.objectContaining({ type: "phone_menu", press: "2", line: "machine" }),
+  );
+  call.say(" Per il gruppo, tre.");
+  await until(() => call.asked.length > 2);
+  expect(call.asked.at(-1)).toMatchObject({
+    before: [
+      "other end: Per i biglietti, uno. Per gli orari, due.",
+      "note: The assistant pressed 2.",
+    ],
+    now: ["other end: Per il gruppo, tre."],
+  });
+  expect(call.sent).toEqual(["2"]);
+});
+
+test("a menu that she talks over is still read as one", async () => {
+  using call = await ring(heardAll("Per gli orari, due."));
+  for (const [menu, hers] of [
+    ["Per i ", "Buon"],
+    ["biglietti, uno. ", "giorno!"],
+    ["Per gli orari, due.", " Chiamo"],
+  ] as const) {
+    call.say(menu);
+    call.say(hers, "output");
+  }
+  await until(() => call.sent.length > 0);
+  expect(callOf(call.asked.at(-1)!)).toEqual([
+    "other end: Per i biglietti, uno. Per gli orari, due.",
+    "assistant: Buongiorno! Chiamo",
+  ]);
+});
+
+test("a handover after that says which key went out, and what the work presses then goes out", async () => {
+  using call = await ring(heardAll("Per gli orari, due."));
+  call.say("Per gli orari, due.");
+  await until(() => call.sent.length > 0);
+  call.handOver();
+  await until(() => call.handedOver.length > 0);
+  expect(call.handedOver[0]!.split("\n")).toEqual([
+    "Caller: Per gli orari, due.",
+    'Keypad: The assistant pressed 2. It was right after: "Per gli orari, due."',
+  ]);
+  expect(call.press("3")).toBeUndefined();
+  expect(call.sent).toEqual(["2", "3"]);
+});
+
+test("work that has the menu already does not press for it a second time", async () => {
+  const answer = Promise.withResolvers<Verdict>();
+  using call = await ring(() => answer.promise);
+  call.say("Per gli orari, due.");
+  call.handOver();
+  await until(() => call.handedOver.length > 0);
+  expect(call.handedOver[0]).toBe("Caller: Per gli orari, due.");
+
+  answer.resolve(verdict("2"));
+  await until(() => call.sent.length > 0);
+  expect(call.press("2")).toEqual([
+    'The assistant pressed 2. It was right after: "Per gli orari, due."',
+  ]);
+  expect(call.sent).toEqual(["2"]);
+
+  // It knows by now, and may still want it.
+  expect(call.press("2")).toBeUndefined();
+  expect(call.sent).toEqual(["2", "2"]);
+});
+
+test("a number that was asked for goes out at once", async () => {
+  using call = await ring(heardAll("Per una prenotazione, due."));
+  call.say("Per una prenotazione, due.");
+  await until(() => call.sent.length > 0);
+  call.say(" Digiti il codice.");
+  expect(call.press("4711", "work", true)).toBeUndefined();
+  call.say(" Un momento.");
+  await until(() => call.asked.at(-1)!.now.at(-1) === "other end: Un momento.");
+  expect(callOf(call.asked.at(-1)!)).toContain(
+    "note: The assistant entered something on the keypad.",
+  );
+  expect(JSON.stringify(call.asked)).not.toContain("4711");
+  call.handOver();
+  await until(() => call.handedOver.length > 0);
+  expect(call.handedOver[0]).not.toContain("4711");
+});
+
+test("an answer about a menu that has had its key meanwhile presses nothing", async () => {
+  const answer = Promise.withResolvers<Verdict>();
+  using call = await ring(() => answer.promise);
+  call.say("Per gli orari, due.");
+  expect(call.press("2")).toBeUndefined();
+  answer.resolve(verdict("2"));
+  await Bun.sleep(50);
+  expect(call.sent).toEqual(["2"]);
+});
+
+test("a menu that did not take the key is read again, with what it said about it", async () => {
+  using call = await ring(heardAll("Per gli orari, due."));
+  call.say("Per gli orari, due.");
+  await until(() => call.sent.length === 1);
+  call.say(" Scelta non corretta.");
+  await until(() => call.asked.length > 1);
+  expect(call.sent).toEqual(["2"]);
+
+  call.say(" Per gli orari, due.");
+  await until(() => call.sent.length === 2);
+  expect(callOf(call.asked.at(-1)!)).toEqual([
+    "other end: Per gli orari, due.",
+    "note: The assistant pressed 2.",
+    "other end: Scelta non corretta. Per gli orari, due.",
+  ]);
+});
+
+test("it goes on listening while the phone presses a key, and presses the next one after that", async () => {
+  const taken = Promise.withResolvers<void>();
+  using call = await ring(heardAll("Per gli orari, due."), { taken: taken.promise });
+  call.say("Per gli orari, due.");
+  await until(() => call.sent.length === 1);
+  call.say(" Per gli orari, due.");
+  await until(() => call.asked.length === 2);
+  await Bun.sleep(100);
+  expect(call.sent).toEqual(["2"]);
+
+  taken.resolve();
+  await until(() => call.sent.length === 2);
+});
+
+test("a key that the phone could not press is told as such", async () => {
+  using call = await ring(heardAll("Per gli orari, due."), { failsToPress: true });
+  call.say("Per gli orari, due.");
+  await until(() => call.errors.length > 0);
+  expect(call.told()).not.toContain("Key 2 was just pressed");
+  call.handOver();
+  await until(() => call.handedOver.length > 0);
+  expect(call.handedOver[0]).toContain("Keypad: The phone could not press 2.");
+});
+
+test("without an answer of the judge the call goes on as it does without one", async () => {
+  for (const judge of [
+    () => Promise.reject(new Error("The judge is down.")),
+    () => new Promise<undefined>(() => {}),
+    async () => undefined,
+  ]) {
+    using call = await ring(judge);
+    call.say("Per gli orari, due.");
+    call.handOver();
+    await until(() => call.handedOver.length > 0);
+    expect(call.handedOver).toEqual(["Caller: Per gli orari, due."]);
+    expect(call.press("2")).toBeUndefined();
+    expect(call.sent).toEqual(["2"]);
+  }
+});
+
+test("a person is read only once they have finished, in case a menu comes back", async () => {
+  using call = await ring(async () => verdict(undefined, "person"));
+  call.say("Buongiorno,");
+  await until(() => call.log.some(({ type }) => type === "phone_menu"));
+  call.say(" sono Tullio.");
+  call.say(" Mi dica.");
+  await Bun.sleep(200);
+  expect(call.asked).toHaveLength(1);
+  await until(() => call.asked.length === 2);
+  expect(callOf(call.asked[1]!)).toEqual(["other end: Buongiorno, sono Tullio. Mi dica."]);
+});
+
+test("only a call to somebody else that has an errand is read", async () => {
+  for (const options of [{ errand: "" }, { isExternal: false }]) {
+    using call = await ring(async () => verdict("2"), options);
+    call.say("Per gli orari, due.");
+    await Bun.sleep(3_000);
+    expect(call.asked).toEqual([]);
+    expect(call.sent).toEqual([]);
+  }
+});

@@ -1,4 +1,5 @@
 import type { OperatorToolBinding } from "@overseer/operator-contract";
+import type { KeyPress } from "@overseer/provider-openai";
 import { z } from "zod";
 
 /**
@@ -26,6 +27,12 @@ export const endPhoneCallArgsSchema = z.strictObject({
 export const sendDtmfArgsSchema = z.strictObject({
   digits: z.string().regex(/^[0-9*#,wW]{1,32}$/),
   pauseMs: z.number().int().min(50).max(2000).optional(),
+  purpose: z
+    .enum(["menu", "number"])
+    .optional()
+    .describe(
+      "What the digits are: `menu` for an option that a phone menu offers, `number` for anything that was asked for, such as a code, a PIN or a customer, booking or phone number. Only the choice from a menu can be read in the log of the call. All else stays hidden there, and so it does if you leave this out.",
+    ),
 });
 
 export const DEFAULT_DTMF_PAUSE_MS = 250;
@@ -78,6 +85,8 @@ export type PhoneCallToolEvent = {
   reason?: string;
   /** Present for a valid `send_dtmf` call. */
   digits?: string;
+  /** The digits again, readable in the log. Only if they were stated to be the choice from a menu. */
+  menuKeys?: string;
   pauseMs?: number;
   /** Human-readable denial detail when `outcome === "denied"`. */
   detail?: string;
@@ -98,6 +107,12 @@ export type BindPhoneCallToolsOptions = {
   onEvent?: (event: PhoneCallToolEvent) => void;
   /** What an answer that is written once the line is closed is for. Read before that. */
   afterCall?: () => string | undefined;
+  /** Whoever else presses the keys of a phone menu on this call. */
+  keypad?: {
+    /** Asked right before keys go out. They do not if this returns what was pressed meanwhile. */
+    pressing(press: KeyPress): readonly string[] | undefined;
+    failed(press: KeyPress): void;
+  };
   /** Only after an attempted bridge operation, never on invalid arguments or denied access. */
   onKeypadFailure?: () => string | undefined;
   now?: () => Date;
@@ -264,7 +279,8 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
         emit({ name: sendDtmfToolName, outcome: "denied", detail: "Invalid send_dtmf arguments." });
         return denied("Invalid send_dtmf arguments.");
       }
-      const { digits } = parsed.data;
+      const { digits, purpose } = parsed.data;
+      const menuKeys = purpose === "menu" ? digits : undefined;
       const pauseMs = parsed.data.pauseMs ?? DEFAULT_DTMF_PAUSE_MS;
       if (ended) {
         emit({
@@ -306,13 +322,39 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
         });
         return denied("There is no active phone call for DTMF.");
       }
+      const press = {
+        toolCallId: call.toolCallId,
+        isNumber: purpose === "number",
+        ...(menuKeys && { menuKeys }),
+      };
+      const pressed = options.keypad?.pressing(press);
+      if (pressed) {
+        emit({
+          name: sendDtmfToolName,
+          outcome: "held",
+          digits,
+          ...(menuKeys && { menuKeys }),
+          pauseMs,
+        });
+        return {
+          kind: "untrusted" as const,
+          source: "phone_call" as const,
+          data: {
+            sent: false,
+            pressed,
+            note: "Phone menus are also read while they talk, and what stands here was pressed after this call was handed to you, so your digits were not sent. If they are still needed after that, ask again and they are.",
+          },
+        };
+      }
       try {
         await adapter.sendDtmf({ sessionId, digits, pauseMs });
       } catch {
+        options.keypad?.failed(press);
         emit({
           name: sendDtmfToolName,
           outcome: "denied",
           digits,
+          ...(menuKeys && { menuKeys }),
           pauseMs,
           detail: "Could not send DTMF digits.",
         });
@@ -322,7 +364,13 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
           ...(recoveryProcedure ? { recoveryProcedure } : {}),
         };
       }
-      emit({ name: sendDtmfToolName, outcome: "completed", digits, pauseMs });
+      emit({
+        name: sendDtmfToolName,
+        outcome: "completed",
+        digits,
+        ...(menuKeys && { menuKeys }),
+        pauseMs,
+      });
       return { ok: true as const, sent: true as const, digits, pauseMs };
     }
 

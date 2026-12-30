@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
+import { sanitize } from "./diagnostic-sanitize.ts";
 import {
   bindPhoneCallTools,
+  type BindPhoneCallToolsOptions,
   endPhoneCallToolName,
   sendDtmfToolName,
   type PhoneCallControlAdapter,
@@ -14,6 +16,7 @@ function fixture(
     fail?: "endCall" | "sendDtmf";
     finishSpeech?: () => Promise<readonly string[] | undefined>;
     afterCall?: string;
+    keypad?: BindPhoneCallToolsOptions["keypad"];
   } = {},
 ) {
   const calls: Array<
@@ -40,6 +43,7 @@ function fixture(
     isCallActive: () => active,
     adapter,
     finishSpeech: options.finishSpeech,
+    keypad: options.keypad,
     // Only an open line can tell it.
     afterCall: () => (active ? options.afterCall : undefined),
     onEvent: (event) => events.push(event),
@@ -349,4 +353,46 @@ test("a line that drops while the last words are read is not reported as still o
     await binding.invoke(endPhoneCallToolName, { reason: "done" }, { toolCallId: "end" }),
   ).toMatchObject({ kind: "denied" });
   expect(events.map(({ outcome }) => outcome)).toEqual(["denied"]);
+});
+
+test("the log shows a key only where it was stated to be the choice from a menu", async () => {
+  const { binding, events } = fixture();
+  const press = (args: object) => binding.invoke(sendDtmfToolName, args, { toolCallId: "key" });
+  await press({ digits: "2", purpose: "menu" });
+  await press({ digits: "4711", purpose: "number" });
+  await press({ digits: "0815" });
+
+  const logged = events.map((event) => JSON.stringify(sanitize(event)));
+  expect(logged[0]).toContain('"menuKeys":"2"');
+  expect(logged[1]).not.toContain("4711");
+  expect(logged[2]).not.toContain("0815");
+});
+
+test("keys do not go out where the menu had its key meanwhile, and the asker learns which", async () => {
+  const asked: unknown[] = [];
+  const failed: unknown[] = [];
+  let pressed: string[] | undefined = ["The assistant pressed 2."];
+  const keypad = {
+    pressing: (press: unknown) => (asked.push(press), pressed),
+    failed: (press: unknown) => void failed.push(press),
+  };
+  const { binding, calls, events } = fixture({ keypad });
+  const press = () =>
+    binding.invoke(sendDtmfToolName, { digits: "2", purpose: "menu" }, { toolCallId: "key" });
+  expect(await press()).toMatchObject({
+    kind: "untrusted",
+    data: { sent: false, pressed: ["The assistant pressed 2."] },
+  });
+  expect(calls).toEqual([]);
+  expect(events.at(-1)).toMatchObject({ outcome: "held", menuKeys: "2" });
+
+  pressed = undefined;
+  expect(await press()).toMatchObject({ ok: true, sent: true });
+  expect(calls).toHaveLength(1);
+  expect(asked.at(-1)).toEqual({ toolCallId: "key", menuKeys: "2", isNumber: false });
+  expect(failed).toEqual([]);
+
+  const broken = fixture({ keypad, fail: "sendDtmf" });
+  await broken.binding.invoke(sendDtmfToolName, { digits: "3" }, { toolCallId: "other" });
+  expect(failed).toEqual([{ toolCallId: "other", isNumber: false }]);
 });

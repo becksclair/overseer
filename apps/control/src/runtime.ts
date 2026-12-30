@@ -247,6 +247,7 @@ import {
   HeldByWork,
   HIDDEN_QUESTION,
   isUnconfirmedJob,
+  type KeyPress,
   OPENAI_LIVE_MODEL,
   type LiveGatewayOptions,
   phoneHandoffDialogue,
@@ -1301,6 +1302,8 @@ export type OperatorRuntimeOptions = Omit<
       /** Present for SkyPhone sessions; ordinary desktop/Android calls omit it. */
       sessionChannel?: SessionChannel;
       callDirection?: PhoneCallDirection;
+      /** What she rings somebody else for, so that the keys of a phone menu are pressed in time. */
+      errand?: () => string | undefined;
       /** Startup-only GPT-Live reply pacing from the session's realtime settings. */
       speechEagerness?: OpenAiSpeechEagerness;
       /** Per-call recording opt-out; always `false` for SkyPhone sessions. */
@@ -1332,6 +1335,12 @@ export type OperatorRuntimeOptions = Omit<
       input: { voiceSessionId: string; providerSessionId: string },
       timeoutMs?: number,
     ): Promise<void>;
+    /** Asked right before keys go to the phone. They do not if this returns what was pressed meanwhile. */
+    pressingKeys?(
+      of: { voiceSessionId: string; providerSessionId: string },
+      press: KeyPress,
+    ): readonly string[] | undefined;
+    keysFailed?(of: { voiceSessionId: string; providerSessionId: string }, press: KeyPress): void;
     finishPhoneSpeech?(input: {
       voiceSessionId: string;
       providerSessionId: string;
@@ -4450,6 +4459,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           if (connection.afterCall) return connection.afterCall.note;
           // A call that lost its line and may get it back is not over yet.
           return connection.state === "ready" ? afterCallNote(sessionId) : undefined;
+        },
+        keypad: {
+          pressing: (press) =>
+            options.openAiRealtime?.pressingKeys?.(
+              { voiceSessionId: sessionId, providerSessionId: connection.providerSessionId },
+              press,
+            ),
+          failed: (press) =>
+            options.openAiRealtime?.keysFailed?.(
+              { voiceSessionId: sessionId, providerSessionId: connection.providerSessionId },
+              press,
+            ),
         },
         onKeypadFailure() {
           const observation = connection.phoneObservation;
@@ -13133,6 +13154,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 ...(resolvedSessionChannel === "phone_call"
                   ? { callDirection: effectiveCallDirection }
                   : {}),
+                ...(!isOwnerSession &&
+                  effectiveCallDirection === "outbound" &&
+                  currentAuthState === "external_public" &&
+                  currentPhoneMeta?.rehearsal !== "venue" && {
+                    // The owner can change it while she is on the line.
+                    errand: () => currentPhoneBrief(phoneCallMeta.get(sessionId), outboundBrief),
+                  }),
                 recordCalls:
                   resolvedSessionChannel === "phone_call"
                     ? process.env.OVERSEER_VOICE_SELFTEST_ALLOW_PHONE_RECORDING === "1"
@@ -19584,6 +19612,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           : {
               digits: call.digits,
               ...(call.pauseMs !== undefined && { pauseMs: call.pauseMs }),
+              ...(call.purpose !== undefined && { purpose: call.purpose }),
             };
       const result = await invokePhoneCallToolFor(
         call.voiceSessionId,

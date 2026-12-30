@@ -1578,6 +1578,7 @@ describe("external phone runtime integration", () => {
         const providerSessionId = `rtc_${sessionId}`;
         expect(fixture.ledger.conversation.has(sessionId)).toBe(false);
         expect(fixture.realtime.created[0]?.callDevice).toBeUndefined();
+        expect(fixture.realtime.created[0]?.errand).toBeUndefined();
 
         // Owner-only paths are all blocked automatically.
         const analysisRes = await fetch(
@@ -1966,6 +1967,8 @@ describe("external phone runtime integration", () => {
         expect(realtime.created.at(-1)?.persona.effectiveLiveInstructions).toContain(
           "paella de marisco",
         );
+        // The keys of a phone menu go by it.
+        expect(realtime.created.at(-1)?.errand?.()).toContain("paella de marisco");
         expect(realtime.created.at(-1)?.recordCalls).toBe(false);
         device = "full-line";
         async function incoming(sessionId: string, nativePhoneCallId: string) {
@@ -1990,6 +1993,7 @@ describe("external phone runtime integration", () => {
         expect(await incoming("venue", "in-1")).toBe("external_public");
         expect(runtime.sessionTrustTier("venue")).toBe("external_phone");
         expect(realtime.created.at(-1)?.persona.effectiveLiveInstructions).toContain("Eres Dani");
+        expect(realtime.created.at(-1)?.errand).toBeUndefined();
         const venuePrompt = realtime.created.at(-1)!.persona.effectiveLiveInstructions;
         expect(runtime.externalPhoneOperatorContext("venue")?.operatorPromptOverride).toBe(
           venuePrompt,
