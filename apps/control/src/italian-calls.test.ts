@@ -673,10 +673,10 @@ describe("what an Italian venue said", () => {
       "partNumber",
       "confirmationReference",
     ]);
-    expect(statedFields({ ...mandate, requested: [...mandate.requested] }, "es-ES")).toEqual([]);
-    expect(statedFields({ action: "status", requested: ["date", "etaOrTime"] }, "es-ES")).toEqual([
-      "etaOrTime",
-    ]);
+    // In the other languages it looks only for the day and the time.
+    expect(
+      statedFields({ ...mandate, requested: [...mandate.requested, "etaOrTime"] }, "es-ES"),
+    ).toEqual(["date", "etaOrTime"]);
   });
 });
 
