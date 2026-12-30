@@ -57,7 +57,8 @@ export const OPERATOR_RUNTIME_CONTRACT =
 
 /** Each voice provider names its own voices, so a persona picks one for every provider. */
 export type PersonaVoices = Record<VoiceProvider, string>;
-export type PersonaVoiceOptions = Partial<Record<VoiceProvider, PersonaVoiceOption[]>>;
+type VoiceOption = PersonaVoiceOption & { readingAccent?: string };
+export type PersonaVoiceOptions = Partial<Record<VoiceProvider, VoiceOption[]>>;
 
 type PersonaManifest = {
   schemaVersion: 1;
@@ -70,6 +71,9 @@ type PersonaManifest = {
   memoryNamespace: string;
   voices: PersonaVoices;
   voiceOptions?: PersonaVoiceOptions;
+  /** Delivery for written words, without the conversational instructions of a call. */
+  readingStyle?: string;
+  readingAccent?: string;
   prompts: { live: string; operator: string };
 };
 
@@ -84,6 +88,9 @@ export type PersonaSnapshot = {
   memoryNamespace: string;
   voices: PersonaVoices;
   voiceOptions?: PersonaVoiceOptions;
+  /** Delivery for written words, without the conversational instructions of a call. */
+  readingStyle?: string;
+  readingAccent?: string;
   raw: { live: string; operator: string };
   effective: { operator: string };
   hashes: {
@@ -182,6 +189,12 @@ export function resolvePersonaVoice(
   throw new Error(`Voice ${requestedVoice} is not allowed for persona ${persona.id}`);
 }
 
+/** A chosen voice can have its own accent, even within the same language. */
+export function personaReadingStyle(persona: PersonaSnapshot, voice: string): string {
+  const accent = persona.voiceOptions?.openai?.find((option) => option.id === voice)?.readingAccent;
+  return [persona.readingStyle, accent ?? persona.readingAccent].filter(Boolean).join(" ");
+}
+
 /**
  * Resolves the configured playback output gain in dB for a persona's selected voice (defaults to 0).
  */
@@ -226,24 +239,33 @@ const REQUIRED_MANIFEST_KEYS = [
   "schemaVersion",
   "voices",
 ] as const;
-const OPTIONAL_MANIFEST_KEYS = new Set(["language", "audience", "voiceOptions"]);
+const OPTIONAL_MANIFEST_KEYS = new Set([
+  "language",
+  "audience",
+  "voiceOptions",
+  "readingStyle",
+  "readingAccent",
+]);
 
 function parseVoiceOptionList(
   value: unknown,
   provider: VoiceProvider,
   defaultVoice: string,
-): PersonaVoiceOption[] {
+): VoiceOption[] {
   if (!Array.isArray(value) || value.length === 0 || value.length > 16)
     throw new Error(`Invalid ${provider} voiceOptions`);
   const seen = new Set<string>();
-  const options: PersonaVoiceOption[] = [];
+  const options: VoiceOption[] = [];
   for (const item of value) {
     const entry = object(item, `${provider} voice option`);
     const entryKeys = Object.keys(entry).toSorted();
     if (
       !entryKeys.includes("id") ||
       !entryKeys.includes("label") ||
-      entryKeys.some((key) => key !== "id" && key !== "label" && key !== "outputGainDb")
+      entryKeys.some(
+        (key) =>
+          key !== "id" && key !== "label" && key !== "outputGainDb" && key !== "readingAccent",
+      )
     ) {
       throw new Error(`Invalid ${provider} voice option fields`);
     }
@@ -263,7 +285,14 @@ function parseVoiceOptionList(
     }
     if (seen.has(id)) throw new Error(`Duplicate ${provider} voice option ${id}`);
     seen.add(id);
-    options.push(outputGainDb !== undefined ? { id, label, outputGainDb } : { id, label });
+    options.push({
+      id,
+      label,
+      ...(outputGainDb !== undefined ? { outputGainDb } : {}),
+      ...(entry.readingAccent !== undefined
+        ? { readingAccent: text(entry.readingAccent, "reading accent") }
+        : {}),
+    });
   }
   if (!seen.has(defaultVoice))
     throw new Error(`Default ${provider} voice ${defaultVoice} must appear in voiceOptions`);
@@ -335,6 +364,12 @@ const parseManifest = (value: unknown): PersonaManifest => {
       /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/,
     ),
     voices: parsedVoices,
+    ...(root.readingStyle !== undefined
+      ? { readingStyle: text(root.readingStyle, "reading style") }
+      : {}),
+    ...(root.readingAccent !== undefined
+      ? { readingAccent: text(root.readingAccent, "reading accent") }
+      : {}),
     ...(voiceOptions !== undefined ? { voiceOptions } : {}),
     prompts: {
       live: text(prompts.live, "live prompt path"),
@@ -383,6 +418,8 @@ const stableManifest = (manifest: PersonaManifest) =>
     ...(manifest.audience !== undefined ? { audience: manifest.audience } : {}),
     memoryNamespace: manifest.memoryNamespace,
     voices: manifest.voices,
+    readingStyle: manifest.readingStyle,
+    readingAccent: manifest.readingAccent,
     ...(manifest.voiceOptions !== undefined ? { voiceOptions: manifest.voiceOptions } : {}),
     prompts: manifest.prompts,
   });
@@ -442,7 +479,12 @@ export class PersonaRegistry {
         if (language !== undefined && language === resolveVoiceLocale(language))
           item.language = language;
         if (audience !== undefined) item.audience = audience;
-        if (voiceOptions?.openai) item.voices = voiceOptions.openai;
+        if (voiceOptions?.openai)
+          item.voices = voiceOptions.openai.map(({ id: voice, label, outputGainDb }) => ({
+            id: voice,
+            label,
+            ...(outputGainDb !== undefined ? { outputGainDb } : {}),
+          }));
         return item;
       },
     );

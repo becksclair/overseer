@@ -1,8 +1,19 @@
 import { onTestFinished } from "bun:test";
-import type { PhoneErrandPolicy, VoiceLocale, VoiceTrouble } from "@overseer/protocol";
-import { createOpenAiCheck, OpenAiLiveGateway } from "@overseer/provider-openai";
+import type {
+  PhoneErrandPolicy,
+  PhoneLineCallEnd,
+  VoiceLocale,
+  VoiceTrouble,
+} from "@overseer/protocol";
+import {
+  createOpenAiCheck,
+  type ErrandJudge,
+  OpenAiLiveGateway,
+  type PhoneMenuJudge,
+} from "@overseer/provider-openai";
 import { FakeSocket } from "@overseer/provider-openai/testing";
 import { roundTrip, until } from "@overseer/test-support";
+import { CallPhones } from "./call-phones.ts";
 import { Ledger } from "./ledger.ts";
 import { enrollPhone, startSession } from "./main-conversation-fixture.ts";
 import { OpenAiChecks } from "./openai-checks.ts";
@@ -46,6 +57,14 @@ type Setup = {
   refusal?: Refusal;
   /** Holds the answers back from the start. */
   hold?: Promise<void>;
+  /** Reads how a call of an errand ended. */
+  judge?: ErrandJudge;
+  /** Reads the phone menus that she meets. */
+  judgePhoneMenu?: PhoneMenuJudge;
+  /** How long a call waits for a phone that is off. */
+  wakeWaitMs?: number;
+  /** What the phone calls a call as soon as it takes the order to place it. */
+  dialedAs?: string;
 };
 
 /** The whole daemon side of the phone line, with a voice service that can turn calls down. */
@@ -57,6 +76,10 @@ export async function voiceLine({
   isUntold,
   refusal,
   hold,
+  judge: judgeErrand,
+  judgePhoneMenu,
+  wakeWaitMs,
+  dialedAs,
 }: Setup = {}) {
   const cleanups: Array<() => unknown> = [];
   onTestFinished(async () => {
@@ -120,10 +143,16 @@ export async function voiceLine({
   if (isAskedEarly) await ask().catch(() => undefined);
   if (isCompanion)
     ledger.database.run("UPDATE phone_line_settings SET outbound_companion_device_id = 'line'");
-  const bridge = new PhoneLineControlBridge({ authorizedDeviceId: isCompanion ? "other" : "line" });
+  const bridge = new PhoneLineControlBridge({
+    authorizedDeviceId: isCompanion ? "other" : "line",
+    wakeWaitMs,
+  });
   const gateway = new OpenAiLiveGateway({
     apiKey: "fixture",
     onFunctionCall: () => {},
+    onTurn: (turn) => runtime.recordVoiceTurn(turn),
+    ...(judgePhoneMenu && { judgePhoneMenu }),
+    onKeysNotTaken: ({ voiceSessionId, tries }) => errands.keysNotTaken(voiceSessionId, tries),
     fetch: checks.wrap(
       Object.assign(() => {
         service.asked++;
@@ -141,8 +170,11 @@ export async function voiceLine({
       return sideband;
     },
   });
+  const phones = new CallPhones(ledger, bridge, () => false);
   const errands = new OutboundErrandOrchestrator({
     phoneLineControl: bridge,
+    callPhones: phones,
+    ...(judgeErrand && { judgeErrand }),
     store: ledger.phoneErrands,
     researchSources: {},
     getPhoneLineSettings: () => ledger.phoneLineSettings(),
@@ -152,7 +184,7 @@ export async function voiceLine({
     schedulerIntervalMs: 0,
     now: () => new Date(Date.now() + clock.ahead),
   });
-  const runtime = await createOperatorRuntime({
+  const runtime: Awaited<ReturnType<typeof createOperatorRuntime>> = await createOperatorRuntime({
     port: 0,
     ledger,
     operators: managerFor(new FakeOperator()),
@@ -173,9 +205,9 @@ export async function voiceLine({
     Authorization: "Bearer fixture",
     "x-client-id": "android:line",
   };
-  const post = (path: string, body: unknown) =>
+  const post = (path: string, body: unknown, method = "POST") =>
     fetch(`http://127.0.0.1:${runtime.port}${path}`, {
-      method: "POST",
+      method,
       headers,
       body: JSON.stringify(body),
     });
@@ -210,6 +242,7 @@ export async function voiceLine({
           void post("/v1/phone-line/commands/ack", {
             commandId,
             ok: true,
+            ...(value.type === "place_call" && { callId: dialedAs }),
             timestamp: new Date().toISOString(),
           }).catch(() => undefined);
         }
@@ -227,13 +260,15 @@ export async function voiceLine({
     {
       callId = "cell-1",
       callerNumber = NUMBER,
-    }: { callId?: string; callerNumber?: string | null } = {},
+      callEnd,
+    }: { callId?: string; callerNumber?: string | null; callEnd?: PhoneLineCallEnd } = {},
   ) => {
     const response = await post("/v1/phone-line/call-state", {
       callId,
       state,
       direction,
       callerNumber,
+      callEnd,
       hasDialerRole: true,
       usbHeadsetConnected: false,
       sequence: ++sequence,
@@ -277,7 +312,33 @@ export async function voiceLine({
       ...about,
     });
     const answer = (await response.json()) as Record<string, any>;
-    return { status: response.status, answer, sessionId, socket, settled: () => roundTrip(socket) };
+    let spokenUntil = 0;
+    return {
+      status: response.status,
+      answer,
+      sessionId,
+      socket,
+      settled: () => roundTrip(socket),
+      /** Somebody says something on the call, as the voice service writes it down. */
+      said(who: "they" | "she", text: string) {
+        const start_ms = spokenUntil;
+        spokenUntil += 1_000;
+        service.sidebands.at(-1)!.emit({
+          type: `session.${who === "they" ? "input" : "output"}_transcript.delta`,
+          event_id: `said-${start_ms}`,
+          delta: text,
+          start_ms,
+          end_ms: spokenUntil,
+        });
+      },
+      press: (digits: string) =>
+        runtime.invokePhoneCallTool({ sessionId, name: "send_dtmf", arguments: { digits } }),
+      /** The phone takes the voice down, as it does once its line is down. */
+      async leave() {
+        const left = await post("/v1/openai/calls", { sessionId, connectionEpoch }, "DELETE");
+        if (!left.ok) throw new Error(await left.text());
+      },
+    };
   };
 
   return {
@@ -286,6 +347,7 @@ export async function voiceLine({
     bridge,
     gateway,
     errands,
+    phones,
     runtime,
     checks,
     /** Something else asks OpenAI, such as a judge in a typed chat. */

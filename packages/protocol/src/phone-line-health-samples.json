@@ -1,0 +1,528 @@
+{
+  "own phone without a SIM": {
+    "roleConflict": false,
+    "role": "outbound_companion",
+    "actionableAlerts": [
+      {
+        "severity": "error",
+        "summary": "The phone has no active SIM",
+        "remediation": "Insert a SIM card or switch on an eSIM.",
+        "code": "no_sim"
+      }
+    ],
+    "selectedAudioPath": "native",
+    "manualFallbackActive": false,
+    "deviceId": "phone",
+    "shizukuStatus": "ready",
+    "nativeAudioStatus": "ready",
+    "ready": true,
+    "autoAnswerReady": false,
+    "manualFallbackReason": null,
+    "vocalisStatus": "not_configured",
+    "daemonConnected": true,
+    "outboundDialReady": true,
+    "updatedAt": "2025-12-19T16:00:00Z"
+  },
+  "line": {
+    "roleConflict": false,
+    "role": "full_line",
+    "actionableAlerts": [],
+    "selectedAudioPath": "native",
+    "manualFallbackActive": false,
+    "deviceId": "phone",
+    "shizukuStatus": "ready",
+    "nativeAudioStatus": "ready",
+    "ready": true,
+    "autoAnswerReady": false,
+    "manualFallbackReason": null,
+    "vocalisStatus": "headset_disconnected",
+    "daemonConnected": true,
+    "outboundDialReady": true,
+    "updatedAt": "2025-12-19T16:00:00Z"
+  },
+  "line without its headset": {
+    "roleConflict": false,
+    "role": "full_line",
+    "actionableAlerts": [
+      {
+        "severity": "warning",
+        "summary": "Vocalis USB/Bluetooth headset is not connected",
+        "remediation": "Plug in the Vocalis USB audio bridge or connect the configured Bluetooth audio gateway.",
+        "code": "vocalis_headset_disconnected"
+      },
+      {
+        "severity": "warning",
+        "summary": "Vocalis audio bridge gateway is not healthy",
+        "remediation": "Ensure phone-line-bridge is running and connected to the Vocalis gateway.",
+        "code": "vocalis_gateway_unhealthy"
+      },
+      {
+        "severity": "error",
+        "summary": "No viable Vocalis audio path",
+        "remediation": "Restore Shizuku/priv-app native audio or connect a healthy Vocalis audio bridge before answering.",
+        "code": "no_viable_audio_path"
+      }
+    ],
+    "selectedAudioPath": "none",
+    "manualFallbackActive": false,
+    "deviceId": "phone",
+    "shizukuStatus": "ready",
+    "nativeAudioStatus": "ready",
+    "ready": false,
+    "autoAnswerReady": false,
+    "manualFallbackReason": null,
+    "vocalisStatus": "headset_disconnected",
+    "daemonConnected": true,
+    "outboundDialReady": false,
+    "updatedAt": "2025-12-19T16:00:00Z"
+  },
+  "own phone without the Shizuku permission": {
+    "roleConflict": false,
+    "role": "outbound_companion",
+    "actionableAlerts": [
+      {
+        "severity": "error",
+        "summary": "PreciseCallState observer is unavailable",
+        "remediation": "Start Shizuku and grant Overseer Shizuku permission so outbound companion can detect exact call pickup.",
+        "code": "precise_call_observer_unavailable"
+      },
+      {
+        "severity": "error",
+        "summary": "Shizuku permission required for native call audio",
+        "remediation": "Approve Overseer in the Shizuku app so native cellular duplex audio can attach.",
+        "code": "shizuku_permission_required"
+      },
+      {
+        "severity": "error",
+        "summary": "No viable native audio path for outbound companion",
+        "remediation": "Restore Shizuku/priv-app native audio or connect a healthy Vocalis audio bridge before answering.",
+        "code": "no_viable_audio_path"
+      }
+    ],
+    "selectedAudioPath": "none",
+    "manualFallbackActive": false,
+    "deviceId": "phone",
+    "shizukuStatus": "permission_required",
+    "nativeAudioStatus": "unavailable",
+    "ready": false,
+    "autoAnswerReady": false,
+    "manualFallbackReason": null,
+    "vocalisStatus": "not_configured",
+    "daemonConnected": true,
+    "outboundDialReady": false,
+    "updatedAt": "2025-12-19T16:00:00Z"
+  },
+  "line without Shizuku": {
+    "roleConflict": false,
+    "role": "full_line",
+    "actionableAlerts": [
+      {
+        "severity": "error",
+        "summary": "Shizuku not running \u2014 start Shizuku before auto-answer",
+        "remediation": "Open the Shizuku app and start Shizuku (Wireless debugging / ADB) before enabling native phone-line audio.",
+        "code": "shizuku_not_running"
+      },
+      {
+        "severity": "warning",
+        "summary": "Vocalis USB/Bluetooth headset is not connected",
+        "remediation": "Plug in the Vocalis USB audio bridge or connect the configured Bluetooth audio gateway.",
+        "code": "vocalis_headset_disconnected"
+      },
+      {
+        "severity": "warning",
+        "summary": "Vocalis audio bridge gateway is not healthy",
+        "remediation": "Ensure phone-line-bridge is running and connected to the Vocalis gateway.",
+        "code": "vocalis_gateway_unhealthy"
+      },
+      {
+        "severity": "error",
+        "summary": "No viable native or Vocalis audio path",
+        "remediation": "Restore Shizuku/priv-app native audio or connect a healthy Vocalis audio bridge before answering.",
+        "code": "no_viable_audio_path"
+      }
+    ],
+    "selectedAudioPath": "none",
+    "manualFallbackActive": false,
+    "deviceId": "phone",
+    "shizukuStatus": "not_running",
+    "nativeAudioStatus": "unavailable",
+    "ready": false,
+    "autoAnswerReady": false,
+    "manualFallbackReason": null,
+    "vocalisStatus": "headset_disconnected",
+    "daemonConnected": true,
+    "outboundDialReady": false,
+    "updatedAt": "2025-12-19T16:00:00Z"
+  },
+  "own phone": {
+    "roleConflict": false,
+    "role": "outbound_companion",
+    "actionableAlerts": [],
+    "selectedAudioPath": "native",
+    "manualFallbackActive": false,
+    "deviceId": "phone",
+    "shizukuStatus": "ready",
+    "nativeAudioStatus": "ready",
+    "ready": true,
+    "autoAnswerReady": false,
+    "manualFallbackReason": null,
+    "vocalisStatus": "not_configured",
+    "daemonConnected": true,
+    "outboundDialReady": true,
+    "updatedAt": "2025-12-19T16:00:00Z"
+  },
+  "own phone, silent for long": {
+    "roleConflict": false,
+    "role": "outbound_companion",
+    "actionableAlerts": [
+      {
+        "severity": "error",
+        "summary": "Daemon transport heartbeat is stale",
+        "remediation": "Reconnect the Overseer command stream so live call commands and audio signaling stay synchronized.",
+        "code": "daemon_stale"
+      }
+    ],
+    "selectedAudioPath": "native",
+    "manualFallbackActive": false,
+    "deviceId": "phone",
+    "shizukuStatus": "ready",
+    "nativeAudioStatus": "ready",
+    "ready": false,
+    "autoAnswerReady": false,
+    "manualFallbackReason": null,
+    "vocalisStatus": "not_configured",
+    "daemonConnected": false,
+    "outboundDialReady": false,
+    "updatedAt": "2025-12-19T16:00:00Z"
+  },
+  "not used for calls": {
+    "roleConflict": false,
+    "role": "disabled",
+    "actionableAlerts": [
+      {
+        "severity": "info",
+        "summary": "Phone line is disabled on this device",
+        "remediation": "Assign this device as full_line (with ROLE_DIALER) or outbound_companion in Overseer settings.",
+        "code": "device_disabled"
+      }
+    ],
+    "selectedAudioPath": "none",
+    "manualFallbackActive": false,
+    "deviceId": "phone",
+    "shizukuStatus": "ready",
+    "nativeAudioStatus": "ready",
+    "ready": false,
+    "autoAnswerReady": false,
+    "manualFallbackReason": null,
+    "vocalisStatus": "headset_disconnected",
+    "daemonConnected": true,
+    "outboundDialReady": false,
+    "updatedAt": "2025-12-19T16:00:00Z"
+  },
+  "own phone that is the phone app": {
+    "roleConflict": true,
+    "role": "outbound_companion",
+    "actionableAlerts": [
+      {
+        "severity": "error",
+        "summary": "Role conflict: outbound_companion device unexpectedly holds ROLE_DIALER",
+        "remediation": "Restore the stock Phone app (e.g. Samsung Phone) as default dialer, or switch this device role to full_line.",
+        "code": "role_conflict"
+      }
+    ],
+    "selectedAudioPath": "native",
+    "manualFallbackActive": false,
+    "deviceId": "phone",
+    "shizukuStatus": "ready",
+    "nativeAudioStatus": "ready",
+    "ready": false,
+    "autoAnswerReady": false,
+    "manualFallbackReason": null,
+    "vocalisStatus": "not_configured",
+    "daemonConnected": true,
+    "outboundDialReady": false,
+    "updatedAt": "2025-12-19T16:00:00Z"
+  },
+  "own phone without Shizuku, away": {
+    "roleConflict": false,
+    "role": "outbound_companion",
+    "actionableAlerts": [
+      {
+        "severity": "error",
+        "summary": "Daemon disconnected",
+        "remediation": "Verify network connectivity to overseerd and reconnect the phone-line command stream.",
+        "code": "daemon_disconnected"
+      },
+      {
+        "severity": "error",
+        "summary": "PreciseCallState observer is unavailable",
+        "remediation": "Start Shizuku and grant Overseer Shizuku permission so outbound companion can detect exact call pickup.",
+        "code": "precise_call_observer_unavailable"
+      },
+      {
+        "severity": "error",
+        "summary": "Shizuku not running \u2014 start Shizuku before auto-answer",
+        "remediation": "Open the Shizuku app and start Shizuku (Wireless debugging / ADB) before enabling native phone-line audio.",
+        "code": "shizuku_not_running"
+      },
+      {
+        "severity": "error",
+        "summary": "No viable native audio path for outbound companion",
+        "remediation": "Restore Shizuku/priv-app native audio or connect a healthy Vocalis audio bridge before answering.",
+        "code": "no_viable_audio_path"
+      }
+    ],
+    "selectedAudioPath": "none",
+    "manualFallbackActive": false,
+    "deviceId": "phone",
+    "shizukuStatus": "not_running",
+    "nativeAudioStatus": "unavailable",
+    "ready": false,
+    "autoAnswerReady": false,
+    "manualFallbackReason": null,
+    "vocalisStatus": "not_configured",
+    "daemonConnected": false,
+    "outboundDialReady": false,
+    "updatedAt": "2025-12-19T16:00:00Z"
+  },
+  "own phone with no sound of calls": {
+    "roleConflict": false,
+    "role": "outbound_companion",
+    "actionableAlerts": [
+      {
+        "severity": "error",
+        "summary": "Native telephony TX/RX audio path is unavailable on this device",
+        "remediation": "Verify TYPE_TELEPHONY audio endpoints or switch audio backend to Vocalis USB/Bluetooth.",
+        "code": "native_audio_unavailable"
+      },
+      {
+        "severity": "error",
+        "summary": "No viable native audio path for outbound companion",
+        "remediation": "Restore Shizuku/priv-app native audio or connect a healthy Vocalis audio bridge before answering.",
+        "code": "no_viable_audio_path"
+      }
+    ],
+    "selectedAudioPath": "none",
+    "manualFallbackActive": false,
+    "deviceId": "phone",
+    "shizukuStatus": "unavailable",
+    "nativeAudioStatus": "unavailable",
+    "ready": false,
+    "autoAnswerReady": false,
+    "manualFallbackReason": null,
+    "vocalisStatus": "not_configured",
+    "daemonConnected": true,
+    "outboundDialReady": false,
+    "updatedAt": "2025-12-19T16:00:00Z"
+  },
+  "line whose headset has no service": {
+    "roleConflict": false,
+    "role": "full_line",
+    "actionableAlerts": [
+      {
+        "severity": "warning",
+        "summary": "Vocalis audio bridge gateway is not healthy",
+        "remediation": "Ensure phone-line-bridge is running and connected to the Vocalis gateway.",
+        "code": "vocalis_gateway_unhealthy"
+      },
+      {
+        "severity": "error",
+        "summary": "No viable Vocalis audio path",
+        "remediation": "Restore Shizuku/priv-app native audio or connect a healthy Vocalis audio bridge before answering.",
+        "code": "no_viable_audio_path"
+      }
+    ],
+    "selectedAudioPath": "none",
+    "manualFallbackActive": false,
+    "deviceId": "phone",
+    "shizukuStatus": "ready",
+    "nativeAudioStatus": "ready",
+    "ready": false,
+    "autoAnswerReady": false,
+    "manualFallbackReason": null,
+    "vocalisStatus": "gateway_unhealthy",
+    "daemonConnected": true,
+    "outboundDialReady": false,
+    "updatedAt": "2025-12-19T16:00:00Z"
+  },
+  "own phone without Shizuku": {
+    "roleConflict": false,
+    "role": "outbound_companion",
+    "actionableAlerts": [
+      {
+        "severity": "error",
+        "summary": "PreciseCallState observer is unavailable",
+        "remediation": "Start Shizuku and grant Overseer Shizuku permission so outbound companion can detect exact call pickup.",
+        "code": "precise_call_observer_unavailable"
+      },
+      {
+        "severity": "error",
+        "summary": "Shizuku not running \u2014 start Shizuku before auto-answer",
+        "remediation": "Open the Shizuku app and start Shizuku (Wireless debugging / ADB) before enabling native phone-line audio.",
+        "code": "shizuku_not_running"
+      },
+      {
+        "severity": "error",
+        "summary": "No viable native audio path for outbound companion",
+        "remediation": "Restore Shizuku/priv-app native audio or connect a healthy Vocalis audio bridge before answering.",
+        "code": "no_viable_audio_path"
+      }
+    ],
+    "selectedAudioPath": "none",
+    "manualFallbackActive": false,
+    "deviceId": "phone",
+    "shizukuStatus": "not_running",
+    "nativeAudioStatus": "unavailable",
+    "ready": false,
+    "autoAnswerReady": false,
+    "manualFallbackReason": null,
+    "vocalisStatus": "not_configured",
+    "daemonConnected": true,
+    "outboundDialReady": false,
+    "updatedAt": "2025-12-19T16:00:00Z"
+  },
+  "own phone, away": {
+    "roleConflict": false,
+    "role": "outbound_companion",
+    "actionableAlerts": [
+      {
+        "severity": "error",
+        "summary": "Daemon disconnected",
+        "remediation": "Verify network connectivity to overseerd and reconnect the phone-line command stream.",
+        "code": "daemon_disconnected"
+      }
+    ],
+    "selectedAudioPath": "native",
+    "manualFallbackActive": false,
+    "deviceId": "phone",
+    "shizukuStatus": "ready",
+    "nativeAudioStatus": "ready",
+    "ready": false,
+    "autoAnswerReady": false,
+    "manualFallbackReason": null,
+    "vocalisStatus": "not_configured",
+    "daemonConnected": false,
+    "outboundDialReady": false,
+    "updatedAt": "2025-12-19T16:00:00Z"
+  },
+  "own phone in airplane mode": {
+    "roleConflict": false,
+    "role": "outbound_companion",
+    "actionableAlerts": [
+      {
+        "severity": "error",
+        "summary": "The phone is in airplane mode",
+        "remediation": "Switch airplane mode off, or Wi-Fi calling on.",
+        "code": "airplane_mode"
+      }
+    ],
+    "selectedAudioPath": "native",
+    "manualFallbackActive": false,
+    "deviceId": "phone",
+    "shizukuStatus": "ready",
+    "nativeAudioStatus": "ready",
+    "ready": true,
+    "autoAnswerReady": false,
+    "manualFallbackReason": null,
+    "vocalisStatus": "not_configured",
+    "daemonConnected": true,
+    "outboundDialReady": true,
+    "updatedAt": "2025-12-19T16:00:00Z"
+  },
+  "line without the phone app": {
+    "roleConflict": false,
+    "role": "full_line",
+    "actionableAlerts": [
+      {
+        "severity": "error",
+        "summary": "Default phone app role (ROLE_DIALER) is not held",
+        "remediation": "Set Overseer as the default Phone app on this dedicated full_line device.",
+        "code": "role_dialer_not_held"
+      }
+    ],
+    "selectedAudioPath": "native",
+    "manualFallbackActive": false,
+    "deviceId": "phone",
+    "shizukuStatus": "ready",
+    "nativeAudioStatus": "ready",
+    "ready": false,
+    "autoAnswerReady": false,
+    "manualFallbackReason": null,
+    "vocalisStatus": "headset_disconnected",
+    "daemonConnected": true,
+    "outboundDialReady": false,
+    "updatedAt": "2025-12-19T16:00:00Z"
+  },
+  "own phone set to the headset": {
+    "roleConflict": false,
+    "role": "outbound_companion",
+    "actionableAlerts": [
+      {
+        "severity": "error",
+        "summary": "Outbound companion requires native audio backend (auto or native)",
+        "remediation": "Switch Phone Line audio backend from vocalis to auto or native for outbound companion calls.",
+        "code": "native_audio_unavailable"
+      },
+      {
+        "severity": "error",
+        "summary": "No viable native audio path for outbound companion",
+        "remediation": "Restore Shizuku/priv-app native audio or connect a healthy Vocalis audio bridge before answering.",
+        "code": "no_viable_audio_path"
+      }
+    ],
+    "selectedAudioPath": "none",
+    "manualFallbackActive": false,
+    "deviceId": "phone",
+    "shizukuStatus": "ready",
+    "nativeAudioStatus": "ready",
+    "ready": false,
+    "autoAnswerReady": false,
+    "manualFallbackReason": null,
+    "vocalisStatus": "not_configured",
+    "daemonConnected": true,
+    "outboundDialReady": false,
+    "updatedAt": "2025-12-19T16:00:00Z"
+  },
+  "line without its headset, away": {
+    "roleConflict": false,
+    "role": "full_line",
+    "actionableAlerts": [
+      {
+        "severity": "error",
+        "summary": "Daemon disconnected",
+        "remediation": "Verify network connectivity to overseerd and reconnect the phone-line command stream.",
+        "code": "daemon_disconnected"
+      },
+      {
+        "severity": "warning",
+        "summary": "Vocalis USB/Bluetooth headset is not connected",
+        "remediation": "Plug in the Vocalis USB audio bridge or connect the configured Bluetooth audio gateway.",
+        "code": "vocalis_headset_disconnected"
+      },
+      {
+        "severity": "warning",
+        "summary": "Vocalis audio bridge gateway is not healthy",
+        "remediation": "Ensure phone-line-bridge is running and connected to the Vocalis gateway.",
+        "code": "vocalis_gateway_unhealthy"
+      },
+      {
+        "severity": "error",
+        "summary": "No viable Vocalis audio path",
+        "remediation": "Restore Shizuku/priv-app native audio or connect a healthy Vocalis audio bridge before answering.",
+        "code": "no_viable_audio_path"
+      }
+    ],
+    "selectedAudioPath": "none",
+    "manualFallbackActive": false,
+    "deviceId": "phone",
+    "shizukuStatus": "ready",
+    "nativeAudioStatus": "ready",
+    "ready": false,
+    "autoAnswerReady": false,
+    "manualFallbackReason": null,
+    "vocalisStatus": "headset_disconnected",
+    "daemonConnected": false,
+    "outboundDialReady": false,
+    "updatedAt": "2025-12-19T16:00:00Z"
+  }
+}

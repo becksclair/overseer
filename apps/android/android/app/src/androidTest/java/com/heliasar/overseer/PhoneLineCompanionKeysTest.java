@@ -33,6 +33,7 @@ import org.junit.runner.RunWith;
 @RunWith(AndroidJUnit4.class)
 public class PhoneLineCompanionKeysTest {
     private static final String NUMBER = "5550100";
+    private static final String OWNERS_NUMBER = "5550101";
     private final Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
     private final TelecomManager telecom = context.getSystemService(TelecomManager.class);
 
@@ -57,12 +58,56 @@ public class PhoneLineCompanionKeysTest {
         assertEquals("12#", keys.digitsSent());
         assertEquals(PhoneLineDtmfPlayer.SENT_AS_NETWORK_KEY, keys.sentAs());
 
+        assertNull(line.companionKeys.playDtmf("companion-other", "1", 100, () -> false));
+
         endCall();
         until(() -> stateIs(line, Call.STATE_DISCONNECTED));
         DisconnectCause cause = line.companionCallStatus().disconnectCause();
         assertNotNull(cause);
         assertEquals(DisconnectCause.LOCAL, cause.getCode());
         until(() -> line.companionKeys == null);
+    }
+
+    /** The assistant would lose her sound at once, and the other side would hear nothing. */
+    @Test
+    public void aNewRoleWaitsForTheEndOfTheCall() throws Exception {
+        PhoneLineCallController line = companionPhone();
+        line.applyRemoteDeviceRole(PhoneLineCallController.DEVICE_ROLE_OUTBOUND_COMPANION);
+        assertTrue(line.companionGuard.armOutboundCall("companion-test", NUMBER, System.currentTimeMillis()));
+        try {
+            line.applyRemoteDeviceRole(PhoneLineCallController.DEVICE_ROLE_DISABLED);
+            assertTrue(line.getCompanionStatus().companionModeEnabled());
+            assertEquals(PhoneLineCallController.DEVICE_ROLE_DISABLED, line.getCompanionStatus().waitingDeviceRole());
+
+            line.onCallStatesSent();
+            assertTrue(line.getCompanionStatus().companionModeEnabled());
+        } finally {
+            line.companionGuard.disarmIfCallMatches("companion-test");
+        }
+        line.onCallStatesSent();
+        assertFalse(line.getCompanionStatus().companionModeEnabled());
+        assertNull(line.getCompanionStatus().waitingDeviceRole());
+    }
+
+    @Test
+    public void onlyTheAssistantsCallIsHungUpWhileTheOwnerSpeaksOnAnotherOne() throws Exception {
+        PhoneLineCallController line = companionPhone();
+        shell("appops set " + context.getPackageName() + " MANAGE_ONGOING_CALLS allow");
+        String token = line.companionCall.arm("companion-test", System.currentTimeMillis());
+        telecom.placeCall(Uri.fromParts("tel", NUMBER, null), PhoneLineCompanionCall.dialExtras(token));
+        until(() -> stateIs(line, Call.STATE_ACTIVE));
+
+        telecom.placeCall(Uri.fromParts("tel", OWNERS_NUMBER, null), new Bundle());
+        until(() -> stateIs(line, Call.STATE_HOLDING));
+
+        assertTrue(line.endCall("companion-test", "test", true).ok());
+        until(() -> stateIs(line, Call.STATE_DISCONNECTED));
+        assertEquals(
+            DisconnectCause.LOCAL,
+            line.companionCallStatus().disconnectCause().getCode()
+        );
+        InstrumentationRegistry.getInstrumentation().waitForIdleSync();
+        assertTrue(telecom.isInCall());
     }
 
     @Test

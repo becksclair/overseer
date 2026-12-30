@@ -107,3 +107,15 @@ test("a key that was clear a moment ago needs to be less sure to hold, but nothi
   ];
   for (const one of against) expect(await holds(one)).toBeUndefined();
 });
+
+const nextOf = async (answer: Answer, line: Answer = ["machine", 0.9]) =>
+  (await judge(["2", 0.9], ["exact", 0.9], ["waits", 0.9], line, answer))?.next;
+
+test("what a menu made of the last key is told only if that is clear, and of a machine", async () => {
+  for (const what of ["refused", "repeat", "another"]) {
+    expect(await nextOf([what, 0.7])).toBe(what);
+    expect(await nextOf([what, 0.6])).toBeUndefined();
+    expect(await nextOf([what, 0.9], ["machine", 0.5])).toBeUndefined();
+    expect(await nextOf([what, 0.9], ["person", 0.9])).toBeUndefined();
+  }
+});

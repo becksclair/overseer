@@ -14,7 +14,7 @@ import {
   voiceTurnId,
 } from "@overseer/protocol";
 import type { ErrandJudge } from "@overseer/provider-openai";
-import type { CallBack } from "./callback-reader.ts";
+import type { CallBack, CallBackReader } from "./callback-reader.ts";
 import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
 import { renderPointerIndex } from "./context-pointers.ts";
 import { errandTexts } from "./errand-texts.ts";
@@ -36,7 +36,7 @@ import {
 import type { CallSummarizer } from "./call-summary.ts";
 import { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
 import { createOperatorRuntime } from "./runtime.ts";
-import { makeSettings, OWNER_SYNTHETIC_NUMBER } from "./outbound-errand-fixture.ts";
+import { makeSettings, OWNER_SYNTHETIC_NUMBER, ringsAbout } from "./outbound-errand-fixture.ts";
 import type { BusinessCallChoice } from "./worker-profiles.ts";
 
 // Strictly synthetic RFC / fictional numbers (zero real phone numbers).
@@ -187,6 +187,9 @@ function deliveredChat(overrides: Partial<OwnerChatDeliveryResult> = {}): OwnerC
   };
 }
 
+const tie: CallBackReader = async () => "several";
+const noCallBack: CallBackReader = async () => null;
+
 describe("First Acceptance Slice E2E: Repair shop outbound -> callback across simulated daemon restart", () => {
   test("persists awaiting_venue_callback across SQLite restart, gives Marta non-disclosing hint, closes exact Now.md bullet, and notifies Bex once even on replay", async () => {
     const dbDir = makeTempDir("overseer-cb-e2e-db-");
@@ -296,6 +299,7 @@ describe("First Acceptance Slice E2E: Repair shop outbound -> callback across si
     const wrapUps: { summary: string; originatingGeneration?: number }[] = [];
     const orch2 = new OutboundErrandOrchestrator({
       onWrapUpComplete: (_result, origin) => void wrapUps.push(origin),
+      readCallBack: ringsAbout(),
       judgeCallback: reviewUpdate,
       store: ledger2.phoneErrands,
       readSessionThreadGeneration: () => 4,
@@ -475,6 +479,8 @@ describe("Inbound callback edge cases: ambiguous switchboard, unrelated caller, 
     const chats: OwnerChatDeliveryInput[] = [];
     let spoken = "Clínica Centro";
     const orch = new OutboundErrandOrchestrator({
+      readCallBack: async (call, id) =>
+        call.turns[0]?.text === "Clínica Centro" ? "several" : ringsAbout("Fisio")(call, id),
       judgeCallback: reviewUpdate,
       readSessionEvents: () => [makeTurnEvent("UserTurnFinal", spoken)],
       getPhoneLineSettings: () => makeSettings(),
@@ -566,49 +572,11 @@ describe("Inbound callback edge cases: ambiguous switchboard, unrelated caller, 
     expect(orch.getErrand("errand_dental")?.state).toBe("awaiting_venue_callback");
   });
 
-  test("a conflicting spoken ticket vetoes the right business and topic", async () => {
-    const orch = new OutboundErrandOrchestrator({
-      getPhoneLineSettings: () => makeSettings(),
-      schedulerIntervalMs: 0,
-    });
-    cleanups.push(() => orch.close());
-    orch.store.createErrand({
-      errandId: "microwave",
-      originatingSessionId: "owner",
-      venueName: "Taller Sierra Norte",
-      normalizedPhone: REPAIR_SHOP_NUMBER,
-      goal: "Confirm the appointment date and time and confirmation code for reparación de microondas, parte PX-4092-B.",
-      state: "awaiting_venue_callback",
-      createdAt: new Date().toISOString(),
-    });
-    for (const [index, ticket] of [
-      "el PX-4093-B",
-      "el pe equis cuatro cero nueve tres be",
-      "PX 4093B",
-      "P de Pamplona. X de xilófono, cuatro, cero, nueve, tres, B de Barcelona",
-      "TX-guion-cuatro-cero-nueve-dos-guion-B",
-    ].entries()) {
-      expect(
-        await orch.handleInboundCallEnded({
-          phoneSessionId: "wrong-spoken-" + index,
-          callerNumber: REPAIR_SHOP_NUMBER,
-          events: [
-            makeTurnEvent(
-              "UserTurnFinal",
-              "Taller Sierra Norte, microondas. El parte es " +
-                ticket +
-                ". La cita es el 26 de agosto de 2027 a las diez. El código es RM-8841.",
-            ),
-          ],
-        }),
-      ).toBeUndefined();
-    }
-    expect(orch.getErrand("microwave")?.state).toBe("awaiting_venue_callback");
-  });
-
   test("caller ID cannot break a tie and operator guesses cannot replace caller evidence", async () => {
     const transcript: EventEnvelope[] = [];
+    let read = tie;
     const orch = new OutboundErrandOrchestrator({
+      readCallBack: (...call) => read(...call),
       readSessionEvents: () => transcript,
       getPhoneLineSettings: () => makeSettings(),
       phoneLineControl: new FakePhoneLineControl(),
@@ -653,6 +621,7 @@ describe("Inbound callback edge cases: ambiguous switchboard, unrelated caller, 
       }),
     ).toBeUndefined();
     transcript.length = 0;
+    read = ringsAbout("BK-4820");
     const second = { ...call, phoneSessionId: "phone-guessed" };
     orch.matchInboundCallbackContext({ ...second, locale: "es-ES" });
     const guessed = orch.bindPendingCallbackTool({
@@ -704,7 +673,9 @@ describe("Inbound callback edge cases: ambiguous switchboard, unrelated caller, 
       ),
       makeTurnEvent("UserTurnFinal", "No, cancel that."),
     );
+    read = ringsAbout("BK-4821");
     expect(await create()).toMatchObject({ kind: "denied" });
+    read = noCallBack;
     expect(
       await orch.handleInboundCallEnded({
         ...second,
@@ -729,6 +700,7 @@ describe("Inbound callback edge cases: ambiguous switchboard, unrelated caller, 
     const own = makeTurnEvent("UserTurnFinal", "Can I see the flat tomorrow at six?");
     let isSameCall = true;
     const orch = new OutboundErrandOrchestrator({
+      readCallBack: ringsAbout("", "BK-4820"),
       readSessionEvents: (_, call) => (call === "current" && !isSameCall ? [own] : [earlier, own]),
       getPhoneLineSettings: () => makeSettings(),
       schedulerIntervalMs: 0,
@@ -773,6 +745,7 @@ describe("Inbound callback edge cases: ambiguous switchboard, unrelated caller, 
     const vault = await createIsolatedVault("# Now\n\n## Waiting\n- keep manual\n");
     const chats: OwnerChatDeliveryInput[] = [];
     const orch = new OutboundErrandOrchestrator({
+      readCallBack: async () => null,
       getPhoneLineSettings: () => makeSettings(),
       phoneLineControl: new FakePhoneLineControl(),
       nowFollowup: () => vault.writer,
@@ -816,6 +789,7 @@ describe("Inbound callback edge cases: ambiguous switchboard, unrelated caller, 
     const vault = await createIsolatedVault("# Now\n\n## Waiting\n- manual item\n");
     const chats: OwnerChatDeliveryInput[] = [];
     const orch = new OutboundErrandOrchestrator({
+      readCallBack: ringsAbout(),
       judgeCallback: reviewUpdate,
       getPhoneLineSettings: () => makeSettings(),
       phoneLineControl: new FakePhoneLineControl(),
@@ -985,6 +959,7 @@ test.each([
     nowFollowup: () => vault.writer,
     ownerLocale: () => language,
     ownerTimeZone: () => "UTC",
+    readCallBack: ringsAbout("Ciclos Norte"),
     judgeCallback: async () => ({ verdict: "declined", evidence: 0 }),
     now: () => now,
   });
@@ -2305,6 +2280,7 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
     });
 
     const orch1 = new OutboundErrandOrchestrator({
+      readCallBack: ringsAbout(),
       judgeCallback: reviewUpdate,
       store: ledger1.phoneErrands,
       getPhoneLineSettings: () => makeSettings(),
@@ -2342,6 +2318,7 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
     const ledger2 = new Ledger(dbPath);
     cleanups.push(() => ledger2.close());
     const orch2 = new OutboundErrandOrchestrator({
+      readCallBack: ringsAbout(),
       judgeCallback: reviewUpdate,
       store: ledger2.phoneErrands,
       getPhoneLineSettings: () => makeSettings(),
@@ -2383,7 +2360,7 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
     );
   });
 
-  test("she matches no Italian call back on the line, and one that the reader cannot place settles nothing", async () => {
+  test("an Italian call back that nobody could read is left to the report, and settles nothing", async () => {
     const italianPhone = "+390550000001";
     const said =
       "Sono dell'Osteria della Civetta, per la cena, ticket 35. Avremmo un tavolo domani dalle otto alle dieci, va bene?";
@@ -2415,12 +2392,12 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
       const waiting = orch.getErrand("civetta");
       const call = { phoneSessionId: "civetta-back", callerNumber };
       const context = orch.matchInboundCallbackContext({ ...call, locale: "it-IT" });
-      expect(context?.promptHint).toContain("dopo la telefonata riceve un resoconto");
+      expect(context?.promptHint).toContain("match_pending_callback");
 
       const calendar = orch.wrapPhoneCalendarBinding(call.phoneSessionId, {
         tools: [],
         invoke: async () => {
-          throw new Error("What an Italian venue proposes stays out of the calendar.");
+          throw new Error("What nobody could match stays out of the calendar.");
         },
       });
       const slot = { title: "Cena", start: "2027-01-02T19:00:00Z", end: "2027-01-02T21:00:00Z" };
@@ -2439,7 +2416,10 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
           { toolCallId: "match" },
         ),
       ).toMatchObject({
-        data: { matched: false, note: expect.stringContaining("The owner gets a report") },
+        data: {
+          matchStatus: "not_checked",
+          note: expect.stringContaining("The owner gets a report"),
+        },
       });
       expect(await orch.handleInboundCallEnded(call)).toBeUndefined();
       expect(orch.getErrand("civetta")).toEqual(waiting);
@@ -2563,9 +2543,10 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
         stillOpen: "Is there a table?",
         isItsNumber: callerNumber === italianPhone,
       });
-      expect(judged).toMatchObject([{ onlyQuoted: true, onlyTookMessage: true }]);
+      const foundOnCall = [{ text: "Rebecca voleva le otto e mezza." }];
+      expect(judged).toMatchObject([{ onlyQuoted: true, venueRangBack: true, foundOnCall }]);
       expect(summed).toMatchObject([
-        [{ isCallBack: true, caller: "Marta" }, "es-ES", "civetta-back"],
+        [{ isCallBack: true, caller: "Marta", foundOnCall }, "es-ES", "civetta-back"],
       ]);
     });
 
@@ -2640,17 +2621,11 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
       expect(chats).toMatchObject([{ text: expect.stringContaining("They will know tomorrow.") }]);
     });
 
-    test.each<[string, Partial<OutboundErrandOrchestratorOptions>, "bici"?]>([
+    test.each<[string, Partial<OutboundErrandOrchestratorOptions>]>([
       ["the reader fails", { readCallBack: () => Promise.reject(new Error("No answer")) }],
       ["the reader names an errand that is not there", { readCallBack: async () => 4 }],
-      [
-        "the errand is one that patterns read",
-        {
-          readCallBack: async ({ errands }) =>
-            errands.find(({ venueName }) => venueName === "Talleres Quebrada")?.errand,
-        },
-        "bici",
-      ],
+      ["it is about none of them", { readCallBack: async () => null }],
+      ["it could be about several", { readCallBack: async () => "several" }],
       ["the review fails", { judgeCallback: () => Promise.reject(new Error("No review")) }],
       ["the review is not sure", { judgeCallback: async () => ({ verdict: "unverified" }) }],
       [
@@ -2658,20 +2633,11 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
         { judgeCallback: async () => ({ verdict: "answered", evidence: 0 }) },
       ],
       ["nobody reviews it", { judgeCallback: undefined }],
-    ])("settles nothing and is left to the report of the call if %s", async (_, options, only) => {
+    ])("settles nothing and is left to the report of the call if %s", async (_, options) => {
       const { orch, chats, items, ring } = civetta(options);
-      const ids = ["civetta", "lamp", "bici"];
-      orch.store.createErrand({
-        errandId: "bici",
-        originatingSessionId: "owner",
-        venueName: "Talleres Quebrada",
-        normalizedPhone: REPAIR_SHOP_NUMBER,
-        goal: "Ask when the bicycle is ready.",
-        state: "awaiting_venue_callback",
-        createdAt: new Date().toISOString(),
-      });
+      const ids = ["civetta", "lamp"];
       const waiting = ids.map((id) => orch.getErrand(id));
-      expect(await ring(only ? REPAIR_SHOP_NUMBER : italianPhone)).toBeUndefined();
+      expect(await ring()).toBeUndefined();
       expect(ids.map((id) => orch.getErrand(id))).toEqual(waiting);
       expect(chats).toEqual([]);
       expect(items()).toEqual([]);
@@ -2800,6 +2766,7 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
       ),
     ];
     const orch = new OutboundErrandOrchestrator({
+      readCallBack: async () => "several",
       judgeCallback: reviewUpdate,
       readSessionEvents: () => transcript,
       getPhoneLineSettings: () => makeSettings(),
@@ -3097,6 +3064,7 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
     const correction = "In the end it is ready on Friday.";
     const pointers: string[] = [];
     const orch = new OutboundErrandOrchestrator({
+      readCallBack: ringsAbout(),
       judgeCallback: reviewUpdate,
       summarizeCall: async () =>
         `North Bike has your bike ready. ${"They talked about the brakes. ".repeat(40)}${correction}`,
@@ -3136,6 +3104,7 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
     const waiting = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
     const orch = new OutboundErrandOrchestrator({
+      readCallBack: ringsAbout(),
       judgeCallback: reviewUpdate,
       judgeErrand: async () => ({ verdict: "callback", evidence: 0 }),
       getPhoneLineSettings: () => makeSettings(),
@@ -3194,6 +3163,7 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
     let excluded = true;
     let retained = 0;
     const orch = new OutboundErrandOrchestrator({
+      readCallBack: ringsAbout(),
       judgeCallback: async (input) => ({
         ...(await reviewUpdate(input)),
         verdict: resolutionSteps.shift()!,
@@ -3250,6 +3220,7 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
     const failing = { memory: true, inbox: true };
     const released: boolean[] = [];
     const orch: OutboundErrandOrchestrator = new OutboundErrandOrchestrator({
+      readCallBack: ringsAbout(),
       judgeCallback: reviewUpdate,
       getPhoneLineSettings: () => makeSettings(),
       schedulerIntervalMs: 0,
@@ -3315,6 +3286,7 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
     const now = new Date("2026-12-19T14:00:00.000Z");
     let firstScrub = true;
     const orch = new OutboundErrandOrchestrator({
+      readCallBack: ringsAbout(),
       judgeCallback: reviewUpdate,
       getPhoneLineSettings: () => makeSettings(),
       phoneLineControl: control,
@@ -3384,6 +3356,7 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
       return realResolveFollowup(input, isCurrent);
     };
     const orch = new OutboundErrandOrchestrator({
+      readCallBack: ringsAbout(),
       judgeCallback: reviewUpdate,
       getPhoneLineSettings: () => makeSettings(),
       phoneLineControl: new FakePhoneLineControl(),
@@ -3448,9 +3421,14 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
 });
 
 describe("Round 1 Review, Security & Crash-Reconciliation Regressions (S1-S18 + Bugbot #1-#4)", () => {
-  test("S6 + Bugbot #3 + S11: strict callback corroboration rejects spoofed caller ID, shop name alone, weak 3-char refs, awaiting_owner_input, and strips all private terms from tool output", async () => {
+  test("S6 + Bugbot #3 + S11: callback corroboration takes nothing from tool arguments or a caller ID, never offers an errand in awaiting_owner_input, and strips all private terms from tool output", async () => {
     const chats: OwnerChatDeliveryInput[] = [];
+    const offered = new Set<string>();
     const orch = new OutboundErrandOrchestrator({
+      readCallBack: (call, id) => {
+        for (const { venueName } of call.errands) offered.add(venueName);
+        return ringsAbout("", "BK-4821")(call, id);
+      },
       readSessionEvents: (id) =>
         id === "phone-real-cb" ? [makeTurnEvent("UserTurnFinal", "Ticket BK-4821")] : [],
       getPhoneLineSettings: () => makeSettings(),
@@ -3526,6 +3504,7 @@ describe("Round 1 Review, Security & Crash-Reconciliation Regressions (S1-S18 + 
       ],
     });
     expect(ownerInputEnded).toBeUndefined();
+    expect([...offered]).toEqual(["Taller Ciclos Norte"]);
     expect(orch.getErrand("errand_owner_input_only")?.state).toBe("awaiting_owner_input");
 
     // Spoofed caller ID matching REPAIR_SHOP_NUMBER -> test weak/spoofed attempts on tool AND call end!
@@ -4091,6 +4070,7 @@ describe("Round 1 Review, Security & Crash-Reconciliation Regressions (S1-S18 + 
   test("S10: concurrent handleInboundCallEnded hooks race synchronously and process the callback exactly once", async () => {
     const chats: OwnerChatDeliveryInput[] = [];
     const orch = new OutboundErrandOrchestrator({
+      readCallBack: ringsAbout(),
       judgeCallback: reviewUpdate,
       getPhoneLineSettings: () => makeSettings(),
       phoneLineControl: new FakePhoneLineControl(),

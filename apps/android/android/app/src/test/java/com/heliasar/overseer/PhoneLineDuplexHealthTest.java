@@ -61,6 +61,50 @@ public final class PhoneLineDuplexHealthTest {
         assertEquals(1, triggeredReasons.size());
     }
 
+    private static PhoneLineDuplexMonitor hangingUpUnheard() {
+        var monitor = new PhoneLineDuplexMonitor(
+            "companion-1", "phone", PhoneLineDuplexMonitor.Config.hangingUpUnheard(), () -> 0L, null
+        );
+        monitor.markCellularActive(10_000L);
+        monitor.markMediaGateOpened(10_000L);
+        return monitor;
+    }
+
+    @Test
+    public void aSlowStartIsNoCallWithoutSound() {
+        long limit = PhoneLineDuplexMonitor.UNHEARD_STALL_THRESHOLD_MS;
+        var monitor = hangingUpUnheard();
+        // Nothing can move before the connection is up, however long that takes.
+        assertNull(monitor.checkHealth(40_000L));
+
+        monitor.markMediaConnected(40_000L);
+        assertNull(monitor.checkHealth(40_000L + limit - 1));
+        assertEquals(PhoneLineDuplexMonitor.REASON_DUPLEX_RX_STALLED, monitor.checkHealth(40_000L + limit));
+    }
+
+    @Test
+    public void herWordsThatNeverGetOutAreAStallToo() {
+        long limit = PhoneLineDuplexMonitor.UNHEARD_STALL_THRESHOLD_MS;
+        var monitor = hangingUpUnheard();
+        monitor.markMediaConnected(11_000L);
+        monitor.onTxFrameQueued(12_000L);
+        monitor.onRxFrame(960, 0.0, 12_000L + limit - 1);
+        assertNull(monitor.checkHealth(12_000L + limit - 1));
+        assertEquals(PhoneLineDuplexMonitor.REASON_DUPLEX_TX_STALLED, monitor.checkHealth(12_000L + limit));
+    }
+
+    @Test
+    public void onceSheWasHeardTheOwnerGetsTheCallAsSoonAsEver() {
+        var monitor = hangingUpUnheard();
+        monitor.markMediaConnected(10_500L);
+        monitor.onRxFrame(960, 0.0, 11_000L);
+        monitor.onTxFrameWritten(960, 3_000.0, 11_000L);
+        assertEquals(
+            PhoneLineDuplexMonitor.REASON_DUPLEX_RX_STALLED,
+            monitor.checkHealth(11_000L + PhoneLineDuplexMonitor.DEFAULT_RX_STALL_THRESHOLD_MS)
+        );
+    }
+
     @Test
     public void detectsTxStallRepeatedAudioTrackErrorsAndShizukuDeath() {
         // 1. TX stall when frames are queued and fail to write within threshold.

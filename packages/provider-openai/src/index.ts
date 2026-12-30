@@ -144,7 +144,7 @@ import { hasPhoneHandoff, phoneHandoff, phoneHandoffDialogue } from "./phone-han
 import { type KeyPress, PhoneMenuReader } from "./phone-keypad.ts";
 import { withMarkedCodes, withSpokenCodes } from "./spoken-codes.ts";
 export type { KeyPress };
-export { createCodeEar, writtenCodes } from "./code-ear.ts";
+export { codesAsWritten, createCodeEar, writtenCodes } from "./code-ear.ts";
 export { phoneHandoff, phoneHandoffDialogue };
 export { createPassphraseSpeller } from "./passphrase-speller.ts";
 export { withMarkedCodes, withSpokenCodes };
@@ -757,6 +757,8 @@ export type LiveGatewayOptions = {
   judgeLastWords?: LastWordsJudge;
   /** Tells which key of a phone menu to press while the menu talks, on calls with an `errand`. */
   judgePhoneMenu?: PhoneMenuJudge;
+  /** How many tries in a row a phone menu has not taken, or 0 once that no longer holds. */
+  onKeysNotTaken?: (of: { voiceSessionId: string; tries: number }) => void;
   /** Tells whether words answer what earlier work waits to be told. */
   matchAnswer?: AnswerMatcher;
   /** She asked for this as she hung up, and it needs the call. */
@@ -2242,9 +2244,6 @@ const appendId = (kind: string, count: number) => `overseer_${kind}_${count}`;
 
 const clip = (text: string, limit: number, more: string) =>
   text.length > limit ? `${text.slice(0, limit).trimEnd()}… ${more}` : text;
-/** What was asked for, or nothing on a call with somebody else, where it is only the handoff. */
-const ownRequest = (request: string, room: number) =>
-  hasPhoneHandoff(request) ? undefined : clip(request, room, "");
 
 /** What she had said that it proves wrong, until she has read that once. */
 const wrongWords = ({ corrects }: UnheardAnswer) =>
@@ -2442,11 +2441,11 @@ type LooksObserver = (
 const wordsOf = (
   output: Record<string, unknown>,
   { locale, language }: Pick<ActiveCall, "locale" | "language">,
-  request?: string,
+  requests: string[],
 ) =>
   withSpokenCodes(
     [
-      failureOf(output, locale, request) ?? output.summary ?? output.prompt,
+      failureOf(output, locale, requests) ?? output.summary ?? output.prompt,
       trimmed(output.finishedParts),
     ]
       .filter(Boolean)
@@ -2456,12 +2455,12 @@ const wordsOf = (
   );
 
 /** What to say of work that failed or that its owner did not cancel. Undefined for any other. */
-function failureOf(output: Record<string, unknown>, locale: VoiceLocale, request?: string) {
+function failureOf(output: Record<string, unknown>, locale: VoiceLocale, requests: string[]) {
   const reason = trimmed(output.message ?? output.reason);
   if (output.status !== "failed" && (output.status !== "cancelled" || !reason)) return;
   return openAiPrompts(locale).functionOutput.failed({
     reason,
-    requests: requestsIn(request, REQUEST_CHARS),
+    requests,
     isUntouched: output.isUntouched === true,
     isLasting: output.isLasting === true,
   });
@@ -4448,6 +4447,10 @@ export class OpenAiLiveGateway {
     const results = call.results.filter(({ isPending }) => isPending?.() !== false);
     const cut = (text: string, room: number) =>
       inShort(text, room, { mark: ` ${prompts.cutShort}`, more: prompts.andMore });
+    // With somebody else it is only the handoff, whose words a scrubber can have changed.
+    const isHandoff = this.isExternalPhone(call);
+    const ownRequest = (request: string, room: number) =>
+      isHandoff || hasPhoneHandoff(request) ? undefined : clip(request, room, "");
     const state = (worded: (result: string) => string, requestRoom: number, resultRoom: number) =>
       prompts.compactionState([
         desktop && this.currentDesktopOwner(call, desktop)
@@ -4482,7 +4485,11 @@ export class OpenAiLiveGateway {
                 .join("\n\n"),
             )}`;
           const asked = prompts.functionOutput.forRequest(
-            requestsIn(requestOfAll([...whole.open]), Math.min(requestRoom, REQUEST_CHARS)),
+            this.namedRequests(
+              call,
+              requestOfAll([...whole.open]),
+              Math.min(requestRoom, REQUEST_CHARS),
+            ),
           );
           return [
             prompts.compactionResultTold(index, half(true)),
@@ -5522,7 +5529,7 @@ export class OpenAiLiveGateway {
     const about = (answer: UnheardAnswer, isRestOfIt: boolean) => {
       const { task, about: text } = answer;
       const isShort = !cued.includes(answer) && hasRead(answer) && text.length > REMINDER_CHARS;
-      const asked = requestsIn(requestOf(answer), REQUEST_CHARS);
+      const asked = this.namedRequests(call, requestOf(answer));
       // As a failure does.
       const namesThem =
         !isShort && asked.every((words) => text.includes(withSpokenCodes(words, call.language)));
@@ -8102,7 +8109,7 @@ export class OpenAiLiveGateway {
     const words: OpenWork[] = [];
     for (const parts of byResult(call.unheard.awaited())) {
       const [{ request, sources, sentAt, unread, isQuestion }] = parts as [UnheardAnswer];
-      const asked = isRest(parts) ? forRequest(requestsIn(requestOfAll(parts), REQUEST_CHARS)) : "";
+      const asked = isRest(parts) ? forRequest(this.namedRequests(call, requestOfAll(parts))) : "";
       const about = `${asked}${parts.map((part) => part.about).join("\n\n")}`;
       // Live has not taken all of it.
       const state = unread?.size
@@ -10866,6 +10873,14 @@ export class OpenAiLiveGateway {
     onSent?.();
   }
 
+  /**
+   * What was asked for, as she can name it. With somebody else on the line that is only the handoff,
+   * which she knows nothing of and whose words a scrubber can have changed.
+   */
+  private namedRequests(call: ActiveCall, request: string | undefined, room = REQUEST_CHARS) {
+    return this.isExternalPhone(call) ? [] : requestsIn(request, room);
+  }
+
   /** True while a phone_call session is external/locked (false once verified as owner_unlocked). */
   private isExternalPhone(call: ActiveCall): boolean {
     if (call.sessionChannel !== "phone_call") return false;
@@ -10921,6 +10936,8 @@ export class OpenAiLiveGateway {
     if (!judgePhoneMenu) return;
     const { voiceSessionId, providerSessionId } = call;
     let last: string | undefined;
+    // What a voice before this one reported does not hold for what this one hears.
+    this.opts.onKeysNotTaken?.({ voiceSessionId, tries: 0 });
     call.phoneMenu = new PhoneMenuReader({
       errand,
       language: call.language,
@@ -10937,11 +10954,16 @@ export class OpenAiLiveGateway {
         }),
       onVerdict: ({ latencyMs, ...verdict }) => {
         // It is asked for every few words, so only what is new gets into the log.
-        const now = [verdict.press, verdict.key, verdict.line].join();
+        const now = [verdict.press, verdict.key, verdict.line, verdict.next].join();
         if (now !== last) this.diagnose(call, "phone_menu", { ...verdict, latencyMs });
         last = now;
       },
       onPressed: (key) => this.giveNote(call, openAiPrompts(call.locale).menuKeyPressed(key)),
+      onNotTaken: (tries) => {
+        // A call can be over by now, but not replaced by a voice that met no menu yet.
+        const now = this.calls.get(voiceSessionId);
+        if (!now || now === call) this.opts.onKeysNotTaken?.({ voiceSessionId, tries });
+      },
       onError: (error) => this.opts.onError?.(error),
     });
   }
@@ -11518,7 +11540,7 @@ export class OpenAiLiveGateway {
   }
 
   private withWords(call: ActiveCall, { output, ...answer }: StillUnheard["answers"][number]) {
-    const about = wordsOf(output, call, answer.request);
+    const about = wordsOf(output, call, this.namedRequests(call, answer.request));
     return about ? [{ ...answer, about }] : [];
   }
 
@@ -13884,7 +13906,8 @@ export class OpenAiLiveGateway {
     const finishedParts = trimmed(output.finishedParts);
     const withOthers = this.isExternalPhone(call) ? callFailureOf(output) : undefined;
     const privately = withOthers && this.privateFailure(call, withOthers);
-    const about = privately?.text ?? wordsOf(output, call, request);
+    const requests = this.namedRequests(call, request);
+    const about = privately?.text ?? wordsOf(output, call, requests);
     const reply: UnheardAnswer = {
       about,
       sources,
@@ -13897,7 +13920,7 @@ export class OpenAiLiveGateway {
       ...(addedAfter.length && { addedAfter }),
     };
     reply.requestedIn = turnsOf(call, reply, id);
-    const failed = failureOf(output, call.locale, request);
+    const failed = failureOf(output, call.locale, requests);
     let answer: UnheardAnswer | undefined;
     let appendsBefore = call.appends;
     /** `ending` is what she must be given to say, also if there is much before it. */
@@ -13932,8 +13955,7 @@ export class OpenAiLiveGateway {
           : splitText(whole, room);
       // A question or a failure is no result on them, and its own words say what it is.
       const isResult = output.status === "completed" || output.status === "partial";
-      const asked =
-        isResult && !ending && parts.length > 1 ? requestsIn(request, REQUEST_CHARS) : [];
+      const asked = isResult && !ending && parts.length > 1 ? requests : [];
       const ofAll = asked.length > 1 && outputPrompts.partsBefore(parts.length, asked);
       const isNamed = ofAll && byteLength(ofAll) <= APPEND_TOKENS;
       const final = isNamed ? ofAll : parts.pop()!;
@@ -14171,11 +14193,11 @@ export class OpenAiLiveGateway {
     )
       deliver("commentary", prompts.acknowledged[output.status]);
     else if (output.status === "queued_after_card") {
-      const [what = ""] = requestsIn(spoken(output.what).replace(/\s+/gu, " "), REQUEST_CHARS);
+      const [what = ""] = this.namedRequests(call, spoken(output.what).replace(/\s+/gu, " "));
       deliver("commentary", outputPrompts.keptAfterCard(what));
     } else if (output.status === "queued_after_work") {
       const [what = "", running = ""] = [output.what, output.running].map(
-        (words) => requestsIn(spoken(words).replace(/\s+/gu, " "), REQUEST_CHARS)[0],
+        (words) => this.namedRequests(call, spoken(words).replace(/\s+/gu, " "))[0],
       );
       const kept = outputPrompts.keptAfterWork(what, running, output.isLasting === true);
       send("commentary", id, kept, running ? sources : []);
@@ -14189,7 +14211,7 @@ export class OpenAiLiveGateway {
       deliver("conclude", named(prompts.acknowledged.cancellation_refused));
     // Nothing else tells that it is over, as no result of it comes on this call.
     else if (output.status === "stopped") {
-      const [what = ""] = requestsIn(spoken(output.what).replace(/\s+/gu, " "), REQUEST_CHARS);
+      const [what = ""] = this.namedRequests(call, spoken(output.what).replace(/\s+/gu, " "));
       send("commentary", id, outputPrompts.stopped(what), what ? sources : []);
     } else if (output.status === "steered") deliver("conclude", prompts.acknowledged.steered);
     else if (failedAddition(output.status)) {
@@ -14203,7 +14225,7 @@ export class OpenAiLiveGateway {
         this.followNews(call, failure);
       }
     } else if (output.status === "partial") {
-      const sent = added.flatMap((words) => requestsIn(spoken(words), REQUEST_CHARS));
+      const sent = added.flatMap((words) => this.namedRequests(call, spoken(words)));
       deliverResult(outputPrompts.partial(spoken(summary), sent));
       if (summary) told(summary);
     } else if (output.status === "answered") {

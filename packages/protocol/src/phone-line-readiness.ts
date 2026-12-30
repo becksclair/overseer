@@ -127,6 +127,11 @@ export const phoneLineDeviceHealthSchema = z
     selectedAudioPath: phoneLineSelectedAudioPathSchema.optional(),
     manualFallbackActive: z.boolean().optional(),
     manualFallbackReason: phoneLineDuplexFailureReasonSchema.nullable().optional(),
+    /** The country of the SIM that places the calls. */
+    simCountryIso: z
+      .string()
+      .regex(/^[a-z]{2}$/u)
+      .optional(),
   })
   .strict();
 export const PhoneLineDeviceHealthSchema = phoneLineDeviceHealthSchema;

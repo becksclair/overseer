@@ -20,7 +20,6 @@ public final class PhoneLineCompanionInCallService extends InCallService {
 
     private record OwnCall(String callId, Call call, Call.Callback callback) {}
 
-    private final Object keysLock = new Object();
     private volatile OwnCall ownCall;
 
     @Override
@@ -38,7 +37,9 @@ public final class PhoneLineCompanionInCallService extends InCallService {
         Call.Details details = call.getDetails();
         String token = PhoneLineCompanionCall.tokenOf(details);
         if (token == null) return;
-        String callId = controller.claimCompanionCall(this, token, details.getState());
+        String callId = controller.claimCompanionCall(
+            this, token, details.getState(), details.getDisconnectCause()
+        );
         if (callId == null) return;
 
         Call.Callback callback = new Call.Callback() {
@@ -72,21 +73,30 @@ public final class PhoneLineCompanionInCallService extends InCallService {
         if (controller != null) controller.releaseCompanionKeys(this);
     }
 
+    /** Hangs up this call and no other one. Returns false if Telecom has taken it back. */
+    boolean disconnect(String callId) {
+        OwnCall own = ownCall;
+        if (own == null || !own.callId().equals(callId)) return false;
+        own.call().disconnect();
+        return true;
+    }
+
     /** Whether Telecom can press keys on this call. */
     boolean holds(String callId) {
         OwnCall own = ownCall;
         return own != null && own.callId().equals(callId);
     }
 
+    /** Returns null if Telecom has taken the call back. */
     PhoneLineDtmfPlayer.Result playDtmf(String callId, String digits, int pauseMs, BooleanSupplier cancelled) {
         OwnCall own = ownCall;
-        if (own == null || !own.callId().equals(callId)) {
-            return PhoneLineDtmfPlayer.Result.failure("", "No active cellular call available for DTMF");
-        }
-        synchronized (keysLock) {
-            return PhoneLineInCallService.pressKeys(
-                own.call(), digits, PhoneLineDtmfPlayer.DEFAULT_TONE_DURATION_MS, pauseMs, cancelled
-            );
-        }
+        if (own == null || !own.callId().equals(callId)) return null;
+        return PhoneLineInCallService.pressKeys(
+            own.call(),
+            digits,
+            PhoneLineDtmfPlayer.DEFAULT_TONE_DURATION_MS,
+            pauseMs,
+            () -> cancelled.getAsBoolean() || ownCall != own
+        );
     }
 }

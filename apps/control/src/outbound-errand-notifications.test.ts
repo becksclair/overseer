@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import type { EventEnvelope, PhoneLineCallCommandAck } from "@overseer/protocol";
-import { makeSettings } from "./outbound-errand-fixture.ts";
+import { makeSettings, ringsAbout } from "./outbound-errand-fixture.ts";
 import type { BusinessCallChoice } from "./worker-profiles.ts";
 import {
   OutboundErrandOrchestrator,
@@ -185,6 +185,7 @@ describe("errand notifications", () => {
   test("callbacks that promise more stay quiet until one brings the answer", async () => {
     let verdict: "callback" | "agreed" = "callback";
     const lab = setup({
+      readCallBack: ringsAbout(),
       judgeCallback: async ({ turns }) =>
         ({
           verdict,

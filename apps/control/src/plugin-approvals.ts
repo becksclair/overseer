@@ -62,7 +62,7 @@ import {
   type StatedAction,
   statementKey,
   type AskedCheck,
-  type OwnerAsked,
+  type JobAsked,
   statedValues,
   toRemember,
 } from "./owner-asked.ts";
@@ -1429,10 +1429,11 @@ export class PluginApprovals {
     for (const card of this.cards(sessionId, from)) {
       card.threadGeneration = to;
       if (card.told?.by) this.#inherited.add(Object.assign(card.told, { isInDoubt: true }));
-      const open = this.#open.get(card.approvalId);
+      // One that has closed still says why.
+      const open = this.#open.get(card.approvalId) ?? this.#openStore.get(card.approvalId);
       if (!open) continue;
       // A yes makes the call for this scope, and so does a card that comes of it.
-      open.scope.threadGeneration = to;
+      open.scope.threadGeneration = open.shown.threadGeneration = to;
       this.#openStore.note(open);
     }
     for (const card of this.#closed.get(sessionId) ?? [])
@@ -1675,7 +1676,12 @@ export class PluginApprovals {
         if (isSame(up.shown, card) && this.#everywhere(up.shown.sessionId).includes(card))
           this.#report(up.waiting());
       for (const open of this.#open.values())
-        if (open.state === "aside" && isSame(open.shown, card))
+        if (
+          open.state === "aside" &&
+          this.#isKept(open) &&
+          isSame(open.shown, card) &&
+          this.#everywhere(open.shown.sessionId).includes(card)
+        )
           this.#report(this.#answerable(open).waiting());
       this.#reviewWaiting();
     });
@@ -1867,7 +1873,7 @@ export class PluginApprovals {
        * Given if a message can go without a card because the owner asked for it. It is called as the
        * job is handed over, and says later what the request itself leaves in doubt.
        */
-      ownerAsks?: (asked: OwnerAsked) => AskedCheck;
+      ownerAsks?: (asked: JobAsked) => AskedCheck;
       onDecision?: (entry: {
         plugin: string;
         server: string;
@@ -2183,6 +2189,9 @@ export class PluginApprovals {
       };
       const draft = subject && { session, plugin: asksFor.plugin, fingerprint: matches[0]! };
       using _ = { [Symbol.dispose]: () => draft && this.#queuedDrafts.delete(draft) };
+      const repeatedCard = () =>
+        options.repeats ? this.#openStore.get(options.repeats) : undefined;
+      const wasClosed = repeatedCard()?.closed;
       const settle = (
         outcome: PluginApprovalOutcome,
         card?: Pick<PluginMcpApproval, "approvalId">,
@@ -2190,7 +2199,8 @@ export class PluginApprovals {
         why = outcome === "approved" ? "" : whyNot(outcome),
       ) => {
         const approved = outcome === "approved";
-        const before = options.repeats && this.#openStore.get(options.repeats);
+        // Only the call that this happened to is told so, and not what the worker tries after it.
+        const before = wasClosed ? undefined : repeatedCard();
         const unsent = before && notSent("en", { ...before.shown, closed: before.closed });
         const refusal = unsent ? `${unsent}. ${why}` : why;
         // An answer on a card was already recorded synchronously as the owner gave it.
@@ -2381,6 +2391,7 @@ export class PluginApprovals {
       };
       // What it did before, or after they had their answer, the card says.
       if (requestChanged) doubt = DOUBTS.hasAdded;
+      else if (stated && asked?.wantsToSee(stated)) doubt = DOUBTS.wantedToSee;
       else if (
         permissionTier !== "ask" &&
         asked &&
@@ -2673,7 +2684,8 @@ export class PluginApprovals {
         onCard?.(toAnswer);
         refresh();
         report("waiting");
-        this.#noteAskedAnew(options.repeats!);
+        // Only the first card of the turn is for what they had approved.
+        if (!wasClosed) this.#noteAskedAnew(options.repeats!);
         return settle("aside", candidate);
       }
       const answer = Promise.withResolvers<PluginApprovalOutcome>();
@@ -2807,11 +2819,13 @@ export class PluginApprovals {
     return Object.assign(authorize, {
       takesAsked: options.ownerAsks !== undefined,
       askedByOwner: () => asked,
-      forThisRun: (stated: OwnerAsked = {}) => {
+      forThisRun: (stated: JobAsked = {}) => {
         const ofRun = acted.forThisRun();
         const check = options.ownerAsks?.(stated);
-        const own =
-          check && new AskedByOwner(stated, check.doubt, this.ledger.plugins.knownRecipients);
+        // That they want to see it first holds as well where nothing can go without a card for its words.
+        const doubt =
+          check?.doubt ?? (stated.see_first ? async () => DOUBTS.nobodyCompared : undefined);
+        const own = doubt && new AskedByOwner(stated, doubt, this.ledger.plugins.knownRecipients);
         return Object.assign(this.bind(scope, current, screen, refresh, options, ofRun, own), {
           jobBegan(plugins: readonly string[]) {
             // Nothing that this run sends goes without a card, whatever the check says.
@@ -2911,6 +2925,7 @@ export class PluginApprovals {
         const same = calls.findLast(({ what }) => what.matches.includes(args));
         if (same?.repeat === "unclear") return "ask" as const;
         if (acted.isOwnerSilent || mayPayTwice(call)) return "harmless" as const;
+        if (asked?.seesFirst) return "low_risk" as const;
         // They let this job go on, although they knew that it could pay again.
         if (acceptedBy(call).length) return;
         if (calls.some(({ what }) => what.state !== "declined")) return "low_risk" as const;

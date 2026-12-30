@@ -113,7 +113,12 @@ const SITES: { what: string; pattern: RegExp; within?: RegExp; sites: Site[] }[]
     what: "marks an inbox entry as read",
     pattern: /\.markInboxItemReviewed\(/g,
     sites: [
-      site("job-alerts", 1, "owner", "the conversation was open in front of them"),
+      site(
+        "job-alerts",
+        2,
+        ["owner", "over"],
+        "the conversation was open in front of them, or a later message of hers replaced it",
+      ),
       site("inbox-rows", 2, "owner", "they marked its row, in an app or by command"),
       site("card-alerts", 1, "over", "the card was answered or taken down"),
       site("t3-watch-news", 1, "over", "the request was answered"),
@@ -196,11 +201,12 @@ const SITES: { what: string; pattern: RegExp; within?: RegExp; sites: Site[] }[]
       ),
       site(
         "job-alerts",
-        13,
+        15,
         ["read", "over", "kept"],
         "`#check` after its reading, also of the call where they answered its question, with the " +
           "entry unless all was heard; `#checkItem` in the inbox; both without an alert if the " +
-          "owner had called off what it was for",
+          "owner had called off what it was for; `ofIncomingCall`, whose caller runs it as it " +
+          "saves the report of the call",
       ),
       site("runtime", 1, "kept", "another `settle`, of how much effort a task takes"),
       site("live-context-briefing", 1, "kept", "another `settle`, of a source that loads"),

@@ -617,7 +617,16 @@ final class PhoneLineNativeWebRtcSession {
         String callDirection,
         Listener listener
     ) {
-        this(appContext, callId, mode, callerNumber, callDirection, false, listener);
+        this(
+            appContext,
+            callId,
+            mode,
+            callerNumber,
+            callDirection,
+            false,
+            PhoneLineDuplexMonitor.Config.defaults(),
+            listener
+        );
     }
 
     PhoneLineNativeWebRtcSession(
@@ -627,6 +636,7 @@ final class PhoneLineNativeWebRtcSession {
         String callerNumber,
         String callDirection,
         boolean allowBluetoothListenIn,
+        PhoneLineDuplexMonitor.Config monitoring,
         Listener listener
     ) {
         this.appContext = appContext.getApplicationContext();
@@ -651,7 +661,7 @@ final class PhoneLineNativeWebRtcSession {
         this.duplexMonitor = new PhoneLineDuplexMonitor(
             this.callId,
             resolvedDeviceId,
-            PhoneLineDuplexMonitor.Config.defaults(),
+            monitoring,
             System::currentTimeMillis,
             (failedCallId, reason, alert, metrics) -> {
                 // S10: Claim metrics emission once so stopInternal never emits duplicate latency metrics.
@@ -681,7 +691,7 @@ final class PhoneLineNativeWebRtcSession {
             () -> {
                 duplexMonitor.onAssistantPlaybackStopped(System.currentTimeMillis());
                 final long startedNs = System.nanoTime();
-                final long[] writtenMs = { 0L };
+                final long[] writtenBytes = { 0L };
                 PhoneLineDtmfPlayer.Result result = PhoneLineInBandDtmfSynthesizer.streamSequence(
                     digits,
                     SAMPLE_RATE,
@@ -692,9 +702,9 @@ final class PhoneLineNativeWebRtcSession {
                         if (!txGate.offerDtmfFrame(frame, 50L, closed, aborted)) {
                             return false;
                         }
-                        writtenMs[0] += PhoneLineInBandDtmfSynthesizer.FRAME_MS;
+                        writtenBytes[0] += frame.length;
                         TimeUnit.NANOSECONDS.sleep(PhoneLineInBandDtmfSynthesizer.waitNs(
-                            writtenMs[0], System.nanoTime() - startedNs
+                            writtenBytes[0], SAMPLE_RATE, System.nanoTime() - startedNs
                         ));
                         return !closed.get();
                     }
@@ -704,6 +714,10 @@ final class PhoneLineNativeWebRtcSession {
                 return result.via(PhoneLineDtmfPlayer.SENT_AS_AUDIO_TONE);
             }
         );
+    }
+
+    boolean canSendTones() {
+        return !closed.get() && txOutputStream != null;
     }
 
     String callId() {
@@ -1833,6 +1847,9 @@ final class PhoneLineNativeWebRtcSession {
 
         @Override
         protected void onConnection(PeerConnection.PeerConnectionState state, long atMs) {
+            if (state == PeerConnection.PeerConnectionState.CONNECTED) {
+                duplexMonitor.markMediaConnected(System.currentTimeMillis());
+            }
             if (state == PeerConnection.PeerConnectionState.FAILED
                     || state == PeerConnection.PeerConnectionState.CLOSED) {
                 stop("webrtc_connection_" + state.name());

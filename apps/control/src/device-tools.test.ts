@@ -1,5 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { createDeviceActions, forHandset, type PhoneAction } from "./device-tools.ts";
+import {
+  createDeviceActions,
+  forHandset,
+  type PhoneAction,
+  type PhoneResult,
+} from "./device-tools.ts";
 import { googlePlaceHours, googlePlaceSearch, photonPlaceSearch } from "./phone-places.ts";
 
 const session = "caller";
@@ -13,17 +18,18 @@ function harness(
   const handler = createDeviceActions<string>({
     handoff,
     now: () => now,
-    search: async () => [
-      { name: "Far", address: "B", ...coords, latitude: 40.46 },
-      {
+    search: async (_query, _center, category) => {
+      const far = { name: "Far", address: "B", ...coords, latitude: 40.46 };
+      const closest = {
         name: closestName,
         address: "A",
         ...coords,
         latitude: 40.422,
         googlePlaceId: "test-places-id",
-      },
-      { name: "Other city", address: "C", latitude: 1, longitude: 2 },
-    ],
+      };
+      const elsewhere = { name: "Other city", address: "C", latitude: 1, longitude: 2 };
+      return category ? [elsewhere, far, closest] : [closest, far, elsewhere];
+    },
     dispatch: async (sessionId, action) => {
       actions.push({ sessionId, action });
       return action.kind === "location"
@@ -39,6 +45,20 @@ function harness(
   }
   return { handler, actions, call, expire: () => (now += 16 * 60_000) };
 }
+
+const here = async (): Promise<PhoneResult> => ({ status: "location", ...coords });
+const findWith = async (
+  search: ReturnType<typeof googlePlaceSearch>,
+  dispatch: () => Promise<PhoneResult>,
+  args: object,
+) => {
+  const { structuredContent } = await createDeviceActions({ dispatch, search })(
+    session,
+    "find_nearby_place",
+    { ...args },
+  );
+  return structuredContent as Record<string, unknown>;
+};
 
 describe("operator phone tools", () => {
   test("opening a link only dispatches a validated HTTPS URL to the caller", async () => {
@@ -121,9 +141,13 @@ describe("operator phone tools", () => {
 
   test("the second turn reuses the exact nearby place only in its own session and while fresh", async () => {
     const { call, actions, expire } = harness();
-    const { candidates } = (await call("find_nearby_place", { query: "estanco" }))
-      .structuredContent;
-    expect(candidates.map((p: { name: string }) => p.name)).toEqual(["Closest", "Far"]);
+    const estanco = { query: "estanco", osmTag: "shop:tobacco" };
+    const { candidates } = (await call("find_nearby_place", estanco)).structuredContent;
+    expect(candidates.map((p: { name: string }) => p.name)).toEqual([
+      "Closest",
+      "Far",
+      "Other city",
+    ]);
     expect(candidates[0].straightLineDistanceMeters).toBe(111);
     const { placeId } = candidates[0];
     expect((await call("walk_to_place", { placeId }, "other")).isError).toBe(true);
@@ -327,21 +351,69 @@ describe("operator phone tools", () => {
     expect(actions).toHaveLength(0);
   });
 
-  test("a denied location does not reach the search provider", async () => {
-    let searched = false;
-    const handler = createDeviceActions({
-      dispatch: async () => ({ status: "unavailable", message: "Location permission denied." }),
-      search: async () => {
-        searched = true;
-        return [];
-      },
+  describe("anywhere in the world", () => {
+    const message = "Location permission denied.";
+    const nowhere = async (): Promise<PhoneResult> => ({ status: "unavailable", message });
+    const inTown = { latitude: 52.1, longitude: -9.5 };
+
+    test("Google finds a named place, and the location only leans the search", async () => {
+      const asked: Record<string, unknown>[] = [];
+      const google = googlePlaceSearch("fixture", (async (_url, init) => {
+        asked.push(JSON.parse(String(init?.body)));
+        return Response.json({
+          places: [
+            { displayName: { text: "Loom Hall" }, formattedAddress: "Portmar", location: inTown },
+            { displayName: { text: "Loom Hall" }, formattedAddress: "Here", location: coords },
+          ],
+          ...(asked.length === 1 && { nextPageToken: "further" }),
+        });
+      }) as typeof fetch);
+      const query = "Loom Hall Portmar";
+
+      const near = await findWith(google, here, { query });
+      expect(near).toMatchObject({
+        candidates: [
+          { address: "Portmar", straightLineDistanceMeters: 1_371_930 },
+          { address: "Here", straightLineDistanceMeters: 0 },
+        ],
+        hasMore: expect.any(String),
+      });
+      expect(near).not.toHaveProperty("radiusMeters");
+      expect(asked[0]).toMatchObject({ locationBias: { circle: { center: coords } } });
+      expect(asked[0]).not.toHaveProperty("rankPreference");
+
+      const unknown = await findWith(google, nowhere, { query });
+      expect(unknown).toMatchObject({
+        status: "places",
+        withoutLocation: expect.stringContaining(message),
+        candidates: [{ address: "Portmar" }, { address: "Here" }],
+      });
+      expect(unknown).not.toHaveProperty("hasMore");
+      expect(asked[1]).toEqual({ textQuery: query, pageSize: 5 });
     });
-    const res = await handler(session, "find_nearby_place", { query: "estanco" });
-    expect(res).toMatchObject({
-      isError: true,
-      structuredContent: { message: "Location permission denied." },
+
+    test("OpenStreetMap finds a named place too, and says how far it looks for a category", async () => {
+      const urls: URL[] = [];
+      const photon = photonPlaceSearch((async (input) => {
+        urls.push(new URL(String(input)));
+        const geometry = { type: "Point", coordinates: [inTown.longitude, inTown.latitude] };
+        const properties = { name: "Loom Hall", city: "Portmar", country: "Ireland" };
+        return Response.json({ features: [{ geometry, properties }] });
+      }) as typeof fetch);
+      const query = "Loom Hall Portmar";
+      for (const dispatch of [here, nowhere])
+        expect(await findWith(photon, dispatch, { query })).toMatchObject({
+          candidates: [{ name: "Loom Hall", address: "Portmar, Ireland" }],
+        });
+      const florist = { query: "florist Portmar", osmTag: "shop:florist" };
+      expect(await findWith(photon, here, florist)).toMatchObject({ radiusMeters: 10_000 });
+      expect(await findWith(photon, nowhere, florist)).not.toHaveProperty("radiusMeters");
+
+      const sent = (name: string) => urls.map(({ searchParams }) => searchParams.get(name));
+      expect(sent("bbox")).toEqual([null, null, null, null]);
+      expect(sent("lat")).toEqual(["40.421", null, "40.421", null]);
+      expect(sent("q")).toEqual([query, query, null, florist.query]);
     });
-    expect(searched).toBe(false);
   });
 
   test("keyless search looks up nearby categories and names and returns usable coordinates", async () => {

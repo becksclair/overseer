@@ -1338,6 +1338,8 @@ async function startDaemon(
     },
     judgeLastWords: createLastWordsJudge(decisions),
     judgePhoneMenu: createPhoneMenuJudge(decisions),
+    onKeysNotTaken: ({ voiceSessionId, tries }) =>
+      voice?.outboundErrands?.keysNotTaken(voiceSessionId, tries),
     matchAnswer: createAnswerMatcher(decisions),
     judgePromise: withoutCredentialsIn(createPromiseJudge(decisions)),
     onRequestDropped: (request) => voice?.handleLastWordsDropped(request),
@@ -1618,11 +1620,12 @@ async function startDaemon(
     onStopDelayed,
     ownerClock,
     phoneCallLearning,
-    generateVoicePreview: (voiceId, language) =>
+    generateVoicePreview: (voiceId, language, style) =>
       generateOpenAiVoicePreview({
         apiKey: openAiApiKey,
         voice: voiceId,
         language,
+        style,
         signal: shutdown.signal,
       }),
     generateReadAloud: ({ signal, ...input }) =>

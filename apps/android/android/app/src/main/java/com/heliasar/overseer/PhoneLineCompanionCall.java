@@ -65,12 +65,14 @@ final class PhoneLineCompanionCall {
     }
 
     /** Returns the id of the call that this token was made for, once, and null for any other call. */
-    synchronized String claim(String token, int telecomState) {
+    synchronized String claim(String token, int telecomState, DisconnectCause cause) {
         if (token == null || !token.equals(armedToken)) return null;
         String callId = armedCallId;
         disarm();
         status = new Status(callId, telecomState, null);
         live = true;
+        // It can already have ended when Telecom hands it over.
+        update(callId, telecomState, cause);
         return callId;
     }
 

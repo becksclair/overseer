@@ -3184,6 +3184,8 @@ export type PhoneMenuVerdict = {
   holds?: MenuKey | undefined;
   /** The other end turned the last key down, and offers the same menu again. */
   isRefused?: boolean | undefined;
+  /** What a machine made of the last key, as one of the choices of `PHONE_MENU_NEXT`, if clear. */
+  next?: string | undefined;
   /** The best key so far and how sure that is, for the host's log. */
   key: string;
   confidence: number;
@@ -3346,12 +3348,12 @@ export function createPhoneMenuJudge(options: DecisionsOptions): PhoneMenuJudge 
     if (!key || !fit || !effect || !menu || !line) return;
     const { another = 0, refused = 0 } = next?.probabilities ?? {};
     const best = MENU_KEYS.find((value) => value === key.choice);
+    const isMachine = line.choice === "machine" && line.confidence >= MENU_CONFIDENCE.line;
     // Whatever this asks for holds of every reading that a key goes out on.
     const canBePressed =
       fit.choice === "exact" &&
       (effect.probabilities.leads ?? 0) >= MENU_CONFIDENCE.effect &&
-      line.choice === "machine" &&
-      line.confidence >= MENU_CONFIDENCE.line &&
+      isMachine &&
       // The rest of a menu that had its key can hold the option for the next question. One that only
       // begins again may have taken the key just now, so that is left to her work.
       (!before.length || another + refused >= MENU_CONFIDENCE.next);
@@ -3368,6 +3370,7 @@ export function createPhoneMenuJudge(options: DecisionsOptions): PhoneMenuJudge 
       press: isClear ? best : undefined,
       holds: isHolding ? best : undefined,
       isRefused: refused > another,
+      next: isMachine && next && next.confidence >= MENU_CONFIDENCE.next ? next.choice : undefined,
       key: key.choice,
       confidence: key.confidence,
       line: line.choice as PhoneMenuVerdict["line"],
@@ -5741,6 +5744,10 @@ export type ErrandVerdict =
   | "declined"
   | "callback"
   | "voicemail"
+  /** Only recorded voices, and nobody came on the line. */
+  | "menu"
+  /** Somebody came on the line and the assistant said nothing to them. */
+  | "unheard"
   | "partial";
 type ErrandPrice = {
   turn: number;
@@ -5845,12 +5852,17 @@ export type ErrandJudge = (input: {
   authority?: "information" | "transaction" | "status";
   /** An earlier call for this errand may have left a booking or order standing. */
   mayAlreadyStand?: boolean;
-  /** The venue rang back, and the assistant only took a message, because it may accept nothing. */
-  onlyTookMessage?: boolean;
+  /** The venue rang back about a request that had already been made to it. */
+  venueRangBack?: boolean;
+  /** Keys that the assistant pressed on the call, as for a phone menu. No turn shows them. */
+  keysPressed?: number | undefined;
   prices?: readonly ErrandPrice[];
   previousTerms?: string;
   goal: string;
+  /** What was known before the call. */
   details?: string;
+  /** What the assistant looked up or did while the call went on. */
+  foundOnCall?: readonly { at: string; text: string }[];
   constraints?: readonly string[];
   /** The owner set limits for this errand, so that no charge goes without saying. */
   hasLimits?: boolean;
@@ -5957,6 +5969,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
     callDate,
     goal,
     details,
+    foundOnCall,
     constraints,
     hasLimits,
     ownerDecisions,
@@ -5972,7 +5985,8 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
     previousTerms,
     authority,
     mayAlreadyStand,
-    onlyTookMessage,
+    venueRangBack,
+    keysPressed,
     privateObjective,
   }) => {
     if (!turns.length) return undefined;
@@ -6009,6 +6023,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
         }));
       });
       const deciding = { ...options, timeoutMs: options.timeoutMs ?? 15000 };
+      const saidNothing = !turns.some((t) => t.speaker === "assistant");
       const call: Parameters<typeof decideWithConfidence>[1] = [
         {
           role: "developer",
@@ -6020,11 +6035,14 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
             (mayAlreadyStand
               ? " An earlier call for this errand may already have arranged it, and this call had to find out first. If the venue confirms that arrangement on terms the owner's goal and answers allow, the requested action is agreed and the venue's commitment is made, even though it dates from the earlier call. If the venue cannot tell whether it exists, a commitment remains unclear."
               : "") +
-            (onlyTookMessage
-              ? " The venue rang back about a request that had already been made to it. The assistant was told to accept nothing and only took a message, so that it said neither yes nor no is no sign of doubt. If the venue confirms what the owner asked for and authority allows it, select agreed, and the venue's commitment is made. If the venue waits for a yes, or gives a price or a condition that the owner has not accepted, select changed, because the owner has to decide. If it has no final answer yet and will ring again, select callback, whatever it said about the delay."
+            (venueRangBack
+              ? " The venue rang back about a request that had already been made to it. That the assistant said neither yes nor no is no sign of doubt. If the venue confirms what the owner asked for and authority allows it, select agreed, and the venue's commitment is made. If the venue still waits for a yes at the end, or gives a price or a condition that the owner has not accepted, select changed, because the owner has to decide. If it has no final answer yet and will ring again, select callback, whatever it said about the delay."
               : "") +
             (acceptedOffer
               ? " The owner has since said yes to goal.acceptedOffer. Its terms replace those of goal.asked where they differ, such as the time, and the rest still stands. An arrangement on those terms is the requested action, within the mandate. Anything beyond them is not."
+              : "") +
+            (foundOnCall
+              ? " The details were written before the call. foundOnCall is what the assistant looked up while it went on, so where the two differ, it counts. It shows what is so, not what the owner allows."
               : "") +
             (callDate ? ` The call took place on ${callDate}.` : ""),
         },
@@ -6033,6 +6051,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
           text: JSON.stringify({
             goal: acceptedOffer ? { asked: goal, acceptedOffer } : goal,
             details,
+            foundOnCall,
             constraints,
             ownerDecisions,
             previousTerms,
@@ -6041,6 +6060,12 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
             conditions,
             authority,
             privateObjective,
+            ...((keysPressed || saidNothing) && {
+              assistantOnTheCall: {
+                turnsSpoken: turns.filter((t) => t.speaker === "assistant").length,
+                keysPressed: keysPressed ?? 0,
+              },
+            }),
             turns: turns.map(({ speaker, text }, index) => ({ index, speaker, text })),
           }),
         },
@@ -6091,6 +6116,20 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
                 "A requested fact is actually missing. Do not select solely because of an unfinished sentence after the requested facts were given.",
             },
             { value: "voicemail", description: "Voicemail rather than a live exchange." },
+            {
+              value: "menu",
+              description:
+                "Only a phone menu, an announcement to hold or another recording that did not give what was asked for, and nobody ever came on the line. If a recording did give it, the question is answered.",
+            },
+            ...(saidNothing
+              ? [
+                  {
+                    value: "unheard",
+                    description:
+                      "A live person came on the line, also after a menu or only to say hello, and the assistant never spoke to them.",
+                  },
+                ]
+              : []),
             { value: "open", description: "The objective is unresolved or unclear." },
           ],
         },
@@ -6299,7 +6338,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
               value: "none",
               description: mayAlreadyStand
                 ? "Nothing. The venue made clear that the earlier call left nothing standing, and nothing new was arranged."
-                : `Nothing. Includes a refusal, an enquiry, an offer nobody accepted, a provisional idea still being checked${onlyTookMessage ? " and something undone before the end" : ", something undone before the end, and confirming what was arranged before this call"}.`,
+                : `Nothing. Includes a refusal, an enquiry, an offer nobody accepted, a provisional idea still being checked${venueRangBack ? " and something undone before the end" : ", something undone before the end, and confirming what was arranged before this call"}.`,
             },
             {
               value: "made",
@@ -6397,6 +6436,10 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
         evidence =
           own && own.choice !== "none" && own.confidence >= 0.5 ? Number(own.choice.slice(5)) : -1;
       }
+      // None of them rests on one sentence, so the last thing that was heard stands for it.
+      const reachedNobody = ["voicemail", "menu", "unheard"].includes(verdict.choice);
+      if (reachedNobody)
+        evidence = turns[chosen]?.speaker === "venue" ? chosen : (venueTurns.at(-1) ?? -1);
       const certain = standing && standing.confidence >= 0.75;
       const beyond: ErrandBeyond[] = [
         ...(when?.choice === "ruled_out" ? (["time"] as const) : []),
@@ -6429,10 +6472,17 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
         hasBooked &&
         !beyond.length &&
         (!booked || verdict.choice !== "agreed" || (!certain && verdict.confidence < 0.75));
-      // A refusal or an offer that awaits the owner leaves nothing standing. A sure "none" bears it out.
-      // An offer needs less, because a wrong one only asks the owner a question.
+      // A refusal, an offer that awaits the owner or an answer on a call that only asks leaves nothing
+      // standing. A sure "none" bears it out. An offer needs less, because a wrong one only asks the
+      // owner a question. Where the assistant never spoke, a wrong one only misnames who or what came
+      // on the line. A voicemail says that nobody was there, so a person or an answer must not pass
+      // for one.
+      const isAnswer = verdict.choice === "answered" && authority !== "transaction";
       const nothingStands =
-        ((verdict.choice === "declined" && verdict.confidence >= 0.5) ||
+        (((verdict.choice === "declined" || isAnswer) && verdict.confidence >= 0.5) ||
+          (saidNothing &&
+            ["menu", "unheard"].includes(verdict.choice) &&
+            verdict.confidence >= 0.5) ||
           (verdict.choice === "changed" && verdict.confidence >= 0.4)) &&
         certain &&
         standing.choice === "none";

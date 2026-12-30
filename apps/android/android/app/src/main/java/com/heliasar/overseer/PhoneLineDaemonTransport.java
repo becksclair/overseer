@@ -280,6 +280,19 @@ final class PhoneLineDaemonTransport {
     }
 
     private void drainStateUploads(String pairing) {
+        sendStates(pairing);
+        onceStatesAreSent(pairing);
+    }
+
+    /** Tells the controller if every state is out. Otherwise it is told after the last one. */
+    void onceStatesAreSent(String pairing) {
+        synchronized (stateUploadLock) {
+            if (!current(pairing) || stateUploadInFlight || pendingStateUpload != null) return;
+        }
+        controller.onCallStatesSent();
+    }
+
+    private void sendStates(String pairing) {
         while (true) {
             PhoneLineCallState.Snapshot next;
             synchronized (stateUploadLock) {
@@ -358,14 +371,33 @@ final class PhoneLineDaemonTransport {
 
     JSONObject postCommandAckSync(String pairing, JSONObject body) throws Exception {
         SecureCredentialPlugin.DeviceConfig config = SecureCredentialPlugin.config(appContext, pairing);
-        return SecureCredentialPlugin.executeRequest(
+        return postAck(body, ack -> SecureCredentialPlugin.executeRequest(
             Clients.HTTP,
             config,
             "/v1/phone-line/commands/ack",
             "POST",
-            body,
+            ack,
             MAX_DAEMON_RESPONSE_BYTES
-        );
+        ));
+    }
+
+    interface AckPost {
+        JSONObject post(JSONObject ack) throws Exception;
+    }
+
+    /**
+     * A service from before {@code dtmfSentAs} refuses an answer that has it. Without an answer the
+     * assistant would take the keys for lost and press them again, so it goes out without the field.
+     */
+    static JSONObject postAck(JSONObject ack, AckPost service) throws Exception {
+        try {
+            return service.post(ack);
+        } catch (SecureCredentialPlugin.HttpStatusException refused) {
+            if (refused.code != 400 || !ack.has("dtmfSentAs")) throw refused;
+            JSONObject known = new JSONObject(ack.toString());
+            known.remove("dtmfSentAs");
+            return service.post(known);
+        }
     }
 
     private void postCommandAckAsync(String pairing, JSONObject ack) {
@@ -500,6 +532,11 @@ final class PhoneLineDaemonTransport {
         synchronized (streamLock) {
             if (!running || streamGeneration != generation) return;
             activeStreamCall = null;
+            // It was woken only to ask whether it has a role by now.
+            if (refused && !controller.isPhoneLineTransportEligible()) {
+                running = false;
+                return;
+            }
             // Only a missing pairing ends this. Pairing again starts it anew.
             if (!SecureCredentialPlugin.hasStoredEnrollment(appContext)) {
                 running = false;

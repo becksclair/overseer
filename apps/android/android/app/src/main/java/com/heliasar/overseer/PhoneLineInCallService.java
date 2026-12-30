@@ -26,7 +26,6 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -35,6 +34,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 
 /**
  * Public-SDK {@link InCallService} active ONLY when Overseer holds {@code RoleManager.ROLE_DIALER}
@@ -88,7 +88,6 @@ public final class PhoneLineInCallService extends InCallService {
     private final Map<Call, String> callToId = new LinkedHashMap<>();
     private final Map<String, Call> idToCall = new LinkedHashMap<>();
     private final Map<Call, Call.Callback> callCallbacks = new HashMap<>();
-    private final ConcurrentHashMap<String, Object> dtmfLocks = new ConcurrentHashMap<>();
     private final AtomicReference<Map<String, CallEndpoint>> endpointsById =
         new AtomicReference<>(Map.of());
     private final ExecutorService routeExecutor = Executors.newSingleThreadExecutor(r -> {
@@ -143,7 +142,6 @@ public final class PhoneLineInCallService extends InCallService {
                 // Best-effort cleanup on unbind/destroy.
             }
         }
-        dtmfLocks.clear();
         endpointsById.set(Map.of());
     }
 
@@ -210,7 +208,6 @@ public final class PhoneLineInCallService extends InCallService {
             call.unregisterCallback(callback);
         }
         if (callId == null) return;
-        dtmfLocks.remove(callId);
         Log.i(TAG, "Call removed id=" + callId);
         controller().onInCallRemoved(callId, remaining);
         if (remaining) {
@@ -261,7 +258,7 @@ public final class PhoneLineInCallService extends InCallService {
         return PhoneLineCallController.CommandOutcome.success(target.getKey());
     }
 
-    PhoneLineCallController.CommandOutcome endCall(String requestedCallId) {
+    PhoneLineCallController.CommandOutcome endCall(String requestedCallId, Consumer<String> beforeEnd) {
         Map.Entry<String, Call> target = (requestedCallId != null && !requestedCallId.isBlank())
             ? resolveCall(requestedCallId, call -> callStateOf(call) != Call.STATE_DISCONNECTED)
             : selectPrimaryCall(true);
@@ -270,6 +267,7 @@ public final class PhoneLineInCallService extends InCallService {
         }
         Call call = target.getValue();
         int state = callStateOf(call);
+        beforeEnd.accept(target.getKey());
         if (state == Call.STATE_RINGING || state == Call.STATE_SIMULATED_RINGING) {
             call.reject(Call.REJECT_REASON_DECLINED);
         } else {
@@ -288,12 +286,7 @@ public final class PhoneLineInCallService extends InCallService {
         if (target == null) {
             return PhoneLineDtmfPlayer.Result.failure("", "No active cellular call available for DTMF");
         }
-        String callId = target.getKey();
-        Call call = target.getValue();
-        Object callLock = dtmfLocks.computeIfAbsent(callId, key -> new Object());
-        synchronized (callLock) {
-            return pressKeys(call, digits, toneDurationMs, pauseMs, cancelled);
-        }
+        return pressKeys(target.getValue(), digits, toneDurationMs, pauseMs, cancelled);
     }
 
     /** Presses keys through Telecom, which the network carries apart from the call audio. */
@@ -422,6 +415,7 @@ public final class PhoneLineInCallService extends InCallService {
             displayName,
             connectTime,
             disconnectLabel,
+            disconnectCodeOf(details),
             accountHandle
         );
 
@@ -434,7 +428,7 @@ public final class PhoneLineInCallService extends InCallService {
 
     /**
      * Shared deterministic primary-call selector used by BOTH current-state reporting and
-     * omitted-callId {@link #endCall(String)}.
+     * omitted-callId {@link #endCall}.
      */
     private Map.Entry<String, Call> selectPrimaryCall(boolean excludeDisconnected) {
         synchronized (callsLock) {
@@ -624,6 +618,11 @@ public final class PhoneLineInCallService extends InCallService {
             return PhoneLineCallState.DIRECTION_OUTBOUND;
         }
         return null;
+    }
+
+    private static Integer disconnectCodeOf(Call.Details details) {
+        DisconnectCause cause = details != null ? details.getDisconnectCause() : null;
+        return cause != null ? cause.getCode() : null;
     }
 
     private static String disconnectLabelOf(Call.Details details, int state) {

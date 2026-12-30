@@ -35,6 +35,7 @@ import { onePasswordToolNames } from "./onepassword-secrets.ts";
 import { endPhoneCallToolName, sendDtmfToolName } from "./phone-call-tools.ts";
 import { placeOutboundPhoneErrandToolName } from "./outbound-errand.ts";
 import { controlPrompts } from "./prompts/index.ts";
+import { createPublicWebVerifyBinding } from "./public-web-verify.ts";
 import { PUBLIC_WEB_TOOL_NAMES } from "./public-web-verify.ts";
 import { reminderChangeTools } from "./reminder-changes.ts";
 import {
@@ -194,7 +195,8 @@ async function installPlugin(
     JSON.stringify({
       $schema: `${schemas}/plugin.schema.json`,
       name: plugin,
-      description: "Fixture connector",
+      description: "All that this fixture is for",
+      extensions: { "com.openai": { interface: { shortDescription: "Fixture connector" } } },
     }),
   );
   writeFileSync(
@@ -234,11 +236,9 @@ const OUT_OF_REACH =
   "It cannot reach the owner's calendar, mail, or notes. What this conversation does not already hold of them is unknown here, not empty.";
 /** What it hears of texts is the same for each of these turns, and has a test of its own. */
 const TEXTS = `${WHAT_TEXTS_ARE} ${NO_SMS}`;
-// Typed requests get visit guidance after the device, and requests from a call who the reply is for.
+// On a call, who the reply is for comes after the device.
 const factsOf = (deviceContext: string) => {
   const [, ...parts] = deviceContext.split("\n\n").filter((part) => part !== REPLY_IS_FOR_VOICE);
-  const { visitHours } = controlPrompts("en");
-  if ([true, false].some((hasMaps) => parts[0] === visitHours(hasMaps))) parts.shift();
   return parts.join("\n\n").replace(` ${TEXTS}`, "");
 };
 
@@ -266,6 +266,7 @@ async function asked(
     plugins?: Readonly<Record<string, SignIn>>;
     memory?: NonNullable<OperatorRuntimeOptions["hindsight"]>;
     own?: NonNullable<OperatorRuntimeOptions["portableRead"]>;
+    web?: NonNullable<OperatorRuntimeOptions["ownerWeb"]>;
   } = {},
 ) {
   const asker = from === "phone" ? "phone" : "desktop";
@@ -278,6 +279,7 @@ async function asked(
     openAiRealtime: new FakePhoneRealtime(),
     ...(setup.memory && { hindsight: setup.memory }),
     ...(setup.own && { portableRead: setup.own }),
+    ...(setup.web && { ownerWeb: setup.web }),
   });
   const control = await connect(runtime.port!, "chat", {
     type: "start",
@@ -301,13 +303,22 @@ async function asked(
     await until(() => outcomes(ledger, "chat").length === 1);
     const { deviceContext, tools, userTexts } = fixture.requests[0]!;
     expect(userTexts.join()).toContain("Am I free this afternoon?");
-    return { tools, facts: factsOf(deviceContext) };
+    return { tools, deviceContext, facts: factsOf(deviceContext) };
   } finally {
     control.close();
     await runtime.close();
     ledger.close();
   }
 }
+
+const web = () => createPublicWebVerifyBinding({ ownerResearch: true });
+test("on a call she is told where opening hours come from, as in the chat, if she can look there", async () => {
+  const guidance = controlPrompts("en").visitHours("web");
+  for (const from of ["call", "phone"] as const) {
+    expect((await asked(from, { web })).deviceContext.split("\n\n")).toContain(guidance);
+    expect((await asked(from)).deviceContext).not.toContain("Opening hours");
+  }
+});
 
 /** Workers that have found the plugin gmail, by a clock that the test can move. */
 async function inventory(signIn: SignIn | { expires_in: number }) {
@@ -380,6 +391,9 @@ test("it is known of every tool whether it searches something of the owner's", (
     ]),
   );
 });
+
+/** How the call line knows a plugin that `installPlugin` has put there. */
+const connected = (name: string) => ({ name, description: "Fixture connector" });
 
 describe("what a turn knows about the sources it has", () => {
   // One place left out made the ones it was told of look like all there are.
@@ -579,14 +593,14 @@ describe("what a turn knows about the sources it has", () => {
       // What the owner turned off is off at once.
       ledger.plugins.setEnabled("gmail", false);
       expect(coordinator.usablePlugins()).toEqual(["fastmail"]);
-      expect(coordinator.connectedApps()).toEqual({ open: ["fastmail"], signedOut: [] });
+      expect(coordinator.connectedApps()).toEqual({ open: [connected("fastmail")], signedOut: [] });
     });
 
     test("are found by a look that is waited for while none has ended yet", async () => {
       const { ledger, coordinator } = await inventory("connected");
       void coordinator.invalidatePluginInventory();
       expect(coordinator.connectedApps()).toEqual({ open: [], signedOut: [] });
-      expect(await coordinator.lookAtApps()).toEqual({ open: ["gmail"], signedOut: [] });
+      expect(await coordinator.lookAtApps()).toEqual({ open: [connected("gmail")], signedOut: [] });
       ledger.plugins.stateFingerprint = () => {
         throw new Error("Not now");
       };
@@ -597,7 +611,7 @@ describe("what a turn knows about the sources it has", () => {
       const { clock, coordinator } = await inventory({ expires_in: 3_600 });
       clock.ahead = 3_600_000;
       expect(coordinator.usablePlugins()).toEqual([]);
-      expect(coordinator.connectedApps()).toEqual({ open: [], signedOut: ["gmail"] });
+      expect(coordinator.connectedApps()).toEqual({ open: [], signedOut: [connected("gmail")] });
     });
 
     test.each(["fails", "finds things still changing"])(

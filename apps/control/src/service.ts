@@ -7,6 +7,8 @@ import {
   standingInstructionChangeSchema,
   workerProfileSettingsSchema,
 } from "@overseer/protocol";
+import type { RingAgain } from "./after-call-turn.ts";
+import { ringVenueAgain } from "./ring-venue-again-tool.ts";
 import { bindStandingTools, type RuleWord, standingTools } from "./standing-instructions.ts";
 import {
   PUBLIC_WEB_FETCH_TOOL_NAME,
@@ -28,6 +30,7 @@ import {
 import { z } from "zod";
 import {
   personaLanguage,
+  personaReadingStyle,
   resolvePersonaVoice,
   resolvePersonaVoiceOutputGainDb,
 } from "@overseer/personas";
@@ -92,6 +95,7 @@ import {
 } from "./restaurant-rehearsal.ts";
 import { PhoneLineControlBridge, handlePhoneLineControlRoute } from "./phone-line-control.ts";
 import {
+  phonesForCallsToolName,
   placeOutboundPhoneErrandToolName,
   type OutboundErrandToolBindingFactory,
   type OwnerChatDeliveryInput,
@@ -214,6 +218,7 @@ import {
 } from "./phone-line-live-routes.ts";
 import type { OpenAiChecks } from "./openai-checks.ts";
 import { PhoneLineWatch } from "./phone-line-watch.ts";
+import { CallPhones } from "./call-phones.ts";
 import { VoiceWatch } from "./voice-watch.ts";
 import {
   actionToJudge,
@@ -223,7 +228,7 @@ import {
   ownerGaveFullName,
   statementKey,
   type AskedCheck,
-  type OwnerAsked,
+  type JobAsked,
   earlierToJudge,
   sentToJudge,
   type EarlierSaid,
@@ -389,6 +394,7 @@ import {
   type PhoneDecisionReplyRequest,
   type PhoneDecisionReplyResponse,
   phoneLineSettingsUpdateSchema,
+  phonesForCallsUpdateSchema,
   problemReportRequestSchema,
   MAX_ATTACHMENT_TOTAL_BYTES,
   draftMessageSchema,
@@ -524,6 +530,7 @@ import type { NowFollowupWriteBinding } from "./now-followup-tool.ts";
 import type { PersonalLookupSubagentBinding } from "./personal-lookup-subagent.ts";
 import {
   chooseMainPhone,
+  choosePhoneForCalls,
   clearPhoneChoice,
   pairingRouting,
   reportPhoneCapabilities,
@@ -2188,6 +2195,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
     phoneLineControl instanceof PhoneLineControlBridge
       ? new PhoneLineWatch(ledger, phoneLineControl)
       : undefined;
+  const callPhones =
+    phoneLineControl instanceof PhoneLineControlBridge
+      ? new CallPhones(
+          ledger,
+          phoneLineControl,
+          (deviceId) => !!options.phoneLineWakePush && handoffs.tokenForDevice(deviceId) !== null,
+        )
+      : undefined;
   const voiceWatch =
     options.openAiChecks && phoneLineControl instanceof PhoneLineControlBridge
       ? new VoiceWatch(ledger, phoneLineControl, options.openAiChecks)
@@ -3604,6 +3619,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     deviceHttp.delete(deviceId);
     phoneLineControl.disconnectDevice(deviceId);
     phoneLineWatch?.forget(deviceId);
+    callPhones?.forget(deviceId);
     for (const [socket, data] of clients)
       if (data.principal.kind === "device" && data.principal.deviceId === deviceId)
         try {
@@ -5645,11 +5661,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
       }
       if (url.pathname === "/v1/settings/voice-preview" && request.method === "POST") {
         if (!previewVoice) return errorResponse("unavailable", "Voice previews unavailable", 503);
-        let input;
+        let input, persona;
         try {
           input = voicePreviewRequestSchema.parse(
             JSON.parse(await readBoundedRequestBody(request, 4096)),
           );
+          persona = ledger.personaPackage(input.personaId);
         } catch (error) {
           return errorResponse(
             "invalid_request",
@@ -5658,7 +5675,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           );
         }
         try {
-          const sample = await previewVoice(input, ledger.personaCatalog());
+          const sample = await previewVoice(input, persona);
           if (!sample)
             return errorResponse("invalid_request", "Voice unavailable for this persona");
           return privateJson(sample);
@@ -5692,8 +5709,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
         try {
           const id = openAiVoiceOf(input.sessionId);
           const persona = ledger.personaSnapshot(input.sessionId);
+          // Older sessions froze their voice and gain before personas had reading instructions.
           voice = {
             voice: id,
+            style:
+              personaReadingStyle(persona, id) ||
+              personaReadingStyle(ledger.personaSnapshot(input.sessionId, persona.id), id),
             outputGainDb: resolvePersonaVoiceOutputGainDb(persona, "openai", id),
           };
         } catch (error) {
@@ -6074,10 +6095,41 @@ export function createControlService(options: ControlServiceOptions = {}) {
           );
         }
       }
+      if (url.pathname === "/v1/phone-line/phones") {
+        if (authenticated.kind !== "device" || !callPhones)
+          return errorResponse("forbidden", "Only a phone of the owner can ask this.", 403);
+        const { deviceId } = authenticated;
+        if (request.method === "GET") return privateJson(callPhones.forApp(deviceId));
+        if (request.method !== "POST")
+          return errorResponse("method_not_allowed", "Unsupported request.", 405);
+        try {
+          const change = choosePhoneForCalls(
+            ledger,
+            deviceId,
+            phonesForCallsUpdateSchema.parse(
+              JSON.parse(await readBoundedRequestBody(request, 1024)),
+            ),
+            phoneLineControl.environmentFullLineDeviceId?.() ?? null,
+          );
+          if (!change)
+            return settingsErrorResponse("forbidden", "That phone cannot be chosen.", 403);
+          publishPhoneSettings(change.previous, change.saved);
+          return privateJson(callPhones.forApp(deviceId));
+        } catch (error) {
+          if (errorCode(error) === "revision_conflict")
+            return settingsErrorResponse(
+              "revision_conflict",
+              "Phone settings changed. Choose again.",
+              409,
+            );
+          return requestFailure(error, "invalid_request", 400);
+        }
+      }
       if (url.pathname.startsWith("/v1/phone-line/")) {
         const handled = await handlePhoneLineControlRoute(request, url, phoneLineControl, {
           principal: authenticated,
           disableRequestTimeout: () => bunServer.timeout(request, 0),
+          phones: callPhones,
         });
         if (handled) return handled;
       }
@@ -6686,7 +6738,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (!requestsPhoneCall) followSettings(body.sessionId, ASKED_IN_APP);
           const toolContext = daemonToolContext(body.sessionId, undefined, authenticated);
           if (requestsPhoneCall && authenticated.kind === "device") {
-            const role = phoneLineControl.deviceRole(authenticated.deviceId);
+            const role = phoneLineControl.roleOnCall(authenticated.deviceId);
             if (role === "disabled") {
               return errorResponse(
                 "forbidden",
@@ -6918,7 +6970,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               init.callDirection !== undefined ||
               init.outboundBrief !== undefined;
             if (requestsPhoneCall && data.principal.kind === "device") {
-              const role = phoneLineControl.deviceRole(data.principal.deviceId);
+              const role = phoneLineControl.roleOnCall(data.principal.deviceId);
               if (role === "disabled") {
                 throw new Error(
                   !phoneLineControl.hasAnyAuthorizedDevice()
@@ -8382,6 +8434,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ownerHolds(): boolean;
           /** The job itself is still running too. */
           jobRuns(): boolean;
+          /** Only the last turn of a call about an errand can have the venue rung once more. */
+          ringAgain?: RingAgain | undefined;
         };
       },
     ): OperatorToolBinding | undefined {
@@ -8545,6 +8599,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 isPhoneCallSession: true,
                 sessionChannel: "phone_call",
                 briefedOnCall: true,
+                isOnCall: () =>
+                  isCurrent() &&
+                  // She can have hung up while the line is still closing.
+                  options.isPhoneCallSession?.(sessionId) !== false &&
+                  options.isPhoneCallActive?.(sessionId) !== false,
                 authorizePluginCall: pluginApprovals.bind(
                   expected,
                   goesOn,
@@ -8581,6 +8640,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 openMatters(ledger, { sessionId, lane: ledger.laneOf(dispatchId) }),
                 options.placeSearch && places(options.placeSearch),
                 ownerReads(options, ledger, { sessionId, isCurrent: goesOn }),
+                bindOptions?.afterCall?.ringAgain &&
+                  ringVenueAgain(bindOptions.afterCall.ringAgain),
                 workers,
               ]),
               web: configuredPublicWeb,
@@ -9217,6 +9278,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           name === "end_phone_call" ||
           name === "send_dtmf" ||
           name === placeOutboundPhoneErrandToolName ||
+          name === phonesForCallsToolName ||
           name === endVoiceCallToolName,
       )
         ? undefined
@@ -9323,7 +9385,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
        * cannot have put it there, but it can have asked for one more.
        */
       const statedFirst = new Map<string, { additions: number | undefined; times: number }>();
-      const ownerAsks = (asked: OwnerAsked): AskedCheck => {
+      const ownerAsks = (asked: JobAsked): AskedCheck => {
         const { additions } = progress?.() ?? {};
         const { messages = [] } = asked;
         const carried = ledger.transcriptTailNow(dispatchId)?.sources ?? [];
@@ -10877,6 +10939,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       };
     },
     phoneLineControl,
+    callPhones,
     /** Whether results and reminders can alert the owner's phone after a call. */
     reachesPhone: () => inboxDelivery.reachesPhone,
     async close() {

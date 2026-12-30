@@ -501,6 +501,7 @@ describe("extractSpeakerAttributedOutcome", () => {
     );
     expect(voicemail.classification).toBe("unanswered");
     expect(voicemail.isVoicemail).toBe(true);
+    expect(voicemail.notes).toContain("The last I heard: “Please leave a message after the tone.”");
 
     const noConnect = extractSpeakerAttributedOutcome([], false, baseContext);
     expect(noConnect.classification).toBe("unanswered");
@@ -1200,6 +1201,34 @@ test("only grounded model decisions classify a callback, decline and voicemail",
   }
 });
 
+test.each(["voicemail", "menu", "unheard"] as const)(
+  "a booking on a call that is read as %s stays in view and is not made again",
+  (verdict) => {
+    const read = (commitment: "made" | "possible" | "none") =>
+      extractSpeakerAttributedOutcome(
+        [turn("UserTurnFinal", "Your table for two at eight is booked. Goodbye.")],
+        true,
+        {
+          ...baseContext,
+          mandate: { action: "transaction" },
+          goal: "Book a table for two",
+          review: { verdict, commitment, evidence: 0 },
+        },
+      );
+    for (const commitment of ["made", "possible"] as const) {
+      const booked = read(commitment);
+      expect(booked).toMatchObject({
+        classification: "uncertain",
+        commitmentEvidence: true,
+        standing: commitment,
+      });
+      expect(booked.notes).toContain("is booked");
+    }
+    expect(read("none")).toMatchObject({ commitmentEvidence: false });
+    expect(read("none").classification).not.toBe("uncertain");
+  },
+);
+
 test("answers do not book, and agreement cannot supply a missing requested price", () => {
   const result = extractSpeakerAttributedOutcome(
     [turn("UserTurnFinal", "Hay sitio, pero las reservas se hacen por la web.")],
@@ -1443,7 +1472,7 @@ describe.each([
     unconfirmed:
       "Taller Norte: Call could not be confirmed — goal: Check bike brake replacement quote and ready time",
     unanswered:
-      "Taller Norte: Call went unanswered — goal: Check bike brake replacement quote and ready time",
+      "Taller Norte: Nobody picked up — goal: Check bike brake replacement quote and ready time",
     partial:
       "Taller Norte: Partially confirmed (total 45 €) — goal: Check bike brake replacement quote and ready time",
     confirmed:
@@ -1939,6 +1968,20 @@ describe("codes given on the call", () => {
     ).toContain("300055866");
   });
 
+  test("are offered once when they are said and then spelled in one breath", () => {
+    expect(
+      offered(
+        ["venue", "La referencia es QF-3085."],
+        ["assistant", "Es cu de Córdoba, efe de Francia: QF-3085, tres, cero, ocho, cinco."],
+        ["venue", "La referencia es QF-3085 —cu de queso, efe de Francia—."],
+        [
+          "assistant",
+          "Queda QF-3085: cu de queso, efe de Francia, guion, tres, cero, ocho, cinco.",
+        ],
+      ),
+    ).toEqual(["QF3085", "3085"]);
+  });
+
   test("are offered with a corrected ending when nobody repeats the whole code", () => {
     expect(
       offered(
@@ -1997,6 +2040,124 @@ describe("codes given on the call", () => {
   const said = (text: string, ...codes: { code: string; sure: boolean }[]) =>
     report([turn("UserTurnFinal", text)], ...codes);
   const takenBack = { code: "300055826", sure: false, corrected: true } as const;
+
+  test("are listed with the hyphens they were given with", () => {
+    const lines = [
+      turn("UserTurnFinal", "Your reference is QF 3085, and the ticket 7741-LM."),
+      turn("AssistantTurnFinal", "Q for Quebec, F for Foxtrot, dash three zero eight five."),
+    ];
+    const ticket = { code: "7741LM", sure: true };
+    expect(report(lines, doubtful("QF3085"), ticket).notes).toStartWith(
+      "Codes they gave: 7741-LM. Codes to check with them: QF-3085.",
+    );
+    // An earlier call wrote it without.
+    const readBack = [turn("AssistantTurnFinal", "Is it still QF-3085?")];
+    expect(
+      extractSpeakerAttributedOutcome(readBack, true, {
+        ...baseContext,
+        goal,
+        language: "en",
+        previousTerms: { confirmationReference: "QF3085" },
+        review: { verdict: "answered", evidence: 0, codes: [doubtful("QF3085")] },
+      }).notes,
+    ).toStartWith("Codes to check with them: QF-3085.");
+    expect(report(lines, { ...takenBack, code: "QF3085" }, ticket).notes).toStartWith(
+      "Codes they gave: 7741-LM. Codes they took back: QF-3085.",
+    );
+  });
+
+  const listed = (
+    lines: EventEnvelope[],
+    codes: { code: string; sure: boolean }[],
+    known: Pick<PhoneOutcomeExtractionContext, "workAnswers"> = {},
+  ) =>
+    extractSpeakerAttributedOutcome(lines, true, {
+      ...baseContext,
+      ...known,
+      goal,
+      language: "en",
+      review: { verdict: "answered", evidence: 0, codes },
+    }).notes.match(/^Codes to check with them: (.*?)\./u)?.[1];
+
+  test("are not to be checked with them if the assistant had them from elsewhere", () => {
+    const asks = turn("UserTurnFinal", "Which serial number does it have?");
+    const says = turn("AssistantTurnFinal", "It is S for Sierra, N for November, 55027.");
+    const agrees = turn("UserTurnFinal", "Yes, SN-55027.");
+    const call = [asks, says, agrees];
+    const codes = [doubtful("SN55027"), doubtful("55027")];
+    const text = "The papers say SN-55027.";
+
+    // What stands in the notes for the call is not even asked about.
+    const spoken = call.map(({ type, payload }) => ({
+      speaker: type === "UserTurnFinal" ? ("venue" as const) : ("assistant" as const),
+      text: (payload as { text: string }).text,
+    }));
+    expect(codeCandidates(spoken, { goal, orderOrDetails: text })).toEqual([]);
+    expect(listed(call, codes, { workAnswers: [{ text, turnIndex: 1 }] })).toBeUndefined();
+    // A shorter one of theirs is not hers because the same figures stand in it.
+    expect(listed(call, [doubtful("5502")], { workAnswers: [{ text, turnIndex: 1 }] })).toBe(
+      "5502",
+    );
+    // They wrote down another one.
+    const other = turn("UserTurnFinal", "Yes, SN-55072.");
+    expect(
+      listed([asks, says, other], [doubtful("SN55072")], { workAnswers: [{ text, turnIndex: 1 }] }),
+    ).toBe("SN-55072");
+  });
+
+  test("stay to be checked if they may be the venue's, whoever is written down with them first", () => {
+    const readsBack = turn("AssistantTurnFinal", "So QF-3085, right?");
+    const yes = turn("UserTurnFinal", "Yes.");
+    const codes = [doubtful("QF3085")];
+    const text = "Saved under QF-3085.";
+    // Theirs was not understood, or is written down after hers.
+    for (const theirs of ["Your reference is...", "It is three, wait, zero, sorry, eight, five."]) {
+      const says = turn("UserTurnFinal", theirs);
+      expect(listed([says, readsBack, yes], codes)).toBe("QF-3085");
+      expect(listed([readsBack, says, yes], codes)).toBe("QF-3085");
+    }
+    // Her work had it from the call.
+    for (const theirs of [
+      "Three, wait, zero, sorry, eight, five.",
+      "Tres y cero y ocho y cinco.",
+    ]) {
+      const says = turn("UserTurnFinal", theirs);
+      const workAnswers = [{ text, turnIndex: 1 }];
+      expect(listed([says, readsBack, yes], codes, { workAnswers })).toBe("QF-3085");
+    }
+    const workAnswers = [{ text, turnIndex: 2 }];
+    expect(listed([yes, readsBack, yes], codes, { workAnswers })).toBe("QF-3085");
+  });
+
+  test("never go missing when the reviewer is sure of them", () => {
+    const lines = [
+      turn("AssistantTurnFinal", "M M D nine nine one four."),
+      turn("UserTurnFinal", "Yes."),
+    ];
+    const codes = [{ code: "MMD9914", sure: true }, doubtful("MD9914")];
+    for (const text of ["The papers say MMD-9914.", "The papers say MD-9914."])
+      expect(listed(lines, codes, { workAnswers: [{ text, turnIndex: 0 }] })).toBe("MMD9914");
+  });
+
+  test("are the ones the owner knew, with or without a hyphen", () => {
+    const given = ["SN-55027", "SN55027", "SN-55072"].map(
+      (known) =>
+        extractSpeakerAttributedOutcome([turn("UserTurnFinal", "Yes, ticket SN-55027.")], true, {
+          ...baseContext,
+          goal: `Ask how job ${known} is coming on`,
+          language: "en",
+        }).confirmationReference,
+    );
+    expect(given).toEqual([undefined, undefined, "sn-55027"]);
+    // "10-12" is a time.
+    expect(
+      extractSpeakerAttributedOutcome([turn("UserTurnFinal", "Your ticket is 1012.")], true, {
+        ...baseContext,
+        goal: "Ring between 10-12 and ask for the ticket",
+        language: "en",
+      }).confirmationReference,
+    ).toBe("1012");
+  });
 
   test("tell which ones the venue took back, whatever was said since", () => {
     const lines = [turn("UserTurnFinal", "The order number is 300055826, the invoice 300055912.")];

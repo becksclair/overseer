@@ -53,15 +53,20 @@ export type OpenAiVoicePreviewInput = {
   /** A built-in voice name or a custom `voice_...` id, already checked against the catalog. */
   voice: string;
   language: CallLanguage;
+  style: string;
   signal?: AbortSignal;
 };
 
 type PreviewTransport = { url?: string; timeoutMs?: number; closeGraceMs?: number };
 
-function sessionConfig(voice: string, { language, line }: (typeof SAMPLES)[CallLanguage]) {
+function sessionConfig(
+  voice: string,
+  style: string,
+  { language, line }: (typeof SAMPLES)[CallLanguage],
+) {
   return {
     model: OPENAI_LIVE_MODEL,
-    instructions: `Give a single short voice sample in ${language}. Sound warm, playful and relaxed, like talking to a close friend. Speak exactly the requested line once. No other words. Then stay silent.`,
+    instructions: `${style ? `${style}\n\n` : ""}Give a single short voice sample in ${language}. Sound warm, playful and relaxed, like talking to a close friend. Speak exactly the requested line once. No other words. Then stay silent.`,
     audio: {
       format: { type: "audio/pcm", rate: SAMPLE_RATE_HZ },
       output: { voice: formatOpenAiLiveVoice(voice) },
@@ -150,7 +155,7 @@ export function providerError(event: Record<string, any>, what = "Voice preview"
  * the session is not stored.
  */
 export async function generateOpenAiVoicePreview(
-  { apiKey, voice, language, signal }: OpenAiVoicePreviewInput,
+  { apiKey, voice, language, style, signal }: OpenAiVoicePreviewInput,
   {
     url = LIVE_SOCKET_URL,
     timeoutMs = TIMEOUT_MS,
@@ -233,7 +238,9 @@ export async function generateOpenAiVoicePreview(
 
   socket.addEventListener("open", () => {
     if (settled) return socket.close();
-    socket.send(JSON.stringify({ type: "session.start", session: sessionConfig(voice, sample) }));
+    socket.send(
+      JSON.stringify({ type: "session.start", session: sessionConfig(voice, style, sample) }),
+    );
   });
   socket.addEventListener("message", ({ data }) => {
     let event: Record<string, any> | null;

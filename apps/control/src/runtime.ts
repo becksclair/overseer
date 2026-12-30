@@ -105,6 +105,7 @@ import {
   formatAnswer,
   inferLanguageFromPhoneNumber,
   OutboundErrandOrchestrator,
+  spokenOnCall,
   type OutboundErrandOrchestratorOptions,
   type OutboundResearchSources,
 } from "./outbound-errand.ts";
@@ -222,6 +223,7 @@ import {
   createCallerRequests,
   describeCallerMessages,
   endUnsent,
+  isInCallersReport,
   nameOfCall,
   recordCallerRequest,
   recordCallersTold,
@@ -233,7 +235,12 @@ import {
   tellOwnerOfCallWork,
   toldSources,
 } from "./caller-messages.ts";
-import { createIncomingCalls, IncomingCallReports, saidOnCall } from "./incoming-call-reports.ts";
+import {
+  createIncomingCalls,
+  eventsOfCall,
+  IncomingCallReports,
+  saidOnCall,
+} from "./incoming-call-reports.ts";
 import { scrubPersonalData } from "./personal-data-scrubber.ts";
 import { desktopTelemetry } from "./desktop-telemetry.ts";
 import { note } from "./diagnostic-note.ts";
@@ -471,6 +478,7 @@ import { ObjectiveTool, objectiveBrief } from "./objective-tool.ts";
 import { ThreadObjectives } from "./objective-access.ts";
 import { brainObjectiveRunner, type ObjectiveBrain } from "./objective-runner.ts";
 import { MessageWakes } from "./message-wakes.ts";
+import { freshCallNotes } from "./fresh-call-notes.ts";
 import { considerMessages } from "./message-runner.ts";
 import { ownerReads } from "./owner-reads.ts";
 import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
@@ -617,7 +625,7 @@ import {
   type RequestRights,
   type SessionBootstrap,
 } from "./service.ts";
-import type { CallMotion } from "./device-tools.ts";
+import { type CallMotion, hoursFrom } from "./device-tools.ts";
 import {
   applicableCandidates,
   chooseTandem,
@@ -2063,7 +2071,7 @@ type DispatchStart = {
   /** What the call with somebody else that asked for it went by then. */
   externalPhone?: AskedBy["externalPhone"];
   /** That call is over, and this is what its work gets one more turn for. */
-  afterCall?: { note: string; stands: () => boolean };
+  afterCall?: Pick<AfterCallTurn, "note" | "ringAgain"> & { stands: () => boolean };
   /** What the call shared of the calendar when the request began, for one that goes on later. */
   callCalendar?: CallCalendarRead | undefined;
   foregroundTools?: {
@@ -2397,6 +2405,10 @@ const namedModel = (provider: string, model: string) => ({
   model_label: brainCapabilitiesFor(provider, model).model_label,
 });
 const callKey = (sessionId: string, callId: string) => JSON.stringify([sessionId, callId]);
+
+/** Why nobody works on what a caller asked for, or stopped. They never hear it. */
+const notePassedOn = ({ sessionId, commandId }: TaskDispatch, reason: string) =>
+  note("caller.passed_on", { session: sessionId, task: commandId, reason });
 
 export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) {
   const ownsLedger = rawOptions.ledger === undefined;
@@ -3027,6 +3039,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     externalPhone?: AskedBy["externalPhone"];
     /** The provider ended this phone call, and the line has not hung up yet. */
     isLineDead?: boolean;
+    /** When the provider ended it, before anybody here closed it. */
+    voiceLostAtMs?: number;
     /** Why the voice was turned down in the middle of the call. */
     voiceTrouble?: VoiceTrouble;
     /** Direct live/bridge phone-call tool binding, shared with runtime.invokePhoneCallTool. */
@@ -3510,6 +3524,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (connection?.providerSessionId !== providerSessionId) return;
     clearAnalysis(sessionId);
     if (connection.isPhoneCall) {
+      // At the end of a call the phone leaves first, and that closes the voice as well.
+      if (
+        connection.state !== "closed" &&
+        service.appConnected(sessionId) &&
+        !isCellularCallOver(sessionId)
+      )
+        connection.voiceLostAtMs ??= Date.now();
       connection.isLineDead = true;
       if (code === "out_of_credits") {
         connection.voiceTrouble = "credit";
@@ -4327,7 +4348,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           callerNumber,
           assistant,
           askAfter: connection && askAfterCall(phoneSessionId, connection),
-          ...(callId && { events: saidOnCall(ledger, phoneSessionId, callId) }),
+          ...(callId && { events: eventsOfCall(ledger, phoneSessionId, callId) }),
         });
       })
       .then((settled) => {
@@ -4345,9 +4366,29 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     scrub: (text) => scrubPersonalData(text, { stripForbiddenSections: true }),
     timeZone: options.phoneTimeZone,
     publish: (event) => service.publish(event),
+    workOf: (sessionId, voiceCall, waitMs) =>
+      jobAlerts.ofIncomingCall(sessionId, voiceCall, waitMs),
+    workWaitMs: options.callWorkWaitMs,
+    onSettled: (sessionId) => jobChanged(sessionId),
     onError: options.onError,
     isClosing: () => closing,
   });
+  /** What was asked for on calls and is not on record yet. */
+  const comingRequests = new Map<
+    string,
+    { sessionId: string; isTaken: Promise<void>; take: () => void }
+  >();
+  const requestTaken = (providerCallId: string) => {
+    comingRequests.get(providerCallId)?.take();
+    comingRequests.delete(providerCallId);
+  };
+  /** Until all that was asked for in this session is on record, or came to nothing. */
+  const allTaken = (sessionId: string) =>
+    Promise.all(
+      [...comingRequests.values()]
+        .filter((coming) => coming.sessionId === sessionId)
+        .map(({ isTaken }) => isTaken),
+    );
   /** A phone call will not go on. An errand takes what it answered, or the owner gets a report. */
   const phoneCallOver = (sessionId: string, connection: OpenAiConnection) => {
     if (!outboundErrands?.activeCallForSession(sessionId)) wrapUpCallback(sessionId);
@@ -4356,7 +4397,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     void incomingCalls
       .ended(
         connection.incomingCallId,
-        Promise.all([allSaved(sessionId), wrapUp]),
+        Promise.all([allSaved(sessionId), allTaken(sessionId), wrapUp]),
         connection.voiceTrouble,
       )
       .catch((error: unknown) => options.onError?.(error));
@@ -4393,6 +4434,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       // per-connection binding still answers a repeated end_phone_call idempotently.
       const over = openAiConnections.get(event.sessionId);
       if (over) keepCallContext(event.sessionId, over);
+      if (over?.incomingCallId) incomingCalls.hungUp(over.incomingCallId);
       phoneCallSessions.delete(event.sessionId);
       activePhoneCalls.delete(event.sessionId);
       lineEnded(event.sessionId);
@@ -4409,8 +4451,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             outboundErrands?.handlePhoneCallEnded({
               phoneSessionId: event.sessionId,
               connected: true,
+              isEndedByHer: true,
               ...(over && {
-                events: saidOnCall(ledger, event.sessionId, callIdForUsage(over)),
+                events: eventsOfCall(ledger, event.sessionId, callIdForUsage(over)),
                 askAfter: askAfterCall(event.sessionId, over),
               }),
             }),
@@ -4420,6 +4463,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         wrapUpCallback(event.sessionId);
       }
     }
+    if (event.name === sendDtmfToolName && event.outcome === "completed")
+      outboundErrands?.keysPressed(event.sessionId, event.digits ?? "");
     try {
       options.onPhoneCallToolEvent?.(event);
     } catch (error) {
@@ -5479,10 +5524,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const accepted = () => void lastTools.set(thread, { generation, hadNone: !tools.size });
     if (!isPrivateTask(task)) {
       const apps =
-        tools.has(LIST_CONNECTED_READS) &&
-        options.brainSubagents &&
-        appsOnCall(options.brainSubagents.connectedApps());
-      return { text: [toolFacts(hasTools), apps].filter(Boolean).join(" "), accepted };
+        tools.has(LIST_CONNECTED_READS) && options.brainSubagents
+          ? appsOnCall(options.brainSubagents.connectedApps())
+          : undefined;
+      return { text: toolFacts(hasTools), apps, accepted };
     }
     const text = sourceFacts({
       ...hasTools,
@@ -5981,11 +6026,19 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       : message;
   };
 
+  /** Whether the call that asked for this is over and its report tells the owner what came of it. */
+  const isLeftToReport = ({ sessionId, commandId, ...task }: TaskDispatch): boolean => {
+    const leg = ledger.delegationForTask(sessionId, task.taskId)?.providerSessionId;
+    if (leg === undefined || !isInCallersReport(ledger.database, commandId)) return false;
+    const callId = callIdOfLeg(sessionId, leg);
+    return callId !== liveCallId(sessionId) || incomingCalls.hasHungUp(sessionId, callId);
+  };
+
   /** A caller whose call is over hears no answer any more, so the owner gets it with their words. */
   const passOnUnheard = ({ type, commandId = "", eventId, payload }: EventEnvelope) => {
     if (type !== "TaskCompleted" || eventId === passedOnEventId(commandId)) return;
     const task = ledger.taskDispatchForCommand(commandId);
-    if (!task) return;
+    if (!task || isLeftToReport(task)) return;
     const isCutOff = allLines.some((line) => line.recovered?.commandId === commandId);
     const answer = wholeReply(payload.summary, payload.forVoice);
     if (isCutOff) passOn(task, "cut_off", "restart", answer);
@@ -6211,7 +6264,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       openAiConnections.get(event.sessionId) !== openAi ||
       openAi.state === "closed" ||
       closedOpenAiCalls.has(delegation.providerSessionId) ||
-      realtime?.isCallActive?.(recipient) === false;
+      realtime?.isCallActive?.(recipient) === false ||
+      // The line can stay up for a moment, but nobody is told anything on it any more.
+      incomingCalls.hasHungUp(
+        event.sessionId,
+        callIdOfLeg(event.sessionId, delegation.providerSessionId),
+      );
     if (callExpired()) {
       materializeExpiredTerminal(event);
       return;
@@ -6451,7 +6509,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       const { publish } = service;
       const timeZone = options.ownerClock?.timeZone;
       if (!tellOwnerOfCaller(ledger, task, { work, timeZone, answer, publish })) return false;
-      note("caller.passed_on", { session: task.sessionId, task: task.commandId, reason });
+      notePassedOn(task, reason);
       return true;
     } catch (error) {
       options.onError?.(error);
@@ -6464,6 +6522,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    * it as a message, and the caller hears that instead of the reason.
    */
   const endForCaller = (task: ActiveTask, event: EventDraft): EventDraft => {
+    if (isLeftToReport(task)) {
+      const why = event.type === "TaskFailed" ? event.payload.message : undefined;
+      const reason = event.type === "TaskCancelled" ? event.payload.reason : why;
+      if (reason) notePassedOn(task, reason);
+      return event;
+    }
     if (event.type === "TaskFailed") {
       const { code, message } = event.payload;
       const work = code === "operator_unavailable" ? "untouched" : "unfinished";
@@ -8077,11 +8141,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // found: without that the outcome would be recorded short of it.
     callActive: (sessionId) =>
       isCallUp(sessionId) || !isOwnersSession(sessionId) || isSavingLine(sessionId),
-    otherCall(sessionId, providerSessionId) {
-      if (sessionAuthState(sessionId) === "owner_locked") return "unread";
-      const call = callOf(ledger.database, sessionId, providerSessionId);
-      return call === liveCallId(sessionId) ? "up" : "over";
-    },
+    isOtherCallUp: (sessionId, providerSessionId) =>
+      callOf(ledger.database, sessionId, providerSessionId) === liveCallId(sessionId),
+    isLineLocked: (sessionId) => sessionAuthState(sessionId) === "owner_locked",
     mayBeSeen: (sessionId) => service.mayBeSeen(sessionId),
     workers: (sessionId, jobId, ofCall) =>
       options.brainSubagents?.jobWorkers(
@@ -8093,7 +8155,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         sessionLocale(sessionId),
         ledger.requests.jobOf(sessionId, jobId),
       ) ?? { running: false, onCard: false, onlyLooks: false, finished: [] },
-    isReportDue: (sessionId) => outboundErrands?.isReportDue(sessionId) === true,
+    isReportDue: (sessionId, call) =>
+      outboundErrands?.isReportDue(sessionId) === true || incomingCalls.isDue(sessionId, call),
     lookUnfinished: (sessionId) => errandTexts(localeForOwner(sessionId)).calendar.unfinished,
     writeOfCall:
       options.writeCallWork &&
@@ -8265,6 +8328,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       sessionId,
       signal,
     });
+  const unattendedRules = () =>
+    ledger.standingInstructions.prompt(clockIn(options.ownerClock?.timeZone));
   const objectiveRunner =
     options.objectiveRunner ??
     (options.objectiveBrain &&
@@ -8289,7 +8354,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           calendar: goalCalendarBinding,
           reads: unattendedReads,
         }),
-        rules: () => ledger.standingInstructions.prompt(clockIn(options.ownerClock?.timeZone)),
+        rules: unattendedRules,
         postsInChat: () => ledger.ownWriting().enabled,
         deliver({ objective, check, message, failureSummary, eventId }) {
           const { id, title, origin } = objective;
@@ -8410,6 +8475,25 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ),
       };
     },
+    unread(sessionId) {
+      const posts = jobAlerts.unreadPosts(sessionId);
+      const { full } = clockIn(options.ownerClock?.timeZone, true);
+      const shown = readSharedTurns(ledger.database, sessionId, {
+        sequences: posts.keys(),
+      }).turns.filter(({ message }) => !message.isHidden);
+      return {
+        messages: shown.map(({ event, message }) => {
+          const { itemId, createdAt } = posts.get(event.sequence)!;
+          return { id: itemId, writtenAt: full(createdAt), text: message.text };
+        }),
+        sources: eventSources(
+          ledger.database,
+          sessionId,
+          shown.map(({ event }) => event),
+        ),
+      };
+    },
+    replace: (sessionId, ids) => jobAlerts.replacePosts(sessionId, ids),
     post: postToOwner,
     recheck: (sessionId) => jobChanged(sessionId),
     tellCall,
@@ -8542,6 +8626,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       !closing &&
       (connection.isPhoneCall ? !!unlockedLine(sessionId) : isPrivateConversation(sessionId));
     if (hungUp) keepHungUpCall(sessionId, connection);
+    // Closing the voice here marks the line as dead too, so what counts is how it was before.
+    const { voiceLostAtMs } = connection;
+    if (connection.isPhoneCall)
+      note("phone_call.voice_closed", {
+        sessionId,
+        by: voiceLostAtMs === undefined ? "service" : "provider",
+        isLineUp: !isCellularCallOver(sessionId),
+      });
     const settled = options.openAiRealtime!.closeCall(sessionId, { hungUp });
     if (!recovering) endCallCard(sessionId, connection, wasOwnerStandardCall && !closing);
     const record = () => {
@@ -8580,9 +8672,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           outboundErrands?.handlePhoneCallEnded({
             phoneSessionId: endedPhoneErrandSession,
             connected: true,
-            isVoiceLost: connection.isLineDead === true,
+            voiceLostAtMs,
             voiceTrouble: connection.voiceTrouble,
-            events: saidOnCall(ledger, endedPhoneErrandSession, callIdForUsage(connection)),
+            events: eventsOfCall(ledger, endedPhoneErrandSession, callIdForUsage(connection)),
             askAfter: askAfterCall(endedPhoneErrandSession, connection),
           }),
         )
@@ -9280,6 +9372,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                         afterCall: {
                           ownerHolds: () => !closing && afterCall?.stands() !== false,
                           jobRuns: () => isUnderWay() && afterCall?.stands() !== false,
+                          ringAgain: afterCall?.ringAgain,
                         },
                       }),
                       previousTask: previousTaskOf(claimed),
@@ -9394,20 +9487,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       .filter(Boolean)
                       .join("\n\n")
                   : "";
+              const hours = isTold ? hoursFrom(bound) : undefined;
               const visitHours =
-                isTyped && isTold
-                  ? controlPrompts(sessionLocale(claimed.sessionId)).visitHours(
-                      bound.has("find_nearby_place"),
-                    )
-                  : undefined;
+                hours && controlPrompts(sessionLocale(claimed.sessionId)).visitHours(hours);
               const action =
-                (known || visitHours) && cued.kind === "prompt"
+                (known || visitHours || facts?.apps) && cued.kind === "prompt"
                   ? {
                       ...cued,
+                      ...(facts?.apps && { hostData: facts.apps }),
                       // The context of the owner's device is not for an outside caller.
                       ...(isOutsideCaller
-                        ? { hostNote: known }
-                        : {
+                        ? known && { hostNote: known }
+                        : (known || visitHours) && {
                             deviceContext: [cued.deviceContext, visitHours, known]
                               .filter(Boolean)
                               .join("\n\n"),
@@ -9651,7 +9742,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       });
       return;
     }
-    if (endPassedOn(claimed, result.reason)) return slot.endTask(claimed);
+    if (!isLeftToReport(claimed) && endPassedOn(claimed, result.reason))
+      return slot.endTask(claimed);
     append(
       claimed,
       {
@@ -10002,8 +10094,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             ...action,
             ...(followupTrustTier === "external_phone"
               ? { deviceContext: undefined, background: undefined }
-              : facts?.text && {
-                  deviceContext: [action.deviceContext, facts.text].filter(Boolean).join("\n\n"),
+              : {
+                  ...(facts?.text && {
+                    deviceContext: [action.deviceContext, facts.text].filter(Boolean).join("\n\n"),
+                  }),
+                  ...(facts?.apps && { hostData: facts.apps }),
                 }),
             // Where nothing is said of the owner's sources, because others may be listening.
             ...(!tools &&
@@ -12354,6 +12449,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             activePhoneCalls.delete(sessionId);
             return { ok: false, ended: false, reason: "No active phone call to hang up." };
           }
+          outboundErrands?.ownerEndsCall(sessionId);
           let toolOutcome: unknown;
           try {
             if (options.phoneCallControl) {
@@ -14291,6 +14387,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       store: ledger.phoneErrands,
       getPhoneLineSettings: () => ledger.phoneLineSettings(),
       phoneLineControl: options.phoneLineControl ?? service.phoneLineControl,
+      ...(messageBrain && {
+        lookAgain: (call, signal) =>
+          freshCallNotes({
+            brain: messageBrain,
+            reads: unattendedReads,
+            call,
+            signal,
+            rules: unattendedRules,
+          }),
+      }),
+      callPhones: service.callPhones,
       researchSources: options.outboundResearchSources,
       preCallResearch: options.preCallResearch,
       readBooking: options.readBooking,
@@ -14365,8 +14472,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           }
           const callId = ledger.phoneErrands.errandCall(phoneSessionId)?.callId;
           return callId
-            ? saidOnCall(ledger, phoneSessionId, callId)
-            : ledger.replay(phoneSessionId, 0).events;
+            ? eventsOfCall(ledger, phoneSessionId, callId)
+            : // Whose work it was is not known then.
+              spokenOnCall(ledger.replay(phoneSessionId, 0).events);
         } catch {
           return [];
         }
@@ -19591,6 +19699,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     let isLastWords = call.afterHangUp;
     if (!isLastWords) assertOpenAiCall(call);
     requestsOnCalls += 1;
+    const taken = Promise.withResolvers<void>();
+    comingRequests.set(call.providerCallId, {
+      sessionId: call.voiceSessionId,
+      isTaken: taken.promise,
+      take: taken.resolve,
+    });
     try {
       // Whoever is on the line comes before what she writes. Her check of a reply is the owner's.
       if (
@@ -19607,6 +19721,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         : actOnFunctionCall(call, assertOpenAiCall(call), comesAfter));
     } finally {
       requestsOnCalls -= 1;
+      requestTaken(call.providerCallId);
       drainSoon();
     }
   };
@@ -20290,6 +20405,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // The caller can have hung up by now, and the session then no longer says that it was theirs.
     if (externalPhoneSession || ownerLine || isPrivateConversation(voiceSessionId))
       jobAlerts.track(voiceSessionId, delegatedTaskId);
+    requestTaken(call.providerCallId);
     moveCards(voiceSessionId);
     turnLedger?.linkRequest(call, delegatedTaskId, commandId);
     const pending = ledger.taskDispatchForCommand(commandId);
@@ -20492,7 +20608,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     moveCards(sessionId);
     dispatchPending(ledger.taskDispatchForCommand(commandId)!, {
       externalPhone: connection.externalPhone,
-      afterCall: { note: turn.note, stands },
+      afterCall: { note: turn.note, ringAgain: turn.ringAgain, stands },
       foregroundTools: {
         scope: { ...connection.toolContext!, taskId: jobId, dispatchId: commandId },
         trigger: "read-only",

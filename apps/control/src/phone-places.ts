@@ -12,8 +12,21 @@ export type PlaceSearch = (
   signal?: AbortSignal,
   includeHours?: boolean,
 ) => Promise<NearbyPlace[]>;
+/**
+ * Finds a place anywhere in the world by what the query names. A center only helps to choose between
+ * places of the same name, or says around where to look for a category.
+ */
+export type NamedPlaceSearch = (
+  query: string,
+  center: Coordinates | undefined,
+  osmTag?: string,
+  signal?: AbortSignal,
+  includeHours?: boolean,
+  isName?: boolean,
+) => Promise<NearbyPlace[] & { hasMore?: boolean }>;
 
 export const NEARBY_RADIUS_METERS = 10_000;
+const PHOTON_LIMIT = 15;
 
 /** Opening hours raise the Google Text Search billing tier. Request them only when needed. */
 export const GOOGLE_HOURS_FIELDS =
@@ -100,15 +113,15 @@ function providerSignal(signal?: AbortSignal): AbortSignal {
   return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
 
-export function googlePlaceSearch(key: string, fetcher: typeof fetch = fetch): PlaceSearch {
-  return async (query, center, _osmTag, signal, includeHours) => {
+export function googlePlaceSearch(key: string, fetcher: typeof fetch = fetch): NamedPlaceSearch {
+  return async (query, center, _osmTag, signal, includeHours, isName) => {
     const response = await fetcher("https://places.googleapis.com/v1/places:searchText", {
       method: "POST",
       headers: {
         "content-type": "application/json",
         "x-goog-api-key": key,
         "x-goog-fieldmask":
-          "places.id,places.displayName,places.formattedAddress,places.location" +
+          "nextPageToken,places.id,places.displayName,places.formattedAddress,places.location" +
           (includeHours ? `,${GOOGLE_HOURS_FIELDS}` : ""),
       },
       body: JSON.stringify({
@@ -116,13 +129,15 @@ export function googlePlaceSearch(key: string, fetcher: typeof fetch = fetch): P
         // googlePlaceHours matches the weekday of each special date in English.
         ...(includeHours && { languageCode: "en" }),
         pageSize: 5,
-        rankPreference: "DISTANCE",
-        locationBias: { circle: { center, radius: NEARBY_RADIUS_METERS } },
+        // By distance, a named place in another town falls behind nearer ones like it.
+        ...(!isName && { rankPreference: "DISTANCE" }),
+        ...(center && { locationBias: { circle: { center, radius: NEARBY_RADIUS_METERS } } }),
       }),
       signal: providerSignal(signal),
     });
     if (!response.ok) throw new Error(`Places search returned HTTP ${response.status}.`);
-    const { places = [] } = (await response.json()) as {
+    const { places = [], nextPageToken } = (await response.json()) as {
+      nextPageToken?: string;
       places?: (GooglePlaceHours & {
         id?: string;
         displayName?: { text?: string };
@@ -130,7 +145,7 @@ export function googlePlaceSearch(key: string, fetcher: typeof fetch = fetch): P
         location?: Coordinates;
       })[];
     };
-    return places.flatMap(({ id, displayName, formattedAddress, location, ...hours }) => {
+    const found = places.flatMap(({ id, displayName, formattedAddress, location, ...hours }) => {
       const openingHours = includeHours && googlePlaceHours(hours);
       return typeof displayName?.text === "string" &&
         displayName.text.trim() &&
@@ -148,23 +163,31 @@ export function googlePlaceSearch(key: string, fetcher: typeof fetch = fetch): P
           ]
         : [];
     });
+    return nextPageToken ? Object.assign(found, { hasMore: true }) : found;
   };
 }
 
-/** Photon reverse searches a POI category; forward search finds a specific business by name. */
-export function photonPlaceSearch(fetcher: typeof fetch = fetch): PlaceSearch {
-  return async (query, center, category, signal) => {
+/** Photon reverse searches a POI category around a center. Forward search goes by the words. */
+export function photonPlaceSearch(fetcher: typeof fetch = fetch): NamedPlaceSearch {
+  return async (query, center, category, signal, _includeHours, isName) => {
     const tag =
       category ??
       (/^(estancos?|tobacconists?|tobacco shops?)$/i.test(query) ? "shop:tobacco" : undefined);
-    const url = new URL(tag ? "/reverse" : "/api", "https://photon.komoot.io");
-    url.searchParams.set("lat", String(center.latitude));
-    url.searchParams.set("lon", String(center.longitude));
-    url.searchParams.set("limit", "15");
-    if (tag) {
-      url.searchParams.set("osm_tag", tag);
-      url.searchParams.set("radius", String(NEARBY_RADIUS_METERS / 1000));
-    } else {
+    const around = tag && center;
+    const url = new URL(around ? "/reverse" : "/api", "https://photon.komoot.io");
+    if (center) {
+      url.searchParams.set("lat", String(center.latitude));
+      url.searchParams.set("lon", String(center.longitude));
+    }
+    url.searchParams.set("limit", String(PHOTON_LIMIT));
+    if (tag) url.searchParams.set("osm_tag", tag);
+    if (around) url.searchParams.set("radius", String(NEARBY_RADIUS_METERS / 1000));
+    else url.searchParams.set("q", query);
+    if (center && !around) {
+      url.searchParams.set("zoom", "14");
+      url.searchParams.set("location_bias_scale", "0.1");
+    }
+    if (center && !around && !isName) {
       const latSpan = NEARBY_RADIUS_METERS / 111_000;
       const lonSpan = latSpan / Math.cos((center.latitude * Math.PI) / 180);
       const west = center.longitude - lonSpan,
@@ -181,9 +204,6 @@ export function photonPlaceSearch(fetcher: typeof fetch = fetch): PlaceSearch {
           ].join(","),
         );
       }
-      url.searchParams.set("q", query);
-      url.searchParams.set("zoom", "14");
-      url.searchParams.set("location_bias_scale", "0.1");
     }
     const response = await fetcher(url, { signal: providerSignal(signal) });
     if (!response.ok)
@@ -191,10 +211,16 @@ export function photonPlaceSearch(fetcher: typeof fetch = fetch): PlaceSearch {
     const data = (await response.json()) as {
       features: {
         geometry?: { type?: string; coordinates?: number[] };
-        properties?: { name?: string; street?: string; housenumber?: string; city?: string };
+        properties?: {
+          name?: string;
+          street?: string;
+          housenumber?: string;
+          city?: string;
+          country?: string;
+        };
       }[];
     };
-    return data.features.flatMap(({ geometry, properties }) => {
+    const found = data.features.flatMap(({ geometry, properties }) => {
       if (geometry?.type !== "Point" || !properties) return [];
       const [longitude, latitude] = geometry.coordinates ?? [];
       const position = { latitude, longitude };
@@ -202,11 +228,13 @@ export function photonPlaceSearch(fetcher: typeof fetch = fetch): PlaceSearch {
       const address = [
         [properties.street, properties.housenumber].filter(Boolean).join(" "),
         properties.city,
+        isName && properties.country,
       ]
         .filter(Boolean)
         .join(", ");
       const name = properties.name?.trim() || (tag && address ? address : "");
       return name ? [{ name, address, ...position }] : [];
     });
+    return data.features.length === PHOTON_LIMIT ? Object.assign(found, { hasMore: true }) : found;
   };
 }

@@ -69,6 +69,7 @@ export const readCall = (
   systemPrompt: string,
   call: object,
   phoneSessionId: string,
+  signal?: AbortSignal,
 ): Promise<string | undefined> => {
   const prompt = JSON.stringify(call);
   return "ask" in reader
@@ -79,7 +80,10 @@ export const readCall = (
         childId: `${what}-${crypto.randomUUID()}`,
         systemPrompt,
         prompt,
-        signal: AbortSignal.timeout(reader.timeoutMs ?? 60_000),
+        signal: AbortSignal.any([
+          AbortSignal.timeout(reader.timeoutMs ?? 60_000),
+          ...(signal ? [signal] : []),
+        ]),
       });
 };
 
