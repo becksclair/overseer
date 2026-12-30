@@ -47,7 +47,13 @@ export function mountObjectives(
   },
 ) {
   const root = createRoot(host);
-  const feed = createObjectivesFeed(options.request);
+  const feed = createObjectivesFeed(options.request, (needed) => {
+    if (needed) timer ??= setInterval(refresh, 30_000);
+    else {
+      clearInterval(timer);
+      timer = undefined;
+    }
+  });
   let panel: { id?: string } | undefined;
   let timer: ReturnType<typeof setInterval> | undefined;
   function show(next?: { id?: string }) {
@@ -100,7 +106,6 @@ export function mountObjectives(
   };
   function disconnect() {
     feed.disconnect();
-    clearInterval(timer);
     document.removeEventListener("visibilitychange", refresh);
     window.removeEventListener("focus", refresh);
   }
@@ -108,10 +113,11 @@ export function mountObjectives(
     subscribe: feed.subscribe,
     snapshot: feed.snapshot,
     open: (id: string) => show({ id }),
-    connected() {
+    changed: feed.changed,
+    returned: feed.returned,
+    connected(watch?: string) {
       disconnect();
-      void feed.connect();
-      timer = setInterval(refresh, 30_000);
+      void feed.connect(watch);
       document.addEventListener("visibilitychange", refresh);
       window.addEventListener("focus", refresh);
     },

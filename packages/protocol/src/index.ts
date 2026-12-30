@@ -3191,6 +3191,7 @@ export const owningClientSessionSchema = z
     openaiDataChannelId: z.literal(OPENAI_WEBRTC_DATA_CHANNEL_ID).optional(),
     callCalendar: z.literal(1).optional(),
     reminderWatch: z.uuid().optional(),
+    objectiveWatch: z.uuid().optional(),
     callCalendarAnswers: z.literal(1).optional(),
     ownerSpeech: z.literal(1).optional(),
     phoneHold: z.literal(1).optional(),
