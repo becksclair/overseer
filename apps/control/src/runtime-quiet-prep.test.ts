@@ -347,6 +347,9 @@ async function quietPrepCall(
     session,
     socket: inbox.socket,
     prepare,
+    quotes: () => openAiRealtime.backgrounds.filter(({ trust }) => trust === "transcript"),
+    compact: (providerSessionId = "rtc_voice_1") =>
+      runtime.handleOpenAiContextCompacted({ voiceSessionId: "voice-1", providerSessionId }),
     renewCall,
     reset,
     release,
@@ -368,10 +371,12 @@ describe("the opt-in quietPrep child", () => {
     );
     try {
       await call.prepare();
-      await until(() => call.openAiRealtime.backgrounds.length === 1);
-      expect(call.openAiRealtime.backgrounds[0]).toEqual({
+      call.compact();
+      await until(() => call.quotes().length === 1);
+      expect(call.quotes()[0]).toEqual({
         voiceSessionId: "voice-1",
         providerSessionId: "rtc_voice_1",
+        trust: "transcript",
         brief: 'From the conversation: "Irma\'s birthday is on Saturday the 29th." (conversation)',
         sources: [],
         isCurrent: expect.any(Function),
@@ -394,7 +399,7 @@ describe("the opt-in quietPrep child", () => {
       await until(() => call.fixture.requests.length === 2);
       await Bun.sleep(50);
       expect(call.fixture.requests[1]!.userTexts).toHaveLength(1);
-      expect(call.openAiRealtime.backgrounds).toHaveLength(1);
+      expect(call.quotes()).toHaveLength(1);
 
       // A delegation carries the quote as reported speech from the call, not as found facts.
       call.manager.online = true;
@@ -429,12 +434,13 @@ describe("the opt-in quietPrep child", () => {
     );
     try {
       await call.prepare(longConversation, "prep-long-child");
-      await until(() => call.openAiRealtime.backgrounds.length === 1);
+      call.compact();
+      await until(() => call.quotes().length === 1);
       expect(call.fixture.requests).toHaveLength(1);
       const sent = call.fixture.requests[0]!.userTexts[0]!;
       expect(sent).toContain("START_MARKER Remember the Lisbon flight is at 07:15.");
       expect(sent).toContain("END_MARKER Also check the hotel.");
-      expect(call.openAiRealtime.backgrounds[0]!.brief).toBe(
+      expect(call.quotes()[0]!.brief).toBe(
         'From the conversation: "START_MARKER Remember the Lisbon flight is at 07:15." (conversation)',
       );
     } finally {
@@ -541,8 +547,9 @@ describe("the opt-in quietPrep child", () => {
         name: "prepare_context",
         instruction: CONVERSATION,
       });
-      await until(() => openAiRealtime.backgrounds.length === 1);
-      expect(openAiRealtime.backgrounds[0]!.sources).toEqual([]);
+      call.compact("rtc_voice_2");
+      await until(() => call.quotes().length === 1);
+      expect(call.quotes()[0]!.sources).toEqual([]);
     } finally {
       settled.resolve();
       await call.close();
@@ -703,6 +710,148 @@ const said = (text: string, minute: number): Claim => ({
   eventTime: `2026-03-01T10:0${minute}:00.000Z`,
 });
 
+test("only earlier transcript excerpts return on compaction, once and on their own call", async () => {
+  const call = await quietPrepCall();
+  quoted(call);
+  try {
+    await call.prepare("Her: The surprise is a kayak.");
+    await until(() => call.fixture.requests.length === 1);
+    // Starting the next child means the preceding result has been processed.
+    await call.prepare("Her: Order the tulips.");
+    await until(() => call.fixture.requests.length === 2);
+    expect(call.openAiRealtime.backgrounds).toEqual([]);
+    call.compact("another-call");
+    expect(call.quotes()).toEqual([]);
+    call.compact();
+    await until(() => call.quotes().length === 2);
+    expect(call.quotes().map(({ brief }) => brief)).toEqual([
+      'From the conversation: "The surprise is a kayak." (conversation)',
+      'From the conversation: "Order the tulips." (conversation)',
+    ]);
+    call.compact();
+    expect(call.quotes()).toHaveLength(2);
+
+    call.fixture.answer(() => '"Meet at Maple Bridge."');
+    await call.prepare("Her: Meet at Maple Bridge.");
+    await until(() => call.fixture.requests.length === 3);
+    await call.prepare("Her: Meet at Maple Bridge. Bring a pen.");
+    await until(() => call.fixture.requests.length === 4);
+    expect(call.quotes()).toHaveLength(2);
+    call.compact();
+    expect(call.quotes()).toHaveLength(3);
+    expect(call.quotes()[2]!.brief).toBe(
+      'From the conversation: "Meet at Maple Bridge." (conversation)',
+    );
+  } finally {
+    await call.close();
+  }
+});
+
+test("a smaller context drop releases held quotes without restating the full call", async () => {
+  const call = await quietPrepCall();
+  quoted(call);
+  try {
+    await call.prepare("Her: The surprise is a kayak.");
+    await until(() => call.fixture.requests.length === 1);
+    await call.prepare("Her: The surprise is a kayak. Remember that.");
+    await until(() => call.fixture.requests.length === 2);
+    expect(call.openAiRealtime.backgrounds).toEqual([]);
+    call.runtime.handleOpenAiContextDropped({
+      voiceSessionId: "voice-1",
+      providerSessionId: "rtc_voice_1",
+    });
+    expect(call.openAiRealtime.backgrounds).toHaveLength(1);
+    expect(call.quotes()[0]?.brief).toContain("The surprise is a kayak.");
+    call.compact();
+    expect(call.quotes()).toHaveLength(1);
+  } finally {
+    await call.close();
+  }
+});
+
+test("a recovered connection gets both held and previously released quotes at its own compaction", async () => {
+  const call = await quietPrepCall();
+  quoted(call);
+  try {
+    await call.prepare("Her: The surprise is a kayak.");
+    call.compact();
+    await until(() => call.quotes().length === 1);
+    await call.prepare("Her: Order the tulips.");
+    await until(() => call.fixture.requests.length === 2);
+    // Admission of the next check proves the tulips have finished preparing.
+    await call.prepare("Her: Order the tulips. The yellow ones.");
+    await until(() => call.fixture.requests.length === 3);
+    expect(call.quotes()).toHaveLength(1);
+
+    const closed = await openAiCall(call.runtime, "DELETE", {
+      connectionEpoch: call.session.connectionEpoch,
+      reason: "media-recovery",
+    });
+    expect(closed.ok).toBeTrue();
+    call.openAiRealtime.providerSessionId = "rtc_voice_2";
+    expect((await call.renewCall()).ok).toBeTrue();
+    call.compact("rtc_voice_1");
+    expect(call.quotes()).toHaveLength(1);
+    call.compact("rtc_voice_2");
+    call.compact("rtc_voice_2");
+    expect(call.quotes().map(({ providerSessionId, brief }) => [providerSessionId, brief])).toEqual(
+      [
+        ["rtc_voice_1", 'From the conversation: "The surprise is a kayak." (conversation)'],
+        ["rtc_voice_2", 'From the conversation: "The surprise is a kayak." (conversation)'],
+        ["rtc_voice_2", 'From the conversation: "Order the tulips." (conversation)'],
+      ],
+    );
+  } finally {
+    await call.close();
+  }
+});
+
+test("delegated work gets the transcript warning and excerpt before the voice needs a reminder", async () => {
+  const call = await quietPrepCall();
+  quoted(call);
+  try {
+    await call.prepare("Her: The surprise is a kayak.");
+    await until(() => call.fixture.requests.length === 1);
+    await call.prepare("Her: Order the tulips.");
+    await until(() => call.fixture.requests.length === 2);
+    call.manager.online = true;
+    await call.runtime.handleOpenAiFunctionCall({
+      voiceSessionId: "voice-1",
+      providerSessionId: "rtc_voice_1",
+      providerCallId: "delegate-before-compaction",
+      name: "delegate_to_operator",
+      instruction: "Find a cover for the surprise.",
+    });
+    const operator = [...call.manager.operators.values()][0]!;
+    await until(() => operator.actions.some((action) => action.kind === "prompt"));
+    const prompt = operator.actions.find((action) => action.kind === "prompt");
+    if (prompt?.kind !== "prompt") throw new Error("Missing operator prompt");
+    expect(prompt.text).toContain(QUIET_PREP_BACKGROUND_LEAD);
+    expect(prompt.text).toContain(
+      'From the conversation: "The surprise is a kayak." (conversation)',
+    );
+    expect(call.quotes()).toEqual([]);
+  } finally {
+    await call.close();
+  }
+});
+
+test("reset drops prepared excerpts that have never reached the voice", async () => {
+  const call = await quietPrepCall();
+  quoted(call);
+  try {
+    await call.prepare("Her: The surprise is a kayak.");
+    await until(() => call.fixture.requests.length === 1);
+    await call.prepare("Her: Order the tulips.");
+    await until(() => call.fixture.requests.length === 2);
+    await call.reset();
+    call.compact();
+    expect(call.quotes()).toEqual([]);
+  } finally {
+    await call.close();
+  }
+});
+
 describe("background notes and a Reset", () => {
   test("the new thread gets what was found since, and what still waits outside the conversation", async () => {
     const call = await quietPrepCall({
@@ -745,11 +894,13 @@ describe("background notes and a Reset", () => {
         "whatsapp.send_failed",
       );
       await call.prepare("Her: The surprise is a kayak.");
+      call.compact();
       await heard("kayak");
       await call.reset();
       await until(() => forgotten.length === 1);
       expect(forgotten).toEqual(["voice-1"]);
       await call.prepare("Her: Order the tulips.");
+      call.compact();
       await heard("tulips");
       expect(call.fixture.requests.at(-1)!.userTexts.join("\n")).not.toContain("kayak");
 
@@ -836,10 +987,14 @@ describe("background notes and a Reset", () => {
       await until(() => call.fixture.cancelled === 1);
       call.fixture.resume();
       await call.prepare("Her: Order the tulips.");
-      await until(() => call.openAiRealtime.backgrounds.length > 0);
-      expect(call.openAiRealtime.backgrounds.map(({ brief }) => brief).join("\n")).not.toContain(
-        "kayak",
-      );
+      call.compact();
+      await until(() => call.quotes().length > 0);
+      expect(
+        call
+          .quotes()
+          .map(({ brief }) => brief)
+          .join("\n"),
+      ).not.toContain("kayak");
       expect(call.fixture.requests).toHaveLength(2);
       expect(call.fixture.requests[1]!.userTexts.join("\n")).not.toContain("kayak");
     } finally {
@@ -873,13 +1028,14 @@ test.each([
     });
     await until(() => call.fixture.cancelled === expected.cancelled);
     call.fixture.resume();
-    await until(() => call.openAiRealtime.backgrounds.length === 1);
+    call.compact();
+    await until(() => call.quotes().length === 1);
     await Bun.sleep(100);
     expect([call.fixture.requests.length, call.fixture.cancelled]).toEqual([
       expected.requests,
       expected.cancelled,
     ]);
-    expect(call.openAiRealtime.backgrounds).toHaveLength(1);
+    expect(call.quotes()).toHaveLength(1);
   } finally {
     await call.close();
   }
@@ -895,8 +1051,9 @@ describe("a quietPrep child on Ollama Cloud", () => {
     );
     try {
       await call.prepare();
-      await until(() => call.openAiRealtime.backgrounds.length === 1);
-      expect(call.openAiRealtime.backgrounds[0]!.brief).toBe(
+      call.compact();
+      await until(() => call.quotes().length === 1);
+      expect(call.quotes()[0]!.brief).toBe(
         'From the conversation: "Irma\'s birthday is on Saturday the 29th." (conversation)',
       );
       expect(call.completions.requests).toHaveLength(1);
@@ -962,8 +1119,9 @@ describe("a quietPrep child on Anthropic", () => {
     );
     try {
       await call.prepare();
-      await until(() => call.openAiRealtime.backgrounds.length === 1);
-      expect(call.openAiRealtime.backgrounds[0]!.brief).toBe(
+      call.compact();
+      await until(() => call.quotes().length === 1);
+      expect(call.quotes()[0]!.brief).toBe(
         'From the conversation: "Irma\'s birthday is on Saturday the 29th." (conversation)',
       );
       expect(call.messages.requests).toHaveLength(1);
@@ -1040,8 +1198,9 @@ describe("a quietPrep child with a static fallback", () => {
     call.messages.answer(() => '"Irma\'s birthday is on Saturday the 29th."');
     try {
       await call.prepare(CONVERSATION, "overseer_emission-1");
-      await until(() => call.openAiRealtime.backgrounds.length === 1);
-      expect(call.openAiRealtime.backgrounds[0]!.brief).toBe(
+      call.compact();
+      await until(() => call.quotes().length === 1);
+      expect(call.quotes()[0]!.brief).toBe(
         'From the conversation: "Irma\'s birthday is on Saturday the 29th." (conversation)',
       );
       // The same emission delivered again: already claimed, so neither provider is asked.
@@ -1231,8 +1390,9 @@ describe("adaptive quietPrep selection on a call", () => {
       await call.prepare();
       await until(() => call.picks.length === 1);
       answer.resolve("quiet-deep");
-      await until(() => call.openAiRealtime.backgrounds.length === 1);
-      expect(call.openAiRealtime.backgrounds[0]!.brief).toBe(BRIEF);
+      call.compact();
+      await until(() => call.quotes().length === 1);
+      expect(call.quotes()[0]!.brief).toBe(BRIEF);
       expect(call.picks).toEqual([CONVERSATION]);
       expect(call.children).toEqual(["gpt-6.2-sol"]);
       expect(call.fixture.requests.map((r) => [r.model, r.reasoningEffort])).toEqual([
@@ -1252,7 +1412,8 @@ describe("adaptive quietPrep selection on a call", () => {
         const quote = `The meeting starts at ${i} pm.`;
         call.fixture.answer(() => `"${quote}"`);
         await call.prepare(`Her: ${quote}`);
-        await until(() => call.openAiRealtime.backgrounds.length === i);
+        call.compact();
+        await until(() => call.quotes().length === i);
       }
       // Identical repeat (with whitespace variation) and stale earlier input skip probe and picker.
       await call.prepare("Her:   The meeting starts at 7 pm.\n");
@@ -1435,7 +1596,8 @@ describe("a Decisions-picked quietPrep tandem from the subagents file", () => {
         const endpoint = provider === OLLAMA_CLOUD_PROVIDER ? call.completions : call.messages;
         endpoint.answer(() => '"Dinner at Casa Lumbre at 8."');
         await call.prepare();
-        await until(() => call.openAiRealtime.backgrounds.length === 1);
+        call.compact();
+        await until(() => call.quotes().length === 1);
         expect(decisions.bodies).toHaveLength(1);
         expect(call.fixture.requests).toEqual([]);
         expect(call.manager.created).toEqual([]);
@@ -1460,7 +1622,8 @@ describe("a Decisions-picked quietPrep tandem from the subagents file", () => {
     call.fixture.answer(() => '"Irma\'s birthday is on Saturday the 29th."');
     try {
       await call.prepare();
-      await until(() => call.openAiRealtime.backgrounds.length === 1);
+      call.compact();
+      await until(() => call.quotes().length === 1);
       expect(call.children).toEqual(["gpt-6.2-sol"]);
       expect(call.fixture.requests.map((r) => [r.model, r.reasoningEffort])).toEqual([
         ["gpt-6.2-sol", "high"],

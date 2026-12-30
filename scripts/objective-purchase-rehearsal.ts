@@ -201,7 +201,7 @@ async function rehearse(scene: Scene, bridge: Browse) {
       const operator = await brain.manager.createEphemeral(
         commandId,
         chatModelFromEnvironment(process.env),
-        kateTextPrompt(),
+        kateTextPrompt("en"),
         { allowTools: true, admit: () => true },
       );
       try {

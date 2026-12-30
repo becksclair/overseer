@@ -577,9 +577,9 @@ describe("Callback recovery through the control runtime", () => {
         { toolCallId: "match-" + sessionId },
       );
       expect(match).toMatchObject({ data: { matched: true } });
-      const cue = (match as { data: { safePendingQuestion: string } }).data.safePendingQuestion;
-      expect(cue).not.toMatch(/BK-7741|Taller|Rebecca|Bex|Privada|85|ceramic|18:00/iu);
-      return { call, cue };
+      const { theErrand } = (match as { data: { theErrand: string } }).data;
+      expect(theErrand).not.toMatch(/Bex|85/u);
+      return { call, theErrand };
     };
     const first = await identify("phone-identification-only");
     await finishCallback("phone-identification-only");
@@ -587,8 +587,7 @@ describe("Callback recovery through the control runtime", () => {
     expect(unanswered.acceptedTerms?.etaOrTime).toBeUndefined();
     expect(unanswered.pendingQuestion).toContain("price");
     expect(unanswered.pendingQuestion).toContain("pickup time");
-    expect(first.cue).toContain("price");
-    expect(first.cue).toContain("pickup time");
+    expect(first.theErrand).toContain("Queda por saber: price, etaOrTime");
     first.call.socket.close();
 
     const inCall = await openAttachedSession(stack2.runtime, "phone-prod-in-cb-1", {
@@ -715,7 +714,7 @@ describe("Callback recovery through the control runtime", () => {
       { toolCallId: "missing-after-pickup" },
     );
     expect(remaining).toMatchObject({
-      data: { safePendingQuestion: expect.stringContaining("only for what the caller has not") },
+      data: { theErrand: expect.stringContaining("Queda por saber: price") },
     });
     expect(JSON.stringify(remaining)).not.toContain("18:00");
     stack2.runtime.recordVoiceTurn({
@@ -756,8 +755,7 @@ describe("Callback recovery through the control runtime", () => {
     inCall.socket.close();
 
     const final = await identify("phone-price-only");
-    expect(final.cue).toContain("price");
-    expect(final.cue).not.toMatch(/pickup|ready time|reference|availability/iu);
+    expect(final.theErrand).toMatch(/Queda por saber: price$/mu);
     await stack2.runtime.recordPhoneTurn({
       voiceSessionId: "phone-price-only",
       providerSessionId: final.call.providerSessionId,

@@ -217,6 +217,7 @@ function setup(terms = grant, paid = false, bridge?: PhoneLineControlBridge) {
     const binding = bindOwnerEscalationTool({
       sessionId: phoneSessionId,
       isAuthorized: () => true,
+      ownerLanguage: "en",
       onEscalate: (e) => calls.handleOwnerEscalation(e),
     });
     return binding.invoke(
@@ -2082,6 +2083,8 @@ describe.each([
     answered: "The answer is saved in the goal.",
     waiting: "scheduled retry · Retry at Fri, 8 Jan 2027, 13:00 (Europe/Madrid)",
     cancelled: "cancelled · Further calls stopped. Check anything already agreed.",
+    cutOff:
+      "uncertain · A restart cut the call off. Check with them what was agreed before ordering again.",
     notHungUp: "Could not confirm the phone hung up. Check what was agreed.",
     deleted: "A booking was agreed. Check the confirmation before making other plans.",
   },
@@ -2094,6 +2097,8 @@ describe.each([
     waiting:
       "llamada programada · Próximo intento: viernes, 8 de enero de 2027, 13:00 (Europe/Madrid)",
     cancelled: "cancelado · No se harán más llamadas. Comprueba lo que ya estuviera acordado.",
+    cutOff:
+      "por comprobar · Un reinicio cortó la llamada. Comprueba con ellos lo que se acordó antes de volver a pedir nada.",
     notHungUp: "No se pudo confirmar que el teléfono colgara. Comprueba qué se acordó.",
     deleted: "Se acordó una reserva. Mira la confirmación antes de hacer otros planes.",
   },
@@ -2130,6 +2135,20 @@ describe.each([
     expect(messages.join("\n")).not.toMatch(/reconsider|stays queued/iu);
     // The goal's own record keeps the wording that its model reads.
     expect(f.read().evidence.at(-1)?.text).toContain("Further calls stopped.");
+  });
+
+  test("reads in it that a restart cut the call off", async () => {
+    const f = setup();
+    const { messages } = watchDeletion(f, language);
+    await f.dial({ mandate: { ...input.mandate, action: "information" } });
+    f.connect();
+    f.calls.recoverOnStartup();
+    f.stop();
+    await until(() => messages.length > 0, "the notice");
+    expect(messages.at(-1)).toContain(told.cutOff);
+    expect(messages.join("\n")).not.toContain("Daemon");
+    // Its model goes on reading that nothing may be ordered twice.
+    expect(f.read().evidence.at(-1)?.text).toContain("DO NOT place a duplicate order");
   });
 
   test("reads in it when a planned call is still to go out", async () => {

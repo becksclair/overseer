@@ -23,7 +23,7 @@ import { AFTER_CALL_WITH_OTHERS, AFTER_CALL_WITHOUT_SUMMARY } from "./phone-call
 import { FakePhoneLines, openCall, putPhoneLineSettings } from "./phone-runtime-fixture.ts";
 import { openAiCall } from "./runtime-fixture.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
-import { type Call, CARDS, openRequestsIn, startTypedWork } from "./typed-work-fixture.ts";
+import { type Call, CARDS, openRequestsIn, startTypedWork, writes } from "./typed-work-fixture.ts";
 import { VOICE_SPEAKS_WITH_THEM, voiceNoteTag } from "./voice-note.ts";
 
 useBrainDaemon();
@@ -1277,6 +1277,7 @@ test("what comes late of one call has nothing of another call in the same sessio
   await until(() => told().length > 0);
   expect(told()).toEqual(["Done: The tide is high at six"]);
   const late = given.at(-1)!;
+  expect(late.actions).toBeUndefined();
   expect([late.place, late.goal, late.toldAlready]).toEqual([undefined, undefined, undefined]);
 });
 
@@ -1309,6 +1310,7 @@ test("the report of a call has nothing of a later call in its session that ended
   expect(told()).toEqual(["Done: The tide is high at six"]);
   // Nor does the other call pass for the one that the errand was about.
   const late = given.find(({ isPartOfReport }) => !isPartOfReport)!;
+  expect(late.actions).toBeUndefined();
   expect([late.place, late.goal, late.toldAlready]).toEqual([undefined, undefined, undefined]);
 });
 
@@ -1356,6 +1358,7 @@ test("what comes late waits until the report has reached the inbox, and goes by 
   const [report] = phoneErrands.listInboxItems({ kind: "call_summary" });
   expect(late()).toHaveLength(1);
   expect(late()[0]!.toldAlready).toContain(report!.summary);
+  expect(late()[0]!.actions?.endedBy).toBe("assistant");
 });
 
 test.each([
@@ -1395,6 +1398,31 @@ test("only what the inbox says of a call counts as sent for its report", async (
   const inbox = [title, summary, ...openItems].join("\n");
   for (const line of given[0]!.toldAlready!.split("\n")) expect(inbox).toContain(line);
 });
+
+test.each([
+  ["en", "es-ES", "English", "They can lift the boat at nine."],
+  ["es-ES", "en", "Spanish", "Pueden levantar el barco a las nueve."],
+] as const)(
+  "in a chat in %s a call in %s leaves one message, of hers, who knows that they speak %s",
+  async (locale, spoken, language, message) => {
+    const { work, places, rings } = await setup({ locale });
+    work.ledger.setOwnWriting(2, true);
+    await places(spoken);
+    const call = await rings("outbound");
+    await call.ask("They can lift it at nine.", [HANG_UP, { says: FOUND }]);
+    work.follow([writes(message)]);
+    await call.hangUp();
+    const inChat = () =>
+      work.ledger
+        .replay("mac", 0)
+        .events.flatMap(({ type, payload }) => (type === "AssistantTurnFinal" ? payload.text : []));
+    await until(() => inChat().length > 0);
+    await until(() => work.ledger.database.query("SELECT 1 FROM job_alerts").all().length === 0);
+    expect(inChat()).toEqual([message]);
+    const own = work.requests.find(({ tools }) => tools.includes("write_to_owner"));
+    expect(own!.text).toContain(`You speak ${language} with the owner in this conversation`);
+  },
+);
 
 for (const [locale, lead, heading] of [
   ["en", "Call to Harbour yard, added after its report:", "Not said on the call"],
@@ -1596,6 +1624,7 @@ for (const who of ["she", "the yard"])
     const exchange = work.exchange().join("\n");
     expect(exchange).toContain("nobody is on the line any more");
     expect(exchange).toContain("Venue: Friday at five is booked for you.");
+    if (who === "she") expect(exchange.replaceAll("\\", "")).toContain('"endedBy":"assistant"');
     // It has what the work of the call had, and neither the line nor the owner's computer.
     expect(exchange.split("There is no such tool here")).toHaveLength(3);
   });
@@ -1658,6 +1687,7 @@ test("whoever writes the report knows which finding is the last look at the cale
   work.follow([{ says: SAVED }]);
   await call.hangUp();
   await until(() => reports().length > 0);
+  expect(given[0]!.actions?.endedBy).toBe("assistant");
   expect(given[0]!.findings).toEqual([
     OWN_ANSWER,
     { outcome: "unrecorded", text: SAVED, isLastLook: true },
@@ -1693,6 +1723,11 @@ test("a call that is still being summed up as the daemon ends is told once, summ
       asked.length > 1 ? RESULT : new Promise(() => {})
     ),
   });
+  await work.runtime.invokePhoneCallTool({
+    sessionId: "line",
+    name: "send_dtmf",
+    arguments: { digits: "76w83", purpose: "number" },
+  });
   work.follow([{ says: SAVED }]);
   await call.hangUp();
   await until(() => asked.length > 0);
@@ -1703,6 +1738,10 @@ test("a call that is still being summed up as the daemon ends is told once, summ
   expect(reports()).toEqual([expect.stringContaining(RESULT)]);
   // The next one knows the same of the call.
   expect(asked).toHaveLength(2);
+  expect(asked[0]!.actions?.keypad).toEqual([
+    { count: 4, purpose: "number", result: "sent", sentAs: "unknown" },
+  ]);
+  expect(asked[1]!.actions).toEqual(asked[0]!.actions);
   expect(asked[1]!.turns).toEqual(asked[0]!.turns);
   expect(asked[1]!.callClock).toBe(asked[0]!.callClock);
 });
@@ -2683,4 +2722,69 @@ test("what an earlier caller said matches no later caller to an open errand", as
   const other = await rings("inbound", "+34600555666");
   other.says("user", "Is anybody there?", 2_000);
   await matches(other, false);
+});
+
+test("the review and the report share the phone's results even on a silent call, without private keys", async () => {
+  const judged: unknown[] = [];
+  const summed: SummarizedCall[] = [];
+  let attempts = 0;
+  const { work, rings, reports } = await setup({
+    phoneCallControl: {
+      async endCall() {},
+      async sendDtmf() {
+        if (++attempts === 1) throw new Error("Send failed");
+        return { sentAs: attempts === 2 ? "network_key" : "audio_tone" };
+      },
+    },
+    judgeErrand: async (call) => {
+      judged.push(call);
+      return { verdict: "performed", commitment: "none" };
+    },
+    summarizeCall: async (call) => {
+      summed.push(call);
+      return "I tested both methods and hung up.";
+    },
+  });
+  const { runtime, ledger } = work;
+  const errand = await runtime.outboundErrands.executeOutboundErrand("mac", {
+    goal: "Test both ways to send the extension, then hang up.",
+    venueName: "Pier office",
+    phoneNumber: NUMBER,
+    mandate: { action: "information" },
+  });
+  expect(errand.status).toBe("dialing");
+  await rings("outbound");
+  await runtime.invokePhoneCallTool({
+    sessionId: "line",
+    name: "send_dtmf",
+    arguments: { digits: "invalid" },
+  });
+  for (const sendAs of [undefined, undefined, "audio_tone"])
+    await runtime.invokePhoneCallTool({
+      sessionId: "line",
+      name: "send_dtmf",
+      arguments: { digits: "84w29", purpose: "number", sendAs },
+    });
+  await runtime.invokePhoneCallTool({
+    sessionId: "line",
+    name: "end_phone_call",
+    arguments: { reason: "Test 8429 finished" },
+  });
+  await until(() => reports().length > 0);
+  const keypad = [
+    { count: 4, purpose: "number", result: "failed" },
+    { count: 4, purpose: "number", result: "sent", sentAs: "network_key" },
+    { count: 4, purpose: "number", result: "sent", sentAs: "audio_tone" },
+  ];
+  const actions = { endedBy: "assistant", hangup: "completed", keypad };
+  const ending = ledger.phoneErrands.callEnding("line");
+  expect(ending).toMatchObject({ by: "assistant", keysPressed: 8, keypad });
+  expect(judged).toMatchObject([{ turns: [], keysPressed: 8, actions }]);
+  expect(summed).toMatchObject([{ turns: [], actions }]);
+  expect(JSON.stringify({ judged, summed, ending })).not.toMatch(/84w?29/u);
+  expect(ledger.phoneErrands.getErrand(errand.errandId)).toMatchObject({
+    state: "confirmed",
+    pendingQuestion: null,
+  });
+  expect(reports()[0]).toContain("I tested both methods and hung up.");
 });

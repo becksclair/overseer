@@ -133,7 +133,7 @@ import {
   type Told,
   type UnheardChange,
 } from "./call-records.ts";
-import { cardLanguage } from "./card-language.ts";
+import { cardLanguage, ownerLanguage } from "./card-language.ts";
 import {
   partsTold,
   repliesNotGiven,
@@ -229,9 +229,6 @@ import {
   recordCallersTold,
   tellOwnerOfCaller,
   findingsOfCall,
-  newestOwnerSession,
-  ownerLanguage,
-  ownerSessions,
   tellOwnerOfCallWork,
   toldSources,
 } from "./caller-messages.ts";
@@ -256,6 +253,7 @@ import {
   isUnconfirmedJob,
   type KeyPress,
   OPENAI_LIVE_MODEL,
+  type BackgroundTrust,
   type LiveGatewayOptions,
   phoneHandoffDialogue,
   voiceTroubleOf,
@@ -644,6 +642,8 @@ import type { PreviousTask } from "./learning/brain-learning-tools.ts";
 import { canCorrect, reviewBrainTask, type NativeReviewPaths } from "./learning/native-review.ts";
 import { endedSince, STOPPED_BY_ITSELF } from "./ended-work.ts";
 import { errandTexts } from "./errand-texts.ts";
+import { goalTexts } from "./goal-texts.ts";
+import { ownerSessions } from "./owner-sessions.ts";
 import type { ExternalPhoneBindOptions } from "./external-phone-policy.ts";
 import {
   PhoneAuthThrottle,
@@ -1325,7 +1325,7 @@ export type OperatorRuntimeOptions = Omit<
       errand?: () => string | undefined;
       /** Startup-only GPT-Live reply pacing from the session's realtime settings. */
       speechEagerness?: OpenAiSpeechEagerness;
-      /** Per-call recording opt-out; always `false` for SkyPhone sessions. */
+      /** Phone recording is fixed at the first media offer. */
       recordCalls?: boolean;
       signal?: AbortSignal;
       sdp: string;
@@ -1471,7 +1471,7 @@ export type OperatorRuntimeOptions = Omit<
       voiceSessionId: string;
       providerSessionId: string;
       brief: string;
-      trust?: "untrusted" | "owner_memory" | "daemon";
+      trust?: BackgroundTrust;
       sources?: Sources;
     }): void;
     /** Silent owner whisper-steer injected into an active SkyPhone call. */
@@ -1654,6 +1654,8 @@ export type OperatorRuntimeOptions = Omit<
   whatsappRead?: WhatsAppRead;
   whatsappCall?: import("./portable-mcp-pool.ts").PortableMcpPool["callTool"];
   whatsappEnabled?: () => boolean | undefined;
+  phoneRecordings?: import("./phone-recordings.ts").PhoneRecordings;
+  recordingUnavailable?: boolean;
   readWhatsAppAudio?: (itemId: string) => Promise<Buffer>;
   backgroundChecksEnabled?: boolean;
   /** How long one background check may take before it is aborted. */
@@ -2364,6 +2366,8 @@ const localDay = (ms: number, timeZone?: string) =>
 const deviceOf = (device?: CallDevice) => JSON.stringify([device?.kind, device?.name]);
 
 type PendingQuietContext = {
+  /** The call may compact while this excerpt waits or is being read. */
+  compaction: number;
   call: FunctionCall;
   connectionEpoch: number;
   conversation: string;
@@ -2379,6 +2383,12 @@ const FOUND_AGAIN: Record<VoiceLocale, string> = {
 };
 /** What was looked up for the conversation of a call. */
 type QuietTalk = {
+  compaction: number;
+  /** The same owner's call can span several connections. Each gets its own reminders. */
+  transcript?: {
+    ownerEventId: string | null;
+    quotes: (LabelledText & { toldOn?: string })[];
+  };
   briefs: LabelledText[];
   /** The latest of the briefs in which each line was found, whether it was told again there or not. */
   foundIn: Map<string, number>;
@@ -2397,6 +2407,7 @@ type QuietTalk = {
   lastMemoryRecallKey?: string;
 };
 const newTalk = (): QuietTalk => ({
+  compaction: 0,
   briefs: [],
   foundIn: new Map(),
   memoryBriefs: [],
@@ -4384,7 +4395,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const incomingCalls = new IncomingCallReports({
     ledger,
     read: options.readIncomingCall,
-    localeOf: (sessionId) => sessionLocale(sessionId),
     scrub: (text) => scrubPersonalData(text, { stripForbiddenSections: true }),
     timeZone: options.phoneTimeZone,
     publish: (event) => service.publish(event),
@@ -4457,6 +4467,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (id) incomingCalls.settled(id, "owner");
   };
   const emitPhoneCallToolEvent = (event: PhoneCallToolEvent) => {
+    outboundErrands?.recordCallAction(event);
     if (event.name === endPhoneCallToolName && event.outcome === "completed") {
       // Ending the phone call immediately retires phone-call mode for this session. The existing
       // per-connection binding still answers a repeated end_phone_call idempotently.
@@ -4492,8 +4503,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         wrapUpCallback(event.sessionId);
       }
     }
-    if (event.name === sendDtmfToolName && event.outcome === "completed")
-      outboundErrands?.keysPressed(event.sessionId, event.digits ?? "");
     try {
       options.onPhoneCallToolEvent?.(event);
     } catch (error) {
@@ -4690,6 +4699,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
   const rehearsal = new RestaurantRehearsal();
   type PhoneCallBootstrapMeta = {
+    recordCalls?: boolean;
     nativeCall?: SessionBootstrap["nativeCall"];
     rehearsal?: "venue" | "caller";
     callerNumber?: string | null;
@@ -5429,9 +5439,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       return undefined;
     }
   };
-  /** The language in which the owner reads of a call that had this session. */
-  const localeForOwner = (sessionId: string): VoiceLocale =>
-    sessionLocale(newestOwnerSession(ledger.database) ?? sessionId) ?? "en";
   const deviceContext = (task: ActiveTask, operator: OperatorContract) => {
     const { sessionId } = task;
     const voice = currentVoice(sessionId);
@@ -8206,20 +8213,20 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       ) ?? { running: false, onCard: false, onlyLooks: false, finished: [] },
     isReportDue: (sessionId, call) =>
       outboundErrands?.isReportDue(sessionId) === true || incomingCalls.isDue(sessionId, call),
-    lookUnfinished: (sessionId) => errandTexts(localeForOwner(sessionId)).calendar.unfinished,
+    lookUnfinished: (sessionId) => errandTexts(cardLanguage(ledger, sessionId)).calendar.unfinished,
     writeOfCall:
       options.writeCallWork &&
       (async (work) => {
         const written = await options.writeCallWork!(
           findingsOfCall(ledger, work),
-          localeForOwner(work.sessionId),
+          ownerLanguage(ledger),
           work.sessionId,
         );
         return written?.report;
       }),
     tellOfCall: (work, report) => {
       const { chat, about, text, event } = tellOwnerOfCallWork(ledger, work, {
-        locale: localeForOwner(work.sessionId),
+        locale: ownerLanguage(ledger),
         report,
       });
       const alert = jobAlerts.posted(chat, event, text, [{ about, status: work.status }]);
@@ -8430,9 +8437,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             dedupeKey: eventId,
             title,
             text:
-              message ??
-              failureSummary ??
-              "Several checks couldn’t finish. They’ll retry automatically.",
+              message ?? failureSummary ?? goalTexts(cardLanguage(ledger, sessionId)).checksFailed,
             status,
           });
           return () => service.resultSaved(sessionId, eventId);
@@ -8471,6 +8476,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             };
           },
           rules: () => ownerRules(sessionId),
+          language: cardLanguage(ledger, sessionId),
           timeZone: options.ownerClock?.timeZone,
         });
         const text = answer.message;
@@ -8503,6 +8509,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       isChat: true,
       standingInstructions: () => ownerRules(sessionId),
     }),
+    language: (sessionId) => cardLanguage(ledger, sessionId),
     transaction: (work) => ledger.database.transaction(work)(),
     callsAt(at) {
       const { full } = clockIn(options.ownerClock?.timeZone, true);
@@ -12489,6 +12496,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           }
           return undefined;
         },
+        recording: (sessionId) => phoneCallMeta.get(sessionId)?.recordCalls === true,
         getAuthState: (sessionId) => sessionAuthState(sessionId),
         getPersona: (sessionId) => {
           try {
@@ -12898,6 +12906,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 if (resolvedSessionChannel === "phone_call") {
                   markPhoneCall(sessionId);
                   const existingMeta = phoneCallMeta.get(sessionId);
+                  const phone = existingMeta ?? mergePhoneCallMeta(sessionId);
+                  phone.recordCalls ??= ledger.phoneRecordingChoice(
+                    sessionId,
+                    !!options.recordingUnavailable,
+                  );
                   const bridge = options.phoneLineControl ?? service?.phoneLineControl;
                   const resolvedPhoneLineDeviceId =
                     phoneLineDeviceId ??
@@ -13404,9 +13417,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   }),
                 recordCalls:
                   resolvedSessionChannel === "phone_call"
-                    ? process.env.OVERSEER_VOICE_SELFTEST_ALLOW_PHONE_RECORDING === "1"
-                      ? recordCalls
-                      : false
+                    ? currentPhoneMeta?.recordCalls === true
                     : recordCalls,
                 sdp,
                 ...(supportsAnalysisSwap || analysisSwap ? { supportsAnalysisSwap: true } : {}),
@@ -14490,7 +14501,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       },
       summarizeCall: options.summarizeCall,
       writeCallWork: options.writeCallWork,
-      ownerLocale: sessionLocale,
+      ownerLocale: (sessionId) => cardLanguage(ledger, sessionId),
+      chatLocale: (chat) => service.ownerChatLanguage(chat),
       timeZone: options.phoneTimeZone,
       ownerTimeZone: () => options.ownerClock?.timeZone,
       bookingCalendar: (phoneSessionId, isAuthorized) =>
@@ -17834,6 +17846,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     return pending;
   };
 
+  const transcriptFor = (sessionId: string, talk: QuietTalk) => {
+    const { transcript } = talk;
+    return transcript && ownsSessionSince(ledger.database, sessionId, transcript.ownerEventId)
+      ? transcript
+      : undefined;
+  };
+
   const deliverContextBrief = (
     call: CallIdentity,
     lane: QuietLane,
@@ -17877,13 +17896,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     });
     if (kept.length === 0) return;
     const filteredBrief = kept.join("\n");
-    for (const fp of found) foundIn.set(fp, briefs.length);
-    briefs.push({ text: filteredBrief, sources });
+    // Transcript excerpts are already available to delegated work, even before compaction.
+    if (!isQuoted) {
+      for (const fp of found) foundIn.set(fp, briefs.length);
+      briefs.push({ text: filteredBrief, sources });
+    }
     console.log(`Quiet background lookup injected ${kept.length} line(s)`);
     options.openAiRealtime?.addBackground?.({
       voiceSessionId: call.voiceSessionId,
       providerSessionId: call.providerSessionId,
       brief: filteredBrief,
+      ...(isQuoted && { trust: "transcript" as const }),
       sources,
       // It read mail, calendars and the like, and the words of the call itself.
       restsOn: NOTHING,
@@ -18872,9 +18895,25 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (motion && hasMotion())
       sendFact(motionBrief(motion, locale), hasMotion, "owner_memory", given("location"));
   };
+  // Neither full compaction nor a smaller engine replacement identifies the lost turns.
+  // Release only excerpts requested before this boundary. Earlier instructions survive it.
+  const handleOpenAiContextDropped = (call: CallIdentity) => {
+    const lane = quietLanes.get(call.voiceSessionId);
+    if (!lane) return;
+    const current = quietTalkCurrent(call, lane);
+    if (!current()) return;
+    lane.talk.compaction++;
+    for (const quote of transcriptFor(call.voiceSessionId, lane.talk)?.quotes ?? []) {
+      if (quote.toldOn === call.providerSessionId) continue;
+      quote.toldOn = call.providerSessionId;
+      deliverContextBrief(call, lane, current, quote, true);
+    }
+  };
+
   const handleOpenAiContextCompacted = (call: CallIdentity) => {
     const compacted = openAiConnections.get(call.voiceSessionId);
     if (!closing && compacted?.providerSessionId === call.providerSessionId) {
+      handleOpenAiContextDropped(call);
       delete compacted.cardTexts;
       service.retellWaitingCards(call.voiceSessionId);
     }
@@ -19045,6 +19084,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     }
     if (!canRunQuietLookup) return;
     let next: PendingQuietContext | undefined = {
+      compaction: lane.talk.compaction,
       call,
       connectionEpoch,
       conversation: initialConversation,
@@ -19104,6 +19144,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               conversation: request.conversation,
               earlierBriefs: [
                 ...lane.talk.briefs.map(({ text }) => text),
+                ...(transcriptFor(request.call.voiceSessionId, lane.talk)?.quotes ?? []).map(
+                  ({ text }) => text,
+                ),
                 ...lane.talk.memoryBriefs.flatMap(({ brief, isAllowed }) =>
                   isAllowed() ? brief : [],
                 ),
@@ -19121,16 +19164,30 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       );
       if (result.completed && result.brief) {
         // It was written from the conversation and the briefs before it too.
-        const spoken = openAiConnections.get(request.call.voiceSessionId)?.spoken.current;
+        const connection = openAiConnections.get(request.call.voiceSessionId);
+        const transcript = transcriptFor(request.call.voiceSessionId, lane.talk);
         const sources = joinSources([
           result.sources ?? "unknown",
-          asCarried(spoken ?? "unknown"),
-          ...[...lane.talk.briefs, ...lane.talk.memoryBriefs].map((told) =>
-            asCarried(told.sources),
+          asCarried(connection?.spoken.current ?? "unknown"),
+          ...[...lane.talk.briefs, ...(transcript?.quotes ?? []), ...lane.talk.memoryBriefs].map(
+            (told) => asCarried(told.sources),
           ),
         ]);
         const found = { text: result.brief, sources };
-        deliverContextBrief(request.call, lane, request.current, found, !!quietPrep);
+        if (!quietPrep) {
+          deliverContextBrief(request.call, lane, request.current, found, false);
+        } else if (connection && request.current()) {
+          const compacted = request.compaction !== lane.talk.compaction;
+          lane.talk.transcript = transcript ?? {
+            ownerEventId: connection.ownerEventId,
+            quotes: [],
+          };
+          lane.talk.transcript.quotes.push({
+            ...found,
+            ...(compacted && { toldOn: request.call.providerSessionId }),
+          });
+          if (compacted) deliverContextBrief(request.call, lane, request.current, found, true);
+        }
       } else if (request.current()) {
         contextLedger?.lookup(request.call.voiceSessionId, "background_lookup", {
           status: result.completed ? "empty" : "failed",
@@ -19584,7 +19641,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       waiting.length && whatsappAvailable()
         ? [heading, ...waiting.map(({ item }) => item.text)].filter(Boolean).join("\n")
         : undefined;
-    const briefs = lane ? [...lane.failures, ...lane.talk.briefs] : [];
+    const briefs = lane
+      ? [
+          ...lane.failures,
+          ...lane.talk.briefs,
+          ...(transcriptFor(sessionId, lane.talk)?.quotes ?? []),
+        ]
+      : [];
     if (!unread && briefs.length === 0) return undefined;
     const parts: LabelledText[] = [
       ...(unread ? [{ text: unread, sources: from("whatsapp") }] : []),
@@ -21882,6 +21945,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     handleOpenAiFunctionCall,
     handleLastWordsDropped,
     handleOpenAiMemoryRecall,
+    handleOpenAiContextDropped,
     handleOpenAiContextCompacted,
     canPeekContext,
     isThreadAtRest,
