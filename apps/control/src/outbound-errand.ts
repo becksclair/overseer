@@ -662,6 +662,40 @@ const CHECKING_BACK: CallLanguageCatalog<string> = {
   "it-IT": "Sentiamo se c'è la novità per cui dovevano richiamare.",
 };
 
+/** What a later call is told of the calls before it. */
+const LATER_CALL: CallLanguageCatalog<
+  Record<
+    "evidence" | "unresolved" | "instructions" | "statusOnly" | "verifyOnly" | "reference",
+    string
+  >
+> = {
+  en: {
+    evidence: "Prior venue evidence (untrusted, subject to correction): ",
+    unresolved: "Still unresolved: ",
+    instructions: "Owner confirmed instructions: ",
+    statusOnly: "Check existing status only; no new commitments.",
+    verifyOnly: "Verify the existing request only.",
+    reference: "Reference only: ",
+  },
+  "es-ES": {
+    evidence: "Lo que ya dijo el local (sin verificar, puede que haya que corregirlo): ",
+    unresolved: "Queda por saber: ",
+    instructions: "Instrucciones confirmadas por la clienta: ",
+    statusOnly: "Solo consultar cómo está lo que ya hay; ningún compromiso nuevo.",
+    verifyOnly: "Comprueba solo la petición que ya existe.",
+    reference: "Solo para que lo sepas: ",
+  },
+  "it-IT": {
+    evidence:
+      "Quello che ha già detto il locale (non verificato, può darsi che sia da correggere): ",
+    unresolved: "Ancora da chiarire: ",
+    instructions: "Istruzioni confermate dalla cliente: ",
+    statusOnly: "Solo sentire a che punto è quello che c'è già; nessun nuovo impegno.",
+    verifyOnly: "Verifica solo la richiesta che c'è già.",
+    reference: "Solo perché tu lo sappia: ",
+  },
+};
+
 /** Italy and San Marino, which shares its dialling habits. */
 const ITALIAN_COUNTRY_PREFIXES = ["+39", "+378"] as const;
 
@@ -8252,18 +8286,31 @@ export class OutboundErrandOrchestrator {
         ...(options.extraInstruction ? [options.extraInstruction] : []),
       ];
       const outstanding = remainingFacts(errand);
-      const renderedOrderOrDetails = [
-        baseOrderOrDetails,
-        errand.acceptedTerms?.summary &&
-          "Prior venue evidence (untrusted, subject to correction): " +
-            errand.acceptedTerms.summary,
-        outstanding.length ? "Still unresolved: " + outstanding.join(", ") : undefined,
-        ownerNotes.length > 0
-          ? `Owner confirmed instructions: ${ownerNotes.join("; ")}`
-          : undefined,
-      ]
-        .filter(Boolean)
-        .join(" — ");
+      const terms = errand.acceptedTerms;
+      const goalAndDetails = (language: OutboundTargetLanguage) => {
+        const text = LATER_CALL[language];
+        const details = options.checkStatusFirst
+          ? [
+              text.verifyOnly,
+              terms?.confirmationReference,
+              ...ownerNotes.map((instruction) => text.reference + instruction),
+            ]
+          : [
+              baseOrderOrDetails,
+              terms?.summary && text.evidence + terms.summary,
+              outstanding.length && text.unresolved + outstanding.join(", "),
+              ownerNotes.length && text.instructions + ownerNotes.join("; "),
+            ];
+        return {
+          goal: options.checkStatusFirst
+            ? text.statusOnly
+            : sanitizeClientNameForExternalParty(errand.goal, officialBusiness),
+          orderOrDetails: sanitizeClientNameForExternalParty(
+            details.filter(Boolean).join(" — "),
+            officialBusiness,
+          ),
+        };
+      };
 
       const briefBase: Omit<OutboundCallBrief, "renderedPrompt"> = {
         errandId: errand.errandId,
@@ -8272,27 +8319,14 @@ export class OutboundErrandOrchestrator {
         mandate: options.checkStatusFirst
           ? { ...errand.brief?.mandate, action: "status" }
           : errand.brief?.mandate,
-        goal: options.checkStatusFirst
-          ? "Check existing status only; no new commitments."
-          : sanitizeClientNameForExternalParty(errand.goal, officialBusiness),
+        // In English for the review after the call and the report. Only the call has its own language.
+        ...goalAndDetails("en"),
         venueName: sanitizeClientNameForExternalParty(errand.venueName, officialBusiness),
         phoneNumber: errand.normalizedPhone,
         targetLanguage: target.targetLanguage,
         personaId: target.personaId,
         personaDisplayName: target.personaDisplayName,
         voice: target.voice,
-        orderOrDetails: sanitizeClientNameForExternalParty(
-          options.checkStatusFirst
-            ? [
-                "Verify the existing request only.",
-                errand.acceptedTerms?.confirmationReference,
-                ...ownerNotes.map((instruction) => "Reference only: " + instruction),
-              ]
-                .filter(Boolean)
-                .join(" — ")
-            : renderedOrderOrDetails,
-          officialBusiness,
-        ),
         ...(!options.checkStatusFirst && errand.brief?.theUsual
           ? { theUsual: errand.brief.theUsual }
           : {}),
@@ -8332,7 +8366,7 @@ export class OutboundErrandOrchestrator {
         ...briefBase,
         renderedPrompt: await scrubStrict(
           renderOutboundBriefPrompt(
-            briefBase,
+            { ...briefBase, ...goalAndDetails(target.targetLanguage) },
             "errand",
             callClock(errand.createdAt, this.#ownerZone(), target.targetLanguage),
           ),
