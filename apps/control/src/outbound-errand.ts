@@ -357,6 +357,8 @@ export type PendingOutboundCallContext = Readonly<{
   checkStatusFirst?: boolean;
   /** The model this call was placed with, read from Settings before dialing. */
   callModel?: OperatorModelSelection;
+  /** The venue picked up and the voice did not start, so the call will not end unanswered. */
+  isPickedUp?: boolean;
 }>;
 
 /** The slot as the calendar returned it after saving, never as the caller requested it. */
@@ -382,6 +384,8 @@ export type ActiveOutboundErrandSession = PendingOutboundCallContext &
     phoneSessionId: string;
     connectedAt: string;
     ending?: boolean;
+    /** The phone hung up while the voice was still being connected. */
+    isHungUp?: boolean;
     escalated: boolean;
     escalationCount: number;
     lastEscalation?: OwnerPhoneEscalation;
@@ -1618,7 +1622,7 @@ const bookingMayStand = (
 function extractStructuredOutcomeFromTranscript(
   active: ActiveOutboundErrandSession,
   events: readonly EventEnvelope[],
-  connected: boolean,
+  connected: boolean | "mute",
   observedAt: string,
   previousTerms: PhoneErrandRecord["acceptedTerms"],
   review: import("@overseer/provider-openai").ErrandReview | null | undefined,
@@ -4293,33 +4297,46 @@ export class OutboundErrandOrchestrator {
 
   /**
    * Restores a claimed outbound context back to pending if `createOpenAiCall` aborts or throws
-   * before establishing the live WebRTC call, preventing stranded retries and memory leaks.
+   * before establishing the live WebRTC call. The phone can try again for as long as the venue is
+   * on the line, and the end of the call reports what is still pending then.
    */
   releaseClaimedOutboundCall(phoneSessionId: string, errandId?: string): void {
     const active = this.#activeByPhoneSessionId.get(phoneSessionId);
     if (!active) return;
     if (errandId && active.errandId !== errandId) return;
     this.#activeByPhoneSessionId.delete(phoneSessionId);
-    if (!this.#closed && active.expiresAtMs > this.#now().getTime()) {
-      const {
-        phoneSessionId: _sid,
-        connectedAt: _connectedAt,
-        escalated: _escalated,
-        escalationCount: _escalationCount,
-        lastEscalation: _lastEsc,
-        ...pending
-      } = active;
-      this.#pendingByErrandId.set(pending.errandId, pending);
-      if (pending.kind === "errand") {
-        this.#store.updateErrand(pending.errandId, {
-          state: "dialing",
-          outcomeClassification: null,
-          completedAt: null,
-          activePhoneSessionId: null,
-          updatedAt: this.#now().toISOString(),
-        });
-      }
+    if (this.#closed) return;
+    const {
+      phoneSessionId: _sid,
+      connectedAt: _connectedAt,
+      escalated: _escalated,
+      escalationCount: _escalationCount,
+      lastEscalation: _lastEsc,
+      isHungUp,
+      ...pending
+    } = active;
+    if (pending.kind !== "errand") {
+      if (!isHungUp) this.#pendingByErrandId.set(pending.errandId, pending);
+      return;
     }
+    this.#pendingByErrandId.set(pending.errandId, { ...pending, isPickedUp: true });
+    this.#store.updateErrand(pending.errandId, {
+      state: "dialing",
+      outcomeClassification: null,
+      completedAt: null,
+      activePhoneSessionId: null,
+      updatedAt: this.#now().toISOString(),
+    });
+    if (isHungUp) this.#endUnclaimed(pending.errandId, true);
+  }
+
+  /** The call of an errand ended before a voice took it over. */
+  #endUnclaimed(errandId: string, isPickedUp: boolean) {
+    void this.handlePhoneCallEnded({
+      errandId,
+      connected: false,
+      ...(isPickedUp && { isVoiceLost: true }),
+    }).catch((error: unknown) => this.#options.onError?.(error));
   }
 
   /**
@@ -5608,6 +5625,8 @@ export class OutboundErrandOrchestrator {
     errandId?: string;
     events?: readonly EventEnvelope[];
     connected?: boolean;
+    /** The voice never started, or its provider ended it. */
+    isVoiceLost?: boolean;
     /** Only the daemon that had the call can give its work another turn. */
     askAfter?: AskAfterCall | undefined;
   }): Promise<OutboundErrandWrapUpResult | undefined> {
@@ -5730,6 +5749,10 @@ export class OutboundErrandOrchestrator {
         : []);
 
     const events = spokenOnCall(recorded);
+    // Nothing can come of a call on which the venue heard nobody.
+    const isMute = !!input.isVoiceLost && !events.some(({ type }) => type === "AssistantTurnFinal");
+    const heard = isMute ? [] : events;
+    if (isMute) connected = false;
 
     // Dialing an enrolled number proves neither identity nor intent. Outbound calls
     // remain external_public: only the private, targeted decision may resume the job.
@@ -5779,7 +5802,7 @@ export class OutboundErrandOrchestrator {
       const pendingOutcome = this.#store.pendingOutcome(active.phoneSessionId);
       const judge = this.#options.judgeErrand;
       let snapshot: ReturnType<typeof privateObjective>;
-      const transcript = extractTranscriptTurns(events, nowIso);
+      const transcript = extractTranscriptTurns(heard, nowIso);
       let review: import("@overseer/provider-openai").ErrandReview | null | undefined;
       const turns = connected
         ? await Promise.all(
@@ -5847,8 +5870,8 @@ export class OutboundErrandOrchestrator {
           : undefined;
       const { outcome: rawOutcome, extraction } = extractStructuredOutcomeFromTranscript(
         active,
-        events,
-        connected,
+        heard,
+        isMute ? "mute" : connected,
         nowIso,
         this.#store.getErrand(active.errandId)?.acceptedTerms,
         review,
@@ -8268,22 +8291,8 @@ export class OutboundErrandOrchestrator {
       if (dispatched) {
         // A lost acknowledgement does not prove that Android never dialed.
         // Keep the pending correlation for a late connection and never reclaim the effect.
-        if (this.#store.getErrand(errand.errandId)?.state === "dialing") {
-          this.#store.updateErrand(errand.errandId, {
-            state: "uncertain",
-            outcomeClassification: "uncertain",
-            commitmentLocked: true,
-            nextRetryAt: null,
-            pendingQuestion: "Dial acknowledgement lost; check call status before retrying.",
-            updatedAt: nowIso,
-          });
-          await this.#reportNotCalled(
-            errand,
-            options.effectKey,
-            this.#texts(errand).inbox.neverConfirmed,
-            this.#texts(errand).title.notConfirmed,
-          );
-        }
+        if (this.#store.getErrand(errand.errandId)?.state === "dialing")
+          await this.#reportUnconfirmed(errand, options.effectKey, nowIso);
         this.#options.onError?.(error);
         return "uncertain";
       }
@@ -8743,25 +8752,25 @@ export class OutboundErrandOrchestrator {
       return;
     }
 
-    this.#pruneExpiredPending();
-
-    // Only treat dialing/ringing -> ended/idle as an unanswered outbound call when the previous
-    // cellular state was genuinely outbound (never let an unrelated inbound call kill a pending errand).
+    // Only the end of an outbound call can end an errand (never let an unrelated inbound call kill
+    // a pending one). One that was never picked up went unanswered.
     if (
-      previous &&
-      previous.direction === "outbound" &&
-      (previous.state === "dialing" || previous.state === "ringing")
+      previous?.direction === "outbound" &&
+      previous.state !== "ended" &&
+      previous.state !== "idle"
     ) {
       const normalizedNumber = normalizeE164PhoneNumber(
         event.callerNumber ?? previous.callerNumber,
       );
+      for (const active of this.#activeByPhoneSessionId.values())
+        if (normalizedNumber === active.phoneNumber) active.isHungUp = true;
       for (const pending of Array.from(this.#pendingByErrandId.values())) {
         if (normalizedNumber && pending.phoneNumber !== normalizedNumber) continue;
         if (pending.kind === "errand") {
-          void this.handlePhoneCallEnded({
-            errandId: pending.errandId,
-            connected: false,
-          }).catch((error: unknown) => this.#options.onError?.(error));
+          this.#endUnclaimed(
+            pending.errandId,
+            previous.state === "active" || pending.isPickedUp === true,
+          );
         } else {
           // Evict unanswered owner_callback so it doesn't stall future dials or callback drains.
           this.#pendingByErrandId.delete(pending.errandId);
@@ -8769,6 +8778,7 @@ export class OutboundErrandOrchestrator {
         break;
       }
     }
+    this.#pruneExpiredPending();
 
     // The line is clear, so whatever is due gets its turn. Work that is already running may have
     // found the line taken, so it runs once more.
@@ -8776,18 +8786,48 @@ export class OutboundErrandOrchestrator {
     this.#triggerScheduledWork();
   }
 
+  #isOnLine({ phoneNumber }: PendingOutboundCallContext) {
+    const call = this.#options.phoneLineControl?.snapshot().callState;
+    return (
+      call?.direction === "outbound" &&
+      call.state !== "ended" &&
+      call.state !== "idle" &&
+      normalizeE164PhoneNumber(call.callerNumber) === phoneNumber
+    );
+  }
+
   #pruneExpiredPending(): void {
     const nowMs = this.#now().getTime();
     for (const [errandId, entry] of this.#pendingByErrandId) {
-      if (entry.expiresAtMs <= nowMs) {
-        this.#pendingByErrandId.delete(errandId);
-        if (isGoalCall(errandId))
-          this.#store.updateErrand(errandId, {
-            state: "uncertain",
-            updatedAt: this.#now().toISOString(),
-          });
+      if (entry.expiresAtMs > nowMs || this.#isOnLine(entry)) continue;
+      if (entry.isPickedUp) {
+        this.#endUnclaimed(errandId, true);
+        continue;
       }
+      this.#pendingByErrandId.delete(errandId);
+      const errand = this.#store.getErrand(errandId);
+      const updatedAt = this.#now().toISOString();
+      if (isGoalCall(errandId))
+        this.#store.updateErrand(errandId, { state: "uncertain", updatedAt });
+      else if (entry.kind === "errand" && errand?.state === "dialing")
+        void this.#reportUnconfirmed(errand, `expired:${entry.attemptToken}`, updatedAt).catch(
+          (error: unknown) => this.#options.onError?.(error),
+        );
     }
+  }
+
+  /** The phone took the call and never said what became of it. */
+  async #reportUnconfirmed(errand: PhoneErrandRecord, effectKey: string, updatedAt: string) {
+    const { inbox, title } = this.#texts(errand);
+    this.#store.updateErrand(errand.errandId, {
+      state: "uncertain",
+      outcomeClassification: "uncertain",
+      commitmentLocked: true,
+      nextRetryAt: null,
+      pendingQuestion: "Dial acknowledgement lost; check call status before retrying.",
+      updatedAt,
+    });
+    await this.#reportNotCalled(errand, effectKey, inbox.neverConfirmed, title.notConfirmed);
   }
 }
 

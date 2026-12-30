@@ -7152,8 +7152,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    * session for each call, so nobody comes back to this one.
    */
   const endLostLine = (sessionId: string) => {
-    if (closing || service.appConnected(sessionId)) return;
+    if (closing || (service.appConnected(sessionId) && !isCellularCallOver(sessionId))) return;
     if (isPhoneLineSession(ledger.database, sessionId)) endDeadLine(sessionId);
+  };
+  const isCellularCallOver = (sessionId: string) => {
+    const line = options.phoneLineControl ?? service.phoneLineControl;
+    const deviceId = line?.sessionDeviceId?.(sessionId);
+    const state = deviceId && line?.currentCallState?.(deviceId)?.state;
+    return state === "ended" || state === "idle";
   };
 
   /**
@@ -8425,6 +8431,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           outboundErrands?.handlePhoneCallEnded({
             phoneSessionId: endedPhoneErrandSession,
             connected: true,
+            isVoiceLost: connection.isLineDead === true,
             events: saidOnCall(ledger, endedPhoneErrandSession, callIdForUsage(connection)),
             askAfter: askAfterCall(endedPhoneErrandSession, connection),
           }),
@@ -14208,6 +14215,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     options.workGraph?.markDirty(id);
     // The report of one that was called off waits for no look.
     beginLooks();
+  });
+  const lineControl = options.phoneLineControl ?? service.phoneLineControl;
+  const unsubscribeCellular = lineControl?.onCallStateChange?.(() => {
+    for (const [sessionId, { isLineDead }] of openAiConnections)
+      if (isLineDead) endLostLine(sessionId);
   });
   const unsubscribeWorkGraph = options.workGraph?.subscribe((snapshot) => {
     service.broadcastWorkGraphChanged(snapshot.sessionId, snapshot);
@@ -21407,6 +21419,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       forgetRequests();
       forgetInbox();
       unsubscribeErrands();
+      unsubscribeCellular?.();
       unsubscribeWorkGraph?.();
       unsubscribePlugins?.();
       options.openAiRealtime?.setCallClosedObserver?.(undefined);
