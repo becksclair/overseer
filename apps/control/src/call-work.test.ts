@@ -22,7 +22,7 @@ import { FakePhoneLines, openCall, putPhoneLineSettings } from "./phone-runtime-
 import { openAiCall } from "./runtime-fixture.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { type Call, CARDS, openRequestsIn, startTypedWork } from "./typed-work-fixture.ts";
-import { VOICE_SPEAKS_WITH_THEM } from "./voice-note.ts";
+import { VOICE_SPEAKS_WITH_THEM, voiceNoteTag } from "./voice-note.ts";
 
 useBrainDaemon();
 
@@ -2197,7 +2197,9 @@ for (const way of ["placed", "made back to her"])
     if (!isBack) await line.places("en", { mandate: { action: "information" } });
     const call = line.back ?? (await line.rings("outbound"));
     call.says("user", "Which serial number does it have?", 2_000);
-    await call.ask("They want the serial number.", [{ says: "The papers say SN-55027." }]);
+    // What it leaves for the voice begins with a number of its own.
+    const note = `<${voiceNoteTag("line")}>2 pairs came with it.</${voiceNoteTag("line")}>`;
+    await call.ask("They want the serial number.", [{ says: `It is SN-55027\n${note}` }]);
     call.says("assistant", "It is SN-55027. Is my reference QF-3085?", 3_000);
     call.says("user", "Yes, SN-55027. That is right.", 4_000);
     await call.hangUp();

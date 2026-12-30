@@ -346,22 +346,41 @@ type Part = {
   named?: string;
   isSpelled?: boolean;
   at: number;
+  /** `text` with the hyphens that a repeat of the code has. */
+  written?: string;
   /** Whether a hyphen comes before it: a written one, or the word. */
   hyphen?: "written" | "said" | undefined;
 };
 
 const hyphened = (parts: Part[]) =>
-  parts.map(({ text, hyphen }, index) => (index && hyphen ? `-${text}` : text)).join("");
+  parts
+    .map(({ text, written = text, hyphen }) => (hyphen ? `-${written}` : written))
+    .join("")
+    .replace(/^-/u, "");
 
-/** `code` with the hyphens it has anywhere in `parts`: "QF3085: Q, F, dash, three zero eight five". */
-function hyphenedIn(parts: Part[], code: string): string {
-  for (let from = 0; from < parts.length; from += 1) {
-    let said = "";
-    let to = from;
-    while (to < parts.length && said.length < code.length) said += parts[to++]!.text;
-    const written = hyphened(parts.slice(from, to));
-    if (said === code && written !== code) return written;
-  }
+/** `code`, hyphened as one of its repeats is: "QF3085: Q, F, dash, three zero eight five". */
+function hyphenedAs(repeats: Part[], code: Part[]): Part[] {
+  const text = hyphened(code);
+  if (text.includes("-")) return code;
+
+  const said = repeats.map((part) => part.text).join("");
+  const digits = text.replaceAll(/\D/gu, "");
+  for (const one of text.includes(digits) ? [text, digits] : [text])
+    for (let from = 0, at = 0; from < repeats.length; at += repeats[from++]!.text.length) {
+      if (!said.startsWith(one, at)) continue;
+      let to = from;
+      for (let left = one.length; left > 0; to += 1) left -= repeats[to]!.text.length;
+      const written = hyphened(repeats.slice(from, to));
+      if (written === one || written.replaceAll("-", "") !== one) continue;
+
+      const whole = text.replace(one, written);
+      let end = 0;
+      return code.map((part) => {
+        const start = end;
+        for (const _ of part.text) end += whole[end] === "-" ? 2 : 1;
+        return { ...part, written: whole.slice(start, end) };
+      });
+    }
   return code;
 }
 
@@ -443,7 +462,11 @@ function saidAgain(parts: Part[], isApart: (part: Part) => boolean): Part[] | un
     const last = reach(to, 1);
     // A word right beside the code may still belong to it.
     if (last >= lastClear && (first < from || last > to))
-      return parts.slice(first < from ? from : 0, last > to ? to : parts.length);
+      return [
+        ...(first < from ? [] : parts.slice(0, from)),
+        ...hyphenedAs(parts, parts.slice(from, to)),
+        ...(last > to ? [] : parts.slice(to)),
+      ];
   }
   return undefined;
 }
@@ -472,8 +495,7 @@ function readings(text: string, least: number, corrects: boolean): string[] {
     const last = parts.findLastIndex(({ unclear }) => !unclear);
     for (let from = 0; from <= first; from += 1)
       for (let to = parts.length; to > last; to -= 1) {
-        const written = hyphened(parts.slice(from, to));
-        const code = parts === all || written.includes("-") ? written : hyphenedIn(all, written);
+        const code = hyphened(parts.slice(from, to));
         const digits = code.replaceAll(/\D/gu, "").length;
         if (digits >= (/[A-Z]/u.test(code) ? least - 1 : least)) codes.push(code);
       }
