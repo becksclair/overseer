@@ -232,7 +232,7 @@ export function ApparitionScene({
       release();
       changed.current?.(immediate);
     }
-    const report = (clear = false) => {
+    const report = (clear = false, heartbeat = false) => {
       const items = clear
         ? []
         : Array.from(node.querySelectorAll<HTMLElement>("[data-scene-item]")).flatMap((element) => {
@@ -256,9 +256,10 @@ export function ApparitionScene({
       // Measure again even for a stationary scene. A covered item or a scroll can
       // change what the caller is pointing at without changing the scene revision.
       const bounds = activity?.watchLayout ? JSON.stringify(items) : undefined;
-      // A successful send may only mean that the frame was queued. If the
-      // previous measurement is unconfirmed, use HTTP again at this same tick.
-      if (!clear && awaitingReceipt) lost(false);
+      // Scroll and resize can arrive before a receipt. Only the next heartbeat
+      // needs another observation if the measured layout is still identical.
+      if (!clear && lease && last === bounds && !heartbeat) return;
+      if (!clear && heartbeat && awaitingReceipt) lost(false);
       if (!clear && lease && last === bounds) {
         const active = lease;
         awaitingReceipt = true;
@@ -297,16 +298,22 @@ export function ApparitionScene({
       );
     };
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let heartbeatDue = false;
     const schedule = () => {
       timer ??= setTimeout(() => {
         timer = undefined;
-        report();
+        const due = heartbeatDue;
+        heartbeatDue = false;
+        report(false, due);
       }, 100);
     };
     const observer = new ResizeObserver(schedule);
     observer.observe(node);
     window.addEventListener("scroll", schedule, true);
-    const heartbeat = setInterval(schedule, 2000);
+    const heartbeat = setInterval(() => {
+      heartbeatDue = true;
+      schedule();
+    }, fastPoll);
     schedule();
     return () => {
       stopped = true;

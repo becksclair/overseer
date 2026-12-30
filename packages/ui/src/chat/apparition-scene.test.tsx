@@ -144,6 +144,7 @@ test("one static in-call layout replaces both HTTP polls, with immediate change 
     renewals = 0,
     online = true;
   let changed!: () => void;
+  let receipt!: () => void;
   let acknowledge = true;
   const activity: ChatTimelineOptions["sceneActivity"] = {
     read: () => state,
@@ -152,10 +153,11 @@ test("one static in-call layout replaces both HTTP polls, with immediate change 
     refused: () => false,
     watchLayout(_, notify, seen) {
       changed = notify;
+      receipt = seen;
       return {
         renew: async () => {
           renewals++;
-          if (acknowledge) seen?.();
+          if (acknowledge) seen();
           return online;
         },
         stop() {},
@@ -214,13 +216,31 @@ test("one static in-call layout replaces both HTTP polls, with immediate change 
     left = 30;
     await pass(2000);
     expect(layouts).toBe(3);
-    // A black-holed socket can accept sends indefinitely. Go back to a
-    // full layout by the next measurement, before the 5s observation expires.
+    // A scroll with identical bounds can beat a perfectly healthy receipt.
     acknowledge = false;
     await pass(2000);
-    expect(layouts).toBe(3);
-    await pass(2000);
+    const waiting = [reads, layouts, renewals];
+    window.dispatchEvent(new Event("scroll"));
+    await pass(100);
+    expect([reads, layouts, renewals]).toEqual(waiting);
+    receipt();
+    window.dispatchEvent(new Event("scroll"));
+    await pass(100);
+    expect([reads, layouts, renewals]).toEqual(waiting);
+    await pass(1800);
+    expect(renewals).toBe(waiting[2]! + 1);
+    // A genuinely lost receipt still falls back at the next heartbeat,
+    // even if a scroll already scheduled the measurement.
+    await pass(1850);
+    window.dispatchEvent(new Event("scroll"));
+    await pass(150);
     expect(layouts).toBe(4);
+    await pass(2000);
+    // Changed bounds must not wait for a receipt.
+    left = 40;
+    window.dispatchEvent(new Event("scroll"));
+    await pass(100);
+    expect(layouts).toBe(5);
     online = false;
     const before = reads;
     await pass(2000);
