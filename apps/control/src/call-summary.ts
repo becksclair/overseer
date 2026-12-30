@@ -175,7 +175,7 @@ const systemPrompt = (
     `Your whole answer is one JSON object, with nothing before or after it: ${SUMMARY}. What follows is about the text of that report.`,
     EVIDENCE,
     OWNER,
-    `${writeIn(locale)} Your first sentence is the result: the answer to what they wanted, or that there is none. It names the place, which is "venueName", and the day and time of anything that was booked. Then what they have to do, bring or pay, and what is still open.`,
+    `${writeIn(locale)} Your first sentence is the result: the answer to what they wanted, or that there is none. It names the place, which is "venueName", and the day and time of anything that was booked. Then what they have to do, bring or pay, and what is still open. That includes what the place asked and got no answer to, unless "open" has it already.`,
     VALUES,
     `Say only what the call and "record" show. Keep what the venue confirmed apart from what ${caller} only said or asked, and what was offered or explained apart from what was agreed. A yes answers the question before it.`,
     ...(isCallBack ? [UNCHECKED] : []),

@@ -48,6 +48,40 @@ test.each([
 });
 
 test.each([
+  [
+    "en",
+    /also where the (errand|brief) does not mention it/,
+    "should tell her what stayed unanswered",
+  ],
+  ["es-ES", /también si el encargo no lo nombra/, "debería decirle qué ha quedado sin respuesta"],
+  [
+    "it-IT",
+    /anche se la commissione non lo nomina/,
+    "dovrebbe dirle cosa è rimasto senza risposta",
+  ],
+] as const)(
+  "what they ask on a call she placed is looked up, and else can go to the owner (%s)",
+  (locale, lookedUp, passedOn) => {
+    const context = (
+      callDirection: "inbound" | "outbound",
+      other: { goalCall?: boolean; isWithheld?: boolean; allowOwnerEscalation?: boolean } = {},
+    ) =>
+      buildPhoneCallContextBlock({ callDirection, locale, allowOwnerEscalation: true, ...other });
+    expect(context("outbound")).toMatch(lookedUp);
+    expect(context("outbound", { goalCall: true })).toMatch(lookedUp);
+    expect(context("outbound")).toContain(passedOn);
+    // Somebody who rings has their own words for it. A goal writes its own report, and one that is
+    // withheld has nothing of what was said.
+    expect(context("inbound")).not.toContain(passedOn);
+    expect(context("outbound", { goalCall: true })).not.toContain(passedOn);
+    expect(context("outbound", { isWithheld: true })).not.toContain(passedOn);
+    // A call that only says a decision is waiting takes nothing along and gets no report.
+    expect(context("outbound", { allowOwnerEscalation: false })).not.toContain(passedOn);
+    expect(context("outbound", { allowOwnerEscalation: false })).not.toMatch(lookedUp);
+  },
+);
+
+test.each([
   ["en", "to hang up cleanly", "Do not substitute a memory search"],
   ["es-ES", "para colgar bien", "Una búsqueda en los recuerdos no lo sustituye"],
   ["it-IT", "per chiudere bene", "Una ricerca nei ricordi non lo sostituisce"],

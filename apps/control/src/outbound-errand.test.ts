@@ -3772,6 +3772,7 @@ describe("Wave 4A security and correctness regressions", () => {
     const context = fixture.runtime.externalPhoneOperatorContext("callback-outbound");
     expect(context?.extraGuidance).toContain("Call direction: outbound");
     expect(context?.extraGuidance).not.toContain("escalate_to_owner");
+    expect(context?.extraGuidance).not.toContain("what stayed unanswered");
     expect(toolNames(inspectBinding(fixture.runtime, "callback-outbound", session))).not.toContain(
       OUTBOUND_OWNER_ESCALATION_TOOL_NAME,
     );
