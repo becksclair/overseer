@@ -133,7 +133,7 @@ import { OpenAiChecks } from "./openai-checks.ts";
 import { createVisionLane } from "./vision-lane.ts";
 import { CameraSessions, createCameraExaminer } from "./camera-sessions.ts";
 import { LookRayPlacesResolver } from "./look-ray-places.ts";
-import { googlePlaceSearch, photonPlaceSearch } from "./phone-places.ts";
+import { configuredPlaceSearch } from "./phone-places.ts";
 import { isWithheldFromMemory } from "./private-memory.ts";
 import { SpatialTraceRing } from "./analysis-spatial-trace.ts";
 import { SessionFlightRecorder } from "./analysis-flight-recorder.ts";
@@ -986,6 +986,7 @@ async function startDaemon(
   const brainSubagents = new BrainSubagentCoordinator({
     ...(helperRepl.available && { nodeRepl: helperRepl }),
     brain: brain.manager,
+    ...(!phoneToolsFixture && { placeSearch: configuredPlaceSearch() }),
     store: ledger.subagents,
     stateStore: ledger.plugins,
     pool: pluginMcpPool,
@@ -1266,9 +1267,7 @@ async function startDaemon(
   const cameraKeyFile = cameraEnabledByEnv ? validatedFireworksKeyFile : undefined;
   const lookRayPlaces = cameraEnabledByEnv
     ? new LookRayPlacesResolver({
-        search: process.env.OVERSEER_GOOGLE_PLACES_API_KEY
-          ? googlePlaceSearch(process.env.OVERSEER_GOOGLE_PLACES_API_KEY)
-          : photonPlaceSearch(),
+        search: configuredPlaceSearch(),
         onError: (message) => console.log(message),
       })
     : undefined;
@@ -1611,9 +1610,7 @@ async function startDaemon(
     web: (addresses, limit) => ownerWeb(undefined, addresses, limit),
     nodeRepl: helperRepl,
     ...(!phoneToolsFixture && {
-      search: process.env.OVERSEER_GOOGLE_PLACES_API_KEY
-        ? googlePlaceSearch(process.env.OVERSEER_GOOGLE_PLACES_API_KEY)
-        : photonPlaceSearch(),
+      search: configuredPlaceSearch(),
     }),
   };
   const runtime = await createOperatorRuntime({
@@ -1791,9 +1788,7 @@ async function startDaemon(
               hindsight,
               fastmailRead,
               googlePlacesApiKey: process.env.OVERSEER_GOOGLE_PLACES_API_KEY,
-              placeSearch: process.env.OVERSEER_GOOGLE_PLACES_API_KEY
-                ? googlePlaceSearch(process.env.OVERSEER_GOOGLE_PLACES_API_KEY)
-                : photonPlaceSearch(),
+              placeSearch: configuredPlaceSearch(),
             }
           : {}),
         ...(phoneToolsFixture

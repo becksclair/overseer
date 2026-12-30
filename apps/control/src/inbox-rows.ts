@@ -14,7 +14,7 @@ import { asItIsNow, cameOfCard, settledCards } from "./made-now.ts";
 import { controlPrompts } from "./prompts/index.ts";
 import type { AppNames, MadeNow } from "./requests.ts";
 import type { RequestState } from "./request-work.ts";
-import { spokenTime } from "./voice-reminders.ts";
+import { spokenTime } from "./spoken-clock.ts";
 import { codingQuestionOf } from "./worker-jobs.ts";
 import { draftLeft } from "./worker-results.ts";
 

@@ -9455,20 +9455,20 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 };
               const delegated = ledger.delegationForTask(claimed.sessionId, claimed.taskId);
               const isOutsideCaller = currentTrustTier === "external_phone";
+              const has = isOutsideCaller ? new Set(binding?.tools.map(({ name }) => name)) : bound;
               const facts =
                 driverOf(operator.target) === "brain" && !lookup
-                  ? turnSourceFacts(
-                      claimed,
-                      isOutsideCaller ? new Set(binding?.tools.map(({ name }) => name)) : bound,
-                      effectiveTrigger,
-                    )
+                  ? turnSourceFacts(claimed, has, effectiveTrigger)
                   : undefined;
               // Only what was spoken has a delegation. What the owner types during a call has none.
               const heard = delegated && (isPrivateTask(claimed) ? HEARD : HEARD_IN_PUBLIC);
+              const prompts = controlPrompts(sessionLocale(claimed.sessionId));
+              const theirHours = isOutsideCaller && hoursFrom(has);
               const known =
                 driverOf(operator.target) === "brain" && !lookup
                   ? [
                       facts?.text,
+                      theirHours && `${prompts.visitHours(theirHours)} ${prompts.hoursOnTheLine}`,
                       heard,
                       stoppedMac && STOPPED_MAC,
                       // Once they have hung up, nobody speaks with them any more.
@@ -9488,8 +9488,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       .join("\n\n")
                   : "";
               const hours = isTold ? hoursFrom(bound) : undefined;
-              const visitHours =
-                hours && controlPrompts(sessionLocale(claimed.sessionId)).visitHours(hours);
+              const visitHours = hours && prompts.visitHours(hours);
               const action =
                 (known || visitHours || facts?.apps) && cued.kind === "prompt"
                   ? {
