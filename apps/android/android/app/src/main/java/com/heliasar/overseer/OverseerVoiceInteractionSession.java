@@ -72,10 +72,21 @@ final class OverseerVoiceInteractionSession extends VoiceInteractionSession {
 
     @Override public void onShow(Bundle args, int flags) {
         boolean returns = args != null && args.getBoolean(CallWindow.RETURNS);
+        boolean pressed = args != null && args.getBoolean(CallWindow.PRESSED);
+        String unlock = args == null ? null : args.getString(AssistantUnlockActivity.REQUEST);
+        if (unlock != null && !AssistantUnlockActivity.claim(getContext(), unlock)) {
+            finish();
+            return;
+        }
+        // Some buttons show a normal session even while the keyguard is up.
+        boolean lockedPress = !returns && !pressed && unlock == null && !AssistantVoice.unlocked(getContext());
+        if (lockedPress && AssistantUnlockActivity.prompt(getContext())) {
+            finish();
+            return;
+        }
         // AssistState has no show ID. Never associate callbacks on a re-shown session with the new
         // gesture. A second press gets a session object of its own.
-        if (!returns && ticket != null && CallWindow.renew(this)) return;
-        boolean pressed = args != null && args.getBoolean(CallWindow.PRESSED);
+        if (!returns && !lockedPress && unlock == null && ticket != null && CallWindow.renew(this)) return;
         showing = true;
         closing = false;
         shows++;
@@ -93,13 +104,17 @@ final class OverseerVoiceInteractionSession extends VoiceInteractionSession {
             follow();
             return;
         }
+        if (lockedPress) {
+            status().accept(AssistantVoice.UNLOCK_FIRST);
+            return;
+        }
         String call = args == null ? null : args.getString(CallWindow.CALL);
         if (call != null && !call.equals(AssistantVoice.runningCall())) {
             callEnded();
             return;
         }
 
-        boolean capture = ticket == null && ((flags & SHOW_WITH_ASSIST) != 0 || pressed)
+        boolean capture = unlock == null && ticket == null && ((flags & SHOW_WITH_ASSIST) != 0 || pressed)
             && (Build.VERSION.SDK_INT < 37 || pressed || (flags & SHOW_WITH_ASSIST_STRUCTURE_SCREEN_CONTENT) != 0)
             && (getUserDisabledShowContext() & SHOW_WITH_ASSIST) == 0
             && AssistantScreenPlugin.mayCapture(getContext());

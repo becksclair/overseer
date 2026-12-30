@@ -237,7 +237,8 @@ type NativeBridge = {
   musicPlaybackAccess(options: { settings?: boolean }): Promise<{ enabled: boolean }>;
   defaultAssistantAccess(options: {
     settings?: boolean;
-  }): Promise<{ available: boolean; enabled: boolean }>;
+    unlockToCall?: boolean;
+  }): Promise<{ available: boolean; enabled: boolean; unlockToCall: boolean }>;
   consumeAssistantLaunch(options?: { expectedId?: number }): Promise<AssistantLaunchConsumption>;
   beginPhoneInboxRead(): Promise<{ read: number }>;
   syncPhoneInboxNotifications(options: {
@@ -2842,6 +2843,7 @@ function onConnected(session: OwningClientSession) {
   // An answer names its own part, so any connection will do.
   objectives.connected(session.objectiveWatch);
   ownCards.connected(session);
+  renderAssistantUnlockLabel();
   ownerCards.connected(session.sessionId, session.cardLanguage);
   attention.connected();
   if (visiting) return;
@@ -3661,13 +3663,34 @@ if (Capacitor.getPlatform() === "android")
 
 const defaultAssistantSetting = $("#default-assistant-setting");
 const defaultAssistantAccess = $<HTMLButtonElement>("#default-assistant-access");
-async function refreshDefaultAssistantAccess() {
-  const { available, enabled } = await Native.defaultAssistantAccess({});
+const assistantUnlock = $<HTMLInputElement>("#assistant-unlock");
+function renderAssistantUnlockLabel() {
+  $("#assistant-unlock-label").textContent = {
+    en: "Hold the assistant button, then unlock to start a voice call.",
+    "es-ES":
+      "Mantén pulsado el botón del asistente y desbloquea el móvil para iniciar una llamada de voz.",
+    "it-IT":
+      "Tieni premuto il tasto dell’assistente e sblocca il telefono per avviare una chiamata vocale.",
+  }[ownCards.language() ?? "en"];
+}
+async function refreshDefaultAssistantAccess(unlockToCall?: boolean) {
+  const status = await Native.defaultAssistantAccess({ unlockToCall });
+  const { available, enabled } = status;
+  assistantUnlock.checked = status.unlockToCall;
+  renderAssistantUnlockLabel();
+  $("#assistant-unlock-setting").hidden = !available || Capacitor.getPlatform() !== "android";
   defaultAssistantSetting.hidden = !available;
   defaultAssistantAccess.textContent = available
     ? `Default digital assistant · ${enabled ? "on" : "off"}`
     : "Default digital assistant";
 }
+assistantUnlock.addEventListener("change", () => {
+  const enabled = assistantUnlock.checked;
+  void refreshDefaultAssistantAccess(enabled).catch((error) => {
+    assistantUnlock.checked = !enabled;
+    showError(error);
+  });
+});
 defaultAssistantAccess.addEventListener("click", () => {
   void Native.defaultAssistantAccess({ settings: true }).catch(showError);
 });
