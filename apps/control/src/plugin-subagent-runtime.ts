@@ -726,7 +726,15 @@ export async function createPluginSubagentRuntime(
       if (name === askToBuyTool.name) {
         if (closed || options.look || readsOnly || !options.authorize) return NOT_ACTIVE;
         const signal = whileAsking(call.signal);
-        const answer = await askToBuy(options.authorize, rawArgs, signal, agentId);
+        const authorize: PortableMcpCallAuthorization = (invocation) =>
+          options.authorize!({
+            ...invocation,
+            by: agentId,
+            signIns: pool.signInsOf(servers),
+            noteCall: (approvalId) =>
+              store.noteCall(agentId, { approvalId, tool: name, arguments: invocation.arguments }),
+          });
+        const answer = await askToBuy(authorize, rawArgs, signal, agentId);
         const approval = sanitizeEventPayload({
           tool: name,
           approved: answer.kind === "approved",

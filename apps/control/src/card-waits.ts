@@ -1,7 +1,9 @@
 import type { Database } from "bun:sqlite";
+import { PURCHASE_CARD_TOOL } from "@overseer/protocol";
 import { tableExists } from "./main-conversation.ts";
 import { type CardClosed, ownWorker } from "./open-cards.ts";
 import type { OwnCards } from "./plugin-approvals.ts";
+import { ORDER_AGAIN } from "./purchase-order.ts";
 
 /*
  * A request that waits with `wait_agent` for the owner's answer to a helper's card has more to do
@@ -209,6 +211,9 @@ const closedCards = (closed: OwnCards["closed"]) =>
 export const ownCardsWithdrawn = ({ closed }: OwnCards) =>
   `Cards of this request are closed, and nothing was done on them: ${closedCards(closed).join("; ")}. Go by what the owner says now.`;
 
+const listed = (calls: OwnCards["approved"]) =>
+  calls.map(({ tool, args }) => `${tool} ${JSON.stringify(args)}`).join("; ");
+
 /** What a request reads that asked on cards itself. No person wrote it. */
 export const ownResumedPrompt = (
   request: string,
@@ -216,13 +221,15 @@ export const ownResumedPrompt = (
   /** Helpers whose cards are settled as well. */
   settled: readonly string[],
   { hasAdded, waitsOn }: { hasAdded: boolean; waitsOn: boolean },
-) =>
-  [
+) => {
+  const orders = approved.filter(({ tool }) => tool === PURCHASE_CARD_TOOL);
+  const calls = approved.filter(({ tool }) => tool !== PURCHASE_CARD_TOOL);
+  return [
     `${hasAdded ? "The owner has added something to a request of theirs that waited for their answer to a card" : "A card that this request waited for is answered or closed"}. No person wrote this message.`,
-    approved.length &&
-      `The owner approved ${approved.length === 1 ? "this call. Make it" : "these calls. Make each"} once now, with exactly these arguments, and it runs on that approval: ${approved
-        .map(({ tool, args }) => `${tool} ${JSON.stringify(args)}`)
-        .join("; ")}.`,
+    calls.length &&
+      `The owner approved ${calls.length === 1 ? "this call. Make it" : "these calls. Make each"} once now, with exactly these arguments, and it runs on that approval: ${listed(calls)}.`,
+    orders.length &&
+      `The owner approved ${orders.length === 1 ? "this order" : "these orders, each"} for one click, which has not been made: ${listed(orders)}. ${ORDER_AGAIN}`,
     closed.length && `Closed, with nothing done: ${closedCards(closed).join("; ")}.`,
     settled.length &&
       `wait_agent on ${settled.join(", ")} returns at once what came of the card of that worker.`,
@@ -233,6 +240,7 @@ export const ownResumedPrompt = (
   ]
     .filter(Boolean)
     .join(" ");
+};
 
 /** What the request reads when it comes back. No person wrote it. */
 export const resumedPrompt = (request: string, agentIds: readonly string[], isSettled: boolean) =>

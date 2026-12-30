@@ -2562,12 +2562,19 @@ export function createControlService(options: ControlServiceOptions = {}) {
   function repeatApproved(approved: ApprovedAside): void {
     const { scope, approvalId } = approved;
     const isKept = () => isCardKept(scope);
+    const isPurchase = approved.kind === "purchase";
     const authorize = pluginApprovals.bind(
       scope,
       () => false,
       () => "ready",
       () => cardsChanged(scope.sessionId),
-      { ownerStays: isKept, ownerReturns: isKept, repeats: approvalId },
+      {
+        ownerStays: isKept,
+        ownerReturns: isKept,
+        repeats: approvalId,
+        // It has to get back to the last page of the order, and then to click there.
+        ...(isPurchase && { goesOn: isKept }),
+      },
     );
     options.brainSubagents?.repeatApproved(approved, authorize, {
       isOpen: () => pluginApprovals.isToRepeat(approvalId),
@@ -11005,7 +11012,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     ownCards: (agentId: string) => pluginApprovals.ownCards(agentId),
     ownCardsTold: (cards: OwnCards) => pluginApprovals.ownCardsTold(cards),
     tellOwnAgain: (agentId: string) => pluginApprovals.tellOwnAgain(agentId),
-    withdrawOwnCards: (agentId: string) => pluginApprovals.withdrawOwn(agentId),
+    withdrawOwnCards: (dispatchId: string) => pluginApprovals.withdrawOwn(dispatchId),
     retellWaitingCards: (sessionId: string) => pluginApprovals.retellWaiting(sessionId),
     cardSince: (card: { sessionId: string; approvalId: string }) => pluginApprovals.cardSince(card),
     /** The sessions in which a card or a question waits for the owner. */

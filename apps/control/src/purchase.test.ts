@@ -13,6 +13,7 @@ import { askToBuy, askToBuyTool, CLICK_HANDED, codingTask, purchaseRule } from "
 import { controlPrompts } from "./prompts/index.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { type Call, type Card, codingLane, startTypedWork } from "./typed-work-fixture.ts";
+import { cardOutcome } from "./worker-results.ts";
 
 useBrainDaemon();
 afterEach(() => void setSystemTime());
@@ -191,6 +192,19 @@ test("a call is told of the order by the shop and the total, and not that anythi
   for (const note of [en, es]) expect(note).not.toContain(PURCHASE_CARD_TOOL);
 });
 
+test.each([
+  ["en", "the order may have been placed", "The purchase (EUR 5) was not made"],
+  ["es-ES", "puede que el pedido se haya hecho", "La compra (EUR 5) no se ha hecho"],
+  ["it-IT", "potrebbe essere partito", "L’operazione di acquisto (EUR 5) non risulta eseguita"],
+] as const)("the owner reads in %s what came of a click", (locale, says, declined) => {
+  const card = { id: "one", plugin: "Overseer", tool: PURCHASE_CARD_TOOL, at: "", to: "EUR 5" };
+  const outcome = (state: "unknown" | "declined") =>
+    cardOutcome({ ...card, sendsMessage: false, isPurchase: true, state }, locale);
+  expect(outcome("unknown")).toContain(says);
+  expect(outcome("unknown")).toContain("(EUR 5)");
+  expect(outcome("declined")).toContain(declined);
+});
+
 /** A shop on this machine. It counts its orders, and may never show that it took one. */
 function openShop() {
   const shop = { orders: 0, hangs: false, url: "" };
@@ -339,7 +353,7 @@ describe("a helper with full access at the last page of a shop", () => {
     expect(countCards(desk)).toBe(1);
   });
 
-  test("buys nothing when the card expires", async () => {
+  test("buys nothing while the card has no answer, however long that takes", async () => {
     const { shop, work, mac, answers, buys, start } = await shopping();
     work.helpWith((tools) => buys(tools));
     const desk = await mac();
@@ -348,7 +362,9 @@ describe("a helper with full access at the last page of a shop", () => {
     setSystemTime(new Date(Date.now() + 1.1 * HOUR));
     await isDone(work);
     expect(shop.orders).toBe(0);
-    expect(answers).toMatchObject([{ kind: "denied" }]);
+    expect(answers).toMatchObject([
+      { kind: "denied", reason: expect.stringContaining("stays open for them") },
+    ]);
   });
 
   test("buys nothing once it is stopped, also if the owner then approves", async () => {
@@ -552,8 +568,396 @@ const helperIn = (text: string) => text.match(/\bag_\w+/gu)!.at(-1)!;
 const spawn = (more: object = {}): Call => ["spawn_agent", { ...HELPER[1], ...more }];
 const handing = (request: string) => spawn({ purchase_approval: approvalIn(request) });
 const waiting = (request: string): Call => ["wait_agent", { targets: [helperIn(request)] }];
+const waitingForAll = (request: string): Call => [
+  "wait_agent",
+  { targets: [...new Set(request.match(/\bag_\w+/gu))] },
+];
 const ASKS: Call = [PURCHASE_CARD_TOOL, WITH_SITE];
+const BOOK = { items: [{ name: "Address book", quantity: 1 }], total: 9.5 };
 const RED = { ...WITH_SITE, items: [{ name: "Red notebook, A5", quantity: 2 }] };
+
+describe("the card of a purchase stays open", () => {
+  type Shopping = Awaited<ReturnType<typeof shopping>>;
+  const ENDS: Record<string, (its: Shopping) => Promise<unknown>> = {
+    "its hour is over": async ({ work }) => {
+      setSystemTime(new Date(Date.now() + 1.1 * HOUR));
+      await until(() => work.ledger.subagents.listForSession("mac")[0]!.status === "completed");
+    },
+    "a restart": ({ work }) => work.restart(),
+    "a kill": ({ work }) => work.kill(),
+  };
+  const stands = ({ work }: Pick<Shopping, "work">, { approvalId }: Card) =>
+    work.ledger.database
+      .query<{ state: string; closed: string | null }, [string]>(
+        "SELECT state, closed FROM open_cards WHERE approval_id = ?",
+      )
+      .get(approvalId);
+  /** A helper has asked, and its call is over without an answer. */
+  async function putAside(end: string, options?: Parameters<typeof shopping>[0]) {
+    const its = await shopping(options);
+    its.work.helpWith((tools) => its.buys(tools));
+    const first = await its.mac();
+    its.start(first);
+    const up = await first.card();
+    await ENDS[end]!(its);
+    const desk = end === "its hour is over" ? first : await its.mac();
+    const card = await desk.card();
+    expect(card.approvalId).toBe(up.approvalId);
+    expect(stands(its, card)?.state).toBe("aside");
+    expect(its.shop.orders).toBe(0);
+    return { ...its, desk, card };
+  }
+  /** Reads what was approved, and asks once more right before the click. */
+  const returns =
+    ({ buys }: Shopping, order: Order = {}) =>
+    async (tools: OperatorToolBinding) => {
+      const read = await tools.invoke("read_approved_call", {}, { toolCallId: "read" });
+      expect(JSON.stringify(read)).toContain("Paper & Twine");
+      return buys(tools, order);
+    };
+
+  test.each(Object.keys(ENDS))("after %s, and a yes buys it once", async (end) => {
+    const its = await putAside(end);
+    const { shop, work, desk, card, answers } = its;
+    work.helpWith(returns(its));
+    desk.approve(card);
+    desk.approve(card);
+    await until(() => stands(its, card)?.state === "used");
+    await until(() => shop.orders > 0);
+    desk.approve(card);
+    // The request that a restart had cut off goes on, and none is left waiting.
+    await isDone(work);
+    await desk.say("later", "What time is it?", [], [{ says: "Noon." }]);
+    expect(shop.orders).toBe(1);
+    expect(answers.at(-1)).toMatchObject({ kind: "approved", clicks: 1 });
+    expect(countCards(desk)).toBe(1);
+  });
+
+  test("and a yes to it buys nothing if the price is another one by then", async () => {
+    const its = await putAside("its hour is over");
+    const { shop, work, desk, card } = its;
+    work.helpWith(returns(its, { total: 25.4, changed: "The total is EUR 2 higher." }));
+    desk.approve(card);
+    const again = await desk.card(card);
+    expect(shownOn(desk, again).args.summary).toContain("EUR 25.40");
+    expect(shop.orders).toBe(0);
+    expect(stands(its, card)).toMatchObject({ state: "closed", closed: "changed" });
+    // The page has what they approve now.
+    work.helpWith(returns(its, { total: 25.4 }));
+    desk.approve(again);
+    await until(() => shop.orders > 0);
+    await desk.say("later", "What time is it?", [], [{ says: "Noon." }]);
+    expect(shop.orders).toBe(1);
+  });
+
+  test("and closes on a no, after which nothing asks again", async () => {
+    const its = await putAside("a restart");
+    const { shop, desk, card } = its;
+    desk.approve(card, "deny");
+    await until(() => stands(its, card)?.state === "closed");
+    expect(stands(its, card)?.closed).toBe("declined");
+    desk.approve(card);
+    await desk.say("later", "What time is it?", [], [{ says: "Noon." }]);
+    expect(shop.orders).toBe(0);
+    expect(countCards(desk)).toBe(1);
+  });
+
+  test("and a late no also ends what they had approved before it, while that is at work", async () => {
+    const { shop, work, mac, answers, askWith, start } = await shopping();
+    const answered = Promise.withResolvers<void>();
+    work.helpWith(async (tools) => {
+      await askWith(tools);
+      await askWith(tools, { items: RED.items, changed: "These are red." });
+      await answered.promise;
+      await askWith(tools, { changed: "The blue ones after all." });
+      return "Not bought";
+    });
+    const desk = await mac();
+    start(desk);
+    const first = await desk.card();
+    desk.approve(first);
+    const second = await desk.card(first);
+    setSystemTime(new Date(Date.now() + 1.1 * HOUR));
+    await until(() => answers.length === 2);
+    desk.approve(second, "deny");
+    await until(() => stands({ work }, second)?.state === "closed");
+    answered.resolve();
+    // Nothing that they approved still holds, so it takes another card.
+    const third = await desk.card(second);
+    expect(shownOn(desk, third).args.summary).toContain("Blue notebook");
+    desk.approve(third, "deny");
+    await until(() => answers.length === 3);
+    expect(answers.map(({ kind }) => kind)).toEqual(["approved", "denied", "denied"]);
+    expect(shop.orders).toBe(0);
+  });
+
+  /** What the first helper of the request stands at. */
+  const helperState = ({ work }: Pick<Shopping, "work">) =>
+    work.ledger.subagents.listForSession("mac").find(({ taskName }) => taskName === "Notebooks")!
+      .status;
+
+  test("and once its click may have been made, another job of the request gets none", async () => {
+    const its = await putAside("a kill");
+    const { shop, work, desk, card, press } = its;
+    shop.hangs = true;
+    let pressed: string | undefined;
+    work.helpWith(async (tools, given) => {
+      if (!given.startsWith("Try")) {
+        await returns(its)(tools);
+        return "The page is still loading";
+      }
+      await until(() => shop.orders > 0 && helperState(its) === "completed");
+      return (pressed = await press(tools));
+    });
+    work.follow([spawn({ task_name: "Another try", message: "Try the page again" }), "answers"]);
+    desk.approve(card);
+    // It could pay again, so the owner has a say in it first.
+    const doubt = await desk.card(card);
+    expect(shownOn(desk, doubt).reason).toContain("An earlier order may already have gone through");
+    desk.approve(doubt, "deny");
+    await until(() => pressed);
+    expect(shop.orders).toBe(1);
+  });
+
+  test("and what it bought is known to its request after another restart", async () => {
+    const { shop, work, mac, answers, askWith, buys, start } = await shopping();
+    work.helpWith(async (tools) => {
+      await askWith(tools);
+      await askWith(tools, BOOK);
+      return "They wait for the owner";
+    });
+    let desk = await mac();
+    start(desk);
+    const notebooks = await desk.card();
+    setSystemTime(new Date(Date.now() + 1.1 * HOUR));
+    const book = await desk.card(notebooks);
+    // The request goes on once both are answered.
+    await work.kill();
+    desk = await mac();
+    await desk.card();
+    shop.hangs = true;
+    work.helpWith((tools) => buys(tools));
+    desk.approve(notebooks);
+    await until(() => shop.orders === 1 && helperState({ work }) === "completed");
+
+    await work.kill();
+    desk = await mac();
+    await desk.card();
+    work.helpWith((tools, given) => buys(tools, given.startsWith("Order") ? {} : BOOK));
+    work.follow([spawn({ task_name: "Another try" }), "answers"]);
+    const cards = countCards(desk);
+    desk.approve(book);
+    await isDone(work);
+    expect(shop.orders).toBe(2);
+    expect(countCards(desk)).toBe(cards);
+    expect(answers.at(-1)!.reason).toContain("already approved this order in this request");
+  });
+
+  test("and the same order in other words puts up no second card", async () => {
+    const { shop, work, mac, answers, askWith, buys, start } = await shopping();
+    work.helpWith(async (tools) => {
+      await askWith(tools, WITH_SITE);
+      await askWith(tools, REWORDED);
+      return "It waits for the owner";
+    });
+    const desk = await mac();
+    start(desk);
+    const card = await desk.card();
+    setSystemTime(new Date(Date.now() + 1.1 * HOUR));
+    await until(() => helperState({ work }) === "completed");
+    expect(answers[1]!.reason).toContain("The owner has not answered yet.");
+    expect(answers[1]!.reason).toContain("2 × Blue notebook, A5");
+    expect(countCards(desk)).toBe(1);
+
+    work.helpWith((tools) => buys(tools, WITH_SITE));
+    desk.approve(card);
+    await until(() => shop.orders > 0);
+    await until(() => helperState({ work }) === "completed");
+    expect(shop.orders).toBe(1);
+  });
+
+  test("and once it is approved, nobody else asks about that order", async () => {
+    const { shop, work, mac, answers, askWith, buys, start } = await shopping();
+    const isAside = Promise.withResolvers<void>();
+    const isApproved = Promise.withResolvers<void>();
+    work.helpWith(async (tools) => {
+      await askWith(tools, WITH_SITE);
+      isAside.resolve();
+      await isApproved.promise;
+      await askWith(tools, { ...REWORDED, changed: "The shop has another name." });
+      return "It is approved";
+    });
+    const desk = await mac();
+    start(desk);
+    const card = await desk.card();
+    setSystemTime(new Date(Date.now() + 1.1 * HOUR));
+    await isAside.promise;
+    work.helpWith((tools) => buys(tools, WITH_SITE));
+    desk.approve(card);
+    await until(() => stands({ work }, card)?.state === "approved");
+    isApproved.resolve();
+    await until(() => shop.orders > 0);
+    expect(answers[1]!.reason).toContain("they have already approved a card of this request");
+    expect(countCards(desk)).toBe(1);
+    expect(shop.orders).toBe(1);
+  });
+
+  test("beside that of another order, until who asked says that it has changed", async () => {
+    const { shop, work, mac, askWith, start } = await shopping();
+    work.helpWith(async (tools) => {
+      await askWith(tools);
+      await askWith(tools, BOOK);
+      await askWith(tools, { total: 21.4, changed: "The total is EUR 2 lower." });
+      return "They wait for the owner";
+    });
+    const desk = await mac();
+    start(desk);
+    const first = await desk.card();
+    setSystemTime(new Date(Date.now() + 1.1 * HOUR));
+    const second = await desk.card(first);
+    expect(stands({ work }, first)?.state).toBe("aside");
+    setSystemTime(new Date(Date.now() + 1.1 * HOUR));
+    await until(() => stands({ work }, first)?.state === "closed");
+    expect(stands({ work }, first)?.closed).toBe("replaced");
+    // Nobody knows which one of them it was, so the owner can buy neither of them beside it.
+    const third = await desk.card(second);
+    expect(stands({ work }, second)?.closed).toBe("replaced");
+    expect(shownOn(desk, third).args.summary).toContain("EUR 21.40");
+    expect(shop.orders).toBe(0);
+  });
+
+  test("beside that of another order, also if one that they approved has changed since", async () => {
+    const { shop, work, mac, askWith, buys, start } = await shopping();
+    work.helpWith(async (tools) => {
+      await askWith(tools);
+      await askWith(tools, BOOK);
+      return "They wait for the owner";
+    });
+    const desk = await mac();
+    start(desk);
+    const first = await desk.card();
+    setSystemTime(new Date(Date.now() + 1.1 * HOUR));
+    const second = await desk.card(first);
+    setSystemTime(new Date(Date.now() + 1.1 * HOUR));
+    await until(() => stands({ work }, second)?.state === "aside");
+
+    const changed = { total: 21.4, changed: "The total is EUR 2 lower." };
+    work.helpWith((tools) => buys(tools, changed));
+    desk.approve(first);
+    const orders = () =>
+      work.ledger.database
+        .query("SELECT shown ->> 'to' AS total, state FROM open_cards ORDER BY rowid")
+        .values();
+    await until(() => orders()[2]?.[1] === "aside");
+    expect(orders()[2]![0]).toContain("EUR 21.40");
+    expect(stands({ work }, first)?.closed).toBe("changed");
+    expect(stands({ work }, second)?.state).toBe("aside");
+    expect(shop.orders).toBe(0);
+  });
+
+  test.each(["its hour is over", "a kill"])(
+    "after %s, and a late no is a no for whoever goes on",
+    async (end) => {
+      const { work, mac, askWith, answers } = await shopping();
+      const first = await mac();
+      work.follow([ASKS, "answers"]);
+      first.socket.send(task("mac", first.socket.epoch, "buy", "Order two blue notebooks"));
+      const card = await first.card();
+      if (end === "a kill") await work.kill();
+      else setSystemTime(new Date(Date.now() + 1.1 * HOUR));
+      await until(() => work.state("buy") === "queued");
+      const desk = end === "a kill" ? await mac() : first;
+      await desk.card();
+      work.helpWith(async (tools) => (await askWith(tools, REWORDED)).kind);
+      work.follow([ASKS, spawn(), "answers"]);
+      desk.approve(card, "deny");
+      await isDone(work);
+      expect(countCards(desk)).toBe(1);
+      expect(answers[0]!.reason).toContain("chose not to go ahead");
+    },
+  );
+
+  test("and the request waits with it once its other job is done", async () => {
+    const { work, mac, buys, shop } = await shopping();
+    const isFound = Promise.withResolvers<void>();
+    work.helpWith(async (tools, given) => {
+      if (!given.startsWith("Find")) return buys(tools);
+      await isFound.promise;
+      return "The ferry leaves at noon";
+    });
+    work.follow([
+      spawn({ wait: false }),
+      spawn({ wait: false, task_name: "Ferry", message: "Find the ferry" }),
+      waitingForAll,
+      "answers",
+    ]);
+    const first = await mac();
+    first.socket.send(task("mac", first.socket.epoch, "buy", "Order notebooks, find the ferry"));
+    const card = await first.card();
+    const waits = () => work.ledger.database.query("SELECT 1 FROM card_waits").all().length;
+    expect(waits()).toBe(0);
+    isFound.resolve();
+    await until(() => waits() === 1);
+    await work.kill();
+    const desk = await mac();
+    expect((await desk.card()).approvalId).toBe(card.approvalId);
+    expect(work.state("buy")).not.toBe("completed");
+    work.helpWith((tools) => buys(tools));
+    desk.approve(card);
+    await until(() => shop.orders > 0);
+    await isDone(work);
+    expect(shop.orders).toBe(1);
+  });
+
+  test("and a yes to it buys nothing with another account of the plugin", async () => {
+    const { shop, work, mac, buys, start } = await shopping();
+    const looks = async (tools: OperatorToolBinding) => {
+      const code = 'return await tools.messenger.look({ text: "the cart" });';
+      await tools.invoke("codemode", { code }, { toolCallId: "look" });
+      return buys(tools);
+    };
+    work.helpWith(looks);
+    start(await mac());
+    await until(() => work.ledger.database.query("SELECT 1 FROM open_cards").get());
+    await work.changeKey();
+    work.ledger.plugins.setPermissionTier("messenger", "full_access");
+    await work.kill();
+    const desk = await mac();
+    const card = await desk.card();
+    desk.approve(card);
+    const again = await desk.card(card);
+    expect(stands({ work }, card)).toMatchObject({ state: "closed", closed: "account" });
+    expect(shownOn(desk, again).reason).toContain("sign-in or settings");
+    expect(shop.orders).toBe(0);
+    desk.approve(again);
+    await until(() => shop.orders > 0);
+    expect(shop.orders).toBe(1);
+  });
+
+  test("and if Overseer ends with the click still open, the owner hears of it", async () => {
+    const its = await putAside("its hour is over", { jobAlertTiming: { startDelayMs: 0 } });
+    const { shop, work, desk, card, askWith } = its;
+    await isDone(work);
+    const saved = Promise.withResolvers<Uint8Array>();
+    work.helpWith(async (tools) => {
+      await askWith(tools);
+      saved.resolve(work.ledger.database.serialize());
+      return "Not yet";
+    });
+    desk.approve(card);
+    await work.kill(await saved.promise);
+    const back = await its.mac();
+    const job = () =>
+      work.ledger.phoneErrands
+        .listInboxItems({ kind: "job_result" })
+        .find(({ summary }) => summary.includes("EUR 23.40 at Paper & Twine"));
+    await until(job);
+    expect(job()!.summary).toContain("the order may have been placed");
+    const [asked] = await back.say("later", "Did that work?", [], ["answers"]);
+    expect(asked!.text).toContain("never click again for it");
+    expect(shop.orders).toBe(0);
+  });
+});
 
 describe("she and a helper", () => {
   test("need one card if she hands the click over, and get one click for it", async () => {
@@ -789,8 +1193,8 @@ describe("she and a helper", () => {
     expect(countCards(desk)).toBe(1);
   });
 
-  test("get no second card if the one they both wait for expires", async () => {
-    const { work, mac, answers, buys } = await shopping();
+  test("get no second card if the one they both wait for has no answer for long", async () => {
+    const { shop, work, mac, answers, buys } = await shopping();
     const asks = Promise.withResolvers<void>();
     work.helpWith((tools) => {
       const bought = buys(tools, REWORDED);
@@ -805,12 +1209,26 @@ describe("she and a helper", () => {
       [],
       [spawn({ wait: false }), ASKS, waiting, "answers"],
     );
-    await desk.card();
+    const card = await desk.card();
     start();
     await asks.promise;
     setSystemTime(new Date(Date.now() + 1.1 * HOUR));
+    // The request steps back and stays open with its card. The helper leaves the order to it.
+    await until(() => work.state("buy") === "queued");
+    expect(answers).toMatchObject([
+      { kind: "denied", reason: expect.stringContaining("that of another job of this request") },
+    ]);
+    expect(shop.orders).toBe(0);
+
+    work.helpWith((tools) => buys(tools, REWORDED));
+    work.follow([ASKS, handing, "answers"]);
+    desk.approve(card);
     await said;
-    expect(answers).toMatchObject([{ kind: "denied" }]);
+    const back = work.requests.findLast(({ text }) =>
+      text.includes("The owner approved this order"),
+    );
+    expect(back?.text).toContain("Right before the click call ask_to_buy");
+    expect(shop.orders).toBe(1);
     expect(countCards(desk)).toBe(1);
   });
 

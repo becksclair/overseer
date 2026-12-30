@@ -96,6 +96,9 @@ export type WorkerCard = {
   plugin: string;
   tool: string;
   sendsMessage: boolean;
+  /** It was for the last click of a purchase, which nothing but the shop can tell the end of. */
+  isPurchase?: true;
+  /** Whom the message is for, or the total and the shop of a purchase. */
   to?: string;
   /** No card was shown, because the owner had asked for exactly this. */
   isAsked?: true;

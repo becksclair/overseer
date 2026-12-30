@@ -272,6 +272,7 @@ export async function askToBuy(
   // As the card has it, without what could be a sign-in code.
   const onCard = (name: "Shop" | "Items") =>
     details?.details.find(({ label }) => label === name)?.value ?? lines[name];
+  const asked = { ...order, items: inOneOrder(items) };
   let answer: OwnerAnswer | undefined;
   let reason = "No approval card can be shown for it.";
   const isApproved = await authorize?.({
@@ -283,7 +284,8 @@ export async function askToBuy(
       annotations: { destructiveHint: false, openWorldHint: true },
     },
     // The card shows the lines above. This is what a later question is compared with.
-    arguments: { ...order, items: inOneOrder(items) },
+    arguments: asked,
+    ownArgs: asked,
     isOwnTool: true,
     purchase: {
       shop: onCard("Shop"),
@@ -318,5 +320,8 @@ export async function askToBuy(
       kind: "denied",
       reason: `${reason} Do not click for what you asked about now. Say that this question was not approved, and why, and keep to what you know of the earlier order. ${UNSURE}`,
     };
+  // It is not over then, and who asked is told what to do meanwhile.
+  if (answer?.outcome === "aside")
+    return { kind: "denied", reason: `${reason} Do not make that click before that.` };
   return denied(reason);
 }

@@ -13,7 +13,7 @@ import {
   OperatorUnavailableError,
 } from "@overseer/operator-contract";
 import type { CodingAnswers, CodingWorkerHost, CodingWorkerState } from "@overseer/t3-operator";
-import { type VoiceSettings, withBrainChoice } from "@overseer/protocol";
+import { PURCHASE_CARD_TOOL, type VoiceSettings, withBrainChoice } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -149,7 +149,10 @@ export async function startTypedWork(
     const own = tools as OperatorToolBinding;
     if (own.tools.some(({ name }) => name === "read_approved_call")) {
       const noted = await own.invoke("read_approved_call", {}, { toolCallId: "read" });
-      const code = callAgain((noted as unknown as { data: NotedCall }).data);
+      const { data } = noted as unknown as { data: NotedCall };
+      // The order has to be opened again first, so no script makes that call as it stands.
+      if (data.tool === PURCHASE_CARD_TOOL) return helper!(own, given, signal!);
+      const code = callAgain(data);
       return JSON.stringify(await own.invoke("codemode", code, { toolCallId: "again" }));
     }
     if (helper) return helper(tools as OperatorToolBinding, given, signal!);

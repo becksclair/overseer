@@ -80,7 +80,7 @@ import {
 } from "./portable-plugins.ts";
 import { CLICK_HANDED } from "./purchase.ts";
 import { AlsoToCheck, LOOK_BROKE_OFF, LOOK_FILED, LOOK_STOPPED } from "./purchase-look.ts";
-import { HAND_OVER_FIELD, LOOK_FIELD } from "./purchase-order.ts";
+import { HAND_OVER_FIELD, LOOK_FIELD, ORDER_AGAIN } from "./purchase-order.ts";
 import {
   isPhoneCallSession,
   type SessionChannel,
@@ -119,6 +119,7 @@ import {
   draftLeft,
   draftText,
   forLaterReader,
+  isForOwner,
   isMadeUpFor,
   settlesJob,
   STOPPED,
@@ -237,6 +238,7 @@ const READ_APPROVED_CALL = "read_approved_call";
 const REPEAT_APPROVED = {
   message: `The owner has now approved the message on the card that you had put up. Their yes is for that one call, exactly as you had made it, and it has not been made since. Read it with ${READ_APPROVED_CALL}, then make that same call once through codemode, with the same tool and exactly the same arguments, and nothing else in that script. Do not save or change a draft for it, and do not run your earlier script again. Anything else that you send needs a new card. Then report what came of it.`,
   action: `The owner has now approved the action on the card that you had put up. Their yes is for that one call, exactly as you had made it, and it has not been made since. Read it with ${READ_APPROVED_CALL}. If what the call does depends on something that can have changed since, such as the page that is open or what is selected, look first, and leave it out if it would not do now what the card said. Otherwise make that same call once through codemode, with the same tool and exactly the same arguments, and nothing else in that script. Then report what came of it, or what has changed.`,
+  purchase: `The owner has now approved the purchase on the card that you had put up. Their yes is for exactly that order and one click, and the click has not been made. Read the order with ${READ_APPROVED_CALL}. ${ORDER_AGAIN} Then report what came of it.`,
 };
 /** How long it waits at most before it tries again to have an approved call made. */
 const REPEAT_AT_MOST_MS = 10 * 60_000;
@@ -858,10 +860,17 @@ const callsOnCards = ({ awaitingApproval, awaitingTurn }: LiveSubagent) => [
   ...awaitingTurn,
 ];
 
-/** Whether every card of a worker stays up without its request. That of a purchase does not. */
+/**
+ * Those whose request has to wait for the owner too, and goes on after a restart. A purchase takes
+ * more than its card, and so does a click that could pay again: what the owner lets a worker go on
+ * with there holds only until their request is done.
+ */
+const needRequest = new WeakSet<AwaitedCall>();
+
+/** Whether a request can end while the cards of a worker stay up. */
 const cardsStay = (live: LiveSubagent) => {
   const calls = callsOnCards(live);
-  return calls.length > 0 && calls.every(({ purchase }) => purchase === undefined);
+  return calls.length > 0 && !calls.some((call) => needRequest.has(call));
 };
 
 /** What a worker's unanswered cards ask, for the model that would take them away. */
@@ -954,10 +963,12 @@ function authorizeWorker(
     if (!worker || invocation.decision === "allow") return delegate(invocation);
     const onQueued: typeof invocation.onQueued = (card) => {
       invocation.onQueued?.(card);
+      if (card.needsRequest) needRequest.add(invocation);
       worker.awaitingTurn.add(invocation);
     };
     const onCard: typeof invocation.onCard = (card) => {
       invocation.onCard?.(card);
+      if (card.needsRequest) needRequest.add(invocation);
       worker.awaitingTurn.delete(invocation);
       worker.awaitingApproval.add(invocation);
       onWaiting();
@@ -1021,6 +1032,8 @@ export class BrainSubagentCoordinator {
   #pluginInventoryInflight?: { epoch: number; promise: Promise<CachedPluginInventory> };
   #pluginInventoryEpoch = 0;
   #closed = false;
+  /** For each wait: notes it if only cards are left, and one of them needs the request. */
+  readonly #requestWaits = new Set<() => void>();
   readonly results: WorkerResultStore;
   readonly profiles: WorkerProfileSettingsStore;
   readonly #feed: WorkerResultFeed;
@@ -1200,7 +1213,7 @@ export class BrainSubagentCoordinator {
   }
 
   async #repeatOnce(
-    { approvalId, agentId, sessionId, taskId, sendsMessage }: ApprovedAside,
+    { approvalId, agentId, sessionId, taskId, kind }: ApprovedAside,
     authorize: PortableMcpCallAuthorization,
     card: ApprovedCard,
     signal: AbortSignal,
@@ -1256,7 +1269,7 @@ export class BrainSubagentCoordinator {
       live.handed.push(...lent);
       if (card.isOpen() && holdsFiles(live.handed, named)) {
         live.currentAuthorize = authorize;
-        run = this.#startTurn(live, REPEAT_APPROVED[sendsMessage ? "message" : "action"], {
+        run = this.#startTurn(live, REPEAT_APPROVED[kind], {
           taskId,
           repeats: approvalId,
         });
@@ -1941,7 +1954,7 @@ export class BrainSubagentCoordinator {
           const taken = shown.filter(({ replacedBy }) => replacedBy);
           // Of another action it tells by itself, unless it was given something else to go on with.
           const cards = shown.filter(
-            ({ replacedBy, sendsMessage }) => !replacedBy && (sendsMessage || taken.length > 0),
+            (card) => !card.replacedBy && (isForOwner(card) || taken.length > 0),
           );
           const received = turn ? turn.receivedAt : this.results.toldAt(result);
           // The worker goes on with the card for whoever changed it, and that request tells the rest.
@@ -3559,7 +3572,7 @@ export class BrainSubagentCoordinator {
           authorize: authorizeWorker(
             () => liveRef,
             authorizeCalls,
-            () => this.#notifyChanged(sessionId),
+            () => this.#cardsMoved(sessionId),
           ),
           draftsChanged: (key) => this.#noteDraftNews(sessionId, key),
           noteUse: this.#notePluginUse(() => liveRef),
@@ -3662,7 +3675,7 @@ export class BrainSubagentCoordinator {
 
       this.#waitsFor(taskId, [agentId]);
       const timeoutMs = input.timeout_ms ?? DEFAULT_WAIT_TIMEOUT_MS;
-      await this.#awaitRunWithSignal(live, runPromise, timeoutMs, parentSignal, ownerAdded);
+      await this.#awaitRunWithSignal(live, runPromise, timeoutMs, parentSignal, taskId, ownerAdded);
       this.#waited(taskId, [agentId]);
       const record = this.#options.store.get(agentId);
       if (!record)
@@ -3912,7 +3925,7 @@ export class BrainSubagentCoordinator {
 
     this.#waitsFor(taskId, [live.agentId]);
     const timeoutMs = input.timeout_ms ?? DEFAULT_WAIT_TIMEOUT_MS;
-    await this.#awaitRunWithSignal(live, runPromise, timeoutMs, parentSignal, ownerAdded);
+    await this.#awaitRunWithSignal(live, runPromise, timeoutMs, parentSignal, taskId, ownerAdded);
     this.#waited(taskId, [live.agentId]);
     const record = this.#options.store.get(live.agentId);
     if (!record)
@@ -4065,7 +4078,7 @@ export class BrainSubagentCoordinator {
           authorize: authorizeWorker(
             () => liveRef,
             authorizePluginCall,
-            () => this.#notifyChanged(sessionId),
+            () => this.#cardsMoved(sessionId),
           ),
           draftsChanged: (key) => this.#noteDraftNews(sessionId, key),
           noteUse: this.#notePluginUse(() => liveRef),
@@ -4197,7 +4210,7 @@ export class BrainSubagentCoordinator {
         const result = record && this.results.get(record);
         return !!result && !this.results.toldAt(result);
       });
-      const deadline = this.#waitLimit(running, timeoutMs, ownerAdded, hasUntold);
+      const deadline = this.#waitLimit(running, timeoutMs, taskId, ownerAdded, hasUntold);
       const aborted = new Promise<void>((resolve) => {
         if (!parentSignal) return;
         if (parentSignal.aborted) return resolve();
@@ -4210,7 +4223,7 @@ export class BrainSubagentCoordinator {
           aborted,
         ]);
       } finally {
-        deadline.clear();
+        deadline.clear(parentSignal?.aborted);
       }
       if (parentSignal?.aborted) {
         for (const entry of running) {
@@ -4526,7 +4539,7 @@ export class BrainSubagentCoordinator {
         if (live.activeAbort === abort) live.activeAbort = undefined;
         // It cannot be resumed, so it gives up its place. Its row and its finding stay as they are.
         if (live.look) void this.#closeLive(live, true).catch(() => undefined);
-        this.#notifyChanged(live.voiceSessionId);
+        this.#cardsMoved(live.voiceSessionId);
       }
     })();
 
@@ -4534,20 +4547,29 @@ export class BrainSubagentCoordinator {
     return run;
   }
 
+  /** A worker has a card up, or one less, or is done, which can leave nothing but cards to wait for. */
+  #cardsMoved(sessionId: string) {
+    for (const keep of this.#requestWaits) keep();
+    this.#notifyChanged(sessionId);
+  }
+
   /**
    * How long to wait for workers. The time the owner takes over an approval card does not count,
    * nor does the time that a worker waits behind a card of another request.
-   * Any card but that of a purchase outlasts the request. So once nothing but such cards is left to
-   * wait for, the wait ends if that is news to who waits: they can then answer with what is known, and
-   * other requests can start. Whoever waits again, because a further step depends on the owner's answer,
+   * A card outlasts its request, unless what follows it needs that, as with a purchase. So once
+   * nothing but such cards is left to wait for, the wait ends if that is news to who waits: they can
+   * then answer with what is known, and other requests can start. Whoever waits again, because a further step depends on the owner's answer,
    * waits until that is there. `hasUntold`: another worker they wait for is done, and they have not
    * been told its result.
    * If the owner adds to the request meanwhile, the wait ends so the Brain can read it: it may call
    * the work off. The workers carry on, and a card stays up, since it may not concern them.
+   * If only cards are left to wait for, and one of them needs the request, `taskId` is noted as a
+   * request that goes on after the answer, which a restart then leaves open.
    */
   #waitLimit(
     live: readonly LiveSubagent[],
     timeoutMs: number,
+    taskId: string | undefined,
     ownerAdded = () => false,
     hasUntold = false,
   ) {
@@ -4562,6 +4584,21 @@ export class BrainSubagentCoordinator {
       live.some((entry) => callsOnCards(entry).some((call) => !this.#toldOfCard.has(call)));
     const onlyCardsLeft = () =>
       live.every((entry) => isDone(entry) || cardsStay(entry)) && isNews();
+    let isKept = false;
+    const keep = () => {
+      if (isKept || !taskId) return;
+      const atWork = live.filter((entry) => !isDone(entry));
+      const calls = atWork.map(callsOnCards);
+      if (
+        calls.some(({ length }) => !length) ||
+        !calls.flat().some((call) => needRequest.has(call))
+      )
+        return;
+      const agentIds = atWork.map(({ agentId }) => agentId);
+      isKept = this.#options.waitsWithCards?.(live[0]!.voiceSessionId, taskId, agentIds) === true;
+    };
+    this.#requestWaits.add(keep);
+    keep();
     const timer = setInterval(
       () => {
         const now = performance.now();
@@ -4572,7 +4609,14 @@ export class BrainSubagentCoordinator {
       Math.min(200, timeoutMs),
     );
     timer.unref?.();
-    return { reached: promise, clear: () => clearInterval(timer) };
+    const clear = (isCutOff: boolean | undefined) => {
+      clearInterval(timer);
+      this.#requestWaits.delete(keep);
+      // A run or a daemon that stops cuts the wait off, and then only its record says that more follows.
+      if (isKept && !isCutOff && !this.#closed)
+        this.#options.cardWaitEnded?.(live[0]!.voiceSessionId, taskId!);
+    };
+    return { reached: promise, clear };
   }
 
   /**
@@ -4599,9 +4643,10 @@ export class BrainSubagentCoordinator {
     runPromise: Promise<void>,
     timeoutMs: number,
     parentSignal: AbortSignal | undefined,
+    taskId: string | undefined,
     ownerAdded?: () => boolean,
   ): Promise<void> {
-    const deadline = this.#waitLimit([live], timeoutMs, ownerAdded);
+    const deadline = this.#waitLimit([live], timeoutMs, taskId, ownerAdded);
     const onParentAbort = () => {
       // Request operator abort without prematurely terminating the event reader so SQLite settles cleanly.
       void this.#abortTurn(live);
@@ -4613,7 +4658,7 @@ export class BrainSubagentCoordinator {
     try {
       await Promise.race([runPromise, deadline.reached]);
     } finally {
-      deadline.clear();
+      deadline.clear(parentSignal?.aborted);
       parentSignal?.removeEventListener("abort", onParentAbort);
     }
   }

@@ -1,5 +1,6 @@
 /** A card that a request puts up itself stays open without its run, and the request goes on after it. */
 import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
+import { PURCHASE_CARD_TOOL } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
 import { reset, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { command, task } from "./brain-driver-fixture.ts";
@@ -524,6 +525,33 @@ describe("the card of a request follows what the owner says", () => {
     const told = textsSince(its, asked);
     expect(told).toContain("Only the one for the ticket");
     expect(told).toContain("the owner had said something more");
+  });
+
+  test("an order that they had declined is asked about again only once they have said more", async () => {
+    const its = await asking(new FakePhoneRealtime());
+    const { work, desk } = its;
+    const TICKET: Call = [
+      PURCHASE_CARD_TOOL,
+      {
+        shop: "Island Ferries",
+        items: [{ name: "Day ticket", quantity: 1 }],
+        total: 12,
+        currency: "EUR",
+      },
+    ];
+    const first = await its.asks([TICKET, { says: WAITS }]);
+    setSystemTime(new Date(Date.now() + 1.1 * HOUR));
+    await until(() => its.waitRow() === "parked");
+    work.follow([TICKET, its.deletes(its.ferry), TICKET, { says: "It waits for you." }]);
+    desk.approve(first, "deny");
+    // Their no still stands, so the next card is that of the reminder.
+    const reminder = await desk.card(first);
+    expect(summaryOf(reminder)).not.toContain("Day ticket");
+    await its.says("steer_operator", "Get me the ticket after all");
+    setSystemTime(new Date(Date.now() + 1.1 * HOUR));
+    expect(summaryOf(await desk.card(reminder))).toContain("Day ticket");
+    // After a restart nothing else says that they had spoken since.
+    expect(JSON.parse(its.stands(first)!.asked)).toMatchObject({ isBeforeAddition: true });
   });
 });
 

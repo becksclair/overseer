@@ -9159,7 +9159,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (goesOn) restoreProgress(claimed);
     const hasAdded = resumed !== undefined && isAdditionPending(claimed);
     if (answer || hasAdded) ownerSpoke(claimed);
-    if (hasAdded) service.withdrawOwnCards(ownWorker(claimed.commandId));
+    if (hasAdded) service.withdrawOwnCards(claimed.commandId);
     options.workGraph?.markDirty(claimed.sessionId);
     const callWeather = foregroundTools && weatherForDispatch(foregroundTools.scope);
     let result: OperatorResult | undefined;
@@ -15077,7 +15077,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   /** What an addition says beside it of the cards that it closed. */
   const closedByAddition = (task: ActiveTask) => {
     const own = ownWorker(task.commandId);
-    service.withdrawOwnCards(own);
+    service.withdrawOwnCards(task.commandId);
     const { closed } = service.ownCards(own);
     if (closed.length) return { closed, approved: [] };
   };
