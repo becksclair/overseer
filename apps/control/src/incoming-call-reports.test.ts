@@ -1,17 +1,28 @@
 import { expect, spyOn, test } from "bun:test";
 import { loadBundledPersonas } from "@overseer/personas";
-import { PHONE_INBOX_SUMMARY_MAX, type PhoneInboxItem } from "@overseer/protocol";
+import {
+  PHONE_INBOX_SUMMARY_MAX,
+  type PhoneErrandBriefSnapshot,
+  type PhoneInboxItem,
+} from "@overseer/protocol";
 import { until } from "@overseer/test-support";
+import { z } from "zod";
+import type { AppointmentReader, AppointmentReading } from "./booking-reader.ts";
 import { connect, enrollPhone, onCleanup, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { isInCallersReport } from "./caller-messages.ts";
-import { createIncomingCallReader, type IncomingCallReader } from "./call-summary.ts";
+import {
+  createIncomingCallReader,
+  type IncomingCall,
+  type IncomingCallReader,
+} from "./call-summary.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { buildPhoneCallContextBlock } from "./phone-call-prompt.ts";
 import type { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { openAiCall } from "./runtime-fixture.ts";
 import { startTypedWork } from "./typed-work-fixture.ts";
-import { ringsAbout } from "./outbound-errand-fixture.ts";
+import { ringsAbout, settlesOn } from "./outbound-errand-fixture.ts";
+import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
 
 useBrainDaemon();
 
@@ -326,6 +337,263 @@ test.each(["hangUp", "hangUpWhileReconnecting", "hangUpAfterReconnectFailed"] as
     expect(line.items()).toMatchObject([{ kind: "callback_update", errandId: "repair" }]);
     await line.restart();
     expect(line.items()).toHaveLength(1);
+  },
+);
+
+test.each([
+  ["sky", true, "Nobody said when it ends, so the end is an estimate."],
+  ["sky", false, ""],
+  ["marta", true, "Nadie dijo cuándo termina, así que la hora de fin es una estimación."],
+])(
+  "an appointment saved on the call for the owner of %s, its end an estimate: %p",
+  async (persona, isEndEstimated, says) => {
+    const slot = { start: "2099-01-07T17:00:00Z", end: "2099-01-07T18:30:00Z" };
+    const line = await phoneLine(readsAs(REPORT), {
+      persona,
+      phoneTimeZone: "UTC",
+      readAppointment: settlesOn(slot, isEndEstimated),
+    });
+    const call = await line.ring();
+    await call.say(...SAID);
+    const calendar = line.runtime.outboundErrands.wrapPhoneCalendarBinding("phone-line-1", {
+      tools: [],
+      invoke: async () => ({
+        kind: "untrusted",
+        source: "pa_calendar",
+        data: { eventId: "event-1", ...slot },
+      }),
+    });
+    // The same times can be written in another way, and are still one appointment.
+    for (const [start, end] of [
+      [slot.start, slot.end],
+      ["2099-01-07T18:00:00+01:00", "2099-01-07T19:30:00+01:00"],
+    ])
+      expect(
+        await calendar.invoke(
+          paCalendarCreateEventToolName,
+          { start, end },
+          { toolCallId: "save" },
+        ),
+      ).toMatchObject({ data: { eventId: "event-1" } });
+    await call.hangUp();
+    await isReported(line);
+    for (const text of [line.items()[0]!.summary, line.told()[0]!]) {
+      expect(text).toContain(REPORT);
+      expect(text.split("17:00–18:30")).toHaveLength(2);
+      if (isEndEstimated) expect(text).toContain(says);
+      else expect(text).not.toContain("estimate");
+    }
+  },
+);
+
+/** What an errand needs so that something may be booked for it. */
+const bookable: PhoneErrandBriefSnapshot = {
+  goal: "Have the bicycle repaired.",
+  orderOrDetails: "Ticket Q-7731",
+  venueName: "Talleres Quebrada",
+  phoneNumber: SHOP,
+  targetLanguage: "en",
+  personaId: "kate-public",
+  personaDisplayName: "Kate",
+  officialBusiness: false,
+  clientNameForExternalParty: "Alex",
+  mandate: { action: "transaction" },
+};
+const VISIT = { start: "2099-01-07T17:00:00Z", end: "2099-01-07T18:30:00Z" };
+/** A call on which she asks to save `VISIT` and somebody has to read first whether that was agreed. */
+async function asksToSave(
+  readAppointment: AppointmentReader,
+  {
+    answer = { kind: "untrusted", data: { eventId: "event-1", ...VISIT } },
+    read = readsAs(REPORT),
+    number,
+    said = SAID,
+    errand,
+    ...options
+  }: Partial<OperatorRuntimeOptions> & {
+    persona?: string;
+    answer?: object;
+    read?: IncomingCallReader;
+    number?: string;
+    said?: string[];
+    errand?: (line: Awaited<ReturnType<typeof phoneLine>>) => void;
+  } = {},
+) {
+  const saves: { args: unknown; id: string | undefined }[] = [];
+  const line = await phoneLine(read, {
+    phoneTimeZone: "UTC",
+    phoneCallControl: { async endCall() {}, async sendDtmf() {} },
+    phoneCalendar: () => ({
+      tools: [
+        {
+          name: paCalendarCreateEventToolName,
+          description: "Save it",
+          inputSchema: z.looseObject({}),
+        },
+      ],
+      invoke: async (_name, args, { calendarEventId }) => {
+        saves.push({ args, id: calendarEventId });
+        return answer;
+      },
+    }),
+    readAppointment,
+    ...options,
+  });
+  errand?.(line);
+  const call = await line.ring({ number });
+  await call.say(...said);
+  line.voice.active.add("phone-line-1");
+  line.follow([[paCalendarCreateEventToolName, { title: "Visit", ...VISIT }], "answers"]);
+  await line.runtime.handleOpenAiFunctionCall({
+    voiceSessionId: "phone-line-1",
+    providerSessionId: "rtc_phone-line-1",
+    providerCallId: "ask",
+    name: "delegate_to_operator",
+    instruction: "Save the visit",
+  });
+  return { line, call, saves };
+}
+
+test.each<[string, object, AppointmentReading | undefined, string]>([
+  [
+    "sky",
+    { kind: "untrusted", data: { eventId: "event-1", ...VISIT } },
+    undefined,
+    "7 January 2099 at 17:00–18:30 is in your calendar. It was not checked against what was said on the call.",
+  ],
+  [
+    "marta",
+    { kind: "untrusted", data: { eventId: "event-1", ...VISIT } },
+    undefined,
+    "está en tu calendario. No se ha comprobado con lo que se dijo en la llamada.",
+  ],
+  [
+    "sky",
+    { kind: "unavailable", unconfirmed: true },
+    undefined,
+    "the calendar has not confirmed it, so please check whether it is there. It was not checked",
+  ],
+  ["sky", { kind: "unavailable" }, undefined, "could not be saved to your calendar. It was not"],
+  [
+    "sky",
+    {},
+    { appointment: "none" },
+    "was not saved to your calendar, because what was said on the call does not settle it.",
+  ],
+])(
+  "an appointment that nobody had read by the end of the call is in the report (%s, %j, %j)",
+  async (persona, answer, afterCall, words) => {
+    const asked = Promise.withResolvers<void>();
+    const isOver = Promise.withResolvers<void>();
+    let readings = 0;
+    const read: IncomingCall[] = [];
+    const { line, call, saves } = await asksToSave(
+      async () => {
+        if (++readings > 1) return afterCall;
+        asked.resolve();
+        await isOver.promise;
+        return undefined;
+      },
+      {
+        persona,
+        answer,
+        async read(heard) {
+          read.push(heard);
+          return { report: REPORT, isSpam: true };
+        },
+      },
+    );
+    await asked.promise;
+    await call.hangUp();
+    isOver.resolve();
+    await isReported(line);
+    expect(saves).toMatchObject(afterCall ? [] : [{ args: VISIT }]);
+    // It alerts them although the reader takes the call for spam.
+    expect(line.items()).toMatchObject([{ priority: "high" }]);
+    for (const text of [line.items()[0]!.summary, line.told()[0]!]) expect(text).toContain(words);
+    expect(read[0]!.appointments).toMatchObject([expect.stringContaining(words)]);
+  },
+);
+
+test.each(["before", "after"])(
+  "an appointment that waits as she hangs up is the errand's, if the line goes %s it is read",
+  async (when) => {
+    const asked = Promise.withResolvers<void>();
+    const isOver = Promise.withResolvers<undefined>();
+    let readings = 0;
+    const { line, call, saves } = await asksToSave(
+      async () => {
+        if (++readings > 1) return undefined;
+        asked.resolve();
+        return isOver.promise;
+      },
+      {
+        readCallBack: ringsAbout(),
+        number: SHOP,
+        said: REPAIR,
+        errand: (to) => {
+          repair(to);
+          to.ledger.phoneErrands.updateErrand("repair", {
+            brief: bookable,
+            updatedAt: new Date().toISOString(),
+          });
+        },
+      },
+    );
+    await asked.promise;
+    await line.runtime.invokePhoneCallTool({
+      sessionId: "phone-line-1",
+      name: "end_phone_call",
+      arguments: { reason: "Done" },
+    });
+    if (when === "before") await call.hangUp();
+    isOver.resolve(undefined);
+    await until(() => line.items().length > 0);
+    if (when === "after") await call.hangUp();
+    await isReported(line);
+
+    expect(saves).toMatchObject([{ args: VISIT }]);
+    expect(line.ledger.phoneErrands.getErrand("repair")?.calendarEventId).toBe("event-1");
+    expect(line.reported()).toEqual(["errand"]);
+    expect(line.items()).toMatchObject([{ kind: "callback_update", errandId: "repair" }]);
+    const report = line.items()[0]!.summary;
+    expect(report).toContain("17:00–18:30. It was not checked against what was said on the call.");
+    expect(report).not.toContain("No event was saved");
+  },
+);
+
+test.each<[string, AppointmentReading | undefined, number, string]>([
+  ["nobody can read", undefined, 1, "17:00–18:30 is in your calendar. It was not checked"],
+  [
+    "was not agreed",
+    { appointment: "none" },
+    0,
+    "was not saved to your calendar, because what was said",
+  ],
+])(
+  "an appointment that waits as the daemon is killed and that %s is dealt with by the next one",
+  async (_what, afterwards, count, words) => {
+    let isDown = false;
+    const { line, saves } = await asksToSave(async () => (isDown ? afterwards : undefined), {
+      // What she was at when it was killed is not what the report has to wait for.
+      callWorkWaitMs: 1,
+    });
+    const kept = () =>
+      line.ledger.database
+        .query<{ appointments: string | null }, []>("SELECT appointments FROM incoming_calls")
+        .get()!.appointments;
+    await until(() => line.requests.length > 1);
+    expect(saves).toEqual([]);
+    expect(kept()).toContain('"waiting"');
+
+    await line.kill(undefined, () => (isDown = true));
+    await isReported(line);
+    expect(saves).toHaveLength(count);
+    for (const text of [line.items()[0]!.summary, line.told()[0]!]) expect(text).toContain(words);
+    expect(kept()).not.toContain('"args"');
+    await line.kill();
+    expect(line.items()).toHaveLength(1);
+    expect(saves).toHaveLength(count);
   },
 );
 
