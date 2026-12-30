@@ -29,13 +29,28 @@ test.each(["en", "es-ES", "it-IT"] as const)(
 test.each([
   {
     locale: "en",
-    told: ["you can say who you are and that you can help", "you look after the matter for her"],
+    told: [
+      "or takes you for her, does not know whom they have reached until you tell them",
+      "you can say who you are, that you answer for her and that you can help",
+      "you look after the matter for her",
+    ],
   },
   {
     locale: "es-ES",
-    told: ["le puedes decir quién eres y que puedes ayudar", "te ocupas del asunto por ella"],
+    told: [
+      "o te toma por ella, no sabe con quién habla hasta que se lo dices",
+      "le puedes decir quién eres, que atiendes por ella y que puedes ayudar",
+      "te ocupas del asunto por ella",
+    ],
   },
-  { locale: "it-IT", told: ["puoi dire chi sei e che puoi aiutare tu", "te ne occupi per lei"] },
+  {
+    locale: "it-IT",
+    told: [
+      "o ti prende per lei, non sa con chi sta parlando finché non glielo dici",
+      "puoi dire chi sei, che rispondi per lei e che puoi aiutare tu",
+      "te ne occupi per lei",
+    ],
+  },
 ] as const)("only on a call that came in she says for whom she answers ($locale)", (one) => {
   const { locale, told } = one;
   const context = (callDirection: "inbound" | "outbound", goalCall = false) =>
@@ -115,5 +130,39 @@ test.each([
     expect(given("inbound")).toContain(parcels);
     // Told that she can offer a porter's lodge, she did, though nobody had said that there is one.
     expect(given("inbound")).not.toMatch(/porter[ií]a|portineria|porter's lodge|concierge/iu);
+  },
+);
+
+test.each([
+  {
+    locale: "en",
+    tells: "such as where a parcel may be left or when Rebecca is in",
+    waits: "Only the address and what opens the door wait until",
+    asked: "that comes up only if they ask for it",
+  },
+  {
+    locale: "es-ES",
+    tells: "como dónde se puede dejar un paquete o cuándo está Rebecca en casa",
+    waits: "Solo la dirección y lo que abre la puerta esperan a que",
+    asked: "eso sale solo si lo pide",
+  },
+  {
+    locale: "it-IT",
+    tells: "come dove si può lasciare un pacco o quando Rebecca è in casa",
+    waits: "Solo l'indirizzo e quello che apre il portone aspettano che",
+    asked: "se ne parla solo se lo chiede",
+  },
+] as const)(
+  "a courier is told what the delivery needs, and hears of a limit only when it is reached ($locale)",
+  ({ locale, tells, waits, asked }) => {
+    for (const courierCheckAvailable of [false, true]) {
+      const context = buildPhoneCallContextBlock({
+        callDirection: "inbound",
+        locale,
+        allowOwnerEscalation: false,
+        courierCheckAvailable,
+      });
+      for (const words of [tells, waits, asked]) expect(context.split(words)).toHaveLength(2);
+    }
   },
 );
