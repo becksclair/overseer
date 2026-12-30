@@ -149,6 +149,8 @@ test("a code said over and over is one code, unless something else follows", () 
     const again = `${said}, `.repeat(200);
     expect(writtenCodes(again)).toContain(code);
     expect(writtenCodes(`${again}9`)).not.toContain(code);
+    // Each of these words could be left out by itself.
+    expect(writtenCodes("OK ".repeat(200) + again)).toContain(code);
   }
 });
 
