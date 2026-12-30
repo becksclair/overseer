@@ -276,6 +276,22 @@ async function ring(
       )!;
       socket.emit({ type: "error", error: { client_event_id, code: "refused" } });
     },
+    /** How long Live waits before it asks her to acknowledge a handover, as it was told in turn. */
+    ackDelays: () =>
+      socket.sent.flatMap(({ type, session }) =>
+        type === "session.update"
+          ? [
+              (session as { delegation: { acknowledgement_delay_ms: number } }).delegation
+                .acknowledgement_delay_ms,
+            ]
+          : [],
+      ),
+    /** The acknowledgement of this handover is called off. */
+    isCalledOff: (id: string) =>
+      socket.sent.some(
+        ({ type, delegation_id, content }) =>
+          type === "session.thinking.append" && delegation_id === id && content === "",
+      ),
     /** How much of what Live can keep in mind is used. */
     fills: (usage_ratio: number) =>
       socket.emit({
@@ -1366,6 +1382,90 @@ test("she is told that a machine is on the line, and that a person comes on afte
 
   await hears(" Per gli orari, due.", verdict());
   expect(who()).toEqual(["machine", "person", "machine"]);
+});
+
+test("only with a person does Live ask her to say that she sees to it", async () => {
+  using call = await ring(async ({ now }) => {
+    const last = now.at(-1) ?? "";
+    if (last.includes("musica")) return verdict(undefined, "unknown");
+    return verdict(undefined, last.includes("Tullio") ? "person" : "machine");
+  });
+  const hears = async (words: string) => {
+    const { length } = call.answered;
+    call.say(words);
+    await until(() => call.answered.length > length);
+  };
+  // Nobody has read yet who it is.
+  expect(call.isCalledOff(call.handOver())).toBe(false);
+  expect(call.ackDelays()).toEqual([]);
+
+  // Live would ask at once, so it has to be told to wait before there is a handover to call off.
+  await hears("Per gli orari, due.");
+  expect(call.ackDelays()).toEqual([800]);
+  const first = call.handOver();
+  expect(call.isCalledOff(first)).toBe(true);
+  // Calling that off leaves the handover itself open.
+  expect(call.isReleased(first)).toBe(false);
+  await call.finishes();
+  expect(call.isCalledOff(call.handOver())).toBe(true);
+  await hears(" musica");
+  expect(call.isCalledOff(call.handOver())).toBe(true);
+
+  await call.finishes();
+  await hears("Museo, sono Tullio.");
+  expect(call.ackDelays()).toEqual([800, 0]);
+  expect(call.isCalledOff(call.handOver())).toBe(false);
+
+  await call.finishes();
+  call.say("Attenda in linea. Per gli orari, due.");
+  await until(() => call.ackDelays().length === 3);
+  expect(call.ackDelays()).toEqual([800, 0, 800]);
+  expect(call.isCalledOff(call.handOver())).toBe(true);
+});
+
+test("a handover for somebody of whom nobody knows yet whether it is a person is acknowledged", async () => {
+  const late = Promise.withResolvers<void>();
+  using call = await ring(async ({ now }) => {
+    if (!now.join().includes("Tullio")) return verdict();
+    await late.promise;
+    return verdict(undefined, "person");
+  });
+  call.say("Attenda in linea.");
+  await until(() => call.answered.length === 1);
+  await call.finishes();
+  call.say("Museo, sono Tullio. Per che giorno?");
+  await until(() => call.asked.length === 2);
+  const id = call.handOver();
+  expect(call.isCalledOff(id)).toBe(false);
+  late.resolve();
+  await until(() => call.answered.length === 2);
+  expect(call.isCalledOff(id)).toBe(false);
+  expect(call.ackDelays()).toEqual([800, 0]);
+});
+
+test("who hears her acknowledge a handover is known after a gap in the connection", async () => {
+  using call = await ring(async () => verdict());
+  call.say("Per gli orari,");
+  call.drops();
+  await until(() => call.answered.length === 1);
+  expect(call.ackDelays()).toEqual([]);
+  await call.isBack();
+  expect(call.ackDelays()).toEqual([800]);
+  expect(call.isCalledOff(call.handOver())).toBe(true);
+});
+
+test("a handover on a menu begins its work as soon as before", async () => {
+  const took: number[] = [];
+  for (const line of ["machine", "unknown"] as const) {
+    using call = await ring(async () => verdict(undefined, line));
+    call.say("Per tornare indietro, cancelletto.");
+    await until(() => call.answered.length === 1);
+    const from = Date.now();
+    call.handOver();
+    await until(() => call.handedOver.length === 1);
+    took.push(Date.now() - from);
+  }
+  expect(took[0]).toBe(took[1]!);
 });
 
 test("what Live refused to tell her of the line comes once more only while it holds", async () => {
