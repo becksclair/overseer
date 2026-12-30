@@ -1933,10 +1933,10 @@ test("a part of a result says what it answers in the language of the call alone"
   using call = await withPerson();
   const { id } = call;
   await call.answers(id, { status: "partial", summary: "Sabato è libero.", upTo: "Sabato?" });
-  await call.answers(id, { status: "completed", summary: "Domenica no.", isRest: true });
+  await call.answers(id, { status: "completed", summary: "Domenica no.", earlierPartsTold: true });
   expect(call.given("thinking").slice(-2)).toEqual([
     RESULT_WITH_A_PERSON["it-IT"]("Sabato è libero.", { upTo: "Sabato?", isOpen: true }),
-    RESULT_WITH_A_PERSON["it-IT"]("Domenica no."),
+    RESULT_WITH_A_PERSON["it-IT"]("Domenica no.", { isRest: true }),
   ]);
 });
 
