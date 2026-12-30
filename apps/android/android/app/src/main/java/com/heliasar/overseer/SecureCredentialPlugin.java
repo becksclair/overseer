@@ -117,12 +117,14 @@ public class SecureCredentialPlugin extends Plugin {
         "client.live_video.stats"
     );
     private static volatile SecureCredentialPlugin current;
+    private static final ChatImageCache chatImages = new ChatImageCache();
 
     // Registering the bridge plugin does not require a network client.
     private static final class Clients {
         static final MediaType JSON = MediaType.get("application/json; charset=utf-8");
         static final OkHttpClient REQUEST = new OkHttpClient.Builder().retryOnConnectionFailure(false).build();
         static final OkHttpClient CATALOG = REQUEST.newBuilder().retryOnConnectionFailure(true).build();
+        static final OkHttpClient ASSETS = CATALOG.newBuilder().addInterceptor(chatImages).build();
         static final OkHttpClient CONTROL = REQUEST.newBuilder().pingInterval(5, TimeUnit.SECONDS).build();
         static final OkHttpClient REPORT = REQUEST.newBuilder().readTimeout(2, TimeUnit.MINUTES).build();
         static final OkHttpClient SCENE = REQUEST.newBuilder().readTimeout(3, TimeUnit.MINUTES).build();
@@ -433,6 +435,7 @@ public class SecureCredentialPlugin extends Plugin {
     }
 
     private static void removeCredential(Context context) throws IOException {
+        chatImages.clear();
         if (!preferences(context).edit().remove(VALUE).remove(PAIRING).commit())
             throw new IOException("Credential removal failed");
     }
@@ -706,7 +709,7 @@ public class SecureCredentialPlugin extends Plugin {
             .header("Authorization", "Bearer " + device.credential())
             .header("X-Client-Id", "android:" + device.deviceId());
         headers.forEach((key, value) -> { if (key.equalsIgnoreCase("Range")) request.header("Range", value); });
-        Response response = Clients.CATALOG.newCall(request.build()).execute();
+        Response response = Clients.ASSETS.newCall(request.build()).execute();
         ResponseBody body = response.body();
         if (!response.isSuccessful() || body == null || body.contentType() == null) {
             response.close();

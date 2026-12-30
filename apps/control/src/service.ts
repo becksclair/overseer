@@ -3826,6 +3826,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
             sessionId,
             assetId,
             request.headers.get("range"),
+            request.headers.get("x-overseer-image-cache") === "memory"
+              ? { ifNoneMatch: request.headers.get("if-none-match") }
+              : undefined,
           );
           // That can change while the file is looked for.
           assertMayOpen();
