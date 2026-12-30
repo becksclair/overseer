@@ -37,7 +37,7 @@ type Update = z.infer<typeof phoneUpdate>;
 type Kind = Update["kind"];
 type Calendar = z.infer<typeof calendar>;
 /** The first and the last day, in the time zone of the phone. */
-type Days = { from: string; to: string };
+export type Days = { from: string; to: string };
 /** An `urgent` one also wakes a phone that is asleep. */
 export type PhoneRefresh = (token: string, kind: Kind, urgent?: boolean) => Promise<void>;
 type Device = {
@@ -77,7 +77,10 @@ const DAY_MS = 86_400_000;
 const moved = (day: string, by: number) =>
   new Date(Date.parse(day) + by * DAY_MS).toISOString().slice(0, 10);
 /** The days that the copy a phone keeps here holds, as `CallCalendar.Window.around` reads them. */
-function covered({ observedAt: at, timeZone }: Calendar): Days {
+export function covered({
+  observedAt: at,
+  timeZone,
+}: Pick<Calendar, "observedAt" | "timeZone">): Days {
   const day = dayIn(timeZone).format(Date.parse(at));
   return { from: moved(day, -2), to: moved(day, 3) };
 }

@@ -41,7 +41,7 @@ export const deviceCalendar = z
   .refine((value) => !value.overflow || value.events.length === 0);
 export type DeviceCalendar = z.infer<typeof deviceCalendar>;
 
-const cleanTitle = (value: string) =>
+export const cleanTitle = (value: string) =>
   value
     .replace(/[\p{C}\s]+/gu, " ")
     .replace(/[<>]{3,}/gu, " ")

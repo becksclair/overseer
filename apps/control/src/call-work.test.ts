@@ -1,7 +1,7 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import { loadBundledPersonas } from "@overseer/personas";
 import { OpenAiLiveGateway, phoneHandoff } from "@overseer/provider-openai";
-import { FakeSocket } from "@overseer/provider-openai/testing";
+import { FakeSocket, RESULT_IS_IN, RESULT_WITH_A_PERSON } from "@overseer/provider-openai/testing";
 import { until } from "@overseer/test-support";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { z } from "zod";
@@ -22,11 +22,15 @@ import { addDiagnosticSink } from "./diagnostic-note.ts";
 import { phoneLine, ringsAbout } from "./outbound-errand-fixture.ts";
 import { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
 import { AFTER_CALL_WITH_OTHERS, AFTER_CALL_WITHOUT_SUMMARY } from "./phone-call-tools.ts";
+import {
+  createFixturePhoneCalendarBinding,
+  phoneToolsFixtureSchema,
+} from "./phone-selftest-fixture.ts";
 import { FakePhoneLines, openCall, putPhoneLineSettings } from "./phone-runtime-fixture.ts";
 import { openAiCall } from "./runtime-fixture.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { type Call, CARDS, openRequestsIn, startTypedWork, writes } from "./typed-work-fixture.ts";
-import { VOICE_SPEAKS_WITH_THEM, voiceNoteTag } from "./voice-note.ts";
+import { NOTHING_TO_ADD, VOICE_SPEAKS_WITH_THEM, voiceNoteTag } from "./voice-note.ts";
 
 useBrainDaemon();
 
@@ -1050,6 +1054,7 @@ async function voiceOn(
   await voice.waitUntilConnected(line);
   const first = Promise.withResolvers<unknown>();
   Object.assign(calls, {
+    giveReading: voice.giveReading.bind(voice),
     finishPhoneSpeech: voice.finishPhoneSpeech.bind(voice),
     hangUpFailed: voice.hangUpFailed.bind(voice),
     sendFunctionOutput(input: Parameters<typeof voice.sendFunctionOutput>[0]) {
@@ -1061,6 +1066,7 @@ async function voiceOn(
   });
   return {
     given: () => JSON.stringify(socket.sent),
+    notes: () => socket.sent.flatMap(({ content }) => (content ? [String(content)] : [])),
     /** What became of the first result, as it came in. */
     first: first.promise,
   };
@@ -1183,6 +1189,129 @@ test("a part that was held back as a call was to end does not wait for the work 
   await addition;
   await asked;
 });
+
+test("what the work of a call reads in the calendar is with the voice before it has answered", async () => {
+  const start = "2027-01-09T15:30:00+01:00";
+  const events = [{ id: "tooth", summary: "Dentist", start, end: "2027-01-09T16:15:00+01:00" }];
+  const line = await setup({
+    phoneCalendar: (_sessionId, settings, isCurrent) =>
+      createFixturePhoneCalendarBinding(
+        phoneToolsFixtureSchema.parse({ calendar: { events } }),
+        settings,
+      ).bind(isCurrent),
+  });
+  const { work, places, rings } = line;
+  const voice = await voiceOn(line, "outbound");
+  await places();
+  const call = await rings("outbound");
+  let release: (() => void) | undefined;
+  const asked = call.ask(phoneHandoff(["Caller: Is Saturday at three fine?"]), [
+    [
+      "phone_calendar_list",
+      { timeMin: "2027-01-09T00:00:00+01:00", timeMax: "2027-01-10T00:00:00+01:00" },
+    ],
+    () => {
+      release = work.keepBusy();
+      return ["list_reminders"];
+    },
+    { says: NOTHING_TO_ADD },
+  ]);
+  await until(() => release !== undefined);
+  expect(voice.notes().filter((note) => note.includes("Dentist"))).toEqual([
+    expect.stringContaining("15:30–16:15: Dentist"),
+  ]);
+  // The work knows that she has it, so it does not write it all down once more.
+  expect(work.requests.at(-1)!.text).toContain("was given all of this as you read it");
+  expect(voice.notes()).not.toContain(RESULT_IS_IN.en);
+  release!();
+  await asked;
+  await until(() => voice.notes().includes(RESULT_IS_IN.en));
+  expect(voice.given()).not.toContain("nothing-to-add");
+});
+
+test("the answer of a run that is over does not wait for the next one, and says what it answers", async () => {
+  // Only the end of a run can be why it is told.
+  const line = await setup({ partialReplyDelayMs: 2 ** 30 });
+  const { work, places, rings } = line;
+  const voice = await voiceOn(line, "outbound");
+  await places();
+  const call = await rings("outbound");
+  const first = "Caller: Is Saturday at three fine?";
+  const second = "Caller: And what may it cost?";
+  const answers = work.keepBusy();
+  let release: (() => void) | undefined;
+  const asked = call.ask(phoneHandoff([first]), [
+    { says: "Saturday is free." },
+    () => {
+      release = work.keepBusy();
+      return ["list_reminders"];
+    },
+    { says: "A hundred at most." },
+  ]);
+  await until(() => work.requests.length > 0);
+  await call.adds(phoneHandoff([first, second]));
+  answers();
+  await until(() => release !== undefined);
+  const scope = { upTo: "Is Saturday at three fine?", isOpen: true };
+  const isTold = RESULT_WITH_A_PERSON.en("Saturday is free.", scope);
+  await until(() => voice.notes().includes(isTold));
+  expect(work.requests.at(-1)!.text).toContain("is passed on to the voice assistant by itself");
+  release!();
+  await asked;
+  const isLast = RESULT_WITH_A_PERSON.en("A hundred at most.", { isRest: true });
+  expect(isLast).toContain("adds to what your work gave you before");
+  await until(() => voice.notes().includes(isLast));
+  expect(voice.given().split("Saturday is free.")).toHaveLength(2);
+});
+
+test.each(["the narration", "the whole reply"])(
+  "a finished answer is told once, and at once if they add something while %s is still judged",
+  async (what) => {
+    const judging = Promise.withResolvers<void>();
+    const verdict = Promise.withResolvers<void>();
+    const judged = async () => {
+      judging.resolve();
+      await verdict.promise;
+    };
+    const line = await setup({
+      partialReplyDelayMs: 2 ** 30,
+      ...(what === "the narration"
+        ? { judgeNarration: () => judged().then(() => false) }
+        : { judgeReply: () => judged().then(() => "complete" as const) }),
+    });
+    const { work, places, rings } = line;
+    const voice = await voiceOn(line, "outbound");
+    await places();
+    const call = await rings("outbound");
+    const first = "Caller: Is Saturday at three fine?";
+    const second = "Caller: And what may it cost?";
+    let release: (() => void) | undefined;
+    const asked = call.ask(phoneHandoff([first]), [
+      { says: "Saturday is free." },
+      () => {
+        release = work.keepBusy();
+        return ["list_reminders"];
+      },
+      { says: "A hundred at most." },
+    ]);
+    await judging.promise;
+    await call.adds(phoneHandoff([first, second]));
+    // Only the narration has to be known first.
+    if (what === "the narration") verdict.resolve();
+    const scope = { upTo: "Is Saturday at three fine?", isOpen: true };
+    const isTold = RESULT_WITH_A_PERSON.en("Saturday is free.", scope);
+    await until(() => voice.notes().includes(isTold));
+    await until(() => release !== undefined);
+
+    // The result has only what is new, and says that there was more before it.
+    verdict.resolve();
+    release!();
+    await asked;
+    const isLast = RESULT_WITH_A_PERSON.en("A hundred at most.", { isRest: true });
+    await until(() => voice.notes().includes(isLast));
+    expect(voice.given().split("Saturday is free.")).toHaveLength(2);
+  },
+);
 
 test("the report of a call does not wait for good, and what it lacks is told after it", async () => {
   const { work, places, rings, reports, told } = await setup({ callWorkWaitMs: 1 });

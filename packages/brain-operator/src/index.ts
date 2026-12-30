@@ -3228,6 +3228,7 @@ class BrainOperator implements OperatorContract {
           finalized: true,
           sources,
           ...(this.#lastPromptId !== undefined && { lastPromptId: this.#lastPromptId }),
+          ...(message.stopReason === "stop" && !toolCalls.length && { isAnswer: true }),
         });
         return;
       }

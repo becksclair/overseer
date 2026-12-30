@@ -163,6 +163,7 @@ import {
   saveAppointment,
   type PhoneAppointments,
 } from "./phone-appointments.ts";
+import { markedIfGiven } from "./voice-note.ts";
 import { calendarDays, phoneReadNames, phoneUpdate, type PhoneReadings } from "./phone-readings.ts";
 import { contactsUpdate, phoneContactsTool, type PhoneContacts } from "./phone-contacts.ts";
 import {
@@ -916,6 +917,11 @@ export type ControlServiceOptions = {
   phoneCallBinding?: (sessionId: string) => OperatorToolBinding | undefined;
   /** Receives structured phone-call control events for logging/telemetry. */
   onPhoneCallToolEvent?: (event: PhoneCallToolEvent) => void;
+  /**
+   * What the work of a call with somebody else has just read. Returns whether the voice on it has
+   * that now, so that the work does not have to write it down for her.
+   */
+  givenToVoice?: (sessionId: string, taskId: string, tool: string, data: unknown) => boolean;
   /** Whether a standard Overseer voice call is active for this session. */
   isVoiceCallActive?: (sessionId: string) => boolean;
   /** Tells from now on whether the voice call that is up in this session has ended. */
@@ -9108,7 +9114,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
               return result;
             }
             if (call.signal?.aborted || !(isOwn || sameOwner())) return over;
-            return lives() ? result : denied;
+            if (!lives()) return denied;
+            return isExternalPublic && isCurrent()
+              ? markedIfGiven(
+                  result,
+                  (data) => options.givenToVoice?.(sessionId, expected.taskId, name, data) === true,
+                )
+              : result;
           },
         };
         // Latch restricted ceiling so an in-flight pre-auth turn cannot widen mid-run on unlock.

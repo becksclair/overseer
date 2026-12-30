@@ -237,6 +237,8 @@ export type OperatorEvent =
       sources?: Sources;
       /** The last prompt that it can answer, from an operator that knows. */
       lastPromptId?: string;
+      /** The operator is done with that prompt. It said this at the end and not beside a tool call. */
+      isAnswer?: true;
       /** A generic spoken summary depends on at least one of these displays reaching the chat. */
       displayEventIds?: string[];
     };
