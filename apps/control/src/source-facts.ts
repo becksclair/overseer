@@ -119,6 +119,8 @@ const NO_PLACES: ReadonlySet<string> = new Set([
   "open_link",
   "open_map",
   "place_outbound_phone_errand",
+  // How the owner's phones are. No source says it.
+  "phones_for_calls",
   "remove_watch_rule",
   "run_android_intent",
   "save_procedure",

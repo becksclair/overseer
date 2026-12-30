@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { createErrandJudge } from "./intent.ts";
+import { createErrandJudge, type ErrandJudge } from "./intent.ts";
 
 test("one request selects an outcome and a real source turn, without tool access", async () => {
   const input = {
@@ -826,4 +826,88 @@ test("what was looked up on the call is told apart from what was known before it
   await judge({ ...call, foundOnCall });
   expect(asked.map((body) => body.includes("foundOnCall"))).toEqual([false, true]);
   expect(asked[1]).toContain("The new code is 5930.");
+});
+
+type Turns = Parameters<ErrandJudge>[0]["turns"];
+
+test("the reviewer learns of the keys, and may find that nobody was there or that nobody was answered", async () => {
+  const menu = { speaker: "venue" as const, text: "For bookings press one. Please hold." };
+  const person = { speaker: "venue" as const, text: "Good morning. Hello? Anybody there?" };
+  const her = { speaker: "assistant" as const, text: "Hello, is there a table?" };
+  let asked: { choices: string[]; assistantOnTheCall?: object } | undefined;
+  const judge = (choice: string) =>
+    createErrandJudge({
+      apiKey: "fixture",
+      fetch: (async (_, opts) => {
+        const body = JSON.parse(String(opts?.body));
+        asked = {
+          choices: body.questions[0].choices.map(({ value }: { value: string }) => value),
+          assistantOnTheCall: JSON.parse(body.input.at(-1).content[0].text).assistantOnTheCall,
+        };
+        // No single sentence shows either of them.
+        return Response.json({
+          answers: [choice, "none", "none"].map((one) => ({ choice: one, confidence: 1 })),
+        });
+      }) as typeof fetch,
+    });
+  const goal = "Ask for a table";
+
+  expect(await judge("menu")({ goal, turns: [menu], keysPressed: 2 })).toMatchObject({
+    verdict: "menu",
+    evidence: 0,
+  });
+  expect(asked?.assistantOnTheCall).toEqual({ turnsSpoken: 0, keysPressed: 2 });
+  expect(await judge("unheard")({ goal, turns: [menu, person], keysPressed: 1 })).toMatchObject({
+    verdict: "unheard",
+    evidence: 1,
+  });
+
+  expect(await judge("voicemail")({ goal, turns: [menu] })).toMatchObject({
+    verdict: "voicemail",
+    evidence: 0,
+  });
+
+  // Whoever was spoken to was not left without an answer.
+  await judge("open")({ goal, turns: [person, her] });
+  expect(asked?.choices).toContain("menu");
+  expect(asked?.choices).not.toContain("unheard");
+  expect(asked?.assistantOnTheCall).toBeUndefined();
+});
+
+/** Reviews a call on which likely nobody came on the line. */
+const reviewLikely = (
+  outcome: "menu" | "voicemail",
+  commitment: { choice: string; confidence: number },
+  turns: Turns,
+) =>
+  createErrandJudge({
+    apiKey: "fixture",
+    fetch: (async (_, opts) => {
+      const { questions } = JSON.parse(String(opts?.body)) as { questions: { name: string }[] };
+      const answers: Record<string, { choice: string; confidence: number }> = {
+        outcome: { choice: outcome, confidence: 0.6 },
+        commitment,
+      };
+      return Response.json({
+        answers: questions.map(({ name }) => answers[name] ?? { choice: "none", confidence: 1 }),
+      });
+    }) as typeof fetch,
+  })({ goal: "Ask when they close", turns });
+
+test("where she never spoke, a likely reading is enough if surely nothing was agreed", async () => {
+  const recording = { speaker: "venue" as const, text: "We are closed. Please call again." };
+  const her = { speaker: "assistant" as const, text: "Hello?" };
+  const none = { choice: "none", confidence: 0.9 };
+
+  expect((await reviewLikely("menu", none, [recording]))?.verdict).toBe("menu");
+  // Keys alone can order something.
+  expect(
+    (await reviewLikely("menu", { choice: "made", confidence: 0.9 }, [recording]))?.verdict,
+  ).toBe("unverified");
+  expect((await reviewLikely("menu", { ...none, confidence: 0.6 }, [recording]))?.verdict).toBe(
+    "unverified",
+  );
+  expect((await reviewLikely("menu", none, [recording, her]))?.verdict).toBe("unverified");
+  // A person or an answer must not pass for a voicemail.
+  expect((await reviewLikely("voicemail", none, [recording]))?.verdict).toBe("unverified");
 });

@@ -39,6 +39,7 @@ import {
   type VoiceLocale,
 } from "@overseer/protocol";
 import { z } from "zod";
+import type { CallEnding } from "./call-end.ts";
 import { openCodingQuestions } from "./coding-starts.ts";
 import { errandTexts } from "./errand-texts.ts";
 import { ledgerHint } from "./ledger-hint.ts";
@@ -418,13 +419,15 @@ export function migrateSkyPhoneErrands(database: Database): void {
 }
 
 /**
- * When what a card asks about has passed, and the card whose answer the next call of an errand takes
- * to the venue. Neither is in the saved JSON, because an earlier release refuses that with a field it
- * does not know, and then the whole inbox.
+ * When what a card asks about has passed, the card whose answer the next call of an errand takes
+ * to the venue, the phone it was asked to call from, and how a call ended. None is in the saved JSON,
+ * because an earlier release refuses that with a field it does not know, and then the whole inbox.
  */
 const QUESTION_COLUMNS = [
   ["phone_decision_cards", "useful_until"],
   ["phone_errands", "answered_card_id"],
+  ["phone_errands", "phone_role"],
+  ["phone_errand_attempts", "ending_json"],
 ] as const;
 
 export function addQuestionColumns(database: Database): void {
@@ -1265,6 +1268,38 @@ export class PhoneErrandStore {
       attempt: rowToAttempt(row),
       wrapupCompleted: row.wrapup_completed === 1,
     };
+  }
+
+  /** The phone that every call of this errand goes out from. Without one it is the usual one. */
+  keepPhone(errandId: string, role: "full_line" | "outbound_companion"): void {
+    this.#database
+      .query("UPDATE phone_errands SET phone_role = ? WHERE errand_id = ?")
+      .run(role, errandId);
+  }
+
+  phoneOf(errandId: string): "full_line" | "outbound_companion" | undefined {
+    const row = this.#database
+      .query<{ role: "full_line" | "outbound_companion" | null }, [string]>(
+        "SELECT phone_role AS role FROM phone_errands WHERE errand_id = ?",
+      )
+      .get(errandId);
+    return row?.role ?? undefined;
+  }
+
+  /** Who ended the call of an attempt and how far it got, for whoever looks into it later. */
+  recordEnding(phoneSessionId: string, ending: CallEnding): void {
+    this.#database
+      .query("UPDATE phone_errand_attempts SET ending_json = ? WHERE phone_session_id = ?")
+      .run(JSON.stringify(ending), phoneSessionId);
+  }
+
+  callEnding(phoneSessionId: string): CallEnding | undefined {
+    const row = this.#database
+      .query<{ ending: string | null }, [string]>(
+        "SELECT ending_json AS ending FROM phone_errand_attempts WHERE phone_session_id = ?",
+      )
+      .get(phoneSessionId);
+    return row?.ending ? (JSON.parse(row.ending) as CallEnding) : undefined;
   }
 
   /**
