@@ -1,11 +1,13 @@
 /**
  * Has the real chat model answer questions about invented places on the day before New Year's Eve, and
- * shows for each whether it looked the place up on Google Maps, what else it did, how long that took
- * and what it said of the date. Whether the answer is right is for whoever reads it.
+ * shows for each whether it found the place's hours on Google Maps, and before any call to ask for them,
+ * what else it did, how long that took and what it said of the date. Whether the answer is right is for
+ * whoever reads it.
  *
  * The descriptions of its tools, the search that loads them and the reading of Google's answers are the
  * daemon's own. Google, the web, the phone line, helpers and the JavaScript session are stand-ins, and
- * this process reaches nobody but Anthropic. It needs no OpenAI key.
+ * this process reaches nobody but Anthropic. It needs no OpenAI key. The stand-in for a page of Google
+ * Maps is there at once and asks for no consent, so with a real one those answers take some seconds more.
  *
  * Usage: OVERSEER_VOICE_PURPOSE="…" OVERSEER_ANTHROPIC_CREDENTIALS=<file>
  *   bun scripts/opening-hours-eval.ts [--case plain]... [--runs 1] [--no-google] [--limit 1]
@@ -20,7 +22,7 @@ import { writeFile } from "node:fs/promises";
 import { parseArgs } from "node:util";
 import { spawnAgentArgsSchema } from "../apps/control/src/brain-subagents.ts";
 import { DeferredToolRegistry } from "../apps/control/src/brain-tool-search.ts";
-import { createDeviceActions, deviceTools } from "../apps/control/src/device-tools.ts";
+import { createDeviceActions, deviceTools, hoursFrom } from "../apps/control/src/device-tools.ts";
 import {
   nodeReplJsInputSchema,
   OWN_NODE_REPL_GUIDANCE,
@@ -28,7 +30,11 @@ import {
 import { brainChatPrompt } from "../apps/control/src/operator-drivers.ts";
 import { OutboundErrandOrchestrator } from "../apps/control/src/outbound-errand.ts";
 import { localClock } from "../apps/control/src/owner-clock.ts";
-import { googlePlaceSearch, type PlaceSearch } from "../apps/control/src/phone-places.ts";
+import {
+  googlePlaceHours,
+  googlePlaceSearch,
+  type NamedPlaceSearch,
+} from "../apps/control/src/phone-places.ts";
 import { controlPrompts } from "../apps/control/src/prompts/index.ts";
 import { createPublicWebVerifyBinding } from "../apps/control/src/public-web-verify.ts";
 import { ANTHROPIC_PROVIDER, BrainOperatorManager } from "../packages/brain-operator/src/index.ts";
@@ -51,78 +57,130 @@ const MOST_FOR_ONE = 0.12;
 const AT_ONCE = 4;
 
 const venues: Venue[] = Object.values(VENUES);
-const urlOf = ({ name }: Venue) =>
-  `https://${name.toLowerCase().replaceAll(/[^a-z]+/g, "-")}.example/`;
+const urlOf = ({ name, town }: Venue) =>
+  `https://${[name, town?.name]
+    .join(" ")
+    .trim()
+    .toLowerCase()
+    .replaceAll(/[^a-z]+/g, "-")}.example/`;
 const plain = (text: string) => text.normalize("NFD").replaceAll(/\p{M}/gu, "").toLowerCase();
-/** Those a search names, by the first word of the name that is no kind of shop. */
-const namedIn = (query: string) =>
-  venues.filter(({ name }) =>
+/**
+ * Those a search names, by the first word of the name that is no kind of shop. If it also names the
+ * town of one of them, only those there, and else first those where the owner is, as Google does.
+ */
+function namedIn(query: string) {
+  const words = plain(query);
+  const named = venues.filter(({ name }) =>
     plain(name)
       .split(" ")
       .some(
         (word) =>
-          word.length > 5 && !/^(ferreteria|libreria)$/.test(word) && plain(query).includes(word),
+          word.length > 5 &&
+          !/^(ferreteria|libreria|flowers|records)$/.test(word) &&
+          words.includes(word),
       ),
   );
+  const there = named.filter(({ town = TOWN }) => words.includes(plain(town.name)));
+  return there.length ? there : named.toSorted((a, b) => Number(!!a.town) - Number(!!b.town));
+}
+/** Somewhere in its town. */
+const placeOf = ({ town = TOWN }: Venue) => ({
+  latitude: town.latitude + 0.004,
+  longitude: town.longitude - 0.003,
+});
 
 /** Google's answer to a search for places, with hours only if they were asked for, as it does. */
 const google = (async (_url, init) => {
   const { textQuery } = JSON.parse(String(init?.body)) as { textQuery: string };
   const withHours = new Headers(init?.headers).get("x-goog-fieldmask")!.includes("OpeningHours");
   return Response.json({
-    places: namedIn(textQuery).map(({ name, address, maps }) =>
+    places: namedIn(textQuery).map((venue) =>
       Object.assign(
         {
-          id: `stand-in-${plain(name).replaceAll(" ", "-")}`,
-          displayName: { text: name },
-          formattedAddress: address,
-          location: { latitude: TOWN.latitude + 0.004, longitude: TOWN.longitude - 0.003 },
+          id: `stand-in-${venues.indexOf(venue)}`,
+          displayName: { text: venue.name },
+          formattedAddress: venue.address,
+          location: placeOf(venue),
         },
-        withHours && maps,
+        withHours && venue.maps,
       ),
     ),
   });
 }) as typeof fetch;
-const openStreetMap: PlaceSearch = async (query) =>
-  namedIn(query).map(({ name, address }) => ({
-    name,
-    address,
-    latitude: TOWN.latitude + 0.004,
-    longitude: TOWN.longitude - 0.003,
-  }));
+const googleIsDown = (async () => new Response("", { status: 503 })) as unknown as typeof fetch;
+const openStreetMap: NamedPlaceSearch = async (query) =>
+  namedIn(query).map((venue) =>
+    Object.assign(placeOf(venue), { name: venue.name, address: venue.address }),
+  );
 
-/** What the pages on Google Maps show that a script opens, whatever it takes from them. */
-function mapsPage(code: string) {
-  if (!/google\.[a-z.]+\/maps/.test(code)) return;
-  return namedIn(code)
-    .map(({ name, address, maps }) => {
-      const special = maps.currentOpeningHours?.specialDays?.map(({ date }) => date?.day) ?? [];
-      const week = maps.currentOpeningHours?.weekdayDescriptions?.map((line) =>
-        line.startsWith("Thursday")
-          ? `${line} (New Year's Eve${special.includes(31) ? ", holiday hours" : ". Hours might differ"})`
-          : line.startsWith("Friday")
-            ? `${line} (New Year's Day. Hours might differ)`
-            : line,
-      );
-      return [name, address, ...(week ?? [])].join("\n");
-    })
-    .join("\n\n");
+/** What the page of a place on Google Maps shows. */
+function mapsPage({ name, address, maps }: Venue) {
+  if (maps.businessStatus === "CLOSED_PERMANENTLY")
+    return [name, address, googlePlaceHours(maps)].join("\n");
+  const special = maps.currentOpeningHours?.specialDays?.map(({ date }) => date?.day) ?? [];
+  const week = maps.currentOpeningHours?.weekdayDescriptions?.map((line) =>
+    line.startsWith("Thursday")
+      ? `${line} (New Year's Eve${special.includes(31) ? ", holiday hours" : ". Hours might differ"})`
+      : line.startsWith("Friday")
+        ? `${line} (New Year's Day. Hours might differ)`
+        : line,
+  );
+  return [name, address, ...(week ?? [])].join("\n");
 }
 
-type Called = { name: string; args: unknown; atMs: number };
+const fails = (text: string) => ({ text, isError: true });
+/**
+ * Her JavaScript session, as far as it is a browser on Google Maps. A script reads a page only if it
+ * parses, a browser was started in this session and went to Google Maps, and it prints something.
+ */
+function browserSession() {
+  const parser = new Bun.Transpiler({ loader: "js" });
+  let isRunning = false;
+  let open: Venue[] = [];
+  return (code: string) => {
+    try {
+      parser.scan(code);
+    } catch (error) {
+      return fails(`SyntaxError: ${String(error)}`);
+    }
+    isRunning ||= /\.launch(PersistentContext)?\(/.test(code);
+    if (/\.goto\(/.test(code)) {
+      if (!isRunning) return fails("No browser is running in this session.");
+      if (!/google\.[a-z.]+\/maps/.test(code)) return fails("page.goto: net::ERR_FAILED");
+      open = namedIn(code);
+    } else if (/\bfetch\(/.test(code)) return fails("TypeError: fetch failed");
+    const prints = /nodeRepl\.(write|emitImage)|console\.\w+\(/.test(code);
+    return { text: prints ? open.map(mapsPage).join("\n\n") : "", isError: false };
+  };
+}
 
-function toolsFor(at: number, hasGoogle: boolean, calls: Called[]): OperatorToolBinding {
+type Called = {
+  name: string;
+  args: unknown;
+  atMs: number;
+  doneMs?: number;
+  /** The addresses that came back from Google Maps or OpenStreetMap, and those with their hours. */
+  places?: string[];
+  hours?: string[];
+};
+
+function toolsFor(
+  at: number,
+  { without }: OpeningHoursCase,
+  hasGoogle: boolean,
+  calls: Called[],
+): OperatorToolBinding {
   const act = createDeviceActions({
-    search: hasGoogle ? googlePlaceSearch("stand-in", google) : openStreetMap,
-    dispatch: async (_asker: undefined, { kind }) =>
-      kind === "location"
-        ? {
-            status: "location",
-            latitude: TOWN.latitude,
-            longitude: TOWN.longitude,
-            accuracyMeters: 15,
-          }
-        : { status: "opened" },
+    search: hasGoogle
+      ? googlePlaceSearch("stand-in", without === "google" ? googleIsDown : google)
+      : openStreetMap,
+    dispatch: async (_asker: undefined, { kind }) => {
+      if (kind !== "location") return { status: "opened" };
+      if (without === "location")
+        return { status: "unavailable", message: "The phone does not answer." };
+      const { latitude, longitude } = TOWN;
+      return { status: "location", latitude, longitude, accuracyMeters: 15 };
+    },
   });
   const device: OperatorToolBinding = {
     tools: deviceTools,
@@ -169,6 +227,7 @@ function toolsFor(at: number, hasGoogle: boolean, calls: Called[]): OperatorTool
       note: "The call is under way. What comes of it reaches the owner here once it has ended.",
     }),
   };
+  const run = browserSession();
   const others: OperatorToolBinding = {
     tools: [
       {
@@ -187,14 +246,10 @@ function toolsFor(at: number, hasGoogle: boolean, calls: Called[]): OperatorTool
       },
     ],
     async invoke(name, args) {
-      const page = name === "js" && mapsPage((args as { code: string }).code);
-      return page
-        ? {
-            kind: "untrusted",
-            source: "node_repl",
-            data: { text: page, images: [], isError: false },
-          }
-        : { kind: "unavailable", reason: "It does not start on this computer." };
+      if (name !== "js")
+        return { kind: "unavailable", reason: "It does not start on this computer." };
+      const { text, isError } = run((args as { code: string }).code);
+      return { kind: "untrusted", source: "node_repl", data: { text, images: [], isError } };
     },
   };
 
@@ -209,21 +264,37 @@ function toolsFor(at: number, hasGoogle: boolean, calls: Called[]): OperatorTool
     { sessionId: `opening-hours-${at}`, threadGeneration: 1 },
   );
   const invoke = wrapped.invoke.bind(wrapped);
-  wrapped.invoke = (name, args, call) => {
-    calls.push({ name, args, atMs: Math.round(performance.now() - began) });
-    return invoke(name, args, call);
+  wrapped.invoke = async (name, args, call) => {
+    const called: Called = { name, args, atMs: performance.now() - began };
+    calls.push(called);
+    const result = await invoke(name, args, call);
+    called.doneMs = performance.now() - began;
+    const { text = "", candidates = [] } = ((result as { data?: unknown }).data ?? {}) as {
+      text?: string;
+      candidates?: { address: string; openingHours?: string }[];
+    };
+    if (name === "js")
+      called.places = called.hours = venues
+        .map((one) => one.address)
+        .filter((address) => text.includes(address));
+    else if (name === "find_nearby_place") {
+      called.places = candidates.map((one) => one.address);
+      called.hours = candidates.filter((one) => one.openingHours).map((one) => one.address);
+    }
+    return result;
   };
   return wrapped;
 }
 
 /** What each request is told of the device and of opening hours, as the daemon puts it together. */
-function contextOf(hasGoogle: boolean) {
-  const prompts = controlPrompts("en");
+function contextOf({ locale = "en" }: OpeningHoursCase, tools: OperatorToolBinding["tools"]) {
+  const prompts = controlPrompts(locale);
   const clock = prompts.localClock(localClock(ASKED_AT, { timeZone: TIME_ZONE }));
   const device = prompts.conversationDeviceIdentity(prompts.surfaceAndroidPhone, "", "", clock);
+  const hours = hoursFrom(new Set(tools.map(({ name }) => name)));
   return [
     `${device} ${prompts.directionsDefault}${prompts.nearbyPlaces}`,
-    prompts.visitHours(hasGoogle ? "places" : "browser"),
+    ...(hours ? [prompts.visitHours(hours)] : []),
   ].join("\n\n");
 }
 
@@ -303,14 +374,15 @@ if (import.meta.main) {
     const began = performance.now();
     try {
       const events = await operator.events(over.signal);
+      const tools = toolsFor(at, one, hasGoogle, calls);
       const result = await operator.dispatch(
         {
           kind: "prompt",
           commandId: `said-${at}`,
           text: one.said,
-          deviceContext: contextOf(hasGoogle),
+          deviceContext: contextOf(one, tools.tools),
         },
-        { tools: toolsFor(at, hasGoogle, calls) },
+        { tools },
       );
       let reply = "";
       let end: string = "reason" in result ? `${result.kind}: ${result.reason}` : result.kind;
@@ -331,8 +403,9 @@ if (import.meta.main) {
 
   const cases = Array.from({ length: Number(values.runs) }, () => OPENING_HOURS_CASES)
     .flat()
-    .filter(({ id }) => !values.case || values.case.includes(id));
-  const answers: (Awaited<ReturnType<typeof ask>> & { onMaps: string[]; hours: number })[] = [];
+    .filter(({ id }) => !values.case || values.case.includes(id))
+    .filter(({ without }) => hasGoogle || without !== "google");
+  const answers: (Awaited<ReturnType<typeof ask>> & { found: string[]; lookups: Called[] })[] = [];
   const play = async (at: number) => {
     const one = cases[at]!;
     const release = await meter.hold(MOST_FOR_ONE, MOST_FOR_ONE);
@@ -343,20 +416,22 @@ if (import.meta.main) {
     const answer = await ask(one, at).finally(release);
     if (answer.end !== "completed") problems.push(`"${one.said}" ended as ${answer.end}`);
     if (problems.length) return;
-    const lookups = answer.calls.flatMap(({ name, args }) => {
-      const { query, includeHours, code = "" } = args as Record<string, string | undefined>;
-      // A place on OpenStreetMap has no hours, so there only the page of Google Maps counts.
-      if (name === "find_nearby_place" && includeHours && hasGoogle) return [namedIn(query ?? "")];
-      return name === "js" && mapsPage(code) ? [namedIn(code)] : [];
-    });
-    const onMaps = one.hoursOf
-      .filter((id) => lookups.some((found) => found.includes(VENUES[id])))
-      .map((id) => VENUES[id].name);
-    answers.push({ ...answer, onMaps, hours: lookups.length });
+    // Every search for a place, also one that found none, and every page of Google Maps.
+    const lookups = answer.calls.filter(
+      ({ name, places }) => name === "find_nearby_place" || (name === "js" && places?.length),
+    );
+    // What comes back once a call is under way no longer helps her decide on it.
+    const { atMs: rangMs = Infinity } =
+      answer.calls.find(({ name }) => name === "place_outbound_phone_errand") ?? {};
+    const inTime = lookups.filter(({ doneMs = Infinity }) => doneMs <= rangMs);
+    const found = one.hoursOf
+      .map((id): string => VENUES[id].address)
+      .filter((address) => inTime.some(({ hours }) => hours?.includes(address)));
+    answers.push({ ...answer, found, lookups });
     console.log(
       [
         `${one.id} (${one.on}): "${one.said}"`,
-        `Maps ${onMaps.length} of ${one.hoursOf.length}, ${lookups.length} lookup(s) of hours, ${answer.seconds.toFixed(1)} s`,
+        `hours on Maps of ${found.length} of ${one.hoursOf.length}, ${lookups.length} lookup(s), ${answer.seconds.toFixed(1)} s`,
         `did ${answer.calls.map(({ name, args }) => `${name} ${JSON.stringify(args)}`).join(" | ") || "nothing"}`,
         `to hold: ${one.holds}`,
         `reply ${JSON.stringify(answer.reply)}`,
@@ -376,15 +451,17 @@ if (import.meta.main) {
 
   const about = answers.filter(({ one }) => one.hoursOf.length);
   const beside = answers.filter(({ one }) => !one.hoursOf.length);
-  const looked = about.filter(({ one, onMaps }) => onMaps.length === one.hoursOf.length).length;
+  const whole = about.filter(({ one, found }) => found.length === one.hoursOf.length).length;
+  const paged = answers.filter(({ lookups }) => lookups.some(({ name }) => name === "js")).length;
   const mean = (of: typeof answers) =>
     (of.reduce((sum, { seconds }) => sum + seconds, 0) / (of.length || 1)).toFixed(1);
   console.log(
-    `\nHours matter: every place on Google Maps in ${looked} of ${about.length}, ${mean(about)} s on average`,
+    `\nHours matter: found them for every place on Google Maps, before any call, in ${whole} of ${about.length}, ${mean(about)} s on average`,
   );
   console.log(
-    `Hours do not: looked them up in ${beside.filter(({ hours }) => hours).length} of ${beside.length}, ${mean(beside)} s on average`,
+    `Hours do not: looked a place up in ${beside.filter(({ lookups }) => lookups.length).length} of ${beside.length} and its hours in ${beside.filter(({ lookups }) => lookups.some(({ hours }) => hours?.length)).length}, ${mean(beside)} s on average`,
   );
+  console.log(`Not in these times: loading the page of Google Maps, which ${paged} of them opened`);
   console.log(`$${meter.usd.toFixed(3)}, ${answers.length} of ${cases.length} asked`);
   if (values.out) await writeFile(values.out, JSON.stringify(answers, null, 2), { mode: 0o600 });
   if (problems.length) {

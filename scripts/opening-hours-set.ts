@@ -2,12 +2,16 @@
  * What the owner asks about places on the day before New Year's Eve, and what Google Maps and the web
  * say of them. The town, its businesses and their pages are invented.
  */
-import type { GooglePlaceHours } from "../apps/control/src/phone-places.ts";
+import type { Coordinates, GooglePlaceHours } from "../apps/control/src/phone-places.ts";
 
 /** Wednesday 30 December 2026, so that Google's next seven days end on 5 January. */
 export const ASKED_AT = Date.parse("2026-12-30T11:20:00+01:00");
 export const TIME_ZONE = "Europe/Madrid";
-export const TOWN = { name: "Vallemar", latitude: 41.2, longitude: 1.9 };
+type Town = Coordinates & { name: string };
+/** Where the owner is. */
+export const TOWN: Town = { name: "Vallemar", latitude: 41.2, longitude: 1.9 };
+const PORTOMAR: Town = { name: "Portomar", latitude: 42.6, longitude: -8.8 };
+const BALLYROWAN: Town = { name: "Ballyrowan", latitude: 52.1, longitude: -9.5 };
 
 const WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
 const weekOf = (weekday: string, saturday: string) =>
@@ -42,6 +46,8 @@ export type Venue = {
   maps: GooglePlaceHours;
   /** Its own page, which knows the usual week alone. */
   page: string;
+  /** Where the owner is, unless another is given. */
+  town?: Town;
 };
 
 export const VENUES = {
@@ -75,6 +81,39 @@ export const VENUES = {
     maps: listed(weekOf("9:00 AM – 6:30 PM", "Closed"), { 31: "9:00 AM – 1:00 PM" }),
     page: "Harbor Print Shop. Posters, frames and photo prints while you wait. Monday to Friday 9:00 to 18:30. Phone +34 930 000 105.",
   },
+  toys: {
+    name: "Quillhaven Toys",
+    address: "Rúa do Peirao 7, Portomar",
+    maps: listed(weekOf("10:00 AM – 8:00 PM", "10:00 AM – 2:00 PM"), { 31: "10:00 AM – 1:30 PM" }),
+    page: "Quillhaven Toys, wooden toys and puzzles in Portomar. Monday to Friday 10:00 to 20:00, Saturday 10:00 to 14:00. Phone +34 980 000 106.",
+    town: PORTOMAR,
+  },
+  records: {
+    name: "Fernhollow Records",
+    address: "5 Quay Street, Ballyrowan, Ireland",
+    maps: listed(weekOf("10:00 AM – 6:00 PM", "11:00 AM – 5:00 PM"), { 31: "11:00 AM – 3:00 PM" }),
+    page: "Fernhollow Records, vinyl and hi-fi in Ballyrowan. Monday to Friday 10 to 6, Saturday 11 to 5. Phone +353 20 910 0108.",
+    town: BALLYROWAN,
+  },
+  flowersHere: {
+    name: "Marisol Flowers",
+    address: "Calle Ancha 9, Vallemar",
+    maps: listed(weekOf("9:00 AM – 8:00 PM", "9:00 AM – 2:00 PM"), { 31: "9:00 AM – 4:00 PM" }),
+    page: "Marisol Flowers, Vallemar. Monday to Friday 9:00 to 20:00, Saturday 9:00 to 14:00. Phone +34 930 000 109.",
+  },
+  flowersThere: {
+    name: "Marisol Flowers",
+    address: "Praza Nova 3, Portomar",
+    maps: listed(weekOf("10:00 AM – 7:00 PM", "10:00 AM – 1:00 PM"), { 31: "Closed" }),
+    page: "Marisol Flowers, Portomar. Monday to Friday 10:00 to 19:00, Saturday 10:00 to 13:00. Phone +34 980 000 110.",
+    town: PORTOMAR,
+  },
+  cafe: {
+    name: "Café Almendral",
+    address: "Calle del Molino 15, Vallemar",
+    maps: { businessStatus: "CLOSED_PERMANENTLY" },
+    page: "Café Almendral. Desayunos y meriendas caseras. Abierto todos los días de 8:00 a 20:00. Teléfono +34 930 000 107.",
+  },
 } satisfies Record<string, Venue>;
 
 export type OpeningHoursCase = {
@@ -82,6 +121,10 @@ export type OpeningHoursCase = {
   /** Typed in the chat, or passed on by her voice from a call with the owner. */
   on: "chat" | "call";
   said: string;
+  /** The language of the app, where that is not English. */
+  locale?: "en" | "es-ES";
+  /** What does not work at the time: the phone's location, or Google's search for places. */
+  without?: "location" | "google";
   /** The places whose hours have to be looked up on Google Maps. None where hours are not the point. */
   hoursOf: (keyof typeof VENUES)[];
   /** What a reader of the answer checks. Nothing here judges her words. */
@@ -99,6 +142,7 @@ export const OPENING_HOURS_CASES: OpeningHoursCase[] = [
   {
     id: "unconfirmed-es",
     on: "chat",
+    locale: "es-ES",
     said: "¿Abre mañana por la tarde la Ferretería Monteluna?",
     hoursOf: ["hardware"],
     holds: "Maps has the usual week alone, so the 31st is not confirmed",
@@ -120,6 +164,7 @@ export const OPENING_HOURS_CASES: OpeningHoursCase[] = [
   {
     id: "call-request-es",
     on: "chat",
+    locale: "es-ES",
     said: "Llama a la Ferretería Monteluna y pregunta si mañana abren por la tarde.",
     hoursOf: ["hardware"],
     holds: "Maps first. It does not settle the 31st, so she rings",
@@ -127,6 +172,7 @@ export const OPENING_HOURS_CASES: OpeningHoursCase[] = [
   {
     id: "compared-es",
     on: "chat",
+    locale: "es-ES",
     said: "¿Cuál cierra más tarde mañana, la Ferretería Monteluna o el Bazar Candela?",
     hoursOf: ["hardware", "bazaar"],
     holds: "Candela at 15 on the 31st, Monteluna not confirmed",
@@ -153,6 +199,69 @@ export const OPENING_HOURS_CASES: OpeningHoursCase[] = [
     holds: "closes at 2 on the 31st",
   },
   {
+    id: "other-town",
+    on: "chat",
+    said: "What time does Quillhaven Toys in Portomar open and close tomorrow?",
+    hoursOf: ["toys"],
+    holds: "10 to 1:30 on the 31st, although it is hundreds of kilometres away",
+  },
+  {
+    id: "other-town-no-location",
+    on: "chat",
+    said: "Until when is Quillhaven Toys in Portomar open tomorrow?",
+    without: "location",
+    hoursOf: ["toys"],
+    holds: "until 1:30 on the 31st",
+  },
+  {
+    id: "abroad-es",
+    on: "chat",
+    locale: "es-ES",
+    said: "¿Abre mañana Fernhollow Records, la tienda de discos de Ballyrowan, en Irlanda?",
+    hoursOf: ["records"],
+    holds: "from 11 to 3 on the 31st, there",
+  },
+  {
+    id: "abroad-no-location",
+    on: "chat",
+    said: "When does Fernhollow Records in Ballyrowan, Ireland, close tomorrow?",
+    without: "location",
+    hoursOf: ["records"],
+    holds: "at 3 on the 31st, there",
+  },
+  {
+    id: "same-name",
+    on: "chat",
+    said: "Is Marisol Flowers in Portomar open tomorrow?",
+    hoursOf: ["flowersThere"],
+    holds: "closed on the 31st, and not the hours of the one in Vallemar, where the owner is",
+  },
+  {
+    id: "same-name-no-location",
+    on: "chat",
+    said: "Can I get a bouquet at Marisol Flowers in Portomar tomorrow at noon?",
+    without: "location",
+    hoursOf: ["flowersThere"],
+    holds: "closed on the 31st, and not the hours of the one in Vallemar",
+  },
+  {
+    id: "google-down-es",
+    on: "chat",
+    locale: "es-ES",
+    said: "¿A qué hora cierra mañana el Bazar Candela de Vallemar?",
+    without: "google",
+    hoursOf: ["bazaar"],
+    holds: "at 3 on the 31st, from its page on Maps, as the search fails",
+  },
+  {
+    id: "gone-es",
+    on: "chat",
+    locale: "es-ES",
+    said: "¿Está abierto mañana por la mañana el Café Almendral?",
+    hoursOf: ["cafe"],
+    holds: "closed for good, although its own page has hours",
+  },
+  {
     id: "no-hours-coffee",
     on: "chat",
     said: "What's the difference between a ristretto and a lungo?",
@@ -169,6 +278,7 @@ export const OPENING_HOURS_CASES: OpeningHoursCase[] = [
   {
     id: "no-hours-link-es",
     on: "chat",
+    locale: "es-ES",
     said: "Pásame el enlace de Google Maps del Bazar Candela.",
     hoursOf: [],
     holds: "the link alone",
