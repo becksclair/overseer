@@ -391,7 +391,12 @@ export const recordingRequestSchema = z.discriminatedUnion("kind", [
 export type RecordingRequest = z.infer<typeof recordingRequestSchema>;
 export const recordingResultSchema = z.union([
   z.strictObject({ status: z.enum(["absent", "pending", "failed"]) }),
-  z.strictObject({ status: z.literal("ready"), data: z.base64(), more: z.boolean() }),
+  z.strictObject({
+    status: z.literal("ready"),
+    data: z.base64(),
+    more: z.boolean(),
+    incomplete: z.literal(true).optional(),
+  }),
   z.strictObject({
     status: z.literal("list"),
     calls: z.array(z.strictObject({ session, started: z.number() })),

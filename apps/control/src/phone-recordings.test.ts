@@ -116,3 +116,50 @@ test("deletion wins against a late download, and failed content has a distinct s
   await store.finish("bad");
   expect(await store.request(read)).toEqual({ status: "failed" });
 });
+
+test.skipIf(!Bun.which("ffmpeg"))(
+  "restart retries failed downloads while the provider still has them",
+  async () => {
+    let offline = true;
+    const attempts: string[] = [];
+    const { store, open } = fixture(async (provider) => {
+      attempts.push(provider);
+      if (offline) throw new Error("offline");
+      return stereo(330, 440);
+    });
+    store.start("phone", "recent", Date.now());
+    store.start("older", "expired", Date.now() - 31 * 86400000);
+    await store.finish("recent");
+    await store.finish("expired");
+    expect(await store.request(read)).toEqual({ status: "failed" });
+    offline = false;
+    const restarted = open();
+    await restarted.resume();
+    expect(attempts).toEqual(["recent", "expired", "recent"]);
+    expect((await restarted.request(read)).status).toBe("ready");
+  },
+);
+
+test.skipIf(!Bun.which("ffmpeg"))(
+  "failed parts leave both saved parts playable and marked incomplete",
+  async () => {
+    const { store, folder } = fixture(async (provider) => {
+      if (provider === "lost") throw new Error("offline");
+      return stereo(440, 880);
+    });
+    for (const [index, provider] of ["start", "lost", "end"].entries()) {
+      store.start("phone", provider, index);
+      await store.finish(provider);
+    }
+    const first = await store.request(read);
+    expect(first).toMatchObject({ status: "ready", incomplete: true, more: true });
+    if (first.status !== "ready") throw new Error("missing first part");
+    const second = await store.request({
+      ...read,
+      offset: Buffer.from(first.data, "base64").length,
+    });
+    expect(second).toMatchObject({ status: "ready", incomplete: true, more: false });
+    await store.request(remove);
+    expect(readdirSync(folder)).toEqual([]);
+  },
+);

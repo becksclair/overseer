@@ -41,7 +41,7 @@ export function CallRecording({ session, api }: { session: string; api: Recordin
         if (gone) return URL.revokeObjectURL(loaded.source);
         url = loaded.source;
         setClip({ ...loaded, file });
-        setNote("");
+        setNote(part.incomplete ? "Part of this recording is missing." : "");
         return;
       }
     };

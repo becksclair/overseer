@@ -37,6 +37,10 @@ export class PhoneRecordings {
   }
 
   async resume() {
+    // Live retains stored sessions for 30 days, even if the first download failed.
+    this.db
+      .query("UPDATE phone_recordings SET state = 'pending' WHERE state = 'failed' AND started > ?")
+      .run(Date.now() - 30 * 86_400_000);
     const pending = this.db
       .query<Part, []>("SELECT * FROM phone_recordings WHERE state = 'pending'")
       .all();
@@ -136,10 +140,11 @@ export class PhoneRecordings {
     }
     if (!parts.length) return { status: "absent" };
     if (parts.some((part) => part.state === "pending")) return { status: "pending" };
-    if (parts.some((part) => part.state === "failed")) return { status: "failed" };
+    const ready = parts.filter((part) => part.state === "ready");
+    if (!ready.length) return { status: "failed" };
     try {
       let offset = command.offset;
-      for (const [index, part] of parts.entries()) {
+      for (const [index, part] of ready.entries()) {
         const path = join(this.folder, part.id + ".mp3");
         const size = statSync(path).size;
         if (offset >= size) {
@@ -150,8 +155,13 @@ export class PhoneRecordings {
         const end = Math.min(offset + 30_000, size);
         const data = await Bun.file(path).slice(offset, end).arrayBuffer();
         if (data.byteLength !== end - offset) return { status: "failed" };
-        const more = end < size || index + 1 < parts.length;
-        return { status: "ready", data: Buffer.from(data).toString("base64"), more };
+        const more = end < size || index + 1 < ready.length;
+        return {
+          status: "ready",
+          data: Buffer.from(data).toString("base64"),
+          more,
+          ...(ready.length !== parts.length && { incomplete: true }),
+        };
       }
     } catch (error) {
       this.onError(error);
