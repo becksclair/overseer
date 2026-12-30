@@ -510,6 +510,17 @@ export class MainConversation {
     return leg ? leg.withheld === 1 : undefined;
   }
 
+  /** The last event before the latest Reset, or 0. */
+  clearedThrough(sessionId: string): number {
+    return (
+      this.#database
+        .query<{ sequence: number }, [string]>(
+          "SELECT cleared_through_sequence AS sequence FROM conversation_legs WHERE session_id = ?",
+        )
+        .get(sessionId)?.sequence ?? 0
+    );
+  }
+
   /** Belongs in the transaction that commits Reset. */
   clear(sessionId: string, throughSequence: number, now: string): void {
     if (!this.has(sessionId)) return;

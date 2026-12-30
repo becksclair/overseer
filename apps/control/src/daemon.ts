@@ -167,6 +167,7 @@ import {
   OperatorDrivers,
   ollamaCloudFromEnvironment,
 } from "./operator-drivers.ts";
+import { onLegChanged } from "./leg-changes.ts";
 import { LANES } from "./operator-lanes.ts";
 import { canComeBack, conversationOf } from "./script-sessions.ts";
 import { brainPointerIndex, refreshOpenPointers } from "./context-pointer-sources.ts";
@@ -845,12 +846,20 @@ async function startDaemon(
         };
       }),
   });
-  const newNodeRepl = () =>
+  const newNodeRepl = (lane: OperatorLane) =>
     new NodeReplWorkerPool({
       staysOpen: (key) => canComeBack(ledger, key),
+      savedIn: join(dirname(ledgerPath), "js-variables", lane),
+      resetAt: (key) => ledger.conversation.clearedThrough(key),
       onStatusChange: (status) => workGraph.markDirty(conversationOf(status.sessionId)),
     });
-  const nodeRepls = { work: newNodeRepl(), chat: newNodeRepl() };
+  const nodeRepls = { work: newNodeRepl("work"), chat: newNodeRepl("chat") };
+  const deleteUnusedVariables = () => LANES.forEach((lane) => nodeRepls[lane].deleteUnused());
+  deleteUnusedVariables();
+  onLegChanged(ledger.database, (_, change) => {
+    // It is told inside of the change, which may yet be undone.
+    if (change === "removed") queueMicrotask(deleteUnusedVariables);
+  });
   /** For her workers, and for the runs that she starts by herself. */
   const helperRepl = new NodeReplWorkerPool();
   nodeRepl = nodeRepls;
@@ -2046,7 +2055,10 @@ async function startDaemon(
     exchangeAndroidEnrollment: (request, environmentId) =>
       ledger.enrollAndroidDevice(request, Date.now(), environmentId),
     listAndroidDevices: () => ledger.androidDevices(),
-    revokeAndroidDevice: (deviceId) => ledger.revokeAndroidDevice(deviceId),
+    revokeAndroidDevice(deviceId) {
+      queueMicrotask(deleteUnusedVariables);
+      return ledger.revokeAndroidDevice(deviceId);
+    },
     backgroundChecksEnabled: process.env.OVERSEER_BACKGROUND_CHECKS !== "0",
     backgroundReads: brainBackgroundReads(
       brain.manager,
