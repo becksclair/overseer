@@ -184,7 +184,7 @@ describe("standing errand policy", () => {
   ] as const)("the rule in %s names what goes to the owner first", (language, named) => {
     // It has to stand with limits as well, where the text on ordinary charges is left out.
     for (const limits of [{}, { maxBudgetEur: 40 }]) {
-      const rules = buildFallbackConstraints(language, false, {
+      const rules = buildFallbackConstraints(language, {
         goal: "Book an eye test",
         policy: { permittedActions: ["booking"], ...limits },
       });
@@ -202,8 +202,8 @@ describe("standing errand policy", () => {
   ] as const)(
     "in %s only a call that settles something accepts charges and rings again",
     (locale, again, promise) => {
-      const told = (options: Partial<Parameters<typeof buildFallbackConstraints>[2]>) =>
-        buildFallbackConstraints(locale, false, { goal: "An eye test", ...options }).join("\n");
+      const told = (options: Partial<Parameters<typeof buildFallbackConstraints>[1]>) =>
+        buildFallbackConstraints(locale, { goal: "An eye test", ...options }).join("\n");
       const [charges, contact] = [ORDINARY_CHARGES[locale], CONTACT_RULE[locale]];
       for (const options of [
         { mandate: { action: "information" } },

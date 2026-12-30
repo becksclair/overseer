@@ -886,7 +886,7 @@ async function play(options: {
           scene.errand && {
             errand: [
               scene.errand,
-              ...buildFallbackConstraints(language, false, { goal: scene.errand }),
+              ...buildFallbackConstraints(language, { goal: scene.errand }),
             ].join("\n- "),
           }),
       },

@@ -2,15 +2,12 @@ import type { PhoneErrandMandate, PhoneErrandPolicy } from "@overseer/protocol";
 import { CONTACT_RULE, formatPolicyPromptConstraints } from "./phone-errand-policy.ts";
 
 /** What Renata may do on an errand. The English and Spanish wording is in `buildFallbackConstraints`. */
-export function italianConstraints(
-  officialBusiness: boolean,
-  options: {
-    mandate?: PhoneErrandMandate;
-    policy?: PhoneErrandPolicy | null;
-    checkStatusFirst?: boolean;
-    mayAlreadyStand?: boolean;
-  },
-): string[] {
+export function italianConstraints(options: {
+  mandate?: PhoneErrandMandate;
+  policy?: PhoneErrandPolicy | null;
+  checkStatusFirst?: boolean;
+  mayAlreadyStand?: boolean;
+}): string[] {
   const enquiryLimits =
     "Non inventare dati, preferenze o permessi di pagare. Se un dato indispensabile non è in nessuno dei posti dove puoi guardare, usa `escalate_to_owner`. Non prendere impegni e non promettere di richiamare.";
   // Otherwise she holds the line to check a charge that nobody has asked her to accept.
@@ -18,13 +15,9 @@ export function italianConstraints(
     "Un costo, una regola o una condizione che salta fuori fa parte di quello che sei andata a sapere: prendine nota e finisci la telefonata. Se c'è da decidere, decide la cliente dopo, quando gliela racconti.";
   if (options.mandate?.action === "information") return [enquiryLimits, justNoted];
 
-  const nameRule = officialBusiness
-    ? 'Solo se serve ed è autorizzato, la cliente è "Rebecca Clari" (pratica ufficiale). Mai soprannomi privati con altri.'
-    : 'Solo se serve ed è autorizzato, la cliente è "Rebecca" o "Rebecca Clair" ("Rebecca Clari" unicamente per uffici pubblici, sanità, atti legali o contratti formali). Mai soprannomi privati con altri.';
   if (options.checkStatusFirst || options.mandate?.action === "status")
     return [
       "PRIMA CHIEDI A CHE PUNTO È: NIENTE ORDINI DOPPI. Solo informazioni sullo stato. Non fare né cambiare ordini, prenotazioni o impegni, nemmeno se non trovano quello di prima.",
-      nameRule,
       CONTACT_RULE["it-IT"],
       enquiryLimits,
       justNoted,
@@ -36,7 +29,6 @@ export function italianConstraints(
           "A questo locale è già stata fatta una telefonata per la stessa cosa, e non è chiaro se abbiano segnato qualcosa. Scoprilo prima di chiedere altro. Se ce l'hanno, si chiude con quello: mai aggiungere un'altra prenotazione o un altro ordine. Se non hanno niente, vai avanti con quello che è autorizzato. Se non lo sanno dire, non chiedere niente di nuovo e lascia decidere la cliente.",
         ]
       : []),
-    nameRule,
     CONTACT_RULE["it-IT"],
     ...formatPolicyPromptConstraints(options.policy, "it-IT"),
     "Mai inventare preferenze, indirizzi o autorizzazioni di pagamento non confermate.",

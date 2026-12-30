@@ -96,7 +96,6 @@ import {
   formatPolicyPromptConstraints,
   hasPolicyLimits,
   isWithinBusinessHours,
-  keepLimitsPrivate,
   momentOf,
   zonedClockParts,
   nextBusinessHoursOpenIso,
@@ -1486,16 +1485,16 @@ function renderOutboundBriefPrompt(
   if (kind === "errand" && !quoteOnly) {
     headerLines.push(
       say({
-        en: `- Client name only if needed and authorized: use "${brief.clientNameForExternalParty}"${brief.officialBusiness ? ' (official business: use "Rebecca Clari")' : ' (everyday call: use "Rebecca" or "Rebecca Clair"; use "Rebecca Clari" ONLY for official business: government, administrative, medical, legal, or formal contracts)'}. NEVER use the private nickname with external parties.`,
-        "es-ES": `- Nombre de la clienta solo si es necesario y autorizado: usa "${brief.clientNameForExternalParty}"${brief.officialBusiness ? ' (trámite oficial: usa "Rebecca Clari")' : ' (recado cotidiano: usa "Rebecca" o "Rebecca Clair"; usa "Rebecca Clari" SOLO en trámites oficiales: gobierno, administración, médico, legal o contratos formales)'}. NUNCA digas el apodo privado a terceros.`,
-        "it-IT": `- Il nome della cliente solo se serve ed è autorizzato: usa "${brief.clientNameForExternalParty}"${brief.officialBusiness ? ' (pratica ufficiale: usa "Rebecca Clari")' : ' (cose di tutti i giorni: "Rebecca" o "Rebecca Clair"; "Rebecca Clari" SOLO per pratiche ufficiali: uffici pubblici, sanità, atti legali o contratti formali)'}. MAI il soprannome privato con altri.`,
+        en: `- Client name only if needed and authorized: use "${brief.clientNameForExternalParty}".`,
+        "es-ES": `- Nombre de la clienta solo si es necesario y autorizado: usa "${brief.clientNameForExternalParty}".`,
+        "it-IT": `- Il nome della cliente solo se serve ed è autorizzato: usa "${brief.clientNameForExternalParty}".`,
       }),
     );
   }
   if (kind === "errand") {
     headerLines.push(
       say({
-        en: "Keep the objective in mind and find your own way there. Follow their lead, including anything they volunteer or correct. Clear up material uncertainty. Save the report for the owner in private. Use `end_phone_call` when done.",
+        en: "Keep the objective in mind and find your own way there. Follow their lead, including anything they volunteer or correct. Clear up material uncertainty. Save the report for the owner in private.",
         "es-ES": "Tú decides cómo llevar el recado. El resumen es para después, en privado.",
         "it-IT":
           "Come portare avanti la telefonata lo decidi tu. Il resoconto si fa dopo, in privato.",
@@ -1650,7 +1649,6 @@ function briefOnRecord(
 
 export function buildFallbackConstraints(
   targetLanguage: OutboundTargetLanguage,
-  officialBusiness: boolean,
   options: {
     mandate?: PhoneErrandMandate;
     goal: string;
@@ -1659,16 +1657,7 @@ export function buildFallbackConstraints(
     mayAlreadyStand?: boolean;
   },
 ): string[] {
-  if (targetLanguage === "it-IT") return italianConstraints(officialBusiness, options);
-  const nameRule =
-    targetLanguage === "es-ES"
-      ? officialBusiness
-        ? 'Solo si hace falta y está autorizado, identifica a la clienta como "Rebecca Clari" (trámite oficial). Nunca uses apodos privados con terceros.'
-        : 'Solo si hace falta y está autorizado, identifica a la clienta como "Rebecca" o "Rebecca Clair" (usa "Rebecca Clari" únicamente en gestiones oficiales, médicas, legales o contratos formales). Nunca uses apodos privados con terceros.'
-      : officialBusiness
-        ? 'Only when necessary and authorized, refer to the client as "Rebecca Clari" (official business). Never use private nicknames with external parties.'
-        : 'Only when necessary and authorized, refer to the client as "Rebecca" or "Rebecca Clair" (use "Rebecca Clari" only for official business: government, administrative, medical, legal, or formal contracts). Never use private nicknames with external parties.';
-
+  if (targetLanguage === "it-IT") return italianConstraints(options);
   const checkStatusRule =
     options?.checkStatusFirst || options.mandate?.action === "status"
       ? targetLanguage === "es-ES"
@@ -1692,7 +1681,7 @@ export function buildFallbackConstraints(
         : "Leave any decision for the owner.",
     ];
   if (checkStatusRule.length)
-    return [...checkStatusRule, nameRule, CONTACT_RULE[targetLanguage], enquiryLimits];
+    return [...checkStatusRule, CONTACT_RULE[targetLanguage], enquiryLimits];
   const policyRules = formatPolicyPromptConstraints(options?.policy, targetLanguage);
   const earlierCallRule = !options.mayAlreadyStand
     ? []
@@ -1708,7 +1697,6 @@ export function buildFallbackConstraints(
     return [
       ...checkStatusRule,
       ...earlierCallRule,
-      nameRule,
       CONTACT_RULE[targetLanguage],
       ...policyRules,
       "Nunca inventes preferencias, direcciones ni autorizaciones de pago no confirmadas.",
@@ -1719,7 +1707,6 @@ export function buildFallbackConstraints(
   return [
     ...checkStatusRule,
     ...earlierCallRule,
-    nameRule,
     CONTACT_RULE[targetLanguage],
     ...policyRules,
     "Never invent unconfirmed preferences, addresses, or payment authorizations.",
@@ -4632,7 +4619,7 @@ export class OutboundErrandOrchestrator {
           goal: told.goal,
           orderOrDetails: details,
           ...briefOnRecord(errand, target, checkStatusFirst),
-          fallbackConstraints: [...terms, keepLimitsPrivate(target.targetLanguage)],
+          fallbackConstraints: terms,
           sourcesConsulted: [],
           evidenceSummary: [],
         },
@@ -6858,7 +6845,7 @@ export class OutboundErrandOrchestrator {
           )
         : options?.rehearsal
           ? []
-          : buildFallbackConstraints(target.targetLanguage, officialBusiness, {
+          : buildFallbackConstraints(target.targetLanguage, {
               goal: scrubbedGoal,
               mandate,
               policy: rawInput.policy,
@@ -10757,7 +10744,7 @@ export class OutboundErrandOrchestrator {
               options.checkStatusFirst ? "status" : errand.brief?.mandate?.action,
               purchase?.terms,
             )
-          : buildFallbackConstraints(target.targetLanguage, officialBusiness, {
+          : buildFallbackConstraints(target.targetLanguage, {
               goal: errand.goal,
               mandate: errand.brief?.mandate,
               policy: errand.policy,

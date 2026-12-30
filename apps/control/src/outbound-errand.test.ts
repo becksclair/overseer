@@ -3481,7 +3481,6 @@ describe("external-caller name rules", () => {
           ],
         },
         personaId: "marta-public" as const,
-        spanish: true,
       },
       {
         name: "hotel",
@@ -3493,7 +3492,6 @@ describe("external-caller name rules", () => {
         },
         researchSources: {},
         personaId: "kate-public" as const,
-        spanish: false,
       },
       {
         name: "courier",
@@ -3505,7 +3503,6 @@ describe("external-caller name rules", () => {
         },
         researchSources: {},
         personaId: "kate-public" as const,
-        spanish: false,
       },
       {
         name: "retail shop",
@@ -3517,14 +3514,12 @@ describe("external-caller name rules", () => {
         },
         researchSources: {},
         personaId: "marta-public" as const,
-        spanish: true,
       },
     ] satisfies Array<{
       name: string;
       input: Parameters<OutboundErrandOrchestrator["executeOutboundErrand"]>[1];
       researchSources: OutboundResearchSources;
       personaId: "marta-public" | "kate-public";
-      spanish: boolean;
     }>;
 
     for (const entry of cases) {
@@ -3540,11 +3535,7 @@ describe("external-caller name rules", () => {
       expect(brief.officialBusiness, entry.name).toBe(false);
       expect(brief.clientNameForExternalParty, entry.name).toBe("Rebecca Clair");
       expect(brief.personaId, entry.name).toBe(entry.personaId);
-      expect(brief.renderedPrompt, entry.name).toContain("Rebecca");
-      expect(brief.renderedPrompt, entry.name).toContain("Rebecca Clari");
-      expect(brief.renderedPrompt, entry.name).toContain(
-        entry.spanish ? "SOLO en trámites oficiales" : "ONLY for official business",
-      );
+      expect(brief.renderedPrompt, entry.name).toContain('"Rebecca Clair"');
       expect(brief.renderedPrompt, entry.name).not.toMatch(/\bBex\b/iu);
       expect(brief.goal, entry.name).not.toMatch(/\bBex\b/iu);
       expect(brief.orderOrDetails, entry.name).not.toMatch(/\bBex\b/iu);
@@ -3610,7 +3601,6 @@ describe("external-caller name rules", () => {
       expect(brief.officialBusiness, entry.name).toBe(true);
       expect(brief.clientNameForExternalParty, entry.name).toBe("Rebecca Clari");
       expect(brief.renderedPrompt, entry.name).toContain('"Rebecca Clari"');
-      expect(brief.fallbackConstraints.join(" "), entry.name).toContain("Rebecca Clari");
       expect(brief.renderedPrompt, entry.name).not.toMatch(/\bBex\b/iu);
       expect(brief.goal, entry.name).not.toMatch(/\bBex\b/iu);
       expect(brief.orderOrDetails, entry.name).not.toMatch(/\bBex\b/iu);
