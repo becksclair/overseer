@@ -119,7 +119,7 @@ import {
   statedFields,
   type PhoneOutcomeExtraction,
 } from "./phone-outcome-extractor.ts";
-import { type AskAfterCall, calendarTurn } from "./after-call-turn.ts";
+import { type AskAfterCall, calendarTurn, dialogueOf } from "./after-call-turn.ts";
 import type { BookingCall, BookingReader, BookingReading } from "./booking-reader.ts";
 import { quoted } from "./caller-messages.ts";
 import type {
@@ -1812,6 +1812,10 @@ function withUnsaid(report: string, { unsaid, calendar }: OutboundCallOutcome): 
   return [report, text.unsaid, quoted(unsaid.text), looked].filter(Boolean).join("\n\n");
 }
 
+/** It only had to find something out, and did. */
+const isAnswer = ({ classification, informationOnly }: OutboundCallOutcome) =>
+  classification === "confirmed" && informationOnly;
+
 function outcomeLabel(outcome: OutboundCallOutcome, locale: VoiceLocale | undefined): string {
   const { label } = errandTexts(locale);
   const { classification, agreement, status } = outcome;
@@ -1823,7 +1827,7 @@ function outcomeLabel(outcome: OutboundCallOutcome, locale: VoiceLocale | undefi
         : label.uncertain;
   if (classification === "declined") return label.declined;
   if (agreement === "doubted") return label.doubted;
-  return status === "confirmed" && outcome.informationOnly ? label.received : label[status];
+  return isAnswer(outcome) ? label.received : label[status];
 }
 
 /**
@@ -1866,7 +1870,7 @@ function formatOwnerSummaryMessage(
   locale: VoiceLocale | undefined,
   options?: { isCallback?: boolean },
 ): string {
-  if (!options?.isCallback && outcome.status === "confirmed" && outcome.informationOnly) {
+  if (!options?.isCallback && isAnswer(outcome)) {
     return withUnsaid(formatAnswer(outcome), outcome);
   }
   const text = errandTexts(locale).report;
@@ -6339,11 +6343,10 @@ export class OutboundErrandOrchestrator {
           }),
         nowIso,
       );
-      const isAnswer = outcome.classification === "confirmed" && outcome.informationOnly;
       const heading =
         outcome.agreement === "doubted"
           ? title.doubted
-          : isAnswer
+          : isAnswer(outcome)
             ? title.received
             : title.outcome[outcome.classification];
       const inboxResult = await this.#upsertInboxItemIdempotent(persistedErrand, attemptKey, {
@@ -6356,7 +6359,7 @@ export class OutboundErrandOrchestrator {
         lockScreenSummary:
           outcome.classification === "pending_callback"
             ? lockScreen.waiting
-            : outcome.classification === "confirmed" && !isAnswer
+            : outcome.classification === "confirmed" && !isAnswer(outcome)
               ? lockScreen.confirmed
               : lockScreen.update,
         agreements: agreed ? [agreed] : [],
@@ -6488,6 +6491,7 @@ export class OutboundErrandOrchestrator {
               ...call,
               officialName: EXTERNAL_OFFICIAL_CLIENT_FULL_NAME,
               ...asked,
+              isAnswered: isAnswer(outcome),
               record: {
                 result: outcomeLabel(outcome, locale),
                 terms: agreedTerms(outcome),
@@ -6563,6 +6567,7 @@ export class OutboundErrandOrchestrator {
         isPlaced: !call.isCallBack,
         place: outcome.venueName,
         goal: outcome.goal,
+        dialogue: dialogueOf(call.turns),
         // Not all of it goes to the chat, and all of them get this.
         toldAlready: [
           outcome.venueName,

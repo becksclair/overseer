@@ -74,6 +74,16 @@ test("an answer that is no summary is asked for once more, and then there is non
   expect(await silent.summarize(call, "en", "phone")).toBeUndefined();
 });
 
+test("the answer to a question is not mixed with what earlier calls had come to", async () => {
+  const { asked, summarize } = answering('{"report":"Open."}', '{"report":"Open."}');
+  await summarize(call, "en", "phone");
+  await summarize({ ...call, isAnswered: true }, "en", "phone");
+  expect(asked.map(({ system }) => system.includes("only what this call changed"))).toEqual([
+    false,
+    true,
+  ]);
+});
+
 test("a report never sends the owner to ring where their yes has it done for them", async () => {
   const { asked, summarize } = answering('{"report":"Open."}', '{"report":"Open."}');
   const write = createCallWorkWriter({

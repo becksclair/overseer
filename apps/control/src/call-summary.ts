@@ -19,6 +19,8 @@ export type SummarizedCall = Readonly<{
   officialName?: string;
   /** They were asked to decide something. Their yes has the venue rung again. */
   isAsked?: boolean;
+  /** It only had to find something out, and did. */
+  isAnswered?: boolean | undefined;
   venueName: string;
   turns: readonly { speaker: "assistant" | "venue"; text: string }[];
   /** What is on record of the call, in the words that the owner reads where nobody sums it up. */
@@ -85,8 +87,9 @@ export type CallFindings = Readonly<{
 }>;
 
 /**
+ * `report` is empty only in a report of the call, if that has it all.
  * `calendar` is how the owner's calendar stands, if it was looked at for the report that this is a
- * part of. Then `report` has only the rest, and nothing if there is none.
+ * part of. Then `report` has only the rest.
  */
 export type WrittenCallWork = Readonly<{ report: string; calendar?: string | undefined }>;
 
@@ -114,7 +117,7 @@ const UNCHECKED =
   "Nobody checked who they were or whether it is true, so give it as what they said.";
 
 const systemPrompt = (
-  { caller, isCallBack, foundOnCall, isAsked, officialName }: SummarizedCall,
+  { caller, isCallBack, foundOnCall, isAsked, isAnswered, officialName }: SummarizedCall,
   locale: VoiceLocale,
 ) =>
   [
@@ -138,7 +141,9 @@ const systemPrompt = (
         ]
       : []),
     ...(isAsked ? [ASKED] : []),
-    '"record" is what the review of the whole call came to. Your text takes the place of "notes" and agrees with the record. "earlierTerms" were agreed on an earlier call about the same matter: what of them still holds belongs in the report too, and so does what this call changed. The owner reads "open" and "calendar" right below it, so leave out what they say. If something may not be as the owner asked for it, say what differs, as far as the call shows it.',
+    '"record" is what the review of the whole call came to. Your text takes the place of "notes" and agrees with the record. The owner reads "open" and "calendar" right below it, so leave out what they say. If something may not be as the owner asked for it, say what differs, as far as the call shows it.',
+    // Of a booking they need the whole. After a question they want the answer to it.
+    `"earlierTerms" is what earlier calls about the same matter came to. ${isAnswered ? "The owner has read that, and this call only had to find something out. Say of it only what this call changed." : "What of it still holds belongs in the report too, and so does what this call changed."}`,
     `Answer with the JSON object alone: ${SUMMARY}`,
   ].join("\n");
 const summarySchema = z.object({ report: z.string().trim().min(1) });
@@ -207,7 +212,7 @@ const workPrompt = (work: CallFindings, locale: VoiceLocale) => {
     OWNER,
     writeIn(locale),
     isPartOfReport
-      ? 'Your text stands right below "toldAlready", in the same report. Start with the finding that matters most to them.'
+      ? 'Your text stands right below "toldAlready", in the same report, under a heading which says that this was not said on the call but looked up or done by you. A finding often only repeats what the place itself said there. That is in "dialogue" and does not belong under this heading. Start with the finding that matters most to them. If none has anything of its own to add, "report" is "".'
       : `They read this by itself. Start with the result, in a sentence that names ${isPlaced ? "the place that was called" : "who rang, as far as that is known"}. If "place" is missing, "dialogue" or "findings" can have it.`,
     "Several workers can have reported the same thing. Say each thing once, and leave out how the work was done. Say 'I' for what you did yourself, such as an entry in their calendar. Keep everything else that the owner needs: what was agreed or saved, what they have to do, bring or pay, what failed or was not done, and each question that is still open.",
     '"outcome" is what is on record for a finding. "answered": it is settled. "empty": nothing was found. "uncertain": something in it is open, or nobody knows whether it was done. "not_done" and "failed": something in it was not done. "unrecorded": only its text says how it ended.',
@@ -220,12 +225,15 @@ const workPrompt = (work: CallFindings, locale: VoiceLocale) => {
     ...(isAsked ? [ASKED] : []),
     ...(toldAlready
       ? [
-          '"toldAlready" is what they were sent about this call. Say what "findings" adds to it or changes, without the rest of it. If a finding is in there already, one short sentence with its result is enough.',
+          '"toldAlready" is what they were sent about this call. Say what "findings" adds to it or changes, without the rest of it.' +
+            (isPartOfReport
+              ? ""
+              : " If a finding is in there already, one short sentence with its result is enough."),
         ]
       : []),
     ...(tellsCalendar(work)
       ? [
-          '"calendar" says in one or two short sentences how this stands in their calendar now, from the finding with "isLastLook". It stands right after what came of the call, so leave out of "report" what it says. If nothing else is left to say, "report" is "".',
+          '"calendar" says in one or two short sentences how this stands in their calendar now, from the finding with "isLastLook". It stands right after what came of the call, so leave out of "report" what it says.',
         ]
       : []),
     '"dialogue" can stop before the end of the call. Say only what the input shows.',
@@ -235,10 +243,8 @@ const workPrompt = (work: CallFindings, locale: VoiceLocale) => {
   ].join("\n");
 };
 const workSchema = incomingSchema.pick({ report: true });
-const calendarSchema = z.object({
-  calendar: z.string().trim().min(1).max(500),
-  report: z.union([z.literal(""), incomingSchema.shape.report]),
-});
+const partSchema = z.object({ report: z.union([z.literal(""), workSchema.shape.report]) });
+const calendarSchema = partSchema.extend({ calendar: z.string().trim().min(1).max(500) });
 
 export const createCallWorkWriter =
   (reader: CallReader): CallWorkWriter =>
@@ -251,5 +257,10 @@ export const createCallWorkWriter =
       phoneSessionId,
     );
     if (!reply) return undefined;
-    return (tellsCalendar(work) ? calendarSchema : workSchema).parse(replyJson(reply));
+    const schema = tellsCalendar(work)
+      ? calendarSchema
+      : work.isPartOfReport
+        ? partSchema
+        : workSchema;
+    return schema.parse(replyJson(reply));
   };

@@ -1010,6 +1010,28 @@ test("the writer has how each finding ended, and always has something to say", a
   expect(await write(work, "en", "phone")).toBeUndefined();
 });
 
+test("a finding that only repeats what was said on the call stands in no report as looked up", async () => {
+  const { given, writeCallWork } = writer(async () => "");
+  const { places, rings, reports, told } = await setup({ writeCallWork });
+  await places();
+  const call = await rings("outbound");
+  call.says("user", "We can lift it at nine.", 1_000);
+  await call.ask("They can lift it at nine.", [HANG_UP, { says: FOUND }]);
+  await call.hangUp();
+  await until(() => reports().length > 0);
+  expect(given).toMatchObject([
+    { isPartOfReport: true, dialogue: "Venue: We can lift it at nine.", findings: [OWN_ANSWER] },
+  ]);
+  expect(reports()).toEqual([expect.not.stringContaining("Not said on the call")]);
+  expect(told()).toEqual([]);
+
+  const write = createCallWorkWriter({ ask: async () => '{"report":""}' });
+  const work = { isPlaced: true, findings: [OWN_ANSWER] } as const;
+  expect(await write({ ...work, isPartOfReport: true }, "en", "phone")).toEqual({ report: "" });
+  // By itself it is all that they get.
+  await expect(write(work, "en", "phone")).rejects.toThrow();
+});
+
 const SETTLED = {
   appointment: "settled",
   event: { title: "Lift", start: "2099-06-05T17:00:00Z", end: "2099-06-05T18:00:00Z" },
