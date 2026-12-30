@@ -203,6 +203,7 @@ import { createPhoneAppointments, forgetPhoneAppointments } from "./phone-appoin
 import { forgetPhoneContacts, migratePhoneContacts } from "./phone-contacts.ts";
 import { forgetPhoneFiles, migratePhoneFiles } from "./phone-files.ts";
 import { forgetPhoneTexts, migratePhoneTexts } from "./phone-texts.ts";
+import { IS_LEFT_OUT } from "./own-post-events.ts";
 import { migrateOwnWriting, readOwnWriting, writeOwnWriting } from "./own-writing.ts";
 import {
   addCodingSendTask,
@@ -646,7 +647,7 @@ const asTurn = (event: EventEnvelope): Turn | undefined => {
 /** Whether an event belongs to the dialogue that a call starts with. */
 const isDialogue = (database: Database) => `(
   e.event_type IN ('UserTurnFinal', 'AssistantTurnFinal') OR ${isTypedMessage(database, "e")})
-  AND json_extract(e.envelope_json, '$.ingestionPolicy') IS NOT 'exclude'`;
+  AND NOT ${IS_LEFT_OUT("e")}`;
 type TurnsRead = { cleared?: Cleared | undefined; withTyped?: boolean };
 type TaskSnapshotRow = {
   task_id: string;
@@ -9080,7 +9081,7 @@ export class Ledger {
         SELECT COUNT(*) AS count FROM session_events
         WHERE session_id = ? AND sequence > ? AND sequence <= ?
           AND event_type IN ('UserTurnFinal', 'AssistantTurnFinal')
-          AND COALESCE(json_extract(envelope_json, '$.ingestionPolicy'), 'eligible') != 'exclude'
+          AND NOT ${IS_LEFT_OUT("session_events")}
       `)
       .get(sessionId, binding.context_start_sequence, capturedThroughSequence)?.count;
     if (eligibleCount === undefined) throw new Error("Unable to count TaskSteer transcript tail");
@@ -9418,7 +9419,7 @@ export class Ledger {
       .query<{ envelope_json: string }, [string, string]>(`
         SELECT envelope_json FROM json_each(?2) picked
         JOIN session_events ON session_id = ?1 AND event_id = picked.value
-        WHERE COALESCE(json_extract(envelope_json, '$.ingestionPolicy'), 'eligible') != 'exclude'
+        WHERE NOT ${IS_LEFT_OUT("session_events")}
         ORDER BY picked.key
       `)
       .all(sessionId, JSON.stringify(from.turns))
