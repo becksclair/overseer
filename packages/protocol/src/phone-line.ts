@@ -153,8 +153,11 @@ export const phoneLineSettingsSchema = z
       ...DEFAULT_PHONE_LINE_SETTINGS.ownerPhoneNumbers,
     ]),
     ownerNumberTestBypass: z.boolean().default(DEFAULT_PHONE_LINE_SETTINGS.ownerNumberTestBypass),
-    /** Off: a call from an owner number is the owner's from its first word. */
-    askOwnerPassphrase: z.boolean().default(DEFAULT_PHONE_LINE_SETTINGS.askOwnerPassphrase),
+    /**
+     * Off: a call from an owner number is the owner's from its first word. The service leaves it out
+     * then, as an app from before this setting refuses an answer that has it.
+     */
+    askOwnerPassphrase: z.boolean().optional(),
     paCalendarName: phoneLinePaCalendarNameSchema.default(
       DEFAULT_PHONE_LINE_SETTINGS.paCalendarName,
     ),

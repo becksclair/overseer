@@ -3551,6 +3551,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       )
         connection.voiceLostAtMs ??= Date.now();
       connection.isLineDead = true;
+      const ended = phoneCallMeta.get(sessionId);
+      if (ended) ended.isEarlierNumber = true;
       if (code === "out_of_credits") {
         connection.voiceTrouble = "credit";
         hangUpSilentLine(sessionId);
@@ -4702,6 +4704,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     nativeCall?: SessionBootstrap["nativeCall"];
     rehearsal?: "venue" | "caller";
     callerNumber?: string | null;
+    /** The call that this number came with is over, and nobody has given one since. */
+    isEarlierNumber?: boolean;
     callDirection?: PhoneCallDirection;
     outboundBrief?: string;
     inboundCallbackHint?: string;
@@ -4727,8 +4731,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       ?.tools.some((tool) => tool.name === paCalendarCreateEventToolName) === true;
   const phoneCallMeta = new Map<string, PhoneCallBootstrapMeta>();
   const phoneTurnQueues = new Map<string, Promise<unknown>>();
+  /** Whether it is settled who is on the line. Of a call that comes in, only the number tells that. */
   const hasExplicitCallerMeta = (meta?: PhoneCallBootstrapMeta): boolean =>
-    meta?.callerNumber !== undefined || meta?.callDirection !== undefined;
+    meta?.callerNumber !== undefined || meta?.callDirection === "outbound";
+  /** Nobody else takes over a call that is going on, also not while its media is replaced. */
+  const isOnPhoneCall = (sessionId: string) => {
+    const call = openAiConnections.get(sessionId);
+    return (
+      !!call?.isPhoneCall &&
+      !call.isLineDead &&
+      (call.state !== "closed" || !!call.pendingMediaReplacement)
+    );
+  };
   const mergePhoneCallMeta = (
     sessionId: string,
     meta?: PhoneCallBootstrapMeta,
@@ -4738,7 +4752,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       ...existing,
       ...(meta?.nativeCall && { nativeCall: meta.nativeCall }),
       ...(meta?.rehearsal && { rehearsal: meta.rehearsal }),
-      ...(meta?.callerNumber !== undefined ? { callerNumber: meta.callerNumber } : {}),
+      ...(meta?.callerNumber !== undefined
+        ? { callerNumber: meta.callerNumber, isEarlierNumber: false }
+        : {}),
       ...(meta?.callDirection !== undefined ? { callDirection: meta.callDirection } : {}),
       ...(meta?.outboundBrief !== undefined ? { outboundBrief: meta.outboundBrief } : {}),
       ...(meta?.inboundCallbackHint !== undefined
@@ -5113,7 +5129,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const nextHasMeta = hasExplicitCallerMeta(mergedMeta);
     if (existing?.autoAttached) {
       if (existing.gate.authState === "owner_unlocked") return;
-      if (existing.hasExplicitCallerMeta || !nextHasMeta) {
+      if (existing.hasExplicitCallerMeta || !nextHasMeta || isOnPhoneCall(sessionId)) {
         if (mergedMeta.allowOwnerEscalation !== undefined) {
           existing.allowOwnerEscalation = mergedMeta.allowOwnerEscalation;
         } else if (mergedMeta.callDirection === "outbound") {
@@ -6794,7 +6810,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         (existing.autoAttached === true &&
           existing.gate.authState !== "owner_unlocked" &&
           !existing.hasExplicitCallerMeta &&
-          hasExplicitCallerMeta(meta));
+          hasExplicitCallerMeta(meta) &&
+          !isOnPhoneCall(session.sessionId));
       const preparedGate = needsAutoGate
         ? await buildAutoPhoneTrustGate(session.sessionId, meta)
         : undefined;
@@ -12875,6 +12892,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               !(canHoldPassphrase(sessionId) && ledger.phoneLineSettings().askOwnerPassphrase)
             ) {
               phoneTrustSessions.delete(sessionId);
+              const next = phoneCallMeta.get(sessionId);
+              if (next?.isEarlierNumber) delete next.callerNumber;
               lineEnded(sessionId);
             }
             const hadPhoneCallBefore = phoneCallSessions.has(sessionId);

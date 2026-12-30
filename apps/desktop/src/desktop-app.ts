@@ -1231,7 +1231,7 @@ const phoneLineSettings = phoneLineSettingsForm({
     );
     phoneMartaSurnameInput.value = setting.martaSurname;
     phoneKateSurnameInput.value = setting.kateSurname;
-    phoneAskPassphraseInput.checked = setting.askOwnerPassphrase;
+    phoneAskPassphraseInput.checked = !!setting.askOwnerPassphrase;
     phoneTestBypassInput.checked = setting.ownerNumberTestBypass;
     phonePaCalendarNameInput.value = setting.paCalendarName;
     phoneRingDelayInput.value = String(setting.answerRingDelay);

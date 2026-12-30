@@ -16,14 +16,12 @@ export type PhoneLineSettingsRecord = Omit<
 export type PhoneLineSettingsWrite = Omit<
   PhoneLineSettingsRecord,
   | "revision"
-  | "askOwnerPassphrase"
   | "audioBackend"
   | "fullLineDeviceId"
   | "outboundCompanionDeviceId"
   | "defaultOutboundDeviceRole"
   | "allowBluetoothListenIn"
 > & {
-  askOwnerPassphrase?: PhoneLineSettingsRecord["askOwnerPassphrase"];
   audioBackend?: PhoneLineSettingsRecord["audioBackend"];
   fullLineDeviceId?: PhoneLineSettingsRecord["fullLineDeviceId"];
   outboundCompanionDeviceId?: PhoneLineSettingsRecord["outboundCompanionDeviceId"];

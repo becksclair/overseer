@@ -117,7 +117,10 @@ test("the owner can still ring as a stranger", async () => {
   expect(at.work.runtime.sessionAuthState("roleplay")).toBe("external_public");
 });
 
-test("a number that only comes with the call opens the line as well", async () => {
+test.each([
+  ["", {}],
+  [", also after the direction", { callDirection: "inbound" }],
+])("a number that only comes with the call opens the line as well%s", async (_after, start) => {
   const { extra } = dayWith("Choir rehearsal");
   const at = await ring({ extra });
   const { runtime } = at.work;
@@ -125,6 +128,7 @@ test("a number that only comes with the call opens the line as well", async () =
     type: "start",
     owner: "desktop",
     sessionChannel: "phone_call",
+    ...start,
   });
   onTestFinished(() => phone.close());
   expect(runtime.sessionAuthState("late")).toBe("external_public");
@@ -163,6 +167,56 @@ test.each([
   at.calls.endLine(lineSession);
   await ringAgain(at, second);
   expect(at.work.runtime.sessionAuthState(lineSession)).toBe(state);
+});
+
+/** What the phone sends for a hidden number: a call that comes in, and no number at all. */
+const HIDDEN = { sessionChannel: "phone_call", callDirection: "inbound" } as const;
+
+async function openLine(at: OnLine, start: object, call: object, sessionId = lineSession) {
+  const { runtime } = at.work;
+  const phone = await connect(runtime.port!, sessionId, { owner: "desktop", ...start });
+  onTestFinished(() => phone.close());
+  await openCall(runtime, sessionId, phone.epoch, call);
+  return runtime.sessionAuthState(sessionId);
+}
+const resumeLine = (at: OnLine, start: object, call: object) =>
+  openLine(at, { type: "resume", ...start }, call);
+
+test.each([
+  ["nobody gives a number", HIDDEN, HIDDEN, "external_public"],
+  ["the session is resumed with the owner's", line, HIDDEN, "owner_unlocked"],
+  ["the call comes with the owner's", HIDDEN, line, "owner_unlocked"],
+  [
+    "the session is resumed with another's",
+    { ...line, callerNumber: STRANGER },
+    HIDDEN,
+    "external_public",
+  ],
+] as const)(
+  "a number counts for one call: after the owner's, %s",
+  async (_what, start, call, state) => {
+    const at = await ring();
+    at.calls.endLine(lineSession);
+    expect(await resumeLine(at, start, call)).toBe(state);
+  },
+);
+
+test("a number that was given again during a call goes with that call too", async () => {
+  const at = await ring();
+  expect(await resumeLine(at, line, HIDDEN)).toBe("owner_unlocked");
+  at.calls.endLine(lineSession);
+  expect(await resumeLine(at, HIDDEN, HIDDEN)).toBe("external_public");
+});
+
+test("a number that comes up during somebody's call does not make it the owner's", async () => {
+  const at = await ring();
+  const { runtime } = at.work;
+  const resume = { type: "resume", ...line };
+  expect(await openLine(at, { type: "start", ...HIDDEN }, HIDDEN, "hidden")).toBe(
+    "external_public",
+  );
+  expect(await openLine(at, resume, line, "hidden")).toBe("external_public");
+  expect(runtime.sessionTrustTier("hidden")).toBe("external_phone");
 });
 
 test("the switch counts from the next call, either way", async () => {

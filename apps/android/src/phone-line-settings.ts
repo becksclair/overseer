@@ -409,14 +409,14 @@ export async function renderAndroidPhoneLineSettings(options: {
 
     const askPassphraseInput = document.createElement("input");
     askPassphraseInput.id = "android-phone-ask-passphrase";
-    askPassphraseInput.checked = current.askOwnerPassphrase;
+    askPassphraseInput.checked = !!current.askOwnerPassphrase;
     const askPassphrase = document.createElement("div");
     askPassphrase.className = "phone-line-toggle-group";
     const askPassphraseHint = document.createElement("small");
     askPassphraseHint.id = "android-phone-ask-passphrase-hint";
     askPassphraseHint.className = "settings-note";
     askPassphraseHint.textContent =
-      "Off: a call from your own number is yours from the first word. On: from the next call, it stays locked until you say your passphrase.";
+      "Off: a call from your own number is yours from the first word. On: from the next call, it stays locked until you say your passphrase, or counts as anyone's if none is saved.";
     askPassphraseInput.setAttribute("aria-describedby", askPassphraseHint.id);
     askPassphrase.append(
       toggleRow("Ask for the passphrase when I call from my own number", askPassphraseInput),

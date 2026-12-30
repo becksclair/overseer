@@ -1230,7 +1230,7 @@ If you choose another phone while a call is going on, that call stays where it i
 
 Add your numbers under **Phone line** in Settings, on Android or the desktop. A call from one of them is yours from the first word: your assistant greets you as in your chat and has your calendar, notes, standing rules, helpers and memory.
 
-**Ask for the passphrase when I call from my own number** is off unless you switch it on. When it is on, such a call stays locked until you say your passphrase. The setting is the same on every device and counts from the next call. Every other number, and a hidden one, is treated as somebody else's.
+**Ask for the passphrase when I call from my own number** is off unless you switch it on. When it is on, such a call stays locked until you say your passphrase, or counts as anyone's if none is saved. The setting is the same on every device and counts from the next call. Every other number, and a hidden one, is treated as somebody else's.
 
 If your assistant uses your phone to call its own line, what is said there does not count as yours.
 

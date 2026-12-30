@@ -230,7 +230,6 @@ describe("phone line settings HTTP routes", () => {
       kateSurname: "Vance",
       ownerPhoneNumbers: ["+34669910242"],
       ownerNumberTestBypass: false,
-      askOwnerPassphrase: false,
       paCalendarName: "PA Calendar",
       paCalendarId: null,
       answerRingDelay: 2,
@@ -388,8 +387,9 @@ describe("phone line settings HTTP routes", () => {
 
   test("the switch is the same for every device, and an app that does not know it leaves it alone", async () => {
     const { get, put, deviceHeaders } = makeService();
+    // An app from before this setting refuses an answer that has it, and it is off for most.
     const off = await (await get(deviceHeaders)).json();
-    expect(off).toMatchObject({ askOwnerPassphrase: false });
+    expect(off).not.toHaveProperty("askOwnerPassphrase");
     expect((await put(updateBody({ askOwnerPassphrase: true }), deviceHeaders)).status).toBe(200);
     expect(await (await get()).json()).toMatchObject({ askOwnerPassphrase: true });
     expect((await put(updateBody({ expectedRevision: 2, answerRingDelay: 4 }))).status).toBe(200);
