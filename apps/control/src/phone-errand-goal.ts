@@ -8,12 +8,14 @@ import {
   phoneErrandBusinessHoursWindowSchema,
   phoneErrandMandateSchema,
   phoneErrandPolicySchema,
+  phoneErrandStateSchema,
   type ObjectiveGrant,
   type PurchaseTerms,
   type PhoneErrandMandate,
   type PhoneErrandRecord,
 } from "@overseer/protocol";
 import { z } from "zod";
+import { CALLS_STOPPED, type GoalTexts } from "./goal-texts.ts";
 import { inOneTransaction } from "./leg-reads.ts";
 import { seenByOthers } from "./objective-changes.ts";
 import type { ObjectiveToolOffer } from "./objective-authority.ts";
@@ -30,6 +32,7 @@ export function callNotice(
   bookings: ObjectiveBookings,
   receiptId: string,
   sources: Sources,
+  text: GoalTexts["call"],
   paid?: string,
 ) {
   const [kind, attempt, state] = receiptId.split(":");
@@ -45,23 +48,58 @@ export function callNotice(
   if (kind === "booking" && state === "booked") {
     const terms = errand?.acceptedTerms;
     const where = [venue, terms?.date, terms?.etaOrTime].filter(Boolean).join(", ");
-    const confirmed =
-      paid ?? "A booking was agreed on the call. Check the confirmation for details.";
+    const confirmed = paid ?? text.booked;
     return where ? where + ". " + confirmed : confirmed;
   }
   const place = venue ? venue + ". " : "";
-  if (kind === "booking" && state === "checking")
-    return place + "A reservation may exist. Check with the venue before booking again.";
+  if (kind === "booking" && state === "checking") return place + text.mayExist;
   if (kind === "phone") {
     if (!bookings.get(attempt)?.booking || errand?.brief?.checkStatusFirst)
-      return place + "The answer is saved in the goal.";
-    return (
-      place +
-      (state === "declined"
-        ? "The venue declined the request."
-        : "The call ended without a confirmed booking.")
-    );
+      return place + text.answerSaved;
+    return place + (state === "declined" ? text.declined : text.noBooking);
   }
+}
+
+/**
+ * What the owner reads of a call that nobody explains, such as one that never went out. The text of
+ * the receipt itself is for the model that carries on with the goal.
+ */
+export function callReceipt(
+  bookings: ObjectiveBookings,
+  { receiptId, given }: { receiptId: string; given: string },
+  text: GoalTexts["call"],
+  written: (at: string) => string,
+) {
+  const [kind, id, state, ...rest] = receiptId.split(":");
+  if (!id || !isGoalCall(id)) return;
+  const errand = readPhoneErrand(bookings.db, id);
+  if (kind === "hangup") return [errand?.venueName, text.notHungUp].filter(Boolean).join(". ");
+  if (kind !== "phone") return;
+  // Why the call has not gone out is in their language already.
+  if (state === "waiting") return given.replace(` · ${stillQueued(id)}`, "");
+  if (state === "unplaced") return text.notPlaced;
+  if (state === "interrupted") return text.interrupted;
+  const reached = phoneErrandStateSchema.safeParse(state);
+  if (!reached.success) return;
+  const spoken = bookings.db
+    .query<{ summary: string | null }, [string]>(
+      "SELECT scrubbed_summary AS summary FROM phone_errand_attempts WHERE attempt_id=?",
+    )
+    .get(rest.join(":"));
+  // It can have gone on since. What was planned then no longer holds.
+  const now = errand?.state === state ? errand : undefined;
+  return [
+    errand?.venueName,
+    text.state(reached.data),
+    spoken?.summary,
+    errand?.acceptedTerms?.summary,
+    now?.pendingQuestion === CALLS_STOPPED ? text.stopped : now?.pendingQuestion,
+    now?.nextRetryAt && text.retry(written(now.nextRetryAt)),
+    now?.callbackExpectedUntil && text.callback(written(now.callbackExpectedUntil)),
+    bookings.get(id)?.payment && text.paymentAsked,
+  ]
+    .filter(Boolean)
+    .join(" · ");
 }
 
 export const GOAL_CALL = "call_for_goal";
@@ -86,6 +124,9 @@ const call = z.strictObject({
 export const WITHDRAW_GOAL_CALL = "withdraw_goal_call";
 const withdrawal = z.strictObject({ attempt: z.string() });
 const waitingReceipt = (id: string, plannedAt: string) => `phone:${id}:waiting:${plannedAt}`;
+/** For the goal alone. If the owner stopped it, the call does not go out any more. */
+const stillQueued = (id: string) =>
+  `It stays queued and goes out when the phone and the venue can both be reached, unless you withdraw it (attempt ${id}). Reconsider it against the goal: let it wait, change the plan or tell the owner.`;
 
 const GOAL_TERMS: CallLanguageCatalog<string> = {
   "es-ES":
@@ -469,11 +510,7 @@ export class GoalCalls {
     if (!row) return;
     this.bookings.store.recordReceipt(row.objective, {
       receiptId: waitingReceipt(errand.errandId, plannedAt),
-      text: [
-        errand.venueName,
-        text,
-        `It stays queued and goes out when the phone and the venue can both be reached, unless you withdraw it (attempt ${errand.errandId}). Reconsider it against the goal: let it wait, change the plan or tell the owner.`,
-      ].join(" · "),
+      text: [errand.venueName, text, stillQueued(errand.errandId)].join(" · "),
       sources: [{ kind: "phone" }],
     });
   }
@@ -575,7 +612,9 @@ export class GoalCalls {
           )
           .run(row.objective, waitingReceipt(id, "*"));
       this.bookings.store.recordReceipt(row.objective, {
-        receiptId: notice ?? `phone:${id}:${errand?.state}:${last?.attemptId}`,
+        receiptId:
+          notice ??
+          `phone:${id}:${errand?.state ?? (queued ? "unplaced" : "interrupted")}:${last?.attemptId}`,
         explain: !!notice || !!exchange?.length,
         text,
         sources: [{ kind: "phone" }],

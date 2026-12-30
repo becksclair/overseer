@@ -348,6 +348,10 @@ const PRICE_RE = new RegExp(
 );
 
 const unitPrice = / (?:por (?:persona|comensal|cabeza)|per person)$/iu;
+/** Overseer adds the unit in the owner's language, which can have changed since. */
+const withAnyUnit = (price: string) => price.replace(unitPrice, " each");
+const isSamePrice = (price: string, earlier?: string) =>
+  earlier !== undefined && withAnyUnit(price) === withAnyUnit(earlier);
 const minimumDiners =
   /\bm[ií]nimo(?: de| son| es de| para)? (\d+|dos|tres|cuatro|cinco|seis)(?: (?:personas?|comensales|raciones)\b|(?=$|[,.:;?!]| (?:y|para|en|de marisco)\b))/iu;
 // These are optional ways of rendering compact units. Every venue clause
@@ -1163,10 +1167,10 @@ export function extractSpeakerAttributedOutcome(
         accepted &&
         review?.priceBasis === "each" &&
         !unitPrice.test(item.value)
-          ? item.value + (context.language === "en" ? " per person" : " por persona")
+          ? text.each(item.value)
           : item.value;
       const prevNorm = lastAcceptedValueByField.get(item.field);
-      const nextNorm = normalizeFactValue(value);
+      const nextNorm = normalizeFactValue(item.field === "price" ? withAnyUnit(value) : value);
       const supersedes = accepted && prevNorm !== undefined && prevNorm !== nextNorm;
       facts.push({
         field: item.field,
@@ -1257,7 +1261,7 @@ export function extractSpeakerAttributedOutcome(
   const lastCondition = (kind: (typeof conditionKinds)[number]) =>
     selectedConditions.findLast((c) => c.kind === kind)?.value;
   const sameQuote =
-    (!priceFact || priceFact.value === context.previousTerms?.price) &&
+    (!priceFact || isSamePrice(priceFact.value, context.previousTerms?.price)) &&
     !conflictingOffer &&
     selectedPrice !== null;
   // An Italian correction is quoted, so an earlier minimum could contradict it unnoticed.
@@ -1369,7 +1373,7 @@ export function extractSpeakerAttributedOutcome(
 
   // Rule 4: Concise natural readback summary built strictly from venue-accepted facts.
   const summaryParts: string[] = [];
-  if (reference) summaryParts.push(`ref ${reference}`);
+  if (reference) summaryParts.push(text.reference(reference));
   if (dateFact) summaryParts.push(dateFact.value);
   if (etaFact) summaryParts.push(etaFact.value);
   if (priceFact)
@@ -1378,7 +1382,7 @@ export function extractSpeakerAttributedOutcome(
         ? priceFact.value
         : "total " + priceFact.value,
     );
-  if (partNumberFact) summaryParts.push(`part ${partNumberFact.value}`);
+  if (partNumberFact) summaryParts.push(text.part(partNumberFact.value));
   if (substitutionFact) summaryParts.push(substitutionFact.value);
   if (terms) summaryParts.push(terms);
   const acceptedTermsSummary =
@@ -1705,6 +1709,7 @@ export function mergeAcceptedTerms(
   earlier: PhoneErrandAcceptedTerms | null | undefined,
   incoming: PhoneOutcomeExtraction,
   language?: CallLanguage,
+  ownerLocale?: VoiceLocale,
 ): PhoneErrandAcceptedTerms {
   const spoke = incoming.classification !== "failed" && incoming.classification !== "unanswered";
   const existing: typeof earlier =
@@ -1717,7 +1722,7 @@ export function mergeAcceptedTerms(
   const nextFacts = incoming.acceptedTerms.facts ?? [];
   const mergedFacts = [...prevFacts, ...nextFacts].slice(-64);
 
-  const revised = incoming.price && existing?.price && incoming.price !== existing.price;
+  const revised = incoming.price && existing?.price && !isSamePrice(incoming.price, existing.price);
   const minimum = incoming.acceptedTerms.minimum ?? (revised ? undefined : existing?.minimum);
   const notice = incoming.acceptedTerms.notice ?? (revised ? undefined : existing?.notice);
   const conditions =
@@ -1749,8 +1754,9 @@ export function mergeAcceptedTerms(
     ...(existing?.deliveryWindow ? { deliveryWindow: existing.deliveryWindow } : {}),
   };
 
+  const text = errandTexts(ownerLocale).outcome;
   const parts = [
-    merged.confirmationReference ? `ref ${merged.confirmationReference}` : undefined,
+    merged.confirmationReference ? text.reference(merged.confirmationReference) : undefined,
     merged.date,
     merged.etaOrTime,
     merged.price
@@ -1758,7 +1764,7 @@ export function mergeAcceptedTerms(
         ? merged.price
         : "total " + merged.price
       : undefined,
-    merged.partNumber ? `part ${merged.partNumber}` : undefined,
+    merged.partNumber ? text.part(merged.partNumber) : undefined,
     merged.substitution,
     merged.terms,
   ].filter(Boolean);

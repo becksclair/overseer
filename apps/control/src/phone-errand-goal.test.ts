@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import type { EventEnvelope, ObjectiveGrant, ObjectiveResult } from "@overseer/protocol";
+import type {
+  EventEnvelope,
+  ObjectiveGrant,
+  ObjectiveResult,
+  VoiceLocale,
+} from "@overseer/protocol";
 import { callState, until } from "@overseer/test-support";
 import type { ErrandReview } from "@overseer/provider-openai";
 import { phoneLineCallCommandSchema } from "@overseer/protocol";
@@ -25,7 +30,15 @@ import {
   type OutboundErrandOrchestratorOptions,
 } from "./outbound-errand.ts";
 import { buildPhoneCallContextBlock } from "./phone-call-prompt.ts";
-import { GoalCalls, GOAL_CALL, goalCallPrompt, WITHDRAW_GOAL_CALL } from "./phone-errand-goal.ts";
+import { goalTexts } from "./goal-texts.ts";
+import { writtenTime } from "./owner-clock.ts";
+import {
+  callReceipt,
+  GoalCalls,
+  GOAL_CALL,
+  goalCallPrompt,
+  WITHDRAW_GOAL_CALL,
+} from "./phone-errand-goal.ts";
 import { bindOwnerEscalationTool, escalateToOwnerToolName } from "./phone-escalation-tool.ts";
 
 const cleanup: (() => void)[] = [];
@@ -105,6 +118,7 @@ function setup(terms = grant, paid = false, bridge?: PhoneLineControlBridge) {
     review: { verdict: "agreed", evidence: 0, commitment: "made" } as ErrandReview,
     beforeDial: () => {},
     onCallback: () => {},
+    cannotHangUp: false,
     retained: 0,
     calendar: 0,
     now: new Date("2027-01-08T10:00:00Z"),
@@ -117,6 +131,8 @@ function setup(terms = grant, paid = false, bridge?: PhoneLineControlBridge) {
     },
     async endCallCommand(opts) {
       hungUp.push(opts!.callId!);
+      if (sim.cannotHangUp)
+        return { ok: false, commandId: "end", timestamp: sim.now.toISOString() };
       return { ok: true, commandId: "end", timestamp: sim.now.toISOString() };
     },
     onCallStateChange: () => () => {},
@@ -157,6 +173,7 @@ function setup(terms = grant, paid = false, bridge?: PhoneLineControlBridge) {
       },
       onError: (error) => {
         if (error instanceof PhoneLineControlError && error.code === "device_offline") return;
+        if (sim.cannotHangUp) return;
         throw error;
       },
     });
@@ -1127,7 +1144,7 @@ async function removeConversation(f: ReturnType<typeof setup>, session = "owner"
   expect(f.read().isUnconfirmed).toBe(true);
 }
 
-function watchDeletion(f: ReturnType<typeof setup>) {
+function watchDeletion(f: ReturnType<typeof setup>, language: VoiceLocale = "en") {
   const messages: string[] = [];
   const titles: string[] = [];
   const wakes = new ObjectiveWakes(
@@ -1145,7 +1162,12 @@ function watchDeletion(f: ReturnType<typeof setup>) {
           messages.push(message!);
         },
     },
-    { owner: currentOwner(), onArmed: () => {} },
+    {
+      owner: currentOwner(),
+      onArmed: () => {},
+      ownerLanguage: () => language,
+      ownerTimeZone: () => "Europe/Madrid",
+    },
   );
   wakes.start();
   cleanup.push(() => wakes.stop());
@@ -2005,6 +2027,96 @@ test("an unclear call warns of a possible booking without giving an unconfirmed 
   expect(messages[0]).toContain("Copper Plum");
   expect(messages[0]).not.toContain("20:30");
   expect(messages[0]).not.toContain("Spoken exchange");
+});
+
+describe.each([
+  {
+    language: "en",
+    booked: "A booking was agreed on the call. Check the confirmation for details.",
+    checking: "A reservation may exist. Check with the venue before booking again.",
+    declined: "The venue declined the request.",
+    answered: "The answer is saved in the goal.",
+    waiting: "scheduled retry · Retry at Fri, 8 Jan 2027, 13:00 (Europe/Madrid)",
+    cancelled: "cancelled · Further calls stopped. Check anything already agreed.",
+    notHungUp: "Could not confirm the phone hung up. Check what was agreed.",
+    deleted: "A booking was agreed. Check the confirmation before making other plans.",
+  },
+  {
+    language: "es-ES",
+    booked: "En la llamada se acordó una reserva. Mira los detalles en la confirmación.",
+    checking: "Puede que haya una reserva. Pregunta al local antes de volver a reservar.",
+    declined: "El local dijo que no.",
+    answered: "La respuesta está guardada en el objetivo.",
+    waiting:
+      "llamada programada · Próximo intento: viernes, 8 de enero de 2027, 13:00 (Europe/Madrid)",
+    cancelled: "cancelado · No se harán más llamadas. Comprueba lo que ya estuviera acordado.",
+    notHungUp: "No se pudo confirmar que el teléfono colgara. Comprueba qué se acordó.",
+    deleted: "Se acordó una reserva. Mira la confirmación antes de hacer otros planes.",
+  },
+] as const)("an owner who reads $language and stopped the goal", ({ language, ...told }) => {
+  test.each([
+    ["booked", { verdict: "agreed", evidence: 0, commitment: "made" }, "transaction"],
+    ["checking", { verdict: "unverified" }, "transaction"],
+    ["declined", { verdict: "declined", evidence: 0, commitment: "none" }, "transaction"],
+    ["answered", { verdict: "answered", evidence: 0, commitment: "none" }, "information"],
+  ] as const)("reads what came of the call in it (%s)", async (outcome, review, action) => {
+    const f = setup();
+    await f.dial({ mandate: { ...input.mandate, action } });
+    f.connect();
+    f.sim.review = review;
+    await f.end("Thank you for calling.");
+    f.stop();
+    const { messages } = watchDeletion(f, language);
+    expect(messages).toEqual([`Copper Plum. ${told[outcome]}`]);
+  });
+
+  test("reads in it that a call was planned and will not go out", async () => {
+    const f = setup();
+    const { messages } = watchDeletion(f, language);
+    await f.dial(closed);
+    // The goal has yet to look at the plan, and at news that it was not kept, when they stop it.
+    const { id } = f.read();
+    const planned = f.calls.getErrand(f.goals.waiting()[0]!)!;
+    f.goals.stillWaiting(planned, planned.nextRetryAt!, "The phone could not place it in time.");
+    f.stop();
+    await until(() => !f.goals.waiting().length, "queued call cancelled");
+    expect(f.store.nextReceipt(id)).toBeNull();
+    expect(messages).toContain("Copper Plum · The phone could not place it in time.");
+    expect(messages.at(-1)).toBe(`Copper Plum · ${told.cancelled}`);
+    expect(messages.join("\n")).not.toMatch(/reconsider|stays queued/iu);
+    // The goal's own record keeps the wording that its model reads.
+    expect(f.read().evidence.at(-1)?.text).toContain("Further calls stopped.");
+  });
+
+  test("reads in it when a planned call is still to go out", async () => {
+    const f = setup();
+    await f.dial(closed);
+    const { receiptId } = f.store.nextReceipt(f.read().id)!;
+    const receipt = { receiptId, given: f.read().evidence.at(-1)!.text };
+    const { call } = goalTexts(language);
+    const written = (at: string) => writtenTime(at, "Europe/Madrid", language);
+    expect(callReceipt(f.bookings, receipt, call, written)).toBe(`Copper Plum · ${told.waiting}`);
+  });
+
+  test("reads in it that the phone may still be on the call", async () => {
+    const f = setup();
+    f.sim.cannotHangUp = true;
+    const { messages } = watchDeletion(f, language);
+    await f.dial();
+    f.stop();
+    await until(() => messages.length > 0, "the notice");
+    expect(messages).toContain(`Copper Plum. ${told.notHungUp}`);
+  });
+
+  test("reads in it what is left of a deleted conversation", async () => {
+    const f = setup();
+    const { messages, remove } = watchDeletion(f, language);
+    await f.dial();
+    f.connect();
+    await f.end("Your table for two is booked.");
+    await remove();
+    expect(messages).toEqual([told.deleted]);
+  });
 });
 
 test("a promised callback leaves the booking unconfirmed when the owner stops", async () => {

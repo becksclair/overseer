@@ -96,7 +96,8 @@ import {
 import type { OwnerPhoneEscalation, OwnerPhoneEscalationResult } from "./phone-escalation-tool.ts";
 import { type RequestProgress, RequestRecord } from "./request-progress.ts";
 import { errandTexts, type ErrandTexts } from "./errand-texts.ts";
-import { clockIn, utcOffset } from "./owner-clock.ts";
+import { CALLS_STOPPED } from "./goal-texts.ts";
+import { utcOffset, writtenTime } from "./owner-clock.ts";
 import { PhoneLineControlError, type PhoneLineControlBridge } from "./phone-line-control.ts";
 import type { PhoneLineSettingsRecord } from "./phone-line-settings.ts";
 import {
@@ -2260,7 +2261,7 @@ function callbackAnswers(
   });
   return {
     extraction,
-    mergedTerms: mergeAcceptedTerms(matchedErrand.acceptedTerms, extraction, language),
+    mergedTerms: mergeAcceptedTerms(matchedErrand.acceptedTerms, extraction, language, ownerLocale),
   };
 }
 
@@ -2717,7 +2718,7 @@ export class OutboundErrandOrchestrator {
       state: "cancelled",
       nextRetryAt: null,
       callbackExpectedUntil: null,
-      pendingQuestion: "Further calls stopped. Check anything already agreed.",
+      pendingQuestion: CALLS_STOPPED,
       updatedAt: this.#now().toISOString(),
     });
   }
@@ -5914,6 +5915,7 @@ export class OutboundErrandOrchestrator {
         existingErrand.acceptedTerms,
         extraction,
         active.brief.targetLanguage,
+        locale,
       );
       const shouldLockCommitment =
         existingErrand.commitmentLocked ||
@@ -7341,13 +7343,10 @@ export class OutboundErrandOrchestrator {
     return true;
   }
 
-  /** A day and time as the owner writes them, by their own clock, whose zone it names. */
+  /** By the owner's own clock. */
   #when(errand: Pick<PhoneErrandRecord, "originatingSessionId">, at: string): string {
-    const locale = this.#ownerLocale(errand);
     const timeZone = this.#options.ownerTimeZone?.() ?? this.#timeZone();
-    if (locale !== "es-ES") return clockIn(timeZone).full(at);
-    const style = { dateStyle: "full", timeStyle: "short", timeZone } as const;
-    return `${new Intl.DateTimeFormat(locale, style).format(new Date(at))} (${timeZone})`;
+    return writtenTime(at, timeZone, this.#ownerLocale(errand));
   }
 
   #timeZone() {
@@ -8132,7 +8131,10 @@ export class OutboundErrandOrchestrator {
           pendingQuestion: chosen.refused,
           updatedAt: nowIso,
         });
-        await this.#reportNotCalled(errand, options.effectKey, chosen.refused);
+        const { noModel, whyNoModel } = this.#texts(errand).inbox;
+        const { model, why, effort } = chosen.because;
+        const reason = noModel(whyNoModel[why](model, effort));
+        await this.#reportNotCalled(errand, options.effectKey, reason);
         return "superseded";
       }
       if (isGoalCall(errand.errandId) && (!grant || !this.#options.goalCalls?.retry(errand))) {
@@ -8218,7 +8220,7 @@ export class OutboundErrandOrchestrator {
           await this.#reportNotCalled(
             errand,
             options.effectKey,
-            [this.#texts(errand).inbox.phoneRefused, ack.error].filter(Boolean).join(" "),
+            this.#texts(errand).inbox.phoneRefused(ack.error),
           );
         }
         return "failed";

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import type { EventEnvelope, PhoneLineCallCommandAck } from "@overseer/protocol";
 import { makeSettings } from "./outbound-errand-fixture.ts";
+import type { BusinessCallChoice } from "./worker-profiles.ts";
 import {
   OutboundErrandOrchestrator,
   type OutboundErrandOrchestratorOptions,
@@ -109,6 +110,51 @@ describe("errand notifications", () => {
     expect(lab.notified()).toEqual([`Restaurante A — ${title}`]);
   });
 
+  test.each([
+    [
+      "en",
+      "The phone could not place the call. Not ready",
+      "No call was placed, because the model for business calls cannot run. The provider of gpt-6.1-terra did not answer, so trying again later may work. You can choose another model in Settings, under Worker models.",
+    ],
+    [
+      "es-ES",
+      "El teléfono no pudo hacer la llamada. Respondió: «Not ready».",
+      "No se ha llamado, porque el modelo para llamar a los negocios no puede funcionar. El proveedor de gpt-6.1-terra no respondió. Puede que funcione más tarde. Puedes elegir otro en Settings, en «Worker models».",
+    ],
+  ] as const)(
+    "a retry that is not dialed says why to an owner who reads %s",
+    async (language, refusedByPhone, noModel) => {
+      const model = { instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] };
+      let choice: BusinessCallChoice = { model };
+      const lab = setup({ ownerLocale: () => language, businessCallModel: async () => choice });
+      const summaries = () =>
+        lab.errands.store
+          .listInboxItems({ nowIso: lab.clock.now.toISOString() })
+          .filter(({ priority }) => priority === "high")
+          .map(({ summary }) => summary);
+      const errandId = await call(lab, { maxRetryAttempts: 2 }, undefined);
+      choice = {
+        refused: "No call was placed.",
+        because: { model: "gpt-6.1-terra", why: "unreachable" },
+      };
+      lab.clock.now = new Date("2026-12-21T09:25:00.000Z");
+      await lab.errands.processScheduledWork(lab.clock.now);
+      expect(summaries()).toEqual([noModel]);
+      // The plan that the models read stays in English.
+      expect(lab.errands.getErrand(errandId)?.pendingQuestion).toBe("No call was placed.");
+
+      const other = setup({ ownerLocale: () => language });
+      await call(other, { maxRetryAttempts: 2 }, undefined);
+      other.line.answer = async () => ({ ok: false, error: "Not ready" });
+      other.clock.now = new Date("2026-12-21T09:25:00.000Z");
+      await other.errands.processScheduledWork(other.clock.now);
+      const item = other.errands.store
+        .listInboxItems({ nowIso: other.clock.now.toISOString() })
+        .find(({ priority }) => priority === "high");
+      expect(item?.summary).toBe(refusedByPhone);
+    },
+  );
+
   test.each([true, false])(
     "a declined venue and its alternate notify once (alternate can be called: %p)",
     async (callable) => {
@@ -116,7 +162,12 @@ describe("errand notifications", () => {
       let checks = 0;
       const lab = setup({
         businessCallModel: async () =>
-          ++checks === 1 || callable ? { model } : { refused: "Synthetic reason." },
+          ++checks === 1 || callable
+            ? { model }
+            : {
+                refused: "Synthetic reason.",
+                because: { model: "gpt-6.1-terra", why: "unreachable" },
+              },
         judgeErrand: async ({ turns }) => ({
           verdict: "declined",
           evidence: turns.findLastIndex(({ speaker }) => speaker === "venue"),

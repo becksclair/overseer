@@ -2174,6 +2174,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
     options.objectiveRunner &&
     new ObjectiveWakes(ledger.database, ledger.objectives, options.objectiveRunner, {
       owner: routineOwner!,
+      ownerLanguage: () => ownerLanguage(ledger),
+      ownerTimeZone: () => ownerClock.timeZone,
       onArmed: () => reminders.changed(),
       onError: options.onError,
     });

@@ -1368,6 +1368,54 @@ test("a callback resolves only the missing terms of the same offer", () => {
   expect(finish("El nuevo precio son 25 euros por persona.").missingAnswers).toContain("minimum");
 });
 
+describe.each([
+  { ownerLocale: "en", other: "es-ES", summary: "ref TK-402 · total 45 €", each: "per person" },
+  { ownerLocale: "es-ES", other: "en", summary: "ref. TK-402 · total 45 €", each: "por persona" },
+] as const)(
+  "terms for an owner who reads $ownerLocale",
+  ({ ownerLocale, other, summary, each }) => {
+    const part = ownerLocale === "en" ? "part 98-A" : "pieza 98-A";
+    const quote = (
+      text: string,
+      value: string,
+      context: Omit<Partial<PhoneOutcomeExtractionContext>, "review"> = {},
+      priceBasis?: "each",
+    ) =>
+      extractSpeakerAttributedOutcome([turn("UserTurnFinal", text)], true, {
+        ...baseContext,
+        ownerLocale,
+        ...context,
+        review: { verdict: "answered", evidence: 0, price: { turn: 0, value }, priceBasis },
+      });
+
+    test.each(["en", "es-ES"] as const)("name their parts in it, on a call in %s", (language) => {
+      const { acceptedTerms } = quote("Son 45 €. Referencia TK-402. SKU 98-A.", "45 €", {
+        language,
+      });
+      expect(acceptedTerms.summary).toBe(`${summary} · ${part}`);
+      const again = quote("Son 45 €.", "45 €");
+      const merged = mergeAcceptedTerms(acceptedTerms, again, language, ownerLocale);
+      expect(merged.summary).toBe(`${summary} · ${part}`);
+    });
+
+    test("say in it that a price is for each guest, and keep what was agreed with it", () => {
+      const forGuests = { mandate: priceMandate, language: other };
+      const each45 = (locale: "en" | "es-ES") =>
+        quote("Son 45 €.", "45 €", { ...forGuests, ownerLocale: locale }, "each");
+      expect(each45(ownerLocale).acceptedTerms.price).toBe(`45 € ${each}`);
+      // The owner read another language when the first of these was saved.
+      const earlier = { ...each45(other).acceptedTerms, minimum: "mínimo dos" };
+      expect(earlier.price).not.toBe(`45 € ${each}`);
+      expect(mergeAcceptedTerms(earlier, each45(ownerLocale), other, ownerLocale)).toMatchObject({
+        price: `45 € ${each}`,
+        minimum: "mínimo dos",
+      });
+      const dearer = quote("Son 50 €.", "50 €", forGuests, "each");
+      expect(mergeAcceptedTerms(earlier, dearer, other, ownerLocale).minimum).toBeUndefined();
+    });
+  },
+);
+
 test("the corrected offer retains its next sentence about notice", () => {
   const lines = [
     "Mira, la tengo a veintidós euros por persona",

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ObjectiveCreate, ObjectiveUpdate } from "@overseer/protocol";
+import type { ObjectiveCreate, ObjectiveUpdate, VoiceLocale } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
 import { z } from "zod";
 import { chooseObjectiveTools, type ObjectiveToolEffect } from "./objective-authority.ts";
@@ -67,7 +67,7 @@ const settle = async () => {
 function world(
   options: Partial<
     Pick<ObjectiveRunner, "offers" | "deliver" | "postsInChat" | "passReply" | "explainStop">
-  > = {},
+  > & { language?: VoiceLocale } = {},
 ) {
   const directory = mkdtempSync(join(tmpdir(), "overseer-objective-wakes-"));
   cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
@@ -99,6 +99,8 @@ function world(
     const store = new ObjectiveStore(ledger.database, { now: () => new Date(time.now) });
     const wakes = new ObjectiveWakes(ledger.database, store, runner, {
       owner: self,
+      ownerLanguage: () => options.language ?? "en",
+      ownerTimeZone: () => "UTC",
       onArmed: () => clock.changed(),
       now,
       onError,
@@ -2561,10 +2563,15 @@ test("a grant ending without a reply wakes the goal to report", async () => {
   expect(w.runs).toHaveLength(1);
 });
 
-async function submittedTable(paid = false, explainStop?: ObjectiveRunner["explainStop"]) {
+async function submittedTable(
+  paid = false,
+  explainStop?: ObjectiveRunner["explainStop"],
+  language?: VoiceLocale,
+) {
   const messages: string[] = [];
   const w = world({
     explainStop,
+    language,
     deliver: ({ message, eventId }) => {
       append(w.ledger, "notices", {
         type: "AssistantTurnFinal",
@@ -2627,6 +2634,105 @@ async function submittedTable(paid = false, explainStop?: ObjectiveRunner["expla
   await w.store.bookings.submitPage(attempt, async () => ({}));
   return { w, id, run, messages, attempt, offer };
 }
+
+describe.each([
+  {
+    language: "en",
+    open: "Tickets (2 items, EUR 88 total) may have gone through. Check for a bank prompt now. Order verification is still in progress.",
+    bought: "Purchase confirmed: Tickets (2 items, EUR 88 total).",
+    failed: "No order or charge was made for Tickets (2 items, EUR 88 total).",
+    deleted: /^The EUR 88 payment at .+ may have gone through\. Checks have stopped/u,
+    prompt: "Check for a bank prompt now. I haven't verified the EUR 20 payment or guarantee yet.",
+    paid: "Your booking and the EUR 20 payment are confirmed.",
+    unpaid:
+      "No EUR 20 charge was made. The reservation was confirmed, but it may depend on the deposit.",
+  },
+  {
+    language: "es-ES",
+    open: "Puede que esto saliera adelante: Tickets (cantidad: 2, total: EUR 88). Mira ahora si tu banco te pide confirmación. Sigo comprobando el pedido.",
+    bought: "Compra confirmada: Tickets (cantidad: 2, total: EUR 88).",
+    failed: "No se hizo ningún pedido ni cargo: Tickets (cantidad: 2, total: EUR 88).",
+    deleted: /^Puede que esto saliera adelante: pago de EUR 88 \(.+\)\. He dejado de comprobarlo/u,
+    prompt:
+      "Mira ahora si tu banco te pide confirmación. Aún no he podido comprobar el pago o la garantía de EUR 20.",
+    paid: "Tu reserva y el pago de EUR 20 están confirmados.",
+    unpaid:
+      "No se hizo ningún cargo de EUR 20. La reserva se confirmó, pero puede que dependa de la señal.",
+  },
+] as const)("an owner who reads $language", ({ language, ...told }) => {
+  test.each(["bought", "failed", "deleted"] as const)(
+    "is told in it what came of an order (%s)",
+    async (outcome) => {
+      const messages: string[] = [];
+      const w = world({
+        language,
+        deliver:
+          ({ message }) =>
+          () =>
+            void messages.push(message!),
+      });
+      const id = await w.create({ title: "Tickets", next: { kind: "wake", at: iso(1) } });
+      const terms = {
+        what: "Tickets",
+        quantity: 2,
+        currency: "EUR",
+        sellers: ["Stage"],
+        maxTotal: 90,
+        expires: iso(120),
+      };
+      const asked = w.asked("Buy both for up to 90 all in.");
+      const { revision } = w.read(id);
+      const grant = w.store.allowPurchase(id, { expectedRevision: revision, terms }, asked);
+      if (!grant.ok) throw new Error(grant.reason);
+      await w.at(1);
+      const run = w.runs[0]!;
+      const items = [{ name: "Tickets", quantity: 2 }];
+      const order = { shop: "Stage", items, total: 88, currency: "EUR" };
+      const paid = w.store.purchases.claim(run.objective, order, run.signal);
+      if (paid.kind !== "claimed") throw new Error(paid.reason);
+      if (outcome === "deleted") {
+        startSession(w.ledger, "other");
+        beginDeletion(w.ledger, "other", "today")();
+        await settle();
+        await run.finish(failed("Stopped"));
+        expect(messages).toEqual([expect.stringMatching(told.deleted)]);
+        expect(messages[0]).not.toContain("Tickets");
+        return;
+      }
+      await run.finish(failed("Cut off"));
+      expect(messages).toEqual([told.open]);
+      expect(w.store.purchases.settle(id, paid.attempt, outcome)).toBe(true);
+      await w.restart(2);
+      expect(messages).toEqual([told.open, told[outcome]]);
+      expect(w.errors).toEqual([]);
+    },
+  );
+
+  test.each(["bought", "failed"] as const)(
+    "is told in it what came of a deposit, whatever the writer was given (%s)",
+    async (outcome) => {
+      const explained: string[] = [];
+      const writer = async (_goal: unknown, _origin: unknown, receipt: string) => {
+        explained.push(receipt);
+        return undefined;
+      };
+      const { w, id, run, messages, attempt } = await submittedTable(true, writer, language);
+      const table = w.store.bookings.get(attempt)!;
+      w.store.pause(id, { expectedRevision: w.read(id).revision }, owner);
+      await settle();
+      await run.finish(failed("Stopped"));
+      expect(messages[0]).toBe(told.prompt);
+      expect(w.store.bookings.settle(table, "booked", "Plum confirmed Friday for two.")).toBe(true);
+      expect(w.store.purchases.settle(id, table.payment!, outcome)).toBe(true);
+      await w.restart(2);
+      expect(messages.at(-1)).toContain(outcome === "bought" ? told.paid : told.unpaid);
+      // A model writes from the receipt, which stays as it was.
+      expect(explained.join("\n")).not.toContain("banco");
+      expect(explained.join("\n")).toContain("EUR 20");
+      expect(w.errors).toEqual([]);
+    },
+  );
+});
 
 test.each(["pause", "end", "delete"] as const)(
   "stopping after the click reaches the owner once before a restart (%s)",

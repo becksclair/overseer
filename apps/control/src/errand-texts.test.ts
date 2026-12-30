@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { ownClock } from "@overseer/test-support/clock";
 import { errandTexts } from "./errand-texts.ts";
+import { goalTexts } from "./goal-texts.ts";
 import { Ledger } from "./ledger.ts";
 import {
   OutboundErrandOrchestrator,
@@ -24,21 +25,28 @@ function written(texts: object, path = ""): [string, string][] {
     if (typeof text === "string") return [[at, text]];
     if (typeof text !== "function") return written(text, `${at}.`);
     const isOfList = at === "outcome.and" || at === "outcome.quotes";
-    return [[at, isOfList ? text(["uno", "dos", "tres"]) : text("uno", "dos", "tres")]];
+    if (isOfList) return [[at, text(["uno", "dos", "tres"])]];
+    return [[at, at === "call.state" ? text("failed") : text("uno", "dos", "tres")]];
   });
 }
 
-const given = (text: string) => ["uno", "dos", "tres"].filter((word) => text.includes(word));
+const given = (text: string) => text.match(/\b(?:uno|dos|tres)\b/gu)?.toSorted() ?? [];
 
-test("a Spanish owner reads nothing in English, and nothing that a call gave is lost", () => {
-  const english = new Map(written(errandTexts("en")));
-  const spanish = written(errandTexts("es-ES"));
-  expect(spanish.map(([path]) => path)).toEqual([...english.keys()]);
-  for (const [path, text] of spanish) {
-    expect(text, path).not.toBe(english.get(path)!);
-    expect(given(text), path).toEqual(given(english.get(path)!));
-  }
-});
+test.each([
+  ["an errand", errandTexts],
+  ["a goal", goalTexts],
+])(
+  "a Spanish owner reads nothing of %s in English, and nothing that it gave is lost",
+  (_, texts) => {
+    const english = new Map(written(texts("en")));
+    const spanish = written(texts("es-ES"));
+    expect(spanish.map(([path]) => path)).toEqual([...english.keys()]);
+    for (const [path, text] of spanish) {
+      expect(text, path).not.toBe(english.get(path)!);
+      expect(given(text), path).toEqual(given(english.get(path)!));
+    }
+  },
+);
 
 test("names what is open one after the other", () => {
   const { and } = errandTexts("es-ES").outcome;
