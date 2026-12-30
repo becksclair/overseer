@@ -625,7 +625,7 @@ import {
   type RequestRights,
   type SessionBootstrap,
 } from "./service.ts";
-import type { CallMotion } from "./device-tools.ts";
+import { type CallMotion, hoursFrom } from "./device-tools.ts";
 import {
   applicableCandidates,
   chooseTandem,
@@ -9487,12 +9487,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       .filter(Boolean)
                       .join("\n\n")
                   : "";
+              const hours = isTold ? hoursFrom(bound) : undefined;
               const visitHours =
-                isTyped && isTold
-                  ? controlPrompts(sessionLocale(claimed.sessionId)).visitHours(
-                      bound.has("find_nearby_place"),
-                    )
-                  : undefined;
+                hours && controlPrompts(sessionLocale(claimed.sessionId)).visitHours(hours);
               const action =
                 (known || visitHours || facts?.apps) && cued.kind === "prompt"
                   ? {
