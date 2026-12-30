@@ -10132,12 +10132,35 @@ export function createControlService(options: ControlServiceOptions = {}) {
         if (heldByAsker(expected) || bindOptions.afterCall?.ownerHolds()) return "held";
         return sameOwner() ? "suspended" : "over";
       });
+      /** Notes what a tool gives before the next one can begin, also between two calls of a script. */
+      const noted =
+        (use: OperatorToolBinding["invoke"]): OperatorToolBinding["invoke"] =>
+        async (name, args, call) => {
+          const { untrustedSources = [] } = call;
+          for (const source of untrustedSources) readFrom.add(source);
+          hasReadBefore ??= untrustedSources.some((source) => !COMES_WITH_REQUEST.has(source));
+          if (hasReadPrivate()) webAddresses.wrote(args);
+          const result = await use(name, args, call);
+          if (isUntrustedToolResult(result)) {
+            noteRead(name);
+            readSources = joinSources([readSources, sourcesRead(result)]);
+          }
+          return result;
+        };
+      // Even when phoneTrust starts as owner, wrap with dynamic enforcement so a downgrade
+      // to external_phone / owner_locked immediately denies all owner tools.
+      const onThisLine = (tools: OperatorToolBinding) =>
+        readPhoneContext ? externalPhoneToolPolicy.wrapBinding(tools, readPhoneContext) : tools;
       // A selected lookup is personal, so nothing from its turn is evidence for a procedure.
-      const finalBinding = sessionTools.wrap(
+      const ownBinding =
         procedures && !lookup
           ? bindBrainEvidence(ledger.database, expected, registry, ownerBrainCurrent)
-          : registry,
-      );
+          : registry;
+      const inScript = onThisLine({ tools: ownBinding.tools, invoke: noted(ownBinding.invoke) });
+      const finalBinding = sessionTools.wrap(ownBinding, (name, args, call, kept) => {
+        readSources = joinSources([readSources, kept]);
+        return inScript.invoke(name, args, call);
+      });
       const wrappedBinding =
         options.deferredTools && !ephemeralReplay && !lookup && !bindOptions?.skipDeferredWrap
           ? options.deferredTools.wrap(finalBinding, {
@@ -10204,24 +10227,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
         ...(wrappedBinding.getSkillOverride
           ? { getSkillOverride: () => wrappedBinding.getSkillOverride?.() }
           : {}),
-        async invoke(name, args, call) {
-          const { untrustedSources = [] } = call;
-          for (const source of untrustedSources) readFrom.add(source);
-          hasReadBefore ??= untrustedSources.some((source) => !COMES_WITH_REQUEST.has(source));
-          if (hasReadPrivate()) webAddresses.wrote(args);
-          const result = await wrappedBinding.invoke(name, args, call);
-          if (isUntrustedToolResult(result)) {
-            noteRead(name);
-            readSources = joinSources([readSources, sourcesRead(result)]);
-          }
-          return result;
-        },
+        invoke: noted((name, args, call) => wrappedBinding.invoke(name, args, call)),
       };
-      // Even when phoneTrust starts as owner, wrap with dynamic enforcement so a downgrade
-      // to external_phone / owner_locked immediately denies all owner tools.
-      return readPhoneContext
-        ? externalPhoneToolPolicy.wrapBinding(taintTrackingBinding, readPhoneContext)
-        : taintTrackingBinding;
+      return onThisLine(taintTrackingBinding);
     },
     hasDesktopSnapshotCapability(sessionId: string): boolean {
       const current = ledger.currentSessionConnection(sessionId);

@@ -1,4 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
+import type { OperatorToolBinding } from "@overseer/operator-contract";
+import type { Sources } from "@overseer/protocol";
 import { z } from "zod";
 import { sessionHere } from "./node-repl-fixture.ts";
 import { NodeReplWorkerPool, resolveNodeReplBinary } from "./node-repl-worker.ts";
@@ -21,7 +23,10 @@ const isInstalled = !!resolveNodeReplBinary();
 const inRealSession = test.skipIf(!isInstalled);
 
 /** A session with invented tools behind it. */
-function session(answers: Record<string, (args: any, call: any) => unknown>) {
+function session(
+  answers: Record<string, (args: any, call: any) => unknown>,
+  onKept: (kept: Sources) => void = () => undefined,
+) {
   const bridge = new SessionTools();
   const pool = new NodeReplWorkerPool();
   closing.push(
@@ -34,7 +39,7 @@ function session(answers: Record<string, (args: any, call: any) => unknown>) {
     tool("open", { id: z.number() }),
     tool("send", { to: z.string() }),
   ];
-  const binding = bridge.wrap({
+  const own: OperatorToolBinding = {
     tools: [
       ...js.tools,
       ...tools,
@@ -44,6 +49,10 @@ function session(answers: Record<string, (args: any, call: any) => unknown>) {
     ],
     invoke: async (name, args, call) =>
       name.startsWith("js") ? js.invoke(name, args, call) : answers[name]!(args, call),
+  };
+  const binding = bridge.wrap(own, (name, args, call, kept) => {
+    onKept(kept);
+    return own.invoke(name, args, call);
   });
   let n = 0;
   return (code: string, more: { timeout_ms?: number; signal?: AbortSignal } = {}) =>
@@ -208,6 +217,18 @@ test("some tools are only called directly", async () => {
     const { data } = await run(`await tools.${name}()`);
     expect(data).toMatchObject({ isError: true, text: expect.stringContaining("no such tool") });
   }
+});
+
+inRealSession("each call is told what the session had before the script", async () => {
+  const told: unknown[] = [];
+  const chat = { kind: "untrusted", source: "whatsapp", data: 1 };
+  const run = session({ find: () => chat }, (kept) => told.push(kept));
+  const find = 'await tools.find({ what: "a" });';
+  await run(`var note = ${find} ${find}`);
+  await run(find);
+  await run("");
+  await run(find);
+  expect(told).toEqual([[], [], [{ kind: "whatsapp", isCarried: true }], []]);
 });
 
 const SCRIPT = { kind: "script" };

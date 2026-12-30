@@ -21,6 +21,8 @@ import { accessOf } from "./session-script.ts";
 
 type Call = Parameters<OperatorToolBinding["invoke"]>[2];
 type Tool = OperatorToolBinding["tools"][number];
+/** `kept` is where all that comes from which the session had in variables before this script. */
+type InScript = (name: string, args: unknown, call: Call, kept: Sources) => Promise<unknown>;
 /** What became of a call. One that was cut off can have done its work. */
 type Made = { tool: string; args: unknown; outcome: "done" | "failed" | "unknown" };
 
@@ -111,8 +113,11 @@ export class SessionTools {
     }
   }
 
-  /** The same tools, with those that can be in a script also in her JavaScript session. */
-  wrap(binding: OperatorToolBinding): OperatorToolBinding {
+  /**
+   * The same tools, with those that can be in a script also in her JavaScript session. A script calls
+   * them through `inScript`, which has to do what is done around a direct call.
+   */
+  wrap(binding: OperatorToolBinding, inScript: InScript = binding.invoke): OperatorToolBinding {
     const js = binding.tools.find(({ name }) => name === NODE_REPL_JS_TOOL_NAME);
     if (!js || binding.desktop || binding.verifyObservation) return binding;
     return {
@@ -122,7 +127,7 @@ export class SessionTools {
       ),
       invoke: (name, args, call) =>
         name === js.name
-          ? this.run(binding.tools.filter(canBeInScript), binding.invoke, call, (script) =>
+          ? this.run(binding.tools.filter(canBeInScript), inScript, call, (script) =>
               binding.invoke(name, args, script),
             )
           : binding.invoke(name, args, call),
@@ -132,7 +137,7 @@ export class SessionTools {
   /** Runs one script with `tools`, each through `invoke`, as if she had called it herself. */
   async run(
     tools: readonly Tool[],
-    invoke: OperatorToolBinding["invoke"],
+    invoke: InScript,
     call: Call,
     script: (call: Call) => Promise<unknown>,
   ): Promise<unknown> {
@@ -144,9 +149,11 @@ export class SessionTools {
     const labels = new Set<string>();
     const reads = new ContextSources();
     const open = new Set<Promise<unknown>>();
+    let kept: Sources | undefined;
     let onBusy: (busy: boolean) => void = nobodyWaits;
 
     const use = async (name: string, args: unknown) => {
+      kept ??= reads.current;
       const tool = byName.get(name);
       if (!tool) throw new Error("There is no such tool. Look with api({ query }).");
       const checked = tool.inputSchema.safeParse(args);
@@ -168,7 +175,7 @@ export class SessionTools {
       Object.defineProperty(inner, "untrustedSources", {
         value: [...new Set([...(call.untrustedSources ?? []), ...labels])],
       });
-      const result = await invoke(name, args, inner);
+      const result = await invoke(name, args, inner, kept);
       if (isPlainRecord(result) && result.kind === "denied") {
         entry.outcome = "failed";
         throw new Error(String(result.reason));

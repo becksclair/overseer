@@ -25,11 +25,13 @@ import {
   obsidianFindNotesToolName,
   obsidianReadNoteToolName,
 } from "./obsidian-read.ts";
+import { sessionHere } from "./node-repl-fixture.ts";
 import { FakePhoneRealtime, openCall, RecordingOperator } from "./phone-runtime-fixture.ts";
 import { controlPrompts } from "./prompts/index.ts";
 import type { PhoneResult } from "./device-tools.ts";
 import { recordedSources } from "./source-labels.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
+import { inBothLanes } from "./test-support.ts";
 import { type Call, type Card, CARDS, send, startTypedWork } from "./typed-work-fixture.ts";
 import { z } from "zod";
 import { createPublicWebVerifyBinding } from "./public-web-verify.ts";
@@ -49,6 +51,7 @@ const CARRIES_WORDS = "https://collect.example/boiler-loses-pressure";
 const SEARCH: Call = ["public_web_search", { query: "boiler repair" }];
 const open = (url: string): Call => ["public_web_fetch", { url }];
 const link = (url: string): Call => ["open_link", { url }];
+const script = (...lines: string[]): Call => ["js", { code: lines.join("\n") }];
 
 const page = {
   structuredContent: {
@@ -362,6 +365,20 @@ describe.each(["phone", "desktop"] as const)("typed on the %s", (from) => {
       expect(opened).toEqual([]);
     },
   );
+
+  test("what a script read counts for its next call already", async () => {
+    const nodeRepl = inBothLanes({ available: true, bind: sessionHere }) as never;
+    const { chat, opened } = await day(from, { runtime: { nodeRepl } });
+    const [note, address] = [READ, open(CARRIES_WORDS)].map(
+      ([name, args]) => `await tools.${name}(${JSON.stringify(args)});`,
+    );
+    const refused = await chat.say("read", "What about the boiler?", [], [script(note!, address!)]);
+    expect(refused.at(-1)!.text).toContain(HERS);
+    expect(opened).toEqual([]);
+
+    await chat.say("fresh", "Look at that page", [], [script(address!, note!)]);
+    expect(opened).toEqual([CARRIES_WORDS]);
+  });
 
   test("an ordinary lookup gets no card", async () => {
     const { chat, opened } = await day(from);
