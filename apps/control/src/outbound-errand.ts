@@ -72,6 +72,7 @@ import {
 } from "./now-followup-tool.ts";
 import {
   applyAsyncScrubber,
+  cardsIn,
   hasCardDetails,
   numbersGiven,
   REDACTED_PLACEHOLDER,
@@ -1250,12 +1251,14 @@ async function scrubStrict(
     OutboundErrandOrchestratorOptions,
     "extraSecrets" | "extraScrubber" | "asyncScrubber"
   > &
-    Pick<PersonalDataScrubOptions, "matterCodes" | "isNearCard">,
+    Pick<PersonalDataScrubOptions, "matterCodes" | "isNearCard" | "reportOf">,
 ): Promise<string> {
   const sync = scrubPersonalData(raw, {
-    stripForbiddenSections: true,
+    // The sections are those of the owner's notes.
+    stripForbiddenSections: !options.reportOf,
     matterCodes: options.matterCodes,
     isNearCard: options.isNearCard,
+    reportOf: options.reportOf,
     extraSecrets: options.extraSecrets,
     extraScrubber: options.extraScrubber,
   });
@@ -2257,17 +2260,26 @@ function buildTranscriptChunkId(baseId: string, part: number, total: number): st
   return `${clippedBase || "evt"}${suffix}`;
 }
 
+/** All that both sides said, to see whether a number is of a card that was talked of. */
+const allSaid = (events: readonly EventEnvelope[]) =>
+  events
+    .flatMap(({ type, payload }) =>
+      type === "UserTurnFinal" || type === "AssistantTurnFinal" ? payload.text : [],
+    )
+    .join(" ");
+
 export function buildScrubbedTranscriptEntries(
   events: readonly EventEnvelope[],
-  scrub: (text: string) => string,
+  secrets: Pick<PersonalDataScrubOptions, "extraSecrets" | "extraScrubber">,
   fallbackIso: string,
 ): PhoneLineTranscriptEntry[] {
+  const options = { ...secrets, reportOf: cardsIn(allSaid(events)) };
   const entries: PhoneLineTranscriptEntry[] = [];
   let includedTurns = 0;
   for (const event of events) {
     if (event.type !== "UserTurnFinal" && event.type !== "AssistantTurnFinal") continue;
     if (typeof event.payload.text !== "string") continue;
-    const text = collapseWhitespace(scrub(event.payload.text));
+    const text = collapseWhitespace(scrubPersonalData(event.payload.text, options));
     if (!text) continue;
     includedTurns += 1;
     const createdAt =
@@ -4633,6 +4645,15 @@ export class OutboundErrandOrchestrator {
     };
   }
 
+  #cardsAround({ sessionId, summary, question }: OwnerPhoneEscalation) {
+    return cardsIn(`${this.saidOnCall(sessionId)} ${summary} ${question}`);
+  }
+
+  /** All that both sides have said so far on the call that is up in this session. */
+  saidOnCall(phoneSessionId: string): string {
+    return allSaid(this.#options.readSessionEvents?.(phoneSessionId, "current") ?? []);
+  }
+
   /** Direct targeted owner instruction without a pending card. */
   async resumeErrandWithOwnerAnswer(
     errandId: string,
@@ -6408,6 +6429,10 @@ export class OutboundErrandOrchestrator {
       extraScrubber: this.#options.extraScrubber,
       asyncScrubber: this.#options.asyncScrubber,
     };
+    const reportOpts = {
+      ...scrubOpts,
+      reportOf: this.#cardsAround(escalation),
+    };
     const {
       action,
       inbox,
@@ -6415,8 +6440,8 @@ export class OutboundErrandOrchestrator {
       question: ask,
       title,
     } = errandTexts(this.#chatLocale(activeErrand));
-    const cleanSummary = collapseWhitespace(await scrubStrict(escalation.summary, scrubOpts));
-    const cleanQuestion = collapseWhitespace(await scrubStrict(escalation.question, scrubOpts));
+    const cleanSummary = collapseWhitespace(await scrubStrict(escalation.summary, reportOpts));
+    const cleanQuestion = collapseWhitespace(await scrubStrict(escalation.question, reportOpts));
     const cleanEscalation: OwnerPhoneEscalation = {
       ...escalation,
       summary: cleanSummary || ask.needsDecision,
@@ -6524,6 +6549,10 @@ export class OutboundErrandOrchestrator {
       extraScrubber: this.#options.extraScrubber,
       asyncScrubber: this.#options.asyncScrubber,
     };
+    const reportOpts = {
+      ...scrubOpts,
+      reportOf: this.#cardsAround(escalation),
+    };
     const { originatingSessionId, venueName, errandId } = meta;
     const isBeforeCall = meta.origin === "pre_call_errand";
     const { question: ask } = errandTexts(
@@ -6534,10 +6563,10 @@ export class OutboundErrandOrchestrator {
       : {
           ...escalation,
           summary:
-            collapseWhitespace(await scrubStrict(escalation.summary, scrubOpts)) ||
+            collapseWhitespace(await scrubStrict(escalation.summary, reportOpts)) ||
             ask.needsDecision,
           question:
-            collapseWhitespace(await scrubStrict(escalation.question, scrubOpts)) || ask.howToGoOn,
+            collapseWhitespace(await scrubStrict(escalation.question, reportOpts)) || ask.howToGoOn,
         };
 
     const { summary, question, urgency } = cleanEscalation;
@@ -6849,6 +6878,7 @@ export class OutboundErrandOrchestrator {
         extraScrubber: this.#options.extraScrubber,
         asyncScrubber: this.#options.asyncScrubber,
       };
+      const reportOpts = { ...scrubOpts, reportOf: cardsIn(allSaid(events)) };
 
       const { voiceTrouble = input.voiceTrouble } = active;
       const lineEnd = endedBy(active.callEnd);
@@ -6897,7 +6927,7 @@ export class OutboundErrandOrchestrator {
       let review: import("@overseer/provider-openai").ErrandReview | null | undefined;
       const turns = connected ? await this.#scrubbedTurns(heard) : [];
       const found = await readOnCall(recorded, this.#options.timeZone, (text) =>
-        scrubStrict(text, scrubOpts),
+        scrubStrict(text, reportOpts),
       );
       if (judge && !pendingOutcome && (turns.length || actions?.keypad || actions?.hangup)) {
         snapshot = privateObjective(
@@ -7025,33 +7055,33 @@ export class OutboundErrandOrchestrator {
       ]
         .filter(Boolean)
         .join(" ");
-      const scrubbedNotes = collapseWhitespace(await scrubStrict(notes, scrubOpts));
+      const scrubbedNotes = collapseWhitespace(await scrubStrict(notes, reportOpts));
       const scrubbedFollowupEntry = rawOutcome.followupEntry
         ? truncateChars(
-            collapseWhitespace(await scrubStrict(rawOutcome.followupEntry, scrubOpts)),
+            collapseWhitespace(await scrubStrict(rawOutcome.followupEntry, reportOpts)),
             MAX_NOW_FOLLOWUP_ENTRY_CHARS,
           )
         : undefined;
       const scrubbedConfirmationRef = rawOutcome.confirmationReference
-        ? collapseWhitespace(await scrubStrict(rawOutcome.confirmationReference, scrubOpts))
+        ? collapseWhitespace(await scrubStrict(rawOutcome.confirmationReference, reportOpts))
         : undefined;
       const scrubbedEta = rawOutcome.etaOrTime
-        ? collapseWhitespace(await scrubStrict(rawOutcome.etaOrTime, scrubOpts))
+        ? collapseWhitespace(await scrubStrict(rawOutcome.etaOrTime, reportOpts))
         : undefined;
       const scrubbedDate = rawOutcome.date
-        ? collapseWhitespace(await scrubStrict(rawOutcome.date, scrubOpts))
+        ? collapseWhitespace(await scrubStrict(rawOutcome.date, reportOpts))
         : undefined;
       const scrubbedPrice = rawOutcome.price
-        ? collapseWhitespace(await scrubStrict(rawOutcome.price, scrubOpts))
+        ? collapseWhitespace(await scrubStrict(rawOutcome.price, reportOpts))
         : undefined;
       const scrubbedSummary = rawOutcome.acceptedTermsSummary
-        ? collapseWhitespace(await scrubStrict(rawOutcome.acceptedTermsSummary, scrubOpts))
+        ? collapseWhitespace(await scrubStrict(rawOutcome.acceptedTermsSummary, reportOpts))
         : undefined;
       const scrubbedUnsureCodes =
         rawOutcome.unsureCodes &&
-        collapseWhitespace(await scrubStrict(rawOutcome.unsureCodes, scrubOpts));
+        collapseWhitespace(await scrubStrict(rawOutcome.unsureCodes, reportOpts));
       const scrubbedOpenQuestion = rawOutcome.openQuestion
-        ? collapseWhitespace(await scrubStrict(rawOutcome.openQuestion, scrubOpts))
+        ? collapseWhitespace(await scrubStrict(rawOutcome.openQuestion, reportOpts))
         : undefined;
 
       const memoryScope =
@@ -7263,6 +7293,7 @@ export class OutboundErrandOrchestrator {
             venueName: active.brief.venueName,
             turns,
           },
+          reportOf: reportOpts.reportOf,
           earlierTerms: existingErrand.acceptedTerms?.summary,
           askAfter: input.askAfter,
           closedObjective,
@@ -7336,16 +7367,7 @@ export class OutboundErrandOrchestrator {
       }
 
       // 3. Upsert redacted Phone Inbox summary item (idempotent).
-      const scrubbedTranscript = buildScrubbedTranscriptEntries(
-        events,
-        (text) =>
-          scrubPersonalData(text, {
-            stripForbiddenSections: true,
-            extraSecrets: this.#options.extraSecrets,
-            extraScrubber: this.#options.extraScrubber,
-          }),
-        nowIso,
-      );
+      const scrubbedTranscript = buildScrubbedTranscriptEntries(events, this.#options, nowIso);
       const heading = isLeftOpen(outcome)
         ? label.stillOpen
         : outcome.agreement === "doubted"
@@ -7468,6 +7490,7 @@ export class OutboundErrandOrchestrator {
       targetLanguage,
       connectedAt,
       call,
+      reportOf,
       earlierTerms,
       askAfter,
       closedObjective,
@@ -7478,6 +7501,7 @@ export class OutboundErrandOrchestrator {
       targetLanguage: OutboundTargetLanguage | undefined;
       connectedAt: string;
       call: Omit<SummarizedCall, "record">;
+      reportOf: PersonalDataScrubOptions["reportOf"];
       earlierTerms: string | undefined;
       askAfter: AskAfterCall | undefined;
       closedObjective: SessionPlanItem | undefined;
@@ -7518,6 +7542,7 @@ export class OutboundErrandOrchestrator {
             },
             locale,
             phoneSessionId,
+            reportOf,
           );
     let { unsaid } = outcome;
     let reported = outcome;
@@ -7782,6 +7807,7 @@ export class OutboundErrandOrchestrator {
     call: SummarizedCall,
     locale: VoiceLocale,
     phoneSessionId: string,
+    reportOf: PersonalDataScrubOptions["reportOf"],
   ): Promise<string | undefined> {
     if (
       !call.actions?.keypad &&
@@ -7796,7 +7822,12 @@ export class OutboundErrandOrchestrator {
       return (
         summary &&
         collapseWhitespace(
-          await scrubStrict(summary, { extraSecrets, extraScrubber, asyncScrubber }),
+          await scrubStrict(summary, {
+            extraSecrets,
+            extraScrubber,
+            asyncScrubber,
+            reportOf,
+          }),
         )
       );
     } catch (error) {
@@ -7808,10 +7839,16 @@ export class OutboundErrandOrchestrator {
   /** What was said, as a reader without tools gets it. */
   #scrubbedTurns(events: readonly EventEnvelope[]): Promise<BookingCall["turns"]> {
     const { extraSecrets, extraScrubber, asyncScrubber } = this.#options;
+    const options = {
+      extraSecrets,
+      extraScrubber,
+      asyncScrubber,
+      reportOf: cardsIn(allSaid(events)),
+    };
     return Promise.all(
       extractTranscriptTurns(events, this.#now().toISOString()).map(async ({ speaker, text }) => ({
         speaker,
-        text: await scrubStrict(text, { extraSecrets, extraScrubber, asyncScrubber }),
+        text: await scrubStrict(text, options),
       })),
     );
   }
@@ -8068,8 +8105,9 @@ export class OutboundErrandOrchestrator {
       let review: import("@overseer/provider-openai").ErrandReview | undefined;
       let turns: BookingCall["turns"] = [];
       const savedOutcome = this.#store.pendingOutcome(input.phoneSessionId);
+      const reportOpts = { ...scrubOpts, reportOf: cardsIn(allSaid(events)) };
       const found = await readOnCall(recorded, this.#options.timeZone, (text) =>
-        scrubStrict(text, scrubOpts),
+        scrubStrict(text, reportOpts),
       );
       if (judge || isGoalCall(id)) {
         turns = await this.#scrubbedTurns(events);
@@ -8160,27 +8198,27 @@ export class OutboundErrandOrchestrator {
         },
       );
 
-      const scrubbedNotes = collapseWhitespace(await scrubStrict(rawOutcome.notes, scrubOpts));
+      const scrubbedNotes = collapseWhitespace(await scrubStrict(rawOutcome.notes, reportOpts));
       const scrubbedConfirmationRef = rawOutcome.confirmationReference
-        ? collapseWhitespace(await scrubStrict(rawOutcome.confirmationReference, scrubOpts))
+        ? collapseWhitespace(await scrubStrict(rawOutcome.confirmationReference, reportOpts))
         : undefined;
       const scrubbedEta = rawOutcome.etaOrTime
-        ? collapseWhitespace(await scrubStrict(rawOutcome.etaOrTime, scrubOpts))
+        ? collapseWhitespace(await scrubStrict(rawOutcome.etaOrTime, reportOpts))
         : undefined;
       const scrubbedDate = rawOutcome.date
-        ? collapseWhitespace(await scrubStrict(rawOutcome.date, scrubOpts))
+        ? collapseWhitespace(await scrubStrict(rawOutcome.date, reportOpts))
         : undefined;
       const scrubbedPrice = rawOutcome.price
-        ? collapseWhitespace(await scrubStrict(rawOutcome.price, scrubOpts))
+        ? collapseWhitespace(await scrubStrict(rawOutcome.price, reportOpts))
         : undefined;
       const scrubbedSummary = rawOutcome.acceptedTermsSummary
-        ? collapseWhitespace(await scrubStrict(rawOutcome.acceptedTermsSummary, scrubOpts))
+        ? collapseWhitespace(await scrubStrict(rawOutcome.acceptedTermsSummary, reportOpts))
         : undefined;
       const scrubbedUnsureCodes =
         rawOutcome.unsureCodes &&
-        collapseWhitespace(await scrubStrict(rawOutcome.unsureCodes, scrubOpts));
+        collapseWhitespace(await scrubStrict(rawOutcome.unsureCodes, reportOpts));
       const scrubbedOpenQuestion = rawOutcome.openQuestion
-        ? collapseWhitespace(await scrubStrict(rawOutcome.openQuestion, scrubOpts))
+        ? collapseWhitespace(await scrubStrict(rawOutcome.openQuestion, reportOpts))
         : undefined;
       const memoryScope = isGoalCall(id) ? undefined : this.#memoryScope(matchedErrand);
       const cleanLearnedMemory =
@@ -8323,6 +8361,7 @@ export class OutboundErrandOrchestrator {
             venueName: matchedErrand.venueName,
             turns,
           },
+          reportOf: reportOpts.reportOf,
           earlierTerms: matchedErrand.acceptedTerms?.summary,
           askAfter: input.askAfter,
           closedObjective,
@@ -8397,16 +8436,7 @@ export class OutboundErrandOrchestrator {
       if (chat && !chat.complete) allEffectsComplete = false;
 
       // Upsert Phone Inbox callback update item.
-      const scrubbedTranscript = buildScrubbedTranscriptEntries(
-        events,
-        (text) =>
-          scrubPersonalData(text, {
-            stripForbiddenSections: true,
-            extraSecrets: this.#options.extraSecrets,
-            extraScrubber: this.#options.extraScrubber,
-          }),
-        nowIso,
-      );
+      const scrubbedTranscript = buildScrubbedTranscriptEntries(events, this.#options, nowIso);
       const inboxRes = await this.#upsertInboxItemIdempotent(updatedErrand, effectSuffix, {
         kind: "callback_update",
         priority,
@@ -9570,7 +9600,10 @@ export class OutboundErrandOrchestrator {
     const signal = AbortSignal.any([this.#closing.signal, look.stop.signal]);
     const now = callClock(this.#now(), this.#ownerZone());
     void Promise.try(this.#options.lookAgain!, { now, ...this.#laterCall(errand) }, signal)
-      .then((notes) => void (look.notes = notes))
+      .then(async (notes) => {
+        const matterCodes = this.#matterCodes(errand.errandId);
+        look.notes = notes && (await scrubStrict(notes, { ...this.#options, matterCodes }));
+      })
       .catch((error: unknown) => {
         if (!signal.aborted) this.#options.onError?.(error);
       })

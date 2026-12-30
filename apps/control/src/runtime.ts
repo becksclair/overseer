@@ -238,7 +238,6 @@ import {
   IncomingCallReports,
   saidOnCall,
 } from "./incoming-call-reports.ts";
-import { scrubPersonalData } from "./personal-data-scrubber.ts";
 import { desktopTelemetry } from "./desktop-telemetry.ts";
 import { note } from "./diagnostic-note.ts";
 import { withToolDiagnostics } from "./diagnostic-tools.ts";
@@ -4397,7 +4396,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const incomingCalls = new IncomingCallReports({
     ledger,
     read: options.readIncomingCall,
-    scrub: (text) => scrubPersonalData(text, { stripForbiddenSections: true }),
     timeZone: options.phoneTimeZone,
     publish: (event) => service.publish(event),
     workOf: (sessionId, voiceCall, waitMs) =>
@@ -12072,6 +12070,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           }
           return outboundErrands.handleOwnerEscalation(escalation);
         }),
+      saidOnPhoneCall: (sessionId) => outboundErrands?.saidOnCall(sessionId) ?? "",
       canPeekContext,
       recordedTopics: forkRegistry ? (id) => forkRegistry.topics(id) : undefined,
       ...(t3Inspector && { pointerInspector: t3Inspector }),

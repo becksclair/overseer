@@ -2759,19 +2759,16 @@ describe("post-call wrap-up, Now.md follow-up, and Hindsight retention", () => {
       chats,
       now: readFileSync(join(vault, NOW_FOLLOWUP_NOTE_PATH), "utf8"),
     });
-    for (const forbidden of [
-      "ES91 2100",
-      "ES912100",
-      TEST_DNI,
-      "4111 1111",
-      "hunter2",
-      PASSPHRASE,
-    ]) {
+    for (const forbidden of ["4111 1111", "hunter2", PASSPHRASE])
       expect(combined).not.toContain(forbidden);
+    // These are in the owner's own report, and nowhere else.
+    for (const number of [TEST_IBAN, TEST_DNI]) {
+      expect(chats[0]!.text).toContain(number);
+      expect(JSON.stringify(memories)).not.toContain(number);
+      expect(dialed.brief.renderedPrompt).not.toContain(number);
     }
     expect(chats[0]!.text).toContain("Outbound call summary — Kebab El Sol (Confirmed)");
     expect(chats[0]!.text).toContain("[REDACTED]");
-    expect(dialed.brief.renderedPrompt).not.toContain(TEST_IBAN);
   });
 
   test("handlePhoneCallEnded is idempotent per errand and runs wrap-up once", async () => {
