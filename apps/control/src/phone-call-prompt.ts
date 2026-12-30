@@ -159,7 +159,7 @@ export function buildPhoneCallContextBlock(input: {
   const header = [
     "## Phone Call Runtime Context",
     `- Call direction: ${input.callDirection}`,
-    "- Phone call controls available: `end_phone_call` (to hang up cleanly when done or refusing spam/scam) and `send_dtmf` (to press IVR menu digits).",
+    CALL_CONTROLS[input.locale],
   ];
   if (input.locale === "it-IT")
     return [
@@ -276,7 +276,9 @@ function callbackAndBrief(input: {
     // An Italian call back is read only after it, and its hint says what to do instead.
     if (input.locale !== "it-IT")
       lines.push(
-        "- For a return call, delegate match_pending_callback using only what the caller supplied. Do not substitute a memory search. Once matched, collect every missing answer. Ask for an exact date including month, time and any requested code separately if unclear. Read the final details and job reference back naturally for correction before saying goodbye. The host updates the existing follow-up after hangup; do not create another note or booking just to record an update.",
+        input.locale === "es-ES"
+          ? "- Si te devuelven una llamada, delega match_pending_callback solo con lo que te haya dicho quien llama. Una búsqueda en los recuerdos no lo sustituye. Una vez encontrada la gestión, reúne todas las respuestas que falten. Si algo no queda claro, pregunta por separado la fecha exacta con el mes, la hora y el código que se haya pedido. Repite con naturalidad los datos finales y la referencia del encargo, para que te corrijan si hace falta, antes de despedirte. Al colgar, el sistema actualiza el seguimiento que ya existe: no crees otra nota ni otra reserva solo para dejarlo anotado."
+          : "- For a return call, delegate match_pending_callback using only what the caller supplied. Do not substitute a memory search. Once matched, collect every missing answer. Ask for an exact date including month, time and any requested code separately if unclear. Read the final details and job reference back naturally for correction before saying goodbye. The host updates the existing follow-up after hangup; do not create another note or booking just to record an update.",
       );
   }
   const trimmedBrief = input.outboundBrief?.trim();
@@ -285,6 +287,14 @@ function callbackAndBrief(input: {
   }
   return lines;
 }
+
+const CALL_CONTROLS: CallLanguageCatalog<string> = {
+  en: "- Phone call controls available: `end_phone_call` (to hang up cleanly when done or refusing spam/scam) and `send_dtmf` (to press IVR menu digits).",
+  "es-ES":
+    "- Controles de la llamada: `end_phone_call` (para colgar bien al terminar o al rechazar spam o estafas) y `send_dtmf` (para marcar los números de un menú automático).",
+  "it-IT":
+    "- Comandi della telefonata: `end_phone_call` (per chiudere bene a cose fatte o quando rifiuti spam e truffe) e `send_dtmf` (per digitare i numeri di un menu automatico).",
+};
 
 const ON_THE_LINE: CallLanguageCatalog<string> = {
   en: "Speak in the first person. Listen and follow the conversation, including interruptions and corrections. Keep internal work private. They can hear you until the line disconnects. Your goodbye is the last thing they hear: delegate end_phone_call along with it, without mentioning it, and the line closes by itself a moment later. If they add something, answer it.",
