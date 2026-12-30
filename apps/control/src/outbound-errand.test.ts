@@ -6245,6 +6245,9 @@ describe("a code for the matter of the call", () => {
       ["Security code: 739. Available Thursday.", "739"],
       ["CVV 739, security code: 4802.", "4802"],
       ["Card PIN: 4802. Available Thursday.", "4802"],
+      ["Card verification code: 739. Available Thursday.", "739"],
+      ["Card 4111 1111 1111 1111, verification code: 739", "739"],
+      ["CVV 739, verification code: 4802.", "4802"],
       ["Verification code: 4111 1111 1111 1111.", "4111 1111 1111 1111"],
       ["Password: harbour7. Available Thursday.", "harbour7"],
       ["Clave: harbour7. Available Thursday.", "harbour7"],
@@ -6253,6 +6256,13 @@ describe("a code for the matter of the call", () => {
       const brief = await callWithNotes("en", notes, [secret]);
       expect(JSON.stringify(brief)).not.toContain(secret);
     }
+  });
+
+  test("stays beside a card if it is too long for one of its numbers", async () => {
+    const code = "Verification code: 480 216.";
+    const brief = await callWithNotes("en", `Card 4111 1111 1111 1111. ${code}`, []);
+    expect(brief.renderedPrompt).not.toContain("4111");
+    expect(brief.renderedPrompt!.replaceAll("\u2060", "")).toContain(code);
   });
 
   test("lets nothing through for a mark that is no code", async () => {

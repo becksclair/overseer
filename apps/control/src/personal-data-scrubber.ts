@@ -441,14 +441,15 @@ export const codePattern = (code: string) =>
 /** The labels that stand before a code of the matter, and not before a detail of a card. */
 function matterCodeLabels(text: string, matterCodes: readonly string[]): RegExp {
   const codes = matterCodes.filter((code) => /[\p{L}\d]/u.test(code));
-  const labels = [
-    labelBefore(`\\b(?:${ONE_TIME_LABEL})`, [...codes.map(codePattern), ONE_TIME_FIGURES]),
-  ];
   // Anything but figures after "clave" can be a password.
   const pins = codes.filter((code) => /^[\d\s-]+$/u.test(code)).map(codePattern);
   const hasCard =
     CARD_DETAILS.some((detail) => text.search(detail) >= 0) ||
     text.match(CARD_CANDIDATE_RE)?.some(isCardNumber);
+  // The card's own verification code has three or four figures.
+  const notOfCard = hasCard ? "(?!\\D{0,12}\\d{3,4}(?![\\s\\u2060-]{0,2}\\d))" : "";
+  const oneTime = `(?<!\\bcard[ \\t]+)\\b(?:${ONE_TIME_LABEL})${notOfCard}`;
+  const labels = [labelBefore(oneTime, [...codes.map(codePattern), ONE_TIME_FIGURES])];
   if (pins.length && !hasCard) labels.push(labelBefore(PIN_LABEL, pins));
   return new RegExp(labels.join("|"), "gi");
 }
