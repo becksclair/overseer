@@ -100,7 +100,7 @@ test("failed, silent and incomplete requests never poison retries or return upst
     expect(await res.text()).not.toContain("sensitive");
   }
   expect((await api.preview(input)).status).toBe(200);
-  expect(generate).toHaveBeenCalledWith("senda", "es-ES", expect.stringContaining("peninsular"));
+  expect(generate).toHaveBeenCalledWith("senda", "es-ES", "");
   expect(attempts).toBe(4);
 });
 
@@ -109,5 +109,5 @@ test("an Italian phone voice has its own sample even though the app has no Itali
   await using api = fixture(generate);
   const voice = "voice_6b3305bc96b48191b9e3161f76fea45b";
   expect((await api.preview({ ...request, personaId: "renata-public", voice })).status).toBe(200);
-  expect(generate).toHaveBeenCalledWith(voice, "it-IT", expect.stringContaining("Toscana"));
+  expect(generate).toHaveBeenCalledWith(voice, "it-IT", "");
 });

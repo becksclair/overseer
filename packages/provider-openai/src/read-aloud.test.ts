@@ -137,6 +137,16 @@ test.each([
   expect(heard()).toEqual(Buffer.concat([pcm(400, 3_000)]));
 });
 
+test("without persona guidance the original reading request is unchanged", async () => {
+  const live = provider((session) => say(session, session.text));
+  await read(live.url, { style: "" }).done;
+  const events = live.received[0]!;
+  expect(events[0]!.session.instructions).toStartWith("You read a written message aloud.");
+  expect(events.find(({ type }) => type === "session.instructions.append")!.content).toBe(
+    `Immediately read the following aloud, exactly and in full, without an introduction or explanation: <say>${TEXT}</say>`,
+  );
+});
+
 test("a session only ever hears silence", async () => {
   const live = provider((session) => say(session, session.text));
   await read(live.url).done;
@@ -202,6 +212,8 @@ test("tries again when a session says nothing, and gives up after three", async 
     (events) => events.find(({ type }) => type === "session.instructions.append")!.content,
   );
   expect(second).not.toBe(first);
+  for (const instruction of [first, second])
+    expect(instruction).toContain("Keep a gentle Valencian accent.");
 
   const never = provider(silent);
   const error = await failure(read(never.url).done);
@@ -344,8 +356,11 @@ test("a long message is read to its end, in order, split after sentences", async
     .texts()
     .toSorted((a, b) => sentences.join(" ").indexOf(a!) - sentences.join(" ").indexOf(b!));
   expect(pieces.length).toBeGreaterThan(2);
-  for (const events of live.received)
+  for (const events of live.received) {
     expect(events[0]!.session.instructions).toContain("Keep a gentle Valencian accent.");
+    const request = events.find(({ type }) => type === "session.instructions.append");
+    expect(request!.content).toContain("Keep a gentle Valencian accent.");
+  }
   expect(pieces.join(" ")).toBe(sentences.join(" "));
   for (const piece of pieces) expect(piece).toEndWith(".");
   expect(heard()).toEqual(

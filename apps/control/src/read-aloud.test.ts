@@ -309,10 +309,16 @@ test("a message is read in the voice that its own conversation has on calls", as
   open("marta", "marta", "senda");
   open("halo", "sky", "halo");
   open("stale", "sky", "senda");
+  open("accent", "sky", "marin");
   // An installed chat still has the old snapshot, including its original playback gain.
   ledger.database
     .query(`UPDATE session_persona_snapshots SET snapshot_json =
     json_remove(snapshot_json, '$.readingStyle', '$.readingAccent') WHERE session_id IN ('kate','halo')`)
+    .run();
+  ledger.database
+    .query(`UPDATE session_persona_snapshots SET snapshot_json =
+    json_set(json_remove(snapshot_json, '$.readingStyle'), '$.readingAccent', 'Stored accent')
+    WHERE session_id = 'accent'`)
     .run();
   const written = () => ledger.database.query("SELECT total_changes() AS n").get();
   const before = written();
@@ -321,9 +327,10 @@ test("a message is read in the voice that its own conversation has on calls", as
     [
       ["kate", KATE_VOICE, "American"],
       ["coral", "coral", "American"],
-      ["marta", "senda", "peninsular"],
+      ["marta", "senda", ""],
       ["halo", "halo", "British"],
       ["stale", KATE_VOICE, "American"],
+      ["accent", "marin", "Stored accent"],
     ] as const
   ).entries()) {
     const response = read({
@@ -335,7 +342,7 @@ test("a message is read in the voice that its own conversation has on calls", as
     await until(() => readings[index], "the voice to be asked");
     expect(readings[index]).toMatchObject({
       voice: expected,
-      style: expect.stringContaining(accent),
+      style: accent ? expect.stringContaining(accent) : "",
       text: `Hola, see you ${index}.`,
     });
     readings[index]!.onAudio(tone(400));
@@ -365,7 +372,8 @@ test("the daemon uses each bundled voice and its call gain, including public ses
       await until(() => readings[index], "the voice to be asked");
       const reading = readings[index]!;
       expect(reading.voice).toBe(selected);
-      expect(reading.style).toContain(persona.readingStyle!);
+      if (persona.readingStyle) expect(reading.style).toContain(persona.readingStyle);
+      else expect(reading.style).toBe("");
       reading.onAudio(tone(150));
       reading.end();
       const chunk = readAloudChunkSchema.parse(await (await response).json());

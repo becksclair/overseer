@@ -5655,12 +5655,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
           const id = openAiVoiceOf(input.sessionId);
           const persona = ledger.personaSnapshot(input.sessionId);
           // Older sessions froze their voice and gain before personas had reading instructions.
-          const delivery = persona.readingStyle
-            ? persona
-            : ledger.personaSnapshot(input.sessionId, persona.id);
           voice = {
             voice: id,
-            style: personaReadingStyle(delivery, id),
+            style:
+              personaReadingStyle(persona, id) ||
+              personaReadingStyle(ledger.personaSnapshot(input.sessionId, persona.id), id),
             outputGainDb: resolvePersonaVoiceOutputGainDb(persona, "openai", id),
           };
         } catch (error) {

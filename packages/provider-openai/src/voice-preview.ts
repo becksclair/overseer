@@ -66,7 +66,7 @@ function sessionConfig(
 ) {
   return {
     model: OPENAI_LIVE_MODEL,
-    instructions: `${style}\n\nGive a single short voice sample in ${language}. Sound warm, playful and relaxed, like talking to a close friend. Speak exactly the requested line once. No other words. Then stay silent.`,
+    instructions: `${style ? `${style}\n\n` : ""}Give a single short voice sample in ${language}. Sound warm, playful and relaxed, like talking to a close friend. Speak exactly the requested line once. No other words. Then stay silent.`,
     audio: {
       format: { type: "audio/pcm", rate: SAMPLE_RATE_HZ },
       output: { voice: formatOpenAiLiveVoice(voice) },
