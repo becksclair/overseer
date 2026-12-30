@@ -40,6 +40,7 @@ const written = (text: string, more: object = {}) =>
     hiddenCharacters: false,
     ...more,
   }) as never;
+const numbered = (number: string | null) => ({ recipient: { name: "Alex", number } });
 const at = (minutes: number) =>
   new Date(Date.parse("2027-05-03T12:00:00.000Z") + minutes * 60_000).toISOString();
 const cardKey = (id: string) => cardItemKey({ taskId: "", cardId: id }).slice("job::".length);
@@ -431,6 +432,36 @@ describe("the inbox", () => {
         `${LEFT}\nThe train leaves at 9:40.`,
       ]);
       expect(items()).toMatchObject([{ summary: `${LEFT}\nThe train leaves at 9:40.` }]);
+    });
+
+    test("and says that it went out once its app took it for sending", () => {
+      const { parts, database } = left("Done.");
+      noteGone(database, draft, true);
+      expect(parts().slice(0, 2)).toEqual([NOW, "The message to Alex was accepted for sending."]);
+    });
+
+    test("and says nothing of one that gave way to another for the same person", () => {
+      const to = numbered("+34600111002");
+      const { parts, task, database } = left("Done.", written("See you.", to));
+      noteGone(database, draft);
+      const message = written("See you on Sunday.", to);
+      noteMade(database, task, { ...draft, id: "2", message });
+      expect(parts()).toEqual([LEFT_NOW[0]!, LEFT_NOW[1]!, "> See you on Sunday.", NOON, "Done."]);
+      noteGone(database, { ...draft, id: "2" }, true);
+      expect(parts()[1]).toBe("The message to Alex was accepted for sending.");
+      expect(parts().join()).not.toContain("no longer there");
+    });
+
+    test.each([
+      ["has another number", "+34600111002", "+34600111003"],
+      ["may be somebody else", null, null],
+    ])("but keeps one when who has that name %s", (_, first, second) => {
+      const { parts, task, database } = left("Done.", written("See you.", numbered(first)));
+      noteGone(database, draft);
+      const message = written("See you on Sunday.", numbered(second));
+      noteMade(database, task, { ...draft, id: "2", message });
+      expect(parts()).toContain("The draft to Alex in Work chat is no longer there.");
+      expect(parts()).toContain("> See you on Sunday.");
     });
 
     test("also below a later answer, and where an answer says nothing else", () => {

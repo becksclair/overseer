@@ -575,8 +575,11 @@ export class OwnPosts {
     const given = turn.given;
     const allSources = works.map(({ sources = "unknown" }) => sources);
     const unread = this.options.unread?.(turn.sessionId);
-    turn.unread = unread?.messages ?? [];
-    if (unread?.messages.length) allSources.push(unread.sources);
+    // The answer of a work that she is given here comes with it.
+    turn.unread = (unread?.messages ?? []).filter(
+      ({ id }) => !works.some((work) => work.id === id),
+    );
+    if (turn.unread.length) allSources.push(unread!.sources);
     // Each line is JSON, so no text in it can end the block.
     const lines = works.map((work) => {
       const { id, about, status, outcome, stillOpen, heardBefore, forThread } = work;

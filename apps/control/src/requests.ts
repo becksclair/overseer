@@ -71,7 +71,7 @@ export type Made =
  * went off.
  */
 export type MadeNow = { id: string; stands: boolean } & (
-  | { kind: "draft"; plugin: string; message?: OutgoingMessage }
+  | { kind: "draft"; plugin: string; message?: OutgoingMessage; wasSent?: true }
   | { kind: "reminder"; title?: string; dueAt?: string; wentOffAt?: string }
   | { kind: "rule"; text?: string }
 );
@@ -393,18 +393,22 @@ export function noteMade(database: Database, by: Work, made: Made): void {
   });
 }
 
-/** Notes that something is no longer there, whichever request saw to that: a draft that was sent. */
-export function noteGone(database: Database, made: Made): void {
+/**
+ * Notes that something is no longer there, whichever request saw to that. `isSent`: a draft that its
+ * app took for sending.
+ */
+export function noteGone(database: Database, made: Made, isSent = false): void {
   add(database, nameOf(made), () => {
     database
       .query(`
-        INSERT INTO request_events (request_id, type, ref_kind, ref_id, place, created_at)
-        SELECT request_id, 'gone', ref_kind, ref_id, place, ?4 FROM request_events
+        INSERT INTO request_events (request_id, type, ref_kind, ref_id, place, content, created_at)
+        SELECT request_id, 'gone', ref_kind, ref_id, place, ?5, ?4 FROM request_events
         WHERE type = 'made' AND ref_kind = ?1 AND ref_id = ?2 AND place IS ?3 GROUP BY request_id
       `)
-      .run(made.kind, made.id, placeOf(made), new Date().toISOString());
+      .run(made.kind, made.id, placeOf(made), new Date().toISOString(), isSent ? SENT : null);
   });
 }
+const SENT = JSON.stringify({ isSent: true });
 
 /**
  * Notes that a draft that still stands says something else now, or that nobody could read what. This
@@ -1034,9 +1038,12 @@ export class RequestStore {
 
   /** As it was last saved, whichever request had it changed or sent since. */
   #draft(id: string, plugin: string): MadeNow {
-    const { type, content } = this.database
-      .query<{ type: "made" | "gone"; content: string | null }, [string, string]>(`
-        SELECT type, (SELECT content FROM request_events saved
+    const { type, content, wasSent } = this.database
+      .query<
+        { type: "made" | "gone"; content: string | null; wasSent: number | null },
+        [string, string]
+      >(`
+        SELECT type, type = 'gone' AND last.content ->> '$.isSent' AS wasSent, (SELECT content FROM request_events saved
           WHERE saved.type = 'made' AND saved.ref_kind = last.ref_kind AND saved.ref_id = last.ref_id
             AND saved.place = last.place ORDER BY seq DESC LIMIT 1) AS content
         FROM request_events last
@@ -1044,7 +1051,14 @@ export class RequestStore {
       `)
       .get(id, plugin)!;
     const message = content === null ? undefined : (JSON.parse(content) as OutgoingMessage);
-    return { kind: "draft", id, plugin, stands: type === "made", ...(message && { message }) };
+    return {
+      kind: "draft",
+      id,
+      plugin,
+      stands: type === "made",
+      ...(message && { message }),
+      ...(wasSent && { wasSent: true as const }),
+    };
   }
 
   #rule(id: string): MadeNow {

@@ -154,7 +154,7 @@ import { SQLiteError } from "bun:sqlite";
 import { askOwnerTool, bindAskOwner } from "./ask-owner.ts";
 import { bindRequestTools, type RequestChanges } from "./request-tools.ts";
 import { PhoneActions, parseCallMotion } from "./phone-actions.ts";
-import { phoneReadNames, phoneUpdate, type PhoneReadings } from "./phone-readings.ts";
+import { calendarDays, phoneReadNames, phoneUpdate, type PhoneReadings } from "./phone-readings.ts";
 import { contactsUpdate, phoneContactsTool, type PhoneContacts } from "./phone-contacts.ts";
 import {
   filesAnswer,
@@ -5187,9 +5187,28 @@ export function createControlService(options: ControlServiceOptions = {}) {
         }
         if (
           !handoffs.active(authenticated.deviceId) ||
-          !options.phoneReadings.accept(authenticated.deviceId, update)
+          !options.phoneReadings.accept(
+            authenticated.deviceId,
+            update,
+            url.searchParams.has("days"),
+          )
         )
           return errorResponse("forbidden", "Active owner device required", 403);
+        // An app from before it could answer for given days does not say that it can.
+        if (update.kind !== "calendar" || !url.searchParams.has("days"))
+          return new Response(null, { status: 204 });
+        return json({ asked: options.phoneReadings.asked(authenticated.deviceId) });
+      }
+      if (
+        request.method === "POST" &&
+        url.pathname === "/v1/android/devices/self/calendar-days" &&
+        options.phoneReadings
+      ) {
+        if (authenticated.kind !== "device" || !handoffs.active(authenticated.deviceId))
+          return errorResponse("forbidden", "Active Android device authorization required", 403);
+        const answer = calendarDays.safeParse(await request.json().catch(() => undefined));
+        if (!answer.success) return errorResponse("invalid_request", "Invalid calendar", 400);
+        options.phoneReadings.answer(authenticated.deviceId, answer.data);
         return new Response(null, { status: 204 });
       }
       const textsMatch = /^\/v1\/android\/devices\/self\/texts(\/answer)?$/.exec(url.pathname);
