@@ -6508,6 +6508,23 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
         ...(authority === "transaction" ? BEYOND_QUESTIONS : []),
       ]);
       const selected = prices?.length ? extra.shift() : undefined;
+      /**
+       * A venue that names a price twice is asked about both, for the words around them differ. The
+       * model can then not say which one it is, though it is sure of the price.
+       */
+      const confidenceInPrice = ({ price, basis }: NonNullable<typeof quoteOptions>[number]) => {
+        const same = quoteOptions!.filter(
+          (other) => other.price.value === price.value && other.basis === basis,
+        );
+        if (same.length === 1) return selected!.confidence;
+        // As the model counts its own: nothing for a guess among the choices, and one if it is sure.
+        const guess = 1 / (quoteOptions!.length + 2 - same.length);
+        const chance = same.reduce(
+          (sum, { value }) => sum + (selected!.probabilities[value] ?? 0),
+          0,
+        );
+        return Math.max(selected!.confidence, (chance - guess) / (1 - guess));
+      };
       const readback = turns.some((t) => t.speaker === "assistant") ? extra.shift() : undefined;
       let noticeRequired = false;
       const selectedConditions: ErrandReview["conditions"] = {};
@@ -6705,10 +6722,8 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
           !turn || turn.choice === "include" || (grounded && answers && turn.confidence < 0.75)
         );
       });
-      const price =
-        selected && selected.confidence >= 0.75 && selected.choice !== "none"
-          ? quoteOptions?.find((option) => option.value === selected.choice)
-          : null;
+      const quoted = quoteOptions?.find(({ value }) => value === selected?.choice);
+      const price = quoted && confidenceInPrice(quoted) >= 0.75 ? quoted : null;
       const findings = {
         ...(commitment ? { commitment } : {}),
         ...(codes.length ? { codes: given } : {}),

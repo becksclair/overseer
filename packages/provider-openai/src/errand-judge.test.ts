@@ -75,6 +75,45 @@ test("one review chooses a specific offer within a venue turn", async () => {
   expect(result?.price).toEqual(prices[0]);
   expect(calls).toBe(1);
 });
+test.each([
+  // Measured on a call that named its price before it booked, and again when it had.
+  ["the same price said twice", ["€45", "€45"], [0, 0.48, 0.52], 1],
+  ["the same price beside another", ["€45", "€60", "€45"], [0.02, 0.45, 0.05, 0.48], 2],
+  ["two prices", ["€45", "€60"], [0, 0.48, 0.52], undefined],
+  ["the same price twice, and doubt", ["€45", "€45"], [0.3, 0.3, 0.4], undefined],
+])("a price counts by its amount: %s", async (_said, values, [none, ...chances], chosen) => {
+  const prices = values.map((value, turn) => ({
+    turn,
+    value,
+    segment: `It is ${value}, ${turn}.`,
+  }));
+  const top = chances.indexOf(Math.max(...chances));
+  const judge = createErrandJudge({
+    apiKey: "fixture",
+    fetch: (async () =>
+      Response.json({
+        answers: [
+          { choice: "agreed", confidence: 1 },
+          { choice: "turn_0", confidence: 1 },
+          {
+            choice: "price_" + top,
+            confidence: 0.28,
+            probabilities: [
+              { value: "none", probability: none },
+              ...chances.map((probability, index) => ({ value: "price_" + index, probability })),
+            ],
+          },
+        ],
+      })) as unknown as typeof fetch,
+  });
+  const review = await judge({
+    goal: "Book an eye test.",
+    turns: prices.map(({ segment }) => ({ speaker: "venue", text: segment })),
+    prices,
+  });
+  expect(review?.price ?? undefined).toEqual(chosen === undefined ? undefined : prices[chosen]);
+});
+
 test("one request selects the price and conditions independently of punctuation and broader plans", async () => {
   const segment =
     "Marisco 22 euros mínimo dos con una hora de aviso y valenciana 22 euros mínimo cuatro con tres horas de aviso";
