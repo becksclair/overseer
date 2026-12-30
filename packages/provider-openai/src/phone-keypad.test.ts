@@ -327,12 +327,12 @@ test("a key that a menu turns down goes out as a tone, and then her work decides
 });
 
 test("the tries that a menu has not taken in a row are counted, and only those", async () => {
-  type Heard = "refused" | "repeat" | "another" | "nothing new" | "a person";
-  type Step = Heard | { press: string; isNumber?: boolean; isTone?: boolean; fails?: boolean };
+  type Reading = "refused" | "repeat" | "another" | "nothing new" | "a person";
+  type Step = Reading | { press: string; isNumber?: boolean; isTone?: boolean; fails?: boolean };
   const two = { press: "2" };
   const code = { press: "4711", isNumber: true };
   const reports = async (...steps: Step[]) => {
-    let step: Heard | undefined;
+    let step: Reading | undefined;
     using call = await ring(async () =>
       step === "a person"
         ? verdict(undefined, "person")
