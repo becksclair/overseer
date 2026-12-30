@@ -270,6 +270,18 @@ const EN = {
     passesFirst: (venue: string, at: string, opens: string) =>
       `This was about ${at}, but ${venue} can only be called from ${opens}. I did not call, and the errand is closed.`,
   },
+  /** What the owner reads when a decision from the conversation reaches an errand. */
+  decision: {
+    stillUnclear: "It is still unclear what stands at the venue.",
+    notFound: "No phone errand has that id.",
+    callInProgress: "A call for this errand is already in progress. Wait until it ends.",
+    callStillActiveForStatus:
+      "The venue call is still active. Wait until it ends to request a status call.",
+    wrappingUp: "The last call is still wrapping up. Try again once it finishes.",
+    alreadyScheduled: (venue: string, at: string) =>
+      `A call to ${venue} is already planned for ${at}.`,
+    sentToLiveCall: (venue: string) => `I passed your answer on to the active call with ${venue}.`,
+  },
   outcome: {
     and: (items: readonly string[]) => items.join(" and "),
     missing: {
@@ -627,6 +639,16 @@ const ES: ErrandTexts = {
       `Esto era para el ${at}, y ya ha pasado. No he llamado a ${venue} y el encargo queda cerrado.`,
     passesFirst: (venue, at, opens) =>
       `Esto era para el ${at}, pero a ${venue} no se le puede llamar hasta el ${opens}. No he llamado y el encargo queda cerrado.`,
+  },
+  decision: {
+    stillUnclear: "Sigue sin saberse cómo quedó en el local.",
+    notFound: "No hay ningún encargo telefónico con ese identificador.",
+    callInProgress: "Ya hay una llamada en curso para este encargo. Espera a que termine.",
+    callStillActiveForStatus:
+      "La llamada con el local sigue activa. Espera a que termine para pedir que consulten el estado.",
+    wrappingUp: "La última llamada aún se está cerrando. Vuelve a intentarlo cuando termine.",
+    alreadyScheduled: (venue, at) => `Ya hay una llamada programada a ${venue} para el ${at}.`,
+    sentToLiveCall: (venue) => `He pasado tu respuesta a la llamada en curso con ${venue}.`,
   },
   outcome: {
     and: (items) =>

@@ -81,6 +81,7 @@ const NO_PLACES: ReadonlySet<string> = new Set([
   "list_standing_instructions",
   "list_watch_rules",
   "read_procedure",
+  "read_open_matters",
   "session_plan_read",
   // The work of this conversation. Workers count by the places that they can reach.
   "coding_cancel",
@@ -119,6 +120,7 @@ const NO_PLACES: ReadonlySet<string> = new Set([
   "open_link",
   "open_map",
   "place_outbound_phone_errand",
+  "decide_phone_errand",
   // How the owner's phones are. No source says it.
   "phones_for_calls",
   "remove_watch_rule",

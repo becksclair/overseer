@@ -17171,6 +17171,22 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           liveCallId(at!) !== undefined;
         // Outside a conversation, only a watch can be set and go on. It has a name of its own.
         const watched = asked ? undefined : ledger.requests.wordsOf(entry);
+        const errandWork = goingOn.find(({ kind }) => kind === "errand");
+        const errandRecord = errandWork ? ledger.phoneErrands.getErrand(errandWork.id) : undefined;
+        const errandCard = errandRecord
+          ? ledger.phoneErrands.getPendingDecisionCardForErrand(errandRecord.errandId)
+          : undefined;
+        const errand = errandRecord
+          ? {
+              id: errandRecord.errandId,
+              venue: errandRecord.venueName,
+              state: errandRecord.state,
+              waitingFor: errandRecord.pendingQuestion ?? undefined,
+              toPutRight: errandRecord.brief?.toPutRight,
+              asksStatusFirst: errandRecord.brief?.checkStatusFirst ? (true as const) : undefined,
+              openCardQuestion: errandCard?.question,
+            }
+          : undefined;
         return {
           id: entry.id,
           what: isShown ? what : watched,
@@ -17183,6 +17199,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           questionId: now?.questionId,
           state: now?.state ?? state,
           by,
+          errand,
           askedOn: now?.job?.askedOn,
           call: askedOn === undefined ? undefined : isUp ? ("up" as const) : ("over" as const),
           takesChanges: typeof takerOf(request, entry, fromOwnerLine) !== "string",
