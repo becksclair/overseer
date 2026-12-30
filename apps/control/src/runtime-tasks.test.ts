@@ -1547,6 +1547,7 @@ describe("sending work back to the operator", () => {
       ...settings,
       outboundCompanionDeviceId: deviceId,
       ownerPhoneNumbers: [callerNumber],
+      askOwnerPassphrase: true,
     });
     const entered = Promise.withResolvers<void>();
     const finish = Promise.withResolvers<void>();
@@ -1850,6 +1851,8 @@ describe("sending work back to the operator", () => {
       );
       await openAiCall(runtime, "DELETE", { connectionEpoch: session.connectionEpoch });
       await runtime.phoneLinePassphrase.setPassphrase("solar copper falcon");
+      const { revision, ...phoneLine } = runtime.ledger.phoneLineSettings();
+      runtime.ledger.setPhoneLineSettings(revision, { ...phoneLine, askOwnerPassphrase: true });
       const lockedCallRes = await openAiCall(runtime, "POST", {
         connectionEpoch: session.connectionEpoch,
         sessionChannel: "phone_call",
