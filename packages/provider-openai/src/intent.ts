@@ -3229,7 +3229,7 @@ const PHONE_MENU_QUESTIONS: readonly Question[] = [
   {
     name: "key",
     instructions:
-      "Which key that the other end has offered moves the errand on from here? A choice of language comes first: take the language she speaks. Then take the option that is about a question of the errand that is still open, or about its matter. A question that got its answer on this call is done, so an option that would only tell the same again is none of them. If the assistant has said what she is after now, go by that. If an announcement is over and only the way back to the options is offered, take that while a question is still open. If the call goes on only once they agree to something, take the key for that. A key that was pressed and did not work is still the right one. Some menus say the key before its meaning, others after it. A key whose meaning has not been said yet does not count.",
+      "Which key that the other end has offered moves the errand on from here? A choice of language comes first: take the language she speaks. Then take the option that is about a question of the errand that is still open, or about its matter. A question that got its answer on this call is done, so an option that would only tell the same again is none of them. If the assistant has said what she is after now, go by that. If an announcement is over and only the way back to the options is offered, take that while a question is still open. If the call goes on only once she agrees to be recorded, take the key for that. A key that was pressed and did not work is still the right one. Some menus say the key before its meaning, others after it. A key whose meaning has not been said yet does not count.",
     choices: [
       { value: "none", description: "None that was offered so far, or no key was offered." },
       ...MENU_KEYS.map((value) => ({
@@ -3253,6 +3253,23 @@ const PHONE_MENU_QUESTIONS: readonly Question[] = [
           "It may lead there, such as general information, other questions or an operator, and an option that is still to come could name the very thing.",
       },
       { value: "none", description: "Nothing offered so far helps, or nothing was offered." },
+    ],
+  },
+  {
+    name: "effect",
+    instructions: "What does pressing the best key offered so far do?",
+    choices: [
+      {
+        value: "leads",
+        description:
+          "It leads on through the menu and binds nobody: to a language, a topic, a department, a person, information, back, or on once she agrees to be recorded. A topic such as changing or cancelling appointments leads on too, where it is still open which one is meant.",
+      },
+      {
+        value: "commits",
+        description:
+          "The key itself pays, accepts a price, a fee or terms, orders, confirms or cancels something, or it may well do so. This holds also if the errand asks for just that.",
+      },
+      { value: "none", description: "No key was offered that helps, or it cannot be told." },
     ],
   },
   {
@@ -3290,17 +3307,21 @@ const PHONE_MENU_QUESTIONS: readonly Question[] = [
   },
 ];
 
-/** From sweeps over the `tuning` half of `phone-menu-set.ts`. No wrong key comes before no late one. */
-const MENU_CONFIDENCE = { key: 0.6, fit: 0.25, menu: 0.5, next: 0.7 };
+/**
+ * From sweeps over the `tuning` half of `phone-menu-set.ts`. No wrong key comes before no late one.
+ * `effect` came later and has not been swept yet.
+ */
+const MENU_CONFIDENCE = { key: 0.6, fit: 0.25, menu: 0.5, next: 0.7, effect: 0.7 };
 
 /**
  * Tells which key of a phone menu to press now, asked while the menu is still talking. It names one
  * only where the option is the very one. A vaguer one is left to whoever hears the menu to its end,
- * and so are codes and other numbers, which have to be looked up.
+ * and so are codes and other numbers, which have to be looked up, and keys that pay, order, confirm
+ * or cancel something. Her work knows what was asked for, and may press those.
  */
 export function createPhoneMenuJudge(options: DecisionsOptions): PhoneMenuJudge {
   return async ({ errand, language, before, now, owner }) => {
-    const [key, fit, menu, line, next] = await decideWithConfidence(
+    const [key, fit, effect, menu, line, next] = await decideWithConfidence(
       { ...options, owner, timeoutMs: options.timeoutMs ?? 2_000 },
       [
         { role: "developer", text: PHONE_MENU_CONTEXT },
@@ -3308,12 +3329,13 @@ export function createPhoneMenuJudge(options: DecisionsOptions): PhoneMenuJudge 
       ],
       before.length ? [...PHONE_MENU_QUESTIONS, PHONE_MENU_NEXT] : PHONE_MENU_QUESTIONS,
     );
-    if (!key || !fit || !menu || !line) return;
+    if (!key || !fit || !effect || !menu || !line) return;
     const isNew = (next?.probabilities.another ?? 0) + (next?.probabilities.again ?? 0);
     const isClear =
       key.confidence >= MENU_CONFIDENCE.key &&
       fit.choice === "exact" &&
       fit.confidence >= MENU_CONFIDENCE.fit &&
+      (effect.probabilities.leads ?? 0) >= MENU_CONFIDENCE.effect &&
       menu.choice === "waits" &&
       menu.confidence >= MENU_CONFIDENCE.menu &&
       line.choice === "machine" &&

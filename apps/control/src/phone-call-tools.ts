@@ -32,7 +32,7 @@ export const sendDtmfArgsSchema = z.strictObject({
     .enum(["menu", "number"])
     .optional()
     .describe(
-      "What the digits are: `menu` for an option that a phone menu offers, `number` for anything that was asked for, such as a code, a PIN or a customer, booking or phone number. Only the choice from a menu can be read in the log of the call. All else stays hidden there, and so it does if you leave this out.",
+      "What the digits are: `menu` for an option that a phone menu offers, `number` for anything that was asked for, such as a code, a PIN or a customer, booking or phone number. Only the single key of a choice from a menu can be read in the log of the call. All else stays hidden there, and so it does if you leave this out.",
     ),
   sendAs: z
     .literal("audio_tone")
@@ -120,6 +120,8 @@ export type BindPhoneCallToolsOptions = {
   afterCall?: () => string | undefined;
   /** Whoever else presses the keys of a phone menu on this call. */
   keypad?: {
+    /** Until a key that another asker sends has gone out, or could not. */
+    settled(toolCallId: string): Promise<void>;
     /** Asked right before keys go out. They do not if this returns what was pressed meanwhile. */
     pressing(press: KeyPress): readonly string[] | undefined;
     failed(press: KeyPress): void;
@@ -291,8 +293,10 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
         return denied("Invalid send_dtmf arguments.");
       }
       const { digits, purpose, sendAs } = parsed.data;
-      const menuKeys = purpose === "menu" ? digits : undefined;
+      // A menu is chosen from with one key. More digits can be a code, whatever they are said to be.
+      const menuKeys = purpose === "menu" && /^[0-9*#]$/u.test(digits) ? digits : undefined;
       const pauseMs = parsed.data.pauseMs ?? DEFAULT_DTMF_PAUSE_MS;
+      await options.keypad?.settled(call.toolCallId);
       if (ended) {
         emit({
           name: sendDtmfToolName,

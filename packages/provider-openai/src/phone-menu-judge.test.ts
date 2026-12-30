@@ -4,18 +4,27 @@ import { createPhoneMenuJudge } from "./intent.ts";
 type Answer = [choice: string, confidence: number];
 
 /** What the judge makes of these answers to its questions. */
-async function judge(key: Answer, fit: Answer, menu: Answer, line: Answer, next?: Answer) {
+async function judge(
+  key: Answer,
+  fit: Answer,
+  menu: Answer,
+  line: Answer,
+  next?: Answer,
+  effect: Answer = ["leads", 0.9],
+) {
   let asked = "";
   const verdict = await createPhoneMenuJudge({
     apiKey: "fixture",
     fetch: (async (_url, options) => {
       asked = String(options?.body);
       return Response.json({
-        answers: [key, fit, menu, line, ...(next ? [next] : [])].map(([choice, confidence]) => ({
-          choice,
-          confidence,
-          probabilities: [{ value: choice, probability: confidence }],
-        })),
+        answers: [key, fit, effect, menu, line, ...(next ? [next] : [])].map(
+          ([choice, confidence]) => ({
+            choice,
+            confidence,
+            probabilities: [{ value: choice, probability: confidence }],
+          }),
+        ),
       });
     }) as typeof fetch,
   })({
@@ -48,6 +57,13 @@ test("a key is pressed only if it is the very one, and a machine waits for it", 
     ).toBeUndefined();
   for (const line of ["person", "unknown"])
     expect((await judge(["2", sure], ["exact", sure], waits, [line, sure]))?.press).toBeUndefined();
+
+  // What pays, orders or cancels is for her work, which knows what was asked for.
+  const does = async (effect: Answer) =>
+    (await judge(["2", sure], ["exact", sure], waits, machine, undefined, effect))?.press;
+  expect(await does(["leads", sure])).toBe("2");
+  expect(await does(["leads", 0.5])).toBeUndefined();
+  expect(await does(["commits", sure])).toBeUndefined();
 
   // Once a key was pressed, the options have to be those of a menu that has not had one yet.
   const press = async (next: Answer) =>
