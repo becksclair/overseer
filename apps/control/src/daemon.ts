@@ -64,6 +64,7 @@ import { resolveUsageVoiceSessionId } from "./usage-store.ts";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
 import {
+  createAppointmentChangeReader,
   createAppointmentReader,
   createBookingReader,
   createEarlierEntryReader,
@@ -1770,6 +1771,7 @@ async function startDaemon(
     judgeCallEnd: createCallEndJudge(decisions),
     readBooking: createBookingReader(callReader),
     readEarlierEntry: createEarlierEntryReader(callReader),
+    readAppointmentChange: createAppointmentChangeReader(callReader),
     readCallBack: createCallBackReader(callReader),
     readAppointment: createAppointmentReader(callReader),
     summarizeCall: createCallSummarizer(callReader),

@@ -153,14 +153,24 @@ const EN = {
   },
   /** An entry that stood in the calendar before a call moved or cancelled it. */
   earlierEntry: {
-    moved: (title: string, slot: string, calendar?: string) =>
-      `"${title}" is now on ${slot}${calendar ? `, in "${calendar}"` : ""}.`,
-    moving: (title: string, slot: string, _calendar?: string) =>
-      `"${title}" is not on ${slot} yet, because your phone could not do it. It moves it once it can, and I will tell you.`,
-    removed: (title: string) => `"${title}" is out of it.`,
-    removing: (title: string) =>
-      `"${title}" is still in it, because your phone could not do it. It takes it out once it can, and I will tell you.`,
-    left: "If the appointment that this call changed is in it, it is still there as it was, so please check it.",
+    moved: (title: string, from: string, to: string, calendar?: string) =>
+      `"${title}" has moved in your calendar${calendar ? ` "${calendar}"` : ""}, from ${from} to ${to}.`,
+    moving: (title: string, from: string, to: string) =>
+      `"${title}" is still on ${from}, because your phone could not move it to ${to} yet. It does that once it can, and I will tell you.`,
+    removed: (title: string, from: string) =>
+      `"${title}" on ${from} has been taken out of your calendar.`,
+    removing: (title: string, from: string) =>
+      `"${title}" on ${from} is still in your calendar, because your phone could not take it out yet. It does that once it can, and I will tell you.`,
+    failed: (title: string, from: string) =>
+      `"${title}" on ${from} is still in your calendar as it was, because it could not be changed. Please change it yourself.`,
+    missing:
+      "The call changed an earlier appointment, but no entry in your calendar fits it, so I changed nothing there.",
+    unclear:
+      "The call changed an earlier appointment, but it is not clear which entry in your calendar that is, so I changed nothing there. Please check it.",
+    unread:
+      "The call changed an earlier appointment, but I could not look through your calendar, so I changed nothing there. Please check it.",
+    unsure:
+      "It is not certain that the call changed the earlier appointment, so its entry in your calendar is as it was. Please check it.",
   },
   /** An appointment that was asked for on a call that came in. */
   appointment: {
@@ -588,14 +598,23 @@ const ES: ErrandTexts = {
     unchecked: "No se ha comprobado con lo que se dijo en la llamada.",
   },
   earlierEntry: {
-    moved: (title, slot, calendar) =>
-      `«${title}» está ahora el ${slot}${calendar ? `, en «${calendar}»` : ""}.`,
-    moving: (title, slot) =>
-      `«${title}» aún no está el ${slot}, porque tu teléfono no ha podido hacerlo. Lo cambiará cuando pueda, y te lo diré.`,
-    removed: (title) => `«${title}» ya no está.`,
-    removing: (title) =>
-      `«${title}» sigue ahí, porque tu teléfono no ha podido quitarlo. Lo quitará cuando pueda, y te lo diré.`,
-    left: "Si la cita que ha cambiado esta llamada está apuntada, sigue como estaba, así que compruébala.",
+    moved: (title, from, to, calendar) =>
+      `«${title}» ha cambiado de hora en tu calendario${calendar ? ` «${calendar}»` : ""}: antes, ${from}; ahora, ${to}.`,
+    moving: (title, from, to) =>
+      `«${title}» sigue el ${from}, porque tu teléfono aún no ha podido pasarlo a este momento: ${to}. Lo hará en cuanto pueda, y te lo diré.`,
+    removed: (title, from) => `«${title}», del ${from}, ya no está en tu calendario.`,
+    removing: (title, from) =>
+      `«${title}», del ${from}, sigue en tu calendario, porque tu teléfono aún no ha podido quitarlo. Lo hará en cuanto pueda, y te lo diré.`,
+    failed: (title, from) =>
+      `«${title}», del ${from}, sigue en tu calendario como estaba, porque no se ha podido cambiar. Cámbialo tú, por favor.`,
+    missing:
+      "La llamada ha cambiado una cita anterior, pero nada de tu calendario encaja con ella, así que no he cambiado nada ahí.",
+    unclear:
+      "La llamada ha cambiado una cita anterior, pero no está claro cuál es en tu calendario, así que no he cambiado nada ahí. Compruébalo, por favor.",
+    unread:
+      "La llamada ha cambiado una cita anterior, pero no he podido mirar tu calendario, así que no he cambiado nada ahí. Compruébalo, por favor.",
+    unsure:
+      "No es seguro que la llamada haya cambiado la cita anterior, así que en tu calendario sigue como estaba. Compruébalo, por favor.",
   },
   appointment: {
     saved: (at, calendar) =>
@@ -1010,14 +1029,23 @@ const IT: ErrandTexts = {
     unchecked: "Non è stato verificato rispetto a quanto detto al telefono.",
   },
   earlierEntry: {
-    moved: (title, slot, calendar) =>
-      `«${title}» adesso è ${slot}${calendar ? `, in «${calendar}»` : ""}.`,
-    moving: (title, slot) =>
-      `«${title}» non è ancora ${slot}, perché il tuo telefono non ha potuto farlo. Lo sposterà appena può, e te lo dirò.`,
-    removed: (title) => `«${title}» non c’è più.`,
-    removing: (title) =>
-      `«${title}» c’è ancora, perché il tuo telefono non ha potuto toglierlo. Lo toglierà appena può, e te lo dirò.`,
-    left: "Se l’appuntamento che questa chiamata ha cambiato è segnato, è ancora com’era, quindi controllalo.",
+    moved: (title, from, to, calendar) =>
+      `«${title}» è stato spostato nel tuo calendario${calendar ? ` «${calendar}»` : ""}. Prima: ${from}. Adesso: ${to}.`,
+    moving: (title, from, to) =>
+      `«${title}» è ancora com’era (${from}), perché il tuo telefono non ha ancora potuto spostarlo a: ${to}. Lo farà appena può, e te lo dirò.`,
+    removed: (title, from) => `«${title}» (${from}) è stato tolto dal tuo calendario.`,
+    removing: (title, from) =>
+      `«${title}» (${from}) è ancora nel tuo calendario, perché il tuo telefono non ha ancora potuto toglierlo. Lo farà appena può, e te lo dirò.`,
+    failed: (title, from) =>
+      `«${title}» (${from}) è ancora nel tuo calendario com’era, perché non è stato possibile modificarlo. Modificalo tu, per favore.`,
+    missing:
+      "La telefonata ha cambiato un appuntamento che avevi, ma nel tuo calendario non c’è niente che corrisponda, quindi lì non ho cambiato nulla.",
+    unclear:
+      "La telefonata ha cambiato un appuntamento che avevi, ma non è chiaro quale sia nel tuo calendario, quindi lì non ho cambiato nulla. Controlla, per favore.",
+    unread:
+      "La telefonata ha cambiato un appuntamento che avevi, ma non ho potuto guardare nel tuo calendario, quindi lì non ho cambiato nulla. Controlla, per favore.",
+    unsure:
+      "Non è certo che la telefonata abbia cambiato l’appuntamento che avevi, quindi nel tuo calendario è rimasto com’era. Controlla, per favore.",
   },
   appointment: {
     saved: (at, calendar) =>

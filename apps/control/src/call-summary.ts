@@ -65,7 +65,10 @@ export type IncomingCall = Readonly<{
    * that it did not settle. They read that below the report.
    */
   hasOpenErrand?: boolean;
-  /** What became of the appointments that she asked to save. The owner reads it below the report. */
+  /**
+   * What became of the appointments that she asked to save, and of an entry that the call changed. The
+   * owner reads it below the report.
+   */
   appointments?: readonly string[];
 }>;
 
@@ -247,7 +250,7 @@ const incomingPrompt = (
       : []),
     ...(appointments
       ? [
-          `"appointments" is what became of each appointment that ${assistant} wanted to save for the call. The owner reads it right below your text, so do not repeat it, and say nothing that it contradicts.`,
+          `"appointments" is what became of each appointment that ${assistant} wanted to save for the call, and of an earlier one that the call moved or cancelled. The owner reads it right below your text, so do not repeat it, and say nothing that it contradicts.`,
         ]
       : []),
     `If ${assistant} chose or accepted something for the owner, and neither she nor a finding gives a reason why it suits them, such as a wish of theirs or a free time in their calendar, say what it was and leave it to them whether it does. That is open. Whether it can still be changed is known only if the call says so.`,

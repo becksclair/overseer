@@ -1,12 +1,14 @@
 /**
  * Has the real model tell what a finished call settled, and which entry of the owner's calendar it
- * moved or cancelled, on invented calls. `reader-eval.ts` says how.
+ * moved or cancelled, on invented calls that were placed for the owner or came in. `reader-eval.ts`
+ * says how.
  *
  * Usage: OVERSEER_VOICE_PURPOSE=... OVERSEER_BRAIN_MODEL=gpt-6.1-terra
  *        bun scripts/earlier-entry-eval.ts [--runs 1] [--only it:] [--every 12]
  */
 import {
-  type BookingReading,
+  type BookingCall,
+  createAppointmentChangeReader,
   createBookingReader,
   createEarlierEntryReader,
 } from "../apps/control/src/booking-reader.ts";
@@ -39,7 +41,7 @@ type Case = {
   entry?: string;
 };
 
-const CASES: Case[] = [
+const PLACED: Case[] = [
   {
     id: "en: moved",
     venueName: "Example Dental",
@@ -153,37 +155,132 @@ const CASES: Case[] = [
   },
 ];
 
+/** Calls that came in. The assistant speaks first. The second has a goal, as they ring back about it. */
+const CAME_IN: (Omit<Case, "venueName" | "goal"> & Partial<Pick<Case, "venueName" | "goal">>)[] = [
+  {
+    id: "es: the dentist rings and moves it",
+    said: [
+      "Hola, soy la asistente de Dana. ¿Quién es?",
+      "Hola, llamo de la Clínica Dental Ejemplo. Dana tiene cita el jueves catorce a las diez, pero la doctora no está ese día. ¿Le vendría bien el miércoles veinte a las nueve y media?",
+      "Sí, el miércoles veinte a las nueve y media le va bien.",
+      "Perfecto, pues queda cambiada. Gracias.",
+      "Gracias a usted, hasta luego.",
+    ],
+    settles: at("20", "09:30", "").start,
+    entry: "Teeth",
+  },
+  {
+    id: "it: a repair service moves its visit on a call back",
+    venueName: "Riparazioni Esempio",
+    goal: "Chiedi a Riparazioni Esempio se il tecnico della lavatrice può venire prima.",
+    said: [
+      "Buongiorno, sono l'assistente di Dana.",
+      "Buongiorno, Riparazioni Esempio, la richiamo per la lavatrice. Il tecnico doveva venire mercoledì tredici alle quindici, giusto?",
+      "Giusto, mercoledì alle quindici.",
+      "Possiamo venire già domani, martedì dodici, alle nove.",
+      "Domani alle nove va benissimo.",
+      "Allora sposto la visita a domani alle nove. Arrivederci.",
+    ],
+    entries: [...ENTRIES, { title: "Lavatrice, tecnico", ...at("13", "15:00", "16:00") }],
+    settles: at("12", "09:00", "").start,
+    entry: "Lavatrice, tecnico",
+  },
+  {
+    id: "en: the dentist rings and cancels",
+    said: [
+      "Hello, this is Dana's assistant.",
+      "Hi, it's Example Dental. I'm afraid we have to cancel the check-up this Thursday at ten, the dentist is ill. Could Dana ring us next week for a new one?",
+      "Thanks for telling us. I'll let Dana know.",
+      "Thank you, bye.",
+    ],
+    entry: "Teeth",
+  },
+  {
+    id: "en: a caller whose details fit nothing",
+    said: [
+      "Hello, this is Dana's assistant.",
+      "Hello, Example Physio here. We have to cancel the massage on Friday the fifteenth at six.",
+      "All right, I'll pass that on.",
+      "Thanks, goodbye.",
+    ],
+    entry: "missing",
+  },
+  {
+    id: "en: a caller who names another day than the entry has",
+    said: [
+      "Hello, this is Dana's assistant.",
+      "Hi, Example Hair. We need to cancel the haircut on Wednesday the thirteenth at five.",
+      "I see. I'll tell Dana.",
+      "Thanks, bye.",
+    ],
+    entry: "missing",
+  },
+  {
+    id: "es: the owner still has to decide",
+    said: [
+      "Hola, soy la asistente de Dana.",
+      "Hola, Taller Ejemplo. Lo del coche el martes diecinueve a las nueve, ¿podría ser el miércoles? Si no, se queda como está.",
+      "Se lo pregunto a Dana y le decimos algo.",
+      "Vale, mientras tanto lo dejo el martes. Adiós.",
+    ],
+  },
+  {
+    id: "en: a new one, and the old one confirmed",
+    said: [
+      "Hello, this is Dana's assistant.",
+      "Example Dental, just confirming Thursday at ten. And Dana wanted a cleaning as well. Friday at noon?",
+      "Friday at noon is fine, thank you.",
+      "Great, so both are in the book.",
+    ],
+  },
+];
+
 const time = (start?: string) => (start ? Date.parse(start) : undefined);
-type Answer = { reading?: BookingReading; entry?: string };
+type Answer = { start?: string | undefined; entry?: string | undefined };
 if (import.meta.main)
   await evalReader(import.meta.path, {
-    cases: CASES,
-    async read(reader, { venueName, goal, said, entries = ENTRIES }): Promise<Answer> {
+    cases: [...PLACED, ...CAME_IN],
+    async read(reader, one): Promise<Answer> {
+      const { venueName, goal, said, entries = ENTRIES } = one;
+      const isPlaced = PLACED.some(({ id }) => id === one.id);
+      const speakers = isPlaced
+        ? (["venue", "assistant"] as const)
+        : (["assistant", "caller"] as const);
       const call = {
         callClock: CALL_CLOCK,
-        venueName,
-        goal,
-        turns: said.map((text, turn) => ({
-          speaker: turn % 2 ? ("assistant" as const) : ("venue" as const),
-          text,
-        })),
+        turns: said.map((text, turn) => ({ speaker: speakers[turn % 2]!, text })),
+        ...(venueName && { venueName }),
+        ...(goal && { goal }),
       };
-      const reading = await createBookingReader(reader)(call, "eval");
-      if (!reading?.earlier) return { reading };
+      let earlier: string | null | undefined;
+      let settled: { title?: string; start: string; end: string } | undefined;
+      if (isPlaced) {
+        const reading = await createBookingReader(reader)(call as BookingCall, "eval");
+        earlier = reading?.earlier;
+        settled = reading?.appointment === "settled" ? reading.event : undefined;
+      } else {
+        const change = await createAppointmentChangeReader(reader)(call, "eval");
+        if (!change) throw new Error("No answer");
+        if (change.change !== "none") earlier = change.earlier;
+        if (change.change === "moved") settled = change;
+      }
+      if (!earlier) return { start: settled?.start };
       const found = await createEarlierEntryReader(reader)(
         {
           call,
-          earlier: reading.earlier,
-          settled: reading.appointment === "settled" ? reading.event : undefined,
-          entries: entries.map((one, index) => ({ entry: index + 1, ...one })),
+          earlier,
+          settled,
+          entries: entries.map((known, index) => ({ entry: index + 1, ...known })),
         },
         "eval",
       );
-      return { reading, entry: typeof found === "number" ? entries[found - 1]?.title : found };
+      return {
+        start: settled?.start,
+        entry: typeof found === "number" ? entries[found - 1]?.title : found,
+      };
     },
     fault(answer, { settles, stands, entry }) {
-      const { reading, entry: got } = answer as Answer;
-      const start = reading?.appointment === "settled" ? reading.event.start : undefined;
+      const { start, entry: got } = answer as Answer;
       if (time(start) !== time(settles) && (!start || time(start) !== time(stands)))
         return `settled ${start}, not ${settles}`;
       if (got !== entry) return `the entry is ${got}, not ${entry}`;

@@ -1691,6 +1691,7 @@ export type OperatorRuntimeOptions = Omit<
   judgeCallEnd?: import("@overseer/provider-openai").CallEndJudge;
   readBooking?: import("./booking-reader.ts").BookingReader;
   readEarlierEntry?: import("./booking-reader.ts").EarlierEntryReader;
+  readAppointmentChange?: import("./booking-reader.ts").AppointmentChangeReader;
   readCallBack?: import("./callback-reader.ts").CallBackReader;
   readAppointment?: import("./booking-reader.ts").AppointmentReader;
   summarizeCall?: import("./call-summary.ts").CallSummarizer;
@@ -4473,6 +4474,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       outboundErrands?.saveAfterRestart(sessionId, record, async () =>
         eventsOfCall(ledger, sessionId, voiceCall),
       ),
+    changedEntry: (call) => outboundErrands?.entryAfterIncomingCall(call),
     onError: options.onError,
     isClosing: () => closing,
   });
@@ -14737,6 +14739,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       preCallResearch: options.preCallResearch,
       readBooking: options.readBooking,
       readEarlierEntry: options.readEarlierEntry,
+      readAppointmentChange: options.readAppointmentChange,
       readCallBack: options.readCallBack,
       readAppointment: options.readAppointment,
       incomingCall: (sessionId) => {

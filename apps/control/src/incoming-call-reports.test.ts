@@ -7,7 +7,7 @@ import {
 } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
 import { z } from "zod";
-import type { AppointmentReader, AppointmentReading } from "./booking-reader.ts";
+import type { AppointmentChange, AppointmentReader, AppointmentReading } from "./booking-reader.ts";
 import { connect, enrollPhone, onCleanup, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { isInCallersReport } from "./caller-messages.ts";
 import {
@@ -664,6 +664,82 @@ test.each([
     expect(phoneErrands.getErrand("repair")?.state).toBe("awaiting_venue_callback");
   },
 );
+
+/** The owner's phone shares a calendar with one entry in it. */
+function sharesCalendar(entry: object) {
+  const changed: object[] = [];
+  const change = (what: string) => async (asked: object) => {
+    changed.push({ what, ...asked });
+    return { kind: "untrusted", data: { [what]: true } };
+  };
+  const data = { readings: [{ events: [entry] }] };
+  return {
+    changed,
+    options: {
+      phoneAppointments: { isThere: () => true, save: change("saved"), remove: change("removed") },
+      phoneReadings: { bind: () => ({ tools: [], invoke: async () => ({ data }) }) },
+    } as unknown as Partial<OperatorRuntimeOptions>,
+  };
+}
+
+test.each<[string, AppointmentChange, number | "missing" | "unclear", object[], string]>([
+  [
+    "moves",
+    {
+      change: "moved",
+      earlier: "The check-up on Thursday",
+      start: "2099-01-20T09:30:00+01:00",
+      end: "2099-01-20T10:15:00+01:00",
+    },
+    1,
+    [{ what: "saved", event: "7@1@abcdef01", which: "this", start: "2099-01-20T09:30:00+01:00" }],
+    '"Teeth" has moved in your calendar, from Wednesday, 14 January 2099, 10:00–10:45 to Tuesday, 20 January 2099, 09:30–10:15.',
+  ],
+  [
+    "cancels",
+    { change: "cancelled", earlier: "The check-up on Thursday" },
+    1,
+    [{ what: "removed", event: "7@1@abcdef01", which: "this" }],
+    '"Teeth" on Wednesday, 14 January 2099, 10:00–10:45 has been taken out of your calendar.',
+  ],
+  [
+    "cancels something that fits nothing",
+    { change: "cancelled", earlier: "A massage" },
+    "missing",
+    [],
+    "no entry in your calendar fits it, so I changed nothing there.",
+  ],
+  [
+    "cancels one of two",
+    { change: "cancelled", earlier: "A check-up" },
+    "unclear",
+    [],
+    "it is not clear which entry in your calendar that is, so I changed nothing there.",
+  ],
+])("somebody who rings and %s has the calendar follow", async (_what, change, found, did, told) => {
+  const { changed, options } = sharesCalendar({
+    event: "7@1@abcdef01",
+    title: "Teeth",
+    start: "2099-01-14T10:00:00+01:00",
+    endExclusive: "2099-01-14T10:45:00+01:00",
+  });
+  const line = await phoneLine(readsAs(REPORT), {
+    ...options,
+    readAppointmentChange: async () => change,
+    readEarlierEntry: async () => found,
+  });
+  const call = await line.ring();
+  await call.say(...SAID);
+  await call.hangUp();
+  await isReported(line);
+
+  expect(changed).toEqual(did);
+  expect(line.told()[0]).toContain(told);
+  expect(line.items()[0]).toMatchObject({
+    priority: "high",
+    summary: expect.stringContaining(told),
+  });
+});
 
 test("an Italian call back is told by the errand it settles, once it has been read", async () => {
   const [reading, release] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
