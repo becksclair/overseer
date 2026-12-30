@@ -854,7 +854,7 @@ describe("Wave 1 phone end-to-end integration", () => {
         });
         const followupData = (followupResult as { data: { bullet: string } }).data;
         expect(followupData.bullet).not.toContain(PASSPHRASE);
-        expect(followupData.bullet).toContain(TEST_IBAN);
+        expect(followupData.bullet).not.toContain(TEST_IBAN);
         expect(followupData.bullet).toContain(REDACTED_PASSPHRASE_MARKER);
         const nowText = readFileSync(join(fixture.vault, NOW_FOLLOWUP_NOTE_PATH), "utf8");
         expect(nowText).not.toContain(PASSPHRASE);

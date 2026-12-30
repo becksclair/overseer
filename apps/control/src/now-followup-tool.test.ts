@@ -204,8 +204,13 @@ test("appends scrubbed sanitized bullets to Now.md while keeping the caller phon
     source: "now_followup",
     data: { path: NOW_FOLLOWUP_NOTE_PATH, section: "Needs review" },
   });
-  const bullet = (result as { data: { bullet: string } }).data.bullet;
-  expect(bullet).not.toContain("\n");
+  // The owner's note keeps their numbers. What goes back to the call has none of them.
+  const returned = (result as { data: { bullet: string } }).data.bullet;
+  expect(returned).toContain("(Marta, +34 912 345 678)");
+  expect(returned).not.toMatch(/ES91|12345678Z|hunter2/u);
+
+  const file = local.read(NOW_FOLLOWUP_NOTE_PATH);
+  const bullet = file.split("\n").at(-2)!;
   expect(bullet).toContain("(Marta, +34 912 345 678)");
   expect(bullet).toContain("[REDACTED]");
   expect(bullet).not.toContain("```");
@@ -214,7 +219,6 @@ test("appends scrubbed sanitized bullets to Now.md while keeping the caller phon
   expect(bullet).not.toContain("op://");
   expect(bullet).not.toContain("hunter2");
 
-  const file = local.read(NOW_FOLLOWUP_NOTE_PATH);
   expect(file).toBe(`# Now\n\n## Needs review\n- existing\n${bullet}\n`);
   expect(file).not.toContain("\n## Banking");
   expect(file).not.toContain("hunter2");

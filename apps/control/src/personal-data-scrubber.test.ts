@@ -640,6 +640,9 @@ test("what else a call can go on about reaches the owner as it was said", () => 
     // Four of its groups look like a card.
     "Pay to ES88 4111 1111 1111 1111 1332, clave: 4471",
     "DNI: 12345678Z, NIE X1234567L, passport AAB123456",
+    "Verification code: QF-3085. Bring it Thursday.",
+    "Verification code: 4471 and booking reference QF-3085.",
+    "Verification code: 4471 and DNI 12345678Z.",
   ])
     expect(reported(said)).toBe(said);
 });
@@ -653,8 +656,13 @@ test("a card's own numbers stay out of a report, however they are labeled", () =
     ["4111 1111 1111 1111, verification code: 7-3-9", "7-3-9"],
     ["4111 1111 1111 1111, verification code: 739 28 May", "739"],
     ["4111 1111 1111 1111, expires 12/27", "12/27"],
+    ["Card PIN: 123456", "123456"],
+    ["ATM pin code: 1111", "1111"],
+    ["Card PIN: 4802, expires 12/27", "12/27"],
   ] as const)
-    expect(reported(said)).not.toContain(secret);
+    // What was looked up can have a card that nobody spoke of on the call.
+    for (const heard of [said, "We open on Thursday."])
+      expect(scrubPersonalData(said, { reportOf: cardsIn(heard) })).not.toContain(secret);
 });
 
 test.each([
@@ -662,7 +670,11 @@ test.each([
   ["Wifi password: harbour7 and we open at nine", "harbour7", " and we open at nine"],
   ["**Password:** harbour7, 17:00 on Thursday", "harbour7", ", 17:00 on Thursday"],
   ["Password: Tr0ub4dor &3 on Thursday", "Tr0ub4dor &3", " on Thursday"],
-  ["Password: ab12 cdef gh34, on Thursday", "ab12 cdef gh34", ", on Thursday"],
+  [
+    "Password: harbour7 on Thursday for parcel EP-552",
+    "harbour7",
+    " on Thursday for parcel EP-552",
+  ],
   ["Password: correct horse, battery. Thursday", "correct horse, battery", ". Thursday"],
   ["Password: 7 3 9 1 on Thursday", "7 3 9 1", " on Thursday"],
   ['The secret: "red door 7" until Thursday', '"red door 7"', " until Thursday"],

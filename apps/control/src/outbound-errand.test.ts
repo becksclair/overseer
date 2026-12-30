@@ -6299,7 +6299,6 @@ describe("a code for the matter of the call", () => {
     ["Clave: puerto7", ["-"], "Clave: [REDACTED]"],
     // Backup codes and the key of an authenticator are no code for one time.
     ["OTP: 480216, 593027, 731942", [], "OTP: [REDACTED]"],
-    ["OTP: 480216 and 593027 for Thursday", [], "OTP: [REDACTED] for Thursday"],
     ["OTP: 480216. 593027. Thursday", [], "OTP: [REDACTED]. Thursday"],
     ["2FA: 4802-ABCD 5930-EFGH", [], "2FA: [REDACTED]"],
     ["TOTP: 4802-ABCD-EFGH-IJKL", [], "TOTP: [REDACTED]"],

@@ -32,8 +32,9 @@ export type PersonalDataScrubOptions = {
    */
   isNearCard?: boolean;
   /**
-   * For what the owner reads of a call: the cards that were talked of on it. Codes, account numbers
-   * and identity numbers that were said there stay, and so does a date if there was no card.
+   * For what the owner reads of a call: the cards that were talked of on it, besides those in the
+   * text itself. Codes, account numbers and identity numbers that were said there stay, and so does
+   * a date if there was no card.
    */
   reportOf?: ReturnType<typeof cardsIn>;
   /** Optional additional daemon-side scrubber callback (for example passphrase scrubbing). */
@@ -211,8 +212,12 @@ const LABELED_EXPIRY_RE =
   /\b(exp(?:iry|iration|ires)?(?:[ \t]+date)?|valid[ \t]+thru|caducidad)[*_`"']{0,3}[ \t]*[:=#-]?[ \t]*[*_`"']{0,3}[ \t]*(?:0?[1-9]|1[0-2])[ \t]*[/-][ \t]*(?:\d{2}|\d{4})\b/gi;
 const LABELED_PIN_SEPARATOR_RE =
   /\b(pin(?:[ \t]+code)?|c[oó]digo[ \t]+pin|clave[ \t]+pin)[*_`"']{0,3}[ \t]*[:=#-][ \t]*[*_`"']{0,3}[ \t]*\d{4,8}\b/gi;
-const LABELED_PIN_CONTEXT_RE =
-  /((?:^|[\r\n([,;|])[ \t]*(?:[-*][ \t]+)?|\b(?:card|atm|sim|bank|debit|credit|phone|account|login)[ \t]+)[*_`"']{0,3}(pin(?:[ \t]+code)?|c[oó]digo[ \t]+pin|clave[ \t]+pin)[*_`"']{0,3}[ \t]*[:=#-]?[ \t]*[*_`"']{0,3}[ \t]*\d{4,8}\b/gi;
+/** A PIN of one of these is no code that a place gives. */
+const PRIVATE_PIN = "card|atm|sim|bank|debit|credit|phone|account|login";
+const LABELED_PIN_CONTEXT_RE = new RegExp(
+  `((?:^|[\\r\\n([,;|])[ \\t]*(?:[-*][ \\t]+)?|\\b(?:${PRIVATE_PIN})[ \\t]+)[*_\`"']{0,3}(pin(?:[ \\t]+code)?|c[oó]digo[ \\t]+pin|clave[ \\t]+pin)[*_\`"']{0,3}[ \\t]*[:=#-]?[ \\t]*[*_\`"']{0,3}[ \\t]*\\d{4,8}\\b`,
+  "gi",
+);
 
 // Spanish DNI: 8 digits (optional dots `12.345.678`) + check letter from TRWAGMYFPDXBNJZSQVHLCKE.
 const SPANISH_DNI_RE = new RegExp(
@@ -436,7 +441,7 @@ function findValidIsoIbanPrefixEnd(candidate: string): number {
 
 /** What can belong to the word before it, if that is a password or a code. */
 const isCodeLike = (word: string) =>
-  (/\d/.test(word) && !ORDINARY_FIGURE_RE.test(word)) || /^[A-Z\d]{3,}(?:-[A-Z\d]+)*$/.test(word);
+  (/\d/.test(word) && !ORDINARY_FIGURE_RE.test(word)) || /^[A-Z\d]{3,}(?:-[A-Z\d]+)+$/.test(word);
 
 const withoutEndSigns = (word: string) => {
   let end = word.length;
@@ -445,9 +450,8 @@ const withoutEndSigns = (word: string) => {
 };
 
 /**
- * How much of `line` is the secret that it begins with. One with a figure ends with the last word
- * before the next comma or stop that can still belong to it. Words alone go on to the end of the
- * sentence, since a password can be made of them.
+ * How much of `line` is the secret that it begins with. One with a figure ends where ordinary words
+ * begin. Words alone go on to the end of the sentence, since a password can be made of them.
  */
 function secretLength(line: string): number {
   const quote = /^["'`]/.exec(line)?.[0];
@@ -460,8 +464,11 @@ function secretLength(line: string): number {
   let end = 0;
   for (const { 0: whole, index } of line.matchAll(/\S+/g)) {
     const word = withoutEndSigns(whole);
-    if (!end && !(/\d/.test(word) && (word.length > 3 || word.startsWith("\uE000")))) break;
-    if (!end || isCodeLike(word)) end = index + word.length;
+    const isSecret = end
+      ? isCodeLike(word)
+      : /\d/.test(word) && (word.length > 3 || word.startsWith("\uE000"));
+    if (!isSecret) break;
+    end = index + word.length;
     if (word.length < whole.length) {
       // "480216, 593027"
       const next = /^\S+/.exec(line.slice(index + whole.length).trimStart())?.[0] ?? "";
@@ -538,9 +545,22 @@ export function hasCardDetails(text: string): boolean {
 /** The cards that were talked of in all that was said on a call. */
 export const cardsIn = (said: string) => ({ hasCard: hasCardDetails(said) });
 
+/** The codes, account numbers and identity numbers that `answer` has, which it gives on purpose. */
+export function numbersGiven(answer: string): string[] {
+  const figures = /(?<!\d[ -]?)\d(?:[ -]?\d){2,7}(?![ -]?\d)/gu;
+  const numbers = [figures, SPANISH_DNI_RE, SPANISH_NIE_RE].flatMap<string>(
+    (kind) => answer.match(kind) ?? [],
+  );
+  replaceIbans(answer, (iban) => `${numbers.push(iban)}`);
+  for (const [, , number] of answer.matchAll(LABELED_GOV_ID_RE)) numbers.push(number!);
+  return numbers.filter((number) => /\d/.test(number));
+}
+
 /** `code`, however it is grouped on its line. A brief keeps the groups together with a word joiner. */
 const grouped = (code: string) =>
   [...code.replaceAll(/[\s-]/gu, "")].map(escapeRegExp).join("[ \\t\\u2060-]{0,2}");
+
+const compact = (number: string) => number.replaceAll(/[^A-Za-z\d]/g, "").toUpperCase();
 
 const isCode = (code: string) => /[\p{L}\p{N}]/u.test(code);
 
@@ -559,14 +579,15 @@ const CODE_ENDS = `(?=[${MARKUP}.,;:!?…]*(?:\\s|$))`;
 /** One group of figures, with one gap at most. Beside a card, its own code can stand before a gap. */
 const ONE_CODE = "\\d{4,8}|\\d{2,4}(?: \\u2060?|-)\\d{2,4}";
 const ONE_CODE_NEAR_CARD = "\\d{5,8}";
-/** With no other code after it. */
+/** With no other code right after it, on its line or the next. */
 const loneOneTimeCode = (code: string) =>
-  `(?<=\\b(?:${ONE_TIME_LABEL})[*_\`"' \\t:=#-]{0,12})(?:${code})(?=[${MARKUP}]{0,3}(?:$|[.;:!?][${MARKUP}]{0,3}(?:$|\\s)(?!\\s*\\S*\\d{3})|,?\\s+["'(]?\\p{L}+(?![\\p{L}\\p{N}-])(?!\\s+\\S*\\d{4})))`;
+  `(?<=\\b(?:${ONE_TIME_LABEL})[*_\`"' \\t:=#-]{0,12})(?:${code})(?=[${MARKUP}]{0,3}(?:[ \\t]*$|(?:[ \\t]*\\r?\\n|(?:[.;:!?]|[ \\t]+[—–-])[${MARKUP}]{0,3}(?:$|\\s))(?!\\s*\\S*\\d{3})|,?\\s+["'(]?\\p{L}+(?![\\p{L}\\p{N}-])))`;
 
+const PLACE_PIN = `(?<!\\b(?:${PRIVATE_PIN})[ \\t]{1,8})pin(?:[ \\t]+code)?`;
 const SAID_CODE = "\\d(?:[ -]?\\d){2,7}";
-/** What a place gives: "447", "4471, 5582", and after a label for a one-time code also "KMTVQR". */
+/** What a place gives: "447", "4471, 5582", and after a label for a one-time code also "QF-3085". */
 const saidCodes = (code: string) =>
-  `(?:(?<=\\b(?:${ONE_TIME_LABEL}|pin(?:[ \\t]+code)?|clave|security[ \\t]+code|c[oó]digo[ \\t]+de[ \\t]+seguridad)[*_\`"' \\t:=#-]{0,12})${code}(?:(?:[,/][ \\t]*|[ \\t]+)${code})*|(?<=\\b(?:${ONE_TIME_LABEL})[*_\`"' \\t]{0,6}[:=][*_\`"' \\t]{0,6})[\\p{L}\\d]{4,10})${CODE_ENDS}`;
+  `(?:(?<=\\b(?:${ONE_TIME_LABEL}|${PLACE_PIN}|clave|security[ \\t]+code|c[oó]digo[ \\t]+de[ \\t]+seguridad)[*_\`"' \\t:=#-]{0,12})${code}(?:(?:[,/][ \\t]*|[ \\t]+)${code})*|(?<=\\b(?:${ONE_TIME_LABEL})[*_\`"' \\t]{0,6}[:=][*_\`"' \\t]{0,6})[\\p{L}\\d](?:-?[\\p{L}\\d]){3,9})${CODE_ENDS}`;
 
 /** Puts the codes of the matter out of sight, so that no rule redacts them, and lists them. */
 function hideCodes(
@@ -575,9 +596,13 @@ function hideCodes(
 ) {
   const hidden: string[] = [];
   const hide = (value: string) => `\uE000${hidden.push(value) - 1}\uE000`;
-  let text = input.replaceAll("\uE000", "");
-  if (reportOf) text = replaceIbans(text, hide);
-  const hasCard = reportOf?.hasCard ?? isNearCard ?? hasCardDetails(text);
+  const accounts = new Set(matterCodes.map(compact));
+  const text = replaceIbans(input.replaceAll("\uE000", ""), (iban) =>
+    reportOf || accounts.has(compact(iban)) ? hide(iban) : iban,
+  );
+  const hasCard = reportOf
+    ? reportOf.hasCard || hasCardDetails(text)
+    : (isNearCard ?? hasCardDetails(text));
   // A group of a longer number is no code either.
   const searched = replaceIbans(text, blank)
     .replace(LABELED_CARD_RE, blank)
@@ -598,7 +623,7 @@ function hideCodes(
     kept += text.slice(from, index) + hide(code);
     from = index + code.length;
   }
-  return { text: kept + text.slice(from), hidden };
+  return { text: kept + text.slice(from), hidden, hasCard };
 }
 
 function escapeRegExp(value: string): string {
@@ -918,7 +943,7 @@ export function scrubPersonalDataDetailed(
     return REDACTED_PLACEHOLDER;
   });
   replace(LABELED_CVV_RE, `$1: ${REDACTED_PLACEHOLDER}`);
-  if (!reportOf || reportOf.hasCard) replace(LABELED_EXPIRY_RE, `$1: ${REDACTED_PLACEHOLDER}`);
+  if (!reportOf || kept?.hasCard) replace(LABELED_EXPIRY_RE, `$1: ${REDACTED_PLACEHOLDER}`);
   replace(LABELED_PIN_SEPARATOR_RE, `$1: ${REDACTED_PLACEHOLDER}`);
   replace(LABELED_PIN_CONTEXT_RE, `$1$2: ${REDACTED_PLACEHOLDER}`);
 

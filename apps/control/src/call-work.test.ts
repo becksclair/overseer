@@ -2188,11 +2188,17 @@ for (const way of ["placed", "made back to her"])
     ["es-ES", "Código de seguridad: 447. Tráelo el jueves, que caducidad 12/06."],
     ["es-ES", "La clave: 4471, y el código de verificación: KMTVQR. El jueves a las cinco."],
     ["it-IT", "PIN: 4471. OTP: 480216, valido fino a giovedì."],
+    ["en", "Verification code: QF-3085, for booking 5582 and DNI 12345678Z. Thursday."],
+    ["en", "Verification code: 4471 and account ES91 2100 0418 4502 0005 1332 for parcel EP-552."],
   ] as const)(
     `the owner reads all that the place said on a call ${way} in %s: %s`,
     async (language, said) => {
       const isBack = way === "made back to her";
-      const options = { summarizeCall: async () => said };
+      // It sums up what it was given to read.
+      const options: Partial<OperatorRuntimeOptions> = {
+        summarizeCall: async ({ turns }) =>
+          turns.findLast(({ speaker }) => speaker === "venue")?.text,
+      };
       const line = isBack
         ? await callsOff(options)
         : { ...(await setup(options)), back: undefined };
@@ -2213,7 +2219,13 @@ for (const way of ["placed", "made back to her"])
 test("card details and passwords of a call stay out of its report, and take nothing else with them", async () => {
   const card = "It is 4111 1111 1111 1111, expires 12/27.";
   const summary = "They gave the wifi password: harbour7, and they open on Thursday at nine.";
-  const line = await setup({ summarizeCall: async () => summary });
+  const read: string[] = [];
+  const line = await setup({
+    summarizeCall: async ({ turns, record }) => {
+      read.push(JSON.stringify([turns, record]));
+      return summary;
+    },
+  });
   await line.places("en", { mandate: { action: "information" } });
   const call = await line.rings("outbound");
   call.says("user", card, 1_000);
@@ -2225,10 +2237,44 @@ test("card details and passwords of a call stay out of its report, and take noth
   expect(line.reports()).toEqual([
     expect.stringContaining("wifi password: [REDACTED], and they open on Thursday at nine."),
   ]);
-  const stored = JSON.stringify(line.work.ledger.phoneErrands.listInboxItems({ limit: 50 }));
-  expect(stored).toContain("We open on Thursday.");
-  for (const secret of ["4111", "12/27", "739", "4802", "harbour7"])
-    expect(stored).not.toContain(secret);
+  const items = line.work.ledger.phoneErrands.listInboxItems({ limit: 50 });
+  // Not all of an item, since a random ID can have the same figures.
+  const stored = items
+    .flatMap((item) =>
+      [item.title, item.summary, item.lockScreenSummary].concat(
+        item.openItems ?? [],
+        (item.scrubbedTranscript ?? []).map(({ text }) => text),
+      ),
+    )
+    .join("\n");
+  expect(read).toHaveLength(1);
+  for (const text of [stored, read[0]!]) {
+    expect(text).toContain("We open on Thursday.");
+    for (const secret of ["4111", "12/27", "739", "4802", "harbour7"])
+      expect(text).not.toContain(secret);
+  }
+});
+
+test("a card that was only looked up during a call stays out of its report too", async () => {
+  const read: string[] = [];
+  const line = await setup({
+    summarizeCall: async ({ foundOnCall }) => {
+      read.push(JSON.stringify(foundOnCall));
+      return foundOnCall?.[0]?.text;
+    },
+  });
+  await line.places("en", { mandate: { action: "information" } });
+  const call = await line.rings("outbound");
+  call.says("user", "We open on Thursday.", 1_000);
+  await call.ask("They ask how it was paid.", [
+    { says: "Paid by card. Card PIN: 4802, expires 12/27. Booking 5582." },
+  ]);
+  await call.hangUp();
+  await until(() => line.reports().length > 0);
+
+  expect(read).toEqual([expect.stringContaining("Booking 5582.")]);
+  expect(line.reports()).toEqual([expect.stringContaining("Booking 5582.")]);
+  for (const text of [...read, ...line.reports()]) expect(text).not.toMatch(/4802|12\/27/u);
 });
 
 test("work that failed stays out of a report if nothing says which call it was for", async () => {

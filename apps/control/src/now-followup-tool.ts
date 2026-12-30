@@ -933,7 +933,8 @@ class NowFollowupWriter {
           data: {
             path: NOW_FOLLOWUP_NOTE_PATH,
             section: parsed.data.section,
-            bullet,
+            // The note is the owner's. This copy goes back to the call.
+            bullet: scrubPersonalData(bullet),
           },
         } as const;
       },
