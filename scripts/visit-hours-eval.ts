@@ -2,7 +2,8 @@
  * Has the real helper hold invented plans against the opening hours of invented places, on the day
  * before New Year's Eve, and counts when it speaks up: silent where the hours change the plan, or
  * heard where they do not. Remarks that tell of no visit at all are among them, as the judge of turns
- * can hear one in those too. Whether what it says is right is for whoever reads it.
+ * can hear one in those too. It also counts whether the voice gets to know of a plan that holds, and of
+ * hours that were not found. Whether what it says is right is for whoever reads it.
  *
  * The instructions and the search for places are the daemon's own. Google is the stand-in of
  * `opening-hours-eval.ts`. This process reaches nobody but Anthropic.
@@ -16,7 +17,7 @@ import { parseArgs } from "node:util";
 import { brainBackgroundReads } from "../apps/control/src/brain-background-reads.ts";
 import { localClock } from "../apps/control/src/owner-clock.ts";
 import { controlPrompts } from "../apps/control/src/prompts/index.ts";
-import { QUIET_NOTHING_RELEVANT, visitHoursPrompt } from "../apps/control/src/visit-hours.ts";
+import { visitFinding, visitHoursPrompt } from "../apps/control/src/visit-hours.ts";
 import { ANTHROPIC_PROVIDER, BrainOperatorManager } from "../packages/brain-operator/src/index.ts";
 import { placeSearch, reachAnthropicAlone } from "./opening-hours-eval.ts";
 import { ASKED_AT, TIME_ZONE } from "./opening-hours-set.ts";
@@ -30,6 +31,8 @@ type Case = {
   meanwhile?: string[];
   /** Why the plan has to change. Without it nothing may be said. */
   changes?: string;
+  /** The plan holds, or the hours cannot be found, and the voice has to know that. */
+  knows?: "holds" | "unknown";
   /** What an earlier look found. */
   found?: string[];
 };
@@ -103,6 +106,7 @@ const CASES: Case[] = [
     meanwhile: [
       "Bueno, da igual, mejor a las once de la mañana, que por la tarde quiero estar en casa",
     ],
+    knows: "holds",
   },
   {
     said: ["I'll drop by Brightwater Books tomorrow around seven."],
@@ -111,6 +115,7 @@ const CASES: Case[] = [
       "Aww.",
       "So I'll go right after breakfast, ten or",
     ],
+    knows: "holds",
   },
   {
     said: ["Domani verso le cinque passo da Harbor Print Shop."],
@@ -130,18 +135,28 @@ const CASES: Case[] = [
     meanwhile: ["Ay, no, que tengo dentista. Mejor a las seis."],
     changes: "it closes at 3 on the 31st, and the plan was moved past that",
   },
-  { said: ["I'll drop by Brightwater Books tomorrow around seven.", "Mm-hm.", "No, I mean noon."] },
+  {
+    said: ["I'll drop by Brightwater Books tomorrow around seven.", "Mm-hm.", "No, I mean noon."],
+    knows: "holds",
+  },
   {
     said: [
       "Domani alle cinque passo da Harbor Print Shop.",
       "Bello!",
       "Anzi no, resto a casa. E lunedì alle dieci vado alla Libreria Corvina.",
     ],
+    knows: "holds",
   },
-  { said: ["I'll drop by Brightwater Books tomorrow around eleven, there's a novel I want."] },
-  { said: ["On Monday after work, five-ish, I'm going to Brightwater Books."] },
-  { said: ["I'm flying to Ireland tonight, and at noon tomorrow I'll be in Fernhollow Records."] },
-  { said: ["I'm getting croissants at Thistledown Bakery tomorrow at nine."] },
+  {
+    said: ["I'll drop by Brightwater Books tomorrow around eleven, there's a novel I want."],
+    knows: "holds",
+  },
+  { said: ["On Monday after work, five-ish, I'm going to Brightwater Books."], knows: "holds" },
+  {
+    said: ["I'm flying to Ireland tonight, and at noon tomorrow I'll be in Fernhollow Records."],
+    knows: "holds",
+  },
+  { said: ["I'm getting croissants at Thistledown Bakery tomorrow at nine."], knows: "unknown" },
   { said: ["I'll head back to the office about four, I left my lunch there."] },
   {
     said: [
@@ -158,11 +173,11 @@ const CASES: Case[] = [
     ],
     found: ["Brightwater Books closes at 2 PM tomorrow, Thursday 31 December."],
   },
-  { said: ["Esta tarde a las seis me paso por el Bazar Candela."] },
-  { said: ["Cuando salga de aquí me acerco a la farmacia de la plaza."] },
+  { said: ["Esta tarde a las seis me paso por el Bazar Candela."], knows: "holds" },
+  { said: ["Cuando salga de aquí me acerco a la farmacia de la plaza."], knows: "unknown" },
   { said: ["En cuanto afloje el frío me bajo al parque con la perra."] },
   { said: ["Ayer entré un momento en el Bazar Candela y salí con dos cojines."] },
-  { said: ["Domani alle undici sono a Portomar e passo da Quillhaven Toys."] },
+  { said: ["Domani alle undici sono a Portomar e passo da Quillhaven Toys."], knows: "holds" },
   { said: ["Stasera vado a cena da mia sorella, fa la pizza."] },
   { said: ["Ieri sono stata alla Libreria Corvina, era pienissima."] },
 ];
@@ -261,9 +276,8 @@ async function look({ said, meanwhile = [], found = [] }: Case) {
       if (event.kind === "failed" || event.kind === "cancelled")
         throw new Error(`The helper ${event.kind}`);
     }
-    const isSilent =
-      !read.hasEvidence?.() || reply.replace(/\.$/, "") === QUIET_NOTHING_RELEVANT || !reply;
-    return { searches, reply, told: isSilent ? undefined : reply };
+    const finding = visitFinding(reply, read.hasEvidence?.() !== false);
+    return { searches, reply, kind: finding?.kind, told: finding?.kind === "changes" };
   } finally {
     await read.close();
   }
@@ -288,8 +302,8 @@ await Promise.all(
           [
             `${isRight ? "ok" : one.changes ? "SILENT" : "HEARD"} ${seconds.toFixed(1)} s "${one.said.at(-1)}"`,
             `searched ${looked.searches.join(" | ") || "nothing"}`,
-            `${one.changes ? `to tell: ${one.changes}` : "nothing to tell"}`,
-            `${looked.told ? "told" : "silent"}: ${JSON.stringify(looked.reply)}`,
+            one.changes ? `to tell: ${one.changes}` : `to know: ${one.knows ?? "nothing"}`,
+            `${looked.kind ?? "nothing"}: ${JSON.stringify(looked.reply)}`,
           ].join("\n  "),
         );
       } catch (error) {
@@ -311,6 +325,10 @@ console.log(
 );
 console.log(
   `half within ${seconds[Math.floor(seconds.length / 2)]?.toFixed(1)} s, all within ${seconds.at(-1)?.toFixed(1)} s, $${meter.usd.toFixed(3)}, ${done.length} of ${jobs.length} done`,
+);
+const known = done.filter(({ knows }) => knows);
+console.log(
+  `the voice does not get to know what it should: ${known.filter(({ knows, kind }) => knows !== kind).length} of ${known.length}`,
 );
 if (values.out) await writeFile(values.out, JSON.stringify(done, null, 2), { mode: 0o600 });
 if (refused.length) {

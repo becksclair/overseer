@@ -1,6 +1,6 @@
 /**
  * A plan told in passing on a call is held against the opening hours of the place. The owner hears of
- * it only if it changes the plan.
+ * it only if it changes the plan. Whatever comes of it, the voice gets to know.
  */
 import { until } from "@overseer/test-support";
 import { afterEach, expect, test } from "bun:test";
@@ -14,16 +14,18 @@ import {
   Inbox,
   managerFor,
   openAiCall,
+  operatorFail,
   operatorFinish,
   operatorReply,
   resetCommand,
 } from "./runtime-fixture.ts";
 import { setup } from "./owner-line-fixture.ts";
-import { visitHoursTools } from "./visit-hours.ts";
+import { visitFinding, visitHoursTools } from "./visit-hours.ts";
 
-const { visitChanged } = controlPrompts("en");
+const { visitChanged, visitHolds, visitUnknown } = controlPrompts("en");
 const PLAN = "Her: I'll drop by Fernhollow Books tomorrow around seven.";
 const CLOSED = "Fernhollow Books closes at 2 PM tomorrow.";
+const OPEN = "Fernhollow Books is open from 9 to 8 tomorrow.";
 const nowhere: NamedPlaceSearch = async () => [];
 
 let close: () => Promise<void> = async () => {};
@@ -34,7 +36,8 @@ async function call({
   visits = true,
   checks = true,
   persona,
-}: { visits?: boolean; checks?: boolean; persona?: string } = {}) {
+  patienceMs,
+}: { visits?: boolean; checks?: boolean; persona?: string; patienceMs?: number } = {}) {
   const helpers: { helper: FakeOperator; signal: AbortSignal; isClosed: boolean }[] = [];
   const kinds: string[] = [];
   /** Holds up whoever puts a helper away. */
@@ -44,6 +47,7 @@ async function call({
     operators: managerFor(new FakeOperator()),
     openAiRealtime,
     backgroundChecksEnabled: checks,
+    ...(patienceMs && { quietPrepTimeoutMs: patienceMs }),
     backgroundReads: {
       unread: false,
       weather: false,
@@ -129,12 +133,64 @@ test("hours that change the plan are given to her to say", async () => {
   expect(c.helpers[0]!.isClosed).toBe(true);
 });
 
-test("a plan that holds is not mentioned", async () => {
+test.each([
+  [`Plan holds: ${OPEN}`, visitHolds(OPEN)],
+  ["Not known: Google Maps has no hours for it.", visitUnknown("Google Maps has no hours for it.")],
+])("she gets to know, and is given nothing to say, of %p", async (reply, brief) => {
+  const c = await call();
+  const looked = c.tells(PLAN);
+  await c.finds(0, reply);
+  await looked;
+  expect(c.told()).toMatchObject([{ brief }]);
+  expect(c.told()[0]!.toSay).toBeUndefined();
+});
+
+test("she hears nothing of a look that had nothing to find", async () => {
   const c = await call();
   const looked = c.tells(PLAN);
   await c.finds(0, "Nothing relevant.");
   await looked;
   expect(c.told()).toEqual([]);
+});
+
+test.each(["fails", "takes too long"])(
+  "she gets to know that no hours come if the look %s",
+  async (how) => {
+    const c = await call({ ...(how === "takes too long" && { patienceMs: 1 }) });
+    const looked = c.tells(PLAN);
+    if (how === "fails") {
+      await until(() => c.helpers[0]?.helper.actions.length === 1);
+      operatorFail(c.helpers[0]!.helper, "failed");
+    }
+    await looked;
+    expect(c.told()).toMatchObject([{ brief: visitUnknown() }]);
+    expect(c.told()[0]!.toSay).toBeUndefined();
+  },
+);
+
+test("a plan that holds is looked up again once it is moved", async () => {
+  const c = await call();
+  const first = c.tells(PLAN);
+  await c.finds(0, `Plan holds: ${OPEN}`);
+  await first;
+  const second = c.tells(`${PLAN}\nHer: No, at nine in the evening.`);
+  await c.finds(1, CLOSED);
+  await second;
+  expect(c.promptOf(1)).not.toContain(OPEN);
+  // The later one takes the place of the first.
+  expect(c.told().map(({ key }) => key)).toEqual(["visit:1", "visit:1"]);
+  expect(c.told().at(-1)!.brief).toBe(visitChanged(CLOSED));
+});
+
+test("hours that were not looked up are none", () => {
+  expect(visitFinding(`Plan holds: ${OPEN}`, true)).toEqual({ kind: "holds", found: OPEN });
+  expect(visitFinding(`Plan holds: ${OPEN}`, false)).toEqual({ kind: "unknown" });
+  expect(visitFinding(CLOSED, false)).toEqual({ kind: "unknown" });
+  expect(visitFinding("Not known: Which bakery?", false)).toEqual({
+    kind: "unknown",
+    found: "Which bakery?",
+  });
+  expect(visitFinding("Nothing relevant\n\nNothing relevant.", true)).toBeUndefined();
 });
 
 test("what is added to a plan ends the look into the first words", async () => {

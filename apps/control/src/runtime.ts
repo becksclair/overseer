@@ -707,7 +707,12 @@ import {
   noteTurnId,
   withoutMark,
 } from "./voice-note.ts";
-import { QUIET_NOTHING_RELEVANT, visitHoursPrompt } from "./visit-hours.ts";
+import {
+  QUIET_NOTHING_RELEVANT,
+  type VisitFinding,
+  visitFinding,
+  visitHoursPrompt,
+} from "./visit-hours.ts";
 
 const isEnding = (
   event: OperatorEvent,
@@ -17908,7 +17913,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     },
     signal: AbortSignal,
     current: () => boolean,
-  ): Promise<{ completed: boolean; brief?: string; sources?: Sources }> => {
+  ): Promise<{
+    completed: boolean;
+    brief?: string;
+    sources?: Sources;
+    /** All that it said in the end, and whether it has looked at anything for it. */
+    reply?: { text: string; isBacked: boolean };
+  }> => {
     if (!options.backgroundReads) return { completed: false };
     const read = await options.backgroundReads.open({
       kind,
@@ -17947,12 +17958,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         }
       }
       // A run that failed, was cancelled or timed out may have said only what it would do.
-      if (!completed || signal.aborted || !current() || read.hasEvidence?.() === false)
-        return { completed: false };
-      const trimmed = brief?.trim();
-      if (!trimmed || trimmed.split(/\r?\n/u).every((line) => isQuietNothingRelevant(line)))
-        return { completed: true };
-      return { completed: true, brief: trimmed, sources };
+      if (!completed || signal.aborted || !current()) return { completed: false };
+      const trimmed = brief?.trim() ?? "";
+      const isBacked = read.hasEvidence?.() !== false;
+      const reply = { text: trimmed, isBacked };
+      if (!isBacked) return { completed: false, reply };
+      if (trimmed.split(/\r?\n/u).every((line) => isQuietNothingRelevant(line)))
+        return { completed: true, reply };
+      return { completed: true, brief: trimmed, sources, reply };
     } finally {
       if (running)
         await operator
@@ -19064,8 +19077,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
 
   /**
-   * Holds a plan they told of against the opening hours of the place, and speaks up if it must. Gives
-   * nothing back if it does not look, so that she is not told that it does.
+   * Holds a plan they told of against the opening hours of the place, and speaks up if it must. If the
+   * plan holds or no hours are found, she gets to know it silently: she may have said that she looks,
+   * and would wait for it. Gives nothing back if it does not look, so that she is not told that it does.
    */
   const handleOpenAiVisit = ({
     conversation,
@@ -19088,8 +19102,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       AbortSignal.timeout(options.quietPrepTimeoutMs ?? QUIET_PREP_TIMEOUT_MS),
     ]);
     const look = async () => {
+      // One that fails or takes too long is over as well, and she may have said that she looks.
+      let finding: VisitFinding | undefined = { kind: "unknown" };
+      let sources: Sources = [];
       try {
-        const { brief, sources = "unknown" } = await readInBackground(
+        const { reply, ...read } = await readInBackground(
           {
             call,
             connectionEpoch: connection.connectionEpoch,
@@ -19111,26 +19128,41 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           signal,
           isCurrent,
         );
-        if (!brief || signal.aborted || !isCurrent()) return;
-        talk.visitsFound.push(brief);
-        const { visitChanged } = controlPrompts(sessionLocale(call.voiceSessionId));
-        options.openAiRealtime?.noteWatch?.({
-          ...call,
-          key: `visit:${talk.visitsFound.length}`,
-          brief: visitChanged(brief),
-          bare: true,
-          sources,
-          // It read a public map, and the words of the call itself.
-          restsOn: NOTHING,
-          isCurrent,
-          outcomeKnownAt: undefined,
-          toSay: () => (isCurrent() ? visitChanged(brief, "to say") : undefined),
-        });
+        if (reply) {
+          finding = visitFinding(reply.text, reply.isBacked);
+          sources = read.sources ?? [];
+        }
       } catch (error) {
         if (!signal.aborted && !operatorUnreachable(error)) options.onError?.(error);
       } finally {
         if (talk.visit === wanted) delete talk.visit;
       }
+      if (!finding || wanted.signal.aborted || !isCurrent()) return;
+      const { kind, found } = finding;
+      const { visitChanged, visitHolds, visitUnknown } = controlPrompts(
+        sessionLocale(call.voiceSessionId),
+      );
+      const heard = {
+        ...call,
+        key: `visit:${talk.visitsFound.length + 1}`,
+        bare: true,
+        sources,
+        // It read a public map, and the words of the call itself.
+        restsOn: NOTHING,
+        isCurrent,
+        outcomeKnownAt: undefined,
+      };
+      if (kind !== "changes" || !found) {
+        const brief = kind === "holds" && found ? visitHolds(found) : visitUnknown(found);
+        options.openAiRealtime?.noteWatch?.({ ...heard, brief, isMinor: true });
+        return;
+      }
+      talk.visitsFound.push(found);
+      options.openAiRealtime?.noteWatch?.({
+        ...heard,
+        brief: visitChanged(found),
+        toSay: () => (isCurrent() ? visitChanged(found, "to say") : undefined),
+      });
     };
     return look();
   };

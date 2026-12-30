@@ -898,7 +898,7 @@ const EN_PROMPTS: OpenAiLivePrompts = {
   notAsked:
     "This was not taken for a request, so nothing was started for it. React to it as a friend would, and if it fits, offer to help in a line, in your own voice. If she says yes, that is a request.",
   visitToldOf:
-    "This was not taken for a request but for a plan she told you of. Whether the place is open then is already being looked up quietly, and you will hear if that changes the plan. React to it as a friend would, in your own voice.",
+    "This was not taken for a request but for a plan she told you of. Whether the place is open then is already being looked up quietly, and you will hear what comes of it either way. React to it as a friend would, in your own voice.",
   noRequestCameThrough: "No request came through. Ask her to repeat it.",
   clipMore: "(The full result is in the chat.)",
   cutShort: "(cut short)",
