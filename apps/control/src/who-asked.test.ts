@@ -17,6 +17,7 @@ import {
   useBrainDaemon,
 } from "./brain-driver-daemon.ts";
 import { command, task } from "./brain-driver-fixture.ts";
+import { PHONE_WORK } from "./phone-call-rules.ts";
 import {
   choosePersona,
   FakePhoneLines,
@@ -203,8 +204,8 @@ function holdThreads() {
 
 /** Everything of the owner's own that a caller could be answered with. */
 function expectForCaller(prompt: string) {
-  expect(prompt).toStartWith("You are Overseer's operator brain.");
-  expect(prompt).toContain("This is an inbound call from an external caller.");
+  expect(prompt).toStartWith(PHONE_WORK.role("en"));
+  expect(prompt).toContain(PHONE_WORK.incoming);
   for (const own of [RULE, "You are Kate", "Owner guidance", "list_plugins"])
     expect(prompt).not.toContain(own);
 }
