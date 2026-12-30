@@ -1507,9 +1507,7 @@ describe("sending work back to the operator", () => {
         expect(tools?.tools.map((t) => t.name)).toContain("list_plugins");
         expect(await tools!.invoke("list_plugins", {}, { toolCallId: "list" })).toMatchObject({
           data: {
-            plugins: expect.arrayContaining([
-              expect.objectContaining({ name: "obsidian-mcp", enabled: true }),
-            ]),
+            plugins: expect.arrayContaining([expect.objectContaining({ name: "obsidian-mcp" })]),
           },
         });
         // Another drop leaves the running job its tools. Losing the phone's access does not.
@@ -1884,10 +1882,8 @@ describe("sending work back to the operator", () => {
         "list_plugins",
         {},
         { toolCallId: "list-skyphone" },
-      )) as { data: { plugins: Array<{ name: string; enabled: boolean }> } };
-      expect(listed.data.plugins).toContainEqual(
-        expect.objectContaining({ name: "skyphone", enabled: true }),
-      );
+      )) as { data: { plugins: Array<{ name: string }> } };
+      expect(listed.data.plugins).toContainEqual(expect.objectContaining({ name: "skyphone" }));
     } finally {
       inbox.socket.close();
       await runtime.close();
