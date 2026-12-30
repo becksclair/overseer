@@ -179,9 +179,7 @@ test("a plan that holds is looked up again once it is moved", async () => {
   await c.finds(1, CLOSED);
   await second;
   expect(c.promptOf(1)).not.toContain(OPEN);
-  // The later one takes the place of the first.
-  expect(c.told().map(({ key }) => key)).toEqual(["visit:1", "visit:1"]);
-  expect(c.told().at(-1)!.brief).toBe(visitChanged(CLOSED));
+  expect(c.told().map(({ brief }) => brief)).toEqual([visitHolds(OPEN), visitChanged(CLOSED)]);
 });
 
 test("hours that were not looked up are none", () => {

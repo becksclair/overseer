@@ -2416,6 +2416,8 @@ type QuietTalk = {
   visit?: AbortController;
   /** What such looks found. */
   visitsFound: string[];
+  /** How many notes she was given on what came of them. */
+  visitNotes: number;
   /** Last conversation key passed to `recallMidCallMemory` so immediate + delayed passes do not duplicate work. */
   lastMemoryRecallKey?: string;
 };
@@ -2427,6 +2429,7 @@ const newTalk = (): QuietTalk => ({
   completedContextKeys: new Set(),
   completedCallIds: new Set(),
   visitsFound: [],
+  visitNotes: 0,
 });
 
 /** Nobody waits any more for what is looked up beside the talk. */
@@ -19293,9 +19296,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       const { visitChanged, visitHolds, visitUnknown } = controlPrompts(
         sessionLocale(call.voiceSessionId),
       );
+      const at = ++talk.visitNotes;
       const heard = {
         ...call,
-        key: `visit:${talk.visitsFound.length + 1}`,
+        // Its own each time: one with the words of the last is news as well, if she waits for it.
+        key: `visit:${at}`,
         bare: true,
         sources,
         // It read a public map, and the words of the call itself.
@@ -19305,7 +19310,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       };
       if (kind !== "changes" || !found) {
         const brief = kind === "holds" && found ? visitHolds(found) : visitUnknown(found);
-        options.openAiRealtime?.noteWatch?.({ ...heard, brief, isMinor: true });
+        options.openAiRealtime?.noteWatch?.({
+          ...heard,
+          brief,
+          isMinor: true,
+          // If it still waits, a later look has the plan as it is now.
+          isCurrent: () => isCurrent() && talk.visitNotes === at,
+        });
         return;
       }
       talk.visitsFound.push(found);
