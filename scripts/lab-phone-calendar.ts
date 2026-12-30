@@ -4,67 +4,144 @@ type Event = {
   title: string;
   start: string;
   endExclusive: string;
-  allDay: false;
-  entry?: string;
-};
-type Days = { from: string; to: string };
-type Appointment = {
-  title: string;
-  start: string;
-  end: string;
+  allDay: boolean;
+  event: string;
+  calendar: string;
   location?: string;
   notes?: string;
+  repeats?: string;
+  reminders: number[];
+};
+type Days = { from: string; to: string };
+type Wanted = {
+  title?: string;
+  start?: string;
+  end?: string;
+  location?: string;
+  notes?: string;
+  repeat?: string;
+  reminders?: number[];
   calendar?: string;
 };
-/** What the phone has to do. Without an appointment the entry is taken out. */
-type Change = { id: string; revision: number; appointment?: Appointment; isKnown?: true };
+/** What the phone has to do. Without an appointment the event is taken out. */
+type Change = {
+  id: string;
+  revision: number;
+  event?: string;
+  which?: "this" | "later" | "all";
+  appointment?: Wanted;
+  isKnown?: true;
+};
 /** The owner's main calendar, and the only one on the phone. */
 const CALENDAR = "Home";
+const DAY_MS = 86_400_000;
+const later = (at: string, ms: number) => {
+  const moved = new Date(Date.parse(at) + ms).toISOString();
+  return at.includes("T") ? moved : moved.slice(0, 10);
+};
 
 /**
  * The owner's phone with its calendar, as the only one there is. It is asleep until a push wakes it,
  * and then answers as the app does, after the seconds that a phone takes. `onAsked` hears of each
- * range of days. What she had it save is in `saved`, by its entry.
+ * range of days. `events` is what is in the calendar now, with one row for each day of a series.
  */
 export function labPhoneCalendar(
-  events: readonly { title: string; start: string; end: string }[],
+  given: readonly {
+    title: string;
+    start: string;
+    end: string;
+    /** On so many days, a week apart. */
+    weeks?: number;
+  }[],
   timeZone: string,
   onAsked: (days: Days) => void,
 ) {
   const date = dayIn(timeZone);
-  const all: Event[] = events.map(({ title, start, end }) => ({
-    title,
-    start,
-    endExclusive: end,
-    allDay: false,
-  }));
+  let row = 0;
+  const events: Event[] = given.flatMap(({ title, start, end, weeks }) => {
+    const id = ++row;
+    return Array.from({ length: weeks ?? 1 }, (_, n) => {
+      const from = later(start, n * 7 * DAY_MS);
+      return {
+        title,
+        start: from,
+        endExclusive: later(end, n * 7 * DAY_MS),
+        allDay: !start.includes("T"),
+        event: `${id}@${Date.parse(from)}`,
+        calendar: CALENDAR,
+        reminders: [],
+        ...(weeks && { repeats: "FREQ=WEEKLY" }),
+      };
+    });
+  });
   const reading = ({ from, to }: Days) => ({
     observedAt: new Date().toISOString(),
     timeZone,
-    events: all.filter((event) => {
-      const { first, last } = daysOf(event, date);
-      return first <= to && last >= from;
-    }),
+    events: events
+      .filter((event) => {
+        const { first, last } = daysOf(event, date);
+        return first <= to && last >= from;
+      })
+      .map(({ reminders: _reminders, ...event }) => event),
   });
-  const saved = new Map<string, Appointment>();
-  function change({ appointment, id, isKnown }: Change) {
-    const at = all.findIndex((event) => event.entry === id);
-    if (appointment && at < 0 && isKnown) return { kind: "gone" };
-    const { calendar = CALENDAR } = appointment ?? {};
+  const stored = ({ endExclusive, allDay, ...event }: Event) => ({
+    ...event,
+    end: allDay ? later(endExclusive, -DAY_MS) : endExclusive,
+  });
+  const byRequest = new Map<string, string>();
+  function change({ id, event: ref, which, appointment: wanted, isKnown }: Change) {
+    const { calendar = CALENDAR } = wanted ?? {};
     if (calendar.toLowerCase() !== CALENDAR.toLowerCase())
       return { kind: "notThat", calendars: [CALENDAR] };
-    if (at >= 0) all.splice(at, 1);
-    if (!appointment) {
-      saved.delete(id);
-      return { kind: "removed" };
+    const known = events.find(({ event }) => event === (ref ?? byRequest.get(id)));
+    if (!known && (ref || isKnown)) return { kind: "gone" };
+    if (!known && !wanted) return { kind: "removed" };
+    if (known?.repeats && !which) return { kind: "repeats" };
+    const series = known?.event.split("@")[0];
+    const meant = events.filter(
+      (one) =>
+        one === known ||
+        (known?.repeats &&
+          which !== "this" &&
+          one.event.split("@")[0] === series &&
+          (which === "all" || one.start >= known.start)),
+    );
+    const was = known && stored(known);
+    if (!wanted) {
+      for (const one of meant) events.splice(events.indexOf(one), 1);
+      return { kind: "removed", was };
     }
-    const { title, start, end: endExclusive } = appointment;
-    all.push({ title, start, endExclusive, allDay: false, entry: id });
-    saved.set(id, { ...saved.get(id), ...appointment });
-    return { kind: "saved", calendar: CALENDAR };
+
+    const { start, end, repeat, ...rest } = wanted;
+    const allDay = !(start ?? known!.start).includes("T");
+    const length = known ? Date.parse(known.endExclusive) - Date.parse(known.start) : 3_600_000;
+    const from = start ?? known!.start;
+    const until = end
+      ? later(end, allDay ? DAY_MS : 0)
+      : later(from, allDay ? DAY_MS : known?.allDay ? 3_600_000 : length);
+    const by = known ? Date.parse(from) - Date.parse(known.start) : 0;
+    const lasts = Date.parse(until) - Date.parse(from);
+    const isNew = !known;
+    if (isNew) {
+      const event = `${++row}@${Date.parse(from)}`;
+      const added = { title: "", start: from, endExclusive: until, allDay, event };
+      meant.push({ ...added, calendar: CALENDAR, reminders: [] });
+      events.push(meant[0]!);
+      byRequest.set(id, event);
+    }
+    const now = known ?? meant[0]!;
+    for (const one of meant) {
+      const at = isNew || one === known ? from : later(one.start, by);
+      Object.assign(one, rest, { start: at, endExclusive: later(at, lasts), allDay });
+      Object.assign(one, { event: `${one.event.split("@")[0]}@${Date.parse(at)}` });
+      if (repeat !== undefined) one.repeats = repeat;
+      if (which === "this") delete one.repeats;
+    }
+    return { kind: "saved", calendar: CALENDAR, now: stored(now), ...(was && { was }) };
   }
   let phone: { url: string; credential: string } | undefined;
   let isOn = true;
+  let mayChange = true;
   let revision = 0;
   async function send(method: string, path: string, body: object) {
     const response = await fetch(`${phone!.url}/${path}`, {
@@ -77,7 +154,7 @@ export function labPhoneCalendar(
   }
   const day = (by: number) => date.format(Date.now() + by * 86_400_000);
   async function upload() {
-    const response = await send("PUT", "reading?days=1&saves=1", {
+    const response = await send("PUT", "reading?days=1&saves=any", {
       kind: "calendar",
       revision: ++revision,
       canRefresh: true,
@@ -91,7 +168,7 @@ export function labPhoneCalendar(
       await send("POST", "appointment", {
         id: one.id,
         revision: one.revision,
-        outcome: change(one),
+        outcome: mayChange ? change(one) : { kind: "notAllowed" },
       });
     for (const { id, ...days } of asked) {
       onAsked(days);
@@ -109,12 +186,18 @@ export function labPhoneCalendar(
     },
   });
   return {
-    saved,
+    events,
+    /** Those that were not there at first. */
+    added: () => events.filter(({ event }) => Number(event.split("@")[0]) > given.length),
     pushes: { url: server.url.href, port: server.port! },
     /** The owner turned sharing on, so the first copy goes out. */
     async share(as: { url: string; credential: string }) {
       phone = as;
       await upload();
+    },
+    /** Whether Android lets the app change the calendar. */
+    allow(changes: boolean) {
+      mayChange = changes;
     },
     turn(on: boolean) {
       isOn = on;
