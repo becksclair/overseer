@@ -293,7 +293,7 @@ export class IncomingCallReports {
   #over(callId: string | null = null): void {
     this.#database
       .query(
-        "UPDATE incoming_calls SET ended_at = ?1 WHERE ended_at IS NULL AND (?2 IS NULL OR call_id = ?2)",
+        "UPDATE incoming_calls SET ended_at = ?1 WHERE ended_at IS NULL AND reported IS NULL AND (?2 IS NULL OR call_id = ?2)",
       )
       .run(new Date().toISOString(), callId);
   }
