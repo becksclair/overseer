@@ -41,6 +41,8 @@ type Setup = {
   isAskedEarly?: boolean;
   /** What an earlier run of the daemon noticed. */
   known?: VoiceTrouble;
+  /** It ended before it could tell the owner. */
+  isUntold?: boolean;
   refusal?: Refusal;
   /** Holds the answers back from the start. */
   hold?: Promise<void>;
@@ -52,6 +54,7 @@ export async function voiceLine({
   isCompanion,
   isAskedEarly,
   known,
+  isUntold,
   refusal,
   hold,
 }: Setup = {}) {
@@ -69,6 +72,8 @@ export async function voiceLine({
     checked: 0,
     asking: undefined as Promise<void> | undefined,
     sidebands: [] as FakeSocket[],
+    /** Happens as soon as the daemon asks by itself. */
+    onCheck: undefined as (() => void) | undefined,
   };
   const ledger = new Ledger(":memory:");
   cleanups.push(() => ledger.close());
@@ -85,12 +90,23 @@ export async function voiceLine({
     await service.hold;
     return service.refusal ? REFUSALS[service.refusal]() : Response.json(body());
   };
-  if (known) new OpenAiChecks({ log: () => {}, database: ledger.database }).failed(known);
+  if (known) {
+    const earlier = new OpenAiChecks({
+      log: () => {},
+      database: ledger.database,
+      ask: async () => {},
+    });
+    earlier.failed(known);
+    if (!isUntold) earlier.told = known;
+  }
   const checks: OpenAiChecks = new OpenAiChecks({
     log: () => {},
     database: ledger.database,
-    ask: () => (service.asking = ask()),
-    now: () => Date.now() + clock.ahead,
+    ask: () => {
+      service.onCheck?.();
+      return (service.asking = ask());
+    },
+    now: () => performance.now() + clock.ahead,
   });
   const ask = createOpenAiCheck({
     apiKey: "fixture",
@@ -207,12 +223,16 @@ export async function voiceLine({
   const cellular = async (
     state: "ringing" | "dialing" | "active" | "ended" | "idle",
     direction: "inbound" | "outbound" = "outbound",
+    {
+      callId = "cell-1",
+      callerNumber = NUMBER,
+    }: { callId?: string; callerNumber?: string | null } = {},
   ) => {
     const response = await post("/v1/phone-line/call-state", {
-      callId: "cell-1",
+      callId,
       state,
       direction,
-      callerNumber: NUMBER,
+      callerNumber,
       hasDialerRole: true,
       usbHeadsetConnected: false,
       sequence: ++sequence,
@@ -222,8 +242,11 @@ export async function voiceLine({
   };
 
   let sessions = 0;
-  /** The phone asks for the voice once somebody has picked up. */
-  const connectVoice = async (direction: "inbound" | "outbound" = "outbound") => {
+  /** The phone asks for the voice once somebody has picked up. An old app does not name the call. */
+  const connectVoice = async (
+    direction: "inbound" | "outbound" = "outbound",
+    nativePhoneCallId: string | undefined = "cell-1",
+  ) => {
     const about = { sessionChannel: "phone_call", callerNumber: NUMBER, callDirection: direction };
     const socket = new WebSocket(`ws://127.0.0.1:${runtime.port}/v1/control`, {
       headers,
@@ -238,7 +261,7 @@ export async function voiceLine({
         sessionId: `phone-line-native-${++sessions}`,
         provider: "openai",
         owner: "android",
-        nativePhoneCallId: "cell-1",
+        nativePhoneCallId: nativePhoneCallId || undefined,
         ...about,
       }),
     );

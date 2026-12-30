@@ -618,6 +618,7 @@ export type SessionBootstrap = {
   afterSequence: number;
   /** The device resumes this session without going on with it. */
   visit?: true;
+  /** The cellular call that it is for, as the phone names it. */
   nativeCall?: { deviceId: string; callId: string };
   sessionChannel?: SessionChannel;
   callerNumber?: string | null;
@@ -6902,7 +6903,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
               init.mode === "start" &&
               init.provider === "openai" &&
               init.sessionChannel === "phone_call" &&
-              init.callDirection === "inbound" &&
               data.principal.kind === "device" &&
               typeof value.nativePhoneCallId === "string"
             ) {

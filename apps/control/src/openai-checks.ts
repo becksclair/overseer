@@ -15,10 +15,11 @@ const OUT_OF_CREDITS = "OpenAI background checks unavailable: the account is out
 
 type Options = {
   log: (message: string) => void;
-  /** Remembers over a restart why there is no voice. */
+  /** Remembers over a restart why there is no voice, and what of it the owner was told. */
   database?: Database | undefined;
   /** Sends one small request through `wrap`. */
-  ask?: (() => Promise<unknown>) | undefined;
+  ask: () => Promise<unknown>;
+  /** Milliseconds that go on evenly, also when somebody sets the clock. */
   now?: () => number;
 };
 
@@ -30,10 +31,10 @@ type Options = {
  */
 export class OpenAiChecks {
   #trouble: VoiceTrouble | undefined;
+  #told: VoiceTrouble | undefined;
+  /** Failures with no answer of any kind between them. */
   #failing: { since: number; last: number } | undefined;
   #asking: Promise<void> | undefined;
-  /** What an earlier run of the daemon knew, and has told the owner. */
-  readonly before: VoiceTrouble | undefined;
   readonly #listeners = new Set<(trouble: VoiceTrouble | undefined) => void>();
 
   constructor(private readonly options: Options) {
@@ -42,19 +43,32 @@ export class OpenAiChecks {
     database?.exec(`
       CREATE TABLE IF NOT EXISTS openai_trouble (
         id INTEGER PRIMARY KEY CHECK (id = 1),
-        trouble TEXT NOT NULL
+        trouble TEXT,
+        told TEXT
       ) STRICT;
     `);
     const saved = database
-      ?.query<{ trouble: string }, []>("SELECT trouble FROM openai_trouble")
-      .get()?.trouble;
-    this.before = VOICE_TROUBLES.find((trouble) => trouble === saved);
-    this.#trouble = this.before;
+      ?.query<{ trouble: string | null; told: string | null }, []>(
+        "SELECT trouble, told FROM openai_trouble",
+      )
+      .get();
+    this.#trouble = VOICE_TROUBLES.find((trouble) => trouble === saved?.trouble);
+    this.#told = VOICE_TROUBLES.find((trouble) => trouble === saved?.told);
   }
 
   /** Why no voice can start now, as far as anybody has noticed. */
   get trouble(): VoiceTrouble | undefined {
     return this.#trouble;
+  }
+
+  /** The trouble that the owner knows of, also from an earlier run of the daemon. */
+  get told(): VoiceTrouble | undefined {
+    return this.#told;
+  }
+
+  set told(trouble: VoiceTrouble | undefined) {
+    this.#told = trouble;
+    this.#save();
   }
 
   onChange(listener: (trouble: VoiceTrouble | undefined) => void): () => void {
@@ -70,7 +84,8 @@ export class OpenAiChecks {
 
   /** Sends one small request, which counts like any other. */
   async ask(): Promise<void> {
-    this.#asking ??= Promise.resolve(this.options.ask?.())
+    this.#asking ??= this.options
+      .ask()
       // The request has told what became of it.
       .then(
         () => undefined,
@@ -90,19 +105,19 @@ export class OpenAiChecks {
         if (!isCalledOff(request[1]?.signal)) this.failed("outage");
         throw error;
       }
-      if (response.ok) {
-        if (!isSession || this.#trouble !== "credit") this.recovered();
-      } else if (response.status === 429) {
-        const refusal = await liveSessionRefusal(response.clone());
+      if (response.status >= 500) this.failed("outage");
+      else if (response.ok && !(isSession && this.#trouble === "credit")) this.recovered();
+      else if (response.status === 401 && !(await isScopeMissing(response.clone())))
+        this.failed("key");
+      else {
+        const refusal = response.status === 429 && (await liveSessionRefusal(response.clone()));
         if (refusal instanceof LiveCreditsExhausted) {
           if (this.#trouble !== "credit") this.options.log(OUT_OF_CREDITS);
           this.failed("credit");
           // A session is refused by its own reading of the response.
           if (!isSession) throw refusal;
-        }
-      } else if (response.status === 401) {
-        if (!(await isScopeMissing(response.clone()))) this.failed("key");
-      } else if (response.status >= 500) this.failed("outage");
+        } else this.#answered();
+      }
       return response;
     }, send);
   }
@@ -112,21 +127,29 @@ export class OpenAiChecks {
     this.#set(undefined);
   }
 
+  /** Whatever OpenAI says, it is there. That gives nobody credit or a key. */
+  #answered() {
+    this.#failing = undefined;
+    if (this.#trouble === "outage") this.#set(undefined);
+  }
+
   failed(trouble: VoiceTrouble): void {
     if (trouble !== "outage") {
       this.#failing = undefined;
       this.#set(trouble);
       return;
     }
-    const now = (this.options.now ?? Date.now)();
-    const isGoingOn = this.#failing && now - this.#failing.last < FAILURES_APART_MS;
-    const since = isGoingOn ? this.#failing!.since : now;
-    this.#failing = { since, last: now };
+    const now = this.options.now?.() ?? performance.now();
+    if (!this.#failing || now - this.#failing.last >= FAILURES_APART_MS)
+      this.#failing = { since: now, last: now };
+    const failing = this.#failing;
+    failing.last = now;
     // Without credit or a key, an answer that is missing says nothing new.
-    if (this.#trouble || now - since < OUTAGE_AFTER_MS) return;
-    // Some judges wait only a second for their answer. One request with more time decides.
+    if (this.#trouble || now - failing.since < OUTAGE_AFTER_MS) return;
+    // Some judges wait only a second for their answer. One request with more time decides, and any
+    // answer to it ends these failures.
     void this.ask().then(() => {
-      if (this.#failing?.since === since) this.#set("outage");
+      if (this.#failing === failing) this.#set("outage");
     });
   }
 
@@ -144,15 +167,16 @@ export class OpenAiChecks {
   #set(trouble: VoiceTrouble | undefined) {
     if (trouble === this.#trouble) return;
     this.#trouble = trouble;
-    const { database } = this.options;
-    this.#aside(() => {
-      if (trouble)
-        database
-          ?.query("INSERT OR REPLACE INTO openai_trouble (id, trouble) VALUES (1, ?)")
-          .run(trouble);
-      else database?.run("DELETE FROM openai_trouble");
-    });
+    this.#save();
     for (const listener of this.#listeners) this.#aside(() => listener(trouble));
+  }
+
+  #save() {
+    this.#aside(() =>
+      this.options.database
+        ?.query("INSERT OR REPLACE INTO openai_trouble (id, trouble, told) VALUES (1, ?, ?)")
+        .run(this.#trouble ?? null, this.#told ?? null),
+    );
   }
 
   /** The request that brought the news goes on whatever comes of telling it. */

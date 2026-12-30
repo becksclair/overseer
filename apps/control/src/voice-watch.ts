@@ -83,8 +83,8 @@ export class VoiceWatch {
     private readonly checks: OpenAiChecks,
   ) {
     if (checks.trouble) bridge.setPicksUp(false);
-    // The daemon asks things of OpenAI while it is still starting.
-    if (checks.trouble !== checks.before) this.#tell(checks.trouble);
+    // It can have changed while the daemon was starting, or just before an earlier run ended.
+    if (checks.trouble !== checks.told) this.#tell(checks.trouble);
     this.#stops = [
       checks.onChange((trouble) => {
         bridge.setPicksUp(!trouble);
@@ -121,5 +121,6 @@ export class VoiceWatch {
       : back.summary;
     const alert = { title, summary, expiresAt };
     inbox.reportDeviceHealth({ key: trouble ? DOWN : BACK, alert, lockScreenSummary }, locale);
+    this.checks.told = trouble;
   }
 }

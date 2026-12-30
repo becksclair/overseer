@@ -7192,20 +7192,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
   /**
    * Nobody is left on a line where nobody speaks. A call on the owner's own phone is theirs, and they
-   * can go on with it themselves.
+   * can go on with it themselves. A refusal can come once another call has the line, and that one is
+   * left alone.
    */
   const hangUpSilentLine = (sessionId: string) => {
     const line = options.phoneLineControl ?? service.phoneLineControl;
-    const deviceId = line?.sessionDeviceId?.(sessionId);
-    if (!line || !deviceId || line.deviceRole(deviceId) !== "full_line") return;
-    const call = line.currentCallState(deviceId);
-    if (!call || call.state === "ended" || call.state === "idle") return;
+    const own = phoneCallMeta.get(sessionId)?.nativeCall;
+    if (!line || !own || line.deviceRole(own.deviceId) !== "full_line") return;
+    const { deviceId: targetDeviceId, callId } = own;
+    const call = line.currentCallState(targetDeviceId);
+    if (call?.callId !== callId || call.state === "ended" || call.state === "idle") return;
     line
-      .endCallCommand({
-        ...(call.callId && { callId: call.callId }),
-        reason: "No voice could start",
-        targetDeviceId: deviceId,
-      })
+      .endCallCommand({ callId, reason: "No voice could start", targetDeviceId })
       .then(({ ok, error }) => {
         if (!ok) throw new Error(error ?? "The phone did not hang up");
       })

@@ -95,6 +95,23 @@ test("a call that ends while its voice is still being connected is over", async 
   expect(errand.now()?.state).toBe("failed");
 });
 
+test("the end of a call that names no number ends its errand too", async () => {
+  const line = await voiceLine();
+  const nameless = { callerNumber: null };
+  const answer = Promise.withResolvers<void>();
+  line.service.hold = answer.promise;
+  line.service.refusal = "outage";
+  const errand = await dialed(line);
+  await line.cellular("active", "outbound", nameless);
+  const voice = line.connectVoice();
+  await until(() => line.service.asked === 1, "the request for a voice");
+  await line.cellular("ended", "outbound", nameless);
+  answer.resolve();
+  await voice;
+  expect((await reported(line)).summary).toStartWith(MUTE);
+  expect(errand.now()?.state).toBe("failed");
+});
+
 test("the phone can try again for as long as the venue is on the line", async () => {
   const line = await voiceLine();
   line.service.refusal = "outage";

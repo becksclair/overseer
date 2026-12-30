@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, onTestFinished, setSystemTime, test } from "bun:test";
 import type { VoiceTrouble } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
 import { OpenAiChecks, OUTAGE_AFTER_MS } from "./openai-checks.ts";
@@ -17,6 +17,12 @@ const isTold = (line: Line, rings: number) =>
 const kinds = ({ phone }: Line) => phone.commands.map(({ type }) => type);
 const hungUp = (line: Line) =>
   until(() => kinds(line).includes("end_call"), "the end of the call on the phone");
+/** Whatever the phone was told before has reached it by the end of this. */
+async function caughtUp(line: Line) {
+  const told = delays(line).length;
+  line.bridge.notifySettingsUpdated(line.ledger.phoneLineSettings());
+  await until(() => delays(line).length > told, "the settings once more");
+}
 const notices = (line: Line) =>
   line.inbox().filter(({ title }) => /assistant can|asistente (no puede|vuelve)/.test(title));
 
@@ -96,6 +102,21 @@ test("the daemon starts without waiting for that answer", async () => {
   expect(line.service.checked).toBe(1);
   answer.resolve();
   await isTold(line, 0);
+});
+
+test("what an earlier run could not tell is told after the start", async () => {
+  const line = await voiceLine({ known: "credit", isUntold: true, refusal: "credit" });
+  expect(notices(line)).toMatchObject([{ title: "Your assistant cannot speak" }]);
+});
+
+test("the next run knows what the owner was told", async () => {
+  const line = await voiceLine({ refusal: "credit" });
+  const next = () =>
+    new OpenAiChecks({ log: () => {}, database: line.ledger.database, ask: async () => {} });
+  expect(next()).toMatchObject({ trouble: "credit", told: "credit" });
+  line.service.refusal = undefined;
+  await line.judge();
+  expect(next()).toMatchObject({ trouble: undefined, told: undefined });
 });
 
 test("what goes wrong while the daemon is starting is told too", async () => {
@@ -214,6 +235,76 @@ test("a call that she placed is hung up, and its errand says why", async () => {
   expect(report.summary).toContain(REASONS.credit);
 });
 
+const DIRECTIONS = ["inbound", "outbound"] as const;
+const OTHER = { callId: "cell-2" };
+
+/** A first call whose voice takes long, and that ends meanwhile. */
+async function overtaken(line: Line, direction: (typeof DIRECTIONS)[number]) {
+  if (direction === "outbound") await line.placeErrand();
+  await line.cellular(direction === "outbound" ? "dialing" : "ringing", direction);
+  await line.cellular("active", direction);
+  const answer = Promise.withResolvers<void>();
+  line.service.hold = answer.promise;
+  const voice = line.connectVoice(direction);
+  await until(() => line.service.asked === 1, "the request for a voice");
+  line.service.hold = undefined;
+  await line.cellular("ended", direction);
+  await line.cellular("ringing", "inbound", OTHER);
+  return async (refusal: Refusal) => {
+    line.service.refusal = refusal;
+    answer.resolve();
+    expect((await voice).status).toBeGreaterThanOrEqual(400);
+    await caughtUp(line);
+  };
+}
+
+test.each(DIRECTIONS)("a late refusal leaves the next call ringing (%s)", async (direction) => {
+  const line = await voiceLine();
+  const refuse = await overtaken(line, direction);
+  await refuse("outage");
+  expect(kinds(line)).not.toContain("end_call");
+});
+
+test.each(DIRECTIONS)("a late refusal leaves the next call talking (%s)", async (direction) => {
+  const line = await voiceLine();
+  const refuse = await overtaken(line, direction);
+  await line.cellular("active", "inbound", OTHER);
+  expect((await line.connectVoice("inbound", OTHER.callId)).status).toBe(200);
+  await refuse("credit");
+  expect(kinds(line)).not.toContain("end_call");
+});
+
+test.each(DIRECTIONS)(
+  "a session that is closed late leaves the next call alone (%s)",
+  async (direction) => {
+    const line = await voiceLine();
+    if (direction === "outbound") await line.placeErrand();
+    await line.cellular(direction === "outbound" ? "dialing" : "ringing", direction);
+    await line.cellular("active", direction);
+    expect((await line.connectVoice(direction)).status).toBe(200);
+    await line.cellular("ended", direction);
+    await line.cellular("ringing", "inbound", OTHER);
+    await line.cellular("active", "inbound", OTHER);
+    line.service.sidebands[0]!.emit({
+      type: "session.closed",
+      error: { code: "insufficient_quota" },
+    });
+    await isTold(line, 0);
+    await caughtUp(line);
+    expect(kinds(line)).not.toContain("end_call");
+  },
+);
+
+test("a call that the phone did not name is not guessed at", async () => {
+  const line = await voiceLine();
+  line.service.refusal = "credit";
+  await line.cellular("ringing", "inbound");
+  await line.cellular("active", "inbound");
+  expect((await line.connectVoice("inbound", "")).status).toBe(402);
+  await caughtUp(line);
+  expect(kinds(line)).not.toContain("end_call");
+});
+
 test("a call on the owner's own phone is never hung up", async () => {
   const line = await voiceLine({ isCompanion: true });
   expect((await line.placeErrand()).status).toBe("dialing");
@@ -245,7 +336,7 @@ test("she does not dial without a voice, says why, and dials once it is back", a
 
 const nextDay = new Date();
 nextDay.setUTCDate(nextDay.getUTCDate() + 1);
-/** Plans a call an hour before the venue opens. */
+/** Plans a call for when the venue opens. */
 async function planned(line: Line) {
   line.clock.ahead = nextDay.setUTCHours(8, 0, 0, 0) - Date.now();
   const errand = await line.placeErrand({
@@ -273,6 +364,17 @@ test("a call planned for later waits for the voice and then goes out", async () 
   expect(errand.now()?.state).toBe("dialing");
 });
 
+test("a voice that comes back just as a planned call finds none is not missed", async () => {
+  const line = await voiceLine();
+  const errand = await planned(line);
+  line.clock.ahead += 2 * HOUR;
+  line.service.refusal = undefined;
+  line.service.onCheck = () => line.checks.recovered();
+  await line.cellular("idle");
+  await until(() => kinds(line).includes("place_call"), "the call");
+  expect(errand.now()?.state).toBe("dialing");
+});
+
 test("a call whose time passed without a voice is told as any other that was missed", async () => {
   const line = await voiceLine();
   const errand = await planned(line);
@@ -286,29 +388,37 @@ test("a call whose time passed without a voice is told as any other that was mis
   expect(errand.now()?.state).toBe("scheduled_retry");
 });
 
-const send = (refusal?: Refusal) =>
-  Object.assign(
-    async () => (refusal ? REFUSALS[refusal]() : Response.json({})),
-    fetch,
-  ) as typeof fetch;
+/** Answers that say nothing about the voice, but that OpenAI is there. */
+const ANSWERS = {
+  ...REFUSALS,
+  ok: () => Response.json({}),
+  "rate limit": () => Response.json({ error: { code: "rate_limit_exceeded" } }, { status: 429 }),
+  "missing scope": () => Response.json({ error: { code: "missing_scope" } }, { status: 401 }),
+  "bad request": () => Response.json({ error: { code: "invalid_value" } }, { status: 400 }),
+};
+type Answer = keyof typeof ANSWERS;
+const NO_TROUBLE = ["rate limit", "missing scope", "bad request"] as const;
 
-function checksWith(answers: { ask?: Refusal | "ok" } = {}) {
+const send = (answer: Answer = "ok") =>
+  Object.assign(async () => ANSWERS[answer](), fetch) as typeof fetch;
+
+function checksWith({ ask = "ok", isRealTime }: { ask?: Answer; isRealTime?: boolean } = {}) {
   const clock = { now: 0 };
   const news: Array<VoiceTrouble | undefined> = [];
   let asked = 0;
-  const request = (refusal?: Refusal, options?: { isSession: boolean }) =>
+  const request = (answer?: Answer, options?: { isSession: boolean }) =>
     checks
       .wrap(
-        send(refusal),
+        send(answer),
         options,
       )("https://api.openai.com/v1/decisions")
       .catch(() => undefined);
   const checks: OpenAiChecks = new OpenAiChecks({
     log: () => {},
-    now: () => clock.now,
+    now: isRealTime ? undefined : () => clock.now,
     ask: async () => {
       asked++;
-      await request(!answers.ask || answers.ask === "ok" ? undefined : answers.ask);
+      await request(ask);
     },
   });
   checks.onChange((trouble) => news.push(trouble));
@@ -391,4 +501,54 @@ test("whoever opens a session reads a refusal without credit from the response",
   const response = await open("https://api.openai.com/v1/live/sessions");
   expect(await response.json()).toMatchObject({ error: { code: "insufficient_quota" } });
   expect(checks.trouble).toBe("credit");
+});
+
+test.each(NO_TROUBLE)("an answer to the last request rules out an outage (%s)", async (ask) => {
+  const { clock, news, request, asked } = checksWith({ ask });
+  await request("outage");
+  clock.now = OUTAGE_AFTER_MS;
+  await request("outage");
+  await settled();
+  expect(asked()).toBe(1);
+  // It ends those failures too.
+  await request("outage");
+  await settled();
+  expect(asked()).toBe(1);
+  expect(news).toEqual([]);
+});
+
+test.each(NO_TROUBLE)("any answer ends an outage, but gives no credit or key (%s)", async (ask) => {
+  const { checks, clock, news, request } = checksWith({ ask: "outage" });
+  await request("outage");
+  clock.now = OUTAGE_AFTER_MS;
+  await request("outage");
+  await settled();
+  await request(ask);
+  expect(news).toEqual(["outage", undefined]);
+  for (const trouble of ["credit", "key"] as const) {
+    await request(trouble);
+    await request(ask);
+    expect(checks.trouble).toBe(trouble);
+  }
+});
+
+test("an outage that turns into a refusal is not over in between", async () => {
+  const { clock, news, request } = checksWith({ ask: "outage" });
+  await request("outage");
+  clock.now = OUTAGE_AFTER_MS;
+  await request("outage");
+  await settled();
+  await request("credit");
+  expect(news).toEqual(["outage", "credit"]);
+});
+
+test("setting the clock makes no outage", async () => {
+  onTestFinished(() => void setSystemTime());
+  const { news, request, asked } = checksWith({ ask: "outage", isRealTime: true });
+  await request("outage");
+  setSystemTime(Date.now() + 2 * OUTAGE_AFTER_MS);
+  await request("outage");
+  await settled();
+  expect(asked()).toBe(0);
+  expect(news).toEqual([]);
 });

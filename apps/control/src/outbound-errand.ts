@@ -2708,7 +2708,7 @@ export class OutboundErrandOrchestrator {
     this.#stopVoiceNews = options.openAiChecks?.onChange((trouble) => {
       if (trouble) return;
       this.#askedForVoice.clear();
-      this.#triggerScheduledWork();
+      this.#wakeScheduledWork();
     });
     if (options.phoneLineControl?.onCallStateChange) {
       this.#unsubscribeCallState = options.phoneLineControl.onCallStateChange((event, previous) => {
@@ -7128,6 +7128,15 @@ export class OutboundErrandOrchestrator {
     }
   }
 
+  /**
+   * The line or the voice is free, so whatever is due gets its turn. Work that is already running may
+   * have come too early for that, so it runs once more.
+   */
+  #wakeScheduledWork(): void {
+    this.#scheduledWorkAgain = this.#scheduledWorkQueued;
+    this.#triggerScheduledWork();
+  }
+
   #triggerScheduledWork(): void {
     if (this.#closed || this.#scheduledWorkQueued) return;
     this.#scheduledWorkQueued = true;
@@ -8820,7 +8829,7 @@ export class OutboundErrandOrchestrator {
         event.callerNumber ?? previous.callerNumber,
       );
       for (const active of this.#activeByPhoneSessionId.values())
-        if (normalizedNumber === active.phoneNumber) active.isHungUp = true;
+        if (!normalizedNumber || normalizedNumber === active.phoneNumber) active.isHungUp = true;
       for (const pending of Array.from(this.#pendingByErrandId.values())) {
         if (normalizedNumber && pending.phoneNumber !== normalizedNumber) continue;
         if (pending.kind === "errand") {
@@ -8837,10 +8846,7 @@ export class OutboundErrandOrchestrator {
     }
     this.#pruneExpiredPending();
 
-    // The line is clear, so whatever is due gets its turn. Work that is already running may have
-    // found the line taken, so it runs once more.
-    this.#scheduledWorkAgain = this.#scheduledWorkQueued;
-    this.#triggerScheduledWork();
+    this.#wakeScheduledWork();
   }
 
   #isOnLine({ phoneNumber }: PendingOutboundCallContext) {
