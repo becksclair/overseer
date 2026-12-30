@@ -74,6 +74,19 @@ test("an answer that is no summary is asked for once more, and then there is non
   expect(await silent.summarize(call, "en", "phone")).toBeUndefined();
 });
 
+test("a request that fails is made once more as it was", async () => {
+  const asked: string[] = [];
+  const summarize = createCallSummarizer({
+    ask: async (system) => {
+      if (asked.push(system) === 1) throw new Error("The model is busy.");
+      return '{"report":"It is booked for eight."}';
+    },
+  });
+  expect(await summarize(call, "en", "phone")).toBe("It is booked for eight.");
+  expect(asked[1]).toBe(asked[0]!);
+  expect(asked).toHaveLength(2);
+});
+
 test("the answer to a question is not mixed with what earlier calls had come to", async () => {
   const { asked, summarize } = answering('{"report":"Open."}', '{"report":"Open."}');
   await summarize(call, "en", "phone");

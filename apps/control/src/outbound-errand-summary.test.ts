@@ -140,12 +140,15 @@ async function finish(call: {
     turns.map((line, sequence) => {
       const isVenue = line.startsWith("V");
       return {
-        // A line of "W" is what the work handed to the voice, which nobody on the call heard.
-        eventId: line.startsWith("W")
+        // A line of "W" is what the work handed to the voice, which nobody on the call heard. In
+        // one of "F" it has nothing for anybody to read.
+        eventId: /^[WF]/u.test(line)
           ? "written-" + sequence
           : voiceTurnId("line", isVenue ? "user" : "assistant", sequence),
         type: isVenue ? "UserTurnFinal" : "AssistantTurnFinal",
-        payload: { text: line.slice(2) },
+        payload: line.startsWith("F")
+          ? { text: "", forVoice: line.slice(2) }
+          : { text: line.slice(2) },
         createdAt: now,
       } as unknown as EventEnvelope;
     });
@@ -341,17 +344,20 @@ test("a confirmed booking gives the saved time and exactly one event", async () 
 
 test("only what was said on the line is reviewed as said, and what her work wrote for her as found", async () => {
   const written = "W La reserva es para dos, mañana a las nueve y media.";
+  const voiceOnly = "F Diles que son dos.";
   const review = { verdict: "agreed", evidence: 2, commitment: "made" } as const;
   const [first, ...rest] = booked;
   const { reviewed, found, message } = await finish({
     goal: booking,
     mandate: transaction,
-    turns: [first!, written, ...rest],
+    turns: [first!, written, voiceOnly, ...rest],
     review,
   });
   expect(reviewed.map(({ text }) => text)).toEqual(booked.map((line) => line.slice(2)));
+  const at = expect.stringContaining("23 December 2026");
   expect(found).toEqual([
-    { at: expect.stringContaining("23 December 2026"), text: written.slice(2) },
+    { at, text: written.slice(2) },
+    { at, text: voiceOnly.slice(2) },
   ]);
   expect(message).not.toContain(written.slice(2));
 });
@@ -671,6 +677,19 @@ test("a callback that could not be verified still reports what the venue did", a
   });
   expect(quiet.message).toBe("");
   expect(quiet.errand.state).toBe("awaiting_venue_callback");
+});
+
+test("the lock screen says that an errand is confirmed only if a callback agreed to something", async () => {
+  const callback = { turns: ["V Hola, de Taberna del Mar: a las 22:15 hay mesa para dos."] };
+  const agreed = { verdict: "agreed", evidence: 0, commitment: "made" } as const;
+  const answered = { verdict: "answered", evidence: 0, commitment: "none" } as const;
+  const shown = await Promise.all(
+    [agreed, answered].map(async (review) => {
+      const { lockScreen } = await finish({ ...ringBack, callback: { ...callback, review } });
+      return lockScreen;
+    }),
+  );
+  expect(shown).toEqual(["Callback received — errand confirmed", "Callback update received"]);
 });
 
 test("a callback never claims an earlier calendar event as its own", async () => {

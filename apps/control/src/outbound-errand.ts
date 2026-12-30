@@ -2350,7 +2350,7 @@ function callbackAnswers(
 
 // The operator's written answer also has an AssistantTurnFinal. Only spoken turns can
 // establish what the venue heard, including when a handoff was overtaken by a correction.
-function spokenOnCall(events: readonly EventEnvelope[]) {
+export function spokenOnCall(events: readonly EventEnvelope[]) {
   return events.filter(
     (event) =>
       event.type !== "AssistantTurnFinal" ||
@@ -2359,24 +2359,35 @@ function spokenOnCall(events: readonly EventEnvelope[]) {
   );
 }
 
+/** What a piece of work for the call came to, also if it had no result. Empty for anything else. */
+function outcomeOfWork(event: EventEnvelope): string {
+  switch (event.type) {
+    case "AssistantTurnFinal":
+      return spokenOnCall([event]).length
+        ? ""
+        : [event.payload.text, event.payload.forVoice].filter(Boolean).join("\n");
+    case "TaskFailed":
+      return `This ended without a result: ${event.payload.message}`;
+    case "TaskCancelled":
+      return `This was called off without a result. ${event.payload.reason ?? ""}`;
+    default:
+      return "";
+  }
+}
+
 /** What the work behind the call came to while it went on, which is newer than its brief. */
 const foundOnCall = async (
   recorded: readonly EventEnvelope[],
   timeZone: string | undefined,
   scrub: (text: string) => Promise<string>,
 ) => {
-  const spoken = new Set(spokenOnCall(recorded));
   const found = await Promise.all(
-    recorded.flatMap((event) =>
-      event.type === "AssistantTurnFinal" && !spoken.has(event) && event.payload.text.trim()
-        ? [
-            scrub(collapseWhitespace(event.payload.text)).then((text) => ({
-              at: callClock(event.createdAt, timeZone),
-              text,
-            })),
-          ]
-        : [],
-    ),
+    recorded.flatMap((event) => {
+      const outcome = collapseWhitespace(outcomeOfWork(event));
+      if (!outcome) return [];
+      const at = callClock(event.createdAt, timeZone);
+      return [scrub(outcome).then((text) => ({ at, text }))];
+    }),
   );
   return found.length ? { foundOnCall: found } : {};
 };
@@ -7157,7 +7168,7 @@ export class OutboundErrandOrchestrator {
       // So is what the work for the call found.
       const isSettling = isResolved && !legacyReplay;
       const chat =
-        outcome.classification === "pending_callback" && !isItalian && !outcome.unsaid
+        outcome.classification === "pending_callback" && !isItalian && !outcome.unsaid?.text
           ? undefined
           : await this.#tellInChat(
               updatedErrand,
@@ -7196,7 +7207,7 @@ export class OutboundErrandOrchestrator {
         title: truncateChars(title.calledBack(updatedErrand.venueName), 160),
         summary: withinInbox(inboxSummary, locale),
         lockScreenSummary:
-          outcome.classification === "confirmed"
+          outcome.classification === "confirmed" && !isAnswer(outcome)
             ? lockScreen.callbackConfirmed
             : lockScreen.callback,
         agreements: agreed ? [agreed] : [],

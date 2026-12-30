@@ -156,16 +156,16 @@ export const createCallSummarizer =
     const prompt = systemPrompt(call, locale);
     const ask = (system: string) => readCall(reader, "call-summary", system, call, phoneSessionId);
 
-    const reply = await ask(prompt);
+    let reply: string | undefined;
     try {
+      reply = await ask(prompt);
       return reportIn(reply);
     } catch {
       // Now and then the text stands alone, and then it cannot be told from a refusal.
-      return reportIn(
-        await ask(
-          `${prompt}\nYou have answered this once already, but without the JSON object, so nobody could read it: ${JSON.stringify(reply)}. If that is the report, give it again inside the object.`,
-        ),
-      );
+      const before = reply
+        ? `\nYou have answered this once already, but without the JSON object, so nobody could read it: ${JSON.stringify(reply)}. If that is the report, give it again inside the object.`
+        : "";
+      return reportIn(await ask(`${prompt}${before}`));
     }
   };
 
