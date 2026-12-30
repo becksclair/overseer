@@ -782,6 +782,39 @@ test("a requested fact is found in a venue turn", async () => {
   expect(review?.stated).not.toHaveProperty("partNumber");
 });
 
+test.each([
+  ["two turns that both give a time", 0.15, { etaOrTime: 0 }],
+  ["a time that was more likely not given", 0.55, {}],
+])("the review weighs %s", async (_, none, stated) => {
+  const review = await createErrandJudge({
+    apiKey: "fixture",
+    fetch: (async (_url, opts) =>
+      Response.json({
+        answers: JSON.parse(String(opts?.body)).questions.map(({ name }: { name: string }) =>
+          name === "stated_etaOrTime"
+            ? {
+                choice: "turn_0",
+                confidence: 0.45,
+                probabilities: [
+                  { value: "turn_0", probability: 0.45 },
+                  { value: "none", probability: none },
+                ],
+              }
+            : { choice: name === "outcome" ? "agreed" : "turn_0", confidence: 1 },
+        ),
+      })) as typeof fetch,
+  })({
+    goal: "Move the delivery to Thursday morning",
+    statedFields: ["etaOrTime"],
+    turns: [
+      { speaker: "venue", text: "Thursday can be from ten to twelve." },
+      { speaker: "assistant", text: "That suits her." },
+      { speaker: "venue", text: "So it is Thursday from ten to twelve." },
+    ],
+  });
+  expect(review?.stated).toEqual(stated);
+});
+
 const reviewOfCallback = async (onlyQuoted: boolean, choice = "two_hours", confidence = 0.8) => {
   let names: string[] = [];
   const result = await createErrandJudge({
