@@ -141,6 +141,7 @@ test("a code keeps the hyphens it is written or said with", () => {
     ["SN55027, SN-55027", "SN55027", "SN-55027"],
     ["SN-55027, SN55027", "SN55027", "SN-55027"],
     ["QF3085: cu, efe, guion, tres cero ocho cinco", "QF3085", "QF-3085"],
+    ["QF3085: cu de Córdoba, efe de Francia, guion, tres, cero, ocho, cinco.", "QF3085", "QF-3085"],
     ["300055866, 300-055-866", "300055866", "300-055-866"],
     ["SN300055866: 300-055-866", "SN300055866", "SN300-055-866"],
     ["QF3085, Q for Quebec, F for Foxtrot, dash, 3085, QF3085", "QF3085", "QF-3085"],

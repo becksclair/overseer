@@ -361,26 +361,30 @@ const hyphened = (parts: Part[]) =>
 /** `code`, hyphened as one of its repeats is: "QF3085: Q, F, dash, three zero eight five". */
 function hyphenedAs(repeats: Part[], code: Part[]): Part[] {
   const text = hyphened(code);
-  if (text.includes("-")) return code;
+  if (text.includes("-") || !repeats.some(({ hyphen }) => hyphen)) return code;
 
-  const said = repeats.map((part) => part.text).join("");
   const digits = text.replaceAll(/\D/gu, "");
-  for (const one of text.includes(digits) ? [text, digits] : [text])
-    for (let from = 0, at = 0; from < repeats.length; at += repeats[from++]!.text.length) {
-      if (!said.startsWith(one, at)) continue;
-      let to = from;
-      for (let left = one.length; left > 0; to += 1) left -= repeats[to]!.text.length;
-      const written = hyphened(repeats.slice(from, to));
-      if (written === one || written.replaceAll("-", "") !== one) continue;
+  const forms = text.includes(digits) ? [text, digits] : [text];
+  const byName = repeats.map((part) => ({ ...part, text: part.named ?? part.text }));
+  for (const parts of [repeats, byName]) {
+    const said = parts.map((part) => part.text).join("");
+    for (const one of forms)
+      for (let from = 0, at = 0; from < parts.length; at += parts[from++]!.text.length) {
+        if (!said.startsWith(one, at)) continue;
+        let to = from;
+        for (let left = one.length; left > 0; to += 1) left -= parts[to]!.text.length;
+        const written = hyphened(parts.slice(from, to));
+        if (written === one || written.replaceAll("-", "") !== one) continue;
 
-      const whole = text.replace(one, written);
-      let end = 0;
-      return code.map((part) => {
-        const start = end;
-        for (const _ of part.text) end += whole[end] === "-" ? 2 : 1;
-        return { ...part, written: whole.slice(start, end) };
-      });
-    }
+        const whole = text.replace(one, written);
+        let end = 0;
+        return code.map((part) => {
+          const start = end;
+          for (const _ of part.text) end += whole[end] === "-" ? 2 : 1;
+          return { ...part, written: whole.slice(start, end) };
+        });
+      }
+  }
   return code;
 }
 
