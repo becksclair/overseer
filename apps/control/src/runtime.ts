@@ -228,6 +228,7 @@ import {
   findingsOfCall,
   newestOwnerSession,
   ownerLanguage,
+  ownerSessions,
   tellOwnerOfCallWork,
   toldSources,
 } from "./caller-messages.ts";
@@ -8088,13 +8089,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     };
   }
 
+  /** Where a post of her own goes. It may draw on memory, so never to a part that left it. */
   function ownerSession(preferred?: string) {
-    if (preferred && ledger.conversation.isWithheld(preferred) === false && isOwnerThere(preferred))
-      return preferred;
-    const sessions = ledger.database.query<{ id: string }, []>(
-      "SELECT session_id AS id FROM conversation_legs WHERE kind='session' AND withheld=0 ORDER BY joined_at DESC, rowid DESC",
-    );
-    for (const { id } of sessions.iterate()) if (isOwnerThere(id)) return id;
+    const isOpen = (id: string) => ledger.conversation.isWithheld(id) === false && isOwnerThere(id);
+    return preferred && isOpen(preferred) ? preferred : ownerSessions(ledger.database).find(isOpen);
   }
 
   const bookings = ledger.objectives.bookings;
