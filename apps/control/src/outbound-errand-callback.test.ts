@@ -2569,6 +2569,25 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
       ]);
     });
 
+    test("tells the codes that cannot be relied on, beside its summary", async () => {
+      const summary = "The table is yours on Saturday at 21:00.";
+      const { chats, items, ring } = civetta({
+        judgeCallback: async (input) => ({
+          ...(await reviewAgreed(input))!,
+          codes: [{ code: "K7", sure: false }],
+        }),
+        summarizeCall: async () => summary,
+      });
+      await ring();
+      const codes = `${errandTexts("en").outcome.codesToCheck}: K7.`;
+      const [item] = items();
+      for (const text of [chats[0]!.text, item!.summary]) {
+        expect(text).toContain(summary);
+        expect(text.split(codes)).toHaveLength(2);
+      }
+      expect(item!.openItems).toEqual([codes]);
+    });
+
     test("quotes the whole call if nobody could sum it up", async () => {
       const { chats, items, ring } = civetta({
         summarizeCall: async () => {
