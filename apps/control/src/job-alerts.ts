@@ -186,6 +186,9 @@ export type IncomingCallWork = {
 
 /** A message that she wrote to the owner unasked, which they may not have seen yet. */
 const POST = "post:";
+/** The event in the conversation that an item shows. */
+const sequenceOf = (item: PhoneInboxItem) =>
+  item.job?.eventSequence ?? assistantMessageSequence(item);
 /** An outcome that waits in the inbox, by its key there, until she has written to them about it. */
 const ITEM = "item:";
 export const itemAlert = (dedupeKey: string) => `${ITEM}${dedupeKey}`;
@@ -644,6 +647,24 @@ export class JobAlerts {
     return () => this.changed(sessionId, key);
   }
 
+  /** Her own messages here that they have not read, by the event that each of them is. */
+  unreadPosts(sessionId: string): Map<number, PhoneInboxItem> {
+    const posts = this.#unread(sessionId).filter(({ dedupeKey }) => dedupeKey.startsWith(POST));
+    return new Map(
+      posts.flatMap((item) => {
+        const sequence = sequenceOf(item);
+        return sequence ? [[sequence, item] as const] : [];
+      }),
+    );
+  }
+
+  /** A later message of hers says what still holds of these. They stay in the chat. */
+  replacePosts(sessionId: string, ids: readonly string[]): void {
+    for (const { itemId } of this.unreadPosts(sessionId).values())
+      if (ids.includes(itemId))
+        this.options.ledger.phoneErrands.markInboxItemReviewed(itemId, "read");
+  }
+
   #messageTitle(sessionId: string) {
     const { wrote, assistant } = this.#texts(sessionId);
     try {
@@ -664,7 +685,7 @@ export class JobAlerts {
     );
     this.#wake();
     for (const item of this.#unread(sessionId)) {
-      const sequence = item.job?.eventSequence ?? assistantMessageSequence(item);
+      const sequence = sequenceOf(item);
       if (sequence && sequence <= throughSequence)
         this.options.ledger.phoneErrands.markInboxItemReviewed(item.itemId, "read");
     }
@@ -2117,7 +2138,7 @@ export class JobAlerts {
     if (this.options.callActive(sessionId)) return;
     const find = () => this.options.ledger.phoneErrands.unreadInboxItem(key);
     const post = find();
-    const sequence = post && (post.job?.eventSequence ?? assistantMessageSequence(post));
+    const sequence = post && sequenceOf(post);
     const wasSeen = !sequence || (await this.#wasSeen(row, sequence));
     if (this.#closed || this.options.callActive(sessionId)) return;
     const item = wasSeen ? undefined : find();

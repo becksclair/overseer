@@ -1968,6 +1968,20 @@ describe("codes given on the call", () => {
     ).toContain("300055866");
   });
 
+  test("are offered once when they are said and then spelled in one breath", () => {
+    expect(
+      offered(
+        ["venue", "La referencia es QF-3085."],
+        ["assistant", "Es cu de Córdoba, efe de Francia: QF-3085, tres, cero, ocho, cinco."],
+        ["venue", "La referencia es QF-3085 —cu de queso, efe de Francia—."],
+        [
+          "assistant",
+          "Queda QF-3085: cu de queso, efe de Francia, guion, tres, cero, ocho, cinco.",
+        ],
+      ),
+    ).toEqual(["QF3085", "3085"]);
+  });
+
   test("are offered with a corrected ending when nobody repeats the whole code", () => {
     expect(
       offered(
