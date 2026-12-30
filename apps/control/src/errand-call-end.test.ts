@@ -428,3 +428,61 @@ test("a call that waited for opening hours keeps the phone that it went out from
   expect(errand.now()).toMatchObject({ state: "dialing" });
   expect(phone()).toBe("full_line");
 });
+
+test("the owner reads that a menu did not take her keys, unless it went on after that", async () => {
+  for (const { locale, outcomes, has, lacks } of [
+    { outcomes: ["refused"], has: "The menu did not accept what I pressed.", lacks: "again" },
+    {
+      outcomes: ["refused", "refused"],
+      has: "The menu did not accept what I pressed, and trying again did not help.",
+    },
+    {
+      locale: "es-ES",
+      outcomes: ["refused", "refused"],
+      has: "El menú no aceptó lo que pulsé, y volver a intentarlo no sirvió.",
+    },
+    { outcomes: ["refused", "another"], has: "I pressed one key.", lacks: "did not accept" },
+  ] as const satisfies Array<{
+    locale?: "es-ES";
+    outcomes: string[];
+    has: string;
+    lacks?: string;
+  }>) {
+    let next: string | undefined;
+    let asked = 0;
+    let answered = 0;
+    /** The last words are read only once the voice has left. */
+    const left = Promise.withResolvers<void>();
+    const line = await voiceLine({
+      judge: reviewer("menu").judge,
+      ...(locale && { locale }),
+      judgePhoneMenu: async () => {
+        const verdict = { next, key: "none", confidence: 0.9, lineConfidence: 0.9 };
+        asked += 1;
+        if (asked > outcomes.length) await left.promise;
+        // Counts once the call has heard of it too.
+        setImmediate(() => (answered += 1));
+        return { ...verdict, line: "machine" };
+      },
+    });
+    const { voice } = await pickedUp(line);
+    voice.said("they", "For bookings press one.");
+    await until(() => answered === 1, "the first reading of the menu");
+    for (const [index, outcome] of outcomes.entries()) {
+      // A menu can go on by itself after it has turned a key down.
+      if (outcome === "refused") await voice.press("1");
+      next = outcome;
+      voice.said("they", " For bookings press one.");
+      await until(() => asked === index + 2, "the next reading");
+      if (index + 1 < outcomes.length) await until(() => answered === asked, "its answer");
+    }
+    await voice.leave();
+    left.resolve();
+    await until(() => answered === asked, "the reading of the last words");
+    await line.cellular("ended", "outbound", { callEnd: { rang: true, cause: "remote" } });
+
+    const { summary } = await reported(line);
+    expect(summary).toContain(has);
+    if (lacks) expect(summary).not.toContain(lacks);
+  }
+});

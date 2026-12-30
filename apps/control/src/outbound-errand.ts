@@ -119,6 +119,7 @@ import {
   openAnswers,
   statedFields,
   type PhoneOutcomeExtraction,
+  type PhoneOutcomeExtractionContext,
 } from "./phone-outcome-extractor.ts";
 import { type AskAfterCall, calendarTurn, dialogueOf, type RingAgain } from "./after-call-turn.ts";
 import type {
@@ -453,6 +454,8 @@ export type ActiveOutboundErrandSession = Omit<
     callId?: PendingOutboundCallContext["callId"];
     firstSoundMs?: number | null;
     keysPressed?: number;
+    /** Tries in a row that a phone menu had not taken when the call ended. */
+    keysNotTaken?: number;
     /** They ended it from the live view of the call. */
     isEndedByOwner?: boolean;
     escalated: boolean;
@@ -1699,13 +1702,16 @@ function extractStructuredOutcomeFromTranscript(
   reading: BookingReading | undefined,
   zone: string | undefined,
   why: NoPickup | undefined,
+  workAnswers: PhoneOutcomeExtractionContext["workAnswers"],
 ): { outcome: OutboundCallOutcome; extraction: PhoneOutcomeExtraction } {
   const extraction = extractSpeakerAttributedOutcome(events, connected, {
     review,
+    workAnswers,
     reading,
     zone,
     noPickup: why,
     keysPressed: active.keysPressed,
+    keysNotTaken: active.keysNotTaken,
     errandId: active.errandId,
     venueName: active.brief.venueName,
     phoneNumber: active.phoneNumber,
@@ -2206,9 +2212,11 @@ function callbackAnswers(
   language?: CallLanguage,
   reading?: BookingReading,
   zone?: string,
+  workAnswers?: PhoneOutcomeExtractionContext["workAnswers"],
 ) {
   const extraction = extractSpeakerAttributedOutcome(events, true, {
     review,
+    workAnswers,
     reading,
     zone,
     errandId: matchedErrand.errandId,
@@ -2259,6 +2267,15 @@ function outcomeOfWork(event: EventEnvelope): string {
       return "";
   }
 }
+
+/** What the work behind a call told the assistant, by the turn that came next. */
+const workAnswersOf = (recorded: readonly EventEnvelope[]) =>
+  recorded.flatMap((event, index) => {
+    const text = outcomeOfWork(event);
+    if (!text) return [];
+    const said = extractTranscriptTurns(spokenOnCall(recorded.slice(0, index)), event.createdAt);
+    return [{ text, turnIndex: said.length }];
+  });
 
 /** What the work behind the call came to while it went on, which is newer than its brief. */
 const readOnCall = async (
@@ -4792,6 +4809,13 @@ export class OutboundErrandOrchestrator {
       active.keysPressed = (active.keysPressed ?? 0) + digits.replaceAll(/[,wW]/gu, "").length;
   }
 
+  /** A phone menu has not taken that many tries in a row, or 0 once it has gone on. */
+  keysNotTaken(phoneSessionId: string, tries: number): void {
+    // The last words of a menu can be read only once the voice has left.
+    const active = this.#endingOrActive().find((call) => call.phoneSessionId === phoneSessionId);
+    if (active) active.keysNotTaken = tries;
+  }
+
   /**
    * The phone takes the voice down first and then says that the line is down. That is when it says
    * why, so the report waits for it. A call can also go on without a voice.
@@ -6455,6 +6479,7 @@ export class OutboundErrandOrchestrator {
         reading,
         this.#zoneOf(reading, active.connectedAt),
         why,
+        workAnswersOf(recorded),
       );
       const { voiceTrouble = input.voiceTrouble } = active;
       const ending: CallEnding | undefined = connected
@@ -7543,6 +7568,7 @@ export class OutboundErrandOrchestrator {
         language,
         reading,
         this.#zoneOf(reading, startedAt),
+        workAnswersOf(recorded),
       );
       // Nobody could tell what the venue answered, so the call goes to its report, which has all that
       // was said and does not claim to have settled anything. A goal reads the call itself.

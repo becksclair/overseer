@@ -19,11 +19,12 @@ type Verdict = NonNullable<Awaited<ReturnType<PhoneMenuJudge>>>;
 const verdict = (
   press?: Verdict["press"],
   line: Verdict["line"] = "machine",
-  isRefused = false,
+  next?: string,
 ): Verdict => ({
   press,
   holds: press,
-  isRefused,
+  isRefused: next === "refused",
+  next,
   key: press ?? "none",
   confidence: 0.9,
   line,
@@ -51,7 +52,9 @@ async function ring(
   const sent: string[] = [];
   const handedOver: string[] = [];
   const asked: Heard[] = [];
+  const answered: Heard[] = [];
   const errors: unknown[] = [];
+  const notTaken: number[] = [];
   const log: LiveDiagnostic[] = [];
   const socket = new FakeSocket();
 
@@ -79,10 +82,14 @@ async function ring(
     apiKey: "test-key",
     isExternalPhoneSession: () => isExternal,
     classify: async () => "none",
+    onKeysNotTaken: ({ tries }) => notTaken.push(tries),
     activeTask: () => activeTask,
     judgePhoneMenu: (heard) => {
       asked.push(heard);
-      return judge(heard);
+      const answer = judge(heard);
+      // Counts once the reader has dealt with the answer too.
+      void answer.catch(() => {}).then(() => setImmediate(() => answered.push(heard)));
+      return answer;
     },
     onFunctionCall: async (call: FunctionCall) => {
       if (call.name === "send_dtmf") {
@@ -109,15 +116,18 @@ async function ring(
       return socket;
     },
   });
-  await gateway.createCall({
-    voiceSessionId: "line",
-    sdp: "v=0\r\n",
-    sessionChannel: "phone_call",
-    callDirection: "outbound",
-    ...(errand && { errand: () => errand }),
-    persona: { effectiveLiveInstructions: "Be concise.", voice: "marin", language: "it-IT" },
-  });
-  await gateway.waitUntilConnected(line);
+  const connect = async () => {
+    await gateway.createCall({
+      voiceSessionId: "line",
+      sdp: "v=0\r\n",
+      sessionChannel: "phone_call",
+      callDirection: "outbound",
+      ...(errand && { errand: () => errand }),
+      persona: { effectiveLiveInstructions: "Be concise.", voice: "marin", language: "it-IT" },
+    });
+    await gateway.waitUntilConnected(line);
+  };
+  await connect();
 
   let events = 0;
   const say = (delta: string, who: "input" | "output" = "input") =>
@@ -135,7 +145,12 @@ async function ring(
     sent,
     handedOver,
     asked,
+    answered,
     errors,
+    notTaken,
+    /** The voice of the call begins once more. */
+    connect,
+    hangUp: () => gateway.closeCall("line"),
     log,
     press,
     /** As the tool does it, which waits for a key that is just being pressed. */
@@ -306,7 +321,7 @@ test("a key that a menu turns down goes out as a tone, and then her work decides
     verdict(
       now.some((line) => line.endsWith("Per gli orari, due.")) ? "2" : undefined,
       "machine",
-      before.length > 0,
+      before.length ? "refused" : undefined,
     ),
   );
   call.say("Per gli orari, due.");
@@ -322,6 +337,96 @@ test("a key that a menu turns down goes out as a tone, and then her work decides
   expect(call.handedOver[0]).toContain("Keypad: The assistant pressed 2. It was right after");
   expect(call.handedOver[0]).toContain("Keypad: The assistant pressed 2, as a tone in the call.");
   expect(call.press("4")).toBeUndefined();
+  // Not taken once, then twice in a row. What the next key does is not known yet.
+  expect(call.notTaken).toEqual([0, 1, 0, 2, 0]);
+});
+
+test("the tries that a menu has not taken in a row are counted, and only those", async () => {
+  type Reading = "refused" | "repeat" | "another" | "nothing new" | "a person";
+  type Step = Reading | { press: string; isNumber?: boolean; isTone?: boolean; fails?: boolean };
+  const two = { press: "2" };
+  const code = { press: "4711", isNumber: true };
+  const reports = async (...steps: Step[]) => {
+    let step: Reading | undefined;
+    using call = await ring(async () =>
+      step === "a person"
+        ? verdict(undefined, "person")
+        : verdict(undefined, "machine", step === "nothing new" ? "none" : step),
+    );
+    for (const next of steps) {
+      if (typeof next === "string") {
+        step = next;
+        const { length } = call.answered;
+        call.say(" Per gli orari, due.");
+        // One who reads like a person is read again only once they have finished.
+        await until(() => call.answered.length > length);
+        continue;
+      }
+      const { press: digits, isNumber, isTone, fails } = next;
+      call.press(digits, "work", isNumber, isTone);
+      if (fails)
+        call.gateway.keysFailed(
+          { voiceSessionId: "line", providerSessionId: "leg" },
+          { toolCallId: "work", digits },
+        );
+    }
+    expect(call.notTaken[0]).toBe(0);
+    return call.notTaken.slice(1);
+  };
+
+  expect(await reports(two, "refused", "refused", "nothing new")).toEqual([1]);
+  // A menu that only begins again may have taken the first key just now.
+  expect(await reports(two, "repeat")).toEqual([]);
+  expect(await reports(two, "repeat", two, "repeat")).toEqual([2]);
+  expect(await reports(two, "repeat", { ...two, isTone: true }, "refused")).toEqual([2]);
+  expect(await reports(two, "repeat", "refused")).toEqual([1]);
+  // Whether the menu had the first one is not known.
+  expect(await reports(two, two, "refused")).toEqual([1]);
+
+  // The call went on, to another menu or to a person.
+  expect(await reports(two, "refused", "another")).toEqual([1, 0]);
+  expect(await reports(two, "refused", "another", two, "refused")).toEqual([1, 0, 1]);
+  expect(await reports(two, "repeat", "another", two, "repeat")).toEqual([]);
+  expect(await reports(two, "refused", "a person")).toEqual([1, 0]);
+
+  // Only the same key is another try, and a code is none of a menu's.
+  expect(await reports(two, "refused", { press: "4" }, "refused")).toEqual([1, 0, 1]);
+  expect(await reports(code, "refused")).toEqual([]);
+  expect(await reports(code, "refused", two, "refused")).toEqual([1]);
+  expect(await reports({ press: "7", isNumber: true }, "refused")).toEqual([]);
+
+  // What the phone could not press is no try, and what was known before it holds again.
+  expect(await reports({ ...two, fails: true }, "refused")).toEqual([]);
+  expect(await reports(two, "refused", { ...two, fails: true })).toEqual([1, 0, 1]);
+  expect(await reports(two, "refused", { ...two, fails: true }, two, "refused")).toEqual([
+    1, 0, 1, 0, 2,
+  ]);
+});
+
+test("a menu that turns a key down and hangs up is still read, but not for a later voice", async () => {
+  for (const { isBack, reports } of [
+    { isBack: false, reports: [0, 1] },
+    { isBack: true, reports: [0, 0] },
+  ]) {
+    const answer = Promise.withResolvers<Verdict>();
+    using call = await ring(({ before }) =>
+      before.length ? answer.promise : Promise.resolve(verdict()),
+    );
+    call.say("Per gli orari, due.");
+    await until(() => call.answered.length === 1);
+    call.press("2");
+    call.say(" Scelta non corretta. Arrivederci.");
+    await until(() => call.asked.length === 2);
+    const readings = () => call.log.filter(({ type }) => type === "phone_menu").length;
+    expect(readings()).toBe(1);
+    await call.hangUp();
+    if (isBack) await call.connect();
+    answer.resolve(verdict("2", "machine", "refused"));
+    await until(() => call.answered.length === 2);
+    expect(call.notTaken).toEqual(reports);
+    expect(call.sent).toEqual(["2"]);
+    expect(readings()).toBe(1);
+  }
 });
 
 /** Has 2 pressed for a menu that has turned a key down. */
@@ -329,7 +434,7 @@ const refuses: PhoneMenuJudge = async ({ before, now }) =>
   verdict(
     before.length && now.some((line) => line.endsWith("Per gli orari, due.")) ? "2" : undefined,
     "machine",
-    true,
+    "refused",
   );
 
 test("a key of her work counts as a try though it was not stated to be a menu's", async () => {
@@ -433,7 +538,7 @@ test("a key that was only likely does not outlast its menu, or a reading that sa
 
 test("another key than the one that a menu turned down is left to her work", async () => {
   using call = await ring(async ({ before }) =>
-    verdict(before.length ? "3" : undefined, "machine", true),
+    verdict(before.length ? "3" : undefined, "machine", "refused"),
   );
   call.say("Per gli orari, due. Per i prezzi, tre.");
   await until(() => call.asked.length === 1);
@@ -452,7 +557,7 @@ test("a refusal counts for the key that it was read with, though the next readin
     using call = await ring(async ({ before, now }) => {
       if (!before.length) return verdict();
       const isFirst = now.at(-1)!.endsWith("Riprovi.");
-      return isFirst ? verdict(key, "machine", true) : { ...verdict(), holds: key };
+      return isFirst ? verdict(key, "machine", "refused") : { ...verdict(), holds: key };
     });
     call.say("Per gli orari, due. Per i prezzi, tre.");
     await until(() => call.asked.length === 1);
@@ -728,7 +833,7 @@ test("a tone goes out though the phone's own key was not told of, but not after 
     verdict(
       now.some((line) => line.endsWith("Per gli orari, due.")) ? "2" : undefined,
       "machine",
-      before.length > 0,
+      before.length ? "refused" : undefined,
     ),
   );
   call.say("Per gli orari, due.");
@@ -737,7 +842,7 @@ test("a tone goes out though the phone's own key was not told of, but not after 
   expect(call.sent).toEqual(["2", "2 as a tone"]);
 
   using other = await ring(async ({ before }) =>
-    verdict(before.length < 4 ? "2" : undefined, "machine", before.length > 0),
+    verdict(before.length < 4 ? "2" : undefined, "machine", before.length ? "refused" : undefined),
   );
   other.say("Per gli orari, due.");
   await until(() => other.sent.length === 1);
