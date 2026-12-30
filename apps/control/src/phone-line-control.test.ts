@@ -5,6 +5,7 @@ import {
   PhoneLineControlError,
   handlePhoneLineControlRoute,
   type PhoneLineControlBridgeOptions,
+  type PhoneLineLiveSettingsPayload,
   type PhoneLinePrincipal,
 } from "./phone-line-control.ts";
 import {
@@ -1323,6 +1324,15 @@ describe("PhoneLineControlBridge security & revocation hardening", () => {
   test("routes multi-device full_line and outbound_companion concurrently with role boundaries", async () => {
     const COMPANION_ID = "galaxy-s26-ultra";
     const UNASSIGNED_ID = "random-phone";
+    let settings: PhoneLineLiveSettingsPayload = {
+      revision: 7,
+      answerRingDelay: 2,
+      audioBackend: "native",
+      allowBluetoothListenIn: true,
+      fullLineDeviceId: DEVICE_ID,
+      outboundCompanionDeviceId: COMPANION_ID,
+      defaultOutboundDeviceRole: "outbound_companion",
+    };
     const { bridge } = makeBridge({
       authorizedDeviceId: DEVICE_ID,
       outboundCompanionDeviceId: COMPANION_ID,
@@ -1331,15 +1341,7 @@ describe("PhoneLineControlBridge security & revocation hardening", () => {
         let i = 0;
         return () => `cmd-multi-${++i}`;
       })(),
-      getLiveSettings: () => ({
-        revision: 7,
-        answerRingDelay: 2,
-        audioBackend: "native",
-        allowBluetoothListenIn: true,
-        fullLineDeviceId: DEVICE_ID,
-        outboundCompanionDeviceId: COMPANION_ID,
-        defaultOutboundDeviceRole: "outbound_companion",
-      }),
+      getLiveSettings: () => settings,
     });
 
     // Unassigned device remains strictly fail-closed (403).
@@ -1416,8 +1418,8 @@ describe("PhoneLineControlBridge security & revocation hardening", () => {
     });
     expect((await answerPending).ok).toBe(true);
 
-    // Disabling companion via notifySettingsUpdated sends deviceRole: "disabled" and closes stream.
-    bridge.notifySettingsUpdated({
+    // The owner takes the companion out while its call goes on. The call keeps its line until its end.
+    settings = {
       revision: 8,
       answerRingDelay: 2,
       audioBackend: "native",
@@ -1425,12 +1427,43 @@ describe("PhoneLineControlBridge security & revocation hardening", () => {
       fullLineDeviceId: DEVICE_ID,
       outboundCompanionDeviceId: null,
       defaultOutboundDeviceRole: "full_line",
-    });
+    };
+    bridge.notifySettingsUpdated(settings);
+    expect(bridge.deviceRole(COMPANION_ID)).toBe("disabled");
     expect((await compStream.sse.nextEvent())?.data).toMatchObject({
-      deviceRole: "disabled",
+      deviceRole: "outbound_companion",
       allowBluetoothListenIn: false,
     });
+    const reports = (state: "ended" | "idle") =>
+      callRoute(bridge, "/v1/phone-line/call-state", {
+        principal: { kind: "device", deviceId: COMPANION_ID },
+        body: callState({
+          callId: "companion-1",
+          state,
+          direction: "outbound",
+          hasDialerRole: false,
+        }),
+      });
+    const keysPending = bridge.sendDtmfCommand("1", { targetDeviceId: COMPANION_ID });
+    const keysCmd = await readCommandEvent(compStream.sse);
+    await callRoute(bridge, "/v1/phone-line/commands/ack", {
+      principal: { kind: "device", deviceId: COMPANION_ID },
+      body: ackBody(String(keysCmd.commandId)),
+    });
+    expect((await keysPending).ok).toBe(true);
+    // A new call already goes by the new choice.
+    await expect(
+      bridge.placeCall("+34912345678", { targetDeviceId: COMPANION_ID }),
+    ).rejects.toMatchObject({ code: "device_offline" });
+
+    const ends: unknown[] = [];
+    bridge.onCallStateChange((event) => ends.push(event.state));
+    expect((await reports("ended")).status).toBe(200);
+    expect((await reports("idle")).status).toBe(200);
+    expect(ends).toEqual(["ended", "idle"]);
+    expect((await compStream.sse.nextEvent())?.data).toMatchObject({ deviceRole: "disabled" });
     expect(await compStream.sse.nextEvent()).toBeNull();
+    expect((await reports("idle")).status).toBe(403);
 
     await fullStream.sse.cancel();
   });
@@ -1744,6 +1777,40 @@ describe("PhoneLineControlBridge security & revocation hardening", () => {
     expect((await placePromise).ok).toBe(true);
     await freshStream.sse.cancel();
   });
+});
+
+test("a phone that is just placing a call keeps its role until it refuses or the call is over", async () => {
+  const { bridge } = makeBridge({
+    authorizedDeviceId: OTHER_DEVICE_ID,
+    outboundCompanionDeviceId: DEVICE_ID,
+    defaultOutboundDeviceRole: "outbound_companion",
+  });
+  const leave = () => bridge.configureDevices({ outboundCompanionDeviceId: null });
+  const device = { kind: "device", deviceId: DEVICE_ID } as const;
+  const { sse } = await openStream(bridge);
+
+  // It took the command, and its call has not shown up yet.
+  const placed = bridge.placeCall(PHONE_NUMBER);
+  const { commandId } = await nextCall(sse);
+  leave();
+  bridge.recordCommandAck(ackBody(commandId), device);
+  expect((await placed).ok).toBe(true);
+  const says = (state: "dialing" | "idle") =>
+    bridge.recordCallState(callState({ state, direction: "outbound" }), DEVICE_ID, device);
+  says("dialing");
+  expect(bridge.roleOnCall(DEVICE_ID)).toBe("outbound_companion");
+  says("idle");
+  await Promise.resolve();
+  expect(bridge.roleOnCall(DEVICE_ID)).toBe("disabled");
+
+  bridge.configureDevices({ outboundCompanionDeviceId: DEVICE_ID });
+  const again = await openStream(bridge);
+  const refused = bridge.placeCall(PHONE_NUMBER);
+  const second = await nextCall(again.sse);
+  leave();
+  bridge.recordCommandAck(ackBody(second.commandId, { ok: false, error: "No" }), device);
+  expect((await refused).ok).toBe(false);
+  expect(bridge.roleOnCall(DEVICE_ID)).toBe("disabled");
 });
 
 describe("a call while the line is not connected", () => {

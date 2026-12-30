@@ -7,6 +7,8 @@ import {
   standingInstructionChangeSchema,
   workerProfileSettingsSchema,
 } from "@overseer/protocol";
+import type { RingAgain } from "./after-call-turn.ts";
+import { ringVenueAgain } from "./ring-venue-again-tool.ts";
 import { bindStandingTools, type RuleWord, standingTools } from "./standing-instructions.ts";
 import {
   PUBLIC_WEB_FETCH_TOOL_NAME,
@@ -226,7 +228,7 @@ import {
   ownerGaveFullName,
   statementKey,
   type AskedCheck,
-  type OwnerAsked,
+  type JobAsked,
   earlierToJudge,
   sentToJudge,
   type EarlierSaid,
@@ -393,6 +395,7 @@ import {
   type PhoneDecisionReplyRequest,
   type PhoneDecisionReplyResponse,
   phoneLineSettingsUpdateSchema,
+  phonesForCallsUpdateSchema,
   problemReportRequestSchema,
   MAX_ATTACHMENT_TOTAL_BYTES,
   draftMessageSchema,
@@ -528,6 +531,7 @@ import type { NowFollowupWriteBinding } from "./now-followup-tool.ts";
 import type { PersonalLookupSubagentBinding } from "./personal-lookup-subagent.ts";
 import {
   chooseMainPhone,
+  choosePhoneForCalls,
   clearPhoneChoice,
   pairingRouting,
   reportPhoneCapabilities,
@@ -6093,6 +6097,36 @@ export function createControlService(options: ControlServiceOptions = {}) {
           );
         }
       }
+      if (url.pathname === "/v1/phone-line/phones") {
+        if (authenticated.kind !== "device" || !callPhones)
+          return errorResponse("forbidden", "Only a phone of the owner can ask this.", 403);
+        const { deviceId } = authenticated;
+        if (request.method === "GET") return privateJson(callPhones.forApp(deviceId));
+        if (request.method !== "POST")
+          return errorResponse("method_not_allowed", "Unsupported request.", 405);
+        try {
+          const change = choosePhoneForCalls(
+            ledger,
+            deviceId,
+            phonesForCallsUpdateSchema.parse(
+              JSON.parse(await readBoundedRequestBody(request, 1024)),
+            ),
+            phoneLineControl.environmentFullLineDeviceId?.() ?? null,
+          );
+          if (!change)
+            return settingsErrorResponse("forbidden", "That phone cannot be chosen.", 403);
+          publishPhoneSettings(change.previous, change.saved);
+          return privateJson(callPhones.forApp(deviceId));
+        } catch (error) {
+          if (errorCode(error) === "revision_conflict")
+            return settingsErrorResponse(
+              "revision_conflict",
+              "Phone settings changed. Choose again.",
+              409,
+            );
+          return requestFailure(error, "invalid_request", 400);
+        }
+      }
       if (url.pathname.startsWith("/v1/phone-line/")) {
         const handled = await handlePhoneLineControlRoute(request, url, phoneLineControl, {
           principal: authenticated,
@@ -6706,7 +6740,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (!requestsPhoneCall) followSettings(body.sessionId, ASKED_IN_APP);
           const toolContext = daemonToolContext(body.sessionId, undefined, authenticated);
           if (requestsPhoneCall && authenticated.kind === "device") {
-            const role = phoneLineControl.deviceRole(authenticated.deviceId);
+            const role = phoneLineControl.roleOnCall(authenticated.deviceId);
             if (role === "disabled") {
               return errorResponse(
                 "forbidden",
@@ -6938,7 +6972,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               init.callDirection !== undefined ||
               init.outboundBrief !== undefined;
             if (requestsPhoneCall && data.principal.kind === "device") {
-              const role = phoneLineControl.deviceRole(data.principal.deviceId);
+              const role = phoneLineControl.roleOnCall(data.principal.deviceId);
               if (role === "disabled") {
                 throw new Error(
                   !phoneLineControl.hasAnyAuthorizedDevice()
@@ -8402,6 +8436,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ownerHolds(): boolean;
           /** The job itself is still running too. */
           jobRuns(): boolean;
+          /** Only the last turn of a call about an errand can have the venue rung once more. */
+          ringAgain?: RingAgain | undefined;
         };
       },
     ): OperatorToolBinding | undefined {
@@ -8565,6 +8601,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 isPhoneCallSession: true,
                 sessionChannel: "phone_call",
                 briefedOnCall: true,
+                isOnCall: () =>
+                  isCurrent() &&
+                  // She can have hung up while the line is still closing.
+                  options.isPhoneCallSession?.(sessionId) !== false &&
+                  options.isPhoneCallActive?.(sessionId) !== false,
                 authorizePluginCall: pluginApprovals.bind(
                   expected,
                   goesOn,
@@ -8601,6 +8642,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 openMatters(ledger, { sessionId, lane: ledger.laneOf(dispatchId) }),
                 options.placeSearch && places(options.placeSearch),
                 ownerReads(options, ledger, { sessionId, isCurrent: goesOn }),
+                bindOptions?.afterCall?.ringAgain &&
+                  ringVenueAgain(bindOptions.afterCall.ringAgain),
                 workers,
               ]),
               web: configuredPublicWeb,
@@ -9346,7 +9389,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
        * cannot have put it there, but it can have asked for one more.
        */
       const statedFirst = new Map<string, { additions: number | undefined; times: number }>();
-      const ownerAsks = (asked: OwnerAsked): AskedCheck => {
+      const ownerAsks = (asked: JobAsked): AskedCheck => {
         const { additions } = progress?.() ?? {};
         const { messages = [] } = asked;
         const carried = ledger.transcriptTailNow(dispatchId)?.sources ?? [];

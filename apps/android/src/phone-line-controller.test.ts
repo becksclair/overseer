@@ -101,6 +101,26 @@ function createMockPlugin(options: MockPluginOptions = {}) {
       record("requestPhonePermissions");
       return { readPhoneState: true, callPhone: true, answerPhoneCalls: true, readCallLog: true };
     },
+    async openShizuku() {
+      record("openShizuku");
+    },
+    async openAirplaneModeSettings() {
+      record("openAirplaneModeSettings");
+    },
+    async getDeviceHealth() {
+      record("getDeviceHealth");
+      return {};
+    },
+    async followDeviceRole({ role }) {
+      record("followDeviceRole", role);
+      return {
+        companionModeEnabled: role === "outbound_companion",
+        deviceRole: role,
+        allowBluetoothListenIn: false,
+        activeCompanionCall: false,
+        activeCompanionCallId: null,
+      };
+    },
     async getCallState() {
       record("getCallState");
       return initialCallState;

@@ -3,6 +3,7 @@ package com.heliasar.overseer;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
 import java.util.List;
@@ -383,6 +384,7 @@ public final class PhoneLineReadinessTest {
 
         PhoneLineCompanionGuard guard = new PhoneLineCompanionGuard();
         PhoneLineCallController.CompanionStatus status = PhoneLineCallController.resolveCompanionStatus(
+            null,
             PhoneLineCallController.DEVICE_ROLE_OUTBOUND_COMPANION,
             true,
             true,
@@ -704,6 +706,47 @@ public final class PhoneLineReadinessTest {
         assertEquals(
             PhoneLineCallController.FullLineAttachFailureAction.TRIGGER_MANUAL_FALLBACK,
             PhoneLineCallController.planFullLineAttachFailureAction(false, true)
+        );
+    }
+
+    @Test
+    public void aPhoneWithoutSimOrInAirplaneModeSaysSoAndLeavesTheCallToAndroid() {
+        var ready = PhoneLineReadinessGate.evaluate(companionInputs(PhoneLineCallController.DEVICE_ROLE_OUTBOUND_COMPANION));
+        assertTrue(ready.outboundDialReady());
+        assertSame(ready, PhoneLineReadinessGate.withoutNetwork(ready, true, false));
+
+        var inFlight = PhoneLineReadinessGate.withoutNetwork(ready, true, true);
+        assertEquals(PhoneLineReadinessGate.ALERT_AIRPLANE_MODE, inFlight.actionableAlerts().get(0).code());
+        assertTrue(inFlight.outboundDialReady());
+        assertEquals(ready.failureReasons(), inFlight.failureReasons());
+
+        var noSim = PhoneLineReadinessGate.withoutNetwork(ready, false, true);
+        assertEquals(1, noSim.actionableAlerts().size());
+        assertEquals(PhoneLineReadinessGate.ALERT_NO_SIM, noSim.actionableAlerts().get(0).code());
+
+        var unused = PhoneLineReadinessGate.evaluate(companionInputs(PhoneLineCallController.DEVICE_ROLE_DISABLED));
+        assertSame(unused, PhoneLineReadinessGate.withoutNetwork(unused, false, true));
+    }
+
+    private static PhoneLineReadinessGate.Inputs companionInputs(String role) {
+        return new PhoneLineReadinessGate.Inputs(
+            "own-phone",
+            role,
+            PhoneLineCallController.DEVICE_ROLE_OUTBOUND_COMPANION.equals(role),
+            false,
+            false,
+            true,
+            true,
+            NOW_MS - 1_000L,
+            NOW_MS,
+            PhoneLineReadinessGate.DEFAULT_DAEMON_STALE_THRESHOLD_MS,
+            PhoneLineNativeAudioCapability.BACKEND_AUTO,
+            shizukuReady(),
+            false,
+            false,
+            true,
+            false,
+            null
         );
     }
 }

@@ -17,7 +17,7 @@ import { mostUsd } from "./lab-spend-gate.ts";
 import type { Purse } from "./voice-spend.ts";
 
 export const REHEARSAL_MODEL = "gpt-6-luna";
-const WORDS_PER_SECOND = 3;
+export const WORDS_PER_SECOND = 3;
 /** The breath before an answer. */
 const ANSWER_AFTER_MS = 600;
 /** Two models can say goodbye forever. */
@@ -596,6 +596,23 @@ export class RehearsalLine {
     this.floor = turn.catch(() => undefined);
     await turn;
     listener.heard(text);
+  }
+
+  /**
+   * A machine at the other end, which talks over her and stops at a key. She takes it for one turn,
+   * as GPT-Live does. Returns what it got to say.
+   */
+  async machineSays(text: string, isStopped: () => boolean): Promise<string> {
+    const listener = this.current("assistant");
+    if (!listener) throw new Error("Nobody is on the rehearsal line");
+    let said = "";
+    for (const word of text.match(/\S+\s*/gu) ?? []) {
+      if (isStopped() || listener.closed) break;
+      await this.words(word, undefined, listener);
+      said += word;
+    }
+    if (said) listener.heard(said.trim());
+    return said.trim();
   }
 
   private async speak(speaker: Session, text: string) {

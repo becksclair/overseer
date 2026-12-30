@@ -1896,6 +1896,14 @@ public class SecureCredentialPlugin extends Plugin {
         runHttp(call, "/v1/settings/phone-line", "POST", call.getData());
     }
 
+    @PluginMethod public void getPhonesForCalls(PluginCall call) {
+        runHttp(call, "/v1/phone-line/phones", "GET", null);
+    }
+
+    @PluginMethod public void choosePhoneForCalls(PluginCall call) {
+        runHttp(call, "/v1/phone-line/phones", "POST", call.getData());
+    }
+
     @PluginMethod
     public void putPhoneLineSettings(PluginCall call) {
         Integer expectedRevision = call.getInt("expectedRevision");

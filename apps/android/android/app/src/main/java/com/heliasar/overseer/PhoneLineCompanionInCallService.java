@@ -73,6 +73,14 @@ public final class PhoneLineCompanionInCallService extends InCallService {
         if (controller != null) controller.releaseCompanionKeys(this);
     }
 
+    /** Hangs up this call and no other one. Returns false if Telecom has taken it back. */
+    boolean disconnect(String callId) {
+        OwnCall own = ownCall;
+        if (own == null || !own.callId().equals(callId)) return false;
+        own.call().disconnect();
+        return true;
+    }
+
     /** Whether Telecom can press keys on this call. */
     boolean holds(String callId) {
         OwnCall own = ownCall;

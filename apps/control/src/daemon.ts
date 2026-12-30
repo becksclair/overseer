@@ -37,6 +37,7 @@ import {
   createJobJudge,
   createNarrationJudge,
   createCallEndJudge,
+  createPhoneMenuJudge,
   createHangupJudge,
   createCheckJudge,
   createHeardJudge,
@@ -1345,6 +1346,9 @@ async function startDaemon(
       await voice.handleOpenAiFunctionCall(call);
     },
     judgeLastWords: createLastWordsJudge(decisions),
+    judgePhoneMenu: createPhoneMenuJudge(decisions),
+    onKeysNotTaken: ({ voiceSessionId, tries }) =>
+      voice?.outboundErrands?.keysNotTaken(voiceSessionId, tries),
     matchAnswer: createAnswerMatcher(decisions),
     judgePromise: withoutCredentialsIn(createPromiseJudge(decisions)),
     onRequestDropped: (request) => voice?.handleLastWordsDropped(request),

@@ -1210,9 +1210,12 @@ describe("external phone runtime integration", () => {
         async () => {
           const store = new PhoneCallLearningStore({ dbPath: ":memory:" });
           const bridge = new PhoneLineControlBridge();
-          const takeOver = spyOn(bridge, "takeOverCall").mockRejectedValue(
-            new Error("PRIVATE_BRIDGE_RESPONSE"),
-          );
+          const paused: boolean[] = [];
+          const pausedAtTakeover: boolean[] = [];
+          const takeOver = spyOn(bridge, "takeOverCall").mockImplementation(async () => {
+            pausedAtTakeover.push(...paused);
+            throw new Error("PRIVATE_BRIDGE_RESPONSE");
+          });
           const fixture = await createRuntimeFixture({
             phoneCallLearning: store,
             phoneLineControl: bridge,
@@ -1241,12 +1244,18 @@ describe("external phone runtime integration", () => {
                 body: JSON.stringify({ sessionId, connectionEpoch, desktopAttemptId, reason }),
               });
             await connect();
+            Object.assign(fixture.realtime, {
+              pauseMenuKeys: (_: unknown, isPaused: boolean) => paused.push(isPaused),
+            });
             await fetch(base + "/v1/phone-line/active-call/take-over", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ sessionId, reason: "PRIVATE_TAKEOVER_REQUEST" }),
             });
             expect(takeOver).toHaveBeenCalledTimes(1);
+            // No key of a menu goes out before the phone has answered, and it goes on after a failure.
+            expect(pausedAtTakeover).toEqual([true]);
+            expect(paused).toEqual([true, false]);
             expect((await end("media-recovery")).ok).toBe(true);
             expect(store.listEpisodes()).toHaveLength(0);
             if (abandon) {
@@ -1580,6 +1589,7 @@ describe("external phone runtime integration", () => {
         const providerSessionId = `rtc_${sessionId}`;
         expect(fixture.ledger.conversation.has(sessionId)).toBe(false);
         expect(fixture.realtime.created[0]?.callDevice).toBeUndefined();
+        expect(fixture.realtime.created[0]?.errand).toBeUndefined();
 
         // Owner-only paths are all blocked automatically.
         const analysisRes = await fetch(
@@ -1968,6 +1978,8 @@ describe("external phone runtime integration", () => {
         expect(realtime.created.at(-1)?.persona.effectiveLiveInstructions).toContain(
           "paella de marisco",
         );
+        // The keys of a phone menu go by it.
+        expect(realtime.created.at(-1)?.errand?.()).toContain("paella de marisco");
         expect(realtime.created.at(-1)?.recordCalls).toBe(false);
         device = "full-line";
         async function incoming(sessionId: string, nativePhoneCallId: string) {
@@ -1992,6 +2004,7 @@ describe("external phone runtime integration", () => {
         expect(await incoming("venue", "in-1")).toBe("external_public");
         expect(runtime.sessionTrustTier("venue")).toBe("external_phone");
         expect(realtime.created.at(-1)?.persona.effectiveLiveInstructions).toContain("Eres Dani");
+        expect(realtime.created.at(-1)?.errand).toBeUndefined();
         const venuePrompt = realtime.created.at(-1)!.persona.effectiveLiveInstructions;
         expect(runtime.externalPhoneOperatorContext("venue")?.operatorPromptOverride).toBe(
           venuePrompt,

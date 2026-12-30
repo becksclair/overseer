@@ -941,6 +941,9 @@ does, and so does an errand or a coding job that ended. Kate writes those to the
   counts there also if nobody said a word after it, and typed work once she has spoken on one since.
   What they have probably heard does not come to her, unless it is longer than an inbox item can be:
   then she gets it to tell.
+  She is also given those of her own messages in this conversation that the owner has not read yet.
+  If her new one makes one of them out of date, she names it in `replaces`, and its inbox item counts
+  as read from then on. It stays in the chat. What she does not name stays unread.
   What she writes outside the tool is not shown.
   The other tools of the conversation are withdrawn for this turn. The next request brings them back
   by name (`tools-again.ts`), so a report does not add all of their definitions to the conversation
