@@ -991,6 +991,9 @@ const OPERATES_SCREEN: Question = {
   ],
 };
 
+/** Work for it would come back with words that she has to say herself, long after she could have. */
+const BY_SPEAKING =
+  "a request that the assistant meets just by speaking on this call, to the user or to somebody who is there with them, out of what it knows and hears, such as advice, a recipe, how to do something, a hello or a translation of what is being said. Something for somebody who is not there, such as a message, is no such request";
 const ACTIVE_CHOICES = [
   { value: "cancel", description: "Stop, abandon, or forget the work that is running" },
   {
@@ -1000,8 +1003,7 @@ const ACTIVE_CHOICES = [
   },
   {
     value: "none",
-    description:
-      "Small talk, a backchannel, a request to wait because the user is busy for a moment, or a question the assistant can answer without the computer, including a question solely about the kind or name of the device this call comes from",
+    description: `Small talk, a backchannel, a request to wait because the user is busy for a moment, or a question the assistant can answer without the computer, including a question solely about the kind or name of the device this call comes from. Or ${BY_SPEAKING}`,
   },
 ];
 const NEW_WORK =
@@ -1018,8 +1020,7 @@ const IDLE_CHOICES = [
   },
   {
     value: "none",
-    description:
-      "Small talk, a backchannel, an unfinished thought, an opinion, a feeling, a question solely about the kind or name of the device this call comes from, a general-knowledge question or a request for advice the assistant can answer from what it knows, such as a recipe or how to do something, or a question about what was just said",
+    description: `Small talk, a backchannel, an unfinished thought, an opinion, a feeling, a question solely about the kind or name of the device this call comes from, a general-knowledge question the assistant can answer from what it knows, or a question about what was just said. Or ${BY_SPEAKING}`,
   },
 ];
 
@@ -3761,6 +3762,8 @@ export type HeardJudge = (
   doubtful?: ReadonlyArray<readonly number[]>;
   /** By result, whether the user would miss it if they never heard it. */
   isMissed?: ReadonlyArray<boolean | undefined>;
+  /** By result, whether it surely says nothing of its own. In doubt it is left out. */
+  isTrivial?: ReadonlyArray<boolean | undefined>;
   /** By result, whether she gave a part of it in one of the unread turns. */
   isInPart?: ReadonlyArray<boolean | undefined>;
   /** By result, which of the requests it answers. In doubt it is left out. */
@@ -3804,7 +3807,7 @@ const SETTLED = [
   "- A turn of the assistant, if by its end she has said aloud what the result comes to, in whatever words, rounded or summed up, even if she knew it before it came in. What she said of it before counts as well. If it answers more than one thing, she has given all of these answers by then.",
   "- A turn of the user, if it shows that they know it already, found it out elsewhere, called it off, no longer need it or want no word of it.",
   "- If it only says that something failed, was not found, is not known or is still to come: the turn by which the user has what that was for, from wherever.",
-  "- If it only tells the assistant what to do, such as where to look or what to answer: the turn in which she has done that.",
+  "- If it only tells the assistant what to do or gives her words to say to somebody, such as where to look, what to answer, a greeting or a translation: the turn in which she has done that, in whatever words or language, also if that was before it came in. Whatever else it says, the user still has to hear.",
   "- A result further down the list that corrects it.",
   "What does not settle it: she says that she is looking, that she will do it, that she has found it, that it is there or that she will tell it. A promise to do something does not say that it is done. She breaks off before it, tells only another result, or speaks of something else that sounds alike. The user thanks her for something else, or asks to hear it later. She told an earlier result that this one corrects.",
 ].join("\n");
@@ -3905,9 +3908,9 @@ const ONLY_PROMISED = {
 /** Added only if there is one, so that the judge reads the same as ever about results alone. */
 const SETTLED_ASKED = [
   "One that `askedByUser` marks is no result. The user said it to the assistant, and nobody but her has it to answer. What settles it:",
-  "- A turn of the assistant, if by its end she has answered it or done what it asks, has said that she cannot or does not know, or has asked back what she needs for it.",
+  "- A turn of the assistant, if by its end she has answered it or done what it asks, or has said that she cannot or does not know.",
   "- A turn of the user, if they take it back, drop it, answer it themselves or show that they have what they wanted.",
-  "What does not settle it: she only takes it up, says that she is thinking or makes a sound, breaks off before she has said anything of an answer, or speaks of something else.",
+  "What does not settle it: she only takes it up, or says that she can or will do what they want done. She asks back what she needs for it: then it waits for their answer, and after that for her. She says that she is thinking or makes a sound, breaks off before she has said anything of an answer, or speaks of something else.",
 ].join("\n");
 /** The same as `HEARD_CHOICES`. She can have answered before anybody left it to her. */
 const ANSWERED_CHOICES = [
@@ -3918,7 +3921,8 @@ const ANSWERED_CHOICES = [
   },
   {
     value: "open",
-    description: "Yes. She has not answered it, or only a part of it, or only said that she will",
+    description:
+      "Yes. She has not answered or done it, or only a part of it, or only said that she can or will, or asked back what she needs and has not gone on from there",
   },
 ];
 const NONE_ANSWERS = {
@@ -3933,14 +3937,14 @@ const PART_ANSWERED = {
 const ANSWER_PROMISED = {
   value: "promised",
   description:
-    "None of these turns. In one of them the assistant only said that she will answer or do it",
+    "None of these turns. In one of them the assistant only said that she can or will answer or do it, or asked back what she needs for it",
 };
 const ANSWERED_BY_RESULT = "another one in the list is a result that answers it";
 const ASKED_CHOICES = [
   {
     value: "missed",
     description:
-      "Yes. It is a question or a request to the assistant, and nothing shows that they no longer want an answer",
+      "Yes. It is a question or a request to the assistant, and nothing shows that they no longer want it answered or done. What she asked back about it is no sign of that",
   },
   {
     value: "nothing",
@@ -3993,7 +3997,7 @@ const MISSED_CHOICES = [
   {
     value: "nothing",
     description:
-      "It says nothing of its own, such as a greeting, a courtesy or an offer to do more, or it confirms something small that the user never asked for",
+      "It says nothing of its own, such as a greeting that they asked the assistant to say, a courtesy or an offer to do more, or it confirms something small that the user never asked for",
   },
 ];
 
@@ -4207,6 +4211,7 @@ export function createHeardJudge({
       settledIn: inPlace(({ settledIn }) => settledIn),
       doubtful: inPlace(({ doubtful }) => doubtful).map((turns) => turns ?? []),
       isMissed: inPlace(({ isMissed }) => isMissed),
+      isTrivial: inPlace(({ isTrivial }) => isTrivial),
       isInPart: inPlace(({ isInPart }) => isInPart),
       answersRequest: inPlace(({ answersRequest }) => answersRequest),
       corrects: inPlace(({ corrects }) => corrects),
@@ -4437,6 +4442,14 @@ function heardJudgeOf({ today, ...options }: DecisionsOptions & { today: DayOfCa
         const isTold =
           (heard.length > 0 || replaced > UNTOLD_THRESHOLD) &&
           closed - shareOf(inTurns.filter((one) => !isHeard(one))) >= closedFrom(result);
+        // Whether they caught every word matters only if they would miss some of it. So what she has
+        // surely said and says nothing of its own is over, also if somebody laughed or spoke over it.
+        const isSmallTalk = missed !== undefined && nothing > Math.max(missed, done);
+        const isOver =
+          isSmallTalk &&
+          !result.waitsForUser &&
+          wrongTurn === undefined &&
+          closed >= CLOSED_THRESHOLD;
         // Thanks and a goodbye sound as if they needed no word of anything more. So unless it is
         // settled, these words say nothing of a result that they may not even know of.
         const isGoodbye = ({ turn }: { turn: number }) =>
@@ -4454,16 +4467,18 @@ function heardJudgeOf({ today, ...options }: DecisionsOptions & { today: DayOfCa
         // Before she has said a word since, what speaks for that is about something else.
         if (verdict && leansTo > OPEN_THRESHOLD && !result.cameAfterHerLastWords)
           verdict = "likely_told";
-        if (verdict && isTold) verdict = "told";
+        if (verdict && (isTold || isOver)) verdict = "told";
         const [request] = likely(
           `request_${index + 1}`,
           requests[index]!.map((_, turn) => ({ value: `request_${turn + 1}`, turn })),
         );
         return {
           verdict,
-          settledIn: (isTold ? heard : named)[0]?.turn,
+          // What is over rests on no turn that they had to hear.
+          settledIn: (isTold ? heard : isOver ? [] : named)[0]?.turn,
           doubtful: doubtful.filter((one) => !isGoodbye(one)).map(({ turn }) => turn),
           isMissed,
+          isTrivial: nothing >= CLOSED_THRESHOLD,
           isInPart: (settled?.part ?? 0) > OPEN_THRESHOLD,
           answersRequest: request && request.share >= CLOSED_THRESHOLD ? request.turn : undefined,
           corrects: wrongTurn,
@@ -4492,6 +4507,7 @@ function heardJudgeOf({ today, ...options }: DecisionsOptions & { today: DayOfCa
         settledIn: each.map(({ settledIn }) => settledIn),
         doubtful: each.map(({ doubtful }) => doubtful),
         isMissed: each.map(({ isMissed }) => isMissed),
+        isTrivial: each.map(({ isTrivial }) => isTrivial),
         isInPart: each.map(({ isInPart }) => isInPart),
         answersRequest: each.map(({ answersRequest }) => answersRequest),
         corrects: each.map(({ corrects }) => corrects),

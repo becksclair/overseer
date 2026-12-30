@@ -93,7 +93,7 @@
  * In the `unseen` ones she told it before the moment begins. On a call the judge has read that turn
  * by then, and goes on asking only about what is still open.
  *
- * Usage: bun scripts/heard-judge-eval.ts [--runs 1] [--group tuning|held|unseen|later|added|passed|left|saved|rule|card|outcome|dated] [--dates] [--limit 0.01] [--price]
+ * Usage: bun scripts/heard-judge-eval.ts [--runs 1] [--group tuning|held|unseen|later|added|passed|left|saved|rule|card|outcome|dated|spoken] [--dates] [--limit 0.01] [--price]
  *
  * `--dates` asks on five fixed dates and gives the least and the most of each count over them.
  * `--price` asks nothing and prints the most that a run can cost. `--limit` is the most, in dollars,

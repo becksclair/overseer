@@ -527,7 +527,7 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
     older: (seconds) =>
       `Esto se te dio ${ago("es-ES", seconds)}. Si algo que se te dio después dice otra cosa, vale lo posterior.`,
     unanswered: (asked) =>
-      `Te dijeron esto y, por lo que consta en esta llamada, no han tenido respuesta, o no completa: «${asked}»`,
+      `Te dijeron esto y, por lo que consta en esta llamada, todavía no lo has contestado ni hecho, o no del todo: «${asked}»`,
     overtaken: (change) =>
       `El resultado que sigue se escribió antes de esto: ${change} Si dice otra cosa, vale esto.`,
     severalOpen:

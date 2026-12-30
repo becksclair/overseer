@@ -7,7 +7,13 @@ import { until } from "@overseer/test-support";
 import { ownClock } from "@overseer/test-support/clock";
 import { FakeSocket } from "./gateway-fixture.ts";
 import { type FunctionCall, type LiveGatewayOptions, OpenAiLiveGateway } from "./index.ts";
-import type { CheckJudge, HeardJudge, HeardVerdict } from "./intent.ts";
+import {
+  type CheckJudge,
+  createDecisionsClassifier,
+  createHeardJudge,
+  type HeardJudge,
+  type HeardVerdict,
+} from "./intent.ts";
 import { openAiPrompts } from "./prompts/index.ts";
 
 ownClock();
@@ -1045,4 +1051,149 @@ test("a result that could not be sent to her after it was judged is not taken fo
   c.socket.readyState = 3;
   verdict.resolve("told");
   expect(await sent).toBe("sideband send failed");
+});
+
+/** The real judge, which takes the scores of the model from here. */
+const scored = (scores: (asked: string[]) => Record<string, Record<string, number> | undefined>) =>
+  createHeardJudge({
+    apiKey: "fixture",
+    today: () => "Monday, June 8, 2026",
+    fetch: (async (_url: string, init: RequestInit) => {
+      const { questions } = JSON.parse(String(init.body)) as {
+        questions: { name: string; choices: { value: string }[] }[];
+      };
+      const given = scores(questions.map(({ name }) => name));
+      return Response.json({
+        answers: questions.map(({ name, choices }) => {
+          const probabilities = Object.entries(given[name] ?? { [choices[0]!.value]: 1 }).map(
+            ([value, probability]) => ({ value, probability }),
+          );
+          const [likeliest] = probabilities.toSorted((a, b) => b.probability - a.probability);
+          return {
+            choice: likeliest!.value,
+            confidence: likeliest!.probability,
+            probabilities,
+          };
+        }),
+      });
+    }) as unknown as typeof fetch,
+  });
+
+describe("with a guest in the room", () => {
+  const GREET = "Say hello to Paula, she is sitting next to me.";
+  const HOLA = "Hola Paula, haha, qué gusto…";
+  const GREETING = "Hello Paula, how lovely to meet you!";
+  const TRANSLATE = "Can you translate for her? She only speaks Spanish.";
+
+  /**
+   * She is asked for it and greets the guest herself, and somebody laughs over that. As the result
+   * comes the judge is unsure of it. At their next words it is as sure as `closed` says.
+   */
+  async function greeted(closed: number, missed: number) {
+    let reads = 0;
+    const c = await asked({}, "", {
+      classify: async ({ dialogue }) => (dialogue.at(-1)!.text === GREET ? "delegate" : "none"),
+      judgePromise: async () => false,
+      judgeHeard: scored((names) => {
+        if (!names.includes("result_1")) return {};
+        const [is, lacks] = reads++ ? [closed, missed] : [0.14, 0.46];
+        return {
+          result_1: { turn_3: is, none: 1 - is },
+          heard_1: { closed: is, open: 1 - is },
+          missed_1: { missed: lacks, nothing: 1 - lacks },
+        };
+      }),
+    });
+    await turnEnds();
+    const from = Date.now() - 5_000;
+    const now = () => Date.now() - from;
+    c.owner(now(), now() + 900, GREET);
+    await turnEnds();
+    c.she(now(), now() + 1_500, HOLA);
+    c.owner(now() + 200, now() + 1_400, "[laugh] Hola, hola…");
+    await handedOver();
+    await c.answer({ summary: GREETING }, { request: GREET });
+    const given = c.socket.sent.findLast(({ type }) => type === "session.commentary.append");
+    c.socket.emit({
+      type: "session.commentary.appended",
+      event_id: crypto.randomUUID(),
+      client_event_id: given?.event_id,
+      start_ms: now(),
+    });
+    c.confirm();
+    for (let turn = 0; turn < 8; turn++) {
+      await turnEnds();
+      c.owner(now(), now() + 900, "And then he…");
+    }
+    await Bun.sleep(15_000);
+    expect(c.errors).toEqual([]);
+    const pressed = [...c.silent(), ...c.spoken()].filter((text) =>
+      /still want to know/u.test(text),
+    );
+    return { reads, pressed };
+  }
+
+  test("a greeting that she has surely given is over at their next words, though they laughed", async () => {
+    expect(await greeted(0.97, 0.3)).toEqual({ reads: 2, pressed: [] });
+  });
+
+  test("in doubt, or if they would miss it, it stays open", async () => {
+    for (const [closed, missed] of [
+      [0.6, 0.3],
+      [0.97, 0.9],
+      [0.1, 0.9],
+    ] as const) {
+      const { reads, pressed } = await greeted(closed, missed);
+      expect(reads).toBeGreaterThan(4);
+      expect(pressed).not.toEqual([]);
+    }
+  });
+
+  test("what she only said that she can do comes back once, until she has done it", async () => {
+    let verdict: HeardVerdict = "awaited";
+    const c = await asked({}, "", {
+      classify: createDecisionsClassifier({
+        apiKey: "fixture",
+        fetch: (async (_url: string, init: RequestInit) => {
+          const { questions, input } = JSON.parse(String(init.body));
+          const isIt = JSON.stringify(input.at(-1)).includes(TRANSLATE);
+          const answers: Record<string, object> = {
+            intent: { choice: "none", confidence: isIt ? 0.46 : 0.95 },
+            asked: { choice: isIt ? "yes" : "no", confidence: 0.92 },
+          };
+          return Response.json({
+            answers: questions.map(
+              ({ name }: { name: string }) =>
+                answers[name] ?? { choice: "nothing", confidence: 0.9 },
+            ),
+          });
+        }) as unknown as typeof fetch,
+      }),
+      judgePromise: async () => false,
+      judgeHeard: async ({ results }) => ({
+        verdicts: results.map(() => verdict),
+        isMissed: results.map(() => true),
+        mayBegin: false,
+      }),
+    });
+    await turnEnds();
+    const from = Date.now() - 5_000;
+    const now = () => Date.now() - from;
+    c.owner(now(), now() + 900, TRANSLATE);
+    await turnEnds();
+    c.she(now(), now() + 900, "Sure, I can. Which bit?");
+    await handedOver();
+    const reminder = openAiPrompts("en").functionOutput.unanswered(TRANSLATE);
+    const reminders = () => c.silent().filter((text) => text.includes(reminder));
+    for (let turn = 0; turn < 3; turn++) {
+      c.owner(now(), now() + 900, "The bit about the bridge.");
+      await turnEnds();
+      expect(reminders()).toHaveLength(1);
+    }
+    verdict = "told";
+    c.owner(now(), now() + 900, "Gracias, haha.");
+    await turnEnds();
+    // Talking to somebody in the room is no work.
+    expect(c.calls.filter(({ instruction }) => instruction === TRANSLATE)).toEqual([]);
+  });
 });

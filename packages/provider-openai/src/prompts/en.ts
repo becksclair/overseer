@@ -981,7 +981,7 @@ const EN_PROMPTS: OpenAiLivePrompts = {
     older: (seconds) =>
       `You were given this ${ago("en", seconds)}. Where something that you were given later says otherwise, the later one holds.`,
     unanswered: (asked) =>
-      `They said this to you, and as far as this call shows they have had no answer to it, or not all of one: “${asked}”`,
+      `They said this to you, and as far as this call shows you have not answered or done it yet, or not all of it: “${asked}”`,
     overtaken: (change) =>
       `The result that follows was written before this: ${change} Where it says otherwise, this is what holds.`,
     severalOpen:

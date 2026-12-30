@@ -2239,6 +2239,32 @@ test("a courtesy that nobody waits for is noted once and left to her", async () 
   expect(c.compact()).toContain("Result 1 she may not have heard: Let me know if you want more.");
 });
 
+test("what surely says nothing is not read at every turn once she has it, but is as they leave", async () => {
+  for (const isTrivial of [true, false]) {
+    let reads = 0;
+    const c = await call(() => "minor", {
+      judgeHeard: async ({ results, isReplyDue }) => {
+        if (results.length && !isReplyDue) reads++;
+        return {
+          verdicts: results.map(() => "minor" as const),
+          isMissed: results.map(() => false),
+          isTrivial: results.map(() => isTrivial),
+          mayBegin: false,
+        };
+      },
+    });
+    await c.result("Hello Paula, how lovely to meet you!", 1_000);
+    for (let turn = 0; turn < 8; turn++) {
+      c.owner(2_000 + turn * 4_000, 3_000 + turn * 4_000, "And so on.");
+      await turnEnds();
+    }
+    // The other one can turn out to be wanted yet.
+    expect(reads).toBe(isTrivial ? 1 : 8);
+    // Nothing has shown that they heard it, so it is not lost.
+    expect(c.compact()).toContain("Result 1 she may not have heard: Hello Paula");
+  }
+});
+
 test("a long sentence goes on in the next note after a pause in it", async () => {
   const items = Array.from({ length: 24 }, (_, at) => `vase ${at + 1} with the green handle`);
   const long = `On the shelf there are ${items.join(", ")}.`;
@@ -6799,6 +6825,38 @@ describe("which turn settles a result", () => {
     expect(await settled(replaced, { ...input, spokenOver: [1] })).toMatchObject({
       verdicts: ["told", "awaited"],
       settledIn: [undefined, undefined],
+    });
+  });
+
+  describe("or, of what says nothing of its own, all that she has surely said", () => {
+    const SMALL = { missed: 0.3, done: 0.1, nothing: 0.6 };
+    const over = { unread: [[1, 3], []], spokenOver: [1, 3] };
+    const found = { turn_2: 0.5, turn_4: 0.45, none: 0.05 };
+    const small = Object.fromEntries([1, 2, 3, 4].map((turn) => [`turn_${turn}`, 0.08]));
+
+    test.each([
+      ["though somebody laughed over it", found, SMALL, 0.97, "told"],
+      ["but in doubt it stays open", found, SMALL, 0.7, "likely_told"],
+      ["but not if they would miss it", found, { missed: 0.6, nothing: 0.4 }, 0.97, "likely_told"],
+      ["nor if it says what was done", found, { missed: 0.1, done: 0.9 }, 0.97, "likely_told"],
+      ["nor if she has not said it", { none: 0.95, ...small }, SMALL, 0.2, "minor"],
+    ] as const)("%s", async (_, result_1, missed_1, closed, stands) => {
+      const { verdicts, settledIn } = await settled(
+        { result_1, missed_1, heard_1: { closed } },
+        over,
+      );
+      expect(verdicts[0]).toBe(stands);
+      if (stands === "told") expect(settledIn![0]).toBeUndefined();
+    });
+
+    test("and it is known that it says nothing only if that is sure", async () => {
+      for (const [nothing, isTrivial] of [
+        [0.9, true],
+        [0.6, false],
+      ] as const) {
+        const missed_1 = { missed: 1 - nothing, nothing };
+        expect((await settled({ missed_1 })).isTrivial).toEqual([isTrivial, false]);
+      }
     });
   });
 

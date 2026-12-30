@@ -6009,7 +6009,10 @@ export class OpenAiLiveGateway {
     this.noteMissedLooks(call, turn);
     this.noteUnreminded(call, turn);
     if (call.unheardJudgedIn === turn) return;
-    const answers = this.openAnswers(call, turn.startMs, "turn");
+    // One that surely says nothing is not read at every turn to come, but still as they leave.
+    const answers = this.openAnswers(call, turn.startMs, "turn").filter(
+      ({ isLeftToHer, isTrivial }) => !(isLeftToHer && isTrivial),
+    );
     if (!answers.length || !this.mayJudgeHeard(call)) return;
     call.unheardJudgedIn = turn;
     void this.judgeUnheard(call, answers, "turn").then((judged) => {
@@ -6676,6 +6679,7 @@ export class OpenAiLiveGateway {
         const isWaited = answer.corrects || isTalkedOver || verdict === "done" || isOutcome(answer);
         const stands: HeardVerdict = isWaited ? "awaited" : verdict;
         answer.isDone = verdict === "done" && !answer.corrects;
+        answer.isTrivial = verdict === "minor" && judged.isTrivial?.[index] === true;
         if (stands === "awaited") delete answer.isLeftToHer;
         const wanted = isDoubted(answer) ? "perhaps" : "surely";
         answer.wanted = stands === "awaited" && !answer.isDone ? wanted : undefined;
