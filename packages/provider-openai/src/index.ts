@@ -10936,6 +10936,8 @@ export class OpenAiLiveGateway {
     if (!judgePhoneMenu) return;
     const { voiceSessionId, providerSessionId } = call;
     let last: string | undefined;
+    // What a voice before this one reported does not hold for what this one hears.
+    this.opts.onKeysNotTaken?.({ voiceSessionId, tries: 0 });
     call.phoneMenu = new PhoneMenuReader({
       errand,
       language: call.language,
@@ -10957,7 +10959,11 @@ export class OpenAiLiveGateway {
         last = now;
       },
       onPressed: (key) => this.giveNote(call, openAiPrompts(call.locale).menuKeyPressed(key)),
-      onNotTaken: (tries) => this.opts.onKeysNotTaken?.({ voiceSessionId, tries }),
+      onNotTaken: (tries) => {
+        // A call can be over by now, but not replaced by a voice that met no menu yet.
+        const now = this.calls.get(voiceSessionId);
+        if (!now || now === call) this.opts.onKeysNotTaken?.({ voiceSessionId, tries });
+      },
       onError: (error) => this.opts.onError?.(error),
     });
   }

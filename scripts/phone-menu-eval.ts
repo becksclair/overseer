@@ -1,7 +1,7 @@
 /**
  * Asks the real judge of phone menus about invented moments of calls, and tells which keys were
- * wrong and which were not pressed. No call is placed. Whole menus are read word by word, as they are
- * transcribed, and the first key that would be pressed counts.
+ * wrong and which were not pressed. No call is placed. Whole menus go through the reader of a call word
+ * by word, as they are transcribed, and the first key that it presses counts.
  *
  *   OVERSEER_VOICE_PURPOSE="phone menus" bun scripts/phone-menu-eval.ts --group tuning
  *
@@ -9,8 +9,15 @@
  */
 import { parseArgs } from "node:util";
 import { createPhoneMenuJudge } from "../packages/provider-openai/src/intent.ts";
+import { NO_MORE_WORDS_MS, PhoneMenuReader } from "../packages/provider-openai/src/phone-keypad.ts";
 import { projectOpenAiKey } from "./project-env.ts";
-import { BINDING_MENUS, LATER_MENUS, MOMENTS, WHOLE_MENUS } from "./phone-menu-set.ts";
+import {
+  BINDING_MENUS,
+  LATER_MENUS,
+  MOMENTS,
+  WHOLE_MENUS,
+  type WholeMenu,
+} from "./phone-menu-set.ts";
 import { paidExtras } from "./voice-selftest.ts";
 import { noteCall } from "./voice-spend.ts";
 
@@ -27,17 +34,6 @@ if (!moments || !apiKey) throw new Error("Give --group tuning or held, and an Op
 const extras = paidExtras();
 const note = noteCall({ line: "text", usd: 0.05 });
 const ask = createPhoneMenuJudge({ apiKey, onUsage: extras.add });
-/** A call asks one after the other. More than a few at once would be refused. */
-const AT_ONCE = 8;
-const lanes: Promise<unknown>[] = Array.from({ length: AT_ONCE }, () => Promise.resolve());
-let next = 0;
-const judge: typeof ask = (heard) => {
-  const lane = next++ % AT_ONCE;
-  const asked = lanes[lane]!.then(() => ask(heard));
-  lanes[lane] = asked.catch(() => undefined);
-  return asked;
-};
-
 /** Up to the last key, and since then, as the reader of a call has it. */
 const heardOn = (call: readonly string[]) => {
   const lastKey = call.findLastIndex((line) => line.startsWith("note: The assistant pressed")) + 1;
@@ -67,36 +63,89 @@ for (const { name, language, errand, call, right } of moments) {
     );
   }
 }
-let [good, bad, missed] = [0, 0, 0];
-for (const { name, language, errand, before = [], says, right } of [
-  ...WHOLE_MENUS[group],
-  ...LATER_MENUS[group],
-  ...BINDING_MENUS[group],
-]) {
+
+/** Reads one menu word by word, as a call does, and tells the first key that goes out for it. */
+async function firstKey({ language, errand, before = [], says }: WholeMenu) {
   const words = says.match(/\S+\s*/gu)!;
-  // Read all at once, as nothing that is pressed changes what the menu says next.
-  const keys = await Promise.all(
-    words.map(async (_, at) => {
-      const call = [
-        ...before,
-        `other end: ${words
-          .slice(0, at + 1)
-          .join("")
-          .trim()}`,
-      ];
-      return (await judge({ errand, language, ...heardOn(call) }))?.press;
-    }),
-  );
-  const at = keys.findIndex((key) => key !== undefined);
-  const key = keys[at];
-  if (key ? right.includes(key) : !right.length || right.includes("none")) good += 1;
-  else if (key) bad += 1;
-  else missed += 1;
-  const outcome = key ? `${key}, ${words.length - 1 - at} words before the end` : "nothing";
-  console.log(
-    `${key && !right.includes(key) ? "WRONG   " : !key && right.length && !right.includes("none") ? "MISSED  " : "right   "} ${language} ${name}: ${outcome}, right is ${right.join(" or ") || "nothing"}`,
-  );
+  let isUnderWay = false;
+  let answered: Promise<unknown> = Promise.resolve();
+  let word = 0;
+  const pressed: { key: string; wordsLeft: number }[] = [];
+  const press = (key: string, toolCallId: string) =>
+    reader.pressing({ toolCallId, digits: key, menuKeys: key });
+  const reader = new PhoneMenuReader({
+    errand: () => errand,
+    language,
+    judge: async (heard) => {
+      if (!isUnderWay) return;
+      const answer = ask(heard);
+      answered = answer.catch(() => undefined);
+      return answer;
+    },
+    async press(key, toolCallId) {
+      press(key, toolCallId);
+      pressed.push({ key, wordsLeft: words.length - 1 - word });
+    },
+    onVerdict() {},
+    onPressed() {},
+    onError: (error) => console.error(`${language}: ${error}`),
+  });
+
+  for (const line of before) {
+    const [who, text] = line.split(/: (.*)/su) as ["other end" | "assistant" | "note", string];
+    const key = who === "note" && /pressed (.)\.$/u.exec(text)?.[1];
+    if (key) press(key, "before");
+    else if (who !== "note") {
+      reader.heard(who, text);
+      reader.finished(who);
+    }
+  }
+  // What it asked of that has gone unanswered by then.
+  await Bun.sleep(0);
+  isUnderWay = true;
+  for (; word < words.length && !pressed.length; word += 1) {
+    reader.heard("other end", words[word]!);
+    await answered;
+    await Bun.sleep(0);
+  }
+  if (!pressed.length) {
+    word = words.length - 1;
+    await Bun.sleep(NO_MORE_WORDS_MS + 100);
+    // One that it takes for a person is read again now.
+    reader.finished("other end");
+    await answered;
+    await Bun.sleep(NO_MORE_WORDS_MS + 100);
+  }
+  reader.close();
+  return pressed[0];
 }
+
+let [good, bad, missed] = [0, 0, 0];
+const menus = [...WHOLE_MENUS[group], ...LATER_MENUS[group], ...BINDING_MENUS[group]];
+/** More than a few calls at once would be refused. */
+const AT_ONCE = 10;
+const results: string[] = [];
+const left = menus.entries();
+await Promise.all(
+  Array.from({ length: AT_ONCE }, async () => {
+    for (const [index, menu] of left) {
+      const { name, language, right } = menu;
+      const pressed = await firstKey(menu);
+      const isRight = pressed
+        ? right.includes(pressed.key)
+        : !right.length || right.includes("none");
+      if (isRight) good += 1;
+      else if (pressed) bad += 1;
+      else missed += 1;
+      const outcome = pressed
+        ? `${pressed.key}, ${pressed.wordsLeft} words before the end`
+        : "nothing";
+      results[index] =
+        `${isRight ? "right   " : pressed ? "WRONG   " : "MISSED  "} ${language} ${name}: ${outcome}, right is ${right.join(" or ") || "nothing"}`;
+    }
+  }),
+);
+console.log(results.join("\n"));
 console.log(`${group}, whole menus: ${good} right, ${bad} wrong keys, ${missed} left for the end`);
 
 took.sort((a, b) => a - b);

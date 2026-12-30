@@ -4235,7 +4235,8 @@ export class OutboundErrandOrchestrator {
 
   /** A phone menu has not taken that many tries in a row, or 0 once it has gone on. */
   keysNotTaken(phoneSessionId: string, tries: number): void {
-    const active = this.#activeByPhoneSessionId.get(phoneSessionId);
+    // The last words of a menu can be read only once the voice has left.
+    const active = this.#endingOrActive().find((call) => call.phoneSessionId === phoneSessionId);
     if (active) active.keysNotTaken = tries;
   }
 

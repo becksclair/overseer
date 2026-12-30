@@ -8,8 +8,14 @@
  */
 import type { MenuKey, PhoneMenuJudge, PhoneMenuVerdict } from "./intent.ts";
 
-/** From here on a person is taken for one, and is read once for each thing they have said. */
+/**
+ * From here on a person is taken for one, and is read less often. Not never, since a recording that
+ * greets like one can go straight on to its menu.
+ */
 const PERSON_CONFIDENCE = 0.8;
+const READ_PERSON_EVERY_MS = 2_000;
+/** Words of a sentence come at most this far apart, on calls of the lab. */
+export const NO_MORE_WORDS_MS = 1_000;
 
 type Side = "other end" | "assistant";
 type Line = { who: Side | "note"; text: string; press?: KeyPress };
@@ -31,6 +37,12 @@ export type KeyPress = {
   isTone?: boolean | undefined;
 };
 
+/** The key of a menu, whether it was stated to be one or not. Pauses are no keys. */
+function menuKeyOf({ digits, isNumber }: KeyPress): string | undefined {
+  const keys = digits.replaceAll(/[wW,]/gu, "");
+  return keys.length === 1 && !isNumber ? keys : undefined;
+}
+
 export class PhoneMenuReader {
   private readonly lines: Line[] = [];
   /** What each side is still saying. She can talk over a menu, and neither is cut into words by it. */
@@ -39,6 +51,7 @@ export class PhoneMenuReader {
   /** Something came in while the judge was asked. */
   private isBehind = false;
   private isPerson = false;
+  private readAt = 0;
   /**
    * How many keys went out, and how many turns the other end has begun. What was decided before the
    * last one can be about a menu that is over, with a person or another menu there by now.
@@ -46,9 +59,16 @@ export class PhoneMenuReader {
   private presses = 0;
   private turns = 0;
   private isTheirTurn = false;
-  /** Tries one after the other for the same menu, and whether it has not taken the last one. */
-  private tries = 0;
-  private isNotTaken = false;
+  /**
+   * The key that the last reading found clear. An option can be cut off right before the word that
+   * makes it another one, so the key goes out only once the next reading holds to it, or if nothing
+   * more is said.
+   */
+  private likely: MenuKey | undefined;
+  private waiting: ReturnType<typeof setTimeout> | undefined;
+  /** What was pressed for the menu that is on, and what it made of that, in order. */
+  private tried: (KeyPress | "refused" | "repeat")[] = [];
+  private notTaken = 0;
   /** The key that the phone presses for it now, and when that was decided. */
   private own: (Moment & { toolCallId: string; settled: Promise<void> }) | undefined;
   /** Its keys that the work for this call was not told of when it began. */
@@ -79,7 +99,9 @@ export class PhoneMenuReader {
   /** Words of either side, as they are transcribed. */
   heard(who: Side, delta: string): void {
     if (this.closed) return;
-    if (who === "other end" && delta.trim() && !this.isTheirTurn) {
+    const isTheirs = who === "other end" && delta.trim() !== "";
+    if (isTheirs) clearTimeout(this.waiting);
+    if (isTheirs && !this.isTheirTurn) {
       this.isTheirTurn = true;
       this.turns += 1;
     }
@@ -90,7 +112,8 @@ export class PhoneMenuReader {
       this.lines.push(begun);
       this.open.set(who, begun);
     }
-    if (who === "other end" && delta.trim() && !this.isPerson) void this.read();
+    const isDue = !this.isPerson || Date.now() - this.readAt >= READ_PERSON_EVERY_MS;
+    if (isTheirs && isDue) void this.read();
   }
 
   /** A side has finished what it said. A person at the other end may have given way to a menu. */
@@ -148,8 +171,9 @@ export class PhoneMenuReader {
         : "The assistant entered something on the keypad.",
     };
     this.presses += 1;
-    this.tries = this.isNotTaken ? this.tries + 1 : 1;
-    this.setNotTaken(false);
+    this.expect(undefined);
+    this.tried.push(press);
+    this.reportNotTaken();
     this.lines.push(line);
     // What comes after a key is told apart from what led to it.
     this.open.clear();
@@ -161,8 +185,9 @@ export class PhoneMenuReader {
   failed({ toolCallId, menuKeys }: KeyPress): void {
     const line = this.lines.findLast(({ press }) => press?.toolCallId === toolCallId);
     if (!line) return;
-    // The menu never got that one.
-    this.tries -= 1;
+    // The menu never got that one, so what was known before it still holds.
+    this.tried = this.tried.filter((one) => one !== line.press);
+    this.reportNotTaken();
     line.text = `The phone could not press ${menuKeys ?? "the keys"}.`;
     this.untold = this.untold.filter((one) => one !== line);
   }
@@ -190,14 +215,41 @@ export class PhoneMenuReader {
 
   close(): void {
     this.closed = true;
+    clearTimeout(this.waiting);
     this.named.clear();
     this.end.resolve();
   }
 
-  private setNotTaken(isNotTaken: boolean): void {
-    if (isNotTaken === this.isNotTaken) return;
-    this.isNotTaken = isNotTaken;
-    this.options.onNotTaken(isNotTaken ? this.tries : 0);
+  /** What the other end made of the last key, as far as that is clear by now. */
+  private noteNext({ next }: PhoneMenuVerdict): void {
+    if (this.isPerson || next === "another") this.tried = [];
+    else if ((next === "refused" || next === "repeat") && this.tried.at(-1) !== next)
+      this.tried.push(next);
+    this.reportNotTaken();
+  }
+
+  private reportNotTaken(): void {
+    let key: string | undefined;
+    let tries = 0;
+    let isSameMenu = false;
+    let isRefused = false;
+    for (const one of this.tried) {
+      if (typeof one === "string") {
+        isSameMenu = true;
+        isRefused ||= one === "refused";
+        continue;
+      }
+      const pressed = menuKeyOf(one);
+      if (!pressed) tries = 0;
+      else tries = isSameMenu && pressed === key ? tries + 1 : 1;
+      key = pressed;
+      isSameMenu = isRefused = false;
+    }
+    // A menu that only begins again may have taken the first key just now.
+    const notTaken = isRefused || (isSameMenu && tries > 1) ? tries : 0;
+    if (notTaken === this.notTaken) return;
+    this.notTaken = notTaken;
+    this.options.onNotTaken(notTaken);
   }
 
   private isStill({ presses, turns }: Moment): boolean {
@@ -241,32 +293,60 @@ export class PhoneMenuReader {
     const { errand, language, judge, onVerdict } = this.options;
     const { presses, turns } = this;
     const startedAt = Date.now();
+    this.readAt = startedAt;
     const wanted = errand();
     if (!wanted) return;
-    const said = this.lines.map(({ who, text }) => `${who}: ${text.trim()}`);
     const lastKey = this.lines.findLastIndex(({ who }) => who === "note") + 1;
+    // What the other end is still saying comes last, or a menu that she talks over seems to be over.
+    const speaking = this.open.get("other end");
+    const said = this.lines
+      .toSorted((a, b) => Number(a === speaking) - Number(b === speaking))
+      .map(({ who, text }) => `${who}: ${text.trim()}`);
     const verdict = await judge({
       errand: wanted,
       language,
       before: said.slice(0, lastKey),
       now: said.slice(lastKey),
     });
-    if (!verdict || this.closed || !this.isStill({ presses, turns })) return;
+    if (!verdict || !this.isStill({ presses, turns })) return;
 
     this.isPerson = verdict.line === "person" && verdict.lineConfidence >= PERSON_CONFIDENCE;
+    // Also of a call that is over by now, as a menu can turn a key down and hang up.
+    this.noteNext(verdict);
+    if (this.closed) return;
     onVerdict({ ...verdict, latencyMs: Date.now() - startedAt });
-    const isRefused = verdict.next === "refused";
-    // A menu that only begins again may have taken the first key just now.
-    if (isRefused || (verdict.next === "repeat" && this.tries > 1)) this.setNotTaken(true);
-    else if (verdict.next === "another") this.setNotTaken(false);
     // It goes on listening while the phone presses a key, and presses the next one after that.
-    if (!verdict.press || this.own) return;
-    const last = this.lines.findLast(({ press }) => press)?.press;
-    // Whether it was stated to be a menu's key or not. Pauses are no keys.
-    const isRetry = isRefused && last?.digits.replaceAll(/[wW,]/gu, "") === verdict.press;
-    // Neither way got through. What to do about it is up to her work, which sees both.
+    if (this.own) return;
+    const isRefused = verdict.isRefused === true;
+    const { likely } = this;
+    this.expect(undefined);
+    if (likely && likely === verdict.holds) this.decide(likely, isRefused);
+    else if (verdict.press) {
+      this.expect(verdict.press);
+      // What was said meanwhile is read right after this.
+      if (!this.isBehind)
+        this.waiting = setTimeout(() => {
+          if (this.isStill({ presses, turns })) this.decide(verdict.press!, isRefused);
+        }, NO_MORE_WORDS_MS);
+    }
+  }
+
+  private expect(key: MenuKey | undefined): void {
+    clearTimeout(this.waiting);
+    this.likely = key;
+  }
+
+  /** Presses the key, unless that is up to her work, which sees all that was pressed. */
+  private decide(key: MenuKey, isRefused: boolean): void {
+    this.expect(undefined);
+    const last = isRefused ? this.lines.findLast(({ press }) => press)?.press : undefined;
+    const refused = last && menuKeyOf(last);
+    const isRetry = refused === key;
+    // Neither way got through.
     if (isRetry && last?.isTone) return;
-    void this.press(verdict.press, isRetry);
+    // The menu turned a key down, so another one now contradicts that.
+    if (refused && !isRetry) return;
+    void this.press(key, isRetry);
   }
 
   private async press(key: MenuKey, isTone: boolean): Promise<void> {
