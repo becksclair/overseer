@@ -8001,6 +8001,7 @@ export class OpenAiLiveGateway {
             askedEarlier,
             ...(done.length && { done }),
             ...(isCallOver && { isCallOver }),
+            ...(before && { isPromised: true }),
           },
           { voiceSessionId, providerSessionId },
         );
@@ -9201,17 +9202,21 @@ export class OpenAiLiveGateway {
       }),
     ).catch((error) => {
       this.opts.onError?.(error);
-      this.tellHangUpFailed(call, turn);
+      this.tellHangUpFailed(call, turn, delegationId);
     });
   }
 
   /** She has said goodbye by now, and the owner takes the call for ended. */
-  private tellHangUpFailed(call: ActiveCall, turn: DialogueTurn): void {
+  private tellHangUpFailed(
+    call: ActiveCall,
+    turn: DialogueTurn,
+    delegationId: string | undefined,
+  ): void {
     if (call.closed) return;
     const note = openAiPrompts(call.locale).hangUpFailed;
     // Also for a handoff of these words that arrives later.
     if (call.heldBack.has(turn)) call.heldBack.set(turn, note);
-    this.tell(call, undefined, note, "commentary");
+    this.tell(call, delegationId, note, "commentary");
   }
 
   /**

@@ -2510,6 +2510,8 @@ export type PromiseJudge = (
     done?: readonly string[];
     /** The call has ended, or is about to. If she said that she would end it, that is done. */
     isCallOver?: boolean;
+    /** The same was read as a promise already. Only that nothing is left after the call undoes it. */
+    isPromised?: boolean;
   },
   owner?: UsageOwner,
 ) => Promise<boolean>;
@@ -2563,7 +2565,7 @@ const NOTHING_LEFT_MIN_CONFIDENCE = 0.75;
  * takes something on there, nobody does it.
  */
 export function createPromiseJudge(options: DecisionsOptions): PromiseJudge {
-  return async ({ said, reply, askedEarlier, done = [], isCallOver }, owner) => {
+  return async ({ said, reply, askedEarlier, done = [], isCallOver, isPromised }, owner) => {
     const earlier = [
       askedEarlier.length > 0 &&
         `Work that the user had asked for earlier: ${JSON.stringify(askedEarlier)}`,
@@ -2592,6 +2594,7 @@ export function createPromiseJudge(options: DecisionsOptions): PromiseJudge {
     );
     if (!answer) throw new Error("The promise judge gave no answer");
     if (left?.choice === "nothing" && left.confidence >= NOTHING_LEFT_MIN_CONFIDENCE) return false;
+    if (isPromised) return true;
     return answer.choice === "takes_on" && answer.confidence >= PROMISE_MIN_CONFIDENCE;
   };
 }

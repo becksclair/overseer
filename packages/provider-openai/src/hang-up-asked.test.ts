@@ -24,7 +24,14 @@ async function call(
     fails = false,
     judgesAfterMs = 5_500,
     phone,
-  }: { fails?: boolean; judgesAfterMs?: number; phone?: "owner" | "caller" } = {},
+    takesOn = () => 0.9,
+  }: {
+    fails?: boolean;
+    judgesAfterMs?: number;
+    phone?: "owner" | "caller";
+    /** How sure the judge is that she promised something. */
+    takesOn?: (isCallOver: boolean) => number;
+  } = {},
 ) {
   const requests: FunctionCall[] = [];
   /** The words that a promise was looked for in, with whether the judge knew that the call is over. */
@@ -60,12 +67,14 @@ async function call(
         const { questions, input } = JSON.parse(String(init.body));
         const text = JSON.stringify(input);
         const said = [HANG_UP, WITH_JOB, JOB].find((words) => text.includes(words))!;
-        judged.push([said, questions.length > 1]);
+        const isCallOver = questions.length > 1;
+        judged.push([said, isCallOver]);
         return Response.json({
-          answers: questions.map(({ name }: { name: string }) => ({
-            choice: name === "takes_on" ? "takes_on" : said === HANG_UP ? "nothing" : "more",
-            confidence: 0.9,
-          })),
+          answers: questions.map(({ name }: { name: string }) =>
+            name === "takes_on"
+              ? { choice: "takes_on", confidence: takesOn(isCallOver) }
+              : { choice: said === HANG_UP ? "nothing" : "more", confidence: 0.9 },
+          ),
         });
       }) as unknown as typeof fetch,
     }),
@@ -97,6 +106,7 @@ async function call(
     });
   return {
     gateway,
+    socket,
     requests,
     judged,
     read,
@@ -157,6 +167,51 @@ test("a job promised a turn earlier goes on, and the hang-up after it adds no pr
     },
   ]);
   expect(c.judged).toContainEqual([HANG_UP, true]);
+});
+
+test.each([
+  ["as sure", () => 0.9],
+  ["less sure", (isCallOver: boolean) => (isCallOver ? 0.59 : 0.9)],
+  [
+    "not to be reached",
+    (isCallOver: boolean) => {
+      if (isCallOver) throw new Error("offline");
+      return 0.9;
+    },
+  ],
+])("a promise read during the call stays one, the judge now %s", async (_, takesOn) => {
+  const c = await call({ [HANG_UP]: "hangup" }, { judgesAfterMs: 500, takesOn });
+  c.says(JOB);
+  c.sheSays("I'll remind you on Friday.");
+  await Bun.sleep(650);
+  c.says("Thanks so much.");
+  await Bun.sleep(600);
+  // It was found, and waits because of the words that came after it.
+  expect(c.judged).toEqual([[JOB, false]]);
+  expect(c.work()).toEqual([]);
+  c.says(HANG_UP);
+  c.sheSays("Bye now.");
+  await until(() => c.work().length > 0);
+  await Bun.sleep(5_000);
+  expect(c.judged).toContainEqual([JOB, true]);
+  expect(c.work()).toMatchObject([
+    { name: "delegate_to_operator", instruction: expect.stringContaining(JOB) },
+  ]);
+});
+
+test("a hang-up that failed concludes the handoff that asked for it", async () => {
+  const c = await call({ [HANG_UP]: "hangup" }, { fails: true });
+  c.says(HANG_UP);
+  c.socket.emit({
+    type: "session.delegation.created",
+    event_id: "handoff",
+    delegation: { id: "item_hang_up", type: "delegation", target: "client" },
+  });
+  await until(() => c.told().length > 0);
+  expect(c.requests).toMatchObject([{ name: "end_voice_call", providerCallId: "item_hang_up" }]);
+  const told = c.socket.sent.filter(({ type }) => type === "session.commentary.append");
+  expect(told).toMatchObject([{ delegation_id: "item_hang_up", content: hangUpFailed }]);
+  c.gateway.closeCall("session");
 });
 
 test("a hang-up that failed is told at once, and her word on it is still open", async () => {
