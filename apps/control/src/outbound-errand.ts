@@ -72,6 +72,7 @@ import {
 } from "./now-followup-tool.ts";
 import {
   applyAsyncScrubber,
+  codePattern,
   REDACTED_PLACEHOLDER,
   scrubPersonalData,
   type AsyncPersonalDataScrubber,
@@ -3532,12 +3533,13 @@ export class OutboundErrandOrchestrator {
           (call) => call.kind === "owner_callback" && call.decisionCardId === request.cardId,
         )
       : undefined;
+    const candidate = this.#store.getDecisionCard(request.cardId);
     const scrubOpts = {
       extraSecrets: this.#options.extraSecrets,
       extraScrubber: this.#options.extraScrubber,
       asyncScrubber: this.#options.asyncScrubber,
-      // What they answer is for the call, a one-time code too.
-      matterCodes: [],
+      // What they answer is for the call, a code too.
+      matterCodes: this.#matterCodes(candidate?.errandId),
     };
     const scrubbedFreeText =
       request.freeTextReply !== undefined
@@ -3550,7 +3552,6 @@ export class OutboundErrandOrchestrator {
         : {}),
     };
 
-    const candidate = this.#store.getDecisionCard(request.cardId);
     const selected = candidate?.options.find((opt) => opt.id === request.selectedOptionId);
     const label = selected?.kind === "other" ? undefined : (selected?.value ?? selected?.label);
     const answerText = collapseWhitespace(
@@ -3753,6 +3754,10 @@ export class OutboundErrandOrchestrator {
     });
   }
 
+  #matterCodes(errandId: string | null | undefined): string[] {
+    return (errandId && this.#store.getErrand(errandId)?.brief?.mandate?.codes) || [];
+  }
+
   /** Direct targeted owner instruction without a pending card. */
   async resumeErrandWithOwnerAnswer(
     errandId: string,
@@ -3760,7 +3765,7 @@ export class OutboundErrandOrchestrator {
     meta?: { source: "owner_chat"; decision?: "resume" | "cancel" | "status" },
   ) {
     const clean = collapseWhitespace(
-      await scrubStrict(rawAnswer, { ...this.#options, matterCodes: [] }),
+      await scrubStrict(rawAnswer, { ...this.#options, matterCodes: this.#matterCodes(errandId) }),
     );
     const decision = meta?.decision;
     const errand = this.#store.getErrand(errandId);
@@ -5114,7 +5119,10 @@ export class OutboundErrandOrchestrator {
 
     // The mandate is saved. A secret marked as a code must not come back through it.
     const kept = `${scrubbedGoal} ${orderOrDetails}`;
-    const codes = rawInput.mandate?.codes?.filter((code) => kept.includes(code));
+    // The others are kept as they are written there, so that the call spells them out.
+    const codes = rawInput.mandate?.codes?.flatMap(
+      (code) => new RegExp(codePattern(code), "u").exec(kept)?.[0] || [],
+    );
     const mandate = rawInput.mandate && { ...rawInput.mandate, ...(codes && { codes }) };
 
     const briefBase: Omit<OutboundCallBrief, "renderedPrompt"> = {
@@ -8715,7 +8723,7 @@ export class OutboundErrandOrchestrator {
               ownerSaid: onTheCall.ownerSaid,
             },
           ),
-          { ...scrubOpts, matterCodes: errand.brief?.mandate?.codes ?? [] },
+          { ...scrubOpts, matterCodes: this.#matterCodes(errand.errandId) },
         ),
       };
 

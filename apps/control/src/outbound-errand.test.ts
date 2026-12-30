@@ -6194,6 +6194,7 @@ describe("a code for the matter of the call", () => {
     ["es-ES", "Código de verificación: 480216.", "480216", "Disponible el jueves."],
     ["es-ES", "Código de seguridad: 4802.", "4802", "Disponible el jueves."],
     ["es-ES", "Clave: 480 216.", "480 216", "Disponible el jueves."],
+    ["es-ES", "Código de verificación: KMTVQR.", "KMTVQR", "Disponible el jueves."],
     ["it-IT", "OTP: 480216.", "480216", "Libera giovedì."],
     ["it-IT", "Codice PIN: 4802.", "4802", "Libera giovedì."],
   ] as const)("reaches a call in %s with the rest of the line: %s", async (language, ...note) => {
@@ -6202,6 +6203,14 @@ describe("a code for the matter of the call", () => {
     expect(brief.renderedPrompt.replaceAll("\u2060", "")).toContain(label.slice(0, -1));
     expect(brief.renderedPrompt).toContain(rest);
     expect(brief.mandate?.codes).toEqual([code]);
+  });
+
+  test("is spelled out as the notes have it, however the mandate groups it", async () => {
+    for (const label of ["Security code: ", "Parcel "]) {
+      const brief = await callWithNotes("en", `${label}48-02. Available Thursday.`, ["4802"]);
+      expect(brief.mandate?.codes).toEqual(["48-02"]);
+      expect(brief.renderedPrompt).toContain(`${label}48-02 (say it as: `);
+    }
   });
 
   test("reaches the call if only the notes say what it is", async () => {
@@ -6238,11 +6247,18 @@ describe("a code for the matter of the call", () => {
       ["Card PIN: 4802. Available Thursday.", "4802"],
       ["Verification code: 4111 1111 1111 1111.", "4111 1111 1111 1111"],
       ["Password: harbour7. Available Thursday.", "harbour7"],
+      ["Clave: harbour7. Available Thursday.", "harbour7"],
       ["OTP backup codes: 480216 593027", "480216"],
     ] as const) {
       const brief = await callWithNotes("en", notes, [secret]);
       expect(JSON.stringify(brief)).not.toContain(secret);
     }
+  });
+
+  test("lets nothing through for a mark that is no code", async () => {
+    const brief = await callWithNotes("en", "Clave: harbour7", ["-"]);
+    expect(brief.mandate?.codes).toEqual([]);
+    expect(brief.renderedPrompt).not.toContain("harbour7");
   });
 
   test("a line that lost its secret keeps what stood on the next one", async () => {

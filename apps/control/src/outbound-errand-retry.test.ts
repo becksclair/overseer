@@ -117,12 +117,17 @@ function start(
   };
   cleanups.push(stop);
 
-  const place = async (policy?: object, requested?: PhoneErrandMandate["requested"]) => {
+  const place = async (
+    policy?: object,
+    requested?: PhoneErrandMandate["requested"],
+    codes?: string[],
+  ) => {
     const placed = await errands.executeOutboundErrand("owner", {
       goal: "Reserva una mesa para dos mañana a las ocho.",
       venueName: "Taberna del Mar",
       phoneNumber,
-      mandate: { action: "transaction", partySize: 2, requested },
+      mandate: { action: "transaction", partySize: 2, requested, codes },
+      ...(codes && { contextNotes: codes.join(", ") }),
       targetLanguage: "es-ES",
       ...(policy && { policy }),
     });
@@ -342,10 +347,10 @@ describe("a Yes to the question a call left behind", () => {
   });
 
   test("takes a code from the owner's answer to the next call", async () => {
-    const answer = "Código de verificación: 480216. El jueves no puedo.";
+    const answer = "Código de verificación: 480216. PIN: 4802. El jueves no puedo.";
     for (const isOnCard of [true, false]) {
       const line = start({ review: noCommitment });
-      const errandId = await line.place();
+      const errandId = await line.place(undefined, undefined, ["4802"]);
       line.answerCall("first");
       if (isOnCard) {
         await line.askOwner("first");
@@ -359,7 +364,10 @@ describe("a Yes to the question a call left behind", () => {
       );
       expect(later).toMatchObject({ resumed: true });
       expect(line.dialed).toHaveLength(2);
-      expect(line.followUp().brief.renderedPrompt).toContain(answer);
+      const { renderedPrompt } = line.followUp().brief;
+      expect(renderedPrompt).toContain("Código de verificación: 480216.");
+      expect(renderedPrompt).toContain("PIN: 4802");
+      expect(renderedPrompt).toContain("El jueves no puedo.");
     }
   });
 

@@ -434,17 +434,22 @@ const CARD_DETAILS = [LABELED_CARD_RE, LABELED_EXPIRY_RE, /\b(?:cvv|cvc)2?\b/i];
 const labelBefore = (label: string, values: string[]) =>
   `${label}(?=[*_\`"' \\t:=#-]{0,12}(?:${values.join("|")})(?!\\w))`;
 
+/** `code`, however it is grouped. A brief keeps the groups together with a word joiner. */
+export const codePattern = (code: string) =>
+  [...code.replaceAll(/[\s-]/gu, "")].map(escapeRegExp).join("[\\s\\u2060-]{0,2}");
+
 /** The labels that stand before a code of the matter, and not before a detail of a card. */
-function matterCodeLabels(text: string, codes: readonly string[]): RegExp {
-  // The brief keeps a grouped code together with a word joiner.
-  const marked = codes
-    .filter((code) => /\d/u.test(code))
-    .map((code) => [...code.replaceAll(/[\s-]/gu, "")].map(escapeRegExp).join("[ \\u2060-]{0,2}"));
-  const labels = [labelBefore(`\\b(?:${ONE_TIME_LABEL})`, [...marked, ONE_TIME_FIGURES])];
+function matterCodeLabels(text: string, matterCodes: readonly string[]): RegExp {
+  const codes = matterCodes.filter((code) => /[\p{L}\d]/u.test(code));
+  const labels = [
+    labelBefore(`\\b(?:${ONE_TIME_LABEL})`, [...codes.map(codePattern), ONE_TIME_FIGURES]),
+  ];
+  // Anything but figures after "clave" can be a password.
+  const pins = codes.filter((code) => /^[\d\s-]+$/u.test(code)).map(codePattern);
   const hasCard =
     CARD_DETAILS.some((detail) => text.search(detail) >= 0) ||
     text.match(CARD_CANDIDATE_RE)?.some(isCardNumber);
-  if (marked.length && !hasCard) labels.push(labelBefore(PIN_LABEL, marked));
+  if (pins.length && !hasCard) labels.push(labelBefore(PIN_LABEL, pins));
   return new RegExp(labels.join("|"), "gi");
 }
 
