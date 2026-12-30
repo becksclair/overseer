@@ -164,8 +164,8 @@ export function draftSubject(
 }
 
 /**
- * What a call or an answer has in the argument whose digest a send binds a draft with. Together with
- * the other fields, which it needs to count, that sends or withdraws the draft.
+ * What a call or an answer has in the argument whose digest a send binds a draft with. It works like
+ * a key to that draft.
  */
 export function draftKeyIn(
   meta: Record<string, unknown> | undefined,

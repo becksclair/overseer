@@ -67,11 +67,10 @@ call, and do not attach one to a public issue.
   A spoken question about the camera and its answer stay, like any other words.
 - API keys, bearer tokens, cookies and other recognizable credentials, which
   are replaced with `[redacted]`.
-- The key with which a plugin sends a saved draft, named by the plugin's message review. The scripts of
-  plugin workers are kept with their first 400 characters (`plugin.codemode_run`), and with their
-  length alone where the model proposes them. A worker that goes on after a restart can write out a
-  key from before it, so the text of its scripts is left out if one of its plugins can send messages
-  or has not been read yet.
+- The key of a saved draft, in the notes on the scripts of the plugin worker whose app it belongs to.
+  The plugin's message review names it, and it reads `[draft key]` there. This keeps the notes free of
+  it. It is no protection: without the owner's yes on the card the key sends nothing, the worker's own
+  record has it, and after a restart a key that the daemon has not met yet can be in a note.
 - File handles of the desktop tools, replaced with a short stand-in that is the
   same wherever the handle recurs.
 - Text for a protected field. When the Mac listed the target as a password

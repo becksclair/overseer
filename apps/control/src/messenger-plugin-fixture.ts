@@ -137,7 +137,7 @@ function startMessenger() {
           annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
         },
         async ({ text, proof: given }) => {
-          const proof = text.startsWith("Keyed ") ? `key-${crypto.randomUUID()}` : given;
+          const proof = text.startsWith("Keyed ") ? `key-${crypto.randomUUID()}"` : given;
           done("save_draft", text);
           const draft = { text, proof, status: "awaiting_confirmation" };
           savedProofs.set(text, draft.proof);

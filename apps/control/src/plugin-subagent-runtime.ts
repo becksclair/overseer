@@ -20,6 +20,7 @@ import { pluginSources } from "./source-labels.ts";
 import { z } from "zod";
 import type { BrainSubagentStore, UnansweredCard } from "./brain-subagent-store.ts";
 import { note } from "./diagnostic-note.ts";
+import { scriptsInLog } from "./diagnostic-sources.ts";
 import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
 import { onePasswordToolNames } from "./onepassword-secrets.ts";
 import type { CachedMcpTool } from "./plugin-state-store.ts";
@@ -71,14 +72,6 @@ const MAX_AUTO_INLINE_CATALOG_TOOLS = 25;
 const CODEMODE_SECTION_TOKEN_BUDGET = 4_000;
 /** Cap on skill-referenced tool declarations inlined on turn 0. */
 const MAX_SKILL_INLINED_TOOLS = 20;
-/** For a draft of an earlier turn, whose key the worker does not have to be given again. */
-const withdrawDraftTool = {
-  name: "withdraw_draft",
-  description:
-    "Withdraw a draft that you saved in an earlier turn and that is still in the app, by its app and ID as your instruction lists them.",
-  inputSchema: z.strictObject({ app: z.string().min(1), id: z.string().min(1) }),
-  validateRawArguments: true as const,
-};
 const NOT_ACTIVE = {
   kind: "denied",
   reason: "Plugin subagent runtime is closed or aborted.",
@@ -342,15 +335,13 @@ export type PluginSubagentRuntimeOptions = SessionChannelContext & {
   preloadSkills?: readonly string[];
   /** Skills a resumed subagent already loaded; they are not loaded or logged again. */
   initialLoadedSkills?: readonly string[];
-  /** It goes on from the record of an earlier daemon, which can have the keys of drafts in it. */
-  isReopened?: boolean;
   /** The resumed subagent's `store()` values; read from the store when omitted. */
   initialScratchpad?: Record<string, unknown>;
 };
 
 type PluginCall = { tool: string; arguments: unknown };
-/** A draft in an app. The call that would take it back works like a key to it, so it is not in here. */
-type SavedByWorker = { app: string; id: string; canWithdraw?: true; mayBeGone?: true };
+/** A draft in an app, with the call that takes it back if the app has one. */
+type SavedByWorker = { id: string; takesBack?: PluginCall; mayBeGone?: true };
 
 export type PluginSubagentRuntime = {
   readonly systemPrompt: string;
@@ -363,7 +354,6 @@ export type PluginSubagentRuntime = {
   /**
    * For the worker itself, before it goes on: the drafts that it saved and that still stand, whoever
    * has worked with them since, and its calls that may have saved one, as no answer to them has come.
-   * It can withdraw the drafts that were listed last.
    */
   leftInApps(): { drafts: SavedByWorker[]; unanswered: PluginCall[] };
   /** Returns and clears any skill override activated during single-skill init for turn 1. */
@@ -402,6 +392,18 @@ export async function createPluginSubagentRuntime(
   const bindingByNamespace = new Map(bindings.map((b) => [b.namespace, b]));
   const loadedSkillKeys = new Set<string>(options.initialLoadedSkills ?? []);
   let codeStore = plainScratchpad(options.initialScratchpad ?? store.getScratchpad(agentId));
+  const thread = `subagent:${agentId}`;
+  const servers = bindings.map(({ plugin, serverName }) => ({
+    plugin: plugin.name,
+    server: serverName,
+  }));
+  /** For the notes on a script, which are there to find faults. Its own record keeps what it wrote. */
+  const withoutDraftKeys = (text: string) =>
+    pool
+      .draftKeysOf(servers)
+      .flatMap((key) => [JSON.stringify(key).slice(1, -1), key])
+      .reduce((shown, key) => shown.replaceAll(key, "[draft key]"), text);
+  scriptsInLog.set(thread, withoutDraftKeys);
   /** Approved sends finish even at shutdown. A resumable job has not withdrawn its draft. */
   const sending = new Set<Promise<unknown>>();
   const openDrafts = new Set<Promise<unknown>>();
@@ -420,17 +422,6 @@ export async function createPluginSubagentRuntime(
     });
   /** Every draft that it saved, with the namespace of the app. The pool knows which still stand. */
   const saved = new Map<string, string>();
-  /** Those that it was told of before it went on, and can withdraw by name. */
-  let withdrawable: { app: string; id: string; key: string }[] = [];
-  /** The call that withdraws one of them, if it still stands. */
-  const withdrawing = (args: unknown) => {
-    const { data } = withdrawDraftTool.inputSchema.safeParse(args);
-    const draft = withdrawable.find(({ app, id }) => app === data?.app && id === data.id);
-    const { withdrawal } = (draft && pool.standingDraft(draft.key)) ?? {};
-    if (!draft || !withdrawal) return;
-    const tool = JSON.stringify(`${draft.app}__${withdrawal.tool}`);
-    return `return await tools[${tool}](${JSON.stringify(withdrawal.arguments)});`;
-  };
   /** Its calls that may have saved a draft and have no answer yet. */
   const cutOff = new Set<PluginCall>();
   let draftNumber = 0;
@@ -743,7 +734,6 @@ export async function createPluginSubagentRuntime(
           inputSchema: readReferenceInputSchema,
           validateRawArguments: true as const,
         },
-        ...(withdrawable.length && !options.readsOnly?.() ? [withdrawDraftTool] : []),
         ...(options.look
           ? [waitToLookTool]
           : options.authorize && !options.readsOnly?.()
@@ -869,18 +859,12 @@ export async function createPluginSubagentRuntime(
         }
       }
 
-      const withdraws = name === withdrawDraftTool.name;
-      if (name === CODEMODE_TOOL_NAME || withdraws) {
-        const source = withdraws
-          ? withdrawing(rawArgs)
-          : codemodeInputSchema.safeParse(rawArgs).data?.code;
-        if (source === undefined)
-          return {
-            kind: "denied",
-            reason: withdraws
-              ? "No draft of yours by that app and ID can be withdrawn. It may have been sent or withdrawn since."
-              : "Invalid codemode arguments.",
-          };
+      if (name === CODEMODE_TOOL_NAME) {
+        const parsed = codemodeInputSchema.safeParse(rawArgs);
+        if (!parsed.success) {
+          return { kind: "denied", reason: "Invalid codemode arguments." };
+        }
+        const source = parsed.data.code;
         let runTimeoutMs = options.timeoutMs ?? 60_000;
         try {
           const meta = parseCodeModeSource(source);
@@ -1176,7 +1160,7 @@ export async function createPluginSubagentRuntime(
                   onUnanswered() {
                     const made = {
                       tool: `${bindingForNs!.namespace}__${matched.name}`,
-                      arguments: pool.withoutDraftKeys(args),
+                      arguments: args,
                     };
                     cutOff.add(made);
                     return () => void cutOff.delete(made);
@@ -1282,12 +1266,8 @@ export async function createPluginSubagentRuntime(
           }
         }
 
-        // After a restart it can write out the key of a draft that nothing here has met yet.
-        const mayNameKey =
-          options.isReopened &&
-          bindings.some(({ warmed, tools }) => !warmed || tools.some((tool) => tool.sendsMessage));
-        // Before it is cut, or part of a key could be left at the end.
-        const shown = String(sanitizeEventPayload({ source }).source);
+        // Before it is cut, or a part of a key could be left at the end.
+        const shown = withoutDraftKeys(source);
         const runDetail = sanitizeEventPayload({
           ok: result.ok,
           durationMs,
@@ -1298,12 +1278,10 @@ export async function createPluginSubagentRuntime(
             durationMs: c.durationMs,
           })),
           outputItems: result.output.length,
-          ...(!mayNameKey && {
-            codePreview: shown.length > 400 ? `${shown.slice(0, 397)}...` : shown,
-          }),
+          codePreview: shown.length > 400 ? `${shown.slice(0, 397)}...` : shown,
           ...(!result.ok && {
             errorKind: result.error.kind,
-            errorMessage: result.error.message,
+            errorMessage: withoutDraftKeys(result.error.message),
           }),
           ...(storeWarning && { storeWarning }),
         });
@@ -1345,19 +1323,19 @@ export async function createPluginSubagentRuntime(
     loadedSkills: () => [...loadedSkillKeys],
     pendingDrafts: () => pendingDrafts(drafts.keys()),
     tellsOfDraft: (key) => drafts.has(key),
-    leftInApps() {
-      withdrawable = [];
-      const left = [...saved].flatMap(([key, app]): SavedByWorker[] => {
-        const draft = pool.standingDraft(key);
+    leftInApps: () => ({
+      drafts: [...saved].flatMap(([key, namespace]) => {
+        const draft = options.pool.standingDraft(key);
         if (!draft) return [];
         const { id, withdrawal, mayBeGone } = draft;
-        if (withdrawal) withdrawable.push({ app, id, key });
-        return [
-          { app, id, ...(withdrawal && { canWithdraw: true }), ...(mayBeGone && { mayBeGone }) },
-        ];
-      });
-      return { drafts: left, unanswered: [...cutOff] };
-    },
+        const takesBack = withdrawal && {
+          tool: `${namespace}__${withdrawal.tool}`,
+          arguments: withdrawal.arguments,
+        };
+        return [{ id, ...(takesBack && { takesBack }), ...(mayBeGone && { mayBeGone }) }];
+      }),
+      unanswered: [...cutOff],
+    }),
     consumeInitSkillOverride() {
       const override = pendingInitSkillOverride;
       pendingInitSkillOverride = undefined;
@@ -1385,6 +1363,7 @@ export async function createPluginSubagentRuntime(
       pendingInitSkillOverrideSource = undefined;
       if (closed) return;
       closed = true;
+      if (scriptsInLog.get(thread) === withoutDraftKeys) scriptsInLog.delete(thread);
       await sandbox.close();
     },
   };

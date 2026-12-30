@@ -68,20 +68,12 @@ pool keeps the text, so this also holds for the worker that saved it when anothe
 
 A worker that gets further words for its job also gets what it has left in its apps. If its run was
 stopped right after a save, it never read the plugin's answer, and it would leave a second draft
-beside the first. For each draft that it saved and that still stands, it gets the app and the ID,
-and can take it back by them with `withdraw_draft`. Overseer then makes the call that the connector
-has for that. The plugin pool keeps track of that for all workers, so a draft that another one
+beside the first. For each draft that it saved and that still stands, it gets the ID and the call
+that takes it back. The plugin pool keeps track of that for all workers, so a draft that another one
 has sent is left out, and one whose sending or cancellation had no clear answer is marked. An answer
 counts from when its call went out, so a save that is answered late does not bring back a draft that
 was sent since. A call that was cut off before the plugin answered is named as well, since it may
 have saved a draft.
-
-The plugin's review names the argument whose digest a send binds a draft with. Whoever has that value
-can send the draft, so it is treated as a key. From the moment an answer or a call has it, it is taken
-out of the worker's events, its stored scratchpad, what `read_agent` shows, the diagnostics log and
-Analysis Mode. The worker's instruction never repeats it. Its own transcript has it, as the worker
-needs it to send. After a restart, a value stored with `store()` reads `[redacted]`, and the worker
-reads the draft again.
 
 On a call, each private request comes with the note that a reply saves nothing and that a draft of a
 message belongs in the app that would send it. Without that note, the Brain wrote the draft into its

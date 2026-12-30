@@ -486,24 +486,3 @@ test("camera scene log echoed in a Brain error is scrubbed from diagnostics", ()
     '"prompt":"[omitted camera log]"',
   );
 });
-
-test("the script of a plugin worker is only counted, as it can write out the key of a draft", async () => {
-  const root = dataFolder();
-  const log = openLog(root);
-  noteBrain({
-    type: "model.finish",
-    threadId: "subagent:ag_1",
-    toolCalls: [
-      { id: "1", name: "codemode", arguments: { code: 'send({ proof: "abc" })' } },
-      { id: "2", name: "report_result", arguments: { outcome: "answered" } },
-    ],
-  });
-  const [finish] = only(await written(root, log), "model.finish");
-  expect(finish).toMatchObject({
-    toolCalls: [
-      { name: "codemode", arguments: { code: { characters: 22 } } },
-      { name: "report_result", arguments: { outcome: "answered" } },
-    ],
-  });
-  expect(raw(root)).not.toContain("abc");
-});

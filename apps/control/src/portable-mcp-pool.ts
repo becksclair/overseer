@@ -106,9 +106,6 @@ const MAX_CALL_TIMEOUT_MS = 120_000;
 const LIST_TOOLS_TIMEOUT_MS = 15_000;
 const PING_TIMEOUT_MS = 5_000;
 
-/** Goes where the key of a draft was. */
-const DRAFT_KEY = "[key left out]";
-
 const argsSchema = z.record(z.string(), z.json());
 const validator = new CfWorkerJsonSchemaValidator();
 
@@ -745,7 +742,8 @@ export class PortableMcpPool {
   readonly #activeWork = new Map<string, Set<Work>>();
   readonly #replacements = new Map<string, Promise<void>>();
   readonly #drafts = new Map<string, DraftRecord>();
-  readonly #draftKeys = new Set<string>();
+  /** The keys of drafts that went to a server or came from it, by server. */
+  readonly #draftKeys = new Map<string, Set<string>>();
   #draftSteps = 0;
   #closed = false;
 
@@ -767,6 +765,20 @@ export class PortableMcpPool {
     this.#eventCache = options.eventCache;
   }
 
+  #noteDraftKeys(conn: PooledConnection, values: unknown) {
+    for (const tool of conn.rawTools.values()) {
+      const key = draftKeyIn(tool["_meta"], values);
+      if (key === undefined) continue;
+      const known = this.#draftKeys.get(conn.key) ?? new Set();
+      this.#draftKeys.set(conn.key, known.add(key));
+    }
+  }
+
+  /** What these servers use as the keys of drafts, as far as it has been seen here. */
+  draftKeysOf(ids: readonly PortableMcpServerId[]): string[] {
+    return ids.flatMap((id) => [...(this.#draftKeys.get(serverKey(id)) ?? [])]);
+  }
+
   /** A draft that a call from here saved, whichever job made it, unless one has ended it since. */
   standingDraft(key: string): Readonly<StandingDraft> | undefined {
     const { saved, goneAt, doubtedAt } = this.#draftRecord(key);
@@ -777,23 +789,6 @@ export class PortableMcpPool {
       ...(message && { message }),
       ...(doubtedAt > began && { mayBeGone: true }),
     };
-  }
-
-  /** From here on no log and no record of a worker has the key of a draft that is named in this. */
-  #protectDraftKey(conn: PooledConnection, values: unknown) {
-    for (const tool of conn.rawTools.values()) {
-      const key = draftKeyIn(tool["_meta"], values);
-      if (key === undefined || this.#draftKeys.has(key)) continue;
-      this.#draftKeys.add(key);
-      protectText(key);
-    }
-  }
-
-  /** Arguments of a call without the keys of drafts, for a text that others can read. */
-  withoutDraftKeys(args: unknown): unknown {
-    return JSON.parse(JSON.stringify(args ?? null), (_name, value: unknown) =>
-      typeof value === "string" && this.#draftKeys.has(value) ? DRAFT_KEY : value,
-    );
   }
 
   #draftRecord(key: string): DraftRecord {
@@ -1553,7 +1548,7 @@ export class PortableMcpPool {
         throw new PortableMcpError(`MCP tool "${toolName}" did not run. ${error.message}`);
       throw error;
     }
-    this.#protectDraftKey(conn, args.sent);
+    this.#noteDraftKeys(conn, args.sent);
     let checked: ReturnType<ReturnType<typeof validator.getValidator>>;
     try {
       checked = validator.getValidator(rawTool.inputSchema)(args.sent);
@@ -1863,7 +1858,7 @@ export class PortableMcpPool {
       isError,
       structuredContent,
     }: Awaited<ReturnType<Client["callTool"]>>) => {
-      this.#protectDraftKey(conn, structuredContent);
+      this.#noteDraftKeys(conn, structuredContent);
       if (isError) return doubtDraft();
       // A write alone (archive, label, etc.) says nothing about a draft. The connector must
       // return a pending status and the same fields its message review takes.
