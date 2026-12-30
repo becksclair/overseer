@@ -1,6 +1,6 @@
 import { PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS, type VoiceLocale } from "@overseer/protocol";
-import { newestOwnerSession } from "./caller-messages.ts";
 import { cardLanguage } from "./card-language.ts";
+import { newestOwnerSession } from "./owner-sessions.ts";
 import type { Heard, Standing } from "./heard-on-call.ts";
 import { type JobStatus, saveJobPages } from "./job-items.ts";
 import type { Ledger } from "./ledger.ts";

@@ -359,7 +359,7 @@ export type PhoneDecisionReplyResponse = z.infer<typeof phoneDecisionReplyRespon
 /** The chat event that shows an owner message. The same turn is never added twice. */
 export const ownerMessageEventId = (turnId: string) =>
   `owner-msg:turn:${turnId.trim().slice(0, 200)}`;
-/** The owner message that asks what to do on a call. Its first line is a heading for the models. */
+/** The owner message that asks what to do on a call. Its first line is its heading. */
 export const callQuestionTurnId = (escalationId: string) => `escalation:${escalationId}`;
 /** The owner message with the outcome of a call with someone else. */
 export const callOutcomeTurnId = (

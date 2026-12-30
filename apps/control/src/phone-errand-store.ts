@@ -42,6 +42,7 @@ import { z } from "zod";
 import type { CallEnding } from "./call-end.ts";
 import { openCodingQuestions } from "./coding-starts.ts";
 import { errandTexts } from "./errand-texts.ts";
+import { LEFT_OPEN } from "./goal-texts.ts";
 import { ledgerHint } from "./ledger-hint.ts";
 import type { OutboundCallOutcome } from "./outbound-errand.ts";
 import { migratePhoneAuthThrottle } from "./phone-auth-throttle.ts";
@@ -2566,9 +2567,7 @@ export class PhoneErrandStore {
       for (const row of staleRows) {
         const existing = rowToErrand(row);
         const lockCommitment = existing.commitmentLocked || existing.state === "active";
-        const pendingQuestion =
-          existing.pendingQuestion ??
-          "Daemon restarted while call was in progress; verify current status with the venue before taking any action — DO NOT place a duplicate order.";
+        const pendingQuestion = existing.pendingQuestion ?? LEFT_OPEN.callCutOff;
         const hasPendingCard = Boolean(this.getPendingDecisionCardForErrand(existing.errandId));
         const updated = this.updateErrand(existing.errandId, {
           state: "uncertain",
@@ -2633,8 +2632,7 @@ export class PhoneErrandStore {
               activePhoneSessionId: null,
               commitmentLocked: true,
               brief: interruptedBrief(errand),
-              pendingQuestion:
-                "Previous dial or commitment was interrupted before completion; CHECK STATUS FIRST — DO NOT PLACE A DUPLICATE ORDER.",
+              pendingQuestion: LEFT_OPEN.dialCutOff,
               updatedAt: canonicalNow,
             });
             if (updated && !recoveredById.has(updated.errandId))

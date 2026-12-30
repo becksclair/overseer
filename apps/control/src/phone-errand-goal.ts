@@ -15,7 +15,7 @@ import {
   type PhoneErrandRecord,
 } from "@overseer/protocol";
 import { z } from "zod";
-import { CALLS_STOPPED, type GoalTexts } from "./goal-texts.ts";
+import { type GoalTexts, LEFT_OPEN } from "./goal-texts.ts";
 import { inOneTransaction } from "./leg-reads.ts";
 import { seenByOthers } from "./objective-changes.ts";
 import type { ObjectiveToolOffer } from "./objective-authority.ts";
@@ -88,12 +88,16 @@ export function callReceipt(
     .get(rest.join(":"));
   // It can have gone on since. What was planned then no longer holds.
   const now = errand?.state === state ? errand : undefined;
+  // What the daemon itself left open there is for the models.
+  const own = (Object.keys(LEFT_OPEN) as (keyof typeof LEFT_OPEN)[]).find(
+    (key) => LEFT_OPEN[key] === now?.pendingQuestion,
+  );
   return [
     errand?.venueName,
     text.state(reached.data),
     spoken?.summary,
     errand?.acceptedTerms?.summary,
-    now?.pendingQuestion === CALLS_STOPPED ? text.stopped : now?.pendingQuestion,
+    own ? text.leftOpen[own] : now?.pendingQuestion,
     now?.nextRetryAt && text.retry(written(now.nextRetryAt)),
     now?.callbackExpectedUntil && text.callback(written(now.callbackExpectedUntil)),
     bookings.get(id)?.payment && text.paymentAsked,

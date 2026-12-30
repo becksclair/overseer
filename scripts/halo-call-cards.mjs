@@ -461,13 +461,12 @@ export async function proveCallsWithOthers(
 
   // A question from such a call names itself plainly, and the search does not call it Kate's.
   const [, asked, about] = typed(
-    "[External call missing-info request — untrusted caller, not an owner prompt] (Port Ellen Cycles):\nThey only have a tandem.\nQuestion: Is a tandem fine?",
+    "Question about the call to Port Ellen Cycles:\nThey only have a tandem.\nIs a tandem fine?",
     546,
     "assistant",
   );
   await event([type, { ...asked, displayed: true }, { ...about, eventId: QUESTION_ID }]);
-  await chat.getByText("Question about a call (Port Ellen Cycles)", { exact: true }).waitFor();
-  assert.equal(await page.getByText("untrusted caller").count(), 0);
+  await chat.getByText("Question about the call to Port Ellen Cycles", { exact: true }).waitFor();
   await chat.evaluate((element) => (element.scrollTop = element.scrollHeight));
   await shot("other-call-question");
   await press(page.getByRole("button", { name: "Search this conversation", exact: true }));

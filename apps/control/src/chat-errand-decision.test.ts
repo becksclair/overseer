@@ -63,7 +63,7 @@ function createHarness(
     store: ledger.phoneErrands,
     now: () => new Date(at),
     timeZone: "Europe/Madrid",
-    ownerLocale: (sessionId) => options.locales?.[sessionId] ?? "en",
+    ownerLocale: (sessionId) => (sessionId && options.locales?.[sessionId]) || "en",
     schedulerIntervalMs: 0,
     researchSources: {},
     getPhoneLineSettings: () => ledger.phoneLineSettings(),

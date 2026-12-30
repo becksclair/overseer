@@ -75,6 +75,8 @@ export type PreparedObjectiveRun = {
    */
   objective: Objective;
   origin: ObjectiveOrigin | null;
+  /** What the owner reads in the conversation that a message of this run goes to. */
+  ownerLanguage: VoiceLocale;
   lastReply?: string;
   agreementSources?: Sources;
   agreementDialogue?: NonNullable<ReturnType<typeof dialogueThrough>>[number]["line"][];
@@ -1168,6 +1170,7 @@ export class ObjectiveWakes {
       dueAt,
       objective,
       origin,
+      ownerLanguage: this.#ownWords(objective).locale,
       codingJobs: origin && !orderOnly ? goalCodingJobs(this.#database, id) : undefined,
       lastReply: run.reply?.text,
       agreementChange: this.#store.agreementChange(objective),
