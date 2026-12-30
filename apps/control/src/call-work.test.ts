@@ -1473,8 +1473,10 @@ for (const way of ["placed", "that she ended", "placed after a restart", "made b
     expect(looked).toContain("The call is over");
     expect(looked).toContain("That is all for Friday at five.");
     expect(looked).not.toContain("lighthouse");
-    // Nobody speaks any more by then.
-    expect(looked.slice(looked.indexOf("The call is over"))).not.toContain(VOICE_SPEAKS_WITH_THEM);
+    // Its work was told who speaks, as far as there was any. Afterwards nobody does.
+    const [during, after] = looked.split("The call is over");
+    expect(during!.includes(VOICE_SPEAKS_WITH_THEM)).toBe(way === "that she ended");
+    expect(after).not.toContain(VOICE_SPEAKS_WITH_THEM);
     // Nor does the owner read them as words of this call.
     const items = work.ledger.phoneErrands.listInboxItems({ limit: 9 });
     const report = items.find(({ kind }) => kind === (isBack ? "callback_update" : "call_summary"));

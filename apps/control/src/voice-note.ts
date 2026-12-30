@@ -25,10 +25,11 @@ export const REPLY_IS_FOR_VOICE =
 /**
  * The same on a call with somebody else. Without it the work took itself for the one who speaks: it
  * wrote "One moment, I'm checking" beside its first look and a goodbye beside hanging up, and the
- * voice was given both as results to tell.
+ * voice was given both as results to tell. Told only that the voice says goodbye, it left the call
+ * open, because nothing else hangs up.
  */
 export const VOICE_SPEAKS_WITH_THEM =
-  "The voice assistant is talking with them and does all of the speaking. It has already told them that it is looking, and thanks and goodbyes are its own to say. All that you write reaches it as the result of your work, also what stands beside a tool call.";
+  "On this call the voice assistant does all of the speaking, thanks and goodbyes too, and you do the rest. It cannot look anything up, press a key or hang up. When the talk is over, the line stays open on this side until you end the call. All that you write reaches the voice assistant as the result of your work, also what stands beside a tool call.";
 
 const NOTE_TURN = "voice-note:";
 /**
