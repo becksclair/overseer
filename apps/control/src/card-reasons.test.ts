@@ -331,10 +331,22 @@ test("a card says in what a message differs from the one that was approved", () 
   };
   const chatNow = (change: Partial<OutgoingChat>) =>
     notAsApproved(toNora, { ...toNora, ...change });
-  const moved = chatNow({ recipient: { ...nora, number: "+12025550102" } });
+  const recipient = { ...nora, number: "+12025550102" };
+  const moved = chatNow({ recipient });
   expect(moved.en).toContain("What is different: who it goes to (before: Nora, +12025550101).");
   expect(moved["es-ES"]).toContain("Lo que ha cambiado: a quién va (antes: Nora, +12025550101).");
-  expect(moved.exact).toContain('the recipient, which was "Nora, +12025550101".');
+  const differs = whatDiffers(toNora, { ...toNora, recipient });
+  for (const locale of ["en", "es-ES", "it-IT"] as const) {
+    const record = notSent(locale, {
+      closed: "changed",
+      sendsMessage: true,
+      isAskedAnew: true,
+      differs,
+    });
+    expect(record).toContain('"Nora, +12025550101"');
+    expect(record).toContain('"Nora, +12025550102"');
+  }
+  expect(moved.exact).toContain('the recipient, from "Nora, +12025550101" to "Nora, +12025550102"');
   expect(chatNow({ text: "See you at nine", attachments: [] }).en).toContain(
     "What is different: the words, the attachments.",
   );
@@ -358,3 +370,60 @@ test("a card says in what a message differs from the one that was approved", () 
   const copied = notAsApproved(written, { ...written, bcc: [{ email: "lee@example.com" }] });
   expect(copied.en).toContain("different: who it goes to (before: nora@example.com).");
 });
+
+const address = { email: "team@example.com" };
+test.each([
+  [
+    "email role",
+    mail({ to: [address] }),
+    mail({ to: [], cc: [address] }),
+    ["To: team@example.com", "Cc: team@example.com"],
+    ["Para: team@example.com", "Cc: team@example.com"],
+    ["A: team@example.com", "Cc: team@example.com"],
+  ],
+  [
+    "email name",
+    mail({ to: [{ ...address, name: "Blue" }] }),
+    mail({ to: [{ ...address, name: "Green" }] }),
+    ["Blue", "Green"],
+    ["Blue", "Green"],
+    ["Blue", "Green"],
+  ],
+  [
+    "chat kind",
+    chat({ kind: "person", name: "Team" }),
+    chat({ kind: "group", name: "Team" }),
+    ["person", "group"],
+    ["persona", "grupo"],
+    ["persona", "gruppo"],
+  ],
+  [
+    "details without a visible difference",
+    chat({ kind: "person", name: "123" }),
+    chat({ kind: "person", number: "123" }),
+    ["the recipient details"],
+    ["los datos del destinatario"],
+    ["i dati del destinatario"],
+  ],
+] as const)(
+  "only the record explains a change of %s behind identical labels",
+  (_, before, after, en, es, it) => {
+    const differs = whatDiffers(before, after);
+    const card = notAsApproved(before, after);
+    for (const [locale, expected, heading] of [
+      ["en", en, "who it goes to (before:"],
+      ["es-ES", es, "a quién va (antes:"],
+      ["it-IT", it, "i destinatari (prima:"],
+    ] as const) {
+      if (expected.length === 1) expect(differs[locale]).toBe(expected[0]);
+      else {
+        expect(differs[locale]).toContain(expected[0]);
+        expect(differs[locale].indexOf(expected[1])).toBeGreaterThan(
+          differs[locale].indexOf(expected[0]),
+        );
+      }
+      expect(card[locale]).toContain(heading);
+    }
+    expect(card.exact).toContain(differs.en);
+  },
+);

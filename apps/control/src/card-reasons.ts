@@ -744,21 +744,65 @@ function changedLines(approved: string, now: string): Reason[] {
   ];
 }
 
+/** Details omitted from the short label on a card. */
+function recipientDetails(message: OutgoingMessage, locale: VoiceLocale) {
+  if ("recipient" in message) {
+    const kinds = {
+      en: { person: "person", group: "group", self: "self" },
+      "es-ES": { person: "persona", group: "grupo", self: "yo" },
+      "it-IT": { person: "persona", group: "gruppo", self: "me stesso" },
+    };
+    return comma.format([kinds[locale][message.recipient.kind], ...recipients(message)]);
+  }
+  const fields = {
+    en: { to: "To", cc: "Cc", bcc: "Bcc" },
+    "es-ES": { to: "Para", cc: "Cc", bcc: "Cco" },
+    "it-IT": { to: "A", cc: "Cc", bcc: "Ccn" },
+  };
+  return comma.format(
+    (["to", "cc", "bcc"] as const).flatMap((field) =>
+      message[field].map(
+        ({ name, email }) => `${fields[locale][field]}: ${name ? `${name} <${email}>` : email}`,
+      ),
+    ),
+  );
+}
+
+/** The card itself shows the current recipient. The record has to carry both. */
+function recipientChange(
+  approved: OutgoingMessage,
+  now: OutgoingMessage,
+  forWhom: "card" | "record",
+): Reason {
+  const earlier = comma.format(recipients(approved));
+  const current = comma.format(recipients(now));
+  const record = (locale: VoiceLocale) => {
+    const label = (message: OutgoingMessage, short: string) =>
+      quotedLabel(earlier === current ? recipientDetails(message, locale) : short);
+    const from = label(approved, earlier);
+    const to = label(now, current);
+    if (locale === "es-ES")
+      return from === to ? "los datos del destinatario" : `el destinatario, de ${from} a ${to}`;
+    if (locale === "it-IT")
+      return from === to ? "i dati del destinatario" : `i destinatari, da ${from} a ${to}`;
+    return from === to ? "the recipient details" : `the recipient, from ${from} to ${to}`;
+  };
+  return reason(
+    record("en"),
+    `who it goes to (before: ${earlier})`,
+    forWhom === "record" ? record("es-ES") : `a quién va (antes: ${earlier})`,
+    forWhom === "record" ? record("it-IT") : `i destinatari (prima: ${earlier})`,
+  );
+}
+
 /** In what the message that would go out now differs from the one that the owner approved. */
-function differences(approved: Shown, now: Shown): Reason[] {
+function differences(approved: Shown, now: Shown, forWhom: "card" | "record"): Reason[] {
   if (typeof approved === "string" || typeof now === "string")
     return changedLines(String(approved), String(now));
   const [before, after] = [partsOf(approved), partsOf(now)];
   const isOther = (part: keyof typeof before) => !Bun.deepEquals(before[part], after[part]);
-  const earlier = comma.format(recipients(approved));
   const found = [
-    isOther("to") &&
-      reason(
-        `the recipient, which was ${quotedLabel(earlier)}`,
-        `who it goes to (before: ${earlier})`,
-        `a quién va (antes: ${earlier})`,
-        `i destinatari (prima: ${earlier})`,
-      ),
+    isOther("to") && recipientChange(approved, now, forWhom),
     isOther("words") && reason("the words", "the words", "el texto", "il testo"),
     isOther("files") &&
       reason("the attachments", "the attachments", "los archivos adjuntos", "gli allegati"),
@@ -785,7 +829,7 @@ function differences(approved: Shown, now: Shown): Reason[] {
 
 /** The same for whoever tells the owner of it, who does not see the card. */
 export function whatDiffers(approved: Shown, now: Shown): Words {
-  const parts = differences(approved, now);
+  const parts = differences(approved, now, "record");
   return {
     en: comma.format(parts.map(({ exact }) => exact)),
     "es-ES": comma.format(parts.map((part) => part["es-ES"])),
@@ -807,7 +851,7 @@ export function notAsApproved(approved: Shown | undefined, now: Shown): Reason {
         "What would go out now is not what you approved, so nothing was sent.",
         "Lo que saldría ahora no es lo que aprobaste, así que no se envió nada.",
       ];
-  const parts = approved && differences(approved, now);
+  const parts = approved && differences(approved, now, "card");
   const list = (label: string, part: keyof Reason) =>
     parts ? `${label}: ${comma.format(parts.map((one) => one[part]))}. ` : "";
   return reason(
