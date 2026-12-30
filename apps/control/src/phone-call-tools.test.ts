@@ -7,6 +7,7 @@ import {
   sendDtmfToolName,
   type PhoneCallControlAdapter,
   type PhoneCallToolEvent,
+  type PhoneHold,
 } from "./phone-call-tools.ts";
 
 function fixture(
@@ -15,7 +16,7 @@ function fixture(
     isCallActive?: boolean;
     fail?: "endCall" | "sendDtmf";
     finishSpeech?: () => Promise<readonly string[] | undefined>;
-    isOnHold?: () => boolean;
+    hold?: () => PhoneHold | undefined;
     afterCall?: string;
     keypad?: BindPhoneCallToolsOptions["keypad"];
   } = {},
@@ -44,7 +45,7 @@ function fixture(
     isCallActive: () => active,
     adapter,
     finishSpeech: options.finishSpeech,
-    isOnHold: options.isOnHold,
+    hold: options.hold,
     keypad: options.keypad,
     // Only an open line can tell it.
     afterCall: () => (active ? options.afterCall : undefined),
@@ -332,14 +333,15 @@ test("a call is not cut while the other party waits, unless the operator insists
 });
 
 test("a call that the phone has on hold is not hung up, unless the operator insists", async () => {
-  let onHold = true;
+  let hold: PhoneHold | undefined = {};
   let judged = 0;
+  /** What the phone does while her goodbye plays and is judged. */
+  let meanwhile: (() => void) | undefined;
   const { binding, calls, events } = fixture({
-    isOnHold: () => onHold,
-    // Her goodbye plays while the hold begins.
+    hold: () => hold,
     finishSpeech: async () => {
       judged++;
-      onHold = true;
+      meanwhile?.();
       return undefined;
     },
   });
@@ -348,18 +350,32 @@ test("a call that the phone has on hold is not hung up, unless the operator insi
 
   expect(await end()).toMatchObject({ ok: false, ended: false, onHold: true });
   expect(judged).toBe(0);
-  onHold = false;
+
+  hold = undefined;
+  meanwhile = () => void (hold = {});
   expect(await end()).toMatchObject({ ok: false, ended: false, onHold: true });
-  expect(judged).toBe(1);
-  expect(events.map(({ outcome }) => outcome)).toEqual(["held", "held"]);
+  // A short one is over again by then. They have not heard the goodbye any more for that.
+  hold = { isOver: true };
+  meanwhile = () => void (hold = { isOver: true });
+  expect(await end()).toMatchObject({ ok: false, ended: false, onHold: false });
+  expect(judged).toBe(2);
+  expect(events.map(({ outcome }) => outcome)).toEqual(["held", "held", "held"]);
   expect(calls).toEqual([]);
 
   expect(await end({ evenIfWaiting: true })).toMatchObject({ ok: true, ended: true });
   expect(calls).toHaveLength(1);
 });
 
+test("a call that was on hold earlier is hung up", async () => {
+  const hold = { isOver: true };
+  const { binding, calls } = fixture({ hold: () => hold, finishSpeech: async () => undefined });
+  const ended = await binding.invoke(endPhoneCallToolName, { reason: "done" }, { toolCallId: "e" });
+  expect(ended).toMatchObject({ ok: true, ended: true });
+  expect(calls).toHaveLength(1);
+});
+
 test("the owner hangs up a call on hold at once", async () => {
-  const { binding, calls } = fixture({ isOnHold: () => true });
+  const { binding, calls } = fixture({ hold: () => ({}) });
   const manual = { toolCallId: "owner-hangup:manual" };
   expect(await binding.invoke(endPhoneCallToolName, { reason: "done" }, manual)).toMatchObject({
     ok: true,

@@ -1,4 +1,4 @@
-import { describe, expect, jest, test } from "bun:test";
+import { afterEach, describe, expect, jest, setSystemTime, test } from "bun:test";
 import { until } from "@overseer/test-support";
 import { ownClock } from "@overseer/test-support/clock";
 import {
@@ -298,6 +298,22 @@ const earlierSnapshot: ContextSnapshot = {
 
 /** Long enough for a turn that has gone quiet to count as finished. */
 const pastTurnGap = () => Bun.sleep(TIMING.userTurnGapMs * 3);
+
+/** A phone call whose audio began at zero. `at` is the time on that clock. */
+async function timedPhoneCall() {
+  const zero = Date.now();
+  const at = (ms: number) => setSystemTime(new Date(zero + ms));
+  const live = harness({
+    sessionChannel: "phone_call",
+    timing: { userTurnGapMs: 60_000, assistantTurnGapMs: 60_000 },
+  });
+  const { providerSessionId } = await live.start();
+  const target = { voiceSessionId: "voice-1", providerSessionId };
+  await live.gateway.waitUntilConnected(target);
+  const words = (who: "input" | "output", delta: string, end_ms: number, start_ms = 0) =>
+    live.push({ type: `session.${who}_transcript.delta`, delta, start_ms, end_ms });
+  return { live, target, at, words, cut: () => live.gateway.phoneCutOff(target)! };
+}
 
 function dialogueHarness(options: Parameters<typeof harness>[0] = {}) {
   const live = harness({ intent: "none", ...options });
@@ -6209,29 +6225,83 @@ describe("Decisions judges", () => {
     live.gateway.closeCall(target.voiceSessionId);
   });
 
-  test("a line that is cut tells which words it broke off, also those transcribed after it", async () => {
-    const live = harness({
-      sessionChannel: "phone_call",
-      timing: { userTurnGapMs: 5_000, assistantTurnGapMs: 5_000 },
+  describe("a line that is cut", () => {
+    afterEach(() => setSystemTime());
+
+    test("tells the last words before it, also those transcribed after it", async () => {
+      const { live, target, at, words, cut } = await timedPhoneCall();
+      expect(live.gateway.phoneCutOff({ ...target, providerSessionId: "stale" })).toBeUndefined();
+      at(1_100);
+      words("input", "Mañana abrimos de", 1_000);
+      at(1_300);
+      const cutOff = cut();
+      at(1_500);
+      words("input", " nueve", 1_250);
+      at(30_000);
+      expect(cutOff()).toEqual({ theirs: "Mañana abrimos de nueve" });
+      words("input", " a una y por la tarde estamos cerrados por el inventario de fin", 29_900);
+      expect(cut()().theirs).toBe("… una y por la tarde estamos cerrados por el inventario de fin");
+      live.gateway.closeCall(target.voiceSessionId);
     });
-    const { providerSessionId } = await live.start();
-    const target = { voiceSessionId: "voice-1", providerSessionId };
-    await live.gateway.waitUntilConnected(target);
-    expect(live.gateway.phoneCutOff({ ...target, providerSessionId: "stale" })).toBeUndefined();
-    // Nobody is speaking, so nothing breaks off, whatever is said after it.
-    const inSilence = live.gateway.phoneCutOff(target)!;
 
-    live.say("Mañana abrimos de");
-    const cutOff = live.gateway.phoneCutOff(target)!;
-    live.say(" nueve");
-    expect(cutOff()).toEqual({ theirs: "Mañana abrimos de nueve" });
-    expect(inSilence()).toEqual({});
+    test("tells words of which none had arrived yet", async () => {
+      const { live, target, at, words, cut } = await timedPhoneCall();
+      at(2_000);
+      const cutOff = cut();
+      expect(cutOff()).toEqual({});
+      at(2_300);
+      words("input", "Desde las cuatro", 1_900);
+      expect(cutOff()).toEqual({ theirs: "Desde las cuatro" });
+      live.gateway.closeCall(target.voiceSessionId);
+    });
 
-    live.say(" a una y por la tarde estamos cerrados por el inventario de fin");
-    expect(cutOff().theirs).toBe("… una y por la tarde estamos cerrados por el inventario de fin");
-    live.reply("Perfecto, entonces");
-    expect(live.gateway.phoneCutOff(target)!()).toMatchObject({ hers: true });
-    live.gateway.closeCall(target.voiceSessionId);
+    test("does not take a finished answer for one that broke off", async () => {
+      const { live, target, at, words, cut } = await timedPhoneCall();
+      at(1_100);
+      words("input", "Hasta las siete.", 1_000);
+      // The turn is still open, and a blank only says that time goes by.
+      at(3_100);
+      words("input", " ", 3_000);
+      expect(cut()()).toEqual({});
+      live.gateway.closeCall(target.voiceSessionId);
+    });
+
+    test("goes by the speech edges where there are any", async () => {
+      const { live, target, at, words, cut } = await timedPhoneCall();
+      live.push({ type: "session.input_audio.speech_started" });
+      at(1_000);
+      const cutOff = cut();
+      // They were speaking, and no words of it are known.
+      expect(cutOff()).toEqual({ theirs: "" });
+      at(1_300);
+      words("input", "Desde las cuatro", 950);
+      // The silence of the hold ends the speech, which changes nothing about the cut.
+      live.push({ type: "session.input_audio.speech_stopped" });
+      expect(cutOff()).toEqual({ theirs: "Desde las cuatro" });
+      expect(cut()()).toEqual({});
+      live.gateway.closeCall(target.voiceSessionId);
+    });
+
+    test("tells whether her own words were still being played", async () => {
+      const { live, target, at, words, cut } = await timedPhoneCall();
+      at(1_000);
+      // Two seconds of speech are queued.
+      words("output", "Perfecto, entonces hasta mañana", 3_000, 1_000);
+      at(2_500);
+      expect(cut()()).toEqual({ hers: true });
+      // Her turn is still open, but they have heard all of it.
+      at(10_000);
+      const cutOff = cut();
+      expect(cutOff()).toEqual({});
+      // She begins while nobody hears her, and the line is back before she has finished.
+      at(15_000);
+      words("output", "¿Sigue ahí?", 17_000, 15_000);
+      at(16_000);
+      expect(cutOff()).toEqual({ hers: true });
+      at(20_000);
+      expect(cutOff()).toEqual({});
+      live.gateway.closeCall(target.voiceSessionId);
+    });
   });
 
   test("a line that closes although they wait does not close on her answer to them", async () => {

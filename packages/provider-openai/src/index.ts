@@ -1461,6 +1461,10 @@ type OpenTurn = {
   timer?: Timer;
   /** When the last transcribed words arrived. */
   heardAt?: number;
+  /** When the audio of the last transcribed words of a caller ended, in wall-clock time. */
+  wordsEndAt?: number;
+  /** When the audio clock was at zero, by the transcript that came with the least delay. */
+  clockFrom?: number;
   /** When `timer` ends the turn. */
   endsAt?: number;
   delegationId?: string;
@@ -1493,10 +1497,15 @@ type OpenTurn = {
 /** What anybody may read of a turn that is not finished. */
 const wordsSoFar = (turn: OpenTurn | undefined): string =>
   turn?.whileLocked ? "" : (turn?.text.trim() ?? "");
-/** Whose words the line cut off: the last of theirs that came through, and whether she was speaking. */
+/**
+ * What the line may have cut off. Theirs is the last that came through right before the cut, or empty
+ * if they were speaking and no words of it are known. Hers was played as it was cut or as it came back.
+ */
 export type PhoneCutOff = { theirs?: string; hers?: true };
 /** Enough to know which sentence it was. */
 const CUT_OFF_WORDS = 12;
+/** Words are hardly ever this far apart within a sentence, and the phone tells of a cut a little late. */
+const CUT_OFF_MS = 1_000;
 /** Something that is given to her once more if Live refuses it. */
 type GivenAgain = {
   /** Gives it as it stands by then, or not at all if it no longer holds. */
@@ -1738,6 +1747,8 @@ type ActiveCall = {
   /** A refusal can arrive on the socket before attach returns to createCall. */
   startupRefusal?: LiveCreditsExhausted;
   inputClockOrigin?: number;
+  /** The turn that the last words of the caller are in, also once it is finished. */
+  lastWordsIn?: OpenTurn;
   outputPlayoutUntil?: number;
   lastAssistantTranscriptAt?: number;
   lastPhoneWords?: { role: "assistant" | "user"; at: number; playoutUntil: number };
@@ -5267,8 +5278,13 @@ export class OpenAiLiveGateway {
         until: call.outputPlayoutUntil ?? 0,
       });
     // Kept from here on, since every later transcript moves the clock of the call.
-    if (role === "user" && event.delta.trim())
+    if (role === "user" && event.delta.trim()) {
       turn.beganAt ??= this.wallClock(call, Number(event.start_ms) || turn.startMs);
+      const endMs = Number(event.end_ms);
+      turn.clockFrom = Math.min(turn.clockFrom ?? Infinity, Date.now() - endMs);
+      turn.wordsEndAt = turn.clockFrom + endMs;
+      call.lastWordsIn = turn;
+    }
     turn.text += event.delta;
     turn.heardAt = Date.now();
     turn.endMs = Number(event.end_ms) || turn.endMs;
@@ -14453,8 +14469,10 @@ export class OpenAiLiveGateway {
   }
 
   /**
-   * What is being said on a phone call right now, for when the line is cut in the middle of it. Read
-   * it later: the last words before the cut are still being transcribed.
+   * What a cut of the line right now may break off. Read it once the line is back: the last words
+   * before the cut are still being transcribed. No recorded Live call has speech edges, so the audio
+   * times of the words tell whether they reach up to the cut. An open turn does not, since it only
+   * waits for more.
    */
   phoneCutOff(target: {
     voiceSessionId: string;
@@ -14462,13 +14480,21 @@ export class OpenAiLiveGateway {
   }): (() => PhoneCutOff) | undefined {
     const call = this.calls.get(target.voiceSessionId);
     if (!call || call.providerSessionId !== target.providerSessionId) return;
-    const { user, assistant } = call.open;
+    const cutAt = Date.now();
+    const { userSpeechStopped } = call;
+    const isPlaying = () =>
+      (call.outputPlayoutUntil ?? 0) + this.timing.callEndPlayoutBufferMs > Date.now();
+    const wasPlaying = isPlaying();
     return () => {
-      const words = wordsSoFar(user).split(/\s+/u);
-      const theirs = words.slice(-CUT_OFF_WORDS).join(" ");
+      const turn = call.lastWordsIn;
+      const reachesCut = cutAt - (turn?.wordsEndAt ?? -Infinity) <= CUT_OFF_MS;
+      const words = reachesCut ? wordsSoFar(turn).split(/\s+/u) : [];
+      const last = words.slice(-CUT_OFF_WORDS).join(" ");
       return {
-        ...(theirs && { theirs: words.length > CUT_OFF_WORDS ? `… ${theirs}` : theirs }),
-        ...(wordsSoFar(assistant) && { hers: true as const }),
+        ...((userSpeechStopped === undefined ? last : !userSpeechStopped) && {
+          theirs: words.length > CUT_OFF_WORDS ? `… ${last}` : last,
+        }),
+        ...((wasPlaying || isPlaying()) && { hers: true as const }),
       };
     };
   }

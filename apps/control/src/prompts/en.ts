@@ -731,9 +731,11 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     [
       `This call is back. It was on hold at the phone for ${spelledDuration("en", seconds)}.`,
       cutOff?.theirs &&
-        `The line was cut while they were speaking. The last that reached you is “${cutOff.theirs}”, and it broke off there, so a time or a number at its end can be only half of what they said.`,
+        `The last that reached you, right before the line was cut, is “${cutOff.theirs}”. They may have been in the middle of it, so a time or a number at its end can be only half of what they said.`,
+      cutOff?.theirs === "" &&
+        "They seemed to be speaking when the line was cut, so what they were saying may not have reached you.",
       cutOff?.hers &&
-        "The line was cut while you were speaking, so they may not have heard the end of it.",
+        "You were speaking when the line was cut or when it came back, or had only just finished, so they may have heard only part of it.",
       "Nobody on it heard you during that time. Whatever they said then did not reach you and is recorded nowhere, so you do not know whether they said anything.",
     ]
       .filter(Boolean)

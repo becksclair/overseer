@@ -479,13 +479,14 @@ async function phoneLine(options: Partial<OperatorRuntimeOptions> = {}) {
           const ended = { sessionId, connectionEpoch: line.epoch };
           expect((await openAiCall(work.runtime, "DELETE", ended)).ok).toBe(true);
         },
-        /** The phone puts them on hold. */
-        async hold() {
-          let isOnHold = false;
-          Object.assign(voice, { phoneCutOff: () => void (isOnHold = true) });
-          const hold = { sessionId, connectionEpoch: line.epoch, onHold: true };
-          line.send({ type: "client.phone-hold", ...hold });
-          await until(() => isOnHold);
+        /** The phone puts them on hold, or takes them off it. */
+        async hold(onHold = true) {
+          let isTold = false;
+          Object.assign(voice, {
+            noteWatch: ({ key }: { key: string }) => void (isTold ||= key === "phone-hold"),
+          });
+          line.send({ type: "client.phone-hold", sessionId, connectionEpoch: line.epoch, onHold });
+          await until(() => isTold);
         },
         ended: (count = 1) =>
           until(
@@ -1031,6 +1032,8 @@ async function busyLine(
   options: Partial<OperatorRuntimeOptions> = {},
   /** Which call the phone has. */
   callId?: () => string | undefined,
+  /** Whether the phone says that the call is over. */
+  hasEnded?: () => boolean,
 ) {
   const ended: string[] = [];
   const endedOnLine: unknown[] = [];
@@ -1039,6 +1042,7 @@ async function busyLine(
     judgeCallEnd,
     phoneCallControl: {
       callId,
+      isOver: hasEnded,
       endCall(input) {
         endCall();
         ended.push(input.sessionId);
@@ -1118,7 +1122,9 @@ describe("a call that its assistant wants to end while other work runs", () => {
     "is more to do",
     "is more that the caller wants",
     "is no way to hang up",
-    "was a hold during the goodbye",
+    "is a hold during the goodbye",
+    "was a short hold during the goodbye",
+    "was a hold that ended during the goodbye",
   ])("goes on if there %s, and its assistant hears that it has not ended", async (why) => {
     const line = await busyLine(
       async () => why !== "is more to do",
@@ -1128,9 +1134,11 @@ describe("a call that its assistant wants to end while other work runs", () => {
     );
     if (why === "is more that the caller wants")
       line.voice.finishPhoneSpeech = async () => ["Caller: Wait, one more thing."];
-    if (why === "was a hold during the goodbye")
+    if (why === "was a hold that ended during the goodbye") await line.caller.hold();
+    if (why.includes("during the goodbye"))
       line.voice.finishPhoneSpeech = async () => {
-        await line.caller.hold();
+        if (!why.includes("that ended")) await line.caller.hold();
+        if (why.startsWith("was")) await line.caller.hold(false);
         return undefined;
       };
     await line.caller.ask(...CALLER);
@@ -1138,6 +1146,27 @@ describe("a call that its assistant wants to end while other work runs", () => {
     expect(line.ended).toEqual([]);
     expect(await line.chat()).toHaveLength(1);
     expect(line.caller.heard()).toMatch(/the call has not ended/iu);
+  });
+
+  test("ends if a hold was over before, or if the phone has ended the call on hold", async () => {
+    let isOver = false;
+    const line = await busyLine(
+      async () => true,
+      undefined,
+      {},
+      undefined,
+      () => isOver,
+    );
+    await line.caller.hold();
+    await line.caller.hold(false);
+    await line.caller.ask(...GOODBYE);
+    expect(line.ended).toEqual(["caller"]);
+
+    const next = await line.ring("next");
+    await next.hold();
+    isOver = true;
+    await next.ask(...GOODBYE);
+    expect(line.ended).toEqual(["caller", "next"]);
   });
 
   test.each([

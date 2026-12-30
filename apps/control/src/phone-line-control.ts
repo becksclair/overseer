@@ -1289,14 +1289,15 @@ export class PhoneLineControlBridge {
     };
     const callOn = (deviceId: string | null) =>
       deviceId ? this.#deviceStates.get(deviceId)?.event : undefined;
+    const hasEnded = (current: ReturnType<typeof callOn>) =>
+      current?.state === "idle" || current?.state === "ended";
     return {
       callId: (sessionId) => callOn(resolveTargetDevice(sessionId).deviceId)?.callId ?? undefined,
+      isOver: (sessionId) => hasEnded(callOn(resolveTargetDevice(sessionId).deviceId)),
       endCall: async ({ sessionId, reason, callId }) => {
         const { deviceId: targetDeviceId, strict } = resolveTargetDevice(sessionId);
         const current = callOn(targetDeviceId);
-        if (current && (current.state === "idle" || current.state === "ended")) {
-          return;
-        }
+        if (hasEnded(current)) return;
         const onLine = current?.callId;
         if (onLine && callId !== undefined && onLine !== callId) {
           // It has turned up since, and may be another call.

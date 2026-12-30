@@ -83,6 +83,8 @@ export type PhoneCallDtmfSent = { sentAs?: PhoneLineDtmfSentAs };
 export interface PhoneCallControlAdapter {
   /** The call that the line of a session has now, if that is known. */
   callId?(sessionId: string): string | undefined;
+  /** The phone has said that the call is over. Its sound can take a moment longer to close. */
+  isOver?(sessionId: string): boolean;
   endCall(input: PhoneCallEndInput): void | Promise<void>;
   sendDtmf(input: PhoneCallDtmfInput): PhoneCallDtmfSent | void | Promise<PhoneCallDtmfSent | void>;
 }
@@ -103,6 +105,14 @@ export type PhoneCallToolEvent = {
   detail?: string;
 };
 
+export type PhoneHold = { isOver?: boolean };
+
+/**
+ * A hold that was over before somebody began to end the call. Any other one can have kept her
+ * goodbye from them, also if it is over by the time that the call would be hung up.
+ */
+export const holdBefore = (hold: PhoneHold | undefined) => (hold?.isOver ? hold : undefined);
+
 export type BindPhoneCallToolsOptions = {
   sessionId: string;
   isPhoneCallSession: PhoneCallPredicate;
@@ -116,8 +126,8 @@ export type BindPhoneCallToolsOptions = {
    */
   finishSpeech?: (evenIfWaiting?: boolean) => Promise<readonly string[] | undefined> | undefined;
   onEvent?: (event: PhoneCallToolEvent) => void;
-  /** The phone has the call on hold, so that nobody on it hears anything. */
-  isOnHold?: () => boolean;
+  /** The last time that the phone had the call on hold, when nobody on it hears anything. */
+  hold?: () => PhoneHold | undefined;
   /** What an answer that is written once the line is closed is for. Read before that. */
   afterCall?: () => string | undefined;
   /** Whoever else presses the keys of a phone menu on this call. */
@@ -200,14 +210,18 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
         return denied("Invalid end_phone_call arguments.");
       }
       const { reason, evenIfWaiting } = parsed.data;
-      const staysOnHold = () => {
-        if (evenIfWaiting || ended || ending || !options.isOnHold?.()) return;
+      const before = holdBefore(options.hold?.());
+      const heldUp = () => {
+        const hold = options.hold?.();
+        if (evenIfWaiting || ended || ending || !hold || hold === before) return;
         emit({ name: endPhoneCallToolName, outcome: "held", reason });
         return {
           ok: false as const,
           ended: false as const,
-          onHold: true as const,
-          note: "The phone has this call on hold, so nobody on it hears anything, not even a goodbye that was just said, and nothing was hung up. The voice on the call is told when it is back and can finish then. Ask again after that, or with evenIfWaiting to hang up regardless.",
+          onHold: !hold.isOver,
+          note: hold.isOver
+            ? "The phone had this call on hold for a moment just now, so they may not have heard a goodbye that was just said, and nothing was hung up. The voice on the call knows that it is back and can finish now. Ask again after that, or with evenIfWaiting to hang up regardless."
+            : "The phone has this call on hold, so nobody on it hears anything, not even a goodbye that was just said, and nothing was hung up. The voice on the call is told when it is back and can finish then. Ask again after that, or with evenIfWaiting to hang up regardless.",
         };
       };
       const callId = options.callId && (options.callId() ?? null);
@@ -218,13 +232,12 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
         !call.toolCallId.startsWith(HANGS_UP_AT_ONCE) &&
         readPredicate(options.isCallActive)
       ) {
-        const onHold = staysOnHold();
+        const onHold = heldUp();
         if (onHold) return onHold;
         const pending = options.finishSpeech?.(evenIfWaiting);
         const lastWords = pending && (await pending);
-        // It can have begun while her last words were played.
-        const onHoldSince = readPredicate(options.isCallActive) && staysOnHold();
-        if (onHoldSince) return onHoldSince;
+        const heldSince = readPredicate(options.isCallActive) && heldUp();
+        if (heldSince) return heldSince;
         if (
           lastWords?.length &&
           !evenIfWaiting &&

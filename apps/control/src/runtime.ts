@@ -410,6 +410,8 @@ import {
   bindPhoneCallTools,
   endPhoneCallToolName,
   HANGS_UP_AT_ONCE,
+  holdBefore,
+  type PhoneHold,
   sendDtmfToolName,
   type PhoneCallToolEvent,
 } from "./phone-call-tools.ts";
@@ -3056,8 +3058,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     /** Direct live/bridge phone-call tool binding, shared with runtime.invokePhoneCallTool. */
     phoneCallTools?: OperatorToolBinding;
     phoneObservation?: PhoneCallObservation;
-    /** The phone has had this call on hold since then, which cut off what was being said. */
-    hold?: { sinceMs: number; cutOff?: (() => PhoneCutOff) | undefined } | undefined;
+    /** The last time that the phone had this call on hold, which can have cut off what was said. */
+    hold?: PhoneHold & { sinceMs: number; cutOff?: (() => PhoneCutOff) | undefined };
     pendingMediaReplacement?: boolean;
     /** Runs from when the media dropped until the call ends or can no longer recover. */
     recovery?: ReturnType<typeof setTimeout>;
@@ -4505,6 +4507,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const cellularCall = (sessionId: string, connection: OpenAiConnection) =>
     phoneCallMeta.get(sessionId)?.nativeCall?.callId ??
     (connection.callOnLine ??= options.phoneCallControl?.callId?.(sessionId));
+  /** None once the phone has said that the call is over, since it does not come back then. */
+  const holdOf = (sessionId: string, { hold }: OpenAiConnection) =>
+    options.phoneCallControl?.isOver?.(sessionId) ? undefined : hold;
   const phoneCallBindingForConnection = (
     sessionId: string,
     connection: OpenAiConnection,
@@ -4546,7 +4551,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             ? Promise.all(lastWords.map((line) => gate.sanitizeTranscript(line)))
             : lastWords;
         },
-        isOnHold: () => connection.hold !== undefined,
+        hold: () => holdOf(sessionId, connection),
         afterCall() {
           if (connection.afterCall) return connection.afterCall.note;
           // A call that lost its line and may get it back is not over yet.
@@ -12234,12 +12239,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       onPhoneHold({ sessionId, connectionEpoch, onHold }) {
         const call = openAiConnections.get(sessionId);
         if (call?.state !== "ready" || call.connectionEpoch !== connectionEpoch) return;
-        const { hold } = call;
+        const hold = call.hold?.isOver ? undefined : call.hold;
         if (onHold === (hold !== undefined)) return;
         const target = { voiceSessionId: sessionId, providerSessionId: call.providerSessionId };
-        call.hold = onHold
-          ? { sinceMs: Date.now(), cutOff: options.openAiRealtime?.phoneCutOff?.(target) }
-          : undefined;
+        if (hold) hold.isOver = true;
+        else
+          call.hold = {
+            sinceMs: Date.now(),
+            cutOff: options.openAiRealtime?.phoneCutOff?.(target),
+          };
         const prompts = controlPrompts(sessionLocale(sessionId));
         options.openAiRealtime?.noteWatch?.({
           ...target,
@@ -19840,6 +19848,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const goesOn = { hasEnded: false };
     const dialogue = phoneHandoffDialogue(instruction);
     const usage = usageForLeg(voiceSessionId, providerSessionId);
+    const before = holdBefore(connection.hold);
     if (!dialogue || !(await options.judgeCallEnd?.(dialogue, usage))) return goesOn;
     const theirs = cellularCall(voiceSessionId, connection);
     // Her goodbye plays out first, and whoever called may answer it. They may still want something.
@@ -19854,8 +19863,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       connection.leaveBy ??= Date.now() + LEAVE_MS;
       if (Date.now() < connection.leaveBy) return { ...goesOn, leaveBy: connection.leaveBy };
     }
-    // They heard no goodbye yet.
-    if (connection.hold) return goesOn;
+    const hold = holdOf(voiceSessionId, connection);
+    if (hold && hold !== before) return goesOn;
     // Another call has the line, or may have it.
     if ((options.phoneCallControl?.callId?.(voiceSessionId) ?? theirs) !== theirs) return goesOn;
     // This also refuses if the caller hung up meanwhile. It does not wait again.
