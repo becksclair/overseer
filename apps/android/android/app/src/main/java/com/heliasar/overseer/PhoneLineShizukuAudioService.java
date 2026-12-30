@@ -336,7 +336,8 @@ public final class PhoneLineShizukuAudioService extends IPhoneLineNativeAudioSer
         java.lang.Process process = null;
         try {
             process = new ProcessBuilder(
-                "/system/bin/appops", "set",
+                // Not the appops script: ending that would leave the cmd it started behind.
+                "/system/bin/cmd", "appops", "set",
                 "--user", String.valueOf(Binder.getCallingUid() / UIDS_PER_USER),
                 BuildConfig.APPLICATION_ID, "MANAGE_ONGOING_CALLS", "allow"
             ).redirectErrorStream(true).start();

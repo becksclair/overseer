@@ -29,7 +29,7 @@ import {
   toldSources,
 } from "./caller-messages.ts";
 import type { IncomingCallWork } from "./job-alerts.ts";
-import type { Ledger } from "./ledger.ts";
+import { isAfterCall, type Ledger } from "./ledger.ts";
 import { inOneTransaction } from "./leg-reads.ts";
 import { buildScrubbedTranscriptEntries, CALL_WORK_WAIT_MS } from "./outbound-errand.ts";
 import { callOf, recordSources } from "./source-labels.ts";
@@ -91,15 +91,50 @@ const openCalls = (database: Database, callId?: string) =>
 const legOf = ({ eventId, payload }: { eventId: string; payload: { turnId: string } }) =>
   voiceTurnLeg(eventId) ?? voiceTurnLeg(payload.turnId);
 
-/** The turns of one call, over all of its connections. A session can have had other calls. */
-export function saidOnCall(ledger: Ledger, sessionId: string, voiceCall: string, after = 0) {
+/** Whether a connection belonged to one call. A session can have had other calls. */
+const legsOfCall = (ledger: Ledger, sessionId: string, voiceCall: string) => {
   const legs = new Map<string, boolean>();
+  return (leg: string) => {
+    if (!legs.has(leg)) legs.set(leg, callOf(ledger.database, sessionId, leg) === voiceCall);
+    return legs.get(leg)!;
+  };
+};
+
+/** The turns of one call, over all of its connections. */
+export function saidOnCall(ledger: Ledger, sessionId: string, voiceCall: string, after = 0) {
+  const isOfCall = legsOfCall(ledger, sessionId, voiceCall);
   return ledger.replay(sessionId, after).events.flatMap((event) => {
     if (event.type !== "UserTurnFinal" && event.type !== "AssistantTurnFinal") return [];
     const leg = legOf(event);
-    if (leg === undefined) return [];
-    if (!legs.has(leg)) legs.set(leg, callOf(ledger.database, sessionId, leg) === voiceCall);
-    return legs.get(leg) ? event : [];
+    return leg !== undefined && isOfCall(leg) ? event : [];
+  });
+}
+
+/**
+ * The turns of one call, and among them what the work that it asked for came to. A look that nobody
+ * asked for until the call was over is not part of it.
+ */
+export function eventsOfCall(ledger: Ledger, sessionId: string, voiceCall: string) {
+  const isOfCall = legsOfCall(ledger, sessionId, voiceCall);
+  const requests = new Set(
+    ledger.database
+      .query<{ commandId: string; leg: string; providerCallId: string }, [string]>(`
+        SELECT command_id AS commandId, provider_session_id AS leg, provider_call_id AS providerCallId
+        FROM delegations WHERE session_id = ?
+      `)
+      .all(sessionId)
+      .filter((request) => !isAfterCall(request) && isOfCall(request.leg))
+      .map(({ commandId }) => commandId),
+  );
+  return ledger.replay(sessionId, 0).events.filter((event) => {
+    const isTurn = event.type === "UserTurnFinal" || event.type === "AssistantTurnFinal";
+    const leg = isTurn ? legOf(event) : undefined;
+    if (leg !== undefined) return isOfCall(leg);
+    const isOutcome =
+      event.type === "AssistantTurnFinal" ||
+      event.type === "TaskFailed" ||
+      event.type === "TaskCancelled";
+    return isOutcome && event.causationId !== undefined && requests.has(event.causationId);
   });
 }
 

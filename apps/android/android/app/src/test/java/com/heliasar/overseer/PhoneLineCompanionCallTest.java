@@ -4,8 +4,10 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
+import android.telecom.DisconnectCause;
 import org.junit.Test;
 
 public class PhoneLineCompanionCallTest {
@@ -19,13 +21,13 @@ public class PhoneLineCompanionCallTest {
     @Test
     public void onlyTheCallWithTheTokenIsOursAndOnlyOnce() {
         String token = call.arm("companion-1", 0);
-        assertNull(call.claim(null, DIALING));
-        assertNull(call.claim("another", DIALING));
+        assertNull(call.claim(null, DIALING, null));
+        assertNull(call.claim("another", DIALING, null));
         assertNull(call.status());
 
-        assertEquals("companion-1", call.claim(token, DIALING));
+        assertEquals("companion-1", call.claim(token, DIALING, null));
         assertEquals(DIALING, call.status().telecomState());
-        assertNull(call.claim(token, DIALING));
+        assertNull(call.claim(token, DIALING, null));
     }
 
     @Test
@@ -34,7 +36,7 @@ public class PhoneLineCompanionCallTest {
         String token = call.arm("companion-1", 0);
         assertTrue(call.isExpectedOrLive(WINDOW));
 
-        call.claim(token, DIALING);
+        call.claim(token, DIALING, null);
         assertTrue(call.isExpectedOrLive(WINDOW * 100));
         call.update("companion-1", ACTIVE, null);
         assertTrue(call.isExpectedOrLive(WINDOW * 100));
@@ -50,24 +52,33 @@ public class PhoneLineCompanionCallTest {
 
         String next = call.arm("companion-2", WINDOW * 2);
         assertNotEquals(unused, next);
-        assertNull(call.claim(unused, DIALING));
+        assertNull(call.claim(unused, DIALING, null));
 
         call.disarm();
         assertFalse(call.isExpectedOrLive(WINDOW * 2));
-        assertNull(call.claim(next, DIALING));
+        assertNull(call.claim(next, DIALING, null));
     }
 
     @Test
     public void whatWasSaidLastStaysReadableAfterTelecomLetsGo() {
-        call.claim(call.arm("companion-1", 0), ACTIVE);
+        call.claim(call.arm("companion-1", 0), ACTIVE, null);
         call.release();
         assertFalse(call.isExpectedOrLive(0));
         assertEquals(ACTIVE, call.status().telecomState());
 
         String next = call.arm("companion-2", 0);
         assertNull(call.status());
-        call.claim(next, DIALING);
+        call.claim(next, DIALING, null);
         assertNull(call.update("companion-1", DISCONNECTED, null));
         assertEquals(DIALING, call.status().telecomState());
+    }
+
+    @Test
+    public void aCallThatEndedBeforeItWasHandedOverKeepsItsCause() {
+        DisconnectCause cause = new DisconnectCause(DisconnectCause.ERROR);
+        assertEquals("companion-1", call.claim(call.arm("companion-1", 0), DISCONNECTED, cause));
+        assertTrue(call.status().ended());
+        assertSame(cause, call.status().disconnectCause());
+        assertFalse(call.isExpectedOrLive(0));
     }
 }

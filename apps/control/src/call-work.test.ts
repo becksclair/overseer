@@ -1333,6 +1333,28 @@ test("the writer has how each finding ended, and always has something to say", a
   expect(await write(work, "en", "phone")).toBeUndefined();
 });
 
+test("a finding that only repeats what was said on the call stands in no report as looked up", async () => {
+  const { given, writeCallWork } = writer(async () => "");
+  const { places, rings, reports, told } = await setup({ writeCallWork });
+  await places();
+  const call = await rings("outbound");
+  call.says("user", "We can lift it at nine.", 1_000);
+  await call.ask("They can lift it at nine.", [HANG_UP, { says: FOUND }]);
+  await call.hangUp();
+  await until(() => reports().length > 0);
+  expect(given).toMatchObject([
+    { isPartOfReport: true, dialogue: "Venue: We can lift it at nine.", findings: [OWN_ANSWER] },
+  ]);
+  expect(reports()).toEqual([expect.not.stringContaining("Not said on the call")]);
+  expect(told()).toEqual([]);
+
+  const write = createCallWorkWriter({ ask: async () => '{"report":""}' });
+  const work = { isPlaced: true, findings: [OWN_ANSWER] } as const;
+  expect(await write({ ...work, isPartOfReport: true }, "en", "phone")).toEqual({ report: "" });
+  // By itself it is all that they get.
+  await expect(write(work, "en", "phone")).rejects.toThrow();
+});
+
 const SETTLED = {
   appointment: "settled",
   event: { title: "Lift", start: "2099-06-05T17:00:00Z", end: "2099-06-05T18:00:00Z" },
@@ -2203,6 +2225,49 @@ const strangerCalls = async ({ rings }: Awaited<ReturnType<typeof setup>>) => {
   await stranger.ask("They want the lighthouse party.", [{ says: "I will pass it on." }]);
   await stranger.hangUp();
 };
+
+for (const way of ["placed", "made back to her"])
+  test(`whoever judges and sums up a call ${way} has what she looked up on it, and nothing of an earlier one`, async () => {
+    const isBack = way === "made back to her";
+    const judged: { foundOnCall?: SummarizedCall["foundOnCall"] }[] = [];
+    const summed: SummarizedCall[] = [];
+    const judge = async (call: (typeof judged)[number]) => {
+      judged.push(call);
+      return { verdict: "agreed", commitment: "made", evidence: 0 } as const;
+    };
+    const options: Partial<OperatorRuntimeOptions> = {
+      judgeErrand: judge,
+      judgeCallback: judge,
+      // The first one is still at it as the daemon ends.
+      summarizeCall: async (call) =>
+        summed.push(call) > 1 ? "It is settled." : new Promise<never>(() => {}),
+    };
+    const line = isBack
+      ? await callsOff(options, strangerCalls)
+      : { ...(await setup(options)), back: undefined };
+    if (!isBack) {
+      await strangerCalls(line);
+      await line.places("en", { mandate: { action: "transaction" } });
+    }
+    const call = line.back ?? (await line.rings("outbound"));
+    call.says("user", "Which code is it? Friday at five is fine.", 2_000);
+    await call.ask("They want the code.", [{ says: "The new code is 5930." }]);
+    await call.ask("They want the key.", ["fails", "fails"]);
+    await call.hangUp();
+    await until(() => summed.length > 0);
+
+    const foundOnCall = [
+      { text: "The new code is 5930." },
+      { text: expect.stringMatching(/^This ended without a result: ./u) },
+    ];
+    expect(judged).toMatchObject([{ foundOnCall }]);
+    expect(summed).toMatchObject([{ foundOnCall }]);
+
+    await line.work.kill();
+    await line.work.runtime.outboundErrands.processScheduledWork();
+    await until(() => summed.length > 1);
+    expect(summed[1]!.foundOnCall).toEqual(summed[0]!.foundOnCall);
+  });
 
 for (const way of ["placed", "that she ended", "placed after a restart", "made back to her"])
   test(`a call ${way} is looked at without the words of an earlier one`, async () => {
