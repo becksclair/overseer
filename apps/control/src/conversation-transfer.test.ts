@@ -2,7 +2,7 @@ import { expect, test, setSystemTime } from "bun:test";
 import { conversationReader } from "./conversation-fixture.ts";
 import { handleConversationRoute } from "./conversation-routes.ts";
 import { Ledger } from "./ledger.ts";
-import { enrollPhone, exchange, startSession } from "./main-conversation-fixture.ts";
+import { enrollPhone, exchange, revokePhone, startSession } from "./main-conversation-fixture.ts";
 
 test("a phone or desktop can read the entire chat and catch up over a compressed link", async () => {
   const ledger = new Ledger(":memory:");
@@ -41,6 +41,13 @@ test("a phone or desktop can read the entire chat and catch up over a compressed
       expect(Bun.gunzipSync(bytes)).toEqual(original);
       expect((await read(path, "gzip;q=0, *")).headers.get("content-encoding")).toBeNull();
     }
+    const pending = [
+      read("", "gzip"),
+      read("/updates?after=" + encodeURIComponent(through), "gzip"),
+    ];
+    revokePhone(ledger, "phone");
+    const denied = await Promise.all(pending);
+    expect(denied.map((response) => response.status)).toEqual([403, 403]);
   } finally {
     setSystemTime();
     ledger.close();

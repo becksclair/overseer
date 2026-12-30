@@ -15,7 +15,9 @@ const refuse = (code: string, message: string, status: number) =>
   respond({ error: { code, message } }, status);
 
 const compress = promisify(gzip);
-async function sendHistory(request: Request, value: object) {
+const forbidden = () => refuse("forbidden", "This device is not enrolled any more", 403);
+
+async function sendHistory(request: Request, value: object, authorized: () => boolean) {
   const headers = new Headers({
     "cache-control": "private, no-store",
     "content-type": "application/json;charset=utf-8",
@@ -29,6 +31,8 @@ async function sendHistory(request: Request, value: object) {
     .some((coding) => coding.trim() === "gzip");
   if (acceptsGzip && body.length >= 1024) {
     const encoded = await compress(body, { level: 1 });
+    // A phone can be revoked while the compression worker has the page.
+    if (!authorized()) return forbidden();
     if (encoded.length < body.length) {
       headers.set("content-encoding", "gzip");
       return new Response(encoded, { headers });
@@ -84,17 +88,21 @@ export async function handleConversationRoute({
     return refuse("method_not_allowed", "The conversation is only read here", 405);
   if (!conversation?.isAvailable)
     return refuse("unavailable", "The main conversation is not available", 503);
-  if (!conversation.isOwnersDevice(reader))
-    return refuse("forbidden", "This device is not enrolled any more", 403);
+  const authorized = () => conversation.isOwnersDevice(reader);
+  if (!authorized()) return forbidden();
   try {
     const url = new URL(request.url);
     if (match === "updates") {
       const { after } = readParameters(url, ["after"]);
       if (!after) throw new RequestError("after is missing");
-      return sendHistory(request, conversation.updates(reader, after));
+      return await sendHistory(request, conversation.updates(reader, after), authorized);
     }
     const { before, limit } = readParameters(url, ["before", "limit"]);
-    return sendHistory(request, conversation.page(reader, { before, limit: readLimit(limit) }));
+    return await sendHistory(
+      request,
+      conversation.page(reader, { before, limit: readLimit(limit) }),
+      authorized,
+    );
   } catch (error) {
     if (busy(error)) return refuse("unavailable", "The ledger is busy; retry the request", 503);
     // The device reads the newest page again, as it does on a `conversation.reload`.
