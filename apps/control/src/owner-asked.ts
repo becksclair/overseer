@@ -145,24 +145,9 @@ export const ownerAskedSchema = z
   .strictObject({
     messages: askedMessagesSchema.optional(),
     actions: askedActionsSchema.optional(),
-    see_first: z
-      .boolean()
-      .optional()
-      .describe(
-        "True if the owner wants to see the message of this job and approve it before it goes out. The call that sends it then always puts the exact message on a card, also with full access. State it with each job that sends such a message, and leave that message out of messages. Whoever clearly said what to tell whom did not ask to see it. It stays with the worker for all that you ask of it later. If they then clearly ask for a message to go out as it is, state it in messages, and only that one goes without being shown. False ends it: they no longer want to see what this worker sends, or it is now about another message that they did not ask to see.",
-      ),
   })
-  .describe(
-    "What the owner clearly asked for themselves, so that it needs no approval card, and whether they asked for one.",
-  );
+  .describe("What the owner clearly asked for themselves, so that it needs no approval card.");
 export type OwnerAsked = z.infer<typeof ownerAskedSchema>;
-/**
- * The same with what an earlier instruction to the worker left. `kept`: the owner still wants to see
- * its messages first. `unless_stated`: they do, apart from those that are stated now.
- */
-export type JobAsked = Omit<OwnerAsked, "see_first"> & {
-  see_first?: boolean | "kept" | "unless_stated" | undefined;
-};
 export type StatedMessage = z.infer<typeof askedMessageSchema>;
 export type StatedAction = z.infer<typeof askedActionSchema>;
 
@@ -575,7 +560,7 @@ export class AskedByOwner {
   readonly #mails: { plugin: string; from: Listed; subject: string }[] = [];
 
   constructor(
-    private readonly asked: JobAsked,
+    private readonly asked: OwnerAsked,
     /** What the request itself leaves in doubt by the time a message is ready. */
     readonly doubt: AskedDoubt,
     private readonly known: KnownRecipients,
@@ -601,16 +586,6 @@ export class AskedByOwner {
         const from = senderOf(mail);
         if (from) this.#mails.push({ plugin, from, subject: textIn(mail.subject) ?? "" });
       }
-  }
-
-  /** They asked to see what this worker sends before it goes out. */
-  get seesFirst() {
-    return !!this.asked.see_first;
-  }
-
-  /** Whether that holds for this message, and then nothing else can spare them the card. */
-  wantsToSee({ asked }: Match) {
-    return this.seesFirst && !(this.asked.see_first === "unless_stated" && asked);
   }
 
   /** Nothing was stated about messages, so a draft has to speak for itself. */
@@ -802,37 +777,11 @@ export class AskedByOwner {
 export const toRemember = ({ asked, unproven }: Match): [string, Recipient] | undefined =>
   asked && unproven && [nameKey(asked.to), unproven];
 
-/** `seesFirst`: the owner wanted to see what this worker sends, and nothing has ended that since. */
-export function askedNow(stated: OwnerAsked | undefined, seesFirst: boolean): JobAsked | undefined {
-  if (!seesFirst) return stated && { ...stated, see_first: stated.see_first || undefined };
-  if (stated?.see_first !== undefined) return stated;
-  return { ...stated, see_first: stated?.messages ? "unless_stated" : "kept" };
-}
-
 /** For the worker that gets the job. The skills of a plugin tell it to ask the user first. */
-export const askedRule = ({ messages, actions, see_first: seesFirst }: JobAsked) =>
-  [messages && messagesRule(messages), actions && actionsRule(actions), SEE_FIRST.get(seesFirst)]
+export const askedRule = ({ messages, actions }: OwnerAsked) =>
+  [messages && messagesRule(messages), actions && actionsRule(actions)]
     .filter(Boolean)
     .join("\n\n");
-
-const SEE_FIRST = new Map<JobAsked["see_first"], string>([
-  [
-    true,
-    "The owner wants to see the message of this job before it goes out. Your call that sends it puts exactly that message on a card for them, whatever the plugin's settings are, and nothing goes out unless they approve it there. So once the message is ready, make that call. It is how they get to see it.",
-  ],
-  [
-    "kept",
-    "As before, the owner wants to see your message before it goes out, so the call that sends it puts it on a card for them.",
-  ],
-  [
-    "unless_stated",
-    "Only what is stated here goes out like that. The owner still wants to see any other message of yours first, so the call that sends one puts it on a card for them.",
-  ],
-  [
-    false,
-    "What you were told of the owner seeing your message first holds no longer. The call that sends it can send it at once, without a card.",
-  ],
-]);
 
 const messagesRule = (messages: readonly StatedMessage[]) =>
   `The owner asked for ${messages.length > 1 ? "each of these messages" : "this message"} in their own words and has confirmed it. It needs no other confirmation:
