@@ -327,16 +327,25 @@ test("list_plugins and spawn_agent hide skyphone on normal sessions and load all
       data: {
         plugins: Array<{
           name: string;
-          enabled: boolean;
-          skills: Array<{ name: string; description?: string }>;
+          enabled?: boolean;
+          skills: Record<string, string>;
         }>;
       };
     };
     const skyphone = phoneListed.data.plugins.find(({ name }) => name === "skyphone");
     expect(skyphone).toBeDefined();
-    expect(skyphone!.enabled).toBe(true);
-    expect(skyphone!.skills.map(({ name }) => name)).toEqual([...SKILLS]);
-    expect(skyphone!.skills.every(({ description }) => Boolean(description))).toBe(true);
+    // It is on, and only what is off is said.
+    expect(skyphone!.enabled).toBeUndefined();
+    expect(Object.keys(skyphone!.skills)).toEqual([...SKILLS]);
+    const detailed = (await phoneCallBinding.invoke(
+      "list_plugins",
+      { details_of: ["skyphone"] },
+      { toolCallId: "call-details" },
+    )) as { data: { plugins: { name: string; skills: Record<string, string> }[] } };
+    const { skills } = detailed.data.plugins.find(({ name }) => name === "skyphone")!;
+    expect(Object.keys(skills)).toEqual([...SKILLS]);
+    for (const [skill, opening] of Object.entries(skyphone!.skills))
+      expect(skills[skill]).toStartWith(opening.replace(/…$/u, ""));
 
     const phoneSpawn = (await phoneCallBinding.invoke(
       "spawn_agent",

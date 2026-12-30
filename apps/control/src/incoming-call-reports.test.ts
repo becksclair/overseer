@@ -10,6 +10,7 @@ import type { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { openAiCall } from "./runtime-fixture.ts";
 import { startTypedWork } from "./typed-work-fixture.ts";
+import { ringsAbout } from "./outbound-errand-fixture.ts";
 
 useBrainDaemon();
 
@@ -314,7 +315,7 @@ const repair = (line: Awaited<ReturnType<typeof phoneLine>>) =>
 test.each(["hangUp", "hangUpWhileReconnecting", "hangUpAfterReconnectFailed"] as const)(
   "a call back that settles an errand is told by that errand alone (%s)",
   async (hangUp) => {
-    const line = await phoneLine(readsAs(REPORT));
+    const line = await phoneLine(readsAs(REPORT), { readCallBack: ringsAbout() });
     repair(line);
     const call = await line.ring({ number: SHOP });
     await call.say(...REPAIR);
@@ -324,6 +325,40 @@ test.each(["hangUp", "hangUpWhileReconnecting", "hangUpAfterReconnectFailed"] as
     expect(line.items()).toMatchObject([{ kind: "callback_update", errandId: "repair" }]);
     await line.restart();
     expect(line.items()).toHaveLength(1);
+  },
+);
+
+test.each([
+  ["during it", NUMBER],
+  ["during it", null],
+  ["before it", NUMBER],
+] as const)(
+  "an appointment saved %s for an errand that the call did not settle (%s)",
+  async (when, number) => {
+    const line = await phoneLine(readsAs(REPORT, true), { readCallBack: async () => null });
+    const { phoneErrands } = line.ledger;
+    repair(line);
+    const save = (at: string) => {
+      phoneErrands.claimEffect("calendar_upsert:repair", "repair", "calendar_upsert", "visit", at);
+      phoneErrands.completeEffect("calendar_upsert:repair", "event-1", at);
+    };
+    if (when === "before it") save(new Date(Date.now() - 60_000).toISOString());
+    const call = await line.ring({ number });
+    await call.say(...SAID);
+    if (when === "during it") save(new Date().toISOString());
+    await call.hangUp();
+    await isReported(line);
+
+    const isSaved = when === "during it";
+    const [report] = line.items();
+    expect(
+      report!.summary.includes("saved to your calendar on this call for Talleres Quebrada"),
+    ).toBe(isSaved);
+    expect(line.told()[0]!.includes("An appointment was saved to your calendar")).toBe(isSaved);
+    expect(line.told()[0]).not.toContain("Quebrada");
+    // It alerts them, also if the call itself was unwanted.
+    expect(report!.priority === "high").toBe(isSaved);
+    expect(phoneErrands.getErrand("repair")?.state).toBe("awaiting_venue_callback");
   },
 );
 

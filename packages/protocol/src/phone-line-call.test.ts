@@ -313,6 +313,8 @@ describe("phoneLineCallCommandRequestSchema", () => {
         pauseMs: 50,
       }),
     ).toEqual({ type: "send_dtmf", digits: "123#", pauseMs: 50 });
+    const asTone = { type: "send_dtmf", digits: "1", sendAs: "audio_tone" };
+    expect<unknown>(phoneLineCallCommandRequestSchema.parse(asTone)).toEqual(asTone);
     expect(phoneLineCallCommandRequestSchema.parse({ type: "route_audio" })).toEqual({
       type: "route_audio",
       route: "usb_headset",
@@ -396,6 +398,19 @@ describe("phoneLineCallCommandAckSchema", () => {
       error: "Device is not in a call",
       timestamp: TIMESTAMP,
     });
+  });
+
+  test("says which way key presses left the phone, and nothing it does not know", () => {
+    const ack = { commandId: COMMAND_ID, ok: true, dtmfDigitsSent: "2", timestamp: TIMESTAMP };
+    for (const dtmfSentAs of ["network_key", "audio_tone"] as const) {
+      expect(phoneLineCallCommandAckSchema.parse({ ...ack, dtmfSentAs }).dtmfSentAs).toBe(
+        dtmfSentAs,
+      );
+    }
+    expect(phoneLineCallCommandAckSchema.parse(ack)).not.toHaveProperty("dtmfSentAs");
+    expect(
+      phoneLineCallCommandAckSchema.safeParse({ ...ack, dtmfSentAs: "recognized" }).success,
+    ).toBe(false);
   });
 
   test("rejects invalid digits, control characters, and extra fields", () => {
