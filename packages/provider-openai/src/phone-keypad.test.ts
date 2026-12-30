@@ -1506,6 +1506,46 @@ test("no note on the line takes the acknowledgement from a person who has just c
   }
 });
 
+test("a step that she hands over twice is not taken for the next menu", async () => {
+  const since = ["nothing", "a key", "words", "her words", "its result", "a person"] as const;
+  for (const what of since) {
+    using call = await ring(async ({ now }) =>
+      verdict(undefined, now.join().includes("Tullio") ? "person" : "machine"),
+    );
+    call.say(what === "a person" ? "Attenda in linea." : "Per tornare indietro, cancelletto.");
+    await until(() => call.answered.length === 1);
+    if (what === "a person") {
+      call.say(" Museo, sono Tullio.");
+      await until(() => call.ackDelays().length === 2);
+    }
+    const first = call.handOver();
+    await until(() => call.handedOver.length === 1);
+
+    if (what === "a key") call.press("#");
+    if (what === "words") call.say("Per i biglietti,");
+    if (what === "her words") call.say("Vediamo.", "output");
+    const result = { status: "completed", summary: "Il museo apre alle dieci." };
+    if (what === "its result") await call.answers(first, result);
+    await Bun.sleep(700);
+    const second = call.handOver();
+    const isSame = what === "nothing";
+    if (isSame) call.press("#");
+    await Bun.sleep(300);
+    call.say(" Per i biglietti, uno.");
+    await call.finishes();
+    await Bun.sleep(5_000);
+    expect(call.handedOver).toHaveLength(isSame ? 1 : 2);
+    if (!isSame) continue;
+
+    // It ends with the work that it belongs to, and the next one is a step of its own.
+    expect(call.isReleased(second)).toBe(false);
+    await call.gives(first, result);
+    expect([first, second].map(call.isReleased)).toEqual([true, true]);
+    call.handOver();
+    await until(() => call.handedOver.length === 2);
+  }
+});
+
 test("who hears her acknowledge a handover is known after a gap in the connection", async () => {
   using call = await ring(async () => verdict());
   call.say("Per gli orari,");

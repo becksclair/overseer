@@ -7244,6 +7244,9 @@ export class OpenAiLiveGateway {
     // cause an already judged request to run again.
     if (this.desktopMode(call) === "on" && this.opts.onDesktopRequest)
       return this.tell(call, delegationId, openAiPrompts(call.locale).desktopRetired);
+    // With nothing said to her on a menu, she can hand a step over once more while it is under way.
+    // Kept for the words to come, it would hand over the next menu before that has been said.
+    if (call.work && call.phoneMenu?.isSameStep()) return this.fold(call, delegationId);
     // Its words have not been transcribed yet, or were already used by an earlier delegation.
     if (call.orphan) this.clearOrphan(call);
     const delegatedAt = Date.now();
