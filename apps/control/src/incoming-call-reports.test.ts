@@ -3,6 +3,7 @@ import { loadBundledPersonas } from "@overseer/personas";
 import { PHONE_INBOX_SUMMARY_MAX, type PhoneInboxItem } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
 import { connect, enrollPhone, onCleanup, useBrainDaemon } from "./brain-driver-daemon.ts";
+import { isInCallersReport } from "./caller-messages.ts";
 import { createIncomingCallReader, type IncomingCallReader } from "./call-summary.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { buildPhoneCallContextBlock } from "./phone-call-prompt.ts";
@@ -10,6 +11,7 @@ import type { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { openAiCall } from "./runtime-fixture.ts";
 import { startTypedWork } from "./typed-work-fixture.ts";
+import { ringsAbout } from "./outbound-errand-fixture.ts";
 
 useBrainDaemon();
 
@@ -314,7 +316,7 @@ const repair = (line: Awaited<ReturnType<typeof phoneLine>>) =>
 test.each(["hangUp", "hangUpWhileReconnecting", "hangUpAfterReconnectFailed"] as const)(
   "a call back that settles an errand is told by that errand alone (%s)",
   async (hangUp) => {
-    const line = await phoneLine(readsAs(REPORT));
+    const line = await phoneLine(readsAs(REPORT), { readCallBack: ringsAbout() });
     repair(line);
     const call = await line.ring({ number: SHOP });
     await call.say(...REPAIR);
@@ -324,6 +326,56 @@ test.each(["hangUp", "hangUpWhileReconnecting", "hangUpAfterReconnectFailed"] as
     expect(line.items()).toMatchObject([{ kind: "callback_update", errandId: "repair" }]);
     await line.restart();
     expect(line.items()).toHaveLength(1);
+  },
+);
+
+test.each([
+  ["saved during it", NUMBER],
+  ["saved during it", null],
+  ["saved before it", NUMBER],
+  ["turned down", NUMBER],
+  ["sent and not answered", NUMBER],
+] as const)(
+  "an appointment %s for an errand that the call did not settle (%s)",
+  async (when, number) => {
+    const given: unknown[] = [];
+    const read = readsAs(REPORT, true);
+    const line = await phoneLine((...call) => (given.push(call[0].hasOpenErrand), read(...call)), {
+      readCallBack: async () => null,
+    });
+    const { phoneErrands } = line.ledger;
+    repair(line);
+    const effect = "calendar_upsert:repair";
+    const save = (at: string) => {
+      phoneErrands.claimEffect(effect, "repair", "calendar_upsert", "visit", at);
+      // Otherwise the calendar has yet to answer.
+      if (when === "turned down") phoneErrands.failEffect(effect);
+      else if (when !== "sent and not answered") phoneErrands.completeEffect(effect, "event-1", at);
+    };
+    if (when === "saved before it") save(new Date(Date.now() - 60_000).toISOString());
+    const call = await line.ring({ number });
+    await call.say(...SAID);
+    if (when !== "saved before it") save(new Date().toISOString());
+    await call.hangUp();
+    await isReported(line);
+
+    const isSaved = when === "saved during it";
+    const isTried = when !== "saved before it";
+    expect(given).toEqual([isTried || undefined]);
+    const [report] = line.items();
+    expect(
+      report!.summary.includes("saved to your calendar on this call for Talleres Quebrada"),
+    ).toBe(isSaved);
+    expect(line.told()[0]!.includes("An appointment was saved to your calendar")).toBe(isSaved);
+    const isUnconfirmed = isTried && !isSaved;
+    expect(report!.summary.includes("for Talleres Quebrada, but the calendar has not")).toBe(
+      isUnconfirmed,
+    );
+    expect(line.told()[0]!.includes("the calendar has not confirmed it")).toBe(isUnconfirmed);
+    expect(line.told()[0]).not.toContain("Quebrada");
+    // It alerts them, also if the call itself was unwanted.
+    expect(report!.priority === "high").toBe(isTried);
+    expect(phoneErrands.getErrand("repair")?.state).toBe("awaiting_venue_callback");
   },
 );
 
@@ -577,14 +629,19 @@ test("the owner reads it in the language of their conversation", async () => {
   expect(line.items()[0]!.title).toBe(`Llamada de ${NUMBER}`);
 });
 
+test("what the owner asks for themselves is not put down as asked by a caller", async () => {
+  const { ledger } = await phoneLine();
+  const own = ledger.database
+    .query<{ id: string }, []>("SELECT command_id AS id FROM task_dispatches")
+    .all();
+  expect(own).toHaveLength(1);
+  expect(isInCallersReport(ledger.database, own[0]!.id)).toBe(false);
+  expect(ledger.database.query("SELECT * FROM caller_requests").all()).toEqual([]);
+});
+
 test("the reader is asked in the owner's language and answers in JSON", async () => {
   const asked: string[] = [];
-  const answers = [
-    '```json\n{"isSpam":false,"report":" Ready. "}\n```',
-    "Ready.",
-    '{"isSpam":false,"report":"\\u0000"}',
-    undefined,
-  ];
+  const answers: (string | undefined)[] = ['```json\n{"isSpam":false,"report":" Ready. "}\n```'];
   const read = createIncomingCallReader({
     ask: async (system, prompt) => {
       asked.push(system, prompt);
@@ -596,8 +653,46 @@ test("the reader is asked in the owner's language and answers in JSON", async ()
   expect(asked[0]).toContain("Spanish");
   expect(asked[0]).toContain("Renata Valli answered");
   expect(JSON.parse(asked[1]!)).toEqual(call);
-  // An answer in another form is no summary, so the call itself is shown.
-  await expect(read(call, "en", "phone")).rejects.toThrow();
-  await expect(read(call, "en", "phone")).rejects.toThrow();
+
+  // An answer in another form is asked for once more, with its own words.
+  answers.push("It is ready.", '{"isSpam":false,"report":"It is ready."}');
+  expect(await read(call, "en", "phone")).toEqual({ isSpam: false, report: "It is ready." });
+  expect([asked[2], asked[4]].join()).not.toContain("It is ready.");
+  expect(JSON.parse(asked[5]!)).toEqual({ ...call, earlierAnswer: "It is ready." });
+  // After that there is no summary, and the call itself is shown.
+  for (const reply of ["Ready.", '{"isSpam":false,"report":"\\u0000"}']) {
+    answers.push(reply, reply, '{"isSpam":false,"report":"Too late."}');
+    await expect(read(call, "en", "phone")).rejects.toThrow();
+    answers.pop();
+  }
   expect(await read(call, "en", "phone")).toBeUndefined();
+});
+
+test("the reader knows what came of the work for a call, and who hung up", async () => {
+  const asked: string[] = [];
+  const read = createIncomingCallReader({
+    ask: async (system) => {
+      asked.push(system);
+      return '{"isSpam":false,"report":"Saved."}';
+    },
+  });
+  const call = { callClock: "now", assistant: "Renata Valli", number: null, turns: [] };
+  const findings = [{ outcome: "answered", text: "The visit is saved." }] as const;
+  const afterCall = { findings, isStillAtWork: false, hasAssistantHungUp: true };
+  await read(call, "en", "phone");
+  await read({ ...call, afterCall }, "en", "phone");
+  await read(
+    { ...call, afterCall: { ...afterCall, isStillAtWork: true, hasAssistantHungUp: false } },
+    "en",
+    "phone",
+  );
+  await read({ ...call, hasOpenErrand: true }, "en", "phone");
+  const says = (words: string) => asked.map((system) => system.includes(words));
+  expect(says('"afterCall"')).toEqual([false, true, true, false]);
+  expect(says("Renata Valli hung up")).toEqual([false, true, false, false]);
+  expect(says("The caller hung up, or the line dropped")).toEqual([false, false, true, false]);
+  expect(says("still at some of the work")).toEqual([false, false, true, false]);
+  expect(says("still waits for an answer")).toEqual([false, false, false, true]);
+  // What the owner reads below it would say otherwise.
+  expect(says("they need do nothing")).toEqual([true, true, false, false]);
 });

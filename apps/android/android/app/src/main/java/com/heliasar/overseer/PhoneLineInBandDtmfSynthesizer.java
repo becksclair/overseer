@@ -2,33 +2,37 @@ package com.heliasar.overseer;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 
 /**
  * Pure-Java ITU-T Q.23 in-band dual-tone DTMF synthesizer for 48 kHz mono PCM16 TX uplink injection.
  *
- * Used when {@code InCallService} ({@code ROLE_DIALER}) is not bound (for example in
- * {@code outbound_companion} mode with native Shizuku/Root cellular duplex audio).
+ * Used when Telecom gives no access to the call, so no {@code InCallService} can press its keys.
  *
  * Audio characteristics:
  * - Exact ITU-T Q.23 low/high frequency pairs for {@code 0-9}, {@code *}, {@code #} (plus {@code A-D}).
- * - +2.0 dB positive high-group twist ({@code A_high = 0.40}, {@code A_low = A_high * 10^(-2/20)})
- *   so PSTN/cellular codecs (AMR-WB/EVS) decode reliably with >2.8 dB headroom and zero clipping.
+ * - Both tones equally loud, at about -7 dBm0 each. Speech codecs raise the high tone, and ITU-T Q.24
+ *   receivers accept it at most 4 dB above the low one, so a boost here would leave that range.
+ * - 100 ms per key. Receivers need 40 ms, senders must give 65 ms (ETSI ES 201 235-2). A longer tone
+ *   gives a codec more time to break it, and a receiver then hears the same key twice.
+ * - Silence before the first and after the last key, so that speech never touches a tone. The first
+ *   silence is written ahead of time and keeps the player from running dry in the middle of a key.
  * - 4 ms raised-cosine attack and release envelopes to eliminate spectral clicks.
  * - Supports pause symbols ({@code ,}, {@code w}, {@code W} -> ~1000 ms silence) and immediate
  *   cancellation on hangup or owner Take Over.
  */
 final class PhoneLineInBandDtmfSynthesizer {
     static final int DEFAULT_SAMPLE_RATE = PhoneLineNativeAudioEngine.DEFAULT_SAMPLE_RATE;
-    static final int DEFAULT_TONE_DURATION_MS = 140;
+    static final int DEFAULT_TONE_DURATION_MS = 100;
     static final int DEFAULT_INTER_DIGIT_PAUSE_MS = 100;
     static final int WAIT_SYMBOL_PAUSE_MS = 1_000;
     static final int RAMP_MS = 4;
     static final int FRAME_MS = 10;
+    static final int LEAD_SILENCE_MS = 100;
+    static final int TAIL_SILENCE_MS = 60;
 
-    static final double HIGH_GROUP_AMPLITUDE = 0.40;
-    static final double TWIST_DB = 2.0;
-    static final double LOW_GROUP_AMPLITUDE = HIGH_GROUP_AMPLITUDE * Math.pow(10.0, -TWIST_DB / 20.0);
+    static final double TONE_AMPLITUDE = 0.32;
     private static final double INT16_SCALE = 32_767.0;
 
     record FrequencyPair(double lowHz, double highHz) {}
@@ -81,8 +85,8 @@ final class PhoneLineInBandDtmfSynthesizer {
     }
 
     /**
-     * Synthesizes a single DTMF digit into mono PCM16 samples with +2 dB positive high-group twist
-     * and 4 ms raised-cosine attack/release ramps.
+     * Synthesizes a single DTMF digit into mono PCM16 samples with 4 ms raised-cosine attack/release
+     * ramps.
      */
     static short[] synthesizeDigitPcm16(char digit, int sampleRate, int durationMs) {
         FrequencyPair pair = frequenciesFor(digit);
@@ -111,9 +115,7 @@ final class PhoneLineInBandDtmfSynthesizer {
                 }
             }
             double value =
-                (LOW_GROUP_AMPLITUDE * Math.sin(lowStep * n)
-                    + HIGH_GROUP_AMPLITUDE * Math.sin(highStep * n))
-                    * env;
+                TONE_AMPLITUDE * (Math.sin(lowStep * n) + Math.sin(highStep * n)) * env;
             int quantized = (int) Math.round(value * INT16_SCALE);
             samples[n] = PhoneLineNativeAudioEngine.clampInt16(quantized);
         }
@@ -152,6 +154,9 @@ final class PhoneLineInBandDtmfSynthesizer {
         int frameSamples = Math.max(1, (rate * FRAME_MS) / 1000);
         StringBuilder sent = new StringBuilder(digits.length());
 
+        if (!emitChunked(synthesizeSilencePcm16(rate, LEAD_SILENCE_MS), frameSamples, isCancelled, consumer)) {
+            return PhoneLineDtmfPlayer.Result.failure("", "Cancelled before in-band DTMF");
+        }
         for (int i = 0; i < digits.length(); i++) {
             if (isCancelled.getAsBoolean() || Thread.currentThread().isInterrupted()) {
                 return PhoneLineDtmfPlayer.Result.failure(
@@ -193,7 +198,18 @@ final class PhoneLineInBandDtmfSynthesizer {
             }
         }
 
+        // Every key is out by now, so a call that ends in this silence takes none of them back.
+        emitChunked(synthesizeSilencePcm16(rate, TAIL_SILENCE_MS), frameSamples, isCancelled, consumer);
         return PhoneLineDtmfPlayer.Result.success(sent.toString());
+    }
+
+    /**
+     * How long to wait after writing {@code writtenBytes} of a sequence, so that what was written
+     * stays the first silence ahead of what has been played. Frames differ in length.
+     */
+    static long waitNs(long writtenBytes, int sampleRate, long elapsedNs) {
+        long writtenNs = TimeUnit.SECONDS.toNanos(writtenBytes / 2) / sampleRate;
+        return Math.max(0L, writtenNs - TimeUnit.MILLISECONDS.toNanos(LEAD_SILENCE_MS) - elapsedNs);
     }
 
     /** Convenience helper collecting all 10 ms PCM16 LE frames for pure JVM tests. */

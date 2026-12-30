@@ -95,7 +95,7 @@ test("a source that carries secrets is not read, and one cannot take the name of
 
   const given = {
     servers: ["fastmail-mcp", "onepassword"].map((plugin) => ({ plugin, server: plugin })),
-    plugins: ["fastmail-mcp", "onepassword"].map((name) => ({ name })),
+    plugins: ["fastmail-mcp", "onepassword"].map((name) => ({ name, displayName: name })),
   };
   for (const list of ["list_connected_reads", "list_plugins"]) {
     const apps = source(list, () => ({ kind: "untrusted", source: "daemon", data: given }));
@@ -103,6 +103,17 @@ test("a source that carries secrets is not read, and one cannot take the name of
       data: { servers: [given.servers[0]], plugins: [given.plugins[0]] },
     });
   }
+
+  // Asking about a closed one tells no more than asking about one that was never there.
+  const plugins = source("list_plugins", () => ({
+    kind: "untrusted",
+    source: "daemon",
+    data: { ...given, notListed: ["ferries"] },
+  }));
+  const names = { details_of: ["onepassword", "ferries", "Fastmail-MCP"] };
+  expect(await reads(plugins).invoke("list_plugins", names, call)).toMatchObject({
+    data: { plugins: [given.plugins[0]], notListed: ["onepassword", "ferries"] },
+  });
 
   expect(reads(source("end_phone_call", () => 1)).tools.map(({ name }) => name)).toEqual([
     "public_web_fetch",
@@ -133,7 +144,10 @@ test.each([
   const isOpen = kind === "untrusted";
   expect(asked).toEqual(isOpen ? [args, job] : []);
 
-  const listed = { servers: [{ plugin, server: plugin }], plugins: [{ name: plugin }] };
+  const listed = {
+    servers: [{ plugin, server: plugin }],
+    plugins: [{ name: plugin, displayName: plugin }],
+  };
   for (const list of ["list_connected_reads", "list_plugins"]) {
     const apps = source(list, () => ({ ...answer, data: listed }));
     expect(await reads(apps).invoke(list, {}, call)).toMatchObject({
@@ -141,13 +155,24 @@ test.each([
     });
   }
   // Nor does a request of such a call name it.
-  const named = `whatsapp-mcp${isOpen ? `, ${plugin}` : ""}.`;
-  const apps = ["whatsapp-mcp", "onepassword", plugin];
-  expect(appsOnCall({ open: apps, signedOut: [] })).toStartWith(`The connected apps are ${named} `);
-  // What nobody is signed in to is not left out without a word.
-  expect(appsOnCall({ open: [], signedOut: apps })).toEndWith(
-    `until the owner signs in again: ${named}`,
+  const some = ["whatsapp-mcp", "onepassword", plugin].map((name) => ({
+    name,
+    description: `Of ${name}`,
+  }));
+  const readable = some.filter(
+    ({ name }) => name === "whatsapp-mcp" || (isOpen && name === plugin),
   );
+  // What nobody is signed in to is not left out without a word.
+  expect(appsOnCall({ open: some, signedOut: some })?.data).toEqual({
+    open: readable,
+    signedOut: readable,
+  });
+});
+
+test("a request of such a call hears nothing of apps if none can be read", () => {
+  expect(
+    appsOnCall({ open: [{ name: "onepassword" }], signedOut: [{ name: "sky-cua" }] }),
+  ).toBeUndefined();
 });
 
 test("she still remembers what the owner once showed her", async () => {

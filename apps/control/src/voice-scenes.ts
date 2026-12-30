@@ -6,7 +6,7 @@ import {
   type ApparitionLayout,
   type ApparitionState,
 } from "@overseer/protocol";
-import type { OwnerAsked } from "./owner-asked.ts";
+import type { JobAsked } from "./owner-asked.ts";
 import type { PortableMcpPool, PortableMcpCallAuthorization } from "./portable-mcp-pool.ts";
 
 const uuid = z.uuid();
@@ -126,7 +126,7 @@ export function authorizeSceneTools(
     askedByOwner,
     forThisRun:
       forThisRun &&
-      ((asked?: OwnerAsked) =>
+      ((asked?: JobAsked) =>
         authorizeSceneTools(forThisRun(asked), phone, steer, taskId, attempted)),
   });
 }

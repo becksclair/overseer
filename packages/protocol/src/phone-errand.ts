@@ -235,6 +235,8 @@ export const phoneErrandBriefSnapshotSchema = z
     /** The request of the owner that it was placed for. */
     originatingTaskId: boundedSafeString(160).optional(),
     checkStatusFirst: z.boolean().optional(),
+    /** Why what the last call settled does not suit the owner. The next one is to have it changed. */
+    toPutRight: boundedSafeString(600).optional(),
     /** What the calls so far may have left standing at the venue. `possible` includes unreviewed calls. */
     earlierCommitment: z.enum(["none", "possible", "made"]).optional(),
     pendingDialReason: z

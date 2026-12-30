@@ -58,6 +58,32 @@ const phoneLineAudioRouteFieldSchema = z
   .max(128)
   .refine((value) => !hasControlChars(value), "Audio route must not contain control characters");
 
+/** How a cellular call ended, as Android tells it. Later apps may add to it. */
+export const phoneLineCallEndSchema = z.object({
+  /** Whether it rang at the other end. Null or absent if the phone could not tell. */
+  rang: z.boolean().nullable().optional(),
+  /** `android.telecom.DisconnectCause`, which only the phone app is told. */
+  cause: z
+    .enum([
+      "local",
+      "remote",
+      "canceled",
+      "missed",
+      "rejected",
+      "busy",
+      "restricted",
+      "error",
+      "other",
+      "unknown",
+    ])
+    .optional(),
+  /** `android.telephony.DisconnectCause` */
+  disconnectCause: z.number().int().optional(),
+  /** `android.telephony.PreciseDisconnectCause`, mostly the cause that the network gave. */
+  networkCause: z.number().int().optional(),
+});
+export type PhoneLineCallEnd = z.infer<typeof phoneLineCallEndSchema>;
+
 /**
  * Authoritative cellular call state event emitted strictly from Android `InCallService` /
  * `TelephonyCallback` cellular call lifecycle (never from USB audio endpoint activity).
@@ -74,6 +100,8 @@ export const phoneLineCallStateEventSchema = z
     nativeAudio: phoneLineNativeAudioStatusSchema.nullable().optional(),
     /** Optional monotonic per-device sequence number used to discard out-of-order uploads. */
     sequence: z.number().int().nonnegative().optional(),
+    /** Also on the idle state that follows, because that can overtake the end of the call. */
+    callEnd: phoneLineCallEndSchema.optional(),
     timestamp: z.iso.datetime({ offset: true }),
   })
   .strict();
@@ -117,6 +145,21 @@ export const phoneLinePlaceCallCommandSchema = z
   })
   .strict();
 
+/**
+ * The way key presses left the phone. `network_key`: the phone's own dialling, carried apart from the
+ * call audio. `audio_tone`: a tone in the call audio, which speech processing on the way can damage.
+ * Neither reports back, so this never says that the other end recognized a key.
+ */
+export const phoneLineDtmfSentAsSchema = z.enum(["network_key", "audio_tone"]);
+
+export type PhoneLineDtmfSentAs = z.infer<typeof phoneLineDtmfSentAsSchema>;
+
+/**
+ * Asks for a tone where the phone would press a key, for a second try. A call whose audio does not run
+ * through Overseer still gets key presses, and an app that does not know this field sends as before.
+ */
+const phoneLineDtmfSendAsSchema = phoneLineDtmfSentAsSchema.extract(["audio_tone"]);
+
 export const phoneLineSendDtmfCommandSchema = z
   .object({
     ...phoneLineCommandBaseFields,
@@ -129,6 +172,7 @@ export const phoneLineSendDtmfCommandSchema = z
       .min(PHONE_LINE_MIN_DTMF_PAUSE_MS)
       .max(PHONE_LINE_MAX_DTMF_PAUSE_MS)
       .optional(),
+    sendAs: phoneLineDtmfSendAsSchema.optional(),
   })
   .strict();
 
@@ -192,6 +236,7 @@ export const phoneLineCallCommandRequestSchema = z.discriminatedUnion("type", [
         .min(PHONE_LINE_MIN_DTMF_PAUSE_MS)
         .max(PHONE_LINE_MAX_DTMF_PAUSE_MS)
         .optional(),
+      sendAs: phoneLineDtmfSendAsSchema.optional(),
     })
     .strict(),
   z
@@ -226,6 +271,7 @@ export const phoneLineCallCommandAckSchema = z
     code: z.enum(["line_busy"]).optional(),
     callId: phoneLineIdSchema.optional(),
     dtmfDigitsSent: z.string().regex(PHONE_LINE_DTMF_PATTERN).optional(),
+    dtmfSentAs: phoneLineDtmfSentAsSchema.optional(),
     timestamp: z.iso.datetime({ offset: true }),
   })
   .strict();

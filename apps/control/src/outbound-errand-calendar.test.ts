@@ -1,4 +1,5 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
+import { until } from "@overseer/test-support";
 import { ownClock } from "@overseer/test-support/clock";
 import type { ErrandReview } from "@overseer/provider-openai";
 import {
@@ -9,11 +10,16 @@ import {
 } from "@overseer/protocol";
 import type { AfterCallTurn, AskAfterCall } from "./after-call-turn.ts";
 import type { BookingCall, BookingReading } from "./booking-reader.ts";
-import type { SummarizedCall } from "./call-summary.ts";
+import type { CallFindings, SummarizedCall } from "./call-summary.ts";
 import { errandTexts } from "./errand-texts.ts";
 import { Ledger } from "./ledger.ts";
-import { OutboundErrandOrchestrator } from "./outbound-errand.ts";
+import { ringsAbout } from "./outbound-errand-fixture.ts";
+import {
+  OutboundErrandOrchestrator,
+  type OutboundErrandOrchestratorOptions,
+} from "./outbound-errand.ts";
 import { paCalendarCreateEvent, paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
+import { SessionPlanStore } from "./session-plan-store.ts";
 
 ownClock();
 
@@ -36,6 +42,17 @@ afterEach(() => {
   for (const cleanup of cleanups.splice(0)) cleanup();
 });
 
+const eventsOf = (lines: string[]) =>
+  lines.map(
+    (text, sequence) =>
+      ({
+        eventId: "event-" + sequence,
+        type: sequence % 2 ? "AssistantTurnFinal" : "UserTurnFinal",
+        payload: { text, turnId: voiceTurnId("line", "assistant", sequence) },
+        createdAt: now,
+      }) as unknown as EventEnvelope,
+  );
+
 /** One booking call against the real calendar tool, with Google and the models replaced. */
 async function bookingCall(
   options: {
@@ -44,6 +61,8 @@ async function bookingCall(
     reading?: BookingReading | Error;
     /** What the owner is told of the call. Without it nobody could write that. */
     summary?: string | undefined;
+    /** Writing that takes until then. */
+    summing?: Promise<void>;
     onRead?: () => void;
     /** Answers each event the calendar is sent. */
     google?: (attempt: number) => Response | Promise<Response>;
@@ -61,12 +80,23 @@ async function bookingCall(
     ownerTimeZone?: string;
     /** What was said on the call, the venue first. */
     lines?: string[];
+    /** What the owner's chat knew when it asked for the call. */
+    contextNotes?: string;
+    /** The errand is for this objective of the shared plan, and each good call settles it. */
+    objective?: string;
+    /** The report waits for this before it asks what the work of the call has found. */
+    work?: () => Promise<void> | undefined;
+    /** The last turn is still at it when the report can wait no longer. */
+    isSlow?: boolean;
+    /** Brings the notes of a later call up to date. */
+    look?: NonNullable<OutboundErrandOrchestratorOptions["lookAgain"]>;
   } = {},
 ) {
   const ledger = new Ledger(":memory:");
   const sent: { id: string; start: { dateTime: string } }[] = [];
   const read: BookingCall[] = [];
   const summed: SummarizedCall[] = [];
+  const written: CallFindings[] = [];
   const messages: string[] = [];
   let phoneSessionId = "phone-booking";
   let live = true;
@@ -90,54 +120,80 @@ async function bookingCall(
       },
     },
   );
-  const errands = new OutboundErrandOrchestrator({
-    store: ledger.phoneErrands,
-    now: () => new Date(at),
-    timeZone: "Europe/Madrid",
-    ownerLocale: () => options.ownerLocale,
-    ownerTimeZone: () => options.ownerTimeZone,
-    schedulerIntervalMs: 0,
-    researchSources: {},
-    calendarSaveWaitMs: options.calendarSaveWaitMs,
-    getPhoneLineSettings: () => ledger.phoneLineSettings(),
-    judgeErrand: async () => review,
-    summarizeCall: async (call) => {
-      summed.push(call);
-      return options.summary;
-    },
-    readBooking: async (call) => {
-      read.push(call);
-      options.onRead?.();
-      if (options.reading instanceof Error) throw options.reading;
-      return options.reading ?? settled;
-    },
-    bookingCalendar: (_session, isAuthorized) =>
-      options.lastTurn ? undefined : calendar.bind(isAuthorized),
-    ...(options.lastTurn && {
-      callWork: {
-        intoReport: async (_session, _waitMs, save) => {
-          const outcome = "unrecorded" as const;
-          const findings = [
-            ...(options.said ? [{ outcome, text: options.said }] : []),
-            ...(isAsked ? [{ outcome, text: LOOKED, isLastLook: true }] : []),
-          ];
-          const text = findings.map((finding) => finding.text).join("\n\n");
-          save(findings.length ? { text, findings, sources: [] } : undefined, false);
-        },
-        reported() {},
+  const dials: string[] = [];
+  const plans = options.objective ? new SessionPlanStore(ledger.database) : undefined;
+  const owners = { voiceSessionId: "owner", threadGeneration: 1, updatedBy: "user" } as const;
+  if (options.objective)
+    plans!.replacePlan({
+      ...owners,
+      expectedRevision: 0,
+      items: [{ id: "dinner", text: options.objective, status: "in_progress" }],
+    });
+  const start = () =>
+    new OutboundErrandOrchestrator({
+      store: ledger.phoneErrands,
+      sessionPlans: plans,
+      readSessionThreadGeneration: () => 1,
+      now: () => new Date(at),
+      timeZone: "Europe/Madrid",
+      ownerLocale: () => options.ownerLocale,
+      ownerTimeZone: () => options.ownerTimeZone,
+      schedulerIntervalMs: 0,
+      researchSources: {},
+      calendarSaveWaitMs: options.calendarSaveWaitMs,
+      getPhoneLineSettings: () => ledger.phoneLineSettings(),
+      judgeErrand: async () => review && { ...review, ...(plans && { objectiveResolved: true }) },
+      judgeCallback: async () => confirmed,
+      readCallBack: ringsAbout(),
+      lookAgain: options.look,
+      summarizeCall: async (call) => {
+        summed.push(call);
+        await options.summing;
+        return options.summary;
       },
-    }),
-    deliverOwnerChat: async ({ text }) => {
-      messages.push(text);
-      return { delivered: true, persisted: true, liveClients: 1, pushSent: false };
-    },
-    phoneLineControl: {
-      snapshot: () => ({ connected: true, deviceId: "line", callState: null, updatedAt: null }),
-      isCellularCallInProgress: () => false,
-      onCallStateChange: () => () => {},
-      placeCall: async () => ({ ok: true, commandId: "simulated", timestamp: now }),
-    },
-  });
+      writeCallWork: async (work) => {
+        written.push(work);
+        return undefined;
+      },
+      readBooking: async (call) => {
+        read.push(call);
+        options.onRead?.();
+        if (options.reading instanceof Error) throw options.reading;
+        return options.reading ?? settled;
+      },
+      bookingCalendar: (_session, isAuthorized) =>
+        options.lastTurn ? undefined : calendar.bind(isAuthorized),
+      ...(options.lastTurn && {
+        callWork: {
+          intoReport: async (_session, _waitMs, save) => {
+            await options.work?.();
+            if (options.isSlow) return save(undefined, true);
+            const outcome = "unrecorded" as const;
+            const findings = [
+              ...(options.said ? [{ outcome, text: options.said }] : []),
+              ...(isAsked ? [{ outcome, text: LOOKED, isLastLook: true }] : []),
+            ];
+            const text = findings.map((finding) => finding.text).join("\n\n");
+            save(findings.length ? { text, findings, sources: [] } : undefined, false);
+          },
+          reported() {},
+        },
+      }),
+      deliverOwnerChat: async ({ text }) => {
+        messages.push(text);
+        return { delivered: true, persisted: true, liveClients: 1, pushSent: false };
+      },
+      phoneLineControl: {
+        snapshot: () => ({ connected: true, deviceId: "line", callState: null, updatedAt: null }),
+        isCellularCallInProgress: () => false,
+        onCallStateChange: () => () => {},
+        placeCall: async () => {
+          dials.push(at);
+          return { ok: true, commandId: "simulated", timestamp: now };
+        },
+      },
+    });
+  let errands = start();
   cleanups.push(() => {
     errands.close();
     ledger.close();
@@ -146,7 +202,11 @@ async function bookingCall(
     goal: "Reserva una mesa para dos mañana a las ocho de la tarde.",
     venueName,
     phoneNumber,
-    mandate: options.mandate ?? { action: "transaction" },
+    mandate: options.mandate ?? {
+      action: "transaction",
+      ...(plans && { planItemId: "dinner" }),
+    },
+    contextNotes: options.contextNotes,
     targetLanguage: options.language ?? "es-ES",
   });
   if (placed.status !== "dialing") throw new Error(JSON.stringify(placed));
@@ -162,17 +222,75 @@ async function bookingCall(
   );
   const { errandId } = placed;
   return {
+    /** The scheduled work runs at that time. Returns what the call it places knows, if there is one. */
+    async nextCall(time: string) {
+      at = time;
+      await errands.processScheduledWork();
+      return errands.pendingCalls().at(-1)?.brief.renderedPrompt;
+    },
+    /** That call ends, answered or not. */
+    async nextEnds(lines: string[]) {
+      phoneSessionId = `phone-${at}`;
+      const isAnswered = lines.length > 0;
+      if (isAnswered)
+        errands.claimPendingOutboundCall({
+          phoneSessionId,
+          dialedNumber: phoneNumber,
+          callDirection: "outbound",
+        });
+      messages.length = 0;
+      options.lines = lines;
+      if (isAnswered) return this.hangUp();
+      await errands.handlePhoneCallEnded({ errandId, connected: false, events: [] });
+      return messages.join("\n");
+    },
+    dials,
     sent,
     read,
     summed,
+    messages,
+    inbox: () => ledger.phoneErrands.listInboxItems({ includeExpired: true }),
+    /** What the shared plan says of an item, which is the errand itself unless named. */
+    planned: (id = errandId) =>
+      plans!.getPlan("owner", 1).items.find((item) => item.id === id)?.status,
+    /** The owner ticks off the objective by themselves. */
+    settleObjective: () =>
+      plans!.patchItem({
+        ...owners,
+        itemId: "dinner",
+        patch: { status: "done" },
+        expectedRevision: plans!.getPlan("owner", 1).revision,
+      }),
+    /** What the review of the next calls says. */
+    judge: (next: ErrandReview) => void (review = next),
+    resume: (decision: "resume" | "cancel" | "status") =>
+      errands.resumeErrandWithOwnerAnswer(errandId, "Solo pregunta cómo está.", {
+        source: "owner_chat",
+        decision,
+      }),
+    restart() {
+      errands.close();
+      errands = start();
+    },
+    /** The venue rings back with its answer. */
+    ringsBack: (askAfter: AskAfterCall) =>
+      errands.handleInboundCallEnded({
+        phoneSessionId: "phone-back",
+        callerNumber: phoneNumber,
+        events: eventsOf([
+          "Hola, de Taberna del Mar, la mesa queda confirmada para mañana a las ocho.",
+        ]),
+        askAfter,
+      }),
+    written,
     ledger,
     errandId,
     /** The operator saves the event while the call is up. */
     save: () => binding.invoke(paCalendarCreateEventToolName, slot, { toolCallId: "save" }),
     cancel: () =>
       ledger.phoneErrands.updateErrand(errandId, { state: "cancelled", updatedAt: now }),
-    /** She asks the owner about an offer, and the owner presses "No, cancel". */
-    async refuse() {
+    /** She asks the owner about an offer. */
+    async ask() {
       await errands.handleOwnerEscalation({
         sessionId: phoneSessionId,
         escalationId: "offer",
@@ -181,6 +299,11 @@ async function bookingCall(
         question: "Solo queda mesa a las diez. ¿La cojo?",
         createdAt: now,
       });
+      messages.length = 0;
+    },
+    /** The same, and the owner presses "No, cancel". */
+    async refuse() {
+      await this.ask();
       const card = ledger.phoneErrands.getPendingDecisionCardForErrand(errandId)!;
       const answer = await errands.answerDecisionCard({
         cardId: card.cardId,
@@ -219,21 +342,15 @@ async function bookingCall(
         "Perfecto, queda reservada para dos mañana a las ocho.",
         "Muchas gracias, hasta mañana.",
       ];
-      const events = lines.map(
-        (text, sequence) =>
-          ({
-            eventId: "event-" + sequence,
-            type: sequence % 2 ? "AssistantTurnFinal" : "UserTurnFinal",
-            payload: { text, turnId: voiceTurnId("line", "assistant", sequence) },
-            createdAt: now,
-          }) as unknown as EventEnvelope,
-      );
+      const events = eventsOf(lines);
       const { lastTurn } = options;
       const askAfter: AskAfterCall | undefined =
         lastTurn && (async (turn) => (isAsked = lastTurn(turn)));
       const end = { phoneSessionId, connected: true, events, askAfter };
-      await errands.handlePhoneCallEnded(end);
-      await errands.handlePhoneCallEnded(end);
+      // A restart does not hear of it again.
+      const daemon = errands;
+      await daemon.handlePhoneCallEnded(end);
+      await daemon.handlePhoneCallEnded(end);
       expect(messages).toHaveLength(1);
       return messages[0]!;
     },
@@ -314,11 +431,461 @@ test("there is no last turn where nothing was booked, and the report claims noth
   expect(await withoutApp.hangUp()).toContain(missing);
 });
 
+describe("when what was booked does not suit the owner after all", () => {
+  const WRONG =
+    "Mañana a las ocho no puede ser. A partir del viernes le viene bien cualquier noche.";
+  const LATER = "2026-12-23T18:01:00.000Z";
+  const RINGS = "ringing them again to change it";
+  /** The last turn has the venue rung again each time, and keeps what it was answered. */
+  const ringsAgain = async (options: Parameters<typeof bookingCall>[0] = {}) => {
+    const answers: unknown[] = [];
+    const call = await bookingCall({
+      ...options,
+      lastTurn: ({ ringAgain }) => answers.push(ringAgain!(WRONG)) > 0,
+    });
+    return { ...call, answers, errand: () => call.ledger.phoneErrands.getErrand(call.errandId)! };
+  };
+
+  test("the matter stays open, and the venue is rung again by day to change it", async () => {
+    const call = await ringsAgain();
+    const report = await call.hangUp();
+    expect(report).toContain(`${venueName} (Still open)`);
+    expect(report).toContain("ringing them again to change it (Wed, 23 Dec 2026, 19:00");
+    expect(call.errand()).toMatchObject({ state: "scheduled_retry", completedAt: null });
+
+    const prompt = await call.nextCall("2026-12-23T18:01:00.000Z");
+    expect(prompt).toContain(WRONG);
+    expect(prompt).toContain("no para añadir otra reserva");
+    // It is no mere question of how things stand.
+    expect(prompt).not.toContain("Comprueba solo la petición");
+    expect(call.errand()).toMatchObject({ state: "dialing", retryCount: 1 });
+  });
+
+  test("the notes are brought up to date first, and the call still knows what to change", async () => {
+    const fresh = Promise.withResolvers<string>();
+    const looks: unknown[] = [];
+    const call = await ringsAgain({
+      look: (later) => {
+        looks.push(later.since);
+        return fresh.promise;
+      },
+    });
+    await call.hangUp();
+    await call.nextCall(LATER);
+    // Otherwise it finds only a booking that stands there, and takes the matter as done.
+    const fromCall = { kind: "untrusted", source: "earlier call" };
+    expect(looks).toEqual([
+      {
+        place: { ...fromCall, data: expect.any(String) },
+        toPutRight: { ...fromCall, data: WRONG },
+        owner: [],
+      },
+    ]);
+    expect(call.dials).toEqual([now]);
+
+    fresh.resolve("El viernes por la noche está libre.");
+    await until(() => call.dials.length > 1);
+    const prompt = (await call.nextCall(LATER))!;
+    expect(prompt).toContain("El viernes por la noche está libre.");
+    expect(prompt).toContain(`no para añadir otra reserva ni otro pedido: ${WRONG}`);
+    expect(looks).toHaveLength(1);
+  });
+
+  test("called off while the notes are brought up to date, nobody rings", async () => {
+    const fresh = Promise.withResolvers<string>();
+    let signal: AbortSignal | undefined;
+    const call = await ringsAgain({
+      look: (_later, stop) => {
+        signal = stop;
+        return fresh.promise;
+      },
+    });
+    await call.hangUp();
+    await call.nextCall(LATER);
+    expect(signal?.aborted).toBe(false);
+    await call.resume("cancel");
+    fresh.resolve("El viernes por la noche está libre.");
+    await call.nextCall("2026-12-23T18:02:00.000Z");
+    expect(call.dials).toEqual([now]);
+    expect(call.errand().state).toBe("cancelled");
+  });
+
+  test("what the owner has said comes after what to change, and both before the notes", async () => {
+    const call = await ringsAgain({ contextNotes: "Una mesa tranquila junto a la ventana." });
+    await call.hangUp();
+    const { brief } = call.errand();
+    call.ledger.phoneErrands.updateErrand(call.errandId, {
+      brief: { ...brief!, ownerInstructions: ["Con trona para el niño."] },
+    });
+    const prompt = (await call.nextCall(LATER))!;
+    const places = [WRONG, "Con trona para el niño.", "Una mesa tranquila"].map((text) =>
+      prompt.indexOf(text),
+    );
+    expect(places).not.toContain(-1);
+    expect(places).toEqual(places.toSorted((a, b) => a - b));
+  });
+
+  test.each(["voicemail", "menu"] as const)(
+    "a %s hears nothing of it, so the next call still has it to change",
+    async (verdict) => {
+      const call = await ringsAgain();
+      await call.hangUp();
+      await call.nextCall(LATER);
+      call.judge({ verdict, commitment: "none", evidence: 0 });
+      const report = await call.nextEnds(["Ha llamado a la Taberna del Mar."]);
+      expect(report).toContain("What was agreed before still stands there:");
+      expect(await call.nextCall("2026-12-23T18:30:00.000Z")).toContain(WRONG);
+    },
+  );
+
+  test("somebody who heard nothing of her has changed nothing either", async () => {
+    const call = await ringsAgain();
+    await call.hangUp();
+    await call.nextCall(LATER);
+    call.judge({ verdict: "unheard", commitment: "none", evidence: 0 });
+    expect(await call.nextEnds(["¿Sí? ¿Hola?"])).toContain(
+      "What was agreed before still stands there:",
+    );
+    expect(call.errand().brief?.toPutRight).toBe(WRONG);
+  });
+
+  test.each(["voicemail", "menu", "unheard"] as const)(
+    "a booking heard from a call that was read as a %s is locked, and nobody rings to change it",
+    async (verdict) => {
+      const locked: ErrandReview = { verdict, commitment: "made", evidence: 0 };
+      const first = await ringsAgain({ review: locked });
+      await first.hangUp();
+      await first.nextCall(LATER);
+      expect(first.dials).toEqual([now]);
+
+      // The same holds for the call that was to change something.
+      const second = await ringsAgain();
+      await second.hangUp();
+      await second.nextCall(LATER);
+      second.judge(locked);
+      await second.nextEnds(["Su reserva ha sido cambiada."]);
+      await second.nextCall("2026-12-23T18:30:00.000Z");
+      expect(second.dials).toEqual([now, LATER]);
+
+      for (const { errand, answers } of [first, second]) {
+        expect(errand()).toMatchObject({ state: "uncertain", commitmentLocked: true });
+        expect(answers.at(-1)).toEqual({ refused: expect.stringContaining("it is unclear") });
+      }
+    },
+  );
+
+  test("nobody is rung at night", async () => {
+    const call = await ringsAgain();
+    await call.hangUp();
+    // The line was away until then.
+    expect(await call.nextCall("2026-12-24T01:30:00.000Z")).toBeUndefined();
+    expect(call.errand().state).toBe("scheduled_retry");
+    expect(await call.nextCall("2026-12-24T12:00:00.000Z")).toContain(WRONG);
+  });
+
+  test("it is over once they have changed it", async () => {
+    let isWrong = true;
+    const call = await bookingCall({
+      lastTurn: ({ ringAgain }) => {
+        if (isWrong) ringAgain!(WRONG);
+        return true;
+      },
+    });
+    await call.hangUp();
+    await call.nextCall("2026-12-23T18:01:00.000Z");
+    isWrong = false;
+    expect(await call.nextEnds(["Cambiada al viernes a las ocho."])).toContain("(Confirmed)");
+    const { state, brief } = call.ledger.phoneErrands.getErrand(call.errandId)!;
+    expect([state, brief?.toPutRight]).toEqual(["confirmed", undefined]);
+  });
+
+  test("a call that nobody answers is tried again, still to change it", async () => {
+    const call = await ringsAgain();
+    await call.hangUp();
+    await call.nextCall("2026-12-23T18:01:00.000Z");
+    expect(await call.nextEnds([])).toContain("What was agreed before still stands there:");
+    expect(await call.nextCall("2026-12-23T18:30:00.000Z")).toContain(WRONG);
+  });
+
+  test("it does not go on for ever, and then the owner decides", async () => {
+    const call = await ringsAgain();
+    await call.hangUp();
+    for (const time of ["2026-12-23T18:01:00.000Z", "2026-12-23T18:10:00.000Z"]) {
+      expect(await call.nextCall(time)).toContain(WRONG);
+      await call.nextEnds(["Queda como estaba, mañana a las ocho."]);
+    }
+    expect(call.answers).toEqual([
+      { ringsAt: expect.any(String) },
+      { ringsAt: expect.any(String) },
+      { refused: expect.stringContaining("the owner's to decide") },
+    ]);
+    expect(call.errand().state).toBe("confirmed");
+    // They have something to decide, so nothing they read of it sounds settled.
+    expect(call.messages[0]).toContain("(Still open)");
+    expect(call.messages[0]).not.toContain(RINGS);
+    expect(call.inbox()).toHaveLength(3);
+    for (const { title } of call.inbox()) expect(title).toBe(`${venueName} — Still open`);
+  });
+
+  test.each(["en", "es-ES", "it-IT"] as const)(
+    "however much else a call in %s knows, it knows in full what to change",
+    async (language) => {
+      const wrong = `${"Un'altra sera va bene. ".repeat(25)}Fine.`;
+      const call = await bookingCall({
+        language,
+        contextNotes: "Una mesa tranquila junto a la ventana. ".repeat(60),
+        lastTurn: ({ ringAgain }) => "ringsAt" in ringAgain!(wrong),
+      });
+      await call.hangUp();
+      const prompt = await call.nextCall(LATER);
+      const change = {
+        en: "not to add a second one: ",
+        "es-ES": "no para añadir otra reserva ni otro pedido: ",
+        "it-IT": "non ad aggiungere un'altra prenotazione o un altro ordine: ",
+      }[language];
+      expect(prompt).toContain(change + wrong);
+      expect(prompt).toContain(venueName);
+    },
+  );
+
+  test("asked for twice, it is one call, which knows what she wrote last", async () => {
+    const answers: unknown[] = [];
+    const call = await bookingCall({
+      lastTurn: ({ ringAgain }) => answers.push(ringAgain!("El viernes."), ringAgain!(WRONG)) > 0,
+    });
+    await call.hangUp();
+    expect(answers[1]).toEqual(answers[0]);
+    expect(await call.nextCall(LATER)).toContain(WRONG);
+    await call.nextCall("2026-12-23T18:02:00.000Z");
+    expect(call.dials).toEqual([now, LATER]);
+  });
+
+  test("once the owner has the report, nobody rings without their word", async () => {
+    const turns: AfterCallTurn[] = [];
+    const call = await bookingCall({ isSlow: true, lastTurn: (turn) => turns.push(turn) > 0 });
+    expect(await call.hangUp()).toContain("(Confirmed)");
+    const late = { refused: expect.stringMatching(/report .* is written already.*ask them/su) };
+    expect(turns[0]!.ringAgain!(WRONG)).toEqual(late);
+    await call.nextCall(LATER);
+    expect(call.dials).toEqual([now]);
+    expect(call.ledger.phoneErrands.getErrand(call.errandId)!.state).toBe("confirmed");
+  });
+
+  test("a call that was not the last one with the venue can undo nothing", async () => {
+    const turns: AfterCallTurn[] = [];
+    const call = await bookingCall({
+      lastTurn: (turn) => {
+        if (turns.push(turn) === 1) turn.ringAgain!(WRONG);
+        return true;
+      },
+    });
+    await call.hangUp();
+    await call.nextCall(LATER);
+    expect(await call.nextEnds(["Cambiada al viernes a las ocho."])).toContain("(Confirmed)");
+    expect(turns[0]!.ringAgain!(WRONG)).toEqual({
+      refused: expect.stringContaining("another call with them since"),
+    });
+    await call.nextCall("2026-12-23T18:02:00.000Z");
+    expect(call.dials).toEqual([now, LATER]);
+    expect(call.ledger.phoneErrands.getErrand(call.errandId)!.state).toBe("confirmed");
+  });
+
+  test("a report that is still being written tells of the call that it can no longer stop", async () => {
+    const look = Promise.withResolvers<void>();
+    const turns: AfterCallTurn[] = [];
+    const call = await bookingCall({
+      isSlow: true,
+      work: () => look.promise,
+      lastTurn: (turn) => turns.push(turn) > 0,
+    });
+    const report = call.hangUp();
+    await until(() => turns.length > 0);
+    turns[0]!.ringAgain!(WRONG);
+    // However long the look takes, the owner reads of it first.
+    await call.nextCall(LATER);
+    expect(call.dials).toEqual([now]);
+    look.resolve();
+    expect(await report).toContain(RINGS);
+    await call.nextCall("2026-12-23T18:02:00.000Z");
+    expect(call.dials).toHaveLength(2);
+  });
+
+  test("a restart before the report loses neither that nor the call, and doubles neither", async () => {
+    const work = Promise.withResolvers<void>();
+    let hasBegun = false;
+    const call = await ringsAgain({
+      work: () => {
+        if (hasBegun) return;
+        hasBegun = true;
+        return work.promise;
+      },
+    });
+    const cutOff = call.hangUp().catch(() => "");
+    await until(() => hasBegun);
+    call.restart();
+    work.resolve();
+    await cutOff;
+    expect(call.messages).toEqual([]);
+
+    expect(await call.nextCall(LATER)).toContain(WRONG);
+    await call.nextCall("2026-12-23T18:02:00.000Z");
+    expect(call.messages).toEqual([expect.stringContaining(RINGS)]);
+    expect(call.dials).toEqual([now, LATER]);
+  });
+
+  const UNCLEAR: ErrandReview = { verdict: "unverified", commitment: "possible" };
+
+  test("nobody rings to change what may not have been agreed, or what was only asked about", async () => {
+    const call = await ringsAgain({ review: UNCLEAR });
+    await call.hangUp();
+    expect(call.errand().state).toBe("uncertain");
+    expect(await call.nextCall(LATER)).toBeUndefined();
+
+    expect(await call.resume("status")).toMatchObject({ action: "dialing" });
+    call.judge(confirmed);
+    expect(await call.nextEnds(["Sí, la tienen para mañana a las ocho."])).not.toContain(RINGS);
+    await call.nextCall("2026-12-23T18:10:00.000Z");
+    const unclear = { refused: expect.stringContaining("only to ask how things stand") };
+    expect(call.answers).toEqual([unclear, unclear]);
+    expect(call.dials).toEqual([now, LATER]);
+  });
+
+  test("what the call had settled in the shared plan is open until the venue has changed it", async () => {
+    let isWrong = true;
+    const seen: unknown[] = [];
+    const call = await bookingCall({
+      objective: "Cena para dos",
+      lastTurn: ({ ringAgain }) => {
+        seen.push(call.planned("dinner"));
+        if (isWrong) ringAgain!(WRONG);
+        return true;
+      },
+    });
+    expect(await call.hangUp()).toContain(RINGS);
+    expect([call.planned("dinner"), call.planned()]).toEqual(["in_progress", "pending"]);
+    expect(await call.nextCall(LATER)).toContain(WRONG);
+    isWrong = false;
+    expect(await call.nextEnds(["Cambiada al viernes a las ocho."])).toContain("(Confirmed)");
+    expect([call.planned("dinner"), call.planned()]).toEqual(["done", "done"]);
+    // Each call had settled it by the time the last turn began.
+    expect(seen).toEqual(["done", "done"]);
+  });
+
+  test("no call is promised for a plan that was settled in another way", async () => {
+    const answers: unknown[] = [];
+    const call = await bookingCall({
+      objective: "Cena para dos",
+      // Something is missing, so the call itself settles nothing in the plan.
+      mandate: { action: "transaction", planItemId: "dinner", requested: ["price"] },
+      lastTurn: ({ ringAgain }) => {
+        call.settleObjective();
+        return answers.push(ringAgain!(WRONG)) > 0;
+      },
+    });
+    expect(await call.hangUp()).not.toContain(RINGS);
+    expect(answers).toEqual([{ refused: expect.stringContaining("The plan") }]);
+    await call.nextCall(LATER);
+    expect(call.dials).toEqual([now]);
+  });
+
+  test("a promised call that the plan no longer wants says what still stands at the venue", async () => {
+    const call = await ringsAgain({ objective: "Cena para dos" });
+    await call.hangUp();
+    call.settleObjective();
+    await call.nextCall(LATER);
+    expect(call.dials).toEqual([now]);
+    const news = call.inbox().find(({ title }) => title.endsWith("Not called"));
+    expect(news!.summary).toContain("The plan changed.");
+    expect(news!.summary).toContain("What was agreed before still stands there:");
+    expect(await call.resume("cancel")).toMatchObject({
+      action: "cancelled",
+      note: expect.stringContaining("What was agreed before still stands there:"),
+    });
+  });
+
+  test("the report of an errand that was called off meanwhile promises no call", async () => {
+    const call = await ringsAgain({ work: async () => void call.cancel() });
+    expect(await call.hangUp()).not.toContain(RINGS);
+    expect(call.answers).toEqual([{ ringsAt: expect.any(String) }]);
+    await call.nextCall(LATER);
+    expect(call.dials).toEqual([now]);
+  });
+
+  test("nor does one that was called off while that report was written", async () => {
+    const summing = Promise.withResolvers<void>();
+    const call = await ringsAgain({ summary: "La mesa es vuestra.", summing: summing.promise });
+    const report = call.hangUp();
+    await until(() => !!call.ledger.phoneErrands.pendingOutcome("phone-booking")?.ringsAgain);
+    call.cancel();
+    summing.resolve();
+    expect(await report).not.toContain(RINGS);
+    await call.nextCall(LATER);
+    expect(call.dials).toEqual([now]);
+  });
+
+  test("an errand that waits for another call gets no word of this one", async () => {
+    const answers: unknown[] = [];
+    const call = await bookingCall({
+      lastTurn: ({ ringAgain }) => {
+        const { phoneErrands } = call.ledger;
+        phoneErrands.updateErrand(call.errandId, {
+          state: "scheduled_retry",
+          nextRetryAt: LATER,
+          brief: {
+            ...phoneErrands.getErrand(call.errandId)!.brief!,
+            pendingDialReason: "owner_resume",
+          },
+          updatedAt: now,
+        });
+        return answers.push(ringAgain!(WRONG)) > 0;
+      },
+    });
+    expect(await call.hangUp()).not.toContain(RINGS);
+    expect(answers).toEqual([{ refused: expect.stringContaining("for something else already") }]);
+  });
+
+  test("when the venue rings back, only the report of that call tells of the next one", async () => {
+    const work = Promise.withResolvers<void>();
+    let waits = 0;
+    const call = await bookingCall({
+      review: { verdict: "callback", commitment: "none", evidence: 0 },
+      lines: ["Os llamo en un momento para confirmar la mesa.", "Vale, gracias."],
+      work: () => (waits++ ? undefined : work.promise),
+      lastTurn: () => true,
+    });
+    const first = call.hangUp().catch(() => "");
+    await until(() => waits > 0);
+    await call.ringsBack(async ({ ringAgain }) => "ringsAt" in ringAgain!(WRONG));
+    expect(call.messages).toEqual([expect.stringContaining(RINGS)]);
+    work.resolve();
+    await first;
+    expect(call.messages.filter((text) => text.includes(RINGS))).toHaveLength(1);
+    expect(call.messages).toHaveLength(2);
+
+    expect(await call.nextCall(LATER)).toContain(WRONG);
+    await call.nextCall("2026-12-23T18:02:00.000Z");
+    expect(call.dials).toEqual([now, LATER]);
+  });
+
+  test("an errand that was called off meanwhile stays called off", async () => {
+    const answers: unknown[] = [];
+    const call = await bookingCall({
+      lastTurn: ({ ringAgain }) => {
+        call.cancel();
+        return answers.push(ringAgain!(WRONG)) > 0;
+      },
+    });
+    await call.hangUp();
+    expect(answers).toEqual([{ refused: "This errand is over." }]);
+    expect(call.ledger.phoneErrands.getErrand(call.errandId)!.state).toBe("cancelled");
+  });
+});
+
 test("a save the hang-up interrupts is finished, not repeated", async () => {
   const google = Promise.withResolvers<Response>();
   const call = await bookingCall({ google: () => google.promise });
   const saving = call.save();
-  while (!call.sent.length) await Bun.sleep(1);
+  await until(() => !!call.sent.length);
   const report = call.hangUp();
   await Bun.sleep(5);
   google.resolve(Response.json(call.sent[0]));
@@ -331,7 +898,7 @@ test("a save with no answer yet is reported as unknown and not tried again", asy
   const google = Promise.withResolvers<Response>();
   const call = await bookingCall({ google: () => google.promise, calendarSaveWaitMs: 5 });
   const saving = call.save();
-  while (!call.sent.length) await Bun.sleep(1);
+  await until(() => !!call.sent.length);
   expect(await call.save()).toMatchObject({ data: { deduplicated: true, eventId: null } });
   expect(await call.hangUp()).toContain("its result is unknown. Check the calendar.");
   expect(call.sent).toHaveLength(1);
@@ -619,6 +1186,20 @@ test.each(["The eye test is on Thursday at 17:00.", undefined])(
     expect(item!.summary).toStartWith(`${summary ?? settledAs} Please check: ${doubts.cost}.`);
   },
 );
+
+test("whoever writes of a call knows that the owner was asked, and whose yes has the venue rung again", async () => {
+  for (const isAsked of [undefined, true]) {
+    const call = await bookingCall({
+      lastTurn: () => true,
+      said: "They want a deposit.",
+      review: { verdict: "changed", commitment: "none", evidence: 0 },
+    });
+    if (isAsked) await call.ask();
+    await call.hangUp();
+    expect(call.summed.map((sum) => sum.isAsked)).toEqual([isAsked]);
+    expect(call.written.map((work) => work.isAsked)).toEqual([isAsked]);
+  }
+});
 
 test("whoever sums a call up has what the review, the calendar and an earlier call came to", async () => {
   const { language, lines } = calls[0];

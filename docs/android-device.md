@@ -36,6 +36,19 @@ Replace the package and selectors to drive another app. Combine exact `--id`, `-
 
 Android allows only one UI automation session at a time. If another tool holds it, screenshots and package status still work. Keep screen data private. Screenshots require a new file, and UI dumps can include personal content even though password fields are filtered.
 
+## See which keys arrive on a call
+
+A phone whose calls Overseer answers can log the key tones it hears, to check key presses from another phone. The log is off by default because keys can be PINs. It holds no audio. Switch it on before the call:
+
+```sh
+adb -s "$ADB_ADDRESS" shell setprop log.tag.OverseerHeardKeys DEBUG
+adb -s "$ADB_ADDRESS" logcat -v time -s OverseerHeardKeys
+```
+
+`Listening for keys` appears once the assistant hears the call, then a line for each key. Switch it off with `setprop log.tag.OverseerHeardKeys INFO`. A restart of the phone also does that.
+
+Keys that were sent as `audio_tone` are part of the call audio. Keys that were sent as `network_key` travel apart from it, and the receiving phone's modem decides whether to play them. If they appear, they arrived. If they do not, that alone does not show that they were lost.
+
 ## Verify an Overseer release
 
 This updates a real phone. For the standard check on an emulator, see [Verify the installed release](vesper-updates.md#verify-the-installed-release).

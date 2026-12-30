@@ -606,6 +606,8 @@ final class PhoneLineNativeWebRtcSession {
     private volatile OutputStream txOutputStream;
     private volatile Thread txWriterThread;
     private volatile NativePhoneRtcPeer rtcPeer;
+    /** Only the capture thread uses it. Null unless its log is on. */
+    private PhoneLineHeardKeys heardKeys;
 
     PhoneLineNativeWebRtcSession(
         Context appContext,
@@ -678,9 +680,9 @@ final class PhoneLineNativeWebRtcSession {
             },
             () -> {
                 duplexMonitor.onAssistantPlaybackStopped(System.currentTimeMillis());
-                final long frameNs = TimeUnit.MILLISECONDS.toNanos(PhoneLineInBandDtmfSynthesizer.FRAME_MS);
-                final long[] nextFrameDeadlineNs = { System.nanoTime() };
-                return PhoneLineInBandDtmfSynthesizer.streamSequence(
+                final long startedNs = System.nanoTime();
+                final long[] writtenBytes = { 0L };
+                PhoneLineDtmfPlayer.Result result = PhoneLineInBandDtmfSynthesizer.streamSequence(
                     digits,
                     SAMPLE_RATE,
                     toneDurationMs,
@@ -690,18 +692,22 @@ final class PhoneLineNativeWebRtcSession {
                         if (!txGate.offerDtmfFrame(frame, 50L, closed, aborted)) {
                             return false;
                         }
-                        nextFrameDeadlineNs[0] += frameNs;
-                        long remainingNs = nextFrameDeadlineNs[0] - System.nanoTime();
-                        if (remainingNs > 0L) {
-                            long ms = remainingNs / 1_000_000L;
-                            int nanos = (int) (remainingNs % 1_000_000L);
-                            Thread.sleep(ms, nanos);
-                        }
+                        writtenBytes[0] += frame.length;
+                        TimeUnit.NANOSECONDS.sleep(PhoneLineInBandDtmfSynthesizer.waitNs(
+                            writtenBytes[0], SAMPLE_RATE, System.nanoTime() - startedNs
+                        ));
                         return !closed.get();
                     }
                 );
+                // Her speech goes on only once the player has caught up, or it would stay late for good.
+                if (result.ok()) sleepQuietly(PhoneLineInBandDtmfSynthesizer.LEAD_SILENCE_MS);
+                return result.via(PhoneLineDtmfPlayer.SENT_AS_AUDIO_TONE);
             }
         );
+    }
+
+    boolean canSendTones() {
+        return !closed.get() && txOutputStream != null;
     }
 
     String callId() {
@@ -1559,6 +1565,12 @@ final class PhoneLineNativeWebRtcSession {
 
         if (drainedInitialRxBacklog.compareAndSet(false, true)) {
             drainStalePipeBytes(in, MAX_INITIAL_RX_BACKLOG_BYTES);
+            if (Log.isLoggable(PhoneLineHeardKeys.LOG_TAG, Log.DEBUG)) {
+                Log.d(PhoneLineHeardKeys.LOG_TAG, "Listening for keys");
+                heardKeys = new PhoneLineHeardKeys(
+                    SAMPLE_RATE, key -> Log.d(PhoneLineHeardKeys.LOG_TAG, key.toString())
+                );
+            }
         }
 
         byte[] chunk = new byte[capacity];
@@ -1580,6 +1592,7 @@ final class PhoneLineNativeWebRtcSession {
             }
         }
         if (offset > 0) {
+            if (heardKeys != null) heardKeys.accept(chunk, offset);
             double rms = PhoneLineDuplexMonitor.computePcm16Rms(chunk, 0, offset);
             OwnerSpeech event = duplexMonitor.onRxFrame(offset, rms, System.currentTimeMillis());
             if (ownerSpeech && event != null) mainHandler.post(() -> {

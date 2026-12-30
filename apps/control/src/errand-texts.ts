@@ -5,6 +5,7 @@ import {
   type VoiceLocale,
 } from "@overseer/protocol";
 import type { ErrandBeyond } from "@overseer/provider-openai";
+import type { EndedBy, NoPickup } from "./call-end.ts";
 import type { ModelRefusal } from "./worker-profiles.ts";
 
 /** What a venue was asked for and has not said. The next call is given these words as they are. */
@@ -35,10 +36,13 @@ const EN = {
     price: "Price",
     details: "Details",
     callbackWindow: "Callback window",
+    calledFrom: "Called from",
     calendar: "Calendar",
     open: "Open",
     notes: "Notes",
     saidYes: (offer: string) => `You said yes to: ${offer}`,
+    ringsAgain: (at: string) =>
+      `This does not suit you after all, so I am ringing them again to change it (${at}).`,
     /** Nobody on the call heard it, so it must not read like something said or agreed there. */
     unsaid: "Not said on the call. I looked this up or did it myself:",
     looked: "What it says of the calendar comes from looking at it after the call.",
@@ -53,6 +57,7 @@ const EN = {
     partial: "Partially confirmed",
     pending_callback: "Awaiting callback",
     unanswered: "Unanswered",
+    menu: "Only a phone menu",
     escalated: "Needs your input",
     failed: "Failed",
     stillOpen: "Still open",
@@ -61,6 +66,58 @@ const EN = {
     declined: "Declined",
     doubted: "Went ahead, please check",
   },
+  /** A call that nobody picked up, as far as the phone knows why. */
+  noPickup: {
+    no_answer: {
+      label: "Nobody picked up",
+      notes: "It rang, and nobody picked up.",
+      followup: "It rang, and nobody picked up",
+    },
+    busy: { label: "Busy", notes: "The number was busy.", followup: "The number was busy" },
+    rejected: {
+      label: "Call turned down",
+      notes: "They turned the call down without picking up.",
+      followup: "They turned the call down",
+    },
+    bad_number: {
+      label: "Number not reachable",
+      notes:
+        "The network says that this number cannot be reached. It may be wrong or no longer in use.",
+      followup: "The number cannot be reached",
+    },
+    hung_up: {
+      label: "Hung up before anybody picked up",
+      notes: "The call was hung up on this side before anybody picked up.",
+      followup: "Hung up on this side before anybody picked up",
+    },
+    network_ended: {
+      label: "Never got through",
+      notes:
+        "The call never got through: the network ended it before it rang there. The SIM in the phone that it went out from may be out of credit, or not allowed to call this number. That is likely, but not certain. Another call from the same phone would probably end the same way.",
+      followup: "The network ended the call before it rang",
+    },
+    not_sent: {
+      label: "Never went out",
+      notes:
+        "The call never went out: the phone or its SIM could not start it. It may have no signal, or the SIM may not be allowed to call.",
+      followup: "The phone could not start the call",
+    },
+    unknown: {
+      label: "Unanswered",
+      notes:
+        "The call ended before anybody picked up. The phone did not say why, so it is not known whether it rang there.",
+      followup: "Nobody picked up",
+    },
+  } satisfies Record<NoPickup | "unknown", Record<"label" | "notes" | "followup", string>>,
+  /** How a call ended that was picked up. */
+  ended: {
+    assistant: "I hung up.",
+    other_side: "They hung up.",
+    network: "The network ended the call.",
+    this_phone: "It was hung up on the phone that it went out from.",
+    voice: "My voice connection failed during the call. That was on our side, not theirs.",
+    unknown: "The phone did not say who ended the call.",
+  } satisfies Record<EndedBy, string>,
   calendar: {
     failed: "The event could not be saved.",
     looking: "I am still looking whether this is in it, and will tell you.",
@@ -78,17 +135,18 @@ const EN = {
   title: {
     outcome: {
       confirmed: "confirmed",
-      partial: "partial",
-      pending_callback: "pending_callback",
+      partial: "partly settled",
+      pending_callback: "they will call back",
       declined: "declined",
       unanswered: "unanswered",
-      escalated: "escalated",
-      uncertain: "uncertain",
+      escalated: "needs your decision",
+      uncertain: "please check",
       failed: "failed",
     } satisfies Record<PhoneErrandOutcomeClassification, string> as Record<
       PhoneErrandOutcomeClassification,
       string
     >,
+    received: "information received",
     doubted: "went ahead, please check",
     calledBack: (venue: string) => `${venue} called back`,
     cancelled: "Cancelled",
@@ -221,6 +279,7 @@ const EN = {
     partialOpen: (words: string) => `Partial confirmation — still open: ${words}`,
     partialFrom: (venue: string) => `Partial confirmation from ${venue}; review remaining details`,
     callAgain: "Decide whether to call again.",
+    stillStands: (terms: string) => `What was agreed before still stands there: ${terms}`,
     nothingAgreed: NOTHING_AGREED,
     unchecked:
       "The result could not be checked, so it is unknown whether anything was settled. Ask the venue before repeating the errand.",
@@ -258,8 +317,12 @@ const EN = {
     nothingTranscribed: "Nothing the venue said was transcribed.",
     noTranscript: "The call connected, but there was no usable transcript to confirm the result.",
     mute: "They picked up, but I could not speak, so they heard nothing from me.",
+    unheard:
+      "Somebody came on the line, but I said nothing to them, so they heard nothing from me.",
     voicemail: "Reached voicemail; no live confirmation.",
-    unanswered: "The call did not connect or went unanswered.",
+    menu: (keys: number) =>
+      `I only reached a phone menu or a recording, and nobody came on the line.${keys ? ` I pressed ${keys === 1 ? "one key" : `${keys} keys`}.` : ""}`,
+    lastHeard: (words: string) => `The last I heard: “${words}”`,
     endedWaiting: "The call ended while waiting for your decision.",
     promisedCallback: (words: string) => `Venue promised callback: ${words}`,
     finished: "Call finished.",
@@ -285,7 +348,7 @@ const EN = {
     price: (price: string) => `price: ${price}`,
     review: (venue: string, reason: string, goal: string) => `${venue}: ${reason} — goal: ${goal}`,
     voicemail: "Reached voicemail",
-    unanswered: "Call went unanswered",
+    menu: "Only reached a phone menu",
     escalated: (question = "owner input needed") => `Escalated mid-call (${question})`,
     doubted: (terms = "review pending details") => `Went ahead, please check (${terms})`,
     partial: (terms = "review pending details") => `Partially confirmed (${terms})`,
@@ -318,10 +381,13 @@ const ES: ErrandTexts = {
     price: "Precio",
     details: "Detalles",
     callbackWindow: "Cuándo llamarán",
+    calledFrom: "Llamada desde",
     calendar: "Calendario",
     open: "Pendiente",
     notes: "Notas",
     saidYes: (offer) => `Dijiste que sí a: ${offer}`,
+    ringsAgain: (at) =>
+      `Al final no te viene bien, así que vuelvo a llamar para cambiarlo (${at}).`,
     unsaid: "No se dijo en la llamada. Lo miré o lo hice yo:",
     looked: "Lo que dice del calendario viene de haberlo mirado después de la llamada.",
     restInChat: "El resto está en el chat, en el informe de esta llamada.",
@@ -336,6 +402,7 @@ const ES: ErrandTexts = {
     partial: "Confirmado en parte",
     pending_callback: "A la espera de que llamen",
     unanswered: "Sin respuesta",
+    menu: "Solo un menú telefónico",
     escalated: "Necesita tu decisión",
     failed: "No salió bien",
     stillOpen: "Sigue pendiente",
@@ -343,6 +410,60 @@ const ES: ErrandTexts = {
     uncertain: "Por comprobar",
     declined: "Rechazado",
     doubted: "Salió adelante, compruébalo",
+  },
+  noPickup: {
+    no_answer: {
+      label: "Nadie contestó",
+      notes: "Sonó y nadie contestó.",
+      followup: "Sonó y nadie contestó",
+    },
+    busy: {
+      label: "Comunicaba",
+      notes: "El número comunicaba.",
+      followup: "El número comunicaba",
+    },
+    rejected: {
+      label: "Llamada rechazada",
+      notes: "Rechazaron la llamada sin contestar.",
+      followup: "Rechazaron la llamada",
+    },
+    bad_number: {
+      label: "Número no disponible",
+      notes:
+        "La red dice que no se puede llamar a este número. Puede que esté mal o que ya no exista.",
+      followup: "No se puede llamar a ese número",
+    },
+    hung_up: {
+      label: "Se colgó antes de que contestaran",
+      notes: "La llamada se colgó desde este lado antes de que nadie contestara.",
+      followup: "Se colgó desde este lado antes de que contestaran",
+    },
+    network_ended: {
+      label: "No llegó a sonar",
+      notes:
+        "La llamada no llegó a establecerse: la red la cortó antes de que sonara allí. Puede que la SIM del teléfono desde el que salió no tenga saldo o no pueda llamar a este número. Es probable, pero no seguro. Otra llamada desde el mismo teléfono seguramente acabaría igual.",
+      followup: "La red cortó la llamada antes de que sonara",
+    },
+    not_sent: {
+      label: "No llegó a salir",
+      notes:
+        "La llamada no llegó a salir: el teléfono o su SIM no pudieron iniciarla. Puede que no tenga cobertura o que la SIM no pueda llamar.",
+      followup: "El teléfono no pudo iniciar la llamada",
+    },
+    unknown: {
+      label: "Sin respuesta",
+      notes:
+        "La llamada terminó antes de que nadie contestara. El teléfono no dijo por qué, así que no se sabe si llegó a sonar.",
+      followup: "Nadie contestó",
+    },
+  },
+  ended: {
+    assistant: "Colgué yo.",
+    other_side: "Colgaron ellos.",
+    network: "La red cortó la llamada.",
+    this_phone: "Se colgó en el teléfono desde el que salió.",
+    voice: "Mi conexión de voz falló durante la llamada. Fue por nuestra parte, no por la suya.",
+    unknown: "El teléfono no dijo quién terminó la llamada.",
   },
   calendar: {
     failed: "No se pudo guardar el evento.",
@@ -369,6 +490,7 @@ const ES: ErrandTexts = {
       uncertain: "por comprobar",
       failed: "no salió bien",
     },
+    received: "información recibida",
     doubted: "salió adelante, compruébalo",
     calledBack: (venue) => `${venue} ha devuelto la llamada`,
     cancelled: "Cancelado",
@@ -500,6 +622,7 @@ const ES: ErrandTexts = {
     partialOpen: (words) => `Confirmado en parte. Sigue pendiente: ${words}`,
     partialFrom: (venue) => `${venue} lo confirmó en parte. Revisa lo que queda`,
     callAgain: "Decide si hay que volver a llamar.",
+    stillStands: (terms) => `Lo que se acordó antes sigue en pie allí: ${terms}`,
     nothingAgreed: NADA_ACORDADO,
     unchecked:
       "No se pudo comprobar el resultado, así que no se sabe si quedó algo cerrado. Pregunta al local antes de repetir el encargo.",
@@ -539,8 +662,11 @@ const ES: ErrandTexts = {
     noTranscript:
       "La llamada se estableció, pero no hay una transcripción que sirva para confirmar el resultado.",
     mute: "Contestaron, pero no pude hablar, así que no oyeron nada de mí.",
+    unheard: "Se puso alguien, pero no le dije nada, así que no oyó nada de mí.",
     voicemail: "Saltó el buzón de voz. Nadie lo confirmó en persona.",
-    unanswered: "La llamada no llegó a establecerse o nadie contestó.",
+    menu: (keys) =>
+      `Solo llegué a un menú telefónico o una grabación, y no se puso nadie.${keys ? ` Pulsé ${keys === 1 ? "una tecla" : `${keys} teclas`}.` : ""}`,
+    lastHeard: (words) => `Lo último que oí: «${words}»`,
     endedWaiting: "La llamada terminó mientras se esperaba tu decisión.",
     promisedCallback: (words) => `El local dijo que llamaría: ${words}`,
     finished: "La llamada terminó.",
@@ -565,7 +691,7 @@ const ES: ErrandTexts = {
     price: (price) => `precio: ${price}`,
     review: (venue, reason, goal) => `${venue}: ${reason} — objetivo: ${goal}`,
     voicemail: "Saltó el buzón de voz",
-    unanswered: "Nadie contestó",
+    menu: "Solo llegué a un menú telefónico",
     escalated: (question = "hace falta tu decisión") =>
       `Quedó pendiente durante la llamada (${question})`,
     doubted: (terms = "revisa los detalles") => `Salió adelante, compruébalo (${terms})`,
