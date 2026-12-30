@@ -3550,8 +3550,7 @@ export class OutboundErrandOrchestrator {
       extraSecrets: this.#options.extraSecrets,
       extraScrubber: this.#options.extraScrubber,
       asyncScrubber: this.#options.asyncScrubber,
-      // What they answer is for the call, a code too.
-      matterCodes: this.#matterCodes(candidate?.errandId),
+      matterCodes: this.#matterCodes(candidate?.errandId, request.freeTextReply),
     };
     const scrubbedFreeText =
       request.freeTextReply !== undefined
@@ -3766,8 +3765,14 @@ export class OutboundErrandOrchestrator {
     });
   }
 
-  #matterCodes(errandId: string | null | undefined): string[] {
-    return (errandId && this.#store.getErrand(errandId)?.brief?.mandate?.codes) || [];
+  /** An owner's answer is meant for the call, so its figures count as codes, named or not. */
+  #matterCodes(errandId: string | null | undefined, answer = ""): string[] {
+    const brief = errandId ? this.#store.getErrand(errandId)?.brief : undefined;
+    const answers = [...(brief?.ownerInstructions ?? []), answer];
+    return [
+      ...(brief?.mandate?.codes ?? []),
+      ...answers.flatMap((text) => text.match(/(?<!\d)\d(?:[ -]?\d){3,}(?!\d)/gu) ?? []),
+    ];
   }
 
   /** Direct targeted owner instruction without a pending card. */
@@ -3777,7 +3782,10 @@ export class OutboundErrandOrchestrator {
     meta?: { source: "owner_chat"; decision?: "resume" | "cancel" | "status" },
   ) {
     const clean = collapseWhitespace(
-      await scrubStrict(rawAnswer, { ...this.#options, matterCodes: this.#matterCodes(errandId) }),
+      await scrubStrict(rawAnswer, {
+        ...this.#options,
+        matterCodes: this.#matterCodes(errandId, rawAnswer),
+      }),
     );
     const decision = meta?.decision;
     const errand = this.#store.getErrand(errandId);
@@ -5699,7 +5707,7 @@ export class OutboundErrandOrchestrator {
             status: "delivered",
             channel: "overseer_owner_chat",
             isPending: false,
-            note: `Owner replied in Overseer chat: ${truncateChars(collapseWhitespace(await scrubStrict(reply, { ...scrubOpts, matterCodes: this.#matterCodes(meta.errandId) })), 300)}`,
+            note: `Owner replied in Overseer chat: ${truncateChars(collapseWhitespace(await scrubStrict(reply, { ...scrubOpts, matterCodes: this.#matterCodes(meta.errandId, reply) })), 300)}`,
           };
         }
         // Urgent chat escalation timed out with no reply -> fall through to Channel 2 callback!

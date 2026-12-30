@@ -347,10 +347,12 @@ describe("a Yes to the question a call left behind", () => {
   });
 
   test("takes a code from the owner's answer to the next call", async () => {
-    const answer = "Código de verificación: 480216. PIN: 4802. El jueves no puedo.";
+    // Nobody named these as codes before. A password and a card stay out all the same.
+    const answer =
+      "Código de verificación: 480216. PIN: 4802. Clave: 55 02 71. El jueves no puedo. Clave: puerto7.";
     for (const isOnCard of [true, false]) {
       const line = start({ review: noCommitment });
-      const errandId = await line.place(undefined, undefined, ["4802"]);
+      const errandId = await line.place();
       line.answerCall("first");
       if (isOnCard) {
         await line.askOwner("first");
@@ -367,8 +369,25 @@ describe("a Yes to the question a call left behind", () => {
       const { renderedPrompt } = line.followUp().brief;
       expect(renderedPrompt).toContain("Código de verificación: 480216.");
       expect(renderedPrompt).toContain("PIN: 4802");
-      expect(renderedPrompt).toContain("El jueves no puedo.");
+      expect(renderedPrompt).toContain("Clave: 55 02 71. El jueves no puedo.");
+      expect(renderedPrompt).not.toContain("puerto7");
     }
+  });
+
+  test("takes nothing of a card from the owner's answer to the next call", async () => {
+    const line = start({ review: noCommitment });
+    const errandId = await line.place();
+    line.answerCall("first");
+    await line.hangUp("first", ...offer);
+    await line.errands.resumeErrandWithOwnerAnswer(
+      errandId,
+      "Tarjeta 4111 1111 1111 1111, PIN: 4802, código de seguridad: 739. Card PIN: 5571. El jueves no puedo.",
+      { source: "owner_chat", decision: "resume" },
+    );
+    const { renderedPrompt } = line.followUp().brief;
+    expect(renderedPrompt).toContain("El jueves no puedo.");
+    for (const secret of ["4111", "4802", "739", "5571"])
+      expect(renderedPrompt).not.toContain(secret);
   });
 
   describe("that comes days later", () => {
