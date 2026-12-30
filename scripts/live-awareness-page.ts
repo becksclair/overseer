@@ -58,6 +58,8 @@ let assistantSpeech: SpeechSpan[] = [];
 const events: DeviceCallEvidence["events"] = [];
 const peer = new RTCPeerConnection();
 
+let clip: AudioBufferSourceNode | undefined;
+
 const deviceCall = {
   async offer() {
     await context.resume();
@@ -84,6 +86,20 @@ const deviceCall = {
   muteCaller(muted: boolean) {
     caller.gain.value = muted ? 0 : 1;
   },
+  /** Plays a WAV as the other side, and tells from when to when it was heard. */
+  async play(wavBase64: string) {
+    const bytes = Uint8Array.from(atob(wavBase64), (character) => character.charCodeAt(0));
+    clip = context.createBufferSource();
+    clip.buffer = await context.decodeAudioData(bytes.buffer);
+    clip.connect(mix);
+    const ended = new Promise((resolve) => clip!.addEventListener("ended", resolve));
+    const from = Date.now();
+    clip.start();
+    await ended;
+    return { from, to: Date.now() };
+  },
+  /** Cuts the clip off, as a key does with a phone menu. */
+  stopPlaying: () => clip?.stop(),
   close: () => peer.close(),
   evidence: (): DeviceCallEvidence => ({
     events,

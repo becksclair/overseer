@@ -122,7 +122,7 @@ const PAUSE_MS = 350;
 /** How long the machine waits for a key before it goes on. */
 const WAITS_MS = 7_000;
 
-const pcmOf = (clip: Uint8Array) => {
+export const pcmOf = (clip: Uint8Array) => {
   // A WAV of `readAloud` is 24 kHz mono PCM16 behind its header.
   const at = Buffer.from(clip).indexOf("data");
   return clip.subarray(at + 8);

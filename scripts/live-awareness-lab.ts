@@ -624,9 +624,11 @@ export async function typedOutcome(
   }
 }
 
-export type LabCaller = {
-  brief: string;
-  voice: string;
+export type LabCaller = (
+  | { brief: string; voice: string }
+  /** No second voice is on the line. It hears only what `play` puts there. */
+  | { isMachine: true }
+) & {
   language: CallLanguage;
   /** What was said before, for a call that starts in the middle of a conversation. */
   opening?: readonly Turn[];
@@ -1689,14 +1691,16 @@ export async function openLab(options: {
             ? true
             : undefined,
         );
-        await startPartner(page, { ...caller, assistantName }, apiKey, rehearsal?.url("caller"));
-        await until(
-          "the caller to join",
-          15_000,
-          async () =>
-            (await page.evaluate<boolean>('window.__partnerEvents.readyState === "open"')) ||
-            undefined,
-        );
+        if (!("isMachine" in caller)) {
+          await startPartner(page, { ...caller, assistantName }, apiKey, rehearsal?.url("caller"));
+          await until(
+            "the caller to join",
+            15_000,
+            async () =>
+              (await page.evaluate<boolean>('window.__partnerEvents.readyState === "open"')) ||
+              undefined,
+          );
+        }
 
         const evidenceNow = () => page.evaluate<DeviceCallEvidence>("window.deviceCall.evidence()");
         /** What the caller was last given a motive for. One given twice counts from the first. */
@@ -1746,6 +1750,10 @@ export async function openLab(options: {
             );
             return taskId;
           },
+          /** Plays a WAV as the other end, until it is over or `stopPlaying` cuts it off. */
+          play: (wavBase64: string) =>
+            page.evaluate((clip) => window.deviceCall!.play(clip), wavBase64),
+          stopPlaying: () => page.evaluate(() => window.deviceCall!.stopPlaying()),
           async muteCaller(muted: boolean) {
             if (rehearsal) rehearsal.callerMuted = muted;
             await page.evaluate((value) => window.deviceCall!.muteCaller(value), muted);

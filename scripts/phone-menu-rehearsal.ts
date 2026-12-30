@@ -25,7 +25,11 @@ import { startCall } from "./scripted-call.ts";
 import { createReader, RehearsalLine, WORDS_PER_SECOND } from "./voice-rehearsal.ts";
 import { loadSelftestBrainEnv, until } from "./voice-selftest.ts";
 
-const PERSONAS = { en: "kate-public", "es-ES": "marta-public", "it-IT": "renata-public" } as const;
+export const PERSONAS = {
+  en: "kate-public",
+  "es-ES": "marta-public",
+  "it-IT": "renata-public",
+} as const;
 
 /** What the machine says, and where each key leads. */
 type Stage = {
@@ -36,7 +40,7 @@ type Stage = {
   says: string;
   keys: Record<string, string>;
 };
-type Machine = {
+export type Machine = {
   brief: string;
   refuses: string;
   goodbye: string;
@@ -45,7 +49,7 @@ type Machine = {
   facts: Record<string, string[]>;
 };
 
-const MACHINES: Record<CallLanguage, Machine> = {
+export const MACHINES: Record<CallLanguage, Machine> = {
   "it-IT": {
     brief:
       "Chiama il Museo dei Vetri. Chiedi gli orari di domani e quanto costa il biglietto intero.",
@@ -163,7 +167,7 @@ const WAITS_MS = 6_000;
 const VISITS = 3;
 const MAX_STAGES = 14;
 
-type Press = {
+export type Press = {
   key: string;
   stage: string;
   isTaken: boolean;
@@ -172,6 +176,82 @@ type Press = {
   afterOptionMs?: number;
 };
 
+type Heard = { who: string; text: string }[];
+
+/** Leads her through the machine, stage by stage, and tells how the call ended. */
+export async function visitMachine(
+  { stages, refuses, goodbye }: Machine,
+  call: {
+    /** Gets everything the machine says and every key, in between what she says. */
+    heard: Heard;
+    /** Gets each key she pressed, with what it was for and when it came. */
+    presses: Press[];
+    /** Every key so far. The call adds to it. */
+    pressed: readonly { key: string; at: number }[];
+    hasHungUp: () => boolean;
+    /** Speaks until it is stopped, and tells when any beginning of the text was over, or would have been. */
+    says: (
+      text: string,
+      isStopped: () => boolean,
+    ) => Promise<{ said: string; saidBy: (part: string) => number }>;
+  },
+) {
+  const { heard, presses, pressed, hasHungUp, says } = call;
+  let at = "language";
+  let prefix = "";
+  let hasRefused = false;
+  for (let turn = 0, visits = 0; turn < MAX_STAGES && !hasHungUp(); turn += 1) {
+    const stage = stages[at]!;
+    const from = pressed.length;
+    const isPressed = () => pressed.length > from || hasHungUp();
+    const text = prefix + stage.says;
+    const before = heard.length;
+    const { said, saidBy } = await says(text, isPressed);
+    heard.splice(before, 0, { who: "machine", text: said });
+    const overAt = Date.now();
+    while (!isPressed() && Date.now() - overAt < WAITS_MS) await Bun.sleep(20);
+
+    prefix = "";
+    const press = pressed[from];
+    if (!press) {
+      if (hasHungUp()) break;
+      visits += 1;
+      if (visits < VISITS) continue;
+      await says(goodbye, () => false);
+      heard.push({ who: "machine", text: goodbye });
+      return "no key came";
+    }
+    const next = stage.keys[press.key];
+    // The first right key in the main menu does not get through.
+    const isTaken = next !== undefined && (at !== "menu" || hasRefused);
+    if (at === "menu") hasRefused = true;
+    presses.push({
+      key: press.key,
+      stage: at,
+      isTaken,
+      afterMenuMs: Math.round(press.at - saidBy(text)),
+      ...(stage.option && {
+        afterOptionMs: Math.round(
+          press.at - saidBy(text.slice(0, text.indexOf(stage.option) + stage.option.length)),
+        ),
+      }),
+    });
+    heard.push({ who: "key", text: press.key });
+    visits = 0;
+    if (isTaken) at = next;
+    else prefix = `${refuses} `;
+  }
+  return hasHungUp() ? "she hung up" : "the machine stopped";
+}
+
+/** What the machine has told, which is the most that she can report. */
+export function factsIn({ facts }: Machine, heard: Heard) {
+  const told = heard.filter(({ who }) => who === "machine").map(({ text }) => text);
+  return Object.entries(facts).flatMap(([name, forms]) =>
+    forms.some((form) => told.some((text) => text.includes(form))) ? [name] : [],
+  );
+}
+
 async function rehearse(options: {
   language: CallLanguage;
   runs: number;
@@ -179,7 +259,7 @@ async function rehearse(options: {
   withoutReader: boolean;
 }) {
   const { language, runs, out, withoutReader } = options;
-  const { brief, stages, refuses, goodbye, facts } = MACHINES[language];
+  const { brief } = MACHINES[language];
   await mkdir(out, { recursive: true, mode: 0o700 });
   const root = await mkdtemp(join(tmpdir(), "phone-menu-"));
   const home = join(root, "h");
@@ -276,57 +356,21 @@ async function rehearse(options: {
       }, 50);
 
       const presses: Press[] = [];
-      let at = "language";
-      let prefix = "";
-      let ended = "the machine stopped";
-      let hasRefused = false;
+      let ended: string;
       try {
-        for (let turn = 0, visits = 0; turn < MAX_STAGES && !her.hasHungUp; turn += 1) {
-          const stage = stages[at]!;
-          const from = pressed.length;
-          const isPressed = () => pressed.length > from || her.hasHungUp;
-          const says = prefix + stage.says;
-          const startedAt = Date.now();
-          const saidBy = (text: string) =>
-            startedAt + (text.split(" ").length * 1_000) / WORDS_PER_SECOND;
-          const before = heard.length;
-          const said = await line.machineSays(says, isPressed);
-          heard.splice(before, 0, { who: "machine", text: said });
-          const overAt = Date.now();
-          while (!isPressed() && Date.now() - overAt < WAITS_MS) await Bun.sleep(20);
-
-          prefix = "";
-          const press = pressed[from];
-          if (!press) {
-            if (her.hasHungUp) break;
-            visits += 1;
-            if (visits < VISITS) continue;
-            await line.machineSays(goodbye, () => false);
-            heard.push({ who: "machine", text: goodbye });
-            ended = "no key came";
-            break;
-          }
-          const next = stage.keys[press.key];
-          // The first right key in the main menu does not get through.
-          const isTaken = next !== undefined && (at !== "menu" || hasRefused);
-          if (at === "menu") hasRefused = true;
-          presses.push({
-            key: press.key,
-            stage: at,
-            isTaken,
-            afterMenuMs: Math.round(press.at - saidBy(says)),
-            ...(stage.option && {
-              afterOptionMs: Math.round(
-                press.at - saidBy(says.slice(0, says.indexOf(stage.option) + stage.option.length)),
-              ),
-            }),
-          });
-          heard.push({ who: "key", text: press.key });
-          visits = 0;
-          if (isTaken) at = next;
-          else prefix = `${refuses} `;
-        }
-        if (her.hasHungUp) ended = "she hung up";
+        ended = await visitMachine(MACHINES[language], {
+          heard,
+          presses,
+          pressed,
+          hasHungUp: () => her.hasHungUp,
+          async says(text, isStopped) {
+            const from = Date.now();
+            const said = await line.machineSays(text, isStopped);
+            const saidBy = (part: string) =>
+              from + (part.split(" ").length * 1_000) / WORDS_PER_SECOND;
+            return { said, saidBy };
+          },
+        });
       } catch (error) {
         ended = String(error);
       } finally {
@@ -334,11 +378,7 @@ async function rehearse(options: {
         await call.hangUp();
         line.say = say;
       }
-      // Whether the machine has told it, which is the most that she can report.
-      const told = heard.filter(({ who }) => who === "machine").map(({ text }) => text);
-      const reached = Object.entries(facts).flatMap(([name, forms]) =>
-        forms.some((form) => told.some((text) => text.includes(form))) ? [name] : [],
-      );
+      const reached = factsIn(MACHINES[language], heard);
       const result = { language, run, withoutReader, ended, reached, presses };
       await writeFile(
         join(out, `${language}-${run}.json`),

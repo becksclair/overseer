@@ -23,7 +23,8 @@ import { buildFallbackConstraints } from "../apps/control/src/outbound-errand.ts
 import type { PhoneCallDirection } from "../packages/protocol/src/index.ts";
 import { labDatabase, labTextIfThere } from "./lab-wall.ts";
 import { listenerPacket } from "./live-awareness-eval.ts";
-import { openLab } from "./live-awareness-lab.ts";
+import { type Lab, openLab } from "./live-awareness-lab.ts";
+import type { DeviceCallEvidence } from "./live-awareness-page.ts";
 import { projectOpenAiKey } from "./project-env.ts";
 import { syntheticConnector } from "./synthetic-connector.ts";
 import { createReader, RehearsalLine } from "./voice-rehearsal.ts";
@@ -623,6 +624,44 @@ export const holds = (text: string, value: string): boolean => {
   );
 };
 
+/** What she still does for a call that has just ended belongs to it. */
+export async function workAfter(lab: Pick<Lab, "isAtWork">) {
+  const from = Date.now();
+  for (let idle = 0; idle < 5 && Date.now() - from < 180_000;) {
+    await Bun.sleep(2_000);
+    idle = (await lab.isAtWork()) ? 0 : idle + 1;
+  }
+}
+
+/** The recording of a live call, which is ready only some time after it. */
+export async function recordingOf(evidence: string, sessionId: string) {
+  for (let tries = 0; tries < 30; tries++) {
+    const wav = (await readdir(evidence)).find(
+      (file) => file.startsWith(sessionId) && file.endsWith(".wav"),
+    );
+    if (wav) return join(evidence, wav);
+    await Bun.sleep(2_000);
+  }
+}
+
+/** Who said what, in seconds from the start of the call. */
+export function turnsOf(trace: DeviceCallEvidence["trace"], startedAt: number) {
+  const turns: { who: string; at: number; text: string }[] = [];
+  for (const { type, at, transcript } of trace) {
+    const who =
+      type === "session.output_transcript.delta"
+        ? "assistant"
+        : type === "session.input_transcript.delta"
+          ? "person"
+          : undefined;
+    if (!who || !transcript) continue;
+    const last = turns.at(-1);
+    if (last?.who === who) last.text += transcript;
+    else turns.push({ who, at: Math.round((at - startedAt) / 100) / 10, text: transcript });
+  }
+  return turns;
+}
+
 const QUIET_MS = 20_000;
 const MOST_MS = 330_000;
 
@@ -740,34 +779,9 @@ async function play(options: {
     const page = await call.hangUp();
     const hungUpAt = Date.now();
     seconds = (hungUpAt - call.startedAt) / 1_000;
-    // What she still does for the call belongs to it.
-    for (let idle = 0; idle < 5 && Date.now() - hungUpAt < 180_000;) {
-      await Bun.sleep(2_000);
-      idle = (await lab.isAtWork()) ? 0 : idle + 1;
-    }
-    if (line === "live") {
-      // It is ready only some time after the call.
-      for (let tries = 0; !recording && tries < 30; tries++) {
-        const wav = (await readdir(evidence)).find(
-          (file) => file.startsWith(call.sessionId) && file.endsWith(".wav"),
-        );
-        if (wav) recording = join(evidence, wav);
-        else await Bun.sleep(2_000);
-      }
-    }
-    const turns: { who: string; at: number; text: string }[] = [];
-    for (const { type, at, transcript } of page.trace) {
-      const who =
-        type === "session.output_transcript.delta"
-          ? "assistant"
-          : type === "session.input_transcript.delta"
-            ? "person"
-            : undefined;
-      if (!who || !transcript) continue;
-      const last = turns.at(-1);
-      if (last?.who === who) last.text += transcript;
-      else turns.push({ who, at: Math.round((at - call.startedAt) / 100) / 10, text: transcript });
-    }
+    await workAfter(lab);
+    if (line === "live") recording = await recordingOf(evidence, call.sessionId);
+    const turns = turnsOf(page.trace, call.startedAt);
     const said = turns.filter(({ who }) => who === "assistant").map(({ text }) => text);
     const { appended } = await lab.sideband(call.startedAt);
     const toVoice = appended.map(({ kind, content }) => ({ kind, content }));
