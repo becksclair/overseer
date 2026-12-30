@@ -96,7 +96,7 @@ async function call({
       runtime.handleOpenAiVisit({
         voiceSessionId: "voice-1",
         providerSessionId: "rtc_voice_1",
-        conversation,
+        conversation: () => conversation,
       }),
     /** The helper has got its prompt, and answers. */
     async finds(at: number, text: string) {
@@ -205,7 +205,7 @@ test.each([true, false])(
     const looked = work.runtime.handleOpenAiVisit({
       voiceSessionId: sessionId,
       providerSessionId,
-      conversation: PLAN,
+      conversation: () => PLAN,
     });
     expect(!!looked).toBe(unlock);
     if (!looked) return;
@@ -215,9 +215,14 @@ test.each([true, false])(
   },
 );
 
-test("the search ends with the check, and nothing is told without one", async () => {
+test("the search ends with the check, brings the talk as it is, and nothing is told without one", async () => {
   let isWanted = true;
-  const { tools, hasEvidence } = visitHoursTools(nowhere, () => isWanted);
+  let conversation = PLAN;
+  const { tools, hasEvidence } = visitHoursTools(
+    nowhere,
+    () => isWanted,
+    () => conversation,
+  );
   const look = () =>
     tools.invoke("find_nearby_place", { query: "Fernhollow Books" }, { toolCallId: "one" });
   expect(hasEvidence()).toBe(false);
@@ -225,7 +230,11 @@ test("the search ends with the check, and nothing is told without one", async ()
   expect(await look()).toMatchObject({ kind: "denied" });
   expect(hasEvidence()).toBe(false);
   isWanted = true;
-  expect(await look()).toMatchObject({ kind: "untrusted" });
+  conversation = `${PLAN}\nHer: No, better at eleven.`;
+  expect(await look()).toMatchObject({
+    kind: "untrusted",
+    data: { results: [], conversationNow: conversation },
+  });
   expect(hasEvidence()).toBe(true);
 });
 

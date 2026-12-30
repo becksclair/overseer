@@ -20,10 +20,10 @@ export function brainBackgroundReads(
   return {
     ...enabled,
     visits: !!visits,
-    async open({ kind, current, signal }) {
+    async open({ kind, current, signal, conversation }) {
       const admit = () => !signal.aborted && current();
       if (kind === "visit") {
-        if (!visits) throw new Error("Nothing here knows opening hours");
+        if (!visits || !conversation) throw new Error("Nothing here knows opening hours");
         const operator = await brain.createEphemeral(
           crypto.randomUUID(),
           model,
@@ -33,7 +33,7 @@ export function brainBackgroundReads(
         return {
           operator,
           close: () => brain.discard(operator),
-          ...visitHoursTools(visits, admit),
+          ...visitHoursTools(visits, admit, conversation),
         };
       }
       const operator = await brain.createEphemeral(

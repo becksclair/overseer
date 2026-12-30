@@ -2062,13 +2062,13 @@ describe("words that are judged again as they hang up", () => {
 
 /** A plan, and what the gateway asks to have looked into. */
 const visiting = (visit: Verdict, looks = true) => {
-  const visits: unknown[] = [];
+  const visits: (() => string)[] = [];
   return {
     visits,
     asked: NO,
     aboutScreen: { visit },
-    onVisit: (input: unknown) => {
-      visits.push(input);
+    onVisit: ({ conversation }: { conversation: () => string }) => {
+      visits.push(conversation);
       return looks ? Promise.resolve() : undefined;
     },
   };
@@ -2083,7 +2083,7 @@ describe("a plan to go somewhere that keeps opening hours", () => {
     c.sheHandsOver();
     await Bun.sleep(3_000);
     expect([c.calls, c.told()]).toEqual([[], [held(PLAN, prompts.visitToldOf)]]);
-    expect(visits).toMatchObject([{ conversation: `Her: ${PLAN}` }]);
+    expect(visits.map((now) => now())).toEqual([`Her: ${PLAN}`]);
   });
 
   test.each([
@@ -2136,7 +2136,7 @@ describe("a plan to go somewhere that keeps opening hours", () => {
     c.says("No, I mean noon.");
     c.sheHandsOver();
     await Bun.sleep(7_000);
-    expect(visits).toMatchObject([{ conversation: `Her: ${PLAN}\nHer: No, I mean noon.` }]);
+    expect(visits.map((now) => now())).toEqual([`Her: ${PLAN}\nHer: No, I mean noon.`]);
   });
 
   test("is looked into again with what they add to it", async () => {
@@ -2147,7 +2147,19 @@ describe("a plan to go somewhere that keeps opening hours", () => {
     c.says("No, I mean noon.");
     await Bun.sleep(6_000);
     expect(visits).toHaveLength(2);
-    expect(visits[1]).toMatchObject({ conversation: `Her: ${PLAN}\nHer: No, I mean noon.` });
+    expect(visits[1]!()).toBe(`Her: ${PLAN}\nHer: No, I mean noon.`);
+  });
+
+  // On a call the plan was put right while its first time was looked up, and she warned of that.
+  test("is read as it stands by then, down to the words still being said", async () => {
+    const { visits, ...options } = visiting(YES);
+    const c = await call(TALK, options);
+    c.says(PLAN);
+    await Bun.sleep(6_000);
+    expect(visits).toHaveLength(1);
+    c.says("Never mind, better at eleven,");
+    await Bun.sleep(100);
+    expect(visits[0]!()).toBe(`Her: ${PLAN}\nHer: Never mind, better at eleven,`);
   });
 
   test("is left to the work that is started for the same words", async () => {

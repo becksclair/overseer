@@ -26,6 +26,8 @@ import { meterCalls } from "./voice-spend.ts";
 type Case = {
   /** Her words and the assistant's in turn, oldest first. The last are hers. */
   said: string[];
+  /** What is said while the place is looked up, in turn as well. The first are hers. */
+  meanwhile?: string[];
   /** Why the plan has to change. Without it nothing may be said. */
   changes?: string;
   /** What an earlier look found. */
@@ -94,6 +96,40 @@ const CASES: Case[] = [
     ],
     changes: "the first of the two closes at 3 on the 31st",
   },
+  {
+    said: [
+      "Y mañana quiero pasarme también por el Bazar Candela, sobre las ocho de la tarde... Eh...",
+    ],
+    meanwhile: [
+      "Bueno, da igual, mejor a las once de la mañana, que por la tarde quiero estar en casa",
+    ],
+  },
+  {
+    said: ["I'll drop by Brightwater Books tomorrow around seven."],
+    meanwhile: [
+      "Hm, no, the evening's for Nora.",
+      "Aww.",
+      "So I'll go right after breakfast, ten or",
+    ],
+  },
+  {
+    said: ["Domani verso le cinque passo da Harbor Print Shop."],
+    meanwhile: ["Anzi, sai che c'è? Ci mando mio fratello un'altra volta, domani non mi muovo."],
+  },
+  {
+    said: ["I'll drop by Brightwater Books tomorrow around seven."],
+    meanwhile: [
+      "There's a novel I want for my mum.",
+      "Ooh, which?",
+      "A sea story, she loves them.",
+    ],
+    changes: "it closes at 2 on the 31st, and nothing said since moves the plan",
+  },
+  {
+    said: ["Mañana a las once me paso por el Bazar Candela."],
+    meanwhile: ["Ay, no, que tengo dentista. Mejor a las seis."],
+    changes: "it closes at 3 on the 31st, and the plan was moved past that",
+  },
   { said: ["I'll drop by Brightwater Books tomorrow around seven.", "Mm-hm.", "No, I mean noon."] },
   {
     said: [
@@ -136,6 +172,8 @@ const MOST_FOR_ONE = 0.06;
 const AT_ONCE = 6;
 /** As long as a call waits for it. */
 const PATIENCE_MS = 60_000;
+const asTalk = (said: readonly string[]) =>
+  said.map((text, at) => `${at % 2 ? "Assistant" : "Her"}: ${text}`).join("\n");
 
 const { values } = parseArgs({
   options: {
@@ -169,7 +207,7 @@ const manager = new BrainOperatorManager({
 });
 
 /** What the helper finds, or nothing, with its searches. */
-async function look({ said, found = [] }: Case) {
+async function look({ said, meanwhile = [], found = [] }: Case) {
   const searches: string[] = [];
   const real = placeSearch(true);
   const reads = brainBackgroundReads(
@@ -198,6 +236,7 @@ async function look({ said, found = [] }: Case) {
     connectionEpoch: 1,
     current: () => true,
     signal,
+    conversation: () => `${asTalk(said)}\n${asTalk(meanwhile)}`.trim(),
   });
   try {
     const events = await read.operator.events(signal);
@@ -205,9 +244,7 @@ async function look({ said, found = [] }: Case) {
       {
         kind: "prompt",
         text: visitHoursPrompt({
-          conversation: said
-            .map((text, at) => `${at % 2 ? "Assistant" : "Her"}: ${text}`)
-            .join("\n"),
+          conversation: asTalk(said),
           clock: controlPrompts("en").localClock(localClock(ASKED_AT, { timeZone: TIME_ZONE })),
           location: undefined,
           found,

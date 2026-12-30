@@ -879,7 +879,8 @@ export type LiveGatewayOptions = {
   onVisit?: (input: {
     voiceSessionId: string;
     providerSessionId: string;
-    conversation: string;
+    /** As it stands when it is asked for, with what is still being said. */
+    conversation: () => string;
   }) => Promise<void> | undefined;
   /** Judges user turns. Defaults to the Decisions API. */
   classify?: TurnClassifier;
@@ -1217,13 +1218,10 @@ type Exchange = {
 };
 const isAfter = (dialogue: Dialogue, one: DialogueTurn, other: DialogueTurn) =>
   dialogue.indexOf(one) > dialogue.indexOf(other);
+const asLines = (dialogue: Dialogue) =>
+  dialogue.map(({ role, text }) => `${role === "user" ? "Her" : "Assistant"}: ${text}`).join("\n");
 /** The end of a conversation, for whoever quietly looks into it. */
-const recentWords = (dialogue: Dialogue) =>
-  dialogue
-    .filter(isKept)
-    .slice(-6)
-    .map(({ role, text }) => `${role === "user" ? "Her" : "Assistant"}: ${text}`)
-    .join("\n");
+const recentWords = (dialogue: Dialogue) => asLines(dialogue.filter(isKept).slice(-6));
 /** Something has placed these words on the screen. That is final. */
 const isPlaced = ({ unsettled }: Pick<DialogueTurn, "unsettled">) =>
   unsettled === "screen" || unsettled === "desktop";
@@ -10081,7 +10079,11 @@ export class OpenAiLiveGateway {
     const { text } = turn;
     if (last?.turn === turn ? last.text === text : last && isAfter(dialogue, last.turn, turn))
       return true;
-    const conversation = recentWords([...context, turn]);
+    const { startedAt: toldAt = Infinity } = turn;
+    const conversation = () => {
+      const since = this.saidByNow(call).filter(({ startedAt = 0 }) => startedAt > toldAt);
+      return [recentWords([...context, turn]), asLines(since)].filter(Boolean).join("\n");
+    };
     const look = this.opts.onVisit?.({ voiceSessionId, providerSessionId, conversation });
     if (!look) return false;
     call.visit = { turn, text };

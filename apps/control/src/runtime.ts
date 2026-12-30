@@ -1628,6 +1628,8 @@ export type OperatorRuntimeOptions = Omit<
       connectionEpoch: number;
       current: () => boolean;
       signal: AbortSignal;
+      /** For a visit: the conversation as it stands when this is called. */
+      conversation?: (() => string) | undefined;
     }): Promise<{
       operator: OperatorContract;
       tools?: OperatorToolBinding;
@@ -17820,11 +17822,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       connectionEpoch,
       kind,
       prompt,
+      conversation,
     }: {
       call: CallIdentity;
       connectionEpoch: number;
       kind: QuietWorkKind | "visit";
       prompt: string;
+      conversation?: () => string;
     },
     signal: AbortSignal,
     current: () => boolean,
@@ -17836,6 +17840,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       connectionEpoch,
       signal,
       current,
+      conversation,
     });
     const { operator } = read;
     let running = false;
@@ -18973,7 +18978,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const handleOpenAiVisit = ({
     conversation,
     ...call
-  }: CallIdentity & { conversation: string }): Promise<void> | undefined => {
+  }: CallIdentity & { conversation: () => string }): Promise<void> | undefined => {
     if (closing || !mayHearOfWatches(call.voiceSessionId)) return;
     if (options.backgroundChecksEnabled === false || !options.backgroundReads?.visits) return;
     const connection = openAiConnections.get(call.voiceSessionId);
@@ -18997,8 +19002,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             call,
             connectionEpoch: connection.connectionEpoch,
             kind: "visit",
+            conversation,
             prompt: visitHoursPrompt({
-              conversation,
+              conversation: conversation(),
               clock: controlPrompts("en").localClock(
                 localClock(Date.now(), {
                   timeZone: zoneOf(call.voiceSessionId, connection.callDevice),
