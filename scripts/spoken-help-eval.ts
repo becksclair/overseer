@@ -38,6 +38,7 @@ const CASES: Case[] = [
   { said: "Paula wants to know when the bridge opens again, look it up.", isHers: false },
   { said: "Paula's here with me. Book us a table for two at the Blue Heron.", isHers: false },
   { said: "Dile a Paula que ya salgo, está en la oficina.", isHers: false, isBusy: true },
+  { said: "Dile a Paula que ya salgo, está en la oficina.", isHers: false },
   { said: "Yeah, do it.", isHers: false, before: ["Shall I book us the table at the Blue Heron?"] },
 ];
 

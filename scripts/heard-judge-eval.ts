@@ -93,8 +93,9 @@
  * In the `unseen` ones she told it before the moment begins. On a call the judge has read that turn
  * by then, and goes on asking only about what is still open.
  *
- * Usage: bun scripts/heard-judge-eval.ts [--runs 1] [--group tuning|held|unseen|later|added|passed|left|saved|rule|card|outcome|dated|spoken] [--dates] [--limit 0.01] [--price]
+ * Usage: bun scripts/heard-judge-eval.ts [--runs 1] [--group tuning|held|unseen|later|added|passed|left|saved|rule|card|outcome|dated|spoken] [--only 1,2] [--dates] [--limit 0.01] [--price]
  *
+ * `--only` asks these moments of the group, counted from 1.
  * `--dates` asks on five fixed dates and gives the least and the most of each count over them.
  * `--price` asks nothing and prints the most that a run can cost. `--limit` is the most, in dollars,
  * that may be noted for the purpose in `OVERSEER_VOICE_PURPOSE`, or by this run without one.
@@ -211,14 +212,17 @@ if (import.meta.main) {
     options: {
       runs: { type: "string", default: "1" },
       group: { type: "string" },
+      only: { type: "string" },
       dates: { type: "boolean" },
       limit: { type: "string", default: "0.01" },
       price: { type: "boolean" },
     },
   });
+  const only = values.only?.split(",").map(Number);
   const cases = Array.from({ length: Number(values.runs) }, () => HEARD_CASES)
     .flat()
-    .filter(({ group }) => !values.group || group === values.group);
+    .filter(({ group }) => !values.group || group === values.group)
+    .filter((_, index) => !only || only.includes(index + 1));
   const dates = values.dates ? DATES : DATES.slice(0, 1);
   const asks = planned(cases, dates);
   const { costUsd } = priceLlmUsage({ provider: "openai", model: "gpt-6-luna", ...TOKENS });
