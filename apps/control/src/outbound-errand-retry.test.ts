@@ -1033,6 +1033,21 @@ describe("a Yes to the question a call left behind", () => {
     expect(line.chats.at(-1)).not.toContain("could not be saved");
   });
 
+  test("a review knows the codes that she had for the venue, but not on a call back", async () => {
+    const line = start({
+      review: () => ({ verdict: "callback", evidence: 0, commitment: "none" }),
+    });
+    await line.place(undefined, undefined, ["593027"]);
+    line.answerCall("first");
+    await line.hangUp("first", "V Ahora os llamo y os lo confirmo.", "A Vale.");
+    await line.ringBack("back", "V Llamo de Taberna del Mar por la reserva de mesa para dos.");
+    // She tells nobody a code who rings her.
+    expect(line.reviewed.map(({ codesForVenue }) => codesForVenue)).toEqual([
+      ["593027"],
+      undefined,
+    ]);
+  });
+
   test("a venue that rings back is judged against the offer the owner accepted", async () => {
     let review = noCommitment();
     const line = start({ review: () => review });
