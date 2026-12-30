@@ -127,7 +127,7 @@ async function begun(
     card: () => desk.card(),
     approve: (card: Awaited<ReturnType<typeof desk.card>>) => desk.approve(card),
     asks(id: string, steps: Step[]) {
-      work.follow([...steps, { says: "Done." }]);
+      work.followForWords([...steps, { says: "Done." }]);
       const input = task("mac", desk.socket.epoch, id, `About ${id}`);
       desk.socket.send({ ...input, source: "desktop" });
     },

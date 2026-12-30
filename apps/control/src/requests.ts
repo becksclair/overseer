@@ -14,7 +14,7 @@ import {
   allWork,
   cardsOfHelper,
   comesFrom,
-  GOING_ON,
+  workGoingOn,
   type HelperCard,
   isListed,
   isOpenRequest,
@@ -801,7 +801,7 @@ export class RequestStore {
     return this.database
       .query<RequestRow, []>(`
         SELECT ${ROW} FROM requests WHERE request_id IN (
-          SELECT event.request_id FROM (${GOING_ON}) work CROSS JOIN request_events event
+          SELECT event.request_id FROM (${workGoingOn(this.database)}) work CROSS JOIN request_events event
             ON event.ref_kind = work.kind AND event.ref_id = work.id AND event.type = 'work'
         ) ORDER BY created_at, rowid
       `)

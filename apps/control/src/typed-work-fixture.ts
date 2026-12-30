@@ -570,6 +570,11 @@ export async function startTypedWork(
       script = steps;
       isForWords = false;
     },
+    /** The same for words that she is about to get, whatever she writes on her own until then. */
+    followForWords(steps: Step[]) {
+      script = steps;
+      isForWords = true;
+    },
     /** The same for the thread of the chat alone, whatever another thread asks the model meanwhile. */
     followInChat: (steps: Step[]) => void (chatScript = steps),
     /** The same for the workers alone. */
