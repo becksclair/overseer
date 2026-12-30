@@ -853,7 +853,421 @@ const ES: ErrandTexts = {
   },
 };
 
-const ERRAND_TEXTS = defineLocaleCatalog<ErrandTexts>({ en: EN, "es-ES": ES });
+const IT: ErrandTexts = {
+  report: {
+    summary: "Resoconto della chiamata",
+    callback: "Hanno richiamato",
+    goal: "Obiettivo",
+    number: "Numero",
+    reference: "Riferimento",
+    date: "Data",
+    time: "Ora",
+    price: "Prezzo",
+    details: "Dettagli",
+    callbackWindow: "Quando richiameranno",
+    calledFrom: "Chiamata da",
+    calendar: "Calendario",
+    open: "In sospeso",
+    notes: "Note",
+    saidYes: (offer) => `Hai detto di sì a questa proposta: ${offer}`,
+    ringsAgain: (at) => `Alla fine non ti va bene, quindi richiamo per cambiare (${at}).`,
+    unsaid: "Non è emerso al telefono. Ecco cosa ho controllato o fatto io:",
+    looked: "Le informazioni sul calendario vengono da un controllo dopo la telefonata.",
+    restInChat: "Trovi il resto in chat, nel resoconto di questa chiamata.",
+    wholeInInbox: "Nella posta del telefono trovi la conversazione con le eventuali correzioni.",
+    wholeWithGoal:
+      "Trovi la conversazione con le eventuali correzioni nella chiamata salvata insieme all’obiettivo.",
+  },
+  label: {
+    received: "Informazioni ricevute",
+    confirmed: "Confermato",
+    partial: "Confermato in parte",
+    pending_callback: "In attesa che richiamino",
+    unanswered: "Nessuna risposta",
+    menu: "Solo un menu telefonico",
+    escalated: "Serve una tua decisione",
+    failed: "Non è andata a buon fine",
+    stillOpen: "Ancora in sospeso",
+    unchecked: "Accordo raggiunto, dettagli da verificare",
+    uncertain: "Da verificare",
+    declined: "Rifiutato",
+    doubted: "È andata a buon fine, controlla",
+  },
+  noPickup: {
+    no_answer: {
+      label: "Non ha risposto nessuno",
+      notes: "Ha squillato senza risposta.",
+      followup: "Ha squillato senza risposta",
+    },
+    busy: {
+      label: "Occupato",
+      notes: "Il numero era occupato.",
+      followup: "Il numero era occupato",
+    },
+    rejected: {
+      label: "Chiamata rifiutata",
+      notes: "Hanno rifiutato la chiamata senza rispondere.",
+      followup: "Hanno rifiutato la chiamata",
+    },
+    bad_number: {
+      label: "Numero non disponibile",
+      notes:
+        "Secondo la rete non è possibile chiamare questo numero. Potrebbe essere sbagliato o non esistere più.",
+      followup: "Non è possibile chiamare quel numero",
+    },
+    by_owner: {
+      label: "Hai riagganciato tu",
+      notes: "Hai riagganciato prima che qualcuno rispondesse. Richiamo solo se me lo chiedi.",
+      followup: "Hai riagganciato prima che rispondessero",
+    },
+    no_sound: {
+      label: "Chiamata interrotta per mancanza di audio",
+      notes:
+        "Il telefono ha riagganciato prima della risposta perché non avevo l’audio. Qualcuno potrebbe aver risposto proprio in quel momento senza sentire nulla. Controlla quel telefono prima di usarlo per un’altra chiamata.",
+      followup: "Il telefono ha riagganciato perché non avevo l’audio",
+    },
+    hung_up: {
+      label: "Chiamata chiusa prima della risposta",
+      notes: "La chiamata è stata chiusa da parte nostra prima che qualcuno rispondesse.",
+      followup: "Abbiamo riagganciato da questa parte prima della risposta",
+    },
+    network_ended: {
+      label: "Non ha nemmeno squillato",
+      notes:
+        "La rete ha interrotto la chiamata prima che il telefono squillasse dall’altra parte. È probabile, ma non certo, che la SIM usata per chiamare sia senza credito o non possa chiamare quel numero. Riprovando dallo stesso telefono probabilmente succederebbe lo stesso.",
+      followup: "La rete ha interrotto la chiamata prima dello squillo",
+    },
+    not_sent: {
+      label: "Chiamata non partita",
+      notes:
+        "La chiamata non è partita. Il telefono o la SIM non sono riusciti ad avviarla. Potrebbe mancare il segnale o la SIM potrebbe non essere abilitata alle chiamate.",
+      followup: "Il telefono non è riuscito ad avviare la chiamata",
+    },
+    unknown: {
+      label: "Nessuna risposta",
+      notes:
+        "La chiamata è finita prima della risposta. Il telefono non ha indicato il motivo, quindi non so se abbia squillato.",
+      followup: "Non ha risposto nessuno",
+    },
+  },
+  ended: {
+    assistant: "Ho riagganciato io.",
+    other_side: "Hanno riagganciato loro.",
+    network: "La rete ha interrotto la chiamata.",
+    owner: "Hai riagganciato tu. Richiamo solo se me lo chiedi.",
+    overseer: "La chiamata è stata chiusa da Overseer.",
+    this_phone: "La chiamata è stata chiusa dal telefono da cui era partita.",
+    voice:
+      "Durante la telefonata ho perso il collegamento audio. Il problema era dalla nostra parte.",
+    unknown: "Il telefono non ha indicato chi ha riagganciato.",
+  },
+  calendar: {
+    failed: "Non è stato possibile salvare l’evento.",
+    looking: "Sto ancora controllando se c’è. Ti farò sapere.",
+    unfinished:
+      "Dopo la chiamata non sono riuscita a finire il controllo del calendario. Guarda se c’è.",
+    unseen: "Nessuno ha controllato dopo la chiamata.",
+    missing: "Non è stato salvato nessun evento. Se vuoi, aggiungilo tu.",
+    unknown:
+      "Il salvataggio è iniziato, ma non so se sia andato a buon fine. Controlla il calendario.",
+    earlier: "C’era già un evento salvato per questo incarico.",
+    saved: "Evento salvato.",
+    savedFor: (slot) => `Evento salvato per ${slot}.`,
+    unconfirmed: "La prenotazione non è confermata. Controlla se è il caso di tenere l’evento.",
+    checkTime: "Controlla che l’orario sia ancora quello.",
+    endEstimated: "Nessuno ha detto quando finisce, quindi l’ora di fine è indicativa.",
+    unchecked: "Non è stato verificato rispetto a quanto detto al telefono.",
+  },
+  appointment: {
+    saved: (at) => `L’appuntamento di ${at} è nel tuo calendario.`,
+    unconfirmed: (at) =>
+      `Ho inviato l’appuntamento di ${at} al tuo calendario, ma non ho ricevuto conferma. Controlla se c’è.`,
+    failed: (at) => `Non sono riuscita a salvare l’appuntamento di ${at} nel tuo calendario.`,
+    unsettled: (at) =>
+      `Non ho salvato l’appuntamento di ${at} nel tuo calendario perché dalla telefonata non risulta confermato.`,
+  },
+  title: {
+    outcome: {
+      confirmed: "confermato",
+      partial: "confermato in parte",
+      pending_callback: "in attesa che richiamino",
+      declined: "rifiutato",
+      unanswered: "nessuna risposta",
+      escalated: "serve una tua decisione",
+      uncertain: "da verificare",
+      failed: "non è andata a buon fine",
+    },
+    received: "informazioni ricevute",
+    doubted: "è andata a buon fine, controlla",
+    calledBack: (venue) => `${venue} ha richiamato`,
+    cancelled: "Annullato",
+    scheduled: "Chiamata programmata per l’orario di apertura",
+    needsDecision: "Serve una tua decisione",
+    noConfirmedAnswer: "Nessuna risposta confermata",
+    nobodyAnswered: "Non ha risposto nessuno",
+    notCalled: "Chiamata non effettuata",
+    notCalledYet: "Chiamata non ancora effettuata",
+    notConfirmed: "Chiamata da verificare",
+    cutOff: "Chiamata interrotta",
+  },
+  lockScreen: {
+    waiting: "In attesa che richiamino",
+    confirmed: "Incarico telefonico confermato",
+    update: "Novità su un incarico telefonico",
+    callbackConfirmed: "Hanno richiamato e confermato",
+    callback: "Hanno richiamato",
+    cancelled: "Incarico telefonico annullato",
+    scheduled: "Chiamata programmata per l’orario di apertura",
+    needsDecision: "Per una telefonata serve una tua decisione",
+    noConfirmedAnswer: "Nessuna risposta confermata dal locale",
+    notCalled: "Chiamata prevista ma non effettuata",
+    cutOff: "Incarico telefonico interrotto",
+  },
+  action: {
+    open: "Apri",
+    yes: "Sì, procedi",
+    no: "No, annulla",
+    other: "Altre istruzioni",
+    correct: "Correggi le istruzioni",
+    callback: "Chiama per sapere a che punto sono",
+    cancel: "Annulla l’incarico",
+  },
+  question: {
+    heading: (venue, urgent) =>
+      `${urgent ? "Domanda urgente" : "Domanda"} sulla telefonata${venue ? ` a ${venue}` : ""}:`,
+    needsDecision: "Qui devi decidere tu.",
+    howToGoOn: "Come vuoi che proceda?",
+    venue: "il locale",
+    checkNumber: (venue) => `C’è da verificare il numero di ${venue}.`,
+    confirmNumber: (venue, numbers) =>
+      `Mi confermi il numero di ${venue} prima che chiami? Ho trovato informazioni incerte, datate o discordanti: ${numbers}.`,
+    foundNumber: (venue, goal, numbers) =>
+      `Prima di chiamare ${venue} (${goal}), ho cercato il numero. Ho trovato ${numbers} solo nelle email, su WhatsApp o su un’unica pagina web, senza altre conferme.`,
+    dialNumber: (numbers) => `Chiamo il ${numbers}?`,
+    dialAndUsual: (numbers) => `Chiamo il ${numbers}? E lì cosa prendi di solito?`,
+    dialAndOrder: (numbers, order) => `Chiamo il ${numbers} e ordino «${order}»?`,
+    checkOrder: (venue) => `Mi confermi cosa vuoi ordinare da ${venue}?`,
+    whatToOrder: (venue) =>
+      `Cosa ti ordino da ${venue}? Non ho potuto verificare il tuo ordine abituale.`,
+    foundOrder: (venue, goal) =>
+      `Prima di chiamare ${venue} (${goal}), ho trovato l’ordine solo nelle ricevute arrivate per email o su WhatsApp, senza altre conferme.`,
+    orderThat: (order) => `Ordino «${order}» e me lo segno come il tuo solito?`,
+    missing: (venue, goal) => `Per chiamare ${venue} (${goal}) mi manca ancora qualche dettaglio.`,
+    numberOf: (venue) => `il numero di telefono di ${venue}`,
+    whichNumber: (venue, numbers) =>
+      `quale numero chiamare per ${venue} (ne ho trovati diversi: ${numbers})`,
+    usualAt: (venue) => `cosa prendi di solito da ${venue}`,
+    confirm: (details) => `Mi confermi ${details.join(" e ")} così posso chiamare?`,
+  },
+  inbox: {
+    cancelled: (answer) => `Ho annullato l’incarico come mi hai chiesto: ${answer}`,
+    scheduled: (at) => `Ora è chiuso. Ho programmato la chiamata per ${at}.`,
+    scheduledItem: (at) => `Chiamata programmata: ${at}`,
+    decisionFor: (venue) => `Serve una tua decisione — ${venue}`,
+    noConfirmedAnswer: (venue, goal) =>
+      `Non ho potuto confermare una risposta da ${venue} nei tempi previsti per «${goal}». Controlla.`,
+    noConfirmedAnswerItem:
+      "Nessuna risposta confermata dal locale. Controlla se hanno chiamato o chiedi di nuovo",
+    noConfirmedAnswerHeading: (venue) => `Nessuna risposta confermata — ${venue} (da verificare)`,
+    noConfirmedAnswerNote:
+      "Nessuna risposta confermata nei tempi previsti. Se il locale ha chiamato, trovi quello che ha detto nella telefonata.",
+    nobodyAnswered: (venue, retries, goal) =>
+      `${venue} non ha risposto. Nuovi tentativi: ${retries}. Obiettivo: ${goal}`,
+    notPlacedYet: "Non ho ancora chiamato.",
+    lineAway: (since) => `La linea telefonica non è disponibile da ${since}.`,
+    notInTime: "Il telefono non è riuscito a chiamare in tempo.",
+    plannedFor: (at) => `La chiamata era prevista per ${at}.`,
+    stillGoesOut: "La chiamata partirà quando il telefono sarà disponibile e il locale aperto.",
+    noVoice: (reason) => `Adesso non posso parlare. ${reason}`,
+    goesOutWithVoice: "La chiamata partirà quando potrò di nuovo parlare e il locale sarà aperto.",
+    stopped: "Overseer si è fermato prima che partisse la chiamata. Non ho chiamato.",
+    planChanged:
+      "Il piano è cambiato. Prima di richiamare bisogna rivedere l’obiettivo e ciò da cui dipende.",
+    phoneRefused: (error) =>
+      `Il telefono non è riuscito a chiamare.${error ? ` Ha risposto: «${error}».` : ""}`,
+    noModel: (reason) =>
+      `La chiamata non è partita perché il modello che chiama i locali non è disponibile. ${reason} Puoi sceglierne un altro nelle impostazioni, alla voce «Worker models».`,
+    whyNoModel: {
+      "no-access": (model) => `Al momento Overseer non ha accesso a ${model}.`,
+      "no-effort": (model, effort) =>
+        `${model} non prevede il livello di ragionamento «${effort}».`,
+      "no-fast-tier": (model) => `${model} non supporta la modalità veloce.`,
+      "credential-missing": (model) =>
+        `Manca la credenziale per ${model}. Accedi di nuovo al servizio o cambia la chiave.`,
+      "credential-expired": (model) =>
+        `La credenziale per ${model} è scaduta. Accedi di nuovo al servizio o cambia la chiave.`,
+      "credential-invalid": (model) =>
+        `La credenziale per ${model} non è valida. Accedi di nuovo al servizio o cambia la chiave.`,
+      unreachable: (model) =>
+        `Il fornitore di ${model} non ha risposto. Potrebbe funzionare più tardi.`,
+    },
+    neverConfirmed:
+      "Il telefono non ha confermato la chiamata, ma potrebbe essere partita. Controlla prima di richiamare.",
+    preparingFailed: "La preparazione della chiamata non è riuscita. Non ho chiamato.",
+    cutOffOnCall:
+      "Overseer si è riavviato durante la chiamata. Non si sa com’è finita e il locale potrebbe aver già fatto qualcosa. Chiedi a loro prima di ripetere la richiesta.",
+    cutOffOnDial:
+      "Overseer si è riavviato mentre chiamavo. Non so se la chiamata sia arrivata al locale. Chiedi a loro prima di ripetere la richiesta.",
+  },
+  answered: {
+    calling: (venue) => `Ho la tua risposta e sto chiamando ${venue}.`,
+    callsAt: (venue, at) => `Ho la tua risposta e chiamerò ${venue} ${at}.`,
+    callsWhenFree: (venue) =>
+      `Ho la tua risposta e chiamerò ${venue} appena si libera il telefono.`,
+    unclear: "Ho la tua risposta, ma non so se la chiamata sia partita.",
+    title: "Chiamata programmata",
+    lockScreen: "C’è una chiamata programmata per il tuo incarico",
+    followup: (at) => `chiamata programmata (${at})`,
+  },
+  late: {
+    answered: (answer) => `Avevi già risposto: ${answer}.`,
+    newer:
+      "C’è una domanda più recente su questo incarico, quindi questa risposta non è stata presa in considerazione.",
+    closed:
+      "La domanda non è più aperta, quindi la tua risposta non è stata presa in considerazione.",
+    over: {
+      confirmed:
+        "L’incarico è già confermato, quindi la tua risposta non è stata presa in considerazione.",
+      declined:
+        "Il locale ha già rifiutato, quindi la tua risposta non è stata presa in considerazione.",
+      cancelled:
+        "L’incarico è stato annullato, quindi la tua risposta non è stata presa in considerazione.",
+      failed:
+        "L’incarico non è andato a buon fine, quindi la tua risposta non è stata presa in considerazione.",
+    },
+    passed: (venue, at) =>
+      `Era per ${at}, ma ormai è troppo tardi. Non ho chiamato ${venue} e l’incarico è chiuso.`,
+    passesFirst: (venue, at, opens) =>
+      `Era per ${at}, ma non si può chiamare ${venue} prima di ${opens}. Non ho chiamato e l’incarico è chiuso.`,
+  },
+  decision: {
+    stillUnclear: "Non è ancora chiaro che cosa sia stato concordato con il locale.",
+    notFound: "Non trovo nessun incarico telefonico con questo identificativo.",
+    callInProgress: "C’è già una chiamata in corso per questo incarico. Aspetta che finisca.",
+    callStillActiveForStatus:
+      "Sono ancora al telefono con il locale. Aspetta che finisca la chiamata prima di chiedermi di richiamare per avere aggiornamenti.",
+    wrappingUp: "Sto finendo di chiudere l’ultima chiamata. Riprova tra un attimo.",
+    alreadyScheduled: (venue, at) => `Ho già in programma di chiamare ${venue} ${at}.`,
+    updatedScheduled: (venue, at) =>
+      `Ho aggiornato le istruzioni per la chiamata a ${venue} (${at}).`,
+    updatedRetry: (venue) =>
+      `Terrò conto delle tue indicazioni quando riproverò a chiamare ${venue}.`,
+    sentToLiveCall: (venue) => `Ho trasmesso la tua risposta durante la chiamata con ${venue}.`,
+  },
+  outcome: {
+    and: (items) =>
+      items.length > 1 ? `${items.slice(0, -1).join(", ")} e ${items.at(-1)}` : (items[0] ?? ""),
+    missing: {
+      price: "il prezzo",
+      "pickup time": "l’ora del ritiro",
+      "appointment date": "la data dell’appuntamento",
+      "appointment time": "l’ora dell’appuntamento",
+      "reference number": "il numero di riferimento",
+      "confirmation code": "il codice di conferma",
+      "part number": "il numero del pezzo",
+      minimum: "il minimo",
+      "advance notice": "il preavviso",
+    },
+    awaiting: (missing, venue) => `In attesa che ${venue} confermi ${missing}`,
+    awaitingWithin: (venue, window) => `In attesa che ${venue} richiami (${window})`,
+    awaitingAbout: (venue, goal) => `In attesa che ${venue} richiami. Obiettivo: ${goal}`,
+    needsOwner: "Per finire l’incarico serve una tua decisione",
+    stillMissing: (missing) => `Da confermare: ${missing}`,
+    partialOpen: (words) => `Confermato in parte. Resta in sospeso: ${words}`,
+    partialFrom: (venue) => `${venue} ha confermato solo in parte. Controlla cosa manca`,
+    callAgain: "Decidi se richiamare.",
+    stillStands: (terms) => `Per loro resta valido l’accordo precedente: ${terms}`,
+    nothingAgreed: "In questa telefonata non è stato concordato, prenotato o ordinato nulla.",
+    unchecked:
+      "Non sono riuscita a verificare l’esito, quindi non so se ci sia un accordo. Chiedi al locale prima di ripetere la richiesta.",
+    unclear: (venue) =>
+      `La chiamata con ${venue} è finita senza una conferma chiara. Controlla com’è andata prima di richiamare o ripetere un ordine`,
+    agreedMissing: (missing) => `L’accordo c’è, ma manca un dato: ${missing}`,
+    pleaseCheck: (doubts) => `Controlla: ${doubts}.`,
+    doubts: {
+      time: "il giorno o l’ora potrebbero essere fra quelli che avevi escluso",
+      cost: "un prezzo, una caparra, un addebito o una garanzia sulla carta potrebbero superare quanto avevi accettato",
+      extra: "potrebbero aver prenotato o ordinato anche qualcosa che non avevi chiesto",
+      subject:
+        "potrebbe essere per un’altra persona, per un numero diverso di persone o qualcosa di diverso da ciò che avevi chiesto",
+      permission:
+        "potrebbe essere qualcosa che non avevi autorizzato o per cui volevi che ti chiedessi prima",
+      standing: "non è chiaro se abbiano davvero registrato la prenotazione o l’ordine",
+      other: "qualcosa potrebbe essere diverso da come l’avevi chiesto",
+    },
+    outside:
+      "Al locale risulta un accordo che va oltre le tue istruzioni. Controlla prima di fare altro.",
+    beyond:
+      "Al locale risulta che sia andata a buon fine, forse a condizioni diverse da quelle richieste. Controlla i dettagli qui sotto prima di fare altro.",
+    changed:
+      "Le condizioni sono cambiate e serve una tua decisione. Non c’è nessun accordo confermato.",
+    made: "Al locale risulta che sia andata a buon fine, ma non ho potuto confrontare l’esito con la tua richiesta. Controlla i dettagli prima di darlo per certo o di ripetere la richiesta.",
+    possible:
+      "Potrebbe esserci già un accordo. Verifica con il locale prima di ripetere la richiesta.",
+    questionOpen: (question) => `La domanda della telefonata è ancora aperta: ${question}`,
+    wentAhead: "Al locale risulta che sia andata a buon fine.",
+    confirmed: "Il locale ha confermato quanto richiesto.",
+    onlyAsked: "Ho solo chiesto informazioni, senza prendere nuovi impegni.",
+    venue: "Locale",
+    assistant: "Assistente",
+    venueDeclined: "Il locale ha detto di no",
+    quotes: (words) => `«${words.join("» · «")}»`,
+    nothingTranscribed: "Non è stato trascritto nulla di quello che ha detto il locale.",
+    noTranscript:
+      "La chiamata è partita, ma manca una trascrizione che permetta di verificarne l’esito.",
+    mute: "Hanno risposto, ma non potevo parlare e non mi hanno sentita.",
+    unheard: "Ha risposto qualcuno, ma non ho detto nulla e non mi ha sentita.",
+    voicemail: "È partita la segreteria. Nessuno ha confermato di persona.",
+    menu: (keys, notTaken) =>
+      `Ho sentito solo un menu telefonico o una registrazione. Non ha risposto nessuno.${keys ? ` Ho premuto ${keys === 1 ? "un tasto" : `${keys} tasti`}.` : ""}${notTaken ? ` Il menu non ha accettato la selezione${notTaken > 1 ? " e riprovare non è servito" : ""}.` : ""}`,
+    lastHeard: (words) => `L’ultima cosa che ho sentito: «${words}»`,
+    endedWaiting: "La chiamata è finita in attesa di una tua decisione.",
+    promisedCallback: (words) => `Il locale ha detto che avrebbe richiamato: ${words}`,
+    performed: "Ho fatto quello che mi hai chiesto al telefono.",
+    notPerformed: "Non sono riuscita a fare quello che mi avevi chiesto al telefono.",
+    finished: "La chiamata è finita.",
+    codes: "Codici comunicati",
+    codesToCheck: "Codici da verificare",
+    codesTakenBack: "Codici corretti da loro",
+    totalFor: (price, people) => `${price} in tutto per ${people}`,
+    euroFor: (euro, people) => `${euro} € per ${people}`,
+    minimumOpen: "non ho potuto confermare il minimo",
+    noticeNeeded: "serve un ordine anticipato, ma non ho potuto confermare con quanto preavviso",
+    noticeOpen: "non ho potuto confermare il preavviso",
+    reference: (code) => `rif. ${code}`,
+    part: (number) => `pezzo ${number}`,
+    each: (price) => `${price} a persona`,
+  },
+  followup: {
+    awaiting: "in attesa che il locale richiami",
+    awaitingWithin: (window) => `in attesa che il locale richiami (${window})`,
+    needed: (missing) => `manca un dato: ${missing}`,
+    date: (date) => `data: ${date}`,
+    time: (time) => `ora: ${time}`,
+    price: (price) => `prezzo: ${price}`,
+    review: (venue, reason, goal) => `${venue}: ${reason} — obiettivo: ${goal}`,
+    voicemail: "È partita la segreteria",
+    menu: "Ho raggiunto solo un menu telefonico",
+    escalated: (question = "serve una tua decisione") =>
+      `È rimasto in sospeso durante la telefonata (${question})`,
+    doubted: (terms = "controlla i dettagli") => `È andata a buon fine, controlla (${terms})`,
+    partial: (terms = "controlla cosa manca") => `Confermato in parte (${terms})`,
+    declined: "Il locale ha detto di no",
+    leftOpen: "Questione aperta, nessun accordo",
+    mute: "Non ho potuto parlare durante la chiamata",
+    unconfirmed: "Non ho potuto confermare l’esito della chiamata",
+    noAnswerInTime: "Nessuna risposta confermata nei tempi previsti",
+    retriesUsed: "Tentativi esauriti",
+    scheduled: (at) => `chiamata programmata per l’orario di apertura (${at})`,
+    resolved: (note) => `Risolto: ${note}`,
+    cancelled: "Annullato come mi hai chiesto",
+    closed: "Confermato",
+    closedOnCallback: "Confermato quando hanno richiamato",
+    declinedOnCallback: (notes) => `Hanno detto di no quando hanno richiamato (${notes})`,
+  },
+};
+
+const ERRAND_TEXTS = defineLocaleCatalog<ErrandTexts>({ en: EN, "es-ES": ES, "it-IT": IT });
 
 /** By the owner's language, which is not always that of the call. */
 export const errandTexts = (locale?: VoiceLocale | null): ErrandTexts =>

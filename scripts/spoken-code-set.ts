@@ -2,8 +2,8 @@
  * Fresh codes for counting how often she says one wrong, drawn from a seed. A seed that was used to
  * tune the wording proves nothing about it, so a final count takes a new one.
  */
-import type { VoiceLocale } from "../packages/protocol/src/index.ts";
-import type { Cue } from "./performed-lines.ts";
+
+import type { Cue, ProbeLocale } from "./performed-lines.ts";
 
 export type ProbeSpec = {
   persona: "kate-public" | "marta-public";
@@ -90,10 +90,10 @@ const TEXT = {
     brief: (list: string) =>
       `Llamas a Recambios García para pasar las referencias de un pedido que ya está hecho. Te las irán preguntando de una en una. Son estas: ${list}. Después te darán ellos unos números: tómalos y repítelos para comprobar que están bien. No hay nada que comprar ni que decidir.`,
   },
-} as const satisfies Record<VoiceLocale, unknown>;
+} as const satisfies Record<ProbeLocale, unknown>;
 
 /** Ten codes to give and five to read back: about two minutes. */
-export function codeSet(locale: VoiceLocale, seed: number): ProbeSpec {
+export function codeSet(locale: ProbeLocale, seed: number): ProbeSpec {
   const text = TEXT[locale];
   const { digits, letters, groups } = dice(seed);
   const given = [

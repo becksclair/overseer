@@ -46,6 +46,7 @@ type Options = NonNullable<Parameters<typeof setup>[0]>;
 
 /** The owner's call has ended, and what it asked for waits for their answer. */
 async function asked({
+  personaId,
   matchAnswer = async () => ({ answered: [0] }),
   isHeard = false,
   words = PAINT,
@@ -57,6 +58,7 @@ async function asked({
   live,
   extra,
 }: {
+  personaId?: string;
   matchAnswer?: AnswerMatcher;
   words?: string;
   /** The phone that answers its own number. Otherwise the bridge has the line. */
@@ -80,6 +82,7 @@ async function asked({
   const clientId = device && phoneClient(device);
   live?.dials(lineSession);
   const at = await setup({
+    personaId,
     device,
     hangBeforeWork,
     gateway: live?.gateway,
@@ -1312,7 +1315,7 @@ test.each([
 });
 
 test("the call that gave the answer knows what ended with it, and the reminder as it is now", async () => {
-  const at = await asked();
+  const at = await asked({ personaId: "marta" });
   const next = await at.ring();
   expect(next.finished()).toEqual([]);
   await next.asks("The dark green", [["save_reminder", PICK_UP], { says: "Green is ordered." }]);

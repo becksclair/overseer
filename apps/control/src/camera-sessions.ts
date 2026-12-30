@@ -2697,6 +2697,11 @@ const CAMERA_SEARCH_NOTES = defineLocaleCatalog({
       "La cámara está girando para buscar a quien la usa. No llega ninguna imagen nueva hasta que termine.",
     over: "La cámara ha terminado de buscar. Vuelven a llegar imágenes.",
   },
+  "it-IT": {
+    started:
+      "La telecamera sta ruotando per cercare chi la usa. Finché non ha finito non arrivano immagini nuove.",
+    over: "La telecamera ha finito di cercare. Le immagini arrivano di nuovo.",
+  },
 });
 
 const CAMERA_SPOKEN_FALLBACKS = defineLocaleCatalog({
@@ -2719,5 +2724,15 @@ const CAMERA_SPOKEN_FALLBACKS = defineLocaleCatalog({
     unavailable: "Ahora mismo no puedo hacer una revisión detallada de la cámara.",
     historyExpired:
       "Ese momento es anterior al búfer en memoria de 10 minutos de la cámara, así que ya no conservo fotogramas de entonces para comprobarlo.",
+  },
+  "it-IT": {
+    off: "La telecamera è spenta, quindi non vedo niente.",
+    frozen: "L’immagine si è bloccata e non vedo cosa c’è adesso.",
+    searching: "La telecamera sta ruotando per cercarti. Per ora non vedo niente.",
+    wentOff: "La telecamera si è spenta prima che finissi di guardare.",
+    failed: "Non sono riuscita a vedere bene in questo momento.",
+    unavailable: "In questo momento non riesco a esaminare le immagini in dettaglio.",
+    historyExpired:
+      "La telecamera tiene in memoria gli ultimi dieci minuti. Non ho più immagini di quel momento da controllare.",
   },
 });

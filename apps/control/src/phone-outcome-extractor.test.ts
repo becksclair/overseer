@@ -733,7 +733,7 @@ const noticeMandate: typeof priceMandate = { ...priceMandate, requested: ["price
 const moved = (
   language: "es-ES" | "en",
   lines: string[],
-  stated?: { etaOrTime?: number },
+  stated?: { date?: number; etaOrTime?: number },
   context: Partial<PhoneOutcomeExtractionContext> = {},
   verdict: "agreed" | "changed" = "agreed",
 ) =>
@@ -835,6 +835,164 @@ describe("the time that was asked for", () => {
     const offered = moved("en", [said], { etaOrTime: 0 }, callback, "changed");
     expect(offered.notes).toContain(said);
     expect(mergeAcceptedTerms(earlier, offered, "en").etaOrTime).toBe("ready at 9:00");
+  });
+});
+
+describe("the day that was asked for", () => {
+  const mandate: typeof priceMandate = {
+    action: "transaction",
+    requested: ["date", "etaOrTime"],
+  };
+  // A delivery is no appointment of the owner's, so the reading of the call finds none.
+  const noAppointment = { mandate, reading: { appointment: "none" } } as const;
+
+  test.each([
+    ["es-ES", "Queda cambiada al jueves 7 de enero, entre las diez y las doce."],
+    ["en", "It comes on Thursday 7 January, between ten and twelve."],
+    ["en", "That is done, it comes then, before noon."],
+  ] as const)("is given if the review found it, in %s: %s", (language, said) => {
+    const stated = { date: 0, etaOrTime: 0 };
+    const outcome = moved(language, [said, "Vale."], stated, noAppointment);
+    expect(outcome).toMatchObject({ classification: "confirmed", missingAnswers: [] });
+    expect(outcome.notes).toContain(said);
+    expect(outcome.acceptedTerms.etaOrTime).toContain(said);
+  });
+
+  test("is told in the venue's words though the time came later", () => {
+    const said = ["It comes on Thursday.", "Between ten and twelve.", "Goodbye."];
+    const { notes } = moved("en", said, { date: 0, etaOrTime: 1 }, noAppointment);
+    for (const line of said.slice(0, 2)) expect(notes).toContain(line);
+  });
+
+  describe("on a later call", () => {
+    const apart = { date: "Wednesday 6 January", etaOrTime: "9:00" };
+    const inOne = { etaOrTime: "“Wednesday 6 January, between ten and twelve.”" };
+    const long = `It comes on Thursday 7 January, ${"as we wrote to you, ".repeat(8)}between ten and twelve.`;
+    const later = (
+      earlier: typeof inOne,
+      lines: string[],
+      stated: Parameters<typeof moved>[2],
+      verdict?: Parameters<typeof moved>[4],
+      scrubbedTurns = lines.map((text) => ({ text })),
+    ) => {
+      const context = { ...noAppointment, isCallback: true, previousTerms: earlier, scrubbedTurns };
+      const outcome = moved("en", lines, stated, context, verdict);
+      return { outcome, terms: mergeAcceptedTerms(earlier, outcome, "en") };
+    };
+
+    test.each([
+      ["apart", apart],
+      ["in one sentence", inOne],
+    ])("replaces an earlier day and time that were given %s", (_, earlier) => {
+      const lines = ["It comes on Thursday 7 January.", "Between ten and twelve.", "Confirmed."];
+      const { outcome, terms } = later(earlier, lines, { date: 0, etaOrTime: 1 });
+      expect(outcome).toMatchObject({ classification: "confirmed", missingAnswers: [] });
+      expect(terms).toMatchObject({ date: `“${lines[0]}”`, etaOrTime: `“${lines[1]}”` });
+      expect(terms.summary).toBe(`“${lines[0]}” · “${lines[1]}”`);
+    });
+
+    test.each([
+      ["It comes on Thursday 7 January, between ten and twelve."],
+      ["It comes on Thursday 7 January at 9:00."],
+    ])("is kept once with its time: %s", (said) => {
+      const { terms } = later(apart, [said, "Confirmed."], { date: 0, etaOrTime: 0 });
+      expect(terms).toMatchObject({ etaOrTime: `“${said}”`, summary: `“${said}”` });
+      expect(terms.date).toBeUndefined();
+    });
+
+    test.each([
+      ["apart", apart],
+      ["in one sentence", inOne],
+    ])("ends the time of the earlier day, given %s, if they name no new one", (_, earlier) => {
+      const said = "It comes on Thursday 7 January.";
+      const { outcome, terms } = later(earlier, [said, "Confirmed."], { date: 0 });
+      expect(outcome).toMatchObject({
+        classification: "partial",
+        missingAnswers: ["appointment time"],
+      });
+      expect(terms.summary).toBe(`“${said}”`);
+    });
+
+    test.each([
+      ["It comes on January 7.", "january 7", undefined],
+      ["The invoice is from January 6.", "“It comes on Thursday.”", "It comes on Thursday."],
+    ])("replaces them on a call that only asks: %s", (first, date, second) => {
+      const lines = [first, ...(second ? [second] : [])];
+      const outcome = moved("en", lines, undefined, {
+        mandate: { action: "information", requested: ["date", "etaOrTime"] },
+        reading: { appointment: "none" },
+        isCallback: true,
+        previousTerms: inOne,
+        review: {
+          verdict: "answered",
+          commitment: "none",
+          evidence: lines.length - 1,
+          stated: { date: lines.length - 1 },
+        },
+      });
+      expect(outcome.missingAnswers).toEqual(["appointment time"]);
+      const terms = mergeAcceptedTerms(inOne, outcome, "en");
+      expect(terms).toMatchObject({ date, summary: date });
+      expect(terms.etaOrTime).toBeUndefined();
+    });
+
+    test("stands in the follow-up, also if it is quoted", () => {
+      const lines = ["It comes on Thursday 7 January.", "Between ten and twelve.", "Confirmed."];
+      const { outcome } = later(inOne, lines, { date: 0, etaOrTime: 1 });
+      for (const line of lines.slice(0, 2)) expect(outcome.followupEntry).toContain(line);
+    });
+
+    test("ends the earlier ones also if it is too long to be saved", () => {
+      const { outcome, terms } = later(inOne, [long, "Confirmed."], { date: 0, etaOrTime: 0 });
+      expect(outcome.classification).toBe("confirmed");
+      expect(outcome.notes).toContain(long);
+      expect(terms.summary).toBeUndefined();
+    });
+
+    test("is saved as it was scrubbed", () => {
+      const lines = ["Thursday 7 January, the gate code is 4711.", "Between ten and twelve."];
+      const scrubbed = [{ text: "Thursday 7 January, the gate code is [removed]." }, { text: "" }];
+      const { terms } = later(apart, lines, { date: 0, etaOrTime: 1 }, "agreed", scrubbed);
+      expect(terms.date).toBe(`“${scrubbed[0]!.text}”`);
+      expect(JSON.stringify(terms)).not.toContain("4711");
+    });
+
+    test.each([
+      ["apart", apart],
+      ["in one sentence", inOne],
+    ])("leaves the earlier ones, given %s, if it was only offered", (_, earlier) => {
+      const said = ["We could do Thursday 7 January, between ten and twelve."];
+      const { terms } = later(earlier, said, { date: 0, etaOrTime: 0 }, "changed");
+      expect(terms).toMatchObject(earlier);
+      expect(terms.summary).not.toContain("Thursday");
+    });
+  });
+
+  test("is missing if the review found none, whatever else has a day", () => {
+    const said = "It is no longer Wednesday 6 January. We will write to you with the new day.";
+    expect(moved("en", [said], {}, noAppointment)).toMatchObject({
+      classification: "partial",
+      missingAnswers: ["appointment date", "appointment time"],
+    });
+  });
+
+  test("comes from the appointment if there is one", () => {
+    const said = ["The seventh is free.", "At five, then.", "Booked."];
+    const event = { title: "Visit", start: "2027-01-07T17:00", end: "2027-01-07T17:30" };
+    const reading = { appointment: "settled", event } as const;
+    const booked = moved("en", said, { date: 0, etaOrTime: 1 }, { mandate, reading });
+    expect(booked).toMatchObject({ classification: "confirmed", etaOrTime: "17:00" });
+    expect(booked.date).toContain("7 January");
+    expect(booked.notes).not.toContain(said[0]!);
+  });
+
+  test("stays open while an appointment is unclear", () => {
+    const unclear = { mandate, reading: { appointment: "unclear" } } as const;
+    const said = "Thursday 7 January, perhaps at five.";
+    expect(moved("en", [said], { date: 0, etaOrTime: 0 }, unclear)).toMatchObject({
+      classification: "partial",
+      missingAnswers: ["appointment date", "appointment time"],
+    });
   });
 });
 

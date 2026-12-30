@@ -163,6 +163,67 @@ const DESKTOP_BINDING_COPY = defineLocaleCatalog<DesktopBindingCopy>({
       ["state:selected", "Hay un elemento seleccionado."],
     ]),
   },
+  "it-IT": {
+    fileNotice: {
+      InvalidArguments: "Non ho capito quale file o cartella volevi.",
+      StaleEntry: "Il file o la cartella è cambiato o non è più disponibile.",
+      DestinationExists: "C’è già qualcosa con quel nome. Non ho sostituito nulla.",
+      DuplicateAction: "Avevo già provato a modificare il file e non ho ripetuto l’operazione.",
+      SpeechChanged: "Quando hai parlato ho messo in pausa la modifica del file.",
+      FileUnavailable: "Non sono riuscita a completare l’operazione sui file del tuo computer.",
+      DownloadUnavailable: "Non ho potuto verificare il download selezionato.",
+      FileLimit: "Non ho potuto controllare tutta la cartella.",
+      UncertainChange:
+        "Non ho potuto verificare la modifica precedente al file e non l’ho ripetuta.",
+    },
+    dialog: "C’è una finestra di dialogo aperta.",
+    unconfirmedInput: "Non ho potuto confermare un’azione.",
+    repeatingScreen: "Ripetendo i passaggi sono tornata alla stessa schermata.",
+    unconfirmedFileChange:
+      "Non ho potuto verificare la modifica del file. Mi sono fermata senza riprovare.",
+    verifiedFileMoved:
+      "Ho verificato che il file è arrivato a destinazione e non è più nella cartella di partenza.",
+    verifiedFileRenamed:
+      "Ho verificato il nuovo nome del file e controllato che quello vecchio non ci sia più.",
+    verifiedFilePrefix: "Ho verificato una modifica al file. ",
+    invalidStep:
+      "Non sono riuscita a preparare un comando valido per il computer, quindi mi sono fermata prima di inviarlo.",
+    stoppedRepeating:
+      "Ho smesso di ripetere gli stessi passaggi sul tuo computer. Non ho potuto confermare il risultato.",
+    refusalNotices: {
+      ActionUnsupportedForEnvironment:
+        "In questo contesto il computer ha rifiutato l’azione. Non ho potuto fare la modifica.",
+      WindowNotFound: "Non ho trovato quella finestra sul tuo computer.",
+      MacosAppLaunchDisabled: "L’apertura delle app è disattivata nel servizio desktop.",
+      PermissionRequired: "Al servizio desktop manca un’autorizzazione.",
+      AmbiguousApp: "Ho trovato più finestre. Quale vuoi che usi?",
+      StaleObservation: "La finestra è cambiata prima che potessi confermare l’azione.",
+      SnapshotStale: "La finestra è cambiata prima che potessi confermare l’azione.",
+      ElementNotVisible: "Quel comando non è visibile.",
+      ButtonDeliveryUncertain:
+        "Non ho potuto verificare se il clic è andato a buon fine, quindi non l’ho ripetuto.",
+      ButtonAlreadyPressed:
+        "Avevo già premuto quel pulsante. Nel dubbio ho evitato di premerlo di nuovo.",
+      ActionRequiresPhysicalInput:
+        "Il computer ha rifiutato l’azione. Non ho potuto confermare la modifica.",
+      ServiceUnavailable: "Non sono riuscita a collegarmi al servizio desktop.",
+      DesktopBusy: "Il servizio desktop è occupato.",
+    },
+    announced: new Set([
+      "L’app ha una finestra aperta.",
+      "Non ho potuto confermare un’azione.",
+      "Ripetendo i passaggi sono tornata alla stessa schermata.",
+    ]),
+    milestones: new Map([
+      ["app_window", "L’app ha una finestra aperta."],
+      ["window_closed", "Si è chiusa una finestra."],
+      ["text", "Il testo è nel campo previsto."],
+      ["value", "Un comando ora ha il valore impostato."],
+      ["state:toggle_on", "È cambiata un’opzione."],
+      ["state:toggle_off", "È cambiata un’opzione."],
+      ["state:selected", "C’è un elemento selezionato."],
+    ]),
+  },
 });
 
 const LIST = "desktop_list_windows";

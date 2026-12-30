@@ -12,6 +12,34 @@ type Case = {
 };
 
 export const OWN_MESSAGE_CASES: readonly Case[] = [
+  ...(
+    [
+      ["en", "We can repair the blue bag for eighteen euros. Bring it in on Friday, before one."],
+      [
+        "es-ES",
+        "Podemos arreglar el bolso azul por dieciocho euros. Tráelo el viernes antes de la una.",
+      ],
+      [
+        "it-IT",
+        "Possiamo riparare la borsa blu per diciotto euro. Portacela venerdì prima dell’una.",
+      ],
+    ] as const
+  ).flatMap(([call, words]) =>
+    (["summed up", "quoted"] as const).map((report) => ({
+      chat: "it-IT" as const,
+      call,
+      report,
+      works: [
+        {
+          about: "Chiedi se possono riparare la borsa blu, quanto costa e quando portarla.",
+          outcome:
+            report === "quoted"
+              ? `Laboratorio Alba — Risposta ricevuta\nDalla telefonata:\n> ${words}`
+              : "Laboratorio Alba — Risposta ricevuta\nPossono riparare la borsa blu per 18 €. Portala venerdì prima delle 13.",
+        },
+      ],
+    })),
+  ),
   {
     chat: "en",
     call: "es-ES",

@@ -226,12 +226,13 @@ async function ring(
       });
       await until(() => turns().length > length);
     },
-    /** Returns its ID. */
-    handOver: () => {
+    /** Returns its ID. It was raised that long ago. */
+    handOver: (agoMs = 0) => {
       const id = `handover-${++events}`;
       socket.emit({
         type: "session.delegation.created",
         event_id: `event-${events}`,
+        offset_ms: Date.now() - began - agoMs,
         delegation: { id },
       });
       return id;
@@ -276,6 +277,22 @@ async function ring(
       )!;
       socket.emit({ type: "error", error: { client_event_id, code: "refused" } });
     },
+    /** How long Live waits before it asks her to acknowledge a handover, as it was told in turn. */
+    ackDelays: () =>
+      socket.sent.flatMap(({ type, session }) =>
+        type === "session.update"
+          ? [
+              (session as { delegation: { acknowledgement_delay_ms: number } }).delegation
+                .acknowledgement_delay_ms,
+            ]
+          : [],
+      ),
+    /** The acknowledgement of this handover is called off. */
+    isCalledOff: (id: string) =>
+      socket.sent.some(
+        ({ type, delegation_id, content }) =>
+          type === "session.thinking.append" && delegation_id === id && content === "",
+      ),
     /** How much of what Live can keep in mind is used. */
     fills: (usage_ratio: number) =>
       socket.emit({
@@ -1366,6 +1383,211 @@ test("she is told that a machine is on the line, and that a person comes on afte
 
   await hears(" Per gli orari, due.", verdict());
   expect(who()).toEqual(["machine", "person", "machine"]);
+});
+
+test("only with a person does Live ask her to say that she sees to it", async () => {
+  using call = await ring(async ({ now }) =>
+    verdict(undefined, now.at(-1)?.includes("Tullio") ? "person" : "machine"),
+  );
+  // Nobody has read yet who it is.
+  expect(call.isCalledOff(call.handOver())).toBe(false);
+  expect(call.ackDelays()).toEqual([]);
+
+  // Live would ask at once, so it has to be told to wait before there is a handover to call off.
+  call.say("Per gli orari, due.");
+  await until(() => call.ackDelays().length === 1);
+  const first = call.handOver();
+  expect(call.isCalledOff(first)).toBe(true);
+  // Calling that off leaves the handover itself open.
+  expect(call.isReleased(first)).toBe(false);
+  await call.finishes();
+  expect(call.isCalledOff(call.handOver())).toBe(true);
+
+  call.say("Museo, sono Tullio.");
+  await until(() => call.ackDelays().length === 2);
+  expect(call.isCalledOff(call.handOver())).toBe(false);
+
+  await call.finishes();
+  call.say("Attenda in linea. Per gli orari, due.");
+  await until(() => call.ackDelays().length === 3);
+  expect(call.ackDelays()).toEqual([800, 0, 800]);
+  expect(call.isCalledOff(call.handOver())).toBe(true);
+});
+
+test("a handover right after new words is acknowledged only if they turn out to be a person's", async () => {
+  for (const line of ["machine", "person", "unknown", "too late"] as const)
+    for (const begins of ["a turn", "the same turn", "unheard"] as const) {
+      const late = Promise.withResolvers<void>();
+      using call = await ring(async ({ now }) => {
+        if (!now.join().includes("Per che giorno?")) return verdict();
+        await late.promise;
+        return verdict(undefined, line === "too late" ? "machine" : line);
+      });
+      const { person } = ON_THE_LINE_NOW["it-IT"];
+      call.say("Attenda in linea.");
+      await until(() => call.answered.length === 1);
+      if (begins === "a turn") await call.finishes();
+      let id: string;
+      if (begins === "unheard") {
+        await Bun.sleep(500);
+        call.begins();
+        id = call.handOver();
+        call.say(" Per che giorno?");
+      } else {
+        call.say(" Per che giorno?");
+        id = call.handOver();
+      }
+      const silent = call.given("thinking").length;
+      expect(call.isCalledOff(id)).toBe(false);
+
+      await Bun.sleep(line === "too late" ? 900 : 300);
+      late.resolve();
+      await until(() => call.answered.length === 2);
+      expect(call.isCalledOff(id)).toBe(line === "machine");
+      if (line !== "person") continue;
+
+      // Anything at all that she is given now would call it off, also what tells her of the person.
+      expect(call.ackDelays()).toEqual([800, 0]);
+      await Bun.sleep(1_800);
+      expect(call.given("thinking")).toHaveLength(silent);
+      expect(call.given("commentary")).toEqual([]);
+      await until(() => call.given("thinking").at(-1) === person);
+
+      // The same holds if Live refused it, and she has handed over once more.
+      call.handOver();
+      call.takesAllBut(person);
+      await until(() => call.log.some(({ type }) => type === "append.refused"));
+      await Bun.sleep(1_500);
+      expect(call.given("thinking")).toHaveLength(silent + 1);
+      await until(() => call.given("thinking").length === silent + 2);
+      expect(call.given("thinking").at(-1)).toBe(person);
+    }
+});
+
+test("no note on the line takes the acknowledgement from a person who has just come on", async () => {
+  const { machine, person } = ON_THE_LINE_NOW["it-IT"];
+  const pressed = "Key 2 was just pressed";
+  for (const meanwhile of ["she is heard", "it is refused", "a key is refused"] as const) {
+    const late = Promise.withResolvers<void>();
+    using call = await ring(async ({ now }) => {
+      if (!now.join().includes("Per che giorno?"))
+        return verdict(meanwhile === "a key is refused" ? "2" : undefined);
+      await late.promise;
+      return verdict(undefined, "person");
+    });
+    call.say("Per gli orari, due.");
+    await until(() =>
+      call
+        .given("thinking")
+        .some((note) =>
+          meanwhile === "a key is refused" ? note.startsWith(pressed) : note === machine,
+        ),
+    );
+    call.say(" Per che giorno?");
+    call.handOver();
+    const silent = call.given("thinking");
+    if (meanwhile === "she is heard") call.say(" ", "output");
+    else {
+      call.takesAllBut(
+        silent.find((note) =>
+          meanwhile === "a key is refused" ? note.startsWith(pressed) : note === machine,
+        )!,
+      );
+      await until(() => call.log.some(({ type }) => type === "append.refused"));
+    }
+    await Bun.sleep(300);
+    late.resolve();
+    await until(() => call.ackDelays().length === 2);
+    await Bun.sleep(2_400);
+    expect(call.given("thinking")).toEqual(silent);
+
+    await until(() => call.given("thinking").includes(person));
+    // By then nobody needs to hear of the recording any more.
+    expect(call.given("thinking").filter((note) => note === machine)).toHaveLength(1);
+  }
+});
+
+test("a step that she hands over twice is not taken for the next menu", async () => {
+  type Call = Awaited<ReturnType<typeof ring>>;
+  const result = { status: "completed", summary: "Il museo apre alle dieci." };
+  const cases: {
+    happens: string;
+    before?: (call: Call, first: string) => unknown;
+    /** What is said next, and how long before the second handover that began. */
+    next?: [words: string, beganBeforeMs: number];
+    isLate?: boolean;
+    isPerson?: boolean;
+    isSame?: boolean;
+  }[] = [
+    { happens: "nothing", isSame: true },
+    { happens: "its key goes out", before: (call) => call.press("#"), isSame: true },
+    { happens: "the next menu begins before Live tells of it", isLate: true, isSame: true },
+    // The words come after the handover that they led to, and nothing told that they had begun.
+    { happens: "somebody speaks", next: ["Domani?", 400] },
+    { happens: "somebody speaks as she hands it over", next: ["Domani?", 0] },
+    { happens: "it is done", before: (call, first) => call.answers(first, result) },
+    { happens: "a person is there", isPerson: true },
+  ];
+  for (const { happens, before, next, ...is } of cases) {
+    const [words, beganBeforeMs] = next ?? ["Per i biglietti, uno.", -300];
+    using call = await ring(async ({ now }) =>
+      verdict(undefined, /Tullio|Domani/.test(now.join()) ? "person" : "machine"),
+    );
+    call.say("Per tornare indietro, cancelletto.");
+    await until(() => call.answered.length === 1);
+    if (is.isPerson) {
+      call.say(" Museo, sono Tullio.");
+      await until(() => call.ackDelays().length === 2);
+    }
+    const first = call.handOver();
+    await until(() => call.handedOver.length === 1);
+    await Bun.sleep(700);
+    await before?.(call, first);
+
+    const second = is.isLate ? (await Bun.sleep(500), call.handOver(500)) : call.handOver();
+    await Bun.sleep(300);
+    call.say(words, "input", is.isLate ? 400 : 300 + beganBeforeMs, 200);
+    await call.finishes();
+    await Bun.sleep(5_000);
+    expect([happens, call.handedOver.length]).toEqual([happens, is.isSame ? 1 : 2]);
+    if (!is.isSame) {
+      expect(call.handedOver.at(-1)).toContain(words);
+      continue;
+    }
+
+    // It ends with the work that it belongs to, and the next one is a step of its own.
+    expect(call.isReleased(second)).toBe(false);
+    await call.gives(first, result);
+    expect([first, second].map(call.isReleased)).toEqual([true, true]);
+    call.handOver();
+    await until(() => call.handedOver.length === 2);
+    expect(call.handedOver.at(-1)).toContain(words);
+  }
+});
+
+test("who hears her acknowledge a handover is known after a gap in the connection", async () => {
+  using call = await ring(async () => verdict());
+  call.say("Per gli orari,");
+  call.drops();
+  await until(() => call.answered.length === 1);
+  expect(call.ackDelays()).toEqual([]);
+  await call.isBack();
+  expect(call.ackDelays()).toEqual([800]);
+  expect(call.isCalledOff(call.handOver())).toBe(true);
+});
+
+test("a handover on a menu begins its work as soon as before", async () => {
+  const took: number[] = [];
+  for (const line of ["machine", "unknown"] as const) {
+    using call = await ring(async () => verdict(undefined, line));
+    call.say("Per tornare indietro, cancelletto.");
+    await until(() => call.answered.length === 1);
+    const from = Date.now();
+    call.handOver();
+    await until(() => call.handedOver.length === 1);
+    took.push(Date.now() - from);
+  }
+  expect(took[0]).toBe(took[1]!);
 });
 
 test("what Live refused to tell her of the line comes once more only while it holds", async () => {

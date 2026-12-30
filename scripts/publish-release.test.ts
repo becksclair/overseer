@@ -197,6 +197,7 @@ type StagedRelease = {
   linuxArch?: string;
   linuxSigner?: string;
   includeSigFile?: boolean;
+  blocks?: boolean;
 };
 
 /** A release channel driven through the real script, and a way to stage one release into it. */
@@ -220,12 +221,16 @@ async function releaseChannel(prefix: string) {
       ...(options.withoutMac ? [] : [`Overseer-${version}-mac-arm64.zip`, "mac-arm64.json"]),
       `Overseer-${version}.apk`,
       "android.json",
+      ...(options.blocks ? [`Overseer-${version}.apk.blocks`] : []),
       ...(linuxArch ? [linuxArchive, `linux-${linuxArch}.json`] : []),
       ...(linuxArch && (options.includeSigFile ?? linuxSigner) ? [`${linuxArchive}.sig`] : []),
     ];
     const files: Record<string, string> = {};
     for (const name of names) {
-      const bytes = name + version;
+      const bytes =
+        options.blocks && name === "android.json"
+          ? JSON.stringify({ blocksV1: hash(`Overseer-${version}.apk.blocks` + version) })
+          : name + version;
       await Bun.write(join(directory, name), bytes);
       files[name] = hash(bytes);
     }
@@ -248,6 +253,23 @@ async function releaseChannel(prefix: string) {
   };
   return { root, channel, stage, withoutMac: run("without-mac") };
 }
+
+test("the release channel verifies the Android block index before activation", async () => {
+  const { root, channel, stage } = await releaseChannel("overseer-blocks-");
+  const tag = "v1.0.0";
+  try {
+    const directory = await stage(tag, { blocks: true });
+    expect(channel("register", tag, directory).exitCode).toBe(0);
+    const index = join(root, "releases", tag, "Overseer-1.0.0.apk.blocks");
+    const original = await readFile(index);
+    await Bun.write(index, "partial");
+    expect(channel("activate", tag).stderr.toString()).toContain("checksum mismatch");
+    await Bun.write(index, original);
+    expect(channel("activate", tag).exitCode).toBe(0);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 test("carries the original Mac feed through retries and rejects signer changes and stale Mac builds", async () => {
   const { root, channel, withoutMac, stage } = await releaseChannel("overseer-carry-mac-");

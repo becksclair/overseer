@@ -211,6 +211,32 @@ const TEXTS = {
     unconfirmed: (venue: string, goal: string) =>
       `En esta llamada intenté guardar una cita en tu calendario para ${venue}, pero el calendario no lo ha confirmado, así que comprueba si está. Sigue pendiente su respuesta. Querías: «${goal}»`,
   },
+  "it-IT": {
+    lead: (number: string | null, at: string) =>
+      `Ha chiamato qualcuno ${number ? `dal numero ${number}` : "con il numero nascosto"}. Quando: ${at}. Nessuno ha verificato chi fosse.`,
+    nothingSaid: "Non è rimasta traccia di quello che ha detto.",
+    unspoken: (reason: string) =>
+      `La tua assistente ha risposto ma non poteva parlare, quindi dall’altra parte non hanno sentito niente e la linea è caduta. ${reason} Potresti voler richiamare.`,
+    lockScreen: "Apri Overseer per vedere una chiamata.",
+    locked:
+      "È uno dei tuoi numeri, ma chi ha chiamato non ha dato la password. La conversazione non viene salvata perché potrebbe contenere tentativi di dirla.",
+    unread: "Non sono riuscita a riassumere la chiamata. Ecco cosa si è detto:",
+    caller: "Chi ha chiamato",
+    assistant: "Assistente",
+    found: "Cosa è stato fatto per la chiamata senza dirlo al telefono:",
+    atWork: "Sto ancora seguendo una cosa di questa telefonata. Ti farò sapere come va a finire.",
+    due: "Aspetti ancora una risposta da questo numero. Nei messaggi trovi i dettagli. Questa chiamata non ha risolto la questione.",
+    errand: (venue: string, goal: string) =>
+      `È il numero di ${venue}. Aspetti ancora una risposta e questa chiamata non ha risolto la questione. Chiedevi: «${goal}»`,
+    savedDue:
+      "Durante la telefonata è stato salvato un appuntamento nel tuo calendario, ma non è chiaro di cosa si parlasse. Nei messaggi trovi il motivo dell’appuntamento.",
+    saved: (venue: string, goal: string) =>
+      `Durante la telefonata è stato salvato un appuntamento nel tuo calendario per ${venue}. Non è chiaro se si parlasse di questo, quindi controlla. Aspetti ancora una risposta. Chiedevi: «${goal}»`,
+    unconfirmedDue:
+      "Durante la telefonata ho provato a salvare un appuntamento nel tuo calendario. Non è arrivata conferma, quindi controlla se c’è. Nei messaggi trovi il motivo dell’appuntamento.",
+    unconfirmed: (venue: string, goal: string) =>
+      `Durante la telefonata ho provato a salvare un appuntamento nel tuo calendario per ${venue}. Non è arrivata conferma, quindi controlla se c’è. Aspetti ancora una risposta. Chiedevi: «${goal}»`,
+  },
 } as const;
 
 export class IncomingCallReports {

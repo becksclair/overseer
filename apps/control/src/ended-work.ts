@@ -51,6 +51,14 @@ const ENDS: Record<VoiceLocale, Record<EndType | "untitled" | "goesOn", string>>
     untitled: "una tarea",
     goesOn: "sigue trabajo en segundo plano",
   },
+  "it-IT": {
+    TaskCompleted: "completata",
+    TaskFailed: "non riuscita",
+    TaskCancelled: "annullata",
+    stopped: "interrotta da Overseer",
+    untitled: "un’attività",
+    goesOn: "il lavoro continua in background",
+  },
 };
 /** For a run `r` of the worker `s`: whether it is the worker's latest and still going on. */
 export const RUNS_NOW = `s.status = 'running' AND r.seq =
@@ -96,6 +104,17 @@ const RULES_SINCE: Record<
       count === 1
         ? "cambiada, la lista actual la recoge tal como está ahora"
         : "cambiadas, la lista actual las recoge tal como están ahora",
+  },
+  "it-IT": {
+    saved: (count) =>
+      count === 1
+        ? "1 istruzione permanente salvata in quell’occasione"
+        : `${count} istruzioni permanenti salvate in quell’occasione`,
+    removed: (count) => (count === 1 ? "rimossa, non vale più" : "rimosse, non valgono più"),
+    changed: (count) =>
+      count === 1
+        ? "modificata, l’elenco attuale riporta la versione aggiornata"
+        : "modificate, l’elenco attuale riporta le versioni aggiornate",
   },
 };
 

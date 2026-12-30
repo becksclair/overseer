@@ -340,3 +340,20 @@ describe("each owner reads in their own language", () => {
     );
   });
 });
+
+test("Italian reports use a weekday naturally even when it is Sunday", () => {
+  const day = "domenica 3 gennaio";
+  const texts = errandTexts("it-IT");
+  expect(texts.appointment.saved(day)).toBe(
+    "L’appuntamento di domenica 3 gennaio è nel tuo calendario.",
+  );
+  expect(texts.answered.callsAt("Da Gino", day)).toBe(
+    "Ho la tua risposta e chiamerò Da Gino domenica 3 gennaio.",
+  );
+  expect(texts.inbox.lineAway(day)).toBe(
+    "La linea telefonica non è disponibile da domenica 3 gennaio.",
+  );
+  expect(goalTexts("it-IT").call.callback(day)).toBe(
+    "Se non richiamano, controllo domenica 3 gennaio",
+  );
+});

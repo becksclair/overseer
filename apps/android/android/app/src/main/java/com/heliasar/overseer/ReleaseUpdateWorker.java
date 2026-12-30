@@ -99,9 +99,11 @@ public final class ReleaseUpdateWorker extends Worker {
             if (legacy != null) for (File file : legacy) file.delete();
 
             ReleaseApk ready = ReleaseUpdates.staged(context);
+            String feed;
             try (Response response = get(new Request.Builder().url(root.resolve("stable/android.json")).build())) {
                 if (response.code() != 200) throw new IOException("Release server returned " + response.code());
-                next = ReleaseApk.parse(root, response.peekBody(16 * 1024).string());
+                feed = response.peekBody(16 * 1024).string();
+                next = ReleaseApk.parse(root, feed);
             }
             if (next.version() <= BuildConfig.VERSION_CODE || (ready != null && ready.version() >= next.version())) {
                 ReleaseApk.clean(directory, ready, null);
@@ -114,11 +116,10 @@ public final class ReleaseUpdateWorker extends Worker {
             File apk = next.file(directory);
             offset = apk.length();
             progress(offset, -1);
-            try (Response response = get(next.request(offset))) {
-                next.append(apk, response, this::progress);
-            }
-            show("Verifying update…", -1, true);
-            next.publish(directory, (file, version, name) -> ReleaseUpdates.verifyPackage(context, file, version, name));
+            File installed = new File(context.getApplicationInfo().sourceDir);
+            ApkBlocks.update(next, feed, installed, directory, this::get, this::progress,
+                () -> show("Verifying update…", -1, true),
+                (file, version, name) -> ReleaseUpdates.verifyPackage(context, file, version, name));
             ReleaseApk.clean(directory, next, null);
             show(ReleaseUpdates.READY, -1, false);
             ReleaseUpdates.downloaded();

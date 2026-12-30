@@ -952,6 +952,103 @@ describe("the workers of one job", () => {
     expect(wentOn()).toEqual([true, false]);
   });
 
+  /** What a worker can leave of a request besides the card that a change to it takes away. */
+  type Beside = {
+    ends?: Partial<WorkerReport> | string | Error;
+    card?: Partial<WorkerCard>;
+    /** How an action without a card stood when the worker was cut off. */
+    acted?: { isError: boolean; isUnsettled?: true; isBegun?: true };
+    leaves?: string;
+  };
+  const message = { tool: "send_message", sendsMessage: true, to: "Tom" };
+  const action = { tool: "remove_entry", sendsMessage: false };
+  const BESIDE: Record<string, Beside> = {
+    nothing: {},
+    "what they found": {
+      ends: { ...answered, decision: "The museum is closed" },
+      leaves: "The museum is closed",
+    },
+    "what they did not get done": {
+      ends: { ...answered, decision: "It is written", undone: "Book the museum" },
+      leaves: "Book the museum",
+    },
+    "a question": {
+      ends: { ...answered, outcome: "unknown", uncertain: "Which train suits" },
+      leaves: "Which train suits",
+    },
+    "a failure": { ends: new Error("The museum is offline"), leaves: "The museum is offline" },
+    "words that they did not file": { ends: "The cafe is open", leaves: "The cafe is open" },
+    "a message that was declined": {
+      card: { ...message, state: "declined" },
+      leaves: "The message to Tom was not sent",
+    },
+    "a message that perhaps went out": {
+      card: { ...message, state: "unknown" },
+      leaves: "Nobody knows whether the message to Tom",
+    },
+    "another action that was declined": {
+      card: { ...action, state: "declined" },
+      leaves: '"remove_entry"',
+    },
+    "another action that was perhaps done": {
+      card: { ...action, state: "unknown" },
+      leaves: '"remove_entry"',
+    },
+    "an action without a card that was done": {
+      acted: { isError: false, isBegun: true },
+      leaves: '"post"',
+    },
+    "an action without a card that was perhaps done": {
+      acted: { isError: true, isUnsettled: true },
+      leaves: '"post"',
+    },
+  };
+  // Its call was waiting for it, it was still to come up, or it was open without a call.
+  const TAKEN = ["withdrawn", "over", "away"] as const;
+  const TABLE = Object.entries(BESIDE).flatMap(([beside, left]) =>
+    TAKEN.flatMap((taken) => [false, true].map((isRead) => [beside, taken, isRead, left] as const)),
+  );
+  test.each(TABLE)(
+    "lose nothing but the card that a change took away: %s beside one that is %s, read by her: %p",
+    async (_, taken, isRead, { ends = "", card, acted, leaves }) => {
+      using clock = stoppedClock();
+      const { ends: finishes, does, receives, job, ledger, worker } = reused();
+      const { subagents } = ledger;
+      await finishes("nora", ends);
+      // The card came up in that turn, and not as the next one began.
+      const note = async (of: Partial<WorkerCard>, state: WorkerCard["state"] | "waiting") => {
+        const at = new Date().toISOString();
+        const id = of.to ?? "other";
+        const shown = { id, plugin: "messenger", at, ...of, state } as WorkerCard;
+        subagents.noteOwnerCard(worker(), SESSION, shown);
+        await clock.pass(1);
+      };
+      const nora = { ...message, to: "Nora" };
+      await note(nora, "waiting");
+      if (card) await note(card, "waiting");
+      if (acted) {
+        const post = { id: "post", plugin: "social", tool: "post" };
+        subagents.noteBegun(worker(), SESSION, post);
+        const came = { ...post, mayChange: true, ...acted };
+        subagents.appendEvent(worker(), SESSION, "mcp_call", came);
+        subagents.appendEvent(worker(), SESSION, "interrupted", {});
+        await clock.pass(1);
+      }
+      if (isRead) await receives("nora");
+      const open = subagents.unansweredCards(worker());
+      await note(nora, taken);
+      if (card) await note(card, card.state!);
+      expect(subagents.noteReplaced(worker(), SESSION, open, "nine")).toBe(!card);
+
+      await does("nine", "It is on a new card");
+      const news = job("nora");
+      if (!leaves) return expect(news).toEqual([]);
+      expect(news).toMatchObject([{ takenOver: expect.stringContaining('message to "Nora"') }]);
+      expect(news[0]!.text).toContain(leaves);
+      expect(news[0]!.text).not.toContain("Nora");
+    },
+  );
+
   test("finished when they filed it, whatever becomes of them later", async () => {
     const made = background();
     const { data } = await hand(made, "hotels", "Compare hotels");
@@ -5238,6 +5335,12 @@ describe("a result that the call is about to be given to say", () => {
 test.each([
   ["en", "was not sent, because you had not approved it yet", "Nobody knows whether", "asked for"],
   ["es-ES", "no se ha enviado, porque todavía no lo habías aprobado", "No se sabe si", "pedido"],
+  [
+    "it-IT",
+    "non risulta inviato perché mancava ancora la tua approvazione",
+    "Non si sa se",
+    "la tua richiesta",
+  ],
 ] as const)(
   "a worker that was cut off says what became of its messages (%s)",
   (locale, unsent, maybe, askedFor) => {
@@ -5254,14 +5357,19 @@ test.each([
       told,
     );
     expect(new Set(others).size).toBe(others.length);
+    // They did not leave that one without an answer: a change took it away.
+    const replaced = { ...card, sendsMessage: true, to: "Nora", replacedBy: "nine" } as const;
+    expect(cardOutcome({ ...replaced, state: "withdrawn" }, locale)).toMatch(
+      /Nora.*(was not sent as it first stood|no se ha enviado como estaba al principio|non è stato inviato nella forma iniziale)/u,
+    );
     // A new card has what came of it since, which this must not contradict.
     const anew = { ...card, sendsMessage: true, to: "Nora", isAskedAnew: true } as const;
     expect(cardOutcome({ ...anew, state: "not_run" }, locale)).toMatch(
-      /Nora.*(earlier approval|aprobación anterior).*(new card|tarjeta nueva)/u,
+      /Nora.*(earlier approval|aprobación anterior|approvazione precedente).*(new card|tarjeta nueva|nuova scheda)/u,
     );
     const elsewhere = { ...card, sendsMessage: true, to: "Nora", closed: "sent" } as const;
     expect(cardOutcome({ ...elsewhere, state: "not_run" }, locale)).toMatch(
-      /Nora.*(sent another way|enviado por otra vía)/u,
+      /Nora.*(sent another way|enviado por otra vía|inviato per un’altra via)/u,
     );
     // It went without a card, so they had not approved it.
     const asked = { ...card, sendsMessage: true, isAsked: true, state: "refused" } as const;
