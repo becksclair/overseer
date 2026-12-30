@@ -9,6 +9,7 @@ import {
   withdrawLeg,
   withdrawPointer,
 } from "./leg-reads.ts";
+import { IS_LEFT_OUT } from "./own-post-events.ts";
 import { withdrawSaid } from "./said-reads.ts";
 import {
   hasSourceLabels,
@@ -77,14 +78,14 @@ export const keepsTaskOutOfRecaps = (database: Database, event: EventEnvelope) =
   );
 
 /**
- * Whether an event may be read outside its own session: not if it is kept out of memory itself, or
- * something of its task keeps the task out, by the rule of whoever reads. Expects the event and its
+ * Whether an event may be read outside its own session: not if it is left out itself, or something
+ * of its task keeps the task out, by the rule of whoever reads. Expects the event and its
  * leg under these names. The index is named because SQLite would otherwise read the whole session
  * again for every event.
  */
 export const isSharedEvent = (event: string, leg: string, keepsOut: (hidden: string) => string) => `
   ${leg}.withheld = 0 AND ${event}.sequence > ${leg}.cleared_through_sequence
-  AND json_extract(${event}.envelope_json, '$.ingestionPolicy') IS NOT 'exclude'
+  AND NOT ${IS_LEFT_OUT(event)}
   AND NOT EXISTS (SELECT 1
     FROM session_events private_event INDEXED BY session_events_kept_out
     WHERE private_event.session_id = ${event}.session_id AND ${keepsOut("private_event")}

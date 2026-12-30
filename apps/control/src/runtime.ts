@@ -8485,8 +8485,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       eventId: turnId,
       objectives,
       source: "system",
-      // Nothing hides a message without a task from a later reader, so one that may repeat what
-      // stays out of memory is kept out as a whole.
+      // Memory keeps nothing of a message that may repeat what stays out of it. The conversation
+      // has it all the same.
       ingestionPolicy: isNamed ? "eligible" : "exclude",
       type: "AssistantTurnFinal",
       payload: { turnId, text },
