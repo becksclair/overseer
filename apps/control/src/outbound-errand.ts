@@ -2113,9 +2113,9 @@ function callbackAnswers(
 export function spokenOnCall(events: readonly EventEnvelope[]) {
   return events.filter(
     (event) =>
-      event.type !== "AssistantTurnFinal" ||
-      !!voiceTurnLeg(event.eventId) ||
-      !!voiceTurnLeg(event.payload.turnId),
+      event.type === "UserTurnFinal" ||
+      (event.type === "AssistantTurnFinal" &&
+        (!!voiceTurnLeg(event.eventId) || !!voiceTurnLeg(event.payload.turnId))),
   );
 }
 
