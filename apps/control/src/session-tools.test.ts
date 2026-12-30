@@ -308,14 +308,14 @@ inRealSession("a chain that nobody waits for has no more time than the script", 
   expect((await run("nodeRepl.write(42)")).data.text).toBe("42");
 });
 
-inRealSession("the owner can stop what goes on after the last line at once", async () => {
+async function stopContinuation(parallel: boolean) {
   // No time limit of ours can end it.
   using _ = stoppedClock();
   const stop = new AbortController();
   const started = join(directories.make(), "started");
   const found = Promise.withResolvers<unknown>();
   let running = false;
-  const run = session({ find: () => found.promise }, undefined, {
+  const run = session({ find: () => found.promise, open: () => new Promise(() => {}) }, undefined, {
     onStatusChange: (status) => {
       running = status.running;
     },
@@ -324,12 +324,16 @@ inRealSession("the owner can stop what goes on after the last line at once", asy
       const { stdin, stdout } = child;
       const write = stdin.write.bind(stdin) as (text: string) => boolean;
       stdin.write = ((text: string) => {
-        // Hold the first reply in transit. By the time the owner stops the loop,
-        // the REPL has already finished the request the host thinks is active.
         if (!stop.signal.aborted && text.includes("__overseer.left(")) {
-          stdout.pause();
-          stdout.once("readable", () => found.resolve({ ok: true }));
-          stop.signal.addEventListener("abort", () => stdout.resume(), { once: true });
+          if (parallel) {
+            // The host has the reply and waits for both calls to finish.
+            stdout.once("data", () => found.resolve({ ok: true }));
+          } else {
+            // The REPL has answered, but the reply is still in transit.
+            stdout.pause();
+            stdout.once("readable", () => found.resolve({ ok: true }));
+            stop.signal.addEventListener("abort", () => stdout.resume(), { once: true });
+          }
         }
         return write(text);
       }) as typeof stdin.write;
@@ -338,6 +342,7 @@ inRealSession("the owner can stop what goes on after the last line at once", asy
   });
   const script = run(
     `const fs = await import("node:fs");
+     ${parallel ? "tools.open({ id: 1 });" : ""}
      tools.find({ what: "a" }).then(() => {
        fs.writeFileSync(${JSON.stringify(started)}, "");
        for (;;);
@@ -350,11 +355,24 @@ inRealSession("the owner can stop what goes on after the last line at once", asy
   expect(data).toMatchObject({
     isError: true,
     text: expect.stringContaining("cut off"),
-    callsAlreadyMade: [{ tool: "find", outcome: "done" }],
+    callsAlreadyMade: expect.arrayContaining([
+      expect.objectContaining({ tool: "find", outcome: "done" }),
+    ]),
   });
+  if (parallel)
+    expect(data.callsAlreadyMade).toContainEqual(
+      expect.objectContaining({ tool: "open", outcome: "unknown" }),
+    );
   expect(running).toBe(false);
   expect((await run("nodeRepl.write(42)")).data.text).toBe("42");
-});
+}
+
+inRealSession("the owner can stop what goes on after the last line at once", () =>
+  stopContinuation(false),
+);
+inRealSession("the owner can stop a loop while another tool is pending", () =>
+  stopContinuation(true),
+);
 
 inRealSession(
   "a call that comes too late does not run, and she is told with the next result",
