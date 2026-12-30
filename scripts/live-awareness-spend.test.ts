@@ -830,6 +830,7 @@ test("a rehearsal under way keeps what it holds, and gives the rest back once it
   const thirdTime = Promise.withResolvers<void>();
   let during: number | undefined;
   let asked: number | undefined;
+  let atTheEnd: number | undefined;
   const started = await sitting("rehearsal", {
     // Its hold takes all of it, and is there for the run's own calls.
     limitUsd: 1,
@@ -845,13 +846,21 @@ test("a rehearsal under way keeps what it holds, and gives the rest back once it
       await atDesk(started.opened[0]!.spend?.url, "/settle", { id, used: 0 });
       return { askedAt: Date.now(), outcome: "TaskCompleted", declined: [] };
     },
+    labbed: {
+      // Her daemon asks one more model as it ends.
+      stopWorkers: async () => {
+        atTheEnd = started.spent().voices!.usd;
+        spend(started.home, 0.1);
+      },
+    },
   });
   await started.ran;
 
   expect(asked).toBe(200);
   // The earlier run, and all that this one held, of which $0.25 is spent.
   expect(during).toBeCloseTo(2);
-  expect(started.spent().voices!.usd).toBeCloseTo(1.25);
+  expect(atTheEnd).toBeCloseTo(2);
+  expect(started.spent().voices!.usd).toBeCloseTo(1.35);
 });
 
 test("the voices count towards the limit, and words under way at the cut are booked", async () => {

@@ -3711,9 +3711,8 @@ export async function placeCall(
   }
   const seconds = dialedAt ? (Date.now() - dialedAt) / 1_000 : 0;
   const usd = reader ? reader.spent.usd : liveUsd(legs, seconds);
-  // Her daemon still runs and spends. A run that broke off before it was started is over.
-  if (children.length) note?.soFar({ usd, seconds });
-  else note?.settle({ usd, seconds });
+  // Her daemon still runs and spends, so this is settled once it has stopped.
+  note?.soFar({ usd, seconds });
   report.voices = {
     line: selected.line,
     sessions: legs,
@@ -3777,11 +3776,6 @@ export async function placeCall(
     }
   try {
     const ledger = labDatabase(database);
-    extras.addLedger(ledger);
-    note?.settle({ usd, seconds, ...extras.spent });
-    // The clips are in the spending record already, under a note of their own.
-    extras.addUsd(lineClips?.usd ?? 0);
-    Object.assign(report.voices as object, extras.spent);
     report.brain = brainRecord(ledger);
     if (selected.apparitionLab) report.labUsage = labUsage(ledger);
     if (callbackPhone) report.callbackOutcome = callbackEvidence(ledger);
@@ -3912,6 +3906,21 @@ export async function placeCall(
     await stopChildren();
     await rehearsal?.close();
     stopGuard?.();
+    try {
+      // Only now does nothing of the call spend any more. Without her ledger it keeps what it held.
+      await reader?.idle();
+      if (children.length) {
+        using ledger = labDatabase(database);
+        extras.addLedger(ledger);
+      }
+      const voices = reader ? reader.spent.usd : usd;
+      note?.settle({ usd: voices, seconds, ...extras.spent });
+      // The clips are in the spending record already, under a note of their own.
+      extras.addUsd(lineClips?.usd ?? 0);
+      Object.assign(report.voices as object, { usd: voices, ...extras.spent });
+    } catch (error) {
+      report.ledgerError ??= error instanceof Error ? error.message : String(error);
+    }
     if (!failure && selected.record && selected.sessionChannel !== "phone_call") {
       const checkpoint = await readSelftestCheckpoint(scratch, selected.forkFrom).catch(
         () => undefined,

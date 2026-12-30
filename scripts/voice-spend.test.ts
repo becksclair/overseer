@@ -606,20 +606,24 @@ test("a call that says what it has cost so far keeps the rest of its hold until 
   expect(spentIn(path)).toBeCloseTo(0.03);
 });
 
-test("a call that got no answer stays in the books, as the dearest of those under way", async () => {
+test("calls that got no answer stay in the books, in whatever order they end", async () => {
   const path = setSharedLimit(record(), 1);
   const meter = meterCalls({ usd: 0.4, path, env: {} });
   meter.add("openai", 0.39);
-  const [first, second] = [await meter.hold(0.2), await meter.hold(0.1)];
+  const [dear, cheap] = [await meter.hold(0.2), await meter.hold(0.1)];
+  // Which of them it was cannot be told.
   meter.lost();
-  first!();
-  second!();
+  cheap!();
+  expect(spentIn(path)).toBeCloseTo(0.79, 8);
+  // Then the other one gets none either.
+  meter.lost();
+  dear!();
   meter.end();
-  expect(spentIn(path)).toBeCloseTo(0.59, 8);
-  expect(meter.left()).toBeCloseTo(0.41, 8);
+  expect(spentIn(path)).toBeCloseTo(0.79, 8);
+  expect(meter.left()).toBeCloseTo(0.21, 8);
 
   // What a call of the run still holds is its own to spend, but only while there is a limit.
-  expect(meter.left(0.3)).toBeCloseTo(0.71, 8);
+  expect(meter.left(0.3)).toBeCloseTo(0.51, 8);
   rmSync(join(dirname(path), "voice-tests-limit.json"));
   expect(meter.left(0.3)).toBe(0);
 });

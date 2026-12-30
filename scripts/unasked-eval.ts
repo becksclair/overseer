@@ -331,6 +331,8 @@ async function play(
     // Her own model's calls are in the lab's ledger, which goes with the lab.
     const own = paidExtras();
     try {
+      // Stopped first, so that what she asks for while it ends counts too.
+      await lab.stopWorkers();
       using ledger = labDatabase(join(lab.home, "ledger.sqlite"));
       own.addLedger(ledger);
       usage = ledger
@@ -339,6 +341,7 @@ async function play(
         )
         .all();
     } catch (error) {
+      meter.lost();
       console.error("  Her own model's calls are not in the spend:", error);
     }
     desk?.close();

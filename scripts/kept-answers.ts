@@ -2,6 +2,7 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { createDecisionsClassifier as current } from "../packages/provider-openai/src/intent.ts";
+import { readMeteredResponse } from "../packages/provider-openai/src/request-usage.ts";
 import { projectOpenAiKey } from "./project-env.ts";
 import { meterCalls } from "./voice-spend.ts";
 
@@ -43,7 +44,15 @@ export async function countedClassifier(options: {
     try {
       const response = await fetch(url, init);
       if (response.ok) {
-        const answer = (await response.clone().json()) as object;
+        const { model } = JSON.parse(asked) as { model: string };
+        const isDecision = String(url).endsWith("/decisions");
+        // Noted here, before the next request can take the room that this one held.
+        const answer = (await readMeteredResponse(
+          response.clone(),
+          isDecision ? `${model}:decisions` : model,
+          new Date().toISOString(),
+          meter.observe,
+        )) as object;
         // Read from the file it costs nothing.
         answers.set(asked, { ...answer, usage: { input_tokens: 0, output_tokens: 0 } });
       }
@@ -60,7 +69,6 @@ export async function countedClassifier(options: {
     // It includes the wait for others under way when the limit is near.
     timeoutMs: 60_000,
     fetch: ask as typeof fetch,
-    onUsage: meter.observe,
     onError: (error) => {
       throw error;
     },
