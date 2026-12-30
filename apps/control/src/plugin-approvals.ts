@@ -155,6 +155,8 @@ const APPROVED_ALREADY =
   "Nothing was done, and the owner was not asked: they have already approved a card with this message, and its helper is sending it. Look at what became of that before trying again.";
 const ONLY_THIS_CALL =
   "Nothing was done, and the owner was not asked. This turn is only for the one message that they approved. Report what else is left to do.";
+const SENT_MEANWHILE =
+  "Nothing was done now: this message already went out another way after the owner had approved it. It is not to be sent again.";
 const NOT_KEPT =
   "The owner was not asked: Overseer could not save a card that waits for them. Nothing was sent. Report that this still has to be done.";
 const BEING_CHECKED =
@@ -889,6 +891,8 @@ export class PluginApprovals {
   /** What was stated for the calls that are being checked, so that no two of them use the same. */
   readonly #beingChecked = new Set<string>();
   readonly #closed = new Map<string, ClosedCard[]>();
+  /** What the calls that are under way come to. */
+  readonly #underWay = new WeakMap<OwnerCard, Promise<AllowedCallOutcome>>();
   /** When a card that was approved since went up. After a restart that is not known. */
   readonly #upAt = new WeakMap<OwnerCard, number>();
   /** The purchases that the owner is being asked about, each until its answer is on record. */
@@ -1262,6 +1266,30 @@ export class PluginApprovals {
     this.asides.onApproved?.(this.#toRepeat(card));
   }
 
+  /**
+   * The same message can have been on its way in the moment in which the owner approved this card,
+   * as they can ask for it in their own words as well. Their yes then counts for neither a message
+   * that has gone out nor one of which nobody knows, because the card did not say so.
+   */
+  async #settleTwins(approvalId: string, signal: AbortSignal): Promise<void> {
+    const shown = this.#open.get(approvalId)?.shown;
+    if (shown?.state !== "approved") return;
+    const twins = () =>
+      this.#everywhere(shown.sessionId).filter(
+        (other) =>
+          other !== shown &&
+          !this.#open.has(other.approvalId) &&
+          other.plugin === shown.plugin &&
+          other.matches.includes(shown.matches.at(-1)!),
+      );
+    for (const twin of twins())
+      if (twin.state === "approved")
+        await untilAborted(Promise.resolve(this.#underWay.get(twin)), signal).catch(() => {});
+    const since = twins().filter((twin) => twin.since >= shown.since);
+    if (since.some(({ state }) => state === "done")) this.closeAside(approvalId, "sent");
+    else if (since.some(isUnclear)) this.closeAside(approvalId, "replaced");
+  }
+
   /** The open cards that ask about this message or this draft, on any device of the owner's. */
   #openLike(session: string, asked: AskedFor): OpenCard[] {
     return [...this.#open.values()].filter(
@@ -1565,6 +1593,7 @@ export class PluginApprovals {
     outcome: Promise<AllowedCallOutcome> | undefined,
     report: (state: AllowedCallOutcome) => void,
   ) {
+    if (outcome) this.#underWay.set(card, outcome);
     void outcome?.then((state) => {
       Object.assign(card, { state, since: Date.now() });
       this.#save(card);
@@ -1574,7 +1603,7 @@ export class PluginApprovals {
           ...card,
           matches: card.matches.slice(-1),
         }))
-          if (open.shown !== card && open.state === "aside") this.#closeOpen(open, "sent");
+          if (open.shown !== card) this.#closeOpen(open, "sent");
       for (const up of this.#pending.values())
         if (isSame(up.shown, card) && this.#everywhere(up.shown.sessionId).includes(card))
           this.#report(up.waiting());
@@ -2138,6 +2167,12 @@ export class PluginApprovals {
       };
       /** What the owner approved and this run is to send, or why it is not that. */
       let instead: Extract<CardClosed, "changed" | "account"> | undefined;
+      if (options.repeats && message) {
+        await this.#settleTwins(options.repeats, signal);
+        if (!valid()) return settle("over");
+        if (this.#openStore.get(options.repeats)?.closed === "sent")
+          return settle("over", undefined, undefined, SENT_MEANWHILE);
+      }
       const repeated = options.repeats ? this.#open.get(options.repeats) : undefined;
       if (repeated?.state === "approved" && valid()) {
         const { agentId, salt, shown, call } = repeated;

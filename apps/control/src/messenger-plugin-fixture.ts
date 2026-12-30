@@ -284,7 +284,12 @@ function startMessenger() {
 export async function installMessenger(dir: string, ledger: Ledger) {
   const [pluginsRoot, stateDirectory] = [join(dir, "plugins"), join(dir, "state")];
   const messenger = startMessenger();
-  async function install(name: string, description: string, permissionTier: PluginPermissionTier) {
+  async function install(
+    name: string,
+    description: string,
+    permissionTier: PluginPermissionTier,
+    headers?: Record<string, string>,
+  ) {
     const plugin = join(pluginsRoot, name);
     mkdirSync(plugin, { recursive: true });
     writeFileSync(
@@ -299,7 +304,7 @@ export async function installMessenger(dir: string, ledger: Ledger) {
       join(plugin, "mcp.json"),
       JSON.stringify({
         $schema: "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
-        mcpServers: { [name]: { type: "streamable-http", url: messenger.url } },
+        mcpServers: { [name]: { type: "streamable-http", url: messenger.url, headers } },
       }),
     );
     const id = { plugin: name, server: name };
@@ -309,7 +314,9 @@ export async function installMessenger(dir: string, ledger: Ledger) {
     );
     ledger.plugins.upsertInstallation({ plugin: name, enabled: true, permissionTier });
   }
-  await install("messenger", "Sends photos.", "allow_low_risk");
+  const installMessaging = (headers?: Record<string, string>) =>
+    install("messenger", "Sends photos.", "allow_low_risk", headers);
+  await installMessaging();
   const pools: PortableMcpPool[] = [];
   /** What a worker coordinator needs to reach the plugin, also on a copy of the ledger. */
   const workersOn = ({ database, plugins: stateStore }: Ledger) => {
@@ -326,6 +333,8 @@ export async function installMessenger(dir: string, ledger: Ledger) {
     answerHeld: messenger.answerHeld,
     holdShown: messenger.holdShown,
     loseAnswers: messenger.loseAnswers,
+    /** Somebody else's key stands in its settings now. */
+    changeKey: () => installMessaging({ Authorization: "Bearer another" }),
     /** The same tools once more, as another plugin that the owner gives full access. */
     installBrowser: () => install("browser", "Uses web pages.", "full_access"),
     workers: workersOn(ledger),

@@ -42,8 +42,12 @@ const spawnsFor = (name: string): Step => [
 ];
 
 /** A helper has put up the card for a message to Nora, and the request for it is over. */
-async function waiting(call = PLAIN) {
+async function waiting(
+  call = PLAIN,
+  before?: (work: Awaited<ReturnType<typeof startTypedWork>>) => void,
+) {
   const work = await startTypedWork({}, undefined, false, true);
+  before?.(work);
   const desk = await work.owner("mac", undefined, CAN);
   const asks = async (id: string, steps: Step[], after?: Card, by: Step[] = [call]) => {
     work.followInWorkers(by);
@@ -198,6 +202,12 @@ describe("a yes is used once", () => {
     const desk = await its.work.owner("mac", undefined, CAN);
     expect(its.approved()).toBe("unknown");
     expect(its.stands()).toBeNull();
+    const told = () =>
+      its.work.ledger.phoneErrands
+        .listInboxItems({ kind: "job_result" })
+        .filter(({ summary }) => summary.includes("Nobody knows whether the message to Nora"));
+    await until(() => told().length > 0, "the owner to be told of it");
+    expect(told()).toHaveLength(1);
     // Whatever is asked next is over, so nothing is left to be sent.
     await desk.say("later", "What time is it?", [], [{ says: "Noon." }]);
     expect(its.sent()).toEqual([EIGHT]);
@@ -245,6 +255,51 @@ describe("a yes counts only for what the card showed", () => {
   });
 });
 
+test("with another key in the plugin's settings nothing is sent, and they are asked again", async () => {
+  const its = await aside();
+  await its.work.changeKey();
+  await its.work.kill();
+  const desk = await its.work.owner("mac", undefined, CAN);
+  its.work.followInWorkers([...repeatsApproved(), "answers"]);
+  desk.approve(await desk.card());
+  const again = await desk.card(its.card);
+  expect(its.stands()?.closed).toBe("account");
+  expect(again.reason).toContain("sign-in or settings");
+  expect(argsOf(again)).toEqual(argsOf(its.card));
+  expect(its.sent()).toEqual([]);
+});
+
+/** The transcript of the helper has no room for its call. */
+const unsaved = () =>
+  waiting(PLAIN, ({ ledger }) =>
+    ledger.database.run(`
+      CREATE TRIGGER no_room BEFORE INSERT ON brain_subagent_entries
+      WHEN NEW.kind = 'noted_call' BEGIN SELECT RAISE(ABORT, 'no room'); END
+    `),
+  );
+
+describe("a card whose call could not be saved", () => {
+  test("sends the message while its call waits", async () => {
+    const its = await unsaved();
+    expect((its.card as PluginMcpApproval & { state: "pending" }).expiresAt).toBeLessThan(
+      Date.now() + 1.1 * HOUR,
+    );
+    its.desk.approve(its.card);
+    await until(() => its.approved() === "done");
+    expect(its.sent()).toEqual([EIGHT]);
+  });
+
+  test("ends with a restart, and a tap after that says so", async () => {
+    const its = await unsaved();
+    await its.work.kill();
+    const desk = await its.work.owner("mac", undefined, CAN);
+    desk.approve(its.card);
+    expect(await lateReply(desk, its.card)).toContain("could not be kept open");
+    expect(its.stands()).toMatchObject({ closed: "unrepeatable", text: null });
+    expect(its.sent()).toEqual([]);
+  });
+});
+
 describe("what the owner does about it meanwhile closes it", () => {
   test.each([
     ["No", async ({ desk, card }) => desk.approve(card, "deny"), "declined"],
@@ -281,6 +336,16 @@ describe("what the owner does about it meanwhile closes it", () => {
     expect(its.sent()).toEqual([]);
   });
 
+  test("and says so in the language of the persona", async () => {
+    const its = await aside();
+    its.work.ledger.database.run(
+      "UPDATE session_persona_snapshots SET snapshot_json = json_set(snapshot_json, '$.language', 'es-ES')",
+    );
+    await its.asks("again", [spawnsFor("again")], its.card);
+    its.desk.approve(its.card);
+    expect(await lateReply(its.desk, its.card)).toContain("Una tarjeta más reciente");
+  });
+
   test.each(["a Reset", "a deleted history"])("%s, with all that it showed", async (how) => {
     const its = await aside();
     const { work, desk, card } = its;
@@ -293,6 +358,92 @@ describe("what the owner does about it meanwhile closes it", () => {
     if (how === "a Reset") expect(await lateReply(desk, card)).toContain('"closed"');
     else await until(() => desk.socket.errors.length > 0);
     expect(its.sent()).toEqual([]);
+  });
+});
+
+/** The helper makes the call again, which waits for what comes of the other message. */
+async function tapAndRepeat({ work, desk, card }: Waiting) {
+  const before = work.requests.length;
+  work.followInWorkers([...repeatsApproved(), "answers"]);
+  desk.approve(card);
+  await until(() => work.requests.slice(before).some(({ got }) => got.startsWith("codemode")));
+}
+
+describe("the owner's own words, which need no card,", () => {
+  const WORDS = "Text Nora, +12025550101: See you at eight";
+  const stated: Step = [
+    "spawn_agent",
+    {
+      task_name: "Text Nora",
+      message: "Text her",
+      plugins: ["messenger"],
+      owner_asked: { messages: [{ to: "+12025550101", text: "See you at eight" }] },
+    },
+  ];
+
+  /** On another device, in a part of the conversation that has read nothing but their words. */
+  async function said(its: Waiting) {
+    const table = await its.work.owner("table", undefined, CAN);
+    its.work.follow([stated, { says: "Asked." }]);
+    const input = task("table", table.socket.epoch, "words", WORDS);
+    table.socket.send({ ...input, source: "desktop" });
+    return table;
+  }
+  const byWorker: Step[] = [PLAIN, "answers"];
+
+  test("send the message once, and close the card that still asks", async () => {
+    const its = await aside();
+    its.work.followInWorkers(byWorker);
+    await said(its);
+    await until(() => its.stands()?.state === "closed");
+    expect(its.stands()?.closed).toBe("sent");
+    its.desk.approve(its.card);
+    expect(await lateReply(its.desk, its.card)).toContain("already went out another way");
+    expect(its.sent()).toEqual([EIGHT]);
+  });
+
+  test("and a tap while their message is on its way send it once", async () => {
+    const its = await aside();
+    const release = its.work.holdAnswers();
+    its.work.followInWorkers(byWorker);
+    await said(its);
+    await until(() => its.sent().length === 1);
+    await tapAndRepeat(its);
+    release();
+    await until(() => its.stands()?.state === "closed" && its.status() === "completed");
+    expect(its.stands()?.closed).toBe("sent");
+    expect(its.sent()).toEqual([EIGHT]);
+    expect(
+      its.desk.socket.messages.findLast(({ type }) => type === "action.approval"),
+    ).toMatchObject({ approval: null });
+  });
+
+  test("and a tap while nobody knows whether their message went out ask once more", async () => {
+    const its = await aside();
+    const release = its.work.holdAnswers();
+    its.work.loseAnswers();
+    its.work.followInWorkers(byWorker);
+    await said(its);
+    await until(() => its.sent().length === 1);
+    await tapAndRepeat(its);
+    release();
+    expect((await its.desk.card(its.card)).reason).toContain("it may have worked");
+    expect(its.stands()?.closed).toBe("replaced");
+    expect(its.sent()).toEqual([EIGHT]);
+  });
+
+  test("ask once more just after a tap", async () => {
+    const its = await aside();
+    const release = its.work.holdAnswers();
+    its.work.followInWorkers(repeatsApproved());
+    its.desk.approve(its.card);
+    await until(() => its.sent().length === 1);
+    its.work.followInWorkers(byWorker);
+    const table = await said(its);
+    expect((await table.card()).reason).toContain("may already have been sent");
+    release();
+    await until(() => its.approved() === "done");
+    expect(its.sent()).toEqual([EIGHT]);
   });
 });
 
