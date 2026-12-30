@@ -1641,6 +1641,7 @@ export type OperatorRuntimeOptions = Omit<
   judgeCallEnd?: import("@overseer/provider-openai").CallEndJudge;
   readBooking?: import("./booking-reader.ts").BookingReader;
   readCallBack?: import("./callback-reader.ts").CallBackReader;
+  readAppointment?: import("./booking-reader.ts").AppointmentReader;
   summarizeCall?: import("./call-summary.ts").CallSummarizer;
   readIncomingCall?: import("./call-summary.ts").IncomingCallReader;
   writeCallWork?: import("./call-summary.ts").CallWorkWriter;
@@ -2965,6 +2966,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     givenThrough?: number;
     /** The call came in, and the owner gets a report of it. */
     incomingCallId?: string;
+    /** Settles when the appointments that waited to be read at its end were dealt with. */
+    appointmentsSaved?: Promise<void> | undefined;
     state: "ready" | "provider-ended" | "closed";
     startedAtIso?: string;
     lastTurnAtMs?: number;
@@ -4341,6 +4344,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const key = callId ?? phoneSessionId;
     if (callbackWrapUps.has(key)) return;
     const callerNumber = phoneCallMeta.get(phoneSessionId)?.callerNumber;
+    const record = connection?.incomingCallId
+      ? incomingCalls.record(connection.incomingCallId)
+      : undefined;
     // Looked up while the call is still known. That can fail, but the hang-up must go on.
     const done = Promise.try(phoneAssistant, phoneSessionId)
       .then(async (assistant) => {
@@ -4349,6 +4355,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           phoneSessionId,
           callerNumber,
           assistant,
+          record,
           askAfter: connection && askAfterCall(phoneSessionId, connection),
           ...(callId && { events: eventsOfCall(ledger, phoneSessionId, callId) }),
         });
@@ -4361,6 +4368,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       .finally(() => callbackWrapUps.delete(key));
     callbackWrapUps.set(key, done);
   };
+  /** Before an errand takes the call, and only once, as she can hang up before the line goes. */
+  const saveAppointments = (sessionId: string, connection: OpenAiConnection) =>
+    (connection.appointmentsSaved ??= outboundErrands?.saveAfterCall(sessionId, async () => {
+      await allSaved(sessionId).catch(() => undefined);
+      return eventsOfCall(ledger, sessionId, callIdForUsage(connection));
+    }));
   const incomingCalls = new IncomingCallReports({
     ledger,
     read: options.readIncomingCall,
@@ -4371,6 +4384,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       jobAlerts.ofIncomingCall(sessionId, voiceCall, waitMs),
     workWaitMs: options.callWorkWaitMs,
     onSettled: (sessionId) => jobChanged(sessionId),
+    saveAppointments: (sessionId, voiceCall, record) =>
+      outboundErrands?.saveAfterRestart(sessionId, record, async () =>
+        eventsOfCall(ledger, sessionId, voiceCall),
+      ),
     onError: options.onError,
     isClosing: () => closing,
   });
@@ -4392,13 +4409,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     );
   /** A phone call will not go on. An errand takes what it answered, or the owner gets a report. */
   const phoneCallOver = (sessionId: string, connection: OpenAiConnection) => {
+    const callId = callIdForUsage(connection);
+    const appointmentsSaved = saveAppointments(sessionId, connection);
     if (!outboundErrands?.activeCallForSession(sessionId)) wrapUpCallback(sessionId);
     if (!connection.incomingCallId) return;
-    const wrapUp = callbackWrapUps.get(callIdForUsage(connection));
+    const wrapUp = callbackWrapUps.get(callId);
     void incomingCalls
       .ended(
         connection.incomingCallId,
-        Promise.all([allSaved(sessionId), allTaken(sessionId), wrapUp]),
+        Promise.all([allSaved(sessionId), allTaken(sessionId), wrapUp, appointmentsSaved]),
         connection.voiceTrouble,
       )
       .catch((error: unknown) => options.onError?.(error));
@@ -4461,6 +4480,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           )
           .catch((error: unknown) => options.onError?.(error));
       } else {
+        if (over) saveAppointments(event.sessionId, over);
         wrapUpCallback(event.sessionId);
       }
     }
@@ -12553,6 +12573,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           }
           finishPhoneObservation(conn, "transferred");
           isOwnersCall(sessionId);
+          outboundErrands?.markTakenOver(sessionId);
           // Drop Marta's Realtime session while keeping the cellular call alive on the phone.
           closeOpenAiConnection(sessionId, conn, false);
           activePhoneCalls.delete(sessionId);
@@ -14419,6 +14440,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       preCallResearch: options.preCallResearch,
       readBooking: options.readBooking,
       readCallBack: options.readCallBack,
+      readAppointment: options.readAppointment,
+      incomingCall: (sessionId) => {
+        const callId = openAiConnections.get(sessionId)?.incomingCallId;
+        return callId === undefined ? undefined : incomingCalls.record(callId);
+      },
       summarizeCall: options.summarizeCall,
       writeCallWork: options.writeCallWork,
       ownerLocale: (sessionId) => cardLanguage(ledger, sessionId),
