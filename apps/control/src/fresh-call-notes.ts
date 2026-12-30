@@ -9,6 +9,8 @@ import {
   UNATTENDED_TIME_MS,
 } from "./objective-runner.ts";
 
+type FromEarlierCall = { kind: "untrusted"; source: "earlier call"; data: string };
+
 /** A call that the owner asked for earlier and that goes out now, when nobody is there to look. */
 export type LaterCall = Readonly<{
   now: string;
@@ -18,9 +20,12 @@ export type LaterCall = Readonly<{
   goal: string;
   preferredTime?: string | undefined;
   notes: string;
-  /** What the place and the owner have said since. The call has both beside its notes. */
+  /** What came since, all of which the call has beside its notes. */
   since: {
-    place?: { kind: "untrusted"; source: "earlier call"; data: string } | undefined;
+    /** What was agreed with the place. */
+    place?: FromEarlierCall | undefined;
+    /** What of that does not suit the owner, which this call is to have changed. */
+    toPutRight?: FromEarlierCall | undefined;
     owner: readonly string[];
   };
 }>;
