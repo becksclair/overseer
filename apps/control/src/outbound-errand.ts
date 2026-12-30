@@ -3768,11 +3768,14 @@ export class OutboundErrandOrchestrator {
     ];
   }
 
-  /** How to scrub what the owner answers to `question`. */
+  /**
+   * How to scrub what the owner answers to `question`. They read it and decide what to answer, so a
+   * card that came up elsewhere on the call holds nothing back.
+   */
   #answerCodes(errandId: string | null | undefined, answer = "", question = "") {
     return {
       matterCodes: this.#matterCodes(errandId, answer),
-      isNearCard: hasCardDetails(question),
+      isNearCard: hasCardDetails(`${question}\n${answer}`),
     };
   }
 
@@ -8746,7 +8749,8 @@ export class OutboundErrandOrchestrator {
               ownerSaid: onTheCall.ownerSaid,
             },
           ),
-          { ...scrubOpts, matterCodes: this.#matterCodes(errand.errandId) },
+          // All of it was scrubbed when it came in, a card's own codes too.
+          { ...scrubOpts, matterCodes: this.#matterCodes(errand.errandId), isNearCard: false },
         ),
       };
 

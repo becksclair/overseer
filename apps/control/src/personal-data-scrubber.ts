@@ -26,7 +26,10 @@ export type PersonalDataScrubOptions = {
    * stands alone. What is redacted takes only the secret, and not the rest of its line.
    */
   matterCodes?: readonly string[];
-  /** For the same: details of a card stand near this text, so a short code can be one of them. */
+  /**
+   * For the same: whether details of a card stand in what this text belongs to, so that a short code
+   * can be one of them. Without it, the text itself tells.
+   */
   isNearCard?: boolean;
   /** Optional additional daemon-side scrubber callback (for example passphrase scrubbing). */
   extraScrubber?: (text: string) => string;
@@ -506,11 +509,10 @@ const ONE_TIME_LABEL =
 
 const CARD_DETAILS = [
   LABELED_CARD_RE,
-  LABELED_EXPIRY_RE,
   /\b(?:cvv|cvc)2?\b|\bcard[ \t]+(?:pin|verification|security)\b/i,
 ];
 
-/** Whether `text` has details of a payment card. */
+/** Whether `text` has details of a payment card. A date alone is none, since an offer expires too. */
 export const hasCardDetails = (text: string) =>
   CARD_DETAILS.some((detail) => text.search(detail) >= 0) ||
   !!text.match(CARD_CANDIDATE_RE)?.some(isCardNumber);
@@ -543,10 +545,10 @@ const loneOneTimeCode = (code: string) =>
 const blank = (match: string) => " ".repeat(match.length);
 
 /** Puts the codes of the matter out of sight, so that no rule redacts them, and lists them. */
-function hideCodes(input: string, codes: readonly string[], isNearCard = false) {
+function hideCodes(input: string, codes: readonly string[], isNearCard?: boolean) {
   const text = input.replaceAll("\uE000", "");
   const hidden: string[] = [];
-  const hasCard = isNearCard || hasCardDetails(text);
+  const hasCard = isNearCard ?? hasCardDetails(text);
   // A group of a longer number is no code either.
   const searched = text
     .replace(LABELED_CARD_RE, blank)

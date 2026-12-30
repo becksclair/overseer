@@ -1864,6 +1864,7 @@ describe("missing-info escalation before and during calls", () => {
 
   test.each([
     ["Which code opens the gate?", "PIN: 4802."],
+    ["The offer expires 12/06. Which code opens the gate?", "PIN: 4802."],
     ["What is the card PIN?", "PIN: [REDACTED]."],
   ])(
     "high-urgency escalation wakes immediately on the owner's reply, with the code they give: %s",
@@ -1889,7 +1890,8 @@ describe("missing-info escalation before and during calls", () => {
       const escalationPromise = orchestrator.handleOwnerEscalation(
         makeEscalation({
           sessionId: "phone-active",
-          summary: "Venue requests urgent deposit approval.",
+          summary:
+            "They keep the card 4111 1111 1111 1111. Venue requests urgent deposit approval.",
           question: `Should I pay the deposit? ${asked}`,
           urgency: "high",
         }),
@@ -6334,6 +6336,13 @@ describe("a code for the matter of the call", () => {
     // This one is too long for a card's own numbers.
     expect(brief.renderedPrompt).toContain("Verification code: 480216.");
     expect(brief.renderedPrompt).toContain("Available Thursday.");
+  });
+
+  test("is not taken for a card's if only a date stands beside it", async () => {
+    const notes = "The offer expires 12/06. PIN: 4802, at the gate.";
+    const brief = await callWithNotes("en", notes, ["4802"]);
+    expect(brief.mandate?.codes).toEqual(["4802"]);
+    expect(brief.orderOrDetails).toEndWith("PIN: 4802, at the gate.");
   });
 
   test("a line that lost its secret keeps what stood on the next one", async () => {

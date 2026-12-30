@@ -389,6 +389,22 @@ describe("a Yes to the question a call left behind", () => {
     for (const secret of ["4111", "4802", "739"]) expect(renderedPrompt).not.toContain(secret);
   });
 
+  test("takes the PIN they give to the next call though a card came up before", async () => {
+    const line = start({ review: noCommitment });
+    const errandId = await line.place();
+    line.answerCall("first");
+    await line.askOwner("first");
+    await line.answer(errandId, { selectedOptionId: "yes", freeTextReply: "CVV: 739. PIN: 5571." });
+    await line.hangUp("first", "V: Pagó con la 4111 1111 1111 1111.", ...offer);
+    await line.errands.resumeErrandWithOwnerAnswer(errandId, "PIN: 4802, para la verja.", {
+      source: "owner_chat",
+      decision: "resume",
+    });
+    const { renderedPrompt } = line.followUp().brief;
+    expect(renderedPrompt).toContain("PIN: 4802, para la verja.");
+    for (const secret of ["4111", "739", "5571"]) expect(renderedPrompt).not.toContain(secret);
+  });
+
   describe("that comes days later", () => {
     test("calls back like an early one, with the day the offer was made", async () => {
       const line = await questionLeft();
