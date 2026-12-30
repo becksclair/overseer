@@ -1,8 +1,9 @@
 /**
  * Asks an emulator for the invented events of chosen days, through the app and the daemon's own
  * service: a day in two weeks, a weekly event months ahead, a whole year, a day that is past, and
- * two questions at once. The app is open, closed and asleep, the phone is offline, and the owner
- * stops sharing. No time decides whether it passes.
+ * two questions at once. Then it has the phone save, move and remove appointments. The app is open,
+ * closed and asleep, the phone is offline, Android has allowed only reading, and the owner stops
+ * sharing. No time decides whether it passes.
  *
  *   bun scripts/android-calendar-acceptance.ts emulator-5580 <debug.apk>
  *
@@ -13,6 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AndroidHandoffs } from "../apps/control/src/android-handoffs.ts";
 import { Ledger } from "../apps/control/src/ledger.ts";
+import { PhoneAppointments } from "../apps/control/src/phone-appointments.ts";
 import { PhoneReadings, phoneTools } from "../apps/control/src/phone-readings.ts";
 import { createControlService } from "../apps/control/src/service.ts";
 import { until } from "../packages/test-support/src/index.ts";
@@ -33,22 +35,32 @@ const ledger = new Ledger(join(folder, "ledger.sqlite"));
 let wakes = Promise.resolve();
 let patience = 60_000;
 const pushes: string[] = [];
+// A push only leaves the computer. What the phone makes of it is seen in its answer.
+async function push(what: string) {
+  pushes.push(what);
+  wakes = phone.wake();
+  wakes.catch(() => {});
+}
 const phoneReadings = new PhoneReadings(
   ledger.database,
   () => true,
-  // A push only leaves the computer. What the phone makes of it is seen in its answer.
-  async (_, kind, urgent) => {
-    pushes.push(urgent ? `${kind}, urgent` : kind);
-    wakes = phone.wake();
-    wakes.catch(() => {});
-  },
+  (_, kind, urgent) => push(urgent ? `${kind}, urgent` : kind),
   Date.now,
   undefined,
   () => AbortSignal.timeout(patience),
 );
+const phoneAppointments = new PhoneAppointments(
+  ledger.database,
+  phoneReadings.calendarPhones,
+  () => push("appointment"),
+  () => AbortSignal.timeout(patience),
+);
+const told: string[] = [];
+phoneAppointments.tellOwner = (text) => void told.push(text("en"));
 const service = createControlService({
   ledger,
   phoneReadings,
+  phoneAppointments,
   authenticate(request) {
     const credential = request.headers.get("authorization")?.replace(/^Bearer\s+/iu, "") ?? "";
     const found = ledger.authenticateAndroidDevice(credential);
@@ -86,6 +98,33 @@ async function add(title: string, inDays: number, more: string) {
 const anHour = (inDays: number) => `--bind dtend:l:${today + inDays * DAY_MS + 11 * 3_600_000}`;
 const forget = () =>
   phone.shell(`content delete --uri ${OWNED} --where "account_name='${ACCOUNT}'"`);
+async function addCalendar(name: string, owner: string) {
+  await phone.shell(
+    `content insert --uri ${OWNED} --bind account_name:s:${ACCOUNT} --bind account_type:s:LOCAL --bind name:s:${name} --bind calendar_displayName:s:${name} --bind calendar_access_level:i:700 --bind ownerAccount:s:${owner} --bind visible:i:1 --bind sync_events:i:1 --bind calendar_timezone:s:UTC`,
+  );
+  const found = await phone.shell(
+    `content query --uri ${PROVIDER}/calendars --projection _id --where "account_name='${ACCOUNT}' AND name='${name}'"`,
+  );
+  return found.match(/_id=(\d+)/u)![1]!;
+}
+/** The events with this title as Android has them, each as calendar, start and place. */
+async function inCalendar(title: string) {
+  const rows = await phone.shell(
+    `content query --uri ${PROVIDER}/events --projection calendar_id:dtstart:eventLocation --where "title='${title}' AND deleted=0"`,
+  );
+  return [...rows.matchAll(/calendar_id=(\d+), dtstart=(\d+), eventLocation=(.*)/gu)].map(
+    ([, id, start, place]) => ({ id, start: Number(start), place }),
+  );
+}
+const mayWrite = async () =>
+  /WRITE_CALENDAR: granted=true/u.test(await phone.shell(`dumpsys package ${APP}`));
+async function save(what: string, input: Parameters<PhoneAppointments["save"]>[0]) {
+  const start = performance.now();
+  const result: Data = await phoneAppointments.save(input);
+  took[what] = `${Math.round(performance.now() - start)} ms`;
+  console.log(`${what}: ${took[what]}`);
+  return result;
+}
 /** The owner's choice in the app, which has its own check on a screen. */
 async function share(isOn: boolean) {
   await phone.shell(`pm grant ${APP} android.permission.READ_CALENDAR; am force-stop ${APP}`);
@@ -106,14 +145,9 @@ try {
   await phone.pair(apk, payload);
   new AndroidHandoffs(ledger.database).register(ledger.androidDevices()[0]!.deviceId, "stand-in");
   await forget();
-  await phone.shell(
-    `content insert --uri ${OWNED} --bind account_name:s:${ACCOUNT} --bind account_type:s:LOCAL --bind name:s:home --bind calendar_displayName:s:home --bind calendar_access_level:i:700 --bind ownerAccount:s:${ACCOUNT} --bind visible:i:1 --bind sync_events:i:1 --bind calendar_timezone:s:UTC`,
-  );
-  calendar = (
-    await phone.shell(
-      `content query --uri ${PROVIDER}/calendars --projection _id --where "account_name='${ACCOUNT}'"`,
-    )
-  ).match(/_id=(\d+)/u)![1]!;
+  // The one of the account itself is the main one.
+  calendar = await addCalendar("home", ACCOUNT);
+  const club = await addCalendar("club", "club");
   await add("Boiler service", 15, anHour(15));
   await add("Garden fair", 16, `--bind allDay:i:1 --bind dtend:l:${today + 18 * DAY_MS}`);
   await add("Choir", 1, "--bind duration:s:P3600S --bind rrule:s:FREQ=WEEKLY");
@@ -157,12 +191,86 @@ try {
   check("Each of them urgent", new Set(pushes).size === 1 && pushes[0]!.includes("urgent"), pushes);
 
   await wakes;
+  // The owner shared the calendar before appointments could be saved, so only reading is allowed.
+  await phone.shell(`pm revoke ${APP} android.permission.WRITE_CALENDAR`);
+  const at = (inDays: number, hour: number) =>
+    new Date(today + inDays * DAY_MS + hour * 3_600_000).toISOString();
+  const place = "12 Example Street";
+  const eyes = { title: "Eye test", start: at(20, 16), end: at(20, 17), location: place };
+  const early = await save("save, not allowed yet", eyes);
+  check("It waits", early.isKept && early.reason.includes("open Overseer"), early);
+  check("Nothing is there", !(await inCalendar(eyes.title)).length, early);
+  await phone.open();
+  await until(() => told.length > 0);
+  check("Opening the app is enough", await mayWrite(), told);
+  check(
+    "No dialog is left",
+    (await phone.shell("dumpsys activity activities"))
+      .match(/topResumedActivity=.*/u)?.[0]
+      .includes(APP),
+    told,
+  );
+  check("The owner hears that it is there", told.pop()?.includes('in your calendar "home"'), told);
+  const start = Date.parse(eyes.start);
+  const savedOnce = await inCalendar(eyes.title);
+  check("Once, as asked", Bun.deepEquals(savedOnce, [{ id: calendar, start, place }]), savedOnce);
+
+  await phone.shell(`input keyevent KEYCODE_HOME; am kill ${APP}`);
+  const again = await save("the same again, app closed", eyes);
+  check("It is the same entry", again.saved && (await inCalendar(eyes.title)).length === 1, again);
+  const { entry } = again;
+  const shown = await read("the day of it", { from: day(20) });
+  check("She finds what she saved", (shown.events as Data[])[0]?.entry === entry, shown);
+  check("And nothing else is hers", !(open.events as Data[]).some((one) => one.entry), open);
+
+  await phone.sleep();
+  const later = { title: eyes.title, start: at(21, 9), end: at(21, 10), entry };
+  const moved = await save("move it, asleep in Doze", later);
+  const movedTo = await inCalendar(eyes.title);
+  check(
+    "It moved and kept its place",
+    Bun.deepEquals(movedTo, [{ id: calendar, start: Date.parse(later.start), place }]),
+    [moved, movedTo],
+  );
+  await phone.wakeUp();
+
+  const other = await save("into the calendar that was named", { ...later, calendar: "Club" });
+  const inClub = await inCalendar(eyes.title);
+  check(
+    "Only there, with its place",
+    other.calendar === "club" &&
+      Bun.deepEquals(inClub, [{ id: club, start: Date.parse(later.start), place }]),
+    [other, inClub],
+  );
+  const setAccess = (level: number) =>
+    phone.shell(
+      `content update --uri ${OWNED} --bind calendar_access_level:i:${level} --where "_id=${calendar}"`,
+    );
+  await setAccess(200);
+  const refused = await save("the main one is read-only", { ...eyes, title: "Lens fitting" });
+  check("She can name the other one", Bun.deepEquals(refused.calendars, ["club"]), refused);
+  check("Nothing was saved", !(await inCalendar("Lens fitting")).length, refused);
+  await setAccess(700);
+
+  const gone: Data = await phoneAppointments.remove({ entry });
+  check("It is out again", gone.removed && !(await inCalendar(eyes.title)).length, gone);
+  const missing = await save("change what is not there", later);
+  check("She hears that", missing.reason?.includes("not in the calendar any more"), missing);
+  check("Their own are as they were", (await inCalendar("Boiler service")).length === 1, missing);
+
+  await wakes;
   await phone.online(false);
   patience = 5_000;
+  const waiting = await save("save, offline", { ...eyes, title: "Lens fitting" });
+  check("It is kept", waiting.isKept, waiting);
   const offline = await read("offline", { from: day(15) });
   check("Unknown, not free", offline.reason?.includes("not free"), offline);
   await phone.online(true);
   await wakes.catch(() => {});
+  // Firebase brings the push once the phone is back.
+  await phone.wake();
+  await until(() => told.length > 0);
+  check("Then it is saved", (await inCalendar("Lens fitting")).length === 1, told);
 
   patience = 60_000;
   await share(false);

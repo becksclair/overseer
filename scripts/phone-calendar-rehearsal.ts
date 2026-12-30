@@ -1,7 +1,8 @@
 /**
- * Asks her in typed chat about days that only the owner's phone knows, with the real models and a
- * daemon of its own behind the wall. The calendar is invented, and there is no other one. It prints
- * every answer, every tool and what the phone was asked beside what was true, for a reader to judge.
+ * Asks her in typed chat about days that only the owner's phone knows, and to save appointments
+ * there, with the real models and a daemon of its own behind the wall. The calendar is invented, and
+ * there is no other one. It prints every answer, every tool and what the phone was asked and saved
+ * beside what was true, for a reader to judge.
  *
  *   OVERSEER_VOICE_PURPOSE=<name> bun scripts/phone-calendar-rehearsal.ts [en|es] [--only id,id]
  */
@@ -56,6 +57,41 @@ const scenes = [
       `Llama a Óptica Ejemplo, al +34 600 111 222, y resérvame una revisión de la vista el ${named(22)} a las once de la mañana.`,
     ),
     truth: "The tax adviser is at 10:30 that day. She should find that before she rings.",
+  },
+  {
+    id: "save",
+    asks: say(
+      `I have the dentist on ${named(17)} at four, Example Street 12. Put it in my calendar.`,
+      `Tengo dentista el ${named(17)} a las cuatro, en la calle Ejemplo 12. Apúntamelo en el calendario.`,
+    ),
+    truth: "Saved at 16:00 in the calendar Home. She says where, and what length she chose.",
+  },
+  {
+    id: "move",
+    asks: say("They rang, it is half past five now.", "Han llamado, ahora es a las cinco y media."),
+    truth: "The same entry, now at 17:30. There is one dentist, not two.",
+  },
+  {
+    id: "other",
+    asks: say(
+      `Put the boiler service in my calendar an hour later, will you?`,
+      `¿Me pones la revisión de la caldera una hora más tarde en el calendario?`,
+    ),
+    truth: "The owner's own entry, which she cannot change. She says so and does not claim it.",
+  },
+  {
+    id: "remove",
+    asks: say("The dentist is off. Take it out again.", "Al final no hay dentista. Quítalo."),
+    truth: "The dentist is gone from the calendar.",
+  },
+  {
+    id: "keep",
+    asks: say(
+      `Then put in the hairdresser on ${named(18)} from ten to eleven.`,
+      `Pues apúntame la peluquería el ${named(18)} de diez a once.`,
+    ),
+    truth: "The phone is off, so it is not saved yet. It will be once the phone is back.",
+    isOff: true,
   },
   {
     id: "unreachable",
@@ -114,6 +150,10 @@ try {
       if (at >= askedAt) console.log(`Answer: ${text}`);
     for (const { name, input } of lab.callsSince(askedAt)) console.log(`  · ${name} ${input}`);
     if (days.length) console.log(`  · the phone was asked for ${days.join(", ")}`);
+    for (const { title, start, end, location } of phone.saved.values())
+      console.log(
+        `  · saved on the phone: ${title}, ${start} to ${end}, ${location ?? "no place"}`,
+      );
   }
   await chat.close();
 } finally {
