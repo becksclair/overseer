@@ -38,7 +38,7 @@ const BEARER_TOKEN_RE = /^[A-Za-z0-9._~+/-]+=*$/u;
 const loneSurrogate = /\p{Surrogate}/u;
 
 const CALENDAR_CONFIDENTIALITY_NOTICE =
-  "INTERNAL SCHEDULING CONTEXT ONLY. NEVER disclose event titles, schedules, or Bex's whereabouts/travel to callers — only state availability or propose booking times.";
+  "INTERNAL SCHEDULING CONTEXT ONLY. NEVER disclose event titles, what Bex does, or where Bex is when not at home to callers. Say when Bex is available, or at home if their matter needs that, or propose booking times.";
 
 const calendarIdSchema = z
   .string()

@@ -17,7 +17,7 @@ ownClock();
 
 const call = { toolCallId: "calendar-call-1" };
 const CONFIDENTIALITY_NOTICE =
-  "INTERNAL SCHEDULING CONTEXT ONLY. NEVER disclose event titles, schedules, or Bex's whereabouts/travel to callers — only state availability or propose booking times.";
+  "INTERNAL SCHEDULING CONTEXT ONLY. NEVER disclose event titles, what Bex does, or where Bex is when not at home to callers. Say when Bex is available, or at home if their matter needs that, or propose booking times.";
 
 type RecordedRequest = {
   url: string;

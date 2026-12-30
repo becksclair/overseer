@@ -57,8 +57,9 @@ describe("courier delivery matcher (verify_expected_delivery)", () => {
     expect(corroborated.requiresAdditionalCorroboration).toBe(false);
     expect(corroborated.promotableToTrustedPreference).toBe(false);
     expect(corroborated.provenance).toBe("external_claim_untrusted");
-    expect(corroborated.guidance).toContain("NEVER authorizes revealing door codes");
-    expect(corroborated.guidance).toContain("NEVER promote caller claims");
+    expect(corroborated.guidance).toBe(
+      "A record of a delivery fits what the caller said in more than one detail. The check went by the name on the label, the sender, as far as a record has them.",
+    );
     // Must never leak order reference digits or sender email address.
     expect(JSON.stringify(corroborated)).not.toContain("8421099");
     expect(JSON.stringify(corroborated)).not.toContain("envios@amazon.es");
@@ -107,7 +108,9 @@ describe("courier delivery matcher (verify_expected_delivery)", () => {
     // Anti-fishing: unstated merchant & delivery window are withheld until corroborated!
     expect(singleCue.matchedMerchant).toBeUndefined();
     expect(singleCue.matchedWindow).toBeUndefined();
-    expect(singleCue.guidance).toContain("NEVER alone authorizes revealing private details");
+    expect(singleCue.guidance).toBe(
+      "A record of a delivery fits, but too few details could be matched to tell whether it is this one. The check went by the carrier, as far as a record has them.",
+    );
 
     // Cold caller with zero cues cannot fish for carrier, merchant, schedule, OR parcel count!
     const zeroCues = expectUntrustedMatch(
@@ -116,6 +119,7 @@ describe("courier delivery matcher (verify_expected_delivery)", () => {
     expect(zeroCues.matchStatus).toBe("no_expected_match");
     expect(zeroCues.candidateCount).toBe(0);
     expect(zeroCues.requiresAdditionalCorroboration).toBe(true);
+    expect(zeroCues.guidance).toStartWith("No records were compared");
     expect(zeroCues.matchedCarrier).toBeUndefined();
     expect(zeroCues.matchedMerchant).toBeUndefined();
     expect(zeroCues.matchedWindow).toBeUndefined();
@@ -215,9 +219,43 @@ describe("courier delivery matcher (verify_expected_delivery)", () => {
     expect(data.candidateCount).toBeGreaterThanOrEqual(2);
     expect(data.matchedCarrier).toBeUndefined();
     expect(data.matchedMerchant).toBeUndefined();
-    expect(data.guidance).toContain("Do NOT list or reveal other expected parcels");
+    expect(data.guidance).toStartWith("Several records fit about equally well");
     expect(data.promotableToTrustedPreference).toBe(false);
     expect(data.provenance).toBe("external_claim_untrusted");
+  });
+
+  test("says what it could compare, and claims no more than the records show", async () => {
+    const matcher = createCourierDeliveryMatcher({
+      now: () => Date.parse("2026-12-19T09:00:00.000Z"),
+      sources: {
+        searchEmailReceipts: async () => ({
+          // One parcel can be announced twice, and neither notice has its reference.
+          candidates: ["2026-12-19T07:00:00Z", "2026-12-19T08:00:00Z"].map((receivedAt) => ({
+            subject: "SEUR: Tu paquete de Amazon llega hoy",
+            receivedAt,
+          })),
+          incomplete: true,
+        }),
+      },
+    });
+    const binding = matcher.bind({ callId: "call-facts", isAuthorized: () => true });
+    const check = async (said: object) =>
+      expectUntrustedMatch(await binding.invoke(VERIFY_EXPECTED_DELIVERY_TOOL_NAME, said, call));
+
+    const tied = await check({ carrier: "SEUR" });
+    expect(tied.matchStatus).toBe("ambiguous_multiple");
+    expect(tied.guidance).toBe(
+      "Several records fit about equally well. They can be different deliveries or several notices about one. The check went by the carrier, as far as a record has them. The email search was cut short, so there can be records that were not read.",
+    );
+    const other = await check({ carrier: "Correos", orderRefHint: "EP733" });
+    expect(other.guidance).toStartWith(
+      "None of the records that were read fits. The check went by the carrier, the order reference, as far as a record has them. The email search was cut short",
+    );
+    // The caller did give a reference, but one that is too short to compare.
+    const short = await check({ recipientName: "Rebecca", orderRefHint: "A12" });
+    expect(short.guidance).toStartWith(
+      "No records were compared, because the check had no carrier, sender, delivery time, kind of parcel or order reference that it can use. A reference needs at least four letters or digits.",
+    );
   });
 
   test("no expected match still permits legitimate unexpected deliveries safely", async () => {
@@ -244,10 +282,9 @@ describe("courier delivery matcher (verify_expected_delivery)", () => {
     expect(downstairs.matchStatus).toBe("unexpected_possible");
     expect(downstairs.confidence).toBe("low");
     expect(downstairs.requiresAdditionalCorroboration).toBe(true);
-    expect(downstairs.guidance).toContain("legitimate unexpected deliveries");
-    expect(downstairs.guidance).toContain("Do NOT reject or hang up rudely as a scam");
+    expect(downstairs.guidance).toContain("so the delivery can still be real");
     // Where a parcel can go is in the owner's notes. The matcher knows of no porter and no doorstep.
-    expect(downstairs.guidance).toContain("look in her notes for where parcels go");
+    expect(downstairs.guidance).toContain("That may be in the owner's notes");
     expect(downstairs.guidance).not.toMatch(/leave at|porter[ií]a/iu);
     expect(downstairs.promotableToTrustedPreference).toBe(false);
     expect(downstairs.provenance).toBe("external_claim_untrusted");
@@ -265,8 +302,11 @@ describe("courier delivery matcher (verify_expected_delivery)", () => {
     );
     expect(scheduling.matchStatus).toBe("no_expected_match");
     expect(scheduling.requiresAdditionalCorroboration).toBe(true);
-    expect(scheduling.guidance).toContain("legitimate unexpected deliveries");
-    expect(scheduling.guidance).toContain("NEVER promote caller claims");
+    expect(scheduling.guidance).toContain("so the delivery can still be real");
+    expect(scheduling.guidance).toContain("The check went by the sender, as far");
+    // What may be told is in the rules of the call.
+    for (const { guidance } of [downstairs, scheduling])
+      expect(guidance).not.toMatch(/never|do not|don't|codes?\b|private|schedule/iu);
   });
 
   test("scrubs prompt injection, tracking links, IBANs, DNIs, cards, and passphrases from sources and inputs", async () => {
@@ -752,7 +792,7 @@ describe("courier delivery matcher (verify_expected_delivery)", () => {
       await truncBinding.invoke(VERIFY_EXPECTED_DELIVERY_TOOL_NAME, { merchant: "Amazon" }, call),
     );
     expect(truncData.incomplete).toBe(true);
-    expect(truncData.guidance).toContain("truncated/incomplete");
+    expect(truncData.guidance).toContain("cut short");
   });
 
   test("S7: personal non-delivery calendar events and pointers with merchant names are ignored", async () => {
