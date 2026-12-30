@@ -1,3 +1,4 @@
+import { saveRecording, type RecordingChunk } from "./recording-save.ts";
 import {
   Capacitor,
   registerPlugin,
@@ -105,9 +106,12 @@ import {
   type MainPhoneChoice,
   type PhoneLineSettings,
   type PhoneLineSettingsUpdate,
+  phonesForCallsSchema,
+  type PhonesForCallsUpdate,
 } from "@overseer/protocol";
 import { renderPhoneChoice } from "@overseer/ui/phone-choice";
-import { finishPhoneSetup, renderAndroidPhoneLineSettings } from "./phone-line-settings.ts";
+import { renderAndroidPhoneLineSettings } from "./phone-line-settings.ts";
+import { askThisPhone, followPhoneChoice, type NextTap } from "./phones-for-calls.ts";
 import { PhoneLineController } from "./phone-line-controller.ts";
 import { AndroidVoiceLifecycle, voiceRefusal } from "./voice-lifecycle.ts";
 import {
@@ -311,6 +315,8 @@ type NativeBridge = {
   putOwnWriting(options: import("@overseer/protocol").OwnWritingUpdate): Promise<unknown>;
   getPhoneLineSettings(): Promise<PhoneLineSettings>;
   chooseMainPhone(choice: MainPhoneChoice): Promise<PhoneLineSettings>;
+  getPhonesForCalls(): Promise<unknown>;
+  choosePhoneForCalls(options: PhonesForCallsUpdate): Promise<unknown>;
   putPhoneLineSettings(options: PhoneLineSettingsUpdate): Promise<PhoneLineSettings>;
   connectControl(options: {
     mode: "start" | "resume";
@@ -399,6 +405,7 @@ type NativeBridge = {
 const isIPad = Capacitor.getPlatform() === "ios";
 const Native = registerPlugin<NativeBridge>("SecureCredential");
 const ChatMedia = registerPlugin<{
+  recordingChunk(part: RecordingChunk): Promise<void>;
   save(media: { url: string; title: string }): Promise<{ gallery: boolean }>;
   share(media: { url: string; title: string }): Promise<void>;
 }>("ChatMedia");
@@ -432,7 +439,6 @@ async function refreshPhoneLineRoleAndSync(): Promise<void> {
 async function applyPhoneRouting(settings: PhoneLineSettings, here: string) {
   if (latestPhoneLineSettings && settings.revision < latestPhoneLineSettings.revision) return;
   latestPhoneLineSettings = settings;
-  updatePhoneForm?.(settings);
   const banner = $("#phone-choice");
   const choose = async (choice: MainPhoneChoice) => {
     if (here !== androidDeviceId || !enrolled) return;
@@ -464,10 +470,22 @@ async function applyPhoneRouting(settings: PhoneLineSettings, here: string) {
     });
   }
   if (phoneLineController) {
-    const note = await finishPhoneSetup(settings, here, localStorage, phoneLineController);
+    const note = await followPhoneChoice(settings, here, localStorage, phoneLineController);
     if (note && here === androidDeviceId && enrolled) setResult(note);
   }
+  updatePhoneForm?.(settings);
 }
+
+const phoneLineTaps = (phone: PhoneLineController): Record<NextTap, () => Promise<unknown>> => ({
+  switch_on: () => refreshPhoneLineRoleAndSync(),
+  become_phone_app: () => phone.requestDialerRole(),
+  choose_phone_app: () => phone.openDefaultAppsSettings(),
+  open_shizuku: () => phone.openShizuku(),
+  allow_shizuku: () => phone.requestShizukuPermission(),
+  allow_calls: () => phone.requestPhonePermissions(),
+  choose_sound: async () => $("#android-phone-audio-backend-trigger").focus(),
+  leave_airplane_mode: () => phone.openAirplaneModeSettings(),
+});
 const $ = <T extends HTMLElement>(selector: string) => document.querySelector<T>(selector)!;
 const enrollment = $("#enrollment");
 const voice = $("#voice");
@@ -616,6 +634,9 @@ function deactivatePhoneInbox(reason?: string, options?: AndroidPhoneInboxDeacti
   if (options?.clearNotifications) phoneInboxOpener.forget();
 }
 const phoneInboxClient = createAndroidPhoneInboxClient({
+  saveRecording: isIPad
+    ? undefined
+    : (blob) => saveRecording(blob, (part) => ChatMedia.recordingChunk(part)),
   onUnlockOffer: (approve) => {
     approvePhoneCall = approve;
     unlockPhoneButton.hidden = !approve;
@@ -1400,6 +1421,7 @@ const chatTimeline = mountChatTimeline(conversation, {
     putBackIntoComposer({ text: markdown, files: [] });
     setResult(because);
   },
+  recording: phoneInboxClient.recording,
   onRetryBrief: async (callId, sessionId) => {
     const { sent } = await sendControl({ type: "session.call.brief", sessionId, callId });
     if (!sent) throw new Error("Control is disconnected");
@@ -3234,21 +3256,21 @@ async function loadSettings() {
       void phoneLineController?.syncSettings(settings).catch(() => undefined);
       return settings;
     },
-    getNativeAudioStatus: () =>
-      phoneLineController ? phoneLineController.getNativeAudioStatus() : Promise.resolve(null),
-    requestShizukuPermission: () =>
-      phoneLineController ? phoneLineController.requestShizukuPermission() : Promise.resolve(null),
-    currentDeviceId: androidDeviceId,
-    getCompanionStatus: () =>
-      phoneLineController ? phoneLineController.getCompanionStatus() : Promise.resolve(null),
-    configureCompanionMode: async (enabled) => {
-      const status = phoneLineController
-        ? await phoneLineController.configureCompanionMode(enabled)
-        : null;
-      deactivatePhoneInbox("Phone line role changed.");
-      void phoneInboxHost?.sync().then(phoneInboxOpener.run);
-      return status;
-    },
+    ...(phoneLineController && {
+      phonesForCalls: {
+        get: async () => phonesForCallsSchema.parse(await Native.getPhonesForCalls()),
+        choose: async (update) => {
+          const saved = phonesForCallsSchema.parse(await Native.choosePhoneForCalls(update));
+          await refreshPhoneLineRoleAndSync();
+          deactivatePhoneInbox("Phone line role changed.");
+          void phoneInboxHost?.sync().then(phoneInboxOpener.run);
+          return saved;
+        },
+        askThisPhone: () => askThisPhone(phoneLineController),
+        tap: (next) => phoneLineTaps(phoneLineController)[next](),
+        refreshSelect: refreshEnhancedSelect,
+      },
+    }),
     configureAllowBluetoothListenIn: (allow) =>
       phoneLineController
         ? phoneLineController.configureAllowBluetoothListenIn(allow)

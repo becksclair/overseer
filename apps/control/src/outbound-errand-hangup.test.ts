@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import type { ErrandReview } from "@overseer/provider-openai";
 import type { BookingCall } from "./booking-reader.ts";
 import { callClock } from "./call-clock.ts";
 import { Ledger } from "./ledger.ts";
@@ -20,7 +21,11 @@ const day = new Date(Date.now() + 86_400_000).toISOString().slice(0, 10);
 const slot = { title: "Mesa para dos", start: `${day}T20:00:00Z`, end: `${day}T21:30:00Z` };
 
 /** An errand on the line in the real runtime, with the tools its operator was given. */
-async function bookingOnTheLine(google?: Promise<void>, lastWords?: string[]) {
+async function bookingOnTheLine(
+  google?: Promise<void>,
+  lastWords?: string[],
+  review: ErrandReview = { verdict: "agreed", commitment: "made", evidence: 0 },
+) {
   const sent: { start: { dateTime: string } }[] = [];
   const read: BookingCall[] = [];
   const calendar = paCalendarCreateEvent(
@@ -58,7 +63,11 @@ async function bookingOnTheLine(google?: Promise<void>, lastWords?: string[]) {
     operators,
     openAiRealtime: realtime,
     authenticate: () => ({ kind: "admin", ownedDesktop: true }),
-    phoneLineControl: phoneLine,
+    phoneLineControl: Object.assign(Object.create(phoneLine), {
+      sessionDeviceId: () => "line",
+      currentCallState: () => null,
+      takeOverCall: async () => ({ ok: true }),
+    }),
     phoneTimeZone: "Europe/Madrid",
     phoneCalendar: (_session, _settings, isAuthorized) => calendar.bind(isAuthorized),
     phoneCallControl: { endCall: async () => realtime.closeCall(call), async sendDtmf() {} },
@@ -66,7 +75,7 @@ async function bookingOnTheLine(google?: Promise<void>, lastWords?: string[]) {
     // The request that it was saved with is never answered here.
     callWorkWaitMs: 1,
     phoneLinePassphrase: passphrase as PhoneLinePassphraseStore,
-    judgeErrand: async () => ({ verdict: "agreed", commitment: "made", evidence: 0 }),
+    judgeErrand: async () => review,
     readBooking: async (finished) => {
       read.push(finished);
       return { appointment: "settled", event: slot };
@@ -119,6 +128,14 @@ async function bookingOnTheLine(google?: Promise<void>, lastWords?: string[]) {
     voiceInstructions: realtime.created[0]!.persona.effectiveLiveInstructions,
     tools: contexts[0]!.tools!,
     reports,
+    errands: ledger.phoneErrands,
+    errandId: errand.errandId,
+    takeOver: () =>
+      fetch(`http://127.0.0.1:${runtime.port!}/v1/phone-line/active-call/take-over`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId: call }),
+      }),
     async hangUp() {
       said("assistant", "Muchas gracias, hasta mañana.", 2_000);
       const ended = await runtime.invokePhoneCallTool({
@@ -210,4 +227,20 @@ test("the call and its errand go on while the venue waits, and no passphrase is 
   expect(await end({ evenIfWaiting: true })).toMatchObject({ ok: true, ended: true });
   expect(await booking.report()).toContain("- Calendar: Event saved");
   expect(booking.sent).toHaveLength(1);
+});
+
+test("what the owner settles after they take a call over may have changed what was to change", async () => {
+  const review: ErrandReview = { verdict: "changed", commitment: "none", evidence: 0 };
+  await using booking = await bookingOnTheLine(undefined, undefined, review);
+  const { errands, errandId } = booking;
+  const { brief } = errands.getErrand(errandId)!;
+  const toPutRight = "Mañana a las ocho no puede ser.";
+  errands.updateErrand(errandId, {
+    commitmentLocked: true,
+    brief: { ...brief!, earlierCommitment: "made", toPutRight },
+    updatedAt: new Date().toISOString(),
+  });
+  expect(await (await booking.takeOver()).json()).toMatchObject({ takenOver: true });
+  await booking.report();
+  expect(errands.getErrand(errandId)!.brief).toMatchObject({ toPutRight, checkStatusFirst: true });
 });

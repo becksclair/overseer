@@ -1,7 +1,7 @@
 import type { AskedOn } from "@overseer/provider-openai";
 import type { DoneThing } from "../done-so-far.ts";
 import type { CardsChanged, PluginApprovalChange } from "../plugin-approvals.ts";
-import { spokenTime } from "../voice-reminders.ts";
+import { spokenTime } from "../spoken-clock.ts";
 import {
   canBeRepeat,
   isRuleKept,
@@ -142,8 +142,10 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
     " Lo que el dispositivo seguro que no pudo abrir pasa por sí solo a su teléfono vinculado, y el resultado lo dice.",
   nearbyPlaces:
     " Para el negocio más cercano o un sitio cerca de mí, usa find_nearby_place de Overseer sin centro para que el dispositivo aporte una ubicación reciente. Usa un centro cuando la usuaria nombre otra zona de búsqueda. Para indicaciones a un resultado, llama a walk_to_place con su placeId. Para ir de otra forma, o para enseñar un sitio en el mapa, llama a open_map.",
-  visitHours: (hasMaps) =>
-    `Si le sugieres entrar en un sitio a cierta hora, entenderá que estará abierto. Comprueba antes el horario de ese día${hasMaps ? " en Google Maps (find_nearby_place con includeHours)" : " en la web si puedes"}. Si no lo has confirmado o las fuentes se contradicen, díselo brevemente en la respuesta. Si solo le pasas un enlace al mapa o el sitio no tiene horario, no hace falta ni comprobarlo ni comentarlo. Para pasarle el enlace de búsqueda de Google Maps por el chat basta con el nombre público y la localidad.`,
+  visitHours: (from) =>
+    `Los horarios se miran en Google Maps. Cuando te pregunte por ellos o cuenten para tu respuesta, busca antes ese sitio exacto para cada fecha que menciones, ${{ places: "con find_nearby_place e includeHours", "places, then browser": "con find_nearby_place e includeHours. Abrir su página de Google Maps con un navegador tuyo (js) es mucho más lento, así que hazlo solo cuando la búsqueda falle, no lo encuentre o no confirme la fecha", browser: "en su página de Google Maps con un navegador tuyo (js)", "browser, not places": "en su página de Google Maps con un navegador tuyo (js), porque aquí find_nearby_place no da horarios", web: "en la web, porque aquí no llegas a Maps" }[from]}. Hazlo también antes de llamar a un sitio para preguntarlos y, si te ha pedido que llames, llama aunque Maps ya lo diga. Si le sugieres entrar a cierta hora, entenderá que estará abierto. Un festivo o un día pegado a uno suele tener un horario propio. Si Maps no confirma esa fecha o las fuentes se contradicen, díselo claramente y no des por bueno el horario habitual. Si solo le pasas un enlace al mapa o el sitio no tiene horario, no hace falta ni comprobarlo ni comentarlo. Para pasarle el enlace de búsqueda de Google Maps basta con el nombre público y la localidad.`,
+  hoursOnTheLine:
+    "Si hablas por teléfono con el propio sitio, vale lo que diga de su horario, y no hace falta mirar nada.",
   androidIntents:
     " Para otra app de Android, pide al operador que descubra sus acciones con find_android_intents y use run_android_intent con una candidata que encaje.",
   desktopOpenConfirm: " Informa de una apertura solo cuando el dispositivo la confirme.",
@@ -277,6 +279,10 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
     ),
   doneFact: (done) =>
     withQuotedNames(["", nameOfDone(done)], (_, name) => `Hecho: ${doneInWords(done, name)}.`),
+  phoneOnHold:
+    "Esta llamada está en espera en el teléfono que la lleva, como ocurre mientras allí se atiende otra llamada. Hasta que vuelva, nadie en ella te oye y nada de lo que digan te llega. El silencio no significa que la llamada haya terminado. Cuando vuelva, se te dirá aquí.",
+  phoneOffHold: (seconds) =>
+    `Esta llamada ha vuelto. Ha estado en espera en el teléfono durante ${spelledDuration("es-ES", seconds)}. En ese tiempo nadie en ella te ha oído. Lo que hayan dicho entonces no te ha llegado y no consta en ningún sitio, así que no sabes si han dicho algo.`,
   doneNoLongerHolds:
     "Una de las cosas que en esta llamada te han dado por hechas se ha cambiado o quitado después. Lo que ha sido de ella forma parte de algo privado, así que no se te dice cuál es ni cómo está. Antes de decir cómo está cualquiera de ellas, haz que se compruebe o di que puede haber cambiado.",
   cardStillWaits: (change) => {

@@ -78,7 +78,7 @@ export function Dial({
   const path = useId();
   return (
     <span className={bare ? "ac-dial ac-dial--bare" : "ac-dial"} aria-hidden="true">
-      <span className="ac-dial__face" data-persona={identity.personaId} />
+      <span className="ac-dial__face" data-persona={identity.personaId || undefined} />
       <svg className="ac-dial__ring" viewBox="0 0 124 124">
         <circle cx="62" cy="62" r="59" />
         <circle cx="62" cy="62" r="47" />

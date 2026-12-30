@@ -15,7 +15,7 @@ import org.json.JSONObject;
 /**
  * Pure-Java active duplex health watchdog and zero-audio call latency telemetry tracker.
  *
- * Strictly zero audio retention:
+ * This monitor has no part in the daemon’s optional recording:
  * - Tracks ONLY numeric frame counters, scalar RMS thresholds, error streaks, and timestamps.
  * - NEVER buffers, copies, or writes PCM audio samples to memory or disk (`recordCalls: false`).
  *
@@ -35,6 +35,8 @@ final class PhoneLineDuplexMonitor {
 
     static final long DEFAULT_RX_STALL_THRESHOLD_MS = 4_000L;
     static final long DEFAULT_TX_STALL_THRESHOLD_MS = 4_000L;
+    /** Whoever picked up is hung up on then, so a slow start gets far more time than a handover. */
+    static final long UNHEARD_STALL_THRESHOLD_MS = 12_000L;
     static final int DEFAULT_MAX_CONSECUTIVE_IO_ERRORS = 3;
     static final double DEFAULT_SPEECH_RMS_THRESHOLD = 250.0;
     static final long DEFAULT_SILENCE_HOLD_MS = 450L;
@@ -60,8 +62,42 @@ final class PhoneLineDuplexMonitor {
         int maxConsecutiveIoErrors,
         double speechRmsThreshold,
         long silenceHoldMs,
-        int maxLatencySamples
+        int maxLatencySamples,
+        /** Holds until the assistant is first heard, from when media can flow. Zero for no such time. */
+        long unheardStallThresholdMs
     ) {
+        Config(
+            long rxStallThresholdMs,
+            long txStallThresholdMs,
+            int maxConsecutiveIoErrors,
+            double speechRmsThreshold,
+            long silenceHoldMs,
+            int maxLatencySamples
+        ) {
+            this(
+                rxStallThresholdMs,
+                txStallThresholdMs,
+                maxConsecutiveIoErrors,
+                speechRmsThreshold,
+                silenceHoldMs,
+                maxLatencySamples,
+                0L
+            );
+        }
+
+        /** For a phone that hangs up a call on which the assistant was never heard. */
+        static Config hangingUpUnheard() {
+            return new Config(
+                DEFAULT_RX_STALL_THRESHOLD_MS,
+                DEFAULT_TX_STALL_THRESHOLD_MS,
+                DEFAULT_MAX_CONSECUTIVE_IO_ERRORS,
+                DEFAULT_SPEECH_RMS_THRESHOLD,
+                DEFAULT_SILENCE_HOLD_MS,
+                MAX_LATENCY_SAMPLES,
+                UNHEARD_STALL_THRESHOLD_MS
+            );
+        }
+
         static Config defaults() {
             return new Config(
                 DEFAULT_RX_STALL_THRESHOLD_MS,
@@ -129,7 +165,7 @@ final class PhoneLineDuplexMonitor {
             if (duplexFailureReason != null && !duplexFailureReason.isBlank()) {
                 obj.put("duplexFailureReason", duplexFailureReason);
             }
-            // Structural zero-audio-retention invariant.
+            // Describes local telemetry only.
             obj.put("recordCalls", false);
             obj.put("recordedAt", Instant.ofEpochMilli(recordedAtMs).toString());
             return obj;
@@ -145,6 +181,8 @@ final class PhoneLineDuplexMonitor {
 
     private String sessionId;
     private boolean monitoringActive;
+    /** The call is on hold. No sound moves then, and none is missing. */
+    private boolean paused;
     private boolean closed;
     private boolean fallbackTriggered;
     private String failureReason;
@@ -154,6 +192,7 @@ final class PhoneLineDuplexMonitor {
     private long cellularActiveAtMs = -1L;
     private long mediaGateOpenedAtMs = -1L;
     private long duplexStartedAtMs = -1L;
+    private long mediaConnectedAtMs = -1L;
     private long firstGreetingAtMs = -1L;
 
     private long rxFramesObserved;
@@ -258,6 +297,37 @@ final class PhoneLineDuplexMonitor {
         }
     }
 
+    /** The connection to the assistant's voice is up. Before that no sound can move either way. */
+    void markMediaConnected(long connectedAtMs) {
+        synchronized (lock) {
+            if (mediaConnectedAtMs < 0L) mediaConnectedAtMs = connectedAtMs;
+        }
+    }
+
+    /** Nothing is measured while the call is on hold, however long that takes. */
+    void pause() {
+        synchronized (lock) {
+            paused = true;
+        }
+    }
+
+    /** The call is back, and all limits start anew. */
+    void resume(long nowMs) {
+        synchronized (lock) {
+            paused = false;
+            lastRxFrameAtMs = nowMs;
+            lastTxWriteAtMs = nowMs;
+            txPendingSinceMs = -1L;
+            consecutiveRxErrors = 0;
+            consecutiveTxErrors = 0;
+            // A turn from before the hold is over, and a pause in between is nobody's slowness.
+            callerSpeaking = false;
+            callerSpeechEndedAtMs = -1L;
+            assistantSpeaking = false;
+            bargeInStartedAtMs = -1L;
+        }
+    }
+
     void startWatchdog(long pollIntervalMs) {
         long interval = Math.max(100L, pollIntervalMs);
         synchronized (lock) {
@@ -299,7 +369,7 @@ final class PhoneLineDuplexMonitor {
     OwnerSpeech onRxFrame(int bytesRead, double rms, long nowMs) {
         if (bytesRead <= 0) return null;
         synchronized (lock) {
-            if (closed || !monitoringActive) return null;
+            if (closed || !monitoringActive || paused) return null;
             rxFramesObserved++;
             lastRxFrameAtMs = nowMs;
             consecutiveRxErrors = 0;
@@ -332,7 +402,7 @@ final class PhoneLineDuplexMonitor {
     /** Records that the model enqueued a TX frame expecting uplink delivery. */
     void onTxFrameQueued(long nowMs) {
         synchronized (lock) {
-            if (closed || !monitoringActive) return;
+            if (closed || !monitoringActive || paused) return;
             if (txPendingSinceMs < 0L) {
                 txPendingSinceMs = nowMs;
             }
@@ -343,7 +413,7 @@ final class PhoneLineDuplexMonitor {
     void onTxFrameWritten(int bytesWritten, double rms, long nowMs) {
         if (bytesWritten <= 0) return;
         synchronized (lock) {
-            if (closed || !monitoringActive) return;
+            if (closed || !monitoringActive || paused) return;
             txFramesWritten++;
             lastTxWriteAtMs = nowMs;
             txPendingSinceMs = -1L;
@@ -380,7 +450,7 @@ final class PhoneLineDuplexMonitor {
     /** Explicitly records an assistant playback stop/interruption (e.g. WebRTC response cancel). */
     void onAssistantPlaybackStopped(long nowMs) {
         synchronized (lock) {
-            if (closed || !monitoringActive) return;
+            if (closed || !monitoringActive || paused) return;
             assistantSpeaking = false;
             if (bargeInStartedAtMs >= 0L
                     && nowMs >= bargeInStartedAtMs
@@ -395,7 +465,7 @@ final class PhoneLineDuplexMonitor {
     boolean onAudioTrackError(int errorCode, long nowMs) {
         boolean trigger;
         synchronized (lock) {
-            if (closed || fallbackTriggered) return false;
+            if (closed || paused || fallbackTriggered) return false;
             consecutiveTxErrors++;
             boolean fatal = isFatalNativeErrorCode(errorCode);
             trigger = fatal || consecutiveTxErrors >= config.maxConsecutiveIoErrors();
@@ -410,7 +480,7 @@ final class PhoneLineDuplexMonitor {
     boolean onAudioRecordError(int errorCode, long nowMs) {
         boolean trigger;
         synchronized (lock) {
-            if (closed || fallbackTriggered) return false;
+            if (closed || paused || fallbackTriggered) return false;
             consecutiveRxErrors++;
             boolean fatal = isFatalNativeErrorCode(errorCode);
             trigger = fatal || consecutiveRxErrors >= config.maxConsecutiveIoErrors();
@@ -438,15 +508,21 @@ final class PhoneLineDuplexMonitor {
     String checkHealth(long nowMs) {
         String detectedReason = null;
         synchronized (lock) {
-            if (closed || !monitoringActive || fallbackTriggered) {
+            if (closed || !monitoringActive || paused || fallbackTriggered) {
                 return null;
             }
-            long rxAnchor = lastRxFrameAtMs >= 0L ? lastRxFrameAtMs : duplexStartedAtMs;
-            if (rxAnchor >= 0L && (nowMs - rxAnchor) >= config.rxStallThresholdMs()) {
+            boolean isUnheard = config.unheardStallThresholdMs() > 0L && firstGreetingAtMs < 0L;
+            // A connection that never comes up ends the session by itself.
+            if (isUnheard && mediaConnectedAtMs < 0L) return null;
+            long rxLimit = isUnheard ? config.unheardStallThresholdMs() : config.rxStallThresholdMs();
+            long txLimit = isUnheard ? config.unheardStallThresholdMs() : config.txStallThresholdMs();
+            long from = isUnheard ? mediaConnectedAtMs : -1L;
+            long rxAnchor = Math.max(from, lastRxFrameAtMs >= 0L ? lastRxFrameAtMs : duplexStartedAtMs);
+            if (rxAnchor >= 0L && (nowMs - rxAnchor) >= rxLimit) {
                 detectedReason = REASON_DUPLEX_RX_STALLED;
             } else if (txPendingSinceMs >= 0L) {
-                long txAnchor = Math.max(txPendingSinceMs, lastTxWriteAtMs);
-                if ((nowMs - txAnchor) >= config.txStallThresholdMs()) {
+                long txAnchor = Math.max(from, Math.max(txPendingSinceMs, lastTxWriteAtMs));
+                if ((nowMs - txAnchor) >= txLimit) {
                     detectedReason = REASON_DUPLEX_TX_STALLED;
                 }
             }

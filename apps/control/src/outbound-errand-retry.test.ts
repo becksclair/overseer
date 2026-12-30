@@ -1601,10 +1601,9 @@ describe.each([
     expect(followUp().brief.renderedPrompt).toContain(lookAgain);
   });
 
-  test("keep what the owner said in full, however long the new ones are", async () => {
-    const { place, followUp, clock, errands, dialed, ledger } = line(async () =>
-      "Busy from 10:30 to 12:00. ".repeat(200),
-    );
+  test("come in full with all that the owner said, however long both are", async () => {
+    const found = `${"Busy from 10:30 to 12:00. ".repeat(200)}Free from 17:00.`;
+    const { place, followUp, clock, errands, dialed, ledger } = line(async () => found);
     clock.now = "2026-12-23T22:00:00.000Z";
     const { errandId } = await place();
     const { brief } = errands.getErrand(errandId!)!;
@@ -1622,8 +1621,8 @@ describe.each([
     const { renderedPrompt } = followUp().brief;
     expect(renderedPrompt).toContain(ownerInstructions.join("; "));
     expect(renderedPrompt).toContain("Tuesday at 11:00");
-    expect(renderedPrompt).toContain("Busy from 10:30 to 12:00.");
-    expect(renderedPrompt).toContain(more);
+    expect(renderedPrompt).toContain(found);
+    expect(renderedPrompt).not.toContain(more);
   });
 
   test.each([

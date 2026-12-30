@@ -3,10 +3,12 @@ import {
   phoneLineCallCommandAckSchema,
   phoneLineCallCommandSchema,
   phoneLineCallStateEventSchema,
+  phoneLineDeviceHealthSchema,
   type PhoneLineAudioBackend,
   type PhoneLineCallCommand,
   type PhoneLineCallCommandAck,
   type PhoneLineCallStateEvent,
+  type PhoneLineDeviceHealth,
   type PhoneLineDeviceRole,
   type PhoneLineDtmfSentAs,
   type PhoneLineNativeAudioMode,
@@ -54,6 +56,8 @@ export type CompanionModeStatus = {
   allowBluetoothListenIn: boolean;
   activeCompanionCall: boolean;
   activeCompanionCallId: string | null;
+  /** Chosen during a call, and taken once that is over. */
+  waitingDeviceRole?: PhoneLineDeviceRole | null;
 };
 
 export type NativePhoneLineCommandOutcome = {
@@ -83,9 +87,12 @@ export type NativePhoneLineControlPlugin = {
   }): Promise<AutoAnswerStatus>;
   getNativeAudioStatus?(): Promise<NativeAudioStatus>;
   requestShizukuPermission?(): Promise<NativeAudioStatus>;
+  openShizuku(): Promise<void>;
+  openAirplaneModeSettings(): Promise<void>;
+  getDeviceHealth(): Promise<unknown>;
   configureAudioBackend?(options: { backend: PhoneLineAudioBackend }): Promise<NativeAudioStatus>;
   getCompanionStatus?(): Promise<CompanionModeStatus>;
-  configureCompanionMode?(options: { enabled: boolean }): Promise<CompanionModeStatus>;
+  followDeviceRole(options: { role: PhoneLineDeviceRole }): Promise<CompanionModeStatus>;
   configureAllowBluetoothListenIn?(options: {
     allow: boolean;
   }): Promise<{ allowBluetoothListenIn: boolean }>;
@@ -269,6 +276,19 @@ export class PhoneLineController {
     return this.#plugin.requestShizukuPermission();
   }
 
+  openShizuku(): Promise<void> {
+    return this.#plugin.openShizuku();
+  }
+
+  openAirplaneModeSettings(): Promise<void> {
+    return this.#plugin.openAirplaneModeSettings();
+  }
+
+  /** What the phone itself checks before it places a call. */
+  async getDeviceHealth(): Promise<PhoneLineDeviceHealth> {
+    return phoneLineDeviceHealthSchema.parse(await this.#plugin.getDeviceHealth());
+  }
+
   configureAudioBackend(backend: PhoneLineAudioBackend): Promise<NativeAudioStatus | null> {
     if (!this.#plugin.configureAudioBackend) return Promise.resolve(null);
     return this.#plugin.configureAudioBackend({ backend });
@@ -279,9 +299,8 @@ export class PhoneLineController {
     return this.#plugin.getCompanionStatus();
   }
 
-  async configureCompanionMode(enabled: boolean): Promise<CompanionModeStatus | null> {
-    if (!this.#plugin.configureCompanionMode) return null;
-    const status = await this.#plugin.configureCompanionMode({ enabled });
+  async followDeviceRole(deviceRole: PhoneLineDeviceRole): Promise<CompanionModeStatus> {
+    const status = await this.#plugin.followDeviceRole({ role: deviceRole });
     const role = await this.#plugin.getDialerRoleStatus().catch(() => ({
       available: false,
       held: false,

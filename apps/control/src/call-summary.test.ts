@@ -56,14 +56,32 @@ test("what was looked up on the call goes before what was known earlier", async 
   await summarize(call, "en", "phone");
   await summarize(code, "en", "phone");
   expect(asked.map(({ system }) => system.includes("foundOnCall"))).toEqual([false, true]);
-  expect(JSON.parse(asked[1]!.prompt)).toEqual(code);
+  const { details, ...rest } = code;
+  expect(JSON.parse(asked[1]!.prompt)).toEqual({ ...rest, notesBeforeCall: details });
+});
+
+test("the venue's requests on a callback stay separate from the errand's earlier notes", async () => {
+  const details = "Porta le lenti a contatto.";
+  const turns = [{ speaker: "venue", text: "Porti la tessera, per favore." }] as const;
+  const { asked, summarize } = answering('{"report":"Bring your card."}');
+  await summarize({ ...call, isCallBack: true, details, turns }, "en", "phone");
+  const input = JSON.parse(asked[0]!.prompt);
+  expect(input.notesBeforeCall).toBe(details);
+  expect(input.details).toBeUndefined();
+  expect(input.turns).toEqual(turns);
+  expect(asked[0]!.system).not.toContain(details);
 });
 
 test("an answer that is no summary is asked for once more, and then there is none", async () => {
   const again = answering("It is booked.", '{"report":"It is booked for eight."}');
   expect(await again.summarize(call, "en", "phone")).toBe("It is booked for eight.");
-  // It gets its own words back, as there is nothing wrong with those.
-  expect(again.asked[1]!.system).toContain('"It is booked."');
+  // It gets its own words back, as there is nothing wrong with those. They can have come from the venue.
+  expect(JSON.parse(again.asked[1]!.prompt)).toEqual({ ...call, earlierAnswer: "It is booked." });
+  expect(again.asked[1]!.system).not.toContain("It is booked.");
+  expect(again.asked.map(({ system }) => system.includes('"earlierAnswer"'))).toEqual([
+    false,
+    true,
+  ]);
   for (const reply of ["I'm sorry, I cannot summarize this phone call.", '{"report":" "}', "{}"]) {
     const { asked, summarize } = answering(reply, reply, '{"report":"Too late."}');
     await expect(summarize(call, "en", "phone")).rejects.toThrow();

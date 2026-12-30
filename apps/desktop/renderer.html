@@ -196,7 +196,7 @@
             </div>
             <div class="phone-line-field-group">
               <label class="phone-line-field">
-                <span>Outbound companion device</span>
+                <span>Your own phone, for outgoing calls</span>
                 <select
                   id="settings-phone-outbound-companion-device"
                   aria-describedby="settings-phone-outbound-companion-device-note"
@@ -205,8 +205,8 @@
                 </select>
               </label>
               <small class="settings-note" id="settings-phone-outbound-companion-device-note">
-                Daily-driver phone (Shizuku / Root) for Overseer outbound calls only — keeps your
-                stock Phone app.
+                Your assistant can place calls from it, and its own phone app stays as it is. Open
+                Overseer on that phone to see whether it is ready.
               </small>
             </div>
             <p
@@ -217,29 +217,41 @@
               hidden
             ></p>
             <label class="phone-line-field">
-              <span>Default outbound device</span>
+              <span>Phone for outgoing calls</span>
               <select id="settings-phone-default-outbound-role">
-                <option value="auto">Auto (prefer connected device)</option>
-                <option value="full_line">Full-line device</option>
-                <option value="outbound_companion">Outbound companion device</option>
+                <option value="auto">Whichever is connected</option>
+                <option value="full_line">The phone with your phone line</option>
+                <option value="outbound_companion">Your own phone</option>
               </select>
             </label>
             <div class="phone-line-field-group">
               <label class="phone-line-field">
-                <span>Call audio backend</span>
+                <span>Sound of calls</span>
                 <select
                   id="settings-phone-audio-backend"
                   aria-describedby="settings-phone-audio-backend-note"
                 >
-                  <option value="auto">Auto (Native if available, else Vocalis)</option>
-                  <option value="native">Native On-Device (Shizuku / Root)</option>
-                  <option value="vocalis">SkyPhone via Vocalis</option>
+                  <option value="auto">Automatic</option>
+                  <option value="native">On the phone itself</option>
+                  <option value="vocalis">Headset (SkyPhone via Vocalis)</option>
                 </select>
               </label>
               <small class="settings-note" id="settings-phone-audio-backend-note">
-                Auto prefers native on-device cellular duplex (Shizuku or rooted priv-app) and falls
-                back to SkyPhone via Vocalis when unavailable.
+                Automatic takes the sound on the phone itself, which needs Shizuku there, and a
+                headset if that is not possible.
               </small>
+            </div>
+            <div class="phone-line-toggle-group">
+              <label class="phone-line-toggle">
+                <span>Record phone calls</span>
+                <input
+                  id="settings-phone-record"
+                  type="checkbox"
+                  role="switch"
+                  aria-describedby="settings-phone-record-note"
+                />
+              </label>
+              <small class="settings-note" id="settings-phone-record-note"></small>
             </div>
             <div class="phone-line-toggle-group">
               <label class="phone-line-toggle">

@@ -1,10 +1,14 @@
+import { utcOffset } from "./owner-clock.ts";
+
 export type Coordinates = { latitude: number; longitude: number };
 export type NearbyPlace = Coordinates & {
   name: string;
   address: string;
   googlePlaceId?: string;
   openingHours?: string;
-};
+} & PlaceClock;
+/** By the clock where the place is, which can be on another day than the owner's. */
+type PlaceClock = { timeZone?: string; localTime?: string; openNow?: string };
 export type PlaceSearch = (
   query: string,
   center: Coordinates,
@@ -12,12 +16,25 @@ export type PlaceSearch = (
   signal?: AbortSignal,
   includeHours?: boolean,
 ) => Promise<NearbyPlace[]>;
+/**
+ * Finds a place anywhere in the world by what the query names. A center only helps to choose between
+ * places of the same name, or says around where to look for a category.
+ */
+export type NamedPlaceSearch = (
+  query: string,
+  center: Coordinates | undefined,
+  osmTag?: string,
+  signal?: AbortSignal,
+  includeHours?: boolean,
+  isName?: boolean,
+) => Promise<NearbyPlace[] & { hasMore?: boolean }>;
 
 export const NEARBY_RADIUS_METERS = 10_000;
+const PHOTON_LIMIT = 15;
 
 /** Opening hours raise the Google Text Search billing tier. Request them only when needed. */
 export const GOOGLE_HOURS_FIELDS =
-  "places.businessStatus,places.regularOpeningHours,places.currentOpeningHours";
+  "places.businessStatus,places.regularOpeningHours,places.currentOpeningHours,places.timeZone";
 
 export type GooglePlaceHours = {
   businessStatus?: string;
@@ -26,8 +43,45 @@ export type GooglePlaceHours = {
   currentOpeningHours?: {
     weekdayDescriptions?: string[];
     specialDays?: { date?: { year?: number; month?: number; day?: number } }[];
+    openNow?: boolean;
+    nextOpenTime?: string;
+    nextCloseTime?: string;
   };
+  timeZone?: { id?: string };
 };
+
+/**
+ * The time at the place, and whether it is open. Google's week begins today, so only its next closing
+ * time still knows the special hours of last night at a bar that is open past midnight.
+ */
+export function googlePlaceClock(place: GooglePlaceHours, atMs: number): PlaceClock {
+  const { openNow, nextOpenTime, nextCloseTime } = place.currentOpeningHours ?? {};
+  const timeZone = place.timeZone?.id;
+  // With the offset, because on the night the clocks go back an hour comes twice.
+  const there = (at: string | number | undefined) => {
+    const date = new Date(at ?? NaN);
+    if (!timeZone || Number.isNaN(date.getTime())) return;
+    try {
+      const weekday = date.toLocaleDateString("en", { weekday: "long", timeZone });
+      const time = date.toLocaleString("sv-SE", {
+        dateStyle: "short",
+        timeStyle: "short",
+        timeZone,
+      });
+      return `${weekday} ${time} ${utcOffset(date.getTime(), timeZone)}`;
+    } catch {
+      // Google can know a zone that this computer does not. The place itself still counts.
+    }
+  };
+  const localTime = there(atMs);
+  const changes = there(openNow ? nextCloseTime : nextOpenTime);
+  return {
+    ...(localTime && { timeZone, localTime }),
+    ...(openNow !== undefined && {
+      openNow: (openNow ? "Open" : "Closed") + (changes ? ` until ${changes}` : ""),
+    }),
+  };
+}
 
 const splitWeekday = (description: string): [day: string | undefined, hours: string] => {
   const [, day, hours] = /^(\w+):\s+(.+)$/u.exec(description.trim()) ?? [];
@@ -100,15 +154,19 @@ function providerSignal(signal?: AbortSignal): AbortSignal {
   return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
 
-export function googlePlaceSearch(key: string, fetcher: typeof fetch = fetch): PlaceSearch {
-  return async (query, center, _osmTag, signal, includeHours) => {
+export function googlePlaceSearch(
+  key: string,
+  fetcher: typeof fetch = fetch,
+  now = Date.now,
+): NamedPlaceSearch {
+  return async (query, center, _osmTag, signal, includeHours, isName) => {
     const response = await fetcher("https://places.googleapis.com/v1/places:searchText", {
       method: "POST",
       headers: {
         "content-type": "application/json",
         "x-goog-api-key": key,
         "x-goog-fieldmask":
-          "places.id,places.displayName,places.formattedAddress,places.location" +
+          "nextPageToken,places.id,places.displayName,places.formattedAddress,places.location" +
           (includeHours ? `,${GOOGLE_HOURS_FIELDS}` : ""),
       },
       body: JSON.stringify({
@@ -116,13 +174,15 @@ export function googlePlaceSearch(key: string, fetcher: typeof fetch = fetch): P
         // googlePlaceHours matches the weekday of each special date in English.
         ...(includeHours && { languageCode: "en" }),
         pageSize: 5,
-        rankPreference: "DISTANCE",
-        locationBias: { circle: { center, radius: NEARBY_RADIUS_METERS } },
+        // By distance, a named place in another town falls behind nearer ones like it.
+        ...(!isName && { rankPreference: "DISTANCE" }),
+        ...(center && { locationBias: { circle: { center, radius: NEARBY_RADIUS_METERS } } }),
       }),
       signal: providerSignal(signal),
     });
     if (!response.ok) throw new Error(`Places search returned HTTP ${response.status}.`);
-    const { places = [] } = (await response.json()) as {
+    const { places = [], nextPageToken } = (await response.json()) as {
+      nextPageToken?: string;
       places?: (GooglePlaceHours & {
         id?: string;
         displayName?: { text?: string };
@@ -130,7 +190,7 @@ export function googlePlaceSearch(key: string, fetcher: typeof fetch = fetch): P
         location?: Coordinates;
       })[];
     };
-    return places.flatMap(({ id, displayName, formattedAddress, location, ...hours }) => {
+    const found = places.flatMap(({ id, displayName, formattedAddress, location, ...hours }) => {
       const openingHours = includeHours && googlePlaceHours(hours);
       return typeof displayName?.text === "string" &&
         displayName.text.trim() &&
@@ -144,27 +204,36 @@ export function googlePlaceSearch(key: string, fetcher: typeof fetch = fetch): P
               latitude: location.latitude,
               longitude: location.longitude,
               ...(openingHours && { openingHours }),
+              ...(includeHours && googlePlaceClock(hours, now())),
             },
           ]
         : [];
     });
+    return nextPageToken ? Object.assign(found, { hasMore: true }) : found;
   };
 }
 
-/** Photon reverse searches a POI category; forward search finds a specific business by name. */
-export function photonPlaceSearch(fetcher: typeof fetch = fetch): PlaceSearch {
-  return async (query, center, category, signal) => {
+/** Photon reverse searches a POI category around a center. Forward search goes by the words. */
+export function photonPlaceSearch(fetcher: typeof fetch = fetch): NamedPlaceSearch {
+  return async (query, center, category, signal, _includeHours, isName) => {
     const tag =
       category ??
       (/^(estancos?|tobacconists?|tobacco shops?)$/i.test(query) ? "shop:tobacco" : undefined);
-    const url = new URL(tag ? "/reverse" : "/api", "https://photon.komoot.io");
-    url.searchParams.set("lat", String(center.latitude));
-    url.searchParams.set("lon", String(center.longitude));
-    url.searchParams.set("limit", "15");
-    if (tag) {
-      url.searchParams.set("osm_tag", tag);
-      url.searchParams.set("radius", String(NEARBY_RADIUS_METERS / 1000));
-    } else {
+    const around = tag && center;
+    const url = new URL(around ? "/reverse" : "/api", "https://photon.komoot.io");
+    if (center) {
+      url.searchParams.set("lat", String(center.latitude));
+      url.searchParams.set("lon", String(center.longitude));
+    }
+    url.searchParams.set("limit", String(PHOTON_LIMIT));
+    if (tag) url.searchParams.set("osm_tag", tag);
+    if (around) url.searchParams.set("radius", String(NEARBY_RADIUS_METERS / 1000));
+    else url.searchParams.set("q", query);
+    if (center && !around) {
+      url.searchParams.set("zoom", "14");
+      url.searchParams.set("location_bias_scale", "0.1");
+    }
+    if (center && !around && !isName) {
       const latSpan = NEARBY_RADIUS_METERS / 111_000;
       const lonSpan = latSpan / Math.cos((center.latitude * Math.PI) / 180);
       const west = center.longitude - lonSpan,
@@ -181,9 +250,6 @@ export function photonPlaceSearch(fetcher: typeof fetch = fetch): PlaceSearch {
           ].join(","),
         );
       }
-      url.searchParams.set("q", query);
-      url.searchParams.set("zoom", "14");
-      url.searchParams.set("location_bias_scale", "0.1");
     }
     const response = await fetcher(url, { signal: providerSignal(signal) });
     if (!response.ok)
@@ -191,10 +257,16 @@ export function photonPlaceSearch(fetcher: typeof fetch = fetch): PlaceSearch {
     const data = (await response.json()) as {
       features: {
         geometry?: { type?: string; coordinates?: number[] };
-        properties?: { name?: string; street?: string; housenumber?: string; city?: string };
+        properties?: {
+          name?: string;
+          street?: string;
+          housenumber?: string;
+          city?: string;
+          country?: string;
+        };
       }[];
     };
-    return data.features.flatMap(({ geometry, properties }) => {
+    const found = data.features.flatMap(({ geometry, properties }) => {
       if (geometry?.type !== "Point" || !properties) return [];
       const [longitude, latitude] = geometry.coordinates ?? [];
       const position = { latitude, longitude };
@@ -202,11 +274,28 @@ export function photonPlaceSearch(fetcher: typeof fetch = fetch): PlaceSearch {
       const address = [
         [properties.street, properties.housenumber].filter(Boolean).join(" "),
         properties.city,
+        isName && properties.country,
       ]
         .filter(Boolean)
         .join(", ");
       const name = properties.name?.trim() || (tag && address ? address : "");
       return name ? [{ name, address, ...position }] : [];
     });
+    return data.features.length === PHOTON_LIMIT ? Object.assign(found, { hasMore: true }) : found;
   };
 }
+
+/** Google Maps where the daemon has a key for it, or else OpenStreetMap. */
+export function configuredPlaceSearch(): NamedPlaceSearch {
+  const key = process.env.OVERSEER_GOOGLE_PLACES_API_KEY;
+  return key ? googlePlaceSearch(key) : photonPlaceSearch();
+}
+export const placeSource = () =>
+  process.env.OVERSEER_GOOGLE_PLACES_API_KEY
+    ? "Google Maps"
+    : "© OpenStreetMap contributors (Photon)";
+
+export const MORE_PLACES = "There are more matches than these. A more exact query brings others.";
+/** What every search for places says of itself, whoever has it. */
+export const PLACE_HOURS_HELP =
+  "Set includeHours to request Google Maps opening hours: the usual week, and before it the special hours of the next seven days, each with its date. Those confirm that date. The usual week alone does not confirm a holiday or a day next to one. The days are those at the place: localTime is the time there, and openNow says until when it is open or closed. OpenStreetMap has no hours here, and looks for a category only within 10 km of the center.";

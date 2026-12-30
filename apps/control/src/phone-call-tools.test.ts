@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
+import { sanitize } from "./diagnostic-sanitize.ts";
 import {
   bindPhoneCallTools,
+  type BindPhoneCallToolsOptions,
   endPhoneCallToolName,
   sendDtmfToolName,
   type PhoneCallControlAdapter,
@@ -14,6 +16,9 @@ function fixture(
     fail?: "endCall" | "sendDtmf";
     finishSpeech?: () => Promise<readonly string[] | undefined>;
     afterCall?: string;
+    keypad?: BindPhoneCallToolsOptions["keypad"];
+    /** Until the phone has confirmed the keys. */
+    keysOut?: Promise<void>;
   } = {},
 ) {
   const calls: Array<
@@ -30,6 +35,7 @@ function fixture(
       active = false;
     },
     async sendDtmf(input) {
+      await options.keysOut;
       if (options.fail === "sendDtmf") throw new Error("device unavailable");
       calls.push({ kind: "sendDtmf", ...input });
     },
@@ -40,6 +46,7 @@ function fixture(
     isCallActive: () => active,
     adapter,
     finishSpeech: options.finishSpeech,
+    keypad: options.keypad,
     // Only an open line can tell it.
     afterCall: () => (active ? options.afterCall : undefined),
     onEvent: (event) => events.push(event),
@@ -349,4 +356,148 @@ test("a line that drops while the last words are read is not reported as still o
     await binding.invoke(endPhoneCallToolName, { reason: "done" }, { toolCallId: "end" }),
   ).toMatchObject({ kind: "denied" });
   expect(events.map(({ outcome }) => outcome)).toEqual(["denied"]);
+});
+
+test("the log shows a key only where it was stated to be the choice from a menu", async () => {
+  const { binding, events } = fixture();
+  const press = (args: object) => binding.invoke(sendDtmfToolName, args, { toolCallId: "key" });
+  await press({ digits: "2", purpose: "menu" });
+  await press({ digits: "4711", purpose: "number" });
+  await press({ digits: "0815" });
+  await press({ digits: "9182", purpose: "menu" });
+
+  const logged = events.map((event) => JSON.stringify(sanitize(event)));
+  expect(logged[0]).toContain('"menuKeys":"2"');
+  expect(logged[1]).not.toContain("4711");
+  expect(logged[2]).not.toContain("0815");
+  // More than one key can be a code, whatever it was stated to be.
+  expect(logged[3]).not.toContain("9182");
+});
+
+test("keys do not go out where the menu had its key meanwhile, and the asker learns which", async () => {
+  const asked: unknown[] = [];
+  const failed: unknown[] = [];
+  let pressed: string[] | undefined = ["The assistant pressed 2."];
+  const waited: string[] = [];
+  const keypad = {
+    settled: async ({ toolCallId }: { toolCallId: string }) => void waited.push(toolCallId),
+    pressing: (press: unknown) => (asked.push(press), pressed),
+    failed: (press: unknown) => void failed.push(press),
+  };
+  const { binding, calls, events } = fixture({ keypad });
+  const press = () =>
+    binding.invoke(sendDtmfToolName, { digits: "2", purpose: "menu" }, { toolCallId: "key" });
+  expect(await press()).toMatchObject({
+    kind: "untrusted",
+    data: { sent: false, pressed: ["The assistant pressed 2."] },
+  });
+  expect(calls).toEqual([]);
+  expect(events.at(-1)).toMatchObject({ outcome: "held", menuKeys: "2" });
+
+  pressed = undefined;
+  expect(await press()).toMatchObject({ ok: true, sent: true });
+  expect(calls).toHaveLength(1);
+  expect(asked.at(-1)).toEqual({
+    toolCallId: "key",
+    digits: "2",
+    menuKeys: "2",
+    isNumber: false,
+    isTone: false,
+  });
+  expect(failed).toEqual([]);
+
+  const broken = fixture({ keypad, fail: "sendDtmf" });
+  await broken.binding.invoke(sendDtmfToolName, { digits: "3" }, { toolCallId: "other" });
+  expect(failed).toEqual([{ toolCallId: "other", digits: "3", isNumber: false, isTone: false }]);
+  expect(waited).toEqual(["key", "key", "other"]);
+});
+
+test("digits that waited for a key do not go out once the other end has gone on or the call is over", async () => {
+  const pressing: unknown[] = [];
+  let since: string[] | undefined = ["Caller: Buongiorno, sono Tullio."];
+  let whileWaiting: (() => void) | undefined;
+  let waits = 0;
+  const { binding, calls, events, setActive } = fixture({
+    keypad: {
+      settled: async () => {
+        waits += 1;
+        whileWaiting?.();
+        return since;
+      },
+      pressing: (press) => void pressing.push(press),
+      failed: () => {},
+    },
+  });
+  const press = () =>
+    binding.invoke(sendDtmfToolName, { digits: "2", purpose: "menu" }, { toolCallId: "key" });
+  expect(await press()).toMatchObject({
+    kind: "untrusted",
+    data: { sent: false, since: ["Caller: Buongiorno, sono Tullio."] },
+  });
+  expect(events.at(-1)).toMatchObject({ outcome: "held", menuKeys: "2" });
+
+  since = undefined;
+  whileWaiting = () => setActive(false);
+  expect(await press()).toMatchObject({ kind: "denied" });
+  expect(waits).toBe(2);
+  // There is nothing to wait for on a call that is over.
+  expect(await press()).toMatchObject({ kind: "denied" });
+  expect(waits).toBe(2);
+  expect(pressing).toEqual([]);
+  expect(calls).toEqual([]);
+});
+
+test("the line closes only once a key on its way is out, unless the owner hangs up", async () => {
+  for (const { fail, isOwner } of [
+    { fail: undefined, isOwner: false },
+    { fail: "sendDtmf" as const, isOwner: false },
+    { fail: undefined, isOwner: true },
+  ]) {
+    const keysOut = Promise.withResolvers<void>();
+    let isSpeechAsked = false;
+    const { binding, calls } = fixture({
+      fail,
+      keysOut: keysOut.promise,
+      finishSpeech: async () => ((isSpeechAsked = true), undefined),
+    });
+    const key = binding.invoke(sendDtmfToolName, { digits: "4" }, { toolCallId: "key" });
+    await Bun.sleep(0);
+    const toolCallId = isOwner ? "owner-hangup:manual" : "assistant";
+    const end = binding.invoke(endPhoneCallToolName, { reason: "done" }, { toolCallId });
+    await Bun.sleep(0);
+    expect(calls.map(({ kind }) => kind)).toEqual(isOwner ? ["endCall"] : []);
+    expect(isSpeechAsked).toBe(false);
+
+    keysOut.resolve();
+    expect(await end).toMatchObject({ ended: true });
+    await key;
+    if (!isOwner)
+      expect(calls.map(({ kind }) => kind)).toEqual(fail ? ["endCall"] : ["sendDtmf", "endCall"]);
+  }
+});
+
+test("a key that starts while she still speaks holds the line too, and who it leads to is heard", async () => {
+  const keysOut = Promise.withResolvers<void>();
+  const spoken = Promise.withResolvers<void>();
+  let asked = 0;
+  const { binding, calls } = fixture({
+    keysOut: keysOut.promise,
+    finishSpeech: async () => {
+      asked += 1;
+      if (asked === 1) await spoken.promise;
+      return asked === 1 ? undefined : ["Caller: Hello, how can I help?"];
+    },
+  });
+  const end = binding.invoke(endPhoneCallToolName, { reason: "done" }, { toolCallId: "assistant" });
+  await Bun.sleep(0);
+  const key = binding.invoke(sendDtmfToolName, { digits: "4" }, { toolCallId: "key" });
+  await Bun.sleep(0);
+  spoken.resolve();
+  await Bun.sleep(0);
+  expect(calls).toEqual([]);
+
+  keysOut.resolve();
+  await key;
+  expect(await end).toMatchObject({ data: { ended: false } });
+  expect(calls.map(({ kind }) => kind)).toEqual(["sendDtmf"]);
 });

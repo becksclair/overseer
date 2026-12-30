@@ -439,7 +439,7 @@
   border-radius: 50%;
   color: var(--halo-accent);
 }
-.settings-portrait:is([data-persona="sky"], [data-persona="kate-public"]) {
+.settings-portrait[data-persona]:where(:not([data-persona="base"])) {
   background: var(--halo-kate) center/cover;
 }
 .settings-person h3 {
@@ -1024,9 +1024,10 @@
   content: "";
   position: absolute;
   left: 0;
-  top: 22px;
-  width: 8px;
-  height: 8px;
+  top: calc(14px + 0.45em);
+  width: 0.5em;
+  height: 0.5em;
+  font-size: var(--settings-type);
   border-radius: 50%;
   background: var(--halo-edge);
 }

@@ -1,16 +1,28 @@
 import { expect, spyOn, test } from "bun:test";
 import { loadBundledPersonas } from "@overseer/personas";
-import { PHONE_INBOX_SUMMARY_MAX, type PhoneInboxItem } from "@overseer/protocol";
+import {
+  PHONE_INBOX_SUMMARY_MAX,
+  type PhoneErrandBriefSnapshot,
+  type PhoneInboxItem,
+} from "@overseer/protocol";
 import { until } from "@overseer/test-support";
+import { z } from "zod";
+import type { AppointmentReader, AppointmentReading } from "./booking-reader.ts";
 import { connect, enrollPhone, onCleanup, useBrainDaemon } from "./brain-driver-daemon.ts";
-import { createIncomingCallReader, type IncomingCallReader } from "./call-summary.ts";
+import { isInCallersReport } from "./caller-messages.ts";
+import {
+  createIncomingCallReader,
+  type IncomingCall,
+  type IncomingCallReader,
+} from "./call-summary.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { buildPhoneCallContextBlock } from "./phone-call-prompt.ts";
 import type { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { openAiCall } from "./runtime-fixture.ts";
 import { startTypedWork } from "./typed-work-fixture.ts";
-import { ringsAbout } from "./outbound-errand-fixture.ts";
+import { ringsAbout, settlesOn } from "./outbound-errand-fixture.ts";
+import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
 
 useBrainDaemon();
 
@@ -339,35 +351,308 @@ test.each(["hangUp", "hangUpWhileReconnecting", "hangUpAfterReconnectFailed"] as
 );
 
 test.each([
-  ["during it", NUMBER],
-  ["during it", null],
-  ["before it", NUMBER],
+  ["sky", true, "Nobody said when it ends, so the end is an estimate."],
+  ["sky", false, ""],
+  ["marta", true, "Nadie dijo cuándo termina, así que la hora de fin es una estimación."],
+])(
+  "an appointment saved on the call for the owner of %s, its end an estimate: %p",
+  async (persona, isEndEstimated, says) => {
+    const slot = { start: "2099-01-07T17:00:00Z", end: "2099-01-07T18:30:00Z" };
+    const line = await phoneLine(readsAs(REPORT), {
+      persona,
+      phoneTimeZone: "UTC",
+      readAppointment: settlesOn(slot, isEndEstimated),
+    });
+    const call = await line.ring();
+    await call.say(...SAID);
+    const calendar = line.runtime.outboundErrands.wrapPhoneCalendarBinding("phone-line-1", {
+      tools: [],
+      invoke: async () => ({
+        kind: "untrusted",
+        source: "pa_calendar",
+        data: { eventId: "event-1", ...slot },
+      }),
+    });
+    // The same times can be written in another way, and are still one appointment.
+    for (const [start, end] of [
+      [slot.start, slot.end],
+      ["2099-01-07T18:00:00+01:00", "2099-01-07T19:30:00+01:00"],
+    ])
+      expect(
+        await calendar.invoke(
+          paCalendarCreateEventToolName,
+          { start, end },
+          { toolCallId: "save" },
+        ),
+      ).toMatchObject({ data: { eventId: "event-1" } });
+    await call.hangUp();
+    await isReported(line);
+    for (const text of [line.items()[0]!.summary, line.told()[0]!]) {
+      expect(text).toContain(REPORT);
+      expect(text.split("17:00–18:30")).toHaveLength(2);
+      if (isEndEstimated) expect(text).toContain(says);
+      else expect(text).not.toContain("estimate");
+    }
+  },
+);
+
+/** What an errand needs so that something may be booked for it. */
+const bookable: PhoneErrandBriefSnapshot = {
+  goal: "Have the bicycle repaired.",
+  orderOrDetails: "Ticket Q-7731",
+  venueName: "Talleres Quebrada",
+  phoneNumber: SHOP,
+  targetLanguage: "en",
+  personaId: "kate-public",
+  personaDisplayName: "Kate",
+  officialBusiness: false,
+  clientNameForExternalParty: "Alex",
+  mandate: { action: "transaction" },
+};
+const VISIT = { start: "2099-01-07T17:00:00Z", end: "2099-01-07T18:30:00Z" };
+/** A call on which she asks to save `VISIT` and somebody has to read first whether that was agreed. */
+async function asksToSave(
+  readAppointment: AppointmentReader,
+  {
+    answer = { kind: "untrusted", data: { eventId: "event-1", ...VISIT } },
+    read = readsAs(REPORT),
+    number,
+    said = SAID,
+    errand,
+    ...options
+  }: Partial<OperatorRuntimeOptions> & {
+    persona?: string;
+    answer?: object;
+    read?: IncomingCallReader;
+    number?: string;
+    said?: string[];
+    errand?: (line: Awaited<ReturnType<typeof phoneLine>>) => void;
+  } = {},
+) {
+  const saves: { args: unknown; id: string | undefined }[] = [];
+  const line = await phoneLine(read, {
+    phoneTimeZone: "UTC",
+    phoneCallControl: { async endCall() {}, async sendDtmf() {} },
+    phoneCalendar: () => ({
+      tools: [
+        {
+          name: paCalendarCreateEventToolName,
+          description: "Save it",
+          inputSchema: z.looseObject({}),
+        },
+      ],
+      invoke: async (_name, args, { calendarEventId }) => {
+        saves.push({ args, id: calendarEventId });
+        return answer;
+      },
+    }),
+    readAppointment,
+    ...options,
+  });
+  errand?.(line);
+  const call = await line.ring({ number });
+  await call.say(...said);
+  line.voice.active.add("phone-line-1");
+  line.follow([[paCalendarCreateEventToolName, { title: "Visit", ...VISIT }], "answers"]);
+  await line.runtime.handleOpenAiFunctionCall({
+    voiceSessionId: "phone-line-1",
+    providerSessionId: "rtc_phone-line-1",
+    providerCallId: "ask",
+    name: "delegate_to_operator",
+    instruction: "Save the visit",
+  });
+  return { line, call, saves };
+}
+
+test.each<[string, object, AppointmentReading | undefined, string]>([
+  [
+    "sky",
+    { kind: "untrusted", data: { eventId: "event-1", ...VISIT } },
+    undefined,
+    "7 January 2099 at 17:00–18:30 is in your calendar. It was not checked against what was said on the call.",
+  ],
+  [
+    "marta",
+    { kind: "untrusted", data: { eventId: "event-1", ...VISIT } },
+    undefined,
+    "está en tu calendario. No se ha comprobado con lo que se dijo en la llamada.",
+  ],
+  [
+    "sky",
+    { kind: "unavailable", unconfirmed: true },
+    undefined,
+    "the calendar has not confirmed it, so please check whether it is there. It was not checked",
+  ],
+  ["sky", { kind: "unavailable" }, undefined, "could not be saved to your calendar. It was not"],
+  [
+    "sky",
+    {},
+    { appointment: "none" },
+    "was not saved to your calendar, because what was said on the call does not settle it.",
+  ],
+])(
+  "an appointment that nobody had read by the end of the call is in the report (%s, %j, %j)",
+  async (persona, answer, afterCall, words) => {
+    const asked = Promise.withResolvers<void>();
+    const isOver = Promise.withResolvers<void>();
+    let readings = 0;
+    const read: IncomingCall[] = [];
+    const { line, call, saves } = await asksToSave(
+      async () => {
+        if (++readings > 1) return afterCall;
+        asked.resolve();
+        await isOver.promise;
+        return undefined;
+      },
+      {
+        persona,
+        answer,
+        async read(heard) {
+          read.push(heard);
+          return { report: REPORT, isSpam: true };
+        },
+      },
+    );
+    await asked.promise;
+    await call.hangUp();
+    isOver.resolve();
+    await isReported(line);
+    expect(saves).toMatchObject(afterCall ? [] : [{ args: VISIT }]);
+    // It alerts them although the reader takes the call for spam.
+    expect(line.items()).toMatchObject([{ priority: "high" }]);
+    for (const text of [line.items()[0]!.summary, line.told()[0]!]) expect(text).toContain(words);
+    expect(read[0]!.appointments).toMatchObject([expect.stringContaining(words)]);
+  },
+);
+
+test.each(["before", "after"])(
+  "an appointment that waits as she hangs up is the errand's, if the line goes %s it is read",
+  async (when) => {
+    const asked = Promise.withResolvers<void>();
+    const isOver = Promise.withResolvers<undefined>();
+    let readings = 0;
+    const { line, call, saves } = await asksToSave(
+      async () => {
+        if (++readings > 1) return undefined;
+        asked.resolve();
+        return isOver.promise;
+      },
+      {
+        readCallBack: ringsAbout(),
+        number: SHOP,
+        said: REPAIR,
+        errand: (to) => {
+          repair(to);
+          to.ledger.phoneErrands.updateErrand("repair", {
+            brief: bookable,
+            updatedAt: new Date().toISOString(),
+          });
+        },
+      },
+    );
+    await asked.promise;
+    await line.runtime.invokePhoneCallTool({
+      sessionId: "phone-line-1",
+      name: "end_phone_call",
+      arguments: { reason: "Done" },
+    });
+    if (when === "before") await call.hangUp();
+    isOver.resolve(undefined);
+    await until(() => line.items().length > 0);
+    if (when === "after") await call.hangUp();
+    await isReported(line);
+
+    expect(saves).toMatchObject([{ args: VISIT }]);
+    expect(line.ledger.phoneErrands.getErrand("repair")?.calendarEventId).toBe("event-1");
+    expect(line.reported()).toEqual(["errand"]);
+    expect(line.items()).toMatchObject([{ kind: "callback_update", errandId: "repair" }]);
+    const report = line.items()[0]!.summary;
+    expect(report).toContain("17:00–18:30. It was not checked against what was said on the call.");
+    expect(report).not.toContain("No event was saved");
+  },
+);
+
+test.each<[string, AppointmentReading | undefined, number, string]>([
+  ["nobody can read", undefined, 1, "17:00–18:30 is in your calendar. It was not checked"],
+  [
+    "was not agreed",
+    { appointment: "none" },
+    0,
+    "was not saved to your calendar, because what was said",
+  ],
+])(
+  "an appointment that waits as the daemon is killed and that %s is dealt with by the next one",
+  async (_what, afterwards, count, words) => {
+    let isDown = false;
+    const { line, saves } = await asksToSave(async () => (isDown ? afterwards : undefined), {
+      // What she was at when it was killed is not what the report has to wait for.
+      callWorkWaitMs: 1,
+    });
+    const kept = () =>
+      line.ledger.database
+        .query<{ appointments: string | null }, []>("SELECT appointments FROM incoming_calls")
+        .get()!.appointments;
+    await until(() => line.requests.length > 1);
+    expect(saves).toEqual([]);
+    expect(kept()).toContain('"waiting"');
+
+    await line.kill(undefined, () => (isDown = true));
+    await isReported(line);
+    expect(saves).toHaveLength(count);
+    for (const text of [line.items()[0]!.summary, line.told()[0]!]) expect(text).toContain(words);
+    expect(kept()).not.toContain('"args"');
+    await line.kill();
+    expect(line.items()).toHaveLength(1);
+    expect(saves).toHaveLength(count);
+  },
+);
+
+test.each([
+  ["saved during it", NUMBER],
+  ["saved during it", null],
+  ["saved before it", NUMBER],
+  ["turned down", NUMBER],
+  ["sent and not answered", NUMBER],
 ] as const)(
-  "an appointment saved %s for an errand that the call did not settle (%s)",
+  "an appointment %s for an errand that the call did not settle (%s)",
   async (when, number) => {
-    const line = await phoneLine(readsAs(REPORT, true), { readCallBack: async () => null });
+    const given: unknown[] = [];
+    const read = readsAs(REPORT, true);
+    const line = await phoneLine((...call) => (given.push(call[0].hasOpenErrand), read(...call)), {
+      readCallBack: async () => null,
+    });
     const { phoneErrands } = line.ledger;
     repair(line);
+    const effect = "calendar_upsert:repair";
     const save = (at: string) => {
-      phoneErrands.claimEffect("calendar_upsert:repair", "repair", "calendar_upsert", "visit", at);
-      phoneErrands.completeEffect("calendar_upsert:repair", "event-1", at);
+      phoneErrands.claimEffect(effect, "repair", "calendar_upsert", "visit", at);
+      // Otherwise the calendar has yet to answer.
+      if (when === "turned down") phoneErrands.failEffect(effect);
+      else if (when !== "sent and not answered") phoneErrands.completeEffect(effect, "event-1", at);
     };
-    if (when === "before it") save(new Date(Date.now() - 60_000).toISOString());
+    if (when === "saved before it") save(new Date(Date.now() - 60_000).toISOString());
     const call = await line.ring({ number });
     await call.say(...SAID);
-    if (when === "during it") save(new Date().toISOString());
+    if (when !== "saved before it") save(new Date().toISOString());
     await call.hangUp();
     await isReported(line);
 
-    const isSaved = when === "during it";
+    const isSaved = when === "saved during it";
+    const isTried = when !== "saved before it";
+    expect(given).toEqual([isTried || undefined]);
     const [report] = line.items();
     expect(
       report!.summary.includes("saved to your calendar on this call for Talleres Quebrada"),
     ).toBe(isSaved);
     expect(line.told()[0]!.includes("An appointment was saved to your calendar")).toBe(isSaved);
+    const isUnconfirmed = isTried && !isSaved;
+    expect(report!.summary.includes("for Talleres Quebrada, but the calendar has not")).toBe(
+      isUnconfirmed,
+    );
+    expect(line.told()[0]!.includes("the calendar has not confirmed it")).toBe(isUnconfirmed);
     expect(line.told()[0]).not.toContain("Quebrada");
     // It alerts them, also if the call itself was unwanted.
-    expect(report!.priority === "high").toBe(isSaved);
+    expect(report!.priority === "high").toBe(isTried);
     expect(phoneErrands.getErrand("repair")?.state).toBe("awaiting_venue_callback");
   },
 );
@@ -622,14 +907,19 @@ test("the owner reads it in the language of their conversation", async () => {
   expect(line.items()[0]!.title).toBe(`Llamada de ${NUMBER}`);
 });
 
+test("what the owner asks for themselves is not put down as asked by a caller", async () => {
+  const { ledger } = await phoneLine();
+  const own = ledger.database
+    .query<{ id: string }, []>("SELECT command_id AS id FROM task_dispatches")
+    .all();
+  expect(own).toHaveLength(1);
+  expect(isInCallersReport(ledger.database, own[0]!.id)).toBe(false);
+  expect(ledger.database.query("SELECT * FROM caller_requests").all()).toEqual([]);
+});
+
 test("the reader is asked in the owner's language and answers in JSON", async () => {
   const asked: string[] = [];
-  const answers = [
-    '```json\n{"isSpam":false,"report":" Ready. "}\n```',
-    "Ready.",
-    '{"isSpam":false,"report":"\\u0000"}',
-    undefined,
-  ];
+  const answers: (string | undefined)[] = ['```json\n{"isSpam":false,"report":" Ready. "}\n```'];
   const read = createIncomingCallReader({
     ask: async (system, prompt) => {
       asked.push(system, prompt);
@@ -641,8 +931,46 @@ test("the reader is asked in the owner's language and answers in JSON", async ()
   expect(asked[0]).toContain("Spanish");
   expect(asked[0]).toContain("Renata Valli answered");
   expect(JSON.parse(asked[1]!)).toEqual(call);
-  // An answer in another form is no summary, so the call itself is shown.
-  await expect(read(call, "en", "phone")).rejects.toThrow();
-  await expect(read(call, "en", "phone")).rejects.toThrow();
+
+  // An answer in another form is asked for once more, with its own words.
+  answers.push("It is ready.", '{"isSpam":false,"report":"It is ready."}');
+  expect(await read(call, "en", "phone")).toEqual({ isSpam: false, report: "It is ready." });
+  expect([asked[2], asked[4]].join()).not.toContain("It is ready.");
+  expect(JSON.parse(asked[5]!)).toEqual({ ...call, earlierAnswer: "It is ready." });
+  // After that there is no summary, and the call itself is shown.
+  for (const reply of ["Ready.", '{"isSpam":false,"report":"\\u0000"}']) {
+    answers.push(reply, reply, '{"isSpam":false,"report":"Too late."}');
+    await expect(read(call, "en", "phone")).rejects.toThrow();
+    answers.pop();
+  }
   expect(await read(call, "en", "phone")).toBeUndefined();
+});
+
+test("the reader knows what came of the work for a call, and who hung up", async () => {
+  const asked: string[] = [];
+  const read = createIncomingCallReader({
+    ask: async (system) => {
+      asked.push(system);
+      return '{"isSpam":false,"report":"Saved."}';
+    },
+  });
+  const call = { callClock: "now", assistant: "Renata Valli", number: null, turns: [] };
+  const findings = [{ outcome: "answered", text: "The visit is saved." }] as const;
+  const afterCall = { findings, isStillAtWork: false, hasAssistantHungUp: true };
+  await read(call, "en", "phone");
+  await read({ ...call, afterCall }, "en", "phone");
+  await read(
+    { ...call, afterCall: { ...afterCall, isStillAtWork: true, hasAssistantHungUp: false } },
+    "en",
+    "phone",
+  );
+  await read({ ...call, hasOpenErrand: true }, "en", "phone");
+  const says = (words: string) => asked.map((system) => system.includes(words));
+  expect(says('"afterCall"')).toEqual([false, true, true, false]);
+  expect(says("Renata Valli hung up")).toEqual([false, true, false, false]);
+  expect(says("The caller hung up, or the line dropped")).toEqual([false, false, true, false]);
+  expect(says("still at some of the work")).toEqual([false, false, true, false]);
+  expect(says("still waits for an answer")).toEqual([false, false, false, true]);
+  // What the owner reads below it would say otherwise.
+  expect(says("they need do nothing")).toEqual([true, true, false, false]);
 });

@@ -9,7 +9,7 @@ import {
   type DaemonOutboundResearchDeps,
 } from "./outbound-errand.ts";
 import { makeSettings, OWNER_SYNTHETIC_NUMBER } from "./outbound-errand-fixture.ts";
-import type { PlaceSearch } from "./phone-places.ts";
+import type { NamedPlaceSearch } from "./phone-places.ts";
 import { runFastPreCallResearch } from "./precall-research.ts";
 
 ownClock();
@@ -90,11 +90,11 @@ describe("createDaemonPreCallSources", () => {
   test("splits structured Places from public_web and preserves independent web URLs without duplicate queries", async () => {
     const placeQueries: string[] = [];
     const webQueries: string[] = [];
-    const placeSearch: PlaceSearch = async (query, center, _tag, signal) => {
+    const placeSearch: NamedPlaceSearch = async (query, center, _tag, signal) => {
       placeQueries.push(query);
       expect(center).toEqual({ latitude: 40.416, longitude: -3.703 });
       expect(signal).toBeInstanceOf(AbortSignal);
-      return [{ name: VENUE, address: "Calle Mayor 5, Madrid", ...center }];
+      return [{ name: VENUE, address: "Calle Mayor 5, Madrid", ...center! }];
     };
     const publicWebBinding = makeToolBinding("public_web_search", async (name, args, call) => {
       expect(name).toBe("public_web_search");
@@ -679,6 +679,31 @@ describe("createDaemonPreCallSources", () => {
     expect(result.otherPlaces).toMatchObject([
       { venueName: "Pizza Planet", phoneNumber: "+34912345678" },
     ]);
+  });
+  test("whether a place is open now is dated evidence for a call, and no lasting hours", async () => {
+    const sources = createDaemonPreCallSources({
+      googlePlacesApiKey: "fixture",
+      fetchImpl: (async () =>
+        Response.json({
+          places: [
+            {
+              displayName: { text: VENUE },
+              regularOpeningHours: { weekdayDescriptions: ["Friday: 6:00 PM – 1:00 AM"] },
+              currentOpeningHours: { openNow: true, nextCloseTime: "2026-12-31T14:00:00Z" },
+              timeZone: { id: "Pacific/Auckland" },
+            },
+          ],
+        })) as unknown as typeof fetch,
+    });
+    const result = await runFastPreCallResearch(
+      { venueName: VENUE, goal: "Ask about stock" },
+      { sources },
+    );
+    const [found] = await sources.places!(makeQuery(), AbortSignal.timeout(GIVE_UP_MS));
+    expect(found!.openingHours).toBe("Friday: 6:00 PM – 1:00 AM");
+    expect(found!.snippet).toContain("Open until Friday 2027-01-01 03:00 UTC+13:00, checked ");
+    // A date and an offset are no number to call.
+    expect(result.phoneNumber).toBeUndefined();
   });
   test("a source that breaks before a call is named, and one that finds nothing is not", async () => {
     const refused = { kind: "denied", reason: "The search is down." };

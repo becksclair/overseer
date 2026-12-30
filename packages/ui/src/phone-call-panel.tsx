@@ -390,9 +390,7 @@ export function PhoneCallPanel({
       </form>
 
       <div className="phone-call-panel__footer">
-        <span className="phone-call-panel__hint">
-          Silent guidance — never spoken verbatim · No call audio recorded
-        </span>
+        <span className="phone-call-panel__hint">Silent guidance — never spoken verbatim</span>
         {feedback && (
           <span
             className="phone-call-panel__feedback"

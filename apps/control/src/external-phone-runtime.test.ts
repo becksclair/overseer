@@ -59,6 +59,7 @@ import { AFTER_CALL_WITH_OTHERS } from "./phone-call-tools.ts";
 import { HEARD, HEARD_IN_PUBLIC } from "./source-facts.ts";
 import { VOICE_SPEAKS_WITH_THEM } from "./voice-note.ts";
 import { until } from "@overseer/test-support";
+import { controlPrompts } from "./prompts/index.ts";
 import { inBothLanes } from "./test-support.ts";
 
 const OWNER_NUMBER = "+34669910242";
@@ -1210,9 +1211,12 @@ describe("external phone runtime integration", () => {
         async () => {
           const store = new PhoneCallLearningStore({ dbPath: ":memory:" });
           const bridge = new PhoneLineControlBridge();
-          const takeOver = spyOn(bridge, "takeOverCall").mockRejectedValue(
-            new Error("PRIVATE_BRIDGE_RESPONSE"),
-          );
+          const paused: boolean[] = [];
+          const pausedAtTakeover: boolean[] = [];
+          const takeOver = spyOn(bridge, "takeOverCall").mockImplementation(async () => {
+            pausedAtTakeover.push(...paused);
+            throw new Error("PRIVATE_BRIDGE_RESPONSE");
+          });
           const fixture = await createRuntimeFixture({
             phoneCallLearning: store,
             phoneLineControl: bridge,
@@ -1241,12 +1245,18 @@ describe("external phone runtime integration", () => {
                 body: JSON.stringify({ sessionId, connectionEpoch, desktopAttemptId, reason }),
               });
             await connect();
+            Object.assign(fixture.realtime, {
+              pauseMenuKeys: (_: unknown, isPaused: boolean) => paused.push(isPaused),
+            });
             await fetch(base + "/v1/phone-line/active-call/take-over", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ sessionId, reason: "PRIVATE_TAKEOVER_REQUEST" }),
             });
             expect(takeOver).toHaveBeenCalledTimes(1);
+            // No key of a menu goes out before the phone has answered, and it goes on after a failure.
+            expect(pausedAtTakeover).toEqual([true]);
+            expect(paused).toEqual([true, false]);
             expect((await end("media-recovery")).ok).toBe(true);
             expect(store.listEpisodes()).toHaveLength(0);
             if (abandon) {
@@ -1580,6 +1590,7 @@ describe("external phone runtime integration", () => {
         const providerSessionId = `rtc_${sessionId}`;
         expect(fixture.ledger.conversation.has(sessionId)).toBe(false);
         expect(fixture.realtime.created[0]?.callDevice).toBeUndefined();
+        expect(fixture.realtime.created[0]?.errand).toBeUndefined();
 
         // Owner-only paths are all blocked automatically.
         const analysisRes = await fetch(
@@ -1786,6 +1797,11 @@ describe("external phone runtime integration", () => {
             operatorFinish(operator, crypto.randomUUID());
             return given.at(-1)!;
           },
+          /** What stood beside the last request. */
+          told() {
+            const action = operators.at(-1)!.actions.at(-1)!;
+            return action.kind === "prompt" ? action.hostNote : undefined;
+          },
           endings: {
             "the caller hangs up": async () => {
               const response = await fetch(`http://127.0.0.1:${runtime.port!}/v1/openai/calls`, {
@@ -1807,6 +1823,18 @@ describe("external phone runtime integration", () => {
           },
         };
       }
+
+      test("come with where opening hours are looked up, but not from the place on the line", async () => {
+        const phone = await phoneSession();
+        try {
+          await phone.dial();
+          await phone.ask();
+          const { visitHours, hoursOnTheLine } = controlPrompts("es-ES");
+          expect(phone.told()).toStartWith(`${visitHours("web")} ${hoursOnTheLine}`);
+        } finally {
+          await phone.close();
+        }
+      });
 
       test.each(["the caller hangs up", "the line drops"] as const)(
         "are gone once %s, also for a call that reuses the session",
@@ -1968,6 +1996,8 @@ describe("external phone runtime integration", () => {
         expect(realtime.created.at(-1)?.persona.effectiveLiveInstructions).toContain(
           "paella de marisco",
         );
+        // The keys of a phone menu go by it.
+        expect(realtime.created.at(-1)?.errand?.()).toContain("paella de marisco");
         expect(realtime.created.at(-1)?.recordCalls).toBe(false);
         device = "full-line";
         async function incoming(sessionId: string, nativePhoneCallId: string) {
@@ -1992,6 +2022,7 @@ describe("external phone runtime integration", () => {
         expect(await incoming("venue", "in-1")).toBe("external_public");
         expect(runtime.sessionTrustTier("venue")).toBe("external_phone");
         expect(realtime.created.at(-1)?.persona.effectiveLiveInstructions).toContain("Eres Dani");
+        expect(realtime.created.at(-1)?.errand).toBeUndefined();
         const venuePrompt = realtime.created.at(-1)!.persona.effectiveLiveInstructions;
         expect(runtime.externalPhoneOperatorContext("venue")?.operatorPromptOverride).toBe(
           venuePrompt,
@@ -2252,3 +2283,54 @@ describe("external phone runtime integration", () => {
     });
   });
 });
+
+test.each(["inbound", "outbound"] as const)(
+  "recording follows the next %s phone call across media replacement",
+  async (direction) => {
+    const fixture = await createRuntimeFixture();
+    const { runtime, ledger, realtime } = fixture;
+    const change = (recordPhoneCalls: boolean) => {
+      const current = ledger.phoneLineSettings();
+      ledger.setPhoneLineSettings(current.revision, { ...current, recordPhoneCalls });
+    };
+    const id = "phone-line-recording-" + direction;
+    const socket = await ControlSocket.open(`ws://127.0.0.1:${runtime.port!}/v1/control`);
+    try {
+      change(true);
+      const phone = {
+        sessionChannel: "phone_call",
+        callDirection: direction,
+        desktopAttemptId: crypto.randomUUID(),
+      } as const;
+      const connectionEpoch = await socket.start(id, phone);
+      await openCall(runtime, id, connectionEpoch, phone);
+      expect(realtime.created.at(-1)?.recordCalls).toBe(true);
+      change(false);
+      const end = await fetch(`http://127.0.0.1:${runtime.port!}/v1/openai/calls`, {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sessionId: id,
+          connectionEpoch,
+          desktopAttemptId: phone.desktopAttemptId,
+          reason: "media-recovery",
+        }),
+      });
+      expect(end.ok).toBe(true);
+      await openCall(runtime, id, connectionEpoch, phone);
+      expect(realtime.created.at(-1)?.recordCalls).toBe(true);
+      const second = await ControlSocket.open(`ws://127.0.0.1:${runtime.port!}/v1/control`);
+      try {
+        const next = { ...phone, desktopAttemptId: crypto.randomUUID() };
+        const epoch = await second.start(id + "-next", next);
+        await openCall(runtime, id + "-next", epoch, next);
+        expect(realtime.created.at(-1)?.recordCalls).toBe(false);
+      } finally {
+        second.close();
+      }
+    } finally {
+      socket.close();
+      await fixture.close();
+    }
+  },
+);

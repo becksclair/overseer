@@ -783,7 +783,7 @@ describe("PhoneLineBridge cell-state gating", () => {
     expect(request.sessionId).toBe(SIGNALING_SESSION.sessionId);
     expect(request.connectionEpoch).toBe(SIGNALING_SESSION.connectionEpoch);
     expect(request.sessionChannel).toBe("phone_call");
-    expect(request.recordCalls).toBe(false);
+    expect(request).not.toHaveProperty("recordCalls");
     expect(request.callerNumber).toBe("+15551234567");
     expect(request.callDirection).toBe("inbound");
     expect(request.sdp.startsWith("v=0")).toBe(true);
@@ -942,7 +942,7 @@ describe("PhoneLineBridge cell-state gating", () => {
     expect(fixture.ended[0]?.reason).toBe("replaced_by_new_cellular_call");
     expect(fixture.bridge.currentCall?.callId).toBe("cell-call-2");
     expect(fixture.bridge.currentCall?.callDirection).toBe("outbound");
-    expect(fixture.signaling.createCalls[1]?.recordCalls).toBe(false);
+    expect(fixture.signaling.createCalls[1]).not.toHaveProperty("recordCalls");
     expect(fixture.signaling.createCalls[1]?.sessionChannel).toBe("phone_call");
   });
 
@@ -1041,13 +1041,12 @@ const CREATE_REQUEST: OverseerCallCreateRequest = {
   sessionChannel: "phone_call",
   callerNumber: null,
   callDirection: "inbound",
-  recordCalls: false,
 };
 
 const ANSWER_REPLY: HttpReply = { status: 200, body: JSON.stringify({ answerSdp: ANSWER_SDP }) };
 
 describe("createHttpOverseerSignalingClient", () => {
-  it("POSTs strict phone_call / recordCalls:false payloads on the wire", async () => {
+  it("POSTs strict phone_call without a recording override payloads on the wire", async () => {
     await withHttpServer(ANSWER_REPLY, async ({ baseUrl, requests }) => {
       const client = createHttpOverseerSignalingClient({
         // A trailing slash must not double up the path.
@@ -1080,9 +1079,8 @@ describe("createHttpOverseerSignalingClient", () => {
         sessionChannel: "phone_call",
         callerNumber: "+15551234567",
         callDirection: "inbound",
-        recordCalls: false,
       });
-      expect(request.body).toContain('"recordCalls":false');
+      expect(body).not.toHaveProperty("recordCalls");
       expect(request.body).toContain('"sessionChannel":"phone_call"');
       expect(request.body).not.toContain('"standard"');
       expect(request.body).not.toContain('"recordCalls":true');
@@ -1102,7 +1100,6 @@ describe("createHttpOverseerSignalingClient", () => {
       expect(JSON.parse(requests[0]!.body)).toMatchObject({
         callerNumber: "+15551234567",
         callDirection: "outbound",
-        recordCalls: false,
         sessionChannel: "phone_call",
       });
     });
@@ -1592,7 +1589,7 @@ describe("PhoneLineBridge outputGainDb, session release, and shutdown health flu
         direction: "inbound",
       });
       expect(signaling.createCalls).toHaveLength(1);
-      expect(signaling.createCalls[0]!.recordCalls).toBe(false);
+      expect(signaling.createCalls[0]!).not.toHaveProperty("recordCalls");
       expect(peers).toHaveLength(1);
       expect(peers[0]!.offers).toBe(1);
       expect(bridge.currentCall?.prewarmed).toBe(true);

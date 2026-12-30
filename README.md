@@ -668,7 +668,7 @@ description = "Picks quotes from the conversation"
 tandem = "quiet-fast"
 ```
 
-- **What changes.** Opting in sends the most recent 4 KiB (UTF-8) of the conversation the voice model supplied to the tandem's model. A fresh brain thread with no tools picks exact quotes from it. The daemon keeps only quotes it finds in that excerpt and passes them to the voice model as untrusted background, labelled as coming from the conversation. The check no longer searches anything. If nothing qualifies, nothing is added.
+- **What changes.** The selected child picks exact quotes from the conversation excerpt. The daemon checks them against that excerpt and keeps them in memory for this call. Only when the gateway detects a substantial context drop, including a full compaction, does the voice receive earlier excerpts, marked as an untrusted machine transcript that may have misheard names or titles. The gateway reports the context drop without listing which turns survived, so each drop covers requests made before it. A replacement connection gets its own reminders at its first such drop. Delegated work can use the labelled excerpts immediately. Reset and hang-up discard them.
 - **What stays.** Weather summaries and unread-message checks run independently in their own Brain contexts. The child never sees the operator's transcript, persona or tools. On `openai-codex` it shares the brain's credential (`OVERSEER_BRAIN_CREDENTIALS`); on Ollama Cloud or Anthropic it uses only that route's own key file, described below. Without its credential the check is skipped; it never falls back to T3, or to another provider unless you configure a [fallback](#static-fallback). Nothing about the child is stored, apart from a fallback's claims, described there.
 - **Strict.** The tandem's provider is `openai-codex`, `ollama-cloud` or `anthropic`, with one static tandem for `quietPrep`, or the candidates of a [picked](#picked-per-check) route. The model must be one that provider offers here, and the effort one that model takes. An unknown key or subagent type stops startup. Unset or empty (`OVERSEER_SUBAGENTS_CONFIG=`) keeps the default; a path that cannot be read stops startup.
 
@@ -755,6 +755,7 @@ fallbackTandem = "quiet-backup"
 
 OpenAI voice runs on the GPT-Live API with `gpt-live-1.2`, a full-duplex voice and live video model that listens while it speaks and decides turn-taking itself. The client carries the audio over WebRTC; `overseerd` creates the Live session, attaches to it server-side, and does everything else there:
 
+- **Phone recordings.** In Phone line settings, turn on **Record phone calls** to keep both sides of incoming and outgoing calls from the next call onward. It starts off. Zero Data Retention disables recording. Open a transcript to play, save or delete the recording. **Phone inbox → Call recordings** also lists calls whose inbox entries have expired. The daemon uses FFmpeg with libmp3lame to mix the two channels from each Live session into 64 kbps MP3 (about 29 MB per hour). Back up the `phone-recordings` folder beside the ledger along with the ledger. A reconnect adds another part to the same call. Audio stays out of memory and worker tools. App voice calls, analysis and live forks keep their own settings.
 - **Transcript.** Live sends transcripts of both sides unasked. The daemon groups them into turns and stores each as a `UserTurnFinal` or `AssistantTurnFinal` event (source `openai`) in the session ledger. That is what the clients show, and what a resumed session is seeded with.
 - **Delegation.** A Live session has no tools. The voice model raises a delegation with no text, so the request is the user's spoken turn; the daemon starts an operator task with it and the recent conversation. The operator's reply goes back as commentary, which the voice model says in its own words.
 - **Judging turns.** The voice model raises nothing when the user cancels, and sometimes answers by itself what needed the computer. Each finished user turn is therefore also judged with OpenAI's Decisions API (`gpt-6-luna`): while work runs, it is a cancel, an addition, or just conversation; when nothing is running and no delegation came, it either needed the computer or did not. A cancel interrupts the operator; an addition steers it.
@@ -804,7 +805,7 @@ On first launch, the Android app requests precise location while the app is in u
 
 With background checks enabled, the daemon requests current conditions from Open-Meteo using coordinates rounded to a tenth of a degree. Kate receives the timestamped weather silently. With the WhatsApp plugin enabled, [WhatsApp awareness](docs/connector-events.md#whatsapp-during-a-call) silently supplies unread and potentially actionable DMs and owner mentions to Kate and the foreground operator at call startup. Set `OVERSEER_WHATSAPP_UNREAD=0` to skip this startup check without disabling live events. The call can start and continue while any startup lookup is pending or unavailable. Set `OVERSEER_BACKGROUND_CHECKS=0` to disable background checks, including weather and startup unread WhatsApp lookups. [Weather data by Open-Meteo](https://open-meteo.com/)
 
-Nearby business search uses Photon’s public OpenStreetMap service by default. A lookup sends the search location and a business name or category to the search provider. The operator gets named candidates, addresses, coordinates and straight-line distances, and can reuse the selected result ID for walking navigation. For Google Places Text Search instead, set `OVERSEER_GOOGLE_PLACES_API_KEY` on the daemon to a key restricted to Places API (New). Google bills those searches to the key’s project. Google Maps navigation works with either provider.
+Nearby business search uses Photon’s public OpenStreetMap service by default. A lookup sends the search location and a business name or category to the search provider. The operator gets named candidates, addresses, coordinates and straight-line distances, and can reuse the selected result ID for walking navigation. For Google Places Text Search instead, set `OVERSEER_GOOGLE_PLACES_API_KEY` on the daemon to a key restricted to Places API (New). Google bills those searches to the key’s project. Either one finds a business by name anywhere in the world, with or without the device’s location. OpenStreetMap looks for a category only within 10 km of the search location. Opening hours from Google come with the time at the place and until when it is open or closed. Google Maps navigation works with either provider.
 
 From a Mac conversation, “send those walking directions to my phone” sends the selected place to the single enrolled phone that has registered for handoffs. The phone posts a private notification. Tapping it opens walking directions. A queued response means the phone has up to ten minutes to collect the route. Kate can confirm the notification only after the phone acknowledges posting it.
 
@@ -1217,9 +1218,21 @@ be free of symlinks. Desktop imports allow 64 commands per package and a total o
 import is running before removing an empty `~/.overseer/plugins/.overseer-desktop-import`
 directory with `rmdir`.
 
+### Choose the phone that calls go out from
+
+Your assistant can place calls from the phone with your phone line, or from the Android phone that you carry. On that phone, open Overseer, go to **Phone line** in Settings and switch on **Your assistant may call from this phone**. Calls then go out from it, and its own phone app stays as it is. **Phone for outgoing calls** switches between the two phones, from either of them.
+
+The same page says whether the phone is ready. If something is missing, it names one thing at a time and offers a button for it, such as opening Shizuku, which stops whenever the phone restarts. A phone that gives no app the sound of its calls cannot be used.
+
+If you choose another phone while a call is going on, that call stays where it is. The new choice applies to the next one. A phone that you removed is no longer offered, and if no phone is left, the page says so.
+
 ### Keep the phone line reachable
 
 The Android phone chosen as the full line, with Overseer as its default phone app, stays connected while the app is closed. It shows a quiet **Phone line on** notification for this and comes back by itself after a restart, an app update or a lost network. Phones from some makers also need **Autostart** on and no battery restriction for Overseer. Any other phone, also one that only places calls, holds no such connection and is woken by a push when a call is due. A call waits up to 20 seconds for a phone that is away.
+
+If the assistant has no sound when somebody picks up, or if Shizuku stops while the call is still ringing, a phone that only places calls hangs up, and the report says that they heard nothing or may have. If you hang up a call yourself, the assistant does not ring again unless you ask for it.
+
+You can take or place a call of your own on such a phone while the assistant is on hers. Hers waits on hold: she hears nothing of yours, the microphone is yours, and she goes on when her call is back. What the other side of her call said meanwhile is lost, and she knows that.
 
 While the connected phone is quiet, Overseer asks it every 40 seconds whether it is still there, and counts it as away after about two minutes without a word. If the line stays away for five minutes, for longer than an app update or a change of network takes, a **Phone line down** message appears in your inbox and alerts your devices. Another one follows when the line is back.
 
