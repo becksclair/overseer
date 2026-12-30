@@ -126,6 +126,7 @@ function setup(terms = grant, paid = false, bridge?: PhoneLineControlBridge) {
     retained: 0,
     calendar: 0,
     summed: 0,
+    isConnected: true,
     /** What the caller has said so far on a call back that is up. */
     said: [] as EventEnvelope[],
     now: new Date("2027-01-08T10:00:00Z"),
@@ -152,7 +153,7 @@ function setup(terms = grant, paid = false, bridge?: PhoneLineControlBridge) {
       goalCalls: goals,
       ownerSession: () => sessionId,
       stopGoalCall: (s) => closed.push(s),
-      injectLiveCallContext: ({ brief }) => updates.push(brief),
+      injectLiveCallContext: ({ brief }) => sim.isConnected && !!updates.push(brief),
       schedulerIntervalMs: 0,
       phoneLineControl: bridge ?? line,
       now: () => sim.now,
@@ -673,9 +674,10 @@ test("a later dial anchors tomorrow to the request date and still checks live au
   expect(f.goals.retry(errand)).toBe(false);
 });
 
-test("a missed callback carries the sharing limit onto the status call", async () => {
+test("a missed callback carries the condition and the sharing limit onto the status call", async () => {
+  const condition = "Only if Anna has said that she comes.";
   const sharing = "Only the first name may be given.";
-  const f = setup({ ...grant, sharing });
+  const f = setup({ ...grant, condition, sharing });
   await f.dial({ targetLanguage: "en" });
   f.connect();
   f.sim.review = { verdict: "callback", evidence: 0 };
@@ -685,6 +687,7 @@ test("a missed callback carries the sharing limit onto the status call", async (
   f.sim.now = new Date(Date.parse(deadline) + 1000);
   await f.calls.processScheduledWork();
   const retry = f.connect()!;
+  expect(retry.brief.renderedPrompt).toContain(condition);
   expect(retry.brief.renderedPrompt).toContain(sharing);
   expect(retry.brief.renderedPrompt).toContain("Do not book");
   expect(await f.proposal(fits)).toMatchObject(refused);
@@ -2334,12 +2337,14 @@ const callBack = async (f: ReturnType<typeof setup>) => {
 describe.each(["its number", "another number"] as const)("a call back from %s", (from) => {
   test("goes by the terms that the owner set for the goal", async () => {
     const what = `${grant.what}. No cover charge.`;
-    const f = setup({ ...grant, what, sharing: "Say that it is a birthday." });
+    const condition = "Only if Anna has said that she comes.";
+    const f = setup({ ...grant, what, condition, sharing: "Say that it is a birthday." });
     await f.dial({ goal: "Book a table for two." });
     f.connect();
     await callBack(f);
     const told = await toldOnCallBack(f, from);
     expect(told).toContain(what);
+    expect(told).toContain(condition);
     expect(told).toContain("Say that it is a birthday.");
     expect(told).toContain('"max":60');
     expect(told).toContain("what they asked for may be agreed on this call. They set limits");
@@ -2364,22 +2369,79 @@ describe.each(["its number", "another number"] as const)("a call back from %s", 
     await f.dial();
     f.connect();
     await callBack(f);
-    const add = (text: string) =>
-      ok(
-        f.store.update(
-          f.read().id,
-          { expectedRevision: f.read().revision, limits: [{ op: "add", text }] },
-          { by: "user" },
-        ),
-      );
-    add("Only the terrace.");
-    await Promise.resolve();
+    await add(f, "Only the terrace.");
     expect(f.updates).toEqual([]);
     expect(await toldOnCallBack(f, from)).toContain("Only the terrace.");
-    add("Not next to the kitchen.");
-    await Promise.resolve();
+    await add(f, "Not next to the kitchen.");
     expect(f.updates).toEqual([expect.stringContaining("Not next to the kitchen.")]);
   });
+});
+
+/** The owner changes the goal: what they said is added to its limits. */
+const add = (f: ReturnType<typeof setup>, text: string) => {
+  const { id, revision } = f.read();
+  ok(
+    f.store.update(
+      id,
+      { expectedRevision: revision, limits: [{ op: "add", text }] },
+      { by: "user" },
+    ),
+  );
+  return Promise.resolve();
+};
+const alsoWaitsFor = (f: ReturnType<typeof setup>, goal: string) =>
+  f.ledger.phoneErrands.createErrand({
+    errandId: "another",
+    originatingSessionId: "owner",
+    venueName: "Copper Plum",
+    normalizedPhone: number,
+    goal,
+    state: "awaiting_venue_callback",
+  });
+
+test("a call back hears once it is connected what the owner changed before that", async () => {
+  const f = setup();
+  await f.dial();
+  f.connect();
+  await callBack(f);
+  await toldOnCallBack(f, "its number");
+  f.calls.refreshGoalCall("return");
+  expect(f.updates).toEqual([]);
+  f.sim.isConnected = false;
+  await add(f, "Only the terrace.");
+  f.sim.isConnected = true;
+  f.calls.refreshGoalCall("return");
+  expect(f.updates).toEqual([expect.stringContaining("Only the terrace.")]);
+  const { id, revision, limits } = f.read();
+  const added = limits.find(({ text }) => text === "Only the terrace.")!;
+  ok(
+    f.store.update(
+      id,
+      { expectedRevision: revision, limits: [{ op: "remove", id: added.id }] },
+      { by: "user" },
+    ),
+  );
+  await Promise.resolve();
+  expect(f.updates.slice(1)).toEqual([expect.not.stringContaining("Only the terrace.")]);
+});
+
+test("a call back about one of two matters hears what the owner changes and stops", async () => {
+  const f = setup();
+  await f.dial();
+  f.connect();
+  await callBack(f);
+  alsoWaitsFor(f, "Find the umbrella that was left there.");
+  const told = await toldOnCallBack(f, "its number");
+  expect(told).toContain("umbrella");
+  expect(told).toContain("may be agreed on this call");
+  await add(f, "Only the terrace.");
+  expect(f.updates).toEqual([expect.stringContaining("Only the terrace.")]);
+  f.stop();
+  await Promise.resolve();
+  expect(f.updates.slice(1)).toEqual([
+    `${input.goal}\nThe owner asked for information only and has not asked for anything to be agreed.`,
+  ]);
+  expect(f.closed).toEqual([]);
 });
 
 test("a call back about a goal that was stopped meanwhile agrees to nothing", async () => {
