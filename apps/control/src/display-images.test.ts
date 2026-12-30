@@ -1,3 +1,6 @@
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { expect, test } from "bun:test";
 import { DisplayImages, losslessWebp } from "./display-images.ts";
 import { loadSharp } from "./image-fit.ts";
@@ -26,6 +29,37 @@ test("display never waits for a conversion, including on failure or a concurrent
   await missing.prepare("missing", 1, () => png(1, 1));
   expect(missing.get("missing")).toBeUndefined();
   expect(missing.prepare("missing", 1, () => png(1, 1))).toBeUndefined();
+});
+
+test("the native codec initializes outside the service process", async () => {
+  const root = mkdtempSync(join(tmpdir(), "overseer-display-codec-"));
+  const folder = join(root, "lib/node_modules/sharp");
+  const prior = process.env.SKY_CUA_ROOT;
+  try {
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(join(folder, "package.json"), '{"main":"index.cjs"}');
+    writeFileSync(
+      join(folder, "index.cjs"),
+      `
+      require("node:fs").writeFileSync(__dirname + "/loaded", String(process.pid));
+      throw new Error("Codec unavailable");
+    `,
+    );
+    process.env.SKY_CUA_ROOT = root;
+    const source = png(20, 20);
+    const images = new DisplayImages();
+    const pending = images.prepare("photo", source.length, () => source);
+    expect(images.get("photo")).toBeUndefined();
+    await pending;
+    const pid = Number(readFileSync(join(folder, "loaded"), "utf8"));
+    expect(pid).toBeGreaterThan(0);
+    expect(pid).not.toBe(process.pid);
+    expect(images.get("photo")).toBeUndefined();
+  } finally {
+    if (prior === undefined) delete process.env.SKY_CUA_ROOT;
+    else process.env.SKY_CUA_ROOT = prior;
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("copies age out and can be rebuilt", async () => {

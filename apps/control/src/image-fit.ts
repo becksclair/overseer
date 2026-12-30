@@ -156,6 +156,21 @@ export function loadSharp(overridePath?: string): SharpConstructor | undefined {
   }
 }
 
+export async function encodeDisplayPng(png: Buffer) {
+  const sharp = loadSharp();
+  if (!sharp) return;
+  const webp = await sharp(png).webp({ lossless: true, exact: true, effort: 3 }).toBuffer();
+  if (webp.length >= png.length) return;
+  // Some encoder versions silently discard RGB under fully transparent pixels.
+  const pixels = (input: Buffer) =>
+    sharp(input).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+  const a = await pixels(png);
+  const b = await pixels(webp);
+  if (a.info.width !== b.info.width || a.info.height !== b.info.height || !a.data.equals(b.data))
+    return;
+  return webp;
+}
+
 function toUint8Array(buffer: Buffer): Uint8Array {
   return new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
 }

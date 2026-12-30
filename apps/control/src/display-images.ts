@@ -1,5 +1,7 @@
 import { MAX_DISPLAY_ASSET_BYTES } from "@overseer/protocol";
-import { loadSharp } from "./image-fit.ts";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { resolveSharpModulePath } from "./image-fit.ts";
 
 // Ignore only chunks that cannot change the image. In particular, keep the original
 // for animation, orientation, colour profiles, HDR and more than eight bits per channel.
@@ -37,18 +39,22 @@ function plainPng(png: Buffer) {
 export async function losslessWebp(bytes: Uint8Array): Promise<Blob | undefined> {
   const png = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   if (!plainPng(png)) return;
-  const sharp = loadSharp();
-  if (!sharp) return;
-  const webp = await sharp(png).webp({ lossless: true, exact: true, effort: 3 }).toBuffer();
-  if (webp.length >= png.length) return;
-  // Some encoder versions silently discard RGB under fully transparent pixels.
-  const pixels = (input: Buffer) =>
-    sharp(input).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
-  const a = await pixels(png);
-  const b = await pixels(webp);
-  if (a.info.width !== b.info.width || a.info.height !== b.info.height || !a.data.equals(b.data))
-    return;
-  return new Blob([webp], { type: "image/webp" });
+  if (!resolveSharpModulePath()) return;
+  // Loading the native codec blocks its caller. Use the same entry point as the
+  // screenshot cleanup child so a first picture cannot stall voice or chat.
+  const entry = import.meta.dir.startsWith("/$bunfs/")
+    ? []
+    : ["--no-env-file", join(import.meta.dir, "main.ts")];
+  const child = Bun.spawn([process.execPath, ...entry, "display-webp"], {
+    cwd: "/",
+    env: { HOME: homedir(), SKY_CUA_ROOT: process.env.SKY_CUA_ROOT },
+    stdin: png,
+    stdout: "pipe",
+    stderr: "ignore",
+  });
+  const result = await new Response(child.stdout).blob();
+  if ((await child.exited) === 0 && result.size > 0 && result.size < png.length)
+    return result.slice(0, result.size, "image/webp");
 }
 
 /** Per attachment store. Only the original is durable. A miss never stalls a display. */
