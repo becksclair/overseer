@@ -826,25 +826,31 @@ describe("an appointment that a caller wants saved", () => {
       expect(line.seen).toEqual([2]);
     });
 
-    test("nothing said during the save itself stops it, but the end of the call does", async () => {
-      const line = ring(
-        ["optician"],
-        { readCallBack: ringsAbout(), readAppointment: settled },
-        OFFER,
-        "C: Yes.",
-      );
-      const answer = line.holdCalendar();
-      const saving = line.save(SLOT);
-      await until(() => line.saved.length === 1);
-      line.says("C: Okay, thanks.");
-      await line.match();
-      expect(line.mayStillSave()).toBe(true);
-      const ended = line.end();
-      await until(() => !line.mayStillSave());
-      answer();
-      await saving;
-      await ended;
-    });
+    test.each([
+      ["for an errand", ringsAbout()],
+      ["for nobody's errand", async () => null],
+    ])(
+      "nothing said during a save %s stops it, but the end of the call does",
+      async (_, reader) => {
+        const line = ring(
+          ["optician"],
+          { readCallBack: reader, readAppointment: settled },
+          OFFER,
+          "C: Yes.",
+        );
+        const answer = line.holdCalendar();
+        const saving = line.save(SLOT);
+        await until(() => line.saved.length === 1);
+        line.says("C: Okay, thanks.");
+        await line.match();
+        expect(line.mayStillSave()).toBe(true);
+        const ended = line.end();
+        await until(() => !line.mayStillSave());
+        answer();
+        await saving;
+        await ended;
+      },
+    );
   });
 
   test("an end that nobody named is hers to choose, and the owner is told that it is an estimate", async () => {
