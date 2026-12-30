@@ -2406,7 +2406,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     );
     options.brainSubagents?.repeatApproved(approved, authorize, {
       isOpen: () => pluginApprovals.isToRepeat(approvalId),
-      close: () => pluginApprovals.closeAside(approvalId, "unused"),
+      close: (because) => pluginApprovals.closeAside(approvalId, because ?? "unused"),
     });
   }
   /** The scopes of what runs in a session now. */

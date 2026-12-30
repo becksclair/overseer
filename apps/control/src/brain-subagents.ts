@@ -127,6 +127,7 @@ import type { JobWorkers } from "./job-alerts.ts";
 import {
   handedFilesRule,
   handFiles,
+  holdsFiles,
   workerFiles,
   workerFilesRule,
   withPhotoCopies,
@@ -217,7 +218,7 @@ const REPEAT_APPROVED = `The owner has now approved the message on the card that
 /** How long it waits at most before it tries again to have an approved call made. */
 const REPEAT_AT_MOST_MS = 10 * 60_000;
 /** Whether the yes on a card is yet to be used, and how to end it if nothing comes of it. */
-type ApprovedCard = { isOpen: () => boolean; close: () => void };
+type ApprovedCard = { isOpen: () => boolean; close: (because?: "file") => void };
 
 const GENERAL_SUBAGENT_SYSTEM_PROMPT = [
   "You are a focused Overseer subagent executing a bounded task on behalf of the main Brain.",
@@ -618,6 +619,8 @@ type LiveSubagent = {
   phoneCallOnlyPlugins: Set<string>;
   operator: OperatorContract;
   pluginRuntime?: PluginSubagentRuntime;
+  /** The files that its calls can name. Its plugins read them from this same list. */
+  handed: HandedFile[];
   currentAuthorize?: PortableMcpCallAuthorization;
   /** The checks that may open a card, including those now on screen. */
   checking: number;
@@ -1058,17 +1061,30 @@ export class BrainSubagentCoordinator {
     card: ApprovedCard,
     signal: AbortSignal,
   ) {
-    for (let delayMs = 2_000; card.isOpen() && !signal.aborted; delayMs *= 2) {
+    let delayMs = 2_000;
+    while (card.isOpen() && !signal.aborted) {
       const came = await this.#repeatOnce(approved, authorize, card, signal);
       if (signal.aborted || !card.isOpen()) return;
       if (came === "over") return card.close();
-      if (came === "later")
-        await sleep(Math.min(delayMs, REPEAT_AT_MOST_MS), undefined, { signal });
+      if (came === "again") continue;
+      await sleep(Math.min(delayMs, REPEAT_AT_MOST_MS), undefined, { signal });
+      delayMs *= 2;
     }
   }
 
+  /** The files that a helper is handed, or why it cannot have them. */
+  #readFiles(sessionId: string, named: readonly string[], signal?: AbortSignal) {
+    return handFiles(
+      named,
+      this.#closedPlaces,
+      signal,
+      async (id) => this.#options.readUpload?.(sessionId, id),
+      this.#options.readPhoneFile,
+    );
+  }
+
   async #repeatOnce(
-    { approvalId, agentId, sessionId, threadGeneration, taskId }: ApprovedAside,
+    { approvalId, agentId, sessionId, taskId }: ApprovedAside,
     authorize: PortableMcpCallAuthorization,
     card: ApprovedCard,
     signal: AbortSignal,
@@ -1078,13 +1094,32 @@ export class BrainSubagentCoordinator {
     if (!worker || worker.status === "closed") return "over";
     if (!(await this.#whenReplaced(sessionId, worker.plugins, signal))) return "later";
     const running = this.#live.get(agentId);
-    if (running?.activeRun) {
-      await awaitWithAbort(running.activeRun, signal);
+    const ending = running?.closingPromise ?? running?.activeRun;
+    if (ending) {
+      await awaitWithAbort(ending, signal);
       return "again";
     }
     if (await this.#unavailable(worker.model)) return "later";
+    const named = store.notedCall(agentId, approvalId)?.files ?? [];
+    let files: HandedFile[] = [];
+    if (!holdsFiles(running?.handed ?? [], named)) {
+      const read = await this.#readFiles(
+        sessionId,
+        named.map(({ from }) => from),
+        signal,
+      );
+      if ("refused" in read) {
+        if (read.isForNow) return "later";
+        card.close("file");
+        return "over";
+      }
+      // By the names that the noted call has for them.
+      files = await withPhotoCopies(read.files.map((file, at) => Object.assign(file, named[at])));
+    }
     if (!running && !REHYDRATABLE_STATUSES.has(worker.status))
       store.updateStatus(agentId, "idle", { lastError: null });
+    // The conversation can have gone on in another thread since the yes, and its helpers with it.
+    const { threadGeneration } = store.get(agentId) ?? worker;
     const live = await this.#rehydrate(sessionId, threadGeneration, agentId, authorize, signal, {});
     if ("denied" in live) {
       if (live.cause === "full") {
@@ -1100,6 +1135,8 @@ export class BrainSubagentCoordinator {
     let run: Promise<void>;
     try {
       if (live.activeRun || live.closing || !card.isOpen()) return "again";
+      live.handed.push(...files.filter((file) => !holdsFiles(live.handed, [file])));
+      if (!holdsFiles(live.handed, named)) return "again";
       live.currentAuthorize = authorize;
       run = this.#startTurn(live, REPEAT_APPROVED, { taskId, repeats: approvalId });
     } finally {
@@ -3279,13 +3316,7 @@ export class BrainSubagentCoordinator {
 
       let handed: HandedFile[] = [];
       if (input.files?.length) {
-        const result = await handFiles(
-          input.files,
-          this.#closedPlaces,
-          parentSignal,
-          async (id) => this.#options.readUpload?.(sessionId, id),
-          this.#options.readPhoneFile,
-        );
+        const result = await this.#readFiles(sessionId, input.files, parentSignal);
         if ("files" in result) handed = await withPhotoCopies(result.files);
         if (isSpawnInvalidated() || !this.#filesResults(sessionId))
           return { kind: "denied" as const, reason: "Subagent spawn was cancelled." };
@@ -3382,6 +3413,7 @@ export class BrainSubagentCoordinator {
         phoneCallOnlyPlugins,
         operator,
         pluginRuntime,
+        handed,
         currentAuthorize: authorizeCalls,
         readsOnly,
         look,
@@ -3775,6 +3807,7 @@ export class BrainSubagentCoordinator {
     let operator: OperatorContract | undefined;
     let liveRef: LiveSubagent | undefined;
     let phoneCallOnlyPlugins = new Set<string>();
+    const handed: HandedFile[] = [];
     const readsOnly = this.#readsOnly(agentId);
     const discard = async () => {
       await pluginRuntime?.close().catch(() => undefined);
@@ -3828,6 +3861,7 @@ export class BrainSubagentCoordinator {
           noteDraft: this.#noteDraft(() => liveRef),
           noteStop: () => this.#noteStop(liveRef),
           isRepeat: () => liveRef?.isRepeat === true,
+          files: handed,
           initialLoadedSkills: record.loadedSkills,
           initialScratchpad: this.#options.store.getScratchpad(agentId),
           readsOnly: () => liveRef?.readsOnly ?? readsOnly,
@@ -3866,6 +3900,7 @@ export class BrainSubagentCoordinator {
         phoneCallOnlyPlugins,
         operator,
         pluginRuntime,
+        handed,
         currentAuthorize: authorizePluginCall,
         readsOnly,
         checking: 0,

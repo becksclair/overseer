@@ -248,7 +248,11 @@ describe("handing files to a plugin worker", () => {
     for (const text of [" overseer-file:1\n", "OVERSEER-FILE:1"])
       expect(withHandedFiles({ text }, files).sent).toEqual({ text: "////AQ==" });
     const uri = withHandedFiles("data:image/png;BASE64,overseer-file:1", files);
-    expect(uri).toEqual({ sent: "data:image/png;BASE64,////AQ==", shown: join(root, "a.bin") });
+    expect(uri).toEqual({
+      sent: "data:image/png;BASE64,////AQ==",
+      shown: join(root, "a.bin"),
+      used: files,
+    });
     expect(() => withHandedFiles(" Overseer-file:2", files)).toThrow("is not a file you hold");
     // PHP writes a slash in JSON with a backslash.
     const echoed = String.raw`{"a":"////AQ==","b":"\/\/\/\/AQ=="}`;

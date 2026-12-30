@@ -113,6 +113,26 @@ const goesOn = ({ work, waits }: Waiting) => {
 const ended = (its: Waiting, state = "completed") =>
   until(() => its.work.state("nora") === state, `a request that is ${state}`);
 
+test("a card that comes of the yes is seen where the conversation went on with another model", async () => {
+  const its = await waiting();
+  const desk = await parked(its, ENDS["its hour is over"]);
+  await pick(its.work, FIREWORKS_GLM_MODEL);
+  await desk.say("time", "What time is it?", [], [{ says: "Noon." }]);
+  expect(its.work.ledger.operatorBinding("mac")?.threadGeneration).toBe(2);
+  await its.work.changeKey();
+  its.work.followInWorkers([...repeatsApproved(), "answers"]);
+  desk.approve(its.card);
+  const again = await desk.card(its.card);
+  expect(again.reason).toContain("sign-in or settings");
+  expect(its.sent()).toEqual([]);
+  await until(() => its.helper()?.status === "completed");
+  goesOn(its);
+  desk.approve(again);
+  await ended(its);
+  expect(its.sent()).toEqual([EIGHT]);
+  expect(its.answers().at(-1)).toBe(RESULT);
+});
+
 describe("the rest of a request is done after a late yes", () => {
   test.each(ways)("and told once, after %s", async (way, end) => {
     const its = await waiting();

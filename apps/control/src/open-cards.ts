@@ -21,6 +21,8 @@ export type CardClosed =
   | "account"
   /** Nobody can repeat the call, so it has to be prepared again. */
   | "unrepeatable"
+  /** A file that goes with it cannot be had any more. */
+  | "file"
   /** The owner said yes, and the helper did not repeat the call. */
   | "unused";
 
@@ -31,6 +33,7 @@ export const NOT_SENT: Record<VoiceLocale, Partial<Record<CardClosed, string>>> 
       "What would have gone out by then was not what they had approved, so nothing was sent on that approval. It takes a new card, which says what is different",
     account:
       "The plugin's sign-in or settings were not those that they had approved it with, so nothing was sent on that approval. It takes a new card",
+    file: "A file that goes with it is not there any more or cannot be opened, so nothing was sent on that approval. It takes the file and a new card",
     unused:
       "The worker did not make the approved call, so nothing was sent on that approval. It takes a new card",
   },
@@ -39,6 +42,7 @@ export const NOT_SENT: Record<VoiceLocale, Partial<Record<CardClosed, string>>> 
       "Lo que habría salido entonces no era lo que había aprobado, así que no se envió nada con esa aprobación. Hace falta una tarjeta nueva, que dice qué ha cambiado",
     account:
       "La sesión o los ajustes del plugin no eran los que tenía al aprobarlo, así que no se envió nada con esa aprobación. Hace falta una tarjeta nueva",
+    file: "Un archivo que va con el mensaje ya no está o no se puede abrir, así que no se envió nada con esa aprobación. Hacen falta el archivo y una tarjeta nueva",
     unused:
       "El trabajo no hizo la llamada aprobada, así que no se envió nada con esa aprobación. Hace falta una tarjeta nueva",
   },
@@ -114,7 +118,14 @@ export const RESTARTING = Symbol("restarting");
 export const cardAccount = (salt: string, account: string) => fingerprint({ salt, account });
 export const cardCall = (
   salt: string,
-  call: { plugin: string; server: string; tool: string; arguments: Record<string, unknown> },
+  call: {
+    plugin: string;
+    server: string;
+    tool: string;
+    arguments: Record<string, unknown>;
+    /** What was in each file that the arguments name. */
+    files: readonly string[];
+  },
 ) => fingerprint({ salt, call });
 
 /** Forgets the open cards of a session at a Reset. Safe before the table exists. */
@@ -227,8 +238,8 @@ export class OpenCardStore {
   /** Keeps what the operator was told of a card, or that its conversation went on in another thread. */
   note(card: OpenCard): void {
     this.database
-      .query("UPDATE open_cards SET shown = ? WHERE approval_id = ?")
-      .run(shownJson(card), card.shown.approvalId);
+      .query("UPDATE open_cards SET shown = ?, scope = ? WHERE approval_id = ?")
+      .run(shownJson(card), JSON.stringify(card.scope), card.shown.approvalId);
   }
 
   /**

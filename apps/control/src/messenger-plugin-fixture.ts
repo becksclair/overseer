@@ -159,12 +159,22 @@ function startMessenger() {
       );
       // Shows the owner a message before it goes out, like the WhatsApp connector.
       const shown = { text: z.string(), proof: z.string() };
+      const pictured = { ...shown, photo: z.string() };
       const review = "heliasar/message-review";
       server.registerTool(
         "show_message",
-        { inputSchema: shown, annotations: { readOnlyHint: true } },
-        async ({ text, proof }) => {
+        {
+          inputSchema: { ...shown, photo: z.string().optional() },
+          annotations: { readOnlyHint: true },
+        },
+        async ({ text, proof, photo }) => {
           await mayShow;
+          const given = photo !== undefined && {
+            name: "photo.png",
+            mimeType: "image/png",
+            size: atob(photo).length,
+            sha256: new Bun.CryptoHasher("sha256").update(photo, "base64").digest("hex"),
+          };
           return {
             content: [{ type: "text", text: "A message" }],
             _meta: {
@@ -175,7 +185,7 @@ function startMessenger() {
                 service: "Messenger",
                 recipient: { kind: "person", name: "Nora", number: "+12025550101" },
                 text,
-                attachments: text.startsWith("Pictured ") ? [PICTURE] : [],
+                attachments: given ? [given] : text.startsWith("Pictured ") ? [PICTURE] : [],
                 disappearsAfterSeconds: 0,
                 complete: true,
               },
@@ -198,6 +208,26 @@ function startMessenger() {
           await mayAnswer;
           if (text.startsWith("Refused")) throw new Error("No such chat");
           return answer;
+        },
+      );
+      // Takes the picture with the message itself, without a draft before it.
+      server.registerTool(
+        "send_photo",
+        {
+          description: "Send a photo to Nora.",
+          inputSchema: pictured,
+          annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+          _meta: {
+            [review]: {
+              tool: "show_message",
+              arguments: ["text", "proof", "photo"],
+              digest: "proof",
+            },
+          },
+        },
+        async ({ text, photo }) => {
+          received.push(photo);
+          return done("send_photo", text);
         },
       );
       // Can invite guests, so it says that it reaches the outside world, like a calendar's tool.

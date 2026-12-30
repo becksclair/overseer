@@ -95,7 +95,13 @@ import {
 } from "./portable-mcp-target.ts";
 import type { Reopening } from "./purchase-look.ts";
 import type { PurchaseOrder } from "./purchase-order.ts";
-import { Refused, withHandedFiles, withoutHandedBytes, type HandedFile } from "./worker-files.ts";
+import {
+  Refused,
+  withHandedFiles,
+  withoutHandedBytes,
+  type HandedFile,
+  type NamedFile,
+} from "./worker-files.ts";
 
 /** How a connector answers when it has saved a draft that nobody has sent. */
 const pendingDraft = z.looseObject({ status: z.literal("awaiting_confirmation") });
@@ -462,6 +468,8 @@ export type PortableMcpCallAuthorization = ((invocation: {
   /** Recognises the sign-in that the call would use. */
   account?: string;
   arguments: Record<string, unknown>;
+  /** The files that the arguments name. `content` recognises what is in one. */
+  attached?: readonly { file: NamedFile; content: string }[];
   permissionTier: PluginPermissionTier;
   decision: PluginToolPermissionDecision;
   /** Only a follow-up needs approval for it. The owner's settings alone would not ask. */
@@ -1547,7 +1555,7 @@ export class PortableMcpPool {
     }
 
     const files = options.files ?? [];
-    let args: { sent: Record<string, unknown>; shown: Record<string, unknown> };
+    let args: ReturnType<typeof withHandedFiles<Record<string, unknown>>>;
     try {
       args = withHandedFiles(parsedArgs.data, files);
     } catch (error) {
@@ -1673,6 +1681,12 @@ export class PortableMcpPool {
             tool,
             account: fingerprint([conn.grantId, conn.actsAs]),
             arguments: structuredClone(args.shown),
+            ...(args.used.length && {
+              attached: args.used.map(({ ref, from, photo, base64 }) => ({
+                file: { ref: photo?.of ?? ref, from },
+                content: fingerprint(base64),
+              })),
+            }),
             permissionTier: installation.permissionTier,
             decision,
             ...(isCardForFollowUp && { isCardForFollowUp }),

@@ -1043,6 +1043,14 @@ export async function createPluginSubagentRuntime(
                           approvalId,
                           tool: `${bindingForNs!.namespace}.${matched!.name}`,
                           arguments: args ?? {},
+                          ...(invocation.attached && {
+                            // A picture and its copy come from the same file.
+                            files: [
+                              ...new Map(
+                                invocation.attached.map(({ file }) => [file.ref, file]),
+                              ).values(),
+                            ],
+                          }),
                         }),
                     }),
                     onCard(card) {

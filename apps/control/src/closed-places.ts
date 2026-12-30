@@ -15,6 +15,8 @@ import { linuxLedgerPaths, macLedgerPaths } from "./project-directory.ts";
 
 /** Why something was not done, in words a worker can act on. */
 export class Refused extends Error {}
+/** It did not work this time, and the same can work later. */
+export class NotNow extends Refused {}
 export class Closed extends Refused {
   constructor() {
     super(

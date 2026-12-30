@@ -679,6 +679,11 @@ export const CARD_CLOSED: Readonly<Record<CardClosed, Words>> = {
     "es-ES":
       "Esta tarjeta no se pudo mantener abierta. No se envió nada, y hay que preparar el mensaje otra vez. El borrador puede seguir en la aplicación.",
   },
+  file: {
+    en: "You approved this, but a file that goes with it is not there any more or cannot be opened, so nothing was sent. The message has to be prepared again.",
+    "es-ES":
+      "Lo aprobaste, pero un archivo que va con el mensaje ya no está o no se puede abrir, así que no se envió nada. Hay que preparar el mensaje otra vez.",
+  },
   unused: {
     en: "You approved this, but it was not sent. The message has to be prepared again. The draft may still be in the app.",
     "es-ES":

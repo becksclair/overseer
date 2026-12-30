@@ -17,6 +17,7 @@ import type { AllowedCallOutcome } from "./portable-mcp-pool.ts";
 import { HELPER_AT_WORK } from "./request-work.ts";
 import { noteWork } from "./requests.ts";
 import { helperSource, helperWorkSources, recordSources } from "./source-labels.ts";
+import type { NamedFile } from "./worker-files.ts";
 
 /** Largest scratchpad kept for one subagent, measured as serialized UTF-8 JSON. */
 export const MAX_SUBAGENT_SCRATCHPAD_BYTES = 256 * 1024;
@@ -113,7 +114,13 @@ export const isUnanswered = (card: WorkerCard | UnansweredCard): card is Unanswe
 
 const NOTED_CALL = "noted_call";
 /** A call that waits for the owner's yes, by the name that the helper calls the tool. */
-export type NotedCall = { approvalId: string; tool: string; arguments: unknown };
+export type NotedCall = {
+  approvalId: string;
+  tool: string;
+  arguments: unknown;
+  /** The files that its arguments name, which the helper does not have any more after a restart. */
+  files?: NamedFile[];
+};
 
 export type BrainSubagentTranscriptTurn = {
   sequence: number;

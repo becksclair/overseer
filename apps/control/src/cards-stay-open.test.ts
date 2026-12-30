@@ -1,16 +1,23 @@
 import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import type { PluginMcpApproval } from "@overseer/protocol";
+import { FIREWORKS_GLM_MODEL } from "@overseer/operator-contract";
 import { until } from "@overseer/test-support";
-import { reset, useBrainDaemon } from "./brain-driver-daemon.ts";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { onCleanup, reset, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
 import { cardScreen } from "./card-screen-fixture.ts";
+import { NotNow, Refused } from "./closed-places.ts";
 import { addDiagnosticSink } from "./diagnostic-note.ts";
 import { noteBrain } from "./diagnostic-sources.ts";
+import type { PhoneFiles } from "./phone-files.ts";
 import {
   type Call,
   type Card,
   CARDS,
   deleteHistory,
+  pick,
   repeatsApproved,
   startTypedWork,
   type Step,
@@ -37,19 +44,31 @@ const { text, proof } = saved.structuredContent ?? saved.data ?? saved;
 return await tools.messenger.confirm_draft({ text, proof, decision: "send" });`,
   },
 ];
-const spawnsFor = (name: string): Step => [
+const spawnsFor = (name: string, files?: string[]): Step => [
   "spawn_agent",
-  { task_name: name, message: "Tell Nora about it", plugins: ["messenger"] },
+  { task_name: name, message: "Tell Nora about it", plugins: ["messenger"], files },
 ];
+
+/** Phones of which only what is handed over matters. */
+const sharing = (handOver: PhoneFiles["handOver"]) =>
+  ({
+    handOver,
+    isThere: () => false,
+    bind: () => ({ tools: [], invoke: async () => ({ kind: "denied", reason: "None." }) }),
+  }) as unknown as PhoneFiles;
 
 /** A helper has put up the card for a message to Nora, and the request for it is over. */
 async function waiting(
   call = PLAIN,
   before?: (work: Awaited<ReturnType<typeof startTypedWork>>) => void,
+  { files, handOver }: { files?: string[]; handOver?: PhoneFiles["handOver"] } = {},
 ) {
   const work = await startTypedWork(
     // What a restart leaves to be told is told at once.
-    { jobAlertTiming: { startDelayMs: 0 } },
+    {
+      jobAlertTiming: { startDelayMs: 0 },
+      ...(handOver && { phoneFiles: sharing(handOver) }),
+    },
     undefined,
     false,
     true,
@@ -64,10 +83,10 @@ async function waiting(
     await until(() => work.state(id) === "completed");
     return card;
   };
-  const card = await asks("nora", [spawnsFor("nora")]);
+  const card = await asks("nora", [spawnsFor("nora", files)]);
   const [helper] = work.ledger.subagents.listForSession("mac");
   const { agentId } = helper!;
-  const sent = () => work.notes.filter((note) => /^send(_message)? /.test(note));
+  const sent = () => work.notes.filter((note) => /^send(_message|_photo)? /.test(note));
   const status = () => work.ledger.subagents.get(agentId)?.status;
   const stands = ({ approvalId } = card) =>
     work.ledger.database
@@ -284,6 +303,124 @@ describe("a yes counts only for what the card showed", () => {
   });
 });
 
+test("a yes sends it where the plugin has full access since, without a second card", async () => {
+  const its = await aside();
+  its.work.ledger.plugins.upsertInstallation({
+    plugin: "messenger",
+    enabled: true,
+    permissionTier: "full_access",
+  });
+  its.work.followInWorkers([...repeatsApproved(), "answers"]);
+  its.desk.approve(its.card);
+  await until(() => its.stands()?.state === "closed" || its.approved() === "done");
+  await until(() => its.status() === "completed");
+  expect(its.sent()).toEqual([EIGHT]);
+  const { database } = its.work.ledger;
+  expect(database.query("SELECT approval_id FROM open_cards").all()).toHaveLength(1);
+});
+
+test("a yes is still good once the conversation went on with another model", async () => {
+  const its = await waiting();
+  const desk = await ENDS["a restart"](its);
+  // Its model cannot be reached until then.
+  its.work.followInWorkers(Array<Step>(9).fill("fails"));
+  desk.approve(await desk.card());
+  await until(() => its.status() === "failed");
+  await pick(its.work, FIREWORKS_GLM_MODEL);
+  await desk.say("time", "What time is it?", [], [{ says: "Noon." }]);
+  expect(its.work.ledger.operatorBinding("mac")?.threadGeneration).toBe(2);
+  its.work.followInWorkers([...repeatsApproved(), "answers"]);
+  await until(() => its.approved() === "done");
+  expect(its.sent()).toEqual([EIGHT]);
+});
+
+const inBase64 = (text: string) => Buffer.from(text).toString("base64");
+
+/** A file on this computer. */
+function lampFile() {
+  const folder = mkdtempSync(join(tmpdir(), "overseer-lamp-"));
+  onCleanup(() => rmSync(folder, { recursive: true, force: true }));
+  const path = join(folder, "lamp.bin");
+  writeFileSync(path, "a lamp");
+  return path;
+}
+const approves = async (its: Waiting, desk: Desk) => {
+  its.work.followInWorkers([...repeatsApproved(), "answers"]);
+  desk.approve(await desk.card());
+};
+
+describe("a picture that the call names", () => {
+  const PHOTO: Call = [
+    "codemode",
+    {
+      code: `return await tools.messenger.send_photo({ text: "The lamp", proof: "k-1", photo: "overseer-file:1" });`,
+    },
+  ];
+  const SENT = "send_photo The lamp";
+  test.each(ways)("goes out after %s", async (way, end) => {
+    const path = lampFile();
+    const its = await waiting(PHOTO, undefined, { files: [path] });
+    const desk = await end(its);
+    // Without a restart the helper has what the owner saw, whatever became of the file.
+    if (way === "its hour is over") rmSync(path);
+    await approves(its, desk);
+    await until(() => its.approved() === "done");
+    expect([its.sent(), its.work.received]).toEqual([[SENT], [inBase64("a lamp")]]);
+  });
+
+  test("is another one by now: nothing is sent, and a new card shows it", async () => {
+    const path = lampFile();
+    const its = await waiting(PHOTO, undefined, { files: [path] });
+    const desk = await ENDS["a restart"](its);
+    writeFileSync(path, "a chair");
+    await approves(its, desk);
+    const again = await desk.card(its.card);
+    expect(again.reason).toContain("not what you approved");
+    expect(its.stands()?.closed).toBe("changed");
+    expect(its.sent()).toEqual([]);
+    await until(() => its.status() === "completed");
+    its.work.followInWorkers([...repeatsApproved(), "answers"]);
+    desk.approve(again);
+    await until(() => its.sent().length > 0);
+    expect(its.work.received).toEqual([inBase64("a chair")]);
+  });
+
+  test("is gone: nothing is sent, and they are told why", async () => {
+    const path = lampFile();
+    const its = await waiting(PHOTO, undefined, { files: [path] });
+    const desk = await ENDS["a restart"](its);
+    rmSync(path);
+    await approves(its, desk);
+    await until(() => its.stands()?.state === "closed");
+    expect([its.stands()?.closed, its.approved()]).toEqual(["file", "not_run"]);
+    expect(its.sent()).toEqual([]);
+    await desk.say("later", "Did it go out?", [], [{ says: "Not yet." }]);
+    expect(its.work.requests.at(-1)!.text).toContain("A file that goes with it is not there");
+  });
+
+  test("is on a phone that is off: it goes out once the phone is on again", async () => {
+    let phone: "on" | "off" | "wiped" = "on";
+    let asked = 0;
+    const handOver = async (from: string) => {
+      asked++;
+      if (phone === "off") throw new NotNow("The phone did not answer.");
+      if (phone === "wiped") throw new Refused("It is not on the phone any more.");
+      const bytes = Buffer.from("a lamp");
+      return { name: "lamp.bin", location: `${from} on Pixel`, mime: "image/x-raw", bytes };
+    };
+    const its = await waiting(PHOTO, undefined, { files: ["phone-file:1"], handOver });
+    const desk = await ENDS["a restart"](its);
+    phone = "off";
+    const before = asked;
+    await approves(its, desk);
+    await until(() => asked > before);
+    expect([its.stands()?.state, its.sent()]).toEqual(["approved", []]);
+    phone = "on";
+    await until(() => its.approved() === "done");
+    expect([its.sent(), its.work.received]).toEqual([[SENT], [inBase64("a lamp")]]);
+  });
+});
+
 test("with another key in the plugin's settings nothing is sent, and they are asked again", async () => {
   const its = await aside();
   await its.work.changeKey();
@@ -461,6 +598,35 @@ describe("the owner's own words, which need no card,", () => {
     expect((await its.desk.card(its.card)).reason).toContain("it may have worked");
     expect(its.stands()?.closed).toBe("replaced");
     expect(its.sent()).toEqual([EIGHT]);
+  });
+
+  test("say so on the card that still waits, once nobody knows whether they went out", async () => {
+    const its = await aside();
+    its.work.loseAnswers();
+    its.work.followInWorkers(byWorker());
+    await said(its);
+    const shown = () =>
+      its.desk.socket.messages.flatMap((message) => {
+        const { approval } = message as { approval?: Card | null };
+        return approval?.approvalId === its.card.approvalId ? approval.reason : [];
+      });
+    const words = () =>
+      its.work.ledger.database
+        .query<{ state: string }, []>("SELECT state FROM approved_cards WHERE is_asked = 1")
+        .get()?.state;
+    await until(() => words() === "unknown");
+    await until(() => shown().at(-1)?.includes("may already have been sent") === true);
+    const { ledger } = its.work;
+    await until(() => its.work.state("words") === "completed");
+    await until(() => ledger.subagents.atWork("table", 1).length === 0);
+    its.work.loseAnswers("");
+    expect(its.sent()).toEqual([EIGHT]);
+    // They read it and want it all the same.
+    setSystemTime(new Date(Date.now() + 10));
+    its.work.followInWorkers([...repeatsApproved(), "answers"]);
+    its.desk.approve(its.card);
+    await until(() => its.approved() === "done");
+    expect(its.sent()).toEqual([EIGHT, EIGHT]);
   });
 
   test("ask once more just after a tap", async () => {

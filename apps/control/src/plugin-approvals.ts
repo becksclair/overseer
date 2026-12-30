@@ -740,10 +740,10 @@ const reported = ({
 });
 
 /** A card that the owner approved after the call that asked was over, and whose helper that was. */
-export type ApprovedAside = Pick<
-  OwnerCard,
-  "approvalId" | "sessionId" | "threadGeneration" | "taskId"
-> & { agentId: string; scope: DaemonToolScope };
+export type ApprovedAside = Pick<OwnerCard, "approvalId" | "sessionId" | "taskId"> & {
+  agentId: string;
+  scope: DaemonToolScope;
+};
 
 /** `deliveries` say whom it reaches with which words. Those of a draft alone do not. */
 type AsksToDeliver = AskedFor & { deliveries: readonly string[]; sendsMessage: boolean };
@@ -910,6 +910,8 @@ export class PluginApprovals {
   readonly #openStore: OpenCardStore;
   /** The cards of helpers' messages that go on without the call that asked, or can. */
   readonly #open = new Map<string, OpenCard>();
+  /** What each card that was put aside says of the tries before it, as the apps have it. */
+  readonly #asideAs = new WeakMap<OpenCard, keyof CardVersions>();
   /** The attached files of such a card, which a restart does not keep. */
   readonly #openFiles = new WeakMap<OpenCard, ReviewedFiles>();
   /** What an earlier process noted as told. The daemon may have ended before the thread had it. */
@@ -984,13 +986,12 @@ export class PluginApprovals {
       else if (card.state === "up" && !card.call) this.#closeOpen(card, "unrepeatable");
     this.reviewOpen();
     // The device that has the conversation may be off, and the others show them as well.
-    for (const sessionId of new Set(this.asidesIn().map((card) => card.sessionId)))
-      this.asides.onChanged?.(sessionId);
+    this.#reviewWaiting();
   }
 
   #toRepeat({ scope, agentId, shown }: OpenCard): ApprovedAside {
-    const { approvalId, sessionId, threadGeneration, taskId } = shown;
-    return { approvalId, sessionId, threadGeneration, taskId, agentId, scope };
+    const { approvalId, sessionId, taskId } = shown;
+    return { approvalId, sessionId, taskId, agentId, scope };
   }
 
   #isKept = ({ scope, shown }: OpenCard) =>
@@ -1035,7 +1036,10 @@ export class PluginApprovals {
   /** Whether the owner has yet to answer a card of this helper, or it has yet to act on their yes. */
   awaitsOwner(agentId: string): boolean {
     return [...this.#open.values()].some(
-      (card) => card.agentId === agentId && ["up", "aside", "approved"].includes(card.state),
+      (card) =>
+        card.agentId === agentId &&
+        (card.state === "up" ||
+          ((card.state === "aside" || card.state === "approved") && this.#isKept(card))),
     );
   }
 
@@ -1112,6 +1116,8 @@ export class PluginApprovals {
     const { shown } = about;
     const card: OpenCard = {
       ...about,
+      // Its own, as the conversation can go on in another thread while the call still has this one.
+      scope: { ...about.scope },
       salt,
       account: cardAccount(salt, about.account),
       call: cardCall(salt, call),
@@ -1203,14 +1209,19 @@ export class PluginApprovals {
     });
   }
 
+  /** What an open card has to say by now of the tries before it. */
+  #versionOf({ shown, text }: OpenCard) {
+    const { isStated, deliveries, knownAt } = text!;
+    const wasDone = (other: OwnerCard) => other.since <= knownAt;
+    const about = { deliveries, isStated, sendsMessage: true };
+    return versionOf(shown, this.#before(shown), wasDone, about);
+  }
+
   /** The card as it stands now, with when it was written. */
   #cardOf(open: OpenCard): ShownCard {
     const { shown, text } = open;
-    const { card, versions, isStated, deliveries, knownAt } = text!;
-    const tries = this.#before(shown);
-    const wasDone = (other: OwnerCard) => other.since <= knownAt;
-    const { reason, exact, mayAlreadyBeSent } =
-      versions[versionOf(shown, tries, wasDone, { deliveries, isStated, sendsMessage: true })];
+    const { card, versions } = text!;
+    const { reason, exact, mayAlreadyBeSent } = versions[this.#versionOf(open)];
     const language = cardLanguage(this.ledger, shown.sessionId);
     const written = whenWritten(shown.at, this.timeZone?.())[language];
     const message = card.args.message && {
@@ -1403,7 +1414,10 @@ export class PluginApprovals {
       card.threadGeneration = to;
       if (card.told?.by) this.#inherited.add(Object.assign(card.told, { isInDoubt: true }));
       const open = this.#open.get(card.approvalId);
-      if (open) this.#openStore.note(open);
+      if (!open) continue;
+      // A yes makes the call for this scope, and so does a card that comes of it.
+      open.scope.threadGeneration = to;
+      this.#openStore.note(open);
     }
     for (const card of this.#closed.get(sessionId) ?? [])
       if (card.threadGeneration === from) card.threadGeneration = to;
@@ -1612,6 +1626,16 @@ export class PluginApprovals {
   /** The owner approved a card, or it is known what became of one, or that nobody will say. */
   #reviewWaiting() {
     for (const up of this.#pending.values()) up.review();
+    // Nothing waits for a card that was put aside, so nobody else would show it again.
+    const sessions = new Set<string>();
+    for (const card of this.#open.values()) {
+      if (card.state !== "aside") continue;
+      const version = this.#versionOf(card);
+      if (version === this.#asideAs.get(card)) continue;
+      this.#asideAs.set(card, version);
+      sessions.add(card.shown.sessionId);
+    }
+    for (const sessionId of sessions) this.asides.onChanged?.(sessionId);
   }
 
   /** Notes what the call came to, once it is over, and tells of it. */
@@ -1634,6 +1658,9 @@ export class PluginApprovals {
       for (const up of this.#pending.values())
         if (isSame(up.shown, card) && this.#everywhere(up.shown.sessionId).includes(card))
           this.#report(up.waiting());
+      for (const open of this.#open.values())
+        if (open.state === "aside" && isSame(open.shown, card))
+          this.#report(this.#answerable(open).waiting());
       this.#reviewWaiting();
     });
   }
@@ -1929,6 +1956,7 @@ export class PluginApprovals {
       server,
       tool,
       arguments: toolArgs,
+      attached = [],
       permissionTier,
       decision,
       message,
@@ -1967,6 +1995,13 @@ export class PluginApprovals {
       const valid = () =>
         !signal.aborted && (current() || (outlivesTurn && options.ownerStays?.() === true));
       const thisCall = { plugin, server, tool, arguments: toolArgs, by };
+      const exactCall = {
+        plugin,
+        server,
+        tool: tool.name,
+        arguments: toolArgs,
+        files: attached.map(({ content }) => content),
+      };
       const unclearBefore = () => (purchase || isOwnTool ? undefined : mayPayTwice(thisCall));
       /**
        * What the card says about that, and what a yes to those words lets the job go on after. A yes to
@@ -2203,15 +2238,12 @@ export class PluginApprovals {
       const repeated = options.repeats ? this.#open.get(options.repeats) : undefined;
       if (repeated?.state === "approved" && valid()) {
         const { agentId, salt, shown, call } = repeated;
-        const isCall =
-          by === agentId &&
-          call === cardCall(salt, { plugin, server, tool: tool.name, arguments: toolArgs });
+        const isCall = by === agentId && call === cardCall(salt, exactCall);
         const isAccount = account !== undefined && cardAccount(salt, account) === repeated.account;
-        const isMessage = !message || matches.at(-1) === shown.matches.at(-1);
+        const isMessage = withMessage && matches.at(-1) === shown.matches.at(-1);
         if (isCall && isAccount && isMessage) {
           const unkept = this.#useOpen(repeated, message, callOutcome);
           if (unkept) return settle("over", undefined, undefined, unkept.exact);
-          if (decision === "allow") return settle("approved");
           record("approved");
           return settle("approved", shown);
         }
@@ -2574,7 +2606,7 @@ export class PluginApprovals {
               account,
               asked: askedAs,
             },
-            { plugin, server, tool: tool.name, arguments: toolArgs },
+            exactCall,
             () => noteCall(approvalId),
           )
         : undefined;
@@ -2852,6 +2884,8 @@ export class PluginApprovals {
         return Object.assign(look, { mayOpen, begin, joins, taskId: scope.taskId });
       },
       followUpLimit(call: ToolOfServer & { arguments: Record<string, unknown>; by?: string }) {
+        // It is compared with the card that they approved, also where full access would not ask.
+        if (options.repeats && call.tool.annotations?.readOnlyHint !== true) return "ask" as const;
         const calls = madeEarlier(call);
         const args = fingerprint({ args: call.arguments });
         const same = calls.findLast(({ what }) => what.matches.includes(args));
