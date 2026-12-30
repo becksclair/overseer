@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import type { ErrandJudge } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { phonesForCallsToolName } from "./outbound-errand.ts";
+import { enrollPhone } from "./main-conversation-fixture.ts";
 import { NUMBER, voiceLine } from "./voice-line-fixture.ts";
 
 /** What the owner reads of a call depends on how far it got and on who ended it. */
@@ -247,6 +248,7 @@ test("an app that says nothing of the end leaves it open whether it rang", async
 /** The line at home, and next to it the owner's own phone, which is off. */
 async function twoPhones() {
   const line = await voiceLine({ wakeWaitMs: 1 });
+  enrollPhone(line.ledger, "own");
   line.ledger.database.run(
     "UPDATE phone_line_settings SET default_outbound_device_role = 'outbound_companion'",
   );

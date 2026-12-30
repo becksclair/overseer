@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { CallPhones } from "./call-phones.ts";
 import { Ledger } from "./ledger.ts";
+import { enrollPhone } from "./main-conversation-fixture.ts";
 import { PhoneLineControlBridge } from "./phone-line-control.ts";
+import { isPaired } from "./phone-pairing.ts";
 import { createControlService } from "./service.ts";
 
 const LINE = "line-phone";
@@ -57,6 +59,7 @@ function start({ canWake = true, ledger = new Ledger(":memory:") } = {}) {
     defaultOutboundDeviceRole: "outbound_companion",
   });
   cleanups.push(() => bridge.close());
+  for (const phone of [LINE, OWN]) if (!isPaired(ledger, phone)) enrollPhone(ledger, phone);
   const phones = new CallPhones(ledger, bridge, () => canWake);
   const connect = (deviceId: string) => {
     const stream = new AbortController();
@@ -115,6 +118,17 @@ describe("the phones that place calls", () => {
     expect(own().missing).toEqual(["The aerial fell off"]);
     phones.reported(OWN, health([], "disabled"));
     expect(own().missing).toEqual([expect.stringContaining("switched off on it")]);
+  });
+
+  test("are taken for landed once nobody hears from them in airplane mode", () => {
+    const { phones, connect, own } = start();
+    const leave = connect(OWN);
+    phones.reported(OWN, health([problem("airplane_mode")]));
+    expect(own()).toMatchObject({ readiness: "not_ready", missing: ["It is in airplane mode."] });
+    leave();
+    expect(own().readiness).toBe("asleep");
+    phones.reported(OWN, health([problem("no_sim")]));
+    expect(own().readiness).toBe("not_ready");
   });
 
   test("that no push can wake need Overseer opened on them", () => {
@@ -188,6 +202,7 @@ describe("what goes wrong on a phone", () => {
 
 test("a phone reports over HTTP, for itself only", async () => {
   const ledger = new Ledger(":memory:");
+  enrollPhone(ledger, OWN);
   const bridge = new PhoneLineControlBridge({ keepaliveIntervalMs: 0 });
   bridge.configureDevices({ outboundCompanionDeviceId: OWN });
   const service = createControlService({
