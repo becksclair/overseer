@@ -905,10 +905,11 @@ export class JobAlerts {
     const workers = readWorkers();
     // The answer is not complete while they work, and their end brings this back here.
     if (workers.running && (isCalledOff || (!workers.onCard && !workers.onlyLooks))) return;
-    // So does the end of a message to this job that a worker found something for. It may tell it itself.
+    // So does the end of a message to this job that has what a worker found, and may tell it itself.
     const isAtWork = (message: string) =>
       this.#endOf(sessionId, message)?.terminalEventSequence === null;
-    if (workers.finished.some(({ message }) => message && isAtWork(message))) return;
+    if (workers.finished.some(({ message, toldAt }) => message && toldAt && isAtWork(message)))
+      return;
     // What finished in this very millisecond could not be told from what follows it.
     if (workers.running && workers.finished.some(({ at }) => at === checkedAt)) {
       await Bun.sleep(1);

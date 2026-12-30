@@ -2054,12 +2054,10 @@ async function afterCall({
   const to = { kind: "task", id: taskId, sessionId: "voice-1" } as const;
   const [request] = ledger.requests.of(to);
   const messages = written.map((instruction, index) => {
-    const { ask, finish } = on(ledger, "voice-1");
-    const message = ask({ id: `message-${index}`, instruction });
-    finish(message, "Noted.");
+    const { id } = on(ledger, "voice-1").ask({ id: `message-${index}`, instruction });
     const turn = `accepted:message-${index}`;
     noteReceipt(ledger.database, request!.id, "change", { to: { kind: "helper", id: "h" }, turn });
-    return message.id;
+    return id;
   });
   if (isPrivate) recordSources(ledger.database, "voice-1", messages[0]!, "kept-out");
   const finished = found.map(({ cameAfter = 0, wasAtHand, for: place, ...one }) => ({
@@ -2527,38 +2525,33 @@ describe("what she told them right as they asked", () => {
   });
 });
 
-test("what came of a change waits for her answer to it, which can tell it", async () => {
+test("what came of a change is told, also if she gets it later and answers only the rest", async () => {
   const { ledger, taskId, workers, alerts } = await typedOn();
   workers.running = false;
   alerts.changed("voice-1");
   await until(() => open(ledger) === 0);
   const goOn = alerts.goesOn("voice-1", taskId);
   const { ask, finish } = on(ledger, "voice-1");
-  const message = ask({ id: "tickets", instruction: "And the tickets?" });
+  const message = ask({ id: "trip", instruction: "Is the train on time, and where is the hotel?" });
   const at = new Date().toISOString();
-  const found = { text: "They are cancelled.", said: "no", at, message: message.id } as const;
-  let looks = 0;
+  const text = "The train was cancelled.";
+  const found = { text, said: "no", at, message: message.id, sources: [] } as const;
+  let isLookedAt = false;
   Object.defineProperty(workers, "finished", {
     configurable: true,
     get: () => {
-      looks += 1;
-      return [{ ...found, sources: [] }];
+      isLookedAt = true;
+      return [found];
     },
   });
   goOn();
-  await until(() => looks > 0);
+  await until(() => isLookedAt);
 
-  // She is given it only now, and answers with it.
-  const given = [{ ...found, sources: [], toldAt: at }];
-  Object.defineProperty(workers, "finished", { value: given });
-  finish(message, "The tickets are cancelled.");
+  Object.defineProperty(workers, "finished", { value: [{ ...found, toldAt: at }] });
+  finish(message, "The hotel is at 17 High Street.");
   alerts.changed("voice-1");
   await until(() => open(ledger) === 0);
-  expect(
-    jobs(ledger)
-      .map(({ summary }) => summary)
-      .join(),
-  ).not.toContain(found.text);
+  expect(jobs(ledger).map(({ summary }) => summary)).toContainEqual(expect.stringContaining(text));
 });
 
 /** They told her on the call to leave it, and something came of it all the same. */
