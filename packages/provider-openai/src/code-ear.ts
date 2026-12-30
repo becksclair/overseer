@@ -327,6 +327,75 @@ export function writtenCodes(text: string, least = 4): string[] {
   return [...new Set([...readings(text, least, false), ...readings(text, least, true)])];
 }
 
+/** `text` goes by the word a letter is spelled with, `named` by its own name: "Q for Cordoba". */
+type Part = { text: string; unclear?: boolean; named?: string; isSpelled?: boolean; at: number };
+
+/**
+ * A code that stands there written as one, if what is beside it says it again. Joined to it, that
+ * would make another code: "QF-3085: Q for Quebec, F for Foxtrot, three zero eight five". An
+ * ordinary word can look like a letter at either end: "will be QF-3085", "OK?".
+ */
+function saidAgain(parts: Part[], isApart: (part: Part) => boolean): Part[] | undefined {
+  const lines = [parts.map(({ text }) => text), parts.map(({ text, named }) => named ?? text)].map(
+    (texts) => {
+      let length = 0;
+      const starts = [0, ...texts.map((one) => (length += one.length))];
+      const partAt = new Map(starts.map((at, part) => [at, part]));
+      return { said: texts.join(""), starts, partAt };
+    },
+  );
+  // Outside of these there are only words that stand apart and may be no letters at all.
+  let firstClear = 0;
+  while (parts[firstClear]?.unclear && parts[firstClear + 1] && isApart(parts[firstClear + 1]!))
+    firstClear += 1;
+  let lastClear = parts.length;
+  while (lastClear > 1 && parts[lastClear - 1]!.unclear && isApart(parts[lastClear - 1]!))
+    lastClear -= 1;
+
+  for (let from = 0, to = 0; from < parts.length; from = to) {
+    to = from + 1;
+    while (to < parts.length && !isApart(parts[to]!)) to += 1;
+    const code = parts
+      .slice(from, to)
+      .map(({ text }) => text)
+      .join("");
+    // Shorter figures can be a group of a longer number: "4567 4567".
+    if (!/^(?=.*[A-Z])(?:\D*\d){3}|^\d{5}/u.test(code)) continue;
+
+    const letters = code.replaceAll(/\d/gu, "");
+    const again = [code, code.replaceAll(/\D/gu, ""), ...(letters.length > 1 ? [letters] : [])];
+    /** How far the parts on one side of it go on saying all of it, or its digits or letters. */
+    const reach = (part: number, way: 1 | -1) => {
+      const ends = new Set([part]);
+      for (const { said, starts, partAt } of lines) {
+        const places = new Set([starts[part]!]);
+        for (const at of places) {
+          ends.add(partAt.get(at) ?? part);
+          for (const one of again) {
+            const next = at + one.length * way;
+            if (next >= 0 && said.startsWith(one, Math.min(at, next))) places.add(next);
+          }
+        }
+        // "QF-3085, Q for Quebec" has only its first letter.
+        for (let size = 1; size <= letters.length; size += 1) {
+          const [start, end] = way > 0 ? [part, part + size] : [part - size, part];
+          if (!parts[way > 0 ? end - 1 : start]?.isSpelled) break;
+          if (letters.startsWith(said.slice(starts[start], starts[end])))
+            ends.add(part + size * way);
+        }
+      }
+      return way > 0 ? Math.max(...ends) : Math.min(...ends);
+    };
+    const first = reach(from, -1);
+    if (first > firstClear) continue;
+    const last = reach(to, 1);
+    // A word right beside the code may still belong to it.
+    if (last >= lastClear && (first < from || last > to))
+      return parts.slice(first < from ? from : 0, last > to ? to : parts.length);
+  }
+  return undefined;
+}
+
 /** `corrects`: a word may correct the last of several letters written together. */
 function readings(text: string, least: number, corrects: boolean): string[] {
   // A redacted name ends a code. "[laugh]" does not.
@@ -336,8 +405,11 @@ function readings(text: string, least: number, corrects: boolean): string[] {
   const joined = (index: number) => /^[\s-]*$/u.test(between(spoken, matches, index));
   const codes: string[] = [];
   /** `unclear` parts may be words beside the code: "ID 4567", "4567 a nombre de Clara". */
-  let parts: { text: string; unclear?: boolean }[] = [];
+  let parts: Part[] = [];
+  /** Whether it is written apart from what comes before it. A hyphen keeps a code together. */
+  const isApart = ({ at }: Part) => !/^-?$/u.test(between(spoken, matches, at - 1));
   const end = () => {
+    parts = saidAgain(parts, isApart) ?? parts;
     const first = parts.findIndex(({ unclear }) => !unclear);
     const last = parts.findLastIndex(({ unclear }) => !unclear);
     for (let from = 0; from <= first; from += 1)
@@ -361,7 +433,7 @@ function readings(text: string, least: number, corrects: boolean): string[] {
     const owns = tokens[index] === "one" && /^['’]\p{L}/u.test(between(spoken, matches, index));
     const number = owns || (spelling?.used ?? 1) > 1 ? undefined : numberAt(tokens, index, joined);
     if (number) {
-      parts.push({ text: number.digits });
+      parts.push({ text: number.digits, at: index });
       index += number.used - 1;
     } else if (spelling) {
       const { letters, spelled, used } = spelling;
@@ -369,6 +441,9 @@ function readings(text: string, least: number, corrects: boolean): string[] {
       parts.push({
         text: letters.slice(0, -1) + (spelled?.letter ?? letters.at(-1)),
         unclear: letters.length > 1 || (!spelled && LETTER_OR_WORD.test(word)),
+        named: letters,
+        isSpelled: !!spelled,
+        at: index,
       });
       index += used - 1;
     } else if (!PASSED_OVER.test(word)) end();

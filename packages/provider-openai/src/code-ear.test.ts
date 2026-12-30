@@ -77,6 +77,60 @@ test("writes down a code as it was spoken", () => {
     expect(writtenCodes(said)).toEqual([...written]);
 });
 
+test("a code that is said again beside itself is one code", () => {
+  for (const [said, ...written] of [
+    ["La referencia es QF-3085 —cu de queso, efe de Francia—.", "QF3085", "3085"],
+    ["QF-3085, cu de queso y efe de Francia. Gracias", "QF3085", "3085"],
+    // The word for the first letter is wrong.
+    ["Es cu de Córdoba, efe de Francia: QF-3085, tres, cero, ocho, cinco.", "QF3085", "3085"],
+    ["QF-3085: cu de queso, efe de Francia, guion, tres, cero, ocho, cinco.", "QF3085", "3085"],
+    ["Q for Quebec, F for Foxtrot, three zero eight five, QF3085, QF-3085", "QF3085", "3085"],
+    ["7741-LM, L for Lima, M for Mike", "7741LM", "7741"],
+    ["M-300, M for Mike", "M300"],
+    ["300055866, three zero zero zero, five five, eight six six", "300055866"],
+    ["K-4408, four four zero eight", "K4408"],
+    // An ordinary word at either end can look like a letter.
+    [
+      "Your reference will be QF-3085: Q for Quebec, F for Foxtrot, three zero eight five.",
+      "BQF3085",
+      "QF3085",
+      "3085",
+    ],
+    ["QF-3085: cu de queso, efe de Francia, tres, cero, ocho, cinco, OK?", "QF3085", "3085"],
+    [
+      "Order ID 300055866: three zero zero zero, five five, eight six six.",
+      "ID300055866",
+      "300055866",
+    ],
+    ["Es de QF-3085, cu de queso, efe de Francia", "DQF3085", "QF3085", "3085"],
+    ["Order ID 300055866, OK?", "ID300055866OK", "ID300055866", "300055866OK", "300055866"],
+    // What says something new goes on with it.
+    ["QF-3085, two", "QF30852", "30852"],
+    ["QF-3085, three zero eight six", "QF30853086", "30853086"],
+    ["W for Whiskey, one two three, W for Whiskey", "W123W"],
+    ["K-4408, K", "K4408K"],
+    ["AB-12, 12", "AB1212", "1212"],
+    ["4567 4567", "45674567"],
+  ] as const)
+    expect(writtenCodes(said)).toEqual([...written]);
+});
+
+test("a code said over and over is one code, unless something else follows", () => {
+  for (const [said, code] of [
+    ["QF-3085", "QF3085"],
+    ["3085-QF", "3085QF"],
+    ["A1B23", "A1B23"],
+    ["K-4408", "K4408"],
+    ["300055866", "300055866"],
+  ] as const) {
+    const again = `${said}, `.repeat(200);
+    expect(writtenCodes(again)).toContain(code);
+    expect(writtenCodes(`${again}9`)).not.toContain(code);
+    // Each of these words could be left out by itself.
+    expect(writtenCodes("OK ".repeat(200) + again)).toContain(code);
+  }
+});
+
 test("accepts a code however the listener writes it", () => {
   for (const [said, ...heard] of [
     [
