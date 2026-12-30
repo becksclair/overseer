@@ -460,7 +460,7 @@ async function resolvePeerFactory(
  * Constructs the full standalone Overseer phone-line bridge wired to:
  * 1. Vocalis gateway (cached IPv4 + mDNS fallback + TLS 1.3 SNI `vocalis.local` + pinned SPKI)
  * 2. Overseer's authoritative cellular call-state stream (`GET /v1/phone-line/call-state`)
- * 3. Overseer's `POST /v1/openai/calls` signaling (`sessionChannel: "phone_call"`, `recordCalls: false`)
+ * 3. Overseer's `POST /v1/openai/calls` signaling (`sessionChannel: "phone_call"`)
  *
  * Refuses to start without a real `WebRtcAudioPeerFactory` so audio is never silently dropped.
  */

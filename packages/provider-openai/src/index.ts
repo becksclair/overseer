@@ -750,6 +750,8 @@ export const DEFAULT_TIMING = {
 /** One step of a call for the host's private, local log. It carries what was said. */
 export type LiveDiagnostic = { type: string; voiceSessionId: string } & Record<string, unknown>;
 
+export type BackgroundTrust = "untrusted" | "owner_memory" | "daemon" | "transcript";
+
 export type LiveGatewayOptions = {
   onCausalTurn?: CausalObserver;
   apiKey: string;
@@ -933,6 +935,8 @@ export type LiveGatewayOptions = {
   }) => void;
   /** Confirmed by the provider, never inferred from local teardown. */
   onProviderClosed?: () => void;
+  /** A large context drop outside a full compaction, e.g. a standby engine replacement. */
+  onContextDropped?: (call: { voiceSessionId: string; providerSessionId: string }) => void;
   /** Live compacted the conversation (see `LiveContextMeter`); state was re-seeded. */
   onContextCompacted?: (compaction: {
     voiceSessionId: string;
@@ -960,11 +964,10 @@ export type LiveGatewayOptions = {
   isExternalPhoneSession?: (voiceSessionId: string) => boolean;
   /** Have OpenAI store each call (30 days) and hand its recording over after hang-up. */
   recordCalls?: boolean;
-  /**
-   * Isolated selftest/eval opt-in allowing `sessionChannel === "phone_call"` calls to be recorded.
-   * Production phone calls MUST leave this false/unset so phone audio is never stored.
-   */
+  /** Phone storage is opt-in per call, independent of standard session storage. */
   allowPhoneCallRecording?: boolean;
+  onPhoneRecordingStarted?: (sessionId: string, providerId: string, startedAt: number) => void;
+  onPhoneRecordingClosed?: (providerId: string) => void;
   /** Only the disposable voice selftest may capture private Analysis and recall audio. */
   allowAnalysisRecording?: boolean;
   /** Stereo WAV: the user on the left channel, the assistant on the right. */
@@ -1622,7 +1625,7 @@ type ActiveCall = {
   sessionChannel: "standard" | "phone_call";
   /** Startup-only GPT-Live reply pacing configured for this session. */
   speechEagerness?: OpenAiSpeechEagerness;
-  /** Per-call audio recording flag; strictly false for production SkyPhone calls and explicit opt-outs. */
+  /** Whether this provider session was created with storage enabled. */
   recordCall: boolean;
   onStored?: (providerSessionId: string) => void;
   /** For the notes she is sent. They are worded in the owner's languages only. */
@@ -3136,14 +3139,14 @@ export class OpenAiLiveGateway {
     voiceSessionId: string;
     sdp: string;
     dcid?: typeof OPENAI_WEBRTC_DATA_CHANNEL_ID;
-    /** Present for SkyPhone calls; forces per-call audio recording off unless explicit selftest opt-in is enabled. */
+    /** Identifies a phone call, which has its own recording setting. */
     sessionChannel?: "standard" | "phone_call";
     callDirection?: "inbound" | "outbound";
     /** What she rings somebody else for, if she does. Then the keys of a phone menu are pressed in time. */
     errand?: () => string | undefined;
     /** Startup-only GPT-Live reply pacing; defaults to `low` for phone calls and model default otherwise. */
     speechEagerness?: OpenAiSpeechEagerness;
-    /** Explicit per-call recording opt-out; `false` always disables OpenAI call audio storage & WAV fetch. */
+    /** Opt in on phone calls, or opt out on standard calls. */
     recordCalls?: boolean;
     /** Android identifies the logical call even when it calls right back on the same thread. */
     isMediaReconnect?: boolean;
@@ -3424,9 +3427,9 @@ export class OpenAiLiveGateway {
         ? "phone_call"
         : "standard";
     const recordCall =
-      this.opts.recordCalls === true &&
-      input.recordCalls !== false &&
-      (effectiveSessionChannel !== "phone_call" || this.opts.allowPhoneCallRecording === true) &&
+      (effectiveSessionChannel === "phone_call"
+        ? input.recordCalls === true && this.opts.allowPhoneCallRecording === true
+        : this.opts.recordCalls === true && input.recordCalls !== false) &&
       ((swapMode !== "enter" && !recall) || this.opts.allowAnalysisRecording === true);
     const trackProviderId = (id: string) => {
       if (input.forkFrom) {
@@ -3819,6 +3822,13 @@ export class OpenAiLiveGateway {
           )
             throw new Error("Live fork failed to refresh current context");
         }
+      }
+      if (recordCall && effectiveSessionChannel === "phone_call") {
+        this.opts.onPhoneRecordingStarted?.(
+          input.voiceSessionId,
+          providerSessionId,
+          call.startedAt,
+        );
       }
       this.calls.set(input.voiceSessionId, call);
       if (forkedFrom) {
@@ -4425,7 +4435,14 @@ export class OpenAiLiveGateway {
       call.unheard.forgetNotes();
       if (call.capabilitiesTracked || this.isVideoActive(call)) this.syncCapabilities(call, true);
     }
-    if (!compaction) return;
+    if (!compaction) {
+      if (contextDropped)
+        this.opts.onContextDropped?.({
+          voiceSessionId: call.voiceSessionId,
+          providerSessionId: call.providerSessionId,
+        });
+      return;
+    }
     // Appended instructions survive a compaction; thinking and commentary may not, and the
     // replacement engine keeps only about 8,000 tokens of history. Restate what she must not lose.
     call.background.push(
@@ -10678,10 +10695,11 @@ export class OpenAiLiveGateway {
     brief: string;
     /**
      * `"untrusted"` (default) is private or third-party data.
+     * `"transcript"` is untrusted speech recognition from before a compaction.
      * `"owner_memory"` is reserved for facts already in the owner's own memory/dossier.
      * `"daemon"` is the daemon's own wording, such as the time, and needs no fence around it.
      */
-    trust?: "untrusted" | "owner_memory" | "daemon";
+    trust?: BackgroundTrust;
     /** Where it comes from. Untrusted text without this ends the capture of her replies. */
     sources?: Sources;
   }): void {
@@ -10699,12 +10717,14 @@ export class OpenAiLiveGateway {
         ? ["", ""]
         : isTrusted
           ? [prompts.addMemoryHeader, prompts.addMemoryFooter]
-          : [prompts.addBackgroundHeader, prompts.addBackgroundFooter];
+          : input.trust === "transcript"
+            ? [prompts.addTranscriptHeader, "\ntranscript>>>"]
+            : [prompts.addBackgroundHeader, prompts.addBackgroundFooter];
     const room = MAX_APPEND_CHARS - byteLength(header + end);
     // Pointer payloads have already been scrubbed and nonce-fenced. Escape
     // the outer wrapper only, not the inner opening and closing delimiters.
     const safe = input.volatile
-      ? brief.replace(/(facts|memory)>{3,}/giu, "$1>")
+      ? brief.replace(/(facts|memory|transcript)>{3,}/giu, "$1>")
       : brief.replace(/>{3,}/gu, ">");
     const parts = splitBrief(safe, room);
     if (input.isDay) {
@@ -15409,39 +15429,45 @@ export class OpenAiLiveGateway {
     };
   }
 
-  /** The recording is ready a few seconds after the session closes. */
   private async fetchRecording(call: ActiveCall): Promise<void> {
+    if (call.sessionChannel === "phone_call" && this.opts.onPhoneRecordingClosed) {
+      this.opts.onPhoneRecordingClosed(call.providerSessionId);
+      return;
+    }
+    try {
+      const wav = await this.downloadRecording(call.providerSessionId);
+      this.opts.onRecording?.({
+        voiceSessionId: call.voiceSessionId,
+        providerSessionId: call.providerSessionId,
+        startedAt: call.startedAt,
+        wav,
+      });
+      if (wav.length && !call.analysis) call.onStored?.(call.providerSessionId);
+    } catch (error) {
+      this.opts.onError?.(error);
+    }
+  }
+
+  /** Content becomes available after hang-up. A pending phone download can resume after restart. */
+  async downloadRecording(providerSessionId: string, signal?: AbortSignal): Promise<Uint8Array> {
     for (let attempt = 0; attempt < 20; attempt += 1) {
       await new Promise((resolve) => setTimeout(resolve, this.timing.recordingPollMs));
+      signal?.throwIfAborted();
       try {
         const response = await (this.opts.fetch ?? fetch)(
-          `https://api.openai.com/v1/live/sessions/${encodeURIComponent(call.providerSessionId)}/content`,
-          { headers: { Authorization: `Bearer ${this.opts.apiKey}` } },
+          `https://api.openai.com/v1/live/sessions/${encodeURIComponent(providerSessionId)}/content`,
+          { headers: { Authorization: `Bearer ${this.opts.apiKey}` }, signal },
         );
-        if (!response.ok) {
-          await response.body?.cancel().catch(() => {});
-          continue;
-        }
-        const wav = new Uint8Array(await response.arrayBuffer());
-        this.opts.onRecording?.({
-          voiceSessionId: call.voiceSessionId,
-          providerSessionId: call.providerSessionId,
-          startedAt: call.startedAt,
-          wav,
-        });
-        if (wav.length && !call.analysis) {
-          try {
-            call.onStored?.(call.providerSessionId);
-          } catch (error) {
-            this.opts.onError?.(error);
-          }
-        }
-        return;
+        if (response.ok) {
+          const wav = new Uint8Array(await response.arrayBuffer());
+          if (wav.length) return wav;
+        } else await response.body?.cancel().catch(() => {});
       } catch (error) {
+        signal?.throwIfAborted();
         this.opts.onError?.(error);
       }
     }
-    this.opts.onError?.(new Error(`No recording became available for ${call.providerSessionId}`));
+    throw new Error(`No recording became available for ${providerSessionId}`);
   }
 
   /** Returns a promise while the last words of a call may still turn out to belong in the conversation. */

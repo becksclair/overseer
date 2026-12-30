@@ -34,6 +34,7 @@ import { Ledger } from "./ledger.ts";
 import { createOperatorRuntime, type OperatorRuntimeOptions } from "./runtime.ts";
 import type {
   Arrival,
+  BackgroundTrust,
   FactReach,
   HeardState,
   StandingRule,
@@ -614,6 +615,7 @@ export class FakeOpenAiRealtime {
     voiceSessionId: string;
     providerSessionId: string;
     brief: string;
+    trust?: BackgroundTrust;
     sources?: Sources;
     isCurrent?: () => boolean;
     onSent?: () => void;

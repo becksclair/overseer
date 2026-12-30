@@ -140,6 +140,7 @@ export interface ChatTimelineOptions {
   /** Shows what was said without a way to change it or to send it again. */
   readOnly?: boolean;
   assistantName?: string;
+  recording?: import("@overseer/protocol").RecordingApi;
   /** Asks for the missing brief of a call. The changed call arrives through `setCall`. */
   onRetryBrief?: (callId: string, sessionId?: string) => Promise<void>;
   /**
@@ -197,6 +198,7 @@ export const messagesIn = ({ requests }: Pick<CallCard, "requests">): Identified
   );
 /** A call between the assistant and someone else, from the phone inbox. */
 export interface OutsideCall {
+  callSessionId?: string;
   callId: string;
   /** Who it was with. */
   title: string;
