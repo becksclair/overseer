@@ -757,6 +757,8 @@ export type LiveGatewayOptions = {
   judgeLastWords?: LastWordsJudge;
   /** Tells which key of a phone menu to press while the menu talks, on calls with an `errand`. */
   judgePhoneMenu?: PhoneMenuJudge;
+  /** How many tries in a row a phone menu has not taken, or 0 once that no longer holds. */
+  onKeysNotTaken?: (of: { voiceSessionId: string; tries: number }) => void;
   /** Tells whether words answer what earlier work waits to be told. */
   matchAnswer?: AnswerMatcher;
   /** She asked for this as she hung up, and it needs the call. */
@@ -10934,6 +10936,8 @@ export class OpenAiLiveGateway {
     if (!judgePhoneMenu) return;
     const { voiceSessionId, providerSessionId } = call;
     let last: string | undefined;
+    // What a voice before this one reported does not hold for what this one hears.
+    this.opts.onKeysNotTaken?.({ voiceSessionId, tries: 0 });
     call.phoneMenu = new PhoneMenuReader({
       errand,
       language: call.language,
@@ -10950,11 +10954,16 @@ export class OpenAiLiveGateway {
         }),
       onVerdict: ({ latencyMs, ...verdict }) => {
         // It is asked for every few words, so only what is new gets into the log.
-        const now = [verdict.press, verdict.key, verdict.line].join();
+        const now = [verdict.press, verdict.key, verdict.line, verdict.next].join();
         if (now !== last) this.diagnose(call, "phone_menu", { ...verdict, latencyMs });
         last = now;
       },
       onPressed: (key) => this.giveNote(call, openAiPrompts(call.locale).menuKeyPressed(key)),
+      onNotTaken: (tries) => {
+        // A call can be over by now, but not replaced by a voice that met no menu yet.
+        const now = this.calls.get(voiceSessionId);
+        if (!now || now === call) this.opts.onKeysNotTaken?.({ voiceSessionId, tries });
+      },
       onError: (error) => this.opts.onError?.(error),
     });
   }

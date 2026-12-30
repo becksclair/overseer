@@ -429,6 +429,8 @@ export type ActiveOutboundErrandSession = Omit<
     callId?: PendingOutboundCallContext["callId"];
     firstSoundMs?: number | null;
     keysPressed?: number;
+    /** Tries in a row that a phone menu had not taken when the call ended. */
+    keysNotTaken?: number;
     /** They ended it from the live view of the call. */
     isEndedByOwner?: boolean;
     escalated: boolean;
@@ -1601,6 +1603,7 @@ function extractStructuredOutcomeFromTranscript(
     zone,
     noPickup: why,
     keysPressed: active.keysPressed,
+    keysNotTaken: active.keysNotTaken,
     errandId: active.errandId,
     venueName: active.brief.venueName,
     phoneNumber: active.phoneNumber,
@@ -4357,6 +4360,13 @@ export class OutboundErrandOrchestrator {
     const active = this.#activeByPhoneSessionId.get(phoneSessionId);
     if (active)
       active.keysPressed = (active.keysPressed ?? 0) + digits.replaceAll(/[,wW]/gu, "").length;
+  }
+
+  /** A phone menu has not taken that many tries in a row, or 0 once it has gone on. */
+  keysNotTaken(phoneSessionId: string, tries: number): void {
+    // The last words of a menu can be read only once the voice has left.
+    const active = this.#endingOrActive().find((call) => call.phoneSessionId === phoneSessionId);
+    if (active) active.keysNotTaken = tries;
   }
 
   /**
