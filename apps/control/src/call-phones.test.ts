@@ -120,6 +120,29 @@ describe("the phones that place calls", () => {
     expect(own().missing).toEqual([expect.stringContaining("switched off on it")]);
   });
 
+  test("name the headset only where the sound of calls comes from it", async () => {
+    const samples = await Bun.file(
+      new URL("../../../packages/protocol/src/phone-line-health-samples.json", import.meta.url),
+    ).json();
+    const { phones, connect } = start();
+    connect(LINE);
+    const missing = (sample: string) => {
+      phones.reported(LINE, samples[sample]);
+      return phones.missing(LINE);
+    };
+    expect(missing("line")).toEqual([]);
+    expect(missing("line without its headset")).toEqual([
+      "The headset for the sound of calls is not connected to it.",
+      "The service for the sound of its headset is not running.",
+    ]);
+    expect(missing("line whose headset has no service")).toEqual([
+      "The service for the sound of its headset is not running.",
+    ]);
+    expect(missing("line without Shizuku")).toEqual([
+      expect.stringContaining("Open Shizuku on that phone and start it."),
+    ]);
+  });
+
   test("are taken for landed once nobody hears from them in airplane mode", () => {
     const { phones, connect, own } = start();
     const leave = connect(OWN);

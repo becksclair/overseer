@@ -80,6 +80,8 @@ const NOT_THE_PHONE = new Set([
 
 /** Without Shizuku these are missing too. */
 const FROM_SHIZUKU = new Set(["native_audio_unavailable", "precise_call_observer_unavailable"]);
+/** Only the second way for the sound of calls, where the phone's own is missing as well. */
+const HEADSET = new Set(["vocalis_headset_disconnected", "vocalis_gateway_unhealthy"]);
 
 const NOTICES = {
   en: {
@@ -352,15 +354,17 @@ function causes(
   if (role === "disabled") return [texts.companion_mode_off!];
   const alerts = actionableAlerts.filter(
     ({ code, severity }) =>
-      severity === "error" &&
+      severity !== "info" &&
       !NOT_THE_PHONE.has(code) &&
       // A phone says this before it goes, and nothing once the owner has landed.
       (isConnected || code !== "airplane_mode"),
   );
   const isShizuku = alerts.some(({ code }) => code.startsWith("shizuku_"));
+  const lacksOwnSound = isShizuku || alerts.some(({ code }) => code === "native_audio_unavailable");
   return alerts
     .filter(({ code }) => {
       if (code === "no_viable_audio_path") return alerts.length === 1;
+      if (HEADSET.has(code)) return !lacksOwnSound;
       return !isShizuku || !FROM_SHIZUKU.has(code);
     })
     .map(({ code, summary }) => (Object.hasOwn(texts, code) ? texts[code]! : summary));

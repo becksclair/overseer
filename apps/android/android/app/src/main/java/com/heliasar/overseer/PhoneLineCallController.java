@@ -2562,7 +2562,9 @@ final class PhoneLineCallController {
         );
         switch (transition.action()) {
             case IGNORE -> {
-                // Unarmed personal calls and inbound calls are strictly untouched.
+                // Unarmed personal calls and inbound calls are strictly untouched. This can be the end
+                // of a call that the owner took over, which was reported as idle when they did.
+                if (waitingDeviceRole != null) daemonTransport.onceStatesAreSent(pairing);
             }
             case REPORT_DIALING -> {
                 PhoneLineCallState.Snapshot snap = stateTracker.updateFromCompanionOutbound(

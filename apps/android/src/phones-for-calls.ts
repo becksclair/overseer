@@ -108,6 +108,8 @@ const MISSING: Record<string, ReadyToCall> = {
     next: { tap: "leave_airplane_mode", label: "Open airplane mode settings" },
   },
 };
+/** The connection, and nothing about the phone itself. */
+const AWAY = new Set(["daemon_disconnected", "daemon_stale"]);
 /** The headset is for the line only. */
 const NEEDS_OWN_SOUND: ReadyToCall = {
   tone: "action",
@@ -132,18 +134,18 @@ export function readyToCall(
       title: "This device cannot place calls",
       detail: "Open Overseer on a phone to let your assistant call from it.",
     };
+  if (companion?.waitingDeviceRole)
+    return {
+      tone: "off",
+      title: "This changes once the call is over",
+      detail: "The call that is open now goes on as it began.",
+    };
   if (!chosen)
     return {
       tone: "off",
       title: "This phone does not place calls",
       detail:
         "Switch it on below, and your assistant can call from this phone. Your own phone app stays as it is.",
-    };
-  if (companion?.waitingDeviceRole)
-    return {
-      tone: "off",
-      title: "This changes once the call is over",
-      detail: "The call that is open now goes on as it began.",
     };
   if (!health)
     return {
@@ -159,8 +161,10 @@ export function readyToCall(
       next: { tap: "switch_on", label: "Switch on calls" },
     };
 
-  const problems = health.actionableAlerts.filter(({ severity }) => severity === "error");
-  const isMissing = (code: string) => problems.some((problem) => problem.code === code);
+  const problems = health.actionableAlerts.filter(({ severity }) => severity !== "info");
+  const onPhone = problems.filter(({ code }) => !AWAY.has(code));
+  const isAway = onPhone.length < problems.length;
+  const isMissing = (code: string) => onPhone.some((problem) => problem.code === code);
   const mayCall = !permissions || (permissions.callPhone && permissions.answerPhoneCalls);
   const code = Object.keys(MISSING).find(isMissing);
   if (code === "native_audio_unavailable" && audio?.audioBackend === "vocalis")
@@ -168,7 +172,6 @@ export function readyToCall(
   if (!mayCall && (!code || code === "no_sim" || code === "airplane_mode")) return ALLOW_CALLS;
   if (code) return MISSING[code]!;
 
-  const isAway = isMissing("daemon_disconnected") || isMissing("daemon_stale");
   if (isAway && !chosen.isReachable)
     return {
       tone: "action",
@@ -177,11 +180,11 @@ export function readyToCall(
         "It is not connected, and it cannot be woken for a call. Check its internet connection and open Overseer again.",
     };
   // Between calls it need not be connected. It is woken when a call is placed.
-  if (!health.outboundDialReady && !isAway)
+  if (!health.outboundDialReady && (onPhone.length || !isAway))
     return {
       tone: "fallback",
       title: "This phone cannot place calls yet",
-      detail: problems.map(({ summary }) => `${summary}.`).join(" "),
+      detail: onPhone.map(({ summary }) => `${summary}.`).join(" "),
     };
   return {
     tone: "ready",

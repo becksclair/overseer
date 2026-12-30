@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import {
   DEFAULT_PHONE_LINE_SETTINGS,
   type PhoneLineDeviceHealth,
+  phoneLineDeviceHealthSchema,
   type PhoneLineDeviceRole,
   type PhoneLineSettings,
   type PhoneLineSettingsUpdate,
@@ -125,33 +126,16 @@ const mayCall = {
   answerPhoneCalls: true,
   readCallLog: true,
 };
-/** What the phone's own check says, with what it found missing. */
-const health = (
-  missing: string[] = [],
-  over: Partial<PhoneLineDeviceHealth> = {},
-): PhoneLineDeviceHealth => ({
-  deviceId: "this-phone",
-  role: "outbound_companion",
-  ready: missing.length === 0,
-  daemonConnected: true,
-  shizukuStatus: "ready",
-  nativeAudioStatus: "ready",
-  vocalisStatus: "not_configured",
-  roleConflict: false,
-  actionableAlerts: missing.map((code) => ({
-    code,
-    severity: "error",
-    summary: `About ${code}`,
-    remediation: "Repair it.",
-  })),
-  updatedAt: "2026-12-30T10:00:00.000Z",
-  outboundDialReady: missing.length === 0,
-  ...over,
-});
+/** The phone's own check, as PhoneLineHealthSamplesTest.java has written it down. */
+const samples: Record<string, unknown> = await Bun.file(
+  new URL("../../../packages/protocol/src/phone-line-health-samples.json", import.meta.url),
+).json();
+const health = (sample = "own phone"): PhoneLineDeviceHealth =>
+  phoneLineDeviceHealthSchema.parse(samples[sample]);
 /** The owner's own phone, set up for calls but for the permission to use Shizuku. */
 const ownPhone: ThisPhone = {
   companion: { ...companion, companionModeEnabled: true, deviceRole: "outbound_companion" },
-  health: health(["precise_call_observer_unavailable", "shizuku_permission_required"]),
+  health: health("own phone without the Shizuku permission"),
   audio,
   permissions: mayCall,
 };
@@ -358,14 +342,16 @@ test("a phone that was removed is not passed off as the one for calls", async ()
 });
 
 const LINE: typeof HOME = { ...HOME, isThisPhone: true };
-const onLine = (missing: string[], over: Partial<PhoneLineDeviceHealth> = {}) => ({
-  health: health(missing, { role: "full_line", ...over }),
-});
-const AWAY = ["daemon_disconnected"];
+const newProblem = {
+  ...health("own phone with no sound of calls"),
+  actionableAlerts: [
+    { code: "brand_new", severity: "error" as const, summary: "New", remediation: "Repair it." },
+  ],
+};
 
 test.each<[string, typeof OWN | undefined, Partial<ThisPhone>, string, NextTap | undefined]>([
   ["is not chosen", undefined, {}, "does not place calls", undefined],
-  ["is off", OWN, { health: health([], { role: "disabled" }) }, "switched off", "switch_on"],
+  ["is off", OWN, { health: health("not used for calls") }, "switched off", "switch_on"],
   ["is still what it was before", LINE, { health: health() }, "switched off", "switch_on"],
   [
     "is chosen during a call",
@@ -374,19 +360,39 @@ test.each<[string, typeof OWN | undefined, Partial<ThisPhone>, string, NextTap |
     "once the call is over",
     undefined,
   ],
-  ["is the phone app", OWN, { health: health(["role_conflict"]) }, "is the", "choose_phone_app"],
+  [
+    "is withdrawn during its call",
+    undefined,
+    { companion: { ...companion, waitingDeviceRole: "disabled" } },
+    "once the call is over",
+    undefined,
+  ],
+  [
+    "is the phone app",
+    OWN,
+    { health: health("own phone that is the phone app") },
+    "is the",
+    "choose_phone_app",
+  ],
   ["may not use Shizuku", OWN, {}, "may not use Shizuku", "allow_shizuku"],
   [
     "has no Shizuku running",
     OWN,
-    { health: health(["precise_call_observer_unavailable", "shizuku_not_running"]) },
+    { health: health("own phone without Shizuku") },
+    "Shizuku is not running",
+    "open_shizuku",
+  ],
+  [
+    "has no Shizuku running and is asleep",
+    OWN,
+    { health: health("own phone without Shizuku, away") },
     "Shizuku is not running",
     "open_shizuku",
   ],
   [
     "gives no sound of calls",
     OWN,
-    { health: health(["native_audio_unavailable", "no_viable_audio_path"]) },
+    { health: health("own phone with no sound of calls") },
     "cannot speak on this phone",
     undefined,
   ],
@@ -394,7 +400,7 @@ test.each<[string, typeof OWN | undefined, Partial<ThisPhone>, string, NextTap |
     "is set to a headset that only the line can use",
     OWN,
     {
-      health: health(["native_audio_unavailable", "no_viable_audio_path"]),
+      health: health("own phone set to the headset"),
       audio: { ...audio, available: true, audioBackend: "vocalis" },
     },
     "set to the headset",
@@ -407,52 +413,78 @@ test.each<[string, typeof OWN | undefined, Partial<ThisPhone>, string, NextTap |
     "may not make phone calls",
     "allow_calls",
   ],
-  ["has no SIM", OWN, { health: health(["no_sim"]) }, "no active SIM", undefined],
+  ["has no SIM", OWN, { health: health("own phone without a SIM") }, "no active SIM", undefined],
   [
     "is in airplane mode",
     OWN,
-    { health: health(["airplane_mode"], { outboundDialReady: true }) },
+    { health: health("own phone in airplane mode") },
     "airplane mode",
     "leave_airplane_mode",
   ],
   ["is ready", OWN, { health: health() }, "Ready", undefined],
-  ["is asleep", OWN, { health: health(AWAY) }, "Ready", undefined],
+  ["is asleep", OWN, { health: health("own phone, away") }, "Ready", undefined],
+  ["was long asleep", OWN, { health: health("own phone, silent for long") }, "Ready", undefined],
   [
     "is away and cannot be woken",
     { ...OWN, isReachable: false },
-    { health: health(AWAY) },
+    { health: health("own phone, away") },
     "cannot reach this phone",
     undefined,
   ],
   ["says nothing", OWN, { health: null }, "Not known", undefined],
-  ["names something new", OWN, { health: health(["brand_new"]) }, "cannot place calls", undefined],
+  ["names something new", OWN, { health: newProblem }, "cannot place calls", undefined],
   [
     "is the line without the phone app",
     LINE,
-    onLine(["role_dialer_not_held"]),
+    { health: health("line without the phone app") },
     "is not the phone app",
     "become_phone_app",
   ],
   [
     "is the line after a restart",
     LINE,
-    onLine(["shizuku_not_running", "vocalis_headset_disconnected", "no_viable_audio_path"]),
+    { health: health("line without Shizuku") },
     "Shizuku is not running",
     "open_shizuku",
   ],
   [
     "is the line without its headset, although Shizuku runs",
     LINE,
-    onLine(["vocalis_headset_disconnected", "no_viable_audio_path"]),
+    { health: health("line without its headset") },
     "headset for calls is not connected",
     "choose_sound",
   ],
-  ["is the line", LINE, onLine([]), "Ready", undefined],
+  [
+    "is the line without its headset and asleep",
+    LINE,
+    { health: health("line without its headset, away") },
+    "headset for calls is not connected",
+    "choose_sound",
+  ],
+  [
+    "is the line whose headset has no service",
+    LINE,
+    { health: health("line whose headset has no service") },
+    "headset for calls does not work",
+    "choose_sound",
+  ],
+  ["is the line", LINE, { health: health("line") }, "Ready", undefined],
 ])("a phone that %s names one next tap at most", (_, chosen, state, title, tap) => {
   const ready = readyToCall(chosen, { ...ownPhone, ...state });
   expect(ready.title).toContain(title);
   expect(ready.next?.tap).toBe(tap);
   expect(ready.tone === "ready").toBe(title === "Ready");
+});
+
+test("a phone is called ready only if a call gets out, or once it is woken", () => {
+  const wrong = Object.keys(samples).filter((name) => {
+    const checked = health(name);
+    const chosen = { role: checked.role, isReachable: true } as typeof OWN;
+    const { tone } = readyToCall(chosen, { ...ownPhone, health: checked });
+    const isFine = checked.actionableAlerts.every(({ code }) => code.startsWith("daemon_"));
+    return (tone === "ready") !== isFine;
+  });
+  expect(wrong).toEqual([]);
 });
 
 test("a bad number is explained at its field, and Enter adds instead of saving", async () => {

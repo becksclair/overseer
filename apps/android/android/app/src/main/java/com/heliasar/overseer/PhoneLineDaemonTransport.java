@@ -281,6 +281,11 @@ final class PhoneLineDaemonTransport {
 
     private void drainStateUploads(String pairing) {
         sendStates(pairing);
+        onceStatesAreSent(pairing);
+    }
+
+    /** Tells the controller if every state is out. Otherwise it is told after the last one. */
+    void onceStatesAreSent(String pairing) {
         synchronized (stateUploadLock) {
             if (!current(pairing) || stateUploadInFlight || pendingStateUpload != null) return;
         }
