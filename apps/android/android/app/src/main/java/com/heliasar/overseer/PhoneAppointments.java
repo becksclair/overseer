@@ -166,6 +166,7 @@ final class PhoneAppointments {
         Integer access = event.row().getAsInteger(Events.CALENDAR_ACCESS_LEVEL);
         if (access == null || access < Calendars.CAL_ACCESS_CONTRIBUTOR)
             return kind("readOnly").put("calendar", event.row().getAsString(Events.CALENDAR_DISPLAY_NAME));
+        Event named = event;
         String which = "this";
         if (event.repeats() || event.isException()) {
             which = asked.optString("which");
@@ -176,14 +177,16 @@ final class PhoneAppointments {
             if (which.equals("later") && event.begin() <= event.row().getAsLong(Events.DTSTART)) which = "all";
         }
 
-        JSONObject was = about(app, event);
+        // One day can be different from its series, and is still a day of it.
+        if (named != event) named.row().put(Events.RRULE, event.row().getAsString(Events.RRULE));
+        JSONObject was = about(app, named);
         var changes = new ArrayList<ContentProviderOperation>();
         if (wanted == null) {
             remove(changes, event, which);
             apply(app, changes);
             return kind("removed").put("was", was);
         }
-        Event now = edit(app, changes, event, which, wanted);
+        Event now = edit(app, changes, event, named, which, wanted);
         return saved(app, now).put("was", was);
     }
 
@@ -206,14 +209,18 @@ final class PhoneAppointments {
         return saved(app, event(app, ContentUris.parseId(apply(app, changes)[0].uri), time.begin()));
     }
 
-    /** Changes only what is named, and gives the event as it is then. */
-    private static Event edit(Context app, ArrayList<ContentProviderOperation> changes, Event event, String which,
-            JSONObject wanted) throws JSONException, RemoteException, OperationApplicationException, Refused {
+    /**
+     * Changes only what is asked for, and gives the day that was named as it is then. {@code event} is the series
+     * if it is about more than that day.
+     */
+    private static Event edit(Context app, ArrayList<ContentProviderOperation> changes, Event event, Event named,
+            String which, JSONObject wanted) throws JSONException, RemoteException, OperationApplicationException, Refused {
         boolean one = which.equals("this");
         boolean isOccurrence = one && event.repeats();
         CalendarTime before = event.when();
-        CalendarTime time = CalendarTime.wanted(wanted, before);
-        if (time == null) throw new Refused(kind("notAfter"));
+        CalendarTime asked = CalendarTime.wanted(wanted, named.when());
+        if (asked == null) throw new Refused(kind("notAfter"));
+        CalendarTime time = before.changedAs(named.when(), asked);
         String rule = one && !wanted.has("repeat") ? null : event.row().getAsString(Events.RRULE);
         long days = before.daysTo(time);
         if (wanted.has("repeat")) rule = wanted.getString("repeat");
@@ -233,43 +240,65 @@ final class PhoneAppointments {
             || isOccurrence && !event.takesExceptions();
         boolean isTimed = isCopy || wanted.has("start") || wanted.has("end") || wanted.has("repeat");
         CalendarTime first = which.equals("all") && event.repeats()
-            ? time.on(CalendarTime.local(event.row().getAsLong(Events.DTSTART), before.zone()).toLocalDate().plusDays(days)) : time;
+            ? time.on(CalendarTime.local(event.row().getAsLong(Events.DTSTART), before.zone()).toLocalDate().plusDays(days))
+            : repeats ? time : asked;
         if (isTimed) first.put(values, repeats);
         if (isCopy || isTimed && !isOccurrence) values.put(Events.RRULE, repeats ? rule : null);
 
-        List<Event> own = List.of();
-        if (!one && event.repeats() && isTimed) {
-            own = ownDays(app, event, which.equals("later"));
+        // All that differs in these days of the series, which is treated the same however the series changes.
+        List<Event> own = one || !event.repeats() ? List.of() : ownDays(app, event, which.equals("later"));
+        boolean isMoved = isCopy || !time.equals(before) || wanted.has("repeat");
+        if (!one && event.repeats() && isMoved) {
             List<LocalDate> out = CalendarRule.leftOut(event.row().getAsString(Events.EXDATE), before);
             if (which.equals("later")) out.removeIf(day -> day.isBefore(before.start().toLocalDate()));
-            for (Event day : own) if (isCopy || day.isCancelled()) out.add(day.originalDay(before));
+            for (Event day : own) out.add(day.originalDay(before));
             out.replaceAll(day -> day.plusDays(days));
             values.put(Events.EXDATE, repeats ? CalendarRule.leavingOut(out, time) : null);
         }
+        List<ContentValues> usualReminders = reminders(app, event);
 
         if (isCopy) {
             values.put(Events.CALENDAR_ID, target.id());
             if (one) values.putNull(Events.EXDATE);
-            List<ContentValues> reminders = reminders(app, event);
-            copy(app, changes, event, values, wanted.has("reminders") ? reminders(wanted) : reminders);
-            if (repeats) for (Event day : own) {
-                if (day.isCancelled()) continue;
-                // What was changed for this day alone stays, and the rest follows the series.
-                CalendarTime usual = before.on(day.originalDay(before));
-                CalendarTime at = day.when().begin() == usual.begin() && day.when().length().equals(usual.length())
-                    ? time.on(usual.start().toLocalDate().plusDays(days)) : day.when();
-                ContentValues kept = new ContentValues();
-                for (String text : List.of(Events.TITLE, Events.EVENT_LOCATION, Events.DESCRIPTION))
-                    if (values.containsKey(text) && Objects.equals(day.row().getAsString(text), event.row().getAsString(text)))
-                        kept.put(text, values.getAsString(text));
-                at.put(kept, false);
-                kept.put(Events.CALENDAR_ID, target.id());
-                kept.putNull(Events.CUSTOM_APP_URI);
-                List<ContentValues> ofDay = reminders(app, day);
-                copy(app, changes, day, kept, wanted.has("reminders") && ofDay.equals(reminders) ? reminders(wanted) : ofDay);
+            // If it ends with the day that was named, that day is what is left of it.
+            Event like = repeats || which.equals("all") ? event : named;
+            copy(app, changes, like, values, wanted.has("reminders") ? reminders(wanted) : reminders(app, like));
+        }
+        int added = -1;
+        if (repeats) for (Event day : own) {
+            if (day.isCancelled()) continue;
+            // What was changed for this day alone stays, and the rest follows the series. The one that was named gets
+            // all that was asked for.
+            boolean isNamed = day.id() == named.id();
+            ContentValues now = new ContentValues();
+            for (String text : List.of(Events.TITLE, Events.EVENT_LOCATION, Events.DESCRIPTION))
+                if (values.containsKey(text) && (isNamed
+                        || Objects.equals(day.row().getAsString(text), event.row().getAsString(text))))
+                    now.put(text, values.getAsString(text));
+            List<ContentValues> reminders = reminders(app, day);
+            boolean hasNewReminders = wanted.has("reminders") && (isNamed || reminders.equals(usualReminders));
+            if (hasNewReminders) reminders = reminders(wanted);
+
+            if (!isMoved) {
+                if (!now.isEmpty())
+                    changes.add(ContentProviderOperation.newUpdate(day.uri()).withValues(now).withExpectedCount(1).build());
+                if (hasNewReminders) remind(changes, day, reminders);
+                continue;
             }
+            // The series is not where it was, so this day is an event of its own from now on.
+            CalendarTime usual = before.on(day.originalDay(before));
+            boolean isUsual = day.when().begin() == usual.begin() && day.when().length().equals(usual.length());
+            (isNamed ? asked : isUsual ? time.on(usual.start().toLocalDate().plusDays(days)) : day.when()).put(now, false);
+            now.put(Events.CALENDAR_ID, target.id());
+            now.putNull(Events.CUSTOM_APP_URI);
+            if (isNamed) added = changes.size();
+            copy(app, changes, day, now, reminders);
+        }
+
+        if (isCopy) {
             remove(changes, event, which);
-            return event(app, ContentUris.parseId(apply(app, changes)[0].uri), time.begin());
+            ContentProviderResult[] done = apply(app, changes);
+            return added < 0 ? event(app, ContentUris.parseId(done[0].uri), first.begin()) : ofSeries(app, done[added], rule);
         }
         if (isOccurrence) {
             values.put(Events.ORIGINAL_INSTANCE_TIME, event.begin());
@@ -287,18 +316,30 @@ final class PhoneAppointments {
         if (!values.isEmpty())
             changes.add(ContentProviderOperation.newUpdate(event.uri()).withValues(values).withExpectedCount(1).build());
         // The series leaves these days out by itself now.
-        for (Event day : own) if (day.isCancelled()) changes.add(ContentProviderOperation.newDelete(day.uri()).build());
-        if (wanted.has("reminders")) {
-            String[] id = {String.valueOf(event.id())};
-            changes.add(ContentProviderOperation.newDelete(Reminders.CONTENT_URI)
-                .withSelection(Reminders.EVENT_ID + " = ?", id).build());
-            for (ContentValues reminder : reminders(wanted)) {
-                reminder.put(Reminders.EVENT_ID, event.id());
-                changes.add(ContentProviderOperation.newInsert(Reminders.CONTENT_URI).withValues(reminder).build());
-            }
+        if (isMoved) for (Event day : own) changes.add(ContentProviderOperation.newDelete(day.uri()).build());
+        if (wanted.has("reminders")) remind(changes, event, reminders(wanted));
+        ContentProviderResult[] done = apply(app, changes);
+        if (added >= 0) return ofSeries(app, done[added], rule);
+        Event now = event(app, named.id(), named.id() == event.id() ? time.begin() : asked.begin());
+        if (now != null && named != event && repeats) now.row().put(Events.RRULE, rule);
+        return now == null ? event(app, event.id(), time.begin()) : now;
+    }
+
+    /** The day that was added here, which still belongs to a series for the owner. */
+    private static Event ofSeries(Context app, ContentProviderResult added, String rule) {
+        Event day = first(app, Events._ID + " = ?", null, String.valueOf(ContentUris.parseId(added.uri)));
+        if (day != null) day.row().put(Events.RRULE, rule);
+        return day;
+    }
+
+    /** Gives an event that is there these reminders in place of its own. */
+    private static void remind(ArrayList<ContentProviderOperation> changes, Event event, List<ContentValues> reminders) {
+        changes.add(ContentProviderOperation.newDelete(Reminders.CONTENT_URI)
+            .withSelection(Reminders.EVENT_ID + " = ?", new String[] {String.valueOf(event.id())}).build());
+        for (ContentValues reminder : reminders) {
+            reminder.put(Reminders.EVENT_ID, event.id());
+            changes.add(ContentProviderOperation.newInsert(Reminders.CONTENT_URI).withValues(reminder).build());
         }
-        apply(app, changes);
-        return event(app, event.id(), time.begin());
     }
 
     private static void remove(ArrayList<ContentProviderOperation> changes, Event event, String which) {
@@ -485,9 +526,9 @@ final class PhoneAppointments {
         }
     }
 
-    /** The days of a series that were changed or taken out by themselves, or only those after this one. */
+    /** The days of a series that were changed or taken out by themselves, or only those from this one on. */
     private static List<Event> ownDays(Context app, Event event, boolean later) {
-        return events(app, Events.ORIGINAL_ID + " = ? AND " + Events.ORIGINAL_INSTANCE_TIME + " > ?", null,
+        return events(app, Events.ORIGINAL_ID + " = ? AND " + Events.ORIGINAL_INSTANCE_TIME + " >= ?", null,
             String.valueOf(event.id()), String.valueOf(later ? event.begin() : Long.MIN_VALUE));
     }
 

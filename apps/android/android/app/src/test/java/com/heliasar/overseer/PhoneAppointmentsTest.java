@@ -92,6 +92,20 @@ public class PhoneAppointmentsTest {
         return time(new JSONObject(json).put("timeZone", "Europe/Madrid").toString(), null);
     }
 
+    @Test public void aSeriesChangesAsTheDayOfItThatWasNamed() throws Exception {
+        CalendarTime monday = madrid("{\"start\":\"2027-07-05T10:00:00+02:00\"}");
+        CalendarTime wednesday = madrid("{\"start\":\"2027-07-07T12:00:00+02:00\"}");
+        assertSame(monday, monday.changedAs(wednesday, wednesday));
+        assertEquals(wednesday, monday.changedAs(monday, wednesday));
+        // At another hour, on another day, and longer.
+        assertEquals("2027-07-05T18:00", monday.changedAs(wednesday,
+            madrid("{\"start\":\"2027-07-07T18:00:00+02:00\"}")).start().toString());
+        assertEquals("2027-07-06T10:00", monday.changedAs(wednesday,
+            madrid("{\"start\":\"2027-07-08T12:00:00+02:00\"}")).start().toString());
+        assertEquals("P7200S", monday.changedAs(wednesday,
+            madrid("{\"start\":\"2027-07-07T12:00:00+02:00\",\"end\":\"2027-07-07T14:00:00+02:00\"}")).duration());
+    }
+
     @Test public void theEndOfASeriesAndTheDaysItLeavesOutMoveWithIt() throws Exception {
         CalendarTime monday = madrid("{\"start\":\"2027-07-05T18:00:00+02:00\"}");
         CalendarTime tuesday = madrid("{\"start\":\"2027-07-06T20:00:00+02:00\"}");

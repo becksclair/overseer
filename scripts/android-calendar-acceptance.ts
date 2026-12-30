@@ -132,6 +132,8 @@ async function save(what: string, input: Parameters<PhoneAppointments["save"]>[0
 }
 /** The weeks of the choir, counted from the first. */
 const week = (n: number) => 1 + n * 7;
+const dates = (title: string, ...on: [number, number][]) =>
+  on.map(([inDays, hours]) => `${title} ${inDays * 24 + hours}`);
 /** In hours from today: four weeks of a series from that day on, without the second. */
 const leftOf = (first: number, hours: number) => [0, 14, 21].map((n) => (first + n) * 24 + hours);
 const every = (from: number, count: number, hours: number) =>
@@ -488,6 +490,79 @@ try {
   check("As many as before", Bun.deepEquals(await swims(), leftOf(46, 20)), await swims());
   await swimAll(60, 59, 9);
   check("And once more", Bun.deepEquals(await swims(), leftOf(45, 9)), await swims());
+
+  /** Four weeks of a series that a server knows, where the second is changed by itself. */
+  const seriesOf = async (title: string, hours: number, changed: Data) => {
+    await save(`${title}, each week`, {
+      title,
+      start: at(90, hours),
+      repeat: "FREQ=WEEKLY;COUNT=4",
+      reminders: [10],
+    });
+    await syncs(title);
+    const found = await find(97, title);
+    return save("its second day by itself", { event: found.event, which: "this", ...changed });
+  };
+  const datesOf = async (title: RegExp) => {
+    const { events } = await read("a series", { from: day(88), to: day(125) });
+    return (events as Data[])
+      .filter((one) => title.test(one.title))
+      .map((one) => `${one.title} ${(Date.parse(one.start) - today) / 3_600_000}`);
+  };
+
+  // From a day on that was different already.
+  const noon = await seriesOf("Band", 10, {
+    start: at(97, 12),
+    notes: "Bring the amp",
+    reminders: [60],
+  });
+  const big = await save("from the changed day on", {
+    event: noon.now.event,
+    which: "later",
+    title: "Big band",
+  });
+  const bands = await datesOf(/band/iu);
+  const theirs = [...dates("Band", [90, 10]), ...dates("Big band", [97, 12], [104, 10], [111, 10])];
+  check("It is still at noon", Bun.deepEquals(bands, theirs), [bands, theirs]);
+  const amp = await find(97, "Big band");
+  check(
+    "With its notes and its reminder, and she hears of that day",
+    amp.notes === "Bring the amp" &&
+      Bun.deepEquals(big.now.reminders, [60]) &&
+      same(big.now.start, at(97, 12)) &&
+      same(big.was.start, at(97, 12)) &&
+      big.now.repeats,
+    [amp, big],
+  );
+
+  // The whole series on another weekday, while one was put on a day of its own.
+  await seriesOf("Yoga", 8, { start: at(99, 8) });
+  await save("all of it, with another name", {
+    event: (await find(90, "Yoga")).event,
+    which: "all",
+    title: "Pilates",
+  });
+  const renamed = dates("Pilates", [90, 8], [99, 8], [104, 8], [111, 8]);
+  check("The changed one too", Bun.deepEquals(await datesOf(/yoga|pilates/iu), renamed), renamed);
+  await save("all of it, a day later", {
+    event: (await find(90, "Pilates")).event,
+    which: "all",
+    start: at(91, 8),
+  });
+  const once = await datesOf(/pilates/iu);
+  const pilates = dates("Pilates", [91, 8], [99, 8], [105, 8], [112, 8]);
+  check("One in each week", Bun.deepEquals(once, pilates), [once, pilates]);
+
+  // Another hour for all of it, said of the one that is on another day.
+  const judo = await seriesOf("Judo", 14, { start: at(99, 14) });
+  await save("all of it, by its changed day", {
+    event: judo.now.event,
+    which: "all",
+    start: at(99, 16),
+  });
+  const judos = await datesOf(/judo/iu);
+  const hours16 = dates("Judo", [90, 16], [99, 16], [104, 16], [111, 16]);
+  check("Each stays on its day", Bun.deepEquals(judos, hours16), [judos, hours16]);
 
   // One that she adds, each week on that weekday, ten times.
   const weekday = ["SU", "MO", "TU", "WE", "TH", "FR", "SA"];

@@ -7,6 +7,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
@@ -73,6 +74,15 @@ record CalendarTime(LocalDateTime start, Duration length, ZoneId zone, boolean a
 
     long daysTo(CalendarTime later) {
         return ChronoUnit.DAYS.between(start.toLocalDate(), later.start.toLocalDate());
+    }
+
+    /** This time, changed as another one was from {@code was} to {@code now}. */
+    CalendarTime changedAs(CalendarTime was, CalendarTime now) {
+        if (was.equals(now)) return this;
+        LocalTime hour = was.allDay == now.allDay && was.start.toLocalTime().equals(now.start.toLocalTime())
+            ? start.toLocalTime() : now.start.toLocalTime();
+        return new CalendarTime(start.toLocalDate().plusDays(was.daysTo(now)).atTime(hour),
+            was.length.equals(now.length) ? length : now.length, now.zone, now.allDay);
     }
 
     /** The same hours on another day. */
