@@ -4789,7 +4789,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     personaIdOverride?: string;
     voiceOverride?: string;
     errandId?: string;
-    goalRevisions?: Map<string, number>;
+    goalRevisions?: Map<string, number | string>;
     skyphoneSkills?: LoadedSkyphoneSkill[];
   };
   const phoneTrustSessions = new Map<string, RegisteredPhoneTrustSession>();
@@ -5547,10 +5547,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       callDirection,
       courierCheckAvailable: hasCourierCheck(sessionId, callDirection),
       canSaveToCalendar: canSaveToCalendar(sessionId),
-      outboundBrief: currentPhoneBrief(meta),
+      ...currentPhoneBrief(sessionId),
       goalCall: isGoalCall(meta?.errandId ?? ""),
       isWithheld: canHoldPassphrase(sessionId),
-      ...(meta?.inboundCallbackHint ? { inboundCallbackHint: meta.inboundCallbackHint } : {}),
       locale,
       allowOwnerEscalation,
       timeZone: options.phoneTimeZone,
@@ -11465,19 +11464,23 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     });
   };
   let outboundErrands: OutboundErrandOrchestrator | undefined;
-  function currentPhoneBrief(meta?: PhoneCallBootstrapMeta, original = meta?.outboundBrief) {
-    const update =
-      meta?.errandId &&
-      isGoalCall(meta.errandId) &&
-      outboundErrands?.goalCallCorrection(meta.errandId);
-    return update ? [original, update.brief].filter(Boolean).join("\n") : original;
+  const phoneCorrection = (sessionId: string) =>
+    outboundErrands?.goalCallCorrection(sessionId, phoneCallMeta.get(sessionId)?.errandId);
+  /** What a call is about, with what the owner has changed since. */
+  function currentPhoneBrief(
+    sessionId: string,
+    placed = phoneCallMeta.get(sessionId)?.outboundBrief,
+  ) {
+    const hint = phoneCallMeta.get(sessionId)?.inboundCallbackHint;
+    const update = phoneCorrection(sessionId)?.brief;
+    const brief = [hint || placed, update].filter(Boolean).join("\n") || undefined;
+    return hint ? { inboundCallbackHint: brief } : { outboundBrief: brief };
   }
   function goalReplyCurrent(sessionId: string, delegatedId: string) {
     const meta = phoneCallMeta.get(sessionId);
-    const errand = meta?.errandId;
-    if (!errand || !isGoalCall(errand)) return;
-    const revision = meta.goalRevisions?.get(delegatedId);
-    return () => revision === outboundErrands?.goalCallCorrection(errand)?.revision;
+    if (!meta?.inboundCallbackHint && !isGoalCall(meta?.errandId ?? "")) return;
+    const revision = meta?.goalRevisions?.get(delegatedId);
+    return () => revision === phoneCorrection(sessionId)?.revision;
   }
   const ownsOutboundErrands = !options.outboundErrands;
   const outboundErrandToolEnabled = Boolean(
@@ -13306,7 +13309,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               const currentPhoneMeta = phoneCallMeta.get(sessionId);
               const effectiveCallDirection: PhoneCallDirection =
                 callDirection ?? currentPhoneMeta?.callDirection ?? "inbound";
-              const effectiveOutboundBrief = currentPhoneBrief(currentPhoneMeta, outboundBrief);
               const prefetch =
                 !existingConnection && isOwnerSession ? intent?.localityRequest : undefined;
               const lookup =
@@ -13654,7 +13656,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   currentAuthState === "external_public" &&
                   currentPhoneMeta?.rehearsal !== "venue" && {
                     // The owner can change it while she is on the line.
-                    errand: () => currentPhoneBrief(phoneCallMeta.get(sessionId), outboundBrief),
+                    errand: () => currentPhoneBrief(sessionId, outboundBrief).outboundBrief,
                   }),
                 recordCalls:
                   resolvedSessionChannel === "phone_call"
@@ -13732,12 +13734,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       validatedLessons: phoneLessons(effectiveCallDirection),
                       courierCheckAvailable: hasCourierCheck(sessionId, effectiveCallDirection),
                       canSaveToCalendar: canSaveToCalendar(sessionId),
-                      outboundBrief: effectiveOutboundBrief,
+                      ...currentPhoneBrief(sessionId, outboundBrief),
                       goalCall: isGoalCall(currentPhoneMeta?.errandId ?? ""),
                       isWithheld: canHoldPassphrase(sessionId),
-                      ...(currentPhoneMeta?.inboundCallbackHint
-                        ? { inboundCallbackHint: currentPhoneMeta.inboundCallbackHint }
-                        : {}),
                       skyphoneSkills,
                       timeZone: options.phoneTimeZone,
                       allowOwnerEscalation: Boolean(
@@ -21132,10 +21131,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const delegatedTaskId = crypto.randomUUID();
     const commandId = crypto.randomUUID();
     const meta = phoneCallMeta.get(voiceSessionId);
-    if (meta?.errandId && isGoalCall(meta.errandId)) {
-      const current = outboundErrands?.goalCallCorrection(meta.errandId);
-      if (current) (meta.goalRevisions ??= new Map()).set(delegatedTaskId, current.revision);
-    }
+    const changed = phoneCorrection(voiceSessionId);
+    if (meta && changed) (meta.goalRevisions ??= new Map()).set(delegatedTaskId, changed.revision);
     const command: Extract<CommandEnvelope, { type: "TaskSteer" }> = {
       protocolVersion: 1,
       sessionId: call.voiceSessionId,
@@ -22296,10 +22293,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         callDirection,
         courierCheckAvailable: hasCourierCheck(sessionId, callDirection),
         canSaveToCalendar: canSaveToCalendar(sessionId),
-        outboundBrief: currentPhoneBrief(meta),
+        ...currentPhoneBrief(sessionId),
         goalCall: isGoalCall(meta?.errandId ?? ""),
         isWithheld: canHoldPassphrase(sessionId),
-        ...(meta?.inboundCallbackHint ? { inboundCallbackHint: meta.inboundCallbackHint } : {}),
         locale,
         allowOwnerEscalation,
         timeZone: options.phoneTimeZone,

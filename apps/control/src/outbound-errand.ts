@@ -2998,8 +2998,14 @@ type InboundCallbackSessionState = CalendarSaves & {
   callerNumberNormalized?: string;
   matchMode: Exclude<CallbackMatchMode, "none">;
   candidateErrandIds: string[];
-  /** What her prompt says that she may agree to, for each matter, and the last `change` to that. */
-  told: Map<string, { language: OutboundTargetLanguage; terms: string; change?: { to: string } }>;
+  /**
+   * What her prompt says that she may agree to, for each matter, the last `change` to that and the
+   * last one that was `said` to her.
+   */
+  told: Map<
+    string,
+    { language: OutboundTargetLanguage; terms: string; change?: { to: string }; said?: string }
+  >;
   /** The last reading of who rings, by what the caller had `said`. What it finds late counts for nobody. */
   reading?: { said: string; found: Promise<FoundCallBack>; stop: AbortController };
   /** What the caller was last matched to on the line. A check that came to nothing leaves it. */
@@ -3249,8 +3255,19 @@ export class OutboundErrandOrchestrator {
     if (goals.live(id)) this.#withdrawals.set(id, stop);
   }
 
-  goalCallCorrection(id: string) {
-    if (isGoalCall(id)) return this.#options.goalCalls?.correction(id);
+  /**
+   * What the owner has changed since a goal's call was placed or, on a call back, since she was told
+   * what she may agree to. The work behind a call goes by it too.
+   */
+  goalCallCorrection(phoneSessionId: string, placed = "") {
+    if (isGoalCall(placed)) return this.#options.goalCalls?.correction(placed);
+    const told = this.#inboundCallbacksBySessionId.get(phoneSessionId)?.told.values() ?? [];
+    const said = [...told].flatMap((about) => about.said ?? []).join("\n");
+    if (said)
+      return {
+        revision: said,
+        brief: `The owner has changed this during the call. It replaces every earlier version.\n${said}`,
+      };
   }
 
   /** A change can arrive while ringing, while the voice connects or during the conversation. */
@@ -3259,7 +3276,7 @@ export class OutboundErrandOrchestrator {
     for (const id of callback?.told.keys() ?? []) this.#updateCallBack(callback!, id);
     const active = this.#activeByPhoneSessionId.get(phoneSessionId);
     if (!active) return;
-    const brief = this.goalCallCorrection(active.errandId)?.brief;
+    const brief = this.goalCallCorrection(phoneSessionId, active.errandId)?.brief;
     if (brief)
       this.#options.injectLiveCallContext?.({
         phoneSessionId,
@@ -3283,13 +3300,14 @@ export class OutboundErrandOrchestrator {
     if (change.to === about.terms && !about.change) return;
     about.change = change;
     void scrubStrict(`${errand.goal}\n${change.to}`, this.#options).then((brief) => {
-      if (about.change === change)
-        this.#options.injectLiveCallContext?.({
-          phoneSessionId,
-          brief,
-          trust: "daemon",
-          withdraws: true,
-        });
+      if (about.change !== change) return;
+      about.said = brief;
+      this.#options.injectLiveCallContext?.({
+        phoneSessionId,
+        brief,
+        trust: "daemon",
+        withdraws: true,
+      });
     }, this.#options.onError);
   }
 
@@ -4478,7 +4496,8 @@ export class OutboundErrandOrchestrator {
       ...(normalizedCaller ? { callerNumberNormalized: normalizedCaller } : {}),
       matchMode: candidates.matchMode,
       candidateErrandIds: candidateIds,
-      told: new Map(),
+      // The voice can connect again during the call.
+      told: this.#inboundCallbacksBySessionId.get(input.phoneSessionId)?.told ?? new Map(),
       startedAt: nowIso,
     };
     this.#inboundCallbacksBySessionId.set(input.phoneSessionId, state);
@@ -4620,7 +4639,9 @@ export class OutboundErrandOrchestrator {
     const { details, ...told } = forLaterCall(errand, target.targetLanguage, { checkStatusFirst });
     const language = target.targetLanguage;
     const { mandate, terms } = this.#allowedOnCallBack(errand, language);
-    callback.told.set(errandId, { language, terms: terms.join("\n") });
+    // Matched again, she still has the terms from the first time and what was said of them since.
+    if (!callback.told.has(errandId))
+      callback.told.set(errandId, { language, terms: terms.join("\n") });
     return scrubStrict(
       renderOutboundBriefPrompt(
         {

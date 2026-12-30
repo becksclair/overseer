@@ -1895,8 +1895,8 @@ test.each(["booked", "declined", "explained"])(
   },
 );
 
-test("the runtime refreshes the call on connect and drops obsolete partial and final replies", async () => {
-  const f = setup();
+/** The daemon with a voice on this call and somebody who works behind it. */
+async function withVoice(f: ReturnType<typeof setup>) {
   f.ledger.operatorDriver = "brain";
   const operator = new FakeOperator();
   operator.target.projectId = BRAIN_PROJECT_ID;
@@ -1911,6 +1911,39 @@ test("the runtime refreshes the call on connect and drops obsolete partial and f
     phoneCallControl: { endCall: async () => {}, sendDtmf: async () => {} },
   });
   const socket = await ControlSocket.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+  let session: string;
+  return {
+    operator,
+    voice,
+    runtime,
+    async connect(sessionId: string, callDirection: "inbound" | "outbound") {
+      session = sessionId;
+      const line = { sessionChannel: "phone_call", callerNumber: number, callDirection } as const;
+      await openCall(runtime, sessionId, await socket.start(sessionId, line), line);
+    },
+    async delegate(providerCallId: string) {
+      const before = operator.actions.length;
+      await runtime.handleOpenAiFunctionCall({
+        voiceSessionId: session,
+        providerSessionId: "rtc_" + session,
+        providerCallId,
+        name: "delegate_to_operator",
+        instruction: "Check the price for two.",
+      });
+      expect(voice.outputs.some((result) => result.providerCallId === providerCallId)).toBe(false);
+      await until(() => operator.actions.length > before, "operator to take the offer");
+    },
+    results: () => voice.outputs.map(({ output }) => output),
+    async close() {
+      socket.close();
+      await runtime.close();
+    },
+  };
+}
+
+test("the runtime refreshes the call on connect and drops obsolete partial and final replies", async () => {
+  const f = setup();
+  const { operator, voice, delegate, results, ...line } = await withVoice(f);
   try {
     await f.dial();
     const update = (text: string) =>
@@ -1924,29 +1957,10 @@ test("the runtime refreshes the call on connect and drops obsolete partial and f
     update("Only the terrace.");
     await Promise.resolve();
     expect(f.updates).toEqual([]);
-    const line = {
-      sessionChannel: "phone_call",
-      callerNumber: number,
-      callDirection: "outbound",
-    } as const;
-    const epoch = await socket.start(phoneSessionId, line);
-    await openCall(runtime, phoneSessionId, epoch, line);
+    await line.connect(phoneSessionId, "outbound");
     expect(voice.created.at(-1)?.persona.effectiveLiveInstructions).toContain("Only the terrace.");
     expect(f.updates).toEqual([expect.stringContaining("Only the terrace.")]);
 
-    const delegate = async (providerCallId: string) => {
-      const before = operator.actions.length;
-      await runtime.handleOpenAiFunctionCall({
-        voiceSessionId: phoneSessionId,
-        providerSessionId: "rtc_" + phoneSessionId,
-        providerCallId,
-        name: "delegate_to_operator",
-        instruction: "Check the price for two.",
-      });
-      expect(voice.outputs.some((result) => result.providerCallId === providerCallId)).toBe(false);
-      await until(() => operator.actions.length > before, "operator to take the offer");
-    };
-    const results = () => voice.outputs.map(({ output }) => output);
     await delegate("first");
     update("Forty euros at most.");
     {
@@ -1982,8 +1996,42 @@ test("the runtime refreshes the call on connect and drops obsolete partial and f
     update("Only after nine.");
     expect(queued()).toEqual([false, false]);
   } finally {
-    socket.close();
-    await runtime.close();
+    await line.close();
+  }
+});
+
+test.each([
+  ["forty as a new permission", '"max":40', "Fifty-four is over the forty."],
+  ["eighty as a new permission", '"max":80', "Seventy is within the eighty."],
+  ["forty as an edit", "Forty euros at most.", "Fifty-four is over the forty."],
+])("the work behind a call back goes by %s", async (_, change, answer) => {
+  const f = setup();
+  await f.dial();
+  f.connect();
+  await callBack(f);
+  const { operator, runtime, voice, delegate, results, ...line } = await withVoice(f);
+  const known = () => runtime.externalPhoneOperatorContext("return")!.extraGuidance;
+  try {
+    await line.connect("return", "inbound");
+    expect(known()).toContain('"max":60');
+    await delegate("first");
+    const max = /\d+/.exec(change);
+    if (max) replaceGrant(f, { ...grant, spend: { currency: "EUR", max: Number(max[0]) } });
+    else await add(f, change);
+    await until(() => f.updates.length > 0, "the voice to hear the change");
+    expect(f.updates).toEqual([expect.stringContaining(change)]);
+    expect(known().split("replaces every earlier version")[1]).toContain(change);
+    operatorReply(operator, "old", "Fifty-four is within the sixty. Accept it.");
+    operatorFinish(operator, "first:completed");
+    await until(() => voice.outputs.length > 0, "outdated result");
+    expect(results()).toEqual([{ status: "cancelled" }]);
+    await delegate("second");
+    operatorReply(operator, "new", answer);
+    operatorFinish(operator, "second:completed");
+    await until(() => voice.outputs.length > 1, "revised result");
+    expect(results()[1]).toMatchObject({ status: "completed", summary: answer });
+  } finally {
+    await line.close();
   }
 });
 
@@ -2451,6 +2499,7 @@ describe.each(["its number", "another number"] as const)("a call back from %s", 
     f.sim.beforeDial = () => first.promise;
     await add(f, "Not next to the kitchen.");
     f.sim.beforeDial = () => {};
+    expect(await toldOnCallBack(f, from)).toContain("Not next to the kitchen.");
     await add(f, "Leave my card 4111 1111 1111 1111 out of it.");
     first.resolve();
     await Bun.sleep(0);
