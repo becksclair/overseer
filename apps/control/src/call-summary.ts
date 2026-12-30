@@ -106,6 +106,9 @@ const RECOGNITION =
   'Speech recognition wrote the words down and can have misheard or cut some. In Italian "sei" is both "six" and "you are". Where a value that matters was not clearly settled, say so and what was heard, and never choose one yourself.';
 
 const SUMMARY = '{"report":"..."}';
+/** `who` works for the owner, whose answer to an open question has the place rung again. */
+const ringsAgain = (who: string) =>
+  `Ringing the place again is up to ${who}, as soon as the owner has decided what is asked of them. So if it takes another call, say what they have to decide and that ${who} will ring then. The owner rings only if the place wants to speak to them in person.`;
 const UNCHECKED =
   "Nobody checked who they were or whether it is true, so give it as what they said.";
 
@@ -118,6 +121,7 @@ const systemPrompt = ({ caller, isCallBack }: SummarizedCall, locale: VoiceLocal
     `${writeIn(locale)} Your first sentence is the result: the answer to what they wanted, or that there is none. It names the place, which is "venueName", and the day and time of anything that was booked. Then what they have to do, bring or pay, and what is still open.`,
     VALUES,
     `Say only what the call and "record" show. Keep what the venue confirmed apart from what ${caller} only said or asked, and what was offered or explained apart from what was agreed. A yes answers the question before it.`,
+    ringsAgain(caller),
     ...(isCallBack ? [UNCHECKED] : []),
     RECOGNITION,
     '"record" is what the review of the whole call came to. Your text takes the place of "notes" and agrees with the record. "earlierTerms" were agreed on an earlier call about the same matter: what of them still holds belongs in the report too, and so does what this call changed. The owner reads "open" and "calendar" right below it, so leave out what they say. If something may not be as the owner asked for it, say what differs, as far as the call shows it.',
@@ -211,6 +215,9 @@ const workPrompt = (work: CallFindings, locale: VoiceLocale) => {
         ]
       : []),
     "Keep what is confirmed apart from what was only asked, offered, planned or tried. Say that something was booked, sent or saved only if a finding says that it was, and say it of nothing that is open. If something is open or was not done, say so.",
+    ...(isPlaced || isPartOfReport
+      ? [`${ringsAgain("you")} That holds as well where a finding leaves it to them.`]
+      : []),
     ...(toldAlready
       ? [
           '"toldAlready" is what they were sent about this call. Say what "findings" adds to it or changes, without the rest of it. If a finding is in there already, one short sentence with its result is enough.',
