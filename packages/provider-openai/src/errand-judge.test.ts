@@ -975,6 +975,52 @@ test("where she never spoke, a likely reading is enough if surely nothing was ag
   expect((await reviewLikely("voicemail", none, [recording]))?.verdict).toBe("unverified");
 });
 
+test.each([
+  ["yes", 0.9, "yes"],
+  ["no", 0.9, "no"],
+  ["unclear", 0.9, "unclear"],
+  ["yes", 0.6, "unclear"],
+  ["no", 0.6, "unclear"],
+] as const)(
+  "a status call reports whether the venue holds a booking (%s at %s -> %s)",
+  async (choice, confidence, expected) => {
+    const asked: string[] = [];
+    const judge = createErrandJudge({
+      apiKey: "fixture",
+      fetch: (async (_, opts) => {
+        const { questions } = JSON.parse(String(opts?.body)) as { questions: { name: string }[] };
+        asked.push(...questions.map(({ name }) => name));
+        const answers: Record<string, { choice: string; confidence: number }> = {
+          outcome: { choice: "answered", confidence: 0.95 },
+          evidence: { choice: "turn_1", confidence: 0.95 },
+          readback: { choice: "no", confidence: 0.95 },
+          commitment: { choice: "none", confidence: 0.95 },
+          venue_holds: { choice, confidence },
+        };
+        return Response.json({
+          answers: questions.map(({ name }) => answers[name] ?? { choice: "none", confidence: 1 }),
+        });
+      }) as typeof fetch,
+    });
+    const call = {
+      goal: "Reserva una mesa para dos mañana a las ocho.",
+      authority: "status" as const,
+      turns: [
+        { speaker: "assistant" as const, text: "¿Tienen apuntada la mesa para mañana a las ocho?" },
+        { speaker: "venue" as const, text: "Lo compruebo ahora mismo." },
+      ],
+    };
+    const result = await judge(call);
+    expect(asked).toContain("venue_holds");
+    expect(result).toMatchObject({ verdict: "answered", venueHolds: expected });
+
+    // Non-status calls do not ask venue_holds.
+    asked.length = 0;
+    await judge({ ...call, authority: "transaction" });
+    expect(asked).not.toContain("venue_holds");
+  },
+);
+
 test("the review can cite phone actions without making a venue agreement out of them", async () => {
   const goal = "Try the keypad and hang up.";
   const review = async (

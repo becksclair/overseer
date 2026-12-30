@@ -47,7 +47,12 @@ import {
 } from "./node-repl-worker.ts";
 import { obsidianFindNotesToolName, obsidianReadNoteToolName } from "./obsidian-read.ts";
 import { OP_LIST_ITEMS_TOOL_NAME, OP_RESOLVE_SECRET_TOOL_NAME } from "./onepassword-secrets.ts";
-import { phonesForCallsToolName, placeOutboundPhoneErrandToolName } from "./outbound-errand.ts";
+import { readOpenMattersToolName } from "./open-matters.ts";
+import {
+  decidePhoneErrandToolName,
+  phonesForCallsToolName,
+  placeOutboundPhoneErrandToolName,
+} from "./outbound-errand.ts";
 import { endPhoneCallToolName, sendDtmfToolName } from "./phone-call-tools.ts";
 import { phoneContactsTool } from "./phone-contacts.ts";
 import { phoneFileReadNames, saveToPhone } from "./phone-files.ts";
@@ -93,6 +98,7 @@ export const ONLY_READ: ReadonlySet<string> = new Set([
   phoneContactsTool.name,
   ...phoneFileReadNames,
   "read_errand_lists",
+  readOpenMattersToolName,
   "find_files",
   "read_file",
   "find_vault_notes",
@@ -168,6 +174,7 @@ export const SILENT_OWNER_RULES: ReadonlyMap<string, SilentOwnerRule> = new Map<
   [PURCHASE_CARD_TOOL, "own_card"],
   ["draft_message", "own_card"],
   [placeOutboundPhoneErrandToolName, "own_card"],
+  [decidePhoneErrandToolName, "refused"],
   [phonesForCallsToolName, "free"],
 
   [markCorrectionToolName, "refused"],

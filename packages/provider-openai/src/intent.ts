@@ -5865,6 +5865,8 @@ const CALLBACK_WAITS = {
 export type ErrandReview = {
   /** Absent when the reviewer could not tell. That is not a sign of a commitment. */
   commitment?: ErrandCommitment;
+  /** On a status call (`authority: "status"`), whether the venue holds an existing booking or order. */
+  venueHolds?: "yes" | "no" | "unclear";
   priceBasis?: "each" | "total";
   supportingTurns?: number[];
   noticeRequired?: boolean;
@@ -6504,6 +6506,32 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
             },
           ],
         },
+        ...(authority === "status"
+          ? [
+              {
+                name: "venue_holds",
+                instructions:
+                  "By the end of this call, does the venue hold an existing booking, order or arrangement for this errand?",
+                choices: [
+                  {
+                    value: "yes",
+                    description:
+                      "The venue clearly confirmed that it holds a booking, order or arrangement for this errand.",
+                  },
+                  {
+                    value: "no",
+                    description:
+                      "The venue clearly established that it holds no booking, order or arrangement for this errand.",
+                  },
+                  {
+                    value: "unclear",
+                    description:
+                      "The venue did not check, could not tell, gave an ambiguous answer, or the call ended before it was clear.",
+                  },
+                ],
+              },
+            ]
+          : []),
         ...(actions ? PHONE_TASK_QUESTIONS : []),
         ...(authority === "transaction" ? BEYOND_QUESTIONS : []),
       ]);
@@ -6560,6 +6588,14 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
         return confidence < 0.5 ? { code, sure: false } : [];
       });
       const standing = extra.shift();
+      const holds = authority === "status" ? extra.shift() : undefined;
+      const venueHolds: ErrandReview["venueHolds"] = !holds
+        ? undefined
+        : holds.choice === "yes" && holds.confidence >= 0.75
+          ? "yes"
+          : holds.choice === "no" && holds.confidence >= 0.75
+            ? "no"
+            : "unclear";
       const [task, operation, navigation] = actions
         ? extra.splice(0, PHONE_TASK_QUESTIONS.length)
         : [];
@@ -6716,6 +6752,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
           : null;
       const findings = {
         ...(commitment ? { commitment } : {}),
+        ...(venueHolds ? { venueHolds } : {}),
         ...(codes.length ? { codes: given } : {}),
         ...(kinds.length ? { conditions: selectedConditions } : {}),
         ...(noticeRequired ? { noticeRequired: true } : {}),
