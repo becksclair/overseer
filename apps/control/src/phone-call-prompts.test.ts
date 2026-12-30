@@ -1,4 +1,5 @@
-import { isPublicPersona, type PersonaSnapshot, personaCallLanguage } from "@overseer/personas";
+import { callSpokenCodeRule, isPublicPersona, personaCallLanguage } from "@overseer/personas";
+import { CALL_LANGUAGES } from "@overseer/protocol";
 import { withSpokenCodes } from "@overseer/provider-openai";
 import { createHash } from "node:crypto";
 import { afterAll, beforeAll, expect, setSystemTime, test } from "bun:test";
@@ -8,64 +9,37 @@ import {
   OUTBOUND_OWNER_ESCALATION_TOOL_NAME,
 } from "./external-phone-policy.ts";
 import { brainForegroundPrompt } from "./operator-drivers.ts";
-import { matchPendingCallbackToolName } from "./outbound-errand.ts";
-import { type Call, openPhoneCall, personas, TIME_ZONE } from "./phone-call-prompts-fixture.ts";
+import { CALLBACK_HINTS, matchPendingCallbackToolName } from "./outbound-errand.ts";
 import {
+  applyPhonePersonaSurname,
   buildExternalPublicPhoneInstructions,
-  type buildPhoneCallContextBlock,
-  loadSkyphoneSkills,
 } from "./phone-call-prompt.ts";
-import { answerIn, PHONE_WORK } from "./phone-call-rules.ts";
+import { type Call, openPhoneCall, personas, TIME_ZONE } from "./phone-call-prompts-fixture.ts";
+import { answerIn, PHONE_CLOCK, PHONE_VOICE, PHONE_WORK } from "./phone-call-rules.ts";
+import { formatPolicyPromptConstraints } from "./phone-errand-policy.ts";
 import { ownerQuestionGuidance } from "./phone-escalation-tool.ts";
 import { HEARD_IN_PUBLIC } from "./source-facts.ts";
 import { VOICE_SPEAKS_WITH_THEM } from "./voice-note.ts";
 
-type Facts = Omit<Parameters<typeof buildPhoneCallContextBlock>[0], "locale">;
-
 beforeAll(() => void setSystemTime(new Date("2026-12-30T12:00:00Z")));
 afterAll(() => void setSystemTime());
 
-const skyphoneSkills = await loadSkyphoneSkills();
-const speakers = personas.all().filter(isPublicPersona);
-
-/** What the voice takes on a call with these facts. */
-function told(persona: PersonaSnapshot, facts: Facts) {
-  const phoneLine = { kateSurname: "", martaSurname: "" };
-  const line = { ...facts, timeZone: TIME_ZONE };
-  const { instructions } = buildExternalPublicPhoneInstructions({
-    persona,
-    phoneLine,
-    skyphoneSkills,
-    ...line,
-  });
-  return instructions;
-}
+const phoneLine = { kateSurname: "", martaSurname: "" };
 
 /** Stands for what the call is about, which both read. */
 const BRIEF = "<brief>";
-const RINGS_IN = {
-  callDirection: "inbound",
-  allowOwnerEscalation: false,
-  courierCheckAvailable: true,
-} as const;
-const PLACED = {
-  callDirection: "outbound",
-  allowOwnerEscalation: true,
-  outboundBrief: BRIEF,
-} as const;
 type Piece = Exclude<keyof typeof PHONE_WORK, "role">;
 /**
- * Written by hand and kept so: which call has which facts, what the work is told on it besides its
- * role, and what the owner asked for. The voices take turns, as nothing here may depend on them, and
- * nobody has prepared anything for Lola.
+ * Written by hand and kept so: what is told on which call besides the core and the role, and what
+ * the owner asked for. The voices take turns, as nothing here may depend on them, and nobody has
+ * prepared anything for Lola.
  */
-const CASES: [Call, string, Facts, Piece[], string[]][] = [
-  ["incoming", "kate-public", RINGS_IN, ["incoming", "reported", "time"], []],
-  ["withheld", "lola-public", { ...RINGS_IN, isWithheld: true }, ["incoming", "time"], []],
+const CASES: [Call, string, Piece[], string[]][] = [
+  ["incoming", "kate-public", ["incoming", "reported", "time"], []],
+  ["withheld", "lola-public", ["incoming", "time"], []],
   [
     "callback",
     "renata-public",
-    { ...RINGS_IN, inboundCallbackHint: BRIEF },
     ["incoming", "reported", "callback", "time"],
     [
       "Ritirare la lampada L-20 da martedì, oppure venerdì.",
@@ -75,21 +49,13 @@ const CASES: [Call, string, Facts, Piece[], string[]][] = [
   [
     "errand",
     "marta-public",
-    PLACED,
     ["placed", "time"],
     ["Reserva una mesa para dos el viernes a las ocho."],
   ],
-  [
-    "goal",
-    "renata-public",
-    { ...PLACED, goalCall: true },
-    ["placed"],
-    ["Prenota un tavolo per due venerdì alle otto."],
-  ],
+  ["goal", "renata-public", ["placed"], ["Prenota un tavolo per due venerdì alle otto."]],
   [
     "information",
     "kate-public",
-    PLACED,
     ["placed", "time"],
     ["Ask what the set menu on Friday costs for two."],
   ],
@@ -107,7 +73,7 @@ function briefIn(actual: string, expected: string): string {
 const calls = new Map<Call, ReturnType<typeof openPhoneCall>>();
 /** Each call is opened once, for the test that comes to it first. */
 function callOf(kind: Call) {
-  const [, id, , , asked] = CASES.find(([each]) => each === kind)!;
+  const [, id, , asked] = CASES.find(([each]) => each === kind)!;
   const call = calls.get(kind) ?? openPhoneCall(kind, id, asked);
   calls.set(kind, call);
   return call;
@@ -115,17 +81,19 @@ function callOf(kind: Call) {
 
 test.each(CASES)(
   "%s: both are told what this call takes and no more",
-  async (kind, id, facts, pieces, asked) => {
+  async (kind, id, pieces, asked) => {
     const persona = personas.get(id);
     const language = personaCallLanguage(persona);
     const call = await callOf(kind);
+    const now = callClock(new Date(), TIME_ZONE);
+    const about = asked.length ? [BRIEF] : [];
 
     const { role, time, ...fixed } = PHONE_WORK;
     const work = [
       role,
       ...pieces.map((piece) => (piece === "time" ? time(false) : fixed[piece])),
-      `It is now: ${callClock(new Date(), TIME_ZONE)}. Count "tomorrow" or "Friday" from there. The time zone is only for you.`,
-      ...(asked.length ? [BRIEF] : []),
+      PHONE_CLOCK.en(now),
+      ...about,
     ].join("\n\n");
     const options = { trustTier: "external_phone", externalPhoneContext: work } as const;
     const brief = briefIn(
@@ -133,9 +101,18 @@ test.each(CASES)(
       brainForegroundPrompt(persona, undefined, true, true, false, options),
     );
     for (const goal of asked) expect(brief).toContain(goal);
-    expect(briefIn(call.voice, told(persona, facts))).toBe(withSpokenCodes(brief, language));
 
-    const asksOwner = facts.allowOwnerEscalation ? [ownerQuestionGuidance("en")] : [];
+    const voice = [
+      applyPhonePersonaSurname(persona, phoneLine).livePrompt,
+      callSpokenCodeRule(language),
+      PHONE_VOICE.core[language],
+      PHONE_CLOCK[language](now),
+      ...pieces.flatMap((piece) => (piece === "callback" ? [] : PHONE_VOICE[piece][language])),
+      ...about,
+    ].join("\n\n");
+    expect(briefIn(call.voice, voice)).toBe(withSpokenCodes(brief, language));
+
+    const asksOwner = pieces.includes("placed") ? [ownerQuestionGuidance("en")] : [];
     const note = [...asksOwner, HEARD_IN_PUBLIC, answerIn(language), VOICE_SPEAKS_WITH_THEM];
     expect(call.note).toBe(note.join("\n\n"));
   },
@@ -148,11 +125,23 @@ test.each(CASES)(
  * runtime, with the brief that the voice has too.
  */
 test("the wording is what was last read, and one for each language", async () => {
-  const otherTools = { ...RINGS_IN, courierCheckAvailable: false, canSaveToCalendar: true };
-  const facts = [otherTools, ...CASES.map(([, , each]) => each)];
-  const nobody = { live: "-", operator: "-" };
+  const facts = Array.from({ length: 16 }, (_, bits) => ({
+    callDirection: bits & 1 ? ("inbound" as const) : ("outbound" as const),
+    allowOwnerEscalation: !!(bits & 2),
+    goalCall: !!(bits & 4),
+    isWithheld: !!(bits & 8),
+  }));
+  const speakers = personas.all().filter(isPublicPersona);
   const rules = speakers.map((persona) => [
-    ...facts.map((each) => told({ ...persona, raw: nobody }, each)),
+    ...facts.map(
+      (each) =>
+        buildExternalPublicPhoneInstructions({
+          persona: { ...persona, raw: { live: "-", operator: "-" } },
+          phoneLine,
+          timeZone: TIME_ZONE,
+          ...each,
+        }).instructions,
+    ),
     brainForegroundPrompt(persona, undefined, true, true, false, { trustTier: "external_phone" }),
   ]);
   const languages = new Set(speakers.map(personaCallLanguage));
@@ -171,6 +160,10 @@ test("the wording is what was last read, and one for each language", async () =>
   const wording = new Set([
     ...rules.flat(),
     PHONE_WORK.time(true),
+    JSON.stringify(CALLBACK_HINTS),
+    ...[null, { maxBudgetEur: 1 }].flatMap((policy) =>
+      CALL_LANGUAGES.flatMap((language) => formatPolicyPromptConstraints(policy, language)),
+    ),
     ...given.flatMap(({ work, note }) => [work, note]),
     ...tools.map(({ name, description }) => `${name}: ${description}`),
   ]);
@@ -178,5 +171,5 @@ test("the wording is what was last read, and one for each language", async () =>
     .toSorted()
     .join("\n")
     .replace(/\d+:\d\d/gu, "<time>");
-  expect(createHash("sha256").update(text).digest("hex").slice(0, 16)).toBe("db17f512da1a0446");
+  expect(createHash("sha256").update(text).digest("hex").slice(0, 16)).toBe("68140ec7feac7602");
 });

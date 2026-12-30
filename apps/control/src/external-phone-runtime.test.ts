@@ -1410,7 +1410,6 @@ describe("external phone runtime integration", () => {
           providerSessionId = "rtc_" + sessionId;
           await openCall(runtime, sessionId, epoch, { sessionChannel: "phone_call" });
           const voice = created.mock.calls.at(-1)![0].persona.effectiveLiveInstructions;
-          expect(voice.includes("verify_expected_delivery")).toBe(direction === "inbound");
           for (const prompt of [voice, runtime.externalPhoneOperatorContext(sessionId)!]) {
             expect(prompt.includes(lesson)).toBe(approved);
             expect(prompt).not.toContain(privateDecision);

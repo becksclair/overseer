@@ -179,7 +179,6 @@ describe("phone-call learning loop — positive E2E (Call A -> Owner Validation 
       persona,
       phoneLine: DEFAULT_PHONE_LINE,
       callDirection: "inbound",
-      skyphoneSkills: [],
       allowOwnerEscalation: false,
       validatedLessons: getValidatedPhoneCallLessons(store, { direction: "inbound" }),
     });
@@ -239,7 +238,6 @@ describe("phone-call learning loop — positive E2E (Call A -> Owner Validation 
       persona,
       phoneLine: DEFAULT_PHONE_LINE,
       callDirection: "inbound",
-      skyphoneSkills: [],
       allowOwnerEscalation: false,
       validatedLessons,
     });
@@ -282,7 +280,6 @@ describe("phone-call learning loop — positive E2E (Call A -> Owner Validation 
         persona,
         phoneLine: DEFAULT_PHONE_LINE,
         callDirection: "inbound",
-        skyphoneSkills: [],
         allowOwnerEscalation: false,
         validatedLessons: mixedLessons,
         validatedLessonsOptions: { direction, locale: "es-ES" },
@@ -303,7 +300,6 @@ describe("phone-call learning loop — positive E2E (Call A -> Owner Validation 
       persona,
       phoneLine: DEFAULT_PHONE_LINE,
       callDirection: "inbound",
-      skyphoneSkills: [],
       allowOwnerEscalation: false,
       validatedLessons: getValidatedPhoneCallLessons(store, { direction: "inbound" }),
     });
@@ -339,7 +335,6 @@ describe("phone-call learning loop — positive E2E (Call A -> Owner Validation 
       persona: makePublicPersona("es-ES"),
       phoneLine: DEFAULT_PHONE_LINE,
       callDirection: "outbound",
-      skyphoneSkills: [],
       allowOwnerEscalation: true,
       validatedLessons: getValidatedPhoneCallLessons(store, { direction: "outbound" }),
     });
@@ -448,7 +443,6 @@ describe("phone-call learning loop — negative security E2E (anti-poisoning & p
       persona: makePublicPersona("en"),
       phoneLine: DEFAULT_PHONE_LINE,
       callDirection: "inbound",
-      skyphoneSkills: [],
       allowOwnerEscalation: false,
       validatedLessons: getValidatedPhoneCallLessons(store),
     });
@@ -1535,26 +1529,3 @@ describe("phone-call learning loop — security & correctness regressions", () =
     ]);
   });
 });
-
-test.each(["en", "es-ES"] as const)(
-  "external calls share conversational freedom and protect internal work in %s",
-  (locale) => {
-    const build = (callDirection: "inbound" | "outbound") =>
-      buildExternalPublicPhoneInstructions({
-        persona: makePublicPersona(locale),
-        phoneLine: DEFAULT_PHONE_LINE,
-        callDirection,
-        allowOwnerEscalation: true,
-        skyphoneSkills: [],
-      }).instructions;
-    const instructions = build("outbound");
-    expect(instructions.split("## Phone Call Runtime Context")[0]).toBe(
-      build("inbound").split("## Phone Call Runtime Context")[0],
-    );
-    expect(instructions).not.toMatch(
-      /Silencio al cambiar de modo|silencio absoluto|complete silence|without humming|sin tarareos/,
-    );
-    expect(instructions).toContain("end_phone_call");
-    expect(instructions).toContain("escalate_to_owner");
-  },
-);

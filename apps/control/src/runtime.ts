@@ -666,7 +666,6 @@ import {
 import {
   createCourierDeliveryMatcher,
   createFastmailCourierEmailSource,
-  VERIFY_EXPECTED_DELIVERY_TOOL_NAME,
 } from "./courier-delivery-matcher.ts";
 import { normalizeSpokenTokens } from "./phone-line-passphrase.ts";
 import {
@@ -690,8 +689,6 @@ import {
   buildOwnerUnlockedHotSwapPrompt,
   buildPhoneWorkInstructions,
   type InboundCallback,
-  loadSkyphoneSkills,
-  type LoadedSkyphoneSkill,
 } from "./phone-call-prompt.ts";
 import { answerIn } from "./phone-call-rules.ts";
 import {
@@ -1265,8 +1262,6 @@ export type OperatorRuntimeOptions = Omit<
     continuedRecords?: BrainOperatorManager["continuedRecords"];
   };
   t3Inspector?: T3ThreadWatcherOptions["inspector"];
-  /** Optional plugin root override for loading bundled `skyphone` phone-call-only skills. */
-  skyphonePluginRoots?: readonly string[];
   /** Optional Hindsight integration with learned-fact retention and background recall. */
   hindsight?: Pick<HindsightIntegration, "bind" | "spoke"> &
     Partial<
@@ -4794,13 +4789,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     goalRevisions?: Map<string, number | string>;
   };
   const phoneTrustSessions = new Map<string, RegisteredPhoneTrustSession>();
-  const hasCourierCheck = (sessionId: string, direction: PhoneCallDirection | undefined) =>
-    direction === "inbound" &&
-    phoneTrustSessions
-      .get(sessionId)
-      ?.phoneBindings?.some((binding) =>
-        binding?.tools.some((tool) => tool.name === VERIFY_EXPECTED_DELIVERY_TOOL_NAME),
-      ) === true;
   const canSaveToCalendar = (sessionId: string) =>
     options
       .phoneCalendar?.(sessionId, ledger.phoneLineSettings(), () => true)
@@ -13104,7 +13092,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             let registeredInboundCallback = false;
             const offer = new CallOffer(ledger.database, sessionId, later.callId);
             try {
-              let skyphoneSkills: LoadedSkyphoneSkill[] = [];
               if (!analysisSwap) {
                 if (resolvedSessionChannel === "phone_call") {
                   markPhoneCall(sessionId);
@@ -13250,9 +13237,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     !phoneCallMeta.get(sessionId)?.rehearsal &&
                     sessionAuthState(sessionId) === "external_public"
                   ) {
-                    skyphoneSkills = await loadSkyphoneSkills({
-                      pluginRoots: options.skyphonePluginRoots,
-                    });
                     // Words that can be tries at the passphrase settle nothing and are not passed on.
                     const inboundCallbackMatch =
                       (effectiveInitDirection ?? "inbound") === "inbound" &&
@@ -13718,13 +13702,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       phoneLine: ledger.phoneLineSettings(),
                       callDirection: effectiveCallDirection,
                       validatedLessons: phoneLessons(effectiveCallDirection),
-                      courierCheckAvailable: hasCourierCheck(sessionId, effectiveCallDirection),
-                      canSaveToCalendar: canSaveToCalendar(sessionId),
                       outboundBrief: about.outboundBrief,
                       inboundCallbackHint: about.inboundCallback?.hint,
                       goalCall: isGoalCall(currentPhoneMeta?.errandId ?? ""),
                       isWithheld: canHoldPassphrase(sessionId),
-                      skyphoneSkills,
                       timeZone: options.phoneTimeZone,
                       allowOwnerEscalation: Boolean(
                         currentPhoneMeta?.allowOwnerEscalation !== undefined

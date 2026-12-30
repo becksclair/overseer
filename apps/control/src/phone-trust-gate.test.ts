@@ -37,7 +37,6 @@ import {
   buildOwnerLockedVerificationPrompt,
   buildOwnerLockoutPrompt,
   buildOwnerUnlockedHotSwapPrompt,
-  buildPhoneCallContextBlock,
 } from "./phone-call-prompt.ts";
 import { Ledger } from "./ledger.ts";
 import { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
@@ -1696,15 +1695,6 @@ describe("phone trust gate", () => {
       expect(locked).not.toMatch(/Bex|Rebecca/u);
       expect(update).toContain("Europe/Madrid (UTC");
     }
-
-    const publicContextEn = buildPhoneCallContextBlock({
-      courierCheckAvailable: true,
-      callDirection: "inbound",
-      locale: "en",
-      allowOwnerEscalation: false,
-    });
-    expect(publicContextEn).toContain("verify_expected_delivery");
-    expect(publicContextEn).toContain("NEVER say or hint to a caller that they are verified");
 
     // Cooldown lockout prompt does not leak cooldown state or timer duration.
     const cooldownLockoutPrompt = buildOwnerLockoutPrompt({ locale: "en", reason: "cooldown" });
