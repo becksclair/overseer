@@ -5857,7 +5857,15 @@ export type ErrandReview = {
   /** The phone record itself is the evidence. No venue turn establishes these. */
   | { verdict: "performed" | "not_performed"; evidence?: undefined }
   /** The outcome failed the confidence or speaker check. */
-  | { verdict: "unverified"; evidence?: undefined }
+  | {
+      verdict: "unverified";
+      evidence?: undefined;
+      /**
+       * What to go by if another reading of the whole call shows that an appointment was settled.
+       * Absent where this review speaks against that.
+       */
+      ifSettled?: ErrandReview & { verdict: "agreed" };
+    }
 );
 /** Only observed results. Keypad sequences can contain private codes. */
 export type CallActions = Readonly<{
@@ -6555,7 +6563,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
       if (reachedNobody)
         evidence = turns[chosen]?.speaker === "venue" ? chosen : (venueTurns.at(-1) ?? -1);
       const certain = standing && standing.confidence >= 0.75;
-      const beyond: ErrandBeyond[] = [
+      const points: ErrandBeyond[] = [
         ...(when?.choice === "ruled_out" ? (["time"] as const) : []),
         ...(cost?.choice === "yes" ? (["cost"] as const) : []),
         ...(more?.choice === "yes" ? (["extra"] as const) : []),
@@ -6563,8 +6571,9 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
         ...(permission?.choice === "yes" ? (["permission"] as const) : []),
       ];
       // An outcome that is surely outside the mandate always reaches the owner.
-      if (!beyond.length && verdict.choice === "outside" && verdict.confidence >= 0.75)
-        beyond.push("permission");
+      if (!points.length && verdict.choice === "outside" && verdict.confidence >= 0.75)
+        points.push("permission");
+      const beyond = [...points];
       // Other terms than the owner's are a point as well, also when no question can name them.
       if (!beyond.length && verdict.choice === "changed") beyond.push("other");
       if (standing && standing.choice !== "made") beyond.push("standing");
@@ -6583,9 +6592,15 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
       // that they could check.
       const hasBooked = authority === "transaction" && outcome === "agreed";
       const undecided =
-        hasBooked &&
         !beyond.length &&
         (!booked || verdict.choice !== "agreed" || (!certain && verdict.confidence < 0.75));
+      const agreedDespite = (doubts: ErrandBeyond[], isUndecided: boolean) => ({
+        ...(doubts.length ? { doubts } : {}),
+        ...(isUndecided ? { undecided: verdict.choice } : {}),
+        ...(isUndecided && verdict.choice === "outside" && verdict.confidence >= 0.5
+          ? { mayDiffer: true as const }
+          : {}),
+      });
       // A refusal, an offer that awaits the owner or an answer on a call that only asks leaves nothing
       // standing. A sure "none" bears it out. An offer needs less, because a wrong one only asks the
       // owner a question. Where the assistant never spoke, a wrong one only misnames who or what came
@@ -6655,6 +6670,20 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
           !turn || turn.choice === "include" || (grounded && answers && turn.confidence < 0.75)
         );
       });
+      const price =
+        selected && selected.confidence >= 0.75 && selected.choice !== "none"
+          ? quoteOptions?.find((option) => option.value === selected.choice)
+          : null;
+      const findings = {
+        ...(commitment ? { commitment } : {}),
+        ...(codes.length ? { codes: given } : {}),
+        ...(kinds.length ? { conditions: selectedConditions } : {}),
+        ...(noticeRequired ? { noticeRequired: true } : {}),
+        ...(statedFields.length ? { stated } : {}),
+        ...(supportingTurns.length ? { supportingTurns } : {}),
+        ...(prices?.length ? { price: price?.price ?? null } : {}),
+        ...(price?.basis ? { priceBasis: price.basis } : {}),
+      };
       if (!grounded) {
         // A likely agreement contradicts "none", so the call cannot be reported as clear.
         const suspected =
@@ -6666,31 +6695,32 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
             : verdict.choice === "outside" || beyond.length
               ? "beyond"
               : "made";
+        const speaksAgainst =
+          (certain && standing.choice === "none") ||
+          (verdict.confidence >= 0.5 && !["agreed", "outside"].includes(verdict.choice));
+        const heard = venueTurns.findLast((turn) => turn <= chosen) ?? venueTurns.at(-1);
         return {
           verdict: "unverified",
           ...(known ? { commitment: known } : {}),
           ...(codes.length ? { codes: given } : {}),
           ...(supportingTurns.length ? { supportingTurns } : {}),
+          ...(authority === "transaction" && !speaksAgainst && heard !== undefined
+            ? {
+                ifSettled: {
+                  verdict: "agreed" as const,
+                  evidence: heard,
+                  ...agreedDespite(points, !points.length),
+                  ...findings,
+                },
+              }
+            : {}),
         };
       }
-      const price =
-        selected && selected.confidence >= 0.75 && selected.choice !== "none"
-          ? quoteOptions?.find((option) => option.value === selected.choice)
-          : null;
       return {
         verdict: outcome as ErrandVerdict,
-        ...(hasBooked && beyond.length ? { doubts: beyond } : {}),
-        ...(undecided ? { undecided: verdict.choice } : {}),
-        ...(undecided && verdict.choice === "outside" && verdict.confidence >= 0.5
-          ? { mayDiffer: true as const }
-          : {}),
-        ...(commitment ? { commitment } : {}),
-        ...(codes.length ? { codes: given } : {}),
-        ...(kinds.length ? { conditions: selectedConditions } : {}),
-        ...(noticeRequired ? { noticeRequired: true } : {}),
-        ...(statedFields.length ? { stated } : {}),
+        ...(hasBooked ? agreedDespite(beyond, undecided) : {}),
+        ...findings,
         ...(callbackWithin ? { callbackWithin } : {}),
-        ...(supportingTurns.length ? { supportingTurns } : {}),
         evidence,
         ...(objective
           ? { objectiveResolved: objective.choice === "resolved" && objective.confidence >= 0.9 }
@@ -6701,8 +6731,6 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
         turns[evidence - 1]?.speaker === "assistant"
           ? { acceptedReadback: true }
           : {}),
-        ...(prices?.length ? { price: price?.price ?? null } : {}),
-        ...(price?.basis ? { priceBasis: price.basis } : {}),
       };
     } catch (error) {
       options.onError?.(error);
