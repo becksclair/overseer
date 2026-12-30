@@ -6632,7 +6632,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    * durable receipts can be told to stop work it may not have. The Cancel and the wait for its turn
    * have an end: after it, the Reset is refused as before.
    */
-  const beforeReset: ControlServiceOptions["beforeReset"] = async (command) => {
+  const beforeReset: NonNullable<ControlServiceOptions["beforeReset"]> = async (command) => {
     const { sessionId, connectionEpoch } = command;
     messageWakes?.clear();
     await ownPosts.stop();
@@ -6659,8 +6659,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     await Promise.race([Promise.all(endless.map(stopped)), waited.promise]).finally(() =>
       clearTimeout(timer),
     );
-    // The ledger can be closed by now.
-    if (closing) throw closingError();
   };
 
   /** Once the turn of a cancelled task no longer holds the lane. */
@@ -12160,7 +12158,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         return voice?.state === "ready" && voice.owner === owner;
       },
       prepareSession,
-      beforeReset,
+      async beforeReset(command) {
+        await beforeReset(command);
+        // Until the ledger closes, a Reset can still be saved.
+        if (hasClosed) throw closingError();
+      },
       afterReset,
       onDeliveriesTaken: followLateResults,
       ...(btwCoordinator && btwConfig
@@ -15378,7 +15380,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     task.pendingReplyChecks = (task.pendingReplyChecks ?? 0) + 1;
     task.replyChecks = (task.replyChecks ?? Promise.resolve())
       // Nothing the owner would read is nothing to judge.
-      .then(() => Boolean(text) && judge(text, taskUsageCall(task)).catch(() => false))
+      .then(
+        () => !hasClosed && Boolean(text) && judge(text, taskUsageCall(task)).catch(() => false),
+      )
       .then((narration) => {
         if (task.attempt !== attempt) return;
         const isCurrent = task.stops === stops;

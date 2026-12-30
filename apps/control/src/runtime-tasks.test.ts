@@ -3,7 +3,7 @@ import { afterEach, describe, expect, jest, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { until } from "@overseer/test-support";
 import type {
@@ -309,10 +309,14 @@ const partTask = async (options: Parameters<typeof voiceTask>[1] = {}) => {
 };
 
 /** A task that was sent, without an answer that says whether the operator took it up. */
-const uncertainTask = async (operator: HeldSendOperator) => {
+const uncertainTask = async (
+  operator: HeldSendOperator,
+  options: Partial<Parameters<typeof createT3OperatorRuntime>[0]> = {},
+) => {
   const runtime = await createT3OperatorRuntime({
     operators: managerFor(operator),
     resetWaitMs: 100,
+    ...options,
   });
   const { inbox, session } = await startSession(runtime);
   const epoch = session.connectionEpoch;
@@ -568,7 +572,7 @@ const known = (...since: string[]) =>
 
 const countsFiles = (thread: FakeOperator) => {
   operatorReply(thread, "first", "Two hundred files");
-  operatorFinish(thread, "run-1:completed");
+  operatorReply(thread, "second", "The branch is main");
 };
 
 describe("sending work back to the operator", () => {
@@ -2803,6 +2807,65 @@ describe("sending work back to the operator", () => {
       await clock.through(runtime.close());
       await clock.pass(101);
       expect(commits).not.toHaveBeenCalled();
+    });
+
+    test("is not made either if its thread was only found after that", async () => {
+      const looked = Promise.withResolvers<void>();
+      const found = Promise.withResolvers<void>();
+      class LateManager extends FakeOperatorManager {
+        #looks = 0;
+        override async bind(...args: Parameters<FakeOperatorManager["bind"]>) {
+          this.#looks += 1;
+          if (this.#looks === 1) throw new OperatorUnavailableError("unreachable");
+          looked.resolve();
+          await found.promise;
+          return super.bind(...args);
+        }
+      }
+      const operator = new HeldSendOperator();
+      const ledgerPath = runtimeDatabasePath();
+      const before = await uncertainTask(operator, { ledgerPath });
+      before.inbox.socket.close();
+      await before.runtime.close();
+
+      const operators = new LateManager(operator);
+      const runtime = await createT3OperatorRuntime({
+        ledgerPath,
+        operators,
+        // Only the Reset looks again.
+        recoveryRetryMs: 600_000,
+      });
+      const { inbox, session } = await resumeRecovered(runtime.port);
+      const commits = spyOn(runtime.ledger, "commitSessionReset");
+      const command = resetCommand("voice-1", session.connectionEpoch, "reset");
+      inbox.socket.send(JSON.stringify(command));
+      await looked.promise;
+      await runtime.close();
+      found.resolve();
+      await new Promise(setImmediate);
+      expect(commits).not.toHaveBeenCalled();
+    });
+
+    test("is still made while the daemon stops, as long as it can be saved", async () => {
+      const helpersClosed = Promise.withResolvers<void>();
+      const ledger = t3Ledger();
+      const { brainSubagents } = voicePluginFixture(ledger, dirname(runtimeDatabasePath()), []);
+      spyOn(brainSubagents, "close").mockReturnValue(helpersClosed.promise);
+      const operator = Object.assign(new HeldSendOperator(), { durableReceipts: true });
+      const { runtime, epoch, send } = await uncertainTask(operator, {
+        ledger,
+        brainSubagents,
+        resetWaitMs: 600_000,
+      });
+      send(resetCommand("voice-1", epoch, "reset"));
+      await until(() => ledger.operatorSettling());
+      const stopped = runtime.close();
+      const { threadId } = operator.target;
+      operator.emit({ kind: "cancelled", eventId: "late", threadId });
+      await until(() => ledger.operatorGeneration("voice-1")?.threadGeneration === 2);
+      helpersClosed.resolve();
+      await stopped;
+      ledger.close();
     });
 
     test("is refused, and stops nothing, if the operator has no durable receipts", async () => {
@@ -5261,44 +5324,58 @@ describe("sending work back to the operator", () => {
     }
   });
 
-  test("a reply judged after the runtime closed is left to the next one, which tells it once", async () => {
-    const operator = new FakeOperator();
-    const errors: unknown[] = [];
-    const verdict = Promise.withResolvers<boolean>();
-    const ledgerPath = runtimeDatabasePath();
-    const { runtime, close } = await voiceTask(operator, {
-      ledgerPath,
-      onError: (error) => errors.push(error),
-      judgeNarration: () => verdict.promise,
-    });
-    countsFiles(operator);
-    operator.emit({
-      kind: "progress",
-      eventId: "read",
-      threadId: operator.target.threadId,
-      text: "All of it was read",
-    });
-    await until(() =>
-      runtime.ledger.replay("voice-1", 0).events.some(({ eventId }) => eventId.includes("read")),
-    );
-    await close();
-    verdict.resolve(false);
-    // What waited for it runs right behind it, before anything that is only scheduled.
-    await new Promise(setImmediate);
-    expect(errors).toEqual([]);
+  test.each([
+    { left: "running", hasEnded: false },
+    { left: "done", hasEnded: true },
+  ])(
+    "replies judged after the runtime closed on work left $left are told once by the next one",
+    async ({ hasEnded }) => {
+      const operator = new FakeOperator();
+      const errors: unknown[] = [];
+      const verdict = Promise.withResolvers<boolean>();
+      const ledgerPath = runtimeDatabasePath();
+      const { runtime, close } = await voiceTask(operator, {
+        ledgerPath,
+        onError: (error) => errors.push(error),
+        judgeNarration: () => verdict.promise,
+      });
+      countsFiles(operator);
+      if (hasEnded) operatorFinish(operator, "run-1:completed");
+      operator.emit({
+        kind: "progress",
+        eventId: "read",
+        threadId: operator.target.threadId,
+        text: "All of it was read",
+      });
+      await until(() =>
+        runtime.ledger.replay("voice-1", 0).events.some(({ eventId }) => eventId.includes("read")),
+      );
+      await close();
+      verdict.resolve(false);
+      // What waited for it runs right behind it, before anything that is only scheduled.
+      await new Promise(setImmediate);
+      expect(errors).toEqual([]);
 
-    // The thread still has all of it.
-    const thread = new FakeOperator();
-    countsFiles(thread);
-    const next = await createT3OperatorRuntime({ ledgerPath, operators: managerFor(thread) });
-    const told = () =>
-      next.ledger
-        .replay("voice-1", 0)
-        .events.flatMap((event) => (event.type === "TaskCompleted" ? [event.payload.summary] : []));
-    await until(() => told().length > 0);
-    expect(told()).toEqual(["Two hundred files"]);
-    await next.close();
-  });
+      // The thread still has all of it.
+      const thread = new FakeOperator();
+      countsFiles(thread);
+      operatorFinish(thread, "run-1:completed");
+      const next = await createT3OperatorRuntime({
+        ledgerPath,
+        operators: managerFor(thread),
+        judgeNarration: async () => false,
+      });
+      const told = () =>
+        next.ledger
+          .replay("voice-1", 0)
+          .events.flatMap((event) =>
+            event.type === "TaskCompleted" ? [event.payload.summary] : [],
+          );
+      await until(() => told().length > 0);
+      expect(told()).toEqual(["Two hundred files\n\nThe branch is main"]);
+      await next.close();
+    },
+  );
 
   test("a background thread that fails to start is tried again by the next check", async () => {
     class FlakyManager extends FakeOperatorManager {
