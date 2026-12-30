@@ -3180,8 +3180,8 @@ export type MenuKey = (typeof MENU_KEYS)[number];
 export type PhoneMenuVerdict = {
   /** The key to press now, if it is clear. */
   press?: MenuKey | undefined;
-  /** The other end turned the last key down, and offers the same menu again. */
-  isRefused?: boolean | undefined;
+  /** What came after the last key, as one of the choices of `PHONE_MENU_NEXT`. */
+  next?: string | undefined;
   /** The best key so far and how sure that is, for the host's log. */
   key: string;
   confidence: number;
@@ -3351,7 +3351,7 @@ export function createPhoneMenuJudge(options: DecisionsOptions): PhoneMenuJudge 
       (!before.length || another + refused >= MENU_CONFIDENCE.next);
     return {
       press: isClear ? MENU_KEYS.find((value) => value === key.choice) : undefined,
-      isRefused: refused > another,
+      next: next?.choice,
       key: key.choice,
       confidence: key.confidence,
       line: line.choice as PhoneMenuVerdict["line"],

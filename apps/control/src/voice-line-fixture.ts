@@ -5,7 +5,12 @@ import type {
   VoiceLocale,
   VoiceTrouble,
 } from "@overseer/protocol";
-import { createOpenAiCheck, type ErrandJudge, OpenAiLiveGateway } from "@overseer/provider-openai";
+import {
+  createOpenAiCheck,
+  type ErrandJudge,
+  OpenAiLiveGateway,
+  type PhoneMenuJudge,
+} from "@overseer/provider-openai";
 import { FakeSocket } from "@overseer/provider-openai/testing";
 import { roundTrip, until } from "@overseer/test-support";
 import { CallPhones } from "./call-phones.ts";
@@ -54,6 +59,8 @@ type Setup = {
   hold?: Promise<void>;
   /** Reads how a call of an errand ended. */
   judge?: ErrandJudge;
+  /** Reads the phone menus that she meets. */
+  judgePhoneMenu?: PhoneMenuJudge;
   /** How long a call waits for a phone that is off. */
   wakeWaitMs?: number;
 };
@@ -68,6 +75,7 @@ export async function voiceLine({
   refusal,
   hold,
   judge: judgeErrand,
+  judgePhoneMenu,
   wakeWaitMs,
 }: Setup = {}) {
   const cleanups: Array<() => unknown> = [];
@@ -140,6 +148,8 @@ export async function voiceLine({
     apiKey: "fixture",
     onFunctionCall: () => {},
     onTurn: (turn) => runtime.recordVoiceTurn(turn),
+    ...(judgePhoneMenu && { judgePhoneMenu }),
+    onKeysNotTaken: ({ voiceSessionId, tries }) => errands.keysNotTaken(voiceSessionId, tries),
     fetch: checks.wrap(
       Object.assign(() => {
         service.asked++;

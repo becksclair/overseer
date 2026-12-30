@@ -44,6 +44,9 @@ export class PhoneMenuReader {
   private presses = 0;
   private turns = 0;
   private isTheirTurn = false;
+  /** Tries one after the other for the same menu, and whether it has not taken the last one. */
+  private tries = 0;
+  private isNotTaken = false;
   /** The key that the phone presses for it now, and when that was decided. */
   private own: (Moment & { toolCallId: string; settled: Promise<void> }) | undefined;
   /** Its keys that the work for this call was not told of when it began. */
@@ -64,6 +67,8 @@ export class PhoneMenuReader {
       press: (key: MenuKey, toolCallId: string, isTone: boolean) => Promise<void>;
       onVerdict: (verdict: PhoneMenuVerdict & { latencyMs: number }) => void;
       onPressed: (key: MenuKey) => void;
+      /** How many tries in a row the menu has not taken, or 0 once that no longer holds. */
+      onNotTaken: (tries: number) => void;
       onError: (error: unknown) => void;
     },
   ) {}
@@ -134,6 +139,8 @@ export class PhoneMenuReader {
         : "The assistant entered something on the keypad.",
     };
     this.presses += 1;
+    this.tries = this.isNotTaken ? this.tries + 1 : 1;
+    this.setNotTaken(false);
     this.lines.push(line);
     // What comes after a key is told apart from what led to it.
     this.open.clear();
@@ -145,6 +152,8 @@ export class PhoneMenuReader {
   failed({ toolCallId, menuKeys }: KeyPress): void {
     const line = this.lines.findLast(({ press }) => press?.toolCallId === toolCallId);
     if (!line) return;
+    // The menu never got that one.
+    this.tries -= 1;
     line.text = `The phone could not press ${menuKeys ?? "the keys"}.`;
     this.untold = this.untold.filter((one) => one !== line);
   }
@@ -174,6 +183,12 @@ export class PhoneMenuReader {
     this.closed = true;
     this.named.clear();
     this.end.resolve();
+  }
+
+  private setNotTaken(isNotTaken: boolean): void {
+    if (isNotTaken === this.isNotTaken) return;
+    this.isNotTaken = isNotTaken;
+    this.options.onNotTaken(isNotTaken ? this.tries : 0);
   }
 
   private isStill({ presses, turns }: Moment): boolean {
@@ -230,10 +245,14 @@ export class PhoneMenuReader {
 
     this.isPerson = verdict.line === "person" && verdict.lineConfidence >= PERSON_CONFIDENCE;
     onVerdict({ ...verdict, latencyMs: Date.now() - startedAt });
+    const isRefused = verdict.next === "refused";
+    // A menu that only begins again may have taken the first key just now.
+    if (isRefused || (verdict.next === "repeat" && this.tries > 1)) this.setNotTaken(true);
+    else if (verdict.next === "another") this.setNotTaken(false);
     // It goes on listening while the phone presses a key, and presses the next one after that.
     if (!verdict.press || this.own) return;
     const last = this.lines.findLast(({ press }) => press)?.press;
-    const isRetry = verdict.isRefused === true && last?.menuKeys === verdict.press;
+    const isRetry = isRefused && last?.menuKeys === verdict.press;
     // Neither way got through. What to do about it is up to her work, which sees both.
     if (isRetry && last?.isTone) return;
     void this.press(verdict.press, isRetry);

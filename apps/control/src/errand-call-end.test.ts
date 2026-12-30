@@ -329,3 +329,52 @@ test("a call that waited for opening hours keeps the phone that it went out from
   expect(errand.now()).toMatchObject({ state: "dialing" });
   expect(phone()).toBe("full_line");
 });
+
+test("the owner reads that a menu did not take her keys, unless it went on after that", async () => {
+  for (const { locale, outcomes, has, lacks } of [
+    { outcomes: ["refused"], has: "The menu did not accept what I pressed.", lacks: "again" },
+    {
+      outcomes: ["refused", "refused"],
+      has: "The menu did not accept what I pressed, and trying again did not help.",
+    },
+    {
+      locale: "es-ES",
+      outcomes: ["refused", "refused"],
+      has: "El menú no aceptó lo que pulsé, y volver a intentarlo no sirvió.",
+    },
+    { outcomes: ["refused", "another"], has: "I pressed 2 keys.", lacks: "did not accept" },
+  ] as const satisfies Array<{
+    locale?: "es-ES";
+    outcomes: string[];
+    has: string;
+    lacks?: string;
+  }>) {
+    let next: string | undefined;
+    let read = 0;
+    const line = await voiceLine({
+      judge: reviewer("menu").judge,
+      ...(locale && { locale }),
+      judgePhoneMenu: async () => {
+        read += 1;
+        return { next, key: "none", confidence: 0.9, line: "machine", lineConfidence: 0.9 };
+      },
+    });
+    const { voice } = await pickedUp(line);
+    const says = async (words: string) => {
+      const before = read;
+      voice.said("they", words);
+      await until(() => read > before, "the reading of the menu");
+    };
+    await says("For bookings press one.");
+    for (next of outcomes) {
+      await voice.press("1");
+      await says(" For bookings press one.");
+    }
+    await voice.leave();
+    await line.cellular("ended", "outbound", { callEnd: { rang: true, cause: "remote" } });
+
+    const { summary } = await reported(line);
+    expect(summary).toContain(has);
+    if (lacks) expect(summary).not.toContain(lacks);
+  }
+});

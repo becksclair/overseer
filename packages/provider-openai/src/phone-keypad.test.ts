@@ -18,10 +18,10 @@ type Verdict = NonNullable<Awaited<ReturnType<PhoneMenuJudge>>>;
 const verdict = (
   press?: Verdict["press"],
   line: Verdict["line"] = "machine",
-  isRefused = false,
+  next?: string,
 ): Verdict => ({
   press,
-  isRefused,
+  next,
   key: press ?? "none",
   confidence: 0.9,
   line,
@@ -48,6 +48,7 @@ async function ring(
   const handedOver: string[] = [];
   const asked: Heard[] = [];
   const errors: unknown[] = [];
+  const notTaken: number[] = [];
   const log: LiveDiagnostic[] = [];
   const socket = new FakeSocket();
 
@@ -63,6 +64,7 @@ async function ring(
     apiKey: "test-key",
     isExternalPhoneSession: () => isExternal,
     classify: async () => "none",
+    onKeysNotTaken: ({ tries }) => notTaken.push(tries),
     activeTask: () => activeTask,
     judgePhoneMenu: (heard) => {
       asked.push(heard);
@@ -113,6 +115,7 @@ async function ring(
     handedOver,
     asked,
     errors,
+    notTaken,
     log,
     press,
     /** As the tool does it, which waits for a key that is just being pressed. */
@@ -271,7 +274,7 @@ test("a key that a menu turns down goes out as a tone, and then her work decides
     verdict(
       now.some((line) => line.endsWith("Per gli orari, due.")) ? "2" : undefined,
       "machine",
-      before.length > 0,
+      before.length ? "refused" : undefined,
     ),
   );
   call.say("Per gli orari, due.");
@@ -287,6 +290,32 @@ test("a key that a menu turns down goes out as a tone, and then her work decides
   expect(call.handedOver[0]).toContain("Keypad: The assistant pressed 2. It was right after");
   expect(call.handedOver[0]).toContain("Keypad: The assistant pressed 2, as a tone in the call.");
   expect(call.press("4")).toBeUndefined();
+  // Not taken once, then twice in a row. What the next key does is not known yet.
+  expect(call.notTaken).toEqual([1, 0, 2, 0]);
+});
+
+test("a menu that begins again has not taken a key only after a second try", async () => {
+  let next: string | undefined;
+  using call = await ring(async () => verdict(undefined, "machine", next));
+  const says = async (words: string, then?: string) => {
+    next = then;
+    const { length } = call.asked;
+    call.say(words);
+    await until(() => call.asked.length > length);
+    await Bun.sleep(0);
+  };
+  await says("Per gli orari, due.");
+  call.press("2");
+  await says(" Per gli orari, due.", "repeat");
+  expect(call.notTaken).toEqual([]);
+  call.press("2", "work", false, true);
+  await says(" Per gli orari, due.", "refused");
+  expect(call.notTaken).toEqual([1]);
+  call.press("2");
+  await says(" Per gli orari, due.", "repeat");
+  expect(call.notTaken).toEqual([1, 0, 2]);
+  await says(" Domani siamo aperti. Per i prezzi, uno.", "another");
+  expect(call.notTaken).toEqual([1, 0, 2, 0]);
 });
 
 test("the same key in the next menu is no second try", async () => {
@@ -503,7 +532,7 @@ test("a tone goes out though the phone's own key was not told of, but not after 
     verdict(
       now.some((line) => line.endsWith("Per gli orari, due.")) ? "2" : undefined,
       "machine",
-      before.length > 0,
+      before.length ? "refused" : undefined,
     ),
   );
   call.say("Per gli orari, due.");
@@ -512,7 +541,7 @@ test("a tone goes out though the phone's own key was not told of, but not after 
   expect(call.sent).toEqual(["2", "2 as a tone"]);
 
   using other = await ring(async ({ before }) =>
-    verdict(before.length < 4 ? "2" : undefined, "machine", before.length > 0),
+    verdict(before.length < 4 ? "2" : undefined, "machine", before.length ? "refused" : undefined),
   );
   other.say("Per gli orari, due.");
   await until(() => other.sent.length === 1);
