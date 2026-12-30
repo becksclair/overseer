@@ -280,6 +280,19 @@ final class PhoneLineDaemonTransport {
     }
 
     private void drainStateUploads(String pairing) {
+        sendStates(pairing);
+        onceStatesAreSent(pairing);
+    }
+
+    /** Tells the controller if every state is out. Otherwise it is told after the last one. */
+    void onceStatesAreSent(String pairing) {
+        synchronized (stateUploadLock) {
+            if (!current(pairing) || stateUploadInFlight || pendingStateUpload != null) return;
+        }
+        controller.onCallStatesSent();
+    }
+
+    private void sendStates(String pairing) {
         while (true) {
             PhoneLineCallState.Snapshot next;
             synchronized (stateUploadLock) {
@@ -519,6 +532,11 @@ final class PhoneLineDaemonTransport {
         synchronized (streamLock) {
             if (!running || streamGeneration != generation) return;
             activeStreamCall = null;
+            // It was woken only to ask whether it has a role by now.
+            if (refused && !controller.isPhoneLineTransportEligible()) {
+                running = false;
+                return;
+            }
             // Only a missing pairing ends this. Pairing again starts it anew.
             if (!SecureCredentialPlugin.hasStoredEnrollment(appContext)) {
                 running = false;

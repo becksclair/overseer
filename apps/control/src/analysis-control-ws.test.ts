@@ -284,8 +284,9 @@ describe("Control WebSocket analysis-mode.set", () => {
   });
 });
 
-test("owner speech requires the current control owner, including on phone calls", async () => {
+test("owner speech and a hold require the current control owner, including on phone calls", async () => {
   const reports: unknown[] = [];
+  const holds: unknown[] = [];
   const service = createControlService({
     port: 0,
     authenticate: (request) =>
@@ -294,6 +295,7 @@ test("owner speech requires the current control owner, including on phone calls"
         : { kind: "admin" },
     prepareSession: async () => ({ commit: async () => {}, rollback: async () => {} }),
     onOwnerSpeech: (report) => reports.push(report),
+    onPhoneHold: (report) => holds.push(report),
   });
   closers.push(() => service.close());
   for (const [sessionId, owner, token, sessionChannel] of [
@@ -308,8 +310,13 @@ test("owner speech requires the current control owner, including on phone calls"
     closers.push(async () => {
       socket.close();
     });
-    const ready = Promise.withResolvers<{ connectionEpoch: number; ownerSpeech?: number }>();
+    const ready = Promise.withResolvers<{
+      connectionEpoch: number;
+      ownerSpeech?: number;
+      phoneHold?: number;
+    }>();
     const ownerSpeech = sessionId === "mismatch" ? undefined : 1;
+    const phoneHold = sessionId === "line" ? 1 : undefined;
     socket.addEventListener("message", ({ data }) => {
       const msg = JSON.parse(String(data));
       if (msg.type === "session") ready.resolve(msg);
@@ -324,10 +331,12 @@ test("owner speech requires the current control owner, including on phone calls"
         owner,
         sessionChannel,
         ownerSpeech,
+        phoneHold,
       }),
     );
     const ack = await ready.promise;
     expect(ack.ownerSpeech).toBe(ownerSpeech);
+    expect(ack.phoneHold).toBe(phoneHold);
     const { connectionEpoch } = ack;
     const frame = {
       type: "client.owner-speech",
@@ -338,14 +347,17 @@ test("owner speech requires the current control owner, including on phone calls"
       detectedAtMs: 2300,
     };
     const before = [...reports];
+    const heldBefore = [...holds];
+    const hold = { type: "client.phone-hold", sessionId, connectionEpoch, onHold: true };
     for (const extra of [
       { text: "private" },
       { sessionId: "wrong" },
       { connectionEpoch: connectionEpoch + 1 },
       {},
     ])
-      socket.send(JSON.stringify({ ...frame, ...extra }));
+      for (const message of [frame, hold]) socket.send(JSON.stringify({ ...message, ...extra }));
     await roundTrip(socket);
+    expect(holds).toEqual(sessionId === "mismatch" ? heldBefore : [...heldBefore, hold]);
     expect(reports).toEqual(sessionId === "mismatch" ? before : [...before, frame]);
   }
 });

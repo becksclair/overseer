@@ -89,6 +89,8 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
   codeSlip: ({ said, code, heard }) =>
     `Un código o un número que acabas de decir te ha salido mal, aunque lo tenías bien. Lo que querías decir: «${said}» Lo que se ha oído: «${heard}» El que hay que arreglar: «${code}» Puede que estén apuntando el que no es, así que corrígelo ahora con tus palabras, como cuando te das cuenta de que se te ha trabado la lengua. Si ya lo tienen bien, déjalo.`,
 
+  menuKeyPressed: (key) =>
+    `Se acaba de pulsar la tecla ${key} por ti en el teléfono, porque el menú del otro lado la ofrece para lo que necesitas. El menú oye la tecla por sí mismo.`,
   folded:
     "Este traspaso no ha puesto en marcha nada propio. Si se te dijo algo sobre estas palabras, sigue valiendo lo último. No hace falta una respuesta aparte.",
   foldedInto: {

@@ -61,6 +61,50 @@ public final class PhoneLineDuplexHealthTest {
         assertEquals(1, triggeredReasons.size());
     }
 
+    private static PhoneLineDuplexMonitor hangingUpUnheard() {
+        var monitor = new PhoneLineDuplexMonitor(
+            "companion-1", "phone", PhoneLineDuplexMonitor.Config.hangingUpUnheard(), () -> 0L, null
+        );
+        monitor.markCellularActive(10_000L);
+        monitor.markMediaGateOpened(10_000L);
+        return monitor;
+    }
+
+    @Test
+    public void aSlowStartIsNoCallWithoutSound() {
+        long limit = PhoneLineDuplexMonitor.UNHEARD_STALL_THRESHOLD_MS;
+        var monitor = hangingUpUnheard();
+        // Nothing can move before the connection is up, however long that takes.
+        assertNull(monitor.checkHealth(40_000L));
+
+        monitor.markMediaConnected(40_000L);
+        assertNull(monitor.checkHealth(40_000L + limit - 1));
+        assertEquals(PhoneLineDuplexMonitor.REASON_DUPLEX_RX_STALLED, monitor.checkHealth(40_000L + limit));
+    }
+
+    @Test
+    public void herWordsThatNeverGetOutAreAStallToo() {
+        long limit = PhoneLineDuplexMonitor.UNHEARD_STALL_THRESHOLD_MS;
+        var monitor = hangingUpUnheard();
+        monitor.markMediaConnected(11_000L);
+        monitor.onTxFrameQueued(12_000L);
+        monitor.onRxFrame(960, 0.0, 12_000L + limit - 1);
+        assertNull(monitor.checkHealth(12_000L + limit - 1));
+        assertEquals(PhoneLineDuplexMonitor.REASON_DUPLEX_TX_STALLED, monitor.checkHealth(12_000L + limit));
+    }
+
+    @Test
+    public void onceSheWasHeardTheOwnerGetsTheCallAsSoonAsEver() {
+        var monitor = hangingUpUnheard();
+        monitor.markMediaConnected(10_500L);
+        monitor.onRxFrame(960, 0.0, 11_000L);
+        monitor.onTxFrameWritten(960, 3_000.0, 11_000L);
+        assertEquals(
+            PhoneLineDuplexMonitor.REASON_DUPLEX_RX_STALLED,
+            monitor.checkHealth(11_000L + PhoneLineDuplexMonitor.DEFAULT_RX_STALL_THRESHOLD_MS)
+        );
+    }
+
     @Test
     public void detectsTxStallRepeatedAudioTrackErrorsAndShizukuDeath() {
         // 1. TX stall when frames are queued and fail to write within threshold.
@@ -204,5 +248,44 @@ public final class PhoneLineDuplexHealthTest {
             wasInterruptedInCallback.get()
         );
         monitor.stop();
+    }
+
+    @Test
+    public void aHoldIsNoDeadLineHoweverLongItTakes() {
+        for (boolean isHeard : new boolean[] { false, true }) {
+            var monitor = hangingUpUnheard();
+            monitor.markMediaConnected(10_000L);
+            if (isHeard) monitor.onTxFrameWritten(960, 500.0, 10_100L);
+            monitor.onRxFrame(960, 0.0, 10_200L);
+            monitor.onTxFrameQueued(10_200L);
+
+            monitor.pause();
+            assertNull(monitor.checkHealth(3_600_000L));
+            assertFalse(monitor.onAudioRecordError(-32, 3_600_000L));
+            assertFalse(monitor.onAudioTrackError(-32, 3_600_000L));
+            assertNull(monitor.onRxFrame(960, 500.0, 3_600_000L));
+
+            monitor.resume(3_600_000L);
+            assertNull(monitor.checkHealth(3_603_999L));
+            long limit = isHeard
+                ? PhoneLineDuplexMonitor.DEFAULT_RX_STALL_THRESHOLD_MS
+                : PhoneLineDuplexMonitor.UNHEARD_STALL_THRESHOLD_MS;
+            assertNull(monitor.checkHealth(3_600_000L + limit - 1));
+            assertEquals(
+                PhoneLineDuplexMonitor.REASON_DUPLEX_RX_STALLED,
+                monitor.checkHealth(3_600_000L + limit)
+            );
+        }
+    }
+
+    @Test
+    public void aHoldCountsInNoAnswerTime() {
+        var monitor = hangingUpUnheard();
+        monitor.onRxFrame(960, 500.0, 10_100L);
+        monitor.onRxFrame(960, 0.0, 11_000L);
+        monitor.pause();
+        monitor.resume(600_000L);
+        monitor.onTxFrameWritten(960, 500.0, 600_100L);
+        assertEquals(List.of(), monitor.snapshotMetrics(600_200L).turnLatencyMs());
     }
 }

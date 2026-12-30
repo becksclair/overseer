@@ -2,10 +2,13 @@ package com.heliasar.overseer;
 
 import android.Manifest;
 import android.app.Activity;
+import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.Settings;
 import androidx.activity.result.ActivityResult;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
@@ -267,6 +270,46 @@ public final class PhoneLineControlPlugin extends Plugin {
         }));
     }
 
+    /** Opens Shizuku, or its page in the store if this phone does not have it yet. */
+    @PluginMethod
+    public void openShizuku(PluginCall call) {
+        main.post(() -> {
+            Activity activity = getActivity();
+            if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
+                call.reject("Open Overseer first.", "UNAVAILABLE");
+                return;
+            }
+            String shizuku = PhoneLineNativeAudioCapability.SHIZUKU_MANAGER_PACKAGE;
+            Intent open = activity.getPackageManager().getLaunchIntentForPackage(shizuku);
+            if (open == null) {
+                open = new Intent(
+                    Intent.ACTION_VIEW,
+                    Uri.parse("https://play.google.com/store/apps/details?id=" + shizuku)
+                );
+            }
+            try {
+                activity.startActivity(open);
+                call.resolve();
+            } catch (ActivityNotFoundException | SecurityException error) {
+                call.reject("Shizuku could not be opened.", "UNAVAILABLE", error);
+            }
+        });
+    }
+
+    @PluginMethod
+    public void openAirplaneModeSettings(PluginCall call) {
+        main.post(() -> {
+            Activity activity = getActivity();
+            try {
+                if (activity == null) throw new ActivityNotFoundException();
+                activity.startActivity(new Intent(Settings.ACTION_AIRPLANE_MODE_SETTINGS));
+                call.resolve();
+            } catch (ActivityNotFoundException | SecurityException error) {
+                call.reject("The settings could not be opened.", "UNAVAILABLE", error);
+            }
+        });
+    }
+
     @PluginMethod
     public void configureAudioBackend(PluginCall call) {
         String backend = call.getString("backend", PhoneLineNativeAudioCapability.BACKEND_AUTO);
@@ -308,11 +351,9 @@ public final class PhoneLineControlPlugin extends Plugin {
     }
 
     @PluginMethod
-    public void configureCompanionMode(PluginCall call) {
-        Boolean enabled = call.getBoolean("enabled", false);
-        PhoneLineCallController.CompanionStatus status =
-            controller.configureCompanionMode(Boolean.TRUE.equals(enabled));
-        call.resolve(companionStatusObject(status));
+    public void followDeviceRole(PluginCall call) {
+        controller.applyRemoteDeviceRole(call.getString("role"));
+        call.resolve(companionStatusObject(controller.getCompanionStatus()));
     }
 
     @PluginMethod
@@ -471,6 +512,7 @@ public final class PhoneLineControlPlugin extends Plugin {
         } else {
             out.put("activeCompanionCallId", JSONObject.NULL);
         }
+        out.put("waitingDeviceRole", status.waitingDeviceRole());
         out.put("manualFallbackActive", status.manualFallbackActive());
         if (status.manualFallbackReason() != null) {
             out.put("manualFallbackReason", status.manualFallbackReason());

@@ -405,7 +405,7 @@ test("nearby places and weather use the owner's paired phone, and a place can go
       )),
       findPlaces: async (_query, center) => {
         fixes.push(center);
-        return [{ ...center, name: "Blue Pharmacy", address: "19 Quay" }];
+        return [{ ...center!, name: "Blue Pharmacy", address: "19 Quay" }];
       },
       resolveArea: async () => there,
       fetchLocalWeather: async (point) => {
@@ -509,7 +509,7 @@ test("after hang-up a verified request can still use places, weather and the ses
   expect(work.requests[0]!.tools).toContain("search_pointers");
 });
 
-test("without a paired location the owner can still name a center", async () => {
+test("without a paired location a search goes by its words alone, or by a center that the owner names", async () => {
   const center = { latitude: 45, longitude: 10 };
   const calls: unknown[] = [];
   const { work, ask, finished } = await setup({
@@ -526,7 +526,7 @@ test("without a paired location the owner can still name a center", async () => 
   ]);
   await until(() => finished() === 1);
   expect(work.requests[1]!.text).toContain("No fresh location");
-  expect(calls).toEqual([center]);
+  expect(calls).toEqual([undefined, center]);
 });
 
 async function whileDesktopCallWorks(call?: Awaited<ReturnType<typeof setup>>) {

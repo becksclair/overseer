@@ -254,6 +254,7 @@ import {
   HeldByWork,
   HIDDEN_QUESTION,
   isUnconfirmedJob,
+  type KeyPress,
   OPENAI_LIVE_MODEL,
   type LiveGatewayOptions,
   phoneHandoffDialogue,
@@ -624,7 +625,7 @@ import {
   type RequestRights,
   type SessionBootstrap,
 } from "./service.ts";
-import type { CallMotion } from "./device-tools.ts";
+import { type CallMotion, hoursFrom } from "./device-tools.ts";
 import {
   applicableCandidates,
   chooseTandem,
@@ -1173,6 +1174,7 @@ export type OperatorRuntimeOptions = Omit<
   | "onDeletionPreviewCreated"
   | "desktopAccess"
   | "onOwnerSpeech"
+  | "onPhoneHold"
   | "onDesktopEdge"
   | "onOwnWritingChanged"
   | "onCardsChanged"
@@ -1316,6 +1318,8 @@ export type OperatorRuntimeOptions = Omit<
       /** Present for SkyPhone sessions; ordinary desktop/Android calls omit it. */
       sessionChannel?: SessionChannel;
       callDirection?: PhoneCallDirection;
+      /** What she rings somebody else for, so that the keys of a phone menu are pressed in time. */
+      errand?: () => string | undefined;
       /** Startup-only GPT-Live reply pacing from the session's realtime settings. */
       speechEagerness?: OpenAiSpeechEagerness;
       /** Per-call recording opt-out; always `false` for SkyPhone sessions. */
@@ -1347,6 +1351,22 @@ export type OperatorRuntimeOptions = Omit<
       input: { voiceSessionId: string; providerSessionId: string },
       timeoutMs?: number,
     ): Promise<void>;
+    /** Until a key that is just being pressed has gone out. They do not if this returns what came since. */
+    keysSettled?(
+      of: { voiceSessionId: string; providerSessionId: string },
+      press: KeyPress,
+    ): Promise<readonly string[] | undefined>;
+    /** While the owner takes the call over, no key of a menu goes into it. */
+    pauseMenuKeys?(
+      of: { voiceSessionId: string; providerSessionId: string },
+      isPaused: boolean,
+    ): void;
+    /** Asked right before keys go to the phone. They do not if this returns what was pressed meanwhile. */
+    pressingKeys?(
+      of: { voiceSessionId: string; providerSessionId: string },
+      press: KeyPress,
+    ): readonly string[] | undefined;
+    keysFailed?(of: { voiceSessionId: string; providerSessionId: string }, press: KeyPress): void;
     finishPhoneSpeech?(input: {
       voiceSessionId: string;
       providerSessionId: string;
@@ -3027,6 +3047,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     /** Direct live/bridge phone-call tool binding, shared with runtime.invokePhoneCallTool. */
     phoneCallTools?: OperatorToolBinding;
     phoneObservation?: PhoneCallObservation;
+    /** Since when the phone has had this call on hold. */
+    onHoldSinceMs?: number | undefined;
     pendingMediaReplacement?: boolean;
     /** Runs from when the media dropped until the call ends or can no longer recover. */
     recovery?: ReturnType<typeof setTimeout>;
@@ -4502,6 +4524,23 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           if (connection.afterCall) return connection.afterCall.note;
           // A call that lost its line and may get it back is not over yet.
           return connection.state === "ready" ? afterCallNote(sessionId) : undefined;
+        },
+        keypad: {
+          settled: async (press) =>
+            options.openAiRealtime?.keysSettled?.(
+              { voiceSessionId: sessionId, providerSessionId: connection.providerSessionId },
+              press,
+            ),
+          pressing: (press) =>
+            options.openAiRealtime?.pressingKeys?.(
+              { voiceSessionId: sessionId, providerSessionId: connection.providerSessionId },
+              press,
+            ),
+          failed: (press) =>
+            options.openAiRealtime?.keysFailed?.(
+              { voiceSessionId: sessionId, providerSessionId: connection.providerSessionId },
+              press,
+            ),
         },
         onKeypadFailure() {
           const observation = connection.phoneObservation;
@@ -9419,20 +9458,20 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 };
               const delegated = ledger.delegationForTask(claimed.sessionId, claimed.taskId);
               const isOutsideCaller = currentTrustTier === "external_phone";
+              const has = isOutsideCaller ? new Set(binding?.tools.map(({ name }) => name)) : bound;
               const facts =
                 driverOf(operator.target) === "brain" && !lookup
-                  ? turnSourceFacts(
-                      claimed,
-                      isOutsideCaller ? new Set(binding?.tools.map(({ name }) => name)) : bound,
-                      effectiveTrigger,
-                    )
+                  ? turnSourceFacts(claimed, has, effectiveTrigger)
                   : undefined;
               // Only what was spoken has a delegation. What the owner types during a call has none.
               const heard = delegated && (isPrivateTask(claimed) ? HEARD : HEARD_IN_PUBLIC);
+              const prompts = controlPrompts(sessionLocale(claimed.sessionId));
+              const theirHours = isOutsideCaller && hoursFrom(has);
               const known =
                 driverOf(operator.target) === "brain" && !lookup
                   ? [
                       facts?.text,
+                      theirHours && `${prompts.visitHours(theirHours)} ${prompts.hoursOnTheLine}`,
                       heard,
                       stoppedMac && STOPPED_MAC,
                       // Once they have hung up, nobody speaks with them any more.
@@ -9451,12 +9490,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       .filter(Boolean)
                       .join("\n\n")
                   : "";
-              const visitHours =
-                isTyped && isTold
-                  ? controlPrompts(sessionLocale(claimed.sessionId)).visitHours(
-                      bound.has("find_nearby_place"),
-                    )
-                  : undefined;
+              const hours = isTold ? hoursFrom(bound) : undefined;
+              const visitHours = hours && prompts.visitHours(hours);
               const action =
                 (known || visitHours || facts?.apps) && cued.kind === "prompt"
                   ? {
@@ -12169,6 +12204,26 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         if (call?.state === "ready" && call.connectionEpoch === report.connectionEpoch)
           options.openAiRealtime?.ownerSpeech?.(report, call.providerSessionId);
       },
+      onPhoneHold({ sessionId, connectionEpoch, onHold }) {
+        const call = openAiConnections.get(sessionId);
+        if (call?.state !== "ready" || call.connectionEpoch !== connectionEpoch) return;
+        const { onHoldSinceMs } = call;
+        if (onHold === (onHoldSinceMs !== undefined)) return;
+        call.onHoldSinceMs = onHold ? Date.now() : undefined;
+        const prompts = controlPrompts(sessionLocale(sessionId));
+        options.openAiRealtime?.noteWatch?.({
+          voiceSessionId: sessionId,
+          providerSessionId: call.providerSessionId,
+          key: "phone-hold",
+          brief:
+            onHoldSinceMs === undefined
+              ? prompts.phoneOnHold
+              : prompts.phoneOffHold(Math.max(1, Math.round((Date.now() - onHoldSinceMs) / 1_000))),
+          sources: [],
+          restsOn: NOTHING,
+          bare: true,
+        });
+      },
       onDesktopEdge(owner, phase) {
         const c = openAiConnections.get(owner.sessionId);
         if (
@@ -12416,6 +12471,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             activePhoneCalls.delete(sessionId);
             return { ok: false, ended: false, reason: "No active phone call to hang up." };
           }
+          outboundErrands?.ownerEndsCall(sessionId);
           let toolOutcome: unknown;
           try {
             if (options.phoneCallControl) {
@@ -12468,6 +12524,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           const currentCallId =
             (targetDeviceId ? bridge.currentCallState(targetDeviceId) : bridge.currentCallState())
               ?.callId ?? undefined;
+          const pauseMenuKeys = (isPaused: boolean) =>
+            options.openAiRealtime?.pauseMenuKeys?.(
+              { voiceSessionId: sessionId, providerSessionId: conn.providerSessionId },
+              isPaused,
+            );
+          const notTaken = (why: string) => {
+            pauseMenuKeys(false);
+            return { ok: false, takenOver: false, reason: why };
+          };
+          // The owner is on the call before the phone has said so.
+          pauseMenuKeys(true);
           let ack;
           try {
             ack = await bridge.takeOverCall({
@@ -12477,27 +12544,21 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             });
           } catch (error) {
             if (observation) observation.transferFailed = true;
-            return {
-              ok: false,
-              takenOver: false,
-              reason:
-                error instanceof Error && error.message
-                  ? error.message
-                  : "Could not send take over command to phone-line device.",
-            };
+            return notTaken(
+              error instanceof Error && error.message
+                ? error.message
+                : "Could not send take over command to phone-line device.",
+            );
           }
           if (openAiConnections.get(sessionId) !== conn || conn.state !== "ready")
-            return { ok: false, takenOver: false, reason: "Phone call changed during takeover." };
+            return notTaken("Phone call changed during takeover.");
           if (!ack.ok) {
             if (observation) observation.transferFailed = true;
-            return {
-              ok: false,
-              takenOver: false,
-              reason: ack.error ?? "Phone-line take over command was rejected.",
-            };
+            return notTaken(ack.error ?? "Phone-line take over command was rejected.");
           }
           finishPhoneObservation(conn, "transferred");
           isOwnersCall(sessionId);
+          outboundErrands?.markTakenOver(sessionId);
           // Drop Marta's Realtime session while keeping the cellular call alive on the phone.
           closeOpenAiConnection(sessionId, conn, false);
           activePhoneCalls.delete(sessionId);
@@ -13276,6 +13337,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 ...(resolvedSessionChannel === "phone_call"
                   ? { callDirection: effectiveCallDirection }
                   : {}),
+                ...(!isOwnerSession &&
+                  effectiveCallDirection === "outbound" &&
+                  currentAuthState === "external_public" &&
+                  currentPhoneMeta?.rehearsal !== "venue" && {
+                    // The owner can change it while she is on the line.
+                    errand: () => currentPhoneBrief(phoneCallMeta.get(sessionId), outboundBrief),
+                  }),
                 recordCalls:
                   resolvedSessionChannel === "phone_call"
                     ? process.env.OVERSEER_VOICE_SELFTEST_ALLOW_PHONE_RECORDING === "1"
@@ -19818,6 +19886,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           : {
               digits: call.digits,
               ...(call.pauseMs !== undefined && { pauseMs: call.pauseMs }),
+              ...(call.purpose !== undefined && { purpose: call.purpose }),
+              ...(call.sendAs !== undefined && { sendAs: call.sendAs }),
             };
       const result = await invokePhoneCallToolFor(
         call.voiceSessionId,
