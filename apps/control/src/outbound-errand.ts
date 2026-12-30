@@ -1170,10 +1170,12 @@ async function scrubStrict(
   options: Pick<
     OutboundErrandOrchestratorOptions,
     "extraSecrets" | "extraScrubber" | "asyncScrubber"
-  >,
+  > &
+    Pick<PersonalDataScrubOptions, "matterCodes">,
 ): Promise<string> {
   const sync = scrubPersonalData(raw, {
     stripForbiddenSections: true,
+    matterCodes: options.matterCodes,
     extraSecrets: options.extraSecrets,
     extraScrubber: options.extraScrubber,
   });
@@ -3534,6 +3536,8 @@ export class OutboundErrandOrchestrator {
       extraSecrets: this.#options.extraSecrets,
       extraScrubber: this.#options.extraScrubber,
       asyncScrubber: this.#options.asyncScrubber,
+      // What they answer is for the call, a one-time code too.
+      matterCodes: [],
     };
     const scrubbedFreeText =
       request.freeTextReply !== undefined
@@ -3755,7 +3759,9 @@ export class OutboundErrandOrchestrator {
     rawAnswer: string,
     meta?: { source: "owner_chat"; decision?: "resume" | "cancel" | "status" },
   ) {
-    const clean = collapseWhitespace(await scrubStrict(rawAnswer, this.#options));
+    const clean = collapseWhitespace(
+      await scrubStrict(rawAnswer, { ...this.#options, matterCodes: [] }),
+    );
     const decision = meta?.decision;
     const errand = this.#store.getErrand(errandId);
     if (
@@ -4704,16 +4710,18 @@ export class OutboundErrandOrchestrator {
       explicitPhoneNumber = normalized;
     }
 
-    // Scrub raw user inputs BEFORE pre-call research so sensitive tokens never leave the host.
+    // Scrub raw user inputs BEFORE pre-call research so sensitive tokens never leave the host. The
+    // research takes the codes of this matter out as well. They are for the call.
+    const callOpts = { ...scrubOpts, matterCodes: rawInput.mandate?.codes ?? [] };
     const explicitVenue = rawInput.venueName
       ? collapseWhitespace(await scrubStrict(rawInput.venueName, scrubOpts))
       : undefined;
-    const scrubbedGoal = collapseWhitespace(await scrubStrict(rawInput.goal, scrubOpts));
+    const scrubbedGoal = collapseWhitespace(await scrubStrict(rawInput.goal, callOpts));
     const scrubbedContextNotes = rawInput.contextNotes
-      ? collapseWhitespace(await scrubStrict(rawInput.contextNotes, scrubOpts))
+      ? collapseWhitespace(await scrubStrict(rawInput.contextNotes, callOpts))
       : undefined;
     const scrubbedConfirmedOrderDetails = rawInput.confirmedOrderDetails
-      ? collapseWhitespace(await scrubStrict(rawInput.confirmedOrderDetails, scrubOpts))
+      ? collapseWhitespace(await scrubStrict(rawInput.confirmedOrderDetails, callOpts))
       : undefined;
     const scrubbedPreferredTime = rawInput.preferredTime
       ? collapseWhitespace(await scrubStrict(rawInput.preferredTime, scrubOpts))
@@ -5152,7 +5160,7 @@ export class OutboundErrandOrchestrator {
 
     const renderedPrompt = await scrubStrict(
       renderOutboundBriefPrompt(briefBase, "errand"),
-      scrubOpts,
+      callOpts,
     );
     const brief: OutboundCallBrief = {
       ...briefBase,
@@ -8707,7 +8715,7 @@ export class OutboundErrandOrchestrator {
               ownerSaid: onTheCall.ownerSaid,
             },
           ),
-          scrubOpts,
+          { ...scrubOpts, matterCodes: errand.brief?.mandate?.codes ?? [] },
         ),
       };
 

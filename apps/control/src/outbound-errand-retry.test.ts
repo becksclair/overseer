@@ -341,6 +341,28 @@ describe("a Yes to the question a call left behind", () => {
     expect(brief.renderedPrompt).toContain("¿Aceptas la mesa de las 21:15?");
   });
 
+  test("takes a code from the owner's answer to the next call", async () => {
+    const answer = "Código de verificación: 480216. El jueves no puedo.";
+    for (const isOnCard of [true, false]) {
+      const line = start({ review: noCommitment });
+      const errandId = await line.place();
+      line.answerCall("first");
+      if (isOnCard) {
+        await line.askOwner("first");
+        await line.answer(errandId, { selectedOptionId: "yes", freeTextReply: answer });
+      }
+      await line.hangUp("first", ...offer);
+      const later = await line.errands.resumeErrandWithOwnerAnswer(
+        errandId,
+        isOnCard ? "Llama otra vez." : answer,
+        { source: "owner_chat", decision: "resume" },
+      );
+      expect(later).toMatchObject({ resumed: true });
+      expect(line.dialed).toHaveLength(2);
+      expect(line.followUp().brief.renderedPrompt).toContain(answer);
+    }
+  });
+
   describe("that comes days later", () => {
     test("calls back like an early one, with the day the offer was made", async () => {
       const line = await questionLeft();

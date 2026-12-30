@@ -20,6 +20,12 @@ export type PersonalDataScrubOptions = {
   forbiddenSections?: readonly string[];
   /** Extra literal secrets (for example an active phone passphrase) to redact everywhere. */
   extraSecrets?: readonly string[];
+  /**
+   * For text that goes to a call the assistant places: the codes that the matter of the call needs.
+   * They stay, however they are labeled, and so does a one-time code that is not among them. Card
+   * details, passwords and the secrets below are redacted as ever.
+   */
+  matterCodes?: readonly string[];
   /** Optional additional daemon-side scrubber callback (for example passphrase scrubbing). */
   extraScrubber?: (text: string) => string;
 };
@@ -228,8 +234,10 @@ const JSON_QUOTED_SECRET_RE = new RegExp(
   "gi",
 );
 
+// What is redacted already is not redacted again: with the line breaks gone since, that would take
+// the lines after it too.
 const LABELED_SECRET_LINE_RE = new RegExp(
-  `\\b(${UNAMBIGUOUS_SECRET_LABEL})[*_\`"']{0,3}[ \\t]*[:=][*_\`"']{0,3}[ \\t]*[^\\r\\n]+`,
+  `\\b(${UNAMBIGUOUS_SECRET_LABEL})[*_\`"']{0,3}[ \\t]*[:=](?![*_\`"' \\t]*\\[REDACTED\\])[*_\`"']{0,3}[ \\t]*[^\\r\\n]+`,
   "gi",
 );
 
@@ -405,6 +413,39 @@ function findValidIsoIbanPrefixEnd(candidate: string): number {
     if (!HSPACE_OR_DASH_CHAR_RE.test(next)) return -1;
   }
   return endIndex;
+}
+
+function isCardNumber(match: string): boolean {
+  const digits = match.replace(HSPACE_OR_DASH_GLOBAL_RE, "");
+  // Skip `00`-prefixed international dialing sequences (e.g. `0034 912 345 674`).
+  if (digits.length < 13 || digits.length > 19 || digits.startsWith("00")) return false;
+  return (passesLuhn(digits) && matchesKnownCardPrefix(digits)) || isFormattedMajorCard(match);
+}
+
+const ONE_TIME_LABEL =
+  "(?:otp|2fa|mfa|totp)(?:[ \\t_-]+code)?|verification[ \\t_-]+code|c[oó]digo[ \\t]+de[ \\t]+verificaci[oó]n";
+const ONE_TIME_FIGURES = "\\d{3,4}[ -]?\\d{0,4}(?![ -]\\d)";
+/** A card has these too, but three figures are always a card's. */
+const PIN_LABEL =
+  "(?<!\\b(?:card|atm|sim|bank|debit|credit|phone|account|login)[ \\t]+)\\b(?:pin(?:[ \\t]+code)?|clave|(?:security[ \\t]+code|c[oó]digo[ \\t]+de[ \\t]+seguridad)(?!\\D{0,12}\\d{3}\\b))";
+
+const CARD_DETAILS = [LABELED_CARD_RE, LABELED_EXPIRY_RE, /\b(?:cvv|cvc)2?\b/i];
+
+const labelBefore = (label: string, values: string[]) =>
+  `${label}(?=[*_\`"' \\t:=#-]{0,12}(?:${values.join("|")})(?!\\w))`;
+
+/** The labels that stand before a code of the matter, and not before a detail of a card. */
+function matterCodeLabels(text: string, codes: readonly string[]): RegExp {
+  // The brief keeps a grouped code together with a word joiner.
+  const marked = codes
+    .filter((code) => /\d/u.test(code))
+    .map((code) => [...code.replaceAll(/[\s-]/gu, "")].map(escapeRegExp).join("[ \\u2060-]{0,2}"));
+  const labels = [labelBefore(`\\b(?:${ONE_TIME_LABEL})`, [...marked, ONE_TIME_FIGURES])];
+  const hasCard =
+    CARD_DETAILS.some((detail) => text.search(detail) >= 0) ||
+    text.match(CARD_CANDIDATE_RE)?.some(isCardNumber);
+  if (marked.length && !hasCard) labels.push(labelBefore(PIN_LABEL, marked));
+  return new RegExp(labels.join("|"), "gi");
 }
 
 function escapeRegExp(value: string): string {
@@ -663,6 +704,15 @@ export function scrubPersonalDataDetailed(
         : text.replace(pattern, (...args) => replacer(...(args as string[])));
   };
 
+  // The steps below go by a label, so one that is out of sight redacts nothing. What stands after it
+  // can still be a card number or one of the secrets.
+  const labels: string[] = [];
+  if (options.matterCodes)
+    text = text.replace(
+      matterCodeLabels(text, options.matterCodes),
+      (label) => `\uE000${labels.push(label) - 1}\uE000`,
+    );
+
   // 1. Multi-line private keys & recovery/backup code blocks
   replace(PEM_PRIVATE_KEY_RE, REDACTED_PLACEHOLDER);
   const codeList = redactMultilineCodeLists(text);
@@ -709,13 +759,7 @@ export function scrubPersonalDataDetailed(
   // 6. Payment card numbers + labeled CVV/CVC/expiry/PINs
   replace(LABELED_CARD_RE, `$1$2${REDACTED_PLACEHOLDER}`);
   text = text.replace(CARD_CANDIDATE_RE, (match) => {
-    const digits = match.replace(HSPACE_OR_DASH_GLOBAL_RE, "");
-    if (digits.length < 13 || digits.length > 19) return match;
-    // Skip `00`-prefixed international dialing sequences (e.g. `0034 912 345 674`).
-    if (digits.startsWith("00")) return match;
-    const isCard =
-      (passesLuhn(digits) && matchesKnownCardPrefix(digits)) || isFormattedMajorCard(match);
-    if (!isCard) return match;
+    if (!isCardNumber(match)) return match;
     redactionCount++;
     return REDACTED_PLACEHOLDER;
   });
@@ -732,6 +776,9 @@ export function scrubPersonalDataDetailed(
   });
   replace(SPANISH_DNI_RE, REDACTED_PLACEHOLDER);
   replace(SPANISH_NIE_RE, REDACTED_PLACEHOLDER);
+
+  if (labels.length)
+    text = text.replace(/\uE000(\d+)\uE000/gu, (hidden, index) => labels[Number(index)] ?? hidden);
 
   // 8. Extra explicit secrets (e.g., active phone passphrase)
   if (options.extraSecrets) {

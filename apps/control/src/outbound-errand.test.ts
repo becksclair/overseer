@@ -6160,6 +6160,98 @@ test("keeps no secret that was marked as a code", async () => {
   expect(JSON.stringify(brief)).not.toContain("4111111111111111");
 });
 
+const callWithNotes = async (
+  targetLanguage: "en" | "es-ES" | "it-IT",
+  contextNotes: string,
+  codes: string[],
+  researchSources?: OutboundResearchSources,
+) =>
+  (
+    await executeDialing(
+      createOrchestrator({
+        getPhoneLineSettings: () => makeSettings(),
+        phoneLineControl: new FakePhoneLineControl(),
+        researchSources,
+      }),
+      "origin",
+      {
+        goal: "Arrange the delivery of parcel EP-552",
+        mandate: { action: "transaction", codes },
+        contextNotes,
+        venueName: "Example Parcels",
+        phoneNumber: KEBAB_NUMBER,
+        targetLanguage,
+      },
+    )
+  ).brief;
+
+describe("a code for the matter of the call", () => {
+  test.each([
+    ["en", "Verification code: 480216.", "480216", "Available Thursday."],
+    ["en", "2FA code: 480216.", "480216", "Available Thursday."],
+    ["en", "Security code 4802.", "4802", "Available Thursday."],
+    ["en", "PIN: 4802.", "4802", "Available Thursday."],
+    ["es-ES", "Código de verificación: 480216.", "480216", "Disponible el jueves."],
+    ["es-ES", "Código de seguridad: 4802.", "4802", "Disponible el jueves."],
+    ["es-ES", "Clave: 480 216.", "480 216", "Disponible el jueves."],
+    ["it-IT", "OTP: 480216.", "480216", "Libera giovedì."],
+    ["it-IT", "Codice PIN: 4802.", "4802", "Libera giovedì."],
+  ] as const)("reaches a call in %s with the rest of the line: %s", async (language, ...note) => {
+    const [label, code, rest] = note;
+    const brief = await callWithNotes(language, `${label} ${rest}`, [code]);
+    expect(brief.renderedPrompt.replaceAll("\u2060", "")).toContain(label.slice(0, -1));
+    expect(brief.renderedPrompt).toContain(rest);
+    expect(brief.mandate?.codes).toEqual([code]);
+  });
+
+  test("reaches the call if only the notes say what it is", async () => {
+    for (const label of ["Verification code", "Código de verificación", "OTP"])
+      expect(
+        (await callWithNotes("en", `${label}: 480216. Available Thursday.`, [])).orderOrDetails,
+      ).toBe(`${label}: 480216. Available Thursday.`);
+  });
+
+  test("is no part of a search before the call", async () => {
+    const searched: unknown[] = [];
+    const brief = await callWithNotes(
+      "en",
+      "Verification code: 480216. Available Thursday.",
+      ["480216"],
+      {
+        hindsight: async (query) => {
+          searched.push(query);
+          return [];
+        },
+      },
+    );
+    expect(brief.renderedPrompt).toContain("480216");
+    expect(searched).toHaveLength(1);
+    expect(JSON.stringify(searched)).not.toContain("480216");
+  });
+
+  test("lets no card detail or password through", async () => {
+    for (const [notes, secret] of [
+      ["CVV: 4802. Available Thursday.", "4802"],
+      ["Card 4111 1111 1111 1111, security code: 4802.", "4802"],
+      ["Security code: 739. Available Thursday.", "739"],
+      ["CVV 739, security code: 4802.", "4802"],
+      ["Card PIN: 4802. Available Thursday.", "4802"],
+      ["Verification code: 4111 1111 1111 1111.", "4111 1111 1111 1111"],
+      ["Password: harbour7. Available Thursday.", "harbour7"],
+      ["OTP backup codes: 480216 593027", "480216"],
+    ] as const) {
+      const brief = await callWithNotes("en", notes, [secret]);
+      expect(JSON.stringify(brief)).not.toContain(secret);
+    }
+  });
+
+  test("a line that lost its secret keeps what stood on the next one", async () => {
+    const brief = await callWithNotes("en", "Password: harbour7\nAvailable Thursday.", []);
+    expect(brief.renderedPrompt).not.toContain("harbour7");
+    expect(brief.renderedPrompt).toContain("Available Thursday.");
+  });
+});
+
 test.each(["en", "es-ES"] as const)(
   "the words for codes push nothing out of a long %s brief",
   async (targetLanguage) => {
