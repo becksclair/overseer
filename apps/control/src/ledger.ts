@@ -265,6 +265,7 @@ import {
 } from "./context-pointers.ts";
 import {
   PhoneErrandStore,
+  addQuestionColumns,
   migrateSkyPhoneErrands,
   rebuildPhoneInbox,
 } from "./phone-errand-store.ts";
@@ -1316,6 +1317,7 @@ export class Ledger {
     createT3Watches(this.database);
     createCardWaits(this.database);
     this.addSteerColumn();
+    addQuestionColumns(this.database);
     migrateOwnWriting(this.database);
     markOutsideRecaps(this.database);
     this.conversation = new MainConversation(this.database);

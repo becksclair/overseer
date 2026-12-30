@@ -12803,6 +12803,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                         ? outboundErrands?.matchInboundCallbackContext({
                             callerNumber: callerNumber ?? existingMeta?.callerNumber,
                             phoneSessionId: sessionId,
+                            locale: personaCallLanguage(effectivePhonePersona(sessionId, persona)),
                           })
                         : undefined;
                     if (inboundCallbackMatch) {

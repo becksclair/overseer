@@ -23,6 +23,7 @@ import {
   cancelledDraft,
   cancelSavedDraft,
   draftInApp,
+  draftKeyIn,
   draftSubject,
   hintsWithoutSending,
   MessageReviewError,
@@ -748,6 +749,8 @@ export class PortableMcpPool {
   readonly #activeWork = new Map<string, Set<Work>>();
   readonly #replacements = new Map<string, Promise<void>>();
   readonly #drafts = new Map<string, DraftRecord>();
+  /** The keys of drafts that went to a server or came from it, by server. */
+  readonly #draftKeys = new Map<string, Set<string>>();
   #draftSteps = 0;
   #closed = false;
 
@@ -767,6 +770,20 @@ export class PortableMcpPool {
     this.#secretPlane = options.secretPlane;
     this.#protectSecret = options.protectSecret;
     this.#eventCache = options.eventCache;
+  }
+
+  #noteDraftKeys(conn: PooledConnection, values: unknown) {
+    for (const tool of conn.rawTools.values()) {
+      const key = draftKeyIn(tool["_meta"], values);
+      if (key === undefined) continue;
+      const known = this.#draftKeys.get(conn.key) ?? new Set();
+      this.#draftKeys.set(conn.key, known.add(key));
+    }
+  }
+
+  /** What these servers use as the keys of drafts, as far as it has been seen here. */
+  draftKeysOf(ids: readonly PortableMcpServerId[]): string[] {
+    return ids.flatMap((id) => [...(this.#draftKeys.get(serverKey(id)) ?? [])]);
   }
 
   /** A draft that a call from here saved, whichever job made it, unless one has ended it since. */
@@ -1538,6 +1555,7 @@ export class PortableMcpPool {
         throw new PortableMcpError(`MCP tool "${toolName}" did not run. ${error.message}`);
       throw error;
     }
+    this.#noteDraftKeys(conn, args.sent);
     let checked: ReturnType<ReturnType<typeof validator.getValidator>>;
     try {
       checked = validator.getValidator(rawTool.inputSchema)(args.sent);
@@ -1848,6 +1866,7 @@ export class PortableMcpPool {
       isError,
       structuredContent,
     }: Awaited<ReturnType<Client["callTool"]>>) => {
+      this.#noteDraftKeys(conn, structuredContent);
       if (isError) return doubtDraft();
       // A write alone (archive, label, etc.) says nothing about a draft. The connector must
       // return a pending status and the same fields its message review takes.

@@ -5,6 +5,7 @@ import { reset, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
 import { cardScreen } from "./card-screen-fixture.ts";
 import { addDiagnosticSink } from "./diagnostic-note.ts";
+import { noteBrain } from "./diagnostic-sources.ts";
 import {
   type Call,
   type Card,
@@ -329,7 +330,9 @@ test("the key of a draft is in the transcript of its helper and nowhere else", a
     record: (...given) => void noted.push(JSON.stringify(given)),
     protect: () => {},
   });
-  const its = await aside(KEYED);
+  const its = await waiting(KEYED);
+  // Nothing that is left has seen the key.
+  const desk = await ENDS["a kill"](its);
   const key = /key-[0-9a-f-]{36}/g;
   /** The tables that have it, and for those of helpers in which records. */
   const places = () => {
@@ -346,15 +349,29 @@ test("the key of a draft is in the transcript of its helper and nowhere else", a
   };
   expect(places()).toEqual(["brain_subagent_entries: noted_call"]);
 
-  its.work.followInWorkers(repeatsApproved());
-  its.desk.approve(its.card);
+  const [reads, again] = repeatsApproved() as [Step, (request: string) => Call];
+  let hasProposed = false;
+  its.work.followInWorkers([
+    reads,
+    (request) => {
+      const call = again(request);
+      // As the brain notes what a worker proposes.
+      const toolCalls = [{ id: "again", name: call[0], arguments: call[1] }];
+      expect(JSON.stringify(toolCalls)).toMatch(key);
+      noteBrain({ type: "model.finish", threadId: `subagent:${its.agentId}`, toolCalls });
+      hasProposed = true;
+      return call;
+    },
+  ]);
+  desk.approve(its.card);
   await until(() => its.approved() === "done" && its.status() === "completed");
   expect(new Set(places().map((place) => place.split(":")[0]))).toEqual(
     new Set(["brain_subagent_entries"]),
   );
   const { subagents } = its.work.ledger;
   expect(JSON.stringify(subagents.readTranscriptTurns(its.agentId, 100))).not.toMatch(key);
+  expect(hasProposed).toBe(true);
   expect(noted.join("\n")).not.toMatch(key);
-  expect(JSON.stringify(its.desk.socket.messages)).not.toMatch(key);
+  expect(JSON.stringify(desk.socket.messages)).not.toMatch(key);
   remove();
 });

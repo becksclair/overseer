@@ -20,7 +20,9 @@ import { pluginSources } from "./source-labels.ts";
 import { z } from "zod";
 import type { BrainSubagentStore, UnansweredCard } from "./brain-subagent-store.ts";
 import { note } from "./diagnostic-note.ts";
+import { scriptsInLog } from "./diagnostic-sources.ts";
 import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
+import { withoutDraftKeys } from "./message-review.ts";
 import { onePasswordToolNames } from "./onepassword-secrets.ts";
 import { RESTARTING } from "./open-cards.ts";
 import type { CachedMcpTool } from "./plugin-state-store.ts";
@@ -394,6 +396,17 @@ export async function createPluginSubagentRuntime(
   const bindingByNamespace = new Map(bindings.map((b) => [b.namespace, b]));
   const loadedSkillKeys = new Set<string>(options.initialLoadedSkills ?? []);
   let codeStore = plainScratchpad(options.initialScratchpad ?? store.getScratchpad(agentId));
+  const thread = `subagent:${agentId}`;
+  const servers = bindings.map(({ plugin, serverName }) => ({
+    plugin: plugin.name,
+    server: serverName,
+  }));
+  /** For the notes on a script, which are there to find faults. Its own record keeps what it wrote. */
+  const withoutKeys = (text: string) => withoutDraftKeys(text, pool.draftKeysOf(servers));
+  /** After a restart nobody knows yet what in the script of an approved call is the key of its draft. */
+  const scriptInNotes = (script: string) =>
+    options.isRepeat?.() ? "[makes an approved call again]" : withoutKeys(script);
+  scriptsInLog.set(thread, scriptInNotes);
   /** Approved sends finish even at shutdown. A resumable job has not withdrawn its draft. */
   const sending = new Set<Promise<unknown>>();
   const openDrafts = new Set<Promise<unknown>>();
@@ -1265,6 +1278,8 @@ export async function createPluginSubagentRuntime(
           }
         }
 
+        // Before it is cut, or a part of a key could be left at the end.
+        const shown = scriptInNotes(source);
         const runDetail = sanitizeEventPayload({
           ok: result.ok,
           durationMs,
@@ -1275,13 +1290,10 @@ export async function createPluginSubagentRuntime(
             durationMs: c.durationMs,
           })),
           outputItems: result.output.length,
-          // The one of an approved call can hold the key to a draft.
-          ...(!options.isRepeat?.() && {
-            codePreview: source.length > 400 ? `${source.slice(0, 397)}...` : source,
-          }),
+          codePreview: shown.length > 400 ? `${shown.slice(0, 397)}...` : shown,
           ...(!result.ok && {
             errorKind: result.error.kind,
-            errorMessage: result.error.message,
+            errorMessage: withoutKeys(result.error.message),
           }),
           ...(storeWarning && { storeWarning }),
         });
@@ -1363,6 +1375,7 @@ export async function createPluginSubagentRuntime(
       pendingInitSkillOverrideSource = undefined;
       if (closed) return;
       closed = true;
+      if (scriptsInLog.get(thread) === scriptInNotes) scriptsInLog.delete(thread);
       await sandbox.close();
     },
   };
