@@ -1616,11 +1616,12 @@ async function startDaemon(
     onStopDelayed,
     ownerClock,
     phoneCallLearning,
-    generateVoicePreview: (voiceId, language) =>
+    generateVoicePreview: (voiceId, language, style) =>
       generateOpenAiVoicePreview({
         apiKey: openAiApiKey,
         voice: voiceId,
         language,
+        style,
         signal: shutdown.signal,
       }),
     generateReadAloud: ({ signal, ...input }) =>
@@ -1938,13 +1939,15 @@ async function startDaemon(
               openAiRealtime.closeCall(input.sessionId);
             },
             async sendDtmf(input) {
-              await phoneLineAdapter.sendDtmf(input);
+              const sent = await phoneLineAdapter.sendDtmf(input);
               // Never log raw IVR digits (PINs/account numbers/voicemail codes) to diagnostics.
               note("phone_call.dtmf", {
                 sessionId: input.sessionId,
                 digitCount: input.digits.length,
                 pauseMs: input.pauseMs,
+                ...(sent?.sentAs ? { sentAs: sent.sentAs } : {}),
               });
+              return sent;
             },
           },
     onOwnerEscalation: async (escalation) => {

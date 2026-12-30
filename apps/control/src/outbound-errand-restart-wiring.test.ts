@@ -38,7 +38,7 @@ import type { PhoneLineCallStateListener } from "./phone-line-control.ts";
 import { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
 import { createOperatorRuntime } from "./runtime.ts";
 import { ControlSocket } from "./phone-runtime-fixture.ts";
-import { FakeRealtime, OWNER_SYNTHETIC_NUMBER } from "./outbound-errand-fixture.ts";
+import { FakeRealtime, OWNER_SYNTHETIC_NUMBER, ringsAbout } from "./outbound-errand-fixture.ts";
 import { GIVE_UP_MS, until } from "@overseer/test-support";
 
 // Strictly synthetic RFC / fictional phone numbers (zero real user numbers or vaults).
@@ -323,6 +323,7 @@ describe("Callback recovery through the control runtime", () => {
 
       const operators = new StubOperatorManager();
       const runtime = await createOperatorRuntime({
+        readCallBack: ringsAbout(),
         judgeCallback: async ({ turns, prices }) => ({
           price: prices?.at(-1),
           verdict: "answered",

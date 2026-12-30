@@ -13,7 +13,7 @@ type Storage = {
 };
 
 const keyFor = ({ provider, personaId, voice }: VoicePreviewRequest) =>
-  JSON.stringify([1, provider, personaId, voice]);
+  JSON.stringify([2, provider, personaId, voice]);
 
 function localSamples(): Storage {
   let connection: Promise<IDBDatabase> | undefined;

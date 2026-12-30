@@ -29,6 +29,12 @@ export type AskAfterCall = (
   waitMs: number,
 ) => Promise<boolean | undefined>;
 
+/** What was said, line by line. */
+export const dialogueOf = (turns: BookingCall["turns"]): string =>
+  turns
+    .map(({ speaker, text }) => `${speaker === "assistant" ? "Assistant" : "Venue"}: ${text}`)
+    .join("\n");
+
 /**
  * What the work of a call is asked once that is over: how the owner's calendar stands, and whether
  * what was settled suits them after all.
@@ -48,9 +54,7 @@ export const calendarTurn = ({
   ringAgain,
   instruction: [
     "The call is over. All that was said on it:",
-    turns
-      .map(({ speaker, text }) => `${speaker === "assistant" ? "Assistant" : "Venue"}: ${text}`)
-      .join("\n"),
+    dialogueOf(turns),
     leftOpen && `Left open in the report: ${leftOpen}`,
   ]
     .filter(Boolean)

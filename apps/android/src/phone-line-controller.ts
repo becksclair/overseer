@@ -8,6 +8,7 @@ import {
   type PhoneLineCallCommandAck,
   type PhoneLineCallStateEvent,
   type PhoneLineDeviceRole,
+  type PhoneLineDtmfSentAs,
   type PhoneLineNativeAudioMode,
   type PhoneLineNativeAudioTxStrategy,
   type PhoneLineSettings,
@@ -60,6 +61,7 @@ export type NativePhoneLineCommandOutcome = {
   callId?: string;
   error?: string;
   dtmfDigitsSent?: string;
+  dtmfSentAs?: PhoneLineDtmfSentAs;
   timestamp?: string;
 };
 
@@ -98,6 +100,7 @@ export type NativePhoneLineControlPlugin = {
     callId?: string;
     digits: string;
     pauseMs?: number;
+    sendAs?: "audio_tone";
   }): Promise<NativePhoneLineCommandOutcome>;
   routeAudioToUsbHeadset(options?: {
     route?: PhoneLineTargetAudioRoute;
@@ -621,6 +624,7 @@ export class PhoneLineController {
             ...(command.callId ? { callId: command.callId } : {}),
             digits: command.digits,
             ...(command.pauseMs !== undefined ? { pauseMs: command.pauseMs } : {}),
+            ...(command.sendAs ? { sendAs: command.sendAs } : {}),
           });
           break;
         case "route_audio":
@@ -644,6 +648,7 @@ export class PhoneLineController {
           ? { callId: outcome.callId }
           : {}),
         ...(outcome.dtmfDigitsSent ? { dtmfDigitsSent: outcome.dtmfDigitsSent } : {}),
+        ...(outcome.dtmfSentAs ? { dtmfSentAs: outcome.dtmfSentAs } : {}),
         timestamp: outcome.timestamp ?? this.#now().toISOString(),
       };
       const validated = phoneLineCallCommandAckSchema.safeParse(candidate);

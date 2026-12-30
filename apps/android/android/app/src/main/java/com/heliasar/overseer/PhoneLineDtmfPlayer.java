@@ -29,13 +29,26 @@ final class PhoneLineDtmfPlayer {
         void sleep(long millis) throws InterruptedException;
     }
 
-    record Result(boolean ok, String digitsSent, String error) {
+    /** Handed to the phone's own dialling, which the network carries apart from the call audio. */
+    static final String SENT_AS_NETWORK_KEY = "network_key";
+    /** Mixed into the call audio as a tone, which speech processing on the way can damage. */
+    static final String SENT_AS_AUDIO_TONE = "audio_tone";
+
+    /**
+     * {@code sentAs} is the way the keys went, or null if none did. Neither way reports back, so no
+     * result says whether the other end recognized a key.
+     */
+    record Result(boolean ok, String digitsSent, String error, String sentAs) {
         static Result success(String digitsSent) {
-            return new Result(true, digitsSent, null);
+            return new Result(true, digitsSent, null, null);
         }
 
         static Result failure(String digitsSent, String error) {
-            return new Result(false, digitsSent, error);
+            return new Result(false, digitsSent, error, null);
+        }
+
+        Result via(String way) {
+            return new Result(ok, digitsSent, error, digitsSent.isEmpty() ? null : way);
         }
     }
 

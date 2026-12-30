@@ -44,7 +44,11 @@ function createMockPlugin(options: MockPluginOptions = {}) {
     answer: { ok: true, callId: "call-1" } as NativePhoneLineCommandOutcome,
     endCall: { ok: true } as NativePhoneLineCommandOutcome,
     placeCall: { ok: true, callId: "companion-1" } as NativePhoneLineCommandOutcome,
-    sendDtmf: { ok: true, dtmfDigitsSent: "123#" } as NativePhoneLineCommandOutcome,
+    sendDtmf: {
+      ok: true,
+      dtmfDigitsSent: "123#",
+      dtmfSentAs: "network_key",
+    } as NativePhoneLineCommandOutcome,
     routeAudio: { ok: true } as NativePhoneLineCommandOutcome,
     ...options.outcomes,
   };
@@ -320,15 +324,17 @@ describe("PhoneLineController inbound daemon commands", () => {
       callId: "call-1",
       digits: "123#",
       pauseMs: 300,
+      sendAs: "audio_tone",
     });
     await flushAsync();
     expect(mock.callsFor("sendDtmf")).toEqual([
-      [{ callId: "call-1", digits: "123#", pauseMs: 300 }],
+      [{ callId: "call-1", digits: "123#", pauseMs: 300, sendAs: "audio_tone" }],
     ]);
     expect(mock.postAckCalls.at(-1)).toEqual({
       commandId: "cmd-dtmf",
       ok: true,
       dtmfDigitsSent: "123#",
+      dtmfSentAs: "network_key",
       timestamp: TIMESTAMP,
     });
 

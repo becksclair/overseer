@@ -7,7 +7,6 @@ import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
 import android.net.Uri;
 import android.os.Binder;
-import android.os.Bundle;
 import android.os.IBinder;
 import android.os.ParcelFileDescriptor;
 import android.os.Process;
@@ -18,6 +17,7 @@ import android.telephony.TelephonyManager;
 import androidx.annotation.Keep;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -28,10 +28,14 @@ import org.json.JSONObject;
  *   through kernel pipes to {@link PhoneLineNativeWebRtcSession} (with Bluetooth listen-in control),
  * - observe exact {@code PreciseCallState} transitions via {@code TelephonyCallback.PreciseCallStateListener}
  *   ({@code READ_PRECISE_PHONE_STATE}), and
- * - place / end outbound companion calls via {@code TelecomManager} without holding {@code ROLE_DIALER}.
+ * - place / end outbound companion calls via {@code TelecomManager} without holding {@code ROLE_DIALER}, and
+ * - let Telecom bind {@link PhoneLineCompanionInCallService} next to the phone app's own service.
  */
 @Keep
 public final class PhoneLineShizukuAudioService extends IPhoneLineNativeAudioService.Stub {
+    private static final int UIDS_PER_USER = 100_000;
+    private static final long APPOPS_TIMEOUT_MS = 5_000L;
+
     private final Context baseContext;
     private final PhoneLineNativeAudioEngine engine = new PhoneLineNativeAudioEngine();
     private final Object preciseLock = new Object();
@@ -273,7 +277,7 @@ public final class PhoneLineShizukuAudioService extends IPhoneLineNativeAudioSer
 
     @Override
     @SuppressLint("MissingPermission")
-    public String placeCallPrivileged(String e164PhoneNumber) {
+    public String placeCallPrivileged(String e164PhoneNumber, String callToken) {
         JSONObject out = new JSONObject();
         try {
             String normalized = PhoneLineNumberNormalizer.normalizeDialableTarget(e164PhoneNumber);
@@ -290,8 +294,7 @@ public final class PhoneLineShizukuAudioService extends IPhoneLineNativeAudioSer
                 return out.toString();
             }
             Uri uri = Uri.fromParts("tel", normalized, null);
-            Bundle extras = new Bundle();
-            telecom.placeCall(uri, extras);
+            telecom.placeCall(uri, PhoneLineCompanionCall.dialExtras(callToken));
             out.put("ok", true);
         } catch (Throwable err) {
             putError(out, err);
@@ -319,6 +322,36 @@ public final class PhoneLineShizukuAudioService extends IPhoneLineNativeAudioSer
             }
         } catch (Throwable err) {
             putError(out, err);
+        }
+        return out.toString();
+    }
+
+    /**
+     * Allows the {@code MANAGE_ONGOING_CALLS} app-op for this app alone. Android keeps it through
+     * restarts and updates.
+     */
+    @Override
+    public String allowOngoingCallAccess() {
+        JSONObject out = new JSONObject();
+        java.lang.Process process = null;
+        try {
+            process = new ProcessBuilder(
+                // Not the appops script: ending that would leave the cmd it started behind.
+                "/system/bin/cmd", "appops", "set",
+                "--user", String.valueOf(Binder.getCallingUid() / UIDS_PER_USER),
+                BuildConfig.APPLICATION_ID, "MANAGE_ONGOING_CALLS", "allow"
+            ).redirectErrorStream(true).start();
+            process.getOutputStream().close();
+            if (!process.waitFor(APPOPS_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                throw new IllegalStateException("appops did not finish");
+            }
+            boolean ok = process.exitValue() == 0;
+            out.put("ok", ok);
+            if (!ok) out.put("error", "appops exited with " + process.exitValue());
+        } catch (Throwable err) {
+            putError(out, err);
+        } finally {
+            if (process != null) process.destroy();
         }
         return out.toString();
     }

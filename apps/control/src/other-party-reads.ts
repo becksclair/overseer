@@ -1,6 +1,6 @@
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { joinSources, type Sources } from "@overseer/protocol";
-import { LIST_PLUGINS_TOOL_NAME } from "./brain-subagents.ts";
+import { type ConnectedApps, LIST_PLUGINS_TOOL_NAME, notListedOf } from "./brain-subagents.ts";
 import { LIST_CONNECTED_READS } from "./connected-reads.ts";
 import { combineOperatorToolBindings } from "./external-phone-policy.ts";
 import { applyAsyncScrubber, type AsyncPersonalDataScrubber } from "./personal-data-scrubber.ts";
@@ -29,34 +29,35 @@ const whyClosed = (name: unknown) => {
   if (name === "sky-cua") return SCREEN;
   return typeof name === "string" && pluginSources(name) === "kept-out" ? SECRETS : undefined;
 };
-const openNames = (plugins: readonly string[]) =>
-  plugins.filter((name) => !whyClosed(name)).join(", ");
-/** Names the apps that such a call can read, so that its first step need not be to ask for them. */
-export const appsOnCall = (apps: {
-  open: readonly string[];
-  signedOut: readonly string[];
-}): string => {
-  const [open, signedOut] = [openNames(apps.open), openNames(apps.signedOut)];
-  return [
-    open &&
-      `The connected apps are ${open}. ${LIST_CONNECTED_READS} with one of these names shows what can be read there.`,
-    signedOut &&
-      `Connected as well, but not to be read until the owner signs in again: ${signedOut}.`,
-  ]
-    .filter(Boolean)
-    .join(" ");
-};
-/** The connected apps without those that are closed on such a call, so that she does not ask them. */
-const openApps = (data: unknown) => {
-  const { servers, plugins } = fieldsOf(data);
+/**
+ * Names the apps that such a call can read and what each says of itself, so that its first step need
+ * not be to ask for them, and none is passed over because its name does not show what it holds. An
+ * app wrote its description, so that is outside text.
+ */
+export const appsOnCall = (apps: ConnectedApps) => {
+  const open = apps.open.filter(({ name }) => !whyClosed(name));
+  const signedOut = apps.signedOut.filter(({ name }) => !whyClosed(name));
+  if (!open.length && !signedOut.length) return undefined;
   return {
-    ...fieldsOf(data),
+    note: `The connected apps, with what each says of itself. ${LIST_CONNECTED_READS} with the name of an open one shows what can be read there. One that is signed out cannot be read until the owner signs in again.`,
+    source: "portable-mcp",
+    data: { open, signedOut },
+  };
+};
+/**
+ * The connected apps without those that are closed on such a call, so that she does not ask them. One
+ * that she asked about reads as if it were not installed.
+ */
+const openApps = (data: unknown, args: unknown) => {
+  const { servers, plugins, notListed: _, ...rest } = fieldsOf(data);
+  const open = Array.isArray(plugins) && plugins.filter((app) => !whyClosed(fieldsOf(app).name));
+  const { details_of: detailsOf } = fieldsOf(args);
+  return {
+    ...rest,
     ...(Array.isArray(servers) && {
       servers: servers.filter((app) => !whyClosed(fieldsOf(app).plugin)),
     }),
-    ...(Array.isArray(plugins) && {
-      plugins: plugins.filter((app) => !whyClosed(fieldsOf(app).name)),
-    }),
+    ...(open && { plugins: open, ...notListedOf(open, Array.isArray(detailsOf) ? detailsOf : []) }),
   };
 };
 const APP_LISTS = new Set([LIST_CONNECTED_READS, LIST_PLUGINS_TOOL_NAME]);
@@ -155,7 +156,7 @@ export function toolsOnCall(options: {
       if (!outside) return withoutPhrase(result);
       if (sourcesRead(outside) === "kept-out") return { kind: "denied", reason: SECRETS };
       if (isWeb(name)) return result;
-      const data = APP_LISTS.has(name) ? openApps(outside.data) : outside.data;
+      const data = APP_LISTS.has(name) ? openApps(outside.data, args) : outside.data;
       const { images, ...words } = fieldsOf(data);
       if (outside.source !== "phone_files" || images === undefined)
         return { ...outside, data: await withoutPhrase(data) };

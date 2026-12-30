@@ -1,12 +1,13 @@
 import { afterEach, expect, test } from "bun:test";
 import { stoppedClock } from "@overseer/test-support/clock";
-import type { VoiceLocale } from "@overseer/protocol";
+import type { CallLanguage } from "@overseer/protocol";
 import { GIVE_UP_MS, until } from "@overseer/test-support";
 import { LiveCreditsExhausted, LiveSessionRateLimit } from "./live-session-rate-limit.ts";
 import { generateOpenAiVoicePreview } from "./voice-preview.ts";
 
-const LINES: Record<VoiceLocale, string> = {
+const LINES: Record<CallLanguage, string> = {
   en: "The coffee’s ready, the sun’s out, and we’ve got the whole day to ourselves.",
+  "it-IT": "Il caffè è pronto, c'è il sole e abbiamo tutta la giornata per noi.",
   "es-ES": "El café está listo, hace sol y tenemos todo el día para nosotras.",
 };
 const API_KEY = "sk-test-secret";
@@ -78,7 +79,7 @@ const preview = (
   timing: { timeoutMs?: number; closeGraceMs?: number } = {},
 ) =>
   generateOpenAiVoicePreview(
-    { apiKey: API_KEY, voice: "marin", language: "en", ...input },
+    { apiKey: API_KEY, voice: "marin", language: "en", style: "Keep the same accent.", ...input },
     { url, timeoutMs: GIVE_UP_MS, closeGraceMs: 50, ...timing },
   );
 
@@ -102,6 +103,7 @@ const failure = async (work: Promise<unknown>) => {
 
 test.each([
   ["en", "marin", "marin"],
+  ["it-IT", "voice_italian", { id: "voice_italian" }],
   ["es-ES", "voice_custom_123", { id: "voice_custom_123" }],
 ] as const)("speaks the fixed %s line as %s on the call model", async (language, voice, sent) => {
   const live = provider(speakLine(LINES[language]));
@@ -120,6 +122,7 @@ test.each([
     },
   });
   expect(start!.session.input).toHaveLength(1);
+  expect(start!.session.instructions).toContain("Keep the same accent.");
   expect(start!.session.input[0].content[0].text).toContain(`"${LINES[language]}"`);
   expect(JSON.stringify(live.received)).not.toContain(API_KEY);
   expect(rest.at(-1)).toEqual({ type: "session.close" });

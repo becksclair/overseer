@@ -51,6 +51,7 @@ import {
   inferLanguageFromPhoneNumber,
   OUTBOUND_RESEARCH_SOURCE_PRIORITY,
   OutboundErrandOrchestrator,
+  phonesForCallsToolName,
   placeOutboundPhoneErrandToolName,
   resolveOutboundTargetPersona,
   sanitizeMemoryForHindsightRetention,
@@ -2643,7 +2644,7 @@ describe("post-call wrap-up, Now.md follow-up, and Hindsight retention", () => {
     expect(wrapUp!.outcome.status).toBe("unanswered");
     expect(wrapUp!.outcome.learnedMemory).toBeUndefined();
     expect(wrapUp!.outcome.followupSection).toBe("Needs review");
-    expect(wrapUp!.outcome.followupEntry).toContain("Call went unanswered");
+    expect(wrapUp!.outcome.followupEntry).toContain("Nobody picked up");
     expect(wrapUp).toMatchObject({
       ownerChatPosted: true,
       nowFollowupAppended: true,
@@ -2652,7 +2653,7 @@ describe("post-call wrap-up, Now.md follow-up, and Hindsight retention", () => {
     });
     expect(chats).toHaveLength(1);
     expect(chats[0]!.text).toContain("Outbound call summary — Kebab El Sol (Unanswered)");
-    expect(chats[0]!.text).toContain("The call did not connect or went unanswered.");
+    expect(chats[0]!.text).toContain("The call ended before anybody picked up.");
     expect(memories).toEqual([]);
 
     const nowText = readFileSync(join(vault, NOW_FOLLOWUP_NOTE_PATH), "utf8");
@@ -2661,9 +2662,7 @@ describe("post-call wrap-up, Now.md follow-up, and Hindsight retention", () => {
       nowText.indexOf("## Waiting"),
     );
     expect(needsReview).toContain("- existing review");
-    expect(needsReview).toContain(
-      "Kebab El Sol: Call went unanswered — goal: Call the kebab place",
-    );
+    expect(needsReview).toContain("Kebab El Sol: Nobody picked up — goal: Call the kebab place");
   });
 
   test("failed and escalated calls append Needs review and never retain unconfirmed info in Hindsight", async () => {
@@ -3105,6 +3104,10 @@ describe("strict owner-only security invariant", () => {
       expect((result as { reason: string }).reason).toContain(
         "restricted strictly to owner sessions",
       );
+      // Which phones the owner has is theirs to know as well.
+      expect(
+        await binding.invoke(phonesForCallsToolName, {}, { toolCallId: "direct-look" }),
+      ).toEqual(result);
     }
     expect(control.placeCalls).toEqual([]);
 
@@ -3141,6 +3144,7 @@ describe("strict owner-only security invariant", () => {
     });
     const ownerBinding = inspectBinding(fixture.runtime, "owner-standard", ownerSession);
     expect(toolNames(ownerBinding)).toContain(placeOutboundPhoneErrandToolName);
+    expect(toolNames(ownerBinding)).toContain(phonesForCallsToolName);
 
     const publicSession = await openPhoneSession(fixture.runtime, "external-public", {
       sessionChannel: "phone_call",
@@ -3160,6 +3164,15 @@ describe("strict owner-only security invariant", () => {
         { toolCallId: `public-${allowOwnerEscalation}` },
       );
       expect(denied).toMatchObject({ kind: "denied" });
+      // Nobody on the line learns which phones the owner has.
+      expect(toolNames(publicBinding)).not.toContain(phonesForCallsToolName);
+      expect(
+        await publicBinding.invoke(
+          phonesForCallsToolName,
+          {},
+          { toolCallId: `public-look-${allowOwnerEscalation}` },
+        ),
+      ).toMatchObject({ kind: "denied" });
     }
 
     const lockedSession = await openPhoneSession(fixture.runtime, "owner-locked", {
@@ -3178,6 +3191,10 @@ describe("strict owner-only security invariant", () => {
         { goal: "Call", phoneNumber: KEBAB_NUMBER },
         { toolCallId: "locked-blocked" },
       ),
+    ).toMatchObject({ kind: "denied" });
+    expect(toolNames(lockedBinding)).not.toContain(phonesForCallsToolName);
+    expect(
+      await lockedBinding.invoke(phonesForCallsToolName, {}, { toolCallId: "locked-look" }),
     ).toMatchObject({ kind: "denied" });
   });
 });

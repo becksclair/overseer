@@ -30,6 +30,7 @@ import {
 import { z } from "zod";
 import {
   personaLanguage,
+  personaReadingStyle,
   resolvePersonaVoice,
   resolvePersonaVoiceOutputGainDb,
 } from "@overseer/personas";
@@ -94,6 +95,7 @@ import {
 } from "./restaurant-rehearsal.ts";
 import { PhoneLineControlBridge, handlePhoneLineControlRoute } from "./phone-line-control.ts";
 import {
+  phonesForCallsToolName,
   placeOutboundPhoneErrandToolName,
   type OutboundErrandToolBindingFactory,
   type OwnerChatDeliveryInput,
@@ -216,6 +218,7 @@ import {
 } from "./phone-line-live-routes.ts";
 import type { OpenAiChecks } from "./openai-checks.ts";
 import { PhoneLineWatch } from "./phone-line-watch.ts";
+import { CallPhones } from "./call-phones.ts";
 import { VoiceWatch } from "./voice-watch.ts";
 import {
   actionToJudge,
@@ -2190,6 +2193,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
     phoneLineControl instanceof PhoneLineControlBridge
       ? new PhoneLineWatch(ledger, phoneLineControl)
       : undefined;
+  const callPhones =
+    phoneLineControl instanceof PhoneLineControlBridge
+      ? new CallPhones(
+          ledger,
+          phoneLineControl,
+          (deviceId) => !!options.phoneLineWakePush && handoffs.tokenForDevice(deviceId) !== null,
+        )
+      : undefined;
   const voiceWatch =
     options.openAiChecks && phoneLineControl instanceof PhoneLineControlBridge
       ? new VoiceWatch(ledger, phoneLineControl, options.openAiChecks)
@@ -3606,6 +3617,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     deviceHttp.delete(deviceId);
     phoneLineControl.disconnectDevice(deviceId);
     phoneLineWatch?.forget(deviceId);
+    callPhones?.forget(deviceId);
     for (const [socket, data] of clients)
       if (data.principal.kind === "device" && data.principal.deviceId === deviceId)
         try {
@@ -5647,11 +5659,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
       }
       if (url.pathname === "/v1/settings/voice-preview" && request.method === "POST") {
         if (!previewVoice) return errorResponse("unavailable", "Voice previews unavailable", 503);
-        let input;
+        let input, persona;
         try {
           input = voicePreviewRequestSchema.parse(
             JSON.parse(await readBoundedRequestBody(request, 4096)),
           );
+          persona = ledger.personaPackage(input.personaId);
         } catch (error) {
           return errorResponse(
             "invalid_request",
@@ -5660,7 +5673,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           );
         }
         try {
-          const sample = await previewVoice(input, ledger.personaCatalog());
+          const sample = await previewVoice(input, persona);
           if (!sample)
             return errorResponse("invalid_request", "Voice unavailable for this persona");
           return privateJson(sample);
@@ -5694,8 +5707,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
         try {
           const id = openAiVoiceOf(input.sessionId);
           const persona = ledger.personaSnapshot(input.sessionId);
+          // Older sessions froze their voice and gain before personas had reading instructions.
           voice = {
             voice: id,
+            style:
+              personaReadingStyle(persona, id) ||
+              personaReadingStyle(ledger.personaSnapshot(input.sessionId, persona.id), id),
             outputGainDb: resolvePersonaVoiceOutputGainDb(persona, "openai", id),
           };
         } catch (error) {
@@ -6080,6 +6097,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         const handled = await handlePhoneLineControlRoute(request, url, phoneLineControl, {
           principal: authenticated,
           disableRequestTimeout: () => bunServer.timeout(request, 0),
+          phones: callPhones,
         });
         if (handled) return handled;
       }
@@ -9228,6 +9246,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           name === "end_phone_call" ||
           name === "send_dtmf" ||
           name === placeOutboundPhoneErrandToolName ||
+          name === phonesForCallsToolName ||
           name === endVoiceCallToolName,
       )
         ? undefined
@@ -10888,6 +10907,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       };
     },
     phoneLineControl,
+    callPhones,
     /** Whether results and reminders can alert the owner's phone after a call. */
     reachesPhone: () => inboxDelivery.reachesPhone,
     async close() {

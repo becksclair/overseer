@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { createErrandJudge } from "./intent.ts";
+import { createErrandJudge, type ErrandJudge } from "./intent.ts";
 
 test("one request selects an outcome and a real source turn, without tool access", async () => {
   const input = {
@@ -305,6 +305,7 @@ const reviewBooking = async (
   more: Partial<
     Record<"time" | "cost" | "extra" | "subject" | "permission" | "readback", [string, number]>
   > = {},
+  authority: "transaction" | "information" | "status" = "transaction",
 ) =>
   createErrandJudge({
     apiKey: "fixture",
@@ -334,7 +335,7 @@ const reviewBooking = async (
   })({
     callDate: "Wednesday 23 December 2026 at 19:00",
     goal: "Reserva una mesa para dos",
-    authority: "transaction",
+    authority,
     turns: [
       { speaker: "assistant", text: "¿Hay mesa?" },
       { speaker: "venue", text: "No puedo guardaros la mesa." },
@@ -523,6 +524,19 @@ test("a likely refusal or offer counts once the venue surely committed to nothin
   ] as [[string, number], [string, number], string?][])
     expect((await reviewBooking(outcome, commitment, source))?.verdict).toBe("unverified");
 });
+
+test.each(["information", "status"] as const)(
+  "a likely answer counts on a call for %s if surely nothing was agreed",
+  async (authority) => {
+    const verdict = async (sure: number, commitment: [string, number], source?: string) =>
+      (await reviewBooking(["answered", sure], commitment, source, {}, authority))?.verdict;
+    expect(await verdict(0.5, ["none", 0.99])).toBe("answered");
+    expect(await verdict(0.49, ["none", 0.99])).toBe("unverified");
+    expect(await verdict(0.7, ["none", 0.6])).toBe("unverified");
+    expect(await verdict(0.7, ["unclear", 0.9])).toBe("unverified");
+    expect(await verdict(0.7, ["none", 0.99], "turn_0")).toBe("unverified");
+  },
+);
 
 test("an offer the owner accepted is judged as part of the goal", async () => {
   const requests: { input: { content: { text: string }[] }[]; questions: { name: string }[] }[] =
@@ -786,4 +800,114 @@ test("the wait for a call back is chosen by the review, and only where it is ask
   expect(asked).toBe(false);
   expect(result).not.toHaveProperty("callbackWithin");
   expect(result?.codes).toEqual([{ code: "4702", sure: true }]);
+});
+
+test("what was looked up on the call is told apart from what was known before it", async () => {
+  const asked: string[] = [];
+  const judge = createErrandJudge({
+    apiKey: "fixture",
+    fetch: (async (_url, opts) => {
+      asked.push(String(opts?.body));
+      return Response.json({
+        answers: [
+          { choice: "answered", confidence: 1 },
+          { choice: "turn_0", confidence: 1 },
+        ],
+      });
+    }) as typeof fetch,
+  });
+  const call = {
+    goal: "Move the parcel",
+    details: "The code is 7164.",
+    turns: [{ speaker: "venue" as const, text: "It is moved to Thursday." }],
+  };
+  const foundOnCall = [{ at: "Wednesday at 19:01", text: "The new code is 5930." }];
+  await judge(call);
+  await judge({ ...call, foundOnCall });
+  expect(asked.map((body) => body.includes("foundOnCall"))).toEqual([false, true]);
+  expect(asked[1]).toContain("The new code is 5930.");
+});
+
+type Turns = Parameters<ErrandJudge>[0]["turns"];
+
+test("the reviewer learns of the keys, and may find that nobody was there or that nobody was answered", async () => {
+  const menu = { speaker: "venue" as const, text: "For bookings press one. Please hold." };
+  const person = { speaker: "venue" as const, text: "Good morning. Hello? Anybody there?" };
+  const her = { speaker: "assistant" as const, text: "Hello, is there a table?" };
+  let asked: { choices: string[]; assistantOnTheCall?: object } | undefined;
+  const judge = (choice: string) =>
+    createErrandJudge({
+      apiKey: "fixture",
+      fetch: (async (_, opts) => {
+        const body = JSON.parse(String(opts?.body));
+        asked = {
+          choices: body.questions[0].choices.map(({ value }: { value: string }) => value),
+          assistantOnTheCall: JSON.parse(body.input.at(-1).content[0].text).assistantOnTheCall,
+        };
+        // No single sentence shows either of them.
+        return Response.json({
+          answers: [choice, "none", "none"].map((one) => ({ choice: one, confidence: 1 })),
+        });
+      }) as typeof fetch,
+    });
+  const goal = "Ask for a table";
+
+  expect(await judge("menu")({ goal, turns: [menu], keysPressed: 2 })).toMatchObject({
+    verdict: "menu",
+    evidence: 0,
+  });
+  expect(asked?.assistantOnTheCall).toEqual({ turnsSpoken: 0, keysPressed: 2 });
+  expect(await judge("unheard")({ goal, turns: [menu, person], keysPressed: 1 })).toMatchObject({
+    verdict: "unheard",
+    evidence: 1,
+  });
+
+  expect(await judge("voicemail")({ goal, turns: [menu] })).toMatchObject({
+    verdict: "voicemail",
+    evidence: 0,
+  });
+
+  // Whoever was spoken to was not left without an answer.
+  await judge("open")({ goal, turns: [person, her] });
+  expect(asked?.choices).toContain("menu");
+  expect(asked?.choices).not.toContain("unheard");
+  expect(asked?.assistantOnTheCall).toBeUndefined();
+});
+
+/** Reviews a call on which likely nobody came on the line. */
+const reviewLikely = (
+  outcome: "menu" | "voicemail",
+  commitment: { choice: string; confidence: number },
+  turns: Turns,
+) =>
+  createErrandJudge({
+    apiKey: "fixture",
+    fetch: (async (_, opts) => {
+      const { questions } = JSON.parse(String(opts?.body)) as { questions: { name: string }[] };
+      const answers: Record<string, { choice: string; confidence: number }> = {
+        outcome: { choice: outcome, confidence: 0.6 },
+        commitment,
+      };
+      return Response.json({
+        answers: questions.map(({ name }) => answers[name] ?? { choice: "none", confidence: 1 }),
+      });
+    }) as typeof fetch,
+  })({ goal: "Ask when they close", turns });
+
+test("where she never spoke, a likely reading is enough if surely nothing was agreed", async () => {
+  const recording = { speaker: "venue" as const, text: "We are closed. Please call again." };
+  const her = { speaker: "assistant" as const, text: "Hello?" };
+  const none = { choice: "none", confidence: 0.9 };
+
+  expect((await reviewLikely("menu", none, [recording]))?.verdict).toBe("menu");
+  // Keys alone can order something.
+  expect(
+    (await reviewLikely("menu", { choice: "made", confidence: 0.9 }, [recording]))?.verdict,
+  ).toBe("unverified");
+  expect((await reviewLikely("menu", { ...none, confidence: 0.6 }, [recording]))?.verdict).toBe(
+    "unverified",
+  );
+  expect((await reviewLikely("menu", none, [recording, her]))?.verdict).toBe("unverified");
+  // A person or an answer must not pass for a voicemail.
+  expect((await reviewLikely("voicemail", none, [recording]))?.verdict).toBe("unverified");
 });

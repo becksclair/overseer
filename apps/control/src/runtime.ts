@@ -105,6 +105,7 @@ import {
   formatAnswer,
   inferLanguageFromPhoneNumber,
   OutboundErrandOrchestrator,
+  spokenOnCall,
   type OutboundErrandOrchestratorOptions,
   type OutboundResearchSources,
 } from "./outbound-errand.ts";
@@ -233,7 +234,12 @@ import {
   tellOwnerOfCallWork,
   toldSources,
 } from "./caller-messages.ts";
-import { createIncomingCalls, IncomingCallReports, saidOnCall } from "./incoming-call-reports.ts";
+import {
+  createIncomingCalls,
+  eventsOfCall,
+  IncomingCallReports,
+  saidOnCall,
+} from "./incoming-call-reports.ts";
 import { scrubPersonalData } from "./personal-data-scrubber.ts";
 import { desktopTelemetry } from "./desktop-telemetry.ts";
 import { note } from "./diagnostic-note.ts";
@@ -470,6 +476,7 @@ import { ObjectiveTool, objectiveBrief } from "./objective-tool.ts";
 import { ThreadObjectives } from "./objective-access.ts";
 import { brainObjectiveRunner, type ObjectiveBrain } from "./objective-runner.ts";
 import { MessageWakes } from "./message-wakes.ts";
+import { freshCallNotes } from "./fresh-call-notes.ts";
 import { considerMessages } from "./message-runner.ts";
 import { ownerReads } from "./owner-reads.ts";
 import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
@@ -3008,6 +3015,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     externalPhone?: AskedBy["externalPhone"];
     /** The provider ended this phone call, and the line has not hung up yet. */
     isLineDead?: boolean;
+    /** When the provider ended it, before anybody here closed it. */
+    voiceLostAtMs?: number;
     /** Why the voice was turned down in the middle of the call. */
     voiceTrouble?: VoiceTrouble;
     /** Direct live/bridge phone-call tool binding, shared with runtime.invokePhoneCallTool. */
@@ -3491,6 +3500,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (connection?.providerSessionId !== providerSessionId) return;
     clearAnalysis(sessionId);
     if (connection.isPhoneCall) {
+      // At the end of a call the phone leaves first, and that closes the voice as well.
+      if (
+        connection.state !== "closed" &&
+        service.appConnected(sessionId) &&
+        !isCellularCallOver(sessionId)
+      )
+        connection.voiceLostAtMs ??= Date.now();
       connection.isLineDead = true;
       if (code === "out_of_credits") {
         connection.voiceTrouble = "credit";
@@ -4308,7 +4324,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           callerNumber,
           assistant,
           askAfter: connection && askAfterCall(phoneSessionId, connection),
-          ...(callId && { events: saidOnCall(ledger, phoneSessionId, callId) }),
+          ...(callId && { events: eventsOfCall(ledger, phoneSessionId, callId) }),
         });
       })
       .then((settled) => {
@@ -4390,8 +4406,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             outboundErrands?.handlePhoneCallEnded({
               phoneSessionId: event.sessionId,
               connected: true,
+              isEndedByHer: true,
               ...(over && {
-                events: saidOnCall(ledger, event.sessionId, callIdForUsage(over)),
+                events: eventsOfCall(ledger, event.sessionId, callIdForUsage(over)),
                 askAfter: askAfterCall(event.sessionId, over),
               }),
             }),
@@ -4401,6 +4418,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         wrapUpCallback(event.sessionId);
       }
     }
+    if (event.name === sendDtmfToolName && event.outcome === "completed")
+      outboundErrands?.keysPressed(event.sessionId, event.digits ?? "");
     try {
       options.onPhoneCallToolEvent?.(event);
     } catch (error) {
@@ -5443,10 +5462,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const accepted = () => void lastTools.set(thread, { generation, hadNone: !tools.size });
     if (!isPrivateTask(task)) {
       const apps =
-        tools.has(LIST_CONNECTED_READS) &&
-        options.brainSubagents &&
-        appsOnCall(options.brainSubagents.connectedApps());
-      return { text: [toolFacts(hasTools), apps].filter(Boolean).join(" "), accepted };
+        tools.has(LIST_CONNECTED_READS) && options.brainSubagents
+          ? appsOnCall(options.brainSubagents.connectedApps())
+          : undefined;
+      return { text: toolFacts(hasTools), apps, accepted };
     }
     const text = sourceFacts({
       ...hasTools,
@@ -8229,6 +8248,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       sessionId,
       signal,
     });
+  const unattendedRules = () =>
+    ledger.standingInstructions.prompt(clockIn(options.ownerClock?.timeZone));
   const objectiveRunner =
     options.objectiveRunner ??
     (options.objectiveBrain &&
@@ -8253,7 +8274,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           calendar: goalCalendarBinding,
           reads: unattendedReads,
         }),
-        rules: () => ledger.standingInstructions.prompt(clockIn(options.ownerClock?.timeZone)),
+        rules: unattendedRules,
         postsInChat: () => ledger.ownWriting().enabled,
         deliver({ objective, check, message, failureSummary, eventId }) {
           const { id, title, origin } = objective;
@@ -8506,6 +8527,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       !closing &&
       (connection.isPhoneCall ? !!unlockedLine(sessionId) : isPrivateConversation(sessionId));
     if (hungUp) keepHungUpCall(sessionId, connection);
+    // Closing the voice here marks the line as dead too, so what counts is how it was before.
+    const { voiceLostAtMs } = connection;
+    if (connection.isPhoneCall)
+      note("phone_call.voice_closed", {
+        sessionId,
+        by: voiceLostAtMs === undefined ? "service" : "provider",
+        isLineUp: !isCellularCallOver(sessionId),
+      });
     const settled = options.openAiRealtime!.closeCall(sessionId, { hungUp });
     if (!recovering) endCallCard(sessionId, connection, wasOwnerStandardCall && !closing);
     const record = () => {
@@ -8544,9 +8573,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           outboundErrands?.handlePhoneCallEnded({
             phoneSessionId: endedPhoneErrandSession,
             connected: true,
-            isVoiceLost: connection.isLineDead === true,
+            voiceLostAtMs,
             voiceTrouble: connection.voiceTrouble,
-            events: saidOnCall(ledger, endedPhoneErrandSession, callIdForUsage(connection)),
+            events: eventsOfCall(ledger, endedPhoneErrandSession, callIdForUsage(connection)),
             askAfter: askAfterCall(endedPhoneErrandSession, connection),
           }),
         )
@@ -9366,13 +9395,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     )
                   : undefined;
               const action =
-                (known || visitHours) && cued.kind === "prompt"
+                (known || visitHours || facts?.apps) && cued.kind === "prompt"
                   ? {
                       ...cued,
+                      ...(facts?.apps && { hostData: facts.apps }),
                       // The context of the owner's device is not for an outside caller.
                       ...(isOutsideCaller
-                        ? { hostNote: known }
-                        : {
+                        ? known && { hostNote: known }
+                        : (known || visitHours) && {
                             deviceContext: [cued.deviceContext, visitHours, known]
                               .filter(Boolean)
                               .join("\n\n"),
@@ -9967,8 +9997,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             ...action,
             ...(followupTrustTier === "external_phone"
               ? { deviceContext: undefined, background: undefined }
-              : facts?.text && {
-                  deviceContext: [action.deviceContext, facts.text].filter(Boolean).join("\n\n"),
+              : {
+                  ...(facts?.text && {
+                    deviceContext: [action.deviceContext, facts.text].filter(Boolean).join("\n\n"),
+                  }),
+                  ...(facts?.apps && { hostData: facts.apps }),
                 }),
             // Where nothing is said of the owner's sources, because others may be listening.
             ...(!tools &&
@@ -14245,6 +14278,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       store: ledger.phoneErrands,
       getPhoneLineSettings: () => ledger.phoneLineSettings(),
       phoneLineControl: options.phoneLineControl ?? service.phoneLineControl,
+      ...(messageBrain && {
+        lookAgain: (call, signal) =>
+          freshCallNotes({
+            brain: messageBrain,
+            reads: unattendedReads,
+            call,
+            signal,
+            rules: unattendedRules,
+          }),
+      }),
+      callPhones: service.callPhones,
       researchSources: options.outboundResearchSources,
       preCallResearch: options.preCallResearch,
       readBooking: options.readBooking,
@@ -14319,8 +14363,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           }
           const callId = ledger.phoneErrands.errandCall(phoneSessionId)?.callId;
           return callId
-            ? saidOnCall(ledger, phoneSessionId, callId)
-            : ledger.replay(phoneSessionId, 0).events;
+            ? eventsOfCall(ledger, phoneSessionId, callId)
+            : // Whose work it was is not known then.
+              spokenOnCall(ledger.replay(phoneSessionId, 0).events);
         } catch {
           return [];
         }

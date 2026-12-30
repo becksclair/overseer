@@ -24,7 +24,7 @@ import {
   newestOwnerSession,
   quoted,
 } from "./caller-messages.ts";
-import type { Ledger } from "./ledger.ts";
+import { isAfterCall, type Ledger } from "./ledger.ts";
 import { inOneTransaction } from "./leg-reads.ts";
 import { buildScrubbedTranscriptEntries } from "./outbound-errand.ts";
 import { callOf, recordSources } from "./source-labels.ts";
@@ -80,15 +80,50 @@ const openCalls = (database: Database, callId?: string) =>
 const legOf = ({ eventId, payload }: { eventId: string; payload: { turnId: string } }) =>
   voiceTurnLeg(eventId) ?? voiceTurnLeg(payload.turnId);
 
-/** The turns of one call, over all of its connections. A session can have had other calls. */
-export function saidOnCall(ledger: Ledger, sessionId: string, voiceCall: string, after = 0) {
+/** Whether a connection belonged to one call. A session can have had other calls. */
+const legsOfCall = (ledger: Ledger, sessionId: string, voiceCall: string) => {
   const legs = new Map<string, boolean>();
+  return (leg: string) => {
+    if (!legs.has(leg)) legs.set(leg, callOf(ledger.database, sessionId, leg) === voiceCall);
+    return legs.get(leg)!;
+  };
+};
+
+/** The turns of one call, over all of its connections. */
+export function saidOnCall(ledger: Ledger, sessionId: string, voiceCall: string, after = 0) {
+  const isOfCall = legsOfCall(ledger, sessionId, voiceCall);
   return ledger.replay(sessionId, after).events.flatMap((event) => {
     if (event.type !== "UserTurnFinal" && event.type !== "AssistantTurnFinal") return [];
     const leg = legOf(event);
-    if (leg === undefined) return [];
-    if (!legs.has(leg)) legs.set(leg, callOf(ledger.database, sessionId, leg) === voiceCall);
-    return legs.get(leg) ? event : [];
+    return leg !== undefined && isOfCall(leg) ? event : [];
+  });
+}
+
+/**
+ * The turns of one call, and among them what the work that it asked for came to. A look that nobody
+ * asked for until the call was over is not part of it.
+ */
+export function eventsOfCall(ledger: Ledger, sessionId: string, voiceCall: string) {
+  const isOfCall = legsOfCall(ledger, sessionId, voiceCall);
+  const requests = new Set(
+    ledger.database
+      .query<{ commandId: string; leg: string; providerCallId: string }, [string]>(`
+        SELECT command_id AS commandId, provider_session_id AS leg, provider_call_id AS providerCallId
+        FROM delegations WHERE session_id = ?
+      `)
+      .all(sessionId)
+      .filter((request) => !isAfterCall(request) && isOfCall(request.leg))
+      .map(({ commandId }) => commandId),
+  );
+  return ledger.replay(sessionId, 0).events.filter((event) => {
+    const isTurn = event.type === "UserTurnFinal" || event.type === "AssistantTurnFinal";
+    const leg = isTurn ? legOf(event) : undefined;
+    if (leg !== undefined) return isOfCall(leg);
+    const isOutcome =
+      event.type === "AssistantTurnFinal" ||
+      event.type === "TaskFailed" ||
+      event.type === "TaskCancelled";
+    return isOutcome && event.causationId !== undefined && requests.has(event.causationId);
   });
 }
 
@@ -108,6 +143,10 @@ const TEXTS = {
     due: "You are still waiting for an answer from this number. The inbox says which. This call has not settled it.",
     errand: (venue: string, goal: string) =>
       `The number belongs to ${venue}, and an answer from there is still due. This call has not settled it. You wanted: “${goal}”`,
+    savedDue:
+      "An appointment was saved to your calendar on this call, but it is not clear what the call was about. The inbox says what it was saved for.",
+    saved: (venue: string, goal: string) =>
+      `An appointment was saved to your calendar on this call for ${venue}, but it is not clear that the call was about that, so please check it. An answer from there is still due. You wanted: “${goal}”`,
   },
   "es-ES": {
     lead: (number: string | null, at: string) =>
@@ -124,6 +163,10 @@ const TEXTS = {
     due: "Sigues esperando una respuesta de este número. En la bandeja pone cuál. Esta llamada no lo ha cerrado.",
     errand: (venue: string, goal: string) =>
       `El número es de ${venue}, y sigue pendiente su respuesta. Esta llamada no lo ha cerrado. Querías: «${goal}»`,
+    savedDue:
+      "En esta llamada se guardó una cita en tu calendario, pero no está claro de qué era la llamada. En la bandeja pone para qué se guardó.",
+    saved: (venue: string, goal: string) =>
+      `En esta llamada se guardó una cita en tu calendario para ${venue}, pero no está claro que la llamada fuera de eso, así que compruébala. Sigue pendiente su respuesta. Querías: «${goal}»`,
   },
 } as const;
 
@@ -214,6 +257,8 @@ export class IncomingCallReports {
     const transcript = isLocked
       ? []
       : buildScrubbedTranscriptEntries(spoken, this.options.scrub, startedAt);
+    // Only one call has the line at a time, so what was saved since this one began was saved on it.
+    const saved = ledger.phoneErrands.openWithEventSince(startedAt);
     const isHeard = transcript.some(({ role }) => role === "caller");
     const isUnspoken = !!trouble && !spoken.some(({ type }) => type === "AssistantTurnFinal");
 
@@ -248,9 +293,13 @@ export class IncomingCallReports {
     const dialogue = transcript.map(({ role, text: words }) =>
       quoted(`${role === "caller" ? text.caller : text.assistant}: ${words}`),
     );
-    const errands = ledger.phoneErrands
+    const due = ledger.phoneErrands
       .findPendingCallbackCandidates(number)
-      .numberMatched.map(({ venueName, goal }) => text.errand(venueName, goal));
+      .numberMatched.filter(({ errandId }) => !saved.some((one) => one.errandId === errandId));
+    const errands = [
+      ...saved.map(({ venueName, goal }) => text.saved(venueName, goal)),
+      ...due.map(({ venueName, goal }) => text.errand(venueName, goal)),
+    ];
     this.#save({
       call,
       locale,
@@ -263,6 +312,7 @@ export class IncomingCallReports {
           : (reading?.report ??
             (isHeard ? [text.unread, dialogue.join("\n")].join("\n\n") : text.nothingSaid)),
       errands,
+      dues: [...(saved.length ? [text.savedDue] : []), ...(due.length ? [text.due] : [])],
       transcript,
       // The owner waits for a call from the number of an open errand, whatever came of it.
       isQuiet:
@@ -279,6 +329,7 @@ export class IncomingCallReports {
     lead,
     outcome,
     errands,
+    dues,
     transcript,
     isQuiet,
     legs,
@@ -293,6 +344,8 @@ export class IncomingCallReports {
      * that carries the line.
      */
     errands: readonly string[];
+    /** That there is something of the kind, for the chat. */
+    dues: readonly string[];
     transcript: ReturnType<typeof buildScrubbedTranscriptEntries>;
     /** It is theirs to read, but no device alerts them and she does not bring it up. */
     isQuiet: boolean;
@@ -324,7 +377,7 @@ export class IncomingCallReports {
           type: "AssistantTurnFinal",
           payload: {
             turnId,
-            text: [lead, outcome, ...(errands.length ? [TEXTS[locale].due] : [])].join("\n\n"),
+            text: [lead, outcome, ...dues].join("\n\n"),
             displayed: true,
           },
         });
