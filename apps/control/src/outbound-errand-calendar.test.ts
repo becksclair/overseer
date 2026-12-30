@@ -358,9 +358,9 @@ describe("when what was booked does not suit the owner after all", () => {
 
     const prompt = await call.nextCall("2026-12-23T18:01:00.000Z");
     expect(prompt).toContain(WRONG);
-    expect(prompt).toContain("not to add a second one");
+    expect(prompt).toContain("no para añadir otra reserva");
     // It is no mere question of how things stand.
-    expect(prompt).not.toContain("Verify the existing request only");
+    expect(prompt).not.toContain("Comprueba solo la petición");
     expect(call.errand()).toMatchObject({ state: "dialing", retryCount: 1 });
   });
 
