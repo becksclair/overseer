@@ -24,7 +24,8 @@ export type ScriptAccess = {
 };
 /** The calls that a script did not wait for: those open at its end, and all from `count` on. */
 export type AtEnd = { open: number[]; count: number };
-export type CallsLeft = AtEnd & { isQuiet: boolean };
+/** Also report what was still waiting at the latest check, distinct from the last line. */
+export type CallsLeft = AtEnd & { waiting: number[] };
 export const accessOf = new WeakMap<object, ScriptAccess>();
 
 /** About as much as she needs to see how a value is built. Asking for all of it is one word. */
@@ -438,12 +439,12 @@ var __declared;
     };
     const left = async (key) => {
       // A script with a mistake in its syntax never began.
-      if (now?.key !== key) return { open: [], count: 0, isQuiet: true };
+      if (now?.key !== key) return { open: [], count: 0, waiting: [] };
       end();
       await now.arrived;
       // What waited for a call goes on first, and can make the next one.
       await new Promise((done) => setImmediate(done));
-      return { ...now.end, isQuiet: !now.open.size };
+      return { ...now.end, waiting: [...now.open] };
     };
     const save = (file, about) => {
       const all = Object.getOwnPropertyDescriptors(globalThis);

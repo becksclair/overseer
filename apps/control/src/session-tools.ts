@@ -267,9 +267,15 @@ export class SessionTools {
         for (let left = await ask?.(); left !== undefined; left = await ask?.()) {
           end = left ?? end;
           isGone = !left;
-          if (!left || (left.isQuiet && !open.size)) break;
+          if (!left || (!left.waiting.length && !open.size)) break;
           await allEnded();
-          if (signal?.aborted) break;
+          if (signal?.aborted) {
+            // While another call holds us here, a reply can have started a
+            // continuation since the REPL last reported what it was waiting for.
+            if (left.waiting.some((n) => !open.has(n)))
+              throw new DOMException("Node REPL call aborted", "AbortError");
+            break;
+          }
         }
       } finally {
         // From here it can begin nothing more. What it began has an outcome that she has to know.

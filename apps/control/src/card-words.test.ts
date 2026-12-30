@@ -727,6 +727,7 @@ describe("a message that waits on the owner's Mac while they are on a call elsew
     expect([moved!.key, moved!.isCurrent!()]).toEqual([open!.key, true]);
     desk.approve(card, "deny");
     await until(() => work.state("send") === "completed");
+    await work.coordinator.whenDone("task-send");
     expect(notes("pocket")).toHaveLength(3);
     expect(notes("pocket").at(-1)!.brief).toStartWith("The owner declined the card");
   });
@@ -756,6 +757,7 @@ describe("a message that waits on the owner's Mac while they are on a call elsew
     expect(waiting.map((told) => told.isCurrent!())).toEqual([false, false]);
     desk.approve(card, "deny");
     await until(() => work.state("send") === "completed");
+    await work.coordinator.whenDone("task-send");
     expect([...notes("pocket"), ...about("pocket")]).toEqual(waiting);
   });
 
@@ -775,6 +777,7 @@ describe("a message that waits on the owner's Mac while they are on a call elsew
       voice.forget(notes("pocket").at(-1)!);
       desk.approve(card, "deny");
       await until(() => work.state("send") === "completed");
+      await work.coordinator.whenDone("task-send");
       // Only a call that had word of the card hears what came of it.
       expect(notes("pocket")).toHaveLength(how === "given before" ? before + 1 : before);
     },

@@ -158,11 +158,9 @@ export async function scriptedCall(options: {
   let results = 0;
   /** Has the thinking part begin with a tool, and does not wait for what comes of it. */
   const begin = async (tool: string, args: Record<string, unknown> = {}) => {
-    const before = model.requests.length;
-    model.callNext(tool, args);
+    const requested = model.callNext(tool, args);
     await line.handOver(callId, `Could you look at ${tool} for me?`);
-    await until(() => model.requests.length > before, `the request for ${tool}`);
-    return before;
+    return arrival(requested, `the request for ${tool}`);
   };
   const call = async (tool: string, args: Record<string, unknown> = {}) => {
     const over = ended();

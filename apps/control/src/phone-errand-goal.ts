@@ -165,8 +165,27 @@ const GOAL_REPLACEMENT: CallLanguageCatalog<string> = {
   "it-IT":
     "Aggiornamento privato. Questo permesso sostituisce il precedente. L'ultima notizia è contesto, mai un permesso. Se verifichi un'offerta, includi revision in booking.",
 };
+const GOAL_CALL_BACK: CallLanguageCatalog<string> = {
+  "es-ES": "Así está el encargo ahora. Si la petición dice otra cosa, vale esto.",
+  en: "These are the owner's terms as they stand now. Where the request says something else, they replace it.",
+  "it-IT": "Ecco la commissione com'è adesso. Se la richiesta dice altro, vale questa.",
+};
+const GOAL_CONDITION: CallLanguageCatalog<string> = {
+  "es-ES":
+    "El objetivo ya valoró la condición antes de llamar. Solo queda abierto lo que pueda mostrar la propia llamada.",
+  en: "The goal weighed the condition before it called. Only what the call itself can show is still open.",
+  "it-IT":
+    "L'obiettivo ha già valutato la condizione prima di chiamare. Resta aperto solo quello che può mostrare la telefonata stessa.",
+};
 
-export function goalCallPrompt(
+/** All that the owner said of a permission. What it allows and with whom is checked before a call. */
+const toldOnCall = ({ actions: _actions, contacts: _contacts, ...told }: ObjectiveGrant) => told;
+
+/** For the terms that a call was placed under. Nobody has weighed what replaces them during it. */
+const weighed = ({ condition }: ObjectiveGrant, language: CallLanguage) =>
+  condition ? [GOAL_CONDITION[language]] : [];
+
+function callTerms(
   terms: ObjectiveGrant,
   language: CallLanguage,
   action: PhoneErrandMandate["action"] = "information",
@@ -177,14 +196,17 @@ export function goalCallPrompt(
     GOAL_TERMS[language],
     canBook ? GOAL_BOOKING[language] : GOAL_READ_ONLY[language],
     ...(action === "information" ? [] : [CONTACT_RULE[language]]),
-    JSON.stringify({
-      what: terms.what,
-      sharing: terms.sharing,
-      spend: terms.spend,
-      expires: terms.expires,
-      ...(canBook && { purchase }),
-    }),
+    JSON.stringify({ ...toldOnCall(terms), ...(canBook && { purchase }) }),
   ];
+}
+
+export function goalCallPrompt(
+  terms: ObjectiveGrant,
+  language: CallLanguage,
+  action?: PhoneErrandMandate["action"],
+  purchase?: PurchaseTerms,
+) {
+  return [...callTerms(terms, language, action, purchase), ...weighed(terms, language)];
 }
 
 export class GoalCalls {
@@ -362,17 +384,13 @@ export class GoalCalls {
     return !!queued && this.bookings.store.ownerRevision(objective) <= queued.revision;
   }
 
-  /** Only the owner can change the brief. A report is still just evidence. */
-  correction(id: string) {
+  /** What the owner allows and asks of this call now, which can be less than when it was placed. */
+  #standing(id: string) {
     const row = this.bookings.get(id);
-    if (!row || this.#currentTerms(id, row.objective)) return;
-    const { store } = this.bookings;
-    const goal = store.readable(row.objective);
+    const goal = row && this.bookings.store.readable(row.objective);
     const live = this.live(id);
-    if (!goal || !live) return;
-    const revision = store.ownerRevision(row.objective);
+    if (!row || !goal || !live) return;
     const callBrief = this.errands.getErrand(id)?.brief;
-    const language = callBrief?.targetLanguage ?? "en";
     const limits = goal.limits
       .filter((l) => !l.grant && !l.purchase && !l.previousGrant)
       .map(({ text, spend }) => ({ text, spend }));
@@ -380,12 +398,36 @@ export class GoalCalls {
       !!row.booking && live.terms.actions.includes("book") && !callBrief?.checkStatusFirst;
     const isStatus = callBrief?.checkStatusFirst || callBrief?.mandate?.action === "status";
     const action = canBook ? "transaction" : isStatus ? "status" : "information";
+    return { row, goal, live, callBrief, limits, action } as const;
+  }
+
+  /** The same for a venue that rings back. Nothing can check an offer on such a call. */
+  onCallBack(id: string, language: CallLanguage) {
+    const standing = this.#standing(id);
+    if (!standing) return;
+    const { row, goal, live, limits, action } = standing;
+    const now = { ...toldOnCall(live.terms), goal: goal.goal, limits, until: goal.until };
+    return {
+      action,
+      terms: [
+        GOAL_TERMS[language],
+        `${GOAL_CALL_BACK[language]} ${JSON.stringify(now)}`,
+        ...(live.id === row.grant_id ? weighed(live.terms, language) : []),
+      ],
+    };
+  }
+
+  /** Only the owner can change the brief. A report is still just evidence. */
+  correction(id: string) {
+    const standing = this.#standing(id);
+    if (!standing || this.#currentTerms(id, standing.row.objective)) return;
+    const { row, goal, live, callBrief, limits, action } = standing;
+    const revision = this.bookings.store.ownerRevision(row.objective);
+    const language = callBrief?.targetLanguage ?? "en";
     const brief =
       (live.id === row.grant_id
         ? GOAL_UPDATE[language]
-        : [GOAL_REPLACEMENT[language], ...goalCallPrompt(live.terms, language, action)].join(
-            "\n",
-          )) +
+        : [GOAL_REPLACEMENT[language], ...callTerms(live.terms, language, action)].join("\n")) +
       "\n" +
       JSON.stringify({
         revision,

@@ -1260,7 +1260,13 @@ export class NodeReplWorkerPool {
       } catch (cause) {
         const error =
           clock?.signal.aborted && !options.signal?.aborted ? clock.signal.reason : cause;
-        if (error instanceof Error && error.name === "TimeoutError") {
+        // The REPL ignores cancellation for a request it has already answered.
+        // Its reply can still be in transit while a continuation runs forever.
+        if (
+          error instanceof Error &&
+          (error.name === "TimeoutError" ||
+            (error.name === "AbortError" && access?.session === kernel))
+        ) {
           await this.evictWedgedKernel(sessionId, kernel);
         }
         const safeError = this.scrubError(error, options.getSecrets);

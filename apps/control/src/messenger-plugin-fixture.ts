@@ -21,6 +21,7 @@ const PICTURE = {
 /** A messaging plugin that takes a photo as base64, like the WhatsApp connector's drafts. */
 function startMessenger() {
   const received: string[] = [];
+  const attachmentAttempts: (string | undefined)[] = [];
   const calls: string[] = [];
   const cancelled = new Set<string>();
   const savedProofs = new Map<string, string>();
@@ -58,6 +59,7 @@ function startMessenger() {
           annotations: { readOnlyHint: false, destructiveHint: true },
         },
         async ({ media, caption, to }) => {
+          attachmentAttempts.push(to);
           if (to === "Nobody") throw new Error("No such contact");
           received.push(media.data_base64);
           await mayAnswer;
@@ -322,6 +324,7 @@ function startMessenger() {
   return {
     url: `http://127.0.0.1:${http.port}/mcp`,
     received,
+    attachmentAttempts,
     calls,
     /** Keeps it from answering for a message that it got, until the returned function runs. */
     holdAnswers() {
@@ -398,6 +401,7 @@ export async function installMessenger(dir: string, ledger: Ledger) {
   };
   return {
     received: messenger.received,
+    attachmentAttempts: messenger.attachmentAttempts,
     /** The other tools that reached it, in order. */
     calls: messenger.calls,
     holdAnswers: messenger.holdAnswers,
