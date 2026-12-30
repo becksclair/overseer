@@ -733,7 +733,7 @@ const noticeMandate: typeof priceMandate = { ...priceMandate, requested: ["price
 const moved = (
   language: "es-ES" | "en",
   lines: string[],
-  stated?: { etaOrTime?: number },
+  stated?: { date?: number; etaOrTime?: number },
   context: Partial<PhoneOutcomeExtractionContext> = {},
   verdict: "agreed" | "changed" = "agreed",
 ) =>
@@ -835,6 +835,60 @@ describe("the time that was asked for", () => {
     const offered = moved("en", [said], { etaOrTime: 0 }, callback, "changed");
     expect(offered.notes).toContain(said);
     expect(mergeAcceptedTerms(earlier, offered, "en").etaOrTime).toBe("ready at 9:00");
+  });
+});
+
+describe("the day that was asked for", () => {
+  const mandate: typeof priceMandate = {
+    action: "transaction",
+    requested: ["date", "etaOrTime"],
+  };
+  // A delivery is no appointment of the owner's, so the reading of the call finds none.
+  const noAppointment = { mandate, reading: { appointment: "none" } } as const;
+
+  test.each([
+    ["es-ES", "Queda cambiada al jueves 7 de enero, entre las diez y las doce."],
+    ["en", "It comes on Thursday 7 January, between ten and twelve."],
+    ["en", "That is done, it comes then, before noon."],
+  ] as const)("is given if the review found it, in %s: %s", (language, said) => {
+    const stated = { date: 0, etaOrTime: 0 };
+    const outcome = moved(language, [said, "Vale."], stated, noAppointment);
+    expect(outcome).toMatchObject({ classification: "confirmed", missingAnswers: [] });
+    expect(outcome.notes).toContain(said);
+    expect(outcome.acceptedTerms.etaOrTime).toContain(said);
+  });
+
+  test("is told in the venue's words though the time came later", () => {
+    const said = ["It comes on Thursday.", "Between ten and twelve.", "Goodbye."];
+    const { notes } = moved("en", said, { date: 0, etaOrTime: 1 }, noAppointment);
+    for (const line of said.slice(0, 2)) expect(notes).toContain(line);
+  });
+
+  test("is missing if the review found none, whatever else has a day", () => {
+    const said = "It is no longer Wednesday 6 January. We will write to you with the new day.";
+    expect(moved("en", [said], {}, noAppointment)).toMatchObject({
+      classification: "partial",
+      missingAnswers: ["appointment date", "appointment time"],
+    });
+  });
+
+  test("comes from the appointment if there is one", () => {
+    const said = ["The seventh is free.", "At five, then.", "Booked."];
+    const event = { title: "Visit", start: "2027-01-07T17:00", end: "2027-01-07T17:30" };
+    const reading = { appointment: "settled", event } as const;
+    const booked = moved("en", said, { date: 0, etaOrTime: 1 }, { mandate, reading });
+    expect(booked).toMatchObject({ classification: "confirmed", etaOrTime: "17:00" });
+    expect(booked.date).toContain("7 January");
+    expect(booked.notes).not.toContain(said[0]!);
+  });
+
+  test("stays open while an appointment is unclear", () => {
+    const unclear = { mandate, reading: { appointment: "unclear" } } as const;
+    const said = "Thursday 7 January, perhaps at five.";
+    expect(moved("en", [said], { date: 0, etaOrTime: 0 }, unclear)).toMatchObject({
+      classification: "partial",
+      missingAnswers: ["appointment date", "appointment time"],
+    });
   });
 });
 

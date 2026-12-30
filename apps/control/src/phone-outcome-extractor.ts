@@ -779,7 +779,8 @@ export function quoteCandidates(
 
 /**
  * The requested facts the review has to find itself. Patterns find most of them in Spanish and
- * English. No pattern tells whether a time was given, which can be "entre las diez y las doce" too.
+ * English. No pattern tells whether a time was given, which can be "entre las diez y las doce" too,
+ * or whether a day was, as it can be a delivery's, which is no appointment of the owner's.
  */
 export const statedFields = (
   mandate?: PhoneErrandMandate,
@@ -787,7 +788,9 @@ export const statedFields = (
 ): StatedField[] =>
   (mandate?.requested ?? []).filter(
     (field): field is StatedField =>
-      field === "etaOrTime" || (language === "it-IT" && field !== "minimum" && field !== "notice"),
+      field === "date" ||
+      field === "etaOrTime" ||
+      (language === "it-IT" && field !== "minimum" && field !== "notice"),
   );
 
 const conditionKinds = ["minimum", "notice"] as const;
@@ -1352,8 +1355,7 @@ export function extractSpeakerAttributedOutcome(
   const isTimeReviewed =
     !!stated &&
     requested.includes("etaOrTime") &&
-    !appointment &&
-    (!reading || reading.appointment === "none");
+    (reading ? reading.appointment === "none" : !appointment);
   if (isTimeReviewed)
     for (const fact of facts)
       if (fact.field === "eta_or_time" && fact.turnIndex !== timeTurn?.turnIndex)
@@ -1720,8 +1722,11 @@ export function extractSpeakerAttributedOutcome(
   }
 
   // The owner reads the time in the venue's words. A pattern may have taken another one from them.
-  if (timeTurn && !notesParts.some((part) => part.includes(timeTurn.text)))
-    notesParts.push(`${text.venue}: ${text.quotes([timeTurn.text])}`);
+  // So with a day that has no other source.
+  const dayTurn = dateFact ? undefined : turns[stated?.date ?? -1];
+  for (const said of [dayTurn, timeTurn])
+    if (said && !notesParts.some((part) => part.includes(said.text)))
+      notesParts.push(`${text.venue}: ${text.quotes([said.text])}`);
 
   const listed = (all: string[]) => all.map(asWritten).join(" · ");
   const unsureCodes = [
