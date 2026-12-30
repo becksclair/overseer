@@ -10555,7 +10555,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     ownCards: (agentId: string) => pluginApprovals.ownCards(agentId),
     ownCardsTold: (cards: OwnCards) => pluginApprovals.ownCardsTold(cards),
     tellOwnAgain: (agentId: string) => pluginApprovals.tellOwnAgain(agentId),
-    withdrawOwnCards: (agentId: string) => pluginApprovals.withdrawOwn(agentId),
+    withdrawOwnCards: (dispatchId: string) => pluginApprovals.withdrawOwn(dispatchId),
     retellWaitingCards: (sessionId: string) => pluginApprovals.retellWaiting(sessionId),
     cardSince: (card: { sessionId: string; approvalId: string }) => pluginApprovals.cardSince(card),
     /** The sessions in which a card or a question waits for the owner. */

@@ -39,6 +39,21 @@ export class RequestRecord<T> {
     return new RequestRecord(() => ({ ...this.now(), run, isOwnerSilent }), this.done);
   }
 
+  /** The same record for a run that goes on with it, and has a count of its own. */
+  seenBy(now: () => RequestProgress): RequestRecord<T> {
+    return new RequestRecord(now, this.done);
+  }
+
+  /** The same for what an answer of the owner brings back once the run is over. It repeats nothing. */
+  afterAnswer(): RequestRecord<T> {
+    return this.seenBy(() => ({ run: 0, additions: this.now().additions }));
+  }
+
+  /** The owner has added something. A later run may count that anew. */
+  ownerAdded() {
+    for (const one of this.done) one.at = { ...one.at, additions: -1 };
+  }
+
   /** Nobody has asked for what this run does, so what leaves or destroys something needs a card. */
   get isOwnerSilent(): boolean {
     return this.now().isOwnerSilent === true;

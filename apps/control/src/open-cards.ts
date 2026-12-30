@@ -7,6 +7,7 @@ import { tableExists } from "./main-conversation.ts";
 import type { Recipient } from "./owner-asked.ts";
 import type { OwnerCard } from "./plugin-approvals.ts";
 import { fingerprint } from "./portable-mcp-target.ts";
+import type { PurchaseOrder } from "./purchase-order.ts";
 
 /** Why a card closed without its message going out or its action being done on it. */
 export type CardClosed =
@@ -121,6 +122,19 @@ export type AskedAs = {
   args?: Record<string, unknown>;
   /** It said what was different in an order, so its yes ends what they had approved before it. */
   isChanged?: true;
+  /** Only for a purchase. The card says the rest of it. */
+  order?: Pick<PurchaseOrder, "shop" | "price">;
+  /**
+   * How the turn that had the click of a purchase ended: with a result that settles whether it was
+   * made, or without one. Neither, for as long as that goes on.
+   */
+  click?: "settled" | "unclear";
+  /** The helper whose click that is, if it is not the operator's. */
+  clickOf?: string;
+  /** The owner has added something to the request since they answered. */
+  isBeforeAddition?: true;
+  /** By server, the salted sign-ins of the plugins that the helper had open as it asked for a purchase. */
+  signIns?: Record<string, string>;
   /** The request has heard how its card ended. */
   isTold?: true;
 };
@@ -302,6 +316,34 @@ export class OpenCardStore {
     this.database
       .query(`UPDATE ${tableOf(card)} SET shown = ?, scope = ? WHERE approval_id = ?`)
       .run(shownJson(card), JSON.stringify(card.scope), card.shown.approvalId);
+  }
+
+  /** The purchases that a request asked about, in the order in which each came to stand as it does. */
+  orders(dispatchId: string): OpenCard[] {
+    const of = "WHERE shown ->> 'isPurchase' AND scope ->> 'dispatchId' = ?1";
+    return this.database
+      .query<Row, [string]>(`SELECT *, rowid FROM open_cards ${of}
+        UNION ALL SELECT *, rowid FROM own_open_cards ${of} ORDER BY since, rowid`)
+      .all(dispatchId)
+      .map(toCard);
+  }
+
+  /** The owner has added something to a request, which its answered purchases came before. */
+  noteAddition(dispatchId: string): void {
+    for (const card of this.orders(dispatchId))
+      if (card.state === "used" || card.state === "closed")
+        this.noteAsked(card, { isBeforeAddition: true });
+  }
+
+  /** Keeps what else is known by now of how a card was asked for and what came of it. */
+  noteAsked(card: OpenCard, more: Partial<AskedAs>): void {
+    Object.assign(card.asked, more);
+    this.database
+      .query(`UPDATE ${tableOf(card)} SET asked = json_patch(asked, ?) WHERE approval_id = ?`)
+      .run(
+        JSON.stringify(more, (_, value: unknown) => value ?? null),
+        card.shown.approvalId,
+      );
   }
 
   /** The cards of one request's own that it has yet to act on or to hear of. */

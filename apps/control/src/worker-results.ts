@@ -1265,8 +1265,9 @@ export class WorkerResultStore {
 
   /**
    * What became of each message that a worker was to send since its last instruction, and since when
-   * that is known. A card that an earlier instruction had left behind is not among them. With `turn`
-   * they are those that came up in it, also if the worker is at something else since.
+   * that is known, and each purchase that nobody knows the end of. A card that an earlier instruction
+   * had left behind is not among them. With `turn` they are those that came up in it, also if the
+   * worker is at something else since.
    */
   messagesOfTurn(agentId: string, turn?: Span): (WorkerCard & { settledAt: string })[] {
     const cards = new Map<string, (WorkerCard | UnansweredCard) & { settledAt: string }>();
@@ -1288,7 +1289,11 @@ export class WorkerResultStore {
       cards.set(card.id, { ...card, settledAt: created_at });
     }
     return [...cards.values()].flatMap((card) =>
-      !card.sendsMessage || isUnanswered(card) || card.state === "approved" ? [] : [card],
+      isUnanswered(card) ||
+      card.state === "approved" ||
+      !(card.sendsMessage || (card.isPurchase && card.state === "unknown"))
+        ? []
+        : [card],
     );
   }
 
@@ -1482,10 +1487,15 @@ const words = {
       return `Draft ${number} was saved${where}.${says} ${mayBeSent ? "Nobody knows whether it still stands. It may have been sent already." : "It has not been sent from here, and goes out only when the owner sends it or asks for that."}`;
     },
     card: (card: WorkerCard) => {
-      const { plugin, tool, sendsMessage, saysWhatSentMeans, to, isAsked, at, state } = card;
-      const what = sendsMessage
-        ? `the message ${to ? `to ${quotedLabel(to)} ` : ""}through ${quotedLabel(plugin)}`
-        : `the ${quotedLabel(plugin)} action ${quotedLabel(tool)}`;
+      const { plugin, tool, sendsMessage, saysWhatSentMeans, isPurchase, to, isAsked, at, state } =
+        card;
+      if (isPurchase && state === "unknown")
+        return `The owner approved one click for a purchase${to ? `, ${quotedLabel(to)}` : ""}, and Overseer ended while the worker had that click. Nobody knows whether it was made or the order went through. That approval is used up. Look for the order in the shop before anything else, and tell the owner that it can have been placed.`;
+      const what = isPurchase
+        ? `the last click of a purchase${to ? `, ${quotedLabel(to)}` : ""}`
+        : sendsMessage
+          ? `the message ${to ? `to ${quotedLabel(to)} ` : ""}through ${quotedLabel(plugin)}`
+          : `the ${quotedLabel(plugin)} action ${quotedLabel(tool)}`;
       const shown = `the owner was shown a card with ${what}`;
       const approved = isAsked
         ? `the owner had asked for exactly ${what}, so it needed no card`
@@ -1574,10 +1584,15 @@ const words = {
       return `El borrador ${number} se guardó${where}.${says} ${mayBeSent ? "No se sabe si sigue ahí. Puede que ya se haya enviado." : "Desde aquí no se ha enviado, y solo sale cuando ella lo envíe o lo pida."}`;
     },
     card: (card: WorkerCard) => {
-      const { plugin, tool, sendsMessage, saysWhatSentMeans, to, isAsked, at, state } = card;
-      const what = sendsMessage
-        ? `el mensaje ${to ? `para ${quotedLabel(to)} ` : ""}por ${quotedLabel(plugin)}`
-        : `la acción ${quotedLabel(tool)} de ${quotedLabel(plugin)}`;
+      const { plugin, tool, sendsMessage, saysWhatSentMeans, isPurchase, to, isAsked, at, state } =
+        card;
+      if (isPurchase && state === "unknown")
+        return `Aprobó un clic para una compra${to ? `, ${quotedLabel(to)}` : ""}, y Overseer se detuvo mientras el trabajo tenía ese clic. No se sabe si se hizo ni si el pedido salió adelante. Esa aprobación ya está gastada. Antes de nada, busca el pedido en la tienda, y di que puede que se haya hecho.`;
+      const what = isPurchase
+        ? `el último clic de una compra${to ? `, ${quotedLabel(to)}` : ""}`
+        : sendsMessage
+          ? `el mensaje ${to ? `para ${quotedLabel(to)} ` : ""}por ${quotedLabel(plugin)}`
+          : `la acción ${quotedLabel(tool)} de ${quotedLabel(plugin)}`;
       const shown = `le salió en pantalla una tarjeta con ${what}`;
       const approved = isAsked
         ? `había pedido exactamente ${what}, así que no hizo falta una tarjeta`
@@ -1740,6 +1755,8 @@ const forOwner = {
     action: ({ plugin, tool }: WorkerAction) =>
       `the ${quotedLabel(plugin)} action ${quotedLabel(tool)}`,
     maybeDone: (action: string) => `Nobody knows whether ${action} was done.`,
+    maybeBought: (order: string | undefined) =>
+      `You had approved a purchase${order ? ` (${order})` : ""}, and Overseer stopped before it was known what came of it. That approval is used up, and the order may have been placed. The shop can tell you.`,
     doneBefore: (action: string, hasFiled: boolean) =>
       `Done ${hasFiled ? "since then" : "before that"}: ${action}.`,
     superseded: (revision: string) =>
@@ -1783,6 +1800,8 @@ const forOwner = {
     action: ({ plugin, tool }: WorkerAction) =>
       `la acción ${quotedLabel(tool)} de ${quotedLabel(plugin)}`,
     maybeDone: (action: string) => `No se sabe si ${action} se ha hecho.`,
+    maybeBought: (order: string | undefined) =>
+      `Habías aprobado una compra${order ? ` (${order})` : ""}, y Overseer se detuvo antes de saber en qué quedó. Esa aprobación ya está gastada, y puede que el pedido se haya hecho. Puedes verlo en la tienda.`,
     doneBefore: (action: string, hasFiled: boolean) =>
       `Hecho ${hasFiled ? "desde entonces" : "antes de eso"}: ${action}.`,
     superseded: (revision: string) =>
@@ -1826,6 +1845,7 @@ export const isMadeUpFor = ({ closed, isAskedAnew }: Pick<WorkerCard, "closed" |
 /** What became of a message or another call of a worker, by the record of its card, for the owner. */
 export function cardOutcome(card: WorkerCard | UnansweredCard, locale: VoiceLocale = "en"): string {
   const w = forOwner[locale].card(card);
+  if (card.isPurchase && card.state === "unknown") return forOwner[locale].maybeBought(card.to);
   switch (card.state) {
     case "done":
       return w.done;

@@ -760,6 +760,7 @@ export async function createPluginSubagentRuntime(
           options.authorize!({
             ...invocation,
             by: agentId,
+            signIns: pool.signInsOf(servers),
             noteCall: (approvalId) =>
               store.noteCall(agentId, { approvalId, tool: name, arguments: invocation.arguments }),
           });

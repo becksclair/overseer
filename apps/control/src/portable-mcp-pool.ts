@@ -371,6 +371,9 @@ function subjectOf(
   return names.length ? [server, review.tool, ...names.map((name) => args[name])] : undefined;
 }
 
+/** Recognises whose account and secrets a connection uses, under the grant that it was opened with. */
+const signInOf = ({ grantId, actsAs }: PooledConnection) => fingerprint([grantId, actsAs]);
+
 /** Whether calls can still go over this connection. The client drops its transport when it ends. */
 function isOpen(conn: PooledConnection): boolean {
   return !conn.closed && conn.client.transport !== undefined;
@@ -472,6 +475,14 @@ export type PortableMcpCallAuthorization = ((invocation: {
   tool: CachedMcpTool;
   /** Recognises the sign-in that the call would use. */
   account?: string;
+  /**
+   * The same of the plugins that a helper can buy something with, by server: as far as they have been
+   * open, and as they are now, where one that cannot be opened is left out.
+   */
+  signIns?: {
+    known(): Record<string, string>;
+    now(servers: readonly string[], signal: AbortSignal): Promise<Record<string, string>>;
+  };
   arguments: Record<string, unknown>;
   /** The files that the arguments name. `content` recognises what is in one. */
   attached?: readonly { file: NamedFile; content: string }[];
@@ -756,6 +767,8 @@ export class PortableMcpPool {
   readonly #secretPlane?: Pick<OnePasswordSecretPlane, "resolvePluginString">;
   readonly #protectSecret?: (secret: string) => void;
   readonly #eventCache?: PortableMcpEventCache;
+  /** By server, the sign-in of its last connection. */
+  readonly #signIns = new Map<string, string>();
   readonly #connections = new Map<string, PooledConnection>();
   readonly #connecting = new Map<string, InFlightConnect>();
   readonly #allConnecting = new Set<Promise<PooledConnection>>();
@@ -904,6 +917,32 @@ export class PortableMcpPool {
     const cached = this.#stateStore.getCachedTools(id.plugin, id.server);
     if (!cached || cached.toolsRevision !== grant.toolsRevision) return;
     return cached.tools;
+  }
+
+  /** Whose sign-in each of these servers was opened with last. */
+  signInsOf(
+    ids: readonly PortableMcpServerId[],
+  ): NonNullable<Parameters<PortableMcpCallAuthorization>[0]["signIns"]> {
+    const byName = new Map(ids.map((id) => [`${id.plugin}/${id.server}`, id]));
+    return {
+      known: () =>
+        Object.fromEntries(
+          [...byName].flatMap(([name, id]) => {
+            const signIn = this.#signIns.get(serverKey(id));
+            return signIn ? [[name, signIn]] : [];
+          }),
+        ),
+      now: async (servers, signal) => {
+        const open = await Promise.all(
+          servers.map(async (name) => {
+            const id = byName.get(name);
+            const conn = id && (await this.#ensureConnected(id, { signal }).catch(() => undefined));
+            return conn ? [[name, signInOf(conn)]] : [];
+          }),
+        );
+        return Object.fromEntries(open.flat());
+      },
+    };
   }
 
   /**
@@ -1689,7 +1728,7 @@ export class PortableMcpPool {
             plugin: id.plugin,
             server: id.server,
             tool,
-            account: fingerprint([conn.grantId, conn.actsAs]),
+            account: signInOf(conn),
             arguments: structuredClone(args.shown),
             ...(args.used.length && {
               attached: args.used.map(({ ref, from, photo, base64 }) => ({
@@ -2530,6 +2569,7 @@ export class PortableMcpPool {
         );
       }
       this.#connections.set(conn.key, conn);
+      this.#signIns.set(conn.key, signInOf(conn));
       this.#touchIdleTimer(conn);
       return conn;
     } catch (error) {

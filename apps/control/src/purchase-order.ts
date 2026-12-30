@@ -46,5 +46,7 @@ export function isSameShop(one: string, other: string) {
  * the rest are in the words of whoever asks, who may count delivery as an item, so a reader compares
  * those.
  */
-export const mayBeSameOrder = (one: PurchaseOrder, other: PurchaseOrder) =>
-  one.price === other.price && isSameShop(one.shop, other.shop);
+export const mayBeSameOrder = (
+  one: Pick<PurchaseOrder, "shop" | "price">,
+  other: Pick<PurchaseOrder, "shop" | "price">,
+) => one.price === other.price && isSameShop(one.shop, other.shop);

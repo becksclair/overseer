@@ -4449,7 +4449,7 @@ export class BrainSubagentCoordinator {
         if (live.activeAbort === abort) live.activeAbort = undefined;
         // It cannot be resumed, so it gives up its place. Its row and its finding stay as they are.
         if (live.look) void this.#closeLive(live, true).catch(() => undefined);
-        this.#notifyChanged(live.voiceSessionId);
+        this.#cardsMoved(live.voiceSessionId);
       }
     })();
 
@@ -4457,7 +4457,7 @@ export class BrainSubagentCoordinator {
     return run;
   }
 
-  /** A worker has a card up, or one less. */
+  /** A worker has a card up, or one less, or is done, which can leave nothing but cards to wait for. */
   #cardsMoved(sessionId: string) {
     for (const keep of this.#requestWaits) keep();
     this.#notifyChanged(sessionId);
