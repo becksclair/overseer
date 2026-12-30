@@ -193,16 +193,16 @@ test("a call is told of the order by the shop and the total, and not that anythi
 });
 
 test.each([
-  ["en", "the order may have been placed"],
-  ["es-ES", "puede que el pedido se haya hecho"],
-] as const)("the owner reads in %s that nobody knows what came of a click", (locale, says) => {
+  ["en", "the order may have been placed", "The purchase (EUR 5) was not made"],
+  ["es-ES", "puede que el pedido se haya hecho", "La compra (EUR 5) no se ha hecho"],
+  ["it-IT", "potrebbe essere partito", "L’operazione di acquisto (EUR 5) non risulta eseguita"],
+] as const)("the owner reads in %s what came of a click", (locale, says, declined) => {
   const card = { id: "one", plugin: "Overseer", tool: PURCHASE_CARD_TOOL, at: "", to: "EUR 5" };
-  const outcome = cardOutcome(
-    { ...card, sendsMessage: false, isPurchase: true, state: "unknown" },
-    locale,
-  );
-  expect(outcome).toContain(says);
-  expect(outcome).toContain("(EUR 5)");
+  const outcome = (state: "unknown" | "declined") =>
+    cardOutcome({ ...card, sendsMessage: false, isPurchase: true, state }, locale);
+  expect(outcome("unknown")).toContain(says);
+  expect(outcome("unknown")).toContain("(EUR 5)");
+  expect(outcome("declined")).toContain(declined);
 });
 
 /** A shop on this machine. It counts its orders, and may never show that it took one. */
