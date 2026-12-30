@@ -110,6 +110,8 @@ async function setup(way: Way) {
   };
   const chat = createConversation({
     timeline: {
+      snapshot: () => [],
+      restoreRows: () => [],
       addHistory: none,
       append: none,
       clear: none,

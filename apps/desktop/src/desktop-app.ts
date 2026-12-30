@@ -4868,6 +4868,7 @@ async function restoreUnsent() {
   const overseers = createKnownOverseers(localStorage);
   const recognised = firstPage.promise.then((page) => overseers.recognise(address, page));
   overseer = overseers.at(address) ?? (await recognised);
+  void conversation.restore(overseer);
   const left = draft.open(overseer);
   const earlier = localStorage.getItem(EARLIER_DRAFT_KEY);
   setComposerText([earlier, left.text, taskInput.value].filter(Boolean).join("\n\n"));

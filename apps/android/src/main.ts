@@ -1582,7 +1582,7 @@ function forgetChat() {
   leaveLeg();
   lastIdentity = undefined;
   publishSettingsScope();
-  chat.clear();
+  return chat.clear();
 }
 /** Nor does what the owner wrote and it did not send. */
 function forgetUnsent() {
@@ -3807,7 +3807,7 @@ function consumeAndStartAssistantVoice(
 
 function startupBackgroundReads() {
   return [
-    loadSettings().catch(showError),
+    loadSettings().catch(showStaleSettings),
     refreshMusicPlaybackAccess().catch(showError),
     refreshDefaultAssistantAccess().catch(showError),
     refreshScreen().catch(showError),
@@ -3846,9 +3846,11 @@ async function displayApp(status: EnrollmentStatus | { pending: true }, paired =
   if (androidRemoval) {
     const notices = [];
     if (status.pairingChanged && !status.enrolled) notices.push("This phone was disconnected.");
-    if (status.pairingErrorCode === "COMPUTER_UNREACHABLE" && status.enrolled) {
-      if (confirmForget()) return leaveComputer(status.deviceId);
-    } else if (status.pairingError) notices.push(status.pairingError);
+    if (
+      status.pairingError &&
+      !(status.enrolled && status.pairingErrorCode === "COMPUTER_UNREACHABLE")
+    )
+      notices.push(status.pairingError);
     if (draft.hasUnsentForAnotherOwner(status.deviceId)) {
       notices.push("Your draft wasn't sent and was removed.");
       if (status.enrolled) draft.forget();
@@ -3863,6 +3865,7 @@ async function displayApp(status: EnrollmentStatus | { pending: true }, paired =
     liveCamera.invalidateOwnerProfile();
     // The app can have been closed before all of it was deleted.
     forgetUnsent();
+    void chat.clear();
   }
   enrollment.hidden = status.enrolled;
   $("#app-chrome-root").hidden = !status.enrolled;
@@ -3907,7 +3910,7 @@ async function displayApp(status: EnrollmentStatus | { pending: true }, paired =
       .catch(showError)
       .then(() => callAudio.offerNotifications())
       .catch(showError);
-    await loadSettings().catch(showError);
+    await loadSettings().catch(showStaleSettings);
     await openPhoneInboxAction();
     return;
   }
@@ -4135,6 +4138,7 @@ async function restoreUnsent(enrolment: string) {
   if (unsentOf === enrolment) return;
   if (unsentOf !== undefined) forgetUnsent();
   unsentOf = enrolment;
+  void chat.restore(enrolment);
   const kept = draft.open(enrolment);
   if (kept.text) taskInput.value = kept.text;
   lostFiles.push(...kept.lostFiles);

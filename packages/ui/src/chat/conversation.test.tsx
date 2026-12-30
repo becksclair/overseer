@@ -3,6 +3,7 @@ import { parseEditableMarkdownTable, voiceTurnId, type SessionCall } from "@over
 import { ownClock } from "@overseer/test-support/clock";
 import { recordRoots } from "../component-fixture.ts";
 import type { TableEdits } from "../table-edits.ts";
+import type { Saved } from "./history.ts";
 import { createFakeConversation, refusal } from "./conversation-fixture.ts";
 import { entriesSince, isMessage, withCallCards, type WorkElsewhere } from "./model.ts";
 import { createConversation, type ConversationOptions, type Reach } from "./conversation.ts";
@@ -268,7 +269,7 @@ test("without a connection the chat says so, never looks empty, and comes back b
   await Promise.resolve();
   expect(lines()).toEqual(["Loading your conversation…"]);
   await calm();
-  expect(lines().join()).toContain("Your conversation is safe");
+  expect(lines().at(-1)).toBe("Offline. Messages will send when you reconnect.");
   network.isUp = true;
   conversation.retry();
   await opened;
@@ -550,7 +551,7 @@ test("an app that was in the background does not say that it is offline before i
   daemon.ask("phone", "First", "One");
   await conversation.open();
   await conversation.connected("phone");
-  const offline = "Offline. New messages appear as soon as the connection is back.";
+  const offline = "Offline. Messages will send when you reconnect.";
 
   conversation.lost();
   await Bun.sleep(5_000);
@@ -595,7 +596,7 @@ test("a device that rests says why, stays current when asked, and still says whe
   network.isUp = false;
   await expect(conversation.next()).rejects.toThrow("offline");
   await calm();
-  expect(lines().at(-1)).toBe("Offline. New messages appear as soon as the connection is back.");
+  expect(lines().at(-1)).toBe("Offline. Messages will send when you reconnect.");
   network.isUp = true;
   await conversation.next();
   await calm();
@@ -1118,4 +1119,127 @@ test("an open request is known before the page that shows its question", async (
   expect(roots.lastElement().props.found.id).toBe(question.eventId);
   conversation.clear();
   expect(typeof jump === "function" && jump()).toBe(false);
+});
+
+function localHistory() {
+  const saved = new Map<string, Map<string, Saved>>();
+  return {
+    async read(owner: string) {
+      return Array.from(saved.get(owner)?.values() ?? []);
+    },
+    async write(owner: string, replace: boolean, changes: Map<string, Saved>) {
+      const records = replace ? new Map() : (saved.get(owner) ?? new Map());
+      for (const [key, record] of changes) records.set(key, structuredClone(record));
+      saved.set(owner, records);
+    },
+    async clear() {
+      saved.clear();
+    },
+  };
+}
+
+test("a cold offline chat has older pages and live changes, without replaying work or receipts", async () => {
+  const store = localHistory();
+  const { conversation, daemon } = setup();
+  await conversation.restore("phone", store);
+  for (let i = 0; i < 80; i++) daemon.ask("mac", `Ask ${i}`, `Say ${i}`);
+  await conversation.open();
+  await conversation.connected("phone");
+  await conversation.older(true);
+  for (const event of daemon.ask("phone", "On the socket", "Here")) conversation.event(event);
+  await calm();
+  const all = lines();
+  expect(all[0]).toBe("Ask 0");
+  expect(all.at(-1)).toBe("Here");
+
+  const cold = setup({ daemon });
+  cold.network.isUp = false;
+  const opening = cold.conversation.open();
+  await cold.conversation.restore("phone", store);
+  await calm();
+  expect(lines().slice(0, -1)).toEqual(all);
+  expect(lines().at(-1)).toBe("Offline. Messages will send when you reconnect.");
+  expect(cold.received.size).toBe(0);
+  expect(cold.newest).toHaveLength(0);
+  expect(cold.conversation.named()).toBeUndefined();
+  expect(cold.conversation.hasRequest("On the socket")).toBe(false);
+
+  daemon.takeBack("Ask 4");
+  for (let i = 80; i < 150; i++) daemon.ask("mac", `Ask ${i}`, `Say ${i}`);
+  cold.network.isUp = true;
+  cold.conversation.retry();
+  await opening;
+  await cold.conversation.connected("phone");
+  await calm();
+  expect(lines()).toEqual([
+    ...all.filter((line) => line !== "Ask 4" && line !== "Say 4"),
+    ...Array.from({ length: 70 }, (_, i) => [`Ask ${80 + i}`, `Say ${80 + i}`]).flat(),
+  ]);
+  const again = setup();
+  await again.conversation.restore("phone", store);
+  await calm();
+  expect(lines()).not.toContain("Ask 4");
+  expect(lines()).toContain("Say 149");
+  await again.conversation.clear();
+  expect(await store.read("phone")).toEqual([]);
+});
+
+test("a late offline read cannot replace a live page or undo sign-out", async () => {
+  const store = localHistory();
+  const first = setup();
+  await first.conversation.restore("phone", store);
+  first.daemon.ask("phone", "Old", "Gone");
+  await first.conversation.open();
+  await calm();
+  const saved = await store.read("phone");
+  expect(saved.length).toBeGreaterThan(0);
+  const other = setup();
+  await other.conversation.restore("another phone", store);
+  await calm();
+  expect(lines()).not.toContain("Gone");
+  for (const clear of [false, true]) {
+    const { conversation, daemon } = setup();
+    const held = Promise.withResolvers<Saved[]>();
+    const reading = conversation.restore("phone", { ...store, read: () => held.promise });
+    daemon.ask("phone", "New", "Current");
+    if (clear) await conversation.clear();
+    else await conversation.open();
+    held.resolve(saved);
+    await reading;
+    await calm();
+    expect(lines()).not.toContain("Gone");
+    if (!clear) expect(lines()).toContain("Current");
+  }
+});
+
+test("the newest page can confirm an older cached page without downloading it again", async () => {
+  const store = localHistory();
+  const first = setup();
+  const { daemon } = first;
+  for (let i = 0; i < 120; i++) daemon.ask("phone", `Check ${i}`, `Done ${i}`);
+  await first.conversation.restore("phone", store);
+  await first.conversation.open();
+  await first.conversation.older(true);
+  await calm();
+  daemon.requests.length = 0;
+  daemon.ask("phone", "New", "Current");
+
+  const second = setup({ daemon });
+  await second.conversation.restore("phone", store);
+  await second.conversation.open();
+  await second.conversation.older(false);
+  await calm();
+  expect(lines()[0]).toBe("Check 0");
+  expect(lines().at(-1)).toBe("Current");
+  expect(daemon.requests).toEqual(["page 40", "updates", "older 40"]);
+
+  second.network.isUp = false;
+  second.conversation.message({ type: "conversation.reload" });
+  await calm();
+  const afterReset = setup();
+  await afterReset.conversation.restore("phone", store);
+  await calm();
+  expect(lines()).not.toContain("Check 0");
+  expect(lines()).not.toContain("Current");
+  await second.conversation.clear();
 });

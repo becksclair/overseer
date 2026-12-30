@@ -280,7 +280,7 @@ export async function proveOneConversation(
 
   // Written without a connection, it waits in sight, and goes once by itself.
   await page.evaluate(() => window.qaCall.drop());
-  await says("Offline. New messages appear");
+  await says("Offline. Messages will send when you reconnect.");
   await headerSays("Offline");
   await input.fill("Does the dog need a ticket?");
   await input.press("Control+Enter");
@@ -302,18 +302,40 @@ export async function proveOneConversation(
   });
   await page.evaluate(() => localStorage.setItem("qa-offline", "1"));
   await page.reload();
-  await says("Overseer is out of reach right now.");
+  await says("Offline. Messages will send when you reconnect.");
+  await says("And answered there.");
+  await page.getByRole("button", { name: "Search this conversation", exact: true }).click();
+  const search = page.getByRole("searchbox", { name: "Search this conversation" });
+  await search.fill("When is low water on day 1?");
+  await page.locator(".chat-search-results li").first().waitFor();
+  await page.getByRole("button", { name: "Back to the chat" }).click();
+  await search.waitFor({ state: "hidden" });
   await headerSays("Offline");
   assert.equal(await input.inputValue(), "Half a thou");
   await input.fill("Half a thought, now whole");
   await input.press("Control+Enter");
-  await page.getByText("Half a thought, now whole").waitFor();
+  const queued = ["Half a thought, now whole", "Which pier should we go to?"];
+  const waiting = page.locator("#waiting-messages");
+  for (const text of ["Wrong boat", queued[1]]) {
+    await input.fill(text);
+    await input.press("Control+Enter");
+    await waiting.getByText(text).waitFor();
+  }
+  await waiting.getByRole("button", { name: "Cancel waiting message: Wrong boat" }).click();
+  await waiting.getByText("Wrong boat").waitFor({ state: "detached" });
+  await page.reload();
+  await says("And answered there.");
+  await waiting.getByText(queued[1]).waitFor();
+  assert.deepEqual(await waiting.locator("bdi").allTextContents(), queued);
   await shot("out-of-reach");
   await page.evaluate(() => localStorage.removeItem("qa-offline"));
   await set({ offline: false });
+  await headerSays("Online");
+  await waiting.waitFor({ state: "hidden" });
   await says("And answered there.");
-  await says("Half a thought, now whole");
-  assert.deepEqual(await sentTasks(), ["Half a thought, now whole"]);
+  for (const text of queued) await says(text);
+  assert.deepEqual(await sentTasks(), queued);
+  await shot("reconnected");
 
   // The daemon is one from before the shared conversation, until it is updated.
   await page.addInitScript(() => {

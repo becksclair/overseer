@@ -1,6 +1,6 @@
 import type { ChatTimelineRow, IdentifiedRow } from "./model.ts";
 
-interface Entry {
+export interface Entry {
   row: IdentifiedRow;
   /** Where the row belongs within its leg: the first event that made it. */
   first: number;
@@ -46,6 +46,18 @@ export function createRecords() {
     order.sort((a, b) => a.at - b.at);
   }
   return {
+    snapshot(selection?: readonly { id: string }[]) {
+      return selection
+        ? selection.map(({ id }) => entries.get(id)!)
+        : Array.from(entries.values()).filter(({ row }) => row.sequence !== undefined);
+    },
+    restore(saved: readonly Entry[]) {
+      const missing = saved.filter(({ row }) => !entries.has(row.id));
+      for (const entry of missing) entries.set(entry.row.id, entry);
+      sorted = false;
+      rows = undefined;
+      return missing;
+    },
     get: (id: string) => entries.get(id)?.row,
     size: () => entries.size,
     /** Returns the row as it was before, if it was there. An older account of a row changes nothing. */

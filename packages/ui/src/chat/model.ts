@@ -93,6 +93,7 @@ export interface GithubPreview {
 }
 
 export interface ChatTimelineOptions {
+  offline?: boolean;
   /** Offers to read a message aloud, in the voice of its conversation. */
   readAloud?: {
     request: RequestReading;

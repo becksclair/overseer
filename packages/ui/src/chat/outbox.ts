@@ -1,3 +1,4 @@
+import { inTime, NotStored, transact } from "./device-storage.ts";
 import type { CommandEnvelope } from "@overseer/protocol";
 import type { HeldTask } from "../chat-events.ts";
 import type { LegConnection, Route } from "./leg-connection.ts";
@@ -557,93 +558,12 @@ export function createOutbox(options: {
 }
 type AddOptions = { sessionId?: string; repeats?: string; ids?: MessageIds };
 
-/** The storage has failed if it does not answer for so long. */
-const ANSWER_MS = 5_000;
-class NotStored extends Error {
-  constructor(cause: unknown) {
-    super(cause instanceof Error ? cause.message : "The storage failed", { cause });
-  }
-}
 function omittedFiles(messages: readonly { taskId: string; lostFiles?: string[] }[]) {
   const missing = new Map<string, string[]>();
   for (const { taskId, lostFiles } of messages) {
     if (lostFiles?.length) missing.set(taskId, lostFiles);
   }
   return missing;
-}
-async function inTime<T>(work: Promise<T>): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const late = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => {
-      reject(new Error("The storage does not answer"));
-    }, ANSWER_MS);
-  });
-  try {
-    return await Promise.race([work, late]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-/**
- * Does one thing with the database. The connection is always closed at the end: a transaction that
- * failed can stay open in WebKit without a word, and would keep everybody else waiting.
- */
-async function run<T>(mode: IDBTransactionMode, work: (store: IDBObjectStore) => IDBRequest<T>) {
-  const { promise, resolve, reject } = Promise.withResolvers<T>();
-  let isOver = false;
-  let database: IDBDatabase | undefined;
-  let transaction: IDBTransaction | undefined;
-  function close() {
-    database?.close();
-    database = undefined;
-  }
-  try {
-    const opening = indexedDB.open("overseer-unsent", 1);
-    opening.addEventListener("upgradeneeded", () => opening.result.createObjectStore("unsent"));
-    opening.addEventListener("error", () => reject(opening.error));
-    opening.addEventListener("success", () => {
-      database = opening.result;
-      if (isOver) return close();
-      let failure: unknown;
-      try {
-        const current = database.transaction("unsent", mode);
-        transaction = current;
-        let request: IDBRequest<T>;
-        current.addEventListener("abort", () => reject(new NotStored(failure ?? current.error)));
-        current.addEventListener("complete", () => {
-          if (failure) reject(failure);
-          else resolve(request.result);
-        });
-        // An error may precede an abort, a commit, or no further event at all.
-        current.addEventListener("error", () => {
-          failure ??= current.error ?? new Error("The storage failed");
-          close();
-        });
-        request = work(current.objectStore("unsent"));
-        request.addEventListener("error", () => {
-          failure = request.error;
-          close();
-        });
-      } catch (error) {
-        if (!transaction) return reject(error);
-        failure = error;
-        try {
-          transaction.abort();
-        } catch {
-          // It may already be committing.
-          reject(error);
-        }
-      }
-    });
-    return await inTime(promise);
-  } catch (error) {
-    if (!transaction) throw new NotStored(error);
-    throw error;
-  } finally {
-    isOver = true;
-    close();
-  }
 }
 
 /** Not every WebKit can store a `File`, and all can store its bytes. */
@@ -694,7 +614,7 @@ export function deviceUnsentStore(): UnsentStore {
   }
   return {
     async load(owner) {
-      const messages: StoredMessage[] = await run("readonly", (store) =>
+      const messages: StoredMessage[] = await transact("unsent", "readonly", (store) =>
         store.getAll(allOf(owner)),
       );
       return messages.map((message) =>
@@ -709,7 +629,7 @@ export function deviceUnsentStore(): UnsentStore {
         const stored = await inTime(copy).catch((error: unknown) => {
           throw new NotStored(error);
         });
-        await run("readwrite", (store) => {
+        await transact("unsent", "readwrite", (store) => {
           if (began !== life) throw new Error("All was removed meanwhile");
           const cleared = store.clear();
           stored.forEach((message, position) => store.put(message, [owner, position]));
@@ -722,7 +642,7 @@ export function deviceUnsentStore(): UnsentStore {
       life = {};
       // Saves from before can wait for a file, and nobody waits for them.
       saved = Promise.resolve();
-      return inOrder(() => run("readwrite", (store) => store.clear()));
+      return inOrder(() => transact("unsent", "readwrite", (store) => store.clear()));
     },
   };
 }
