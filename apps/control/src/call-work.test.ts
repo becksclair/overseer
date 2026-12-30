@@ -1235,6 +1235,28 @@ for (const who of ["she", "the yard"])
     expect(exchange.split("There is no such tool here")).toHaveLength(3);
   });
 
+test("a helper that still runs is worth waiting for only while there is a call", async () => {
+  const { work, owner, call, reports } = await books();
+  /** How often she was told that one runs, and how often that her answer ends the wait for it. */
+  const seen = () =>
+    ['"status":"running"', "A worker here still runs"].map(
+      (text) => work.exchange().join("\n").replaceAll("\\", "").split(text).length - 1,
+    );
+  await owner.say("typed", "Remember the tide.", [], [has("remember The tide"), { says: "Yes." }]);
+  await until(() => areDone(work));
+  expect(seen()).toEqual([1, 0]);
+
+  await call.ask("Save it.", [has("remember Lift on Friday"), { says: "It is being saved." }]);
+  await until(() => areDone(work));
+  await call.ask("Is it saved?", [["list_agents", {}], { says: "It is saved." }]);
+  expect(seen()).toEqual([2, 1]);
+
+  work.follow([has("remember The ferry on Friday"), { says: "It is in the calendar." }]);
+  await call.hangUp();
+  await until(() => reports().length > 0);
+  expect(seen()).toEqual([3, 1]);
+});
+
 test("whoever writes the report knows which finding is the last look at the calendar", async () => {
   const { given, writeCallWork } = writer(async () => "It is in your calendar.");
   const { work, call, reports } = await books({ writeCallWork });

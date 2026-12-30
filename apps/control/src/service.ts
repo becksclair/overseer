@@ -8503,6 +8503,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 isPhoneCallSession: true,
                 sessionChannel: "phone_call",
                 briefedOnCall: true,
+                isOnCall: () => isCurrent() && options.isPhoneCallActive?.(sessionId) !== false,
                 authorizePluginCall: pluginApprovals.bind(
                   expected,
                   goesOn,
