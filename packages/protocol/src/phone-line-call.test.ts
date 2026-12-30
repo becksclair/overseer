@@ -313,6 +313,8 @@ describe("phoneLineCallCommandRequestSchema", () => {
         pauseMs: 50,
       }),
     ).toEqual({ type: "send_dtmf", digits: "123#", pauseMs: 50 });
+    const asTone = { type: "send_dtmf", digits: "1", sendAs: "audio_tone" };
+    expect<unknown>(phoneLineCallCommandRequestSchema.parse(asTone)).toEqual(asTone);
     expect(phoneLineCallCommandRequestSchema.parse({ type: "route_audio" })).toEqual({
       type: "route_audio",
       route: "usb_headset",

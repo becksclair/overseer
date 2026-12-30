@@ -664,7 +664,8 @@ final class PhoneLineDaemonTransport {
             String callId = optNullableString(cmd, "callId");
             String digits = cmd.optString("digits", "");
             int pauseMs = cmd.optInt("pauseMs", PhoneLineDtmfPlayer.DEFAULT_PAUSE_MS);
-            controller.executeDtmfAsync(callId, digits, pauseMs, () -> current(pairing), result -> {
+            boolean asTone = PhoneLineDtmfPlayer.SENT_AS_AUDIO_TONE.equals(cmd.optString("sendAs"));
+            controller.executeDtmfAsync(callId, digits, pauseMs, asTone, () -> current(pairing), result -> {
                 JSONObject ack = buildDtmfAck(commandId, result);
                 cacheAndSendAck(pairing, commandId, ack);
             });

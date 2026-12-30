@@ -324,10 +324,11 @@ describe("PhoneLineController inbound daemon commands", () => {
       callId: "call-1",
       digits: "123#",
       pauseMs: 300,
+      sendAs: "audio_tone",
     });
     await flushAsync();
     expect(mock.callsFor("sendDtmf")).toEqual([
-      [{ callId: "call-1", digits: "123#", pauseMs: 300 }],
+      [{ callId: "call-1", digits: "123#", pauseMs: 300, sendAs: "audio_tone" }],
     ]);
     expect(mock.postAckCalls.at(-1)).toEqual({
       commandId: "cmd-dtmf",

@@ -366,7 +366,8 @@ public final class PhoneLineControlPlugin extends Plugin {
         String digits = call.getString("digits");
         Integer pauseMs = call.getInt("pauseMs", PhoneLineDtmfPlayer.DEFAULT_PAUSE_MS);
         int resolvedPause = pauseMs != null ? pauseMs : PhoneLineDtmfPlayer.DEFAULT_PAUSE_MS;
-        controller.executeDtmfAsync(callId, digits, resolvedPause, currentPairing(), result -> {
+        boolean asTone = PhoneLineDtmfPlayer.SENT_AS_AUDIO_TONE.equals(call.getString("sendAs"));
+        controller.executeDtmfAsync(callId, digits, resolvedPause, asTone, currentPairing(), result -> {
             JSObject out = new JSObject();
             out.put("ok", result.ok());
             if (!result.digitsSent().isEmpty()) {

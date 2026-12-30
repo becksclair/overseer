@@ -27,6 +27,12 @@ export const endPhoneCallArgsSchema = z.strictObject({
 export const sendDtmfArgsSchema = z.strictObject({
   digits: z.string().regex(/^[0-9*#,wW]{1,32}$/),
   pauseMs: z.number().int().min(50).max(2000).optional(),
+  sendAs: z
+    .literal("audio_tone")
+    .optional()
+    .describe(
+      "Send the digits as tones in the call audio. Without it the phone presses its own keys if it can, which is usually more reliable. For a second try after the result said `sentAs: network_key` and the other end did not take the digits.",
+    ),
 });
 
 export const DEFAULT_DTMF_PAUSE_MS = 250;
@@ -57,6 +63,7 @@ export type PhoneCallDtmfInput = {
   sessionId: string;
   digits: string;
   pauseMs: number;
+  sendAs?: "audio_tone";
 };
 
 /** `sentAs` is missing when the phone did not say which way the keys went. */
@@ -268,7 +275,7 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
         emit({ name: sendDtmfToolName, outcome: "denied", detail: "Invalid send_dtmf arguments." });
         return denied("Invalid send_dtmf arguments.");
       }
-      const { digits } = parsed.data;
+      const { digits, sendAs } = parsed.data;
       const pauseMs = parsed.data.pauseMs ?? DEFAULT_DTMF_PAUSE_MS;
       if (ended) {
         emit({
@@ -312,7 +319,12 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
       }
       let sent: PhoneCallDtmfSent | void;
       try {
-        sent = await adapter.sendDtmf({ sessionId, digits, pauseMs });
+        sent = await adapter.sendDtmf({
+          sessionId,
+          digits,
+          pauseMs,
+          ...(sendAs ? { sendAs } : {}),
+        });
       } catch {
         emit({
           name: sendDtmfToolName,

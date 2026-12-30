@@ -100,6 +100,7 @@ export type NativePhoneLineControlPlugin = {
     callId?: string;
     digits: string;
     pauseMs?: number;
+    sendAs?: "audio_tone";
   }): Promise<NativePhoneLineCommandOutcome>;
   routeAudioToUsbHeadset(options?: {
     route?: PhoneLineTargetAudioRoute;
@@ -623,6 +624,7 @@ export class PhoneLineController {
             ...(command.callId ? { callId: command.callId } : {}),
             digits: command.digits,
             ...(command.pauseMs !== undefined ? { pauseMs: command.pauseMs } : {}),
+            ...(command.sendAs ? { sendAs: command.sendAs } : {}),
           });
           break;
         case "route_audio":

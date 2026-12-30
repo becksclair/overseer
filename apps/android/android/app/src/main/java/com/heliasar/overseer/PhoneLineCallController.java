@@ -665,6 +665,7 @@ final class PhoneLineCallController {
         String callId,
         String digits,
         int pauseMs,
+        boolean asTone,
         BooleanSupplier pairingCurrent,
         Consumer<PhoneLineDtmfPlayer.Result> callback
     ) {
@@ -682,7 +683,7 @@ final class PhoneLineCallController {
                     return;
                 }
                 // Both playback paths can wait for an earlier sequence after this check.
-                task.deliverOnce(sendDtmf(callId, digits, pauseMs, task::isCancelled));
+                task.deliverOnce(sendDtmf(callId, digits, pauseMs, asTone, task::isCancelled));
             } finally {
                 bucket.remove(task);
                 if (bucket.isEmpty()) {
@@ -2906,8 +2907,9 @@ final class PhoneLineCallController {
         return activeCallId != null && requestedCallId.equals(activeCallId);
     }
 
+    /** {@code asTone} is a wish: a call whose audio does not run through Overseer gets key presses. */
     private PhoneLineDtmfPlayer.Result sendDtmf(
-        String callId, String digits, int pauseMs, BooleanSupplier cancelled
+        String callId, String digits, int pauseMs, boolean asTone, BooleanSupplier cancelled
     ) {
         if (!PhoneLineNumberNormalizer.isValidDtmfSequence(digits)) {
             return PhoneLineDtmfPlayer.Result.failure(
@@ -2915,17 +2917,17 @@ final class PhoneLineCallController {
                 "Invalid DTMF digits: expected 1..32 characters from 0-9*#,wW"
             );
         }
-        PhoneLineInCallService service = boundService;
-        if (service != null) {
-            return service.playDtmf(
-                callId, digits, PhoneLineDtmfPlayer.DEFAULT_TONE_DURATION_MS, pauseMs, cancelled
-            );
-        }
         PhoneLineNativeWebRtcSession nativeSession;
         String nativeCallId;
         synchronized (nativeAudioLock) {
             nativeSession = activeNativeSession;
             nativeCallId = activeNativeCallId;
+        }
+        PhoneLineInCallService service = boundService;
+        if (service != null && !(asTone && nativeSession != null)) {
+            return service.playDtmf(
+                callId, digits, PhoneLineDtmfPlayer.DEFAULT_TONE_DURATION_MS, pauseMs, cancelled
+            );
         }
         if (nativeSession != null) {
             if (!matchesNativeCallId(callId, nativeCallId)) {
@@ -2935,7 +2937,7 @@ final class PhoneLineCallController {
                 );
             }
             PhoneLineCompanionInCallService keys = companionKeys;
-            if (keys != null && keys.holds(nativeCallId)) {
+            if (!asTone && keys != null && keys.holds(nativeCallId)) {
                 return keys.playDtmf(nativeCallId, digits, pauseMs, cancelled);
             }
             return nativeSession.sendInBandDtmf(

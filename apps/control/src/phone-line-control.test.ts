@@ -891,19 +891,21 @@ describe("PhoneLineControlBridge command stream", () => {
 });
 
 describe("PhoneLineControlBridge asPhoneCallControlAdapter", () => {
-  test("send_dtmf forwards digits and pauseMs over SSE and resolves after ack", async () => {
+  test("send_dtmf forwards digits, pauseMs and sendAs over SSE and resolves after ack", async () => {
     const { bridge, sse, events, invoke } = await setupBoundTools({
       state: callState({ state: "active", callId: "call-active" }),
       createCommandId: () => "cmd-dtmf-1",
     });
 
     let resolved = false;
-    const resultPromise = invoke(sendDtmfToolName, { digits: "123#", pauseMs: 400 }).then(
-      (result) => {
-        resolved = true;
-        return result;
-      },
-    );
+    const resultPromise = invoke(sendDtmfToolName, {
+      digits: "123#",
+      pauseMs: 400,
+      sendAs: "audio_tone",
+    }).then((result) => {
+      resolved = true;
+      return result;
+    });
     const command = await readCommandEvent(sse);
     expect(command).toEqual({
       commandId: "cmd-dtmf-1",
@@ -912,6 +914,7 @@ describe("PhoneLineControlBridge asPhoneCallControlAdapter", () => {
       callId: "call-active",
       digits: "123#",
       pauseMs: 400,
+      sendAs: "audio_tone",
     });
 
     await Promise.resolve();
