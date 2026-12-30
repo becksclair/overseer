@@ -9,7 +9,7 @@ import { Ledger } from "./ledger.ts";
 import { AndroidHandoffs } from "./android-handoffs.ts";
 import { shadowingPlugin, toolService } from "./control-service-fixture.ts";
 import { ownerReads } from "./owner-reads.ts";
-import { PhoneReadings, type PhoneRefresh } from "./phone-readings.ts";
+import { eventOn, PhoneReadings, type PhoneRefresh } from "./phone-readings.ts";
 
 const then = "2026-03-01T10:00:00Z";
 const calendar = {
@@ -80,6 +80,7 @@ function fixture(push?: PhoneRefresh) {
     });
   return {
     control,
+    phoneReadings,
     clock,
     put,
     send,
@@ -502,7 +503,15 @@ test.each([
 });
 
 test("a day of a copy that is still new is asked of the phone too, which knows what was saved there", async () => {
-  const saved = { ...lunch("2026-03-02"), entry: "0".repeat(32) };
+  const plain = lunch("2026-03-02");
+  const details = {
+    event: "12@1772445600000",
+    calendar: "Ana",
+    location: "Hall",
+    notes: "Bring the key",
+    repeats: "FREQ=WEEKLY",
+  };
+  const saved = { ...plain, ...details };
   await using f = sleeper(async (asked, { send }) => {
     for (const { id } of asked)
       await send("POST", "calendar-days", {
@@ -511,9 +520,56 @@ test("a day of a copy that is still new is asked of the phone too, which knows w
       });
   });
   await f.put(calendar);
-  expect(await f.read({ from: "2026-03-02" })).toMatchObject({
-    data: { readings: [{ events: [saved] }] },
+  const asked = [{ from: "2026-03-02" }, { toolCallId: "day" }] as const;
+  const owners = await f.phoneReadings.bind(true).invoke("read_phone_calendar", ...asked);
+  const event = eventOn(f.id, details.event);
+  expect(owners).toMatchObject({ data: { readings: [{ events: [{ ...saved, event }] }] } });
+  expect(JSON.stringify(owners)).not.toContain("cannotChange");
+  // Somebody else can be on the line of any other work.
+  const others = (await f.read({ from: "2026-03-02" })) as { data: { readings: Asked[] } };
+  expect(others.data.readings[0]).toHaveProperty("events", [plain]);
+});
+
+test("she hears that an app from before cannot change what she reads", async () => {
+  await using f = sleeper(async (asked) => {
+    for (const { id, from } of asked) await f.answer(id, [lunch(from)]);
   });
+  await f.put(calendar);
+  const asked = [{ from: "2026-03-15" }, { toolCallId: "day" }] as const;
+  expect(await f.phoneReadings.bind(true).invoke("read_phone_calendar", ...asked)).toMatchObject({
+    data: { readings: [{ cannotChange: expect.stringContaining("tap Update") }] },
+  });
+});
+
+test("she hears that a phone which does not answer cannot change what its copy has", async () => {
+  await using f = sleeper((_, { clock }) => clock.patience.abort());
+  await f.put(calendar);
+  const asked = [{ from: "2026-03-01" }, { toolCallId: "day" }] as const;
+  expect(await f.phoneReadings.bind(true).invoke("read_phone_calendar", ...asked)).toMatchObject({
+    data: { readings: [{ cannotChange: expect.stringContaining("did not answer") }] },
+  });
+});
+
+test("many days come without the notes rather than not at all", async () => {
+  const days = Array.from({ length: 28 }, (_, index) => ({
+    ...lunch(new Date(Date.parse("2026-05-01") + index * 86_400_000).toISOString().slice(0, 10)),
+    event: `${index}@0`,
+    notes: "n".repeat(2_000),
+  }));
+  await using f = sleeper(async (asked) => {
+    for (const { id } of asked) await f.answer(id, days);
+  });
+  await f.put(calendar);
+  const read = (to: string) =>
+    f.phoneReadings
+      .bind(true)
+      .invoke("read_phone_calendar", { from: "2026-05-01", to }, { toolCallId: "days" });
+  const known = { ...days[0]!, event: eventOn(f.id, days[0]!.event) };
+  const { notes: _, ...first } = known;
+  const month = (await read("2026-05-28")) as any;
+  expect(month.data.readings[0].events).toHaveLength(28);
+  expect(month.data.readings[0].events[0]).toEqual({ ...first, hasNotes: true });
+  expect(await read("2026-05-01")).toMatchObject({ data: { readings: [{ events: [known] }] } });
 });
 
 test("an older app that is asked for near days sends a new copy, which holds them", async () => {

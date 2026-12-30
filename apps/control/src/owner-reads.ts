@@ -248,7 +248,7 @@ export function ownerReads(options: Options, ledger: Ledger, run: Run): Operator
     options.googleCalendarRead?.bind(isCurrent),
     options.fastmailRead?.bind(isCurrent),
     options.gmailLabelRead?.bind(scope, isCurrent),
-    options.phoneReadings?.bind(),
+    options.phoneReadings?.bind("scope" in run),
     options.phoneTexts?.bind(isCurrent),
     options.phoneContacts?.bind(isCurrent),
     options.phoneFiles?.bind(isCurrent, sessionId),

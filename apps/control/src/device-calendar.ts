@@ -9,8 +9,14 @@ const timestamp = z.iso.datetime({ offset: true });
 const title = z.string().trim();
 /** What the owner answered to the invitation, and whether the event takes their time. */
 const answers = {
-  /** The ID of an entry that she saved. */
+  /** By this `save_to_phone_calendar` finds it again. An app from before it gave `entry` for some. */
+  event: z.string().optional(),
   entry: z.string().optional(),
+  calendar: z.string().optional(),
+  location: z.string().optional(),
+  notes: z.string().optional(),
+  /** The rule by which it repeats. */
+  repeats: z.string().optional(),
   responseStatus: z.enum(["needsAction", "declined", "tentative", "accepted"]).optional(),
   availability: z.enum(["busy", "free"]).optional(),
 };

@@ -980,8 +980,8 @@ async function play(options: {
     const ownCalendar = lineCalendar((await labTextIfThere(evidence, "controls.jsonl")) ?? "");
     asked.push(...ownCalendar.asked);
     if (!phone) saved.push(...ownCalendar.saved);
-    for (const { title, start, end } of phone?.saved.values() ?? [])
-      saved.push({ title, start: inZone(start), end: inZone(end) });
+    for (const { title, start, endExclusive } of phone?.added() ?? [])
+      saved.push({ title, start: inZone(start), end: inZone(endExclusive) });
     const forTheOwner = lab.forTheOwner();
     // They read on a card of an errand, and in the chat of any other call.
     const reports = scene.awaited
