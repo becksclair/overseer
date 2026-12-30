@@ -83,6 +83,7 @@ function ring(
   const read: CallBack[] = [];
   const errors: unknown[] = [];
   const saved: unknown[] = [];
+  let calendarAnswers: Promise<void> | undefined;
   const { readCallBack } = options;
   const orch = new OutboundErrandOrchestrator({
     getPhoneLineSettings: () => makeSettings(),
@@ -132,6 +133,7 @@ function ring(
     tools: [],
     invoke: async (_name, args) => {
       saved.push(args);
+      await calendarAnswers;
       return { kind: "untrusted", source: "pa_calendar", data: { eventId: "saved" } };
     },
   });
@@ -140,6 +142,12 @@ function ring(
     read,
     errors,
     saved,
+    /** The calendar keeps its answer back until the returned function runs. */
+    holdCalendar() {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      calendarAnswers = promise;
+      return resolve;
+    },
     says: (line: string) => void events.push(turn(line)),
     match: (args: object = { topic: "their call" }) =>
       tool.invoke(matchPendingCallbackToolName, args, { toolCallId: "match" }),
@@ -455,8 +463,8 @@ describe("a reading that comes after its time", () => {
       });
   };
 
-  /** The optician is matched, confirms the appointment and has it saved. */
-  const savesEyeTest = async (line: ReturnType<typeof answersByHand>) => {
+  /** The optician is matched and confirms the appointment. */
+  const matchesEyeTest = async (line: ReturnType<typeof answersByHand>) => {
     const confirmed = "C: Yes, tomorrow from 17:00 to 17:30 it is.";
     line.says(confirmed);
     const matched = line.match({
@@ -465,6 +473,9 @@ describe("a reading that comes after its time", () => {
     });
     await line.answer(0, "optician");
     expect(await matched).toMatchObject({ data: { matched: true } });
+  };
+  const savesEyeTest = async (line: ReturnType<typeof answersByHand>) => {
+    await matchesEyeTest(line);
     expect(await line.save(SLOT)).toMatchObject({ data: { eventId: "saved" } });
     expect(line.orch.getErrand("optician")?.calendarEventId).toBe("saved");
   };
@@ -529,6 +540,30 @@ describe("a reading that comes after its time", () => {
       ]);
     },
   );
+
+  test("waits for an appointment that is still being saved for the one before", async () => {
+    const line = answersByHand(EYE_TEST);
+    const release = line.holdCalendar();
+    await matchesEyeTest(line);
+    const saving = line.save(SLOT);
+    await until(() => !!line.saved.length);
+
+    line.says(PIANO);
+    const other = line.match();
+    await line.answer(1, "tuner");
+    await other;
+    const ended = line.end();
+    // What the report of the call can name, which is written then.
+    const named = ended.then(() => line.orch.store.openWithEventSince(NOW.toISOString()));
+    await line.answer(2, "tuner");
+    await Bun.sleep(0);
+    release();
+    expect(await ended).toBeUndefined();
+    expect(await named).toMatchObject([{ errandId: "optician" }]);
+    await saving;
+    isWaiting(line, "optician", "tuner");
+    expect(line.orch.getErrand("tuner")?.brief?.earlierCommitment).toBeUndefined();
+  });
 
   test("counts for nobody once they have said more, and is stopped then", async () => {
     const line = answersByHand(EYE_TEST);

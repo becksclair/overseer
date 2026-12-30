@@ -401,11 +401,12 @@ type SavedCalendarEvent = Readonly<{
 /** What a call did with the one calendar event of its errand. */
 type CalendarSaves = {
   savedEvent?: SavedCalendarEvent;
-  calendarAttempted?: boolean;
+  /** The errands it tried to save one for. Whoever rings back can be matched to several in turn. */
+  savesFor?: Set<string>;
   /** An event was sent, and the calendar never said whether it kept it. */
   saveUnconfirmed?: boolean;
-  /** Settles when the save in progress has been recorded, whatever became of the call. */
-  savingEvent?: Promise<void>;
+  /** Settles when all saves in progress have been recorded, whatever became of the call. */
+  savingEvent?: Promise<unknown>;
 };
 
 export type ActiveOutboundErrandSession = Omit<
@@ -2955,9 +2956,10 @@ export class OutboundErrandOrchestrator {
     const effectKey = `calendar_upsert:${errandId}`;
     if (session) {
       // Nobody here saw how an earlier call's save ended, so its event may exist.
-      if (!session.calendarAttempted && this.#store.getEffect(effectKey))
+      session.savesFor ??= new Set();
+      if (!session.savesFor.has(errandId) && this.#store.getEffect(effectKey))
         session.saveUnconfirmed = true;
-      session.calendarAttempted = true;
+      session.savesFor.add(errandId);
     }
     const claim = this.#store.claimEffect(
       effectKey,
@@ -2980,7 +2982,7 @@ export class OutboundErrandOrchestrator {
     }
 
     const recorded = Promise.withResolvers<void>();
-    if (session) session.savingEvent = recorded.promise;
+    if (session) session.savingEvent = Promise.all([session.savingEvent, recorded.promise]);
     try {
       const result = await save({ calendarEventId: hashPayload(effectKey) });
       const createdEventId =
@@ -3108,11 +3110,7 @@ export class OutboundErrandOrchestrator {
     const { errand, phoneSessionId, session, review, reading } = call;
     const { errandId, brief } = errand;
     if (isGoalCall(errandId)) return;
-    if (session?.savingEvent)
-      await Promise.race([
-        session.savingEvent,
-        Bun.sleep(this.#options.calendarSaveWaitMs ?? CALENDAR_SAVE_WAIT_MS),
-      ]);
+    await this.#savesRecorded(session);
     const known = this.#calendarResult(errandId, session);
     const earlier = this.#store.getEffect(`calendar_upsert:${errandId}`)?.status ?? "failed";
     if (earlier !== "failed" || brief?.rehearsal || !this.#options.readBooking) return known;
@@ -3160,6 +3158,15 @@ export class OutboundErrandOrchestrator {
     );
   }
 
+  /** Waits for what the call still saves, but not for a calendar that never answers. */
+  async #savesRecorded(session: CalendarSaves | undefined) {
+    if (session?.savingEvent)
+      await Promise.race([
+        session.savingEvent,
+        Bun.sleep(this.#options.calendarSaveWaitMs ?? CALENDAR_SAVE_WAIT_MS),
+      ]);
+  }
+
   #calendarResult(errandId: string, session?: CalendarSaves): OutboundCallOutcome["calendar"] {
     const effect = this.#store.getEffect(`calendar_upsert:${errandId}`);
     if (!effect) return undefined;
@@ -3170,7 +3177,7 @@ export class OutboundErrandOrchestrator {
         : { status: "earlier" };
     // Only the call that was turned down knows that nothing is there. A restart forgets it.
     const refused =
-      effect.status === "failed" && session?.calendarAttempted && !session.saveUnconfirmed;
+      effect.status === "failed" && session?.savesFor?.has(errandId) && !session.saveUnconfirmed;
     return { status: refused ? "failed" : "unknown" };
   }
 
@@ -5980,7 +5987,7 @@ export class OutboundErrandOrchestrator {
         extraction,
         // A status check is reviewed without the earlier doubt, so it cannot settle it.
         active.checkStatusFirst ? undefined : review,
-        active.calendarAttempted,
+        !!active.savesFor?.size,
       );
       const nextBriefSnapshot = existingErrand.brief
         ? {
@@ -6619,6 +6626,7 @@ export class OutboundErrandOrchestrator {
           events,
           input.phoneSessionId,
         );
+        await this.#savesRecorded(inboundState);
         const foundOnCall = inboundState?.matchedErrandId;
         if (found && found !== "several") matchedErrand = found;
         // Nobody could read the whole call, so what was found during it stands.
@@ -6626,13 +6634,9 @@ export class OutboundErrandOrchestrator {
           matchedErrand = this.#store.getErrand(foundOnCall);
         if (foundOnCall && matchedErrand && foundOnCall !== matchedErrand.errandId)
           return undefined;
-        // Nobody would hear of an appointment that this call saved for another errand.
-        if (
-          matchedErrand &&
-          this.#store
-            .openWithEventSince(startedAt)
-            .some(({ errandId }) => errandId !== matchedErrand?.errandId)
-        )
+        // Nobody would hear of an appointment that this call saved, or tried to, for another errand.
+        const settles = matchedErrand?.errandId;
+        if (settles && [...(inboundState?.savesFor ?? [])].some((id) => id !== settles))
           return undefined;
 
         const { numberMatched } = this.#store.findPendingCallbackCandidates(
@@ -6876,7 +6880,7 @@ export class OutboundErrandOrchestrator {
                 extraction,
                 // Reviewed on its own, so finding nothing new does not settle the earlier call.
                 undefined,
-                inboundState?.calendarAttempted,
+                !!inboundState?.savesFor?.size,
               ),
             },
           }),
