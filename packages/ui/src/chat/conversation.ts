@@ -11,10 +11,12 @@ import type {
 import {
   CONVERSATION_PAGE_DEFAULT_LIMIT,
   CONVERSATION_PAGE_MAX_LIMIT,
+  resolveVoiceLocale,
   voiceTurnLeg,
 } from "@overseer/protocol";
 import { cardTexts } from "../card-texts.ts";
 import { createChatProjection } from "../chat-events.ts";
+import { createHistory, deviceHistory, type HistoryCopy, type HistoryStore } from "./history.ts";
 import type { WorkElsewhere } from "./model.ts";
 import type { mountChatTimeline } from "./timeline.tsx";
 
@@ -26,6 +28,8 @@ type Timeline = Pick<
   | "forget"
   | "hasCall"
   | "objectiveMessage"
+  | "snapshot"
+  | "restoreRows"
   | "readingSince"
   | "rowAt"
   | "setCall"
@@ -62,13 +66,10 @@ export interface ConversationOptions {
 }
 
 const LOADING = "Loading your conversation…";
-const OUT_OF_REACH =
-  "Overseer is out of reach right now. Your conversation is safe and appears as soon as the connection is back.";
-const OFFLINE = "Offline. New messages appear as soon as the connection is back.";
+const OFFLINE = cardTexts(resolveVoiceLocale(globalThis.navigator?.language)).offline;
 const OUTDATED =
   "Overseer needs an update on the computer it runs on before your conversation can appear here. It appears by itself after that, and what you write until then waits.";
 const REACH = new Map<string | undefined, Reach>([
-  [OUT_OF_REACH, "offline"],
   [OFFLINE, "offline"],
   [OUTDATED, "outdated"],
 ]);
@@ -221,6 +222,77 @@ export function createConversation(options: ConversationOptions) {
   let resting: string | undefined;
   let breakTimer: ReturnType<typeof setTimeout> | undefined;
 
+  let history: ReturnType<typeof createHistory> | undefined;
+  let keepSince = Infinity;
+  let cached: HistoryCopy | undefined;
+
+  function saveRows(rows: readonly { id: string }[]) {
+    if (!history || through === undefined) return;
+    for (const entry of timeline.snapshot(rows)) history.row(entry);
+  }
+
+  async function restore(owner: string, store: HistoryStore = deviceHistory) {
+    const current = createHistory(owner, store);
+    history = current;
+    const copy = current.read().catch(() => undefined);
+    if (through !== undefined) {
+      current.replace();
+      current.page(timeline.snapshot());
+      for (const device of devices.values()) current.device(device);
+      for (const { call } of heard.values())
+        if (timeline.hasCall(call.call.callId)) current.call(call);
+      current.position({ since, before, through, own });
+    }
+    const saved = await copy;
+    if (history !== current || !saved) return;
+    keepSince = Math.min(keepSince, saved.since);
+    if (through !== undefined) return fillHistory(saved);
+    cached = saved;
+    learnDevices(saved.devices);
+    timeline.restoreRows(saved.entries);
+    timeline.addHistory([], saved.calls, saved.since);
+    timeline.setLegs(own ?? saved.own);
+    if (notice === LOADING) say(undefined);
+  }
+
+  async function fillHistory(saved?: HistoryCopy) {
+    if (since <= keepSince) return;
+    const run = reading;
+    if (saved && history) {
+      const changes = await options.updates(saved.through).catch(() => undefined);
+      if (run !== reading || since <= keepSince) return;
+      if (
+        changes?.state === "current" &&
+        !changes.hasMore &&
+        changes.events.every(({ sessionId, sequence }) =>
+          loaded.get(sessionId)?.some((item) => item.sequence === sequence),
+        ) &&
+        changes.calls.every(({ call }) => timeline.hasCall(call.callId)) &&
+        !readingOlder
+      ) {
+        const earlier = saved.calls.filter(({ call }) => !timeline.hasCall(call.callId));
+        before = saved.before;
+        since = saved.since;
+        learnDevices(saved.devices.filter((device) => !devices.has(device.sessionId)));
+        const missing = timeline.restoreRows(saved.entries);
+        timeline.addHistory(
+          [],
+          earlier.map((account) => newestOf(account)),
+          since,
+        );
+        timeline.setOlder(before === null ? undefined : "more");
+        history.page(missing);
+        for (const account of earlier) history.call(account);
+        for (const device of devices.values()) history.device(device);
+        history.position({ since, before, through: through!, own });
+        return;
+      }
+    }
+    for (;;) {
+      if (run !== reading || since <= keepSince || !(await older(true))) return;
+    }
+  }
+
   /** Every question to the daemon goes through here. */
   async function ask<T>(question: Promise<T>): Promise<T> {
     const life = lives;
@@ -307,6 +379,7 @@ export function createConversation(options: ConversationOptions) {
       const last = devices.get(device.sessionId);
       if (last?.name === device.name && last?.kind === device.kind) continue;
       devices.set(device.sessionId, device);
+      if (through !== undefined) history?.device(device);
       isNew = true;
     }
     return isNew;
@@ -317,7 +390,9 @@ export function createConversation(options: ConversationOptions) {
     known.set(event.sessionId, event.sequence);
     remember([event]);
     follow(event);
-    for (const row of project(projections, event)) timeline.append(row);
+    const rows = project(projections, event);
+    for (const row of rows) timeline.append(row);
+    saveRows(rows);
     options.onReceived?.(event.sessionId, event.sequence, event.type);
     return true;
   }
@@ -347,8 +422,10 @@ export function createConversation(options: ConversationOptions) {
   /** A call that was over before what is loaded comes with its own page. */
   function showCall({ sessionId, call }: ConversationCall) {
     const { callId, startedAt, endedAt } = call;
-    if (timeline.hasCall(callId) || endedAt === null || Date.parse(endedAt ?? startedAt) > since)
+    if (timeline.hasCall(callId) || endedAt === null || Date.parse(endedAt ?? startedAt) > since) {
       timeline.setCall(call, sessionId);
+      if (through !== undefined) history?.call({ sessionId, call });
+    }
   }
   const takeCall = (call: ConversationCall, asked?: number) => showCall(newestOf(call, asked));
   /** Words of a call that began before all that is loaded. Its card has to come with them. */
@@ -368,11 +445,11 @@ export function createConversation(options: ConversationOptions) {
     const { legs } = found.call;
     const said = page!.events.filter((event) => legs.includes(voiceTurnLeg(event.eventId) ?? ""));
     const into = new Map<string, Projection>();
-    timeline.addHistory(
-      bySequence(said).flatMap((event) => project(into, event)),
-      [newestOf(found, asked)],
-      since,
-    );
+    const rows = bySequence(said).flatMap((event) => project(into, event));
+    const account = newestOf(found, asked);
+    timeline.addHistory(rows, [account], since);
+    saveRows(rows);
+    history?.call(account);
   }
   function receive(message: ConversationControlMessage) {
     if (message.type === "conversation.event") {
@@ -391,11 +468,15 @@ export function createConversation(options: ConversationOptions) {
     const rows = events.flatMap((event) => project(into, event));
     if (learnDevices(page.devices)) setOwn(own);
     remember(events);
-    timeline.addHistory(
-      rows,
-      page.calls.map((call) => newestOf(call, asked)),
-      since,
-    );
+    const calls = page.calls.map((call) => newestOf(call, asked));
+    timeline.addHistory(rows, calls, since);
+    if (history) {
+      keepSince = Math.min(keepSince, since);
+      history.page(timeline.snapshot(rows));
+      for (const call of calls) history.call(call);
+      for (const device of page.devices) history.device(device);
+      history.position({ since, before, through: page.through, own: page.leg.sessionId });
+    }
     timeline.setOlder(before === null ? undefined : "more");
     return events;
   }
@@ -407,6 +488,7 @@ export function createConversation(options: ConversationOptions) {
     voices.clear();
   }
   function addNewest(page: ConversationPage, asked: number) {
+    history?.replace();
     timeline.forget();
     forget();
     through = page.through;
@@ -446,12 +528,12 @@ export function createConversation(options: ConversationOptions) {
     clearTimeout(breakTimer);
     breakTimer = undefined;
     notice = next;
-    timeline.setNotice(notice);
+    timeline.setNotice(notice, notice === OFFLINE);
     options.onReach?.(REACH.get(notice) ?? "fine");
   }
   function outOfReach() {
-    if (isAway) return say(through === undefined ? LOADING : undefined);
-    say(isOutdated ? OUTDATED : through === undefined ? OUT_OF_REACH : OFFLINE);
+    if (isAway) return say(through === undefined && !cached ? LOADING : undefined);
+    say(isOutdated ? OUTDATED : OFFLINE);
   }
   function expectConnection() {
     clearTimeout(breakTimer);
@@ -510,7 +592,7 @@ export function createConversation(options: ConversationOptions) {
     isStale = false;
     named = undefined;
     loading = (async () => {
-      if (through === undefined) say(LOADING);
+      if (through === undefined && keepSince === Infinity) say(LOADING);
       if (failed) await pause(failed);
       if (run !== reading) return;
       for (let failures = 1; ; failures++) {
@@ -545,6 +627,8 @@ export function createConversation(options: ConversationOptions) {
         }
       }
       loading = undefined;
+      void fillHistory(cached);
+      cached = undefined;
       settled();
       if (connected) void catchUp();
     })();
@@ -552,7 +636,10 @@ export function createConversation(options: ConversationOptions) {
   }
 
   /** Reading anew does not help if the position it gives is refused again, so that gets rarer. */
-  const refused = () => void load(refusals++);
+  function refused() {
+    history?.replace();
+    void load(refusals++);
+  }
   async function readUpdates(run: number) {
     for (;;) {
       const asked = accounts;
@@ -688,6 +775,7 @@ export function createConversation(options: ConversationOptions) {
   }
 
   return {
+    restore,
     /** Shows the conversation, once it can be read. Call it when the app opens. */
     open: () => load(),
     /** The chat needs what is older, for the reader or with `all` for a search. */
@@ -767,6 +855,7 @@ export function createConversation(options: ConversationOptions) {
     /** What the connection says about other legs. */
     message(message: ConversationControlMessage) {
       if (message.type === "conversation.reload") {
+        history?.replace();
         isRefused = false;
         return void load();
       }
@@ -848,6 +937,13 @@ export function createConversation(options: ConversationOptions) {
       waiting = [];
       timeline.setLegs(undefined);
       timeline.clear(message);
+      keepSince = Infinity;
+      cached = undefined;
+      const clearing = history?.clear() ?? (globalThis.indexedDB && deviceHistory.clear());
+      history = undefined;
+      return clearing?.catch((error) =>
+        console.error("Could not clear conversation history", error),
+      );
     },
   };
 }

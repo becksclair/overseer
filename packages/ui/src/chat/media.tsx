@@ -1,3 +1,5 @@
+import { resolveVoiceLocale } from "@overseer/protocol";
+import { cardTexts } from "../card-texts.ts";
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { ChevronLeft, ChevronRight, Download, Expand, File, RefreshCw, X } from "lucide-react";
@@ -292,7 +294,10 @@ export function Media({
   else if (resource === "failed")
     content = (
       <span className="chat-asset-placeholder">
-        {title} · Unavailable{" "}
+        {title} ·{" "}
+        {kind === "image" && options.offline
+          ? cardTexts(resolveVoiceLocale(globalThis.navigator?.language)).offlineImage
+          : "Unavailable"}{" "}
         <button type="button" aria-label={`Retry ${title}`} onClick={retry}>
           <RefreshCw />
         </button>

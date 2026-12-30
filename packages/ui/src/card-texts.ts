@@ -10,6 +10,8 @@ type Place = Omit<ConversationDevice, "sessionId"> | undefined;
 type Unit = "day" | "hour" | "second";
 
 const EN = {
+  offline: "Offline. Messages will send when you reconnect.",
+  offlineImage: "Image available when connected",
   buttons: { deny: "Deny", approve: "Allow once" },
   sending: { deny: "Don't send", approve: "Send" },
   buying: { deny: "Don't buy", approve: "Buy" },
@@ -204,6 +206,8 @@ const EN = {
 export type CardTexts = typeof EN;
 
 const ES: CardTexts = {
+  offline: "Sin conexión. Los mensajes se enviarán al reconectar.",
+  offlineImage: "La imagen se mostrará al reconectar",
   buttons: { deny: "Denegar", approve: "Permitir una vez" },
   sending: { deny: "No enviar", approve: "Enviar" },
   buying: { deny: "No comprar", approve: "Comprar" },
@@ -401,6 +405,8 @@ const ES: CardTexts = {
 };
 
 const IT: CardTexts = {
+  offline: "Offline. I messaggi partiranno alla riconnessione.",
+  offlineImage: "L’immagine sarà disponibile alla riconnessione",
   buttons: { deny: "Rifiuta", approve: "Approva una volta" },
   sending: { deny: "Non inviare", approve: "Invia" },
   buying: { deny: "Non acquistare", approve: "Acquista" },

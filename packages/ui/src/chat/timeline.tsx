@@ -1321,6 +1321,8 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
   options.searchButton?.addEventListener("click", openSearch);
   render();
   return {
+    snapshot: records.snapshot,
+    restoreRows: records.restore,
     append(row: ChatTimelineRow) {
       const id = row.id ?? `local:${++serial}`;
       const previous = records.add({ ...row, id });
@@ -1397,10 +1399,11 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
       applyOptions();
     },
     /** What the chat says about itself, like that it is loading or out of reach. */
-    setNotice(text: string | undefined) {
+    setNotice(text: string | undefined, offline = false) {
       if (notice === text) return;
       notice = text;
-      render();
+      baseOptions.offline = offline;
+      applyOptions();
     },
     /** What runs or waits on legs that other devices hold. */
     setElsewhere(work: readonly WorkElsewhere[]) {
