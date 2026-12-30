@@ -74,7 +74,7 @@ export function startCodexSseFixture() {
   let toolAnswer: string | undefined;
   let nextStep: (() => string | { name: string; args: string }[]) | undefined;
   const toolCalls = new Map<string, { name: string; args: string }[]>();
-  let nextCall: { name: string; args: string } | undefined;
+  let nextCall: { name: string; args: string; started: (index: number) => void } | undefined;
   const started: Array<() => void> = [];
   const refreshes: Array<{ grantType: string | null; refreshToken: string | null }> = [];
 
@@ -127,6 +127,7 @@ export function startCodexSseFixture() {
       };
       const input = body.input ?? [];
       const lastUserText = lastUser(input);
+      const tools = offeredTools(body.tools ?? [], input);
       requests.push({
         lastUserText,
         deviceContext: lastUser(input, 1),
@@ -134,7 +135,7 @@ export function startCodexSseFixture() {
         userTexts: input.filter((i) => i.role === "user").map((i) => lastUser([i])),
         userBlocks: userBlocks(input),
         promptCacheKey: body.prompt_cache_key,
-        tools: offeredTools(body.tools ?? [], input),
+        tools,
         ...(body.tool_choice && { toolChoice: body.tool_choice }),
         toolOutputs: input.filter((i) => i.type === "function_call_output").map(outputText),
         instructions: input
@@ -169,8 +170,13 @@ export function startCodexSseFixture() {
       // Pi ends the input with its reasoning settings; the turn is the item before them.
       const last = input.findLast((i) => i.type !== "configuration_update");
       const call = /^call:(\S+) (.*)$/s.exec(lastUserText);
-      const next = last?.role === "user" ? nextCall : undefined;
-      if (next) nextCall = undefined;
+      // A report from an earlier call can arrive after the next handover.
+      const next =
+        last?.role === "user" && nextCall && tools.includes(nextCall.name) ? nextCall : undefined;
+      if (next) {
+        nextCall = undefined;
+        next.started(requests.length - 1);
+      }
       const calls = next
         ? [next]
         : (toolCalls.get(lastUserText) ?? (call ? [{ name: call[1]!, args: call[2]! }] : []));
@@ -273,9 +279,11 @@ export function startCodexSseFixture() {
     script(step: () => string | { name: string; args: string }[]) {
       nextStep = step;
     },
-    /** Answers the next user turn with this call, whatever its words, as on a call she hands over. */
+    /** Calls the tool on the next user turn that offers it and returns that request's index. */
     callNext(name: string, args: Record<string, unknown> = {}) {
-      nextCall = { name, args: JSON.stringify(args) };
+      const { promise, resolve } = Promise.withResolvers<number>();
+      nextCall = { name, args: JSON.stringify(args), started: resolve };
+      return promise;
     },
     /** Request a tool for an exact, application-defined prompt without changing the recorded input. */
     callToolFor(prompt: string, name: string, args: Record<string, unknown> = {}) {
