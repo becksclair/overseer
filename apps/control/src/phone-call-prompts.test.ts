@@ -1,5 +1,4 @@
-import { type PersonaSnapshot, personaCallLanguage } from "@overseer/personas";
-import type { CallLanguageCatalog } from "@overseer/protocol";
+import { isPublicPersona, type PersonaSnapshot, personaCallLanguage } from "@overseer/personas";
 import { withSpokenCodes } from "@overseer/provider-openai";
 import { createHash } from "node:crypto";
 import { afterAll, beforeAll, expect, setSystemTime, test } from "bun:test";
@@ -21,29 +20,26 @@ beforeAll(() => void setSystemTime(new Date("2026-12-30T12:00:00Z")));
 afterAll(() => void setSystemTime());
 
 const skyphoneSkills = await loadSkyphoneSkills();
-const SPEAKS: CallLanguageCatalog<string> = {
-  en: "kate-public",
-  "es-ES": "marta-public",
-  "it-IT": "renata-public",
-};
+const speakers = personas.all().filter(isPublicPersona);
 
-/** What a call with these facts takes. Of the persona only her character and her language count. */
-function told({ raw, ...persona }: Pick<PersonaSnapshot, "raw" | "language">, facts: Facts) {
-  const locale = personaCallLanguage(persona);
-  const speaker = { ...personas.get(SPEAKS[locale]), raw };
+/** What a call with these facts takes. */
+function told(persona: PersonaSnapshot, facts: Facts) {
   const phoneLine = { kateSurname: "", martaSurname: "" };
   const line = { ...facts, timeZone: TIME_ZONE };
   const { instructions } = buildExternalPublicPhoneInstructions({
-    persona: speaker,
+    persona,
     phoneLine,
     skyphoneSkills,
     ...line,
   });
   const extraGuidance = [
-    buildPhoneCallContextBlock({ locale, ...line }),
+    buildPhoneCallContextBlock({ locale: personaCallLanguage(persona), ...line }),
     formatSkyphoneSkillsPrompt(skyphoneSkills),
   ].join("\n\n");
-  return { voice: instructions, work: { operatorPromptOverride: raw.operator, extraGuidance } };
+  return {
+    voice: instructions,
+    work: { operatorPromptOverride: persona.raw.operator, extraGuidance },
+  };
 }
 
 /** Stands for what the call is about, which both read. */
@@ -89,48 +85,66 @@ function briefIn(actual: string, expected: string): string {
   return brief;
 }
 
-test.each(CASES)("%s: both are told what this call takes and no more", async (...row) => {
-  const [kind, id, facts, asked] = row;
-  const persona = personas.get(id);
-  const call = await openPhoneCall(kind, id, asked);
-  const expected = told(persona, facts);
+const calls = new Map<Call, ReturnType<typeof openPhoneCall>>();
+/** Each call is opened once, for the test that comes to it first. */
+function callOf(kind: Call) {
+  const [, id, , asked] = CASES.find(([each]) => each === kind)!;
+  const call = calls.get(kind) ?? openPhoneCall(kind, id, asked);
+  calls.set(kind, call);
+  return call;
+}
 
-  const work = brainForegroundPrompt(persona, undefined, true, true, false, {
-    trustTier: "external_phone",
-    externalPhoneContext: expected.work,
-  });
-  const brief = briefIn(call.work, work);
-  for (const goal of asked) expect(brief).toContain(goal);
-  const spoken = withSpokenCodes(brief, personaCallLanguage(persona));
-  expect(briefIn(call.voice, expected.voice)).toBe(spoken);
+test.each(CASES)(
+  "%s: both are told what this call takes and no more",
+  async (kind, id, facts, asked) => {
+    const persona = personas.get(id);
+    const call = await callOf(kind);
+    const expected = told(persona, facts);
 
-  const asksOwner = facts.allowOwnerEscalation ? [ownerQuestionGuidance("en")] : [];
-  const note = [...asksOwner, HEARD_IN_PUBLIC, VOICE_SPEAKS_WITH_THEM];
-  expect(call.note).toBe(note.join("\n\n"));
-});
+    const work = brainForegroundPrompt(persona, undefined, true, true, false, {
+      trustTier: "external_phone",
+      externalPhoneContext: expected.work,
+    });
+    const brief = briefIn(call.work, work);
+    for (const goal of asked) expect(brief).toContain(goal);
+    const spoken = withSpokenCodes(brief, personaCallLanguage(persona));
+    expect(briefIn(call.voice, expected.voice)).toBe(spoken);
+
+    const asksOwner = facts.allowOwnerEscalation ? [ownerQuestionGuidance("en")] : [];
+    const note = [...asksOwner, HEARD_IN_PUBLIC, VOICE_SPEAKS_WITH_THEM];
+    expect(call.note).toBe(note.join("\n\n"));
+  },
+);
 
 /**
  * Whether the wording says what is meant, no test can tell. This one sees that it is no longer what
  * somebody last read. After a change read it for the voice and for the work, the three languages
- * side by side, and then put in the new value.
+ * side by side, and then put in the new value. What the work is given is in it as it left the
+ * runtime, with the brief that the voice has too.
  */
-test("the wording is what was last read in every language", async () => {
+test("the wording is what was last read, and one for each language", async () => {
   const withTools = { ...RINGS_IN, courierCheckAvailable: true, canSaveToCalendar: true };
-  const rules = Object.values(SPEAKS).flatMap((id) => {
-    const { language } = personas.get(id);
-    const nobody = { language, raw: { live: "-", operator: "-" } };
-    return [withTools, ...CASES.map(([, , facts]) => facts)].map((facts) => told(nobody, facts));
-  });
-  const calls = [
-    await openPhoneCall("callback", "renata-public", ["Ritirare la lampada."]),
-    await openPhoneCall("errand", "kate-public", ["Book a table."]),
-  ];
-  const ofTheLine = /^(end_phone_call|send_dtmf|escalate_to_owner|match_pending_callback)$/u;
-  const tools = calls.flatMap((call) =>
-    call.tools.filter(({ name }) => ofTheLine.test(name)).map(({ description }) => description),
+  const facts = [withTools, ...CASES.map(([, , each]) => each)];
+  const nobody = { live: "-", operator: "-" };
+  const rules = speakers.map((persona) =>
+    facts.map((each) => JSON.stringify(told({ ...persona, raw: nobody }, each))),
   );
-  expect(tools).toHaveLength(6);
+  const languages = new Set(speakers.map(personaCallLanguage));
+  expect(new Set(rules.map((each) => each.join()))).toHaveProperty("size", languages.size);
 
-  const wording = JSON.stringify([rules, VOICE_SPEAKS_WITH_THEM, tools]);
-  expect(createHash("sha256").update(wording).digest("hex").slice(0, 16)).toBe("0698f35cd590d5f2");
+  const given = await Promise.all(CASES.map(([kind]) => callOf(kind)));
+  const ofTheLine = /^(end_phone_call|send_dtmf|escalate_to_owner|match_pending_callback)$/u;
+  const tools = given.flatMap((call) => call.tools.filter(({ name }) => ofTheLine.test(name)));
+  expect(new Set(tools.map(({ name }) => name))).toHaveProperty("size", 4);
+
+  const wording = new Set([
+    ...rules.flat(),
+    ...given.flatMap(({ work, note }) => [work, note]),
+    ...tools.map(({ name, description }) => `${name}: ${description}`),
+  ]);
+  const text = [...wording]
+    .toSorted()
+    .join("\n")
+    .replace(/\d+:\d\d/gu, "<time>");
+  expect(createHash("sha256").update(text).digest("hex").slice(0, 16)).toBe("59acc624489b84c3");
 });
