@@ -271,6 +271,7 @@ export async function startTypedWork(
       },
       waitsWithCards: (...wait) => runtime!.waitsWithCards(...wait),
       cardWaitEnded: (...wait) => runtime!.cardWaitEnded(...wait),
+      takenOver: (...request) => runtime!.requestTakenOver(...request),
       readUpload: (id, upload) => runtime!.readUpload(id, upload),
       ...(extra.phoneFiles && { readPhoneFile: extra.phoneFiles.handOver }),
     });
