@@ -2645,6 +2645,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   let closing = false;
   /** The ledger may be closed from here on, so nothing may be recorded any more. */
   let hasClosed = false;
+  const assertNotStopping = () => {
+    if (closing) throw new Error("Overseer is stopping");
+  };
   // Each effort choice being made, so a Cancel or close stops its probe or pick at once.
   const effortChoicesInFlight = new Map<string, AbortController>();
   for (const line of allLines) {
@@ -6630,12 +6633,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    * Work whose outcome is unknown never ends by itself, and neither does work that waits for an
    * answer, so Reset cancels them first, if nothing else stands in its way. Only an operator with
    * durable receipts can be told to stop work it may not have. The Cancel and the wait for its turn
-   * have an end: after it, the Reset is refused as before.
+   * have an end: after it, the Reset is refused as before. A daemon that stops makes none, because
+   * it can no longer end everything that belongs to the conversation, such as lookups.
    */
-  const beforeReset: NonNullable<ControlServiceOptions["beforeReset"]> = async (command) => {
+  const beforeReset: ControlServiceOptions["beforeReset"] = async (command) => {
     const { sessionId, connectionEpoch } = command;
     messageWakes?.clear();
     await ownPosts.stop();
+    assertNotStopping();
     // Each lane can have one, and the Reset ends the threads of both.
     const unknown = runningIn(sessionId).filter(({ state }) => state === "indeterminate");
     for (const task of unknown) if (!(await resolveOperator(task))?.durableReceipts) return;
@@ -12158,11 +12163,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         return voice?.state === "ready" && voice.owner === owner;
       },
       prepareSession,
-      async beforeReset(command) {
-        await beforeReset(command);
-        // Until the ledger closes, a Reset can still be saved.
-        if (hasClosed) throw closingError();
-      },
+      beforeReset,
+      assertMayReset: assertNotStopping,
       afterReset,
       onDeliveriesTaken: followLateResults,
       ...(btwCoordinator && btwConfig
@@ -12446,7 +12448,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             analysisSwap,
             swapGeneration,
           }) => {
-            if (closing) throw new Error("Overseer is stopping");
+            assertNotStopping();
             if (analysisSwap && sessionTrustTier(sessionId) !== "owner")
               throw new Error("Analysis mode is unavailable in external phone sessions.");
             const ownerEventId = latestSessionOwnerEventId(ledger.database, sessionId);

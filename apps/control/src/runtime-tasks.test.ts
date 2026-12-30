@@ -28,6 +28,7 @@ import {
   saveCall,
   startSession as startMainSession,
 } from "./main-conversation-fixture.ts";
+import { OwnPosts } from "./own-posts.ts";
 import type { PluginManager } from "./plugin-manager.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import {
@@ -2797,16 +2798,53 @@ describe("sending work back to the operator", () => {
   });
 
   describe("a Reset while it is not known whether the task was taken up", () => {
+    /** Ends its turn once it is told to stop. */
+    class ObedientOperator extends HeldSendOperator {
+      readonly durableReceipts = true;
+      override async dispatch(action: OperatorAction): Promise<OperatorResult> {
+        const result = await super.dispatch(action);
+        const { threadId } = this.target;
+        if (action.kind === "abort") this.emit({ kind: "cancelled", eventId: "ended", threadId });
+        return result;
+      }
+    }
+
+    /** The owner sends the refused Reset again to the next daemon. */
+    const worksAfterRestart = async (ledgerPath: string, operator = new ObedientOperator()) => {
+      const runtime = await createT3OperatorRuntime({
+        ledgerPath,
+        operators: managerFor(operator),
+      });
+      const { ledger } = runtime;
+      const { inbox, session } = await resumeRecovered(runtime.port);
+      try {
+        expect(ledger.operatorGeneration("voice-1")?.threadGeneration).toBe(1);
+        await until(() => !ledger.operatorSettling());
+        const command = resetCommand("voice-1", session.connectionEpoch, "reset");
+        inbox.socket.send(JSON.stringify(command));
+        await until(() => ledger.operatorGeneration("voice-1")?.threadGeneration === 2);
+      } finally {
+        inbox.socket.close();
+        await runtime.close();
+      }
+    };
+
     test("is not made once the daemon has stopped", async () => {
       const operator = Object.assign(new HeldSendOperator(), { durableReceipts: true });
-      const { runtime, epoch, send } = await uncertainTask(operator);
+      const ledgerPath = runtimeDatabasePath();
+      const { runtime, epoch, send } = await uncertainTask(operator, { ledgerPath });
       const commits = spyOn(runtime.ledger, "commitSessionReset");
-      using clock = stoppedClock();
-      send(resetCommand("voice-1", epoch, "reset"));
-      await clock.until(() => operator.actions.some(({ kind }) => kind === "abort"));
-      await clock.through(runtime.close());
-      await clock.pass(101);
+      {
+        using clock = stoppedClock();
+        send(resetCommand("voice-1", epoch, "reset"));
+        await clock.until(() => operator.actions.some(({ kind }) => kind === "abort"));
+        await clock.through(runtime.close());
+        await clock.pass(101);
+      }
       expect(commits).not.toHaveBeenCalled();
+      const next = new ObedientOperator();
+      next.emit({ kind: "cancelled", eventId: "ended", threadId: next.target.threadId });
+      await worksAfterRestart(ledgerPath, next);
     });
 
     test("is not made either if its thread was only found after that", async () => {
@@ -2844,15 +2882,41 @@ describe("sending work back to the operator", () => {
       found.resolve();
       await new Promise(setImmediate);
       expect(commits).not.toHaveBeenCalled();
+      await worksAfterRestart(ledgerPath);
     });
 
-    test("is still made while the daemon stops, as long as it can be saved", async () => {
+    test("is not made either if it stopped her own message until after that", async () => {
+      const waits = Promise.withResolvers<void>();
+      const ledgerPath = runtimeDatabasePath();
+      const errors: unknown[] = [];
+      const { runtime, epoch, send } = await uncertainTask(new HeldSendOperator(), {
+        ledgerPath,
+        onError: (error) => errors.push(error),
+      });
+      const commits = spyOn(runtime.ledger, "commitSessionReset");
+      using stop = spyOn(OwnPosts.prototype, "stop").mockReturnValue(waits.promise);
+      send(resetCommand("voice-1", epoch, "reset"));
+      await until(() => stop.mock.calls.length > 0);
+      await runtime.close();
+      waits.resolve();
+      await new Promise(setImmediate);
+      expect(commits).not.toHaveBeenCalled();
+      expect(errors).toEqual([]);
+      await worksAfterRestart(ledgerPath);
+    });
+
+    test("is refused as soon as the daemon stops, because its lookups could go on", async () => {
       const helpersClosed = Promise.withResolvers<void>();
-      const ledger = t3Ledger();
-      const { brainSubagents } = voicePluginFixture(ledger, dirname(runtimeDatabasePath()), []);
-      spyOn(brainSubagents, "close").mockReturnValue(helpersClosed.promise);
+      const ledgerPath = runtimeDatabasePath();
+      const ledger = t3Ledger(ledgerPath);
+      const { brainSubagents } = voicePluginFixture(ledger, dirname(ledgerPath), []);
+      const closeHelpers = brainSubagents.close.bind(brainSubagents);
+      spyOn(brainSubagents, "close").mockImplementation(async () => {
+        await closeHelpers();
+        await helpersClosed.promise;
+      });
       const operator = Object.assign(new HeldSendOperator(), { durableReceipts: true });
-      const { runtime, epoch, send } = await uncertainTask(operator, {
+      const { runtime, inbox, epoch, send } = await uncertainTask(operator, {
         ledger,
         brainSubagents,
         resetWaitMs: 600_000,
@@ -2861,11 +2925,13 @@ describe("sending work back to the operator", () => {
       await until(() => ledger.operatorSettling());
       const stopped = runtime.close();
       const { threadId } = operator.target;
-      operator.emit({ kind: "cancelled", eventId: "late", threadId });
-      await until(() => ledger.operatorGeneration("voice-1")?.threadGeneration === 2);
+      operator.emit({ kind: "cancelled", eventId: "ended", threadId });
+      const { error } = await inbox.type("error");
+      expect(error.message).toBe("Overseer is stopping");
       helpersClosed.resolve();
       await stopped;
       ledger.close();
+      await worksAfterRestart(ledgerPath);
     });
 
     test("is refused, and stops nothing, if the operator has no durable receipts", async () => {
