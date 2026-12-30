@@ -1087,9 +1087,10 @@ describe("with a guest in the room", () => {
 
   /**
    * She is asked for it and greets the guest herself, and somebody laughs over that. As the result
-   * comes the judge is unsure of it. At their next words it is as sure as `closed` says.
+   * comes the judge is unsure of it. At their next words it is as sure as `closed` says. It can also
+   * be the `outcome` of something that they approved, which was known by then.
    */
-  async function greeted(closed: number, missed: number) {
+  async function greeted(closed: number, missed: number, outcome?: true) {
     let reads = 0;
     const c = await asked({}, "", {
       classify: async ({ dialogue }) => (dialogue.at(-1)!.text === GREET ? "delegate" : "none"),
@@ -1112,7 +1113,10 @@ describe("with a guest in the room", () => {
     c.she(now(), now() + 1_500, HOLA);
     c.owner(now() + 200, now() + 1_400, "[laugh] Hola, hola…");
     await handedOver();
-    await c.answer({ summary: GREETING }, { request: GREET });
+    await c.answer(
+      { summary: GREETING },
+      { request: GREET, ...(outcome && { outcomeKnownAt: from }) },
+    );
     const given = c.socket.sent.findLast(({ type }) => type === "session.commentary.append");
     c.socket.emit({
       type: "session.commentary.appended",
@@ -1137,13 +1141,14 @@ describe("with a guest in the room", () => {
     expect(await greeted(0.97, 0.3)).toEqual({ reads: 2, pressed: [] });
   });
 
-  test("in doubt, or if they would miss it, it stays open", async () => {
-    for (const [closed, missed] of [
+  test("in doubt, if they would miss it or if it came of what they approved, it stays open", async () => {
+    for (const [closed, missed, outcome] of [
       [0.6, 0.3],
       [0.97, 0.9],
       [0.1, 0.9],
+      [0.97, 0.3, true],
     ] as const) {
-      const { reads, pressed } = await greeted(closed, missed);
+      const { reads, pressed } = await greeted(closed, missed, outcome);
       expect(reads).toBeGreaterThan(4);
       expect(pressed).not.toEqual([]);
     }

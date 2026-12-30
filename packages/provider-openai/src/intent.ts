@@ -3738,6 +3738,8 @@ export type HeardJudge = (
      * what is missing at the end of one is no mistake of hers.
      */
     spokenOver?: readonly number[];
+    /** By result, whether they have to have heard it, however little it seems to say. */
+    mustBeHeard?: readonly boolean[];
     /** By result, the requests of which it is asked which one it answers. */
     requests?: readonly (readonly string[])[];
     /** Nobody is speaking, and she may begin. */
@@ -3756,7 +3758,10 @@ export type HeardJudge = (
 ) => Promise<{
   /** By result, how it stands on this call. One without an answer is left out. */
   verdicts: ReadonlyArray<HeardVerdict | undefined>;
-  /** By result, the turn that settled it, or most likely did. None if a later result replaces it. */
+  /**
+   * By result, the turn that settled it, or most likely did. None if a later result replaces it, or
+   * if they spoke over that turn and would miss nothing of it.
+   */
   settledIn?: ReadonlyArray<number | undefined>;
   /** By result, the turns that may have settled it. What is left of the unread ones has not. */
   doubtful?: ReadonlyArray<readonly number[]>;
@@ -4177,12 +4182,13 @@ export function createHeardJudge({
     if (groups.length < 2) return judge(input, owner);
     const askOf = (those: readonly number[]) => {
       const ofThose = <T>(each: readonly T[]) => those.map((place) => each[place]!);
-      const { results, unread, requests, compare } = input;
+      const { results, unread, mustBeHeard, requests, compare } = input;
       return judge(
         {
           ...input,
           results: ofThose(results),
           ...(unread && { unread: ofThose(unread) }),
+          ...(mustBeHeard && { mustBeHeard: ofThose(mustBeHeard) }),
           ...(requests && { requests: ofThose(requests) }),
           ...(compare && { compare: ofThose(compare) }),
         },
@@ -4433,23 +4439,24 @@ function heardJudgeOf({ today, ...options }: DecisionsOptions & { today: DayOfCa
           toCompare[index]!.length > 0 &&
           (contradicted !== undefined || !compared[index]!.length) &&
           inCutOff.length === cutOff[index]!.length;
+        const isOver = ({ turn }: { turn: number }) => input.spokenOver?.includes(turn) === true;
+        // Whether they caught every word matters only if they would miss some of it. So what says
+        // nothing of its own is settled also where somebody laughed or spoke over it.
+        const isSmallTalk =
+          missed !== undefined &&
+          nothing > missed + done &&
+          !result.waitsForUser &&
+          !input.mustBeHeard?.[index] &&
+          wrongTurn === undefined;
         // What the result proves wrong was not it, and the user only knows what she told them. She
         // can have put it right later.
         const isHeard = ({ turn }: { turn: number }) =>
-          !input.spokenOver?.includes(turn) &&
+          (isSmallTalk || !isOver({ turn })) &&
           (wrongTurn === undefined || (turn > wrongTurn && dialogue[turn]!.role === "assistant"));
         const heard = named.filter(isHeard);
         const isTold =
           (heard.length > 0 || replaced > UNTOLD_THRESHOLD) &&
           closed - shareOf(inTurns.filter((one) => !isHeard(one))) >= closedFrom(result);
-        // Whether they caught every word matters only if they would miss some of it. So what she has
-        // surely said and says nothing of its own is over, also if somebody laughed or spoke over it.
-        const isSmallTalk = missed !== undefined && nothing > Math.max(missed, done);
-        const isOver =
-          isSmallTalk &&
-          !result.waitsForUser &&
-          wrongTurn === undefined &&
-          closed >= CLOSED_THRESHOLD;
         // Thanks and a goodbye sound as if they needed no word of anything more. So unless it is
         // settled, these words say nothing of a result that they may not even know of.
         const isGoodbye = ({ turn }: { turn: number }) =>
@@ -4467,15 +4474,15 @@ function heardJudgeOf({ today, ...options }: DecisionsOptions & { today: DayOfCa
         // Before she has said a word since, what speaks for that is about something else.
         if (verdict && leansTo > OPEN_THRESHOLD && !result.cameAfterHerLastWords)
           verdict = "likely_told";
-        if (verdict && (isTold || isOver)) verdict = "told";
+        if (verdict && isTold) verdict = "told";
         const [request] = likely(
           `request_${index + 1}`,
           requests[index]!.map((_, turn) => ({ value: `request_${turn + 1}`, turn })),
         );
         return {
           verdict,
-          // What is over rests on no turn that they had to hear.
-          settledIn: (isTold ? heard : isOver ? [] : named)[0]?.turn,
+          // Where it is no matter that they spoke over it, it rests on no turn that they had to hear.
+          settledIn: (isTold ? heard.filter((one) => !isOver(one)) : named)[0]?.turn,
           doubtful: doubtful.filter((one) => !isGoodbye(one)).map(({ turn }) => turn),
           isMissed,
           isTrivial: nothing >= CLOSED_THRESHOLD,

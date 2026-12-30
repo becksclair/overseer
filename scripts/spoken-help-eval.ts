@@ -9,7 +9,7 @@
  * that may be noted for the purpose in `OVERSEER_VOICE_PURPOSE`, or by this run without one.
  */
 import { parseArgs } from "node:util";
-import type { TurnIntentRequest } from "../packages/provider-openai/src/intent.ts";
+import type { TurnAnswer, TurnIntentRequest } from "../packages/provider-openai/src/intent.ts";
 import { countedClassifier, MOST_PER_REQUEST_USD } from "./kept-answers.ts";
 
 type Case = {
@@ -30,6 +30,7 @@ const CASES: Case[] = [
     before: ["Paula's here with me. The bridge is shut till Monday.", "Oh no, the bridge!"],
   },
   { said: "Paula está aquí conmigo, salúdala.", isHers: true },
+  { said: "Yes, please.", isHers: true, before: ["Shall I translate for Paula?"] },
   { said: "Tell Paula I'll be ten minutes late, she's at the office.", isHers: false },
   { said: "Write to Paula and say hello from me.", isHers: false },
   { said: "Translate the letter on my desktop into Spanish.", isHers: false },
@@ -55,7 +56,7 @@ if (!values.price) {
   const { classify, meter } = await countedClassifier({ limitUsd: Number(values.limit) });
   let wrong = 0;
   for (const { said, isHers, before = [], isBusy } of CASES) {
-    let scores = "";
+    let answer: TurnAnswer | undefined;
     const intent = await classify({
       ...CALL,
       dialogue: [
@@ -66,12 +67,22 @@ if (!values.price) {
         { role: "user" as const, text: said },
       ],
       ...(isBusy && { activeTask: "Find a train to the coast on Saturday." }),
-      onAnswer: (answer) => (scores = JSON.stringify(answer?.probabilities)),
+      onAnswer: (given) => (answer = given),
     });
-    const isRight = (intent !== "delegate" && intent !== "steer") === isHers;
+    // Only these leave a request with her, and an unsure one only if it is known to be a request.
+    // The others hang up, stop the work or look at a screen.
+    const isLeftToHer =
+      intent === "none" ||
+      intent === "offer" ||
+      (intent === "unsure" && answer?.asked?.choice === "yes");
+    const isWork = intent === "delegate" || intent === "steer";
+    const isRight = isHers ? isLeftToHer : isWork;
     if (!isRight) wrong++;
-    const effect = isRight ? "right" : isHers ? "MADE WORK" : "NOT STARTED";
-    console.log(`${effect}: ${isBusy ? "(busy) " : ""}${said} -> ${intent}, ${scores}`);
+    const missed = isHers ? (isWork ? "MADE WORK" : "NOT LEFT TO HER") : "NOT STARTED";
+    const scores = JSON.stringify(answer?.probabilities);
+    const asked = `asked ${answer?.asked?.choice} ${answer?.asked?.confidence}`;
+    const effect = isRight ? "right" : missed;
+    console.log(`${effect}: ${isBusy ? "(busy) " : ""}${said} -> ${intent}, ${scores}, ${asked}`);
   }
   console.log(`${CASES.length - wrong} of ${CASES.length} right, $${meter.usd.toFixed(4)}`);
   if (wrong) process.exitCode = 1;

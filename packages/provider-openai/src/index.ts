@@ -6009,7 +6009,8 @@ export class OpenAiLiveGateway {
     this.noteMissedLooks(call, turn);
     this.noteUnreminded(call, turn);
     if (call.unheardJudgedIn === turn) return;
-    // One that surely says nothing is not read at every turn to come, but still as they leave.
+    // One that surely says nothing is not read at every turn to come. It stays open, and a followed
+    // one is read once more as the call ends (see `judgeLastWords`).
     const answers = this.openAnswers(call, turn.startMs, "turn").filter(
       ({ isLeftToHer, isTrivial }) => !(isLeftToHer && isTrivial),
     );
@@ -6536,6 +6537,10 @@ export class OpenAiLiveGateway {
     const spokenOver = read.flatMap((turn, index) =>
       this.isTalkedOver(call, turn) ? [index] : [],
     );
+    // What came of something they approved, and that she had told them something wrong.
+    const mustBeHeard = asked.map(
+      ({ answer }) => isOutcome(answer) || answer.corrects !== undefined,
+    );
     // Only where she may be about to read of it.
     const requests = asked.map(({ answer }) => {
       const all = answer.request?.split("\n") ?? [];
@@ -6552,6 +6557,7 @@ export class OpenAiLiveGateway {
           results: asked.map(({ result }) => result),
           unread,
           ...(spokenOver.length && { spokenOver }),
+          ...(mustBeHeard.includes(true) && { mustBeHeard }),
           ...(requests.some(({ length }) => length) && { requests }),
           isSilent: at === "silence",
           ...((at === "reply" || at === "leaving") && { isReplyDue: true }),

@@ -1753,6 +1753,37 @@ describe("a result that she only has among what she knows", () => {
     },
   );
 
+  test("that surely says nothing is read again only as the call ends, if she has spoken since", async () => {
+    let verdictNow: HeardVerdict = "minor";
+    const reads: string[] = [];
+    const c = await call(() => "minor", {
+      judgeHeard: async ({ results, isReplyDue }) => {
+        if (results.length) reads.push(isReplyDue ? "leaving" : verdictNow);
+        return {
+          verdicts: results.map(() => verdictNow),
+          isMissed: results.map(() => false),
+          isTrivial: results.map(() => true),
+          mayBegin: false,
+        };
+      },
+    });
+    const told: string[] = [];
+    c.gateway.followResult(CALL, { ...late().result, onTold: () => told.push("told") });
+    c.owner(4_000, 5_000, "So.");
+    await turnEnds();
+    c.she(6_000, 7_000, "Hello Paula, how lovely!");
+    await turnEnds();
+    c.owner(8_000, 9_000, "That's all. Bye!");
+    await turnEnds();
+    // A goodbye by itself is no reason to read it.
+    expect(reads).toEqual(["minor"]);
+    verdictNow = "told";
+    void c.gateway.closeCall("session");
+    await verdict();
+    expect(reads).toEqual(["minor", "told"]);
+    expect(told).toEqual(["told"]);
+  });
+
   test("goes on as it stood, and ends once it is taken back", async () => {
     const c = await call(() => "awaited");
     const { result, takeBack } = late(["unclear", "noted"]);
@@ -2239,7 +2270,7 @@ test("a courtesy that nobody waits for is noted once and left to her", async () 
   expect(c.compact()).toContain("Result 1 she may not have heard: Let me know if you want more.");
 });
 
-test("what surely says nothing is not read at every turn once she has it, but is as they leave", async () => {
+test("what surely says nothing is not read at every turn once she has it, and is not lost", async () => {
   for (const isTrivial of [true, false]) {
     let reads = 0;
     const c = await call(() => "minor", {
@@ -6839,6 +6870,13 @@ describe("which turn settles a result", () => {
       ["but in doubt it stays open", found, SMALL, 0.7, "likely_told"],
       ["but not if they would miss it", found, { missed: 0.6, nothing: 0.4 }, 0.97, "likely_told"],
       ["nor if it says what was done", found, { missed: 0.1, done: 0.9 }, 0.97, "likely_told"],
+      [
+        "nor if that is only the likeliest of three",
+        found,
+        { missed: 0.33, done: 0.33, nothing: 0.34 },
+        0.97,
+        "likely_told",
+      ],
       ["nor if she has not said it", { none: 0.95, ...small }, SMALL, 0.2, "minor"],
     ] as const)("%s", async (_, result_1, missed_1, closed, stands) => {
       const { verdicts, settledIn } = await settled(
@@ -6847,6 +6885,31 @@ describe("which turn settles a result", () => {
       );
       expect(verdicts[0]).toBe(stands);
       if (stands === "told") expect(settledIn![0]).toBeUndefined();
+    });
+
+    test("but not if they have to have heard it", async () => {
+      const about = { result_1: found, missed_1: SMALL, heard_1: { closed: 0.97 } };
+      for (const must of [false, true]) {
+        const { verdicts } = await settled(about, { ...over, mustBeHeard: [must, false] });
+        expect(verdicts[0]).toBe(must ? "likely_told" : "told");
+        // Also where one of them is asked about by itself.
+        const results = [{ text: TULIPS, hasDate: true as const }, { text: ROSES }];
+        const apart = await settled(about, { ...over, results, mustBeHeard: [must, false] });
+        expect(apart.verdicts[0]).toBe(must ? "likely_told" : "told");
+      }
+    });
+
+    test("but not by many small shares of which none can be named", async () => {
+      const all = Array.from({ length: 12 }, (_, index) => dialogue[index % 4]!);
+      const each = Object.fromEntries(all.map((_, index) => [`turn_${index + 1}`, 0.08]));
+      const about = { result_1: { ...each, none: 0.04 }, missed_1: SMALL };
+      for (const spokenOver of [[], [1, 3]]) {
+        const { verdicts } = await settled(
+          { ...about, heard_1: { closed: 0.97 } },
+          { dialogue: all, unread: [[...all.keys()], []], spokenOver },
+        );
+        expect(verdicts[0]).toBe("likely_told");
+      }
     });
 
     test("and it is known that it says nothing only if that is sure", async () => {
