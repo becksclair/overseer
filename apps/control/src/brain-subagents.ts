@@ -182,6 +182,9 @@ function sessionContextOf(input: {
 const callOnlyAmong = (packages: readonly DiscoveredPortablePluginPackage[]) =>
   new Set(packages.filter((pkg) => pkg.sessionScope === "phone-call-only").map((pkg) => pkg.name));
 
+const descriptionOf = (pkg: DiscoveredPortablePluginPackage) =>
+  pkg.interface?.shortDescription ?? pkg.description;
+
 function pluginEnabled(
   pkg: DiscoveredPortablePluginPackage,
   install: { enabled: boolean } | undefined,
@@ -572,14 +575,16 @@ type CachedPluginInventory = {
 
 const DEFAULT_PLUGIN_INVENTORY_CACHE_TTL_MS = 5_000;
 
-type AvailablePlugin = { name: string; hasServers: boolean; isSignedIn: boolean };
-type ConnectedApps = { open: string[]; signedOut: string[] };
+/** `description` is what it says of itself, as its name need not show what it holds. */
+type ConnectedApp = { name: string; description?: string };
+type AvailablePlugin = ConnectedApp & { hasServers: boolean; isSignedIn: boolean };
+export type ConnectedApps = { open: ConnectedApp[]; signedOut: ConnectedApp[] };
 const appsOf = (plugins: readonly AvailablePlugin[]): ConnectedApps => {
-  const names = (isSignedIn: boolean) =>
+  const apps = (isSignedIn: boolean) =>
     plugins
       .filter((plugin) => plugin.hasServers && plugin.isSignedIn === isSignedIn)
-      .map(({ name }) => name);
-  return { open: names(true), signedOut: names(false) };
+      .map(({ name, description }) => ({ name, description }));
+  return { open: apps(true), signedOut: apps(false) };
 };
 
 async function statPathToken(path: string): Promise<string> {
@@ -858,7 +863,7 @@ const BEFORE_YOU_ANSWER =
   "A worker here still runs. The voice on the line gets its result only through your answer to this request, so if the other person waits for it, you have told them to hold, or it is still checking whether what was agreed suits the owner, call wait_agent before you answer: a clash can be put right only while the call goes on. The conversation goes on meanwhile. After your answer it still finishes its job, and what comes of that reaches the owner alone.";
 type RunningAgent = { status?: string };
 
-/** Says next to a worker that still runs what her answer ends. A call can be over before it is. */
+/** Says next to a worker that still runs what her answer ends, while there is a call. */
 function remindingToWait(reply: unknown) {
   const { data } = (reply ?? {}) as { data?: RunningAgent & { agents?: RunningAgent[] } };
   const isRunning = (data?.agents ?? [data]).some((agent) => agent?.status === "running");
@@ -2388,6 +2393,7 @@ export class BrainSubagentCoordinator {
       )
       .map(({ pkg, mcpServers, oauthStatus, signInEndsAtMs }) => ({
         name: pkg.name,
+        description: descriptionOf(pkg),
         hasServers: mcpServers.length > 0,
         isSignedIn: oauthStatus !== "disconnected" && signInEndsAtMs > now,
       }));
@@ -2424,7 +2430,7 @@ export class BrainSubagentCoordinator {
       results.push({
         name: entry.pkg.name,
         displayName: entry.pkg.interface?.displayName ?? entry.pkg.name,
-        description: entry.pkg.interface?.shortDescription ?? entry.pkg.description,
+        description: descriptionOf(entry.pkg),
         ...(entry.pkg.interface?.category && { category: entry.pkg.interface.category }),
         enabled: entry.enabled,
         permissionTier: entry.permissionTier,
@@ -2735,6 +2741,8 @@ export class BrainSubagentCoordinator {
       trustTier?: TrustTier;
       /** The jobs come from a call with somebody else, whose words can be in them. */
       briefedOnCall?: boolean;
+      /** Whether somebody else is on the line who could still be told what a worker finds. */
+      isOnCall?(): boolean;
       authorizePluginCall?: PortableMcpCallAuthorization;
     } & SessionChannelContext & { session?: SessionChannelContext },
   ): OperatorToolBinding {
@@ -3125,7 +3133,7 @@ export class BrainSubagentCoordinator {
         const began = new Date().toISOString();
         const reply = await binding.invoke(name, rawArgs, call);
         if (isCurrent() || name === CLOSE_AGENT_TOOL_NAME)
-          return params.briefedOnCall ? remindingToWait(reply) : reply;
+          return params.isOnCall?.() ? remindingToWait(reply) : reply;
         // The session changed hands while a worker ran, so this reply is not for whoever has it now.
         if (!ephemeralReplay) {
           const thread = `${sessionId}/${threadGeneration}`;

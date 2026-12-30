@@ -2107,12 +2107,14 @@ describe("sending work back to the operator", () => {
       operatorFinish(operator, "phone-finish");
       const commandId = operator.actions[0]!.commandId;
       await until(() => runtime.ledger.taskDispatchForCommand(commandId)?.state === "completed");
-      // Nothing is to come of the call any more, so the session holds nothing for it either.
-      expect(runtime.canHoldWorkerResults("voice-1")).toBeFalse();
+      // She had hung up by then, so the result waits for the report of the call.
+      expect(runtime.canHoldWorkerResults("voice-1")).toBeTrue();
       const closed = await openAiCall(runtime, "DELETE", {
         connectionEpoch: session.connectionEpoch,
       });
       expect(closed.ok).toBeTrue();
+      // Once that is written, nothing is to come of the call any more.
+      await until(() => !ledger.database.query("SELECT 1 FROM job_alerts").get());
 
       // A new ordinary call omits sessionChannel and must return cleanly to standard owner mode.
       expect((await postCall()).ok).toBeTrue();

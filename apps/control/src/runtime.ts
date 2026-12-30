@@ -477,6 +477,7 @@ import { ObjectiveTool, objectiveBrief } from "./objective-tool.ts";
 import { ThreadObjectives } from "./objective-access.ts";
 import { brainObjectiveRunner, type ObjectiveBrain } from "./objective-runner.ts";
 import { MessageWakes } from "./message-wakes.ts";
+import { freshCallNotes } from "./fresh-call-notes.ts";
 import { considerMessages } from "./message-runner.ts";
 import { ownerReads } from "./owner-reads.ts";
 import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
@@ -2052,7 +2053,7 @@ type DispatchStart = {
   /** What the call with somebody else that asked for it went by then. */
   externalPhone?: AskedBy["externalPhone"];
   /** That call is over, and this is what its work gets one more turn for. */
-  afterCall?: { note: string; stands: () => boolean };
+  afterCall?: Pick<AfterCallTurn, "note" | "ringAgain"> & { stands: () => boolean };
   /** What the call shared of the calendar when the request began, for one that goes on later. */
   callCalendar?: CallCalendarRead | undefined;
   foregroundTools?: {
@@ -5488,10 +5489,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const accepted = () => void lastTools.set(thread, { generation, hadNone: !tools.size });
     if (!isPrivateTask(task)) {
       const apps =
-        tools.has(LIST_CONNECTED_READS) &&
-        options.brainSubagents &&
-        appsOnCall(options.brainSubagents.connectedApps());
-      return { text: [toolFacts(hasTools), apps].filter(Boolean).join(" "), accepted };
+        tools.has(LIST_CONNECTED_READS) && options.brainSubagents
+          ? appsOnCall(options.brainSubagents.connectedApps())
+          : undefined;
+      return { text: toolFacts(hasTools), apps, accepted };
     }
     const text = sourceFacts({
       ...hasTools,
@@ -8292,6 +8293,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       sessionId,
       signal,
     });
+  const unattendedRules = () =>
+    ledger.standingInstructions.prompt(clockIn(options.ownerClock?.timeZone));
   const objectiveRunner =
     options.objectiveRunner ??
     (options.objectiveBrain &&
@@ -8316,7 +8319,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           calendar: goalCalendarBinding,
           reads: unattendedReads,
         }),
-        rules: () => ledger.standingInstructions.prompt(clockIn(options.ownerClock?.timeZone)),
+        rules: unattendedRules,
         postsInChat: () => ledger.ownWriting().enabled,
         deliver({ objective, check, message, failureSummary, eventId }) {
           const { id, title, origin } = objective;
@@ -9315,6 +9318,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                         afterCall: {
                           ownerHolds: () => !closing && afterCall?.stands() !== false,
                           jobRuns: () => isUnderWay() && afterCall?.stands() !== false,
+                          ringAgain: afterCall?.ringAgain,
                         },
                       }),
                       previousTask: previousTaskOf(claimed),
@@ -9436,13 +9440,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     )
                   : undefined;
               const action =
-                (known || visitHours) && cued.kind === "prompt"
+                (known || visitHours || facts?.apps) && cued.kind === "prompt"
                   ? {
                       ...cued,
+                      ...(facts?.apps && { hostData: facts.apps }),
                       // The context of the owner's device is not for an outside caller.
                       ...(isOutsideCaller
-                        ? { hostNote: known }
-                        : {
+                        ? known && { hostNote: known }
+                        : (known || visitHours) && {
                             deviceContext: [cued.deviceContext, visitHours, known]
                               .filter(Boolean)
                               .join("\n\n"),
@@ -10038,8 +10043,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             ...action,
             ...(followupTrustTier === "external_phone"
               ? { deviceContext: undefined, background: undefined }
-              : facts?.text && {
-                  deviceContext: [action.deviceContext, facts.text].filter(Boolean).join("\n\n"),
+              : {
+                  ...(facts?.text && {
+                    deviceContext: [action.deviceContext, facts.text].filter(Boolean).join("\n\n"),
+                  }),
+                  ...(facts?.apps && { hostData: facts.apps }),
                 }),
             // Where nothing is said of the owner's sources, because others may be listening.
             ...(!tools &&
@@ -14316,6 +14324,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       store: ledger.phoneErrands,
       getPhoneLineSettings: () => ledger.phoneLineSettings(),
       phoneLineControl: options.phoneLineControl ?? service.phoneLineControl,
+      ...(messageBrain && {
+        lookAgain: (call, signal) =>
+          freshCallNotes({
+            brain: messageBrain,
+            reads: unattendedReads,
+            call,
+            signal,
+            rules: unattendedRules,
+          }),
+      }),
       callPhones: service.callPhones,
       researchSources: options.outboundResearchSources,
       preCallResearch: options.preCallResearch,
@@ -20530,7 +20548,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     moveCards(sessionId);
     dispatchPending(ledger.taskDispatchForCommand(commandId)!, {
       externalPhone: connection.externalPhone,
-      afterCall: { note: turn.note, stands },
+      afterCall: { note: turn.note, ringAgain: turn.ringAgain, stands },
       foregroundTools: {
         scope: { ...connection.toolContext!, taskId: jobId, dispatchId: commandId },
         trigger: "read-only",
