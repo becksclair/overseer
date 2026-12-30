@@ -182,6 +182,8 @@ export type TurnIntentRequest = {
   onLookupMode?: (mode: "ordinary" | "fresh" | "poll") => void;
   /** Something stops messages from going out now. Called when this turn asks for one to be sent. */
   onSendsMessage?: () => void;
+  /** Called if this turn tells of going to a place that keeps opening hours. */
+  onVisit?: () => void;
   /**
    * The assistant has said something that is not in `dialogue`, right before the words in `before` or
    * else the last turn. `onAnswersTo` hears what shows what that turn is about: its own words, what
@@ -263,6 +265,8 @@ export type TurnAnswer = {
   lastingWish?: { choice: string; confidence: number };
   /** What they put right that they had said before, where it was asked. */
   putsRight?: { choice: string; confidence: number };
+  /** Whether the turn tells of going to a place that keeps opening hours, where it was asked. */
+  visit?: { choice: string; confidence: number };
 };
 
 export type TurnClassifier = (
@@ -291,6 +295,28 @@ const SENDS_MESSAGE: Question = {
   ],
 };
 const SENDS_MESSAGE_MIN_CONFIDENCE = 0.75;
+
+/**
+ * Asked beside the intent, so that a plan told in passing can be held against the opening hours of
+ * the place. A needless yes costs a quiet look-up that nobody hears of.
+ */
+const VISIT: Question = {
+  name: "visit",
+  instructions:
+    "Does the user's last turn tell of going to a place that the public can find closed?",
+  choices: [
+    {
+      value: "yes",
+      description:
+        "The user, or somebody with or for them, still means to go to a shop, a restaurant, a museum, an office, a pharmacy or another place that keeps opening hours, today or later, here or in another town. A remark in passing is enough, and so is a turn that adds the place, the day or the time to such a plan",
+    },
+    {
+      value: "no",
+      description:
+        "No such visit is ahead: going to somebody's home, to a park, a beach or a street, home or to their own work; a visit that is over or called off; an order, a delivery or a phone call; or a place that they only talk about. Also a reaction to a plan that the turn leaves as it was",
+    },
+  ],
+};
 
 /**
  * Asked beside the intent when the assistant has said something that the judge is not shown. A bare
@@ -795,6 +821,12 @@ function correctionRoute(
 }
 
 const CHANGES_KEPT_MIN_CONFIDENCE = 0.3;
+/**
+ * Where the words are taken for talk, only this question makes work of them. `changes-kept-eval.ts`
+ * found corrections among those from 0.52 on, and mere talk up to 0.49 but for one at 0.64.
+ */
+const TALK_CHANGES_KEPT_MIN_CONFIDENCE = 0.5;
+const TALK = new Set(["none", "offer", "acknowledge", "hangup"]);
 
 /**
  * Asked beside it. A wish for the future said in passing sounds like talk, a request and an offer all
@@ -1545,6 +1577,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       kept,
       unsaved,
       onLasting,
+      onVisit,
       onStopMacToo,
       askIfAsked,
       onLookupMode,
@@ -2128,6 +2161,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
           ...(askIfAsked ? [ASKED] : []),
           ...(onAsksNoState ? [ASKS_STATE] : []),
           ...(asksPutsRight ? [PUTS_RIGHT] : []),
+          ...(onVisit ? [VISIT] : []),
           CALLED_OFF,
         ],
         signal,
@@ -2135,6 +2169,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       const calledOff = additional.pop();
       const aboutKept = await judgedKept;
       const [changesKept, lastingWish] = aboutKept ?? [];
+      const visit = onVisit && additional.pop();
       const putsRight = asksPutsRight ? additional.pop() : undefined;
       const asksState = onAsksNoState && additional.pop();
       const asked = askIfAsked ? additional.pop() : undefined;
@@ -2156,7 +2191,10 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       const correction =
         changesKept &&
         changesKept.choice !== "no" &&
-        changesKept.confidence >= CHANGES_KEPT_MIN_CONFIDENCE &&
+        changesKept.confidence >=
+          (changesKept.choice === "yes" && answer && TALK.has(answer.choice)
+            ? TALK_CHANGES_KEPT_MIN_CONFIDENCE
+            : CHANGES_KEPT_MIN_CONFIDENCE) &&
         (!askScreen || needsNoScreen)
           ? changesKept
           : undefined;
@@ -2269,6 +2307,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         );
       if (sends?.choice === "yes" && sends.confidence >= SENDS_MESSAGE_MIN_CONFIDENCE)
         onSendsMessage?.();
+      if (visit?.choice === "yes") onVisit?.();
       const lookup = additional[0];
       if (
         desktopMode &&
@@ -2304,6 +2343,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
           ...(changesKept && { changesKept: verdictOf(changesKept) }),
           ...(lastingWish && { lastingWish: verdictOf(lastingWish) }),
           ...(putsRight && { putsRight: verdictOf(putsRight) }),
+          ...(visit && { visit: verdictOf(visit) }),
         },
       );
       if (!answer) return "unsure";
