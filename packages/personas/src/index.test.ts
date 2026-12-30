@@ -68,11 +68,16 @@ describe("persona packages", () => {
 
   test("reading guidance belongs to the persona and respects the selected accent", () => {
     const registry = loadBundledPersonas();
-    for (const persona of registry.all()) {
+    for (const id of ["sky", "kate-public"]) {
+      const persona = registry.get(id);
       expect(persona.readingStyle).toBeTruthy();
       for (const voice of persona.voiceOptions?.openai ?? []) {
         expect(personaReadingStyle(persona, voice.id)).toContain(persona.readingStyle!);
       }
+    }
+    for (const id of ["base", "marta", "marta-public", "renata-public"]) {
+      const persona = registry.get(id);
+      expect(personaReadingStyle(persona, persona.voices.openai)).toBe("");
     }
     const kate = registry.get("sky");
     expect(personaReadingStyle(kate, kate.voices.openai)).toContain("General American");
@@ -83,12 +88,12 @@ describe("persona packages", () => {
 
   test("bundled package hashes stay fixed for a given revision so installed ledgers can reopen", () => {
     const released: Record<string, string> = {
-      "base:8": "1dd8c1c81a2e7091909074916a462d3bf5b828aab9331a75d216d4872b3cdae1",
-      "kate-public:12": "8fdc5841c91cb53481b45eb9eb5998d006ab1328d0a98685a87c4797cd9495d6",
-      "marta:11": "67ec88e099f63e4e46171a6f777a45474154c2646cc3dbd96b456693c48fbba9",
-      "marta-public:17": "16e3889f474483f2fcfc0202152759917aac6aa606a8afa587f6e32825ff1439",
-      "renata-public:4": "315d7a569bac93a8e12f66368ab70148486c2397d82b8386241023a90d9fd47b",
-      "sky:22": "cfe330a48dce9997b1e3def4b4716b9866189750dbf0cbe88d9d8af7719556aa",
+      "base:7": "73bca91ae7624d8ef6316f01f3d0fb0a31585aa3f649fe216dab1184e4fff17d",
+      "kate-public:12": "c5be1b39e69ba9787f3b1458cd21598643e1afa9f5ce7acb03b537a4daa5747d",
+      "marta:10": "537ad5de6fca118dc23ff8a64de54668c9713ddc5cee1f208e51590a4b91d058",
+      "marta-public:16": "515c30770f5536c53eee5db47de77ea7ce7530f19bd8d6e1288904686cead170",
+      "renata-public:3": "b8a82b165d8fca135ade7ccb0023d74891901787369a8b767769b88c1dd83e7d",
+      "sky:22": "23d52e730778e6c1a6ab0baea4534a63babe8bc359b58fb8417343d98201773c",
     };
     for (const persona of loadBundledPersonas().all()) {
       const key = `${persona.id}:${persona.revision}`;
@@ -117,11 +122,11 @@ describe("persona packages", () => {
 
   test("voice prompts are what they were before Kate's identity was shared with her text prompt", () => {
     const spoken: Record<string, string> = {
-      "base:8": "14bf633e0f4303f40aabc9bd91918527e37e30d554e7b4ea70095731a8c87b70",
+      "base:7": "14bf633e0f4303f40aabc9bd91918527e37e30d554e7b4ea70095731a8c87b70",
       "kate-public:12": "122bf9aef7ba37e7c27e3dc2e0ffc1a8495e54ac64a6b1f11577b917b5be6406",
-      "marta:11": "00c1b07f3a3bf40271e69af5010a593a69a145f94e0824401438e7fc51a93a77",
-      "marta-public:17": "57f7e42d871b241d688d0eaf1356a7fd82a22ad5e633f28b21079b198e510bf5",
-      "renata-public:4": "a8d7ed4db622e7342ec6c7b9ba6133d9833d9b9e10caafe4fed89f8506e322ed",
+      "marta:10": "00c1b07f3a3bf40271e69af5010a593a69a145f94e0824401438e7fc51a93a77",
+      "marta-public:16": "57f7e42d871b241d688d0eaf1356a7fd82a22ad5e633f28b21079b198e510bf5",
+      "renata-public:3": "a8d7ed4db622e7342ec6c7b9ba6133d9833d9b9e10caafe4fed89f8506e322ed",
       "sky:22": "3a6e81aa03735af27321446f16e79d7ab4cf4498463ac1902daf3909be0f7146",
     };
     const now = loadBundledPersonas()
@@ -170,11 +175,11 @@ describe("persona packages", () => {
         )
         .toSorted((a, b) => a.id.localeCompare(b.id)),
     ).toEqual([
-      { id: "base", revision: 8 },
+      { id: "base", revision: 7 },
       { id: "kate-public", revision: 12, audience: "public" },
-      { id: "marta", revision: 11 },
-      { id: "marta-public", revision: 17, audience: "public" },
-      { id: "renata-public", revision: 4, audience: "public" },
+      { id: "marta", revision: 10 },
+      { id: "marta-public", revision: 16, audience: "public" },
+      { id: "renata-public", revision: 3, audience: "public" },
       { id: "sky", revision: 22 },
     ]);
     const base = registry.get("base");
