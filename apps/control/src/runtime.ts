@@ -8572,25 +8572,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ),
       };
     },
-    unread(sessionId) {
-      const posts = jobAlerts.unreadPosts(sessionId);
-      const { full } = clockIn(options.ownerClock?.timeZone, true);
-      const shown = readSharedTurns(ledger.database, sessionId, {
-        sequences: posts.keys(),
-      }).turns.filter(({ message }) => !message.isHidden);
-      return {
-        messages: shown.map(({ event, message }) => {
-          const { itemId, createdAt } = posts.get(event.sequence)!;
-          return { id: itemId, writtenAt: full(createdAt), text: message.text };
-        }),
-        sources: eventSources(
-          ledger.database,
-          sessionId,
-          shown.map(({ event }) => event),
-        ),
-      };
-    },
-    replace: (sessionId, ids) => jobAlerts.replacePosts(sessionId, ids),
     post: postToOwner,
     recheck: (sessionId) => jobChanged(sessionId),
     tellCall,
