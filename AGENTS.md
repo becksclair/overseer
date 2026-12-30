@@ -46,9 +46,18 @@ Give evaluators the original request, constraints and full conversation, includi
 
 If a grader rejects a valid response, fix the grader and verify it still catches a real failure. Never weaken a test or replace a difficult scenario to get a pass. A clean call can help diagnose a noisy one. Verify the fix under the original conditions.
 
-### Rehearse before paying for a voice
+### Make every paid check settle something
 
-Settle facts, tools and deliveries on the rehearsal line. Replay a recorded call after changing only how it is checked. Try new wording for codes on a one-sided probe, shorten a scene to the beats that changed while iterating, and run whole scenes and large counts once, on the final version. Place live calls for what only a voice can show, with several checks in a call and a replayed opening where the scenario allows it. Both sides of a live call stay on a voice model that hears and speaks like a person. Never replace the simulated person with a text model and synthesized speech. `verify-overseer-voice` explains how.
+This covers live calls, model comparisons and any other eval that spends credit. Pick the smallest check that can answer the question and run it on your own judgment. The owner expects economy here, not a request for approval or a cost report.
+
+- **Name the decision first.** Know which result would change what you do next. If none would, skip the check.
+- **Rehearse, then pay.** Settle facts, tools and deliveries on the rehearsal line. Replay a recorded call after changing only how it is checked. Try new wording for codes on a one-sided probe, and shorten a scene to the beats that changed while iterating. Place live calls for what only a voice can show.
+- **Start with a handful.** Choose a few cases where the change should matter and a few where nothing should change. For an intermittent fault, repeat the failing case. Stop once the answer is clear, in either direction. Go larger only while the result is still mixed or when the failure rate itself decides the merge, and state what the extra runs will decide.
+- **Prove the final version.** Save whole scenes and the last live proof for reviewed code that is ready to merge. Proof carries over while the code it covers stays the same.
+- **Share calls.** Put several checks, and compatible changes from other branches, into one call. Use a replayed opening where the scenario allows it.
+- **Use the ChatGPT plan** when it offers the same model through the path under test.
+
+Save on the number and length of calls, never on their realism. Both sides of a live call stay on a voice model that hears and speaks like a person. Never replace the simulated person with a text model and synthesized speech. `verify-overseer-voice` explains how to rehearse, probe, replay and see what was already spent.
 
 ### Evaluate GPT Live conversations by listening
 
