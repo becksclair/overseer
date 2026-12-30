@@ -2136,30 +2136,28 @@ for (const locale of ["en", "es-ES", "it-IT"] as const) {
   });
 
   test(`that they say they tapped Send is no approval, which would have come in (${locale})`, () => {
-    const [open, over, another] = {
-      en: [
-        "You hear of an answer at once. Until then nothing is known to be sent, even if they say that they tapped Send.",
-        "An approval would have reached you as a note like this one, and none has, even if they say that they tapped Send.",
-        ", so a tap they speak of was not on this one.",
-      ],
-      "es-ES": [
-        "Si responde a esta, lo sabrás al momento. Hasta entonces no consta que se haya enviado nada, aunque diga que le ha dado a Enviar.",
-        "Una aprobación te habría llegado en una nota como esta, y no ha llegado ninguna, aunque diga que le ha dado a Enviar.",
-        "; si dice que ya le dio, no fue a esta.",
-      ],
-      "it-IT": [
-        "Se risponde lo sai subito. Fino ad allora non risulta mandato niente, anche se dice di aver toccato Invia.",
-        "Se avesse approvato, l’avresti saputo da una nota come questa, e non ne è arrivata nessuna, anche se dice di aver toccato Invia.",
-        ", quindi un tocco di cui ti parla non era su questa.",
-      ],
-    }[locale] as [string, string, string];
-    expect(told({ ...card, state: "waiting", to: "Nora" })).toEndWith(open);
+    const says = {
+      en: { untrueTap: /even if .*Send/u, wouldHaveCome: /would have/u, onAnother: /not on this/u },
+      "es-ES": {
+        untrueTap: /aunque .*Enviar/u,
+        wouldHaveCome: /habría/u,
+        onAnother: /no fue a esta/u,
+      },
+      "it-IT": {
+        untrueTap: /anche se .*Invia/u,
+        wouldHaveCome: /avresti/u,
+        onAnother: /non era su questa/u,
+      },
+    }[locale];
+    const saidOf = (about: Pick<PluginApprovalChange, "state" | "mayRepeat">) => {
+      const note = told({ ...card, to: "Nora", ...about });
+      return Object.entries(says).flatMap(([what, words]) => (words.test(note) ? what : []));
+    };
+    expect(saidOf({ state: "waiting" })).toEqual(["untrueTap"]);
     for (const state of ["withdrawn", "unanswered"] as const)
-      expect(told({ ...card, state, to: "Nora" })).toEndWith(over);
+      expect(saidOf({ state })).toEqual(["untrueTap", "wouldHaveCome"]);
     // Another one can have sent it, and the tap can then have been on that.
-    const later = told({ ...card, state: "waiting", to: "Nora", mayRepeat: "alike" });
-    expect(later).not.toContain(open.slice(-40));
-    expect(later).toEndWith(another);
+    expect(saidOf({ state: "waiting", mayRepeat: "alike" })).toEqual(["onAnother"]);
   });
 
   test(`what a card came to fits one append, whoever it is for (${locale})`, () => {

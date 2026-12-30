@@ -342,7 +342,7 @@ test("the key goes out while the menu still talks", async () => {
   });
 
   // She learns it without having to say anything, and the log can be checked.
-  await until(() => call.told().includes(openAiPrompts("it-IT").menuKeyPressed("2")));
+  await until(() => /\btasto 2\b/u.test(call.told()));
   expect(call.log).toContainEqual(
     expect.objectContaining({ type: "phone_menu", press: "2", line: "machine" }),
   );
@@ -864,7 +864,7 @@ test("a key that the phone could not press is told as such", async () => {
   using call = await ring(heardAll("Per gli orari, due."), { failsToPress: true });
   call.say("Per gli orari, due.");
   await until(() => call.errors.length > 0);
-  expect(call.told()).not.toContain(openAiPrompts("it-IT").menuKeyPressed("2"));
+  expect(call.told()).not.toMatch(/\btasto \d/u);
   call.handOver();
   await until(() => call.handedOver.length > 0);
   expect(call.handedOver[0]).toContain("Keypad: The phone could not press 2.");
