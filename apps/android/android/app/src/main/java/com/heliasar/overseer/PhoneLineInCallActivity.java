@@ -620,7 +620,7 @@ public final class PhoneLineInCallActivity extends AppCompatActivity {
         String callId = latestCall != null ? latestCall.callId() : null;
         dtmfHistory.append(digit);
         dtmfDisplay.setText("DTMF: " + dtmfHistory);
-        controller.executeDtmfAsync(callId, String.valueOf(digit), 100, () -> true, result -> {});
+        controller.executeDtmfAsync(callId, String.valueOf(digit), 100, false, () -> true, result -> {});
     }
 
     private void scheduleAutoClose() {
