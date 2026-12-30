@@ -592,7 +592,7 @@ test.each<[string, AppointmentReading | undefined, number, string]>([
       line.ledger.database
         .query<{ appointments: string | null }, []>("SELECT appointments FROM incoming_calls")
         .get()!.appointments;
-    await until(() => line.requests.length > 1);
+    await until(() => line.requests.length > 1 && kept() !== null);
     expect(saves).toEqual([]);
     expect(kept()).toContain('"waiting"');
 
