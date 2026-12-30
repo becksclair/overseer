@@ -171,6 +171,12 @@ const PROMISES = {
   "es-ES": "- Después de esta llamada, Rebecca recibe un informe",
   "it-IT": "- Dopo questa telefonata Rebecca riceve un resoconto",
 } as const;
+/** What she offers a caller to pass on. */
+const RELAYS = {
+  en: ["take a message for Rebecca", "take what they offer along for her"],
+  "es-ES": ["tomar un recado para Rebecca", "apunta lo que ofrecen y pásaselo"],
+  "it-IT": ["prendere un messaggio per Rebecca", "prendi nota di quello che offrono e riferiscilo"],
+} as const;
 /** What the voice was told as the last call began. */
 const liveRulesOf = ({ voice }: Awaited<ReturnType<typeof phoneLine>>) =>
   voice.created.at(-1)!.persona.effectiveLiveInstructions;
@@ -789,6 +795,7 @@ test.each(["while they can try", "while no more tries are taken"])(
     expect(liveRulesOf(line)).not.toMatch(
       /gets a report|recibe un informe|riceve un resoconto|Pending Callback/iu,
     );
+    for (const relay of RELAYS["it-IT"]) expect(liveRulesOf(line)).not.toContain(relay);
     await call.say("caller: Is it the purple teapot?");
     await call.hangUp();
     await isReported(line, count);
@@ -821,6 +828,10 @@ test.each(["en", "es-ES", "it-IT"] as const)(
     expect(rules(false)).toContain(promise);
     expect(rules(true)).not.toContain(promise);
     expect(rules(false, "outbound")).not.toContain(promise);
+    for (const relay of RELAYS[locale]) {
+      expect(rules(false)).toContain(relay);
+      expect(rules(true)).not.toContain(relay);
+    }
   },
 );
 
@@ -960,7 +971,7 @@ test("the reader knows what came of the work for a call, and who hung up", async
   expect(says("The caller hung up, or the line dropped")).toEqual([false, false, true, false]);
   expect(says("still at some of the work")).toEqual([false, false, true, false]);
   expect(says("still waits for an answer")).toEqual([false, false, false, true]);
-  // A choice made for the owner is theirs to change, whatever else came of the call.
+  // The owner hears of a choice that was made for them, whatever else came of the call.
   expect(says("Renata Valli chose or accepted something for the owner")).toEqual(
     asked.map(() => true),
   );
