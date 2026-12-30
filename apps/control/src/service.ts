@@ -587,7 +587,7 @@ type SocketData = {
   principal: AuthPrincipal;
   actionProvider?: VoiceProvider;
   callLocality?: boolean;
-  reminderWatch?: { id: string; seen?: string };
+  reminderWatch?: { id: string; read: number; seen?: string };
   callCalendar?: CallCalendarInbox;
   intentActions?: boolean;
   desktopSnapshotActions?: boolean;
@@ -2309,7 +2309,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
       try {
         version ??= reminderVersion();
         if (version !== watch.seen && canWatchReminders(data))
-          socket.send(JSON.stringify({ type: "reminders.changed", watch: watch.id }));
+          socket.send(
+            JSON.stringify({ type: "reminders.changed", watch: watch.id, read: watch.read }),
+          );
       } catch {
         // A busy ledger or a lost hint retries until this socket's next successful read.
       }
@@ -4992,6 +4994,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   !canWatchReminders(data)
                 )
                   continue;
+                data.reminderWatch.read++;
                 data.reminderWatch.seen = reminderFingerprint(list);
                 reminderTimer ??= setInterval(checkReminderWatches, 5000).unref();
                 return json({ ...list, watch });
@@ -7184,7 +7187,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               data.principal.kind === "device" &&
               isOwnersDevice(data.principal.deviceId)
             )
-              data.reminderWatch = { id: crypto.randomUUID() };
+              data.reminderWatch = { id: crypto.randomUUID(), read: 0 };
             data.callDevice = readCallDevice(
               value.callDevice,
               init.owner,
@@ -7438,6 +7441,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
               ownsControlSession(data)
             )
               options.onPhoneHold?.(report.data);
+            return;
+          }
+          if (value?.type === "reminders.hidden") {
+            // Foreground return reads the list again. A delayed deferral must not
+            // silence that newer read, including on the very same socket.
+            const watch = data.reminderWatch;
+            if (watch && watch.id === value.watch && watch.read === value.read) delete watch.seen;
             return;
           }
           if (value?.type === "client.desktop-speech") {

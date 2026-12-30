@@ -74,7 +74,7 @@ test("the reminder watch retries lost hints and only a matching phone read settl
     );
     ledger.reminders.update(reminder.id, { revision: reminder.revision, enabled: false }, now);
     await clock.pass(5000, ws);
-    const hint = { type: "reminders.changed", watch };
+    const hint = { type: "reminders.changed", watch, read: 1 };
     expect(hints).toEqual([hint]);
     expect((await read("other")).watch).toBeUndefined();
     await clock.pass(5000, ws);
@@ -90,7 +90,14 @@ test("the reminder watch retries lost hints and only a matching phone read settl
     ledger.reminders.fireDue(Date.now() + 2000, now);
     await clock.pass(5000, ws);
     expect(hints).toHaveLength(3);
+    // A locked phone on a live call defers this watch until the next foreground read.
+    ws.send(JSON.stringify({ type: "reminders.hidden", watch, read: 2 }));
+    await clock.pass(60_000, ws);
+    expect(hints).toHaveLength(3);
     const [item] = (await read()).items;
+    // A delayed deferral cannot silence the replacement read.
+    ws.send(JSON.stringify({ type: "reminders.hidden", watch, read: 2 }));
+    await clock.pass(0, ws);
     const ack = await fetch(`http://127.0.0.1:${service.port}/v1/reminder-items/${item!.id}/ack`, {
       method: "POST",
       headers: { device: "other" },

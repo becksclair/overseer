@@ -59,8 +59,8 @@ export class ReminderFeed {
         if (id) refresh();
       },
       changed: (id: string) => {
-        // The socket stays up during a background call. Settle this hint once even
-        // while hidden, or the service will keep retrying it until the page returns.
+        // A foreground app can still have a covered page. Native defers background
+        // hints on the socket until the next foreground read.
         if (id && id === this.#watch) void this.refresh();
       },
     };

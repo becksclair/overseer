@@ -2593,6 +2593,11 @@ public class SecureCredentialPlugin extends Plugin {
                         }
                         try {
                             JSONObject value = new JSONObject(text);
+                            JSONObject deferred = ControlResume.deferReminders(foreground, value);
+                            if (deferred != null) {
+                                socket.send(deferred.toString());
+                                return;
+                            }
                             String type = value.optString("type");
                             if ("phone.action".equals(type)) {
                                 handlePhoneAction(socket, generation, target, value);

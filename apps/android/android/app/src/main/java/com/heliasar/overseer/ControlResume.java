@@ -70,6 +70,13 @@ final class ControlResume {
         return message;
     }
 
+    /** Background calls retain control but cannot read the private reminder list. */
+    static JSONObject deferReminders(boolean foreground, JSONObject hint) throws JSONException {
+        if (foreground || !"reminders.changed".equals(hint.optString("type"))) return null;
+        return new JSONObject().put("type", "reminders.hidden").put("watch", hint.getString("watch"))
+            .put("read", hint.getLong("read"));
+    }
+
     boolean session(JSONObject frame, String recipient) {
         if (!session(frame.optString("sessionId"), frame.optString("owner"),
                 frame.optString("provider"), frame.optInt("connectionEpoch"))) return false;

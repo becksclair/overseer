@@ -158,7 +158,7 @@ test("the strip stops polling only after a confirmed watch and recovers after a 
   visible = false;
   await clock.pass(60_000);
   expect(loads).toBe(13);
-  // The socket stays open in a background call, so settle its one hint.
+  // A foreground app with a covered page still settles its one hint.
   control.changed("first");
   await clock.pass(60_000);
   expect(loads).toBe(14);
