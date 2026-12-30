@@ -301,6 +301,7 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
       const pauseMs = parsed.data.pauseMs ?? DEFAULT_DTMF_PAUSE_MS;
       const press = {
         toolCallId: call.toolCallId,
+        digits,
         isNumber: purpose === "number",
         isTone: sendAs !== undefined,
         ...(menuKeys && { menuKeys }),

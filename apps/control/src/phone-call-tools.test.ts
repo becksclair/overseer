@@ -396,6 +396,7 @@ test("keys do not go out where the menu had its key meanwhile, and the asker lea
   expect(calls).toHaveLength(1);
   expect(asked.at(-1)).toEqual({
     toolCallId: "key",
+    digits: "2",
     menuKeys: "2",
     isNumber: false,
     isTone: false,
@@ -404,7 +405,7 @@ test("keys do not go out where the menu had its key meanwhile, and the asker lea
 
   const broken = fixture({ keypad, fail: "sendDtmf" });
   await broken.binding.invoke(sendDtmfToolName, { digits: "3" }, { toolCallId: "other" });
-  expect(failed).toEqual([{ toolCallId: "other", isNumber: false, isTone: false }]);
+  expect(failed).toEqual([{ toolCallId: "other", digits: "3", isNumber: false, isTone: false }]);
   expect(waited).toEqual(["key", "key", "other"]);
 });
 

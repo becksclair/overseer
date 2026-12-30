@@ -46,6 +46,7 @@ type Other =
   | "lastHiddenReply"
   | "leaveWork"
   | "noteVideoTransmitting"
+  | "pauseMenuKeys"
   | "offerAndroidScreen"
   | "ownerSpeech"
   | "ownerSpeechPending"

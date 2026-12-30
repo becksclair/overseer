@@ -10968,6 +10968,14 @@ export class OpenAiLiveGateway {
     return this.phoneMenuOf(of)?.settled(press);
   }
 
+  /** While the owner takes the call over, no key of a menu goes into it. */
+  pauseMenuKeys(
+    of: { voiceSessionId: string; providerSessionId: string },
+    isPaused: boolean,
+  ): void {
+    this.phoneMenuOf(of)?.pause(isPaused);
+  }
+
   /** The phone could not press them. */
   keysFailed(of: { voiceSessionId: string; providerSessionId: string }, press: KeyPress): void {
     this.phoneMenuOf(of)?.failed(press);
