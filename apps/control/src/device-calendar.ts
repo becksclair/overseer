@@ -125,7 +125,7 @@ const REACH: Record<VoiceLocale, (when: string) => string> = {
   "es-ES": (when) =>
     `Este dispositivo envió los calendarios que comparte el ${when}. Desde dos días antes hasta tres días después no mostraban nada aparte de los planes que ya te han dicho. Puede faltar un cambio posterior. Sus otros días no se saben aquí, y en esta llamada no hay nada con que consultarlos.`,
   "it-IT": (when) =>
-    `Questo dispositivo ha inviato i calendari che condivide in data ${when}. Dai due giorni prima ai tre giorni dopo risultavano solo gli impegni già segnalati. Potrebbero esserci modifiche successive. Degli altri giorni non si sa nulla e in questa chiamata non c’è modo di consultarli.`,
+    `Questo dispositivo ha inviato i calendari che condivide in data ${when}. Dai due giorni prima ai tre giorni dopo risultavano solo gli impegni già segnalati. Potrebbero esserci modifiche successive. Per gli altri giorni qui non ci sono dati, ma puoi chiedere al telefono di controllare qualsiasi data, anche tra diverse settimane, con \`read_phone_calendar\`.`,
 };
 /**
  * How far a calendar was read, or why nobody knows. It is no plan, so it is never told as new, moved
