@@ -6507,7 +6507,7 @@ describe("Decisions judges", () => {
   ])("a call can be hung up if the judge %s", async (_, answer, takes) => {
     const live = harness({
       sessionChannel: "phone_call",
-      timing: { callEndPlayoutBufferMs: 10, callEndMaxWaitMs: 12_000 },
+      timing: { callEndPlayoutBufferMs: 10, callEndNoSpeechMs: 10, callEndMaxWaitMs: 12_000 },
       judgeHangup: createHangupJudge({
         apiKey: "fixture",
         fetch: (async (_url, init) => answer(init!.signal!)) as typeof fetch,
@@ -6572,6 +6572,71 @@ describe("Decisions judges", () => {
       "Caller: Espera, una cosa más.",
     );
     expect(heard).toEqual(["Hasta luego.", "Espera, una cosa más."]);
+    live.gateway.closeCall(target.voiceSessionId);
+  });
+
+  test.each([
+    // `waits` is what the judge finds, `closesAt` counts from the caller's goodbye.
+    { she: "says nothing", next: [], waits: [false], closesAt: 2_500 },
+    {
+      she: "answers it while it is judged",
+      next: [{ at: 800, role: "output", text: "Grazie, arrivederci." }],
+      waits: [false, false],
+      closesAt: 800 + 1_000 + 700,
+    },
+    {
+      she: "answers it as late as she may",
+      next: [{ at: 2_400, role: "output", text: "Grazie, arrivederci." }],
+      waits: [false, false],
+      closesAt: 2_400 + 1_000 + 700,
+    },
+    {
+      she: "asks something else",
+      next: [{ at: 1_500, role: "output", text: "Is there parking?" }],
+      waits: [false, true],
+      closesAt: undefined,
+    },
+    {
+      she: "hears something else from them",
+      next: [{ at: 1_500, role: "input", text: "Oh, bring the old key." }],
+      waits: [false, true],
+      closesAt: undefined,
+    },
+  ])("after the caller's goodbye she has time for hers: she $she", async (scene) => {
+    const heard: string[] = [];
+    const live = harness({
+      sessionChannel: "phone_call",
+      judgeHangup: async (dialogue) => {
+        heard.push(dialogue.at(-1)!.text);
+        await Bun.sleep(300);
+        return scene.waits[heard.length - 1]!;
+      },
+    });
+    const { providerSessionId } = await live.start();
+    const target = { voiceSessionId: "voice-1", providerSessionId };
+    await live.gateway.waitUntilConnected(target);
+    const words = (role: string, delta: string, start_ms: number) =>
+      live.push({
+        type: `session.${role}_transcript.delta`,
+        delta,
+        start_ms,
+        end_ms: start_ms + 1_000,
+      });
+    words("input", "Arrivederci.", 0);
+    const saidAt = Date.now();
+    for (const { at, role, text } of scene.next)
+      setTimeout(() => words(role, text, 1_000 + at), at);
+
+    const lastWords = await live.gateway.finishPhoneSpeech(target);
+    expect(heard).toEqual(["Arrivederci.", ...scene.next.map(({ text }) => text)]);
+    if (scene.closesAt === undefined) {
+      expect(lastWords?.at(-1)).toEndWith(scene.next[0]!.text);
+    } else {
+      expect(lastWords).toBeUndefined();
+      // The second verdict takes its time as well.
+      const judging = scene.next.length * 300;
+      expect(Date.now() - saidAt).toBeWithin(scene.closesAt, scene.closesAt + judging + 150);
+    }
     live.gateway.closeCall(target.voiceSessionId);
   });
 
