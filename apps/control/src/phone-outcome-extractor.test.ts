@@ -1410,6 +1410,16 @@ describe.each([
         price: `45 € ${each}`,
         minimum: "mínimo dos",
       });
+      // A later call that does not repeat the price keeps it. Only a unit that nobody on the call can
+      // have said is put into the owner's language.
+      const silent = extractSpeakerAttributedOutcome([turn("UserTurnFinal", "Muy bien.")], true, {
+        ...baseContext,
+        ownerLocale,
+      });
+      const kept = mergeAcceptedTerms(earlier, silent, ownerLocale, ownerLocale);
+      expect(kept.price).toBe(`45 € ${each}`);
+      expect(kept.summary).toContain(`45 € ${each}`);
+      expect(mergeAcceptedTerms(earlier, silent, other, ownerLocale).price).toBe(earlier.price);
       const dearer = quote("Son 50 €.", "50 €", forGuests, "each");
       expect(mergeAcceptedTerms(earlier, dearer, other, ownerLocale).minimum).toBeUndefined();
     });

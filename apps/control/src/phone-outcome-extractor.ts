@@ -352,6 +352,15 @@ const unitPrice = / (?:por (?:persona|comensal|cabeza)|per person)$/iu;
 const withAnyUnit = (price: string) => price.replace(unitPrice, " each");
 const isSamePrice = (price: string, earlier?: string) =>
   earlier !== undefined && withAnyUnit(price) === withAnyUnit(earlier);
+/**
+ * An earlier price in the owner's language of today. The venue speaks that of the call, so a unit in
+ * another one is Overseer's own wording. One in the language of the call can be the venue's and stays.
+ */
+function carriedPrice(price?: string, language?: CallLanguage, ownerLocale?: VoiceLocale) {
+  const unit = / (?:(per person)|por persona)$/u.exec(price ?? "");
+  if (!price || !unit || !language || language === (unit[1] ? "en" : "es-ES")) return price;
+  return errandTexts(ownerLocale).outcome.each(price.slice(0, unit.index));
+}
 const minimumDiners =
   /\bm[ií]nimo(?: de| son| es de| para)? (\d+|dos|tres|cuatro|cinco|seis)(?: (?:personas?|comensales|raciones)\b|(?=$|[,.:;?!]| (?:y|para|en|de marisco)\b))/iu;
 // These are optional ways of rendering compact units. Every venue clause
@@ -1732,6 +1741,7 @@ export function mergeAcceptedTerms(
   const confirmationReference =
     incoming.confirmationReference ??
     (incoming.referenceTakenBack ? undefined : existing?.confirmationReference);
+  const price = incoming.price ?? carriedPrice(existing?.price, language, ownerLocale);
   const merged: PhoneErrandAcceptedTerms = {
     ...(minimum ? { minimum } : {}),
     ...(notice ? { notice } : {}),
@@ -1740,7 +1750,7 @@ export function mergeAcceptedTerms(
       ? { etaOrTime: incoming.etaOrTime ?? existing?.etaOrTime }
       : {}),
     ...(existing?.date || incoming.date ? { date: incoming.date ?? existing?.date } : {}),
-    ...(existing?.price || incoming.price ? { price: incoming.price ?? existing?.price } : {}),
+    ...(price ? { price } : {}),
     ...(conditions ? { terms: conditions } : {}),
     ...(existing?.address || incoming.address
       ? { address: incoming.address ?? existing?.address }
