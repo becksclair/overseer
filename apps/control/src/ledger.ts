@@ -2338,20 +2338,12 @@ export class Ledger {
     return this.#personas.get(id);
   }
 
-  // Update only the legacy naming line at call time. Keep the saved voice and contract intact.
-  privateLivePrompt(persona: PersonaSnapshot): string {
-    const saved = persona.raw.live;
-    if (
-      (persona.id === "sky" && persona.revision < 16) ||
-      (persona.id === "marta" && persona.revision < 8)
-    ) {
-      const identity = this.personaPackage(persona.id).raw.live.split("\n", 1)[0]!;
-      return saved.replace(
-        /^(?:You are Kate\. The user's name is Bex\.|Eres Marta\. La usuaria se llama Bex\.)[^\n]*/u,
-        () => identity,
-      );
-    }
-    return saved;
+  /**
+   * Who she is on the owner's call, in her words of now, also where the session was frozen with older
+   * ones. A session stays in use for as long as work in it waits, which can be for days.
+   */
+  privateLivePrompt({ id }: Pick<PersonaSnapshot, "id">): string {
+    return this.personaPackage(id).raw.live;
   }
 
   // Keep old snapshots and hashes intact. A retired choice follows today's owner settings.

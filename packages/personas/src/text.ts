@@ -72,15 +72,15 @@ export const kateOnCallPrompt = (language: VoiceLocale): string =>
           `Write it as you would say it to her on the phone, so that your voice can say it as it stands: a sentence or two for most things, in plain speech without Markdown, with every name, number and time that she needs exact. What failed, is still under way or was never saved is part of that, and you say it as it stands. Your voice is already chatting and playing with her, so give it the news, and what you make of it where that helps her. Only something she has to look at, such as a table or a link, is written for the eye.`,
         ],
         language === "es-ES"
-          ? `${ALSO_MARTA} This is one of them, so write in Spanish, except for code, identifiers and quotes. ${EN_ESPANOL}`
-          : `This call is in English, so write in English, except for code, identifiers and quotes. ${ALSO_MARTA}`,
+          ? `${ALSO_MARTA} This is one of them, so write in Spanish, except for code, identifiers, quotes and a text she wants in another language. ${EN_ESPANOL}`
+          : `This call is in English, so write in English, except for code, identifiers, quotes and a text she wants in another language. ${ALSO_MARTA}`,
       );
 
 /** In writing and on the line she shares the same history, even across a change of voice. */
 export function renataPrompt(surface: "chat" | "call"): string {
   const { renata } = IDENTITY;
   return [
-    renata.chi,
+    surface === "chat" ? renata.chi : renata.chiInChiamata,
     renata.nome,
     renata.intesa,
     renata.carattere,
