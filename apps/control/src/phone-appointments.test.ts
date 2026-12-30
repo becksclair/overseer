@@ -184,6 +184,74 @@ test("an app that cannot do it yet keeps it until it is updated and allowed", as
   expect(f.told[0]).toContain("is now in your calendar");
 });
 
+test("one that still waits can be changed or taken back before the phone has heard of it", async () => {
+  await using f = fixture();
+  await f.upload();
+  f.phone.isOn = false;
+  const { entry } = (await f.appointments.save(optician)) as { entry: string };
+  const { location: _, ...later } = { ...optician, start: "2026-03-19T16:30:00+01:00" };
+  expect(await f.appointments.save({ ...later, entry })).toMatchObject({ isKept: true, entry });
+  await f.upload();
+  // The phone never had it, so it is still one to add, with what was not named again.
+  expect(f.phone.asked).toEqual([
+    { id: entry, revision: 2, appointment: { ...optician, start: later.start } },
+  ]);
+
+  const dentist = { ...optician, title: "Dentist" };
+  const { entry: second } = (await f.appointments.save(dentist)) as { entry: string };
+  expect(await f.appointments.remove({ entry: second })).toMatchObject({ isKept: true });
+  await f.upload();
+  expect(f.phone.asked.slice(1)).toEqual([{ id: second, revision: 2 }]);
+});
+
+test("a change that is stopped leaves what was kept before", async () => {
+  await using f = fixture();
+  await f.upload();
+  f.phone.isOn = false;
+  const { entry } = (await f.appointments.save(optician)) as { entry: string };
+  const stopped = new AbortController();
+  stopped.abort();
+  await f.appointments.save({ ...optician, title: "Lenses", entry }, stopped.signal);
+  await f.upload();
+  expect(f.phone.asked).toMatchObject([{ id: entry, appointment: optician }]);
+  expect(f.told[0]).toBe('"Optician" is now in your calendar "Ana".');
+});
+
+test("a withdrawal that comes late drops nothing of what was asked for since", async () => {
+  await using f = fixture();
+  await f.upload();
+  f.phone.isOn = false;
+  f.phone.revision = 5;
+  await f.upload();
+  await f.appointments.save(optician);
+  f.phone.revision = 2;
+  await f.upload(false);
+  expect(f.told).toEqual([]);
+  f.phone.revision = 6;
+  await f.upload();
+  expect(f.phone.asked).toHaveLength(1);
+  expect(f.told[0]).toContain("is now in your calendar");
+});
+
+test.each(["she waits", "she has gone on"])(
+  "sharing that ends while the phone is at it leaves it open, and its answer still counts (%s)",
+  async (when) => {
+    const taken = Promise.withResolvers<Ask>();
+    await using f = fixture((ask) => void taken.resolve(ask));
+    await f.upload();
+    const saving = f.appointments.save(optician);
+    const { id, revision } = await taken.promise;
+    if (when !== "she waits") f.giveUp();
+    if (when !== "she waits") expect(await saving).toMatchObject({ isKept: true });
+    await f.upload(false);
+    if (when === "she waits") expect(await saving).toMatchObject({ unconfirmed: true });
+    else expect(f.told.splice(0)[0]).toContain('while it was at "Optician"');
+    f.appointments.answer(f.device, { id, revision, outcome: { kind: "saved", calendar: "Ana" } });
+    expect(f.told[0]).toBe('"Optician" is now in your calendar "Ana".');
+    expect(f.appointments.open(f.device)).toEqual([]);
+  },
+);
+
 test("sharing that ends takes along what still waits", async () => {
   await using f = fixture();
   await f.upload();

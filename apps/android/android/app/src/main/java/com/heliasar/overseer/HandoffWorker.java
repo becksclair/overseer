@@ -22,6 +22,7 @@ import com.google.android.gms.tasks.Tasks;
 import com.google.firebase.FirebaseApp;
 import com.google.firebase.messaging.FirebaseMessaging;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -164,7 +165,8 @@ public final class HandoffWorker extends Worker {
                     || PhoneReading.LAST.equals(operation)) {
                 JSONObject update = PhoneReading.read(context, pairing, operation, getRunAttemptCount() == 0);
                 if (!current.getAsBoolean()) return Result.success();
-                return share(Network.HTTP, device, update, () -> current.getAsBoolean() && CallCalendar.enabled(context),
+                return share(Network.HTTP, device, update,
+                    () -> PhoneReading.read(context, pairing, operation, false), () -> current.getAsBoolean() && CallCalendar.enabled(context),
                     asked -> PhoneReading.days(context, asked), asked -> PhoneAppointments.run(context, asked));
             }
             if (INBOX.equals(operation)) {
@@ -229,6 +231,7 @@ public final class HandoffWorker extends Worker {
     }
 
     interface CalendarWork { JSONObject answer(JSONObject asked) throws JSONException; }
+    interface CalendarCopy { JSONObject read() throws Exception; }
 
     /**
      * The computer answers an upload of the calendar with the appointments to save and the days that
@@ -236,14 +239,19 @@ public final class HandoffWorker extends Worker {
      * `mayAnswer` is asked again after it. What is not answered stays open there for the next upload.
      */
     static Result share(OkHttpClient client, SecureCredentialPlugin.DeviceConfig device, JSONObject reading,
-            BooleanSupplier mayAnswer, CalendarWork days, CalendarWork appointments) throws Exception {
+            CalendarCopy changed, BooleanSupplier mayAnswer, CalendarWork days, CalendarWork appointments) throws Exception {
         boolean isCalendar = "calendar".equals(reading.getString("kind"));
         try {
             JSONObject work = request(client, device, DEVICE + "/reading" + (isCalendar ? ANSWERS : ""), "PUT", reading);
             JSONArray toSave = work.optJSONArray("appointments");
+            List<JSONObject> done = new ArrayList<>();
             for (int i = 0; toSave != null && i < toSave.length() && mayAnswer.getAsBoolean(); i++)
-                // What was done is true whatever changed meanwhile.
-                request(client, device, DEVICE + "/appointment", "POST", appointments.answer(toSave.getJSONObject(i)));
+                done.add(appointments.answer(toSave.getJSONObject(i)));
+            // The calendar can be looked at as soon as it is said to have changed.
+            if (!done.isEmpty() && mayAnswer.getAsBoolean())
+                work = request(client, device, DEVICE + "/reading" + ANSWERS, "PUT", changed.read());
+            // What was done is true whatever changed meanwhile.
+            for (JSONObject outcome : done) request(client, device, DEVICE + "/appointment", "POST", outcome);
             JSONArray asked = work.optJSONArray("asked");
             for (int i = 0; asked != null && i < asked.length() && mayAnswer.getAsBoolean(); i++) {
                 JSONObject answer = days.answer(asked.getJSONObject(i));

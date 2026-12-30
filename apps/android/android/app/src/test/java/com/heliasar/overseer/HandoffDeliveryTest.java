@@ -26,6 +26,9 @@ public class HandoffDeliveryTest {
     private static final HandoffWorker.CalendarWork UNASKED = asked -> {
         throw new AssertionError("No days were asked for");
     };
+    private static final HandoffWorker.CalendarCopy UNCHANGED = () -> {
+        throw new AssertionError("Nothing was changed");
+    };
     private final OkHttpClient client = new OkHttpClient.Builder().addInterceptor(chain -> {
         Request request = chain.request();
         assertEquals("paired.example", request.url().host());
@@ -58,11 +61,11 @@ public class HandoffDeliveryTest {
         JSONObject reading = PhoneReading.update("calendar", 1, true, true,
             new JSONObject().put("events", new org.json.JSONArray()).put("timeZone", "UTC")
                 .put("observedAt", "2026-03-01T10:00:00Z"));
-        HandoffWorker.share(client, device, reading, () -> true, UNASKED, UNASKED);
+        HandoffWorker.share(client, device, reading, UNCHANGED, () -> true, UNASKED, UNASKED);
         assertEquals(List.of("PUT /v1/android/devices/self/reading?days=1&saves=1 " + reading), events);
         events.clear();
         JSONObject location = PhoneReading.update("location", 2, true, true, null);
-        HandoffWorker.share(client, device, location, () -> true, UNASKED, UNASKED);
+        HandoffWorker.share(client, device, location, UNCHANGED, () -> true, UNASKED, UNASKED);
         assertEquals(List.of("PUT /v1/android/devices/self/reading " + location), events);
     }
 
@@ -70,15 +73,32 @@ public class HandoffDeliveryTest {
         response = "{\"asked\":[{\"id\":\"one\",\"from\":\"2026-03-15\",\"to\":\"2026-03-15\"},"
             + "{\"id\":\"two\",\"from\":\"2026-04-20\",\"to\":\"2026-04-26\"}]}";
         HandoffWorker.share(client, device, PhoneReading.update("calendar", 1, true, true, null),
-            () -> true, asked -> new JSONObject().put("id", asked.getString("id")), UNASKED);
+            UNCHANGED, () -> true, asked -> new JSONObject().put("id", asked.getString("id")), UNASKED);
         assertEquals(List.of("POST /v1/android/devices/self/calendar-days {\"id\":\"one\"}",
             "POST /v1/android/devices/self/calendar-days {\"id\":\"two\"}"), events.subList(1, events.size()));
+    }
+
+    @Test public void theCalendarIsSentAgainBeforeItIsSaidToHaveChanged() throws Exception {
+        response = "{\"asked\":[{\"id\":\"day\"}],\"appointments\":[{\"id\":\"one\"}]}";
+        JSONObject changed = PhoneReading.update("calendar", 2, true, true, null);
+        List<String> order = new ArrayList<>();
+        HandoffWorker.share(client, device, PhoneReading.update("calendar", 1, true, true, null), () -> {
+            order.add("read");
+            return changed;
+        }, () -> true, asked -> asked, asked -> {
+            order.add("save");
+            return asked;
+        });
+        assertEquals(List.of("save", "read"), order);
+        assertEquals(List.of("PUT /v1/android/devices/self/reading?days=1&saves=1 " + changed,
+            "POST /v1/android/devices/self/appointment {\"id\":\"one\"}",
+            "POST /v1/android/devices/self/calendar-days {\"id\":\"day\"}"), events.subList(1, events.size()));
     }
 
     @Test public void whatBecameOfAnAppointmentIsToldEvenIfSharingEndsMeanwhile() throws Exception {
         response = "{\"asked\":[{\"id\":\"day\"}],\"appointments\":[{\"id\":\"one\"},{\"id\":\"two\"}]}";
         AtomicBoolean shared = new AtomicBoolean(true);
-        HandoffWorker.share(client, device, PhoneReading.update("calendar", 1, true, true, null), shared::get,
+        HandoffWorker.share(client, device, PhoneReading.update("calendar", 1, true, true, null), UNCHANGED, shared::get,
             UNASKED, asked -> {
                 shared.set(false);
                 return new JSONObject().put("id", asked.getString("id"));
@@ -92,7 +112,7 @@ public class HandoffDeliveryTest {
         AtomicBoolean shared = new AtomicBoolean(true);
         List<String> read = new ArrayList<>();
         assertEquals(HandoffWorker.Result.success(), HandoffWorker.share(client, device,
-            PhoneReading.update("calendar", 1, true, true, null), shared::get, asked -> {
+            PhoneReading.update("calendar", 1, true, true, null), UNCHANGED, shared::get, asked -> {
                 read.add(asked.getString("id"));
                 // The owner turns the switch off, or other work replaces this, while the calendar is read.
                 if (read.size() == 2) shared.set(false);
@@ -115,14 +135,14 @@ public class HandoffDeliveryTest {
             for (int attempt = 1; attempt <= 20; attempt++) {
                 JSONObject withdrawal = PhoneReading.update(kind, attempt, false, false, null);
                 assertEquals(HandoffWorker.Result.retry(), HandoffWorker.share(
-                    attempt % 2 == 0 ? offline : unavailable, device, withdrawal, () -> true, UNASKED, UNASKED));
+                    attempt % 2 == 0 ? offline : unavailable, device, withdrawal, UNCHANGED, () -> true, UNASKED, UNASKED));
             }
             assertEquals(HandoffWorker.Result.success(),
                 HandoffWorker.share(client, device, PhoneReading.update(kind, 21, false, false, null),
-                    () -> true, UNASKED, UNASKED));
+                    UNCHANGED, () -> true, UNASKED, UNASKED));
             // A missing fix or query is not a withdrawal and follows ordinary retry handling.
             assertThrows(java.io.IOException.class, () -> HandoffWorker.share(offline, device,
-                PhoneReading.update(kind, 22, true, true, null), () -> true, UNASKED, UNASKED));
+                PhoneReading.update(kind, 22, true, true, null), UNCHANGED, () -> true, UNASKED, UNASKED));
         }
     }
 
@@ -135,7 +155,7 @@ public class HandoffDeliveryTest {
                     .build()).build();
             assertEquals(code == 408 || code == 429 || code >= 500
                 ? HandoffWorker.Result.retry() : HandoffWorker.Result.success(),
-                HandoffWorker.share(refusing, device, withdrawal, () -> true, UNASKED, UNASKED));
+                HandoffWorker.share(refusing, device, withdrawal, UNCHANGED, () -> true, UNASKED, UNASKED));
         }
     }
 

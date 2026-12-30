@@ -67,6 +67,8 @@ async function bookingCall(
     onRead?: () => void;
     /** Answers each event the calendar is sent. */
     google?: (attempt: number) => Response | Promise<Response>;
+    /** The owner's phone saves instead, and answers this. */
+    phone?: (args: unknown) => object;
     mandate?: PhoneErrandMandate;
     calendarSaveWaitMs?: number;
     /**
@@ -114,7 +116,8 @@ async function bookingCall(
   let isAsked: boolean | undefined;
   let review = "review" in options ? options.review : confirmed;
   let backReview = confirmed;
-  const calendar = paCalendarCreateEvent(
+  const { phone } = options;
+  const google = paCalendarCreateEvent(
     { paCalendarId: "bookings@group.calendar.google.com" },
     {
       accessToken: async () => "token",
@@ -131,6 +134,9 @@ async function bookingCall(
       },
     },
   );
+  const calendar = phone
+    ? { bind: () => ({ tools: [], invoke: async (_: string, args: unknown) => phone(args) }) }
+    : google;
   const dials: string[] = [];
   const plans = options.objective ? new SessionPlanStore(ledger.database) : undefined;
   const owners = { voiceSessionId: "owner", threadGeneration: 1, updatedBy: "user" } as const;
@@ -336,7 +342,8 @@ async function bookingCall(
     ledger,
     errandId,
     /** The operator saves the event while the call is up. */
-    save: () => binding.invoke(paCalendarCreateEventToolName, slot, { toolCallId: "save" }),
+    save: (more: object = {}) =>
+      binding.invoke(paCalendarCreateEventToolName, { ...slot, ...more }, { toolCallId: "save" }),
     cancel: () =>
       ledger.phoneErrands.updateErrand(errandId, { state: "cancelled", updatedAt: now }),
     /** The owner goes on with the venue themselves. */
@@ -1411,6 +1418,39 @@ test("a save that failed during the call is tried once more, under the same even
   const down = await bookingCall({ google: refused });
   expect(await down.hangUp()).toContain("- Calendar: The event could not be saved.");
   expect(down.sent).toHaveLength(1);
+});
+
+test.each([
+  ["is kept", { isKept: true }, "Not saved yet, because your phone could not do it."],
+  [
+    "cannot go where she said",
+    { calendars: ["Family"] },
+    "The event could not be saved. Your phone can write to these calendars: Family.",
+  ],
+])("one that %s on the phone is not sent again after the call", async (_, why, told) => {
+  const asked: unknown[] = [];
+  const phone = (args: unknown) => {
+    asked.push(args);
+    return { kind: "unavailable", reason: "Not done.", ...why };
+  };
+  const call = await bookingCall({ phone });
+  await call.save({ calendar: "Club" });
+  expect(await call.hangUp()).toContain(told);
+  expect(asked).toEqual([{ ...slot, calendar: "Club" }]);
+});
+
+test("one that failed on the phone is tried again in the calendar that she named", async () => {
+  const asked: object[] = [];
+  const phone = (args: unknown) => {
+    asked.push(args as object);
+    return asked.length === 1
+      ? { kind: "unavailable", reason: "Not done." }
+      : { kind: "untrusted", data: { eventId: "entry", calendarName: "Club", ...slot } };
+  };
+  const call = await bookingCall({ phone });
+  await call.save({ calendar: "Club" });
+  expect(await call.hangUp()).toContain('Event saved in "Club" for');
+  expect(asked).toMatchObject([{ calendar: "Club" }, { calendar: "Club" }]);
 });
 
 test("a save whose answer was lost is never reported as failed", async () => {

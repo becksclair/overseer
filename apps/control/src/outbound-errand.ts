@@ -514,15 +514,19 @@ export type IncomingCallRecord = Readonly<{
 }>;
 
 /** What a call did with the one calendar event of its errand. */
-type NotSaved = Pick<CallAppointment, "calendars"> & { state: "failed" | "kept" };
+type NotSaved = Pick<CallAppointment, "calendars"> & {
+  state: "failed" | "kept";
+  /** The calendar that she named. */
+  calendar?: string;
+};
 type CalendarSaves = {
   savedEvent?: SavedCalendarEvent;
   /** The errands it tried to save one for. Whoever rings back can be matched to several in turn. */
   savesFor?: Set<string>;
   /** An event was sent, and the calendar never said whether it kept it. */
   saveUnconfirmed?: boolean;
-  /** Why the last one is not there, as the calendar said. */
-  notSaved?: NotSaved;
+  /** Why the last one of an errand is not there, as the calendar said. */
+  notSaved?: Map<string, NotSaved>;
   /** The last one was sent as she gave it, as nobody could read whether the call had settled it. */
   isUnchecked?: boolean;
   /** Settles when all saves in progress have been recorded, whatever became of the call. */
@@ -2925,12 +2929,15 @@ const READ_AFTER_CALL = notSaved({
 const isUnconfirmed = (result: unknown) =>
   !!result && typeof result === "object" && "unconfirmed" in result;
 
-const notSavedIn = (result: unknown): NotSaved => {
+const notSavedIn = (result: unknown) => {
   const { isKept, calendars } =
     z
       .object({ isKept: z.boolean().optional(), calendars: z.array(z.string()).optional() })
       .safeParse(result).data ?? {};
-  return { state: isKept ? "kept" : "failed", ...(calendars?.length && { calendars }) };
+  return {
+    state: isKept ? ("kept" as const) : ("failed" as const),
+    ...(calendars?.length && { calendars }),
+  };
 };
 
 /** The event as the calendar says that it has saved it. */
@@ -3744,7 +3751,8 @@ export class OutboundErrandOrchestrator {
     const isOther = first && slotKey(first) !== slotKey(slot);
     const isAnother =
       isOther &&
-      this.#store.getEffect(`calendar_upsert:${found.errandId}`)?.status !== "failed" &&
+      (this.#store.getEffect(`calendar_upsert:${found.errandId}`)?.status !== "failed" ||
+        inbound?.notSaved?.get(found.errandId)?.state === "kept") &&
       (!standing || standing.some((one) => isSlot(first, one)));
     const errand = isAnother ? undefined : found;
 
@@ -3939,12 +3947,14 @@ export class OutboundErrandOrchestrator {
     record: IncomingCallRecord | undefined,
   ): Promise<void> {
     if (!inbound?.looseSaves?.length || !record) return;
+    // Its own is still to be saved by the phone.
+    if (inbound.notSaved?.get(errandId)?.state === "kept") return;
     const appointments = new Map(record.appointments().map((one) => [slotKey(one), one]));
     for (const loose of inbound.looseSaves) {
       const { sent, isUnchecked, isEndEstimated } = loose;
       const { args, slot } = loose.ask;
       const saved = appointments.get(slotKey(slot));
-      if (saved?.state !== "saved" && saved?.state !== "unconfirmed") continue;
+      if (!saved || !["saved", "unconfirmed", "kept"].includes(saved.state)) continue;
       void this.#saveEvent(
         errandId,
         inbound,
@@ -4196,7 +4206,12 @@ export class OutboundErrandOrchestrator {
         });
       } else {
         if (session && isUnconfirmed(result)) session.saveUnconfirmed = true;
-        if (session) session.notSaved = notSavedIn(result);
+        const { calendar } = z.object({ calendar: z.string().optional() }).parse(args);
+        if (session)
+          (session.notSaved ??= new Map()).set(errandId, {
+            ...notSavedIn(result),
+            ...(calendar && { calendar }),
+          });
         this.#store.failEffect(effectKey);
       }
       return result;
@@ -4254,13 +4269,16 @@ export class OutboundErrandOrchestrator {
   }
 
   /** Without what she asked for, which nobody has to keep any more. */
-  #toldAppointment({ start, end, state, isUnchecked, isEndEstimated }: CallAppointment) {
+  #toldAppointment(appointment: CallAppointment) {
+    const { state, isUnchecked, isEndEstimated, calendarName, calendars } = appointment;
     return {
-      start: this.#onLineClock(start),
-      end: this.#onLineClock(end),
+      start: this.#onLineClock(appointment.start),
+      end: this.#onLineClock(appointment.end),
       state,
       isUnchecked,
       isEndEstimated,
+      calendarName,
+      calendars,
     };
   }
 
@@ -4313,6 +4331,10 @@ export class OutboundErrandOrchestrator {
     const earlier = this.#store.getEffect(`calendar_upsert:${errandId}`)?.status ?? "failed";
     if (earlier !== "failed" || brief?.rehearsal || !this.#options.readBooking) return known;
 
+    // The phone still saves what it kept, and has said why it cannot save in that calendar.
+    const failed = session?.notSaved?.get(errandId);
+    if (failed?.state === "kept" || failed?.calendars) return known;
+
     if (brief?.mandate?.action !== "transaction" || !call.turns.length) return known;
     const mayStill = () => this.#stillStands(errandId, call.connectedAt);
     const binding = this.#options.bookingCalendar?.(phoneSessionId, mayStill);
@@ -4334,7 +4356,14 @@ export class OutboundErrandOrchestrator {
     )
       return unsaved;
     const { title, start, end, location, notes } = reading.event;
-    const args = { title, start, end, ...(location && { location }), ...(notes && { notes }) };
+    const args = {
+      title,
+      start,
+      end,
+      ...(location && { location }),
+      ...(notes && { notes }),
+      ...(failed?.calendar && { calendar: failed.calendar }),
+    };
     await this.#saveEvent(errandId, session, args, (guard) =>
       binding.invoke(paCalendarCreateEventToolName, args, {
         toolCallId: `after-call:${phoneSessionId}`,
@@ -4378,7 +4407,7 @@ export class OutboundErrandOrchestrator {
     const refused =
       effect.status === "failed" && session?.savesFor?.has(errandId) && !session.saveUnconfirmed;
     if (!refused) return { status: "unknown", ...unchecked };
-    const { state = "failed", calendars } = session?.notSaved ?? {};
+    const { state = "failed", calendars } = session?.notSaved?.get(errandId) ?? {};
     return { status: state, ...(calendars && { calendars }) };
   }
 

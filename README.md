@@ -1307,7 +1307,8 @@ push. It uses the same Firebase setup and token as inbox alerts. Android can del
 The daemon waits up to five seconds and gives Kate the last observation with its age if a fresh
 answer has not arrived. She can tell you when it was taken. An unknown day is never an empty day.
 
-For any other date, such as a day next month, Kate asks the phone itself, in the chat and on calls.
+When Kate needs to see particular dates, near or far, she asks the phone itself, in the chat and on
+calls.
 An urgent push wakes the phone, also with the app closed, and it sends the events of the days that
 she named. She waits up to 15 seconds. If the phone cannot answer or its app is too old for this,
 she says that these days are unknown. If the events do not all fit in one answer, she gets whole
@@ -1320,8 +1321,10 @@ phone line has a calendar of its own. It goes into your main calendar if you nam
 she tells you which one it is in. If that one cannot be written, she names those that can. She can
 change or remove only what she added herself. She calls it saved once the phone has confirmed it. If
 the phone cannot be reached, the appointment waits in the session ledger, is saved when the phone is
-back, and Kate then writes to you in the chat. Turning sharing off drops what still waits. Nobody is
-invited to anything. Sharing that was on before an update to this needs the app opened once.
+back, and Kate then writes to you in the chat. Until then she can still change or cancel it. Turning
+sharing off drops what still waits. If the phone was already saving something at that moment, she
+asks you to check. Nobody is invited to anything. Sharing that was on before an update to this needs
+the app opened once.
 
 Calendar changes cost a short job and an upload, with no GPS use. Location sharing reuses fixes
 the app already takes. Only a request for a fresh location starts an extra fix, for up to four

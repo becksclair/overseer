@@ -127,11 +127,14 @@ export class PhoneReadings {
     private readonly patience = () => AbortSignal.timeout(15_000),
   ) {}
 
-  /** `answersDays` says that the app looks at what `asked` returns. */
+  /**
+   * `answersDays` says that the app looks at what `asked` returns. Nothing if this phone may not send
+   * it. An upload can be overtaken by a later one, and then it is not the `isLatest`.
+   */
   accept(id: string, update: Update, answersDays = false) {
     const { kind, revision, reading, canRefresh } = update;
     // A device moved to the phone line can still withdraw its own old copy.
-    if (reading !== null && !this.isOwnerPhone(id)) return false;
+    if (reading !== null && !this.isOwnerPhone(id)) return;
     const updated = this.database
       .query(`
       INSERT INTO phone_readings(device_id, kind, revision, reading, can_refresh)
@@ -162,7 +165,7 @@ export class PhoneReadings {
     // Neither one that stopped sharing nor an older app will answer.
     if (updated.changes && kind === "calendar" && (reading === null || !answersDays))
       for (const asked of this.#asked.values()) if (asked.device === id) asked.answer("olderApp");
-    return true;
+    return { isLatest: updated.changes > 0 };
   }
 
   /** What this phone is being asked for. */
@@ -214,8 +217,6 @@ export class PhoneReadings {
 
   /** Wakes the phone and waits for its events of these days, or for why there are none. */
   async #ask(phone: Device, wanted: Days, signal?: AbortSignal): Promise<Answer> {
-    const copy = this.#copy(phone, wanted);
-    if (copy?.isEnough) return copy.reading;
     if (!this.push || !phone.token) return "noPush";
     const id = crypto.randomUUID();
     const { promise, resolve } = Promise.withResolvers<Answer>();

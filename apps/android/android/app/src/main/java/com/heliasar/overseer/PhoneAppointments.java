@@ -87,7 +87,7 @@ final class PhoneAppointments {
         JSONObject wanted = asked.optJSONObject("appointment");
         if (wanted == null) {
             if (before != null) app.getContentResolver().delete(event(before), null, null);
-            return kind("removed");
+            return kind(find(app, mark) == null ? "removed" : "failed");
         }
         if (before == null && asked.optBoolean("isKnown")) return kind("gone");
 
@@ -108,7 +108,7 @@ final class PhoneAppointments {
                 // Android does not move an event to another calendar, so it goes there with all it had.
                 if (!values.containsKey(Events.EVENT_LOCATION)) values.put(Events.EVENT_LOCATION, before.location());
                 if (!values.containsKey(Events.DESCRIPTION)) values.put(Events.DESCRIPTION, before.notes());
-                changes.add(ContentProviderOperation.newDelete(event(before)).build());
+                changes.add(ContentProviderOperation.newDelete(event(before)).withExpectedCount(1).build());
             }
             values.put(Events.CALENDAR_ID, target.id());
             values.put(Events.CUSTOM_APP_PACKAGE, app.getPackageName());

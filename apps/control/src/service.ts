@@ -5194,26 +5194,29 @@ export function createControlService(options: ControlServiceOptions = {}) {
         } catch {
           return errorResponse("invalid_request", "Invalid phone reading", 400);
         }
-        if (
-          !handoffs.active(authenticated.deviceId) ||
-          !options.phoneReadings.accept(
+        const accepted =
+          handoffs.active(authenticated.deviceId) &&
+          options.phoneReadings.accept(
             authenticated.deviceId,
             update,
             url.searchParams.has("days"),
-          )
-        )
-          return errorResponse("forbidden", "Active owner device required", 403);
+          );
+        if (!accepted) return errorResponse("forbidden", "Active owner device required", 403);
         if (update.kind !== "calendar") return new Response(null, { status: 204 });
         const { deviceId } = authenticated;
         const { phoneAppointments } = options;
         // An app from before it could do one of these does not say that it can.
         const saves = url.searchParams.has("saves");
-        if (update.reading === null) phoneAppointments?.withdrawn(deviceId);
-        else if (!saves) phoneAppointments?.olderApp(deviceId);
+        const isShared = update.reading !== null;
+        if (accepted.isLatest && !isShared) phoneAppointments?.withdrawn(deviceId);
+        if (accepted.isLatest && isShared && !saves) phoneAppointments?.olderApp(deviceId);
         if (!url.searchParams.has("days")) return new Response(null, { status: 204 });
         return json({
           asked: options.phoneReadings.asked(deviceId),
-          ...(saves && { appointments: phoneAppointments?.open(deviceId) ?? [] }),
+          ...(saves && {
+            appointments:
+              (accepted.isLatest && isShared && phoneAppointments?.open(deviceId)) || [],
+          }),
         });
       }
       if (

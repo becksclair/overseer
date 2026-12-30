@@ -143,6 +143,9 @@ try {
     displayName: "Test phone",
   });
   await phone.pair(apk, payload);
+  // The app asks for the location when it opens, which would cover what this looks at.
+  for (const kind of ["COARSE", "FINE"])
+    await phone.shell(`pm grant ${APP} android.permission.ACCESS_${kind}_LOCATION`);
   new AndroidHandoffs(ledger.database).register(ledger.androidDevices()[0]!.deviceId, "stand-in");
   await forget();
   // The one of the account itself is the main one.
@@ -203,13 +206,9 @@ try {
   await phone.open();
   await until(() => told.length > 0);
   check("Opening the app is enough", await mayWrite(), told);
-  check(
-    "No dialog is left",
-    (await phone.shell("dumpsys activity activities"))
-      .match(/topResumedActivity=.*/u)?.[0]
-      .includes(APP),
-    told,
-  );
+  const onTop = async () =>
+    (await phone.shell("dumpsys activity activities")).match(/topResumedActivity=.*/u)?.[0];
+  await until(async () => (await onTop())?.includes(`${APP}/`), "the app without a dialog");
   check("The owner hears that it is there", told.pop()?.includes('in your calendar "home"'), told);
   const start = Date.parse(eyes.start);
   const savedOnce = await inCalendar(eyes.title);
@@ -222,6 +221,21 @@ try {
   const shown = await read("the day of it", { from: day(20) });
   check("She finds what she saved", (shown.events as Data[])[0]?.entry === entry, shown);
   check("And nothing else is hers", !(open.events as Data[]).some((one) => one.entry), open);
+
+  const lenses = { title: "New lenses", start: at(1, 9), end: at(1, 10) };
+  const soon = await save("one for tomorrow", lenses);
+  const tomorrow = async () => {
+    const dated = await read("tomorrow", { from: day(1) });
+    const copy = await read("any day", {});
+    const entryOf = ({ events }: Data) =>
+      (events as Data[]).find(({ title }) => title === lenses.title)?.entry;
+    return { entry: entryOf(dated), isInCopy: titles(copy)?.includes(lenses.title) };
+  };
+  const after = await tomorrow();
+  check("It is there at once", after.entry === soon.entry && after.isInCopy, after);
+  await phoneAppointments.remove({ entry: soon.entry });
+  const without = await tomorrow();
+  check("And gone at once", !without.entry && !without.isInCopy, without);
 
   await phone.sleep();
   const later = { title: eyes.title, start: at(21, 9), end: at(21, 10), entry };
@@ -263,6 +277,13 @@ try {
   patience = 5_000;
   const waiting = await save("save, offline", { ...eyes, title: "Lens fitting" });
   check("It is kept", waiting.isKept, waiting);
+  const changed = {
+    title: "Lens fitting",
+    start: at(22, 9),
+    end: at(22, 10),
+    entry: waiting.entry,
+  };
+  check("So is a change to it", (await save("move it, offline", changed)).isKept, waiting);
   const offline = await read("offline", { from: day(15) });
   check("Unknown, not free", offline.reason?.includes("not free"), offline);
   await phone.online(true);
@@ -270,7 +291,12 @@ try {
   // Firebase brings the push once the phone is back.
   await phone.wake();
   await until(() => told.length > 0);
-  check("Then it is saved", (await inCalendar("Lens fitting")).length === 1, told);
+  const fitted = await inCalendar("Lens fitting");
+  check(
+    "Then it is saved once, as changed",
+    Bun.deepEquals(fitted, [{ id: calendar, start: Date.parse(changed.start), place }]),
+    [told, fitted],
+  );
 
   patience = 60_000;
   await share(false);
