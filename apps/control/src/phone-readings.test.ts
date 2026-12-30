@@ -574,18 +574,27 @@ test("only the phone that is asked can answer, and one that stops sharing meanwh
 
 test("whoever asked can leave, and days in the wrong order are refused", async () => {
   const asked = Promise.withResolvers<void>();
-  await using f = sleeper(() => asked.resolve());
+  const uploads: string[][] = [];
+  await using f = sleeper((all) => {
+    uploads.push(all.map(({ from }) => from));
+    asked.resolve();
+  });
   await f.put(calendar);
   const leaving = new AbortController();
   const pending = f.read({ from: "2026-03-15" }, leaving.signal);
   await asked.promise;
   leaving.abort();
   expect(await pending).toMatchObject({ kind: "denied" });
+  // The phone does not read for them any more when somebody else asks.
+  const next = f.read({ from: "2026-04-20" });
+  while (uploads.length < 2) await Bun.sleep(1);
+  expect(uploads).toEqual([["2026-03-15"], ["2026-04-20"]]);
+  f.clock.patience.abort();
+  await next;
   for (const args of [
     { from: "2026-03-15", to: "2026-03-14" },
     { from: "next week" },
     { date: "2026-03-15" },
   ])
     expect(await f.read(args)).toMatchObject({ kind: "denied" });
-  f.clock.patience.abort();
 });

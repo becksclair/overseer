@@ -210,7 +210,7 @@ export class PhoneReadings {
   }
 
   /** Wakes the phone and waits for its events of these days, or for why there are none. */
-  async #ask(phone: Device, wanted: Days): Promise<Answer> {
+  async #ask(phone: Device, wanted: Days, signal?: AbortSignal): Promise<Answer> {
     const copy = this.#copy(phone, wanted);
     if (copy?.isEnough) return copy.reading;
     if (!this.push || !phone.token) return "noPush";
@@ -220,7 +220,8 @@ export class PhoneReadings {
     this.patience().addEventListener("abort", () => resolve("noAnswer"), { once: true });
     try {
       void this.push(phone.token, "calendar", true).catch(() => resolve("noPush"));
-      return await promise;
+      // Once nobody waits, the phone is not to read these days any more.
+      return await (signal ? untilAborted(promise, signal) : promise);
     } finally {
       this.#asked.delete(id);
     }
@@ -242,11 +243,11 @@ export class PhoneReadings {
   }
 
   /** What each phone has on these days, or why that is unknown. */
-  async #days(wanted: Days) {
+  async #days(wanted: Days, signal?: AbortSignal) {
     const answers = new Map(
       await Promise.all(
         this.#phones("calendar").map(
-          async (phone) => [phone.id, await this.#ask(phone, wanted)] as const,
+          async (phone) => [phone.id, await this.#ask(phone, wanted, signal)] as const,
         ),
       ),
     );
@@ -319,7 +320,7 @@ export class PhoneReadings {
         const wanted = { from: from ?? to, to: to ?? from } as Days;
         if (wanted.from > wanted.to)
           return { kind: "denied", reason: "Invalid phone read. from is later than to." };
-        const read = from || to ? this.#days(wanted) : this.#latest(kind);
+        const read = from || to ? this.#days(wanted, signal) : this.#latest(kind);
         let readings;
         try {
           readings = await (signal ? untilAborted(read, signal) : read);

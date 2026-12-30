@@ -102,9 +102,8 @@ final class PhoneReading {
         return reading.put("observedAt", at.toString());
     }
 
-    /** What the computer asked for in answer to an upload. Null once the calendar is no longer shared. */
+    /** What the computer asked for in answer to an upload. */
     static JSONObject days(Context context, JSONObject asked) throws JSONException {
-        if (!CallCalendar.enabled(context)) return null;
         JSONObject answer = new JSONObject().put("id", asked.getString("id"));
         LocalDate first = LocalDate.parse(asked.getString("from"));
         LocalDate last = LocalDate.parse(asked.getString("to"));
@@ -112,7 +111,7 @@ final class PhoneReading {
             return answer.put("reading", observed(() -> CallCalendar.read(context, first, last)));
         } catch (RuntimeException | JSONException unavailable) {
             // Without a reading it says that the calendar did not answer. That is not an empty day.
-            return CallCalendar.enabled(context) ? answer : null;
+            return answer;
         }
     }
 

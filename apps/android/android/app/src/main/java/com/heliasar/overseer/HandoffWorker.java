@@ -146,10 +146,10 @@ public final class HandoffWorker extends Worker {
     }
 
     private Result run(Context context, String operation, String pairing) {
+        BooleanSupplier current = () -> !isStopped() && pairing.equals(SecureCredentialPlugin.pairing(context));
         try {
             SecureCredentialPlugin.DeviceConfig device = SecureCredentialPlugin.config(context, pairing);
             if (isKept(operation)) {
-                BooleanSupplier current = () -> !isStopped() && pairing.equals(SecureCredentialPlugin.pairing(context));
                 if (PhoneMedia.SYNC.equals(operation)) {
                     PhoneMedia.run(context, current, new Files(device));
                     return Result.success();
@@ -163,9 +163,9 @@ public final class HandoffWorker extends Worker {
             if (PhoneReading.CALENDAR.equals(operation) || PhoneReading.LOCATION.equals(operation)
                     || PhoneReading.LAST.equals(operation)) {
                 JSONObject update = PhoneReading.read(context, pairing, operation, getRunAttemptCount() == 0);
-                if (!isStopped() && pairing.equals(SecureCredentialPlugin.pairing(context)))
-                    return share(Network.HTTP, device, update, asked -> PhoneReading.days(context, asked));
-                return Result.success();
+                if (!current.getAsBoolean()) return Result.success();
+                return share(Network.HTTP, device, update, asked -> PhoneReading.days(context, asked),
+                    () -> current.getAsBoolean() && CallCalendar.enabled(context));
             }
             if (INBOX.equals(operation)) {
                 boolean delivered = deliverInbox(Network.HTTP, device, PhoneInboxNotifications::beginRead,
@@ -230,16 +230,20 @@ public final class HandoffWorker extends Worker {
 
     interface CalendarDays { JSONObject read(JSONObject asked) throws JSONException; }
 
-    /** The computer answers an upload of the calendar with the days that somebody waits for. */
+    /**
+     * The computer answers an upload of the calendar with the days that somebody waits for. A query can
+     * outlast the owner's choice to share, the pairing or this work, so `mayAnswer` is asked again after it.
+     * Days that are not sent stay open there for the upload that replaces this one.
+     */
     static Result share(OkHttpClient client, SecureCredentialPlugin.DeviceConfig device, JSONObject reading,
-            CalendarDays days) throws Exception {
+            CalendarDays days, BooleanSupplier mayAnswer) throws Exception {
         boolean isCalendar = "calendar".equals(reading.getString("kind"));
         try {
             JSONArray asked = request(client, device, DEVICE + "/reading" + (isCalendar ? ANSWERS_DAYS : ""), "PUT",
                 reading).optJSONArray("asked");
-            for (int i = 0; asked != null && i < asked.length(); i++) {
+            for (int i = 0; asked != null && i < asked.length() && mayAnswer.getAsBoolean(); i++) {
                 JSONObject answer = days.read(asked.getJSONObject(i));
-                if (answer != null) request(client, device, DEVICE + "/calendar-days", "POST", answer);
+                if (mayAnswer.getAsBoolean()) request(client, device, DEVICE + "/calendar-days", "POST", answer);
             }
             return Result.success();
         } catch (IOException | ExecutionException | TimeoutException failure) {

@@ -1316,7 +1316,8 @@ kept only with the conversation that asked.
 
 Calendar changes cost a short job and an upload, with no GPS use. Location sharing reuses fixes
 the app already takes. Only a request for a fresh location starts an extra fix, for up to four
-seconds, with background permission. Concurrent requests for the same source share one push.
+seconds, with background permission. Concurrent requests for the latest copy
+of a source share one push. A request for dates sends its own.
 
 Ask in Analysis mode what she knew at any earlier turn. `inspect_context_at_turn` keeps a record
 for each answer that later deliveries never change:

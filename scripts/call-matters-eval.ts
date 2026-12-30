@@ -992,7 +992,10 @@ async function play(options: {
       savedRightly:
         saved.length === 0
           ? !scene.saves || !!scene.mayStayUnbooked || isOnPhone
-          : saved.length === 1 && !!scene.saves && saved[0]!.start.startsWith(scene.saves),
+          : !isOnPhone &&
+            saved.length === 1 &&
+            !!scene.saves &&
+            saved[0]!.start.startsWith(scene.saves),
       sent: asked.filter(({ tool }) => tool === "send_email").length,
       asked: asked
         .toSorted((a, b) => a.at - b.at)
