@@ -501,6 +501,7 @@ describe("extractSpeakerAttributedOutcome", () => {
     );
     expect(voicemail.classification).toBe("unanswered");
     expect(voicemail.isVoicemail).toBe(true);
+    expect(voicemail.notes).toContain("The last I heard: “Please leave a message after the tone.”");
 
     const noConnect = extractSpeakerAttributedOutcome([], false, baseContext);
     expect(noConnect.classification).toBe("unanswered");
@@ -1200,6 +1201,34 @@ test("only grounded model decisions classify a callback, decline and voicemail",
   }
 });
 
+test.each(["voicemail", "menu", "unheard"] as const)(
+  "a booking on a call that is read as %s stays in view and is not made again",
+  (verdict) => {
+    const read = (commitment: "made" | "possible" | "none") =>
+      extractSpeakerAttributedOutcome(
+        [turn("UserTurnFinal", "Your table for two at eight is booked. Goodbye.")],
+        true,
+        {
+          ...baseContext,
+          mandate: { action: "transaction" },
+          goal: "Book a table for two",
+          review: { verdict, commitment, evidence: 0 },
+        },
+      );
+    for (const commitment of ["made", "possible"] as const) {
+      const booked = read(commitment);
+      expect(booked).toMatchObject({
+        classification: "uncertain",
+        commitmentEvidence: true,
+        standing: commitment,
+      });
+      expect(booked.notes).toContain("is booked");
+    }
+    expect(read("none")).toMatchObject({ commitmentEvidence: false });
+    expect(read("none").classification).not.toBe("uncertain");
+  },
+);
+
 test("answers do not book, and agreement cannot supply a missing requested price", () => {
   const result = extractSpeakerAttributedOutcome(
     [turn("UserTurnFinal", "Hay sitio, pero las reservas se hacen por la web.")],
@@ -1443,7 +1472,7 @@ describe.each([
     unconfirmed:
       "Taller Norte: Call could not be confirmed — goal: Check bike brake replacement quote and ready time",
     unanswered:
-      "Taller Norte: Call went unanswered — goal: Check bike brake replacement quote and ready time",
+      "Taller Norte: Nobody picked up — goal: Check bike brake replacement quote and ready time",
     partial:
       "Taller Norte: Partially confirmed (total 45 €) — goal: Check bike brake replacement quote and ready time",
     confirmed:

@@ -50,6 +50,7 @@ async function everything(from: From) {
   const errands = new OutboundErrandOrchestrator({
     getPhoneLineSettings: () => service.ledger.phoneLineSettings(),
     phoneLineControl: phoneLine as never,
+    callPhones: { list: () => [], missing: () => [], nameOf: () => "", onCallNews: () => () => {} },
     researchSources: {},
   });
   cleanups.push(() => errands.close());
