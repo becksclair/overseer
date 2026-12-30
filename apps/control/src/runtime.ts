@@ -476,6 +476,7 @@ import { ObjectiveTool, objectiveBrief } from "./objective-tool.ts";
 import { ThreadObjectives } from "./objective-access.ts";
 import { brainObjectiveRunner, type ObjectiveBrain } from "./objective-runner.ts";
 import { MessageWakes } from "./message-wakes.ts";
+import { freshCallNotes } from "./fresh-call-notes.ts";
 import { considerMessages } from "./message-runner.ts";
 import { ownerReads } from "./owner-reads.ts";
 import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
@@ -8247,6 +8248,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       sessionId,
       signal,
     });
+  const unattendedRules = () =>
+    ledger.standingInstructions.prompt(clockIn(options.ownerClock?.timeZone));
   const objectiveRunner =
     options.objectiveRunner ??
     (options.objectiveBrain &&
@@ -8271,7 +8274,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           calendar: goalCalendarBinding,
           reads: unattendedReads,
         }),
-        rules: () => ledger.standingInstructions.prompt(clockIn(options.ownerClock?.timeZone)),
+        rules: unattendedRules,
         postsInChat: () => ledger.ownWriting().enabled,
         deliver({ objective, check, message, failureSummary, eventId }) {
           const { id, title, origin } = objective;
@@ -14274,6 +14277,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       store: ledger.phoneErrands,
       getPhoneLineSettings: () => ledger.phoneLineSettings(),
       phoneLineControl: options.phoneLineControl ?? service.phoneLineControl,
+      ...(messageBrain && {
+        lookAgain: (call, signal) =>
+          freshCallNotes({
+            brain: messageBrain,
+            reads: unattendedReads,
+            call,
+            signal,
+            rules: unattendedRules,
+          }),
+      }),
       callPhones: service.callPhones,
       researchSources: options.outboundResearchSources,
       preCallResearch: options.preCallResearch,
