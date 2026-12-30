@@ -2380,8 +2380,11 @@ const FOUND_AGAIN: Record<VoiceLocale, string> = {
 /** What was looked up for the conversation of a call. */
 type QuietTalk = {
   compaction: number;
-  /** Machine transcript excerpts held out of both voice and delegated work until compaction. */
-  transcript: { found: LabelledText; current: () => boolean }[];
+  /** The same owner's call can span several connections. Each gets its own reminders. */
+  transcript?: {
+    ownerEventId: string | null;
+    quotes: (LabelledText & { toldOn?: string })[];
+  };
   briefs: LabelledText[];
   /** The latest of the briefs in which each line was found, whether it was told again there or not. */
   foundIn: Map<string, number>;
@@ -2401,7 +2404,6 @@ type QuietTalk = {
 };
 const newTalk = (): QuietTalk => ({
   compaction: 0,
-  transcript: [],
   briefs: [],
   foundIn: new Map(),
   memoryBriefs: [],
@@ -17800,6 +17802,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     return pending;
   };
 
+  const transcriptFor = (sessionId: string, talk: QuietTalk) => {
+    const { transcript } = talk;
+    return transcript && ownsSessionSince(ledger.database, sessionId, transcript.ownerEventId)
+      ? transcript
+      : undefined;
+  };
+
   const deliverContextBrief = (
     call: CallIdentity,
     lane: QuietLane,
@@ -17843,8 +17852,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     });
     if (kept.length === 0) return;
     const filteredBrief = kept.join("\n");
-    for (const fp of found) foundIn.set(fp, briefs.length);
-    briefs.push({ text: filteredBrief, sources });
+    // Transcript excerpts are already available to delegated work, even before compaction.
+    if (!isQuoted) {
+      for (const fp of found) foundIn.set(fp, briefs.length);
+      briefs.push({ text: filteredBrief, sources });
+    }
     console.log(`Quiet background lookup injected ${kept.length} line(s)`);
     options.openAiRealtime?.addBackground?.({
       voiceSessionId: call.voiceSessionId,
@@ -18844,10 +18856,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       // Live reports a context drop without saying which turns survived. Release only
       // excerpts requested before this boundary. Instructions already sent survive it.
       const lane = quietLanes.get(call.voiceSessionId);
-      if (lane && quietTalkCurrent(call, lane)()) {
+      const current = lane && quietTalkCurrent(call, lane);
+      if (lane && current?.()) {
         lane.talk.compaction++;
-        for (const { found, current } of lane.talk.transcript.splice(0)) {
-          deliverContextBrief(call, lane, current, found, true);
+        for (const quote of transcriptFor(call.voiceSessionId, lane.talk)?.quotes ?? []) {
+          if (quote.toldOn === call.providerSessionId) continue;
+          quote.toldOn = call.providerSessionId;
+          deliverContextBrief(call, lane, current, quote, true);
         }
       }
       delete compacted.cardTexts;
@@ -19080,7 +19095,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               conversation: request.conversation,
               earlierBriefs: [
                 ...lane.talk.briefs.map(({ text }) => text),
-                ...lane.talk.transcript.map(({ found }) => found.text),
+                ...(transcriptFor(request.call.voiceSessionId, lane.talk)?.quotes ?? []).map(
+                  ({ text }) => text,
+                ),
                 ...lane.talk.memoryBriefs.flatMap(({ brief, isAllowed }) =>
                   isAllowed() ? brief : [],
                 ),
@@ -19098,19 +19115,29 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       );
       if (result.completed && result.brief) {
         // It was written from the conversation and the briefs before it too.
-        const spoken = openAiConnections.get(request.call.voiceSessionId)?.spoken.current;
+        const connection = openAiConnections.get(request.call.voiceSessionId);
+        const transcript = transcriptFor(request.call.voiceSessionId, lane.talk);
         const sources = joinSources([
           result.sources ?? "unknown",
-          asCarried(spoken ?? "unknown"),
-          ...[...lane.talk.briefs, ...lane.talk.memoryBriefs].map((told) =>
-            asCarried(told.sources),
+          asCarried(connection?.spoken.current ?? "unknown"),
+          ...[...lane.talk.briefs, ...(transcript?.quotes ?? []), ...lane.talk.memoryBriefs].map(
+            (told) => asCarried(told.sources),
           ),
         ]);
         const found = { text: result.brief, sources };
-        if (quietPrep && request.compaction === lane.talk.compaction) {
-          if (request.current()) lane.talk.transcript.push({ found, current: request.current });
-        } else {
-          deliverContextBrief(request.call, lane, request.current, found, !!quietPrep);
+        if (!quietPrep) {
+          deliverContextBrief(request.call, lane, request.current, found, false);
+        } else if (connection && request.current()) {
+          const compacted = request.compaction !== lane.talk.compaction;
+          lane.talk.transcript = transcript ?? {
+            ownerEventId: connection.ownerEventId,
+            quotes: [],
+          };
+          lane.talk.transcript.quotes.push({
+            ...found,
+            ...(compacted && { toldOn: request.call.providerSessionId }),
+          });
+          if (compacted) deliverContextBrief(request.call, lane, request.current, found, true);
         }
       } else if (request.current()) {
         contextLedger?.lookup(request.call.voiceSessionId, "background_lookup", {
@@ -19565,7 +19592,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       waiting.length && whatsappAvailable()
         ? [heading, ...waiting.map(({ item }) => item.text)].filter(Boolean).join("\n")
         : undefined;
-    const briefs = lane ? [...lane.failures, ...lane.talk.briefs] : [];
+    const briefs = lane
+      ? [
+          ...lane.failures,
+          ...lane.talk.briefs,
+          ...(transcriptFor(sessionId, lane.talk)?.quotes ?? []),
+        ]
+      : [];
     if (!unread && briefs.length === 0) return undefined;
     const parts: LabelledText[] = [
       ...(unread ? [{ text: unread, sources: from("whatsapp") }] : []),

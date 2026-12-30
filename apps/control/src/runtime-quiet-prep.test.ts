@@ -747,6 +747,73 @@ test("only earlier transcript excerpts return on compaction, once and on their o
   }
 });
 
+test("a recovered connection gets both held and previously released quotes at its own compaction", async () => {
+  const call = await quietPrepCall();
+  quoted(call);
+  try {
+    await call.prepare("Her: The surprise is a kayak.");
+    call.compact();
+    await until(() => call.quotes().length === 1);
+    await call.prepare("Her: Order the tulips.");
+    await until(() => call.fixture.requests.length === 2);
+    // Admission of the next check proves the tulips have finished preparing.
+    await call.prepare("Her: Order the tulips. The yellow ones.");
+    await until(() => call.fixture.requests.length === 3);
+    expect(call.quotes()).toHaveLength(1);
+
+    const closed = await openAiCall(call.runtime, "DELETE", {
+      connectionEpoch: call.session.connectionEpoch,
+      reason: "media-recovery",
+    });
+    expect(closed.ok).toBeTrue();
+    call.openAiRealtime.providerSessionId = "rtc_voice_2";
+    expect((await call.renewCall()).ok).toBeTrue();
+    call.compact("rtc_voice_1");
+    expect(call.quotes()).toHaveLength(1);
+    call.compact("rtc_voice_2");
+    call.compact("rtc_voice_2");
+    expect(call.quotes().map(({ providerSessionId, brief }) => [providerSessionId, brief])).toEqual(
+      [
+        ["rtc_voice_1", 'From the conversation: "The surprise is a kayak." (conversation)'],
+        ["rtc_voice_2", 'From the conversation: "The surprise is a kayak." (conversation)'],
+        ["rtc_voice_2", 'From the conversation: "Order the tulips." (conversation)'],
+      ],
+    );
+  } finally {
+    await call.close();
+  }
+});
+
+test("delegated work gets the transcript warning and excerpt before the voice needs a reminder", async () => {
+  const call = await quietPrepCall();
+  quoted(call);
+  try {
+    await call.prepare("Her: The surprise is a kayak.");
+    await until(() => call.fixture.requests.length === 1);
+    await call.prepare("Her: Order the tulips.");
+    await until(() => call.fixture.requests.length === 2);
+    call.manager.online = true;
+    await call.runtime.handleOpenAiFunctionCall({
+      voiceSessionId: "voice-1",
+      providerSessionId: "rtc_voice_1",
+      providerCallId: "delegate-before-compaction",
+      name: "delegate_to_operator",
+      instruction: "Find a cover for the surprise.",
+    });
+    const operator = [...call.manager.operators.values()][0]!;
+    await until(() => operator.actions.some((action) => action.kind === "prompt"));
+    const prompt = operator.actions.find((action) => action.kind === "prompt");
+    if (prompt?.kind !== "prompt") throw new Error("Missing operator prompt");
+    expect(prompt.text).toContain(QUIET_PREP_BACKGROUND_LEAD);
+    expect(prompt.text).toContain(
+      'From the conversation: "The surprise is a kayak." (conversation)',
+    );
+    expect(call.quotes()).toEqual([]);
+  } finally {
+    await call.close();
+  }
+});
+
 test("reset drops prepared excerpts that have never reached the voice", async () => {
   const call = await quietPrepCall();
   quoted(call);
