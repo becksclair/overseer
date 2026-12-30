@@ -793,14 +793,18 @@ test("a goal that cannot be checked says so in the language of its chat", async 
   const ledger = new Ledger(":memory:");
   ledger.operatorDriver = "brain";
   startSession(ledger, "owner", { persona: "marta" });
+  const f = fixture();
   const runtime = await createOperatorRuntime({
     ledger,
     operators: managerFor(new FakeOperator()),
-    ...fixture().options,
-    objectiveRunner: {
-      offers: () => [],
-      run: async () => {
-        throw new Error("No provider");
+    ...f.options,
+    objectiveBrain: {
+      ...f.options.messageBrain,
+      brain: {
+        createEphemeral: async () => {
+          throw new Error("No provider");
+        },
+        discard: async () => {},
       },
     },
   });
@@ -814,7 +818,6 @@ test("a goal that cannot be checked says so in the language of its chat", async 
     if (!made.ok) throw new Error(made.reason);
     const alerts = () => ledger.phoneErrands.listInboxItems({ kind: "job_result" });
     await clock.skip(2 * 60 * 60_000);
-    await until(() => alerts().length);
     expect(alerts()[0]!.summary).toContain(goalTexts("es-ES").checksFailed);
   } finally {
     await runtime.close();
