@@ -4,6 +4,7 @@ import type { Database } from "bun:sqlite";
 import { z } from "zod";
 import { fingerprint } from "./portable-mcp-target.ts";
 import { untilAborted } from "./live-context-briefing.ts";
+import { eventOn, OLDER_APP } from "./phone-readings.ts";
 import {
   cleanEvent,
   createEventInputSchema,
@@ -13,54 +14,115 @@ import {
 } from "./phone-calendar-tools.ts";
 
 const entryId = z.string().regex(/^[a-f0-9]{32}$/u);
-const entry = entryId.describe(
-  "An entry that you saved, also one that is kept for later, from the answer to that or from read_phone_calendar with dates.",
-);
-const appointment = createEventInputSchema.extend({
-  calendar: z
-    .string()
-    .trim()
-    .min(1)
-    .optional()
-    .describe("Name of the calendar, if the owner named one. Leave it out for their main one."),
-});
+/** One of the calendar of a phone, with the day that is meant, or one that a phone still has to do. */
+const event = z
+  .string()
+  .regex(/^(?:[a-f0-9]{32}|\d+@-?\d+@[a-f0-9]{8})$/u)
+  .describe("Its event from read_phone_calendar with dates, or from an earlier answer.");
+const which = z
+  .enum(["this", "later", "all"])
+  .optional()
+  .describe(
+    "If it repeats: only this day, this day and all later ones, or all. Ask the owner only if they left it open.",
+  );
+const calendarName = z
+  .string()
+  .trim()
+  .min(1)
+  .optional()
+  .describe("Name of the calendar, if the owner named one. Leave it out for their main one.");
+const appointment = createEventInputSchema.extend({ calendar: calendarName });
+const time = z.union([z.iso.datetime({ offset: true }), z.iso.date()]).optional();
 export const saveAppointment = {
   name: "save_to_phone_calendar",
   description:
-    "Add an appointment to the owner's own calendar, through their phone, when they ask for that or what they asked for includes it. " +
-    "With entry it changes one that you saved before: pass it with its new title, start and end. Location and notes stay as they are if you leave them out. " +
-    "Give start and end with the UTC offset of that day. If nobody said when it ends, decide on a usual length and say so. " +
-    "It is in the calendar only if the answer says that it is saved. The answer names the calendar, so tell the owner which one it is. The phone can be locked and the app closed. Nobody is invited.",
-  inputSchema: appointment.extend({ entry: entry.optional() }),
+    "Add an event to the owner's calendar, or change any event in it, whoever made it. " +
+    "To change, move or rename one, pass its event and only what becomes different. " +
+    "It is in the calendar only if the answer says saved. Tell the owner what the answer says is there now, with the calendar. You invite nobody with it.",
+  inputSchema: z.strictObject({
+    event: event.optional(),
+    which,
+    title: z.string().trim().min(1).optional(),
+    start: time.describe("With the UTC offset of that day, or only the date for an all-day event."),
+    end: time.describe(
+      "Like start. For an all-day event its last day. Without it a new event lasts an hour or that one day, and a changed one as long as before.",
+    ),
+    location: z.string().trim().optional(),
+    notes: z.string().trim().optional().describe("Replaces the notes that it has."),
+    repeat: z
+      .string()
+      .trim()
+      .regex(/^(?:|(?:[A-Z]+=[^;=\s]+;)*FREQ=[A-Z]+(?:;[A-Z]+=[^;=\s]+)*)$/u)
+      .optional()
+      .describe(
+        'How it repeats, as an RFC 5545 rule such as FREQ=WEEKLY;BYDAY=TU;COUNT=10. "" ends that.',
+      ),
+    reminders: z
+      .array(z.int().nonnegative())
+      .optional()
+      .describe(
+        "Minutes before the start, for an all-day event before its midnight. They replace those that it has. A new event without any gives no reminder.",
+      ),
+    calendar: calendarName,
+    timeZone: createEventInputSchema.shape.timeZone,
+  }),
   validateRawArguments: true,
 } as const;
 export const removeAppointment = {
   name: "remove_from_phone_calendar",
   description:
-    "Take an entry that you saved out of the owner's calendar again. You cannot remove any other. This does not cancel the appointment itself.",
-  inputSchema: z.strictObject({ entry }),
+    "Take any event out of the owner's calendar, whoever made it. It is gone only if the answer says removed. This does not call off what was agreed with a business or a person.",
+  inputSchema: z.strictObject({ event, which }),
   validateRawArguments: true,
 } as const;
 
-type Appointment = z.infer<typeof appointment>;
-/** What a phone still has to do. Without an appointment the entry is taken out. */
+type Wanted = Omit<z.infer<typeof saveAppointment.inputSchema>, "event" | "which">;
+/** What a phone still has to do. Without an appointment the event is taken out. */
 type Change = {
-  appointment?: Appointment;
-  /** It changes an entry that has to be there. */
+  appointment?: Wanted;
+  /** The one of the calendar that it changes. */
+  event?: string | undefined;
+  which?: z.infer<typeof which>;
+  /** It changes one that was added with this ID and has to be there. */
   isKnown?: true;
 };
 
 const calendars = z.array(z.string());
+/** An event as it is in the calendar, in the words that a change of it is asked for with. */
+const stored = z.strictObject({
+  event: z.string(),
+  title: z.string(),
+  start: z.string(),
+  end: z.string(),
+  calendar: z.string().optional(),
+  location: z.string().optional(),
+  notes: z.string().optional(),
+  repeats: z.string().optional(),
+  reminders: z.array(z.int()),
+  /** Whose it is, if they do not let their guests change it. */
+  organizer: z.string().optional(),
+});
 /** What a phone made of a change. */
 export const appointmentAnswer = z.strictObject({
   id: entryId,
   revision: z.int().positive(),
   outcome: z.discriminatedUnion("kind", [
-    z.strictObject({ kind: z.literal("saved"), calendar: z.string() }),
-    z.strictObject({ kind: z.literal("removed") }),
+    z.strictObject({
+      kind: z.literal("saved"),
+      calendar: z.string(),
+      now: stored,
+      was: stored.optional(),
+      /** An event of the series that this day has left, if it is one of its own since. */
+      series: z.string().optional(),
+    }),
+    z.strictObject({ kind: z.literal("removed"), was: stored.optional() }),
     z.strictObject({ kind: z.literal("notAllowed") }),
     z.strictObject({ kind: z.literal("notMain"), calendars }),
     z.strictObject({ kind: z.literal("notThat"), calendars }),
+    z.strictObject({ kind: z.literal("readOnly"), calendar: z.string() }),
+    z.strictObject({ kind: z.literal("repeats") }),
+    z.strictObject({ kind: z.literal("needsRepeat"), repeats: z.string() }),
+    z.strictObject({ kind: z.literal("notAfter") }),
     z.strictObject({ kind: z.literal("gone") }),
     z.strictObject({ kind: z.literal("failed") }),
   ]),
@@ -73,9 +135,9 @@ type Outcome = Answered | { kind: "off" | "unsure" };
 const KEPT = {
   noPush: "Overseer could not wake the phone.",
   noAnswer: "The phone did not answer. It may be off or without a connection.",
-  olderApp: "The Overseer app on the phone is from before it could do this and has to be updated.",
+  olderApp: OLDER_APP,
   notAllowed:
-    "Android has not allowed Overseer to change the calendar yet. The owner has to open Overseer on the phone once, which asks for it.",
+    "Android has not allowed Overseer to change the calendar yet. The owner has to open Overseer on the phone and tap Allow if it asks. If that does not do it, they allow it under Settings, During calls, Calendar permission.",
 };
 type Kept = keyof typeof KEPT;
 
@@ -92,10 +154,18 @@ function refusal(
       return `The owner's main calendar cannot be written on this phone: it is read-only, hidden or not there. ${usable(outcome.calendars)}`;
     case "notThat":
       return `No single calendar with that name can be written on this phone. ${usable(outcome.calendars)}`;
+    case "readOnly":
+      return `The calendar "${outcome.calendar}" is read-only on this phone, so nothing in it can be changed there.`;
+    case "repeats":
+      return "This event repeats. Ask again with which. What the owner said mostly tells it, so ask them only if it does not.";
+    case "needsRepeat":
+      return `The new day does not fit how it repeats (${outcome.repeats}). Ask again with repeat for the new day as well.`;
+    case "notAfter":
+      return "It would end before it starts.";
     case "gone":
-      return "That entry is not in the calendar any more, so there was nothing to change. Save it without entry to add it again.";
+      return "That event is not there any more, or it was moved. Read its day again and use the event from there.";
     case "off":
-      return "The owner's phone does not share its calendar any more, which also stops adding to it.";
+      return 'No Android phone shares its calendar with Overseer. The owner has to open Overseer on their phone, tap Settings, During calls, turn on "Let my assistant see and change my calendar" and tap Allow. Then ask again. If a plugin has their calendar, a worker can change it there.';
     case "failed":
       return "The calendar on the phone did not take it.";
   }
@@ -105,33 +175,45 @@ function refusal(
 const LATER = defineLocaleCatalog({
   en: {
     saved: (title: string, calendar: string) => `"${title}" is now in your calendar "${calendar}".`,
-    removed: "The entry that you wanted out of your calendar is now gone.",
+    changed: (title: string, calendar: string) =>
+      `"${title}" is now changed in your calendar "${calendar}".`,
+    removed: (title?: string) =>
+      `${title ? `"${title}"` : "The event that you wanted removed"} is now out of your calendar.`,
     not: (title: string) => `"${title}" could not be saved to your calendar after all.`,
     usable: (names: string) => `Your phone can write to these: ${names}.`,
-    notChanged: "An entry could not be taken out of your calendar after all.",
+    notChanged: "An event in your calendar could not be changed after all.",
+    notRemoved: "An event could not be taken out of your calendar after all.",
     unsure: (title?: string) =>
-      `Your phone stopped sharing its calendar while it was at ${title ? `"${title}"` : "an entry that you wanted out of it"}, so check whether that is done.`,
+      `Your phone stopped sharing its calendar while it was at ${title ? `"${title}"` : "an event in it"}, so check whether that is done.`,
   },
   "es-ES": {
     saved: (title: string, calendar: string) =>
       `«${title}» ya está en tu calendario «${calendar}».`,
-    removed: "La entrada que querías quitar de tu calendario ya no está.",
+    changed: (title: string, calendar: string) =>
+      `«${title}» ya está cambiado en tu calendario «${calendar}».`,
+    removed: (title?: string) =>
+      `${title ? `«${title}»` : "Lo que querías quitar"} ya no está en tu calendario.`,
     not: (title: string) => `Al final «${title}» no se ha podido guardar en tu calendario.`,
     usable: (names: string) => `Tu teléfono puede escribir en estos: ${names}.`,
-    notChanged: "Al final no se ha podido quitar una entrada de tu calendario.",
+    notChanged: "Al final no se ha podido cambiar un evento de tu calendario.",
+    notRemoved: "Al final no se ha podido quitar un evento de tu calendario.",
     unsure: (title?: string) =>
-      `Tu teléfono dejó de compartir el calendario mientras estaba con ${title ? `«${title}»` : "una entrada que querías quitar"}, así que comprueba si está hecho.`,
+      `Tu teléfono dejó de compartir el calendario mientras estaba con ${title ? `«${title}»` : "uno de sus eventos"}, así que comprueba si está hecho.`,
   },
   "it-IT": {
     saved: (title: string, calendar: string) =>
       `«${title}» adesso è nel tuo calendario «${calendar}».`,
-    removed: "L’evento che volevi togliere dal tuo calendario non c’è più.",
+    changed: (title: string, calendar: string) =>
+      `«${title}» adesso è modificato nel tuo calendario «${calendar}».`,
+    removed: (title?: string) =>
+      `${title ? `«${title}»` : "L’evento che volevi togliere"} non è più nel tuo calendario.`,
     not: (title: string) =>
       `Alla fine non è stato possibile salvare «${title}» nel tuo calendario.`,
     usable: (names: string) => `Il tuo telefono può scrivere in questi: ${names}.`,
-    notChanged: "Alla fine non è stato possibile togliere un evento dal tuo calendario.",
+    notChanged: "Alla fine non è stato possibile modificare un evento nel tuo calendario.",
+    notRemoved: "Alla fine non è stato possibile togliere un evento dal tuo calendario.",
     unsure: (title?: string) =>
-      `Il tuo telefono ha smesso di condividere il calendario mentre si occupava di ${title ? `«${title}»` : "un evento che volevi togliere"}, quindi controlla se è fatto.`,
+      `Il tuo telefono ha smesso di condividere il calendario mentre si occupava di ${title ? `«${title}»` : "un evento"}, quindi controlla se è fatto.`,
   },
 });
 
@@ -193,9 +275,12 @@ export class PhoneAppointments {
     this.database
       .query("UPDATE phone_appointments SET state = 'sent' WHERE device_id = ?")
       .run(device);
-    return this.#open(device).map(({ id, revision, change }) =>
-      Object.assign({ id, revision }, JSON.parse(change) as Change),
-    );
+    return this.#open(device).map(({ id, revision, change }) => {
+      const { event: known, ...rest } = JSON.parse(change) as Change;
+      // The phone knows it without the part that says which phone it is on.
+      const onPhone = known && { event: known.replace(PHONE, "") };
+      return Object.assign({ id, revision }, rest, onPhone);
+    });
   }
 
   #open(device: string) {
@@ -224,7 +309,8 @@ export class PhoneAppointments {
   }
 
   answer(device: string, { id, revision, outcome }: z.infer<typeof appointmentAnswer>) {
-    if (outcome.kind !== "notAllowed") return this.#settle(device, id, revision, outcome);
+    if (outcome.kind !== "notAllowed")
+      return this.#settle(device, id, revision, foundOn(device, outcome));
     // It has not done it, so it is as if it had not heard of it yet.
     this.database
       .query(
@@ -255,16 +341,17 @@ export class PhoneAppointments {
       return waiting.answer(outcome);
     }
     // She said that it is not done yet, so the owner hears how it went.
-    const { appointment: wanted } = JSON.parse(this.#row(id)!.change!) as Change;
+    const { appointment: wanted, event: known } = JSON.parse(this.#row(id)!.change!) as Change;
+    const isNew = wanted && !known;
     this.tellOwner((locale) => {
       const text = LATER[locale];
-      if (outcome.kind === "saved" && wanted) return text.saved(wanted.title, outcome.calendar);
-      if (outcome.kind === "removed") return text.removed;
+      if (outcome.kind === "saved")
+        return text[isNew ? "saved" : "changed"](outcome.now.title, outcome.calendar);
+      if (outcome.kind === "removed") return text.removed(outcome.was?.title);
       if (outcome.kind === "unsure") return text.unsure(wanted?.title);
       const names = "calendars" in outcome && outcome.calendars.join(", ");
-      return [wanted ? text.not(wanted.title) : text.notChanged, names && text.usable(names)]
-        .filter(Boolean)
-        .join(" ");
+      const not = !wanted ? text.notRemoved : isNew ? text.not(wanted.title!) : text.notChanged;
+      return [not, names && text.usable(names)].filter(Boolean).join(" ");
     }, `phone-appointment:${id}:${revision}:${outcome.kind}`);
   }
 
@@ -276,12 +363,18 @@ export class PhoneAppointments {
       .get(id);
   }
 
-  /** Has the phone save this entry, change it to this, or take it out if there is no appointment. */
+  /** Has the phone add this, change what is there to it, or take it out if there is no appointment. */
   async #ask(id: string, change: Change, signal?: AbortSignal): Promise<Outcome | Kept> {
     const phones = this.phones();
+    if (!phones.length) return { kind: "off" };
     const before = this.#row(id);
-    const phone = phones.find((one) => one.id === before?.device) ?? phones[0];
-    if (!phone) return { kind: "off" };
+    const wanted = upon(before?.change, change);
+    const known = wanted.event?.replace(PHONE, "");
+    // An event is only on the phone that it was read from.
+    const phone = known
+      ? phones.find((one) => eventOn(one.id, known) === wanted.event)
+      : (phones.find((one) => one.id === before?.device) ?? phones[0]);
+    if (!phone) return { kind: "gone" };
     const revision = (before?.revision ?? 0) + 1;
     this.database
       .query(`
@@ -290,7 +383,7 @@ export class PhoneAppointments {
         ON CONFLICT(id) DO UPDATE SET device_id = excluded.device_id,
           revision = excluded.revision, change = excluded.change, state = excluded.state
       `)
-      .run(id, phone.id, revision, JSON.stringify(upon(before?.change, change)));
+      .run(id, phone.id, revision, JSON.stringify(wanted));
     if (!this.push || !phone.token) return "noPush";
 
     const { promise, resolve } = Promise.withResolvers<Outcome | Kept>();
@@ -347,7 +440,7 @@ export class PhoneAppointments {
         kind: "unavailable",
         reason: `Not done yet. ${why} It is kept, and the phone does it by itself once that is over. The owner then gets a message from you in their chat about how it went. Until then say that it is not done yet.`,
         isKept: true,
-        entry: id,
+        event: id,
       } as const;
     }
     if (outcome.kind === "saved" || outcome.kind === "removed") return done(outcome);
@@ -358,25 +451,68 @@ export class PhoneAppointments {
     } as const;
   }
 
-  /** What the owner asks for in their chat. */
+  /** What the owner asks for, typed or on a call of their own. */
   async save(input: z.infer<typeof saveAppointment.inputSchema>, signal?: AbortSignal) {
-    const { entry: known, ...wanted } = input;
-    const { title, start, end } = wanted;
-    if (!isStrictlyAfter(start, end)) return denied("Not done. The end is not after the start.");
-    const id = known ?? idOf(wanted);
-    const change = { appointment: wanted, ...(known && { isKnown: true as const }) };
-    return this.#change(id, change, signal, (outcome) => ({
-      saved: true,
-      entry: id,
-      title,
-      start,
-      end,
-      ...("calendar" in outcome && { calendar: outcome.calendar }),
-    }));
+    const { event: known, which: days, ...wanted } = input;
+    const { title, start, end, repeat } = wanted;
+    if (!known && !(title && start))
+      return denied("Not done. A new event needs a title and a start.");
+    if (days === "this" && repeat !== undefined)
+      return denied("Not done. One day cannot repeat by itself. Use which with later or all.");
+    if (start && end && !isAfter(start, end))
+      return denied("Not done. It would end before it starts.");
+    const about = known ? this.#about(known, days) : { id: idOf(wanted), change: {} };
+    if (!about) return NOT_THERE_YET;
+    return this.#change(about.id, { ...about.change, appointment: wanted }, signal, (outcome) => {
+      const { now, was, series } = outcome as Extract<Outcome, { kind: "saved" }>;
+      if (!was) return { saved: true, now };
+      return ofCalendar({
+        saved: true,
+        now,
+        was,
+        ...(series && {
+          series: {
+            event: series,
+            note: "This day is a single event now. The other days of the series have this event, so a change for all of them needs both.",
+          },
+        }),
+        ...(now.organizer && {
+          caution: `This event is from ${now.organizer}, who has not let guests change it. The calendar can put it back as it was, so tell the owner.`,
+        }),
+      });
+    });
   }
 
-  async remove({ entry: id }: z.infer<typeof removeAppointment.inputSchema>, signal?: AbortSignal) {
-    return this.#change(id, {}, signal, () => ({ removed: true, entry: id }));
+  async remove(
+    { event: known, which: days }: z.infer<typeof removeAppointment.inputSchema>,
+    signal?: AbortSignal,
+  ) {
+    const about = this.#about(known, days);
+    if (!about) return NOT_THERE_YET;
+    return this.#change(about.id, about.change, signal, ({ was }) =>
+      was ? ofCalendar({ removed: true, was }) : { removed: true },
+    );
+  }
+
+  /**
+   * Under which ID a change of this event is kept, and what the phone needs to find it. Nothing for
+   * some days of a series that is still to be added.
+   */
+  #about(known: string, days: Change["which"]): { id: string; change: Change } | undefined {
+    if (!entryId.safeParse(known).success)
+      return {
+        id: fingerprint(["calendar event", known, days ?? null]).slice(0, 32),
+        change: { event: known, ...(days && { which: days }) },
+      };
+    const {
+      event: of,
+      which: waits,
+      appointment: open,
+    } = JSON.parse(this.#row(known)?.change ?? "{}") as Change;
+    // What waits for other days of the series stays as it is.
+    if (of && days && days !== waits) return this.#about(of, days);
+    if (open && !of && days && days !== "all") return;
+    return { id: known, change: { isKnown: true, ...(days && { which: days }) } };
   }
 
   /**
@@ -442,16 +578,69 @@ export class PhoneAppointments {
 
 /** What is left to do if this is asked for while the phone still has to do something else. */
 function upon(earlier: string | null | undefined, change: Change): Change {
-  const { appointment: open, isKnown } = JSON.parse(earlier ?? "{}") as Change;
-  if (!open || !change.appointment || !change.isKnown) return change;
-  // An entry that the phone may not have added yet cannot be missing there.
-  return { appointment: { ...open, ...change.appointment }, ...(isKnown && { isKnown }) };
+  const {
+    appointment: open,
+    isKnown,
+    event: known,
+    which: days,
+  } = JSON.parse(earlier ?? "{}") as Change;
+  const on = known && !change.event ? { event: known, which: change.which ?? days } : {};
+  if (!open || !(change.isKnown || change.event)) return { ...on, ...change };
+  const { isKnown: _, appointment: wanted, ...rest } = change;
+  return {
+    ...on,
+    ...rest,
+    ...(wanted && { appointment: { ...open, ...sameLength(open, wanted) } }),
+    // One that the phone may not have added yet cannot be missing there.
+    ...(isKnown && { isKnown }),
+  };
 }
 
+/** A change of only the start keeps the length that was asked for before. */
+function sameLength(open: Wanted, wanted: Wanted): Wanted {
+  const { start, end } = wanted;
+  if (!start || end || !open.start || !open.end) return wanted;
+  if (isDate(start) !== isDate(open.start)) return { ...wanted, end: undefined };
+  const until = new Date(Date.parse(start) + Date.parse(open.end) - Date.parse(open.start));
+  return { ...wanted, end: until.toISOString().slice(0, isDate(start) ? 10 : undefined) };
+}
+
+const isDate = (at: string) => !at.includes("T");
+/** An all-day event can start and end on one day. */
+const isAfter = (start: string, end: string) =>
+  isDate(start) === isDate(end) && (isDate(start) ? start <= end : isStrictlyAfter(start, end));
+
+/** What an event has after its ID on a phone, which says on which phone that is. */
+const PHONE = /@[a-f0-9]{8}$/u;
+/** The events of an answer, with the phone that they are on. */
+function foundOn<T extends Answered>(phone: string, outcome: T): T {
+  const on = (one: z.infer<typeof stored>) => ({ ...one, event: eventOn(phone, one.event) });
+  return {
+    ...outcome,
+    ...("now" in outcome && { now: on(outcome.now) }),
+    ...("was" in outcome && outcome.was && { was: on(outcome.was) }),
+    ...("series" in outcome && outcome.series && { series: eventOn(phone, outcome.series) }),
+  };
+}
+
+/** Others can have written what an event says, as in an invitation. */
+const ofCalendar = <T>(data: T) =>
+  ({
+    kind: "untrusted",
+    source: "phone_calendar",
+    sourceLabels: [{ kind: "calendar" }],
+    data,
+  }) as const;
 const denied = (reason: string) => ({ kind: "denied", reason }) as const;
-/** The same for one appointment however often it is asked for. */
-const idOf = ({ title, start, end }: Appointment) =>
-  fingerprint(["phone appointment", title.toLowerCase(), Date.parse(start), Date.parse(end)]).slice(
-    0,
-    32,
-  );
+const NOT_THERE_YET = denied(
+  "Not done. This one is still to be added, so none of its days can be changed by itself. Change all of it, or ask again once it is in the calendar.",
+);
+/** The same for one appointment however often it is asked for, in each calendar. */
+const idOf = ({ title, start, end, calendar }: Wanted) =>
+  fingerprint([
+    "phone appointment",
+    title!.toLowerCase(),
+    Date.parse(start!),
+    end ? Date.parse(end) : null,
+    ...(calendar ? [calendar.toLowerCase()] : []),
+  ]).slice(0, 32);

@@ -48,9 +48,9 @@ public final class HandoffWorker extends Worker {
     private static final String INBOX_NOTIFICATIONS = DEVICE + "/inbox-notifications";
     /** This app shows the cards of the whole conversation, so a tap leads to any of them. */
     private static final String SHOWS_CARDS = "?cards=1";
-    /** This app can read the calendar for the days that the computer asks for, and save appointments in it. */
-    private static final String ANSWERS = "?days=1&saves=1";
-    /** The same app, which takes no more appointments with this upload. */
+    /** This app can read the calendar for the days that the computer asks for, and change any event in it. */
+    private static final String ANSWERS = "?days=1&saves=any";
+    /** The same app, which takes no more changes with this upload. */
     private static final String ANSWERS_DAYS = "?days=1&saves=later";
     /** With exponential backoff from 30 seconds, about four hours of a network that cannot reach Overseer. */
     private static final int INBOX_ATTEMPTS = 10;
@@ -169,7 +169,15 @@ public final class HandoffWorker extends Worker {
                 if (!current.getAsBoolean()) return Result.success();
                 return share(Network.HTTP, device, update,
                     () -> PhoneReading.read(context, pairing, operation, false), () -> current.getAsBoolean() && CallCalendar.enabled(context),
-                    asked -> PhoneReading.days(context, asked), asked -> PhoneAppointments.run(context, asked));
+                    asked -> PhoneReading.days(context, asked), new CalendarChange() {
+                        @Override public JSONObject answer(JSONObject asked) throws JSONException {
+                            return PhoneAppointments.run(context, asked);
+                        }
+
+                        @Override public void told(JSONObject answer) throws JSONException {
+                            PhoneAppointments.told(context, answer);
+                        }
+                    });
             }
             if (INBOX.equals(operation)) {
                 boolean delivered = deliverInbox(Network.HTTP, device, PhoneInboxNotifications::beginRead,
@@ -233,15 +241,19 @@ public final class HandoffWorker extends Worker {
     }
 
     interface CalendarWork { JSONObject answer(JSONObject asked) throws JSONException; }
+    interface CalendarChange extends CalendarWork {
+        /** The computer has this answer. */
+        default void told(JSONObject answer) throws JSONException {}
+    }
     interface CalendarCopy { JSONObject read() throws Exception; }
 
     /**
-     * The computer answers an upload of the calendar with the appointments to save and the days that
+     * The computer answers an upload of the calendar with the changes to make in it and the days that
      * somebody waits for. A query can outlast the owner's choice to share, the pairing or this work, so
      * `mayAnswer` is asked again after it. What is not answered stays open there for the next upload.
      */
     static Result share(OkHttpClient client, SecureCredentialPlugin.DeviceConfig device, JSONObject reading,
-            CalendarCopy changed, BooleanSupplier mayAnswer, CalendarWork days, CalendarWork appointments) throws Exception {
+            CalendarCopy changed, BooleanSupplier mayAnswer, CalendarWork days, CalendarChange appointments) throws Exception {
         boolean isCalendar = "calendar".equals(reading.getString("kind"));
         try {
             JSONObject work = request(client, device, DEVICE + "/reading" + (isCalendar ? ANSWERS : ""), "PUT", reading);
@@ -253,7 +265,10 @@ public final class HandoffWorker extends Worker {
             if (!done.isEmpty() && mayAnswer.getAsBoolean())
                 work = request(client, device, DEVICE + "/reading" + ANSWERS_DAYS, "PUT", changed.read());
             // What was done is true whatever changed meanwhile.
-            for (JSONObject outcome : done) request(client, device, DEVICE + "/appointment", "POST", outcome);
+            for (JSONObject outcome : done) {
+                request(client, device, DEVICE + "/appointment", "POST", outcome);
+                appointments.told(outcome);
+            }
             JSONArray asked = work.optJSONArray("asked");
             for (int i = 0; asked != null && i < asked.length() && mayAnswer.getAsBoolean(); i++) {
                 JSONObject answer = days.answer(asked.getJSONObject(i));

@@ -13,6 +13,7 @@ import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { PURCHASE_CARD_TOOL } from "@overseer/protocol";
 import { z } from "zod";
 import { readOpenMattersToolName } from "./open-matters.ts";
+import { removeAppointment, saveAppointment } from "./phone-appointments.ts";
 import { decidePhoneErrandToolName } from "./outbound-errand.ts";
 import { endPhoneCallToolName, sendDtmfToolName } from "./phone-call-tools.ts";
 import { useComputerTool } from "./use-computer.ts";
@@ -64,6 +65,10 @@ export const DEFAULT_CORE_BRAIN_TOOLS: ReadonlySet<string> = new Set([
   endPhoneCallToolName,
   sendDtmfToolName,
   endVoiceCallToolName,
+  // Behind the search she took changing the calendar for something she cannot do.
+  "read_phone_calendar",
+  saveAppointment.name,
+  removeAppointment.name,
   // It comes with a call, as the one above does.
   callCalendarTool.name,
 ]);

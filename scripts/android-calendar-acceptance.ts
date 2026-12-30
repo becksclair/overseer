@@ -1,9 +1,10 @@
 /**
  * Asks an emulator for the invented events of chosen days, through the app and the daemon's own
  * service: a day in two weeks, a weekly event months ahead, a whole year, a day that is past, and
- * two questions at once. Then it has the phone save, move and remove appointments. The app is open,
- * closed and asleep, the phone is offline, Android has allowed only reading, and the owner stops
- * sharing. No time decides whether it passes.
+ * two questions at once. Then it has the phone add, change and remove events: its own and those that
+ * the app did not make, all-day ones, and of a repeating one a day, the later days and all. The app is
+ * open, closed and asleep, the phone is offline, Android has allowed only reading, and the owner
+ * stops sharing. No time decides whether it passes.
  *
  *   bun scripts/android-calendar-acceptance.ts emulator-5580 <debug.apk>
  *
@@ -75,7 +76,7 @@ const took: Record<string, string> = {};
 async function read(what: string, args: object): Promise<Data> {
   const start = performance.now();
   const call = { toolCallId: what };
-  const result = await phoneReadings.bind().invoke(phoneTools.calendar.name, args, call);
+  const result = await phoneReadings.bind(true).invoke(phoneTools.calendar.name, args, call);
   took[what] = `${Math.round(performance.now() - start)} ms`;
   console.log(`${what}: ${took[what]}`);
   const data = result as Data;
@@ -118,12 +119,32 @@ async function inCalendar(title: string) {
 }
 const mayWrite = async () =>
   /WRITE_CALENDAR: granted=true/u.test(await phone.shell(`dumpsys package ${APP}`));
+/** What an event said before comes marked as text that others can have written. */
+const plain = (result: Data): Data => result.data ?? result;
+const remove = async (input: Parameters<PhoneAppointments["remove"]>[0]) =>
+  plain(await phoneAppointments.remove(input));
 async function save(what: string, input: Parameters<PhoneAppointments["save"]>[0]) {
   const start = performance.now();
-  const result: Data = await phoneAppointments.save(input);
+  const result = plain(await phoneAppointments.save(input));
   took[what] = `${Math.round(performance.now() - start)} ms`;
   console.log(`${what}: ${took[what]}`);
   return result;
+}
+/** The weeks of the choir, counted from the first. */
+const week = (n: number) => 1 + n * 7;
+const dates = (title: string, ...on: [number, number][]) =>
+  on.map(([inDays, hours]) => `${title} ${inDays * 24 + hours}`);
+/** In hours from today: four weeks of a series from that day on, without the second. */
+const leftOf = (first: number, hours: number) => [0, 14, 21].map((n) => (first + n) * 24 + hours);
+const every = (from: number, count: number, hours: number) =>
+  Array.from({ length: count }, (_, n) => (from + n * 7) * 24 + hours);
+const same = (one: string, other: string) => Date.parse(one) === Date.parse(other);
+/** The event of this day, as she would look for it. */
+async function find(inDays: number, title: string): Promise<Data> {
+  const reading = await read(`looking for ${title}`, { from: day(inDays) });
+  const found = (reading.events as Data[]).find((one) => one.title === title);
+  if (!found) throw new Error(`${title} is not there: ${JSON.stringify(reading)}`);
+  return found;
 }
 /** The owner's choice in the app, which has its own check on a screen. */
 async function share(isOn: boolean) {
@@ -217,28 +238,28 @@ try {
   await phone.shell(`input keyevent KEYCODE_HOME; am kill ${APP}`);
   const again = await save("the same again, app closed", eyes);
   check("It is the same entry", again.saved && (await inCalendar(eyes.title)).length === 1, again);
-  const { entry } = again;
+  const { event } = again.now;
   const shown = await read("the day of it", { from: day(20) });
-  check("She finds what she saved", (shown.events as Data[])[0]?.entry === entry, shown);
-  check("And nothing else is hers", !(open.events as Data[]).some((one) => one.entry), open);
+  check("She finds what she saved", (shown.events as Data[])[0]?.event === event, shown);
+  check("With where it is", (shown.events as Data[])[0]?.location === place, shown);
 
   const lenses = { title: "New lenses", start: at(1, 9), end: at(1, 10) };
   const soon = await save("one for tomorrow", lenses);
   const tomorrow = async () => {
     const dated = await read("tomorrow", { from: day(1) });
     const copy = await read("any day", {});
-    const entryOf = ({ events }: Data) =>
-      (events as Data[]).find(({ title }) => title === lenses.title)?.entry;
-    return { entry: entryOf(dated), isInCopy: titles(copy)?.includes(lenses.title) };
+    const eventOf = ({ events }: Data) =>
+      (events as Data[]).find(({ title }) => title === lenses.title)?.event;
+    return { event: eventOf(dated), isInCopy: titles(copy)?.includes(lenses.title) };
   };
   const after = await tomorrow();
-  check("It is there at once", after.entry === soon.entry && after.isInCopy, after);
-  await phoneAppointments.remove({ entry: soon.entry });
+  check("It is there at once", after.event === soon.now.event && after.isInCopy, after);
+  await remove({ event: soon.now.event });
   const without = await tomorrow();
-  check("And gone at once", !without.entry && !without.isInCopy, without);
+  check("And gone at once", !without.event && !without.isInCopy, without);
 
   await phone.sleep();
-  const later = { title: eyes.title, start: at(21, 9), end: at(21, 10), entry };
+  const later = { start: at(21, 9), event };
   const moved = await save("move it, asleep in Doze", later);
   const movedTo = await inCalendar(eyes.title);
   check(
@@ -248,11 +269,14 @@ try {
   );
   await phone.wakeUp();
 
-  const other = await save("into the calendar that was named", { ...later, calendar: "Club" });
+  const other = await save("into the calendar that was named", {
+    event: moved.now.event,
+    calendar: "Club",
+  });
   const inClub = await inCalendar(eyes.title);
   check(
     "Only there, with its place",
-    other.calendar === "club" &&
+    other.now?.calendar === "club" &&
       Bun.deepEquals(inClub, [{ id: club, start: Date.parse(later.start), place }]),
     [other, inClub],
   );
@@ -261,16 +285,368 @@ try {
       `content update --uri ${OWNED} --bind calendar_access_level:i:${level} --where "_id=${calendar}"`,
     );
   await setAccess(200);
-  const refused = await save("the main one is read-only", { ...eyes, title: "Lens fitting" });
-  check("She can name the other one", Bun.deepEquals(refused.calendars, ["club"]), refused);
-  check("Nothing was saved", !(await inCalendar("Lens fitting")).length, refused);
+  const instead = await save("the main one is read-only", { ...eyes, title: "Frame repair" });
+  check("It goes where it can, and she can say so", instead.now?.calendar === "club", instead);
+  await remove({ event: instead.now.event });
+  const boilerNow = (await find(15, "Boiler service")).event;
+  const fixed = await save("one in a read-only calendar", { event: boilerNow, start: at(15, 12) });
+  check("She hears why not", fixed.reason?.includes('"home" is read-only'), fixed);
   await setAccess(700);
 
-  const gone: Data = await phoneAppointments.remove({ entry });
+  const gone = await remove({ event: other.now.event });
   check("It is out again", gone.removed && !(await inCalendar(eyes.title)).length, gone);
   const missing = await save("change what is not there", later);
-  check("She hears that", missing.reason?.includes("not in the calendar any more"), missing);
+  check("She hears that", missing.reason?.includes("not there any more"), missing);
   check("Their own are as they were", (await inCalendar("Boiler service")).length === 1, missing);
+
+  // What the owner made themselves.
+  const boiler = await find(15, "Boiler service");
+  const hour = await save("theirs, two hours later", { event: boiler.event, start: at(15, 12) });
+  check(
+    "It moved and is as long as before",
+    same(hour.now.start, at(15, 12)) && same(hour.now.end, at(15, 13)),
+    hour,
+  );
+  check("With what was there before", same(hour.was.start, at(15, 10)), hour);
+  const told15 = await save("theirs, with a place, notes and reminders", {
+    event: hour.now.event,
+    title: "Boiler check",
+    location: place,
+    notes: "The key is with Ana",
+    reminders: [60, 1440],
+  });
+  const known = await find(15, "Boiler check");
+  check(
+    "All of it is there",
+    known.location === place &&
+      known.notes === "The key is with Ana" &&
+      Bun.deepEquals(told15.now.reminders.toSorted(), [1440, 60]) &&
+      same(known.start, at(15, 12)),
+    [told15, known],
+  );
+  const toClub = await save("theirs, into another calendar", {
+    event: known.event,
+    calendar: "club",
+  });
+  check(
+    "It took all along",
+    toClub.now.calendar === "club" &&
+      toClub.now.notes === "The key is with Ana" &&
+      toClub.now.reminders.length === 2 &&
+      (await inCalendar("Boiler check")).length === 1,
+    toClub,
+  );
+  const whole = await save("theirs, now all day", { event: toClub.now.event, start: day(15) });
+  check("One whole day", whole.now.start === day(15) && whole.now.end === day(15), whole);
+  const back = await save("and at a time again", {
+    event: whole.now.event,
+    start: at(15, 9),
+    end: at(15, 11),
+  });
+  check("At that time", same(back.now.start, at(15, 9)) && same(back.now.end, at(15, 11)), back);
+  const out = await remove({ event: back.now.event });
+  check("It is out", out.removed && out.was.title === "Boiler check", out);
+  check("And stays out", !(await inCalendar("Boiler check")).length, out);
+
+  const fair = await find(16, "Garden fair");
+  const longer = await save("an all-day event of theirs", {
+    event: fair.event,
+    start: day(17),
+    end: day(19),
+  });
+  check("Its days", longer.now.start === day(17) && longer.now.end === day(19), longer);
+  const days17 = await read("a week with it", { from: day(15), to: day(20) });
+  const seen = (days17.events as Data[]).find(({ title }) => title === "Garden fair");
+  check("As a reading has it", seen?.start === day(17) && seen.endExclusive === day(20), days17);
+  const trip = await save("a new one over several days", {
+    title: "Trip",
+    start: day(24),
+    end: day(26),
+    reminders: [720],
+  });
+  check("It is there", trip.now.end === day(26) && trip.now.reminders[0] === 720, trip);
+  await remove({ event: longer.now.event });
+  check("The fair is gone", !(await inCalendar("Garden fair")).length, longer);
+
+  // As in an account that syncs, where a server gave the series an ID. The course below has none.
+  const syncs = (title: string) =>
+    phone.shell(
+      `content update --uri ${PROVIDER}/events?caller_is_syncadapter=true\\&account_name=${ACCOUNT}\\&account_type=LOCAL --bind _sync_id:s:${title} --where "title='${title}'"`,
+    );
+  await syncs("Choir");
+  // Their choir, each week from tomorrow at ten.
+  const choir = async (weeks = 9) => {
+    const { events } = await read("the choir", { from: day(1), to: day(week(weeks)) });
+    return (events as Data[])
+      .filter(({ title }) => /choir/iu.test(title))
+      .map(({ title, start: from }) => `${title} ${new Date(from).toISOString().slice(0, 13)}`);
+  };
+  const onAt = (inDays: number, hours: number, title = "Choir") =>
+    `${title} ${at(inDays, hours).slice(0, 13)}`;
+  const third = await find(week(2), "Choir");
+  check("She sees how it repeats", third.repeats === "FREQ=WEEKLY", third);
+  const open2 = await save("a day of a series, without saying which", {
+    event: third.event,
+    start: at(week(2), 12),
+  });
+  check("She has to know which", open2.reason?.includes("This event repeats"), open2);
+  const oneDay = await save("one day of it", {
+    event: third.event,
+    which: "this",
+    start: at(week(2) + 1, 12),
+    reminders: [30],
+  });
+  check("Only that one", same(oneDay.now.start, at(week(2) + 1, 12)), oneDay);
+  const skipped = await remove({
+    event: (await find(week(3), "Choir")).event,
+    which: "this",
+  });
+  check("One is out", skipped.removed, skipped);
+  const weeks = await choir(6);
+  const expected = [
+    onAt(week(0), 10),
+    onAt(week(1), 10),
+    onAt(week(2) + 1, 12),
+    ...[4, 5, 6].map((n) => onAt(week(n), 10)),
+  ];
+  check("The others are as they were", Bun.deepEquals(weeks, expected), [weeks, expected]);
+  const again2 = await save("the changed day once more, by its first ID", {
+    event: third.event,
+    which: "this",
+    start: at(week(2), 13),
+  });
+  check("It is the same day", same(again2.now.start, at(week(2), 13)), again2);
+  // Two of the later ones are different already: one is out, and one is at noon.
+  await remove({ event: (await find(week(7), "Choir")).event, which: "this" });
+  await save("another day of it", {
+    event: (await find(week(8), "Choir")).event,
+    which: "this",
+    start: at(week(8), 12),
+  });
+  const later5 = await save("from the sixth week on", {
+    event: (await find(week(5), "Choir")).event,
+    which: "later",
+    start: at(week(5) + 1, 18),
+    title: "Big choir",
+  });
+  check("A series of its own", same(later5.now.start, at(week(5) + 1, 18)), later5);
+  const split = await choir(10);
+  const afterSplit = [
+    onAt(week(0), 10),
+    onAt(week(1), 10),
+    onAt(week(2), 13),
+    onAt(week(4), 10),
+    ...[5, 6].map((n) => onAt(week(n) + 1, 18, "Big choir")),
+    onAt(week(8), 12, "Big choir"),
+    onAt(week(9) + 1, 18, "Big choir"),
+  ];
+  check("Each part has its own", Bun.deepEquals(split, afterSplit), [split, afterSplit]);
+  const all = await save("all of the later ones", {
+    event: (await find(week(6) + 1, "Big choir")).event,
+    which: "all",
+    start: at(week(6) + 1, 19),
+  });
+  check("It is the day that was meant", same(all.now.start, at(week(6) + 1, 19)), all);
+  await remove({
+    event: (await find(week(9) + 1, "Big choir")).event,
+    which: "later",
+  });
+  const ends = await choir(11);
+  const afterEnd = [
+    onAt(week(0), 10),
+    onAt(week(1), 10),
+    onAt(week(2), 13),
+    onAt(week(4), 10),
+    ...[5, 6].map((n) => onAt(week(n) + 1, 19, "Big choir")),
+    onAt(week(8), 12, "Big choir"),
+  ];
+  check("It ends there", Bun.deepEquals(ends, afterEnd), [ends, afterEnd]);
+  await remove({ event: (await find(week(1), "Choir")).event, which: "all" });
+  const rest = await choir(11);
+  check("The first series is gone whole", Bun.deepEquals(rest, afterEnd.slice(4)), rest);
+
+  // One that ends on a date, with a day that is out. Its server gave it an ID as well.
+  const swims = async () => {
+    const { events } = await read("swimming", { from: day(43), to: day(80) });
+    return (events as Data[])
+      .filter(({ title }) => title === "Swimming")
+      .map(({ start: from }) => (Date.parse(from) - today) / 3_600_000);
+  };
+  const swim = await save("one that ends on a date", {
+    title: "Swimming",
+    start: at(45, 18),
+    repeat: `FREQ=WEEKLY;UNTIL=${at(66, 18).replace(/[-:]|\.000/gu, "")}`,
+  });
+  check("Four times", Bun.deepEquals(await swims(), every(45, 4, 18)), [swim, await swims()]);
+  await syncs("Swimming");
+  await remove({ event: (await find(52, "Swimming")).event, which: "this" });
+  const swimAll = async (inDays: number, to: number, hours: number) =>
+    save("all of it, on another day", {
+      event: (await find(inDays, "Swimming")).event,
+      which: "all",
+      start: at(to, hours),
+    });
+  await swimAll(45, 46, 20);
+  check("As many as before", Bun.deepEquals(await swims(), leftOf(46, 20)), await swims());
+  await swimAll(60, 59, 9);
+  check("And once more", Bun.deepEquals(await swims(), leftOf(45, 9)), await swims());
+
+  /** Four weeks of a series that a server knows, where the second is changed by itself. */
+  const seriesOf = async (title: string, hours: number, changed: Data) => {
+    await save(`${title}, each week`, {
+      title,
+      start: at(90, hours),
+      repeat: "FREQ=WEEKLY;COUNT=4",
+      reminders: [10],
+    });
+    await syncs(title);
+    const found = await find(97, title);
+    return save("its second day by itself", { event: found.event, which: "this", ...changed });
+  };
+  const datesOf = async (title: RegExp) => {
+    const { events } = await read("a series", { from: day(88), to: day(125) });
+    return (events as Data[])
+      .filter((one) => title.test(one.title))
+      .map((one) => `${one.title} ${(Date.parse(one.start) - today) / 3_600_000}`);
+  };
+
+  // From a day on that was different already.
+  const noon = await seriesOf("Band", 10, {
+    start: at(97, 12),
+    notes: "Bring the amp",
+    reminders: [60],
+  });
+  const big = await save("from the changed day on", {
+    event: noon.now.event,
+    which: "later",
+    title: "Big band",
+  });
+  const bands = await datesOf(/band/iu);
+  const theirs = [...dates("Band", [90, 10]), ...dates("Big band", [97, 12], [104, 10], [111, 10])];
+  check("It is still at noon", Bun.deepEquals(bands, theirs), [bands, theirs]);
+  const amp = await find(97, "Big band");
+  check(
+    "With its notes and its reminder, and she hears of that day",
+    amp.notes === "Bring the amp" &&
+      Bun.deepEquals(big.now.reminders, [60]) &&
+      same(big.now.start, at(97, 12)) &&
+      same(big.was.start, at(97, 12)) &&
+      !big.now.repeats,
+    [amp, big],
+  );
+  // That day is an event of its own now, and the answer leads to the others.
+  const small = await save("all the others", {
+    event: big.series.event,
+    which: "all",
+    title: "Small band",
+    reminders: [30],
+  });
+  const three = await datesOf(/band/iu);
+  const both = [
+    ...dates("Band", [90, 10]),
+    ...dates("Big band", [97, 12]),
+    ...dates("Small band", [104, 10], [111, 10]),
+  ];
+  check(
+    "Both of them, and not that day",
+    Bun.deepEquals(three, both) && Bun.deepEquals(small.now.reminders, [30]) && small.now.repeats,
+    [three, small],
+  );
+
+  // All of it into another calendar, said of its third day, which is then the one to go.
+  await save("Chess, each week", {
+    title: "Chess",
+    start: at(90, 20),
+    repeat: "FREQ=WEEKLY;COUNT=4",
+  });
+  const chess = await save("all of it into another calendar", {
+    event: (await find(104, "Chess")).event,
+    which: "all",
+    calendar: "Club",
+  });
+  check("She hears of the third", same(chess.now.start, at(104, 20)), chess);
+  await remove({ event: chess.now.event, which: "this" });
+  const games = await datesOf(/chess/iu);
+  const kept = dates("Chess", [90, 20], [97, 20], [111, 20]);
+  check("Only the third is gone", Bun.deepEquals(games, kept), [games, kept]);
+
+  // The whole series on another weekday, while one was put on a day of its own.
+  await seriesOf("Yoga", 8, { start: at(99, 8) });
+  await save("all of it, with another name", {
+    event: (await find(90, "Yoga")).event,
+    which: "all",
+    title: "Pilates",
+  });
+  const renamed = dates("Pilates", [90, 8], [99, 8], [104, 8], [111, 8]);
+  check("The changed one too", Bun.deepEquals(await datesOf(/yoga|pilates/iu), renamed), renamed);
+  await save("all of it, a day later", {
+    event: (await find(90, "Pilates")).event,
+    which: "all",
+    start: at(91, 8),
+  });
+  const once = await datesOf(/pilates/iu);
+  const pilates = dates("Pilates", [91, 8], [99, 8], [105, 8], [112, 8]);
+  check("One in each week", Bun.deepEquals(once, pilates), [once, pilates]);
+
+  // Another hour for all of it, said of the one that is on another day.
+  const judo = await seriesOf("Judo", 14, { start: at(99, 14) });
+  await save("all of it, by its changed day", {
+    event: judo.now.event,
+    which: "all",
+    start: at(99, 16),
+  });
+  const judos = await datesOf(/judo/iu);
+  const hours16 = dates("Judo", [90, 16], [99, 16], [104, 16], [111, 16]);
+  check("Each stays on its day", Bun.deepEquals(judos, hours16), [judos, hours16]);
+
+  // One that she adds, each week on that weekday, ten times.
+  const weekday = ["SU", "MO", "TU", "WE", "TH", "FR", "SA"];
+  const on = (inDays: number) => weekday[new Date(today + inDays * DAY_MS).getUTCDay()]!;
+  const course = await save("a new one that repeats", {
+    title: "Course",
+    start: at(40, 17),
+    end: at(40, 18),
+    repeat: `FREQ=WEEKLY;BYDAY=${on(40)};COUNT=10`,
+    reminders: [15],
+  });
+  const lessons = async () => {
+    const { events } = await read("the course", { from: day(38), to: day(120) });
+    return (events as Data[])
+      .filter(({ title }) => title === "Course")
+      .map(({ start: from }) => (Date.parse(from) - today) / 3_600_000);
+  };
+  check("Ten times", Bun.deepEquals(await lessons(), every(40, 10, 17)), course);
+  const movedOn = await save("another weekday from the fourth on", {
+    event: (await find(61, "Course")).event,
+    which: "later",
+    start: at(62, 17),
+  });
+  const parts = [...every(40, 3, 17), ...every(62, 7, 17)];
+  check("Still ten", Bun.deepEquals(await lessons(), parts), [movedOn, await lessons(), parts]);
+  check(
+    "With its reminder and its new weekday",
+    movedOn.now.reminders[0] === 15 && movedOn.now.repeats.includes(`BYDAY=${on(62)}`),
+    movedOn,
+  );
+  const single = await save("one day of it, before any sync", {
+    event: (await find(69, "Course")).event,
+    which: "this",
+    start: at(70, 9),
+  });
+  await remove({ event: (await find(76, "Course")).event, which: "this" });
+  const left = [...every(40, 3, 17), 62 * 24 + 17, 70 * 24 + 9, ...every(83, 4, 17)];
+  check("The others stay", Bun.deepEquals(await lessons(), left), [single, await lessons(), left]);
+  const holiday = await save("all-day and repeating", {
+    title: "Market",
+    start: day(30),
+    repeat: "FREQ=WEEKLY;COUNT=3",
+  });
+  await remove({ event: (await find(37, "Market")).event, which: "this" });
+  const markets = await read("the market", { from: day(28), to: day(60) });
+  const marketDays = (markets.events as Data[])
+    .filter(({ title }) => title === "Market")
+    .map(({ start: from }) => from);
+  check("Without that day", Bun.deepEquals(marketDays, [day(30), day(44)]), [holiday, marketDays]);
 
   await wakes;
   await phone.online(false);
@@ -278,10 +654,9 @@ try {
   const waiting = await save("save, offline", { ...eyes, title: "Lens fitting" });
   check("It is kept", waiting.isKept, waiting);
   const changed = {
-    title: "Lens fitting",
     start: at(22, 9),
     end: at(22, 10),
-    entry: waiting.entry,
+    event: waiting.event,
   };
   check("So is a change to it", (await save("move it, offline", changed)).isKept, waiting);
   const offline = await read("offline", { from: day(15) });

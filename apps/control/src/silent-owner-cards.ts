@@ -214,7 +214,7 @@ export const SILENT_OWNER_RULES: ReadonlyMap<string, SilentOwnerRule> = new Map<
   [CLOSE_AGENT_TOOL_NAME, "free"],
   // It adds a file to the owner's own phone and replaces none.
   [saveToPhone.name, "free"],
-  // The same for their own calendar, where it can change or remove only what she put there.
+  // The owner decided that their calendar changes without a card. The answer has what was there before.
   [saveAppointment.name, "free"],
   [removeAppointment.name, "free"],
   // On the owner's own screen, or in this conversation alone.
