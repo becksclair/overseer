@@ -785,21 +785,18 @@ export function quoteCandidates(
   return prices;
 }
 
-/** The requested facts the review has to find itself. Patterns find them in Spanish and English. */
+/**
+ * The requested facts the review has to find itself. Patterns find most of them in Spanish and
+ * English. No pattern tells whether a time was given, which can be "entre las diez y las doce" too.
+ */
 export const statedFields = (
   mandate?: PhoneErrandMandate,
   language?: CallLanguage,
 ): StatedField[] =>
-  language === "it-IT"
-    ? (mandate?.requested ?? []).filter(
-        (field) =>
-          field === "date" ||
-          field === "etaOrTime" ||
-          field === "partNumber" ||
-          field === "price" ||
-          field === "confirmationReference",
-      )
-    : [];
+  (mandate?.requested ?? []).filter(
+    (field): field is StatedField =>
+      field === "etaOrTime" || (language === "it-IT" && field !== "minimum" && field !== "notice"),
+  );
 
 const conditionKinds = ["minimum", "notice"] as const;
 const conditionPattern = {
@@ -1396,11 +1393,16 @@ export function extractSpeakerAttributedOutcome(
   };
   /** Facts that the review found in the venue's words. They are quoted, not rewritten as fields. */
   const stated = review && review.verdict !== "unverified" ? review.stated : undefined;
+  const isGiven = (key: AnswerKey) => {
+    if (stated && Object.hasOwn(stated, key)) return true;
+    // The review looked for a time and found none. What a pattern takes for one is something else.
+    if (stated && key === "etaOrTime" && !appointment) return false;
+    return !!answers[key];
+  };
   const missing: MissingAnswer[] = requested
     .filter(
       (key) =>
-        !answers[key] &&
-        !(stated && Object.hasOwn(stated, key)) &&
+        !isGiven(key) &&
         (!previousTerms?.[key] || (referenceTakenBack && key === "confirmationReference")),
     )
     .map((key) => answerLabel(key, appointment));
@@ -1704,6 +1706,11 @@ export function extractSpeakerAttributedOutcome(
   } else {
     notesParts.push(text.finished);
   }
+
+  // A time that no pattern finds reaches the owner in the venue's words.
+  const timeTurn = etaFact ? undefined : turns[stated?.etaOrTime ?? -1];
+  if (timeTurn && !notesParts.some((part) => part.includes(timeTurn.text)))
+    notesParts.push(`${text.venue}: ${text.quotes([timeTurn.text])}`);
 
   const listed = (all: string[]) => all.map(asWritten).join(" · ");
   const unsureCodes = [

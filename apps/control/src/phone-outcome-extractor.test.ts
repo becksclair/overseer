@@ -730,6 +730,44 @@ const priceMandate: NonNullable<PhoneOutcomeExtractionContext["mandate"]> = {
   partySize: 2,
 };
 const noticeMandate: typeof priceMandate = { ...priceMandate, requested: ["price", "notice"] };
+const moved = (language: "es-ES" | "en", lines: string[], stated?: { etaOrTime?: number }) =>
+  extractSpeakerAttributedOutcome(
+    lines.map((line) => turn("UserTurnFinal", line)),
+    true,
+    {
+      ...baseContext,
+      language,
+      goal: "Move the delivery of parcel EP-552 to Thursday 7 January",
+      mandate: { action: "transaction", requested: ["etaOrTime"] },
+      review: { verdict: "agreed", evidence: lines.length - 1, commitment: "made", stated },
+    },
+  );
+
+describe("the time that was asked for", () => {
+  test.each([
+    ["es-ES", "Queda cambiada al jueves 7 de enero, entre las diez y las doce."],
+    ["es-ES", "Llega el jueves 7 de enero, de diez a doce."],
+    ["es-ES", "Llega el jueves 7 de enero por la mañana."],
+    ["en", "It comes on Thursday 7 January, between ten and twelve."],
+  ] as const)("is given if the review found it, in %s: %s", (language, said) => {
+    const outcome = moved(language, [said, "Vale."], { etaOrTime: 0 });
+    expect(outcome).toMatchObject({ classification: "confirmed", missingAnswers: [] });
+    expect(outcome.openQuestion).toBeUndefined();
+    // Another turn settled it, so this one is quoted as well.
+    expect(outcome.notes).toContain(said);
+  });
+
+  test("is missing if the review found none, whatever else has an hour", () => {
+    const said = "It is Thursday, I cannot tell you the hour. Another parcel is ready at 9:00.";
+    expect(moved("en", [said], {})).toMatchObject({
+      classification: "partial",
+      missingAnswers: ["pickup time"],
+    });
+    // A review from before it was asked for the time says nothing of it.
+    expect(moved("en", [said]).missingAnswers).toEqual([]);
+  });
+});
+
 describe("restaurant price enquiries", () => {
   const goal =
     "Pregunta cuánto nos costaría una paella de marisco para dos y si hay que encargarla con antelación.";

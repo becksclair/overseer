@@ -6378,7 +6378,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
         })),
         ...statedFields.map((field) => ({
           name: "stated_" + field,
-          instructions: `In which turn did the venue give ${STATED[field]}? Take the final one after any correction.`,
+          instructions: `In which turn did the venue give ${STATED[field]}? Take the final one after any correction.${field === "etaOrTime" ? " A range counts, such as between ten and twelve. A part of the day counts if the owner asked for no more than that." : ""}`,
           choices: [
             {
               value: "none",
@@ -6493,7 +6493,12 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
       const stated: NonNullable<ErrandReview["stated"]> = {};
       for (const field of statedFields) {
         const turn = extra.shift();
-        if (turn && turn.choice !== "none" && turn.confidence >= 0.5)
+        // Two turns that both give it share the confidence.
+        if (
+          turn &&
+          turn.choice !== "none" &&
+          (turn.probabilities.none ?? 1 - turn.confidence) <= 0.5
+        )
           stated[field] = Number(turn.choice.slice(5));
       }
       const wait = onlyQuoted ? extra.shift() : undefined;
