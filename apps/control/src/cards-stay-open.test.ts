@@ -46,7 +46,13 @@ async function waiting(
   call = PLAIN,
   before?: (work: Awaited<ReturnType<typeof startTypedWork>>) => void,
 ) {
-  const work = await startTypedWork({}, undefined, false, true);
+  const work = await startTypedWork(
+    // What a restart leaves to be told is told at once.
+    { jobAlertTiming: { startDelayMs: 0 } },
+    undefined,
+    false,
+    true,
+  );
   before?.(work);
   const desk = await work.owner("mac", undefined, CAN);
   const asks = async (id: string, steps: Step[], after?: Card, by: Step[] = [call]) => {
@@ -385,6 +391,9 @@ async function tapAndRepeat({ work, desk, card }: Waiting) {
   await until(() => work.requests.slice(before).some(({ got }) => got.startsWith("codemode")));
 }
 
+/** A new list each time, since the model uses up the one it is given. */
+const byWorker = (): Step[] => [PLAIN, "answers"];
+
 describe("the owner's own words, which need no card,", () => {
   const WORDS = "Text Nora, +12025550101: See you at eight";
   const stated: Step = [
@@ -405,11 +414,10 @@ describe("the owner's own words, which need no card,", () => {
     table.socket.send({ ...input, source: "desktop" });
     return table;
   }
-  const byWorker: Step[] = [PLAIN, "answers"];
 
   test("send the message once, and close the card that still asks", async () => {
     const its = await aside();
-    its.work.followInWorkers(byWorker);
+    its.work.followInWorkers(byWorker());
     await said(its);
     await until(() => its.stands()?.state === "closed");
     expect(its.stands()?.closed).toBe("sent");
@@ -421,7 +429,7 @@ describe("the owner's own words, which need no card,", () => {
   test("and a tap while their message is on its way send it once", async () => {
     const its = await aside();
     const release = its.work.holdAnswers();
-    its.work.followInWorkers(byWorker);
+    its.work.followInWorkers(byWorker());
     await said(its);
     await until(() => its.sent().length === 1);
     await tapAndRepeat(its);
@@ -438,7 +446,7 @@ describe("the owner's own words, which need no card,", () => {
     const its = await aside();
     const release = its.work.holdAnswers();
     its.work.loseAnswers();
-    its.work.followInWorkers(byWorker);
+    its.work.followInWorkers(byWorker());
     await said(its);
     await until(() => its.sent().length === 1);
     await tapAndRepeat(its);
@@ -454,7 +462,7 @@ describe("the owner's own words, which need no card,", () => {
     its.work.followInWorkers(repeatsApproved());
     its.desk.approve(its.card);
     await until(() => its.sent().length === 1);
-    its.work.followInWorkers(byWorker);
+    its.work.followInWorkers(byWorker());
     const table = await said(its);
     expect((await table.card()).reason).toContain("may already have been sent");
     release();
