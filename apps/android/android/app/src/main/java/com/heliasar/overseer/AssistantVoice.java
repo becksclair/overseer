@@ -40,6 +40,7 @@ final class AssistantVoice {
     // Let a fenced DELETE cancel an in-flight offer on the daemon.
     private static final ScheduledExecutorService SIGNALING = Executors.newScheduledThreadPool(2);
     private static final long START_TIMEOUT_MS = 35_000;
+    static final String UNLOCK_FIRST = "Unlock your phone to start Overseer voice.";
     static final String CONNECTING = "Calling…";
     static final String LISTENING = "Listening";
     static final String ENDED = "Voice call ended.";
@@ -308,7 +309,7 @@ final class AssistantVoice {
     private static String refusal(Context context) {
         if (!holdsAssistantRole(context))
             return "Select Overseer as your Android assistant to start voice.";
-        if (!unlocked(context)) return "Unlock your phone to start Overseer voice.";
+        if (!unlocked(context)) return UNLOCK_FIRST;
         if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
             return "Allow microphone access in app settings to start voice.";
         if (!BuildConfig.DEBUG && ReleaseUpdates.installInProgress(context))
