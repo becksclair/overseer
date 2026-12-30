@@ -6,6 +6,7 @@ import { LANGUAGE_NAMES } from "./card-language.ts";
 import { OUTBOUND_OWNER_ESCALATION_TOOL_NAME } from "./external-phone-policy.ts";
 import {
   applyAsyncScrubber,
+  cardsIn,
   scrubPersonalData,
   type AsyncPersonalDataScrubber,
   type PersonalDataScrubOptions,
@@ -154,6 +155,8 @@ export type BindOwnerEscalationToolOptions = {
   /** What the owner reads. The call can be in another language. */
   ownerLanguage: VoiceLocale;
   onEscalate: OwnerPhoneEscalationHandler;
+  /** All that both sides have said so far. */
+  saidOnCall?: () => string;
   extraSecrets?: PersonalDataScrubOptions["extraSecrets"];
   extraScrubber?: PersonalDataScrubOptions["extraScrubber"];
   asyncScrubber?: AsyncPersonalDataScrubber;
@@ -180,9 +183,11 @@ const unavailable = {
 
 async function cleanField(
   raw: string,
+  reportOf: PersonalDataScrubOptions["reportOf"],
   options: Pick<BindOwnerEscalationToolOptions, "extraSecrets" | "extraScrubber" | "asyncScrubber">,
 ): Promise<string> {
   const syncScrubbed = scrubPersonalData(raw, {
+    reportOf,
     extraSecrets: options.extraSecrets,
     extraScrubber: options.extraScrubber,
   });
@@ -246,11 +251,12 @@ export function bindOwnerEscalationTool(
       const parsed = escalateToOwnerArgsSchema.safeParse(rawArgs);
       if (!parsed.success) return invalid;
 
-      const summary = await cleanField(parsed.data.summary, options);
-      const question = await cleanField(parsed.data.question, options);
-      const proposal =
-        parsed.data.proposal &&
-        (await cleanProposal(parsed.data.proposal, (raw) => cleanField(raw, options)));
+      // The owner reads all that the place said, codes too.
+      const cards = cardsIn(`${options.saidOnCall?.() ?? ""} ${JSON.stringify(parsed.data)}`);
+      const clean = (raw: string) => cleanField(raw, cards, options);
+      const summary = await clean(parsed.data.summary);
+      const question = await clean(parsed.data.question);
+      const proposal = parsed.data.proposal && (await cleanProposal(parsed.data.proposal, clean));
       if (!current()) return stale;
       if (!summary || !question) return invalid;
 

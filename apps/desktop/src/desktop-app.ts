@@ -570,6 +570,7 @@ const phoneNumberProblem = element<HTMLElement>("#settings-phone-number-problem"
 const phoneOwnerNumberAddButton = element<HTMLButtonElement>("#settings-phone-owner-number-add");
 const phonePassphraseInput = element<HTMLInputElement>("#settings-phone-passphrase");
 const phonePassphraseClearButton = element<HTMLButtonElement>("#settings-phone-passphrase-clear");
+const phoneAskPassphraseInput = element<HTMLInputElement>("#settings-phone-ask-passphrase");
 const phoneTestBypassInput = element<HTMLInputElement>("#settings-phone-test-bypass");
 const phonePaCalendarNameInput = element<HTMLInputElement>("#settings-phone-pa-calendar-name");
 const phoneRingDelayInput = element<HTMLInputElement>("#settings-phone-ring-delay");
@@ -1088,6 +1089,7 @@ function readPhoneLineDraft(): PhoneLineDraft {
     kateSurname: phoneKateSurnameInput.value,
     ownerPhoneNumbers: [...phoneLineOwnerNumbers],
     ownerNumberTestBypass: phoneTestBypassInput.checked,
+    askOwnerPassphrase: phoneAskPassphraseInput.checked,
     paCalendarName: phonePaCalendarNameInput.value,
     paCalendarId: phoneLinePaCalendarId,
     answerRingDelay: Number.isNaN(parsedDelay) ? -1 : parsedDelay,
@@ -1172,6 +1174,7 @@ function setPhoneLineBusy(busy: boolean) {
     phoneOwnerNumberAddButton,
     phonePassphraseInput,
     phonePassphraseClearButton,
+    phoneAskPassphraseInput,
     phoneTestBypassInput,
     phonePaCalendarNameInput,
     phoneRingDelayInput,
@@ -1225,6 +1228,7 @@ const phoneLineSettings = phoneLineSettingsForm({
     );
     phoneMartaSurnameInput.value = setting.martaSurname;
     phoneKateSurnameInput.value = setting.kateSurname;
+    phoneAskPassphraseInput.checked = !!setting.askOwnerPassphrase;
     phoneTestBypassInput.checked = setting.ownerNumberTestBypass;
     phonePaCalendarNameInput.value = setting.paCalendarName;
     phoneRingDelayInput.value = String(setting.answerRingDelay);

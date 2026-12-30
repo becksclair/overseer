@@ -6,6 +6,7 @@
  * the middle or the daemon restarts.
  */
 import type { Database } from "bun:sqlite";
+import { cardsIn, scrubPersonalData } from "./personal-data-scrubber.ts";
 import {
   joinSources,
   ownerMessageEventId,
@@ -243,7 +244,6 @@ export class IncomingCallReports {
     private readonly options: {
       ledger: Ledger;
       read?: IncomingCallReader | undefined;
-      scrub: (text: string) => string;
       timeZone?: string | undefined;
       publish: (event: EventEnvelope) => void;
       /** What nobody on this call was told of the work for it, once that is done or after this wait. */
@@ -436,9 +436,7 @@ export class IncomingCallReports {
     const { work, isOpen } = done;
     const { endedBy, endedAt, appointments } = openCalls(this.#database, callId)[0] ?? call;
     const spoken = saidOnCall(ledger, sessionId, voiceCall, after);
-    const transcript = isLocked
-      ? []
-      : buildScrubbedTranscriptEntries(spoken, this.options.scrub, startedAt);
+    const transcript = isLocked ? [] : buildScrubbedTranscriptEntries(spoken, {}, startedAt);
     // Only one call has the line at a time, so what was saved while this one went on was saved on it.
     const saved = ledger.phoneErrands.openWithEventFrom(startedAt, endedAt ?? startedAt);
     const due = ledger.phoneErrands
@@ -498,8 +496,9 @@ export class IncomingCallReports {
     );
     // A daemon that was killed can have lost words that a request still has.
     const asked = !isHeard && work ? lastRequest(this.#database, work) : undefined;
-    const words = asked
-      ? quoted(this.options.scrub(phoneHandoffDialogue(asked) ?? asked))
+    const requested = asked && (phoneHandoffDialogue(asked) ?? asked);
+    const words = requested
+      ? quoted(scrubPersonalData(requested, { reportOf: cardsIn(requested) }))
       : dialogue.join("\n");
     const isRead = reading !== undefined && !isUnspoken;
     const isQuoted = !reading && !isUnspoken && !isLocked && (isHeard || !!asked);

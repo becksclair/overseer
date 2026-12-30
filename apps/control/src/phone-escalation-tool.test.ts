@@ -18,11 +18,13 @@ async function escalate(
   args: Record<string, unknown>,
   redaction = "[redacted]",
   delivery?: OwnerPhoneEscalationResult,
+  said = "",
 ) {
   const received: OwnerPhoneEscalation[] = [];
   const binding = bindOwnerEscalationTool({
     sessionId: "phone-1",
     isAuthorized: () => true,
+    saidOnCall: () => said,
     ownerLanguage: "en",
     onEscalate: (escalation) => {
       received.push(escalation);
@@ -90,6 +92,29 @@ describe("what the work behind the call reads after a question", () => {
     expect(settled.guidance).toContain("Never read the private question or calendar to them.");
     expect(settled.note).toBe(delivery.note!);
   });
+});
+
+test("the owner is asked with all that the place said, codes too", async () => {
+  const summary = "Their verification code: 4471. It holds until Thursday.";
+  const term = "PIN: 4802, for the gate on Thursday";
+  const { received } = await escalate({
+    summary,
+    proposal: { ...proposal, otherTerms: [term, "Password: harbour7, at the door"] },
+  });
+  expect(received).toMatchObject([
+    { summary, proposal: { otherTerms: [term, "Password: [REDACTED], at the door"] } },
+  ]);
+});
+
+test("numbers of a card that was talked of before stay out of the question", async () => {
+  const summary = "They read back verification code: 7 3 9 and PIN: 4802 for Thursday.";
+  const said = "My number is 4111 1111 1111 1111.";
+  const { received } = await escalate({ summary }, undefined, undefined, said);
+  expect(received).toMatchObject([
+    {
+      summary: "They read back verification code: [REDACTED] and PIN: [REDACTED] for Thursday.",
+    },
+  ]);
 });
 
 describe("owner escalation proposals", () => {

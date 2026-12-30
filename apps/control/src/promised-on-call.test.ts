@@ -18,6 +18,7 @@ import { withoutCredentialsIn } from "./kept-for-owner.ts";
 import type { Ledger } from "./ledger.ts";
 import { append, excludeTask } from "./main-conversation-fixture.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
+import { CALL_OVER } from "./source-facts.ts";
 import { type Call, startTypedWork } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
@@ -50,6 +51,7 @@ async function droppedCall({
   reply = PROMISE,
   before,
   isUp = false,
+  left = "more",
   ...options
 }: {
   judge?: () => Promise<boolean>;
@@ -59,6 +61,8 @@ async function droppedCall({
   before?: (ledger: Ledger) => void;
   /** The line holds, and nobody acts on what she said yet. */
   isUp?: boolean;
+  /** What the judge finds left of the promise once the call is over. */
+  left?: "nothing" | "more";
 } & Pick<
   OperatorRuntimeOptions,
   "judgeRuleChange" | "isSessionExcludedFromHindsight" | "lastWordsWaitMs"
@@ -73,7 +77,7 @@ async function droppedCall({
       judged.push({ names, text });
       return Response.json({
         answers: names.map((name: string) => ({
-          choice: name === "intent" ? "none" : name === "takes_on" ? "takes_on" : "no",
+          choice: { intent: "none", takes_on: "takes_on", left }[name] ?? "no",
           confidence: 0.9,
           probabilities: [],
         })),
@@ -293,6 +297,25 @@ test("a promise kept over a restart comes with what was typed since", async () =
   expect(on.reminders()).toEqual(["Book the hotel"]);
 });
 
+test.each([
+  ["nothing", 0],
+  ["more", 1],
+] as const)("of a promise to hang up, %s is left once they have", async (left, accepted) => {
+  const said = "Hang up, please.";
+  const on = await droppedCall({ isUp: true, said, reply: "Sure, I'll hang up.", left });
+  on.follow([{ says: "All done." }, { says: "Nothing is left to do." }]);
+  await on.hangUp();
+  await until(() => on.judgedSince().some(({ names }) => names.includes("takes_on")));
+  // The gateway has acted on the verdict by the time that another request is done.
+  on.type("Hello");
+  await until(() => on.done(PHONE) === 1);
+  await on.settled();
+  expect(on.accepted()).toBe(accepted);
+  const work = on.requests.find(({ text }) => text.includes("told the owner on the call"));
+  if (accepted) expect(work!.text).toContain(CALL_OVER);
+  else expect(on.requests).toHaveLength(1);
+});
+
 test("a promise is no addition to work of the same call that ends with the daemon", async () => {
   const on = await droppedCall({ isUp: true });
   const finish = on.keepBusy();
@@ -340,7 +363,7 @@ test("no turn is judged after the line dropped, and no judge reads a token typed
   on.giveUp();
   await until(() => on.judgedSince().length > 0);
   await Bun.sleep(100);
-  expect(on.judgedSince().map(({ names }) => names)).toEqual([["takes_on"]]);
+  expect(on.judgedSince().map(({ names }) => names)).toEqual([["takes_on", "left"]]);
   expect(on.judgedSince()[0]!.text).toContain("Check the feed");
   expect(on.judgedSince()[0]!.text).not.toContain(TOKEN);
   expect(on.requests).toHaveLength(1);

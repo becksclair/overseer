@@ -321,7 +321,7 @@
             <div class="phone-line-card__header">
               <h3 id="phone-line-security-heading">Owner verification &amp; testing</h3>
               <p class="phone-line-card__sub">
-                Recognize your numbers and unlock Owner Mode with a spoken passphrase.
+                Choose your own numbers and how calls from them are answered.
               </p>
             </div>
             <div class="phone-line-field-group">
@@ -351,6 +351,22 @@
                 role="alert"
                 hidden
               ></p>
+            </div>
+            <div class="phone-line-toggle-group">
+              <label class="phone-line-toggle">
+                <span>Ask for the passphrase when I call from my own number</span>
+                <input
+                  id="settings-phone-ask-passphrase"
+                  type="checkbox"
+                  role="switch"
+                  aria-describedby="settings-phone-ask-passphrase-note"
+                />
+              </label>
+              <small class="settings-note" id="settings-phone-ask-passphrase-note">
+                Off: a call from your own number is yours from the first word. On: from the next
+                call, it stays locked until you say your passphrase, or counts as anyone's if none
+                is saved.
+              </small>
             </div>
             <div class="phone-line-field-group">
               <label class="phone-line-field-label" for="settings-phone-passphrase"

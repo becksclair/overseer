@@ -935,6 +935,33 @@ describe("a Yes to the question a call left behind", () => {
     });
   });
 
+  test.each(["the call", "a callback"])(
+    "saves the time from %s in their words, without the password beside it",
+    async (route) => {
+      let review: ErrandReview = { verdict: "callback", evidence: 0, commitment: "none" };
+      const line = start({ review: () => review });
+      const errandId = await line.place(undefined, ["etaOrTime"]);
+      line.answerCall("first");
+      if (route === "a callback")
+        await line.hangUp("first", "V Creo que a las 21:15, ahora os llamo.", "A Vale.");
+
+      review = { verdict: "agreed", evidence: 1, commitment: "made", stated: { etaOrTime: 0 } };
+      const said = [
+        "V La mesa de Taberna del Mar es entre las ocho y las nueve. Contraseña: plumero.",
+        "V Confirmado.",
+      ];
+      if (route === "a callback") await line.ringBack("back", ...said);
+      else await line.hangUp("first", ...said);
+
+      const { acceptedTerms } = line.errands.getErrand(errandId)!;
+      for (const kept of [acceptedTerms!.etaOrTime, acceptedTerms!.summary]) {
+        expect(kept).toContain("entre las ocho y las nueve");
+        expect(kept).not.toContain("21:15");
+      }
+      expect(JSON.stringify([acceptedTerms, line.inbox(), line.chats])).not.toContain("plumero");
+    },
+  );
+
   test("a callback after the owner asked only for the status cannot book", async () => {
     let review: ErrandReview | undefined = doubtful();
     const line = start({ review: () => review });
@@ -1541,6 +1568,20 @@ describe.each([
     expect(renderedPrompt).toContain(asked("22:00"));
     expect(renderedPrompt).toContain(lookAgain);
     expect(renderedPrompt).not.toContain(known);
+  });
+
+  test("bring nothing of a card when they are looked up again", async () => {
+    const { place, followUp, clock, errands, dialed } = line(
+      async () => "Card 4111 1111 1111 1111, verification code: 7391. The door code is on the bill",
+    );
+    clock.now = "2026-12-23T22:00:00.000Z";
+    await place();
+    clock.now = "2026-12-24T09:00:00.000Z";
+    await errands.processScheduledWork();
+    await until(() => dialed.length, "the call");
+    const { renderedPrompt } = followUp().brief;
+    expect(renderedPrompt).toContain("The door code is on the bill");
+    for (const secret of ["4111", "7391"]) expect(renderedPrompt).not.toContain(secret);
   });
 
   test("are looked up again before it goes out in the morning", async () => {

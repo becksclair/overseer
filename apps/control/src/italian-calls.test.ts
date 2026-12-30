@@ -671,6 +671,9 @@ describe("what an Italian venue said", () => {
       "confirmationReference",
     ]);
     expect(statedFields({ ...mandate, requested: [...mandate.requested] }, "es-ES")).toEqual([]);
+    expect(statedFields({ action: "status", requested: ["date", "etaOrTime"] }, "es-ES")).toEqual([
+      "etaOrTime",
+    ]);
   });
 });
 

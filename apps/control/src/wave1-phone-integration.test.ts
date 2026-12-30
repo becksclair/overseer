@@ -174,6 +174,7 @@ async function requireOwnerPassphrase(fixture: Wave1Fixture): Promise<void> {
   await putPhoneLineSettings(fixture.runtime, {
     ownerPhoneNumbers: [OWNER_NUMBER],
     ownerNumberTestBypass: false,
+    askOwnerPassphrase: true,
     ownerPassphrase: PASSPHRASE,
   });
 }
@@ -734,6 +735,7 @@ describe("Wave 1 phone end-to-end integration", () => {
       await putPhoneLineSettings(fixture.runtime, {
         ownerPhoneNumbers: [OWNER_NUMBER],
         ownerNumberTestBypass: false,
+        askOwnerPassphrase: true,
         ownerPassphrase: PASSPHRASE,
         martaSurname: "Navarro",
         kateSurname: "Mercer",
@@ -877,11 +879,11 @@ describe("Wave 1 phone end-to-end integration", () => {
         });
         const followupData = (followupResult as { data: { bullet: string } }).data;
         expect(followupData.bullet).not.toContain(PASSPHRASE);
-        expect(followupData.bullet).not.toContain("ES91 2100");
+        expect(followupData.bullet).not.toContain(TEST_IBAN);
         expect(followupData.bullet).toContain(REDACTED_PASSPHRASE_MARKER);
         const nowText = readFileSync(join(fixture.vault, NOW_FOLLOWUP_NOTE_PATH), "utf8");
         expect(nowText).not.toContain(PASSPHRASE);
-        expect(nowText).not.toContain("ES91 2100");
+        expect(nowText).toContain(TEST_IBAN);
         expect(nowText).toContain(REDACTED_PASSPHRASE_MARKER);
         expect(nowText).toContain("Call back about");
 
@@ -1016,7 +1018,7 @@ describe("Wave 1 phone end-to-end integration", () => {
     }
   });
 
-  test("external_public outbound call exposes escalate_to_owner, injects outboundBrief, and scrubs passphrase/IBAN", async () => {
+  test("external_public outbound call exposes escalate_to_owner, injects outboundBrief, and scrubs the passphrase", async () => {
     const fixture = await createWave1Fixture({ phoneLinePersona: "kate-public" });
     const sessionId = "wave1-outbound-public";
     const outboundBrief =
@@ -1025,6 +1027,7 @@ describe("Wave 1 phone end-to-end integration", () => {
       await putPhoneLineSettings(fixture.runtime, {
         ownerPhoneNumbers: [OWNER_NUMBER],
         ownerNumberTestBypass: false,
+        askOwnerPassphrase: true,
         ownerPassphrase: PASSPHRASE,
         kateSurname: "Mercer",
       });
@@ -1122,9 +1125,8 @@ describe("Wave 1 phone end-to-end integration", () => {
         expect(escalation.sessionId).toBe(sessionId);
         expect(escalation.urgency).toBe("high");
         expect(escalation.summary).not.toContain(PASSPHRASE);
-        expect(escalation.summary).not.toContain("ES91 2100");
+        expect(escalation.summary).toContain(TEST_IBAN);
         expect(escalation.summary).toContain(REDACTED_PASSPHRASE_MARKER);
-        expect(escalation.summary).toContain("[REDACTED]");
         expect(escalation.question).not.toContain(PASSPHRASE);
         expect(escalation.question).toContain(REDACTED_PASSPHRASE_MARKER);
         expect(JSON.stringify(escalationResult)).not.toContain(PASSPHRASE);
@@ -1603,6 +1605,7 @@ describe("Wave 1 phone end-to-end integration", () => {
     const settings = {
       ownerPhoneNumbers: [OWNER_NUMBER],
       ownerNumberTestBypass: false,
+      askOwnerPassphrase: true,
       ownerPassphrase: PASSPHRASE,
     };
     try {
@@ -2564,6 +2567,7 @@ describe("Wave 1 phone end-to-end integration", () => {
       await putPhoneLineSettings(fixture.runtime, {
         ownerPhoneNumbers: [OWNER_NUMBER],
         ownerNumberTestBypass: false,
+        askOwnerPassphrase: true,
         ownerPassphrase: PASSPHRASE,
         martaSurname: "Navarro",
         kateSurname: "Mercer",
@@ -2785,6 +2789,7 @@ describe("Wave 1 phone end-to-end integration", () => {
       await putPhoneLineSettings(fixture.runtime, {
         ownerPhoneNumbers: [OWNER_NUMBER],
         ownerNumberTestBypass: false,
+        askOwnerPassphrase: true,
         ownerPassphrase: PASSPHRASE,
         inboundPersonaId: "marta-public",
         outboundPersonaId: "kate-public",

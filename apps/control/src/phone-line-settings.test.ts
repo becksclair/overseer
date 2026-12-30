@@ -112,6 +112,7 @@ describe("phone line settings migration and storage", () => {
       kateSurname: "Vance",
       ownerPhoneNumbers: ["+34669910242"],
       ownerNumberTestBypass: false,
+      askOwnerPassphrase: false,
       paCalendarName: "PA Calendar",
       paCalendarId: null,
       answerRingDelay: 2,
@@ -331,6 +332,71 @@ describe("phone line settings HTTP routes", () => {
     });
     raw.close();
     rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("a ledger that is up to date otherwise gets the column of the switch, which is off", () => {
+    const { ledgerPath } = makeTempState();
+    const before = new Ledger(ledgerPath);
+    before.database.exec("ALTER TABLE phone_line_settings DROP COLUMN verify_owner_number");
+    before.close();
+
+    const opened = new Ledger(ledgerPath);
+    closers.push(() => opened.close());
+    expect(opened.database.query("PRAGMA user_version").get()).toEqual({
+      user_version: SCHEMA_VERSION,
+    });
+    expect(opened.phoneLineSettings()).toMatchObject({ revision: 1, askOwnerPassphrase: false });
+  });
+
+  test("a service from before the switch reads and saves the settings, and leaves it as it is", async () => {
+    const { ledgerPath, put } = makeService();
+    expect((await put(updateBody({ askOwnerPassphrase: true }))).status).toBe(200);
+
+    const earlier = new Database(ledgerPath);
+    closers.push(() => earlier.close());
+    // The statements of version 19.20.0, which name every column that they use.
+    const columns =
+      "inbound_persona_id, inbound_voice, outbound_persona_id, outbound_voice, marta_surname, kate_surname, owner_phone_numbers_json, owner_number_test_bypass, pa_calendar_name, pa_calendar_id, answer_ring_delay, audio_backend, full_line_device_id, outbound_companion_device_id, default_outbound_device_role, allow_bluetooth_listen_in";
+    const row = earlier
+      .query<Record<string, string | number | null>, []>(
+        `SELECT ${columns}, revision FROM phone_line_settings WHERE singleton = 1`,
+      )
+      .get()!;
+    const { revision, ...values } = Object.assign(row, { answer_ring_delay: 5 });
+    expect(revision).toBe(2);
+    const saved = earlier
+      .query(
+        `UPDATE phone_line_settings SET ${columns.replaceAll(/\w+/g, "$& = ?")}, revision = revision + 1, updated_at = ? WHERE singleton = 1 AND revision = ?`,
+      )
+      .run(...Object.values(values), new Date().toISOString(), revision!);
+    expect(saved.changes).toBe(1);
+    earlier
+      .query(
+        `INSERT OR IGNORE INTO phone_line_settings (singleton, ${columns}, revision, updated_at) VALUES (1, ${columns.replaceAll(/\w+/g, "?")}, 1, ?)`,
+      )
+      .run(...Object.values(values), new Date().toISOString());
+
+    const after = new Ledger(ledgerPath);
+    closers.push(() => after.close());
+    expect(after.phoneLineSettings()).toMatchObject({
+      revision: 3,
+      answerRingDelay: 5,
+      askOwnerPassphrase: true,
+    });
+  });
+
+  test("the switch is the same for every device, and an app that does not know it leaves it alone", async () => {
+    const { get, put, deviceHeaders } = makeService();
+    // An app from before this setting refuses an answer that has it, and it is off for most.
+    const off = await (await get(deviceHeaders)).json();
+    expect(off).not.toHaveProperty("askOwnerPassphrase");
+    expect((await put(updateBody({ askOwnerPassphrase: true }), deviceHeaders)).status).toBe(200);
+    expect(await (await get()).json()).toMatchObject({ askOwnerPassphrase: true });
+    expect((await put(updateBody({ expectedRevision: 2, answerRingDelay: 4 }))).status).toBe(200);
+    expect(await (await get(deviceHeaders)).json()).toMatchObject({
+      askOwnerPassphrase: true,
+      answerRingDelay: 4,
+    });
   });
 
   test("PUT stores settings and encrypted passphrase without leaking plaintext", async () => {

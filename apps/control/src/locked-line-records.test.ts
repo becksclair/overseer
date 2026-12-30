@@ -129,6 +129,7 @@ async function lockedCall() {
   await putPhoneLineSettings(work.runtime, {
     ownerPhoneNumbers: [line.callerNumber],
     ownerNumberTestBypass: false,
+    askOwnerPassphrase: true,
     ownerPassphrase: PASSPHRASE,
   });
   const phone = await connect(work.runtime.port!, sessionId, {

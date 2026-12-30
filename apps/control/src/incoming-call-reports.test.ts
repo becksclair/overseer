@@ -171,6 +171,12 @@ const PROMISES = {
   "es-ES": "- Después de esta llamada, Rebecca recibe un informe",
   "it-IT": "- Dopo questa telefonata Rebecca riceve un resoconto",
 } as const;
+/** What she offers a caller to pass on. */
+const RELAYS = {
+  en: ["take a message for Rebecca", "take what they offer along for her"],
+  "es-ES": ["tomar un recado para Rebecca", "apunta lo que ofrecen y pásaselo"],
+  "it-IT": ["prendere un messaggio per Rebecca", "prendi nota di quello che offrono e riferiscilo"],
+} as const;
 /** What the voice was told as the last call began. */
 const liveRulesOf = ({ voice }: Awaited<ReturnType<typeof phoneLine>>) =>
   voice.created.at(-1)!.persona.effectiveLiveInstructions;
@@ -208,6 +214,16 @@ test("the owner gets what a caller wanted, with the conversation below it, and h
   expect(later!.text.split("<<<caller")).toHaveLength(2);
   await line.restart();
   expect(line.told()).toHaveLength(1);
+});
+
+test("the owner reads the code that a caller gave, with the rest of the line", async () => {
+  const said = "PIN = 4471. OTP = 480216, valido fino a giovedì.";
+  const line = await phoneLine(readsAs(REPORT));
+  const call = await line.ring();
+  await call.say(`caller: ${said}`);
+  await call.hangUp();
+  await isReported(line);
+  expect(line.items()[0]!.scrubbedTranscript?.map(({ text }) => text)).toEqual([said]);
 });
 
 test.each([
@@ -582,9 +598,8 @@ test.each<[string, AppointmentReading | undefined, number, string]>([
       line.ledger.database
         .query<{ appointments: string | null }, []>("SELECT appointments FROM incoming_calls")
         .get()!.appointments;
-    await until(() => line.requests.length > 1);
+    await until(() => !!kept()?.includes('"waiting"'));
     expect(saves).toEqual([]);
-    expect(kept()).toContain('"waiting"');
 
     await line.kill(undefined, () => (isDown = true));
     await isReported(line);
@@ -762,7 +777,11 @@ test.each(["while they can try", "while no more tries are taken"])(
       } as unknown as PhoneLinePassphraseStore,
     });
     const { revision, ...settings } = line.ledger.phoneLineSettings();
-    line.ledger.setPhoneLineSettings(revision, { ...settings, ownerPhoneNumbers: [NUMBER] });
+    line.ledger.setPhoneLineSettings(revision, {
+      ...settings,
+      ownerPhoneNumbers: [NUMBER],
+      askOwnerPassphrase: true,
+    });
     // An errand that waits on this number does not make it any louder.
     line.ledger.phoneErrands.createErrand({
       errandId: "lamp",
@@ -790,6 +809,7 @@ test.each(["while they can try", "while no more tries are taken"])(
     expect(liveRulesOf(line)).not.toMatch(
       /gets a report|recibe un informe|riceve un resoconto|Pending Callback/iu,
     );
+    for (const relay of RELAYS["it-IT"]) expect(liveRulesOf(line)).not.toContain(relay);
     await call.say("caller: Is it the purple teapot?");
     await call.hangUp();
     await isReported(line, count);
@@ -822,6 +842,10 @@ test.each(["en", "es-ES", "it-IT"] as const)(
     expect(rules(false)).toContain(promise);
     expect(rules(true)).not.toContain(promise);
     expect(rules(false, "outbound")).not.toContain(promise);
+    for (const relay of RELAYS[locale]) {
+      expect(rules(false)).toContain(relay);
+      expect(rules(true)).not.toContain(relay);
+    }
   },
 );
 
@@ -961,6 +985,10 @@ test("the reader knows what came of the work for a call, and who hung up", async
   expect(says("The caller hung up, or the line dropped")).toEqual([false, false, true, false]);
   expect(says("still at some of the work")).toEqual([false, false, true, false]);
   expect(says("still waits for an answer")).toEqual([false, false, false, true]);
+  // The owner hears of a choice that was made for them, whatever else came of the call.
+  expect(says("Renata Valli chose or accepted something for the owner")).toEqual(
+    asked.map(() => true),
+  );
   // What the owner reads below it would say otherwise.
   expect(says("they need do nothing")).toEqual([true, true, false, false]);
 });

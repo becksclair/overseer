@@ -1,5 +1,6 @@
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { z } from "zod";
+import { NOTHING_TO_ADD } from "./voice-note.ts";
 
 /**
  * Built-in voice-call hangup control for standard Overseer voice sessions (Desktop, Android,
@@ -12,8 +13,24 @@ import { z } from "zod";
 
 export const endVoiceCallToolName = "end_voice_call";
 
+/** Told only to say goodbye, the work left the rest of the request for after the call, undone. */
+const SETTLED =
+  "That is settled, so do not wait for it, check on it or tell them about it. Anything else they asked for with it, also what is to come after it, is yours to do now";
+const WHAT_IS_LEFT = {
+  stays: `${SETTLED}, and your reply with the result is what the line stays open for. If it takes longer, it reaches them in the app.`,
+  closes: `${SETTLED}: your reply with the result reaches them in the app. If there was nothing else, answer with only ${NOTHING_TO_ADD}, and they get no message.`,
+  /** They asked in the chat, where they look for an answer. */
+  typed: `${SETTLED}. If there was nothing else, reply with a short, natural goodbye and no follow-up questions.`,
+};
+
 export const endVoiceCallArgsSchema = z.strictObject({
   reason: z.string().trim().min(1).max(240).optional(),
+  hearResultFirst: z
+    .boolean()
+    .optional()
+    .describe(
+      'True only if they want to hear something from you on this call before the line closes, as in "tell me when it opens, then hang up". The line then stays open a few seconds for your reply. Leave it out for anything that they can read or that is to be done, now or later: the line closes after the goodbyes, you go on, and your reply reaches them in the app.',
+    ),
 });
 
 export type VoiceCallEndRequest = {
@@ -38,8 +55,11 @@ export type VoiceCallToolEvent = {
 export type BindVoiceCallToolsOptions = {
   sessionId: string;
   isVoiceCallActive: boolean | (() => boolean);
+  /** Whether the call that this work got the tool on has ended. A later one is not for it to end. */
+  isCallOver?: (() => boolean) | undefined;
   requestEnd: (input: VoiceCallEndRequest) => VoiceCallEndOutcome | Promise<VoiceCallEndOutcome>;
-  waitForResult?: boolean;
+  /** They asked for this work on the call, so it can also tell them something there. */
+  isFromCall?: boolean;
   onEvent?: (event: VoiceCallToolEvent) => void;
   now?: () => Date;
 };
@@ -57,7 +77,7 @@ function denied(reason: string) {
 export function bindVoiceCallTools(options: BindVoiceCallToolsOptions): OperatorToolBinding {
   const { sessionId, requestEnd, onEvent } = options;
   const now = options.now ?? (() => new Date());
-  let requested = false;
+  let requested: keyof typeof WHAT_IS_LEFT | undefined;
   let requesting: Promise<unknown> | undefined;
 
   const emit = (event: Omit<VoiceCallToolEvent, "sessionId" | "at">) => {
@@ -99,7 +119,7 @@ export function bindVoiceCallTools(options: BindVoiceCallToolsOptions): Operator
         ok: true as const,
         ending: true as const,
         reason,
-        note: "The voice call is already ending. Give a short goodbye if you haven't already, with no follow-up questions.",
+        note: `The voice call is already ending. ${WHAT_IS_LEFT[requested]}`,
       };
     }
     if (requesting) {
@@ -112,6 +132,14 @@ export function bindVoiceCallTools(options: BindVoiceCallToolsOptions): Operator
       }
       return shared;
     }
+    if (options.isCallOver?.()) {
+      emit({ name: endVoiceCallToolName, outcome: "idempotent", reason });
+      return {
+        ok: true as const,
+        ended: true as const,
+        note: "The voice call is over already, so this is done and there is nothing to tell about it. Whatever else they asked for is still yours to do.",
+      };
+    }
     if (!isActive(options.isVoiceCallActive)) {
       emit({
         name: endVoiceCallToolName,
@@ -121,13 +149,14 @@ export function bindVoiceCallTools(options: BindVoiceCallToolsOptions): Operator
       });
       return denied("There is no active voice call to end.");
     }
+    const isAwaited = options.isFromCall === true && parsed.data.hearResultFirst === true;
     const attempt = (async () => {
       let outcome: VoiceCallEndOutcome;
       try {
         outcome = await requestEnd({
           sessionId,
           reason,
-          waitForResult: options.waitForResult,
+          waitForResult: isAwaited,
         });
       } catch {
         emit({
@@ -147,13 +176,13 @@ export function bindVoiceCallTools(options: BindVoiceCallToolsOptions): Operator
         });
         return denied(outcome.reason);
       }
-      requested = true;
+      requested = isAwaited ? "stays" : options.isFromCall ? "closes" : "typed";
       emit({ name: endVoiceCallToolName, outcome: "completed", reason });
       return {
         ok: true as const,
         ending: true as const,
         reason,
-        note: "The voice call will end automatically as soon as your reply finishes. Give a short, natural goodbye (plus any requested answer) with no follow-up questions.",
+        note: `The voice call ends by itself ${isAwaited ? "once they have heard your reply, or after a short wait" : "after the goodbyes"}. ${WHAT_IS_LEFT[requested]}`,
       };
     })();
     requesting = attempt;

@@ -313,6 +313,22 @@ const EN = {
     passesFirst: (venue: string, at: string, opens: string) =>
       `This was about ${at}, but ${venue} can only be called from ${opens}. I did not call, and the errand is closed.`,
   },
+  /** What the owner reads when a decision from the conversation reaches an errand. */
+  decision: {
+    stillUnclear: "It is still unclear what stands at the venue.",
+    notFound: "No phone errand has that id.",
+    callInProgress: "A call for this errand is already in progress. Wait until it ends.",
+    callStillActiveForStatus:
+      "The venue call is still active. Wait until it ends to request a status call.",
+    wrappingUp: "The last call is still wrapping up. Try again once it finishes.",
+    alreadyScheduled: (venue: string, at: string) =>
+      `A call to ${venue} is already planned for ${at}.`,
+    updatedScheduled: (venue: string, at: string) =>
+      `I updated the planned call to ${venue} (${at}) with your instructions.`,
+    updatedRetry: (venue: string) =>
+      `I updated the queued retry to ${venue} with your instructions.`,
+    sentToLiveCall: (venue: string) => `I passed your answer on to the active call with ${venue}.`,
+  },
   outcome: {
     and: (items: readonly string[]) => items.join(" and "),
     missing: {
@@ -710,6 +726,19 @@ const ES: ErrandTexts = {
       `Esto era para el ${at}, y ya ha pasado. No he llamado a ${venue} y el encargo queda cerrado.`,
     passesFirst: (venue, at, opens) =>
       `Esto era para el ${at}, pero a ${venue} no se le puede llamar hasta el ${opens}. No he llamado y el encargo queda cerrado.`,
+  },
+  decision: {
+    stillUnclear: "Sigue sin saberse cómo quedó en el local.",
+    notFound: "No hay ningún encargo telefónico con ese identificador.",
+    callInProgress: "Ya hay una llamada en curso para este encargo. Espera a que termine.",
+    callStillActiveForStatus:
+      "La llamada con el local sigue activa. Espera a que termine para pedir que consulten el estado.",
+    wrappingUp: "La última llamada aún se está cerrando. Vuelve a intentarlo cuando termine.",
+    alreadyScheduled: (venue, at) => `Ya hay una llamada programada a ${venue} para el ${at}.`,
+    updatedScheduled: (venue, at) =>
+      `He actualizado la llamada programada a ${venue} (${at}) con tus indicaciones.`,
+    updatedRetry: (venue) => `He actualizado el reintento en cola a ${venue} con tus indicaciones.`,
+    sentToLiveCall: (venue) => `He pasado tu respuesta a la llamada en curso con ${venue}.`,
   },
   outcome: {
     and: (items) =>
@@ -1110,6 +1139,20 @@ const IT: ErrandTexts = {
       `Era per ${at}, ma ormai è troppo tardi. Non ho chiamato ${venue} e l’incarico è chiuso.`,
     passesFirst: (venue, at, opens) =>
       `Era per ${at}, ma non si può chiamare ${venue} prima di ${opens}. Non ho chiamato e l’incarico è chiuso.`,
+  },
+  decision: {
+    stillUnclear: "Non è ancora chiaro che cosa sia stato concordato con il locale.",
+    notFound: "Non trovo nessun incarico telefonico con questo identificativo.",
+    callInProgress: "C’è già una chiamata in corso per questo incarico. Aspetta che finisca.",
+    callStillActiveForStatus:
+      "Sono ancora al telefono con il locale. Aspetta che finisca la chiamata prima di chiedermi di richiamare per avere aggiornamenti.",
+    wrappingUp: "Sto finendo di chiudere l’ultima chiamata. Riprova tra un attimo.",
+    alreadyScheduled: (venue, at) => `Ho già in programma di chiamare ${venue} ${at}.`,
+    updatedScheduled: (venue, at) =>
+      `Ho aggiornato le istruzioni per la chiamata a ${venue} (${at}).`,
+    updatedRetry: (venue) =>
+      `Terrò conto delle tue indicazioni quando riproverò a chiamare ${venue}.`,
+    sentToLiveCall: (venue) => `Ho trasmesso la tua risposta durante la chiamata con ${venue}.`,
   },
   outcome: {
     and: (items) =>

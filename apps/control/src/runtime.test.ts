@@ -6094,6 +6094,7 @@ test.each(["connected", "count-only", "standby", "sideband-timeout", "ambiguous-
         "stop_request",
         "nearby_places",
         "show_in_conversation",
+        "read_open_matters",
         "end_voice_call",
         "session_plan_read",
         "session_plan_update",
