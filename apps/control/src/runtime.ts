@@ -1353,6 +1353,11 @@ export type OperatorRuntimeOptions = Omit<
       of: { voiceSessionId: string; providerSessionId: string },
       press: KeyPress,
     ): Promise<readonly string[] | undefined>;
+    /** While the owner takes the call over, no key of a menu goes into it. */
+    pauseMenuKeys?(
+      of: { voiceSessionId: string; providerSessionId: string },
+      isPaused: boolean,
+    ): void;
     /** Asked right before keys go to the phone. They do not if this returns what was pressed meanwhile. */
     pressingKeys?(
       of: { voiceSessionId: string; providerSessionId: string },
@@ -12431,6 +12436,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           const currentCallId =
             (targetDeviceId ? bridge.currentCallState(targetDeviceId) : bridge.currentCallState())
               ?.callId ?? undefined;
+          const pauseMenuKeys = (isPaused: boolean) =>
+            options.openAiRealtime?.pauseMenuKeys?.(
+              { voiceSessionId: sessionId, providerSessionId: conn.providerSessionId },
+              isPaused,
+            );
+          const notTaken = (why: string) => {
+            pauseMenuKeys(false);
+            return { ok: false, takenOver: false, reason: why };
+          };
+          // The owner is on the call before the phone has said so.
+          pauseMenuKeys(true);
           let ack;
           try {
             ack = await bridge.takeOverCall({
@@ -12440,24 +12456,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             });
           } catch (error) {
             if (observation) observation.transferFailed = true;
-            return {
-              ok: false,
-              takenOver: false,
-              reason:
-                error instanceof Error && error.message
-                  ? error.message
-                  : "Could not send take over command to phone-line device.",
-            };
+            return notTaken(
+              error instanceof Error && error.message
+                ? error.message
+                : "Could not send take over command to phone-line device.",
+            );
           }
           if (openAiConnections.get(sessionId) !== conn || conn.state !== "ready")
-            return { ok: false, takenOver: false, reason: "Phone call changed during takeover." };
+            return notTaken("Phone call changed during takeover.");
           if (!ack.ok) {
             if (observation) observation.transferFailed = true;
-            return {
-              ok: false,
-              takenOver: false,
-              reason: ack.error ?? "Phone-line take over command was rejected.",
-            };
+            return notTaken(ack.error ?? "Phone-line take over command was rejected.");
           }
           finishPhoneObservation(conn, "transferred");
           isOwnersCall(sessionId);

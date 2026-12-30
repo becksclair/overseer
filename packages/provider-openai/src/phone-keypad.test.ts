@@ -53,8 +53,20 @@ async function ring(
   const socket = new FakeSocket();
 
   /** Returns what whoever asked is told if the keys did not go out. */
-  const press = (keys: string, toolCallId = "work", isNumber = false, isTone = false) => {
-    const wants = { toolCallId, isNumber, isTone, ...(!isNumber && { menuKeys: keys }) };
+  const press = (
+    keys: string,
+    toolCallId = "work",
+    isNumber = false,
+    isTone = false,
+    isLabelled = !isNumber,
+  ) => {
+    const wants = {
+      toolCallId,
+      digits: keys,
+      isNumber,
+      isTone,
+      ...(isLabelled && { menuKeys: keys }),
+    };
     const pressed = gateway.pressingKeys(line, wants);
     if (pressed) return pressed;
     sent.push(isTone ? `${keys} as a tone` : keys);
@@ -75,7 +87,11 @@ async function ring(
         press(call.digits!, call.providerCallId, false, call.sendAs === "audio_tone");
         await taken;
         if (!failsToPress) return;
-        gateway.keysFailed(line, { toolCallId: call.providerCallId, menuKeys: call.digits! });
+        gateway.keysFailed(line, {
+          toolCallId: call.providerCallId,
+          digits: call.digits!,
+          menuKeys: call.digits!,
+        });
         throw new Error("The phone did not answer.");
       }
       if (failsToBegin) throw new Error("It could not begin.");
@@ -120,8 +136,9 @@ async function ring(
     press,
     /** As the tool does it, which waits for a key that is just being pressed. */
     pressInTurn: async (keys: string, isNumber = false, isTone = false) =>
-      (await gateway.keysSettled(line, { toolCallId: "work", isNumber, isTone })) ??
+      (await gateway.keysSettled(line, { toolCallId: "work", digits: keys, isNumber, isTone })) ??
       press(keys, "work", isNumber, isTone),
+    pause: (isPaused: boolean) => gateway.pauseMenuKeys(line, isPaused),
     say,
     handOver: () =>
       socket.emit({
@@ -316,6 +333,50 @@ test("a menu that begins again has not taken a key only after a second try", asy
   expect(call.notTaken).toEqual([1, 0, 2]);
   await says(" Domani siamo aperti. Per i prezzi, uno.", "another");
   expect(call.notTaken).toEqual([1, 0, 2, 0]);
+});
+
+/** Has 2 pressed for a menu that has turned a key down. */
+const refuses: PhoneMenuJudge = async ({ before, now }) =>
+  verdict(
+    before.length && now.some((line) => line.endsWith("Per gli orari, due.")) ? "2" : undefined,
+    "machine",
+    "refused",
+  );
+
+test("a key of her work counts as a try though it was not stated to be a menu's", async () => {
+  for (const { keys, isTone, sent } of [
+    { keys: "2", isTone: false, sent: ["2", "2 as a tone"] },
+    { keys: "w2", isTone: false, sent: ["w2", "2 as a tone"] },
+    { keys: "2", isTone: true, sent: ["2 as a tone"] },
+    // A code that was turned down is no try of the menu's key.
+    { keys: "4711", isTone: false, sent: ["4711", "2"] },
+  ]) {
+    using call = await ring(refuses);
+    call.say("Per gli orari, due.");
+    await until(() => call.asked.length === 1);
+    call.press(keys, "work", false, isTone, false);
+    call.say(" Scelta non corretta. Per gli orari, due.");
+    await until(() => call.sent.length === sent.length && call.asked.length > 1);
+    await Bun.sleep(100);
+    expect(call.sent).toEqual(sent);
+    expect(JSON.stringify([call.asked, call.log])).not.toContain("4711");
+  }
+});
+
+test("no key goes into a call that the owner is taking over, unless that fails", async () => {
+  const answer = Promise.withResolvers<Verdict>();
+  using call = await ring(() => answer.promise);
+  call.say("Per gli orari, due.");
+  await until(() => call.asked.length === 1);
+  call.pause(true);
+  answer.resolve(verdict("2"));
+  call.say(" Per il gruppo, tre.");
+  await Bun.sleep(100);
+  expect(call.sent).toEqual([]);
+
+  call.pause(false);
+  await until(() => call.sent.length > 0);
+  expect(call.sent).toEqual(["2"]);
 });
 
 test("the same key in the next menu is no second try", async () => {

@@ -1210,9 +1210,12 @@ describe("external phone runtime integration", () => {
         async () => {
           const store = new PhoneCallLearningStore({ dbPath: ":memory:" });
           const bridge = new PhoneLineControlBridge();
-          const takeOver = spyOn(bridge, "takeOverCall").mockRejectedValue(
-            new Error("PRIVATE_BRIDGE_RESPONSE"),
-          );
+          const paused: boolean[] = [];
+          const pausedAtTakeover: boolean[] = [];
+          const takeOver = spyOn(bridge, "takeOverCall").mockImplementation(async () => {
+            pausedAtTakeover.push(...paused);
+            throw new Error("PRIVATE_BRIDGE_RESPONSE");
+          });
           const fixture = await createRuntimeFixture({
             phoneCallLearning: store,
             phoneLineControl: bridge,
@@ -1241,12 +1244,18 @@ describe("external phone runtime integration", () => {
                 body: JSON.stringify({ sessionId, connectionEpoch, desktopAttemptId, reason }),
               });
             await connect();
+            Object.assign(fixture.realtime, {
+              pauseMenuKeys: (_: unknown, isPaused: boolean) => paused.push(isPaused),
+            });
             await fetch(base + "/v1/phone-line/active-call/take-over", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ sessionId, reason: "PRIVATE_TAKEOVER_REQUEST" }),
             });
             expect(takeOver).toHaveBeenCalledTimes(1);
+            // No key of a menu goes out before the phone has answered, and it goes on after a failure.
+            expect(pausedAtTakeover).toEqual([true]);
+            expect(paused).toEqual([true, false]);
             expect((await end("media-recovery")).ok).toBe(true);
             expect(store.listEpisodes()).toHaveLength(0);
             if (abandon) {

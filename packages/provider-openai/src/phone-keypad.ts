@@ -21,6 +21,8 @@ const HANDED_OVER_AS = { "other end": "Caller", assistant: "Assistant", note: "K
 /** Keys that are about to go to the phone, whoever decided it. */
 export type KeyPress = {
   toolCallId: string;
+  /** What is really sent. It can be a code, so it is only compared here and never repeated. */
+  digits: string;
   /** The keys, if they are the choice from a menu. Without it nothing here repeats them. */
   menuKeys?: string | undefined;
   /** A number that was asked for, such as a code. */
@@ -53,6 +55,7 @@ export class PhoneMenuReader {
   private untold: Line[] = [];
   /** The keys that a handover names, until it is known whether it began any work. */
   private readonly named = new Map<string, readonly Line[]>();
+  private paused = false;
   private closed = false;
   private readonly end = Promise.withResolvers<void>();
 
@@ -99,6 +102,12 @@ export class PhoneMenuReader {
     if (this.isPerson) void this.read();
   }
 
+  /** Nothing is pressed while the owner takes the call over. If that fails, it goes on. */
+  pause(isPaused: boolean): void {
+    this.paused = isPaused;
+    if (!isPaused && this.lines.at(-1)?.who !== "note") void this.read();
+  }
+
   /**
    * Until the phone has pressed the key that it presses for the reader, or could not. If the other
    * end has begun something new since that key, or the call is over, the keys that waited were
@@ -123,7 +132,7 @@ export class PhoneMenuReader {
   pressing(press: KeyPress): readonly string[] | undefined {
     const { toolCallId, menuKeys, isNumber, isTone } = press;
     const isOwn = toolCallId === this.own?.toolCallId;
-    if (isOwn && !this.isStill(this.own!)) return [];
+    if (isOwn && (this.paused || !this.isStill(this.own!))) return [];
     // A tone is the way out where the phone's own keys do not get through, so none of those holds it.
     const holds = this.untold.some((line) => !isTone || line.press?.isTone);
     if (!isOwn && !isNumber) {
@@ -211,6 +220,7 @@ export class PhoneMenuReader {
   }
 
   private async read(): Promise<void> {
+    if (this.closed || this.paused || !this.lines.length) return;
     if (this.asking) {
       this.isBehind = true;
       return;
@@ -252,7 +262,8 @@ export class PhoneMenuReader {
     // It goes on listening while the phone presses a key, and presses the next one after that.
     if (!verdict.press || this.own) return;
     const last = this.lines.findLast(({ press }) => press)?.press;
-    const isRetry = isRefused && last?.menuKeys === verdict.press;
+    // Whether it was stated to be a menu's key or not. Pauses are no keys.
+    const isRetry = isRefused && last?.digits.replaceAll(/[wW,]/gu, "") === verdict.press;
     // Neither way got through. What to do about it is up to her work, which sees both.
     if (isRetry && last?.isTone) return;
     void this.press(verdict.press, isRetry);
@@ -279,6 +290,6 @@ export class PhoneMenuReader {
       resolve();
     }
     // What was said meanwhile can want a key already.
-    if (!this.closed && this.lines.at(-1)?.who !== "note") void this.read();
+    if (this.lines.at(-1)?.who !== "note") void this.read();
   }
 }
