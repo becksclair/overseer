@@ -73,9 +73,10 @@ import {
 import {
   applyAsyncScrubber,
   cardsIn,
-  codePattern,
+  hasCardDetails,
   REDACTED_PLACEHOLDER,
   scrubPersonalData,
+  writtenCode,
   type AsyncPersonalDataScrubber,
   type PersonalDataScrubOptions,
 } from "./personal-data-scrubber.ts";
@@ -1173,13 +1174,13 @@ async function scrubStrict(
     OutboundErrandOrchestratorOptions,
     "extraSecrets" | "extraScrubber" | "asyncScrubber"
   > &
-    Pick<PersonalDataScrubOptions, "matterCodes" | "isAboutCard" | "reportOf">,
+    Pick<PersonalDataScrubOptions, "matterCodes" | "isNearCard" | "reportOf">,
 ): Promise<string> {
   const sync = scrubPersonalData(raw, {
     // The sections are those of the owner's notes.
     stripForbiddenSections: !options.reportOf,
     matterCodes: options.matterCodes,
-    isAboutCard: options.isAboutCard,
+    isNearCard: options.isNearCard,
     reportOf: options.reportOf,
     extraSecrets: options.extraSecrets,
     extraScrubber: options.extraScrubber,
@@ -3766,35 +3767,29 @@ export class OutboundErrandOrchestrator {
     });
   }
 
-  /** The codes that her calls for this errand can need, the figures of the owner's answers too. */
+  /**
+   * The codes that the calls for this errand can need. What the owner answers is meant for them, so
+   * its short figures are among them without being named.
+   */
   #matterCodes(errandId: string | null | undefined, answer = ""): string[] {
     const brief = errandId ? this.#store.getErrand(errandId)?.brief : undefined;
     const answers = [...(brief?.ownerInstructions ?? []), answer];
     return [
       ...(brief?.mandate?.codes ?? []),
-      ...answers.flatMap((text) => text.match(/(?<!\d)\d(?:[ -]?\d){3,}(?!\d)/gu) ?? []),
+      ...answers.flatMap((text) => text.match(/(?<!\d[ -]?)\d(?:[ -]?\d){2,7}(?![ -]?\d)/gu) ?? []),
     ];
   }
 
-  /**
-   * An owner's answer is meant for the call, so its figures go there without being named as codes.
-   * If a card was talked of when they were asked, a PIN can be of that card, and stays here.
-   */
+  /** How to scrub what the owner answers to `question`. */
   #answerCodes(errandId: string | null | undefined, answer = "", question = "") {
-    const errand = errandId ? this.#store.getErrand(errandId) : undefined;
-    const live = [...this.#activeByPhoneSessionId.values()].find(
-      (active) => active.kind === "errand" && active.errandId === errandId,
-    );
-    const around = [
-      question,
-      errand?.pendingQuestion,
-      errandId && this.#store.listAttempts(errandId).at(-1)?.scrubbedSummary,
-      live && this.saidOnCall(live.phoneSessionId),
-    ];
     return {
       matterCodes: this.#matterCodes(errandId, answer),
-      isAboutCard: cardsIn(around.filter(Boolean).join(" ")).hasCard,
+      isNearCard: hasCardDetails(question),
     };
+  }
+
+  #cardsAround({ sessionId, summary, question }: OwnerPhoneEscalation) {
+    return cardsIn(`${this.saidOnCall(sessionId)} ${summary} ${question}`);
   }
 
   /** All that both sides have said so far on the call that is up in this session. */
@@ -3808,14 +3803,10 @@ export class OutboundErrandOrchestrator {
     rawAnswer: string,
     meta?: { source: "owner_chat"; decision?: "resume" | "cancel" | "status" },
   ) {
-    const clean = collapseWhitespace(
-      await scrubStrict(rawAnswer, {
-        ...this.#options,
-        ...this.#answerCodes(errandId, rawAnswer),
-      }),
-    );
-    const decision = meta?.decision;
     const errand = this.#store.getErrand(errandId);
+    const codes = this.#answerCodes(errandId, rawAnswer, errand?.pendingQuestion ?? "");
+    const clean = collapseWhitespace(await scrubStrict(rawAnswer, { ...this.#options, ...codes }));
+    const decision = meta?.decision;
     if (
       !decision ||
       !errand ||
@@ -4764,7 +4755,13 @@ export class OutboundErrandOrchestrator {
 
     // Scrub raw user inputs BEFORE pre-call research so sensitive tokens never leave the host. The
     // research takes the codes of this matter out as well. They are for the call.
-    const callOpts = { ...scrubOpts, matterCodes: rawInput.mandate?.codes ?? [] };
+    const { goal, contextNotes, confirmedOrderDetails } = rawInput;
+    const callOpts = {
+      ...scrubOpts,
+      matterCodes: rawInput.mandate?.codes ?? [],
+      // The card can stand in one of them and its security code in another.
+      isNearCard: hasCardDetails([goal, contextNotes, confirmedOrderDetails].join("\n")),
+    };
     const explicitVenue = rawInput.venueName
       ? collapseWhitespace(await scrubStrict(rawInput.venueName, scrubOpts))
       : undefined;
@@ -5167,9 +5164,7 @@ export class OutboundErrandOrchestrator {
     // The mandate is saved. A secret marked as a code must not come back through it.
     const kept = `${scrubbedGoal} ${orderOrDetails}`;
     // The others are kept as they are written there, so that the call spells them out.
-    const codes = rawInput.mandate?.codes?.flatMap(
-      (code) => new RegExp(codePattern(code), "u").exec(kept)?.[0] || [],
-    );
+    const codes = rawInput.mandate?.codes?.flatMap((code) => writtenCode(code, kept) ?? []);
     const mandate = rawInput.mandate && { ...rawInput.mandate, ...(codes && { codes }) };
 
     const briefBase: Omit<OutboundCallBrief, "renderedPrompt"> = {
@@ -5545,9 +5540,7 @@ export class OutboundErrandOrchestrator {
     };
     const reportOpts = {
       ...scrubOpts,
-      reportOf: cardsIn(
-        `${this.saidOnCall(escalation.sessionId)} ${escalation.summary} ${escalation.question}`,
-      ),
+      reportOf: this.#cardsAround(escalation),
     };
     const cleanSummary = collapseWhitespace(await scrubStrict(escalation.summary, reportOpts));
     const cleanQuestion = collapseWhitespace(await scrubStrict(escalation.question, reportOpts));
@@ -5661,9 +5654,7 @@ export class OutboundErrandOrchestrator {
     };
     const reportOpts = {
       ...scrubOpts,
-      reportOf: cardsIn(
-        `${this.saidOnCall(escalation.sessionId)} ${escalation.summary} ${escalation.question}`,
-      ),
+      reportOf: this.#cardsAround(escalation),
     };
     const cleanEscalation: OwnerPhoneEscalation = meta.alreadyScrubbed
       ? escalation
@@ -5733,12 +5724,14 @@ export class OutboundErrandOrchestrator {
           meta.decisionCardId,
         );
         if (reply !== undefined) {
+          const codes = this.#answerCodes(errandId, reply, cleanEscalation.question);
+          const clean = collapseWhitespace(await scrubStrict(reply, { ...scrubOpts, ...codes }));
           return {
             delivered: true,
             status: "delivered",
             channel: "overseer_owner_chat",
             isPending: false,
-            note: `Owner replied in Overseer chat: ${truncateChars(collapseWhitespace(await scrubStrict(reply, { ...scrubOpts, ...this.#answerCodes(meta.errandId, reply, `${cleanEscalation.summary} ${cleanEscalation.question}`) })), 300)}`,
+            note: `Owner replied in Overseer chat: ${truncateChars(clean, 300)}`,
           };
         }
         // Urgent chat escalation timed out with no reply -> fall through to Channel 2 callback!

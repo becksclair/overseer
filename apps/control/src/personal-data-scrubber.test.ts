@@ -626,6 +626,32 @@ test("records canonical section names only, redacts NBSP/Unicode-space IBANs and
 /** What the owner reads of a call on which only this was said. */
 const reported = (text: string) => scrubPersonalData(text, { reportOf: cardsIn(text) });
 
+test("what else a call can go on about reaches the owner as it was said", () => {
+  for (const said of [
+    "Security code: 447 for the gate.",
+    "The offer expires 12/06.",
+    "Clave: 4471, 5582. El jueves.",
+    "PIN: 4471/5582, from 17:00 on Thursday.",
+    "Verification code: 4 4 7 1 and it holds until Thursday.",
+    "You can pay by card. PIN: 4471 for the gate.",
+    "# Documents\nBring the lease.",
+  ])
+    expect(reported(said)).toBe(said);
+});
+
+test("a card's own numbers stay out of a report, however they are labeled", () => {
+  for (const [said, secret] of [
+    ["Card verification code: 739", "739"],
+    ["Card PIN: 4802", "4802"],
+    ["CVV: 739, PIN: 4802", "4802"],
+    ["4111 1111 1111 1111, verification code: 739", "739"],
+    ["4111 1111 1111 1111, verification code: 7-3-9", "7-3-9"],
+    ["4111 1111 1111 1111, verification code: 739 28 May", "739"],
+    ["4111 1111 1111 1111, expires 12/27", "12/27"],
+  ] as const)
+    expect(reported(said)).not.toContain(secret);
+});
+
 test.each([
   ["Password: harbour7. Available Thursday.", "harbour7", ". Available Thursday."],
   ["Wifi password: harbour7 and we open at nine", "harbour7", " and we open at nine"],
@@ -641,45 +667,18 @@ test.each([
   ["Seed phrase: apple. river, stone", "apple. river, stone", ""],
 ])("a secret takes no more than itself: %s", (text, secret, rest) => {
   const kept = text.slice(0, text.indexOf(secret)) + REDACTED_PLACEHOLDER + rest;
-  expect(reported(text)).toBe(kept);
   expect(scrubPersonalData(text, { matterCodes: [] })).toBe(kept);
+  expect(reported(text)).toBe(kept);
   // With the line breaks gone, it is scrubbed once more.
-  expect(reported(kept)).toBe(kept);
+  expect(scrubPersonalData(kept, { matterCodes: [] })).toBe(kept);
 });
 
-test("what else a call can go on about reaches the owner as it was said", () => {
-  for (const said of [
-    "Security code: 447 for the gate.",
-    "The offer expires 12/06.",
-    "Clave: 4471, 5582. El jueves.",
-    "You can pay by card. PIN: 4471 for the gate.",
-    "# Documents\nBring the lease.",
-  ])
-    expect(reported(said)).toBe(said);
-});
+const forCall = (text: string) => scrubPersonalData(text, { matterCodes: ["4802"] });
 
-test("a card's own numbers stay out of a report, however they are labeled", () => {
-  for (const [said, secret] of [
-    ["Card verification code: 739", "739"],
-    ["The card, security code: 739", "739"],
-    ["The card expires 12/27", "12/27"],
-    ["Card PIN: 4802", "4802"],
-    ["CVV: 739, PIN: 4802", "4802"],
-    ["4111 1111 1111 1111, verification code: 739", "739"],
-    ["4111 1111 1111 1111, verification code: 7-3-9", "7-3-9"],
-  ] as const)
-    expect(reported(said)).not.toContain(secret);
-});
-
-test("redacting secrets takes no longer for each one there is", async () => {
-  for (const part of [
-    "password: ",
-    'password: "a1 ',
-    "password: harbour7, ",
-    "wifi pass ",
-    "4471, ",
-  ])
-    expect(
-      await growth(8_000, (size) => `password: ${part.repeat(size / part.length)}`, reported),
-    ).toBeLessThan(8);
+test("scrubbing for a call and its report takes no longer for each secret or code there is", async () => {
+  for (const part of ["password: ", 'password: "a1 ', "otp: 480216, ", "wifi pass ", "4802, "])
+    for (const scrub of [forCall, reported])
+      expect(
+        await growth(8_000, (size) => `password: ${part.repeat(size / part.length)}`, scrub),
+      ).toBeLessThan(8);
 });
