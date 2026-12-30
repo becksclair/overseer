@@ -3379,11 +3379,19 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     service.cardsMoved(sessionId);
     askWaitingQuestion(sessionId);
   }
+  /** The connections that wait for a recovery, also those that a new one has replaced since. */
+  const recoveringCalls = new Set<OpenAiConnection>();
+  const stopRecovery = (connection: OpenAiConnection) => {
+    clearTimeout(connection.recovery);
+    delete connection.recovery;
+    recoveringCalls.delete(connection);
+  };
   /** The call waits for a recovery. If none comes, its card shows it as ended and alerts go out. */
   const callMediaLost = (sessionId: string, connection: OpenAiConnection) => {
-    clearTimeout(connection.recovery);
+    stopRecovery(connection);
+    recoveringCalls.add(connection);
     connection.recovery = setTimeout(() => {
-      delete connection.recovery;
+      stopRecovery(connection);
       publishCall(sessionId, callIdForUsage(connection));
       jobChanged(sessionId);
       drainSoon();
@@ -3391,8 +3399,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     connection.recovery.unref?.();
   };
   const endCallCard = (sessionId: string, connection: OpenAiConnection, briefDue: boolean) => {
-    clearTimeout(connection.recovery);
-    delete connection.recovery;
+    stopRecovery(connection);
     const callId = callIdForUsage(connection);
     try {
       callRecords.end(
@@ -5490,13 +5497,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     voiceSessionId,
     providerSessionId,
   }: Pick<FunctionCall, "voiceSessionId" | "providerSessionId">) => {
+    // Whoever waited for the operator can get here once the ledger is closed.
+    if (closing) return;
     const ended = hungUpCalls.get(providerSessionId);
     if (ended?.sessionId !== voiceSessionId || (ended.connection.isPhoneCall && !ended.line))
       return;
     const connection = ended.connection;
     const current = ledger.currentSessionConnection(voiceSessionId);
     if (
-      closing ||
       !current ||
       !connection ||
       !isPrivateConversation(voiceSessionId) ||
@@ -14762,8 +14770,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    */
   function schedulePartial(task: ActiveTask) {
     clearTimeout(task.partialTimer);
-    // What it wrote beside a question is told with that.
-    if (task.asks) return;
+    // What it wrote beside a question is told with that. A daemon that stops tells nothing more.
+    if (task.asks || closing) return;
     task.partialTimer = setTimeout(() => {
       if (!isActive(task) || task.finishing || !task.replies) return;
       const fresh = task.replies.filter(isUntold);
@@ -21610,6 +21618,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       phoneTurnQueues.clear();
       activePhoneCalls.clear();
       await service.close();
+      // Until here a request could still end one. The next start tells what they left.
+      for (const connection of recoveringCalls) stopRecovery(connection);
       conversationReader.close();
       hasClosed = true;
       if (ownsLedger) ledger.close();
