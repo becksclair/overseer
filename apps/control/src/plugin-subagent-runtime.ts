@@ -22,6 +22,7 @@ import type { BrainSubagentStore, UnansweredCard } from "./brain-subagent-store.
 import { note } from "./diagnostic-note.ts";
 import { scriptsInLog } from "./diagnostic-sources.ts";
 import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
+import { withoutDraftKeys } from "./message-review.ts";
 import { onePasswordToolNames } from "./onepassword-secrets.ts";
 import type { CachedMcpTool } from "./plugin-state-store.ts";
 import { PortableMcpAuthRequiredError } from "./portable-mcp-oauth.ts";
@@ -398,12 +399,8 @@ export async function createPluginSubagentRuntime(
     server: serverName,
   }));
   /** For the notes on a script, which are there to find faults. Its own record keeps what it wrote. */
-  const withoutDraftKeys = (text: string) =>
-    pool
-      .draftKeysOf(servers)
-      .flatMap((key) => [JSON.stringify(key).slice(1, -1), key])
-      .reduce((shown, key) => shown.replaceAll(key, "[draft key]"), text);
-  scriptsInLog.set(thread, withoutDraftKeys);
+  const withoutKeys = (text: string) => withoutDraftKeys(text, pool.draftKeysOf(servers));
+  scriptsInLog.set(thread, withoutKeys);
   /** Approved sends finish even at shutdown. A resumable job has not withdrawn its draft. */
   const sending = new Set<Promise<unknown>>();
   const openDrafts = new Set<Promise<unknown>>();
@@ -1267,7 +1264,7 @@ export async function createPluginSubagentRuntime(
         }
 
         // Before it is cut, or a part of a key could be left at the end.
-        const shown = withoutDraftKeys(source);
+        const shown = withoutKeys(source);
         const runDetail = sanitizeEventPayload({
           ok: result.ok,
           durationMs,
@@ -1281,7 +1278,7 @@ export async function createPluginSubagentRuntime(
           codePreview: shown.length > 400 ? `${shown.slice(0, 397)}...` : shown,
           ...(!result.ok && {
             errorKind: result.error.kind,
-            errorMessage: withoutDraftKeys(result.error.message),
+            errorMessage: withoutKeys(result.error.message),
           }),
           ...(storeWarning && { storeWarning }),
         });
@@ -1363,7 +1360,7 @@ export async function createPluginSubagentRuntime(
       pendingInitSkillOverrideSource = undefined;
       if (closed) return;
       closed = true;
-      if (scriptsInLog.get(thread) === withoutDraftKeys) scriptsInLog.delete(thread);
+      if (scriptsInLog.get(thread) === withoutKeys) scriptsInLog.delete(thread);
       await sandbox.close();
     },
   };

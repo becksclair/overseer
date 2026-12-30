@@ -176,6 +176,17 @@ export function draftKeyIn(
   return (values as Record<string, string>)[digest];
 }
 
+/** A text for the log without these keys. Nothing shorter than eight characters is a secret. */
+export function withoutDraftKeys(text: string, keys: readonly string[]): string {
+  const written = keys
+    .filter(({ length }) => length >= 8)
+    .flatMap((key) => [key, JSON.stringify(key).slice(1, -1)]);
+  if (!written.length) return text;
+  // All in one pass, as a key can also be a part of what replaces another.
+  const longestFirst = [...new Set(written)].toSorted((one, other) => other.length - one.length);
+  return text.replace(new RegExp(longestFirst.map(RegExp.escape).join("|"), "gu"), "[draft key]");
+}
+
 /**
  * What a send tool, or the tool it names for the review, does here. Plugins describe the view that
  * other apps show for them, and a worker that believes it reports a card that nobody sees.

@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { useBrainDaemon } from "./brain-driver-daemon.ts";
 import { noteBrain } from "./diagnostic-sources.ts";
 import { openDiagnostics } from "./diagnostics.ts";
+import { withoutDraftKeys } from "./message-review.ts";
 import { CARDS, startTypedWork, write } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
@@ -72,4 +73,15 @@ test("the notes on a worker's scripts have the script without the key of its dra
   }
   // The value means nothing to anybody else, so it is no secret of the whole log.
   expect(logged.join("\n")).toContain(start);
+});
+
+test("a key is replaced once, and a short one is left alone", () => {
+  const note = 'send({ text: "a draft", proof: "draft key-0123" })';
+  const replaced = 'send({ text: "a draft", proof: "[draft key]" })';
+  const short = ["draft", "a", "key", "d", "e", "[", "]", "text"];
+  expect(withoutDraftKeys(note, short)).toBe(note);
+  // One key can hold another, or be in the words that stand for one.
+  const keys = [...short, "draft key", "key-0123", "draft key-0123", "draft key-0123"];
+  expect(withoutDraftKeys(note, keys)).toBe(replaced);
+  expect(withoutDraftKeys("1.2+3(4)5", ["1.2+3(4)"])).toBe("[draft key]5");
 });
