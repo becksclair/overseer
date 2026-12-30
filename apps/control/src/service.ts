@@ -7,6 +7,8 @@ import {
   standingInstructionChangeSchema,
   workerProfileSettingsSchema,
 } from "@overseer/protocol";
+import type { RingAgain } from "./after-call-turn.ts";
+import { ringVenueAgain } from "./ring-venue-again-tool.ts";
 import { bindStandingTools, type RuleWord, standingTools } from "./standing-instructions.ts";
 import {
   PUBLIC_WEB_FETCH_TOOL_NAME,
@@ -226,7 +228,7 @@ import {
   ownerGaveFullName,
   statementKey,
   type AskedCheck,
-  type OwnerAsked,
+  type JobAsked,
   earlierToJudge,
   sentToJudge,
   type EarlierSaid,
@@ -8400,6 +8402,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ownerHolds(): boolean;
           /** The job itself is still running too. */
           jobRuns(): boolean;
+          /** Only the last turn of a call about an errand can have the venue rung once more. */
+          ringAgain?: RingAgain | undefined;
         };
       },
     ): OperatorToolBinding | undefined {
@@ -8563,6 +8567,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 isPhoneCallSession: true,
                 sessionChannel: "phone_call",
                 briefedOnCall: true,
+                isOnCall: () =>
+                  isCurrent() &&
+                  // She can have hung up while the line is still closing.
+                  options.isPhoneCallSession?.(sessionId) !== false &&
+                  options.isPhoneCallActive?.(sessionId) !== false,
                 authorizePluginCall: pluginApprovals.bind(
                   expected,
                   goesOn,
@@ -8599,6 +8608,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 openMatters(ledger, { sessionId, lane: ledger.laneOf(dispatchId) }),
                 options.placeSearch && places(options.placeSearch),
                 ownerReads(options, ledger, { sessionId, isCurrent: goesOn }),
+                bindOptions?.afterCall?.ringAgain &&
+                  ringVenueAgain(bindOptions.afterCall.ringAgain),
                 workers,
               ]),
               web: configuredPublicWeb,
@@ -9342,7 +9353,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
        * cannot have put it there, but it can have asked for one more.
        */
       const statedFirst = new Map<string, { additions: number | undefined; times: number }>();
-      const ownerAsks = (asked: OwnerAsked): AskedCheck => {
+      const ownerAsks = (asked: JobAsked): AskedCheck => {
         const { additions } = progress?.() ?? {};
         const { messages = [] } = asked;
         const carried = ledger.transcriptTailNow(dispatchId)?.sources ?? [];

@@ -2392,12 +2392,12 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
       const waiting = orch.getErrand("civetta");
       const call = { phoneSessionId: "civetta-back", callerNumber };
       const context = orch.matchInboundCallbackContext({ ...call, locale: "it-IT" });
-      expect(context?.promptHint).toContain("dopo la telefonata riceve un resoconto");
+      expect(context?.promptHint).toContain("match_pending_callback");
 
       const calendar = orch.wrapPhoneCalendarBinding(call.phoneSessionId, {
         tools: [],
         invoke: async () => {
-          throw new Error("What an Italian venue proposes stays out of the calendar.");
+          throw new Error("What nobody could match stays out of the calendar.");
         },
       });
       const slot = { title: "Cena", start: "2027-01-02T19:00:00Z", end: "2027-01-02T21:00:00Z" };
@@ -2544,7 +2544,7 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
         isItsNumber: callerNumber === italianPhone,
       });
       const foundOnCall = [{ text: "Rebecca voleva le otto e mezza." }];
-      expect(judged).toMatchObject([{ onlyQuoted: true, onlyTookMessage: true, foundOnCall }]);
+      expect(judged).toMatchObject([{ onlyQuoted: true, venueRangBack: true, foundOnCall }]);
       expect(summed).toMatchObject([
         [{ isCallBack: true, caller: "Marta", foundOnCall }, "es-ES", "civetta-back"],
       ]);

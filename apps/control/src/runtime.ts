@@ -477,6 +477,7 @@ import { ObjectiveTool, objectiveBrief } from "./objective-tool.ts";
 import { ThreadObjectives } from "./objective-access.ts";
 import { brainObjectiveRunner, type ObjectiveBrain } from "./objective-runner.ts";
 import { MessageWakes } from "./message-wakes.ts";
+import { freshCallNotes } from "./fresh-call-notes.ts";
 import { considerMessages } from "./message-runner.ts";
 import { ownerReads } from "./owner-reads.ts";
 import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
@@ -2069,7 +2070,7 @@ type DispatchStart = {
   /** What the call with somebody else that asked for it went by then. */
   externalPhone?: AskedBy["externalPhone"];
   /** That call is over, and this is what its work gets one more turn for. */
-  afterCall?: { note: string; stands: () => boolean };
+  afterCall?: Pick<AfterCallTurn, "note" | "ringAgain"> & { stands: () => boolean };
   /** What the call shared of the calendar when the request began, for one that goes on later. */
   callCalendar?: CallCalendarRead | undefined;
   foregroundTools?: {
@@ -8283,6 +8284,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       sessionId,
       signal,
     });
+  const unattendedRules = () =>
+    ledger.standingInstructions.prompt(clockIn(options.ownerClock?.timeZone));
   const objectiveRunner =
     options.objectiveRunner ??
     (options.objectiveBrain &&
@@ -8307,7 +8310,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           calendar: goalCalendarBinding,
           reads: unattendedReads,
         }),
-        rules: () => ledger.standingInstructions.prompt(clockIn(options.ownerClock?.timeZone)),
+        rules: unattendedRules,
         postsInChat: () => ledger.ownWriting().enabled,
         deliver({ objective, check, message, failureSummary, eventId }) {
           const { id, title, origin } = objective;
@@ -8428,6 +8431,25 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ),
       };
     },
+    unread(sessionId) {
+      const posts = jobAlerts.unreadPosts(sessionId);
+      const { full } = clockIn(options.ownerClock?.timeZone, true);
+      const shown = readSharedTurns(ledger.database, sessionId, {
+        sequences: posts.keys(),
+      }).turns.filter(({ message }) => !message.isHidden);
+      return {
+        messages: shown.map(({ event, message }) => {
+          const { itemId, createdAt } = posts.get(event.sequence)!;
+          return { id: itemId, writtenAt: full(createdAt), text: message.text };
+        }),
+        sources: eventSources(
+          ledger.database,
+          sessionId,
+          shown.map(({ event }) => event),
+        ),
+      };
+    },
+    replace: (sessionId, ids) => jobAlerts.replacePosts(sessionId, ids),
     post: postToOwner,
     recheck: (sessionId) => jobChanged(sessionId),
     tellCall,
@@ -9306,6 +9328,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                         afterCall: {
                           ownerHolds: () => !closing && afterCall?.stands() !== false,
                           jobRuns: () => isUnderWay() && afterCall?.stands() !== false,
+                          ringAgain: afterCall?.ringAgain,
                         },
                       }),
                       previousTask: previousTaskOf(claimed),
@@ -14321,6 +14344,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       store: ledger.phoneErrands,
       getPhoneLineSettings: () => ledger.phoneLineSettings(),
       phoneLineControl: options.phoneLineControl ?? service.phoneLineControl,
+      ...(messageBrain && {
+        lookAgain: (call, signal) =>
+          freshCallNotes({
+            brain: messageBrain,
+            reads: unattendedReads,
+            call,
+            signal,
+            rules: unattendedRules,
+          }),
+      }),
       callPhones: service.callPhones,
       researchSources: options.outboundResearchSources,
       preCallResearch: options.preCallResearch,
@@ -20524,7 +20557,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     moveCards(sessionId);
     dispatchPending(ledger.taskDispatchForCommand(commandId)!, {
       externalPhone: connection.externalPhone,
-      afterCall: { note: turn.note, stands },
+      afterCall: { note: turn.note, ringAgain: turn.ringAgain, stands },
       foregroundTools: {
         scope: { ...connection.toolContext!, taskId: jobId, dispatchId: commandId },
         trigger: "read-only",
