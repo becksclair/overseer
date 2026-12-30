@@ -846,6 +846,8 @@ async function startDaemon(
   });
   const newNodeRepl = () =>
     new NodeReplWorkerPool({
+      // What she puts aside for the owner is still there after a break, however long.
+      idleTtlMs: 0,
       onStatusChange: (status) => workGraph.markDirty(conversationOf(status.sessionId)),
     });
   const nodeRepls = { work: newNodeRepl(), chat: newNodeRepl() };

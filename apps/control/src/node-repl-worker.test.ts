@@ -546,6 +546,13 @@ describe.skipIf(!realBinary)("node-repl-worker live integration with sky-cua nod
     expect(pool.getStatus("idle-reap-sess").running).toBe(true);
     await until(() => !pool.getStatus("idle-reap-sess").running);
 
+    // Without a limit, a session that nobody uses outlives one that has it.
+    const keeps = trackPool(new NodeReplWorkerPool({ binaryPath: realBinary, idleTtlMs: 0 }));
+    await keeps.evalJs("break", { code: "var aside = 42;" });
+    await pool.evalJs("idle-reap-sess", { code: "1;" });
+    await until(() => !pool.getStatus("idle-reap-sess").running);
+    expect((await keeps.evalJs("break", { code: "nodeRepl.write(aside);" })).text).toBe("42");
+
     // Queued call rejects instead of spawning an orphan kernel when closeSession runs.
     const p1 = pool
       .evalJs("close-race", {
