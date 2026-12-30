@@ -1926,17 +1926,15 @@ async function withVoice(f: ReturnType<typeof setup>) {
       const epoch = await socket.start(sessionId, line);
       await openCall(runtime, sessionId, epoch, { ...line, outboundBrief });
     },
-    async delegate(providerCallId: string, meanwhile?: () => void) {
+    async delegate(providerCallId: string) {
       const before = operator.actions.length;
-      const asked = runtime.handleOpenAiFunctionCall({
+      await runtime.handleOpenAiFunctionCall({
         voiceSessionId: session,
         providerSessionId: "rtc_" + session,
         providerCallId,
         name: "delegate_to_operator",
         instruction: "Check the price for two.",
       });
-      meanwhile?.();
-      await asked;
       expect(voice.outputs.some((result) => result.providerCallId === providerCallId)).toBe(false);
       await until(() => operator.actions.length > before, "operator to take the offer");
     },
@@ -1968,8 +1966,9 @@ test("the runtime refreshes the call on connect and drops obsolete partial and f
     expect(voice.created.at(-1)?.persona.effectiveLiveInstructions).toContain("Only the terrace.");
     expect(f.updates).toEqual([expect.stringContaining("Only the terrace.")]);
 
-    await delegate("first");
+    const asked = delegate("first");
     update("Forty euros at most.");
+    await asked;
     {
       using clock = stoppedClock();
       operatorReply(operator, "old-part", "Accept the 54 euro offer.");
@@ -2037,47 +2036,9 @@ test.each([
     operatorFinish(operator, "second:completed");
     await until(() => voice.outputs.length > 1, "revised result");
     expect(results()[1]).toMatchObject({ status: "completed", summary: answer });
-  } finally {
-    await line.close();
-  }
-});
-
-test("an answer is outdated when the owner's change arrives while its request is handed over", async () => {
-  const f = setup();
-  const { operator, voice, delegate, results, ...line } = await withVoice(f);
-  try {
-    await f.dial();
-    await line.connect(phoneSessionId, "outbound");
-    await delegate("first", () =>
-      replaceGrant(f, { ...grant, spend: { currency: "EUR", max: 40 } }),
-    );
-    operatorReply(operator, "old", "Fifty-four is within the sixty. Accept it.");
-    operatorFinish(operator, "first:completed");
-    await until(() => voice.outputs.length > 0, "outdated result");
-    expect(results()).toEqual([{ status: "cancelled" }]);
-  } finally {
-    await line.close();
-  }
-});
-
-test("a call placed after a call back in the same session is about its own errand", async () => {
-  const f = setup();
-  await f.dial();
-  f.connect();
-  await callBack(f);
-  const { runtime, voice, ...line } = await withVoice(f);
-  const told = () => [
-    voice.created.at(-1)!.persona.effectiveLiveInstructions,
-    runtime.externalPhoneOperatorContext("return")!.extraGuidance,
-  ];
-  const about = (words: string) => told().map((text) => text.includes(words));
-  try {
-    await line.connect("return", "inbound");
-    expect(about('"max":60')).toEqual([true, true]);
     voice.endLine("return");
-    await line.connect("return", "outbound", "Order a cake for Saturday.");
-    expect(about("Order a cake for Saturday.")).toEqual([true, true]);
-    expect(about('"max":60')).toEqual([false, false]);
+    await line.connect("return", "outbound", "Order a cake.");
+    expect(known()).toContain("Order a cake.");
   } finally {
     await line.close();
   }

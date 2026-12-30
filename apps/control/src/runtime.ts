@@ -11471,7 +11471,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     sessionId: string,
     placed = phoneCallMeta.get(sessionId)?.outboundBrief,
   ) {
-    const hint = phoneCallMeta.get(sessionId)?.inboundCallbackHint;
+    const meta = phoneCallMeta.get(sessionId);
+    const hint = meta?.callDirection === "outbound" ? undefined : meta?.inboundCallbackHint;
     const update = phoneCorrection(sessionId)?.brief;
     const brief = [hint || placed, update].filter(Boolean).join("\n") || undefined;
     return hint ? { inboundCallbackHint: brief } : { outboundBrief: brief };
@@ -13108,7 +13109,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               phoneTrustSessions.delete(sessionId);
               const next = phoneCallMeta.get(sessionId);
               if (next?.isEarlierNumber) delete next.callerNumber;
-              delete next?.inboundCallbackHint;
               lineEnded(sessionId);
             }
             const hadPhoneCallBefore = phoneCallSessions.has(sessionId);
