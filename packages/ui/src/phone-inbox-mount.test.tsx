@@ -951,7 +951,7 @@ describe("mountPhoneInbox controller", () => {
     expect(it.look()).toContain("Answered.");
     expect(it.look()).not.toContain("Send answer");
     await it.reopens();
-    expect(it.look()).toContain("This does not wait for you any more.");
+    expect(it.look()).toContain("Answered.");
     expect(it.look()).not.toContain("<form");
 
     // This device cannot answer it, so the entry says what is asked.
@@ -974,6 +974,22 @@ describe("mountPhoneInbox controller", () => {
     await controller.refresh();
     expect(it.look()).toContain("The question still waits in your conversation.");
     expect(it.look()).not.toContain("Send answer");
+    controller.dispose();
+  });
+
+  test("a card that is answered in the conversation says in its entry why it closed", async () => {
+    const { item, harness, app, controller, ...it } = await questionInbox();
+    app.waiting = undefined;
+    // The entry can be closed before the conversation has said why, or without it.
+    harness.setSnapshot(
+      makeSnapshot({ items: [{ ...item, state: "acted" }], pendingDecisions: [] }),
+    );
+    await it.reopens();
+    expect(it.look()).toContain("It was answered, or it ended without an answer.");
+    app.decision = "The message went out another way. Nothing was sent on this card.";
+    controller.questionsChanged();
+    expect(it.look()).toContain(app.decision);
+    expect(it.look()).not.toContain("It was answered, or it ended without an answer.");
     controller.dispose();
   });
 

@@ -1202,6 +1202,7 @@ export class PhoneLineControlBridge {
     options: {
       callId?: string;
       pauseMs?: number;
+      sendAs?: "audio_tone";
       timeoutMs?: number;
       targetDeviceId?: string;
     } = {},
@@ -1212,6 +1213,7 @@ export class PhoneLineControlBridge {
         digits,
         ...(options.callId ? { callId: options.callId } : {}),
         ...(options.pauseMs !== undefined ? { pauseMs: options.pauseMs } : {}),
+        ...(options.sendAs ? { sendAs: options.sendAs } : {}),
       },
       {
         timeoutMs: options.timeoutMs,
@@ -1295,7 +1297,7 @@ export class PhoneLineControlBridge {
           throw new Error(ack.error ?? "Phone-line end_call command was rejected.");
         }
       },
-      sendDtmf: async ({ sessionId, digits, pauseMs }) => {
+      sendDtmf: async ({ sessionId, digits, pauseMs, sendAs }) => {
         if (!PHONE_LINE_DTMF_PATTERN.test(digits)) {
           throw new Error("Invalid DTMF digit sequence.");
         }
@@ -1310,11 +1312,13 @@ export class PhoneLineControlBridge {
         const ack = await this.sendDtmfCommand(digits, {
           callId: current?.callId ?? undefined,
           pauseMs,
+          sendAs,
           ...(targetDeviceId ? { targetDeviceId } : {}),
         });
         if (!ack.ok) {
           throw new Error(ack.error ?? "Phone-line send_dtmf command was rejected.");
         }
+        return ack.dtmfSentAs ? { sentAs: ack.dtmfSentAs } : undefined;
       },
     };
   }

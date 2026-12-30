@@ -17,6 +17,7 @@ import {
 import { randomUUID } from "node:crypto";
 import { lstat, readdir, realpath } from "node:fs/promises";
 import { join, resolve as resolvePath } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
 import type {
   BrainSubagentEventRecord,
@@ -36,7 +37,14 @@ import { onLegChanged } from "./leg-changes.ts";
 import { MainConversation, linkWork } from "./main-conversation.ts";
 import { onLegReadsWithdrawn, type WithdrawnRead } from "./leg-reads.ts";
 import type { CallFinding } from "./call-summary.ts";
-import { callAsks, cameToNothing, type OwnerCardNews } from "./plugin-approvals.ts";
+import {
+  type ApprovedAside,
+  askedOn,
+  callAsks,
+  cameToNothing,
+  type OwnerCard,
+  type OwnerCardNews,
+} from "./plugin-approvals.ts";
 import type { PluginPermissionTier, PluginStateStore } from "./plugin-state-store.ts";
 import {
   createPluginSubagentRuntime,
@@ -69,7 +77,7 @@ import {
   type SessionChannel,
   type SessionChannelContext,
 } from "./session-channel.ts";
-import { scrubOwnerPointerText } from "./context-pointers.ts";
+import { clipAtWordBoundary, scrubOwnerPointerText } from "./context-pointers.ts";
 import {
   areOnly,
   contributedSources,
@@ -119,6 +127,7 @@ import type { JobWorkers } from "./job-alerts.ts";
 import {
   handedFilesRule,
   handFiles,
+  holdsFiles,
   workerFiles,
   workerFilesRule,
   withPhotoCopies,
@@ -185,6 +194,11 @@ const MAX_ACTIVE_AGENTS_PER_SESSION = 6;
 /** What a worker's message card means for the request that waits for the worker. */
 const MESSAGE_CARD_STAYS =
   "The card stays up after your answer, other requests can go on from then, and the owner is told by itself whether the message went out. But your answer ends this request: you are not called back for it when they tap, and nothing of it is done later. With wait_agent on this worker you are still at the request when they answer the card, however long they take, and learn how it went. What the owner wants done once the message has gone out can be done then, without their asking again. If nothing of this request comes after the message, there is nothing to wait for.";
+/** The same for a card that has outlived the work of its worker. */
+const COMES_BACK =
+  "What the owner wants done once it has gone out can still be done for this request: call wait_agent on this worker, and the request stays open until they have answered.";
+const REQUEST_STAYS =
+  "This request stays open until the owner has answered the card, however long they take. Do what can be done now and end your turn. You are called back here with what came of the card, and finish the rest then. They have the card on their screen, so there is nothing that you need to say about it meanwhile.";
 const LOOKUP_CALL_ONLY = "The source can now be read only during a phone call.";
 const LOOKUP_EXPIRED = "The delayed lookup could not finish in time.";
 const LOOKUP_UNAVAILABLE =
@@ -198,6 +212,14 @@ const REHYDRATABLE_STATUSES: ReadonlySet<BrainSubagentStatus> = new Set([
   "interrupted",
 ]);
 
+const READ_APPROVED_CALL = "read_approved_call";
+/** For the turn after a yes that came once the call was over. */
+const REPEAT_APPROVED = `The owner has now approved the message on the card that you had put up. Their yes is for that one call, exactly as you had made it, and it has not been made since. Read it with ${READ_APPROVED_CALL}, then make that same call once through codemode, with the same tool and exactly the same arguments, and nothing else in that script. Do not save or change a draft for it, and do not run your earlier script again. Anything else that you send needs a new card. Then report what came of it.`;
+/** How long it waits at most before it tries again to have an approved call made. */
+const REPEAT_AT_MOST_MS = 10 * 60_000;
+/** Whether the yes on a card is yet to be used, and how to end it if nothing comes of it. */
+type ApprovedCard = { isOpen: () => boolean; close: (because?: "file") => void };
+
 const GENERAL_SUBAGENT_SYSTEM_PROMPT = [
   "You are a focused Overseer subagent executing a bounded task on behalf of the main Brain.",
   "Answer concisely, accurately, and factually so the main Brain can act on or relay your work. Never invent facts or claim actions you did not perform.",
@@ -205,6 +227,12 @@ const GENERAL_SUBAGENT_SYSTEM_PROMPT = [
 
 const listPluginsArgsSchema = z.strictObject({
   include_disabled: z.boolean().optional(),
+  details_of: z
+    .array(z.string().trim().min(1))
+    .optional()
+    .describe(
+      "Plugins of which you want the whole description of each skill, when its beginning is not enough to choose or to answer.",
+    ),
 });
 const listActionsArgsSchema = listPluginsArgsSchema.extend({
   actions_of: z
@@ -396,6 +424,64 @@ export type PluginCatalogSummary = {
   activeAgents: { agentId: string; taskName: string; status: string }[];
 };
 
+type PluginNames = Pick<PluginCatalogSummary, "name" | "displayName">;
+/** Whether these words name the plugin. The list shows both of its names side by side. */
+const goesBy = ({ name, displayName }: PluginNames, asked: readonly string[] = []) =>
+  asked.some((one) => [name, displayName].some((own) => own.toLowerCase() === one.toLowerCase()));
+/** What was asked about and is none of these plugins, as a field of the result. */
+export const notListedOf = (plugins: readonly PluginNames[], asked: readonly string[]) => {
+  const notListed = [...new Set(asked)].filter(
+    (one) => !plugins.some((plugin) => goesBy(plugin, [one])),
+  );
+  return notListed.length > 0 && { notListed };
+};
+
+/**
+ * The plugins as the main Brain reads them, often right before it starts a worker. Only what is out
+ * of the ordinary is said of each, and of one skill among several how its description begins.
+ */
+export const pluginListing = (
+  plugins: readonly PluginCatalogSummary[],
+  detailsOf: readonly string[] = [],
+) =>
+  plugins.map(({ name, displayName, description, enabled, permissionTier, ...plugin }) => {
+    const { oauthStatus, skills, mcpServers, activeAgents } = plugin;
+    const isWhole = skills.length === 1 || goesBy({ name, displayName }, detailsOf);
+    return {
+      name,
+      displayName,
+      description,
+      permissionTier,
+      ...(!enabled && { enabled }),
+      ...(needsSignIn(oauthStatus) && { oauthStatus }),
+      ...(mcpServers.length > 1 && {
+        mcpServers: mcpServers.map((server) =>
+          needsSignIn(server.oauthStatus)
+            ? { name: server.name, oauthStatus: server.oauthStatus }
+            : { name: server.name },
+        ),
+      }),
+      ...(skills.length && {
+        skills: Object.fromEntries(
+          skills.map(({ name: skill, description: about = "" }) => [
+            skill,
+            isWhole ? about : clipAtWordBoundary(about, OPENING_CHARS),
+          ]),
+        ),
+      }),
+      ...(activeAgents.length && { activeAgents }),
+    };
+  });
+
+/** Enough to tell which skill fits. Names alone were not: "home-tv" also has the radio. */
+const OPENING_CHARS = 90;
+
+const needsSignIn = (status: PortableMcpOAuthStatus) =>
+  status === "disconnected" || status === "expired";
+
+const SHOWING_A_MESSAGE =
+  "Only the worker's send call can show the owner a message, on a card. A draft, even a pending one, shows them nothing.";
+
 export type SubagentIntrospectionResult = {
   agent: BrainSubagentRecord;
   readsOnly?: true;
@@ -431,6 +517,21 @@ export type BrainSubagentCoordinatorOptions = {
   nodeRepl?: NodeReplSessions;
   /** What the main Brain has not heard about the cards on the owner's screen. */
   ownerCardNews?: (voiceSessionId: string, threadGeneration: number) => OwnerCardNews | undefined;
+  /** The cards of a worker that wait on after its call, with those whose message is yet to go out. */
+  openCards?: {
+    of: (agentId: string) => readonly OwnerCard[];
+    /** Takes them away, because the work that they belong to was changed or called off. */
+    withdraw: (agentId: string) => readonly OwnerCard[];
+    /** Whether a card of this worker would stay if its turn ended now. */
+    outliveCall: (agentId: string) => boolean;
+  };
+  /**
+   * A request waits for the owner's answer to the cards of these workers, because more of it follows.
+   * It then goes on also if its run ends before that. False if this one cannot.
+   */
+  waitsWithCards?: (sessionId: string, taskId: string, agentIds: readonly string[]) => boolean;
+  /** It has what it waited for, or something else to go by. */
+  cardWaitEnded?: (sessionId: string, taskId: string) => void;
   /** A file the owner attached in this session, for a plugin worker to pass on. */
   readUpload?: (voiceSessionId: string, id: string) => ReturnType<ReadUpload>;
   readPhoneFile?: ReadPhoneFile;
@@ -582,6 +683,8 @@ type LiveSubagent = {
   phoneCallOnlyPlugins: Set<string>;
   operator: OperatorContract;
   pluginRuntime?: PluginSubagentRuntime;
+  /** The files that its calls can name. Its plugins read them from this same list. */
+  handed: HandedFile[];
   currentAuthorize?: PortableMcpCallAuthorization;
   /** The checks that may open a card, including those now on screen. */
   checking: number;
@@ -607,6 +710,8 @@ type LiveSubagent = {
   runId?: number | undefined;
   /** The request that gave it its present instruction. It belongs to that one alone. */
   taskId?: string | undefined;
+  /** Its turn is there only to make a call again that the owner has approved since. */
+  isRepeat?: boolean;
   /** Names its present instruction, as the same worker can be given another one later. */
   jobId?: string;
   turnLock: Promise<void>;
@@ -731,10 +836,14 @@ const asksOnlyForMessages = (live: LiveSubagent) => {
 };
 
 /** What a worker's unanswered cards ask, for the model that would take them away. */
-function openCards(live: LiveSubagent | undefined) {
+function openCards(live: LiveSubagent | undefined, aside: readonly OwnerCard[]) {
   const cards = live ? callsOnCards(live) : [];
-  if (!cards.length) return undefined;
-  const asks = (isNamed: boolean) => cards.map((card) => callAsks(card, isNamed)).join(" and ");
+  if (!cards.length && !aside.length) return undefined;
+  const asks = (isNamed: boolean) =>
+    [
+      ...cards.map((card) => callAsks(card, isNamed)),
+      ...aside.map(({ to, ...card }) => askedOn({ ...card, ...(isNamed && to && { to }) })),
+    ].join(" and ");
   // The worker chose the names. They go only where the result also says what it had read.
   const drafts = () =>
     cards.map((card) => (card.draftStatus ? ` ${card.draftStatus()}` : "")).join("");
@@ -831,6 +940,8 @@ export class BrainSubagentCoordinator {
   readonly #outlivesWait = new WeakSet<Promise<void>>();
   /** Calls with a message whose card the thread that waited for the worker has been told of. */
   readonly #toldOfCard = new WeakSet<AwaitedCall>();
+  /** The same for a card that outlived its call, with the request that was told. */
+  readonly #toldOfOpenCard = new Set<string>();
   /** Turns that were told to stop. They go on until a message that is on its way is out. */
   readonly #stoppedRuns = new WeakSet<Promise<void>>();
   /** By request, the workers that its latest tool calls waited for. */
@@ -983,6 +1094,125 @@ export class BrainSubagentCoordinator {
     });
     this.results.linkLookup(origin, agentId, plan.question);
     this.results.defer(seq, plan);
+  }
+
+  readonly #repeating = new Map<string, { done: Promise<void>; abort: AbortController }>();
+
+  /**
+   * The owner approved a message whose call was over. The worker that made it makes it again, in a
+   * turn of its own. `card` says whether the yes is still unused, and ends it if nothing comes of it.
+   */
+  repeatApproved(
+    approved: ApprovedAside,
+    authorize: PortableMcpCallAuthorization,
+    card: ApprovedCard,
+  ): void {
+    const { approvalId, sessionId } = approved;
+    if (this.#closed || this.#repeating.has(approvalId)) return;
+    const abort = new AbortController();
+    const done = this.#repeatUntilOver(approved, authorize, card, abort.signal)
+      .catch((error: unknown) => {
+        if (!abort.signal.aborted) note("subagent.repeat_failed", { session: sessionId, error });
+      })
+      .finally(() => this.#repeating.delete(approvalId));
+    this.#repeating.set(approvalId, { done, abort });
+  }
+
+  /** A model or a plugin that cannot be reached now is tried again. The owner's yes stands. */
+  async #repeatUntilOver(
+    approved: ApprovedAside,
+    authorize: PortableMcpCallAuthorization,
+    card: ApprovedCard,
+    signal: AbortSignal,
+  ) {
+    let delayMs = 2_000;
+    while (card.isOpen() && !signal.aborted) {
+      const came = await this.#repeatOnce(approved, authorize, card, signal);
+      if (signal.aborted || !card.isOpen()) return;
+      if (came === "over") return card.close();
+      if (came === "again") continue;
+      await sleep(Math.min(delayMs, REPEAT_AT_MOST_MS), undefined, { signal });
+      delayMs *= 2;
+    }
+  }
+
+  /** The files that a helper is handed, or why it cannot have them. */
+  #readFiles(sessionId: string, named: readonly string[], signal?: AbortSignal) {
+    return handFiles(
+      named,
+      this.#closedPlaces,
+      signal,
+      async (id) => this.#options.readUpload?.(sessionId, id),
+      this.#options.readPhoneFile,
+    );
+  }
+
+  async #repeatOnce(
+    { approvalId, agentId, sessionId, taskId }: ApprovedAside,
+    authorize: PortableMcpCallAuthorization,
+    card: ApprovedCard,
+    signal: AbortSignal,
+  ): Promise<"over" | "later" | "again"> {
+    const { store } = this.#options;
+    const worker = store.get(agentId);
+    if (!worker || worker.status === "closed") return "over";
+    if (!(await this.#whenReplaced(sessionId, worker.plugins, signal))) return "later";
+    const running = this.#live.get(agentId);
+    const ending = running?.closingPromise ?? running?.activeRun;
+    if (ending) {
+      await awaitWithAbort(ending, signal);
+      return "again";
+    }
+    if (await this.#unavailable(worker.model)) return "later";
+    const named = store.notedCall(agentId, approvalId)?.files ?? [];
+    let files: HandedFile[] = [];
+    if (!holdsFiles(running?.handed ?? [], named)) {
+      const read = await this.#readFiles(
+        sessionId,
+        named.map(({ from }) => from),
+        signal,
+      );
+      if ("refused" in read) {
+        if (read.isForNow) return "later";
+        card.close("file");
+        return "over";
+      }
+      // By the names that the noted call has for them.
+      files = await withPhotoCopies(read.files.map((file, at) => Object.assign(file, named[at])));
+    }
+    if (!running && !REHYDRATABLE_STATUSES.has(worker.status))
+      store.updateStatus(agentId, "idle", { lastError: null });
+    // The conversation can have gone on in another thread since the yes, and its helpers with it.
+    const { threadGeneration } = store.get(agentId) ?? worker;
+    const live = await this.#rehydrate(sessionId, threadGeneration, agentId, authorize, signal, {});
+    if ("denied" in live) {
+      if (live.cause === "full") {
+        await this.#waitForSlot(sessionId, signal);
+        return "again";
+      }
+      return live.cause === "invalidated" || live.cause === "reopen" ? "later" : "over";
+    }
+    const previousLock = live.turnLock;
+    const release = Promise.withResolvers<void>();
+    live.turnLock = previousLock.then(() => release.promise);
+    await previousLock;
+    let run: Promise<void>;
+    try {
+      if (live.activeRun || live.closing || !card.isOpen()) return "again";
+      live.handed.push(...files.filter((file) => !holdsFiles(live.handed, [file])));
+      if (!holdsFiles(live.handed, named)) return "again";
+      live.currentAuthorize = authorize;
+      run = this.#startTurn(live, REPEAT_APPROVED, { taskId, repeats: approvalId });
+    } finally {
+      release.resolve();
+    }
+    try {
+      await run;
+    } finally {
+      // Nobody else has it open. It is there again for the next instruction.
+      if (!running) await this.#closeLive(live, true);
+    }
+    return store.get(agentId)?.status === "completed" ? "over" : "later";
   }
 
   readonly #checkingLookups = new Map<number, { done: Promise<void>; abort: AbortController }>();
@@ -1226,6 +1456,35 @@ export class BrainSubagentCoordinator {
       tools: [...(own?.tools ?? []), ...session.tools],
       invoke: async (name, args, call) =>
         names.has(name) || !own ? session.invoke(name, args, call) : own.invoke(name, args, call),
+    } satisfies OperatorToolBinding;
+  }
+
+  /** Its own noted call, in a tool result, because a prompt can be read by others than this worker. */
+  #withApprovedCall(live: LiveSubagent, own: OperatorToolBinding | undefined, approvalId: string) {
+    return {
+      ...own,
+      tools: [
+        ...(own?.tools ?? []),
+        {
+          name: READ_APPROVED_CALL,
+          description: "Read the call that the owner approved, exactly as you had made it.",
+          inputSchema: z.object({}),
+        },
+      ],
+      invoke: async (name, args, call) => {
+        if (name !== READ_APPROVED_CALL)
+          return (
+            own?.invoke(name, args, call) ?? { kind: "denied", reason: `Unknown tool "${name}".` }
+          );
+        const noted = this.#options.store.notedCall(live.agentId, approvalId);
+        if (!noted) return { kind: "denied", reason: "That call is not on record. Report that." };
+        return {
+          kind: "untrusted",
+          source: "portable-mcp",
+          sourceLabels: this.#labels([live]),
+          data: { tool: noted.tool, arguments: noted.arguments },
+        };
+      },
     } satisfies OperatorToolBinding;
   }
 
@@ -1540,13 +1799,18 @@ export class BrainSubagentCoordinator {
       task,
       results: this.workerResults(voiceSessionId, generations, undefined, task) ?? [],
     }));
-    const running = workers.filter((worker) => worker.running);
+    // What the owner has yet to answer or a worker has yet to send is not over with its turn.
+    const cardsOf = (agentId: string) =>
+      this.#options.openCards?.of(agentId).filter((card) => tasks.includes(card.taskId)) ?? [];
+    const running = workers.filter((worker) => worker.running || cardsOf(worker.agentId).length);
     const others = running.filter(
       ({ agentId, delayed }) => !delayed && !this.#live.get(agentId)?.look,
     );
     const isOnCard = others.every(({ agentId }) => {
       const live = this.#live.get(agentId);
-      return !!live && callsOnCards(live).length > 0;
+      if (live?.activeRun) return callsOnCards(live).length > 0;
+      const cards = cardsOf(agentId);
+      return cards.length > 0 && cards.every(({ state }) => state === "waiting");
     });
     return {
       running: running.length > 0,
@@ -1558,6 +1822,8 @@ export class BrainSubagentCoordinator {
           const result = results.find(({ handle }) => handle === agentId);
           const record = this.#options.store.get(agentId);
           if (!result || !record) return [];
+          // Its turn ended for the card alone, which the owner has in front of them.
+          if (["unfiled", "failed"].includes(result.outcome) && cardsOf(agentId).length) return [];
           const purchases = this.#purchasesOf(agentId);
           // The payment was made all the same, so what became of it is still open for the owner.
           if (result.outcome === "cancelled" && !purchases) return [];
@@ -1667,6 +1933,12 @@ export class BrainSubagentCoordinator {
     if (otherThreadId) this.#otherFeed.forget(otherThreadId);
   }
 
+  /** Those that its call waits with, and those that stay open without one. */
+  #openCards(agentId: string) {
+    const aside = this.#options.openCards?.of(agentId) ?? [];
+    return openCards(this.#live.get(agentId), aside);
+  }
+
   /**
    * What a tool call returns for one worker. It also counts as telling Kate its result, unless the
    * reply never reaches her thread: an Analysis replay asked, or the call was aborted. `callId` is
@@ -1696,6 +1968,9 @@ export class BrainSubagentCoordinator {
     const drafts = result ? undefined : this.#pendingDrafts(record.agentId);
     const live = this.#live.get(record.agentId);
     const awaited = live ? callsOnCards(live) : [];
+    const waiting = (this.#options.openCards?.of(record.agentId) ?? []).filter(
+      ({ state }) => state === "waiting",
+    );
     if (!unheard && !isOthers) for (const call of awaited) this.#toldOfCard.add(call);
     const outlives = live && asksOnlyForMessages(live) ? ` ${MESSAGE_CARD_STAYS}` : "";
     return {
@@ -1712,7 +1987,9 @@ export class BrainSubagentCoordinator {
             ? `This worker is to ask the owner on an approval card. That card comes up once they have answered the one of another request that is up now.${outlives}`
             : live?.checking
               ? "This worker has no card waiting for the owner."
-              : null,
+              : waiting.length
+                ? `The card for ${waiting.map(askedOn).join(" and ")} that this worker put up stays open until the owner answers it, on every device of theirs. The worker does not wait for it. Once they approve it, it sends the message by itself. ${COMES_BACK} If they have called it off, close the worker with withdraw_card: true.`
+                : null,
         ...(drafts?.length && { messageDrafts: drafts.map(draftText) }),
       }),
       ...(news && { ownerCards: news.text }),
@@ -1753,12 +2030,41 @@ export class BrainSubagentCoordinator {
       const result = this.results.get(other);
       return result?.undone !== undefined && !this.results.toldAt(result) ? [other] : [];
     });
+    if (taskId)
+      for (const id of agentIds)
+        for (const card of this.#openCardsFor(id, taskId)) this.#toldOfOpenCard.add(card);
     return {
       kind: "untrusted" as const,
       source: "portable-mcp",
       sourceLabels: this.#labels([...agentIds.map((agentId) => ({ agentId })), ...others]),
       data: { ...data, ...(others.length > 0 && { alsoEnded: others.map(summary) }) },
     };
+  }
+
+  /** The cards of a worker that stay without it, each as this request is told of it. */
+  #openCardsFor(agentId: string, taskId: string) {
+    return (this.#options.openCards?.of(agentId) ?? []).map(
+      ({ approvalId }) => `${taskId}/${approvalId}`,
+    );
+  }
+
+  /**
+   * Those of these workers for whose cards a request waits that knows of them already, if nothing
+   * else is left to wait for. So more of the request follows the answer.
+   */
+  #waitsForAnswer(taskId: string, agentIds: readonly string[]): string[] {
+    const onCards = agentIds.filter((id) => {
+      const live = this.#live.get(id);
+      if (live?.activeRun)
+        return (
+          asksOnlyForMessages(live) &&
+          callsOnCards(live).every((call) => this.#toldOfCard.has(call))
+        );
+      const cards = this.#openCardsFor(id, taskId);
+      return cards.length > 0 && cards.every((card) => this.#toldOfOpenCard.has(card));
+    });
+    const isElse = agentIds.some((id) => !onCards.includes(id) && this.isAtWork(id));
+    return isElse ? [] : onCards;
   }
 
   /** A tool call of this request returns only once these workers are done, or it is cut short. */
@@ -1786,6 +2092,10 @@ export class BrainSubagentCoordinator {
   /** Whether a worker has an approval card out that the owner has not answered. */
   isAwaitingApproval(agentId: string): boolean {
     return Boolean(this.#live.get(agentId)?.awaitingApproval.size);
+  }
+
+  isAtWork(agentId: string): boolean {
+    return this.#live.get(agentId)?.activeRun !== undefined;
   }
 
   /** The same, or whether its card first has to come up, behind another one. */
@@ -2401,12 +2711,14 @@ export class BrainSubagentCoordinator {
     this.#closed = true;
     clearTimeout(this.#lookupTimer);
     for (const { abort } of this.#checkingLookups.values()) abort.abort();
+    for (const { abort } of this.#repeating.values()) abort.abort();
     this.#unsubscribe();
     void this.invalidatePluginInventory();
     const all = [...this.#live.values()];
     // The daemon stops, not the workers' jobs. After a restart their handles open again.
     await Promise.all(all.map((entry) => this.#breakOff(entry, true)));
-    await Promise.allSettled([...this.#checkingLookups.values()].map(({ done }) => done));
+    const checks = [...this.#checkingLookups.values(), ...this.#repeating.values()];
+    await Promise.allSettled(checks.map(({ done }) => done));
   }
 
   /** Bind the Codex-style subagent tools + `list_plugins` to one Brain dispatch turn. */
@@ -2456,7 +2768,7 @@ export class BrainSubagentCoordinator {
       {
         name: LIST_PLUGINS_TOOL_NAME,
         description:
-          "List the installed plugins: whether each is on and signed in, its permission tier, skills and servers, and the subagents of this session that have it. Always check this before you take an external capability for unavailable.",
+          "List the installed plugins with their permission tier and their skills. A description that ends in … goes on: details_of gives all of it. Each is on and signed in unless it says otherwise, and names the subagents of this session that have it. Always check this before you take an external capability for unavailable.",
         inputSchema: takesAsked ? listActionsArgsSchema : listPluginsArgsSchema,
         validateRawArguments: true as const,
       },
@@ -2552,11 +2864,13 @@ export class BrainSubagentCoordinator {
             includeDisabled: parsed.data.include_disabled ?? true,
             ...sessionContext,
           });
-          const { actions_of: actionsOf } = parsed.data as z.infer<typeof listActionsArgsSchema>;
+          const { actions_of: actionsOf, details_of: detailsOf } = parsed.data as z.infer<
+            typeof listActionsArgsSchema
+          >;
           const actions =
             actionsOf &&
             (await this.#actionsThatAsk(
-              plugins.filter((plugin) => actionsOf.includes(plugin.name)),
+              plugins.filter((plugin) => goesBy(plugin, actionsOf)),
               call.signal,
             ));
           return {
@@ -2564,11 +2878,12 @@ export class BrainSubagentCoordinator {
             source: "portable-mcp",
             sourceLabels: [],
             data: {
-              plugins,
+              plugins: pluginListing(plugins, detailsOf),
+              ...notListedOf(plugins, [...(detailsOf ?? []), ...(actionsOf ?? [])]),
               ...(actions && { actions }),
               // Read right before a worker is briefed, and "let me see it first" is easily taken
               // for "only draft it", which shows the owner nothing.
-              showingAMessageToTheOwner: sending.trim(),
+              showingAMessageToTheOwner: SHOWING_A_MESSAGE,
             },
           };
         }
@@ -2670,7 +2985,7 @@ export class BrainSubagentCoordinator {
             return this.#phoneCallOnlyDenied(parsed.data.target);
           }
           const live = this.#live.get(parsed.data.target);
-          const open = openCards(live);
+          const open = this.#openCards(record.agentId);
           // Tidying up must not take away what the owner is about to answer.
           if (open && !parsed.data.withdraw_card)
             return {
@@ -2679,6 +2994,7 @@ export class BrainSubagentCoordinator {
             };
           const lookup = this.results.pendingLookups(record.agentId)[0];
           if (lookup) this.#endLookup(lookup);
+          this.#options.openCards?.withdraw(record.agentId);
           if (live) {
             await this.#closeLive(live);
           } else if (record.status !== "closed") {
@@ -3067,13 +3383,7 @@ export class BrainSubagentCoordinator {
 
       let handed: HandedFile[] = [];
       if (input.files?.length) {
-        const result = await handFiles(
-          input.files,
-          this.#closedPlaces,
-          parentSignal,
-          async (id) => this.#options.readUpload?.(sessionId, id),
-          this.#options.readPhoneFile,
-        );
+        const result = await this.#readFiles(sessionId, input.files, parentSignal);
         if ("files" in result) handed = await withPhotoCopies(result.files);
         if (isSpawnInvalidated() || !this.#filesResults(sessionId))
           return { kind: "denied" as const, reason: "Subagent spawn was cancelled." };
@@ -3128,6 +3438,7 @@ export class BrainSubagentCoordinator {
           noteUse: this.#notePluginUse(() => liveRef),
           noteDraft: this.#noteDraft(() => liveRef),
           noteStop: () => this.#noteStop(liveRef),
+          isRepeat: () => liveRef?.isRepeat === true,
           files: handed,
           look,
           readsOnly: () => liveRef?.readsOnly ?? readsOnly,
@@ -3169,6 +3480,7 @@ export class BrainSubagentCoordinator {
         phoneCallOnlyPlugins,
         operator,
         pluginRuntime,
+        handed,
         currentAuthorize: authorizeCalls,
         readsOnly,
         look,
@@ -3340,6 +3652,8 @@ export class BrainSubagentCoordinator {
 
     let runPromise: Promise<void>;
     let open: ReturnType<typeof openCards>;
+    /** A card of an earlier call that this instruction leaves as it is. */
+    let stays: ReturnType<typeof openCards>;
     const gone = () =>
       open
         ? ` The card for ${open.unnamed} that it had open was withdrawn before the owner answered it.`
@@ -3348,6 +3662,10 @@ export class BrainSubagentCoordinator {
     const withdrawn = () =>
       open && {
         card: `This call took away the card for ${open.named} that was open when it was made, before the owner answered it. Nothing was sent or done on that earlier card.${open.drafts()} This says nothing about what the subagent has done since, a new card included.`,
+      };
+    const stillOpen = () =>
+      stays && {
+        card: `The card for ${stays.named} that this subagent had put up is still open, and this call did not change it. If what you just asked for changes that message or calls it off, send it again with interrupt: true, which takes that card away.`,
       };
     try {
       if (
@@ -3376,10 +3694,15 @@ export class BrainSubagentCoordinator {
         // Dispatch operator abort WITHOUT closing the event stream first, so the prior turn's
         // #startTurn consumes its terminal cancelled/completed event cleanly before turn 2 starts.
         const run = live.activeRun;
-        open = openCards(live);
+        open = this.#openCards(live.agentId);
         await this.#abortTurn(live);
         await run.catch(() => undefined);
       }
+      const asides = this.#options.openCards;
+      if (input.interrupt) {
+        open ??= this.#openCards(live.agentId);
+        asides?.withdraw(live.agentId);
+      } else stays = this.#openCards(live.agentId);
 
       if (
         this.#closed ||
@@ -3436,7 +3759,7 @@ export class BrainSubagentCoordinator {
       if (!record)
         return { kind: "denied" as const, reason: "Subagent record is no longer present." };
       return this.#returned(
-        { ...summary(record), ...withdrawn() },
+        { ...summary(record), ...withdrawn(), ...stillOpen() },
         [record.agentId],
         taskId,
         summary,
@@ -3451,7 +3774,7 @@ export class BrainSubagentCoordinator {
     if (!record)
       return { kind: "denied" as const, reason: "Subagent record is no longer present." };
     return this.#returned(
-      { ...summary(record), ...withdrawn() },
+      { ...summary(record), ...withdrawn(), ...stillOpen() },
       [record.agentId],
       taskId,
       summary,
@@ -3551,6 +3874,7 @@ export class BrainSubagentCoordinator {
     let operator: OperatorContract | undefined;
     let liveRef: LiveSubagent | undefined;
     let phoneCallOnlyPlugins = new Set<string>();
+    const handed: HandedFile[] = [];
     const readsOnly = this.#readsOnly(agentId);
     const discard = async () => {
       await pluginRuntime?.close().catch(() => undefined);
@@ -3603,6 +3927,8 @@ export class BrainSubagentCoordinator {
           noteUse: this.#notePluginUse(() => liveRef),
           noteDraft: this.#noteDraft(() => liveRef),
           noteStop: () => this.#noteStop(liveRef),
+          isRepeat: () => liveRef?.isRepeat === true,
+          files: handed,
           initialLoadedSkills: record.loadedSkills,
           initialScratchpad: this.#options.store.getScratchpad(agentId),
           readsOnly: () => liveRef?.readsOnly ?? readsOnly,
@@ -3641,6 +3967,7 @@ export class BrainSubagentCoordinator {
         phoneCallOnlyPlugins,
         operator,
         pluginRuntime,
+        handed,
         currentAuthorize: authorizePluginCall,
         readsOnly,
         checking: 0,
@@ -3710,6 +4037,10 @@ export class BrainSubagentCoordinator {
     }
 
     this.#waitsFor(taskId, validIds);
+    const onCards = taskId ? this.#waitsForAnswer(taskId, validIds) : [];
+    // Saved before the wait, which a restart can cut off.
+    const staysOpen =
+      onCards.length > 0 && this.#options.waitsWithCards?.(sessionId, taskId!, onCards) === true;
     const timeoutMs = input.timeout_ms ?? DEFAULT_WAIT_TIMEOUT_MS;
     const running = validIds
       .map((id) => this.#live.get(id))
@@ -3746,11 +4077,25 @@ export class BrainSubagentCoordinator {
       }
     }
     this.#waited(taskId, validIds);
+    // A run or a daemon that stops cuts the wait off, and then only its record says that more follows.
+    const isOver =
+      !parentSignal?.aborted &&
+      !this.#closed &&
+      (ownerAdded?.() === true || !onCards.some((id) => this.#openCardsFor(id, taskId!).length));
+    if (staysOpen && isOver) this.#options.cardWaitEnded?.(sessionId, taskId!);
 
     const records = validIds
       .map((id) => this.#options.store.get(id))
       .filter((rec): rec is BrainSubagentRecord => rec !== undefined);
-    return this.#returned({ agents: records.map(summary) }, validIds, taskId, summary);
+    return this.#returned(
+      {
+        agents: records.map(summary),
+        ...(staysOpen && !isOver && { thisRequest: REQUEST_STAYS }),
+      },
+      validIds,
+      taskId,
+      summary,
+    );
   }
 
   /** Ends the turn's row. A result the worker filed stands, even when the turn then broke off. */
@@ -3773,7 +4118,7 @@ export class BrainSubagentCoordinator {
   #startTurn(
     live: LiveSubagent,
     request: string,
-    details: Parameters<WorkerResultStore["begin"]>[1] = {},
+    { repeats, ...details }: Parameters<WorkerResultStore["begin"]>[1] & { repeats?: string } = {},
     input?: { interrupt: boolean; messagePreview: string; readsOnly?: false },
     lookup?: LookupRun,
   ): Promise<void> {
@@ -3795,11 +4140,13 @@ export class BrainSubagentCoordinator {
         : undefined);
     live.runId = runId;
     live.taskId = details.taskId;
-    const own = this.#withSession(
+    live.isRepeat = repeats !== undefined;
+    const theirs = this.#withSession(
       live,
       runId === undefined ? live.pluginRuntime?.binding : this.#reads(live),
       () => live.activeAbort === abort && !live.closing,
     );
+    const own = repeats ? this.#withApprovedCall(live, theirs, repeats) : theirs;
     const tools =
       runId === undefined
         ? own
@@ -4125,7 +4472,11 @@ export class BrainSubagentCoordinator {
   #breakOff(live: LiveSubagent, resumable = false): Promise<void> {
     live.isBrokenOff = true;
     // Invalidation closes the old runtime. An interrupted read can reopen on the new one.
-    return this.#closeLive(live, resumable || this.results.pendingLookups(live.agentId).length > 0);
+    // So can one whose card stays open, which makes its call again after a yes.
+    const goesOn =
+      this.results.pendingLookups(live.agentId).length > 0 ||
+      this.#options.openCards?.outliveCall(live.agentId) === true;
+    return this.#closeLive(live, resumable || goesOn);
   }
 
   async #closeLive(live: LiveSubagent, resumable = false): Promise<void> {

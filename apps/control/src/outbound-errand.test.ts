@@ -1288,7 +1288,7 @@ describe("multi-source pre-call research and zero approval friction", () => {
       ),
     );
     expect(spanishCall!.persona.effectiveLiveInstructions).toContain(
-      "`escalate_to_owner` is available",
+      "`escalate_to_owner` es para cuando",
     );
     expect(spanishCall!.persona.effectiveLiveInstructions).toContain("Call direction: outbound");
     expect(orchestrator.activeCallForSession("phone-outbound-es")?.errandId).toBe(spanish.errandId);

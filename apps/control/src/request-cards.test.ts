@@ -179,22 +179,25 @@ describe("the card of a call", () => {
   describe("says what came of a card, below an answer from before it", () => {
     const SENT = "The message to Nora was accepted for sending.";
     const DECLINED = "The message to Nora was not sent, because you declined it.";
-    const UNSENT = "The message to Nora was not sent, because you had not approved it yet.";
 
     test.each([
       ["sent", SENT],
       ["declined", DECLINED],
-      ["left until it ran out", UNSENT],
+      ["sent a day later", SENT],
     ])("that was %s", async (how, text) => {
       const all = await onCall();
       await asksForNora(all);
       const card = await all.owner.card();
       await until(() => all.rows()[0]?.results.length === 1);
       expect(await all.shows("waiting")).toMatchObject({ results: [{ by: "answer" }] });
-      if (how.startsWith("left")) {
+      if (how.endsWith("later")) {
         onTestFinished(() => void setSystemTime());
-        setSystemTime(new Date(Date.now() + 1.1 * 60 * 60_000));
-      } else all.owner.approve(card, how === "sent" ? "approve" : "deny");
+        setSystemTime(new Date(Date.now() + 25 * 60 * 60_000));
+        const { subagents } = all.ledger;
+        await until(() => subagents.listForSession("mac")[0]!.status === "completed");
+        expect(all.rows()).toMatchObject([{ state: "waiting", results: [{ by: "answer" }] }]);
+      }
+      all.owner.approve(card, how === "declined" ? "deny" : "approve");
       const { results } = await all.shows("done");
       expect(results).toMatchObject([{ by: "answer" }, onRecord(text)]);
       // Her answer does not have it, so the row stands open once the call was read.

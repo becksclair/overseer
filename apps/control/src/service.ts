@@ -28,6 +28,7 @@ import {
 import { z } from "zod";
 import {
   personaLanguage,
+  personaReadingStyle,
   resolvePersonaVoice,
   resolvePersonaVoiceOutputGainDb,
 } from "@overseer/personas";
@@ -66,6 +67,7 @@ import {
 } from "@overseer/provider-openai";
 import { NotReadAsWritten } from "@overseer/provider-openai/read-aloud";
 import { ownerLanguage } from "./caller-messages.ts";
+import { cardLanguage } from "./card-language.ts";
 import { CallConnectLatencyStore } from "./call-latency-store.ts";
 import { asOfThread, type DeliveryThread } from "./delivery-thread.ts";
 import { goesOnStill, LANES } from "./operator-lanes.ts";
@@ -296,6 +298,7 @@ import {
   PluginApprovals,
   type CardOnCall,
   type MessageApprovalScreen,
+  type ApprovedAside,
   type PluginApprovalChange,
   type PluginApprovalScreen,
   type ShownCall,
@@ -1939,6 +1942,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
     options.onPluginApproval,
     options.cardOnCall,
     () => ownerClock.timeZone,
+    {
+      isKept: isCardKept,
+      onChanged: cardsChanged,
+      onApproved: repeatApproved,
+    },
   );
   const drafts = new DaemonDrafts(ledger, options.draftTransport);
   const reminderPauses = new DaemonReminderPauses(ledger);
@@ -2388,6 +2396,30 @@ export function createControlService(options: ControlServiceOptions = {}) {
       keptRequestEpoch(sessionId, dispatchId) !== undefined
     );
   }
+  /** Whether a card that was put aside is still about something that its owner wants. */
+  function isCardKept({ sessionId, taskId, dispatchId }: DaemonToolScope): boolean {
+    return (
+      options.isPhoneCallSession?.(sessionId) !== true &&
+      keptRequestEpoch(sessionId, dispatchId) !== undefined &&
+      !isTaskStopped(ledger.database, sessionId, taskId)
+    );
+  }
+  /** The owner approved a card whose call was over. Its helper makes that call again. */
+  function repeatApproved(approved: ApprovedAside): void {
+    const { scope, approvalId } = approved;
+    const isKept = () => isCardKept(scope);
+    const authorize = pluginApprovals.bind(
+      scope,
+      () => false,
+      () => "ready",
+      () => cardsChanged(scope.sessionId),
+      { ownerStays: isKept, ownerReturns: isKept, repeats: approvalId },
+    );
+    options.brainSubagents?.repeatApproved(approved, authorize, {
+      isOpen: () => pluginApprovals.isToRepeat(approvalId),
+      close: (because) => pluginApprovals.closeAside(approvalId, because ?? "unused"),
+    });
+  }
   /** The scopes of what runs in a session now. */
   const daemonToolScopes = (
     sessionId: string,
@@ -2750,12 +2782,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
     const lineCard = lineCards.get(sessionId);
     const scopes = lineCard ? [lineCard.scope] : daemonToolScopes(sessionId);
     // Every kind that can open is here, or the owner's other devices would not know that it waits.
+    const draft = cardIn(scopes, (scope) => drafts.currentCard(owner, scope));
     const kept = {
-      plugin: { kind: "action", card: pluginApprovals.currentCard(owner) },
-      draft: { kind: "draft", card: cardIn(scopes, (scope) => drafts.currentCard(owner, scope)) },
-    } satisfies Record<Exclude<CardAnswer["kind"], RetiredCardKind>, object>;
-    const daemonCards = Object.values(kept).flatMap(({ kind, card }) => {
-      if (card?.state !== "pending") return [];
+      plugin: pluginApprovals.cardsFor(owner).map((card) => ({ kind: "action", card })),
+      draft: draft?.state === "pending" ? [{ kind: "draft", card: draft }] : [],
+    } satisfies Record<Exclude<CardAnswer["kind"], RetiredCardKind>, object[]>;
+    const daemonCards = [...kept.plugin, ...kept.draft].map(({ kind, card }) => {
       const cardId = "draftId" in card ? card.draftId : card.approvalId;
       return {
         sessionId,
@@ -2797,6 +2829,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
       conversation: options.conversation,
       read: openCards,
       isConnected: (sessionId) => !!targetFor(ledger.actionSession(sessionId), false)?.socket,
+      closedBecause: (sessionId, cardId) =>
+        pluginApprovals.closedBecause(cardId)?.[cardLanguage(ledger, sessionId)],
       inInbox: ({ deviceId }) =>
         (codingInbox?.cards() ?? []).flatMap(({ item, card }) =>
           cardAlerts.mayShow(item, deviceId) ? card : [],
@@ -3463,7 +3497,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
       },
       tellCards(sessionIds) {
         ownerCards?.tell(sessionIds);
-        options.onCardsMoved?.(pluginApprovals.waitingIn(sessionIds));
+        options.onCardsMoved?.([
+          ...pluginApprovals.waitingIn(sessionIds),
+          ...pluginApprovals.asidesIn(sessionIds),
+        ]);
       },
       onError: options.onError,
     });
@@ -3592,6 +3629,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       options.onError?.(error);
     }
     notifyDecisionWaiters();
+    pluginApprovals.reviewOpen();
     for (const sessionId of ownerCards?.sessionIds ?? []) conversationFeed?.cards(sessionId);
     cardAlerts.revoked(deviceId);
   };
@@ -5096,7 +5134,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
           !!options.btw?.isActive?.() ||
           restartEndsWork(ledger.database, nowMs, options.liveCalls?.() ?? [], (sessionId) =>
             // A question does not expire, so it holds nothing up by itself.
-            openCards(sessionId).some(({ card }) => "expiresAt" in card),
+            // Nor does a card that was put aside, which is still there after the restart.
+            openCards(sessionId).some(
+              ({ cardId, card }) => "expiresAt" in card && !pluginApprovals.isAside(cardId),
+            ),
           );
         return json({ nowMs, devices: [...byId.values()], losesWork });
       }
@@ -5616,11 +5657,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
       }
       if (url.pathname === "/v1/settings/voice-preview" && request.method === "POST") {
         if (!previewVoice) return errorResponse("unavailable", "Voice previews unavailable", 503);
-        let input;
+        let input, persona;
         try {
           input = voicePreviewRequestSchema.parse(
             JSON.parse(await readBoundedRequestBody(request, 4096)),
           );
+          persona = ledger.personaPackage(input.personaId);
         } catch (error) {
           return errorResponse(
             "invalid_request",
@@ -5629,7 +5671,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           );
         }
         try {
-          const sample = await previewVoice(input, ledger.personaCatalog());
+          const sample = await previewVoice(input, persona);
           if (!sample)
             return errorResponse("invalid_request", "Voice unavailable for this persona");
           return privateJson(sample);
@@ -5663,8 +5705,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
         try {
           const id = openAiVoiceOf(input.sessionId);
           const persona = ledger.personaSnapshot(input.sessionId);
+          // Older sessions froze their voice and gain before personas had reading instructions.
           voice = {
             voice: id,
+            style:
+              personaReadingStyle(persona, id) ||
+              personaReadingStyle(ledger.personaSnapshot(input.sessionId, persona.id), id),
             outputGainDb: resolvePersonaVoiceOutputGainDb(persona, "openai", id),
           };
         } catch (error) {
@@ -8000,6 +8046,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               try {
                 void options.codingWorkers?.afterReset(command.sessionId);
                 void options.brainSubagents?.closeForSession(command.sessionId);
+                pluginApprovals.reviewOpen();
                 void scripts.close(command.sessionId);
                 options.deferredTools?.clearSession(command.sessionId);
                 webAddressesBySession.delete(command.sessionId);
@@ -8035,6 +8082,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               data.principal.kind === "device" ? data.principal.deviceId : undefined,
             );
             readings?.forget();
+            pluginApprovals.reviewOpen();
             if (command.type === "HistoryDeleteAll") webAddressesBySession.clear();
             else webAddressesBySession.delete(command.sessionId);
             notifyDecisionWaiters();
@@ -10366,7 +10414,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
     waitingApproval(sessionId: string, taskId: string, dispatchId: string) {
       if (keptRequestEpoch(sessionId, dispatchId) === undefined) return;
       return openCards(sessionId).find(
-        (card) => card.taskId === taskId && card.kind !== "question" && card.kind !== "approval",
+        (card) =>
+          card.taskId === taskId &&
+          card.kind !== "question" &&
+          card.kind !== "approval" &&
+          !pluginApprovals.isAside(card.cardId),
       )?.card;
     },
     awaitsCardTurn,
@@ -10381,7 +10433,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
     ownerCardNews: (...asked: Parameters<PluginApprovals["news"]>) =>
       pluginApprovals.news(...asked),
     /** The owner's stop of a request is on record. It takes the coding jobs that this one started. */
-    requestStopped: () => void options.codingWorkers?.afterStop(),
+    requestStopped() {
+      void options.codingWorkers?.afterStop();
+      pluginApprovals.reviewOpen();
+    },
     /** What the owner had approved for a task whose work was cut off is told with its outcome. */
     cutOff: (work: Parameters<PluginApprovals["cutOff"]>[0]) => pluginApprovals.cutOff(work),
     ownerCardsElsewhere: (...reader: Parameters<PluginApprovals["elsewhere"]>) =>
@@ -10400,6 +10455,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
     cardOutcomeKnownAt: (...asked: Parameters<PluginApprovals["outcomeKnownAt"]>) =>
       pluginApprovals.outcomeKnownAt(...asked),
     isCardOpen: (card: PluginApprovalChange) => pluginApprovals.isOpen(card),
+    /** Goes on with the cards that were open when the daemon ended. */
+    resumeOpenCards: () => pluginApprovals.resumeOpen(),
+    /** The cards of a helper that wait on after its call, and the ones taken away with its work. */
+    openCardsOf: (agentId: string) => pluginApprovals.openOf(agentId),
+    withdrawCardsOf: (agentId: string) => pluginApprovals.withdrawOf(agentId),
+    hasCardToKeep: (agentId: string) => pluginApprovals.outlivesCall(agentId),
+    awaitsOwner: (agentId: string) => pluginApprovals.awaitsOwner(agentId),
     retellWaitingCards: (sessionId: string) => pluginApprovals.retellWaiting(sessionId),
     cardSince: (card: { sessionId: string; approvalId: string }) => pluginApprovals.cardSince(card),
     /** The sessions in which a card or a question waits for the owner. */
@@ -10416,8 +10478,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const scopes = owner && socket ? daemonToolScopes(sessionId, socket) : [];
       const items: WorkGraphApprovalInput[] = [];
       if (owner) {
-        const plugin = pluginApprovals.currentCard(owner);
-        if (plugin) {
+        for (const plugin of pluginApprovals.cardsFor(owner)) {
           items.push({
             approvalId: plugin.approvalId,
             title:

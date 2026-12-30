@@ -1501,6 +1501,19 @@ export class PhoneErrandStore {
     });
   }
 
+  /** Errands that got their calendar event since then and still wait for the venue to ring back. */
+  openWithEventSince(from: string): PhoneErrandRecord[] {
+    return this.#database
+      .query<PhoneErrandRow, [string]>(`
+        SELECT errand.* FROM phone_errands errand
+        JOIN phone_errand_effects saved ON saved.errand_id = errand.errand_id
+        WHERE saved.effect_type = 'calendar_upsert' AND saved.status = 'completed'
+          AND saved.completed_at >= ? AND errand.state = 'awaiting_venue_callback'
+      `)
+      .all(toCanonicalUtcIso(from))
+      .map(rowToErrand);
+  }
+
   completeEffect(effectKey: string, externalRef?: string, nowIso = new Date().toISOString()): void {
     this.#database
       .query(
@@ -2188,6 +2201,14 @@ export class PhoneErrandStore {
   /** The owner deleted this conversation, and with it what it left in the inbox. */
   purgeSession(sessionId: string): void {
     purgePhoneErrandsForSession(this.#database, sessionId);
+    this.#inboxChanged();
+  }
+
+  /** What the item is about stays open for longer. */
+  keepInboxItem(itemId: string, until: number): void {
+    this.#database
+      .query("UPDATE phone_inbox_items SET expires_at = ? WHERE item_id = ?")
+      .run(new Date(until).toISOString(), itemId);
     this.#inboxChanged();
   }
 

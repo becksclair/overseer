@@ -10,7 +10,12 @@ import { until } from "@overseer/test-support";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { createAnalysisToolBinding } from "./analysis-tools.ts";
 import { makeFakeBrainFactory } from "./brain-subagents-fixture.ts";
-import { BrainSubagentCoordinator, type SubagentBrainFactory } from "./brain-subagents.ts";
+import {
+  BrainSubagentCoordinator,
+  pluginListing,
+  type PluginCatalogSummary,
+  type SubagentBrainFactory,
+} from "./brain-subagents.ts";
 import { refreshScopedPointers } from "./context-pointer-sources.ts";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import { Ledger } from "./ledger.ts";
@@ -24,6 +29,67 @@ import { resolvePortableMcpTarget } from "./portable-mcp-target.ts";
 import { reviewProvider } from "./learning-executor-fixture.ts";
 import { createControlService } from "./service.ts";
 import { effectiveRequestEffort } from "./brain-driver-fixture.ts";
+
+test("the plugin list says what is out of the ordinary, and the rest on request", () => {
+  const plain: PluginCatalogSummary = {
+    name: "mail",
+    displayName: "Mail",
+    description: "Read and send mail",
+    enabled: true,
+    permissionTier: "ask",
+    oauthStatus: "connected",
+    skills: [
+      { name: "triage", description: "Sort the inbox." },
+      { name: "send", description: `Send a mail, ${"or many ".repeat(20)}` },
+    ],
+    mcpServers: [{ name: "mail", transport: "streamable-http", oauthStatus: "connected" }],
+    activeAgents: [],
+  };
+  const short = {
+    name: "mail",
+    displayName: "Mail",
+    description: "Read and send mail",
+    permissionTier: "ask",
+    skills: {
+      triage: "Sort the inbox.",
+      send: "Send a mail, or many or many or many or many or many or many or many or many or many or…",
+    },
+  };
+  expect<unknown>(pluginListing([plain, { ...plain, name: "notes", oauthStatus: "none" }])).toEqual(
+    [short, { ...short, name: "notes" }],
+  );
+  const [, send] = plain.skills;
+  expect<unknown>(pluginListing([{ ...plain, skills: [send!] }])[0]!.skills).toEqual({
+    send: send!.description,
+  });
+  expect<unknown>(pluginListing([plain], ["MAIL"])).toEqual([
+    {
+      ...short,
+      skills: Object.fromEntries(plain.skills.map((skill) => [skill.name, skill.description])),
+    },
+  ]);
+
+  const second = { name: "calendar", transport: "stdio", oauthStatus: "expired" } as const;
+  const activeAgents = [{ agentId: "a", taskName: "Sort mail", status: "running" }];
+  const unusual: PluginCatalogSummary = {
+    ...plain,
+    enabled: false,
+    oauthStatus: "expired",
+    skills: [],
+    mcpServers: [...plain.mcpServers, second],
+    activeAgents,
+  };
+  const { skills: _, ...rest } = short;
+  expect<unknown>(pluginListing([unusual])).toEqual([
+    {
+      ...rest,
+      enabled: false,
+      oauthStatus: "expired",
+      mcpServers: [{ name: "mail" }, { name: "calendar", oauthStatus: "expired" }],
+      activeAgents,
+    },
+  ]);
+});
 
 test("BrainSubagentCoordinator handles list_plugins, delta cues, warm follow-up send_input, session isolation, and Analysis Mode inspect_subagents", async () => {
   const dir = mkdtempSync(join(tmpdir(), "overseer-subagents-"));
@@ -117,6 +183,14 @@ test("BrainSubagentCoordinator handles list_plugins, delta cues, warm follow-up 
       enabled: false,
       oauthStatus: "disconnected",
     });
+    // A name that is not there is said, rather than left out. Either name of a plugin will do.
+    expect(
+      await bindingA.invoke(
+        "list_plugins",
+        { details_of: ["films", "films", "MEDIA"] },
+        { toolCallId: "t1b" },
+      ),
+    ).toMatchObject({ data: { notListed: ["films"] } });
     const deniedSpawn = (await bindingA.invoke(
       "spawn_agent",
       { task_name: "Pick movie", message: "Find a sci-fi movie", plugins: ["media-mcp"] },
@@ -620,14 +694,15 @@ test("ControlService binds plugin subagent tools on read-only voice turns while 
     const listing = (await voiceTools!.invoke("list_plugins", {}, { toolCallId: "list" })) as {
       data: { showingAMessageToTheOwner: string };
     };
-    const { showingAMessageToTheOwner } = listing.data;
-    expect(showingAMessageToTheOwner).toContain("Each request covers one send");
-    expect(showingAMessageToTheOwner).toContain("ask again knowing that");
-    expect(showingAMessageToTheOwner).not.toContain("a fresh approval card");
+    // The one thing to know before a worker is briefed. spawn_agent says the rest.
+    expect(listing.data.showingAMessageToTheOwner).toContain("Only the worker's send call");
     const [spawn, sendInput] = ["spawn_agent", "send_input"].map(
       (name) => voiceTools!.tools.find((tool) => tool.name === name)!.description,
     );
-    expect(spawn).toContain(showingAMessageToTheOwner);
+    expect(spawn).toContain("Only the send call can open the message card");
+    expect(spawn).toContain("Each request covers one send");
+    expect(spawn).toContain("ask again knowing that");
+    expect(spawn).not.toContain("a fresh approval card");
     // Said once, and the other tool points to it.
     expect(sendInput).toContain("What spawn_agent says of drafts");
 

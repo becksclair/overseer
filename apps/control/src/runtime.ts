@@ -526,6 +526,13 @@ import {
   typedWordsId,
 } from "./ask-owner.ts";
 import {
+  beginCardWait,
+  cardWaitOf,
+  endCardWait,
+  resumedPrompt,
+  waitsOnCard,
+} from "./card-waits.ts";
+import {
   asksFirst,
   CAME_LATE,
   codingOutcome,
@@ -7405,7 +7412,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    * because its tools are chosen at the start. A phone call in the same conversation is not its
    * owner, so whatever the owner asked for waits until that is over.
    */
+  const isOnCard = (commandId: string) => waitsOnCard(ledger.database, commandId);
   const heldRequest = (task: TaskDispatch): DispatchStart | undefined => {
+    if (isOnCard(task.commandId) && !ledger.delegationForTask(task.sessionId, task.taskId)) {
+      // It has begun long ago, and goes on like any other also while the owner is not in the app.
+      const { sessionId, taskId: id, commandId } = task;
+      const scope = service.daemonToolScopeForDispatch(sessionId, {
+        taskId: id,
+        dispatchId: commandId,
+      });
+      if (!scope || sessionTrustTier(sessionId) !== "owner" || !mayTellThread(task)) return;
+      return { foregroundTools: { scope, trigger: "user" as const } };
+    }
     if (!task.needsOwner) {
       if (!mayTellThread(task)) return;
       return inItsThread(task, startsLater.get(task.commandId)?.()) ?? startFromRecord(task);
@@ -8847,11 +8865,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     claimed.cancelledBy = ledger.cancelRequestOf(claimed.sessionId, claimed.taskId);
     claimed.start = { foregroundTools, callCalendar };
     claimed.begunAt = Date.now();
-    // One that had asked the owner something goes on in its thread with the answer.
-    const asked = ledger.askedOwner(claimed);
+    // One that had asked the owner something goes on in its thread with the answer. One that waited
+    // for their answer to a card is told that this is settled.
+    const wait = cardWaitOf(ledger.database, claimed.commandId);
+    const resumed = wait?.prompt;
+    const asked = resumed ? undefined : ledger.askedOwner(claimed);
     const answer = asked?.answer;
     /** The operator already has a receipt for the request itself. */
-    const sentId = answer ? answeredId(answer) : claimed.commandId;
+    const sentId = resumed ?? (answer ? answeredId(answer) : claimed.commandId);
+    const goesOn = sentId !== claimed.commandId;
     const heardBefore = parkedQuestions.get(claimed.commandId)?.heard;
     parkedQuestions.delete(claimed.commandId);
     const slot = slotOf(claimed);
@@ -8860,14 +8882,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (heardByNow) noteHeard(claimed, heardByNow);
     if (heardOnCall?.isLasting) noteLasting(claimed.taskId);
     slot.claim(claimed);
-    if (answer) restoreProgress(claimed);
+    if (goesOn) restoreProgress(claimed);
     options.workGraph?.markDirty(claimed.sessionId);
     const callWeather = foregroundTools && weatherForDispatch(foregroundTools.scope);
     let result: OperatorResult | undefined;
     let attachments: Awaited<ReturnType<typeof service.attachments.resolve>> = [];
     let uploads: OperatorUploads["files"];
     try {
-      attachments = await service.attachments.resolve(claimed.commandId);
+      // It has had its files already.
+      if (!resumed) attachments = await service.attachments.resolve(claimed.commandId);
       uploads = await service.attachments.describeSent(attachments);
     } catch (error) {
       options.onError?.(error);
@@ -8881,7 +8904,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     let unavailable = false;
     // A task committed before the runtime's IDs were reserved can share one with earlier work,
     // whose receipt the operator would answer with. It fails unsent; its own receipt stays.
-    if (!result && !answer && sharedReceipt(claimed.commandId, claimed.commandId, "task"))
+    if (!result && !goesOn && sharedReceipt(claimed.commandId, claimed.commandId, "task"))
       result = { kind: "rejected", commandId: claimed.commandId, reason: SHARED_ID };
     // A restart loses the one-use selection. A stored prompt never authorizes another lookup.
     const lookup = claimed.requiredLookup;
@@ -8961,6 +8984,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         effectiveTrustTier === "owner" &&
         foregroundTools?.trigger === "user" &&
         !lookup &&
+        !resumed &&
         background === undefined &&
         !attachments.length &&
         !ledger.isFromCall(claimed) &&
@@ -9028,12 +9052,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           answered = slot.beginSend(claimed);
           const isTyped = ledger.isTyped(claimed.commandId);
           const baseAction = promptAction(
-            answer
+            goesOn
               ? {
                   ...claimed,
                   commandId: sentId,
                   // Words that answer several of its questions are given for each.
-                  instruction: [...new Set(answer.answers?.flat())].join("\n"),
+                  ...(answer && { instruction: [...new Set(answer.answers?.flat())].join("\n") }),
                   transcriptTail: undefined,
                 }
               : // Its words and their labels can have changed while it waited.
@@ -9060,17 +9084,30 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               : undefined;
           const isTold =
             driverOf(operator.target) === "brain" && currentTrustTier === "owner" && !lookup;
-          const wait = isTold ? waitOf(claimed) : undefined;
+          const delay = isTold ? waitOf(claimed) : undefined;
           const hostNote = [
             asked && answerNote(asked.prompt, claimed.instruction, asked.leavesRest),
             settledWith(claimed),
             pluginDeltaCue,
-            wait?.text,
+            delay?.text,
           ]
             .filter(Boolean)
             .join("\n\n");
           const cued =
-            hostNote && baseAction.kind === "prompt" ? { ...baseAction, hostNote } : baseAction;
+            baseAction.kind === "prompt"
+              ? {
+                  ...baseAction,
+                  ...(hostNote && { hostNote }),
+                  ...(resumed && {
+                    text: resumedPrompt(
+                      claimed.instruction,
+                      wait!.agentIds,
+                      isSettled(wait!.agentIds),
+                    ),
+                    isHostText: true as const,
+                  }),
+                }
+              : baseAction;
           // Outside `background`, whose presence also decides how the task is prepared above.
           let news: ReturnType<typeof newsForOperator>;
           const readNews =
@@ -9084,7 +9121,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 ) =>
                   (news = newsForOperator(claimed, currentTrustTier === "owner", told, ...beside))
               : undefined;
-          const readSaid = isTold ? saidElsewhere(claimed, wait?.hidden) : undefined;
+          const readSaid = isTold ? saidElsewhere(claimed, delay?.hidden) : undefined;
           const readFailed = isTold ? failedRequests(claimed) : undefined;
           try {
             const effectiveTrigger: DaemonToolTrigger | undefined = foregroundTools
@@ -9376,8 +9413,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 ...((objectives || readSaid || readFailed || readNews) && {
                   background: (told) => {
                     // Read here, so that also the first step already goes by it.
-                    const typed = isTold ? ledger.giveHeldAdditions(claimed.commandId) : [];
-                    claimed.givenAtStart = typed.map(({ steerId }) => steerId);
+                    const held = isTold ? ledger.giveHeldAdditions(claimed.commandId) : [];
+                    const typed = held.filter(isTypedAddition);
+                    const spoken = held.filter((steer) => !isTypedAddition(steer));
+                    claimed.givenAtStart = held.map(({ steerId }) => steerId);
                     claimed.additions = [...claimed.givenAtStart];
                     const results = readNews && resultsForOperator(claimed);
                     const failed = readFailed?.(told, results?.agentIds);
@@ -9395,8 +9434,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                         ...(failed?.stated ?? []),
                         ...(said?.stated ?? []),
                       ]),
-                      typedWords(claimed, typed.filter(isTypedAddition), TYPED_BEFORE),
-                      typedWords(claimed, typed.filter(isCorrection), HEARD_TOO),
+                      typedWords(claimed, typed, TYPED_BEFORE),
+                      typedWords(claimed, spoken, HEARD_TOO),
                     );
                     noteAdded(claimed, late);
                     return late;
@@ -9414,7 +9453,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 }),
               });
               if (result.kind === "accepted") {
-                if (answer) claimed.acceptedFollowups = [sentId];
+                if (goesOn) claimed.acceptedFollowups = [sentId];
                 news?.accepted(cued.commandId);
                 facts?.accepted();
               }
@@ -9672,7 +9711,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const held =
       claimed.kind === "abort" ? queuedTask(claimed.sessionId, claimed.taskId) : undefined;
     if (held) {
+      if (isOnCard(held.commandId)) {
+        noteCutOff(held, "cancel");
+        stopHelpers(held);
+      }
       saveCancel(held, claimed.commandId);
+      service.requestStopped();
       return "accepted";
     }
     // The answer to work that waits for it without the operator goes to it with its next turn.
@@ -11554,7 +11598,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ...(before?.heard && { heard: before.heard }),
       });
       service.cardToldOnCall(change, callIdForUsage(connection));
-      if (change.state === "waiting") followWaitingCard(told, call);
+      // One that stays open can wait for days. She knows of it and need not bring it up on each call.
+      if (change.state === "waiting" && !change.isAside) followWaitingCard(told, call);
       if (change.message) tellCardText(change, change.message, call);
     }
   };
@@ -11897,7 +11942,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       callsUp: () => callSessions().filter(isCallUp),
       isAskedElsewhere: (card) =>
         parkedTasks(card.sessionId).some(
-          (task) => task.taskId === card.taskId && isAskedNow(answeringCall(task)),
+          (task) => task.question && task.taskId === card.taskId && isAskedNow(answeringCall(task)),
         ),
       liveCalls: () =>
         callSessions()
@@ -11921,8 +11966,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         return reach && noted !== state ? { state: "behind" } : reach;
       },
       onPluginApproval: (change) => {
-        if (change.state === "waiting") jobChanged(change.sessionId, change.taskId);
-        else moveCards(change.sessionId);
+        // An answer to a card whose call is over ends the job, as no worker is at it any more.
+        jobChanged(change.sessionId, change.taskId);
         noteApprovalCard(change);
       },
       onWorkDone: (done) => noteWorkDone(done),
@@ -14465,10 +14510,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
 
   /**
    * A request that asked the owner something and has left the operator until the answer is there. Only
-   * the ledger knows that for certain. What else is known of the question is lost with a restart.
+   * the ledger knows that for certain. What else is known of the question is lost with a restart. One
+   * that waits for their answer to a card asks nothing itself.
    */
   const parked = (task: TaskDispatch): ActiveTask | undefined => {
-    const asked = task.state === "queued" ? ledger.askedOwner(task) : undefined;
+    if (task.state !== "queued") return;
+    const { state, agentIds } = cardWaitOf(ledger.database, task.commandId) ?? {};
+    if (state === "parked")
+      return isSettled(agentIds!) || additionsTo(task).some((steer) => steer.state === "pending")
+        ? undefined
+        : task;
+    const asked = ledger.askedOwner(task);
     if (!asked) return;
     const { questionId: requestId, questions } = asked;
     const kept = parkedQuestions.get(task.commandId);
@@ -14477,6 +14529,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const waits = { ...task, question };
     return openQuestion(waits) && waits;
   };
+  /** Whether the owner has answered the cards of these helpers, and what came of them is known. */
+  const isSettled = (agentIds: readonly string[]) =>
+    !agentIds.some(
+      (id) => service.awaitsOwner(id) || options.brainSubagents?.isAtWork(id) === true,
+    );
   /** Whether it still waits for an answer to this. It can have been given on a screen, or called off. */
   const stillAsks = (task: ActiveTask) => {
     const now = taskAt(task.taskId);
@@ -14529,6 +14586,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       service.publish,
     );
     parkedQuestions.set(task.commandId, question);
+    leaveOperator(task);
+    askOnCall(task, question, prompt, true);
+    drainSoon();
+  }
+
+  /** The request waits in the queue for the owner, and keeps what it has started with. */
+  function leaveOperator(task: ActiveTask) {
     const { foregroundTools, callCalendar } = task.start ?? {};
     if (foregroundTools)
       startsLater.set(task.commandId, () =>
@@ -14539,9 +14603,39 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     endLine(task);
     options.workGraph?.markDirty(task.sessionId);
     service.cardsMoved(task.sessionId);
-    askOnCall(task, question, prompt, true);
+  }
+
+  /**
+   * The run is over, and more of its request follows once the owner has answered the card of a helper.
+   * They have the card, so nothing is asked. What it wrote until then is told to a call that listens.
+   */
+  function parkOnCard(task: ActiveTask, base: OperatorEventBase) {
+    clearTimeout(task.partialTimer);
+    tellPart(task);
+    ledger.parkTaskDispatch(
+      task.commandId,
+      {
+        ...base,
+        type: "TaskProgress",
+        payload: { message: controlPrompts(sessionLocale(task.sessionId)).waitsForCard },
+      },
+      service.publish,
+      true,
+    );
+    leaveOperator(task);
     drainSoon();
   }
+
+  const hasParkedOnCard = (sessionId: string) =>
+    ledger
+      .queuedTaskDispatches()
+      .some((task) => task.sessionId === sessionId && isOnCard(task.commandId));
+
+  /** The task that waits with its helpers' cards, if what follows them can be done later. */
+  const waiterOf = (sessionId: string, id: string) => {
+    const task = isPhoneCallSessionId(sessionId) ? undefined : runningTask(sessionId, id);
+    return task && !task.requiredLookup && taskTrustTier(task) === "owner" ? task : undefined;
+  };
 
   /** Asks it on the call, also later if she may not speak of it now. */
   function askOnCall(
@@ -14824,36 +14918,40 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // What it wrote beside a question is told with that. A daemon that stops tells nothing more.
     if (task.asks || closing) return;
     task.partialTimer = setTimeout(() => {
-      if (!isActive(task) || task.finishing || !task.replies) return;
-      const fresh = task.replies.filter(isUntold);
-      if (fresh.length === 0) return;
-      for (const reply of fresh) spokenReplies.add(reply);
-      const count = task.replies.length;
-      keepAsParts(task);
-      const lead = controlPrompts(sessionLocale(task.sessionId)).leftToVoice;
-      void tellVoice(
-        task,
-        { status: "partial", summary: forSpeaking(fresh, lead) },
-        () => !fresh.some((reply) => withdrawnReplies.has(reply)),
-        fresh,
-      ).then((outcome) => {
-        const isRefused = outcome === "held_back" || outcome === "failed";
-        if (!isRefused) return;
-        // Not spoken after all, so the end still has to carry them, also if it came meanwhile.
-        for (const reply of fresh) spokenReplies.delete(reply);
-        if (!isActive(task))
-          showVoiceNote(
-            task.sessionId,
-            `${task.commandId}:${count}`,
-            fresh
-              .flatMap(({ forVoice }) =>
-                forVoice && !task.replyText?.includes(forVoice) ? [forVoice] : [],
-              )
-              .join("\n\n"),
-          );
-      });
+      if (isActive(task) && !task.finishing) tellPart(task);
     }, options.partialReplyDelayMs ?? 2_500);
     task.partialTimer.unref?.();
+  }
+
+  /** Tells the call what came in and was not told yet, as a part of the result. */
+  function tellPart(task: ActiveTask) {
+    const fresh = task.replies?.filter(isUntold) ?? [];
+    if (!fresh.length || !task.replies) return;
+    for (const reply of fresh) spokenReplies.add(reply);
+    const count = task.replies.length;
+    keepAsParts(task);
+    const lead = controlPrompts(sessionLocale(task.sessionId)).leftToVoice;
+    void tellVoice(
+      task,
+      { status: "partial", summary: forSpeaking(fresh, lead) },
+      () => !fresh.some((reply) => withdrawnReplies.has(reply)),
+      fresh,
+    ).then((outcome) => {
+      const isRefused = outcome === "held_back" || outcome === "failed";
+      if (!isRefused) return;
+      // Not spoken after all, so the end still has to carry them, also if it came meanwhile.
+      for (const reply of fresh) spokenReplies.delete(reply);
+      if (!isActive(task))
+        showVoiceNote(
+          task.sessionId,
+          `${task.commandId}:${count}`,
+          fresh
+            .flatMap(({ forVoice }) =>
+              forVoice && !task.replyText?.includes(forVoice) ? [forVoice] : [],
+            )
+            .join("\n\n"),
+        );
+    });
   }
 
   /**
@@ -15531,13 +15629,19 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       source: "operator" as const,
       ingestionPolicy: "eligible" as const,
     };
-    // It asked, so what the run ended with is neither a result nor a failure.
-    if (
-      task.asks &&
-      !task.cancelledBy &&
-      (event.kind === "completed" || (event.kind === "failed" && !event.isFinal))
-    ) {
-      if (!task.pendingReplyChecks) return parkTask(task, base, task.asks);
+    // It asked, so what the run ended with is neither a result nor a failure. The same goes for one
+    // that waits with a card, also if a restart cut that wait off.
+    const isWaiting = cardWaitOf(ledger.database, task.commandId)?.state === "waiting";
+    const stays =
+      event.kind === "completed" ||
+      (event.kind === "failed" && !event.isFinal) ||
+      (event.kind === "cancelled" &&
+        !event.reason &&
+        isWaiting &&
+        !ledger.taskCancelRequested(task.sessionId, task.taskId));
+    if (!task.cancelledBy && stays && (task.asks || isWaiting)) {
+      if (!task.pendingReplyChecks)
+        return task.asks ? parkTask(task, base, task.asks) : parkOnCard(task, base);
       task
         .replyChecks!.then(() => {
           if (isActive(task)) handleOperatorEvent(line, event, operatorSessionId);
@@ -15932,10 +16036,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // What it was given with its first prompt, or with an answer to its question, has the receipt of
     // that prompt. Anything else is sent only once that was accepted, and noted as a follow-up first.
     const answer = ledger.askedOwner(task)?.answer;
-    const promptId = answer ? answeredId(answer) : task.commandId;
+    const promptId =
+      cardWaitOf(ledger.database, task.commandId)?.prompt ??
+      (answer ? answeredId(answer) : task.commandId);
     const open = ledger.followupSends(task.commandId);
     const isPromptOpen =
-      task.state === "indeterminate" && (answer ? open.includes(promptId) : open.length === 0);
+      task.state === "indeterminate" &&
+      (promptId === task.commandId ? open.length === 0 : open.includes(promptId));
     for (const { steerId, state } of additionsTo(task))
       if (state === "indeterminate") {
         if (await isAccepted(isPromptOpen ? promptId : steerId))
@@ -15965,7 +16072,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       for (const id of followups) {
         const state = await receipt(id);
         if (state === "unknown") return;
-        // The owner's answer to its question never got there.
+        // What it was to go on with never got there.
         if (state === "missing" && id === promptId && isActive(task)) {
           ledger.requeueAnsweredTask(task.commandId);
           slot.endTask(task);
@@ -16387,6 +16494,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           work.state === "ended" ||
           work.state === "cancelled" ||
           isUnconfirmedJob(work) ||
+          // A card whose request is over holds nothing up. A helper that waits with it is listed too.
+          (work.state === "waits_for_approval" && !work.job && !work.by) ||
           (work.job !== undefined &&
             answering?.sessionId === sessionId &&
             work.job.id === answering.taskId &&
@@ -16484,8 +16593,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const line = unlockedLine(voiceSessionId) ?? lastLine(voiceSessionId, providerSessionId);
     const now = parkedTasks().filter(
       (task) =>
-        task.sessionId === voiceSessionId ||
-        canAnswerFrom(voiceSessionId, task, line !== undefined),
+        task.question &&
+        (task.sessionId === voiceSessionId ||
+          canAnswerFrom(voiceSessionId, task, line !== undefined)),
     );
     const then = askedThen.filter(isParkedQuestionId).flatMap((id) => askerOf(id) ?? []);
     const asking = [...then, ...now];
@@ -17090,6 +17200,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         });
         return addition;
       });
+      if (steer.state === "pending" && isOnCard(task.commandId)) {
+        drainSoon();
+        return {
+          status: "added",
+          note: "The work waits for the owner's answer to a card, which stays up. It goes on with this message now.",
+        };
+      }
       if (steer.state === "pending" && isBeforeStart(task.state))
         return {
           status: "kept",
@@ -19673,7 +19790,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         });
       }
       if (asking.length > 0 && isActedOn(call)) return;
-      const task = meantTask(call.voiceSessionId, call.taskId, ({ state }) => state === "active");
+      const task =
+        meantTask(call.voiceSessionId, call.taskId, ({ state }) => state === "active") ??
+        parkedTasks(call.voiceSessionId).find(
+          (one) =>
+            isOnCard(one.commandId) && (call.taskId === undefined || one.taskId === call.taskId),
+        );
       if (!task) throw new Error("No matching active task to steer");
       // What she says while the operator waits on a question is her answer to it.
       const waiting = externalPhoneSession ? undefined : openQuestion(task);
@@ -19793,6 +19915,21 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       if (committed.duplicate) return;
       noteHeard(task, heardIn(call.voiceSessionId, heardOn(call)));
       if (call.isLasting) noteLasting(task.taskId);
+      // It goes on with this now, although the card still waits.
+      if (isOnCard(task.commandId)) {
+        drainSoon();
+        await delivered("steered", () =>
+          options.openAiRealtime!.sendFunctionOutput({
+            voiceSessionId: call.voiceSessionId,
+            providerSessionId: call.providerSessionId,
+            providerCallId: call.providerCallId,
+            output: { status: "steered" },
+            createResponse: false,
+            restsOn: NOTHING,
+          }),
+        );
+        return;
+      }
       await dispatchSteer(committed.steer, "call", call);
       return;
     }
@@ -20654,7 +20791,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const { sessionId, step, awaitsApproval } = task;
     const waitsFor = openQuestion(task)
       ? "answer"
-      : awaitsApproval || service.waitingApproval(sessionId, task.taskId, task.commandId)
+      : awaitsApproval ||
+          service.waitingApproval(sessionId, task.taskId, task.commandId) ||
+          parked(task)
         ? "approval"
         : undefined;
     const helpers = options.brainSubagents?.stillRunning(
@@ -20677,6 +20816,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   }
 
   options.brainSubagents?.resumeLookups();
+  service.resumeOpenCards();
   return {
     ...service,
     captureContextSnapshot(input: unknown) {
@@ -20738,10 +20878,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               metadata: { commandId: task.commandId, dispatchState: task.state },
             };
             const waiting = openQuestion(task);
-            if (!waiting && task !== running)
+            const isWithCard = !waiting && task !== running && parked(task) !== undefined;
+            if (!waiting && !isWithCard && task !== running)
               return [{ ...about, state: "pending", waitingReason: "Queued behind active task" }];
             const state =
-              waiting || task.state === "indeterminate"
+              waiting || isWithCard || task.state === "indeterminate"
                 ? "waiting"
                 : task.state === "active"
                   ? "running"
@@ -20753,6 +20894,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 ...(waiting && {
                   waitingReason: waiting.questions.map((question) => question.question).join(" "),
                 }),
+                ...(isWithCard && { waitingReason: "Waiting for owner approval" }),
               },
             ];
           },
@@ -21602,6 +21744,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     codingJobEnded: (sessionId: string) => jobChanged(sessionId),
     /** A worker finished, was corrected or lost access to what it read. */
     workerResultsChanged(sessionId: string) {
+      // A request can wait for what comes of its card.
+      if (hasParkedOnCard(sessionId)) drainSoon();
       // A call that is still starting holds it and says it once she can be told.
       const calls = [openAiConnections.get(sessionId), creatingOpenAiCalls.get(sessionId)];
       for (const ambient of new Set(calls.map((call) => call?.ambient)))
@@ -21615,6 +21759,19 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     analysisCompanion,
     pendingApprovalNodes: service.pendingApprovalNodes,
     ownerCardNews: service.ownerCardNews,
+    openCardsOf: service.openCardsOf,
+    withdrawCardsOf: service.withdrawCardsOf,
+    hasCardToKeep: service.hasCardToKeep,
+    /** A request waits with the cards of these helpers. False if it could not go on after its run. */
+    waitsWithCards(sessionId: string, id: string, agentIds: readonly string[]) {
+      const task = waiterOf(sessionId, id);
+      if (task) beginCardWait(ledger.database, task, agentIds);
+      return task !== undefined;
+    },
+    cardWaitEnded(sessionId: string, id: string) {
+      const task = runningTask(sessionId, id);
+      if (task) endCardWait(ledger.database, task.commandId);
+    },
     outboundErrands: outboundErrands!,
     watchRules,
     whatsappActivity,

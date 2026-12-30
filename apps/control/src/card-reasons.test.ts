@@ -14,6 +14,7 @@ import {
   messageWaits,
   missingDetail,
   namesakes,
+  notAsApproved,
   notOnePerson,
   orderWaits,
   otherDetail,
@@ -275,4 +276,44 @@ test("the note names each of Overseer's own cards in the owner's language", () =
     expect(ownTitle(args, "es-ES")).toStartWith("¿");
   }
   expect(ownTitle({ plugin: "calendar", mcpTool: "js" }, "es-ES")).toBeUndefined();
+});
+
+test("a card says in what a message differs from the one that was approved", () => {
+  const nora = { kind: "person", name: "Nora", number: "+12025550101" } as const;
+  const toNora: OutgoingChat = {
+    kind: "chat",
+    service: "Messenger",
+    recipient: nora,
+    text: "See you at eight",
+    attachments: [{ name: "map.png", size: 4, preview: "image" }],
+    hiddenCharacters: false,
+  };
+  const chatNow = (change: Partial<OutgoingChat>) =>
+    notAsApproved(toNora, { ...toNora, ...change });
+  const moved = chatNow({ recipient: { ...nora, number: "+12025550102" } });
+  expect(moved.en).toContain("What is different: who it goes to (before: Nora, +12025550101).");
+  expect(moved["es-ES"]).toContain("Lo que ha cambiado: a quién va (antes: Nora, +12025550101).");
+  expect(moved.exact).toContain('the recipient, which was "Nora, +12025550101".');
+  expect(chatNow({ text: "See you at nine", attachments: [] }).en).toContain(
+    "What is different: the words, the attachments.",
+  );
+  expect(chatNow({ disappearsAfterSeconds: 60 }).en).toContain("different: how it is sent");
+  // Neither a preview that is gone after a restart nor a warning of the card is part of the message.
+  const attachments = [{ name: "map.png", size: 4 }];
+  expect(chatNow({ attachments, mayAlreadyBeSent: true }).en).toContain("nothing you can see");
+
+  const written: OutgoingEmail = {
+    from: [{ email: "kim@example.com" }],
+    replyTo: [],
+    to: [{ email: "nora@example.com" }],
+    cc: [],
+    bcc: [],
+    subject: "Tonight",
+    text: "See you at eight",
+    attachments: [],
+    hiddenCharacters: false,
+    mayAlreadyBeSent: false,
+  };
+  const copied = notAsApproved(written, { ...written, bcc: [{ email: "lee@example.com" }] });
+  expect(copied.en).toContain("different: who it goes to (before: nora@example.com).");
 });

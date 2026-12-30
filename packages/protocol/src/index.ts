@@ -488,6 +488,7 @@ export {
   phoneLineAudioRouteSchema,
   phoneLineAutoAnswerDelayMs,
   phoneLineCallCommandAckSchema,
+  phoneLineDtmfSentAsSchema,
   phoneLineCallCommandRequestSchema,
   phoneLineCallCommandSchema,
   phoneLineCallDirectionSchema,
@@ -506,6 +507,7 @@ export type {
   PhoneLineAudioRoute,
   PhoneLineCallCommand,
   PhoneLineCallCommandAck,
+  PhoneLineDtmfSentAs,
   PhoneLineCallCommandRequest,
   PhoneLineCallDirection,
   PhoneLineCallEnd,
@@ -3538,6 +3540,8 @@ export const cardDecisionSchema = z.object({
   ]),
   /** The device it was answered on, if it is known. */
   device: conversationDeviceSchema.optional(),
+  /** Why nothing was sent on it, in the owner's language. It says all there is to say. */
+  reason: z.string().min(1).optional(),
 });
 export type CardDecision = z.infer<typeof cardDecisionSchema>;
 

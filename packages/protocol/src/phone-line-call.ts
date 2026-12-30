@@ -145,6 +145,21 @@ export const phoneLinePlaceCallCommandSchema = z
   })
   .strict();
 
+/**
+ * The way key presses left the phone. `network_key`: the phone's own dialling, carried apart from the
+ * call audio. `audio_tone`: a tone in the call audio, which speech processing on the way can damage.
+ * Neither reports back, so this never says that the other end recognized a key.
+ */
+export const phoneLineDtmfSentAsSchema = z.enum(["network_key", "audio_tone"]);
+
+export type PhoneLineDtmfSentAs = z.infer<typeof phoneLineDtmfSentAsSchema>;
+
+/**
+ * Asks for a tone where the phone would press a key, for a second try. A call whose audio does not run
+ * through Overseer still gets key presses, and an app that does not know this field sends as before.
+ */
+const phoneLineDtmfSendAsSchema = phoneLineDtmfSentAsSchema.extract(["audio_tone"]);
+
 export const phoneLineSendDtmfCommandSchema = z
   .object({
     ...phoneLineCommandBaseFields,
@@ -157,6 +172,7 @@ export const phoneLineSendDtmfCommandSchema = z
       .min(PHONE_LINE_MIN_DTMF_PAUSE_MS)
       .max(PHONE_LINE_MAX_DTMF_PAUSE_MS)
       .optional(),
+    sendAs: phoneLineDtmfSendAsSchema.optional(),
   })
   .strict();
 
@@ -220,6 +236,7 @@ export const phoneLineCallCommandRequestSchema = z.discriminatedUnion("type", [
         .min(PHONE_LINE_MIN_DTMF_PAUSE_MS)
         .max(PHONE_LINE_MAX_DTMF_PAUSE_MS)
         .optional(),
+      sendAs: phoneLineDtmfSendAsSchema.optional(),
     })
     .strict(),
   z
@@ -254,6 +271,7 @@ export const phoneLineCallCommandAckSchema = z
     code: z.enum(["line_busy"]).optional(),
     callId: phoneLineIdSchema.optional(),
     dtmfDigitsSent: z.string().regex(PHONE_LINE_DTMF_PATTERN).optional(),
+    dtmfSentAs: phoneLineDtmfSentAsSchema.optional(),
     timestamp: z.iso.datetime({ offset: true }),
   })
   .strict();

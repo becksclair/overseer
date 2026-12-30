@@ -14,7 +14,7 @@ import {
 import { createControlService } from "./service.ts";
 
 const KATE_VOICE = "voice_6b268b111f54819186c1060a73ff5165";
-const VOICE = { voice: "senda", outputGainDb: 0 };
+const VOICE = { voice: "senda", style: "Warm.", outputGainDb: 0 };
 const more = { reading: "one", sessionId: "chat", text: "See you at eight.", from: 0 };
 const ask = { ...more, from: "start" as const };
 const tone = (ms: number) =>
@@ -79,8 +79,9 @@ test("another voice, another loudness and other words are other readings", async
   const loud = await read("Yes.", { ...VOICE, outputGainDb: 6 });
   expect(loud.equals(quiet)).toBe(false);
   await read("Yes.", { ...VOICE, voice: "marin" });
+  await read("Yes.", { ...VOICE, style: "Calm." });
   await read("No.");
-  expect(generate).toHaveBeenCalledTimes(4);
+  expect(generate).toHaveBeenCalledTimes(5);
   await reader.close();
 });
 
@@ -306,17 +307,44 @@ test("a message is read in the voice that its own conversation has on calls", as
   open("kate", "sky", KATE_VOICE);
   open("coral", "sky", "coral");
   open("marta", "marta", "senda");
+  open("halo", "sky", "halo");
+  open("stale", "sky", "senda");
+  open("accent", "sky", "marin");
+  // An installed chat still has the old snapshot, including its original playback gain.
+  ledger.database
+    .query(`UPDATE session_persona_snapshots SET snapshot_json =
+    json_remove(snapshot_json, '$.readingStyle', '$.readingAccent') WHERE session_id IN ('kate','halo')`)
+    .run();
+  ledger.database
+    .query(`UPDATE session_persona_snapshots SET snapshot_json =
+    json_set(json_remove(snapshot_json, '$.readingStyle'), '$.readingAccent', 'Stored accent')
+    WHERE session_id = 'accent'`)
+    .run();
   const written = () => ledger.database.query("SELECT total_changes() AS n").get();
   const before = written();
 
-  for (const [index, [sessionId, expected]] of [
-    ["kate", KATE_VOICE],
-    ["coral", "coral"],
-    ["marta", "senda"],
-  ].entries()) {
-    const response = read({ ...ask, reading: sessionId, sessionId, text: "**Hola**, `see` you." });
+  for (const [index, [sessionId, expected, accent]] of (
+    [
+      ["kate", KATE_VOICE, "American"],
+      ["coral", "coral", "American"],
+      ["marta", "senda", ""],
+      ["halo", "halo", "British"],
+      ["stale", KATE_VOICE, "American"],
+      ["accent", "marin", "Stored accent"],
+    ] as const
+  ).entries()) {
+    const response = read({
+      ...ask,
+      reading: sessionId,
+      sessionId,
+      text: `**Hola**, \`see\` you ${index}.`,
+    });
     await until(() => readings[index], "the voice to be asked");
-    expect(readings[index]).toMatchObject({ voice: expected, text: "Hola, see you." });
+    expect(readings[index]).toMatchObject({
+      voice: expected,
+      style: accent ? expect.stringContaining(accent) : "",
+      text: `Hola, see you ${index}.`,
+    });
     readings[index]!.onAudio(tone(400));
     readings[index]!.end();
     const chunk = readAloudChunkSchema.parse(await (await response).json());
@@ -324,6 +352,43 @@ test("a message is read in the voice that its own conversation has on calls", as
     expect(chunk.audio).not.toBe("");
   }
   expect(written()).toEqual(before);
+});
+
+test("the daemon uses each bundled voice and its call gain, including public sessions", async () => {
+  const { generate, readings } = voice();
+  const { ledger, open, read } = api(generate);
+  // A short tone stays in one chunk through the encoder flush.
+  const expected = createReadings(async ({ onAudio }) => onAudio(tone(150)));
+  try {
+    for (const { id } of ledger.personaCatalog()) {
+      const persona = ledger.personaPackage(id);
+      const selected = persona.voices.openai;
+      const gain =
+        persona.voiceOptions?.openai?.find((option) => option.id === selected)?.outputGainDb ?? 0;
+      open(id, id, selected);
+      const request = { ...ask, reading: id, sessionId: id, text: `A message for ${id}.` };
+      const index = readings.length;
+      const response = read(request);
+      await until(() => readings[index], "the voice to be asked");
+      const reading = readings[index]!;
+      expect(reading.voice).toBe(selected);
+      if (persona.readingStyle) expect(reading.style).toContain(persona.readingStyle);
+      else expect(reading.style).toBe("");
+      reading.onAudio(tone(150));
+      reading.end();
+      const chunk = readAloudChunkSchema.parse(await (await response).json());
+      const reference = await expected.read(request, {
+        voice: selected,
+        style: reading.style,
+        outputGainDb: gain,
+      });
+      expect(
+        Buffer.from(chunk.audio, "base64").equals(Buffer.from(reference.audio, "base64")),
+      ).toBe(true);
+    }
+  } finally {
+    await expected.close();
+  }
 });
 
 test("only a paired app and a known conversation reach the voice", async () => {

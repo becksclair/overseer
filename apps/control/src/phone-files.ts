@@ -8,7 +8,7 @@ import {
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import { Refused } from "./closed-places.ts";
+import { NotNow, Refused } from "./closed-places.ts";
 import { heicToJpeg, isHeic } from "./heic.ts";
 import { untilAborted } from "./live-context-briefing.ts";
 import { folded, hasWords, UNCHANGED } from "./phone-records.ts";
@@ -291,7 +291,7 @@ export function forgetPhoneFiles(database: Database, deviceId: string) {
   database.query("DELETE FROM phone_file_access WHERE device_id = ?").run(deviceId);
 }
 
-class NotReached extends Refused {}
+class NotReached extends NotNow {}
 
 /**
  * The gallery, the downloads and the other shared files of each paired phone. None of them is kept
@@ -462,7 +462,8 @@ export class PhoneFiles {
         if (asked.isFetched) return { kind: "unconfirmed" } as const;
         throw new NotReached(answer.why);
       }
-      if (answer.kind === "failed") throw new Refused(FAILURES[answer.why]);
+      if (answer.kind === "failed")
+        throw new (answer.why === "failed" ? NotNow : Refused)(FAILURES[answer.why]);
       return answer;
     } finally {
       this.#asked.delete(id);

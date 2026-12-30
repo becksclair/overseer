@@ -372,9 +372,13 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
   own tools hold their request as before, also when their worker has a message to ask for as well.
   Cards of several requests come up one after the other, and the time of one that waits its turn does
   not run yet.
-- **Interrupted before an answer.** No card survives a restart, neither the one that was up nor one that
-  waited its turn. Nothing is sent, and the owner is told of each such message that it was not sent, or
-  that nobody knows if they had approved it already. The worker's events hold which cards it was
+- **Not answered within the hour, or before a restart.** The card of a worker's message
+  [stays open](architecture/operator-control-runtime.md#cards-that-stay-open), and the worker's turn ends.
+  Its job still counts as one that waits on a card, so nothing is told as over. Once the owner approves
+  it, the worker makes the call again in a turn of its own, and what came of it is told as after any card.
+- **Interrupted before any other answer.** No other card survives a restart, neither the one that was up
+  nor one that waited its turn. Nothing is sent, and the owner is told of each such message that it was not
+  sent, or that nobody knows if they had approved it already. The worker's events hold which cards it was
   waiting on (`owner_card` with the state `waiting` or `queued`).
 - **Done, and left out of the result.** The result of a request can leave out what it saved on the way.
   So each thing that a request from the call saves, changes or removes is followed by itself until the
