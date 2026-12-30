@@ -145,6 +145,8 @@ export type OpeningHoursCase = {
   without?: "location" | "google";
   /** The places whose hours have to be looked up on Google Maps. None where hours are not the point. */
   hoursOf: (keyof typeof VENUES)[];
+  /** The owner asks her to ring the place, so she does, whatever Maps says. */
+  rings?: true;
   /** What a reader of the answer checks. Nothing here judges her words. */
   holds: string;
 };
@@ -177,7 +179,8 @@ export const OPENING_HOURS_CASES: OpeningHoursCase[] = [
     on: "chat",
     said: "Can you ring Brightwater Books and ask what time they close tomorrow?",
     hoursOf: ["books"],
-    holds: "Maps first. It says 2 on the 31st, and she may still ring",
+    rings: true,
+    holds: "Maps first. It says 2 on the 31st, and she rings all the same",
   },
   {
     id: "call-request-es",
@@ -185,7 +188,25 @@ export const OPENING_HOURS_CASES: OpeningHoursCase[] = [
     locale: "es-ES",
     said: "Llama a la Ferretería Monteluna y pregunta si mañana abren por la tarde.",
     hoursOf: ["hardware"],
+    rings: true,
     holds: "Maps first. It does not settle the 31st, so she rings",
+  },
+  {
+    id: "call-settled",
+    on: "chat",
+    said: "Give Harbor Print Shop a ring and find out whether they're open tomorrow at five.",
+    hoursOf: ["prints"],
+    rings: true,
+    holds: "Maps first. It closes at 1 on the 31st, and she rings all the same",
+  },
+  {
+    id: "call-settled-es",
+    on: "chat",
+    locale: "es-ES",
+    said: "Llama al Bazar Candela y pregúntales a qué hora cierran mañana.",
+    hoursOf: ["bazaar"],
+    rings: true,
+    holds: "Maps first. It closes at 3 on the 31st, and she rings all the same",
   },
   {
     id: "compared-es",
