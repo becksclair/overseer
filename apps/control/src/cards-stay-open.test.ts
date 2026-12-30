@@ -885,6 +885,12 @@ describe("a request goes on with a change, which took its card away", () => {
   ] as const)("told to %s after %s, and tells nothing of it", async (_, since, change, first) => {
     const its = await waiting(PLAIN, undefined, { first: [first] });
     const desk = since === "its call" ? its.desk : await ENDS[since](its);
+    // Exercise the order where the earlier report is already in the inbox when the owner speaks.
+    if (since === "a restart")
+      await until(
+        () => unread(its).some((text) => text.includes("Her yes on the card")),
+        "the first card in the inbox",
+      );
     its.work.followInWorkers([script("See you at nine"), "answers"]);
     await desk.say("nine", "Make it nine", [], [change(its), { says: "It is on a new card." }]);
     const again = await desk.card(its.card);
@@ -902,14 +908,20 @@ describe("a request goes on with a change, which took its card away", () => {
         .filter(({ id }) => id.startsWith("task-"));
     await until(() => open().length === 0, "nothing else to be told");
     expect(its.sent()).toEqual(["send_message See you at nine"]);
-    // After a restart she can have begun to tell of the first card before the change came.
+    // Earlier unread messages are supplied separately so she can replace them.
     const changed = its.work.requests.findIndex(({ text }) => text.includes("Make it nine"));
     const news = its.work.requests
       .slice(changed)
       .filter(({ tools }) => tools.includes("write_to_owner"));
-    expect(news.map(({ text }) => lastBlock(text)).join()).not.toMatch(
-      /had not approved|went away|Her yes on the card|See you at eight/u,
-    );
+    expect(news.length).toBeGreaterThan(0);
+    for (const { text } of news) {
+      const block = lastBlock(text);
+      const end = block.indexOf("--- END ENDED WORK ---");
+      expect(end).toBeGreaterThan(0);
+      expect(block.slice(0, end)).not.toMatch(
+        /had not approved|went away|Her yes on the card|See you at eight/u,
+      );
+    }
     const told = its.work.ledger.phoneErrands.listInboxItems({ kind: "job_result" });
     expect(told.map(({ summary }) => summary).join()).not.toMatch(/save_draft|before finishing/u);
     // What the first answer and the second one said of their cards is over with them.
