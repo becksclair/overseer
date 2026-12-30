@@ -251,7 +251,7 @@ const IT: GoalTexts = {
     notHungUp:
       "Non ho potuto verificare che il telefono abbia riagganciato. Controlla cosa è stato concordato.",
     retry: (at) => `Prossimo tentativo: ${at}`,
-    callback: (at) => `Se non richiamano, controllo il ${at}`,
+    callback: (at) => `Se non richiamano, controllo ${at}`,
     paymentAsked:
       "Hanno chiesto un pagamento o una garanzia. Dalla sola telefonata non si capisce se sia andato a buon fine.",
     notPlaced: "La chiamata in attesa non è partita.",
@@ -311,7 +311,7 @@ const IT: GoalTexts = {
   },
   order: {
     named: (title, quantity, amount) => `${title} (quantità: ${quantity}, totale: ${amount})`,
-    unnamed: (amount, at) => `pagamento di ${amount} del ${at}`,
+    unnamed: (amount, at) => `pagamento di ${amount} di ${at}`,
     unchecked: (order) =>
       `L’ordine potrebbe essere andato a buon fine: ${order}. Ho smesso di controllare perché la conversazione originale è stata eliminata. Verifica con il negozio o la banca, oppure chiedimi in chat o al telefono di continuare a controllare questo ordine.`,
     checking: (order) =>

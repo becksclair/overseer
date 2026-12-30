@@ -17,8 +17,8 @@ import {
   useBrainDaemon,
 } from "./brain-driver-daemon.ts";
 import { command, task } from "./brain-driver-fixture.ts";
-import type { Ledger } from "./ledger.ts";
 import {
+  choosePersona,
   FakePhoneLines,
   openCall,
   putPhoneLineSettings,
@@ -44,11 +44,6 @@ const WHICH = "Which ferns?";
 const FERNS = `call:${askOwnerTool.name} ${JSON.stringify({ question: WHICH })}`;
 const ROYAL = "The royal ones.";
 const USES_TOOL = "call:list_reminders {}";
-
-const choosePersona = (ledger: Ledger, persona_id: string) => {
-  const { revision, settings } = ledger.defaultSettings();
-  ledger.updateDefaultSettings(revision, { ...settings, persona_id });
-};
 
 /** A call on the phone line. The app and the line each have a persona of their own. */
 async function call({ from = OWNER, app = "sky", line = "kate-public", chat = false } = {}) {
@@ -250,13 +245,14 @@ describe("somebody else calls", () => {
 });
 
 describe.each([
-  { app: "sky", line: "marta-public", language: "es-ES" },
-  { app: "marta", line: "kate-public", language: "en" },
-] as const)("the owner calls a line that speaks $language", ({ app, line, language }) => {
+  { app: "sky", line: "marta-public", language: "en" },
+  { app: "marta", line: "kate-public", language: "es-ES" },
+  { app: "renata", line: "marta-public", language: "it-IT" },
+] as const)("the owner speaks $language with $app on the $line line", ({ app, line, language }) => {
   const own = kateOnCallPrompt(language);
 
   test.each(["before", "after"] as const)(
-    "she works in its language for a last request that comes %s the hang-up",
+    "she works in the owner’s language for a last request that comes %s the hang-up",
     async (when) => {
       const { ask, ended, hangUp, prompts } = await call({ app, line });
       if (when === "after") await hangUp();

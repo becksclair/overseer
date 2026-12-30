@@ -981,7 +981,7 @@ test("as the line opens, she hears whether a screen can show the card of a messa
 
 test("as the line opens, the owner's day reaches the call, and so does each change of it", async () => {
   const { day, extra } = dayWith("Choir rehearsal");
-  const at = await setup({ unlock: false, extra });
+  const at = await setup({ unlock: false, extra, personaId: "marta" });
   const { calls, work, say, phone, sessionId: id } = at;
   const covered: string[][] = [];
   Object.assign(calls, {

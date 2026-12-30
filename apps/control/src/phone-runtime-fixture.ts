@@ -287,6 +287,11 @@ export function toolDefinition(name: string) {
   };
 }
 
+export function choosePersona(ledger: Ledger, persona_id: string) {
+  const { revision, settings } = ledger.defaultSettings();
+  ledger.updateDefaultSettings(revision, { ...settings, persona_id });
+}
+
 export async function putPhoneLineSettings(
   runtime: Awaited<ReturnType<typeof createOperatorRuntime>>,
   overrides: Record<string, unknown>,

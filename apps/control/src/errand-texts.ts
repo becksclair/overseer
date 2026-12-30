@@ -950,12 +950,12 @@ const IT: ErrandTexts = {
     unchecked: "Non è stato verificato rispetto a quanto detto al telefono.",
   },
   appointment: {
-    saved: (at) => `L’appuntamento del ${at} è nel tuo calendario.`,
+    saved: (at) => `L’appuntamento di ${at} è nel tuo calendario.`,
     unconfirmed: (at) =>
-      `Ho inviato l’appuntamento del ${at} al tuo calendario, ma non ho ricevuto conferma. Controlla se c’è.`,
-    failed: (at) => `Non sono riuscita a salvare l’appuntamento del ${at} nel tuo calendario.`,
+      `Ho inviato l’appuntamento di ${at} al tuo calendario, ma non ho ricevuto conferma. Controlla se c’è.`,
+    failed: (at) => `Non sono riuscita a salvare l’appuntamento di ${at} nel tuo calendario.`,
     unsettled: (at) =>
-      `Non ho salvato l’appuntamento del ${at} nel tuo calendario perché dalla telefonata non risulta confermato.`,
+      `Non ho salvato l’appuntamento di ${at} nel tuo calendario perché dalla telefonata non risulta confermato.`,
   },
   title: {
     outcome: {
@@ -1045,7 +1045,7 @@ const IT: ErrandTexts = {
     nobodyAnswered: (venue, retries, goal) =>
       `${venue} non ha risposto. Nuovi tentativi: ${retries}. Obiettivo: ${goal}`,
     notPlacedYet: "Non ho ancora chiamato.",
-    lineAway: (since) => `La linea telefonica non è disponibile dal ${since}.`,
+    lineAway: (since) => `La linea telefonica non è disponibile da ${since}.`,
     notInTime: "Il telefono non è riuscito a chiamare in tempo.",
     plannedFor: (at) => `La chiamata era prevista per ${at}.`,
     stillGoesOut: "La chiamata partirà quando il telefono sarà disponibile e il locale aperto.",
@@ -1082,7 +1082,7 @@ const IT: ErrandTexts = {
   },
   answered: {
     calling: (venue) => `Ho la tua risposta e sto chiamando ${venue}.`,
-    callsAt: (venue, at) => `Ho la tua risposta e chiamerò ${venue} il ${at}.`,
+    callsAt: (venue, at) => `Ho la tua risposta e chiamerò ${venue} ${at}.`,
     callsWhenFree: (venue) =>
       `Ho la tua risposta e chiamerò ${venue} appena si libera il telefono.`,
     unclear: "Ho la tua risposta, ma non so se la chiamata sia partita.",
