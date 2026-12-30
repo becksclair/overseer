@@ -8996,11 +8996,17 @@ export class OutboundErrandOrchestrator {
         ["confirmed", "declined", "unanswered", "failed"].includes(inboundBaseState)
           ? "uncertain"
           : inboundBaseState;
+      const inboundUnsureCommitment =
+        !savedOutcome &&
+        ((extraction.classification === "pending_callback" &&
+          (review?.verdict !== "callback" || review?.commitment === "possible")) ||
+          extraction.classification === "uncertain") &&
+        extraction.standing !== "none";
       const inboundCheckStatusFirst = inboundStatus
         ? inboundStatus.checkStatusFirst
         : change.toPutRight
           ? change.checkStatusFirst
-          : inboundState?.isTakenOver
+          : inboundState?.isTakenOver || inboundUnsureCommitment
             ? true
             : change.checkStatusFirst;
       const commitResolved =
@@ -9103,6 +9109,7 @@ export class OutboundErrandOrchestrator {
             : matchedErrand.commitmentLocked ||
               extraction.commitmentEvidence ||
               Boolean(inboundState?.isTakenOver) ||
+              inboundUnsureCommitment ||
               extraction.classification === "confirmed" ||
               extraction.classification === "partial",
           completedAt: commitResolved ? nowIso : null,

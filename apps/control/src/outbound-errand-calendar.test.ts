@@ -2108,7 +2108,7 @@ describe("an ordinary errand after take-over, an unclear call, or a status check
     [
       string,
       {
-        language?: "it-IT";
+        language?: "en" | "es-ES" | "it-IT";
         judged?: ErrandReview;
         finds?: () => Promise<number | "several" | null | undefined>;
         isTakenOver?: boolean;
@@ -2117,7 +2117,9 @@ describe("an ordinary errand after take-over, an unclear call, or a status check
   >([
     ["taken over before transcript (finds: null)", { finds: async () => null, isTakenOver: true }],
     ["unreadable callback match (finds: undefined)", { finds: async () => undefined }],
-    ["Italian unverified early return", { language: "it-IT", judged: UNCLEAR }],
+    ["English unsure callback with possible commitment", { language: "en", judged: UNCLEAR }],
+    ["Spanish unsure callback with possible commitment", { language: "es-ES", judged: UNCLEAR }],
+    ["Italian unsure callback with possible commitment", { language: "it-IT", judged: UNCLEAR }],
   ])(
     "ordinary errand waiting for callback keeps status-only doubt after %s",
     async (_what, back) => {
@@ -2141,6 +2143,34 @@ describe("an ordinary errand after take-over, an unclear call, or a status check
       });
       expect(call.pending()?.checkStatusFirst).toBe(true);
       expect(call.pending()?.brief.mandate?.action).toBe("status");
+    },
+  );
+
+  test.each<["en" | "es-ES" | "it-IT", ErrandReview]>([
+    ["en", { verdict: "changed", commitment: "none", evidence: 0 }],
+    ["es-ES", { verdict: "changed", commitment: "none", evidence: 0 }],
+    ["it-IT", { verdict: "unverified", commitment: "none" }],
+  ])(
+    "ordinary errand waiting for callback keeps owner Yes authority when %s callback clearly settled nothing",
+    async (language, judged) => {
+      const call = await bookingCall({
+        language,
+        review: { verdict: "callback", commitment: "none", evidence: 0 },
+      });
+      await call.ask();
+      await call.hangUp();
+      call.judgeBack(judged);
+      call.picksUp(false);
+      await call.ringsBack();
+
+      expect(
+        call.ledger.phoneErrands.getErrand(call.errandId)?.brief?.checkStatusFirst,
+      ).toBeFalsy();
+      expect(await call.resume("resume", "Yes, go ahead.")).toMatchObject({
+        action: "dialing",
+      });
+      expect(call.pending()?.checkStatusFirst).toBe(false);
+      expect(call.pending()?.brief.mandate?.action).toBe("transaction");
     },
   );
 
