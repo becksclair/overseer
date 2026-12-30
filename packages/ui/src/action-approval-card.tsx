@@ -9,7 +9,7 @@ import {
 } from "@overseer/protocol";
 import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { type CardTexts, cardTexts, lasts } from "./action-approval-texts.ts";
+import { type CardTexts, cardTexts, lasts } from "./card-texts.ts";
 import type { ApprovalFiles } from "./approval-files.ts";
 import type { OwnCards, StillUp } from "./own-cards";
 import { Button } from "./button";
@@ -100,7 +100,11 @@ function PicturePreview({ name, load, texts }: PreviewProps) {
   );
 }
 
-function VoicePreview({ name, load }: Omit<PreviewProps, "texts">) {
+function VoicePreview({
+  name,
+  load,
+  language,
+}: Omit<PreviewProps, "texts"> & { language: VoiceLocale }) {
   const clip = useRef<Promise<AudioClip>>(undefined);
 
   useEffect(
@@ -123,7 +127,7 @@ function VoicePreview({ name, load }: Omit<PreviewProps, "texts">) {
 
   return (
     <div className="whatsapp-audio">
-      <AudioPlayer label={name} onLoad={loadClip} />
+      <AudioPlayer label={name} onLoad={loadClip} language={language} />
     </div>
   );
 }
@@ -220,7 +224,7 @@ function Attachments({
             <PicturePreview name={name} load={() => loadFile(index)} texts={texts} />
           )}
           {loadFile && preview === "audio" && (
-            <VoicePreview name={name} load={() => loadFile(index)} />
+            <VoicePreview name={name} load={() => loadFile(index)} language={language} />
           )}
           {loadFile && preview === "video" && (
             <VideoPreview name={name} load={() => loadFile(index)} texts={texts} />
@@ -398,11 +402,17 @@ type CardProps = {
   files?: Pick<ApprovalFiles, "load">;
   /** What was decided elsewhere. It takes the place of the buttons. */
   decided?: string;
+  /** Of the persona that asks. An older service does not name it. */
+  language?: VoiceLocale | undefined;
 };
 
-export function ActionApprovalCard({ approval, respond, files, decided }: CardProps) {
-  // That of the persona that asks. An older service does not name it.
-  const language = ("language" in approval && approval.language) || "en";
+export function ActionApprovalCard({
+  approval,
+  respond,
+  files,
+  decided,
+  language = "en",
+}: CardProps) {
   const texts = cardTexts(language);
   const expiresAt = approval.state === "pending" ? approval.expiresAt : undefined;
   const [expired, setExpired] = useState(() => expiresAt !== undefined && expiresAt <= Date.now());
@@ -561,6 +571,7 @@ export function mountActionApprovalCard(
           approval={next}
           respond={(asked, decision) => respond(asked, decision, stillUp)}
           files={files}
+          language={ownCards.language()}
         />
       ) : null,
     );

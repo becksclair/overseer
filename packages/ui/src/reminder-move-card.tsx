@@ -1,40 +1,38 @@
-import type { ReminderMoveCard as Proposal } from "@overseer/protocol";
+import type { ReminderMoveCard as Proposal, VoiceLocale } from "@overseer/protocol";
 import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import type { OwnCards, StillUp } from "./own-cards";
 import { Button } from "./button";
-import { dateInZone, slotInZone } from "./reminder-pause-card";
+import { cardTexts, dateInZone, slotInZone } from "./card-texts.ts";
 
 type PendingMove = Extract<Proposal, { state: "pending" }>;
 type Decision = "approve" | "deny";
-
-const outcomeText: Record<Extract<Proposal, { state: "resolved" }>["outcome"], string> = {
-  moved: "Reminder moved.",
-  elapsed: "The new time passed before you answered, so the reminder was not moved.",
-  stale: "The reminder changed or came due before you answered, so it was not moved.",
-  absent: "That reminder no longer exists.",
-  denied: "Reminder not moved.",
-  failed: "The reminder could not be moved.",
-  indeterminate: "Outcome unknown. Check the reminder before trying again.",
-};
 
 /**
  * Both slots in the reminder's zone. Two different instants always read differently: if the
  * localized form would show them alike, both are shown as exact ISO instants instead.
  */
-export function movedSlots(move: Pick<PendingMove, "fromDueAt" | "toDueAt" | "timezone">) {
-  const from = slotInZone(move.fromDueAt, move.timezone);
-  const to = slotInZone(move.toDueAt, move.timezone);
+export function movedSlots(
+  move: Pick<PendingMove, "fromDueAt" | "toDueAt" | "timezone">,
+  language?: VoiceLocale,
+) {
+  const from = slotInZone(move.fromDueAt, move.timezone, language);
+  const to = slotInZone(move.toDueAt, move.timezone, language);
   return from === to ? { from: move.fromDueAt, to: move.toDueAt } : { from, to };
 }
 
 export function ReminderMoveCard({
   move,
   respond,
+  language,
 }: {
   move: Proposal;
   respond: (move: PendingMove, decision: Decision) => Promise<void>;
+  /** Of the persona that asks. */
+  language?: VoiceLocale | undefined;
 }) {
+  const texts = cardTexts(language);
+  const { title, from, to, firesOnce, outcomes } = texts.moveReminder;
   const [expired, setExpired] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -56,7 +54,7 @@ export function ReminderMoveCard({
       await respond(move, decision);
       // The daemon's next projection supplies the durable outcome.
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : "The decision could not be confirmed.");
+      setError(failure instanceof Error ? failure.message : texts.unconfirmed);
       submitting.current = false;
       setBusy(false);
     }
@@ -64,32 +62,32 @@ export function ReminderMoveCard({
 
   if (move.state === "resolved")
     return (
-      <section className="action-approval-card" aria-label="Move reminder" aria-live="polite">
-        <h2>Move reminder</h2>
-        <p role="status">{outcomeText[move.outcome]}</p>
+      <section className="action-approval-card" aria-label={title} aria-live="polite">
+        <h2>{title}</h2>
+        <p role="status">{outcomes[move.outcome]}</p>
       </section>
     );
 
-  const slots = movedSlots(move);
+  const slots = movedSlots(move, language);
   return (
-    <section className="action-approval-card" aria-label="Move reminder" aria-live="polite">
-      <h2>Move reminder</h2>
+    <section className="action-approval-card" aria-label={title} aria-live="polite">
+      <h2>{title}</h2>
       <dl>
-        <dt>Reminder</dt>
+        <dt>{texts.reminder.name}</dt>
         <dd className="action-approval-card__verbatim">{move.title}</dd>
-        <dt>From</dt>
+        <dt>{from}</dt>
         <dd>
           {slots.from} ({move.timezone})
         </dd>
-        <dt>To</dt>
+        <dt>{to}</dt>
         <dd>
           {slots.to} ({move.timezone})
         </dd>
-        <dt>Created</dt>
+        <dt>{texts.reminder.created}</dt>
         <dd>
           {move.sameTitleCount > 0
-            ? slotInZone(move.createdAt, move.timezone)
-            : dateInZone(move.createdAt, move.timezone)}
+            ? slotInZone(move.createdAt, move.timezone, language)
+            : dateInZone(move.createdAt, move.timezone, language)}
         </dd>
         {move.sameTitleCount > 0 && (
           <>
@@ -101,17 +99,11 @@ export function ReminderMoveCard({
           </>
         )}
       </dl>
-      {move.sameTitleCount > 0 && (
-        <p>
-          {move.sameTitleCount === 1
-            ? "1 other reminder has this title."
-            : `${move.sameTitleCount} other reminders have this title.`}
-        </p>
-      )}
-      <p>It fires once, at the new time, instead of the old one.</p>
+      {move.sameTitleCount > 0 && <p>{texts.reminder.sameTitle(move.sameTitleCount)}</p>}
+      <p>{firesOnce}</p>
       {error && <p role="alert">{error}</p>}
       {expired ? (
-        <p role="status">Approval expired.</p>
+        <p role="status">{texts.expired}</p>
       ) : (
         <div className="action-approval-card__actions">
           <Button
@@ -120,10 +112,10 @@ export function ReminderMoveCard({
             disabled={busy}
             onClick={() => void decide("deny")}
           >
-            Deny
+            {texts.buttons.deny}
           </Button>
           <Button type="button" disabled={busy} onClick={() => void decide("approve")}>
-            Allow once
+            {texts.buttons.approve}
           </Button>
         </div>
       )}
@@ -149,6 +141,7 @@ export function mountReminderMoveCard(
           key={`${next.approvalId} ${opening}`}
           move={next}
           respond={(asked, decision) => respond(asked, decision, stillUp)}
+          language={ownCards.language()}
         />
       ) : null,
     );

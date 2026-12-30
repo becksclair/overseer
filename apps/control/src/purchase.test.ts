@@ -58,7 +58,7 @@ describe("what she asks", () => {
       changed: "The shop added gift wrap. That click was not made.",
     });
     expect(asked).toHaveLength(1);
-    expect(asked[0]!.details?.details).toEqual([
+    expect(asked[0]!.details?.details("en")).toEqual([
       { label: "Shop", value: "Paper & Twine" },
       { label: "Items", value: "2 × Blue notebook, A5\n1 × Gift wrap" },
       { label: "Total", value: "EUR 23.40" },
@@ -71,6 +71,14 @@ describe("what she asks", () => {
       },
     ]);
     expect(result).toMatchObject({ kind: "approved", clicks: 1 });
+
+    const english = asked[0]!.details!.details("en");
+    for (const language of ["es-ES", "it-IT"] as const) {
+      const here = asked[0]!.details!.details(language);
+      expect(here.map(({ value }) => value)).toEqual(english.map(({ value }) => value));
+      const same = here.filter(({ label }, line) => label === english[line]!.label);
+      expect(same.map(({ label }) => label)).toEqual(language === "es-ES" ? ["Total"] : []);
+    }
   });
 
   test.each([
@@ -114,7 +122,7 @@ describe("what she asks", () => {
       delivery: "O&#39;Neill &#x26; Sons",
       pay_with: "Visa &lt;saved&gt;",
     });
-    expect(asked[0]!.details!.details.map(({ value }) => value)).toEqual([
+    expect(asked[0]!.details!.details("en").map(({ value }) => value)).toEqual([
       "Paper & Twine",
       '1 × Notebook "A5"',
       "EUR 23.40",

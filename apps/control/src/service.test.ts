@@ -4387,7 +4387,7 @@ test("an attached file reaches the app that shows its card, in parts, and no oth
         ...capabilities,
       }),
     );
-    const { connectionEpoch } = await inbox.next("session");
+    const { connectionEpoch, cardLanguage } = await inbox.next("session");
     const show = async () => {
       void fetch(`http://${base}/v1/plugins/apparition/scene`, {
         method: "POST",
@@ -4423,7 +4423,7 @@ test("an attached file reaches the app that shows its card, in parts, and no oth
       );
       return inbox.next("approval.file.response");
     };
-    return { inbox, show, ask };
+    return { inbox, show, ask, cardLanguage };
   };
   const current = await open("current", "session-1", {
     approvalFilePreviews: 2,
@@ -4433,16 +4433,16 @@ test("an attached file reaches the app that shows its card, in parts, and no oth
   const older = await open("older", "session-2");
   const noVideo = await open("no-video", "session-3", { approvalFilePreviews: 1 });
   try {
+    // An older app refuses what it does not know.
+    expect([current.cardLanguage, older.cardLanguage]).toEqual(["en", undefined]);
     const card = await current.show();
     expect(card.args.message.attachments).toEqual([
       { ...file, preview: "image" },
       { ...clip, preview: "video" },
     ]);
     expect(card.args.message.mayAlreadyBeSent).toBe(true);
-    expect(card.language).toBe("en");
     // An older app refuses a card with a field or a value that it does not know.
     const olderCard = await older.show();
-    expect(olderCard).not.toHaveProperty("language");
     const known = olderCard.args.message;
     expect(known.attachments).toEqual([file, clip]);
     expect(known).not.toHaveProperty("mayAlreadyBeSent");

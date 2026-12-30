@@ -1,4 +1,4 @@
-import type { ActionApproval, OutgoingChat, OutgoingEmail, VoiceLocale } from "@overseer/protocol";
+import type { ActionApproval, OutgoingChat, OutgoingEmail } from "@overseer/protocol";
 import { afterAll, beforeAll, expect, setSystemTime, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ActionApprovalCard } from "./action-approval-card.tsx";
@@ -296,71 +296,4 @@ test("the owner sees what Send remembers and why a repeated message needs attent
     expect(html).toContain(reason);
     expect(html.indexOf(reason)).toBeLessThan(html.indexOf("Message start"));
   }
-});
-
-/** Everything that a reader of the card sees or hears, but for what the card is about. */
-function fixedWords(approval: ActionApproval, language: VoiceLocale): Set<string> {
-  const html = renderToStaticMarkup(
-    <ActionApprovalCard
-      approval={{ ...approval, language } as ActionApproval}
-      respond={async () => {}}
-      files={{ load: () => new Promise(() => {}) }}
-    />,
-  );
-  const words = [...html.matchAll(/>([^<]+)<|aria-label="([^"]+)"/gu)].map(([, text, label]) =>
-    (text ?? label)!
-      .replaceAll("&amp;", "&")
-      .replace(/^&lt;(.*)&gt;$/u, "$1")
-      .trim(),
-  );
-  const given = JSON.stringify(approval);
-  return new Set(words.filter((text) => /\p{L}/u.test(text) && !given.includes(text)));
-}
-
-test.each([
-  ["es-ES", ["Plugin"]],
-  ["it-IT", ["Plugin", "Server", "Cc"]],
-] as const)("nothing fixed on a card is left in English in %s", (language, same) => {
-  const person = [{ email: "x1@example.test" }];
-  const quoted = { sender: "X2", text: "X3" };
-  const files = [
-    { name: "X4", size: 1_234_000, preview: "image" },
-    { name: "X5", size: 5_678_000, preview: "video" },
-  ] as const;
-  const plugin = (destructive: boolean) =>
-    ({
-      ...ownApproval("x6"),
-      args: { plugin: "x7", server: "x8", mcpTool: "x6", summary: "X9", destructive },
-    }) as ActionApproval;
-  const cards = [
-    plugin(false),
-    plugin(true),
-    ownApproval("ask_to_buy"),
-    emailApproval({
-      subject: "",
-      text: "",
-      plainText: "X10",
-      replyTo: person,
-      mayAlreadyBeSent: true,
-      hiddenCharacters: true,
-    }),
-    chatApproval({
-      text: "X13",
-      attachments: [...files],
-      replyTo: quoted,
-      disappearsAfterSeconds: 604_800,
-      mayAlreadyBeSent: true,
-      hiddenCharacters: true,
-    }),
-    chatApproval({ recipient: { kind: "group", name: "X11" }, reactionTo: quoted, text: "X12" }),
-    { ...ownApproval("ask_to_buy"), expiresAt: 1 } as ActionApproval,
-  ];
-  const kept = new Set<string>();
-  for (const card of cards) {
-    const english = fixedWords(card, "en");
-    const here = fixedWords(card, language);
-    expect(english.size).toBeGreaterThan(2);
-    for (const words of here) if (english.has(words)) kept.add(words);
-  }
-  expect([...kept].toSorted()).toEqual([...same].toSorted());
 });

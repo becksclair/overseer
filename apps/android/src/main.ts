@@ -160,7 +160,7 @@ import {
   type NativeMediaStats,
 } from "./native-openai-media.ts";
 import {
-  ON_ITS_WAY,
+  cardTexts,
   callCostReceipt,
   dismissCallReceipt,
   publishUsageCall,
@@ -549,8 +549,10 @@ function dropLostFile(name: string) {
 }
 const pickedFiles = $("#picked-files");
 const approval = $("#approval");
+const approvalHeading = $("#approval-heading");
 const approvalPrompt = $("#approval-prompt");
 const question = $("#question");
+const questionHeading = $("#question-heading");
 const questionPrompt = $("#question-prompt");
 const questionForm = $("#question-form") as HTMLFormElement;
 const result = $("#result");
@@ -697,6 +699,7 @@ phoneInboxHost = createAndroidPhoneInboxHost({
         return {
           key: `own ${cardId} ${ownPrompt.opening()}`,
           question: own.payload,
+          language: ownCards.language(),
           notice: ownerCards.notice(),
           answer: (answers) => respondToQuestion(own, answers),
         };
@@ -1866,6 +1869,8 @@ function renderQuestion(event: PendingQuestion) {
     card: event.payload,
   });
   question.hidden = false;
+  const texts = cardTexts(ownCards.language());
+  questionHeading.textContent = texts.question;
   questionPrompt.textContent = event.payload.prompt;
   questionForm.replaceChildren();
   event.payload.questions.forEach((item, index) => {
@@ -1892,7 +1897,7 @@ function renderQuestion(event: PendingQuestion) {
     if (item.custom !== false) {
       const custom = document.createElement("input");
       custom.name = `question-${index}-custom`;
-      custom.placeholder = "Other answer";
+      custom.placeholder = item.options.length ? texts.otherAnswer : texts.yourAnswer;
       fieldset.append(custom);
     }
     questionForm.append(fieldset);
@@ -1900,7 +1905,7 @@ function renderQuestion(event: PendingQuestion) {
   const submit = document.createElement("button");
   submit.type = "submit";
   submit.className = "button--primary";
-  submit.textContent = "Send answer";
+  submit.textContent = texts.sendAnswer;
   questionForm.append(submit);
 }
 
@@ -1932,6 +1937,10 @@ function showPendingPrompt(
   } else if (event?.type === "TaskApprovalRequired" && event.taskId) {
     pendingApproval = { approvalId: event.payload.approvalId, taskId: event.taskId };
     ownerCards.own({ cardId: event.payload.approvalId, kind: "approval", card: event.payload });
+    const { approvalNeeded, buttons } = cardTexts(ownCards.language());
+    approvalHeading.textContent = approvalNeeded;
+    $("#approve").textContent = buttons.approve;
+    $("#deny").textContent = buttons.deny;
     approvalPrompt.textContent = event.payload.prompt;
     approval.hidden = false;
     chatDrawerController.reveal();
@@ -2036,7 +2045,7 @@ const actionApprovalCard = mountActionApprovalCard(
   $("#action-approval-root"),
   ownCards,
   async (pending, decision, stillUp) => {
-    if (!thread.ready) throw new Error("Not connected right now. Try again in a moment.");
+    if (!thread.ready) throw new Error(cardTexts(ownCards.language()).notConnected);
     try {
       await sendCommand(
         "ApprovalRespond",
@@ -2072,7 +2081,7 @@ function receiveActionApproval(raw: unknown) {
 
 const draftCard = mountDraftCard($("#draft-card-root"), ownCards, {
   async respond(pending, action, stillUp) {
-    if (!thread.ready) throw new Error("Not connected right now. Try again in a moment.");
+    if (!thread.ready) throw new Error(cardTexts(ownCards.language()).notConnected);
     try {
       await sendCommand(
         "DraftRespond",
@@ -2090,7 +2099,7 @@ const draftCard = mountDraftCard($("#draft-card-root"), ownCards, {
     }
   },
   async edit(pending, change, stillUp) {
-    if (!thread.ready) throw new Error("Not connected right now. Try again in a moment.");
+    if (!thread.ready) throw new Error(cardTexts(ownCards.language()).notConnected);
     try {
       await sendCommand(
         "DraftEdit",
@@ -2832,7 +2841,8 @@ function onConnected(session: OwningClientSession) {
   reminderStrip.watch(session.reminderWatch);
   // An answer names its own part, so any connection will do.
   objectives.connected(session.objectiveWatch);
-  ownerCards.connected(session.sessionId);
+  ownCards.connected(session);
+  ownerCards.connected(session.sessionId, session.cardLanguage);
   attention.connected();
   if (visiting) return;
   void outbox.flush();
@@ -4279,7 +4289,7 @@ questionForm.addEventListener("submit", (event) => {
 });
 let isAnswering = false;
 async function respondToQuestion(pending: PendingQuestion, answers: string[][]) {
-  if (isAnswering) throw new Error(ON_ITS_WAY);
+  if (isAnswering) throw new Error(cardTexts(ownCards.language()).onItsWay);
   isAnswering = true;
   const { questionId } = pending.payload;
   try {

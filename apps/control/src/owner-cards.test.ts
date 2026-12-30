@@ -51,11 +51,10 @@ test("an older app gets the card of a chat message without what it would refuse"
       connection: {},
       showsLongCards: true,
       showsRepeats: isCurrent,
-      showsLanguage: isCurrent,
       readsInbox: () => false,
       send: (sent: string) => {
-        const { card } = JSON.parse(sent).open[0];
-        shown[sessionId] = { message: card.args.message, language: card.language };
+        const { card, language } = JSON.parse(sent).open[0];
+        shown[sessionId] = { message: card.args.message, language };
       },
     });
     const cards = new OwnerCards({
@@ -69,7 +68,7 @@ test("an older app gets the card of a chat message without what it would refuse"
     cards.tell(new Set(["mac"]));
     expect(shown).toEqual({
       newer: { message: { ...message, mayAlreadyBeSent: true }, language: "it-IT" },
-      older: { message, language: undefined },
+      older: { message, language: "it-IT" },
     });
   } finally {
     ledger.close();
@@ -85,7 +84,6 @@ test("an owner app may answer only the particular card lent by the line", () => 
       connection: {},
       showsLongCards: true,
       showsRepeats: true,
-      showsLanguage: true,
       readsInbox: () => false,
       send() {},
     };
@@ -118,7 +116,6 @@ test("a card of another leg that is over by now goes with what became of it", ()
       connection: {},
       showsLongCards: true,
       showsRepeats: true,
-      showsLanguage: true,
       readsInbox: () => false,
       send: (sent: string) => void shown.push(JSON.parse(sent)),
     };

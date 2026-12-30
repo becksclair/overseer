@@ -605,6 +605,7 @@ export function PhoneInboxItemCard({
             key={question.key}
             kept={question}
             question={question.question}
+            language={question.language}
             answer={question.answer}
             decided={
               question.decided ??
@@ -1757,7 +1758,8 @@ export function mountPhoneInbox(
       if (disposed) return;
       // Asked again meanwhile, it has nothing to do with what was refused.
       const isSame = questions.get(cardId)?.waiting.key === asked.waiting.key;
-      if (isSame) changeForm(cardId, { isBusy: false, error: whyNotSent(failure) });
+      if (isSame)
+        changeForm(cardId, { isBusy: false, error: whyNotSent(failure, asked.waiting.language) });
       if (!isSame || !shownQuestions().has(cardId)) chat?.onUntold?.(failure);
       return;
     }

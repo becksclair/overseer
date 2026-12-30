@@ -3,7 +3,7 @@ import { LoaderCircle, Play, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Button } from "./button";
-import { slotInZone } from "./reminder-pause-card";
+import { slotInZone } from "./card-texts.ts";
 
 /** What the daemon said about one resume; `status` is absent when the outcome is unknown. */
 export type ResumeResult = { ok: true } | { ok: false; status?: number; message: string };

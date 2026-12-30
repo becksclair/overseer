@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { approvalText, approvalLine, quotedText } from "./approval-text.ts";
-import { type LocaleCatalog, type VoiceLocale, voiceLocaleSchema } from "./locale.ts";
+import type { LocaleCatalog, VoiceLocale } from "./locale.ts";
 
 export function isDaemonApprovalId(id: string): boolean {
   return id.startsWith("daemon:");
@@ -161,11 +161,6 @@ export const pluginMcpApprovalSchema = z.strictObject({
   approvalId: pluginApprovalId,
   expiresAt: z.number().int().positive(),
   reason: z.string().min(1),
-  /**
-   * That of the persona that asks, for a client with `approvalCardLanguage`. One that the app does
-   * not know yet leaves the card in English.
-   */
-  language: voiceLocaleSchema.optional().catch(undefined),
   tool: z.literal("plugin_mcp_call"),
   args: z.strictObject({
     plugin: approvalLine,

@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import type { OutgoingMessage, PluginMcpApproval, VoiceLocale } from "@overseer/protocol";
-import type { ActionDetails } from "./action-review.ts";
+import type { ActionDetail } from "./action-review.ts";
 import type { Words } from "./card-reasons.ts";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import { tableExists } from "./main-conversation.ts";
@@ -209,7 +209,7 @@ export const cardCall = (
     /** What was in each file that the arguments name. */
     files: readonly string[];
     /** What the plugin said that it is about. */
-    details?: ActionDetails["details"];
+    details?: readonly ActionDetail[];
   },
 ) => fingerprint({ salt, call });
 

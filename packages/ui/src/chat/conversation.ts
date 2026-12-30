@@ -13,7 +13,7 @@ import {
   CONVERSATION_PAGE_MAX_LIMIT,
   voiceTurnLeg,
 } from "@overseer/protocol";
-import { cardTexts } from "../action-approval-texts.ts";
+import { cardTexts } from "../card-texts.ts";
 import { createChatProjection } from "../chat-events.ts";
 import type { WorkElsewhere } from "./model.ts";
 import type { mountChatTimeline } from "./timeline.tsx";
