@@ -173,9 +173,12 @@ const PROMISES = {
 } as const;
 /** What she offers a caller to pass on. */
 const RELAYS = {
-  en: ["take a message for Rebecca", "take what they offer along for her"],
-  "es-ES": ["tomar un recado para Rebecca", "apunta lo que ofrecen y pásaselo"],
-  "it-IT": ["prendere un messaggio per Rebecca", "prendi nota di quello che offrono e riferiscilo"],
+  en: ["take a message for Rebecca", "what they have offered along for her"],
+  "es-ES": ["tomar un recado para Rebecca", "Apunta eso y lo que ha ofrecido y pásaselo"],
+  "it-IT": [
+    "prendere un messaggio per Rebecca",
+    "Prendi nota di questo e di quello che ha offerto e riferiscilo",
+  ],
 } as const;
 /** What the voice was told as the last call began. */
 const liveRulesOf = ({ voice }: Awaited<ReturnType<typeof phoneLine>>) =>
@@ -982,6 +985,8 @@ test("the reader knows what came of the work for a call, and who hung up", async
   const says = (words: string) => asked.map((system) => system.includes(words));
   expect(says('"afterCall"')).toEqual([false, true, true, false]);
   expect(says("Renata Valli hung up")).toEqual([false, true, false, false]);
+  // Read without this, "unrecorded" told the owner that nothing of the call had been recorded.
+  expect(says('"unrecorded": only its text says how it ended')).toEqual([false, true, true, false]);
   expect(says("The caller hung up, or the line dropped")).toEqual([false, false, true, false]);
   expect(says("still at some of the work")).toEqual([false, false, true, false]);
   expect(says("still waits for an answer")).toEqual([false, false, false, true]);
