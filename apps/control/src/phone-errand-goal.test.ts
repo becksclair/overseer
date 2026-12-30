@@ -39,6 +39,7 @@ import {
   goalCallPrompt,
   WITHDRAW_GOAL_CALL,
 } from "./phone-errand-goal.ts";
+import { ORDINARY_CHARGES } from "./phone-errand-policy.ts";
 import { bindOwnerEscalationTool, escalateToOwnerToolName } from "./phone-escalation-tool.ts";
 import { ringsAbout } from "./outbound-errand-fixture.ts";
 
@@ -2348,6 +2349,17 @@ describe.each(["its number", "another number"] as const)("a call back from %s", 
     expect(told).toContain("Say that it is a birthday.");
     expect(told).toContain('"max":60');
     expect(told).toContain("what they asked for may be agreed on this call. They set limits");
+  });
+
+  test("leaves ordinary charges to the goal, also if it sets no amount", async () => {
+    const { spend: _spend, ...open } = grant;
+    const f = setup(open);
+    await f.dial();
+    f.connect();
+    await callBack(f);
+    const told = await toldOnCallBack(f, from);
+    expect(told).toContain("what they asked for may be agreed on this call. A deposit");
+    expect(told).not.toContain(ORDINARY_CHARGES.en);
   });
 
   test("goes by a permission that was cut to a question while the first call was up", async () => {

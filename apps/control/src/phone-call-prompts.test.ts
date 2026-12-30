@@ -1,4 +1,5 @@
 import { callSpokenCodeRule, isPublicPersona, personaCallLanguage } from "@overseer/personas";
+import { CALL_LANGUAGES } from "@overseer/protocol";
 import { withSpokenCodes } from "@overseer/provider-openai";
 import { createHash } from "node:crypto";
 import { afterAll, beforeAll, expect, setSystemTime, test } from "bun:test";
@@ -8,13 +9,14 @@ import {
   OUTBOUND_OWNER_ESCALATION_TOOL_NAME,
 } from "./external-phone-policy.ts";
 import { brainForegroundPrompt } from "./operator-drivers.ts";
-import { matchPendingCallbackToolName } from "./outbound-errand.ts";
+import { CALLBACK_HINTS, matchPendingCallbackToolName } from "./outbound-errand.ts";
 import {
   applyPhonePersonaSurname,
   buildExternalPublicPhoneInstructions,
 } from "./phone-call-prompt.ts";
 import { type Call, openPhoneCall, personas, TIME_ZONE } from "./phone-call-prompts-fixture.ts";
 import { answerIn, PHONE_CLOCK, PHONE_VOICE, PHONE_WORK } from "./phone-call-rules.ts";
+import { formatPolicyPromptConstraints } from "./phone-errand-policy.ts";
 import { ownerQuestionGuidance } from "./phone-escalation-tool.ts";
 import { HEARD_IN_PUBLIC } from "./source-facts.ts";
 import { VOICE_SPEAKS_WITH_THEM } from "./voice-note.ts";
@@ -158,6 +160,10 @@ test("the wording is what was last read, and one for each language", async () =>
   const wording = new Set([
     ...rules.flat(),
     PHONE_WORK.time(true),
+    JSON.stringify(CALLBACK_HINTS),
+    ...[null, { maxBudgetEur: 1 }].flatMap((policy) =>
+      CALL_LANGUAGES.flatMap((language) => formatPolicyPromptConstraints(policy, language)),
+    ),
     ...given.flatMap(({ work, note }) => [work, note]),
     ...tools.map(({ name, description }) => `${name}: ${description}`),
   ]);
@@ -165,5 +171,5 @@ test("the wording is what was last read, and one for each language", async () =>
     .toSorted()
     .join("\n")
     .replace(/\d+:\d\d/gu, "<time>");
-  expect(createHash("sha256").update(text).digest("hex").slice(0, 16)).toBe("9ebb0416024589e6");
+  expect(createHash("sha256").update(text).digest("hex").slice(0, 16)).toBe("d1ad97af54e57a37");
 });

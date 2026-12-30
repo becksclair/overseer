@@ -2489,7 +2489,7 @@ function callbackHint(matters: readonly string[], locale: OutboundTargetLanguage
   ].join("\n");
 }
 
-const CALLBACK_HINTS: CallLanguageCatalog<CallbackHints> = {
+export const CALLBACK_HINTS: CallLanguageCatalog<CallbackHints> = {
   en: {
     oneMatter:
       "- Private note: the number that rings belongs to a place that was going to call back about one open matter, which follows. That suggests who it is and what they want. Their words settle it.",
