@@ -13,12 +13,16 @@ export type ScriptAccess = {
   onBusy: (listener: (busy: boolean) => void) => void;
   /** What its tools read. The session adds what earlier scripts left in its variables. */
   reads: ContextSources;
+  /** The session that it runs in, for what is only known after its result. */
+  session?: object;
   /**
-   * Ends its use of the tools, and waits until what it began has ended or the owner stops it. `open`
-   * are the calls that it did not wait for itself, by their numbers.
+   * Waits until what it began has ended, also what that began in turn, or until the owner stops it.
+   * Then its use of the tools is over. `ask` asks the session, or gives null if it is gone.
    */
-  settled: (open?: readonly number[]) => Promise<void>;
+  settled: (ask?: () => Promise<CallsLeft | null>) => Promise<void>;
 };
+/** The calls that a script did not wait for: those open at its end, and all from `count` on. */
+export type CallsLeft = { open: number[]; count: number; isQuiet: boolean };
 export const accessOf = new WeakMap<object, ScriptAccess>();
 
 /** About as much as she needs to see how a value is built. Asking for all of it is one word. */
@@ -147,36 +151,34 @@ export const sessionWriter = (
   return { Whole, writer };
 };
 
-/** What the setup writes in a session that has it already, with all of its variables. */
-export const SESSION_KEPT = "kept";
-/**
- * Run before the first script of a session, and after one that was stopped, as only the session knows
- * whether it is a new one since. A key belongs to the script that it was given to, also in a timer.
- */
+/** Whether a session has the setup. An error that nothing caught empties one, also between scripts. */
+export const IS_SET_UP = "nodeRepl.write(String(!!globalThis.__overseer));";
+/** Run in each new session. A key belongs to the script that it was given to, also in a timer. */
 export const SESSION_TOOLS_SETUP = `
-if (globalThis.__overseer) nodeRepl.write("${SESSION_KEPT}");
-else {
+{
   globalThis.__overseer = await (async () => {
     const { AsyncLocalStorage } = await import("node:async_hooks");
     const { default: buffer } = await import("node:buffer");
     const { connect } = await import("node:net");
+    const { setImmediate } = await import("node:timers");
     const { inspect } = await import("node:util");
     const access = new AsyncLocalStorage();
     const send = (kind, name, args) => new Promise((resolve, reject) => {
       const at = access.getStore();
       if (!at) return reject(new Error("Tools can only be used while a script runs."));
-      const n = at.sent.length;
+      const n = at.count;
       const request = JSON.stringify({ key: at.key, kind, name, args, n });
+      at.count++;
       const socket = connect(at.socket);
       let text = "";
       socket.setEncoding("utf8");
       socket.on("error", () => reject(new Error("The connection to the tools is gone.")));
       at.open.add(n);
       // The first that comes back only says that the call has arrived.
-      at.sent.push(new Promise((arrived) => {
+      at.arrived = Promise.all([at.arrived, new Promise((arrived) => {
         socket.once("data", arrived);
         socket.on("close", arrived);
-      }));
+      })]);
       socket.on("data", (more) => { text += more; });
       socket.on("close", () => at.open.delete(n));
       socket.on("end", () => {
@@ -196,13 +198,16 @@ else {
     };
     const { Whole, writer } = (${sessionWriter.toString()})(${GLANCE_CHARS}, ${TEXT_CHARS}, inspect, inspectAll);
     let now;
-    const begin = (at) => access.enterWith(now = { ...at, sent: [], open: new Set(), left: [] });
-    const end = () => { now.left = [...now.open]; };
-    /** A script with a mistake in its syntax never began, and has nothing left open. */
+    const begin = (at) => access.enterWith(now = { ...at, count: 0, open: new Set() });
+    const end = () => { now.end ??= { open: [...now.open], count: now.count }; };
     const left = async (key) => {
-      if (now?.key !== key) return [];
-      await Promise.all(now.sent);
-      return now.left;
+      // A script with a mistake in its syntax never began.
+      if (now?.key !== key) return { open: [], count: 0, isQuiet: true };
+      end();
+      await now.arrived;
+      // What waited for a call goes on first, and can make the next one.
+      await new Promise((done) => setImmediate(done));
+      return { ...now.end, isQuiet: !now.open.size };
     };
     return { access, send, Whole, writer, begin, end, left };
   })();
@@ -216,6 +221,6 @@ else {
 /** Begins on the line of the script's own first one, so that its errors name the right lines. */
 export const scriptWith = ({ socket, key }: ScriptAccess, code: string) =>
   `__overseer.begin(${JSON.stringify({ socket, key })}); ${code}\n;__overseer.end();`;
-/** Run after a script. Once all of its calls have arrived, it writes those that it did not wait for. */
+/** Run after a script. Once all of its calls have arrived, it writes `CallsLeft`. */
 export const callsLeft = ({ key }: ScriptAccess) =>
-  `nodeRepl.write(JSON.stringify(await __overseer.left(${JSON.stringify(key)})));`;
+  `nodeRepl.write(JSON.stringify(globalThis.__overseer ? await __overseer.left(${JSON.stringify(key)}) : null));`;

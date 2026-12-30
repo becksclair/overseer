@@ -211,6 +211,81 @@ test("a call that the script did not wait for is told of, with its end", async (
   ]);
 });
 
+inRealSession("calls that begin after the last line run, and she is told of each", async () => {
+  const sent: string[] = [];
+  const run = session({
+    find: () => ({ kind: "result", value: 1 }),
+    send: ({ to }) => {
+      sent.push(to);
+      return to === "Tom" ? { kind: "denied", reason: "No such person." } : { ok: true };
+    },
+  });
+  const micro = await run(
+    'Promise.resolve().then(() => tools.send({ to: "Tom" }).catch(() => {})); nodeRepl.write("ok");',
+  );
+  expect(micro.data).toMatchObject({ text: "ok", isError: false });
+  expect(micro.data.callsNotWaitedFor).toMatchObject([
+    { args: { to: "Tom" }, outcome: "failed", why: "No such person." },
+  ]);
+  const chained = await run(
+    'tools.find({ what: "a" }).then(() => tools.send({ to: "Mira" })); nodeRepl.write("ok");',
+  );
+  expect(chained.data.callsNotWaitedFor).toMatchObject([
+    { tool: "find", outcome: "done" },
+    { tool: "send", args: { to: "Mira" }, outcome: "done" },
+  ]);
+  // The same as a whole program that she forgot to wait for.
+  const main = await run(`
+    async function main() {
+      for (const to of ["Ana", "Rui"]) if (await tools.find({ what: to })) await tools.send({ to });
+    }
+    main();
+  `);
+  expect(main.data.callsNotWaitedFor).toHaveLength(4);
+  expect(sent).toEqual(["Tom", "Mira", "Ana", "Rui"]);
+});
+
+inRealSession(
+  "a call that comes too late does not run, and she is told with the next result",
+  async () => {
+    const sent: string[] = [];
+    const run = session({ send: ({ to }) => void sent.push(to) });
+    // Nothing catches it, so it also empties the session, which a later script must not suffer from.
+    await run(`
+    var go;
+    new Promise((ok) => (go = ok)).then(() => tools.send({ to: "late" }));
+  `);
+    const told: unknown[] = [];
+    for (let code = "go();", text = ""; text !== "undefined"; code = "nodeRepl.write(typeof go);") {
+      const { data } = await run(code);
+      told.push(...(data.callsNotWaitedFor ?? []));
+      text = data.text;
+    }
+    expect(told).toMatchObject([{ tool: "send", args: { to: "late" }, outcome: "not run" }]);
+    expect(sent).toEqual([]);
+  },
+);
+
+inRealSession("an error that nothing caught is shown as it is, with what was done", async () => {
+  const run = session({
+    find: () => ({ kind: "result", value: 1 }),
+    send: () => ({ kind: "denied", reason: "No such person." }),
+  });
+  const inside = await run('tools.send({ to: "Tom" }); for (;;) await tools.find({ what: "a" });');
+  expect(inside.data).toMatchObject({
+    isError: true,
+    text: expect.stringContaining("send: No such person."),
+  });
+  expect(inside.data.callsAlreadyMade).toContainEqual(
+    expect.objectContaining({ tool: "send", outcome: "failed" }),
+  );
+  const behind = await run('tools.send({ to: "Tom" }); nodeRepl.write("ok");');
+  // It can come just after the script has ended, or just before that is known.
+  expect(behind.data.text).toMatch(/^ok\n\[After this, an error that|No such person/u);
+  expect(behind.data.callsAlreadyMade).toMatchObject([{ tool: "send", outcome: "failed" }]);
+  expect((await run("nodeRepl.write(2)")).data.text).toBe("2");
+});
+
 inRealSession("a script with a mistake in it says which, and the session goes on", async () => {
   const run = session({ find: () => ({ kind: "result", value: 1 }) });
   const isWrong = { isError: true, text: expect.stringContaining("Unexpected token") };
