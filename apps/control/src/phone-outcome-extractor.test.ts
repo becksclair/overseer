@@ -378,6 +378,7 @@ describe("extractSpeakerAttributedOutcome", () => {
       ...baseContext,
       mandate: { action: "transaction", requested: ["price", "etaOrTime"] },
       review: { verdict: "agreed", evidence: 1, acceptedReadback: true },
+      orderOrDetails: "Free on Tuesday from 17:00",
     });
     expect(outcome.classification).toBe("confirmed");
     expect(outcome.confirmationReference).toBe("REF-4711");
@@ -385,6 +386,8 @@ describe("extractSpeakerAttributedOutcome", () => {
     expect(outcome.etaOrTime).toContain("20:30");
     expect(outcome.facts.every((fact) => fact.acceptedByVenue)).toBe(true);
     expect(outcome.learnedMemory).toContain("+34900111222");
+    // What she took along for this one call is no lasting fact about the venue.
+    expect(outcome.learnedMemory).not.toContain("17:00");
     expect(outcome.learnedMemoryProvenance?.sourceKind).toBe("external_claim");
   });
 

@@ -1,4 +1,4 @@
-import type { VoiceLocale } from "@overseer/protocol";
+import type { CallLanguage } from "@overseer/protocol";
 
 /**
  * The day, time and offset of a phone call, for whoever has to turn "tomorrow" into a date. Pass the
@@ -8,7 +8,7 @@ import type { VoiceLocale } from "@overseer/protocol";
 export function callClock(
   at: string | Date,
   timeZone?: string,
-  locale: VoiceLocale = "en",
+  locale: CallLanguage = "en",
 ): string {
   const date = new Date(at);
   const zone = timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;

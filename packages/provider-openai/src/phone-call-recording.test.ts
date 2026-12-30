@@ -58,6 +58,7 @@ type TestCallOptions = {
   isPhoneAuthLockedOut?: GatewayOptions["isPhoneAuthLockedOut"];
   isExternalPhoneSession?: GatewayOptions["isExternalPhoneSession"];
   activeTask?: GatewayOptions["activeTask"];
+  waitingTask?: GatewayOptions["waitingTask"];
   activeWork?: GatewayOptions["activeWork"];
   locale?: "en" | "es-ES";
   classify?: GatewayOptions["classify"];
@@ -97,6 +98,7 @@ async function setupCall(options: TestCallOptions = {}) {
       ? { isExternalPhoneSession: options.isExternalPhoneSession }
       : {}),
     ...(options.activeTask ? { activeTask: options.activeTask } : {}),
+    ...(options.waitingTask && { waitingTask: options.waitingTask }),
     ...(options.activeWork ? { activeWork: options.activeWork } : {}),
     ...(options.classify ? { classify: options.classify } : {}),
     ...(options.judgeRegister ? { judgeRegister: options.judgeRegister } : {}),
@@ -1154,12 +1156,26 @@ describe("direct phone-call function events", () => {
 
   const handoff = phoneHandoff(["Caller: Tuesday at eleven is taken.", "Assistant: One moment."]);
   const long = `Thursday at five is free. ${"Ask what she has to bring. ".repeat(30)}Say goodbye.`;
-  test.each<[string, Record<string, unknown>]>([
-    ["part of a result", { status: "partial", summary: "It clashes.", added: [handoff] }],
-    ["a long part of one", { status: "partial", summary: long, added: [handoff, handoff] }],
-    ["a long result", { status: "completed", summary: long }],
-  ])("gives the voice %s without the handoff behind it", async (_, output) => {
-    const { gateway, socket, told } = await handOver({ activeTask: () => task });
+  const goesOn = { activeTask: () => handoff };
+  const waits = {
+    waitingTask: () => ({ state: "queued" as const, instruction: handoff, taskId: "save-1" }),
+  };
+  test.each<[string, Record<string, unknown>, Parameters<typeof handOver>[0], string]>([
+    [
+      "part of a result",
+      { status: "partial", summary: "It clashes.", added: [handoff] },
+      goesOn,
+      "Work is in progress.",
+    ],
+    [
+      "a long part of one",
+      { status: "partial", summary: long, added: [handoff, handoff] },
+      goesOn,
+      "Work is in progress.",
+    ],
+    ["a long result", { status: "completed", summary: long }, waits, "for a later attempt."],
+  ])("gives the voice %s without the handoff behind it", async (_, output, work, state) => {
+    const { gateway, socket, told } = await handOver(work);
     const given = () =>
       socket.sent.flatMap(({ type, content }) =>
         /^session\.\w+\.append$/u.test(String(type)) && content ? [String(content)] : [],
@@ -1183,6 +1199,7 @@ describe("direct phone-call function events", () => {
         });
       const restated = () => given().slice(before).join("\n");
       await until(() => restated().includes(String(output.summary).slice(0, 11)));
+      expect(restated()).toContain(state);
       expect(given().join("\n")).not.toMatch(/Phone call handoff|Caller:|One moment/u);
     } finally {
       gateway.closeAll();

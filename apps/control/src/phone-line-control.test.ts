@@ -1050,6 +1050,47 @@ describe("PhoneLineControlBridge asPhoneCallControlAdapter", () => {
     ).rejects.toThrow("Invalid DTMF digit sequence.");
   });
 
+  test.each([
+    ["is another call", "theirs", "next", { ended: true }, []],
+    ["is not known any more", "theirs", undefined, { ended: true }, ["theirs"]],
+    ["is a call that nobody can tell from theirs", undefined, "next", { kind: "denied" }, []],
+    ["was never known", undefined, undefined, { ended: true }, [undefined]],
+  ])(
+    "a hang-up that waited ends only the call it is for, if the line %s",
+    async (_, theirs, onLine, result, ended) => {
+      const { bridge } = makeBridge();
+      const active = (callId: string) =>
+        bridge.recordCallState(callState({ state: "active", callId }), DEVICE_ID);
+      if (theirs) active(theirs);
+      const sent = spyOn(bridge, "dispatchCommand").mockResolvedValue({
+        commandId: "end",
+        ok: true,
+        timestamp: TIMESTAMP,
+      });
+      const adapter = bridge.asPhoneCallControlAdapter();
+      const tools = bindPhoneCallTools({
+        sessionId: SESSION_ID,
+        isPhoneCallSession: true,
+        isCallActive: true,
+        adapter,
+        callId: () => adapter.callId?.(SESSION_ID),
+        async finishSpeech() {
+          // The phone has lost its connection.
+          bridge.disconnectDevice(DEVICE_ID);
+          if (onLine) active(onLine);
+          return undefined;
+        },
+      });
+      const end = { toolCallId: "end" };
+      expect(await tools.invoke(endPhoneCallToolName, { reason: "Goodbye" }, end)).toMatchObject(
+        result,
+      );
+      expect(
+        sent.mock.calls.map(([command]) => ("callId" in command ? command.callId : undefined)),
+      ).toEqual(ended);
+    },
+  );
+
   test("endCall tolerates already idle or ended cellular call state idempotently", async () => {
     for (const state of ["idle", "ended"] as const) {
       const { bridge } = makeBridge();

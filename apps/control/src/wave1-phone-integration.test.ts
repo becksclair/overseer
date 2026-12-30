@@ -29,7 +29,7 @@ import {
   obsidianReadNoteToolName,
 } from "./obsidian-read.ts";
 import { PROCEDURE_DISCOVERY_PROMPT } from "./learning/discovery.ts";
-import { NODE_REPL_GUIDANCE } from "./node-repl-worker.ts";
+import { OWN_NODE_REPL_GUIDANCE } from "./node-repl-worker.ts";
 import {
   BRAIN_PROJECT_ID,
   brainForegroundPrompt,
@@ -2501,7 +2501,7 @@ describe("Wave 1 phone end-to-end integration", () => {
         expect(ownerPrompt).toContain(foregroundRule);
         expect(ownerPrompt).toContain(PROCEDURE_DISCOVERY_PROMPT);
         expect(ownerPrompt).toContain(pluginDiscoveryPrompt(false));
-        expect(ownerPrompt).toContain(NODE_REPL_GUIDANCE);
+        expect(ownerPrompt).toContain(OWN_NODE_REPL_GUIDANCE);
 
         const prompt = brainForegroundPrompt(
           snapshotWithDefaultSurname,
@@ -2526,7 +2526,7 @@ describe("Wave 1 phone end-to-end integration", () => {
         expect(prompt).not.toContain(foregroundRule);
         expect(prompt).not.toContain(PROCEDURE_DISCOVERY_PROMPT);
         expect(prompt).not.toContain(pluginDiscoveryPrompt(false));
-        expect(prompt).toContain(NODE_REPL_GUIDANCE);
+        expect(prompt).toContain(OWN_NODE_REPL_GUIDANCE);
       } finally {
         session.socket.close();
       }

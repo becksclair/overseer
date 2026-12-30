@@ -167,7 +167,7 @@ import {
   ollamaCloudFromEnvironment,
 } from "./operator-drivers.ts";
 import { LANES } from "./operator-lanes.ts";
-import { conversationOf } from "./script-sessions.ts";
+import { canComeBack, conversationOf } from "./script-sessions.ts";
 import { brainPointerIndex, refreshOpenPointers } from "./context-pointer-sources.ts";
 import { PhoneReadings } from "./phone-readings.ts";
 import { PhoneContacts } from "./phone-contacts.ts";
@@ -846,6 +846,7 @@ async function startDaemon(
   });
   const newNodeRepl = () =>
     new NodeReplWorkerPool({
+      staysOpen: (key) => canComeBack(ledger, key),
       onStatusChange: (status) => workGraph.markDirty(conversationOf(status.sessionId)),
     });
   const nodeRepls = { work: newNodeRepl(), chat: newNodeRepl() };
@@ -1919,6 +1920,7 @@ async function startDaemon(
             },
           }
         : {
+            callId: (sessionId) => phoneLineAdapter.callId?.(sessionId),
             async endCall(input) {
               await phoneLineAdapter.endCall(input);
               openAiRealtime.closeCall(input.sessionId);
@@ -1947,7 +1949,12 @@ async function startDaemon(
           data: escalation,
           outcome: "recorded",
         });
-        return { delivered: true, status: "delivered", channel: "selftest_fixture" };
+        return {
+          delivered: true,
+          status: "delivered",
+          channel: "selftest_fixture",
+          isPending: true,
+        };
       }
       if (!voice?.outboundErrands) {
         return {

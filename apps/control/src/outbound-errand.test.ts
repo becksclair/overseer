@@ -654,6 +654,33 @@ describe("outbound errand cross-language and cross-persona dispatch", () => {
     ).toMatchObject({ targetLanguage: "es-ES", personaId: "marta-public" });
   });
 
+  // The notes hold what she has to say, such as an order, and what is not for the other side.
+  test.each([
+    ["en", LONDON_HOTEL_NUMBER, "keep what remains to yourself", "What you know"],
+    ["es-ES", KEBAB_NUMBER, "el resto te lo guardas", "Lo que sabes"],
+    ["it-IT", "+390612345678", "quello che avanza lo tieni per te", "Quello che sai"],
+  ] as const)(
+    "a call in %s has beside the notes which of them are for the other side",
+    async (targetLanguage, phoneNumber, keepsTheRest, label) => {
+      const orchestrator = createOrchestrator({
+        getPhoneLineSettings: () => makeSettings({}),
+        phoneLineControl: new FakePhoneLineControl(),
+        researchSources: {},
+      });
+      const { brief } = await executeDialing(orchestrator, "owner-notes", {
+        goal: "Order dinner",
+        venueName: "Example Diner",
+        phoneNumber,
+        targetLanguage,
+        contextNotes: "Two pizzas, one without onions",
+      });
+      expect(brief.targetLanguage).toBe(targetLanguage);
+      const [before, research] = brief.renderedPrompt.split("\n<untrusted_errand_research>\n");
+      expect(before!.split("\n").at(-1)).toContain(keepsTheRest);
+      expect(research).toContain(`- ${label}: Two pizzas, one without onions`);
+    },
+  );
+
   test("executeOutboundErrand builds cross-persona briefs with matching voice rules", async () => {
     const control = new FakePhoneLineControl();
     const orchestrator = createOrchestrator({
@@ -1823,7 +1850,10 @@ describe("missing-info escalation before and during calls", () => {
     };
     expect(orch.recordOwnerChatReply("owner-origin", "yes")).toBe(false);
     await reply("shop-first", "yes");
-    expect((await first).note).toContain("Yes, proceed");
+    expect(await first).toMatchObject({
+      isPending: false,
+      note: expect.stringContaining("Yes, proceed"),
+    });
     expect(injections).toEqual(["shop-first"]);
     await reply("shop-second", "no");
     expect((await second).note).toContain("No, cancel");
@@ -1877,6 +1907,7 @@ describe("missing-info escalation before and during calls", () => {
       delivered: true,
       status: "delivered",
       channel: "overseer_owner_chat",
+      isPending: false,
     });
     expect(delivery.note).toContain("Owner replied in Overseer chat: Yes, pay it.");
     expect(delivery.note).not.toContain(PASSPHRASE);
@@ -2712,10 +2743,10 @@ describe("post-call wrap-up, Now.md follow-up, and Hindsight retention", () => {
 
     expect(wrapUp).toBeDefined();
     expect(wrapUp!.outcome.status).toBe("confirmed");
-    expect(wrapUp!.hindsightRetained).toBe(false);
-    expect(memories).toEqual([]);
+    expect(memories).toHaveLength(1);
     const combined = JSON.stringify({
       outcome: wrapUp!.outcome,
+      memories,
       chats,
       now: readFileSync(join(vault, NOW_FOLLOWUP_NOTE_PATH), "utf8"),
     });
@@ -4958,6 +4989,7 @@ describe("Wave 4A security and correctness regressions", () => {
         delivered: true,
         status: "delivered",
         channel: "overseer_owner_chat",
+        isPending: true,
       });
     }
     expect(chats).toHaveLength(3);
@@ -4980,6 +5012,7 @@ describe("Wave 4A security and correctness regressions", () => {
       status: "recorded",
       channel: "none",
     });
+    expect(fourth.isPending).toBeUndefined();
     expect(fourth.note).toContain("Escalation limit (3) reached");
     expect(chats).toHaveLength(3);
     expect(control.placeCalls).toEqual([]);

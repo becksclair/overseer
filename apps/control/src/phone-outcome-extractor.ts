@@ -1618,10 +1618,9 @@ export function extractSpeakerAttributedOutcome(
     (lastPositiveVenueTurn >= 0 || venueAcceptedFacts.length > 0)
   ) {
     const factParts = [`Venue "${context.venueName}" phone number is ${context.phoneNumber}.`];
+    // The other notes were for this one call, such as when the owner was free.
     if (context.theUsual) {
       factParts.push(`Usual order at ${context.venueName}: ${context.theUsual}.`);
-    } else if (context.orderOrDetails && context.orderOrDetails !== context.goal) {
-      factParts.push(`Details for ${context.venueName}: ${context.orderOrDetails}.`);
     }
     learnedMemory = factParts.join(" ");
     learnedMemoryProvenance = {
