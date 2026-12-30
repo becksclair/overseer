@@ -609,14 +609,28 @@ export type SavedDraft = PluginDraft & { withdrawal?: DraftWithdrawal };
  * One that no call from here has ended, with what it says, as a card would show it, once that was
  * read. `mayBeGone`: a call to send or cancel it had no clear answer.
  */
-export type StandingDraft = SavedDraft & { message?: OutgoingMessage; mayBeGone?: true };
+export type StandingDraft = SavedDraft & {
+  message?: OutgoingMessage;
+  mayBeGone?: true;
+  /** For one that has "ended": the app took it for sending. */
+  wasSent?: true;
+};
 /**
- * What came of a draft. "requested": a call that sends or cancels it took it up. "ended": this call
+ * What came of a draft. "requested": a call that sends or cancels it took it up. "sent": the app took
+ * it for sending. "gone": it is no longer there for another reason. "ended": this call
  * saved it, and another one had ended it before the answer came. "changed": the app has another
  * version than was known here. "doubted": the app is still sending it or no longer shows it, so
  * nobody knows if it stands.
  */
-export type DraftState = "saved" | "read" | "requested" | "changed" | "doubted" | "gone" | "ended";
+export type DraftState =
+  | "saved"
+  | "read"
+  | "requested"
+  | "changed"
+  | "doubted"
+  | "sent"
+  | "gone"
+  | "ended";
 /**
  * What calls from here did to one draft. The numbers say in which order things happened. An answer
  * can come long after its call went out, so a save says nothing of what was done to the draft since.
@@ -635,6 +649,8 @@ type DraftRecord = {
   /** When it was last sent or cancelled for certain, and when that was last unclear. */
   goneAt: number;
   doubtedAt: number;
+  /** Whether its end was that the app took it for sending. */
+  wasSent?: true;
 };
 
 function draftOf({ plugin, server }: PortableMcpServerId, subject: string[]): PluginDraft {
@@ -1582,11 +1598,15 @@ export class PortableMcpPool {
     const ownDraft = ownSubject && draftOf(id, ownSubject);
     // A send card takes over from the saved label once review succeeds. A cancellation
     // can need approval too, but the draft stays saved until the cancellation goes out.
-    const noteDraft = (state: "requested" | "gone") => {
+    const noteDraft = (state: "requested" | "sent" | "gone") => {
       if (!ownDraft) return;
       const isToldOf = this.standingDraft(ownDraft.key) !== undefined;
-      if (state === "gone")
-        this.#drafts.set(ownDraft.key, { goneAt: ++this.#draftSteps, doubtedAt: 0 });
+      if (state !== "requested")
+        this.#drafts.set(ownDraft.key, {
+          goneAt: ++this.#draftSteps,
+          doubtedAt: 0,
+          ...(state === "sent" && { wasSent: true }),
+        });
       options.onDraft?.(ownDraft, state, isToldOf);
     };
     /** Until it is clear what came of a call that sends or cancels a draft, nobody knows if it stands. */
@@ -1598,7 +1618,7 @@ export class PortableMcpPool {
     /** What the app has of it as it is about to be sent. `named` is the field with the digest. */
     const noteShown = (shown: ReturnType<typeof draftInApp>, named: string) => {
       if (!ownDraft) return;
-      if (shown?.is === "sent") return noteDraft("gone");
+      if (shown?.is === "sent") return noteDraft("sent");
       const isToldOf = this.standingDraft(ownDraft.key) !== undefined;
       if (shown?.is !== "saved") {
         doubtDraft();
@@ -1889,7 +1909,7 @@ export class PortableMcpPool {
       const send = senders.find((sender) => draftSubject(sender["_meta"], fields));
       const subject = draftSubject(send?.["_meta"], fields);
       const saved = subject && draftOf(id, subject);
-      if (saved?.key !== ownDraft?.key) noteDraft("gone");
+      if (saved?.key !== ownDraft?.key) noteDraft(sendsMessage ? "sent" : "gone");
       if (!options.onDraft || !fields || !send || !saved) return;
 
       const [withdrawal] = senders.flatMap((sender): DraftWithdrawal[] => {
@@ -1900,7 +1920,10 @@ export class PortableMcpPool {
       const known = this.#draftRecord(key);
       const own = { draft: { ...saved, ...(withdrawal && { withdrawal }) }, fields, began };
       const newest = known.saved && known.saved.began > began ? known.saved : own;
-      if (known.goneAt > newest.began) return options.onDraft(saved, "ended", false);
+      if (known.goneAt > newest.began) {
+        const { wasSent } = known;
+        return options.onDraft({ ...saved, ...(wasSent && { wasSent }) }, "ended", false);
+      }
       this.#drafts.set(key, { ...known, saved: newest });
       options.onDraft(this.standingDraft(key)!, "saved", true);
 
@@ -1913,7 +1936,7 @@ export class PortableMcpPool {
       if (!read || (now.saved && now.saved !== newest)) return;
       if (now.saved) this.#drafts.set(key, { ...now, saved: { ...newest, message: read } });
       options.onDraft({ ...newest.draft, message: read }, "read", true);
-      if (!now.saved) options.onDraft(saved, "gone", true);
+      if (!now.saved) options.onDraft(saved, now.wasSent ? "sent" : "gone", true);
     };
     cameTo = "unknown";
     const owner = isAsked ? "The owner asked for this message" : "The owner approved this message";

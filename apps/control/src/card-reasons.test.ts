@@ -36,11 +36,19 @@ import {
 
 const NOTEBOOKS = {
   items: "2 × Blue notebook",
-  price: { en: "EUR 23.40 at Paper & Twine", "es-ES": "EUR 23.40 en Paper & Twine" },
+  price: {
+    en: "EUR 23.40 at Paper & Twine",
+    "es-ES": "EUR 23.40 en Paper & Twine",
+    "it-IT": "EUR 23.40 da Paper & Twine",
+  },
 };
 const PENS = {
   items: "1 × Pen",
-  price: { en: "EUR 4.00 at Pens & Co", "es-ES": "EUR 4.00 en Pens & Co" },
+  price: {
+    en: "EUR 4.00 at Pens & Co",
+    "es-ES": "EUR 4.00 en Pens & Co",
+    "it-IT": "EUR 4.00 da Pens & Co",
+  },
 };
 
 const chat = (recipient: OutgoingChat["recipient"]): OutgoingChat => ({

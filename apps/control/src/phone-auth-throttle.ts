@@ -368,6 +368,22 @@ export const SECURITY_ALERT: Record<
       return `${failed} de verificación por teléfono en ${formatDurationLabel(alert.rollingWindowMs, units)} con ${caller}.`;
     },
   },
+  "it-IT": {
+    title: "Avviso sulla verifica telefonica",
+    lockScreen: "Apri Overseer per vedere un avviso di sicurezza.",
+    summary({ kind, maskedCallerId, ...alert }) {
+      const units = [" h", " min", " s"];
+      const caller = maskedCallerId ? `il numero ${maskedCallerId}` : "uno dei tuoi numeri";
+      const fromCaller = maskedCallerId ? `dal numero ${maskedCallerId}` : "da uno dei tuoi numeri";
+      const cooldown = formatDurationLabel(alert.cooldownMs, units);
+      const failed = `${alert.failedAttemptsInWindow} ${alert.failedAttemptsInWindow === 1 ? "tentativo fallito" : "tentativi falliti"}`;
+      if (kind === "cooldown_activated")
+        return `Verifica telefonica bloccata per ${cooldown} dopo ${failed} con ${caller}.`;
+      if (kind === "cooldown_blocked_call")
+        return `Una chiamata risultava provenire ${fromCaller}. È stata gestita come una chiamata da un numero sconosciuto perché la verifica telefonica è bloccata (tempo rimasto: ${cooldown}).`;
+      return `${failed} di verifica telefonica in ${formatDurationLabel(alert.rollingWindowMs, units)} con ${caller}.`;
+    },
+  },
 };
 
 /**

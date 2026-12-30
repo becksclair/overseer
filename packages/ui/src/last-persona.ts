@@ -8,7 +8,14 @@ export type LastPersona = { id: string; name?: string };
 export function lastPersona(): LastPersona {
   try {
     const saved: unknown = JSON.parse(localStorage.getItem(preferenceKey) ?? "null");
-    if (saved && typeof saved === "object" && "id" in saved && typeof saved.id === "string")
+    if (
+      saved &&
+      typeof saved === "object" &&
+      "id" in saved &&
+      typeof saved.id === "string" &&
+      (Object.hasOwn(OWNER_PERSONA_FOR, saved.id) ||
+        Object.values(OWNER_PERSONA_FOR).some((owner) => owner?.id === saved.id))
+    )
       return (
         OWNER_PERSONA_FOR[saved.id] ?? {
           id: saved.id,

@@ -22,6 +22,13 @@ export const SPANISH_SCENE_DESCRIPTION_INSTRUCTION =
  * (`SEEN` / `NOT_SEEN` / `UNSURE`) untouched. English returns the base prompt verbatim.
  */
 export function localizedVisionInstructions(base: string, locale?: VoiceLocale): string {
+  if (locale === "it-IT")
+    return /^line 2:/mu.test(base)
+      ? base.replace(
+          /^line 2:.*$/mu,
+          "line 2: rispondi a voce in italiano naturale, in una o due frasi brevi, senza identificativi, orari in cifre o Markdown",
+        )
+      : base.concat("\nDescrivi la scena in italiano naturale.");
   if (locale !== "es-ES") return base;
   if (/^line 2:/mu.test(base)) {
     return base

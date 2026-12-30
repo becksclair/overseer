@@ -7,6 +7,7 @@ import {
   MAX_PERSONA_VOICE_OUTPUT_GAIN_DB,
   VOICE_PROVIDERS,
   isVoiceProvider,
+  personaLanguageField,
   resolveCallLanguage,
   resolveVoiceLocale,
   resolveVoiceOptionOutputGainDb,
@@ -32,7 +33,7 @@ export {
   personaContracts,
   type PersonaContracts,
 };
-export { kateOnCallPrompt, kateTextPrompt } from "./text.ts";
+export { kateOnCallPrompt, kateTextPrompt, renataPrompt } from "./text.ts";
 
 export const PERSONA_SCHEMA_VERSION = 1 as const;
 export const MAX_PERSONA_PROMPT_BYTES = 32 * 1024;
@@ -127,9 +128,11 @@ export function isPublicPersona(persona?: Pick<PersonaSnapshot, "audience">): bo
   return persona?.audience === "public";
 }
 
-/** The owner's own Kate and Marta. They share one memory. */
+/** Raw session IDs can still name Base, which now follows the owner’s choice. */
 export function isPrivatePersona(personaId?: string): boolean {
-  return personaId === "sky" || personaId === "marta";
+  return (
+    personaId === "sky" || personaId === "marta" || personaId === "renata" || personaId === "base"
+  );
 }
 
 /**
@@ -466,6 +469,9 @@ export class PersonaRegistry {
     if (!this.#byId.has("base") || !this.#byId.has("sky"))
       throw new Error("Bundled Base and Sky personas are required");
   }
+  has(id: string): boolean {
+    return this.#byId.has(id);
+  }
   get(id: string): PersonaSnapshot {
     const value = this.#byId.get(id);
     if (!value) throw new Error(`Unknown persona ${id}`);
@@ -474,10 +480,13 @@ export class PersonaRegistry {
   catalog(): PersonaCatalogItem[] {
     return [...this.#byId.values()].map(
       ({ id, revision, displayName, description, language, audience, voiceOptions }) => {
-        const item: PersonaCatalogItem = { id, revision, displayName, description };
-        // Apps read a `VoiceLocale` here and refuse a catalog with any other language in it.
-        if (language !== undefined && language === resolveVoiceLocale(language))
-          item.language = language;
+        const item: PersonaCatalogItem = {
+          id,
+          revision,
+          displayName,
+          description,
+        };
+        Object.assign(item, personaLanguageField(language));
         if (audience !== undefined) item.audience = audience;
         if (voiceOptions?.openai)
           item.voices = voiceOptions.openai.map(({ id: voice, label, outputGainDb }) => ({

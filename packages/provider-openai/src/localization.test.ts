@@ -341,3 +341,13 @@ test("Spanish prompt exports keep English aliases", () => {
   expect(liveInterruptInstruction("es-ES")).toContain("Acaba de pulsar interrumpir.");
   expect(LIVE_INTERRUPT_INSTRUCTION).toContain("She just pressed interrupt.");
 });
+
+test("Italian analysis mode greets and reads the findings in Italian", () => {
+  const italian = analysisVoicePrompts("it-IT");
+  expect(italian.bareSessionEnterGreeting).toContain("Modalità analisi attiva.");
+  expect(italian.enterCommentary).toContain("Modalità analisi attiva.");
+  expect(italian.bareSessionInstructions("Renata")).toContain("italiano");
+  expect(italian.enterInstruction.length).toBeLessThanOrEqual(1_600);
+  expect(italian.recallInstructions).toContain("in italiano");
+  expect(italian.formatReadoutCommentary("prova")).toContain("in italiano");
+});

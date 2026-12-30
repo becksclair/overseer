@@ -36,6 +36,7 @@ import {
   voiceCallEndedControlMessageSchema,
   OPENAI_OUT_OF_CREDITS,
   voiceTroubleText,
+  personaSummaryLanguage,
   alertedCard,
   assistantMessageSequence,
   type CallConnectLatencySample,
@@ -193,7 +194,7 @@ import {
   type VoiceOrbActivity,
 } from "@overseer/ui";
 import { createAndroidVoiceOrb } from "./voice-orb.ts";
-import { createAndroidPhoneCallLiveClient } from "./phone-call-live-client.ts";
+import { createAndroidPhoneCallLiveClient, watchPhoneCalls } from "./phone-call-live-client.ts";
 import { createAndroidPhoneInboxClient } from "./phone-inbox-client.ts";
 import {
   createAndroidPhoneInboxHost,
@@ -344,6 +345,11 @@ type NativeBridge = {
     mime?: string;
   }): Promise<void>;
   sendScreenControl(options: ScreenControl): Promise<{ sent: boolean }>;
+  controlBusy(options: {
+    sessionId: string;
+    connectionEpoch: number;
+    busy: boolean;
+  }): Promise<void>;
   sendControl(options: { message: string }): Promise<{ sent: boolean }>;
   disconnectControl(options?: { afterVoice: boolean }): Promise<{ closed: boolean }>;
   /** iPad only. */
@@ -514,6 +520,7 @@ let workPending = false;
 const workStatus = mountWorkStatus($("#work-status"), (_text, busy) => {
   if (workPending === busy) return;
   workPending = busy;
+  syncControlWork();
   syncVoiceOrb();
 });
 const voiceToggle = $("#voice-toggle") as HTMLButtonElement;
@@ -552,6 +559,8 @@ enhanceNativeSelects(document);
 const thread = new AndroidThreadConnection({
   onReady: onConnected,
   onLost() {
+    healthPolling?.controlChanged();
+    syncPhoneCalls(undefined);
     sceneActivity.update();
     isCaughtUp = false;
     chat.lost();
@@ -597,15 +606,13 @@ const phoneCallLiveClient = createAndroidPhoneCallLiveClient({
     : {}),
 });
 const phoneCallPanel = mountPhoneCallPanel($("#phone-call-panel-root"), phoneCallLiveClient);
-let phoneCallLivePollBusy = false;
-window.setInterval(() => {
-  if (phoneCallLivePollBusy || !enrolled || suspended || document.hidden || !thread.identity)
-    return;
-  phoneCallLivePollBusy = true;
-  void phoneCallPanel.refresh().finally(() => {
-    phoneCallLivePollBusy = false;
-  });
-}, 2_000);
+const syncPhoneCalls = watchPhoneCalls(phoneCallLiveClient, phoneCallPanel.setSnapshot);
+function refreshPhoneCalls() {
+  syncPhoneCalls(
+    enrolled && !suspended && !document.hidden && !visiting ? thread.identity : undefined,
+  );
+}
+document.addEventListener("visibilitychange", refreshPhoneCalls);
 let androidDeviceId: string | undefined;
 /** Since this connection the chat has everything, so it shows whether a message arrived. */
 let isCaughtUp = false;
@@ -1271,6 +1278,7 @@ function setResult(message: string) {
 }
 $("#dismiss-result").addEventListener("click", () => setResult(""));
 function updateComposer() {
+  syncControlWork();
   const instruction = taskInput.value.trim();
   taskInput.disabled = !enrolled;
   const { running } = ownWork;
@@ -1485,6 +1493,7 @@ const chat = createConversation({
   onMissed: applyToOwnWork,
   onReach(reach) {
     chatReach = reach;
+    healthPolling?.controlChanged();
     renderConnectionBadge();
   },
 });
@@ -1501,12 +1510,13 @@ $("#jump-latest").addEventListener("click", () => chatTimeline.jumpToLatest());
 function closePanel() {
   setPanel();
 }
-function assistantNameForPersona(personaId?: string, displayName?: string): string {
-  if (personaId === "base") return "Overseer";
-  return displayName?.trim() || "Kate";
-}
 function setActiveAssistantName(displayName?: string, personaId?: string) {
-  const name = assistantNameForPersona(personaId, displayName);
+  const name =
+    displayName?.trim() ||
+    settingsCapabilities?.personas.find(
+      (item) => item.id === voiceDefaults.view()?.saved.settings.persona_id,
+    )?.displayName ||
+    "Kate";
   chatTimeline.setAssistantName(name);
   taskInput.placeholder = `Message ${name}…`;
   taskInput.setAttribute("aria-label", `Message ${name}`);
@@ -1587,6 +1597,7 @@ const signOut = createSignOut({
     // From here on nothing connects and nothing more can be typed.
     () => {
       enrolled = false;
+      syncPhoneCalls(undefined);
       serviceOrigin = undefined;
       const pending = healthPolling?.stop();
       healthPolling = undefined;
@@ -2012,6 +2023,7 @@ const approvalFiles = createApprovalFiles({
 });
 /** What this device's own leg shows, and so what of it waits for the owner. */
 const ownCards = createOwnCards(() => {
+  syncControlWork();
   phoneInbox?.questionsChanged();
   attention.check();
 });
@@ -2111,6 +2123,27 @@ function receiveDraftCard(raw: unknown) {
 /** All that waits for the owner on this screen. */
 const waitingCards = () => [...ownCards.waiting(), ...ownerCards.shown().cards];
 /** The cards of the owner's other devices, and what they decided there about one of this one. */
+// A quiet task can still be about to ask a question. Tell native only when that changes.
+let reportedWork: { session: OwningClientSession; busy: boolean } | undefined;
+function syncControlWork() {
+  const session = thread.identity;
+  if (!thread.ready || !session || !isAndroid) return;
+  const busy = !!(
+    workPending ||
+    ownWork.running ||
+    ownWork.waiting().length ||
+    pendingApproval ||
+    pendingQuestion ||
+    waitingCards().length ||
+    outbox.waiting().length
+  );
+  if (reportedWork?.session === session && reportedWork.busy === busy) return;
+  const update = (reportedWork = { session, busy });
+  const { sessionId, connectionEpoch } = session;
+  void Native.controlBusy({ sessionId, connectionEpoch, busy }).catch(() => {
+    if (reportedWork === update) reportedWork = undefined;
+  });
+}
 const ownerCards = mountOwnerCards($("#owner-cards-root"), {
   objectives,
   source: "android",
@@ -2122,6 +2155,7 @@ const ownerCards = mountOwnerCards($("#owner-cards-root"), {
   onUntold: showError,
   onChange() {
     chat.cards(ownerCards.shown());
+    syncControlWork();
     phoneInbox?.questionsChanged();
     attention.check();
   },
@@ -2129,7 +2163,6 @@ const ownerCards = mountOwnerCards($("#owner-cards-root"), {
 
 async function onControlMessage(raw: string) {
   const message = JSON.parse(raw) as Record<string, unknown>;
-  if (thread.ready) healthPolling?.heardFromService();
   if (
     message.type === "client.delivery" ||
     message.type === "client.delivery.batch" ||
@@ -2144,6 +2177,10 @@ async function onControlMessage(raw: string) {
     return;
   }
   if (phoneCallLiveClient.handleMessage(message)) return;
+  if (message.type === "phone_line.active_call.started") {
+    refreshPhoneCalls();
+    return;
+  }
   if (message.type === "reminders.changed" && typeof message.watch === "string") {
     if (!suspended) reminderStrip.changed(message.watch);
     return;
@@ -2190,7 +2227,7 @@ async function onControlMessage(raw: string) {
     void readWorkStatus().catch(showError);
     deactivatePhoneInbox("Control connection changed.");
     if (thread.ready) void phoneInboxHost?.sync().then(phoneInboxOpener.run);
-    void phoneCallPanel.refresh();
+    refreshPhoneCalls();
     return;
   }
   if (message.type === "action.approval") {
@@ -2518,10 +2555,10 @@ async function startOpenAiMedia(
                   .catch(showError);
               },
               isCurrent,
-              thread.identity?.persona.language,
+              personaSummaryLanguage(thread.identity?.persona),
             )
           : post().catch((error: unknown) => {
-              throw voiceRefusal(error, thread.identity?.persona.language) ?? error;
+              throw voiceRefusal(error, personaSummaryLanguage(thread.identity?.persona)) ?? error;
             });
       },
     },
@@ -2774,6 +2811,8 @@ function connectedVoiceLabel() {
 
 /** The connection is ready, whoever made it. */
 function onConnected(session: OwningClientSession) {
+  syncControlWork();
+  healthPolling?.controlChanged();
   sceneActivity.update();
   reminderStrip.watch(session.reminderWatch);
   // An answer names its own part, so any connection will do.
@@ -3011,7 +3050,7 @@ async function endCall() {
 
 function endForCredits() {
   if (voiceCall.phase !== "active" && voiceCall.phase !== "connecting") return;
-  const reason = voiceTroubleText("credit", thread.identity?.persona.language);
+  const reason = voiceTroubleText("credit", personaSummaryLanguage(thread.identity?.persona));
   void stopVoice()
     .finally(() => setResult(reason))
     .catch(showError);
@@ -3771,6 +3810,7 @@ async function displayApp(status: EnrollmentStatus | { pending: true }, paired =
   renderAndroidAppVersion(status.appVersion);
   androidDeviceId = status.deviceId;
   enrolled = status.enrolled;
+  refreshPhoneCalls();
   if (!status.enrolled) {
     liveCamera.invalidateOwnerProfile();
     // The app can have been closed before all of it was deleted.
@@ -3944,7 +3984,7 @@ taskInput.addEventListener("focus", () => chatDrawerController.open());
 interruptButton.addEventListener("click", () => {
   void sendOpenAiAppend(
     "instructions",
-    liveInterruptInstruction(thread.identity?.persona.language),
+    liveInterruptInstruction(personaSummaryLanguage(thread.identity?.persona)),
   ).catch(showError);
 });
 cancelButton.addEventListener("click", () => {
@@ -4378,6 +4418,7 @@ void Native.addListener("foregroundLost", () => {
   foregroundEpoch.abort();
   foregroundEpoch = new AbortController();
   suspended = true;
+  refreshPhoneCalls();
   chat.away();
   legConnection.wake();
   syncHealthPolling();
@@ -4396,6 +4437,7 @@ void Native.addListener("foregroundReady", (event) => {
   foregroundEpoch = new AbortController();
   const signal = foregroundEpoch.signal;
   suspended = false;
+  refreshPhoneCalls();
   chat.back();
   reminderStrip.refresh();
   deactivatePhoneInbox("Device resumed.");

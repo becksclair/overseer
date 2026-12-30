@@ -330,7 +330,7 @@ const toldAs = (item: ResultItem) => ({
   $number: item.number ?? null,
 });
 /** The error of a run that ended without anyone recording why. */
-const STOPPED = "It stopped before finishing.";
+export const STOPPED = "It stopped before finishing.";
 const clean = (text?: string) => (text ? scrubOwnerPointerText(text) : null);
 /** The tasks in which workers did something for a job, and those that work for another in its own. */
 export type JobTurns = { tasks: readonly string[]; lent: readonly string[] };
@@ -387,6 +387,8 @@ function threadParts(thread: string): [string, number] {
 
 /** From when to when a turn went. It is open if its worker was given nothing else since. */
 type Span = { from: string; until: string | null };
+/** With the time since when it is known. */
+type SettledCard = WorkerCard & { settledAt: string };
 /**
  * The last turn that a worker took for a task, if it had others beside it. What it brought for those
  * is not told with this one.
@@ -1268,7 +1270,12 @@ export class WorkerResultStore {
    * that is known. A card that an earlier instruction had left behind is not among them. With `turn`
    * they are those that came up in it, also if the worker is at something else since.
    */
-  messagesOfTurn(agentId: string, turn?: Span): (WorkerCard & { settledAt: string })[] {
+  messagesOfTurn(agentId: string, turn?: Span): SettledCard[] {
+    return this.cardsOfTurn(agentId, turn).filter(({ sendsMessage }) => sendsMessage);
+  }
+
+  /** The same for every card, also those of other actions. */
+  cardsOfTurn(agentId: string, turn?: Span): SettledCard[] {
     const cards = new Map<string, (WorkerCard | UnansweredCard) & { settledAt: string }>();
     const rows = this.#db()
       .query<{ detail_json: string; created_at: string }, [string, string | null, string | null]>(
@@ -1288,7 +1295,7 @@ export class WorkerResultStore {
       cards.set(card.id, { ...card, settledAt: created_at });
     }
     return [...cards.values()].flatMap((card) =>
-      !card.sendsMessage || isUnanswered(card) || card.state === "approved" ? [] : [card],
+      isUnanswered(card) || card.state === "approved" ? [] : [card],
     );
   }
 
@@ -1301,7 +1308,11 @@ export class WorkerResultStore {
   #actions(agentId: string, isCancelled: boolean, turn?: Span) {
     const actions = this.#db()
       .query<
-        WorkerAction & { isUnsettled: number; at: string },
+        Omit<WorkerAction, "savedDraft"> & {
+          isUnsettled: number;
+          savedDraft: number;
+          at: string;
+        },
         [string, boolean, string | null, string | null]
       >(
         `WITH filing AS (SELECT finished_at AS at, (SELECT max(seq) FROM brain_subagent_events
@@ -1309,7 +1320,7 @@ export class WorkerResultStore {
            FROM brain_worker_runs run
            WHERE agent_id = ?1 AND ${FILED} AND (?4 IS NULL OR started_at < ?4)
            ORDER BY seq DESC LIMIT 1),
-         turn AS (SELECT event_type, detail_json, created_at FROM brain_subagent_events event
+         turn AS (SELECT seq, event_type, detail_json, created_at FROM brain_subagent_events event
            WHERE agent_id = ?1 AND CASE WHEN ?4 IS NULL
              THEN detail_json ->> 'isOfEarlierTurn' IS NULL
                AND seq > coalesce((SELECT max(seq) FROM brain_subagent_events
@@ -1317,8 +1328,9 @@ export class WorkerResultStore {
              ELSE created_at >= ?3 AND created_at < ?4 END
              AND NOT EXISTS (SELECT 1 FROM filing WHERE CASE WHEN place IS NULL
                THEN event.created_at <= filing.at ELSE event.seq <= place END))
-         SELECT DISTINCT detail_json ->> 'plugin' AS plugin, detail_json ->> 'tool' AS tool,
+         SELECT detail_json ->> 'plugin' AS plugin, detail_json ->> 'tool' AS tool,
            detail_json ->> 'isUnsettled' IS NOT NULL AS isUnsettled,
+           min(detail_json ->> 'savedDraft' IS NOT NULL) AS savedDraft,
            (SELECT max(created_at) FROM turn WHERE detail_json ->> 'isUnsettled'
              OR event_type IN ('cancelled', 'interrupted')) AS at
          FROM turn WHERE event_type = 'mcp_call' AND CASE
@@ -1326,12 +1338,15 @@ export class WorkerResultStore {
              ?2 OR EXISTS (SELECT 1 FROM turn WHERE event_type IN ('cancelled', 'interrupted'))
            ELSE NOT detail_json ->> 'isError'
              AND detail_json ->> 'isBegun'
-             AND EXISTS (SELECT 1 FROM turn WHERE event_type = 'interrupted') END`,
+             AND EXISTS (SELECT 1 FROM turn WHERE event_type = 'interrupted') END
+         GROUP BY 1, 2, 3 ORDER BY min(seq)`,
       )
       .all(agentId, isCancelled, turn?.from ?? null, turn?.until ?? null);
     const those = (isOpen: boolean) =>
-      actions.flatMap(({ plugin, tool, isUnsettled }) =>
-        Boolean(isUnsettled) === isOpen ? { plugin, tool } : [],
+      actions.flatMap(({ plugin, tool, isUnsettled, savedDraft }): WorkerAction[] =>
+        Boolean(isUnsettled) === isOpen
+          ? [{ plugin, tool, ...(savedDraft && { savedDraft: true as const }) }]
+          : [],
       );
     return { cutOff: those(true), doneBefore: those(false), stoppedAt: actions[0]?.at };
   }
@@ -1482,7 +1497,8 @@ const words = {
       return `Draft ${number} was saved${where}.${says} ${mayBeSent ? "Nobody knows whether it still stands. It may have been sent already." : "It has not been sent from here, and goes out only when the owner sends it or asks for that."}`;
     },
     card: (card: WorkerCard) => {
-      const { plugin, tool, sendsMessage, saysWhatSentMeans, to, isAsked, at, state } = card;
+      const { plugin, tool, sendsMessage, saysWhatSentMeans, to, isAsked, at, state, replacedBy } =
+        card;
       const what = sendsMessage
         ? `the message ${to ? `to ${quotedLabel(to)} ` : ""}through ${quotedLabel(plugin)}`
         : `the ${quotedLabel(plugin)} action ${quotedLabel(tool)}`;
@@ -1490,7 +1506,9 @@ const words = {
       const approved = isAsked
         ? `the owner had asked for exactly ${what}, so it needed no card`
         : `${shown} and approved it there`;
-      const went = `a card with ${what} went away before the owner had answered it`;
+      const went = replacedBy
+        ? `a card with ${what} was taken away before the owner had answered it, because the worker was told to go on with a change. Nothing was sent or done on that card`
+        : `a card with ${what} went away before the owner had answered it`;
       const notAsked = `the owner was not asked about ${what}`;
       const how = {
         approved: `${approved}. The call is under way`,
@@ -1574,7 +1592,8 @@ const words = {
       return `El borrador ${number} se guardó${where}.${says} ${mayBeSent ? "No se sabe si sigue ahí. Puede que ya se haya enviado." : "Desde aquí no se ha enviado, y solo sale cuando ella lo envíe o lo pida."}`;
     },
     card: (card: WorkerCard) => {
-      const { plugin, tool, sendsMessage, saysWhatSentMeans, to, isAsked, at, state } = card;
+      const { plugin, tool, sendsMessage, saysWhatSentMeans, to, isAsked, at, state, replacedBy } =
+        card;
       const what = sendsMessage
         ? `el mensaje ${to ? `para ${quotedLabel(to)} ` : ""}por ${quotedLabel(plugin)}`
         : `la acción ${quotedLabel(tool)} de ${quotedLabel(plugin)}`;
@@ -1582,7 +1601,9 @@ const words = {
       const approved = isAsked
         ? `había pedido exactamente ${what}, así que no hizo falta una tarjeta`
         : `${shown} y la aprobó ahí`;
-      const went = `una tarjeta con ${what} desapareció antes de que respondiera`;
+      const went = replacedBy
+        ? `una tarjeta con ${what} se retiró antes de que respondiera, porque el trabajo sigue con un cambio. Con esa tarjeta no se envió ni se hizo nada`
+        : `una tarjeta con ${what} desapareció antes de que respondiera`;
       const notAsked = `no se le preguntó por ${what}`;
       const how = {
         approved: `${approved}. La llamada está en marcha`,
@@ -1657,6 +1678,95 @@ const words = {
         .filter(Boolean)
         .join("; ")}.`,
   },
+  "it-IT": {
+    draft: (draft: PendingDraft) => {
+      const { number, state } = draft;
+      if (state === "open") return `La scheda per inviare la bozza ${number} è aperta.`;
+      const { app, to, subject, text, files, mayBeSent } = draftFacts(draft);
+      const where = `${app ? ` in ${quotedLabel(app)}` : ""}${to ? ` per ${quotedLabel(to)}` : ""}${subject ? `, con oggetto ${quotedLabel(subject)}` : ""}`;
+      const says = `${text ? ` Testo salvato: ${quotedLabel(text)}.` : ""}${files ? ` Allegati: ${files}.` : ""}`;
+      return `La bozza ${number} è stata salvata${where}.${says} ${mayBeSent ? "Non si sa se ci sia ancora. Potrebbe essere già partita." : "Da qui non è partita. Parte solo se la invia lei o chiede di inviarla."}`;
+    },
+    card: (card: WorkerCard) => {
+      const { plugin, tool, sendsMessage, saysWhatSentMeans, to, isAsked, at, state, replacedBy } =
+        card;
+      const what = sendsMessage
+        ? `il messaggio ${to ? `per ${quotedLabel(to)} ` : ""}tramite ${quotedLabel(plugin)}`
+        : `l’azione ${quotedLabel(tool)} di ${quotedLabel(plugin)}`;
+      const shown = `le è apparsa una scheda con ${what}`;
+      const approved = isAsked
+        ? `aveva chiesto proprio ${what}, quindi non serviva una scheda`
+        : `${shown} e l’ha approvata lì`;
+      const went = replacedBy
+        ? `la scheda con ${what} è stata ritirata prima che rispondesse perché la richiesta è cambiata. Con quella scheda non è stato inviato né eseguito nulla`
+        : `una scheda con ${what} è sparita prima che rispondesse`;
+      const notAsked = `non le è stato chiesto nulla su ${what}`;
+      const how = {
+        approved: `${approved}. La chiamata è in corso`,
+        done: `${approved}. Il plugin ha risposto alla chiamata${saysWhatSentMeans ? ". Se il messaggio risulta inviato, significa che è stato accettato per l’invio. La risposta non indica se sia arrivato o sia stato letto" : ""}`,
+        refused: `${approved}. Il plugin ha risposto alla chiamata con un errore`,
+        not_run: `${approved}. ${notSent("it-IT", card) ?? "La chiamata si è fermata prima di arrivare al plugin"}`,
+        unreadable: `${approved}. Il plugin ha risposto, ma Overseer non ha potuto leggere la risposta. Non si sa se l’azione sia stata eseguita`,
+        unknown: `${approved}. Il plugin non ha risposto. Non si sa se l’azione sia stata eseguita`,
+        declined: `${shown} e l’ha rifiutata`,
+        unanswered: `${shown}, che si è chiusa senza risposta`,
+        aside: `${shown}, ancora in attesa di una sua risposta`,
+        away: went,
+        withdrawn: went,
+        screen_lost: went,
+        over: notAsked,
+        no_screen: notAsked,
+        outdated_app: notAsked,
+        unshowable: notAsked,
+        busy: notAsked,
+      }[state];
+      const timing =
+        isAsked && state === "done"
+          ? " Se un tentativo precedente è fallito prima dell’invio, indica quando è avvenuto l’invio stavolta."
+          : "";
+      return `Dal registro di Overseer, indipendente dal lavoro: ${minute(at)} ${how}.${timing}`;
+    },
+    answered: "Risolto: ",
+    earlier: "Precede la risposta alla sua richiesta. Se non coincidono fa fede la risposta.",
+    notDone: "Da fare: ",
+    undone: "Manca: ",
+    empty: "Ha cercato senza trovare nulla: ",
+    unknown: "I dati non lo chiariscono: ",
+    unfiled:
+      "Il lavoro è finito senza consegnare un risultato. Leggi la risposta usando l’identificativo.",
+    failed: "Il lavoro non è riuscito, quindi non dà indicazioni sulla risposta. ",
+    cancelled: "Si è fermato prima di ottenere una risposta.",
+    cutOff: (actions: readonly WorkerAction[]) =>
+      `Quando si è fermato era già in corso ${actions.map(forOwner["it-IT"].action).join(" e ")}, quindi potrebbe essere andata a buon fine.`,
+    doneBefore: (actions: readonly WorkerAction[], hasFiled: boolean) =>
+      `Con risposta e senza errori ${hasFiled ? "fra quel risultato e l’interruzione" : "prima di allora"}: ${actions.map(forOwner["it-IT"].action).join(" e ")}.`,
+    reference: "Decisione di: ",
+    uncertain: "Resta in sospeso: ",
+    certain: "Nessun dubbio segnalato.",
+    files: "file sul computer di Overseer",
+    notes: "note",
+    someFailed: "alcune ricerche non sono riuscite",
+    closed: "lì c’è un’area a cui i lavori non hanno accesso",
+    used: (sources: string) => `Fonti consultate: ${sources || "nessuna"}.`,
+    before: (sources: string) => `Prima della sua ultima istruzione: ${sources}.`,
+    tried: (sources: string) => `Tentativi falliti: ${sources}.`,
+    source: (project: string, revision?: string) =>
+      revision ? `Da ${project}, versione ${revision}.` : `Da ${project}, versione non indicata.`,
+    superseded: (revision: string) =>
+      `Dato superato. Il progetto è alla versione ${revision}. Controlla prima di farci affidamento.`,
+    followUp: {
+      unfiled: (n: number) =>
+        `L’ultimo messaggio ha risposto alla domanda successiva ${n} e non cambia questo risultato.`,
+      failed: (n: number) =>
+        `La richiesta successiva ${n} non è riuscita. Questo è l’ultimo risultato consegnato.`,
+      cancelled: (n: number) =>
+        `La richiesta successiva ${n} si è fermata. Questo è l’ultimo risultato consegnato.`,
+    },
+    result: "risultato",
+    profile: "Profilo: ",
+    stillOpen: ({ isWorkedOn, running, unnamed, onCard }: Interim) =>
+      `Per la stessa richiesta resta in sospeso anche questo: ${[isWorkedOn && "il lavoro sulla richiesta continua", running.length > 0 && `in corso: ${running.join(", ")}`, onCard.length > 0 && `in attesa di una risposta su una scheda: ${onCard.join(", ")}`, unnamed > 0 && `${unnamed} ${running.length + onCard.length ? "in più" : unnamed > 1 ? "altri" : "altro"}`].filter(Boolean).join("; ")}.`,
+  },
 } satisfies Record<VoiceLocale, unknown>;
 
 export const draftText = words.en.draft;
@@ -1727,6 +1837,8 @@ export function workerResultText(result: WorkerResult, locale: VoiceLocale = "en
   return `[${result.handle}] ${result.taskName}. ${body.join(" ").trim()}`;
 }
 
+type AskedFor = Pick<WorkerCard, "plugin" | "tool" | "sendsMessage" | "to" | "isAsked">;
+
 /** What a result comes to for the owner. The other words are for whoever started the worker. */
 const forOwner = {
   en: {
@@ -1753,7 +1865,7 @@ const forOwner = {
         ? `${saved}. Nobody knows whether it is still there. It may have been sent already.`
         : `${saved} and left unsent.`;
     },
-    card: ({ plugin, tool, sendsMessage, to, isAsked }: Omit<WorkerCard, "state">) => {
+    card: ({ plugin, tool, sendsMessage, to, isAsked }: AskedFor) => {
       const allowed = isAsked ? "asked for" : "approved";
       const what = sendsMessage
         ? `message${to ? ` to ${to}` : ""}`
@@ -1768,6 +1880,7 @@ const forOwner = {
         elsewhere: `The ${what} was ${done} another way, so your approval was not needed.`,
         unknown: `Nobody knows whether the ${what} was ${done}.`,
         unapproved: `The ${what} was not ${done}, because you had not approved it yet.`,
+        replaced: `The ${what} was not ${done} as it first stood, because the work went on with a change.`,
       };
     },
     work: { failed: "The work on it failed.", stopped: "The work on it was stopped." },
@@ -1796,7 +1909,7 @@ const forOwner = {
         ? `${saved}. No se sabe si sigue ahí. Puede que ya se haya enviado.`
         : `${saved} y se ha dejado sin enviar.`;
     },
-    card: ({ plugin, tool, sendsMessage, to, isAsked }: Omit<WorkerCard, "state">) => {
+    card: ({ plugin, tool, sendsMessage, to, isAsked }: AskedFor) => {
       const allowed = isAsked ? "pedido" : "aprobado";
       const it = sendsMessage ? "lo" : "la";
       const what = sendsMessage
@@ -1813,15 +1926,66 @@ const forOwner = {
         elsewhere: `${The} ${what} se ha ${done} por otra vía, así que tu aprobación no hizo falta.`,
         unknown: `No se sabe si ${the} ${what} se ha ${done}.`,
         unapproved: `${The} ${what} no se ha ${done}, porque todavía no ${it} habías aprobado.`,
+        replaced: `${The} ${what} no se ha ${done} como estaba al principio, porque el trabajo siguió con un cambio.`,
       };
     },
     work: { failed: "El trabajo en ello falló.", stopped: "El trabajo en ello se detuvo." },
   },
+  "it-IT": {
+    answered: "",
+    undone: "Manca: ",
+    empty: "Non ho trovato nulla: ",
+    unknown: "Non è certo: ",
+    failed: "Non è stato possibile finire il lavoro",
+    partFailed: "Una parte non è riuscita.",
+    uncertain: "Resta in sospeso: ",
+    action: ({ plugin, tool }: WorkerAction) =>
+      `l’azione ${quotedLabel(tool)} di ${quotedLabel(plugin)}`,
+    maybeDone: (action: string) => `Non si sa se l’azione sia stata eseguita: ${action}.`,
+    doneBefore: (action: string, hasFiled: boolean) =>
+      `Fatto ${hasFiled ? "da allora" : "prima di allora"}: ${action}.`,
+    superseded: (revision: string) =>
+      `Il progetto è già alla versione ${revision}, quindi le cose potrebbero essere cambiate.`,
+    draft: (pending: LeftDraft) => {
+      const { app, to, mayBeSent } = draftFacts(pending);
+      const draft = `bozza${to ? ` per ${to}` : ""}`;
+      if (pending.state === "open")
+        return `La ${draft} è su una scheda in attesa della tua risposta.`;
+      const saved = `Ho salvato una ${draft}${app ? ` in ${app}` : ""}`;
+      return mayBeSent
+        ? `${saved}. Non so se ci sia ancora. Potrebbe essere già partita.`
+        : `${saved} senza inviarla.`;
+    },
+    card: ({ plugin, tool, sendsMessage, to, isAsked }: AskedFor) => {
+      const allowed = isAsked ? "la tua richiesta" : "la tua approvazione";
+      const what = sendsMessage
+        ? `messaggio${to ? ` per ${to}` : ""}`
+        : `operazione ${quotedLabel(tool)} di ${quotedLabel(plugin)}`;
+      const [the, The] = sendsMessage ? ["il ", "Il "] : ["l’", "L’"];
+      const done = sendsMessage ? "inviato" : "eseguita";
+      return {
+        done: `${The}${what} è ${sendsMessage ? "stato accettato per l’invio" : "stata eseguita"}.`,
+        declined: `${The}${what} non risulta ${done} perché hai rifiutato.`,
+        refused: `${The}${what} ha dato errore nonostante ${allowed}.`,
+        unreached: `${The}${what} non risulta ${done} nonostante ${allowed}.`,
+        askedAnew: `${The}${what} è rimast${sendsMessage ? "o" : "a"} in sospeso. L’approvazione precedente non valeva più per la nuova versione. È comparsa una nuova scheda.`,
+        elsewhere: `${The}${what} risulta ${done} per un’altra via. Non è servita la tua approvazione.`,
+        unknown: `Non si sa se ${the}${what} risulti ${done}.`,
+        replaced: `${The}${what} non è stat${sendsMessage ? "o" : "a"} ${done} nella forma iniziale perché la richiesta è cambiata.`,
+        unapproved: `${The}${what} non risulta ${done} perché mancava ancora la tua approvazione.`,
+      };
+    },
+    work: { failed: "Il lavoro non è riuscito.", stopped: "Il lavoro si è fermato." },
+  },
 } satisfies Record<VoiceLocale, unknown>;
 
 /** Whether the work goes by another card or by what was done another way, whatever became of this one. */
-export const isMadeUpFor = ({ closed, isAskedAnew }: Pick<WorkerCard, "closed" | "isAskedAnew">) =>
-  isAskedAnew === true || closed === "sent";
+export const isMadeUpFor = ({
+  closed,
+  isAskedAnew,
+  replacedBy,
+}: Pick<WorkerCard, "closed" | "isAskedAnew" | "replacedBy">) =>
+  isAskedAnew === true || closed === "sent" || replacedBy !== undefined;
 
 /** What became of a message or another call of a worker, by the record of its card, for the owner. */
 export function cardOutcome(card: WorkerCard | UnansweredCard, locale: VoiceLocale = "en"): string {
@@ -1842,9 +2006,13 @@ export function cardOutcome(card: WorkerCard | UnansweredCard, locale: VoiceLoca
     case "unreadable":
       return w.unknown;
     default:
-      return w.unapproved;
+      return card.replacedBy ? w.replaced : w.unapproved;
   }
 }
+
+/** That an app took a message for sending, for the owner. */
+export const messageSent = (to?: string, locale: VoiceLocale = "en"): string =>
+  forOwner[locale].card({ plugin: "", tool: "", sendsMessage: true, ...(to && { to }) }).done;
 
 /** That the work on a request ended without being done, for the owner. */
 export const workOutcome = (state: "failed" | "stopped", locale: VoiceLocale = "en") =>

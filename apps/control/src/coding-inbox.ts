@@ -48,6 +48,14 @@ const TEXTS: Record<VoiceLocale, Record<NotTaken, string>> = {
     unconfirmed:
       "T3 Code no ha confirmado tu respuesta. Puedes enviarla otra vez. Solo cuenta la primera que llegue.",
   },
+  "it-IT": {
+    closed: "La domanda non è più in attesa di risposta, quindi la tua risposta non è partita.",
+    unsent: "La tua risposta non è partita perché il lavoro non è accessibile. Riprova più tardi.",
+    refused: "T3 Code non ha accettato la tua risposta. La domanda è ancora aperta.",
+    outdone: "La domanda è già chiusa e questa risposta non è stata presa in considerazione.",
+    unconfirmed:
+      "T3 Code non ha confermato la tua risposta. Puoi inviarla di nuovo. Conta solo la prima che arriva.",
+  },
 };
 
 /** Says to the owner what became of their answer, in their language. */

@@ -29,6 +29,7 @@ import {
 } from "./voice-scenes.ts";
 import { z } from "zod";
 import {
+  isPrivatePersona,
   personaLanguage,
   personaReadingStyle,
   resolvePersonaVoice,
@@ -63,6 +64,7 @@ import {
   type VoiceLocale,
   VOICE_TROUBLE_STATUS,
   voiceTroubleText,
+  personaLanguageField,
 } from "@overseer/protocol";
 import {
   LiveCreditsExhausted,
@@ -153,7 +155,7 @@ import { SQLiteError } from "bun:sqlite";
 import { askOwnerTool, bindAskOwner } from "./ask-owner.ts";
 import { bindRequestTools, type RequestChanges } from "./request-tools.ts";
 import { PhoneActions, parseCallMotion } from "./phone-actions.ts";
-import { phoneReadNames, phoneUpdate, type PhoneReadings } from "./phone-readings.ts";
+import { calendarDays, phoneReadNames, phoneUpdate, type PhoneReadings } from "./phone-readings.ts";
 import { contactsUpdate, phoneContactsTool, type PhoneContacts } from "./phone-contacts.ts";
 import {
   filesAnswer,
@@ -578,6 +580,8 @@ type PhoneUnlockOffer = {
   approve: () => Promise<boolean>;
 };
 type SocketData = {
+  phoneCallAlerts?: boolean;
+  pendingCallAlert?: () => boolean;
   phoneUnlock?: PhoneUnlockOffer;
   callDevice?: CallDevice;
   useOpenAiNegotiatedChannel: boolean;
@@ -5267,9 +5271,28 @@ export function createControlService(options: ControlServiceOptions = {}) {
         }
         if (
           !handoffs.active(authenticated.deviceId) ||
-          !options.phoneReadings.accept(authenticated.deviceId, update)
+          !options.phoneReadings.accept(
+            authenticated.deviceId,
+            update,
+            url.searchParams.has("days"),
+          )
         )
           return errorResponse("forbidden", "Active owner device required", 403);
+        // An app from before it could answer for given days does not say that it can.
+        if (update.kind !== "calendar" || !url.searchParams.has("days"))
+          return new Response(null, { status: 204 });
+        return json({ asked: options.phoneReadings.asked(authenticated.deviceId) });
+      }
+      if (
+        request.method === "POST" &&
+        url.pathname === "/v1/android/devices/self/calendar-days" &&
+        options.phoneReadings
+      ) {
+        if (authenticated.kind !== "device" || !handoffs.active(authenticated.deviceId))
+          return errorResponse("forbidden", "Active Android device authorization required", 403);
+        const answer = calendarDays.safeParse(await request.json().catch(() => undefined));
+        if (!answer.success) return errorResponse("invalid_request", "Invalid calendar", 400);
+        options.phoneReadings.answer(authenticated.deviceId, answer.data);
         return new Response(null, { status: 204 });
       }
       const textsMatch = /^\/v1\/android\/devices\/self\/texts(\/answer)?$/.exec(url.pathname);
@@ -7179,6 +7202,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
               else holders.delete(init.sessionId);
             }
             data.owner = init.owner;
+            data.phoneCallAlerts =
+              value.phoneCallAlerts === 1 &&
+              !!options.phoneLineLive &&
+              !phoneCall &&
+              init.owner === "android" &&
+              data.principal.kind === "device" &&
+              !init.visit;
             if (
               value.reminderWatch === 1 &&
               init.owner === "android" &&
@@ -7291,7 +7321,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               init.owner === "android" &&
               init.provider === "openai" &&
               !requestsPhoneCall &&
-              (persona.id === "sky" || persona.id === "marta") &&
+              isPrivatePersona(persona.id) &&
               !options.isPhoneCallSession?.(init.sessionId) &&
               options.sessionTrustTier?.(init.sessionId) === "owner";
             if (acceptsCalendar)
@@ -7309,6 +7339,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 sessionId: init.sessionId,
                 connectionEpoch: epoch,
                 // Older clients strictly validate this frame. Only acknowledge advertised capabilities.
+                ...(data.phoneCallAlerts && { phoneCallAlerts: 1 }),
                 ...(value.ownerSpeech === 1 && { ownerSpeech: 1 }),
                 ...(value.phoneHold === 1 && { phoneHold: 1 }),
                 ...(data.reminderWatch && { reminderWatch: data.reminderWatch.id }),
@@ -7326,7 +7357,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   id: persona.id,
                   revision: persona.revision,
                   displayName: persona.displayName,
-                  ...(persona.language ? { language: persona.language } : {}),
+                  ...personaLanguageField(persona.language),
                 },
                 ...(init.provider === "openai" && data.useOpenAiNegotiatedChannel
                   ? { openaiDataChannelId: OPENAI_WEBRTC_DATA_CHANNEL_ID }
@@ -8039,6 +8070,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
             }
             return;
           }
+          if (data.phoneCallAlerts && value.type === "control.check") {
+            socket.send(JSON.stringify({ type: "control.alive" }));
+            return;
+          }
           if (isPhoneLineLiveWsMessage(value)) {
             await handlePhoneLineLiveWsMessage({
               endpoint: options.phoneLineLive,
@@ -8065,6 +8100,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 if (!current || current.connectionEpoch !== data.epoch) {
                   throw new Error("Control session is stale");
                 }
+                // A panel read on this very socket acknowledges the start hint.
+                if (value.type === "phone_line.active_call.get") delete data.pendingCallAlert;
               },
               send: (event) => {
                 if (closed || !clients.has(socket)) return false;
@@ -8461,6 +8498,40 @@ export function createControlService(options: ControlServiceOptions = {}) {
     return isDesktopApp || !!inboxAccess(data);
   }
 
+  function alertPhone(socket: ServerWebSocket<SocketData>, data: SocketData, delay = 1000) {
+    const pending = data.pendingCallAlert;
+    if (!pending || !pending()) return;
+    if (
+      closed ||
+      data.isReleased ||
+      !data.sessionId ||
+      data.principal.kind !== "device" ||
+      socket.readyState !== 1
+    )
+      return;
+    try {
+      const { deviceId } = data.principal;
+      if (
+        !ledger
+          .androidDevices()
+          .some((device) => device.deviceId === deviceId && device.status === "active")
+      )
+        return;
+      ledger.assertSessionAuthorized(data.sessionId, deviceId);
+      if (ledger.currentSessionConnection(data.sessionId)?.connectionEpoch !== data.epoch) return;
+      socket.send(JSON.stringify({ type: "phone_line.active_call.started" }));
+    } catch (error) {
+      if (!busy(error)) {
+        options.onError?.(error);
+        return;
+      }
+    }
+    // Even a successful send can be lost at the native bridge. Back off for a hidden page.
+    setTimeout(() => {
+      if (data.pendingCallAlert === pending) alertPhone(socket, data, Math.min(20_000, delay * 2));
+    }, delay).unref();
+  }
+
   const stopInboxChanges = ledger.phoneErrands.onInboxChange(() => {
     conversationFeed?.inboxMoved();
     for (const [socket, data] of clients) {
@@ -8535,6 +8606,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
    */
   const ownerChatLanguage = (input: OwnerChat) =>
     cardLanguage(ledger, ownerChatTarget(input).target?.sessionId ?? input.sessionId);
+
+  const escalationLanguage = (sessionId: string) =>
+    ownerChatLanguage({ sessionId: chatAskedFrom(ledger, sessionId), offFullLine: true });
 
   return {
     server,
@@ -8771,10 +8845,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             ? bindOwnerEscalationTool({
                 sessionId,
                 isAuthorized: isCurrent,
-                ownerLanguage: ownerChatLanguage({
-                  sessionId: chatAskedFrom(ledger, sessionId),
-                  offFullLine: true,
-                }),
+                ownerLanguage: escalationLanguage(sessionId),
                 onEscalate: options.onOwnerEscalation,
                 saidOnCall: () => options.saidOnPhoneCall?.(sessionId) ?? "",
                 asyncScrubber: options.phoneDataScrubber,
@@ -10943,6 +11014,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       };
     },
     ownerChatLanguage,
+    escalationLanguage,
     /** Tell the connected owner when the daemon or provider ends a call. */
     broadcastVoiceCallEnded(
       sessionId: string,
@@ -11117,6 +11189,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
     },
     phoneLineControl,
     callPhones,
+    phoneCallStarted(stillActive: () => boolean) {
+      for (const [socket, data] of clients) {
+        if (!data.phoneCallAlerts) continue;
+        data.pendingCallAlert = stillActive;
+        alertPhone(socket, data);
+      }
+    },
     /** Whether results and reminders can alert the owner's phone after a call. */
     reachesPhone: () => inboxDelivery.reachesPhone,
     async close() {

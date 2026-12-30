@@ -18,7 +18,7 @@ export function callCalendarContext(slots: Pick<AmbientSlots, "withdrawn"> | und
 export const callCalendarTool = {
   name: "read_call_calendar",
   description:
-    "Read the calendars that the owner's device shares with the call that they are on, as it last sent them: every event from two days before to three days after. The voice assistant on that call has the same. Any other day is unknown, not free.",
+    "Read the calendars that the owner's device shares with the call that they are on, as it last sent them: every event from two days before to three days after. The voice assistant on that call has the same. Any other day is unknown here, not free. read_phone_calendar can have it, if there is one.",
   inputSchema: z.strictObject({}),
   validateRawArguments: true,
 } as const;

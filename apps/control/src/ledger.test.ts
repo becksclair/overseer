@@ -5491,19 +5491,18 @@ describe("SQLite ledger", () => {
       revision: 6,
       settings: { persona_id: "sky", schema_version: 3 },
     });
-    expect(ledger.sessionSettings("legacy-persona").desired.persona_id).toBe("base");
-    expect(ledger.personaSnapshot("legacy-persona")).toMatchObject({
-      id: "base",
-      revision: 1,
-      voices: { openai: "marin" },
-      hashes: {
-        package: "76aefe63f1fa13ad2db6c25e910097050d7be944682be9b1860799b8836ff684",
-      },
-    });
+    expect(ledger.sessionSettings("legacy-persona").desired.persona_id).toBe("sky");
+    expect(ledger.personaSnapshot("legacy-persona").id).toBe("sky");
+    expect(
+      ledger.database
+        .query(
+          "SELECT package_hash FROM session_persona_snapshots WHERE session_id='legacy-persona'",
+        )
+        .get(),
+    ).toEqual({ package_hash: legacyBaseV1Snapshot().hashes.package });
     const personas = loadBundledPersonas();
     const revisionOf = (id: string) => personas.get(id).revision;
     expect(ledger.personaCatalog()).toEqual([
-      expect.objectContaining({ id: "base", revision: revisionOf("base") }),
       expect.objectContaining({
         id: "kate-public",
         revision: revisionOf("kate-public"),
@@ -5516,6 +5515,13 @@ describe("SQLite ledger", () => {
         revision: revisionOf("marta-public"),
         language: "es-ES",
         audience: "public",
+      }),
+      expect.objectContaining({
+        id: "renata",
+        revision: revisionOf("renata"),
+        voices: [
+          { id: "voice_6b3305bc96b48191b9e3161f76fea45b", label: "Firenze Viva", outputGainDb: 4 },
+        ],
       }),
       expect.objectContaining({
         id: "renata-public",
@@ -5624,7 +5630,7 @@ describe("SQLite ledger", () => {
     expect(() => t3Ledger(path, settings)).toThrow("changed without a revision bump");
   });
 
-  test("keeps frozen Base revision 1 snapshots while new sessions adopt the bundled revision", () => {
+  test("retired Base sessions follow the owner default after restart", () => {
     const path = databasePath();
     const bundled = loadBundledPersonas();
     const settings = { ...DEFAULT_VOICE_SETTINGS, persona_id: "base" };
@@ -5674,10 +5680,18 @@ describe("SQLite ledger", () => {
       settings,
     );
     expect(ledger.personaSnapshot("persona-old")).toEqual(oldSnapshot);
-    expect(ledger.personaSnapshot("persona-new")).toMatchObject({
-      revision: bundled.get("base").revision,
-      hashes: { package: bundled.get("base").hashes.package },
-    });
+    expect(ledger.personaSnapshot("persona-new").id).toBe("sky");
+    const defaults = ledger.defaultSettings();
+    ledger.updateDefaultSettings(defaults.revision, { ...defaults.settings, persona_id: "renata" });
+    for (const sessionId of ["persona-old", "persona-new"]) {
+      expect(ledger.personaSnapshot(sessionId)).toMatchObject({
+        id: "renata",
+        language: "it-IT",
+        displayName: "Renata",
+      });
+      expect(ledger.sessionSettings(sessionId).desired.persona_id).toBe("renata");
+      expect(ledger.sessionChatMessages(sessionId).assistantName).toBe("Renata");
+    }
     ledger.close();
   });
 

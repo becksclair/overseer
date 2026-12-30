@@ -448,6 +448,22 @@ const QUESTION_OVER: Record<
     "handed off":
       "Ya no puedo acceder a este trabajo desde aquí. Si la pregunta sigue esperando, respóndela en T3 Code.",
   },
+  "it-IT": {
+    answered: {
+      owner: (answer) => lines("La tua risposta:", answer),
+      her: (answer) => lines("Ho risposto per te:", answer),
+    },
+    unconfirmed: {
+      gone: "T3 Code non ha confermato la ricezione, ma la domanda non è più in attesa di risposta.",
+      stopped: "Il lavoro si è fermato prima che T3 Code confermasse la ricezione.",
+      "handed off":
+        "T3 Code non ha confermato la ricezione e da qui non posso più accedere al lavoro. Se la domanda è ancora aperta, rispondi in T3 Code.",
+    },
+    gone: "La domanda non è più aperta. È arrivata una risposta in T3 Code o il lavoro è proseguito senza.",
+    stopped: "Il lavoro si è fermato prima che arrivasse una risposta.",
+    "handed off":
+      "Non posso più accedere al lavoro da qui. Se la domanda è ancora aperta, rispondi in T3 Code.",
+  },
 };
 
 /** Puts how the job ended into the inbox, for `JobAlerts` to see that the owner hears of it. */
@@ -542,6 +558,24 @@ const CODING: Record<
         "El trabajo de programación se ha detenido junto con la solicitud que lo había iniciado. Su hilo en T3 Code y lo que llevaba hecho siguen ahí, así que se puede retomar.",
       [MANUAL]:
         "Ya no se puede seguir el trabajo de programación desde aquí, así que no se sabe cómo ha terminado. Está en T3 Code.",
+    },
+  },
+  "it-IT": {
+    job: "Un lavoro di programmazione",
+    question: "C’è una domanda su un lavoro di programmazione",
+    other: (status) => `Si è concluso con lo stato «${status}».`,
+    end: {
+      completed: "Il lavoro di programmazione è finito.",
+      failed: "Il lavoro di programmazione non è riuscito.",
+      interrupted: "Il lavoro di programmazione si è interrotto.",
+      cancelled: "Il lavoro di programmazione è stato annullato in T3 Code.",
+      rolled_back: "Le modifiche del lavoro di programmazione sono state annullate.",
+      [STOPPED_WITH_GOAL]:
+        "Il lavoro di programmazione si è fermato insieme al suo obiettivo. La conversazione e quanto già fatto sono ancora disponibili.",
+      [STOPPED_WITH_REQUEST]:
+        "Il lavoro di programmazione si è fermato insieme alla richiesta che l’aveva avviato. La conversazione su T3 Code e quanto già fatto sono ancora disponibili, quindi si può riprendere.",
+      [MANUAL]:
+        "Da qui non è più possibile seguire il lavoro di programmazione, quindi non so come sia finito. Lo trovi su T3 Code.",
     },
   },
 };

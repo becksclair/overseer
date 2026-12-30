@@ -27,7 +27,7 @@ import {
   loadSkyphoneSkills,
 } from "../apps/control/src/phone-call-prompt.ts";
 import { loadBundledPersonas, resolvePersonaVoice } from "../packages/personas/src/index.ts";
-import { resolveVoiceLocale } from "../packages/protocol/src/index.ts";
+
 import {
   codesIn,
   createTranscriber,
@@ -44,6 +44,8 @@ import { liveUsd, noteCall } from "./voice-spend.ts";
 const projectRoot = resolve(import.meta.dir, "..");
 const defaultRecord = () => join(homedir(), ".overseer", "voice-probes.jsonl");
 
+const probeLocale = (id: ProbeSpec["persona"]) =>
+  id === "marta-public" ? ("es-ES" as const) : ("en" as const);
 const PERSONAS = ["kate-public", "marta-public"] as const;
 
 const filled = (field: unknown) => typeof field === "string" && field.trim().length > 0;
@@ -82,7 +84,7 @@ if (!skyphoneSkills.length) throw new Error("Her phone playbooks could not be lo
 
 function sessionFor({ persona: id, brief }: ProbeSpec, now = new Date()) {
   const persona = personas.get(id)!;
-  const locale = resolveVoiceLocale(persona.language);
+  const locale = probeLocale(id);
   const { instructions } = buildExternalPublicPhoneInstructions({
     persona,
     phoneLine: { martaSurname: "Serrano", kateSurname: "Vance" },
@@ -222,7 +224,7 @@ if (import.meta.main) {
   const specs: ProbeSpec[] = values.spec
     ? [parseSpec(await Bun.file(values.spec).json())]
     : Array.from({ length: sessions }, (_, index) =>
-        codeSet(resolveVoiceLocale(personas.get(persona)!.language), seed * 1_000 + index),
+        codeSet(probeLocale(persona), seed * 1_000 + index),
       );
   const path = defaultRecord();
   const wording = wordingOf(specs[0]!.persona);

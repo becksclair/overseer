@@ -95,6 +95,7 @@ describe.each(WHERE)("after a call %s", (_where, onApp) => {
     let changed!: (snapshot: object, brief: string) => void;
     const at = await setup({
       onApp,
+      personaId: onApp ? "sky" : "marta",
       extra: {
         plugins: {
           approvedSenders: async () => senders,

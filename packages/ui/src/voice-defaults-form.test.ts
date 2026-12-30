@@ -96,6 +96,7 @@ const capabilities = {
       ],
     },
     { id: "base", revision: 1, displayName: "Base" },
+    { id: "renata", revision: 1, displayName: "Renata" },
     { id: "kate-public", revision: 2, displayName: "Kate (Public)", audience: "public" },
   ],
   realtime: {
@@ -239,7 +240,7 @@ test("each control saves on change, and the status follows the write", async () 
 
 test("personas for phone calls with other people are not offered", async () => {
   const ui = await form();
-  expect(ui.persona.options.map(({ value }) => value)).toEqual(["sky", "marta", "base"]);
+  expect(ui.persona.options.map(({ value }) => value)).toEqual(["sky", "marta", "renata"]);
 });
 
 test("a new persona offers and saves its own voices, or none when it has no choice", async () => {
@@ -253,10 +254,10 @@ test("a new persona offers and saves its own voices, or none when it has no choi
   await ui.defaults.settled();
   expect(ui.saved()).toMatchObject({ persona_id: "sky", realtime: { voice: "bright" } });
 
-  ui.persona.pick("base");
+  ui.persona.pick("renata");
   await ui.defaults.settled();
   expect(ui.voiceField.hidden).toBe(true);
-  expect(ui.saved().persona_id).toBe("base");
+  expect(ui.saved().persona_id).toBe("renata");
   expect(ui.saved().realtime).not.toHaveProperty("voice");
 });
 
