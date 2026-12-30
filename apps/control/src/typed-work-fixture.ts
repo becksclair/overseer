@@ -545,6 +545,7 @@ export async function startTypedWork(
         });
     },
     received: messenger.received,
+    attachmentAttempts: messenger.attachmentAttempts,
     /** The harmless plugin tools that a worker used. */
     notes: messenger.calls,
     holdAnswers: messenger.holdAnswers,

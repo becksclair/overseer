@@ -844,7 +844,11 @@ for (const decision of ["deny", "approve"] as const) {
       "cancel",
       "Discard it.",
       [],
-      [["send_input", { target, message: "Cancel this draft." }], "answers"],
+      [
+        ["send_input", { target, message: "Cancel this draft." }],
+        ["wait_agent", { targets: [target] }],
+        "answers",
+      ],
     );
     owner.approve(await owner.card(), decision);
     await answer;

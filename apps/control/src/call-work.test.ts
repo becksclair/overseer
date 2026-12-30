@@ -29,7 +29,14 @@ import {
 import { FakePhoneLines, openCall, putPhoneLineSettings } from "./phone-runtime-fixture.ts";
 import { openAiCall } from "./runtime-fixture.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
-import { type Call, CARDS, openRequestsIn, startTypedWork, writes } from "./typed-work-fixture.ts";
+import {
+  type Call,
+  CARDS,
+  openRequestsIn,
+  startTypedWork,
+  waitsAgain,
+  writes,
+} from "./typed-work-fixture.ts";
 import { NOTHING_TO_ADD, VOICE_SPEAKS_WITH_THEM, voiceNoteTag } from "./voice-note.ts";
 
 useBrainDaemon();
@@ -2474,7 +2481,7 @@ const ASKS_FIRST: Call = [
 ];
 for (const isUp of [false, true])
   test(`a caller does not wait for the owner's approval (${isUp ? "asked for before" : "asked for meanwhile"})`, async () => {
-    const line = await looks({}, [ASKS_FIRST, { says: SAVED }]);
+    const line = await looks({}, [ASKS_FIRST, waitsAgain, { says: SAVED }]);
     const caller = await strangerOn(line);
     if (isUp) {
       line.release();

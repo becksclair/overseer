@@ -22,6 +22,7 @@ import {
 } from "./brain-driver-daemon.ts";
 import { REQUEST_OVER } from "./brain-subagents.ts";
 import { cardAnswer, type CardAnswer, type RetiredCardKind } from "./card-answers.ts";
+import { cardWaitOf } from "./card-waits.ts";
 import { cardScreen } from "./card-screen-fixture.ts";
 import { command, task } from "./brain-driver-fixture.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
@@ -131,6 +132,9 @@ async function ask(
   on.socket.send({ ...input, source: on.sessionId === "mac" ? "desktop" : "android" });
   return (await on.card()) as Card;
 }
+/** The fixture has received the next request, even if its answer is held. */
+const nextStep = (work: Work, step: "wait_agent" | "peek_context" | "Done") =>
+  until(() => work.requests.at(-1)?.got.split(" ")[0] === step, step);
 const requestEnded = (work: Work, id = "send") => until(() => work.state(id) === "completed");
 /** A spawn can return with the card still up. Its request ending says nothing about the action. */
 async function isDone(work: Work, id = "send") {
@@ -139,18 +143,61 @@ async function isDone(work: Work, id = "send") {
 }
 const quiet = () => Bun.sleep(150);
 
+const attachmentOutcomes = [
+  ["approve", "Ana", "The plugin answered the call.", "The menu went out."],
+  ["approve", "Nobody", "The plugin answered the call with an error.", "The attachment failed."],
+  ["deny", "Ana", "declined it.", "You declined the attachment."],
+] as const;
+
+test.each(attachmentOutcomes)(
+  "restart during wait_agent, then %s for %s",
+  async (decision, to, outcome, message) => {
+    const { work, mac, tablet } = await devices();
+    const { approvalId } = await ask(work, await mac(), "answer", to);
+    const wait = () => cardWaitOf(work.ledger.database, "send")?.state;
+    const answers = () =>
+      work.ledger
+        .replay("mac", 0)
+        .events.flatMap((event) =>
+          event.type === "AssistantTurnFinal" ? [event.payload.text] : [],
+        );
+
+    await nextStep(work, "wait_agent");
+    await until(() => wait() === "waiting", "the request to wait for the helper");
+    await work.restart();
+    await until(() => wait() === "parked", "the request to park");
+
+    const other = await tablet();
+    const card = await other.sees(approvalId);
+    expect(answers()).toEqual([]);
+    expect(work.attachmentAttempts).toEqual([]);
+
+    const before = work.requests.length;
+    work.follow([waitsAgain, { says: message }]);
+    other.elsewhere(other.approval(card, decision));
+    await isDone(work);
+    await until(
+      () =>
+        !work.ledger.database.query("SELECT 1 FROM job_alerts WHERE task_id = 'task-send'").get(),
+      "the job to settle",
+    );
+    expect(work.requests[before]!.text).toContain("is settled");
+    expect(work.requests[before]!.text).toContain(outcome);
+    expect(wait()).toBeUndefined();
+    expect(answers()).toEqual([message]);
+
+    await work.restart();
+    await (await mac()).say("next", "What time is it?", [], [{ says: "Noon." }]);
+    expect(answers()).toEqual([message, "Noon."]);
+    expect(work.requests.filter((r) => r.tools.includes("write_to_owner"))).toHaveLength(0);
+    expect(work.attachmentAttempts).toEqual(decision === "approve" ? [to] : []);
+    expect(work.received).toEqual(decision === "approve" && to === "Ana" ? [FILE] : []);
+  },
+);
+
 describe("a helper whose request ended with its card still up", () => {
   for (const restart of [false, true]) {
-    test.each([
-      ["approve", "Ana", "The plugin answered the call.", "The menu went out."],
-      [
-        "approve",
-        "Nobody",
-        "The plugin answered the call with an error.",
-        "The attachment failed.",
-      ],
-      ["deny", "Ana", "declined it.", "You declined the attachment."],
-    ] as const)(
+    test.each(attachmentOutcomes)(
       `%s for %s, ${restart ? "restart before the report" : "without a restart"}`,
       async (decision, to, outcome, message) => {
         const { work, mac, tablet } = await devices();
@@ -399,7 +446,7 @@ describe("a card is answered on whichever device the owner has", () => {
     const desk = await mac();
     const pocket = await phone();
     const id = await desk.upload("menu.txt", "Menu");
-    work.follow([send("Ana", `overseer-file:${id}`), ["get_daemon_health"]]);
+    work.follow([send("Ana", `overseer-file:${id}`), waitsAgain, ["get_daemon_health"]]);
     const input = task(
       "mac",
       desk.socket.epoch,
@@ -409,6 +456,7 @@ describe("a card is answered on whichever device the owner has", () => {
     input.payload.attachmentIds.push(id);
     desk.socket.send(input);
     const card = await pocket.sees();
+    await nextStep(work, "wait_agent");
     const init = { type: "resume", owner: "desktop", ...ALL_CARDS };
     const other = await connect(work.runtime.port!, "mac", init, "other-computer");
     onCleanup(() => other.close());
@@ -829,13 +877,12 @@ async function sendThatEnds(
 
   const id = await desk.upload("menu.txt", "Menu");
   const then: Step[] = how === "fails" ? ["fails", "fails"] : readsAlone ? [opens()] : [];
-  work.follow([send(to, `overseer-file:${id}`), ...then]);
+  work.follow([send(to, `overseer-file:${id}`), waitsAgain, ...then]);
   const input = task("mac", desk.socket.epoch, "send", `Send this file to ${to}`);
   input.payload.attachmentIds.push(id);
   desk.socket.send({ ...input, source: "desktop" });
   const card = await desk.card();
-  // Then its result is still to be told as well, in the thread that asked for it.
-  if (how === "restart") work.holdReports();
+  await nextStep(work, "wait_agent");
   let finish = how === "fails" ? undefined : work.keepBusy();
   desk.approve(card);
   if (finish) {
@@ -843,13 +890,17 @@ async function sendThatEnds(
     if (pocket && readsAlone) {
       await pocket.leave("picnic", "The picnic is on Saturday", []);
       // Her next step is asked for once she has the worker's result.
-      await until(() => work.requests.at(-1)!.text.includes("tool_call_id"));
+      await nextStep(work, "peek_context");
       finish();
       finish = work.keepBusy();
       await until(() => work.stored().includes("picnic is on"));
     }
     if (pocket) work.ledger.conversation.withhold(pocket.sessionId);
-    else await work.restart();
+    else {
+      // Interrupt the reply after the worker has finished. An outstanding wait can resume.
+      await nextStep(work, "Done");
+      await work.restart();
+    }
   }
   await until(() => ["failed", "cancelled"].includes(work.state("send") ?? ""));
   finish?.();
@@ -870,7 +921,7 @@ async function failsWhile(...names: string[]) {
   const file = `overseer-file:${await desk.upload("menu.txt", "Menu")}`;
   const [spawn, last] = send(names.pop()!, file);
   work.follow([
-    ...names.map((name) => send(name, file)),
+    ...names.flatMap((name) => [send(name, file), waitsAgain]),
     [spawn, { ...last, wait: false }],
     "fails",
     "fails",
@@ -963,25 +1014,27 @@ describe("a request that ended after its worker had sent a file", () => {
       const id = await desk.upload("menu.txt", "Menu");
       const file = `overseer-file:${id}`;
       // Only the second worker is there after she has opened what is taken back.
-      work.follow([send("Ana", file), opens(), send("Ben", file)]);
+      work.follow([send("Ana", file), waitsAgain, opens(), send("Ben", file), waitsAgain]);
       const input = task("mac", desk.socket.epoch, "send", "Send this file to both");
       input.payload.attachmentIds.push(id);
       desk.socket.send({ ...input, source: "desktop" });
 
       const first = await desk.card();
+      await nextStep(work, "wait_agent");
       let finish = work.keepBusy();
       desk.approve(first);
       await until(() => /"state":"done"/u.test(work.stored()));
       await pocket.leave("picnic", "The picnic is on Saturday", []);
-      await until(() => work.requests.at(-1)!.text.includes("tool_call_id"));
+      await nextStep(work, "peek_context");
       finish();
       const second = await desk.card(first);
+      await nextStep(work, "wait_agent");
       finish = work.keepBusy();
       desk.approve(second);
       const workers = () =>
         work.ledger.database.query("SELECT agent_id FROM brain_subagents").all().length;
       await until(() => work.received.length === 2 && workers() === 2);
-      await until(() => work.requests.at(-1)!.text.split("tool_call_id").length > 3);
+      await nextStep(work, "Done");
       work.ledger.conversation.withhold(pocket.sessionId);
       await until(() => work.state("send") === "cancelled");
       finish();
