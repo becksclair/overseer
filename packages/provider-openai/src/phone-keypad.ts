@@ -134,6 +134,11 @@ export class PhoneMenuReader {
     return this.machineAt === this.heardThem;
   }
 
+  /** She was told that a machine is on the line, and not yet that a person came on after it. */
+  isKnownMachine(): boolean {
+    return this.toldOf === "machine";
+  }
+
   /** A side has finished what it said. A person at the other end may have given way to a menu. */
   finished(who: Side): void {
     if (this.closed) return;

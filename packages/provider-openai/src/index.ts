@@ -128,7 +128,7 @@ import {
   type OpenWorkState,
   type ReconnectUpdate,
 } from "./prompts/index.ts";
-import { ON_THE_LINE_NOW } from "./prompts/phone-line.ts";
+import { ON_THE_LINE_NOW, RESULT_FOR_HER, STEP_WITH_MACHINE_DONE } from "./prompts/phone-line.ts";
 import { splitText } from "./prompts/en.ts";
 import { OpenAiLiveForkClient, LiveForkError } from "./live-fork.ts";
 import {
@@ -5490,7 +5490,9 @@ export class OpenAiLiveGateway {
     // What only the owner may know was not given to this call as an answer to it.
     const over = call.unheard
       .arrivedOver(turn, only)
-      .filter(({ id }) => id === undefined || this.isOwnersCall(call));
+      .filter(
+        ({ id, isKnowledge }) => !isKnowledge && (id === undefined || this.isOwnersCall(call)),
+      );
     for (const answers of byResult(over))
       this.noteAnswers(call, "thinking", answers, () => cameWhileTalking);
   }
@@ -13926,6 +13928,7 @@ export class OpenAiLiveGateway {
     const failed = failureOf(output, call.locale, requests);
     let answer: UnheardAnswer | undefined;
     let appendsBefore = call.appends;
+    const isMachineThere = () => call.phoneMenu?.isKnownMachine() === true;
     /** `ending` is what she must be given to say, also if there is much before it. */
     const deliverResult = (summary: string, ending?: string) => {
       if (isKeptBack) {
@@ -13948,43 +13951,51 @@ export class OpenAiLiveGateway {
       // several requests, the last part answers one of them and would hide the others, so then all
       // are silent, and what makes her speak names the requests.
       const whole = ending ? `${summary}\n\n${ending}` : summary;
+      // A question or a failure is no result, and its own words say what it is.
+      const isResult = output.status === "completed" || output.status === "partial";
+      const isKnowledge = isResult && !ending && isMachineThere();
+      const framed = isKnowledge ? RESULT_FOR_HER[call.language] : (text: string) => text;
+      const most = APPEND_TOKENS - byteLength(framed(""));
       const room =
-        byteLength(whole) > APPEND_TOKENS
-          ? APPEND_TOKENS - byteLength(outputPrompts.lastPart(whole.length, ""))
-          : APPEND_TOKENS;
+        byteLength(whole) > most
+          ? most - byteLength(outputPrompts.lastPart(whole.length, ""))
+          : most;
       const parts =
         ending && byteLength(whole) > room
           ? [...splitText(summary, room), ...splitText(ending, room)]
           : splitText(whole, room);
-      // A question or a failure is no result on them, and its own words say what it is.
-      const isResult = output.status === "completed" || output.status === "partial";
       const asked = isResult && !ending && parts.length > 1 ? requests : [];
       const ofAll = asked.length > 1 && outputPrompts.partsBefore(parts.length, asked);
-      const isNamed = ofAll && byteLength(ofAll) <= APPEND_TOKENS;
+      const isNamed = ofAll && byteLength(ofAll) <= most;
       const final = isNamed ? ofAll : parts.pop()!;
       const unread = new Set<string>();
       for (const part of parts) {
         send("thinking", undefined, part, sources);
         unread.add(appendId("thinking", call.appends));
       }
+      // What is given as commentary gets said, whatever it says about itself.
+      const kind = isKnowledge ? "thinking" : "commentary";
       send(
-        "commentary",
+        kind,
         id,
-        isNamed || !parts.length ? final : outputPrompts.lastPart(parts.length + 1, final),
+        framed(isNamed || !parts.length ? final : outputPrompts.lastPart(parts.length + 1, final)),
         sources,
       );
-      const last = appendId("commentary", call.appends);
+      const last = appendId(kind, call.appends);
       answer = {
         ...reply,
         about: about || summary,
         isQuestion: output.status === "question",
         unread: unread.add(last),
         isPassing: !this.opts.judgeHeard || !this.isOwnersCall(call),
+        isKnowledge,
         onHeard: input.onHeard,
         onTold: input.onTold,
       };
       call.unheard.sent(last, answer);
       this.onceGiven(call, answer.onGiven);
+      if (isKnowledge && output.status === "completed")
+        deliver("conclude", STEP_WITH_MACHINE_DONE[call.language]);
     };
     const told = (result: string) => {
       const kept: KeptResult = {
@@ -14142,7 +14153,8 @@ export class OpenAiLiveGateway {
       endWork("completed");
       if (summary && !isKeptBack) {
         noteWhenItCame();
-        deliver("thinking", outputPrompts.completedWrapUpThinking);
+        // How to tell it, which nobody is there for.
+        if (!isMachineThere()) deliver("thinking", outputPrompts.completedWrapUpThinking);
       }
       deliverResult(spoken(summary) || outputPrompts.completedDefault);
       if (summary) told(summary);
