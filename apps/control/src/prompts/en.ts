@@ -113,6 +113,10 @@ export interface ControlPrompts {
   readonly workDoneBrief: (done: DoneThing) => string;
   /** What was done, once the request has ended, as something that they are to hear. */
   readonly doneFact: (done: Exclude<DoneThing, { did: "refused" }>) => string;
+  /** The phone that carries this call put it on hold. */
+  readonly phoneOnHold: string;
+  /** It is back after so many seconds. What was said meanwhile is lost, and she is not to guess it. */
+  readonly phoneOffHold: (seconds: number) => string;
   /** Takes the place of such a brief if what became of the thing since is private. */
   readonly doneNoLongerHolds: string;
   /** What the message on a waiting card says. Each part is on one line, behind its label. */
@@ -704,6 +708,10 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     ),
   doneFact: (done) =>
     withQuotedNames(["", nameOfDone(done)], (_, name) => `Done: ${doneInWords(done, name)}.`),
+  phoneOnHold:
+    "This call is on hold at the phone that carries it, as happens while another call is taken there. Until it is back, nobody on it hears you, and nothing that they say reaches you. The silence does not mean that the call is over. You are told here when it is back.",
+  phoneOffHold: (seconds) =>
+    `This call is back. It was on hold at the phone for ${spelledDuration("en", seconds)}. Nobody on it heard you during that time. Whatever they said then did not reach you and is recorded nowhere, so you do not know whether they said anything.`,
   doneNoLongerHolds:
     "One of the things that you were told on this call as already done has been changed or removed since. What became of it belongs to something private, so you are not told which one it is or how it stands. Before you say how any of them stands, have it looked up, or say that it may have changed.",
   approvalCardText: ({ plugin, to }, message) =>

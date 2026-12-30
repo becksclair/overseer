@@ -120,6 +120,7 @@ final class PhoneLineNativeWebRtcSession {
         private boolean txMuted = true;
         private boolean rxMuted = true;
         private boolean mediaGateOpen = false;
+        private boolean onHold = false;
         private boolean openAiCallSubmitted = false;
         private boolean telephonyAudioOpened = false;
         private long prewarmStartedAtMs = -1L;
@@ -156,7 +157,22 @@ final class PhoneLineNativeWebRtcSession {
 
         boolean isMediaGateOpen() {
             synchronized (gateLock) {
-                return mediaGateOpen;
+                return mediaGateOpen && !onHold;
+            }
+        }
+
+        boolean isOnHold() {
+            synchronized (gateLock) {
+                return onHold;
+            }
+        }
+
+        /** Shut in both directions while the call is on hold. Returns whether that changes anything. */
+        boolean setOnHold(boolean nextOnHold) {
+            synchronized (gateLock) {
+                if (onHold == nextOnHold) return false;
+                onHold = nextOnHold;
+                return true;
             }
         }
 
@@ -304,6 +320,7 @@ final class PhoneLineNativeWebRtcSession {
         /** Gate for cellular capture frames going to the model (returns false until ACTIVE). */
         boolean allowCaptureToModel() {
             synchronized (gateLock) {
+                if (onHold) return false;
                 if (mediaGateOpen && !txMuted && phase == Phase.ACTIVE_MEDIA_OPEN) {
                     forwardedCaptureFrames++;
                     return true;
@@ -320,6 +337,7 @@ final class PhoneLineNativeWebRtcSession {
         /** Gate for model playback frames going to telephony audio (returns false until ACTIVE). */
         boolean allowPlaybackToTelephony() {
             synchronized (gateLock) {
+                if (onHold) return false;
                 if (mediaGateOpen && !rxMuted && phase == Phase.ACTIVE_MEDIA_OPEN) {
                     forwardedPlaybackFrames++;
                     return true;
@@ -594,6 +612,8 @@ final class PhoneLineNativeWebRtcSession {
     private volatile String sessionId;
     private volatile int connectionEpoch = -1;
     private volatile boolean ownerSpeech;
+    private volatile boolean isHoldUnderstood;
+    private boolean isHoldTold;
     private volatile boolean openAiCallCreated;
 
     private volatile WebSocket controlSocket;
@@ -819,6 +839,96 @@ final class PhoneLineNativeWebRtcSession {
         }
     }
 
+    /**
+     * Follows whether the call has the line. On hold, nothing that this phone hears reaches the
+     * assistant and nothing of hers reaches the phone at once. Its microphone and audio route go back
+     * to the owner a moment later, and are taken again when the call is back. Never blocks. Returns
+     * whether that changes anything.
+     */
+    boolean setOnHold(boolean onHold) {
+        if (closed.get() || !mediaGate.setOnHold(onHold)) return false;
+        Log.i(TAG, "Call " + callId + (onHold ? " is on hold" : " is back from hold"));
+        if (onHold) {
+            duplexMonitor.pause();
+            txGate.clear();
+        }
+        try {
+            workerExecutor.execute(this::followHold);
+        } catch (RejectedExecutionException ignored) {
+            // Session was stopped concurrently.
+        }
+        return true;
+    }
+
+    /**
+     * Lets the assistant know. A hold from before she could be heard at all is none that she would
+     * notice. Callers take turns.
+     */
+    void tellHold(boolean onHold) {
+        WebSocket socket = controlSocket;
+        if (!isHoldUnderstood || socket == null || (onHold ? !duplexPipesStarted : !isHoldTold)) return;
+        try {
+            isHoldTold = onHold;
+            socket.send(buildPhoneHold(sessionId, connectionEpoch, onHold).toString());
+        } catch (JSONException err) {
+            Log.w(TAG, "Failed building phone hold message: " + err.getMessage());
+        }
+    }
+
+    /** Runs on the worker, behind whatever attaches the pipes. */
+    private void followHold() {
+        if (closed.get()) return;
+        boolean hasPipes = txOutputStream != null;
+        if (mediaGate.isOnHold()) {
+            if (hasPipes) detachDuplexPipes();
+            return;
+        }
+        if (hasPipes || !duplexPipesStarted) {
+            resumeMonitor();
+            return;
+        }
+        try {
+            String txStrategy = startDuplexPipes();
+            if (closed.get()) return;
+            if (txStrategy == null) throw new IllegalStateException("No audio service");
+            resumeMonitor();
+            if (listener != null) listener.onDuplexActive(callId, mode, txStrategy);
+        } catch (Throwable err) {
+            Log.w(TAG, "Failed attaching native duplex pipes after a hold: " + err.getMessage());
+            duplexMonitor.onNativeAudioAttachFailed(System.currentTimeMillis());
+            stop("duplex_start_failed");
+        }
+    }
+
+    private void resumeMonitor() {
+        duplexMonitor.resume(System.currentTimeMillis());
+        // The next hold can have begun meanwhile.
+        if (mediaGate.isOnHold()) duplexMonitor.pause();
+    }
+
+    /** Gives microphone and audio route back. The connection to the voice and the audio service stay. */
+    private void detachDuplexPipes() {
+        final InputStream rxIn;
+        final OutputStream txOut;
+        final PhoneLineNativeAudioEngine engine;
+        final IPhoneLineNativeAudioService service;
+        synchronized (stateLock) {
+            rxIn = rxInputStream;
+            rxInputStream = null;
+            txOut = txOutputStream;
+            txOutputStream = null;
+            engine = localEngine;
+            localEngine = null;
+            service = shizukuService;
+        }
+        // The engine goes first. One that finds its pipes closed stops itself later, and that could
+        // hit the next start.
+        if (engine != null) engine.stop();
+        teardownShizukuResources(service, null, null, false);
+        closeQuietly(rxIn);
+        closeQuietly(txOut);
+    }
+
     /** Cleanly aborts a prewarmed session before cellular {@code ACTIVE} without opening media. */
     void abortPrewarm(String reason) {
         mediaGate.abortBeforeActive(reason);
@@ -975,6 +1085,7 @@ final class PhoneLineNativeWebRtcSession {
                 this.sessionId = ack.sessionId;
                 this.connectionEpoch = ack.connectionEpoch;
                 this.ownerSpeech = ack.ownerSpeech;
+                this.isHoldUnderstood = ack.phoneHold;
             }
             duplexMonitor.setSessionId(ack.sessionId);
 
@@ -1227,13 +1338,24 @@ final class PhoneLineNativeWebRtcSession {
         }
     }
 
-    private record SessionAck(String sessionId, int connectionEpoch, boolean ownerSpeech) {}
+    private record SessionAck(
+        String sessionId, int connectionEpoch, boolean ownerSpeech, boolean phoneHold
+    ) {}
+
+    static JSONObject buildPhoneHold(String sid, int epoch, boolean onHold) throws JSONException {
+        return new JSONObject()
+            .put("type", "client.phone-hold")
+            .put("sessionId", sid)
+            .put("connectionEpoch", epoch)
+            .put("onHold", onHold);
+    }
 
     static JSONObject buildControlStart(String allocatedSessionId, String callId, String callerNumber, String callDirection)
             throws JSONException {
         JSONObject start = new JSONObject();
         start.put("type", "start");
         start.put("ownerSpeech", 1);
+        start.put("phoneHold", 1);
         start.put("sessionId", allocatedSessionId);
         start.put("provider", "openai");
         start.put("owner", "android");
@@ -1291,7 +1413,12 @@ final class PhoneLineNativeWebRtcSession {
                             && allocatedSessionId.equals(msg.optString("sessionId", ""))) {
                         int epoch = msg.optInt("connectionEpoch", -1);
                         if (epoch > 0) {
-                            ackRef.set(new SessionAck(allocatedSessionId, epoch, Integer.valueOf(1).equals(msg.opt("ownerSpeech"))));
+                            ackRef.set(new SessionAck(
+                                allocatedSessionId,
+                                epoch,
+                                Integer.valueOf(1).equals(msg.opt("ownerSpeech")),
+                                Integer.valueOf(1).equals(msg.opt("phoneHold"))
+                            ));
                             ackLatch.countDown();
                         }
                     } else if ("error".equals(type)) {
@@ -1358,12 +1485,15 @@ final class PhoneLineNativeWebRtcSession {
                 while (!closed.get()) {
                     byte[] frame = txGate.take();
                     OutputStream out = txOutputStream;
-                    if (closed.get() || out == null) break;
-                    if (!mediaGate.isMediaGateOpen()) {
+                    // Without pipes the call is on hold, or only just back.
+                    if (out == null || !mediaGate.isMediaGateOpen()) continue;
+                    try {
+                        out.write(frame);
+                        out.flush();
+                    } catch (IOException err) {
+                        if (out == txOutputStream && !mediaGate.isOnHold()) throw err;
                         continue;
                     }
-                    out.write(frame);
-                    out.flush();
                     double rms = PhoneLineDuplexMonitor.computePcm16Rms(frame, 0, frame.length);
                     duplexMonitor.onTxFrameWritten(frame.length, rms, System.currentTimeMillis());
                 }
@@ -1512,8 +1642,10 @@ final class PhoneLineNativeWebRtcSession {
         try {
             // Start native cellular duplex pipes strictly on cellular ACTIVE so VOICE_DOWNLINK
             // audio flows fresh into WebRTC without stale ringing bytes.
-            String txStrategy = startDuplexPipes();
-            if (closed.get() || txStrategy == null) {
+            // A call that is on hold by now gets them when it is back.
+            boolean isOnHold = mediaGate.isOnHold();
+            String txStrategy = isOnHold ? null : startDuplexPipes();
+            if (closed.get() || (txStrategy == null && !isOnHold)) {
                 duplexMonitor.onNativeAudioAttachFailed(System.currentTimeMillis());
                 stop("duplex_start_failed");
                 return;
@@ -1589,7 +1721,7 @@ final class PhoneLineNativeWebRtcSession {
             while (!closed.get() && offset < capacity) {
                 int n = in.read(chunk, offset, capacity - offset);
                 if (n < 0) {
-                    if (!closed.get()) {
+                    if (isStillRead(in)) {
                         duplexMonitor.onAudioRecordError(-32, System.currentTimeMillis());
                     }
                     break;
@@ -1597,9 +1729,14 @@ final class PhoneLineNativeWebRtcSession {
                 offset += n;
             }
         } catch (IOException ignored) {
-            if (!closed.get()) {
+            if (isStillRead(in)) {
                 duplexMonitor.onAudioRecordError(-32, System.currentTimeMillis());
             }
+        }
+        if (mediaGate.isOnHold()) {
+            // It waited in the pipe while another call came in front.
+            zeroBuffer(buffer, capacity);
+            return System.nanoTime();
         }
         if (offset > 0) {
             if (heardKeys != null) heardKeys.accept(chunk, offset);
@@ -1623,6 +1760,11 @@ final class PhoneLineNativeWebRtcSession {
             sleepQuietly(10L);
         }
         return System.nanoTime();
+    }
+
+    /** The end of a pipe is an error only as long as nobody has put it away. */
+    private boolean isStillRead(InputStream in) {
+        return !closed.get() && in == rxInputStream && !mediaGate.isOnHold();
     }
 
     private void drainStalePipeBytes(InputStream in, int maxKeepBytes) {

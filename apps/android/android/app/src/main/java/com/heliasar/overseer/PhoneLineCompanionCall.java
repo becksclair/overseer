@@ -90,6 +90,15 @@ final class PhoneLineCompanionCall {
         live = false;
     }
 
+    /**
+     * What Telecom says of this call now, as a {@code Call.STATE_*}. Null if it never handed the call
+     * over, or took it back while it was still going on.
+     */
+    synchronized Integer stateOf(String callId) {
+        boolean isKnown = status != null && status.callId().equals(callId) && (live || status.ended());
+        return isKnown ? status.telecomState() : null;
+    }
+
     /** The current or last call, or null if Telecom never handed it over. */
     synchronized Status status() {
         return status;

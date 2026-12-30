@@ -135,6 +135,7 @@ export {
   desktopSpeechSchema,
 } from "./desktop-speech.ts";
 export { OWNER_SPEECH_INTERVAL_MS, ownerSpeechSchema, type OwnerSpeech } from "./owner-speech.ts";
+export { phoneHoldSchema, type PhoneHold } from "./phone-hold.ts";
 
 export {
   actionApprovalControlMessageSchema,
@@ -3171,6 +3172,7 @@ export const owningClientSessionSchema = z
     callCalendar: z.literal(1).optional(),
     callCalendarAnswers: z.literal(1).optional(),
     ownerSpeech: z.literal(1).optional(),
+    phoneHold: z.literal(1).optional(),
   })
   .strict();
 

@@ -12,6 +12,7 @@ import org.junit.Test;
 
 public class PhoneLineCompanionCallTest {
     private static final int DIALING = 1;
+    private static final int HOLDING = 3;
     private static final int ACTIVE = 4;
     private static final int DISCONNECTED = 7;
     private static final long WINDOW = PhoneLineCompanionGuard.DEFAULT_ARM_WINDOW_MS;
@@ -80,5 +81,22 @@ public class PhoneLineCompanionCallTest {
         assertTrue(call.status().ended());
         assertSame(cause, call.status().disconnectCause());
         assertFalse(call.isExpectedOrLive(0));
+    }
+
+    @Test
+    public void whatTelecomSaysNowIsKnownOnlyWhileItSaysSomething() {
+        assertNull(call.stateOf("companion-1"));
+        call.claim(call.arm("companion-1", 0), DIALING, null);
+        call.update("companion-1", HOLDING, null);
+        assertEquals(Integer.valueOf(HOLDING), call.stateOf("companion-1"));
+        assertNull(call.stateOf("companion-2"));
+
+        call.release();
+        assertNull(call.stateOf("companion-1"));
+
+        call.claim(call.arm("companion-2", 0), ACTIVE, null);
+        call.update("companion-2", DISCONNECTED, null);
+        call.release();
+        assertEquals(Integer.valueOf(DISCONNECTED), call.stateOf("companion-2"));
     }
 }

@@ -12,7 +12,8 @@ package com.heliasar.overseer;
  * 4. Keeps Marta silent during {@code DIALING}/{@code ALERTING} ringback and triggers native
  *    duplex ONLY when {@code PreciseCallState} foreground transitions to {@code ACTIVE} (1).
  * 5. Never hangs up "the call" of the phone once another one is there, see {@link #isOnlyOwnCallOpen}.
- * 6. On owner {@code takeOver()}, immediately drops ownership so Marta disconnects, the mic
+ * 6. Never lends the assistant's ears or mouth to a call of the owner, see {@link #hasLine}.
+ * 7. On owner {@code takeOver()}, immediately drops ownership so Marta disconnects, the mic
  *    unmutes, and subsequent {@code ACTIVE} events for the same live cellular call never re-attach.
  */
 final class PhoneLineCompanionGuard {
@@ -76,6 +77,8 @@ final class PhoneLineCompanionGuard {
     private int lastBackground = PRECISE_IDLE;
     /** From then on the radio's states can be those of a call of the owner. */
     private boolean otherCallSeen;
+    /** Two calls were open at once, so the one in front can be either from then on. */
+    private boolean twoCallsSeen;
 
     PhoneLineCompanionGuard() {
         this(DEFAULT_ARM_WINDOW_MS);
@@ -148,6 +151,26 @@ final class PhoneLineCompanionGuard {
         if (phase != Phase.IDLE && (isRinging || !isIdleOrDisconnected(backgroundState))) {
             otherCallSeen = true;
         }
+    }
+
+    /**
+     * Whether the assistant's call is the one that the phone's sound belongs to. Otherwise it is on
+     * hold, and what is spoken on this phone is none of her business. {@code telecomState} is what
+     * Telecom says of exactly her call, or null without its word. The radio cannot tell two calls
+     * apart, so without Telecom she stays away from the phone's sound once there were two.
+     */
+    synchronized boolean hasLine(Integer telecomState) {
+        if (telecomState == null) {
+            return !twoCallsSeen && !isLive(lastBackground) && lastForeground != PRECISE_HOLDING;
+        }
+        return switch (telecomState) {
+            case PhoneLineCallState.TELECOM_STATE_ACTIVE -> true;
+            case PhoneLineCallState.TELECOM_STATE_HOLDING,
+                 PhoneLineCallState.TELECOM_STATE_DISCONNECTING,
+                 PhoneLineCallState.TELECOM_STATE_DISCONNECTED -> false;
+            // Telecom can be a moment behind the radio, which matters only beside another call.
+            default -> !otherCallSeen;
+        };
     }
 
     /** Nobody sees the radio for a while, and the owner can begin or take a call meanwhile. */
@@ -286,6 +309,9 @@ final class PhoneLineCompanionGuard {
         this.lastForeground = foregroundState;
         this.lastBackground = backgroundState;
         noteOtherCall(ringingState, backgroundState);
+        if (phase != Phase.IDLE && isLive(foregroundState) && isLive(backgroundState)) {
+            twoCallsSeen = true;
+        }
 
         if (phase == Phase.IDLE) {
             // Unarmed: manual personal outbound calls and inbound calls are strictly ignored.
@@ -380,6 +406,12 @@ final class PhoneLineCompanionGuard {
             return Transition.ignore(phase);
         }
 
+        if (phase == Phase.ACTIVE && isTerminalForeground(foregroundState) && isLive(backgroundState)) {
+            // One call is still open, on hold with nothing in front of it. That can be the assistant's,
+            // which comes back by itself a moment later. If hers is the one that ended, Telecom says so.
+            return Transition.ignore(phase);
+        }
+
         if (isTerminalForeground(foregroundState)) {
             if (phase == Phase.DIALING || phase == Phase.ACTIVE) {
                 String endedCallId = this.callId;
@@ -408,6 +440,7 @@ final class PhoneLineCompanionGuard {
         this.manualFallbackReason = null;
         this.armExpiresAtMs = 0L;
         this.otherCallSeen = false;
+        this.twoCallsSeen = false;
     }
 
     private static boolean isAllIdleOrDisconnected(int ringingState, int foregroundState, int backgroundState) {
@@ -420,6 +453,10 @@ final class PhoneLineCompanionGuard {
         return state == PRECISE_IDLE
             || state == PRECISE_DISCONNECTED
             || state == PRECISE_NOT_VALID;
+    }
+
+    private static boolean isLive(int state) {
+        return !isTerminalForeground(state);
     }
 
     private static boolean isTerminalForeground(int state) {

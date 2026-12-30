@@ -198,4 +198,89 @@ public class PhoneLineHangUpTest {
         assertNull(guard.activeCallId());
         assertEquals(CALL, guard.openCallId());
     }
+
+    private static final int TELECOM_HOLDING = PhoneLineCallState.TELECOM_STATE_HOLDING;
+    private static final int TELECOM_ACTIVE = PhoneLineCallState.TELECOM_STATE_ACTIVE;
+
+    @Test
+    public void whileTheOwnerIsOnAnotherCallHersIsOnHoldAndNotOver() {
+        pickedUp();
+        assertTrue(guard.hasLine(TELECOM_ACTIVE));
+
+        // As the radio reports it when the owner dials, talks and hangs up in front of her call.
+        int[][] states = {
+            { PRECISE_DIALING, PRECISE_HOLDING },
+            { PRECISE_ALERTING, PRECISE_HOLDING },
+            { PRECISE_ACTIVE, PRECISE_HOLDING },
+            { PRECISE_IDLE, PRECISE_HOLDING },
+        };
+        for (int[] state : states) {
+            assertEquals(
+                PhoneLineCompanionGuard.ActionType.IGNORE,
+                radio(PRECISE_IDLE, state[0], state[1]).action()
+            );
+            assertEquals(CALL, guard.activeCallId());
+            assertFalse(guard.hasLine(TELECOM_HOLDING));
+            assertFalse("without Telecom's word", guard.hasLine(null));
+        }
+
+        radio(PRECISE_IDLE, PRECISE_ACTIVE, PRECISE_IDLE);
+        assertFalse("Telecom has not said yet whose call it is", guard.hasLine(TELECOM_HOLDING));
+        assertTrue(guard.hasLine(TELECOM_ACTIVE));
+        assertFalse("nobody can say whose call it is", guard.hasLine(null));
+
+        assertEquals(
+            PhoneLineCompanionGuard.ActionType.STOP_AND_END,
+            radio(PRECISE_IDLE, PRECISE_IDLE, PRECISE_IDLE).action()
+        );
+    }
+
+    @Test
+    public void herCallThatEndsBehindTheOwnersIsOverAsSoonAsTelecomSaysSo() {
+        pickedUp();
+        radio(PRECISE_IDLE, PRECISE_ACTIVE, PRECISE_HOLDING);
+        assertEquals(
+            PhoneLineCompanionGuard.ActionType.IGNORE,
+            radio(PRECISE_IDLE, PRECISE_ACTIVE, PhoneLineCompanionGuard.PRECISE_DISCONNECTED).action()
+        );
+        assertFalse(guard.hasLine(PhoneLineCallState.TELECOM_STATE_DISCONNECTED));
+        assertEquals(
+            PhoneLineCompanionGuard.ActionType.STOP_AND_END, guard.onOwnCallEnded(CALL).action()
+        );
+    }
+
+    @Test
+    public void aCallThatIsOverNeverGetsTheLineBack() {
+        pickedUp();
+        assertTrue("Telecom is a moment behind", guard.hasLine(PhoneLineCallState.TELECOM_STATE_DIALING));
+        assertFalse(guard.hasLine(PhoneLineCallState.TELECOM_STATE_DISCONNECTING));
+        assertFalse(guard.hasLine(PhoneLineCallState.TELECOM_STATE_DISCONNECTED));
+    }
+
+    @Test
+    public void aHoldWithoutASecondCallComesBackAlsoWithoutTelecom() {
+        pickedUp();
+        assertTrue(guard.hasLine(null));
+        radio(PRECISE_IDLE, PRECISE_IDLE, PRECISE_HOLDING);
+        assertFalse(guard.hasLine(null));
+        radio(PRECISE_IDLE, PRECISE_ACTIVE, PRECISE_IDLE);
+        assertTrue(guard.hasLine(null));
+    }
+
+    @Test
+    public void aCallThatOnlyRingsBesideHersTakesNothingFromHer() {
+        pickedUp();
+        radio(PRECISE_WAITING, PRECISE_ACTIVE, PRECISE_IDLE);
+        assertTrue(guard.hasLine(TELECOM_ACTIVE));
+        assertTrue(guard.hasLine(null));
+    }
+
+    @Test
+    public void theNextCallHasTheLineAgain() {
+        pickedUp();
+        radio(PRECISE_IDLE, PRECISE_ACTIVE, PRECISE_HOLDING);
+        radio(PRECISE_IDLE, PRECISE_IDLE, PRECISE_IDLE);
+        pickedUp();
+        assertTrue(guard.hasLine(null));
+    }
 }

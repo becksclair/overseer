@@ -511,6 +511,7 @@ final class PhoneLineCallController {
     private volatile String takenOverFullLineCallId;
 
     private final Object nativeAudioLock = new Object();
+    private final Object lineLock = new Object();
     private volatile String audioBackendPreference = PhoneLineNativeAudioCapability.BACKEND_AUTO;
     private volatile boolean allowBluetoothListenIn = false;
     private volatile boolean companionModeEnabled = false;
@@ -2645,6 +2646,24 @@ final class PhoneLineCallController {
         closeCompanionCall(pairing, callId, current.callerNumber(), "dial_not_seen");
     }
 
+    /**
+     * Keeps the assistant out of a call of the owner that is in front of hers. Telecom and the radio
+     * report in any order and on their own threads, so each word of theirs looks at how it stands now.
+     */
+    private void followOwnLine() {
+        synchronized (lineLock) {
+            PhoneLineNativeWebRtcSession session = activeNativeSession;
+            String callId = companionGuard.activeCallId();
+            if (session == null || !session.callId().equals(callId)) return;
+            Integer telecomState = companionCall.stateOf(callId);
+            boolean onHold = !companionGuard.hasLine(telecomState);
+            boolean isOver = telecomState != null && PhoneLineCallState.STATE_ENDED.equals(
+                PhoneLineCallState.mapInCallState(telecomState)
+            );
+            if (session.setOnHold(onHold) && !isOver) session.tellHold(onHold);
+        }
+    }
+
     private void onCompanionPreciseCallStateChanged(
         String pairing,
         int ringingState,
@@ -2709,6 +2728,7 @@ final class PhoneLineCallController {
             }
             case STOP_AND_END -> closeCompanionCall(pairing, transition);
         }
+        followOwnLine();
     }
 
     private void closeCompanionCall(String pairing, PhoneLineCompanionGuard.Transition end) {
@@ -3116,6 +3136,7 @@ final class PhoneLineCallController {
         String callId = companionCall.claim(token, telecomState, cause);
         if (callId == null) return null;
         companionKeys = service;
+        followOwnLine();
         onCompanionCallEnd(companionCall.status());
         return callId;
     }
@@ -3124,10 +3145,13 @@ final class PhoneLineCallController {
         if (companionKeys != service) return;
         companionKeys = null;
         companionCall.release();
+        followOwnLine();
     }
 
     void onCompanionCallUpdated(String callId, int telecomState, DisconnectCause cause) {
-        onCompanionCallEnd(companionCall.update(callId, telecomState, cause));
+        PhoneLineCompanionCall.Status status = companionCall.update(callId, telecomState, cause);
+        followOwnLine();
+        onCompanionCallEnd(status);
     }
 
     private void onCompanionCallEnd(PhoneLineCompanionCall.Status status) {

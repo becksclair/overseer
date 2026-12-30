@@ -181,6 +181,8 @@ final class PhoneLineDuplexMonitor {
 
     private String sessionId;
     private boolean monitoringActive;
+    /** The call is on hold. No sound moves then, and none is missing. */
+    private boolean paused;
     private boolean closed;
     private boolean fallbackTriggered;
     private String failureReason;
@@ -302,6 +304,30 @@ final class PhoneLineDuplexMonitor {
         }
     }
 
+    /** Nothing is measured while the call is on hold, however long that takes. */
+    void pause() {
+        synchronized (lock) {
+            paused = true;
+        }
+    }
+
+    /** The call is back, and all limits start anew. */
+    void resume(long nowMs) {
+        synchronized (lock) {
+            paused = false;
+            lastRxFrameAtMs = nowMs;
+            lastTxWriteAtMs = nowMs;
+            txPendingSinceMs = -1L;
+            consecutiveRxErrors = 0;
+            consecutiveTxErrors = 0;
+            // A turn from before the hold is over, and a pause in between is nobody's slowness.
+            callerSpeaking = false;
+            callerSpeechEndedAtMs = -1L;
+            assistantSpeaking = false;
+            bargeInStartedAtMs = -1L;
+        }
+    }
+
     void startWatchdog(long pollIntervalMs) {
         long interval = Math.max(100L, pollIntervalMs);
         synchronized (lock) {
@@ -343,7 +369,7 @@ final class PhoneLineDuplexMonitor {
     OwnerSpeech onRxFrame(int bytesRead, double rms, long nowMs) {
         if (bytesRead <= 0) return null;
         synchronized (lock) {
-            if (closed || !monitoringActive) return null;
+            if (closed || !monitoringActive || paused) return null;
             rxFramesObserved++;
             lastRxFrameAtMs = nowMs;
             consecutiveRxErrors = 0;
@@ -376,7 +402,7 @@ final class PhoneLineDuplexMonitor {
     /** Records that the model enqueued a TX frame expecting uplink delivery. */
     void onTxFrameQueued(long nowMs) {
         synchronized (lock) {
-            if (closed || !monitoringActive) return;
+            if (closed || !monitoringActive || paused) return;
             if (txPendingSinceMs < 0L) {
                 txPendingSinceMs = nowMs;
             }
@@ -387,7 +413,7 @@ final class PhoneLineDuplexMonitor {
     void onTxFrameWritten(int bytesWritten, double rms, long nowMs) {
         if (bytesWritten <= 0) return;
         synchronized (lock) {
-            if (closed || !monitoringActive) return;
+            if (closed || !monitoringActive || paused) return;
             txFramesWritten++;
             lastTxWriteAtMs = nowMs;
             txPendingSinceMs = -1L;
@@ -424,7 +450,7 @@ final class PhoneLineDuplexMonitor {
     /** Explicitly records an assistant playback stop/interruption (e.g. WebRTC response cancel). */
     void onAssistantPlaybackStopped(long nowMs) {
         synchronized (lock) {
-            if (closed || !monitoringActive) return;
+            if (closed || !monitoringActive || paused) return;
             assistantSpeaking = false;
             if (bargeInStartedAtMs >= 0L
                     && nowMs >= bargeInStartedAtMs
@@ -439,7 +465,7 @@ final class PhoneLineDuplexMonitor {
     boolean onAudioTrackError(int errorCode, long nowMs) {
         boolean trigger;
         synchronized (lock) {
-            if (closed || fallbackTriggered) return false;
+            if (closed || paused || fallbackTriggered) return false;
             consecutiveTxErrors++;
             boolean fatal = isFatalNativeErrorCode(errorCode);
             trigger = fatal || consecutiveTxErrors >= config.maxConsecutiveIoErrors();
@@ -454,7 +480,7 @@ final class PhoneLineDuplexMonitor {
     boolean onAudioRecordError(int errorCode, long nowMs) {
         boolean trigger;
         synchronized (lock) {
-            if (closed || fallbackTriggered) return false;
+            if (closed || paused || fallbackTriggered) return false;
             consecutiveRxErrors++;
             boolean fatal = isFatalNativeErrorCode(errorCode);
             trigger = fatal || consecutiveRxErrors >= config.maxConsecutiveIoErrors();
@@ -482,7 +508,7 @@ final class PhoneLineDuplexMonitor {
     String checkHealth(long nowMs) {
         String detectedReason = null;
         synchronized (lock) {
-            if (closed || !monitoringActive || fallbackTriggered) {
+            if (closed || !monitoringActive || paused || fallbackTriggered) {
                 return null;
             }
             boolean isUnheard = config.unheardStallThresholdMs() > 0L && firstGreetingAtMs < 0L;

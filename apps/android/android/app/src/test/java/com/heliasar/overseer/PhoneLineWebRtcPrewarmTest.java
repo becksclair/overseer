@@ -277,4 +277,37 @@ public final class PhoneLineWebRtcPrewarmTest {
             assertTrue("Iteration " + i + " must mark openAiCallSubmitted=true", gate.openAiCallSubmitted());
         }
     }
+
+    @Test
+    public void nothingPassesInEitherDirectionWhileTheCallIsOnHold() throws Exception {
+        var gate = new PhoneLineNativeWebRtcSession.MediaGate();
+        assertTrue(gate.openMediaOnActive(1_000L));
+        assertFalse(gate.setOnHold(false));
+
+        assertTrue(gate.setOnHold(true));
+        assertFalse(gate.setOnHold(true));
+        assertFalse(gate.isMediaGateOpen());
+        assertFalse(gate.allowCaptureToModel());
+        assertFalse(gate.allowPlaybackToTelephony());
+        assertEquals(0L, gate.forwardedCaptureFrames());
+
+        assertTrue(gate.setOnHold(false));
+        assertTrue(gate.isMediaGateOpen());
+        assertTrue(gate.allowCaptureToModel());
+        assertTrue(gate.allowPlaybackToTelephony());
+
+        // Media that is ready during a hold still waits for its end.
+        var late = new PhoneLineNativeWebRtcSession.MediaGate();
+        late.setOnHold(true);
+        assertTrue(late.openMediaOnActive(1_000L));
+        assertFalse(late.allowCaptureToModel());
+        late.setOnHold(false);
+        assertTrue(late.allowCaptureToModel());
+
+        JSONObject held = PhoneLineNativeWebRtcSession.buildPhoneHold("phone-line-native-abc", 3, true);
+        assertEquals("client.phone-hold", held.getString("type"));
+        assertEquals("phone-line-native-abc", held.getString("sessionId"));
+        assertEquals(3, held.getInt("connectionEpoch"));
+        assertTrue(held.getBoolean("onHold"));
+    }
 }

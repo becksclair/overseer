@@ -277,6 +277,10 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
     ),
   doneFact: (done) =>
     withQuotedNames(["", nameOfDone(done)], (_, name) => `Hecho: ${doneInWords(done, name)}.`),
+  phoneOnHold:
+    "Esta llamada está en espera en el teléfono que la lleva, como ocurre mientras allí se atiende otra llamada. Hasta que vuelva, nadie en ella te oye y nada de lo que digan te llega. El silencio no significa que la llamada haya terminado. Cuando vuelva, se te dirá aquí.",
+  phoneOffHold: (seconds) =>
+    `Esta llamada ha vuelto. Ha estado en espera en el teléfono durante ${spelledDuration("es-ES", seconds)}. En ese tiempo nadie en ella te ha oído. Lo que hayan dicho entonces no te ha llegado y no consta en ningún sitio, así que no sabes si han dicho algo.`,
   doneNoLongerHolds:
     "Una de las cosas que en esta llamada te han dado por hechas se ha cambiado o quitado después. Lo que ha sido de ella forma parte de algo privado, así que no se te dice cuál es ni cómo está. Antes de decir cómo está cualquiera de ellas, haz que se compruebe o di que puede haber cambiado.",
   cardStillWaits: (change) => {
