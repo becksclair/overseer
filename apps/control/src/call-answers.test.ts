@@ -205,27 +205,34 @@ test("a result given in parts is one answer, once all of it was given", async ()
   }
 });
 
-test("a reply that is still judged as the daemon stops is not told afterwards", async () => {
-  const judging = Promise.withResolvers<void>();
-  const isNarration = Promise.withResolvers<boolean>();
-  const live = await call({
-    partialReplyDelayMs: 30,
-    judgeNarration() {
-      judging.resolve();
-      return isNarration.promise;
-    },
-  });
-  operatorReply(live.operator, "one", "It opens at nine.");
-  await judging.promise;
-  using clock = stoppedClock();
-  await clock.through(live.close());
-  const read = spyOn(live.ledger.database, "query");
-  isNarration.resolve(false);
-  await clock.pass(31);
-  expect(read).not.toHaveBeenCalled();
-  read.mockRestore();
-  live.ledger.close();
-});
+test.each([
+  ["while the work goes on", false],
+  ["once the work is over", true],
+])(
+  "a reply that is still judged as the daemon stops is not told afterwards, %s",
+  async (_, isOver) => {
+    const judging = Promise.withResolvers<void>();
+    const isNarration = Promise.withResolvers<boolean>();
+    const live = await call({
+      partialReplyDelayMs: 30,
+      judgeNarration() {
+        judging.resolve();
+        return isNarration.promise;
+      },
+    });
+    operatorReply(live.operator, "one", "It opens at nine.");
+    if (isOver) operatorFinish(live.operator, "run-1:completed");
+    await judging.promise;
+    using clock = stoppedClock();
+    await clock.through(live.close());
+    const read = spyOn(live.ledger.database, "query");
+    isNarration.resolve(false);
+    await clock.pass(31);
+    expect(read).not.toHaveBeenCalled();
+    read.mockRestore();
+    live.ledger.close();
+  },
+);
 
 test("a reply that is no part of what the voice was given stays in the chat", async () => {
   const live = await call();

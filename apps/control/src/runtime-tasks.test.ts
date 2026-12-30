@@ -566,6 +566,11 @@ const known = (...since: string[]) =>
     ...since.map((text) => ({ role: "assistant", text })),
   ])}`;
 
+const countsFiles = (thread: FakeOperator) => {
+  operatorReply(thread, "first", "Two hundred files");
+  operatorFinish(thread, "run-1:completed");
+};
+
 describe("sending work back to the operator", () => {
   test("a Brain retry cannot overtake the addition already resolving when the first run fails", async () => {
     const operator = new FakeOperator();
@@ -5256,21 +5261,43 @@ describe("sending work back to the operator", () => {
     }
   });
 
-  test("a reply judged after the runtime closed is reported, not thrown", async () => {
+  test("a reply judged after the runtime closed is left to the next one, which tells it once", async () => {
     const operator = new FakeOperator();
     const errors: unknown[] = [];
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => (release = resolve));
-    const { close } = await voiceTask(operator, {
+    const verdict = Promise.withResolvers<boolean>();
+    const ledgerPath = runtimeDatabasePath();
+    const { runtime, close } = await voiceTask(operator, {
+      ledgerPath,
       onError: (error) => errors.push(error),
-      judgeNarration: async () => (await gate, false),
+      judgeNarration: () => verdict.promise,
     });
-    operatorReply(operator, "first", "Two hundred files");
-    operatorFinish(operator, "run-1:completed");
-    await Bun.sleep(20);
+    countsFiles(operator);
+    operator.emit({
+      kind: "progress",
+      eventId: "read",
+      threadId: operator.target.threadId,
+      text: "All of it was read",
+    });
+    await until(() =>
+      runtime.ledger.replay("voice-1", 0).events.some(({ eventId }) => eventId.includes("read")),
+    );
     await close();
-    release();
-    await until(() => errors.length > 0);
+    verdict.resolve(false);
+    // What waited for it runs right behind it, before anything that is only scheduled.
+    await new Promise(setImmediate);
+    expect(errors).toEqual([]);
+
+    // The thread still has all of it.
+    const thread = new FakeOperator();
+    countsFiles(thread);
+    const next = await createT3OperatorRuntime({ ledgerPath, operators: managerFor(thread) });
+    const told = () =>
+      next.ledger
+        .replay("voice-1", 0)
+        .events.flatMap((event) => (event.type === "TaskCompleted" ? [event.payload.summary] : []));
+    await until(() => told().length > 0);
+    expect(told()).toEqual(["Two hundred files"]);
+    await next.close();
   });
 
   test("a background thread that fails to start is tried again by the next check", async () => {

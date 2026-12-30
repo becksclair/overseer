@@ -11,6 +11,7 @@ import { buildOwnerUncheckedAttemptPrompt } from "./phone-call-prompt.ts";
 import { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
 import { ControlSocket } from "./phone-runtime-fixture.ts";
 import { recordedSources } from "./source-labels.ts";
+import { FakeOperator } from "./runtime-fixture.ts";
 import { conversation } from "./spoken-conversation-fixture.ts";
 
 const texts = (turns: readonly { text: string }[]) => turns.map(({ text }) => text);
@@ -1046,6 +1047,77 @@ test("a daemon stop during judgment leaves later replies eligible", async () => 
     await host.close();
   }
 });
+
+test.each([
+  ["is known only as the daemon stops", true],
+  ["is not known by then", false],
+])(
+  "what she promised to words is handed over at a stop only with what they are about: it %s",
+  async (_, isKnown) => {
+    using timers = stoppedClock();
+    const judged = Promise.withResolvers<"ordinary">();
+    const said = ["What does COBALT cost by the crate?", "I'll look that up for you."] as const;
+    const options: Parameters<typeof conversation>[0] = {
+      judgeScreen: ({ dialogue }) =>
+        dialogue.at(-1)!.text === said[0] ? judged.promise : Promise.resolve("ordinary"),
+      classify: async () => "none",
+      judgePromise: async () => true,
+    };
+    let host = await conversation(options);
+    const requests = () =>
+      host.ledger
+        .replay(host.ids().voiceSessionId, 0)
+        .events.filter(({ type }) => type === "TaskAccepted").length;
+    const attempt = { desktopAttemptId: crypto.randomUUID() };
+    try {
+      expect((await timers.through(host.call("POST", attempt))).ok).toBe(true);
+      host.say("input", said[0], 100);
+      host.say("output", said[1], 200);
+      const stopped = host.stop();
+      if (isKnown) judged.resolve("ordinary");
+      await timers.over(stopped);
+      expect(requests()).toBe(isKnown ? 1 : 0);
+      host = await conversation({ ...options, goesOn: host });
+      expect(host.remember()).toEqual(isKnown ? [...said] : []);
+    } finally {
+      await host.close();
+    }
+  },
+);
+
+test.each(["what they are about", "whether she promised it"])(
+  "a judge that tells %s only after the stop finds the ledger closed, and nothing reads it",
+  async (what) => {
+    using timers = stoppedClock();
+    const late = Promise.withResolvers<void>();
+    const errors: unknown[] = [];
+    const judged = async <T>(verdict: T, isLate: boolean) => {
+      if (isLate) await late.promise;
+      return verdict;
+    };
+    const { call, say, close, runtime, ids } = await conversation({
+      operator: new FakeOperator(),
+      judgeScreen: () => judged("ordinary", what === "what they are about"),
+      judgePromise: () => judged(true, what === "whether she promised it"),
+      classify: async () => "none",
+      onError: (error) => void errors.push(error),
+    });
+    expect((await timers.through(call("POST"))).ok).toBe(true);
+    // Other work of the call still runs then.
+    await runtime.handleOpenAiFunctionCall({
+      ...ids(),
+      providerCallId: "asked",
+      name: "delegate_to_operator",
+      instruction: "Count the crates",
+    });
+    say("input", "What does COBALT cost by the crate?", 100);
+    say("output", "I'll look that up for you.", 200);
+    await timers.over(close());
+    late.resolve();
+    await timers.pass(80);
+    expect(errors).toEqual([]);
+  },
+);
 
 test.each(["ordinary", "screen", "unsure"] as const)(
   "what she says waits for a verdict and is kept for ordinary speech and resolved looks (%s)",

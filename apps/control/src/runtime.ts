@@ -208,6 +208,7 @@ import {
   readTypedElsewhere,
   describePromise,
   signedOnly,
+  type ToldPromise,
   wasSent,
 } from "./said-elsewhere.ts";
 import { SessionPlanStore } from "./session-plan-store.ts";
@@ -2026,7 +2027,7 @@ type AskedFor = Pick<TaskDispatch, "sessionId" | "taskId" | "commandId" | "inges
 type DispatchStart = {
   background?: LabelledText;
   /** What the voice had told the owner that gets done, for a call that asked for it. */
-  promised?: FunctionCall["promised"];
+  promised?: readonly ToldPromise[] | undefined;
   stoppedMac?: true;
   /** It was to have the tools of a call that no longer has any right to them. */
   lacksCallTools?: boolean;
@@ -5498,7 +5499,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     providerSessionId,
   }: Pick<FunctionCall, "voiceSessionId" | "providerSessionId">) => {
     // Whoever waited for the operator can get here once the ledger is closed.
-    if (closing) return;
+    if (hasClosed) return;
     const ended = hungUpCalls.get(providerSessionId);
     if (ended?.sessionId !== voiceSessionId || (ended.connection.isPhoneCall && !ended.line))
       return;
@@ -7334,7 +7335,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         generation.contextEpoch === scope.contextEpoch
       );
     };
+    const at = ledger.heardOnCall(commandId)?.promisedAt;
     return {
+      promised: at === undefined ? undefined : [{ at }],
       foregroundTools: {
         scope,
         trigger: "read-only",
@@ -15399,6 +15402,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   }
 
   function handleOperatorEvent(line: Line, event: OperatorEvent, operatorSessionId: string) {
+    // One that waited for the judge of a reply can come back after the stop.
+    if (hasClosed) return;
     // She writes on the thread of the work.
     if (line === lineOf.work && ownPosts.takes(event)) return;
     const { slot } = line;
@@ -16268,7 +16273,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     exceptLane?: OperatorLane,
     fromOwnerLine = false,
   ): OpenWork[] | undefined {
-    if (!isOwnersSession(sessionId)) return undefined;
+    if (hasClosed || !isOwnersSession(sessionId)) return undefined;
     const timeZone = options.ownerClock?.timeZone;
     return openWork(sessionId, {
       isToday: (atMs) => localDay(atMs, timeZone) === localDay(Date.now(), timeZone),
@@ -19339,6 +19344,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (last?.providerSessionId === call.providerSessionId && unendedCallId(call.voiceSessionId))
       keepHungUpCall(call.voiceSessionId, last);
     while (occupied()) await Bun.sleep(100);
+    // A daemon that stops can only save a request, and the next one does it.
+    if (closing && call.name !== "delegate_to_operator") return;
     const connection = resumeHungUpCall(call);
     if (!connection) return;
     let failure: unknown;
@@ -19359,7 +19366,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
 
   /** She asked for something on her screen as she hung up. That ended with the call. */
   const handleLastWordsDropped: NonNullable<LiveGatewayOptions["onRequestDropped"]> = (request) => {
-    if (resumeHungUpCall(request))
+    if (!closing && resumeHungUpCall(request))
       alertLastRequest(
         request.voiceSessionId,
         request.providerSessionId,
@@ -19369,6 +19376,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
 
   const handleOpenAiFunctionCall = async (handedOver: FunctionCall): Promise<void> => {
+    // A judge can answer after the wait of the stop is over.
+    if (hasClosed) return;
     // If the call does not know when they said it, that is when it got here, before any waiting.
     const request = { ...handedOver, beganAt: handedOver.beganAt ?? Date.now() };
     const task = meantTask(request.voiceSessionId, request.taskId);
@@ -19376,7 +19385,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // What another call adds, or has promised, is a request of its own and comes after that work.
     // So does a wish, of which nothing would be left if they do not say again that they want it.
     const comesAfter =
-      (request.promised !== undefined && asked?.providerSessionId !== request.providerSessionId) ||
+      (request.promised !== undefined &&
+        (closing || asked?.providerSessionId !== request.providerSessionId)) ||
       (request.name === "steer_operator" &&
         sessionTrustTier(request.voiceSessionId) === "owner" &&
         task !== undefined &&
@@ -19898,7 +19908,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const externalPhone = externalPhoneSession
       ? externalPhoneOperatorContext(voiceSessionId)
       : undefined;
-    const asking = externalPhoneSession ? [] : mayAnswer(call);
+    // A daemon that stops asks no judge. The next one has the question on record with the request.
+    const asking = externalPhoneSession || closing ? [] : mayAnswer(call);
     if (!asking) return;
     const answers = asking.length
       ? await answersOf(connection, call, asking, () => sanitized(words))
@@ -19933,6 +19944,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       callerRequests.delete(preparing);
       behindLook.delete(call);
     });
+    if (hasClosed) return;
     if (asking.length > 0 && isActedOn(call)) return;
     // A new request replaces whatever was offered to be held, or is still being offered.
     endOffer(connection);
@@ -20010,6 +20022,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // is asked for along with an answer takes its turn after the work that gets the answer.
     const isHeld =
       answers !== undefined ||
+      (closing && !externalPhoneSession) ||
       (!line.slot.free && !isBehindEarlierCall && (comesAfter || isEndingStopped || isAfterCard));
     const runningNow = comesAfter && !holder && !isEndingStopped ? line.slot.task : undefined;
     const isCardElsewhere =
@@ -20629,7 +20642,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     activeWork,
     openWork: workFor,
     doneWork: (sessionId: string, leg: string): string[] =>
-      isOwnersSession(sessionId) ? doneWork({ ledger, service }, sessionId, leg) : [],
+      !hasClosed && isOwnersSession(sessionId) ? doneWork({ ledger, service }, sessionId, leg) : [],
     finishedWork: finishedOn,
     savedForCall,
     // The correction judge already knew rules and reminders on any owner session.
@@ -21196,6 +21209,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       sources?: Sources;
       whileLocked?: true;
     }) {
+      // Words that were judged too late are not recorded.
+      if (hasClosed) return;
       const connection = openAiConnections.get(turn.voiceSessionId);
       if (connection) connection.lastTurnAtMs = Date.now();
       // Never write unscrubbed text for any phone session (registered gate or a call that began on
