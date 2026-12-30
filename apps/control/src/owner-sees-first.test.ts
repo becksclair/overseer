@@ -5,7 +5,14 @@ import { useBrainDaemon } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
 import type { OwnerAsked } from "./owner-asked.ts";
 import type { PluginPermissionTier } from "./plugin-state-store.ts";
-import { type Call, CARDS, startTypedWork, type Step } from "./typed-work-fixture.ts";
+import {
+  type Call,
+  type Card,
+  CARDS,
+  openRequestsIn,
+  startTypedWork,
+  type Step,
+} from "./typed-work-fixture.ts";
 
 useBrainDaemon();
 
@@ -91,19 +98,32 @@ const JOB: Call = [
 ];
 
 /** A helper that has full access has the job, and does this with it. */
-async function begun(by: Step[], more: Step[] = [], job = JOB) {
+async function begun(
+  by: Step[],
+  more: Step[] = [],
+  job = JOB,
+  permissionTier: PluginPermissionTier = "full_access",
+) {
   const work = await startTypedWork({}, undefined, false, true);
   work.ledger.plugins.upsertInstallation({
     plugin: "messenger",
     enabled: true,
-    permissionTier: "full_access",
+    permissionTier,
   });
-  const can = { ...CARDS, chatApprovalCards: 1 };
+  const can = { ...CARDS, chatApprovalCards: 1, conversationCards: 1 };
   let desk = await work.owner("mac", undefined, can);
   const its = {
     work,
     sent: () => work.notes.filter((note) => note.startsWith("send_message ")),
     cards: () => desk.socket.messages.filter(({ approval }) => approval).length,
+    /** Which cards came up, each once. */
+    shown: () => [
+      ...new Set(
+        desk.socket.messages.flatMap(
+          ({ approval }) => (approval as Card | undefined)?.approvalId ?? [],
+        ),
+      ),
+    ],
     card: () => desk.card(),
     approve: (card: Awaited<ReturnType<typeof desk.card>>) => desk.approve(card),
     asks(id: string, steps: Step[]) {
@@ -129,6 +149,19 @@ const tells =
     const [helper] = work.ledger.subagents.listForSession("mac");
     return ["send_input", { target: helper!.agentId, message, ...more }];
   };
+/** Passes the message on to the request that is still open, as listed in the prompt. */
+const passesOn =
+  (more: object): Step =>
+  (request) => {
+    const { request_id } = openRequestsIn(request.replaceAll('\\"', '"'))[0]!;
+    return ["change_request", { request_id, ...more }];
+  };
+const waits =
+  ({ work }: Begun) =>
+  (): Call => [
+    "wait_agent",
+    { targets: work.ledger.subagents.listForSession("mac").map(({ agentId }) => agentId) },
+  ];
 const waitsForYes = async (its: Begun) => {
   const card = await its.card();
   expect(card.reason).toContain("You wanted to see this before it goes out.");
@@ -206,6 +239,38 @@ describe("a later instruction to the same helper", () => {
     await its.isOver("third");
     expect(its.sent()).toEqual([EIGHT, NINE]);
     expect(its.cards()).toBe(0);
+  });
+
+  test.each([
+    ["ends it at once, with the card that is up", false, "holds no longer"],
+    ["keeps it if nothing is said of it", undefined, "As before, the owner wants to see"],
+  ])("that passes on what they wrote %s", async (_, see_first, says) => {
+    const its = await begun([script("See you at eight"), "answers"]);
+    const first = await its.card();
+    await its.isOver("first");
+    its.work.followInWorkers([script("See you at nine"), "answers"]);
+    // Without a card it can only send while a request goes on.
+    its.asks("second", [passesOn({ see_first }), ...(see_first === false ? [waits(its)] : [])]);
+    await until(() => its.sent().length > 0 || its.cards() > 1);
+    expect(instruction(its, "About second")).toContain(says);
+    if (see_first === undefined) return waitsForYes(its);
+    await its.isOver("second");
+    expect(its.sent()).toEqual([NINE]);
+    expect(its.shown()).toEqual([first.approvalId]);
+    expect(its.work.requests.map(({ text }) => text).join()).toContain(
+      "wait for it with wait_agent",
+    );
+  });
+
+  test("that passes on what they wrote can have them see it first", async () => {
+    const job: Call = ["spawn_agent", { ...JOB[1], owner_asked: undefined }];
+    const its = await begun([script("See you at eight"), "answers"], [], job, "allow_low_risk");
+    expect((await its.card()).reason).not.toContain("before it goes out");
+    await its.isOver("first");
+    its.work.followInWorkers([script("See you at nine"), "answers"]);
+    its.asks("second", [passesOn({ see_first: true })]);
+    await until(() => its.shown().length > 1);
+    await waitsForYes(its);
   });
 
   test("brings up no card if they never asked to see one", async () => {

@@ -9806,8 +9806,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
           : undefined;
       const requestChanges =
         ownerRequest && bindOptions?.requestChanges
-          ? bindRequestTools(bindOptions.requestChanges, cardsLive, (...use) =>
-              registry.invoke(...use),
+          ? bindRequestTools(
+              bindOptions.requestChanges,
+              cardsLive,
+              (...use) => registry.invoke(...use),
+              isOwnerAlone,
             )
           : undefined;
       const askOwner = bindOptions?.askOwner && bindAskOwner(bindOptions.askOwner);
