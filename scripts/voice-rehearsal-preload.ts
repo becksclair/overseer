@@ -16,7 +16,11 @@ if (line) {
   const { prototype } = OpenAiLiveGateway;
   const { createCall } = prototype;
 
-  prototype.createCall = function (input) {
+  prototype.createCall = function (offered) {
+    // To compare a call with one on which the keys of a phone menu are left to her.
+    const input = process.env.OVERSEER_REHEARSAL_WITHOUT_MENU_READER
+      ? { ...offered, errand: undefined }
+      : offered;
     const { opts } = this as unknown as Gateway;
     if (opts.baseUrl !== line) {
       const elsewhere: Fetch = opts.fetch ?? fetch;
