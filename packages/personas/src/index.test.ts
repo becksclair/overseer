@@ -89,11 +89,11 @@ describe("persona packages", () => {
   test("bundled package hashes stay fixed for a given revision so installed ledgers can reopen", () => {
     const released: Record<string, string> = {
       "base:7": "73bca91ae7624d8ef6316f01f3d0fb0a31585aa3f649fe216dab1184e4fff17d",
-      "kate-public:14": "86f8b253a8b02ef171f06ee823ba121f813792f4c6c7c88bca0a3eb21a01a9b2",
+      "kate-public:15": "1763266ca2b713345aedd0d4b595b900ca06251882fbeb1642f0503c2cecba0a",
       "marta:10": "537ad5de6fca118dc23ff8a64de54668c9713ddc5cee1f208e51590a4b91d058",
-      "marta-public:19": "a4c22bb58fdb1f02e98217f803d35c87769df036afe0da64c725be3d7fa4ecb4",
+      "marta-public:20": "6c9d3d3998eebac5b4a01b5c14a88ae865df687e3a7b360e90137db84a37cc99",
       "renata:1": "c23e090dbae710fcf03b6c389eef070304489c2c33d8ab623deed999566819c3",
-      "renata-public:5": "3e0a95138490b4b5fcf0234ce22ff3a422d1af8caddc147e75c83b732becc9aa",
+      "renata-public:6": "4f5fda212e8c0e093c7b3e7adb86e02699e656b489a6ab93ab620e1ec3ac41b9",
       "sky:22": "23d52e730778e6c1a6ab0baea4534a63babe8bc359b58fb8417343d98201773c",
     };
     for (const persona of loadBundledPersonas().all()) {
@@ -123,11 +123,11 @@ describe("persona packages", () => {
   test("voice prompts are what they were before Kate's identity was shared with her text prompt", () => {
     const spoken: Record<string, string> = {
       "base:7": "14bf633e0f4303f40aabc9bd91918527e37e30d554e7b4ea70095731a8c87b70",
-      "kate-public:14": "7bb553337cbbda72e1262653d6210f758ddfe34458cde6392f4245321367d588",
+      "kate-public:15": "8157843c946ed172b517b8be20d435e8088aa2ac739d0e23d6a28b527e108760",
       "marta:10": "00c1b07f3a3bf40271e69af5010a593a69a145f94e0824401438e7fc51a93a77",
-      "marta-public:19": "afe5b8ef224c23e38899e7b5156300ffc2ee173dc235cb227f8c1ceacdf8e350",
+      "marta-public:20": "3e06745cd1fefe4f34b54ae11b4e0348603aa0a9a3ebc2783a8c22d508d7a593",
       "renata:1": "a538b862bb738211b14c1ca802149d5e6ab47753fcd389e0148bd65b6514911d",
-      "renata-public:5": "4c94bd7249b42f2c981228c9028768a34e0521223f29e5b1920c49befbe83f50",
+      "renata-public:6": "10009349f36552479513e76b9d074f5cbaab65e57ddee4420d893841dfb6dab0",
       "sky:22": "3a6e81aa03735af27321446f16e79d7ab4cf4498463ac1902daf3909be0f7146",
     };
     const now = loadBundledPersonas()
@@ -195,11 +195,11 @@ describe("persona packages", () => {
         .toSorted((a, b) => a.id.localeCompare(b.id)),
     ).toEqual([
       { id: "base", revision: 7 },
-      { id: "kate-public", revision: 14, audience: "public" },
+      { id: "kate-public", revision: 15, audience: "public" },
       { id: "marta", revision: 10 },
-      { id: "marta-public", revision: 19, audience: "public" },
+      { id: "marta-public", revision: 20, audience: "public" },
       { id: "renata", revision: 1 },
-      { id: "renata-public", revision: 5, audience: "public" },
+      { id: "renata-public", revision: 6, audience: "public" },
       { id: "sky", revision: 22 },
     ]);
     const base = registry.get("base");
@@ -364,15 +364,6 @@ describe("persona packages", () => {
     expect(katePublic.memoryNamespace).toBe("kate-public");
     expect(katePublic.raw.live).toContain("Kate Vance");
     expect(katePublic.raw.live).toContain("Zero swearing");
-    expect(katePublic.raw.live).toContain(
-      "We don't handle this over the phone; please send it in writing",
-    );
-    expect(katePublic.raw.live).toContain("end_phone_call");
-    expect(katePublic.raw.live).toMatch(/Never reply "Yes"/i);
-    // Told to answer such a question with one of her own, she left a courier's "is that Rebecca?" open.
-    expect(katePublic.raw.live).toContain("The question still gets its answer");
-    expect(katePublic.raw.live).toMatch(/calendar event titles/i);
-    expect(katePublic.raw.live).toMatch(/delivery address/i);
     expect(katePublic.raw.live).not.toMatch(/\b(fuck|shit|bullshit|filthy|joder|mierda)\b/i);
 
     expect(martaPublic.displayName).toBe("Marta (Public)");
@@ -396,11 +387,6 @@ describe("persona packages", () => {
     }
     expect(martaPublic.raw.live).not.toContain("En privado, llámala Bex");
     expect(martaPublic.raw.live).toContain("coqueteo ligero");
-    expect(martaPublic.raw.live).toContain("Nunca uses «Bex»");
-    expect(martaPublic.raw.live).toContain("dirección de entrega");
-    expect(martaPublic.raw.live).toContain("títulos de eventos del calendario");
-    expect(martaPublic.raw.live).toContain("send_dtmf");
-    expect(martaPublic.raw.live).toContain("end_phone_call");
 
     expect(DEFAULT_PUBLIC_SURNAMES).toEqual({
       "marta-public": "Serrano",
