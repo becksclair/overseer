@@ -61,7 +61,7 @@ function start(
   const dialed: string[] = [];
   const reviewed: Parameters<ErrandJudge>[0][] = [];
   /** The one that places the calls. `wakes` is what happens until it is ready to dial. */
-  const phone: { away?: boolean; wakes?: () => void } = {};
+  const phone: { away?: boolean; busy?: boolean; asked?: boolean; wakes?: () => void } = {};
   const errands = new OutboundErrandOrchestrator({
     store: ledger.phoneErrands,
     now: () => new Date(clock.now),
@@ -92,7 +92,10 @@ function start(
         callState: null,
         updatedAt: null,
       }),
-      isCellularCallInProgress: () => false,
+      isCellularCallInProgress: () => {
+        phone.asked = true;
+        return phone.busy ?? false;
+      },
       onCallStateChange: () => () => {},
       placeCall: async (number, { beforeSend } = {}) => {
         phone.wakes?.();
@@ -1288,6 +1291,7 @@ describe.each([
     targetLanguage: "en",
     number: "+442070000000",
     known: "You know all of this already.",
+    more: "There is more in the notes than this.",
     lookAgain: "a time when Rebecca was free, have it looked up",
     asked: (time: string) =>
       `The request and its notes are from Wednesday, 23 December 2026 at ${time}, Europe/Lisbon`,
@@ -1296,6 +1300,7 @@ describe.each([
     targetLanguage: "es-ES",
     number: phoneNumber,
     known: "Todo esto ya lo sabes.",
+    more: "En las notas hay más que esto.",
     lookAgain: "una hora en la que Rebecca estaba libre, haz que lo miren",
     asked: (time: string) =>
       `La petición y sus notas son del miércoles, 23 de diciembre de 2026, ${time}, Europe/Lisbon`,
@@ -1304,18 +1309,20 @@ describe.each([
     targetLanguage: "it-IT",
     number: "+390612345678",
     known: "Tutto questo lo sai già.",
+    more: "Negli appunti c'è più di questo.",
     lookAgain: "un orario in cui Rebecca era libera, fallo guardare",
     asked: (time: string) =>
       `La richiesta e i suoi appunti sono di mercoledì 23 dicembre 2026 alle ore ${time}, Europe/Lisbon`,
   },
 ] as const)("the notes for a call in $targetLanguage", (call) => {
-  const { targetLanguage, number, known, lookAgain, asked } = call;
+  const { targetLanguage, number, known, more, lookAgain, asked } = call;
   const line = (look?: OutboundErrandOrchestratorOptions["lookAgain"]) => {
     const daemon = start({ ownerTimeZone: "Europe/Lisbon", ...(look && { look }) });
     const place = () =>
       daemon.errands.executeOutboundErrand("owner", {
         goal: "Book an eye test for next Tuesday",
         contextNotes: "Rebecca is free on Tuesday at 11:00",
+        preferredTime: "Tuesday at 11:00",
         venueName: "Example Optician",
         phoneNumber: number,
         mandate: { action: "transaction" },
@@ -1348,7 +1355,7 @@ describe.each([
 
   test("are looked up again before it goes out in the morning", async () => {
     const asks: LaterCall[] = [];
-    const { place, followUp, clock, errands } = line(async (ask) => {
+    const { place, followUp, clock, errands, dialed } = line(async (ask) => {
       asks.push(ask);
       return { notes: "On Tuesday Rebecca is busy from 10:30 to 12:00", isAllCurrent: true };
     });
@@ -1357,12 +1364,14 @@ describe.each([
     expect(asks).toEqual([]);
     clock.now = "2026-12-24T09:00:00.000Z";
     await errands.processScheduledWork();
+    await until(() => dialed.length, "the call");
     expect(asks).toEqual([
       {
         now: "Thursday, 24 December 2026 at 09:00, Europe/Lisbon (UTC+00:00)",
         notedAt: "Wednesday, 23 December 2026 at 22:00, Europe/Lisbon (UTC+00:00)",
         place: "Example Optician",
         goal: "Book an eye test for next Tuesday",
+        preferredTime: "Tuesday at 11:00",
         notes: "Rebecca is free on Tuesday at 11:00",
         since: { place: undefined, owner: [] },
       },
@@ -1371,6 +1380,7 @@ describe.each([
     expect(brief.renderedPrompt).toContain("busy from 10:30 to 12:00");
     expect(brief.renderedPrompt).toContain(known);
     expect(brief.renderedPrompt).not.toContain("free on Tuesday");
+    expect(brief.renderedPrompt).not.toContain(more);
     expect(brief.renderedPrompt).not.toContain(lookAgain);
     // The next call starts from what the owner's chat had found.
     expect(errands.getErrand(brief.errandId)?.brief?.orderOrDetails).toBe(
@@ -1388,9 +1398,36 @@ describe.each([
     await place();
     clock.now = "2026-12-24T09:00:00.000Z";
     await errands.processScheduledWork();
+    await until(() => dialed.length, "the call");
     expect(dialed).toEqual([number]);
     expect(followUp().brief.renderedPrompt).toContain(asked("22:00"));
     expect(followUp().brief.renderedPrompt).toContain(lookAgain);
+  });
+
+  test("keep what the owner said in full, however long the new ones are", async () => {
+    const { place, followUp, clock, errands, dialed, ledger } = line(async () => ({
+      notes: "Busy from 10:30 to 12:00. ".repeat(200),
+      isAllCurrent: true,
+    }));
+    clock.now = "2026-12-23T22:00:00.000Z";
+    const { errandId } = await place();
+    const { brief } = errands.getErrand(errandId!)!;
+    const ownerInstructions = Array.from(
+      { length: 12 },
+      (_, i) => `${i}: no${" extras".repeat(50)}`,
+    );
+    ledger.phoneErrands.updateErrand(errandId!, {
+      brief: { ...brief!, ownerInstructions },
+      updatedAt: clock.now,
+    });
+    clock.now = "2026-12-24T09:00:00.000Z";
+    await errands.processScheduledWork();
+    await until(() => dialed.length, "the call");
+    const { renderedPrompt } = followUp().brief;
+    expect(renderedPrompt).toContain(ownerInstructions.join("; "));
+    expect(renderedPrompt).toContain("Tuesday at 11:00");
+    expect(renderedPrompt).toContain("Busy from 10:30 to 12:00.");
+    expect(renderedPrompt).toContain(more);
   });
 
   test.each([
@@ -1415,21 +1452,190 @@ describe.each([
   });
 });
 
-test("a call that is called off while its notes are looked up does not go out", async () => {
-  const looking = Promise.withResolvers<void>();
-  const { errands, clock, dialed, place } = start({
-    look: async (_call, signal) => {
-      looking.resolve();
-      await new Promise((resolve) => signal.addEventListener("abort", resolve));
-      return undefined;
-    },
+/** Holds every look until the test ends it. */
+function lookups() {
+  const looks: { call: LaterCall; signal: AbortSignal; end: (notes?: string) => void }[] = [];
+  const look: NonNullable<OutboundErrandOrchestratorOptions["lookAgain"]> = (call, signal) =>
+    new Promise((resolve, reject) => {
+      const end = (notes?: string) => resolve(notes ? { notes, isAllCurrent: true } : undefined);
+      looks.push({ call, signal, end });
+      signal.addEventListener("abort", () => reject(signal.reason));
+    });
+  return { looks, look };
+}
+
+const due = (ledger: Ledger, errandId: string, nextRetryAt: string) =>
+  ledger.phoneErrands.createErrand({
+    errandId,
+    originatingSessionId: "owner",
+    venueName: errandId,
+    normalizedPhone: phoneNumber,
+    goal: "Pregunta a qué hora cierran.",
+    state: "scheduled_retry",
+    nextRetryAt,
+    createdAt: nextRetryAt,
+    updatedAt: nextRetryAt,
   });
-  clock.now = "2026-12-23T22:00:00.000Z";
-  await place(untilMorning).catch(() => {});
-  clock.now = "2026-12-24T09:00:00.000Z";
-  const work = errands.processScheduledWork();
-  await looking.promise;
-  errands.close();
-  await work;
-  expect(dialed).toEqual([]);
+
+/** The owner says yes to a question of the first call, so the next call goes out right away. */
+async function answered(options: Parameters<typeof start>[0] = {}) {
+  const { looks, look } = lookups();
+  const line = start({ look, review: noCommitment, ...options });
+  const errandId = await line.place();
+  line.answerCall("first");
+  await line.askOwner("first");
+  await line.hangUp("first", ...offer);
+  line.dialed.length = 0;
+  const reply = await line.sayYes(errandId);
+  return { ...line, looks, errandId, reply };
+}
+
+describe("while the notes of a call are looked up", () => {
+  test("the owner hears that it goes out, and it goes out once", async () => {
+    const { looks, errands, dialed, errandId, reply, followUp } = await answered();
+    expect(reply).toMatchObject({
+      status: "accepted",
+      resumed: true,
+      note: "I have your answer and am calling Taberna del Mar now.",
+    });
+    await errands.processScheduledWork();
+    await errands.processScheduledWork();
+    expect(looks).toHaveLength(1);
+    expect(looks[0]!.call.since.owner).toHaveLength(1);
+    expect(dialed).toEqual([]);
+
+    looks[0]!.end("Ocupada hasta las 21:00");
+    await until(() => dialed.length, "the call");
+    await errands.processScheduledWork();
+    expect(dialed).toEqual([phoneNumber]);
+    expect(looks).toHaveLength(1);
+    expect(errands.getErrand(errandId)?.state).toBe("dialing");
+    expect(followUp().brief.renderedPrompt).toContain("Ocupada hasta las 21:00");
+  });
+
+  test("the owner can call it off, even if the line is busy by then", async () => {
+    const { looks, errands, dialed, errandId, phone, clock } = await answered();
+    await errands.resumeErrandWithOwnerAnswer(errandId, "Déjalo", {
+      source: "owner_chat",
+      decision: "cancel",
+    });
+    await until(() => looks[0]!.signal.aborted, "the look to end");
+    phone.busy = true;
+    await errands.processScheduledWork();
+    expect(errands.getErrand(errandId)?.state).toBe("cancelled");
+    phone.busy = false;
+    clock.now = "2026-12-23T18:01:00.000Z";
+    await errands.processScheduledWork();
+    expect(errands.getErrand(errandId)?.state).toBe("cancelled");
+    expect(dialed).toEqual([]);
+  });
+
+  test("a restart keeps the call that the owner's answer asked for", async () => {
+    const file = savedLedger();
+    const { looks, errandId, dialed, stop } = await answered({ file });
+    expect(looks).toHaveLength(1);
+    stop();
+    expect(looks[0]!.signal.aborted).toBe(true);
+    expect(dialed).toEqual([]);
+
+    const restarted = start({ file });
+    await restarted.errands.processScheduledWork();
+    expect(restarted.dialed).toEqual([phoneNumber]);
+    expect(restarted.followUp()).toMatchObject({ errandId });
+  });
+
+  test("a restart keeps the call to the other venue", async () => {
+    const file = savedLedger();
+    const { looks, look } = lookups();
+    const other = "+34960000001";
+    const line = start({ file, look, review: () => ({ verdict: "declined", evidence: 0 }) });
+    const errandId = await line.place({
+      allowAlternateVenues: true,
+      alternateVenues: [{ venueName: "Casa Norte", phoneNumber: other, priority: 1 }],
+    });
+    line.answerCall("first");
+    await line.hangUp("first", "V Ya no queda nada.", "A Gracias.");
+    expect(looks.map(({ call }) => call.place)).toEqual(["Casa Norte"]);
+    expect(line.errands.getErrand(errandId)).toMatchObject({
+      venueName: "Casa Norte",
+      state: "scheduled_retry",
+      outcomeClassification: null,
+    });
+    line.stop();
+
+    const restarted = start({ file });
+    await restarted.errands.processScheduledWork();
+    expect(restarted.dialed).toEqual([other]);
+  });
+
+  test("other calls go out, and one that is withdrawn is no longer looked up", async () => {
+    const { looks, look } = lookups();
+    const { ledger, errands, dialed, clock } = start({ look });
+    due(ledger, "stuck", "2026-12-23T17:58:00.000Z");
+    due(ledger, "ready", "2026-12-23T17:59:00.000Z");
+    await errands.processScheduledWork();
+    expect(looks.map(({ call }) => call.place)).toEqual(["stuck", "ready"]);
+    looks[1]!.end();
+    await until(() => dialed.length, "the other call");
+    expect(errands.getErrand("ready")?.state).toBe("dialing");
+    expect(errands.getErrand("stuck")?.state).toBe("scheduled_retry");
+
+    expect(looks[0]!.signal.aborted).toBe(false);
+    expect(errands.withdrawWaitingCall("stuck")).toBe(true);
+    await until(() => looks[0]!.signal.aborted, "the look to end");
+    clock.now = "2026-12-23T18:10:00.000Z";
+    await errands.processScheduledWork();
+    expect(dialed).toHaveLength(1);
+  });
+
+  test("a change to the errand starts it again", async () => {
+    const { looks, look } = lookups();
+    const { ledger, errands, dialed, clock, followUp } = start({ look });
+    due(ledger, "due", clock.now);
+    await errands.processScheduledWork();
+    ledger.phoneErrands.updateErrand("due", {
+      goal: "Pregunta a qué hora abren.",
+      updatedAt: clock.now,
+    });
+    await until(() => looks.length === 2, "the second look");
+    expect(looks[0]!.signal.aborted).toBe(true);
+    looks[1]!.end("Mañana no puede");
+    await until(() => dialed.length, "the call");
+    expect(followUp().brief.renderedPrompt).toContain("Pregunta a qué hora abren.");
+  });
+
+  test("the line can become busy, and it is looked up again once that is over", async () => {
+    const { looks, look } = lookups();
+    const { ledger, errands, dialed, clock, phone, followUp } = start({ look });
+    due(ledger, "due", clock.now);
+    await errands.processScheduledWork();
+    phone.busy = true;
+    looks[0]!.end("Libre a las 11:00");
+    await until(() => phone.asked, "the line to be found busy");
+    await errands.processScheduledWork();
+    phone.busy = false;
+    await errands.processScheduledWork();
+    expect(looks).toHaveLength(2);
+    expect(dialed).toEqual([]);
+    looks[1]!.end("Libre a las 12:00");
+    await until(() => dialed.length, "the call");
+    expect(followUp().brief.renderedPrompt).toContain("Libre a las 12:00");
+  });
+
+  test("what the place said before is handed over as its words", async () => {
+    const { looks, look } = lookups();
+    const { ledger, errands, clock } = start({ look });
+    const errand = due(ledger, "due", clock.now);
+    const summary = "Dicen que mejor a las 21:15.";
+    ledger.phoneErrands.updateErrand(errand.errandId, {
+      acceptedTerms: { summary },
+      updatedAt: clock.now,
+    });
+    await errands.processScheduledWork();
+    expect(looks[0]!.call.since.place).toEqual({
+      kind: "untrusted",
+      source: "earlier call",
+      data: summary,
+    });
+  });
 });

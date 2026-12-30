@@ -59,7 +59,8 @@ const openApps = (data: unknown) => {
     }),
   };
 };
-const APP_LISTS = new Set([LIST_CONNECTED_READS, LIST_PLUGINS_TOOL_NAME]);
+/** Tools that say which apps there are, and nothing of what is in them. */
+export const APP_LISTS = new Set([LIST_CONNECTED_READS, LIST_PLUGINS_TOOL_NAME]);
 
 /** What the thread of each call has read so far. Its later requests still have it in front of them. */
 const drawnOn = new WeakMap<WebAddresses, Sources>();
