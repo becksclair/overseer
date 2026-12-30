@@ -213,6 +213,7 @@ import {
 } from "./phone-line-live-routes.ts";
 import type { OpenAiChecks } from "./openai-checks.ts";
 import { PhoneLineWatch } from "./phone-line-watch.ts";
+import { CallPhones } from "./call-phones.ts";
 import { VoiceWatch } from "./voice-watch.ts";
 import {
   actionToJudge,
@@ -2181,6 +2182,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
     phoneLineControl instanceof PhoneLineControlBridge
       ? new PhoneLineWatch(ledger, phoneLineControl)
       : undefined;
+  const callPhones =
+    phoneLineControl instanceof PhoneLineControlBridge
+      ? new CallPhones(
+          ledger,
+          phoneLineControl,
+          (deviceId) => !!options.phoneLineWakePush && handoffs.tokenForDevice(deviceId) !== null,
+        )
+      : undefined;
   const voiceWatch =
     options.openAiChecks && phoneLineControl instanceof PhoneLineControlBridge
       ? new VoiceWatch(ledger, phoneLineControl, options.openAiChecks)
@@ -3568,6 +3577,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     deviceHttp.delete(deviceId);
     phoneLineControl.disconnectDevice(deviceId);
     phoneLineWatch?.forget(deviceId);
+    callPhones?.forget(deviceId);
     for (const [socket, data] of clients)
       if (data.principal.kind === "device" && data.principal.deviceId === deviceId)
         try {
@@ -6038,6 +6048,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         const handled = await handlePhoneLineControlRoute(request, url, phoneLineControl, {
           principal: authenticated,
           disableRequestTimeout: () => bunServer.timeout(request, 0),
+          phones: callPhones,
         });
         if (handled) return handled;
       }
@@ -10822,6 +10833,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       };
     },
     phoneLineControl,
+    callPhones,
     /** Whether results and reminders can alert the owner's phone after a call. */
     reachesPhone: () => inboxDelivery.reachesPhone,
     async close() {
