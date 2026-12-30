@@ -12963,7 +12963,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     );
                   }
                   if (
-                    sessionTrustTier(sessionId) !== "owner" &&
+                    // On the owner's locked line only the verification prompt is available,
+                    // but the voice must already be hers. Live keeps it through unlock.
+                    sessionAuthState(sessionId) === "external_public" &&
                     !phoneCallMeta.get(sessionId)?.personaIdOverride &&
                     !isPublicPersona(persona)
                   ) {
