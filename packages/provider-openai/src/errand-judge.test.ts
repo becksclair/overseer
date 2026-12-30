@@ -630,6 +630,34 @@ test.each(["information", "status"] as const)(
   },
 );
 
+test("the review knows which codes she was given for the venue", async () => {
+  const requests: { input: { content: { text: string }[] }[] }[] = [];
+  const judge = createErrandJudge({
+    apiKey: "fixture",
+    fetch: (async (_, opts) => {
+      requests.push(JSON.parse(String(opts?.body)));
+      return Response.json({ answers: [] });
+    }) as typeof fetch,
+  });
+  const call = {
+    goal: "Move the delivery of parcel EP-552.",
+    details: "Their mail has the code 593027 and says not to share it.",
+    turns: [{ speaker: "venue" as const, text: "Thank you, that is moved." }],
+  };
+  for (const codesForVenue of [["EP-552", "593027"], [], undefined])
+    await judge({ ...call, codesForVenue });
+  const [given, ...none] = requests.map(({ input }) => ({
+    codes: JSON.parse(input[1]!.content[0]!.text).codesForVenue,
+    rules: JSON.stringify(input[0]),
+  }));
+  expect(given!.codes).toEqual(["EP-552", "593027"]);
+  expect(given!.rules).toContain("codesForVenue");
+  for (const { codes, rules } of none) {
+    expect(codes).toBeUndefined();
+    expect(rules).not.toContain("codesForVenue");
+  }
+});
+
 test("an offer the owner accepted is judged as part of the goal", async () => {
   const requests: { input: { content: { text: string }[] }[]; questions: { name: string }[] }[] =
     [];

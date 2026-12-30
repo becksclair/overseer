@@ -7587,6 +7587,7 @@ export class OutboundErrandOrchestrator {
             keysPressed,
             actions,
             privateObjective: await scrubObjective(snapshot, scrubOpts),
+            codesForVenue: active.brief.mandate?.codes,
             details: active.brief.orderOrDetails,
             ...found,
             constraints: active.brief.fallbackConstraints,
