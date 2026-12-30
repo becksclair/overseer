@@ -23,7 +23,7 @@ import { VocalisGatewayClient } from "./ws-client.ts";
  *
  * Security & privacy invariants enforced structurally:
  * - `sessionChannel` is always `"phone_call"` (never `"standard"`).
- * - `recordCalls` is always `false` (strict zero-audio retention on disk).
+ * - Only the daemon can choose the recording policy.
  * - No owner trust claim is ever sent; `overseerd`'s `PhoneTrustGate` decides trust strictly.
  */
 export type OverseerCallCreateRequest = {
@@ -33,7 +33,6 @@ export type OverseerCallCreateRequest = {
   sessionChannel: "phone_call";
   callerNumber: string | null;
   callDirection: CellularCallDirection;
-  recordCalls: false;
 };
 
 export type OverseerCallEndRequest = {
@@ -91,7 +90,6 @@ export function createHttpOverseerSignalingClient(
         sessionChannel: "phone_call",
         callerNumber: request.callerNumber,
         callDirection: request.callDirection,
-        recordCalls: false,
       };
       const response = await fetchFn(`${baseUrl}/v1/openai/calls`, {
         method: "POST",
@@ -350,8 +348,7 @@ function computePcm16Rms(bytes: Uint8Array): number {
  *    on Android cellular `state === "active"`, and ZERO caller capture frames (`txMuted = true`)
  *    or model playback frames (`rxMuted = true`) flow until cellular state is strictly `"active"`.
  *    Vocalis USB `state: "active"` NEVER starts or opens a call.
- * 2. STRICT zero-audio retention: `recordCalls: false` is hard-coded on every `createCall` and
- *    telemetry payload, and zero PCM/WAV/M4A files are ever persisted to disk.
+ * 2. The bridge keeps no audio. Recording is a separate daemon setting.
  * 3. Mid-call Vocalis WS reconnects consume the new `hello` snapshot and resume audio cleanly
  *    without stranding the active WebRTC call.
  */
@@ -673,7 +670,6 @@ export class PhoneLineBridge {
         sessionChannel: "phone_call",
         callerNumber: prepared.callerNumber,
         callDirection: prepared.callDirection,
-        recordCalls: false,
       });
       callCreated = true;
       if (outputGainDb !== undefined) {

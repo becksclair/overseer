@@ -54,11 +54,6 @@
   color: var(--t3-foreground-muted);
 }
 
-.phone-inbox__privacy {
-  color: var(--t3-foreground-muted);
-  font-size: 0.72rem;
-}
-
 .phone-inbox__notice,
 .phone-inbox__blocked {
   margin: 0;
@@ -789,4 +784,30 @@
   overflow: hidden;
   clip-path: inset(50%);
   white-space: nowrap;
+}
+
+.whatsapp-audio.call-recording {
+  flex: 0 0 100%;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 0.25rem;
+  padding-block: 0.25rem;
+}
+.call-recording > :is(button, a) {
+  display: grid;
+  place-items: center;
+  width: 2.75rem;
+  height: 2.75rem;
+  color: var(--pick-muted);
+  background: transparent;
+  border: none;
+  border-radius: 50%;
+  cursor: pointer;
+}
+.call-recording > :is(button, a):hover {
+  color: var(--pick-ink);
+  background: var(--pick-lift);
+}
+.call-recording > .whatsapp-audio__note {
+  grid-column: 1 / -1;
 }

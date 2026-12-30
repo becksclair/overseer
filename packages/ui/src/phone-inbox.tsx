@@ -47,6 +47,8 @@ import {
 import { createRoot, type Root } from "react-dom/client";
 import { Button } from "./button.tsx";
 import { ChatMarkdown } from "./chat/timeline.tsx";
+import { CallRecording, RecordingHistory } from "./call-recording.tsx";
+import type { RecordingApi } from "@overseer/protocol";
 import { WhatsAppAudioPlayer, WhatsAppClips, type LoadWhatsAppClip } from "./whatsapp-audio.tsx";
 import { TRANSCRIPT_ROLE_LABELS } from "./outside-calls.ts";
 import { when } from "./objective-words.ts";
@@ -118,6 +120,7 @@ export type PhoneInboxItemCardProps = {
   onOpenConversation?: PhoneInboxLinkHandler;
   openLink?: (url: string) => void;
   onDraftReply?: DraftWhatsAppReply;
+  recording?: RecordingApi;
   onLoadAudio?: LoadWhatsAppClip;
   /** It ran out while it was on the screen. */
   onExpired?: (() => void) | undefined;
@@ -292,21 +295,34 @@ function variantForAction(kind: PhoneInboxActionKind): "default" | "outline" | "
 
 const TRANSCRIPT_REVEAL_BATCH = 30;
 
-function PhoneInboxTranscript({ entries }: { entries: readonly PhoneLineTranscriptEntry[] }) {
+function PhoneInboxTranscript({
+  entries,
+  session,
+  recording,
+}: {
+  entries: readonly PhoneLineTranscriptEntry[];
+  session?: string;
+  recording?: RecordingApi;
+}) {
+  const [open, setOpen] = useState(false);
   const [visibleCount, setVisibleCount] = useState(TRANSCRIPT_REVEAL_BATCH);
   const transcriptId = useId();
   const hiddenCount = Math.max(0, entries.length - visibleCount);
   const visibleEntries = hiddenCount > 0 ? entries.slice(hiddenCount) : entries;
 
   return (
-    <details className="phone-inbox__transcript" aria-controls={transcriptId}>
+    <details
+      onToggle={(event) => setOpen(event.currentTarget.open)}
+      className="phone-inbox__transcript"
+      aria-controls={transcriptId}
+    >
       <summary className="phone-inbox__transcript-summary">
         <ChevronDown size={14} aria-hidden="true" />
         <span>Scrubbed transcript ({entries.length})</span>
       </summary>
-      <p className="phone-inbox__transcript-note">
-        Passphrase-scrubbed. Call audio is not recorded.
-      </p>
+      {open && session && recording && (
+        <CallRecording key={session} session={session} api={recording} />
+      )}
       {hiddenCount > 0 && (
         <div className="phone-inbox__transcript-controls">
           <Button
@@ -365,6 +381,7 @@ export function PhoneInboxItemCard({
   onOpenConversation,
   openLink,
   onDraftReply,
+  recording,
   onLoadAudio,
   onExpired,
 }: PhoneInboxItemCardProps) {
@@ -656,7 +673,11 @@ export function PhoneInboxItemCard({
       )}
 
       {item.scrubbedTranscript && item.scrubbedTranscript.length > 0 && (
-        <PhoneInboxTranscript entries={item.scrubbedTranscript} />
+        <PhoneInboxTranscript
+          entries={item.scrubbedTranscript}
+          session={item.callSessionId}
+          recording={recording}
+        />
       )}
 
       {((item.linkedCalendarEventId && onOpenCalendarEvent) ||
@@ -852,7 +873,6 @@ export function PhoneInbox({
             {snapshot.unreadCount === 0 ? "No unread" : `${snapshot.unreadCount} unread`}
           </span>
         </div>
-        <span className="phone-inbox__privacy">No call audio recorded</span>
       </header>
 
       {stale && (
@@ -917,6 +937,7 @@ export type PhoneInboxApi = {
   reply(request: PhoneDecisionReplyRequest): Promise<PhoneDecisionReplyResponse>;
   review(itemId: string): Promise<void>;
   remove(itemId: string): Promise<void>;
+  recording?: RecordingApi;
   /** The original recording of a WhatsApp audio message. */
   audio(itemId: string): Promise<Uint8Array<ArrayBuffer>>;
 };
@@ -961,6 +982,7 @@ export type PhoneInboxDrawerProps = {
   chatOpen?: boolean;
   onOpenChat?: () => void;
   onDraftReply?: DraftWhatsAppReply;
+  recording?: RecordingApi;
   onLoadAudio?: LoadWhatsAppClip;
   /** The question of a card, if this device can answer it or could while the inbox was open. */
   questionOf?: (cardId: string) => InboxQuestion | undefined;
@@ -999,6 +1021,7 @@ export function PhoneInboxDrawer({
   chatOpen = true,
   onOpenChat,
   onDraftReply,
+  recording,
   onLoadAudio,
   questionOf,
   decisionOf,
@@ -1287,6 +1310,7 @@ export function PhoneInboxDrawer({
                       focused={focusedItemId === item.itemId}
                       stale={stale}
                       onDraftReply={onDraftReply}
+                      recording={recording}
                       onLoadAudio={onLoadAudio}
                       onReview={onReview}
                       onDelete={onDelete}
@@ -1294,6 +1318,7 @@ export function PhoneInboxDrawer({
                   ))}
                 </section>
               )}
+              {recording && <RecordingHistory api={recording} />}
               <section className="phone-inbox-drawer__history-section" aria-label="Item history">
                 <button
                   type="button"
@@ -1343,6 +1368,7 @@ export function PhoneInboxDrawer({
                               onReview={onReview}
                               onDelete={onDelete}
                               onDraftReply={onDraftReply}
+                              recording={recording}
                               onLoadAudio={onLoadAudio}
                               onOpenDecisionCard={linked ? onOpenDecisionCard : undefined}
                               onOpenConversation={onOpenConversation}
@@ -1536,6 +1562,7 @@ export function mountPhoneInbox(
           })
         }
         onDraftReply={chat ? handleDraftReply : undefined}
+        recording={api.recording}
         onLoadAudio={clips.load}
         questionOf={questionOf}
         decisionOf={chat?.decisionOf}
