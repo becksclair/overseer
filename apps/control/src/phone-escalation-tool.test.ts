@@ -47,6 +47,13 @@ describe("owner escalation proposals", () => {
     expect(received[0]).not.toHaveProperty("proposal");
   });
 
+  test("says until when a yes would help, and still asks if that cannot be read", async () => {
+    for (const usefulUntil of ["2026-12-25T21:15", "Friday"]) {
+      const { received } = await escalate({ usefulUntil });
+      expect(received).toMatchObject([{ usefulUntil }]);
+    }
+  });
+
   test("drops the whole proposal when scrubbing empties a term", async () => {
     const { received } = await escalate(
       { proposal: { ...proposal, otherTerms: ["private-place"] } },

@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { DEFAULT_VOICE_SETTINGS, type VoiceLocale } from "@overseer/protocol";
 import { ownerLanguage } from "./caller-messages.ts";
 import type { Ledger } from "./ledger.ts";
@@ -228,4 +228,19 @@ test.each([
     onSaved() {},
   }).update();
   expect(items()).toMatchObject([{ title, summary: "Finished." }]);
+});
+
+test("a look at the watched threads that found nothing new searches no conversation", () => {
+  const { ledger } = used("en");
+  const news = new T3WatchNews({
+    ledger,
+    rules: { unheardOfThreads: () => [], acknowledgeUnread() {} },
+    openRequests: () => [],
+    isOnCall: () => false,
+    readHeard: async () => ({ standing: "open", asksThem: false }),
+    onSaved() {},
+  });
+  using queries = spyOn(ledger.database, "query");
+  news.update();
+  expect(queries).not.toHaveBeenCalled();
 });

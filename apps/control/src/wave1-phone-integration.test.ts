@@ -1311,6 +1311,45 @@ describe("Wave 1 phone end-to-end integration", () => {
     }
   });
 
+  test.each([
+    ["kate-public", PUBLIC_CALLER_NUMBER, "Internal hint (DO NOT DISCLOSE TO CALLER)"],
+    ["marta-public", "+12025550174", "Nota interna (PROHIBIDO REVELAR AL INTERLOCUTOR)"],
+    ["renata-public", PUBLIC_CALLER_NUMBER, "Nota interna (DA NON RIVELARE A CHI CHIAMA)"],
+    ["kate-public", "+390550000000", "Nota interna (DA NON RIVELARE A CHI CHIAMA)"],
+  ])(
+    "%s, called from %s, reads the note on a possible call back in the language of whoever answers",
+    async (phoneLinePersona, callerNumber, note) => {
+      const fixture = await createWave1Fixture({ phoneLinePersona });
+      try {
+        fixture.ledger.phoneErrands.createErrand({
+          errandId: "waiting",
+          originatingSessionId: "owner",
+          venueName: "Taller Ciclos Norte",
+          normalizedPhone: callerNumber,
+          goal: "Ask when the bike is ready.",
+          state: "awaiting_venue_callback",
+          createdAt: new Date().toISOString(),
+        });
+        const sessionId = "called-back";
+        const call = await openPhoneSession(fixture, sessionId, {
+          sessionChannel: "phone_call",
+          callerNumber,
+          callDirection: "inbound",
+        });
+        try {
+          const heard = fixture.realtime.created.at(-1)!.persona.effectiveLiveInstructions;
+          const { operator } = fixture.runtime.operatorPersonaSnapshot(sessionId).effective;
+          for (const rules of [heard, operator])
+            expect(rules?.match(/(?:Internal hint|Nota interna) \([^)]+\)/gu)).toEqual([note]);
+        } finally {
+          call.socket.close();
+        }
+      } finally {
+        await fixture.close();
+      }
+    },
+  );
+
   test("owner inbox binds decisions to their nonce and consumes one concurrent reply", async () => {
     const fixture = await createWave1Fixture();
     const base = `http://127.0.0.1:${fixture.runtime.port}/v1/phone-inbox`;

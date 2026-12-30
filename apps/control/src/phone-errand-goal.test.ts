@@ -796,7 +796,9 @@ test.each(["active", "reviewing"] as const)(
     f.sim.review = { verdict: "callback", evidence: 0 };
     await f.end("I will call back in 30 minutes.");
     const callback = { callerNumber: number, phoneSessionId: "return" };
-    expect(f.calls.matchInboundCallbackContext(callback)?.matchMode).toBe("single_exact");
+    expect(f.calls.matchInboundCallbackContext({ ...callback, locale: "en" })?.matchMode).toBe(
+      "single_exact",
+    );
     f.line.snapshot = () => ({
       connected: true,
       deviceId: null,
@@ -1100,7 +1102,11 @@ test("a stop on a callback leaves another caller alone and cancels the queued er
   const id = f.connect()!.errandId;
   f.sim.review = { verdict: "callback", evidence: 0 };
   await f.end("I will call back in 30 minutes.");
-  f.calls.matchInboundCallbackContext({ callerNumber: number, phoneSessionId: "return" });
+  f.calls.matchInboundCallbackContext({
+    callerNumber: number,
+    phoneSessionId: "return",
+    locale: "en",
+  });
   f.line.snapshot = () => ({
     connected: true,
     deviceId: null,
@@ -1124,7 +1130,7 @@ test("a stop while a call back without a number is read still ends the errand", 
   f.sim.review = { verdict: "callback", evidence: 0 };
   await f.end("I will call back in 30 minutes.");
   const callback = { callerNumber: null, phoneSessionId: "return" };
-  f.calls.matchInboundCallbackContext(callback);
+  f.calls.matchInboundCallbackContext({ ...callback, locale: "en" });
   f.sim.onCallback = f.stop;
   const result = await f.calls.handleInboundCallEnded({
     ...callback,
@@ -1987,7 +1993,9 @@ test("a replacement survives a restart solely to receive the promised callback",
   const callback = { callerNumber: number, phoneSessionId: "return" };
   expect(f.calls.getErrand(id)?.state).toBe("awaiting_venue_callback");
   expect(f.goals.retry(f.calls.getErrand(id)!)).toBe(false);
-  expect(f.calls.matchInboundCallbackContext(callback)?.matchMode).toBe("single_exact");
+  expect(f.calls.matchInboundCallbackContext({ ...callback, locale: "en" })?.matchMode).toBe(
+    "single_exact",
+  );
   f.sim.review = { verdict: "agreed", evidence: 0, commitment: "made" };
   await f.calls.handleInboundCallEnded({
     ...callback,
@@ -2170,7 +2178,9 @@ test.each(["made", "possible"] as const)(
     );
     expect(f.calls.getErrand(id)?.brief?.earlierCommitment).toBe(commitment);
     const callback = { callerNumber: number, phoneSessionId: "return" };
-    expect(f.calls.matchInboundCallbackContext(callback)?.matchMode).toBe("single_exact");
+    expect(f.calls.matchInboundCallbackContext({ ...callback, locale: "en" })?.matchMode).toBe(
+      "single_exact",
+    );
     f.sim.review = { verdict: "answered", evidence: 0, commitment: "none" };
     const result = await f.calls.handleInboundCallEnded({
       ...callback,

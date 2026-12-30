@@ -114,12 +114,14 @@ export class T3WatchNews {
       ledger.phoneErrands.markInboxItemReviewed(itemId, "acted");
       this.#asking.delete(key);
     }
-    const sessionId = newestOwnerSession(ledger.database);
-    if (!sessionId) return;
-    const subjects = new Set<string>();
     // What has been unread for longer is no news. The inbox would have dropped it by now.
     const since = Date.now() - PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS;
-    for (const event of rules.unheardOfThreads(since)) {
+    const unheard = rules.unheardOfThreads(since);
+    // This runs every few seconds, and finding that conversation takes a while in a long history.
+    const sessionId = unheard.length ? newestOwnerSession(ledger.database) : undefined;
+    if (!sessionId) return;
+    const subjects = new Set<string>();
+    for (const event of unheard) {
       const isRequest = REQUESTS.has(event.kind);
       // As on a call, the newest of what a thread did stands for the rest.
       const isNews = isRequest

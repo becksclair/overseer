@@ -7,6 +7,7 @@ import type {
 import { AlertCircle, Check, Send, ShieldAlert } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 import { Button } from "./button.tsx";
+import { when } from "./objective-words.ts";
 
 export type PhoneDecisionReplyHandler = (
   card: PhoneDecisionCard,
@@ -74,7 +75,7 @@ function optionKindLabel(option: PhoneDecisionOption): string {
   }
 }
 
-function interpretReplyResponse(response: PhoneDecisionReplyResponse | void): {
+export function interpretReplyResponse(response: PhoneDecisionReplyResponse | void): {
   outcome?: LockedOutcome;
   error?: string;
 } {
@@ -305,7 +306,11 @@ export function PhoneDecisionCard({
         </div>
         <span className="phone-decision-card__state" data-state={card.state}>
           {card.state === "pending"
-            ? "Pending"
+            ? !lockedOutcome
+              ? "Pending"
+              : lockedOutcome.tone === "status"
+                ? "Answered"
+                : "Closed"
             : card.state === "answered"
               ? "Answered"
               : card.state === "expired"
@@ -316,6 +321,9 @@ export function PhoneDecisionCard({
 
       <p className="phone-decision-card__question" dir="auto">
         {card.question}
+      </p>
+      <p className="phone-decision-card__asked">
+        Asked <time dateTime={card.createdAt}>{when(card.createdAt)}</time>
       </p>
 
       {card.state === "answered" ? (

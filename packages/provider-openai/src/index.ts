@@ -119,6 +119,7 @@ import {
   isUnconfirmedJob,
   openAiPrompts,
   openWorkText,
+  type AcknowledgedStatus,
   type DesktopHostLabelInput,
   type CallWorkFailure,
   type OpenAiLivePrompts,
@@ -138,8 +139,10 @@ import {
 } from "./live-session-rate-limit.ts";
 import { type CodeEar, codesIn } from "./code-ear.ts";
 import { readableSigns } from "./italian-signs.ts";
+import { phoneHandoff, phoneHandoffDialogue } from "./phone-handoff.ts";
 import { withMarkedCodes, withSpokenCodes } from "./spoken-codes.ts";
 export { createCodeEar, writtenCodes } from "./code-ear.ts";
+export { phoneHandoff, phoneHandoffDialogue };
 export { createPassphraseSpeller } from "./passphrase-speller.ts";
 export { withMarkedCodes, withSpokenCodes };
 export { partsOf, sentencesOf };
@@ -342,20 +345,6 @@ export class HeldByApproval extends Error {
 
 /** The operator is at other work, and the request that came meanwhile is not kept. */
 export class HeldByWork extends Error {}
-
-const PHONE_HANDOFF =
-  "Phone call handoff from live voice assistant. Inspect the call dialogue and your active call context/playbooks, execute only the tools currently authorized for this call's trust state as needed, and reply concisely with the verified result or action taken.";
-const PHONE_DIALOGUE = "\n\nCall dialogue so far:\n";
-
-/** The request that hands over what was said on a phone call. */
-export const phoneHandoff = (dialogue: readonly string[]): string =>
-  PHONE_HANDOFF + (dialogue.length > 0 ? PHONE_DIALOGUE + dialogue.join("\n") : "");
-
-/** What was said, line by line, if this is such a request. */
-export const phoneHandoffDialogue = (instruction: string): string | undefined =>
-  instruction.startsWith(PHONE_HANDOFF)
-    ? instruction.slice(PHONE_HANDOFF.length + PHONE_DIALOGUE.length)
-    : undefined;
 
 /** What the voice said that it would do, and nothing was started for. */
 export type KeptPromise = {
@@ -1283,6 +1272,8 @@ export type FactReach = {
 );
 /** The operator's own work for a call. */
 export type ActiveWork = {
+  /** When the operator took it on, if that is known. */
+  startedAt?: number | undefined;
   /** What it last said it was doing, and since when. */
   step?: { text: string; at: number };
   /** The owner has not answered its question yet, or has not decided what it asked approval for. */
@@ -1605,6 +1596,8 @@ type ActiveCall = {
   endings: number;
   /** The line was lost, and nobody has hung up. */
   isDropped?: true;
+  /** What it left to do is being handed over. */
+  passing?: Promise<void>;
   /** Her answers to words that are not on record yet. */
   heldAnswers: Set<DialogueTurn>;
   voiceSessionId: string;
@@ -1859,6 +1852,8 @@ type ActiveCall = {
       said?: Spoken;
     };
     startedAt: number;
+    /** The operator had not taken it on when that was last heard of. */
+    isQueued?: true;
     timer?: Timer;
     /** The words behind it, unless more was added. She may have told the answer to them already. */
     asked?: DialogueTurn;
@@ -2092,6 +2087,14 @@ const failedAddition = (
   status: unknown,
 ): status is "steer_refused" | "steer_unconfirmed" | "answer_unconfirmed" =>
   status === "steer_refused" || status === "steer_unconfirmed" || status === "answer_unconfirmed";
+/** A request with one of these is kept, and the operator has not taken it on. */
+const KEPT_FOR_LATER: ReadonlySet<unknown> = new Set<AcknowledgedStatus>([
+  "queued",
+  "queued_behind_card",
+  "queued_behind_card_elsewhere",
+  "queued_after_card",
+  "queued_after_work",
+]);
 /** The last thing she said that whoever reads these words is not shown. It can turn out to be shown. */
 const hiddenReply = ({ hiddenReplies }: DialogueTurn) =>
   hiddenReplies?.findLast((reply) => !isKept(reply));
@@ -3060,6 +3063,8 @@ export class OpenAiLiveGateway {
   >();
   /** Last words of calls the provider ended. An app closes its media before it reports the hang-up. */
   private readonly lastWords = new Map<string, LastWords>();
+  /** What the owner's hang-ups left to do, until it is handed over. */
+  private readonly passing = new Set<Promise<void>>();
   private readonly pendingHangups = new Map<
     string,
     { voiceSessionId: string; retry(): Promise<void> }
@@ -11074,6 +11079,7 @@ export class OpenAiLiveGateway {
       // Retry the receipt only. Never dispatch the underlying work again.
       if (error instanceof AcknowledgementFailed) {
         this.settleAddition(call, providerCallId, error.status);
+        if (KEPT_FOR_LATER.has(error.status)) this.noteKept(call, providerCallId);
         const failed = failedAddition(error.status);
         if (failed && call.work)
           call.work.folded = call.work.folded.filter((id) => id !== providerCallId);
@@ -11233,12 +11239,23 @@ export class OpenAiLiveGateway {
     const isEnding = call.pendingEnd?.waitingForResult === false;
     if (this.isLeaving(call) || isEnding || confirmedMuted || desiredMuted) return;
     const active = this.opts.activeWork?.(call.voiceSessionId, work.callId);
+    if (active && work.isQueued) {
+      delete work.isQueued;
+      work.startedAt = active.startedAt ?? Date.now();
+    }
+    const { isQueued } = work;
     const { waitsFor } = active ?? {};
     // A step and the name of a helper can say what is private, and are not worded for other people.
     const isWithOthers = this.isExternalPhone(call);
     const { step, helpers } = isWithOthers ? {} : (active ?? {});
     const { cued } = work;
-    const about = JSON.stringify([waitsFor, step?.at, helpers?.running, helpers?.unnamed]);
+    const about = JSON.stringify([
+      isQueued,
+      waitsFor,
+      step?.at,
+      helpers?.running,
+      helpers?.unnamed,
+    ]);
     const isSame = !!cued?.said && cued.about === about;
     const running = helpers?.running ?? [];
     /** Names the first `count` of what still runs. The others are counted. */
@@ -11249,6 +11266,7 @@ export class OpenAiLiveGateway {
         isUnanswered: call.dialogue.at(-1)?.role === "user",
         isWithOthers,
         isSame,
+        isQueued,
         ...(waitsFor && { waitsFor }),
         ...(step ? { step: { text, seconds: secondsSince(step.at) } } : text && { asked: text }),
         ...(helpers && {
@@ -13135,12 +13153,20 @@ export class OpenAiLiveGateway {
     if (work && elsewhere.length) work.next = new Set([...(work.next ?? []), ...elsewhere]);
     if (request === undefined) this.endWork(call, callId, "dropped");
     else if (request === callId) {
+      // It takes its turn after the work that gets the answer.
+      this.noteKept(call, callId);
       if (work) work.folded = work.folded.filter((id) => id !== callId);
     } else if (work?.callId === callId) {
       work.callId = request;
       work.folded.push(callId);
     }
     return request === callId;
+  }
+
+  /** The request waits for its turn. Until the operator has it, no reminder says that it started. */
+  private noteKept(call: ActiveCall, callId: string): void {
+    const work = call.work?.callId === callId ? call.work : call.earlierWork?.get(callId);
+    if (work) work.isQueued = true;
   }
 
   private endWork(call: ActiveCall, callId: string, end: WorkEnd): void {
@@ -13876,6 +13902,7 @@ export class OpenAiLiveGateway {
     // A newer request can have taken its place before this one was told.
     const current = call.work?.callId === id ? call.work : undefined;
     const work = current ?? call.earlierWork?.get(id);
+    if (KEPT_FOR_LATER.has(output.status)) this.noteKept(call, id);
     const summary = trimmed(output.summary);
     const asked =
       summary && (output.status === "completed" || output.status === "partial")
@@ -14029,7 +14056,9 @@ export class OpenAiLiveGateway {
         // By their next words the offer to hold it can be over, or taken.
         this.followNews(call, named(prompts.notStartedYet));
       }
-    } else if (
+    } else if (output.status === "queued" && this.isExternalPhone(call))
+      deliver("commentary", prompts.callWorkWaits);
+    else if (
       output.status === "queued" ||
       output.status === "queued_behind_card" ||
       output.status === "queued_behind_card_elsewhere"
@@ -14875,7 +14904,7 @@ export class OpenAiLiveGateway {
   ): Promise<void> {
     call.endings++;
     try {
-      if (hungUp) await this.routeAfterHangUp(call, unrouted);
+      if (hungUp) await this.passOn(call, unrouted);
       await this.settleLastWords(call, unrouted);
     } catch (error) {
       this.opts.onError?.(error);
@@ -14898,11 +14927,34 @@ export class OpenAiLiveGateway {
     this.lastWords.set(voiceSessionId, { ...ended, timer });
   }
 
+  /** Words that are still judged are not settled by this. What she promised counts only after it. */
+  private async passPromises({ call, settled }: LastWords): Promise<void> {
+    try {
+      await settled;
+      await this.routeAfterHangUp(call, []);
+      await call.passing;
+    } catch (error) {
+      this.opts.onError?.(error);
+    }
+  }
+
   private takeLastWords(voiceSessionId: string) {
     const ended = this.lastWords.get(voiceSessionId);
     clearTimeout(ended?.timer);
     this.lastWords.delete(voiceSessionId);
     return ended;
+  }
+
+  /** Resolves once it is known what there is to do. A stop waits until that is handed over. */
+  private passOn(call: ActiveCall, unrouted: readonly UnroutedTurn[]): Promise<void> {
+    const routed = this.routeAfterHangUp(call, unrouted);
+    const passed = routed
+      .then(() => call.passing)
+      // Whoever waits for `routed` reports it.
+      .catch(() => {})
+      .finally(() => this.passing.delete(passed));
+    this.passing.add(passed);
+    return routed;
   }
 
   /** Acts on requests that the hang-up overtook. Nothing can be said about them any more. */
@@ -15135,7 +15187,7 @@ export class OpenAiLiveGateway {
         ...questionsFor(wanted, instruction),
       });
     };
-    if (instruction !== undefined) void pass();
+    if (instruction !== undefined) call.passing = pass();
   }
 
   /** Arm only after successful non-swap activation. Analysis and untrusted background
@@ -15198,7 +15250,12 @@ export class OpenAiLiveGateway {
     // closeCall starts its own attempt for any hangup it queues.
     const queued = [...this.pendingHangups.values()];
     const ids = new Set([...this.creating.keys(), ...this.calls.keys()]);
-    const settling = [...ids].flatMap((id) => this.closeCall(id) ?? []);
+    const settling = [...this.passing, ...[...ids].flatMap((id) => this.closeCall(id) ?? [])];
+    // Nobody here is left to see whether the owner comes back, and no other process knows of it.
+    for (const [id, ended] of this.lastWords) {
+      this.takeLastWords(id);
+      if (ended.call.held.size) settling.push(this.passPromises(ended));
+    }
     for (const socket of this.closeDrains.keys()) this.finishCloseDrain(socket);
     for (const pending of queued) void pending.retry().catch((error) => this.opts.onError?.(error));
     this.pendingHangups.clear();

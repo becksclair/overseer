@@ -545,7 +545,8 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     word or something else, is up to her. In recorded waits she made one sound for each cue and was
     quiet until the next, whatever the cue said, so there are more of them and they come closer
     together (`workingNudgeMs`). Until a step of the work is known, the cue has the words that it is
-    for.
+    for. While a request waits for other work or for a card, the cue says that it is kept and has not
+    started. Once the operator has it, the time counts from then.
   - It names the workers that still run for the request, because she can have read that another one
     found nothing. One that filed its result or waits on a card is left out. Names she may not have,
     those given after words of someone else were read, and those that do not fit into the cue are

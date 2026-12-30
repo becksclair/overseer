@@ -41,6 +41,10 @@ export const ASKED_BY_CALLER = (receipt: string) =>
   `(${receipt}.envelope_json ->> '$.source' = 'openai'
     AND ${receipt}.envelope_json ->> '$.payload.includeTranscriptTail' = 0)`;
 
+/** Whether an event is a request that the owner typed. */
+export const IS_TYPED = (event: string) => `(${event}.event_type = 'TaskAccepted'
+  AND ${event}.envelope_json ->> '$.payload.submission' IS NOT NULL)`;
+
 /**
  * Whether an event keeps its whole task out of the owner's own history, and of memory. A display
  * hides only itself there: what a camera or a screen showed, the labels of each message keep out of
