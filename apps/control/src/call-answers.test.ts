@@ -1,6 +1,7 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import type { SessionCall } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
+import { stoppedClock } from "@overseer/test-support/clock";
 import { CallRecords } from "./call-records.ts";
 import { toldOn } from "./conversation-fixture.ts";
 import { BRAIN_PROJECT_ID } from "./operator-drivers.ts";
@@ -202,6 +203,28 @@ test("a result given in parts is one answer, once all of it was given", async ()
   } finally {
     await live.stop();
   }
+});
+
+test("a reply that is still judged as the daemon stops is not told afterwards", async () => {
+  const judging = Promise.withResolvers<void>();
+  const isNarration = Promise.withResolvers<boolean>();
+  const live = await call({
+    partialReplyDelayMs: 30,
+    judgeNarration() {
+      judging.resolve();
+      return isNarration.promise;
+    },
+  });
+  operatorReply(live.operator, "one", "It opens at nine.");
+  await judging.promise;
+  using clock = stoppedClock();
+  await clock.through(live.close());
+  const read = spyOn(live.ledger.database, "query");
+  isNarration.resolve(false);
+  await clock.pass(31);
+  expect(read).not.toHaveBeenCalled();
+  read.mockRestore();
+  live.ledger.close();
 });
 
 test("a reply that is no part of what the voice was given stays in the chat", async () => {

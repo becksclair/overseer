@@ -2788,6 +2788,18 @@ describe("sending work back to the operator", () => {
   });
 
   describe("a Reset while it is not known whether the task was taken up", () => {
+    test("is not made once the daemon has stopped", async () => {
+      const operator = Object.assign(new HeldSendOperator(), { durableReceipts: true });
+      const { runtime, epoch, send } = await uncertainTask(operator);
+      const commits = spyOn(runtime.ledger, "commitSessionReset");
+      using clock = stoppedClock();
+      send(resetCommand("voice-1", epoch, "reset"));
+      await clock.until(() => operator.actions.some(({ kind }) => kind === "abort"));
+      await clock.through(runtime.close());
+      await clock.pass(101);
+      expect(commits).not.toHaveBeenCalled();
+    });
+
     test("is refused, and stops nothing, if the operator has no durable receipts", async () => {
       const operator = new HeldSendOperator();
       operator.reconciliations.set("c1", { kind: "accepted", commandId: "c1" });
