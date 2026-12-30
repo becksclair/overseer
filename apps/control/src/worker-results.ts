@@ -1688,7 +1688,8 @@ const words = {
       return `La bozza ${number} è stata salvata${where}.${says} ${mayBeSent ? "Non si sa se ci sia ancora. Potrebbe essere già partita." : "Da qui non è partita. Parte solo se la invia lei o chiede di inviarla."}`;
     },
     card: (card: WorkerCard) => {
-      const { plugin, tool, sendsMessage, saysWhatSentMeans, to, isAsked, at, state } = card;
+      const { plugin, tool, sendsMessage, saysWhatSentMeans, to, isAsked, at, state, replacedBy } =
+        card;
       const what = sendsMessage
         ? `il messaggio ${to ? `per ${quotedLabel(to)} ` : ""}tramite ${quotedLabel(plugin)}`
         : `l’azione ${quotedLabel(tool)} di ${quotedLabel(plugin)}`;
@@ -1696,7 +1697,9 @@ const words = {
       const approved = isAsked
         ? `aveva chiesto proprio ${what}, quindi non serviva una scheda`
         : `${shown} e l’ha approvata lì`;
-      const went = `una scheda con ${what} è sparita prima che rispondesse`;
+      const went = replacedBy
+        ? `la scheda con ${what} è stata ritirata prima che rispondesse perché la richiesta è cambiata. Con quella scheda non è stato inviato né eseguito nulla`
+        : `una scheda con ${what} è sparita prima che rispondesse`;
       const notAsked = `non le è stato chiesto nulla su ${what}`;
       const how = {
         approved: `${approved}. La chiamata è in corso`,
@@ -1953,7 +1956,7 @@ const forOwner = {
         ? `${saved}. Non so se ci sia ancora. Potrebbe essere già partita.`
         : `${saved} senza inviarla.`;
     },
-    card: ({ plugin, tool, sendsMessage, to, isAsked }: Omit<WorkerCard, "state">) => {
+    card: ({ plugin, tool, sendsMessage, to, isAsked }: AskedFor) => {
       const allowed = isAsked ? "la tua richiesta" : "la tua approvazione";
       const what = sendsMessage
         ? `messaggio${to ? ` per ${to}` : ""}`
@@ -1968,6 +1971,7 @@ const forOwner = {
         askedAnew: `${The}${what} è rimast${sendsMessage ? "o" : "a"} in sospeso. L’approvazione precedente non valeva più per la nuova versione. È comparsa una nuova scheda.`,
         elsewhere: `${The}${what} risulta ${done} per un’altra via. Non è servita la tua approvazione.`,
         unknown: `Non si sa se ${the}${what} risulti ${done}.`,
+        replaced: `${The}${what} non è stat${sendsMessage ? "o" : "a"} ${done} nella forma iniziale perché la richiesta è cambiata.`,
         unapproved: `${The}${what} non risulta ${done} perché mancava ancora la tua approvazione.`,
       };
     },

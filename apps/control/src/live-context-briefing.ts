@@ -102,7 +102,7 @@ const calendarReach = {
   "it-IT": {
     others: () => "gli altri calendari che non ti sono stati mostrati",
     read: (when, without) =>
-      `Ultima lettura: ${when}. Nelle 36 ore successive l’unico calendario Google scelto da Bex riporta solo gli impegni già segnalati. Non include ${without} e non ne conosci il contenuto. Per le date successive puoi chiedere al telefono di controllare il calendario.`,
+      `Ultima lettura: ${when}. Nelle 36 ore successive l’unico calendario Google scelto da Bex riporta solo gli impegni già segnalati. Non include ${without} e non ne conosci il contenuto. Qui non hai informazioni sugli impegni successivi.`,
     cut: (when) =>
       `Ultima lettura: ${when}. Si è interrotta. Ci sono altri appuntamenti dopo quelli riportati. Non sai quali siano gli impegni successivi.`,
     cutAtOnce: (when) =>
