@@ -224,7 +224,7 @@ test("each doubt fits a phone, and is whole sentences", () => {
   for (const { en, "es-ES": es, "it-IT": it } of Object.values({ ...DOUBTS, ...RISKS }))
     for (const text of [en, es, it]) {
       expect(text.length).toBeLessThanOrEqual(130);
-      expect(text).toMatch(/^\p{Lu}.*\.$/u);
+      expect(text).toMatch(/^\p{Lu}.*[.?]$/u);
     }
 });
 

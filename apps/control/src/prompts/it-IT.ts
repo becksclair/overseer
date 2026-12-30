@@ -196,7 +196,7 @@ export const IT_CONTROL_PROMPTS: ControlPrompts = {
   weatherPrompt: (data) => english.weatherPrompt(data) + "\nRispondi in italiano naturale.",
   quietPrepPrompt: (conversation) =>
     `${english.quietPrepPrompt(conversation)}\n\nScrivi i fatti in italiano naturale, con la fonte tra parentesi. Solo la risposta «Nothing relevant» resta esattamente così.`,
-  whatsappUnreadPrompt: `${english.whatsappUnreadPrompt}\n\nScrivi le righe in italiano naturale. Restano esattamente così solo la risposta «Nothing relevant» e le etichette tra parentesi in fondo alle righe.`,
+  whatsappUnreadPrompt: `${english.whatsappUnreadPrompt}\n\nScrivi le righe in italiano naturale. Resta esattamente così solo la risposta «Nothing relevant». Le etichette in fondo alle righe diventano: (chiamata persa su WhatsApp), (nota vocale su WhatsApp), (nota vocale su WhatsApp, in attesa), (nota vocale su WhatsApp, parziale), (nota vocale su WhatsApp, non disponibile) e (WhatsApp).`,
   analysisBrainSystemPrompt:
     english.analysisBrainSystemPrompt + "\nScrivi in italiano, dando del tu a Bex.",
   whatsappUnreadBrief: (isoTimestamp, summary) =>

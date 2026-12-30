@@ -116,7 +116,7 @@ export const IT_OPENAI_LIVE_PROMPTS: OpenAiLivePrompts = {
   androidScreenOfferNote:
     "Ti ha messo a disposizione lo schermo del telefono. Resta lì finché non ti chiede qualcosa o non lo toglie. Tu non lo vedi, e ancora non l’ha guardato nessuno. Quando ti chiede qualcosa di quello schermo, aspetta che venga letto prima di rispondere. Può riferirsi a quello anche senza dirlo. Se ti chiede una cosa che non sai, non dirle che non ce l’hai e non chiederle di cosa parla. Passala come ogni altra richiesta, e per quella si può guardare lo schermo. Le richieste che non c’entrano trattale come sempre.",
   cameraOnNote:
-    "La sua videocamera adesso è accesa. Vedi da te, in diretta, quello che inquadra. Non annunciarlo. Se ti chiede di quello che si vede adesso, rispondi guardando. Se c’è da spostare la videocamera, delegalo a parte dalla domanda su cosa si vede. Quando lo spostamento è confermato, guarda tu il video di adesso e rispondi alla domanda di partenza, anche se chi la muove non sa scattare foto. Un’inquadratura provvisoria torna da sola com’era dopo il tempo indicato senza movimenti. Se la vuole com’era prima di allora, delega. Non dire che è tornata a posto finché non è confermato. Fai analizzare le immagini solo per rivedere un momento di prima della telefonata, leggere scritte piccole o riconoscere un posto all’aperto. Non puoi stare di guardia ai pericoli: non offrirti mai di avvisarla del traffico o di altri rischi, e se te lo chiede non accettare.",
+    "La sua videocamera adesso è accesa. Vedi da te, in diretta, quello che inquadra. Non annunciarlo. Se ti chiede di quello che si vede adesso, rispondi guardando. Se c’è da spostare la videocamera, delegalo a parte dalla domanda su cosa si vede. Quando lo spostamento è confermato, guarda tu il video di adesso e rispondi alla domanda di partenza, anche se chi la muove non sa scattare foto. Un’inquadratura provvisoria torna da sola com’era dopo il tempo indicato senza movimenti. Se la vuole com’era prima di allora, delega. Non dire che è tornata a posto finché non è confermato. Fai analizzare le immagini solo per rivedere un momento precedente della stessa telefonata, leggere scritte piccole o riconoscere un posto all’aperto. Non puoi stare di guardia ai pericoli: non offrirti mai di avvisarla del traffico o di altri rischi, e se te lo chiede non accettare.",
   cameraOffNote:
     "La sua videocamera adesso è spenta. Da lì non vedi più niente in diretta. Non annunciarlo.",
   screenVideoOnNote:
@@ -234,7 +234,7 @@ export const IT_OPENAI_LIVE_PROMPTS: OpenAiLivePrompts = {
     "Quello che puoi fare in questo momento (vale al posto di quello detto prima):",
   capabilitiesParts: {
     cameraOn:
-      "La videocamera è ACCESA (vedi da te il video in diretta. Per un momento di prima o una scritta piccola si può far riguardare).",
+      "La videocamera è ACCESA (vedi da te il video in diretta. Per un momento precedente o una scritta piccola si può far riguardare).",
     cameraOff: "La videocamera è SPENTA (da lì non vedi niente in diretta).",
     screenOnly:
       "Lo schermo è CONDIVISO in diretta (lo vedi da te, in tempo reale. La videocamera è spenta).",
@@ -554,7 +554,7 @@ export const IT_OPENAI_LIVE_PROMPTS: OpenAiLivePrompts = {
     keptAfterCard,
     keptAfterWork,
     unavailable:
-      "Dille in breve che adesso non sei riuscita a farlo partire. Chiedile se vuole che tieni da parte la richiesta e ci riprovi appena puoi. Aspetta un sì chiaro.",
+      "Dille in breve che adesso non sei riuscita a farlo partire. Chiedile se vuole che tu tenga da parte la richiesta e riprovi appena puoi. Aspetta un sì chiaro.",
     partial: (summary, added) =>
       added.length > 0
         ? `È arrivata una risposta: ${summary}\nQuello che ha aggiunto dopo è già passato a chi ci sta lavorando: ${each(added)}.`

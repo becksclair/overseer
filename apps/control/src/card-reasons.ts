@@ -529,7 +529,7 @@ export const DOUBTS = {
     "This request already tried to send them a message.",
     "For the same request, a message to them was already sent or tried, so please check that you want this one too.",
     "En la misma solicitud ya se les envió o se intentó enviar un mensaje, así que comprueba que también quieres este.",
-    "Per la stessa richiesta un messaggio a loro è già partito, o c’è stato un tentativo. Controlla di volere anche questo.",
+    "Hai già inviato o provato a inviare un messaggio agli stessi destinatari. Vuoi inviare anche questo?",
   ),
   earlierUnclear: reason(
     "It is not certain that an earlier message to them came through.",
