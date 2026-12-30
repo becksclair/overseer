@@ -14448,6 +14448,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       summarizeCall: options.summarizeCall,
       writeCallWork: options.writeCallWork,
       ownerLocale: (sessionId) => cardLanguage(ledger, sessionId),
+      chatLocale: (chat) => service.ownerChatLanguage(chat),
       timeZone: options.phoneTimeZone,
       ownerTimeZone: () => options.ownerClock?.timeZone,
       bookingCalendar: (phoneSessionId, isAuthorized) =>

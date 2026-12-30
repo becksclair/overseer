@@ -14,6 +14,7 @@
  * message, also a right one.
  */
 import { parseArgs } from "node:util";
+import { parseThreadId } from "../apps/control/src/brain-transcript-store.ts";
 import { brainChatPrompt } from "../apps/control/src/operator-drivers.ts";
 import { type EndedWork, OwnPosts } from "../apps/control/src/own-posts.ts";
 import { ANTHROPIC_PROVIDER, BrainOperatorManager } from "../packages/brain-operator/src/index.ts";
@@ -50,9 +51,12 @@ const meter = meterCalls({
   ...(values.books && { path: values.books }),
 });
 const problems: string[] = [];
+/** What the chat of each thread is in. */
+const chats = new Map<string, VoiceLocale>();
 const manager = new BrainOperatorManager({
-  systemPrompt: brainChatPrompt(),
-  chatSystemPrompt: () => brainChatPrompt(),
+  systemPrompt: "Unused: every turn here is one in the chat.",
+  chatSystemPrompt: (threadId) =>
+    brainChatPrompt(chats.get(parseThreadId(threadId).voiceSessionId)!),
   anthropicKeyFile,
   onUsage: meter.observe,
   onDiagnostic: ({ type, error, status }) => {
@@ -78,6 +82,7 @@ async function tell(
   at: number,
 ): Promise<Turn> {
   const sessionId = `own-message-${at}`;
+  chats.set(sessionId, chat);
   const over = new AbortController();
   const done = Promise.withResolvers<void>();
   const turn: Turn = { alerts: 0 };
@@ -170,7 +175,7 @@ await Promise.all(
       }
       const turn = await tell(work, chat, at++).finally(release);
       const { text } = turn;
-      const language = text ? writtenIn(text) : "nothing";
+      const language = text ? (writtenIn(text) ?? "unclear") : "nothing";
       told.push({ of, language, ...turn });
       if (values.verbose || language !== chat)
         console.log(`[chat ${chat}, call ${call}: ${language}] ${text ?? ""}\n`);

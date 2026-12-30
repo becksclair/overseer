@@ -13,19 +13,22 @@ export const LANGUAGE_NAMES: Record<VoiceLocale, string> = { en: "English", "es-
 export const spokenWithOwner = (locale: VoiceLocale): string =>
   `You speak ${LANGUAGE_NAMES[locale]} with the owner in this conversation, whatever language the work was done in.`;
 
+/** The chat that asked for the call on this phone session, or the session itself if it is none. */
+export const chatAskedFrom = ({ phoneErrands }: Ledger, sessionId: string): string =>
+  phoneErrands.findByActivePhoneSessionId(sessionId)?.originatingSessionId ?? sessionId;
+
 /**
  * The chat where the owner reads what belongs to this session, whoever or whatever wrote it. A chat
  * has its own. Nobody reads on a phone line, so a call that is placed for the owner has the chat that
  * asked for it. All else, also from a chat that was deleted, goes to the one they used last.
  */
 function ownerChat(ledger: Ledger, sessionId?: string): string | undefined {
-  const { conversation, database, phoneErrands } = ledger;
+  const { conversation, database } = ledger;
   const isChat = (id?: string) =>
     id !== undefined && (!conversation.id || conversation.isWithheld(id) !== undefined);
   if (isChat(sessionId)) return sessionId;
-  const errand = sessionId ? phoneErrands.findByActivePhoneSessionId(sessionId) : undefined;
-  const asked = errand?.originatingSessionId;
-  return isChat(asked) ? asked : newestOwnerSession(database);
+  const asked = sessionId && chatAskedFrom(ledger, sessionId);
+  return asked && isChat(asked) ? asked : newestOwnerSession(database);
 }
 
 /**

@@ -188,11 +188,13 @@ const WORDS: Record<CallLanguage, RegExp> = {
   "it-IT": /(?<!\p{L})(il|gli|e|tuo|ti|è|che|per|con|di|della|un|una|hanno|alle)(?!\p{L})/giu,
 };
 
-/** The language that most of its small words are of. Only for counting: read what it finds wrong. */
-export function writtenIn(text: string): CallLanguage {
-  const counts = (Object.keys(WORDS) as CallLanguage[]).map((language) => ({
-    language,
-    count: text.match(WORDS[language])?.length ?? 0,
-  }));
-  return counts.toSorted((one, other) => other.count - one.count)[0]!.language;
+/**
+ * The language that most of its small words are of, or none if that does not tell. It counts those in
+ * quotes too, so it only sorts the messages for whoever reads all of them (`--verbose`).
+ */
+export function writtenIn(text: string): CallLanguage | undefined {
+  const [most, next] = (Object.keys(WORDS) as CallLanguage[])
+    .map((language) => ({ language, count: text.match(WORDS[language])?.length ?? 0 }))
+    .toSorted((one, other) => other.count - one.count);
+  return most!.count > next!.count ? most!.language : undefined;
 }

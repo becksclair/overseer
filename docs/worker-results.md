@@ -926,7 +926,8 @@ does, and so does an errand or a coding job that ended. Kate writes those to the
   speaks with the owner in that conversation: that of its persona. Goals, incoming messages and
   helpers are told the same. `card-language.ts` alone decides which chat a text belongs to, also for
   cards and fixed texts: the chat itself, for a call the chat that asked for it, otherwise the one
-  that the owner used last.
+  that the owner used last. A question or report from an errand goes at once to another chat if only
+  that one is open, and is then in the language of that one.
   Her only tool is `write_to_owner`. A waiting coding question has its own receipt. She can
   answer it directly through this tool from what she knows or ask the owner in chat with an
   alert. The owner can also [answer it in the inbox](#answer-a-coding-job-in-the-inbox).

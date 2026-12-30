@@ -1,3 +1,4 @@
+import { kateTextPrompt } from "@overseer/personas";
 import { expect, test, jest } from "bun:test";
 import { BRAIN_PROVIDER } from "@overseer/brain-operator";
 import { fixtureCredentials } from "@overseer/brain-operator/testing";
@@ -268,6 +269,7 @@ test("a check works in its own JavaScript session, and sees its picture", async 
   const [first] = w.provider.requests.map((request) => JSON.stringify(request));
   expect(first).toContain(JSON.stringify(NODE_REPL_GUIDANCE).slice(1, -1));
   expect(first).toContain("You speak Spanish with the owner in this conversation");
+  expect(first).toContain(JSON.stringify(kateTextPrompt("es-ES")).slice(1, -1));
   expect(first).toContain(controlPrompts("en").visitHours("browser"));
   const after = JSON.stringify(w.provider.requests.at(-2));
   expect(after).toContain(`42 from ${w.id}`);
@@ -287,6 +289,7 @@ test.each(["with", "without"])("the end is explained %s the owner's request", as
   const [asked] = w.provider.requests.map((request) => JSON.stringify(request));
   expect(asked).toContain(receipt);
   expect(asked).toContain("You speak Spanish with the owner in this conversation");
+  expect(asked).toContain(JSON.stringify(kateTextPrompt("es-ES")).slice(1, -1));
   expect(asked!.includes("Every two hours, please.")).toBe(mode === "with");
 });
 

@@ -94,6 +94,7 @@ export async function considerMessages(options: {
   const run = untilAborted(
     runUnattended({
       ...brain,
+      ownerLanguage: options.language,
       runId,
       signal,
       rules,

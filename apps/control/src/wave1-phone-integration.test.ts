@@ -120,7 +120,11 @@ class FakeRealtime extends FakePhoneRealtime {
 async function openPhoneSession(
   fixture: Awaited<ReturnType<typeof createWave1Fixture>>,
   sessionId: string,
-  extra: {
+  {
+    type = "start",
+    ...extra
+  }: {
+    type?: "start" | "resume";
     sessionChannel?: "standard" | "phone_call";
     callerNumber?: string | null;
     callDirection?: "inbound" | "outbound";
@@ -129,7 +133,7 @@ async function openPhoneSession(
 ) {
   const socket = await ControlSocket.open(`ws://127.0.0.1:${fixture.runtime.port!}/v1/control`);
   socket.send({
-    type: "start",
+    type,
     sessionId,
     provider: "openai",
     owner: "desktop",
@@ -1205,9 +1209,11 @@ describe("Wave 1 phone end-to-end integration", () => {
   );
 
   test.each([
-    ["Spanish", "marta"],
-    ["English", "sky"],
-  ])("a call asks the owner in %s, as in the chat that wanted it", async (language, persona) => {
+    ["Spanish", "marta", false],
+    ["English", "sky", false],
+    ["English", "marta", true],
+    ["Spanish", "sky", true],
+  ])("a call asks in %s for %s, another chat open: %p", async (language, persona, isOpen) => {
     const fixture = await createWave1Fixture({ phoneLinePersona: "kate-public" });
     const { ledger } = fixture;
     const sessionId = "wave1-errand-language";
@@ -1216,6 +1222,10 @@ describe("Wave 1 phone end-to-end integration", () => {
       exchange(ledger, "wanted-it", "Call them.", "I will.");
       startSession(ledger, "used-since", { persona: persona === "sky" ? "marta" : "sky" });
       exchange(ledger, "used-since", "Hello.", "Hello.");
+      // The question goes to the chat that is open, and to the one that wanted the call if none is.
+      const open = isOpen
+        ? await openPhoneSession(fixture, "used-since", { type: "resume" })
+        : undefined;
       ledger.phoneErrands.createErrand({
         errandId: "errand",
         originatingSessionId: "wanted-it",
@@ -1244,6 +1254,7 @@ describe("Wave 1 phone end-to-end integration", () => {
         );
         expect(asks!.description).toContain(`Bex reads all of it in ${language},`);
       } finally {
+        open?.socket.close();
         session.socket.close();
       }
     } finally {

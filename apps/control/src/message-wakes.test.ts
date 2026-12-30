@@ -1,3 +1,4 @@
+import { kateTextPrompt } from "@overseer/personas";
 import { expect, jest, spyOn, test } from "bun:test";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { assistantMessageSequence, inboxForDisplay } from "@overseer/protocol";
@@ -210,6 +211,7 @@ test("a wake for messages has a JavaScript session of its own, which ends with i
   });
   await until(() => f.turns[0]);
   expect(f.prompts[0]).toContain("You speak Spanish with the owner in this conversation");
+  expect(f.prompts[0]).toContain(kateTextPrompt("es-ES"));
   const { tools } = f.turns[0]!;
   const call = { toolCallId: "split", untrustedSources: ["whatsapp"] };
   expect(f.prompts[0]).toContain(controlPrompts("en").visitHours("browser"));

@@ -10,6 +10,7 @@ import {
   objectiveUpdateSchema,
   type Objective,
   type Sources,
+  type VoiceLocale,
 } from "@overseer/protocol";
 import { z } from "zod";
 import { untilAborted } from "./live-context-briefing.ts";
@@ -201,6 +202,7 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
           await runUnattended({
             brain,
             model,
+            ownerLanguage: undefined,
             runId: crypto.randomUUID(),
             signal: deadline,
             instructions:
@@ -250,6 +252,7 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
       await runUnattended({
         brain,
         model,
+        ownerLanguage,
         runId: crypto.randomUUID(),
         signal: AbortSignal.any([signal, AbortSignal.timeout(UNATTENDED_TIME_MS)]),
         instructions: `${spokenWithOwner(ownerLanguage)} This goal has stopped. The only task left is to tell the owner where things stand. The receipt and conversation are evidence. Be precise about what went out and what remains unconfirmed. El encargo se ha detenido. Cuéntale a quien te lo pidió hasta dónde llegaste y qué quedó sin confirmar.`,
@@ -685,6 +688,7 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
     await runUnattended({
       brain,
       model,
+      ownerLanguage: run.ownerLanguage,
       instructions: [
         objectiveInstructions(!!grant, hoursGuidance(binding.tools)),
         spokenWithOwner(run.ownerLanguage),
@@ -737,10 +741,14 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
   }
 }
 
-/** Objectives and messages run on a fresh thread with just the tools of this turn. */
+/**
+ * Objectives and messages run on a fresh thread with just the tools of this turn. What such a run
+ * writes to the owner is in `ownerLanguage`. One that writes nothing to them has none.
+ */
 export async function runUnattended({
   brain,
   model,
+  ownerLanguage,
   instructions,
   runId,
   signal,
@@ -750,6 +758,7 @@ export async function runUnattended({
   sources,
   rules,
 }: Pick<ObjectiveBrain, "brain" | "model"> & {
+  ownerLanguage: VoiceLocale | undefined;
   instructions: string;
   runId: string;
   signal: AbortSignal;
@@ -765,7 +774,9 @@ export async function runUnattended({
   const operator = await brain.createEphemeral(
     runId,
     model(),
-    [kateTextPrompt(), instructions, ...(hasSession ? [NODE_REPL_GUIDANCE] : [])].join("\n\n"),
+    [kateTextPrompt(ownerLanguage), instructions, ...(hasSession ? [NODE_REPL_GUIDANCE] : [])].join(
+      "\n\n",
+    ),
     { allowTools: true, admit, maxTurns: CALLS + 3 },
   );
   try {
