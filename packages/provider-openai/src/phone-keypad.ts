@@ -18,7 +18,8 @@ const READ_PERSON_EVERY_MS = 2_000;
 export const NO_MORE_WORDS_MS = 1_000;
 
 type Side = "other end" | "assistant";
-type Machine = { heardThem: number; saidAt: number };
+/** A reading that found a machine: how much of the other end it covers, up to when, and in which turn. */
+type Machine = { heardThem: number; saidAt: number; turns: number };
 /** `machineAt` is what was known before a key, which counts again if the phone cannot press it. */
 type Line = {
   who: Side | "note";
@@ -58,8 +59,8 @@ export class PhoneMenuReader {
   /** Something came in while the judge was asked. */
   private isBehind = false;
   private isPerson = false;
-  /** How often the other end was heard, and how often it had been when a machine was found last. */
-  private heardThem = 0;
+  /** How often the other end was heard. */
+  heardThem = 0;
   private machineAt: Machine | undefined;
   /** When the other end last began to speak, and up to when what is transcribed was said. */
   private begunAt = -Infinity;
@@ -143,12 +144,18 @@ export class PhoneMenuReader {
   }
 
   /**
-   * A machine is at the other end, going by a reading that nothing was heard since. The transcript
-   * is late, so the last words of a recording can come once somebody else has begun to speak.
+   * A machine is at the other end, going by a reading that covers what was heard of it up to `since`,
+   * or else all of it. Some recordings never pause, and then there are always words not read yet. The
+   * transcript is late, so the last of a recording can come once somebody else has begun to speak.
    */
-  isMachine(): boolean {
-    const { machineAt, heardThem, begunAt } = this;
-    return machineAt?.heardThem === heardThem && machineAt.saidAt >= begunAt;
+  isMachine(since = this.heardThem): boolean {
+    const { machineAt, turns, begunAt } = this;
+    return (
+      machineAt !== undefined &&
+      machineAt.turns === turns &&
+      machineAt.heardThem >= since &&
+      machineAt.saidAt >= begunAt
+    );
   }
 
   /** She was told that a machine is on the line, and not yet that a person came on after it. */
@@ -328,6 +335,7 @@ export class PhoneMenuReader {
       try {
         await this.ask();
       } catch (error) {
+        this.machineAt = undefined;
         if (!this.closed) this.options.onError(error);
       }
     } while (this.isBehind && !this.closed);
@@ -336,7 +344,7 @@ export class PhoneMenuReader {
 
   private async ask(): Promise<void> {
     const { errand, language, judge, onVerdict } = this.options;
-    const { presses, turns, saidAt } = this;
+    const { presses, turns, heardThem, saidAt, machineAt } = this;
     const startedAt = Date.now();
     this.readAt = startedAt;
     const wanted = errand();
@@ -356,19 +364,21 @@ export class PhoneMenuReader {
       before: said.slice(0, lastKey),
       now: said.slice(lastKey),
     });
+    // Without an answer nobody knows who said the last words.
+    if (!verdict) this.machineAt = undefined;
     if (!verdict || !this.isStill({ presses, turns })) return;
 
     const line = verdict.lineConfidence >= LINE_CONFIDENCE ? verdict.line : "unknown";
     this.isPerson = line === "person";
-    // Some recordings never pause, so nearly every reading of them is overtaken by a few words. Those
-    // are of the same turn, and are read right after this.
-    this.machineAt = line === "machine" ? { heardThem: this.heardThem, saidAt } : undefined;
+    this.machineAt = line === "machine" ? { heardThem, saidAt, turns } : undefined;
     // Also of a call that is over by now, as a menu can turn a key down and hang up.
     this.noteNext(verdict);
     if (this.closed) return;
     onVerdict({ ...verdict, latencyMs: Date.now() - startedAt });
     // That it is a machine goes only for what is being said now. She takes anybody for a person anyway.
-    if (this.isMachine()) this.tell("machine");
+    // Words that came meanwhile can be a person's, but hardly after two such readings in a row.
+    const isSecond = machineAt?.turns === turns;
+    if (this.isMachine(isSecond ? heardThem : undefined)) this.tell("machine");
     else if (this.isPerson && this.toldOf) this.tell("person");
     if (!this.canPress({ presses, turns })) return;
     const isRefused = verdict.isRefused === true;

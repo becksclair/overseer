@@ -14430,10 +14430,13 @@ export class OpenAiLiveGateway {
     const startedAt = Date.now();
     const deadline = startedAt + this.timing.callEndMaxWaitMs;
     const limitAt = startedAt + this.timing.callEndLimitMs;
+    // A recording that never pauses is always a few words ahead of what was read.
+    const heardByNow = call.phoneMenu?.heardThem;
+    const isMachine = () => call.phoneMenu?.isMachine(heardByNow) === true;
     for (;;) {
-      await this.drainPhoneSpeech(call, deadline, limitAt, target.evenIfWaiting);
+      await this.drainPhoneSpeech(call, deadline, limitAt, isMachine, target.evenIfWaiting);
       if (call.closed || target.evenIfWaiting || !this.opts.judgeHangup) return;
-      if (call.phoneMenu?.isMachine()) return;
+      if (isMachine()) return;
       const judgedAt = call.lastPhoneWords;
       // Words still being transcribed are often the ones that matter: "one second", "sure".
       const unfinished = (["user", "assistant"] as const)
@@ -14491,6 +14494,7 @@ export class OpenAiLiveGateway {
     call: ActiveCall,
     deadline: number,
     limitAt: number,
+    isMachine: () => boolean,
     evenIfWaiting = false,
   ): Promise<void> {
     // Nobody judges here whether they still wait for her, so what she answers them has time to begin.
@@ -14518,12 +14522,12 @@ export class OpenAiLiveGateway {
             call.userSpeechStopped === false ? Date.now() + 100 : 0,
           ),
         );
-      const isMachine = call.phoneMenu?.isMachine();
+      const isToMachine = isMachine();
       // Where theirs gives her no time, a pause between two sentences of hers is not the end.
-      const isHerTurn = (isMachine || evenIfWaiting) && call.open.assistant !== undefined;
+      const isHerTurn = (isToMachine || evenIfWaiting) && call.open.assistant !== undefined;
       const queuedUntil = Math.max(
         heardAt,
-        isMachine ? 0 : theirsUntil(),
+        isToMachine ? 0 : theirsUntil(),
         isHerTurn ? Date.now() + 100 : 0,
         codeHold(call),
       );

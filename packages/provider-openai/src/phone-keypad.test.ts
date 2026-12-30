@@ -996,6 +996,59 @@ test("a recording that never pauses does not hold the line, though it goes on wh
   const took = await call.finishSpeech();
   await going;
   expect({ judged, isSoon: took < 1_000 }).toEqual({ judged: 0, isSoon: true });
+  // She learns of it too.
+  expect(call.told()).toContain(ON_THE_LINE_NOW["it-IT"].machine);
+});
+
+test("a person who begins while the recording before them is read is not hung up on", async () => {
+  for (const next of [verdict(undefined, "person"), undefined, new Error("Nobody answered.")]) {
+    for (const waitsMs of [0, 2_000]) {
+      let judged = 0;
+      using call = await ring(
+        async ({ now }) => {
+          await Bun.sleep(300);
+          if (!now.join().includes("Pronto")) return verdict();
+          if (next instanceof Error) throw next;
+          return next;
+        },
+        { judgeHangup: async () => ((judged += 1), true) },
+      );
+      call.say("Attenda in linea.");
+      await Bun.sleep(250);
+      // Live need not tell that somebody began, and this is too soon for a turn of its own.
+      call.say(" Pronto?");
+      await until(() => call.answered.length === 1);
+      await Bun.sleep(waitsMs);
+      await call.finishSpeech();
+      expect(judged).toBeGreaterThan(0);
+      expect(call.told()).not.toContain(ON_THE_LINE_NOW["it-IT"].machine);
+    }
+  }
+});
+
+test("a person who begins as the line is about to close is not hung up on", async () => {
+  for (const { isOwnTurn, answer } of [
+    { isOwnTurn: true, answer: () => new Promise<undefined>(() => {}) },
+    // What they say is read, and that comes to nothing.
+    { isOwnTurn: false, answer: () => Promise.resolve(undefined) },
+    { isOwnTurn: false, answer: () => Promise.reject(new Error("Nobody answered.")) },
+  ]) {
+    let judged = 0;
+    using call = await ring(
+      ({ now }) => (now.join().includes("Pronto") ? answer() : Promise.resolve(verdict())),
+      { judgeHangup: async () => ((judged += 1), true) },
+    );
+    call.say("Attenda in linea.");
+    await until(() => call.answered.length === 1);
+    if (isOwnTurn) await call.finishes();
+    // The hang-up is asked for, and she is still speaking.
+    call.say("Grazie.", "output", 0, 2_000);
+    const closes = call.finishSpeech();
+    await Bun.sleep(1_000);
+    call.say(" Pronto?");
+    await closes;
+    expect(judged).toBeGreaterThan(0);
+  }
 });
 
 test("a key that the phone could not press leaves the line to the same machine", async () => {
