@@ -1948,7 +1948,12 @@ async function startDaemon(
           data: escalation,
           outcome: "recorded",
         });
-        return { delivered: true, status: "delivered", channel: "selftest_fixture" };
+        return {
+          delivered: true,
+          status: "delivered",
+          channel: "selftest_fixture",
+          isPending: true,
+        };
       }
       if (!voice?.outboundErrands) {
         return {
