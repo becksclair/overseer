@@ -128,9 +128,11 @@ export function isPublicPersona(persona?: Pick<PersonaSnapshot, "audience">): bo
   return persona?.audience === "public";
 }
 
-/** The owner's own personas. They share one memory. */
+/** Raw session IDs can still name Base, which now follows the owner’s choice. */
 export function isPrivatePersona(personaId?: string): boolean {
-  return personaId === "sky" || personaId === "marta" || personaId === "renata";
+  return (
+    personaId === "sky" || personaId === "marta" || personaId === "renata" || personaId === "base"
+  );
 }
 
 /**

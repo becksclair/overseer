@@ -35,7 +35,7 @@ export function mayUsePrivateMemory(
       "SELECT persona_id FROM session_persona_snapshots WHERE session_id = ?",
     )
     .get(sessionId);
-  return persona?.persona_id === "base" || isPrivatePersona(persona?.persona_id);
+  return isPrivatePersona(persona?.persona_id);
 }
 
 /**
