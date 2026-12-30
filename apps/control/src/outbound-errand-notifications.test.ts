@@ -119,7 +119,7 @@ describe("errand notifications", () => {
     [
       "es-ES",
       "El teléfono no pudo hacer la llamada. Respondió: «Not ready».",
-      "No se ha llamado, porque el modelo para llamar a los negocios no puede funcionar. El proveedor de gpt-6.1-terra no respondió. Puede que funcione más tarde. Puedes elegir otro en Settings, en «Worker models».",
+      "No se ha llamado porque el modelo para llamar a los negocios no puede usarse. El proveedor de gpt-6.1-terra no respondió. Puede que funcione más tarde. Puedes elegir otro en los ajustes, en «Worker models».",
     ],
   ] as const)(
     "a retry that is not dialed says why to an owner who reads %s",

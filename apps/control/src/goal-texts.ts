@@ -83,9 +83,9 @@ const ES: GoalTexts = {
     stopped: "No se harán más llamadas. Comprueba lo que ya estuviera acordado.",
     notHungUp: "No se pudo confirmar que el teléfono colgara. Comprueba qué se acordó.",
     retry: (at) => `Próximo intento: ${at}`,
-    callback: (at) => `Si no llaman, lo compruebo: ${at}`,
+    callback: (at) => `Si no llaman, lo compruebo el ${at}`,
     paymentAsked:
-      "Pidieron un pago o una garantía. Con la llamada sola no se sabe si llegó a hacerse.",
+      "Pidieron un pago o una garantía. Solo por la llamada no se sabe si llegó a hacerse.",
     notPlaced: "La llamada pendiente no llegó a hacerse.",
     interrupted: "La llamada se interrumpió antes de que quedara guardado el resultado.",
   },
@@ -109,11 +109,11 @@ const ES: GoalTexts = {
   },
   order: {
     named: (title, quantity, amount) => `${title} (cantidad: ${quantity}, total: ${amount})`,
-    unnamed: (amount, at) => `pago de ${amount} (${at})`,
+    unnamed: (amount, at) => `pago de ${amount} del ${at}`,
     unchecked: (order) =>
-      `Puede que esto saliera adelante: ${order}. He dejado de comprobarlo porque se borró la conversación original. Compruébalo con la tienda o el banco, o dime en el chat o en una llamada que siga comprobando este pedido.`,
+      `Puede que saliera adelante: ${order}. He dejado de comprobarlo porque se borró la conversación original. Compruébalo con la tienda o el banco, o dime en el chat o en una llamada que siga comprobando este pedido.`,
     checking: (order) =>
-      `Puede que esto saliera adelante: ${order}. Mira ahora si tu banco te pide confirmación. Sigo comprobando el pedido.`,
+      `Puede que saliera adelante: ${order}. Mira ahora si tu banco te pide confirmación. Sigo comprobando el pedido.`,
     confirmed: (order) => `Compra confirmada: ${order}.`,
     notMade: (order) => `No se hizo ningún pedido ni cargo: ${order}.`,
   },

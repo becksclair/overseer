@@ -63,11 +63,14 @@ const settle = async () => {
   for (let turn = 0; turn < 5; turn++) await new Promise((resolve) => setImmediate(resolve));
 };
 
+/** Of the owner, or of each conversation. */
+type Language = VoiceLocale | ((sessionId?: string) => VoiceLocale);
+
 /** The daemon with a clock that the test moves, and a runner that the test plays. */
 function world(
   options: Partial<
     Pick<ObjectiveRunner, "offers" | "deliver" | "postsInChat" | "passReply" | "explainStop">
-  > & { language?: VoiceLocale } = {},
+  > & { language?: Language } = {},
 ) {
   const directory = mkdtempSync(join(tmpdir(), "overseer-objective-wakes-"));
   cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
@@ -99,7 +102,9 @@ function world(
     const store = new ObjectiveStore(ledger.database, { now: () => new Date(time.now) });
     const wakes = new ObjectiveWakes(ledger.database, store, runner, {
       owner: self,
-      ownerLanguage: () => options.language ?? "en",
+      ownerLanguage: (sessionId) =>
+        (typeof options.language === "function" ? options.language(sessionId) : options.language) ??
+        "en",
       ownerTimeZone: () => "UTC",
       onArmed: () => clock.changed(),
       now,
@@ -2566,7 +2571,7 @@ test("a grant ending without a reply wakes the goal to report", async () => {
 async function submittedTable(
   paid = false,
   explainStop?: ObjectiveRunner["explainStop"],
-  language?: VoiceLocale,
+  language?: Language,
 ) {
   const messages: string[] = [];
   const w = world({
@@ -2641,7 +2646,9 @@ describe.each([
     open: "Tickets (2 items, EUR 88 total) may have gone through. Check for a bank prompt now. Order verification is still in progress.",
     bought: "Purchase confirmed: Tickets (2 items, EUR 88 total).",
     failed: "No order or charge was made for Tickets (2 items, EUR 88 total).",
-    deleted: /^The EUR 88 payment at .+ may have gone through\. Checks have stopped/u,
+    deleted:
+      "The EUR 88 payment at Mon, 2 Mar 2026, 09:01 (UTC) may have gone through. Checks have stopped",
+    booking: "A booking was agreed. Check the confirmation before making other plans.",
     prompt: "Check for a bank prompt now. I haven't verified the EUR 20 payment or guarantee yet.",
     paid: "Your booking and the EUR 20 payment are confirmed.",
     unpaid:
@@ -2649,10 +2656,12 @@ describe.each([
   },
   {
     language: "es-ES",
-    open: "Puede que esto saliera adelante: Tickets (cantidad: 2, total: EUR 88). Mira ahora si tu banco te pide confirmación. Sigo comprobando el pedido.",
+    open: "Puede que saliera adelante: Tickets (cantidad: 2, total: EUR 88). Mira ahora si tu banco te pide confirmación. Sigo comprobando el pedido.",
     bought: "Compra confirmada: Tickets (cantidad: 2, total: EUR 88).",
     failed: "No se hizo ningún pedido ni cargo: Tickets (cantidad: 2, total: EUR 88).",
-    deleted: /^Puede que esto saliera adelante: pago de EUR 88 \(.+\)\. He dejado de comprobarlo/u,
+    deleted:
+      "Puede que saliera adelante: pago de EUR 88 del lunes, 2 de marzo de 2026, 9:01 (UTC). He dejado de comprobarlo",
+    booking: "Se acordó una reserva. Mira la confirmación antes de hacer otros planes.",
     prompt:
       "Mira ahora si tu banco te pide confirmación. Aún no he podido comprobar el pago o la garantía de EUR 20.",
     paid: "Tu reserva y el pago de EUR 20 están confirmados.",
@@ -2695,7 +2704,7 @@ describe.each([
         beginDeletion(w.ledger, "other", "today")();
         await settle();
         await run.finish(failed("Stopped"));
-        expect(messages).toEqual([expect.stringMatching(told.deleted)]);
+        expect(messages).toEqual([expect.stringContaining(told.deleted)]);
         expect(messages[0]).not.toContain("Tickets");
         return;
       }
@@ -2732,6 +2741,43 @@ describe.each([
       expect(w.errors).toEqual([]);
     },
   );
+
+  test("is told in it of a booking after the conversation was deleted", async () => {
+    const explained: string[] = [];
+    const writer = async (_goal: unknown, _origin: unknown, receipt: string) => {
+      explained.push(receipt);
+      return undefined;
+    };
+    const { w, run, messages, attempt } = await submittedTable(false, writer, language);
+    startSession(w.ledger, "other");
+    beginDeletion(w.ledger, "other", "today")();
+    await settle();
+    await run.finish(failed("Stopped"));
+    const { bookings } = w.store;
+    expect(bookings.settle(bookings.get(attempt)!, "booked", "Plum confirmed it.")).toBe(true);
+    await w.restart(2);
+    expect(messages.at(-1)).toBe(told.booking);
+    expect(explained.at(-1)).toBe(
+      "A booking was agreed. Check the confirmation before making other plans.",
+    );
+    expect(w.errors).toEqual([]);
+  });
+});
+
+test("a notice is in the language of the conversation that it goes to", async () => {
+  const { w, id, run, messages } = await submittedTable(true, undefined, (sessionId) =>
+    sessionId === "today" ? "es-ES" : "en",
+  );
+  w.store.pause(id, { expectedRevision: w.read(id).revision }, owner);
+  await settle();
+  await run.finish(failed("Stopped"));
+  expect(messages.at(-1)).toContain("Sigo comprobando el pago.");
+  // Without its own conversation the notice goes to another one, which is in English here.
+  startSession(w.ledger, "other");
+  beginDeletion(w.ledger, "other", "today")();
+  await settle();
+  expect(messages.at(-1)).toContain("Checks have stopped because the original conversation");
+  expect(w.errors).toEqual([]);
 });
 
 test.each(["pause", "end", "delete"] as const)(

@@ -405,13 +405,15 @@ export const newestOwnerSession = (database: Database): string | undefined =>
     : undefined;
 
 /**
- * The language in which the owner reads what belongs to no conversation: that of the one they used
- * last, or before the first one, of the voice that they chose for new ones. What they have to know
- * reaches them in English if neither can be told.
+ * The language in which the owner reads what Overseer writes to them: that of the conversation that
+ * it belongs to, if it can still go there. Otherwise that of the one they used last, or before the
+ * first one, of the voice that they chose for new ones. What they have to know reaches them in
+ * English if none can be told.
  */
-export function ownerLanguage(ledger: Ledger): VoiceLocale {
+export function ownerLanguage(ledger: Ledger, sessionId?: string): VoiceLocale {
   try {
-    const chat = newestOwnerSession(ledger.database);
+    const isOpen = sessionId && ledger.conversation.isWithheld(sessionId) === false;
+    const chat = isOpen ? sessionId : newestOwnerSession(ledger.database);
     return chat
       ? cardLanguage(ledger, chat)
       : personaLanguage(ledger.personaPackage(ledger.defaultSettings().settings.persona_id));

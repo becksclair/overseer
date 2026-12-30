@@ -332,7 +332,7 @@ test("a call whose model cannot run is refused before anything is dialed", async
     [
       { unavailable: "credential-invalid" },
       "Signing in to its provider again",
-      "La credencial de gpt-6.1-terra no es válida. Se arregla iniciando sesión otra vez en su proveedor o cambiando la clave.",
+      "La credencial de gpt-6.1-terra no es válida. Se arregla volviendo a iniciar sesión en su proveedor o cambiando la clave.",
     ],
   ] as const) {
     Object.assign(t.state, { terra: true, unavailable: undefined }, change);

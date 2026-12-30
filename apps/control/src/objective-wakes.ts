@@ -266,7 +266,7 @@ export class ObjectiveWakes {
   readonly #owner: RoutineOwner;
   readonly #now: () => number;
   readonly #onArmed: () => void;
-  readonly #ownerLanguage: () => VoiceLocale;
+  readonly #ownerLanguage: (sessionId?: string) => VoiceLocale;
   readonly #ownerTimeZone?: () => string | undefined;
   readonly #onError?: (error: unknown) => void;
   readonly #open = new Map<string, OpenRun>();
@@ -288,8 +288,11 @@ export class ObjectiveWakes {
       /** The clock has to look at its next due time again. */
       onArmed: () => void;
       now?: () => number;
-      /** What Overseer writes to the owner itself is in their language, by their clock. */
-      ownerLanguage?: () => VoiceLocale;
+      /**
+       * What Overseer writes to the owner itself is in the language of the conversation that it goes
+       * to, by their clock.
+       */
+      ownerLanguage?: (sessionId?: string) => VoiceLocale;
       ownerTimeZone?: () => string | undefined;
       onError?: (error: unknown) => void;
     },
@@ -305,12 +308,14 @@ export class ObjectiveWakes {
     this.#onError = options.onError;
   }
 
-  #texts() {
-    return goalTexts(this.#ownerLanguage());
+  /** How the owner reads a notice of this goal. A deleted conversation no longer says where it goes. */
+  #ownWords({ isUnconfirmed, origin }: Objective) {
+    const locale = this.#ownerLanguage(isUnconfirmed ? undefined : origin?.sessionId);
+    return {
+      words: goalTexts(locale),
+      written: (at: string) => writtenTime(at, this.#ownerTimeZone?.(), locale),
+    };
   }
-
-  readonly #written = (at: string) =>
-    writtenTime(at, this.#ownerTimeZone?.(), this.#ownerLanguage());
 
   isChecking(id: string) {
     return this.#open.has(id);
@@ -539,7 +544,7 @@ export class ObjectiveWakes {
           continue;
         const at = this.#isoNow();
         const runId = `${payment.attempt}:checking:${crypto.randomUUID()}`;
-        const text = this.#texts().payment.bankPrompt(amountOf(payment));
+        const text = this.#ownWords(stopped).words.payment.bankPrompt(amountOf(payment));
         const notify = this.#database
           .transaction(() => {
             bookings.paymentReported(payment);
@@ -567,8 +572,13 @@ export class ObjectiveWakes {
       const current = this.#store.readable(id);
       if (!current || (isObjectiveOpen(current) && !isHeld(current))) return;
       const { evidenceId, chatId, explain } = receipt;
-      const words = this.#texts();
-      const notice = deletedBookingReport(receipt.receiptId, words.deleted, warning);
+      const { words, written } = this.#ownWords(current);
+      const deleted = (text: GoalTexts) =>
+        current.isUnconfirmed
+          ? deletedBookingReport(receipt.receiptId, text.deleted, warning)
+          : undefined;
+      // The writer reads the receipt in English, whatever language the owner's own notice is in.
+      const notice = deleted(goalTexts());
       const original = current.isUnconfirmed
         ? notice
           ? { text: notice, at: this.#isoNow(), sources: [] }
@@ -590,7 +600,6 @@ export class ObjectiveWakes {
       const pending = payment && this.#store.bookings.pendingPayment(id, payment.attempt);
       const paid = (text: GoalTexts) =>
         payment && paymentNotice(payment, !!pending, text.payment, !!explainStop);
-      // The writer reads the receipt with this, whatever language the owner's own notice is in.
       const paymentText = paid(goalTexts());
       const fact =
         original && paymentText
@@ -634,9 +643,9 @@ export class ObjectiveWakes {
                   bookings,
                   { receiptId: receipt.receiptId, given: fact.text },
                   words.call,
-                  this.#written,
+                  written,
                 )) ??
-            (pending ? `${original!.text}\n${paid(words)}` : paid(words));
+            (pending ? `${original!.text}\n${paid(words)}` : (paid(words) ?? deleted(words)));
           return receiptPost(deliver, current, `receipt-${evidenceId}`, fact, message);
         })
         .immediate();
@@ -729,7 +738,7 @@ export class ObjectiveWakes {
         }
         const at = this.#isoNow();
         const sources: Sources[] = [];
-        const words = this.#texts();
+        const { words, written } = this.#ownWords(objective);
         // The bank settles the payment, even if the owner has already heard about the table.
         const reservations =
           objective.isUnconfirmed || decision?.message
@@ -742,7 +751,7 @@ export class ObjectiveWakes {
               const { attempt, state, quantity, submittedAt } = payment;
               const amount = amountOf(payment);
               const order = objective.isUnconfirmed
-                ? words.order.unnamed(amount, this.#written(submittedAt))
+                ? words.order.unnamed(amount, written(submittedAt))
                 : words.order.named(objective.title, quantity, amount);
               if (state === "checking")
                 return objective.isUnconfirmed

@@ -1410,6 +1410,11 @@ describe.each([
         price: `45 € ${each}`,
         minimum: "mínimo dos",
       });
+      // The same price in the other wording is no new quote, so its minimum still holds.
+      const again = { ...forGuests, previousTerms: earlier };
+      const { acceptedTerms } = quote("Son 45 €.", "45 €", again, "each");
+      expect(acceptedTerms).toMatchObject({ price: `45 € ${each}`, minimum: "mínimo dos" });
+      expect(quote("Son 50 €.", "50 €", again, "each").acceptedTerms.minimum).toBeUndefined();
       // A later call that does not repeat the price keeps it. Only a unit that nobody on the call can
       // have said is put into the owner's language.
       const silent = extractSpeakerAttributedOutcome([turn("UserTurnFinal", "Muy bien.")], true, {
