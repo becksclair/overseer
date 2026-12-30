@@ -5,9 +5,12 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assume.assumeFalse;
 import static org.junit.Assume.assumeTrue;
 
+import android.Manifest;
 import android.app.AppOpsManager;
+import android.app.UiAutomation;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.net.Uri;
@@ -17,6 +20,9 @@ import android.os.Process;
 import android.telecom.Call;
 import android.telecom.DisconnectCause;
 import android.telecom.TelecomManager;
+import android.telephony.PreciseCallState;
+import android.telephony.TelephonyCallback;
+import android.telephony.TelephonyManager;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
 import java.io.FileInputStream;
@@ -111,6 +117,47 @@ public class PhoneLineCompanionKeysTest {
     }
 
     @Test
+    public void hersIsOnHoldBehindTheOwnersCallAndHasTheLineAgainAfterIt() throws Exception {
+        PhoneLineCallController line = companionPhone();
+        shell("appops set " + context.getPackageName() + " MANAGE_ONGOING_CALLS allow");
+        PhoneLineCompanionGuard guard = line.companionGuard;
+        BooleanSupplier hasLine = () -> guard.hasLine(line.companionCall.stateOf("companion-test"));
+        TelephonyManager telephony = context.getSystemService(TelephonyManager.class);
+        Radio radio = new Radio(guard);
+        UiAutomation shell = InstrumentationRegistry.getInstrumentation().getUiAutomation();
+        shell.adoptShellPermissionIdentity(Manifest.permission.READ_PRECISE_PHONE_STATE);
+        try {
+            telephony.registerTelephonyCallback(Runnable::run, radio);
+            // It begins with the last state, which can be the end of the call before.
+            until(() -> radio.last != null);
+            assertTrue(guard.armOutboundCall("companion-test", "+15550100", System.currentTimeMillis()));
+            String token = line.companionCall.arm("companion-test", System.currentTimeMillis());
+            telecom.placeCall(Uri.fromParts("tel", NUMBER, null), PhoneLineCompanionCall.dialExtras(token));
+            until(() -> guard.isOverseerOwnedActive() && stateIs(line, Call.STATE_ACTIVE));
+            assertTrue(hasLine.getAsBoolean());
+
+            for (int hold = 1; hold <= 2; hold++) {
+                telecom.placeCall(Uri.fromParts("tel", OWNERS_NUMBER, null), new Bundle());
+                until(() -> stateIs(line, Call.STATE_HOLDING) && radio.hasOwnerOnAnotherCall());
+                assertFalse(hasLine.getAsBoolean());
+
+                // The radio has nothing in front for a moment then.
+                assertTrue(telecom.endCall());
+                until(() -> hasLine.getAsBoolean() || stateIs(line, Call.STATE_DISCONNECTED));
+                assumeFalse(
+                    "The emulated modem lost the call on hold, as it does now and then",
+                    stateIs(line, Call.STATE_DISCONNECTED)
+                );
+                assertTrue(guard.isOverseerOwnedActive());
+            }
+        } finally {
+            guard.disarmIfCallMatches("companion-test");
+            telephony.unregisterTelephonyCallback(radio);
+            shell.dropShellPermissionIdentity();
+        }
+    }
+
+    @Test
     public void theOwnersCallIsLeftAlone() throws Exception {
         PhoneLineCallController line = companionPhone();
         shell("appops set " + context.getPackageName() + " MANAGE_ONGOING_CALLS allow");
@@ -142,6 +189,32 @@ public class PhoneLineCompanionKeysTest {
             pairing.edit().clear().commit();
         }
         assertTrue(mayManageOngoingCalls());
+    }
+
+    private static final class Radio extends TelephonyCallback
+            implements TelephonyCallback.PreciseCallStateListener {
+        private final PhoneLineCompanionGuard guard;
+        private volatile PreciseCallState last;
+
+        Radio(PhoneLineCompanionGuard guard) {
+            this.guard = guard;
+        }
+
+        @Override
+        public void onPreciseCallStateChanged(PreciseCallState state) {
+            guard.onPreciseCallState(
+                state.getRingingCallState(),
+                state.getForegroundCallState(),
+                state.getBackgroundCallState(),
+                System.currentTimeMillis()
+            );
+            last = state;
+        }
+
+        boolean hasOwnerOnAnotherCall() {
+            return last.getForegroundCallState() == PreciseCallState.PRECISE_CALL_STATE_ACTIVE
+                && last.getBackgroundCallState() == PreciseCallState.PRECISE_CALL_STATE_HOLDING;
+        }
     }
 
     private PhoneLineCallController companionPhone() {

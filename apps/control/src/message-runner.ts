@@ -6,6 +6,7 @@ import { z } from "zod";
 import { spokenWithOwner } from "./card-language.ts";
 import { note } from "./diagnostic-note.ts";
 import { untilAborted } from "./live-context-briefing.ts";
+import { hoursGuidance } from "./device-tools.ts";
 import { messageWakeInstructions } from "./message-wake-instructions.ts";
 import type { Incoming } from "./message-wakes.ts";
 import { chooseObjectiveTools } from "./objective-authority.ts";
@@ -96,7 +97,10 @@ export async function considerMessages(options: {
       runId,
       signal,
       rules,
-      instructions: [messageWakeInstructions, spokenWithOwner(options.language)].join("\n\n"),
+      instructions: [
+        messageWakeInstructions(hoursGuidance(tools.tools)),
+        spokenWithOwner(options.language),
+      ].join("\n\n"),
       background,
       sources: joinSources(sources),
       text: "Consider the incoming messages now and decide whether to write.",

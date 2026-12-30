@@ -148,6 +148,7 @@ const BESIDE_LEDGER = [
   "phone-line-passphrase.enc",
   SHARED_FACE_FILE,
   "plugin-state",
+  "js-variables",
   "diagnostics",
 ];
 

@@ -25,6 +25,7 @@ import { NODE_REPL_GUIDANCE, type NodeReplSessions } from "./node-repl-worker.ts
 import { ObjectiveWakes, type ObjectiveDelivery } from "./objective-wakes.ts";
 import { brainFromEnvironment } from "./operator-drivers.ts";
 import { createPublicWebVerifyBinding } from "./public-web-verify.ts";
+import { controlPrompts } from "./prompts/index.ts";
 import { currentOwner } from "./routine-transcripts.ts";
 
 useBrainDaemon();
@@ -267,6 +268,7 @@ test("a check works in its own JavaScript session, and sees its picture", async 
   const [first] = w.provider.requests.map((request) => JSON.stringify(request));
   expect(first).toContain(JSON.stringify(NODE_REPL_GUIDANCE).slice(1, -1));
   expect(first).toContain("You speak Spanish with the owner in this conversation");
+  expect(first).toContain(controlPrompts("en").visitHours("browser"));
   const after = JSON.stringify(w.provider.requests.at(-2));
   expect(after).toContain(`42 from ${w.id}`);
   expect(after).toContain(PICTURE.data);

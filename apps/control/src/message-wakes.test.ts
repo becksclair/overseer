@@ -5,7 +5,7 @@ import { until } from "@overseer/test-support";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { z } from "zod";
 import { task } from "./brain-driver-fixture.ts";
-import { ownerLanguage } from "./caller-messages.ts";
+import { ownerLanguage } from "./card-language.ts";
 import { addDiagnosticSink } from "./diagnostic-note.ts";
 import { Ledger } from "./ledger.ts";
 import { exchange, startSession } from "./main-conversation-fixture.ts";
@@ -25,6 +25,7 @@ import {
   runtimeDatabasePath,
 } from "./runtime-fixture.ts";
 import { readConversation } from "./said-elsewhere.ts";
+import { controlPrompts } from "./prompts/index.ts";
 import { recordWhatsApp } from "./whatsapp-awareness.ts";
 
 const dm = { chat_id: "friend", chat_kind: "direct", kinds: ["message"] };
@@ -95,16 +96,18 @@ test("a restart during the burst preserves the whole text, a restart after a dec
 });
 
 function fixture(events?: FakeOperator["events"]) {
-  const turns: { operator: FakeOperator; tools: OperatorToolBinding; prompt: string }[] = [];
+  const turns: { operator: FakeOperator; tools: OperatorToolBinding }[] = [];
   const discarded: string[] = [];
+  const prompts: string[] = [];
   const messageBrain: ObjectiveBrain = {
     brain: {
       async createEphemeral(id, _model, prompt) {
+        prompts.push(prompt);
         const operator = new FakeOperator(id);
         if (events) operator.events = events;
         const dispatch = operator.dispatch.bind(operator);
         operator.dispatch = async (action, context) => {
-          turns.push({ operator, tools: context!.tools!, prompt });
+          turns.push({ operator, tools: context!.tools! });
           return dispatch(action, context);
         };
         return operator;
@@ -143,6 +146,7 @@ function fixture(events?: FakeOperator["events"]) {
     turns,
     finish,
     discarded,
+    prompts,
     next: (value: string) => {
       id = value;
     },
@@ -204,9 +208,10 @@ test("a wake for messages has a JavaScript session of its own, which ends with i
     reads: () => ({ tools: [], async invoke() {} }),
   });
   await until(() => f.turns[0]);
-  expect(f.turns[0]!.prompt).toContain("You speak Spanish with the owner in this conversation");
+  expect(f.prompts[0]).toContain("You speak Spanish with the owner in this conversation");
   const { tools } = f.turns[0]!;
   const call = { toolCallId: "split", untrustedSources: ["whatsapp"] };
+  expect(f.prompts[0]).toContain(controlPrompts("en").visitHours("browser"));
   expect(await tools.invoke("js", { code: "84 / 2" }, call)).toMatchObject({
     kind: "untrusted",
     data: { text: "42 from wake", images: [PICTURE] },
