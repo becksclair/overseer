@@ -9,6 +9,7 @@ import { awaitsCodingEnd, codingQuestions, isCodingAsking, questionText } from "
 import { openTaskRequest } from "./ledger-projections.ts";
 import type { TaskDispatchState } from "./ledger.ts";
 import { ASKED_BY_CALLER, tableExists } from "./main-conversation.ts";
+import { openCardOf } from "./open-cards.ts";
 import { isTaskStopped } from "./stopped-tasks.ts";
 
 /** "asked": nothing has begun yet. "waiting": the owner has to answer something first. */
@@ -176,6 +177,8 @@ function readHelper(database: Database, id: string, { tasks }: ReadFor): WorkRec
     const goesOn = row.isCurrent || tasks.some((task) => isCallers(database, sessionId, task));
     return { ...began, state: !goesOn ? "stopped" : row.isAsking ? "waiting" : "working" };
   }
+  const card = openCardOf(database, id, tasks);
+  if (card) return { ...began, state: card === "approved" ? "working" : "waiting" };
   const isFiled = run && run.state !== "running";
   // The daemon ended while it was at work, which files the turn as cancelled. Nobody had stopped it.
   const isCutOff = run?.isLast && status === "interrupted" && run.state === "cancelled";

@@ -17,6 +17,7 @@ import {
 import { randomUUID } from "node:crypto";
 import { lstat, readdir, realpath } from "node:fs/promises";
 import { join, resolve as resolvePath } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
 import type {
   BrainSubagentEventRecord,
@@ -36,7 +37,14 @@ import { onLegChanged } from "./leg-changes.ts";
 import { MainConversation, linkWork } from "./main-conversation.ts";
 import { onLegReadsWithdrawn, type WithdrawnRead } from "./leg-reads.ts";
 import type { CallFinding } from "./call-summary.ts";
-import { callAsks, cameToNothing, type OwnerCardNews } from "./plugin-approvals.ts";
+import {
+  type ApprovedAside,
+  askedOn,
+  callAsks,
+  cameToNothing,
+  type OwnerCard,
+  type OwnerCardNews,
+} from "./plugin-approvals.ts";
 import type { PluginPermissionTier, PluginStateStore } from "./plugin-state-store.ts";
 import {
   createPluginSubagentRuntime,
@@ -197,6 +205,14 @@ const REHYDRATABLE_STATUSES: ReadonlySet<BrainSubagentStatus> = new Set([
   "completed",
   "interrupted",
 ]);
+
+const READ_APPROVED_CALL = "read_approved_call";
+/** For the turn after a yes that came once the call was over. */
+const REPEAT_APPROVED = `The owner has now approved the message on the card that you had put up. Their yes is for that one call, exactly as you had made it, and it has not been made since. Read it with ${READ_APPROVED_CALL}, then make that same call once through codemode, with the same tool and exactly the same arguments, and nothing else in that script. Do not save or change a draft for it, and do not run your earlier script again. Anything else that you send needs a new card. Then report what came of it.`;
+/** How long it waits at most before it tries again to have an approved call made. */
+const REPEAT_AT_MOST_MS = 10 * 60_000;
+/** Whether the yes on a card is yet to be used, and how to end it if nothing comes of it. */
+type ApprovedCard = { isOpen: () => boolean; close: () => void };
 
 const GENERAL_SUBAGENT_SYSTEM_PROMPT = [
   "You are a focused Overseer subagent executing a bounded task on behalf of the main Brain.",
@@ -431,6 +447,14 @@ export type BrainSubagentCoordinatorOptions = {
   nodeRepl?: NodeReplSessions;
   /** What the main Brain has not heard about the cards on the owner's screen. */
   ownerCardNews?: (voiceSessionId: string, threadGeneration: number) => OwnerCardNews | undefined;
+  /** The cards of a worker that wait on after its call, with those whose message is yet to go out. */
+  openCards?: {
+    of: (agentId: string) => readonly OwnerCard[];
+    /** Takes them away, because the work that they belong to was changed or called off. */
+    withdraw: (agentId: string) => readonly OwnerCard[];
+    /** Whether a card of this worker would stay if its turn ended now. */
+    outliveCall: (agentId: string) => boolean;
+  };
   /** A file the owner attached in this session, for a plugin worker to pass on. */
   readUpload?: (voiceSessionId: string, id: string) => ReturnType<ReadUpload>;
   readPhoneFile?: ReadPhoneFile;
@@ -607,6 +631,8 @@ type LiveSubagent = {
   runId?: number | undefined;
   /** The request that gave it its present instruction. It belongs to that one alone. */
   taskId?: string | undefined;
+  /** Its turn is there only to make a call again that the owner has approved since. */
+  isRepeat?: boolean;
   /** Names its present instruction, as the same worker can be given another one later. */
   jobId?: string;
   turnLock: Promise<void>;
@@ -731,10 +757,14 @@ const asksOnlyForMessages = (live: LiveSubagent) => {
 };
 
 /** What a worker's unanswered cards ask, for the model that would take them away. */
-function openCards(live: LiveSubagent | undefined) {
+function openCards(live: LiveSubagent | undefined, aside: readonly OwnerCard[]) {
   const cards = live ? callsOnCards(live) : [];
-  if (!cards.length) return undefined;
-  const asks = (isNamed: boolean) => cards.map((card) => callAsks(card, isNamed)).join(" and ");
+  if (!cards.length && !aside.length) return undefined;
+  const asks = (isNamed: boolean) =>
+    [
+      ...cards.map((card) => callAsks(card, isNamed)),
+      ...aside.map(({ to, ...card }) => askedOn({ ...card, ...(isNamed && to && { to }) })),
+    ].join(" and ");
   // The worker chose the names. They go only where the result also says what it had read.
   const drafts = () =>
     cards.map((card) => (card.draftStatus ? ` ${card.draftStatus()}` : "")).join("");
@@ -985,6 +1015,91 @@ export class BrainSubagentCoordinator {
     this.results.defer(seq, plan);
   }
 
+  readonly #repeating = new Map<string, { done: Promise<void>; abort: AbortController }>();
+
+  /**
+   * The owner approved a message whose call was over. The worker that made it makes it again, in a
+   * turn of its own. `card` says whether the yes is still unused, and ends it if nothing comes of it.
+   */
+  repeatApproved(
+    approved: ApprovedAside,
+    authorize: PortableMcpCallAuthorization,
+    card: ApprovedCard,
+  ): void {
+    const { approvalId, sessionId } = approved;
+    if (this.#closed || this.#repeating.has(approvalId)) return;
+    const abort = new AbortController();
+    const done = this.#repeatUntilOver(approved, authorize, card, abort.signal)
+      .catch((error: unknown) => {
+        if (!abort.signal.aborted) note("subagent.repeat_failed", { session: sessionId, error });
+      })
+      .finally(() => this.#repeating.delete(approvalId));
+    this.#repeating.set(approvalId, { done, abort });
+  }
+
+  /** A model or a plugin that cannot be reached now is tried again. The owner's yes stands. */
+  async #repeatUntilOver(
+    approved: ApprovedAside,
+    authorize: PortableMcpCallAuthorization,
+    card: ApprovedCard,
+    signal: AbortSignal,
+  ) {
+    for (let delayMs = 2_000; card.isOpen() && !signal.aborted; delayMs *= 2) {
+      const came = await this.#repeatOnce(approved, authorize, card, signal);
+      if (signal.aborted || !card.isOpen()) return;
+      if (came === "over") return card.close();
+      if (came === "later")
+        await sleep(Math.min(delayMs, REPEAT_AT_MOST_MS), undefined, { signal });
+    }
+  }
+
+  async #repeatOnce(
+    { approvalId, agentId, sessionId, threadGeneration, taskId }: ApprovedAside,
+    authorize: PortableMcpCallAuthorization,
+    card: ApprovedCard,
+    signal: AbortSignal,
+  ): Promise<"over" | "later" | "again"> {
+    const { store } = this.#options;
+    const worker = store.get(agentId);
+    if (!worker || worker.status === "closed") return "over";
+    if (!(await this.#whenReplaced(sessionId, worker.plugins, signal))) return "later";
+    const running = this.#live.get(agentId);
+    if (running?.activeRun) {
+      await awaitWithAbort(running.activeRun, signal);
+      return "again";
+    }
+    if (await this.#unavailable(worker.model)) return "later";
+    if (!running && !REHYDRATABLE_STATUSES.has(worker.status))
+      store.updateStatus(agentId, "idle", { lastError: null });
+    const live = await this.#rehydrate(sessionId, threadGeneration, agentId, authorize, signal, {});
+    if ("denied" in live) {
+      if (live.cause === "full") {
+        await this.#waitForSlot(sessionId, signal);
+        return "again";
+      }
+      return live.cause === "invalidated" || live.cause === "reopen" ? "later" : "over";
+    }
+    const previousLock = live.turnLock;
+    const release = Promise.withResolvers<void>();
+    live.turnLock = previousLock.then(() => release.promise);
+    await previousLock;
+    let run: Promise<void>;
+    try {
+      if (live.activeRun || live.closing || !card.isOpen()) return "again";
+      live.currentAuthorize = authorize;
+      run = this.#startTurn(live, REPEAT_APPROVED, { taskId, repeats: approvalId });
+    } finally {
+      release.resolve();
+    }
+    try {
+      await run;
+    } finally {
+      // Nobody else has it open. It is there again for the next instruction.
+      if (!running) await this.#closeLive(live, true);
+    }
+    return store.get(agentId)?.status === "completed" ? "over" : "later";
+  }
+
   readonly #checkingLookups = new Map<number, { done: Promise<void>; abort: AbortController }>();
   readonly #slotWaiters = new Set<(session: string) => void>();
   #lookupTimer?: ReturnType<typeof setTimeout>;
@@ -1226,6 +1341,35 @@ export class BrainSubagentCoordinator {
       tools: [...(own?.tools ?? []), ...session.tools],
       invoke: async (name, args, call) =>
         names.has(name) || !own ? session.invoke(name, args, call) : own.invoke(name, args, call),
+    } satisfies OperatorToolBinding;
+  }
+
+  /** Its own noted call, in a tool result, because a prompt can be read by others than this worker. */
+  #withApprovedCall(live: LiveSubagent, own: OperatorToolBinding | undefined, approvalId: string) {
+    return {
+      ...own,
+      tools: [
+        ...(own?.tools ?? []),
+        {
+          name: READ_APPROVED_CALL,
+          description: "Read the call that the owner approved, exactly as you had made it.",
+          inputSchema: z.object({}),
+        },
+      ],
+      invoke: async (name, args, call) => {
+        if (name !== READ_APPROVED_CALL)
+          return (
+            own?.invoke(name, args, call) ?? { kind: "denied", reason: `Unknown tool "${name}".` }
+          );
+        const noted = this.#options.store.notedCall(live.agentId, approvalId);
+        if (!noted) return { kind: "denied", reason: "That call is not on record. Report that." };
+        return {
+          kind: "untrusted",
+          source: "portable-mcp",
+          sourceLabels: this.#labels([live]),
+          data: { tool: noted.tool, arguments: noted.arguments },
+        };
+      },
     } satisfies OperatorToolBinding;
   }
 
@@ -1540,13 +1684,18 @@ export class BrainSubagentCoordinator {
       task,
       results: this.workerResults(voiceSessionId, generations, undefined, task) ?? [],
     }));
-    const running = workers.filter((worker) => worker.running);
+    // What the owner has yet to answer or a worker has yet to send is not over with its turn.
+    const cardsOf = (agentId: string) =>
+      this.#options.openCards?.of(agentId).filter((card) => tasks.includes(card.taskId)) ?? [];
+    const running = workers.filter((worker) => worker.running || cardsOf(worker.agentId).length);
     const others = running.filter(
       ({ agentId, delayed }) => !delayed && !this.#live.get(agentId)?.look,
     );
     const isOnCard = others.every(({ agentId }) => {
       const live = this.#live.get(agentId);
-      return !!live && callsOnCards(live).length > 0;
+      if (live?.activeRun) return callsOnCards(live).length > 0;
+      const cards = cardsOf(agentId);
+      return cards.length > 0 && cards.every(({ state }) => state === "waiting");
     });
     return {
       running: running.length > 0,
@@ -1558,6 +1707,8 @@ export class BrainSubagentCoordinator {
           const result = results.find(({ handle }) => handle === agentId);
           const record = this.#options.store.get(agentId);
           if (!result || !record) return [];
+          // Its turn ended for the card alone, which the owner has in front of them.
+          if (["unfiled", "failed"].includes(result.outcome) && cardsOf(agentId).length) return [];
           const purchases = this.#purchasesOf(agentId);
           // The payment was made all the same, so what became of it is still open for the owner.
           if (result.outcome === "cancelled" && !purchases) return [];
@@ -1667,6 +1818,12 @@ export class BrainSubagentCoordinator {
     if (otherThreadId) this.#otherFeed.forget(otherThreadId);
   }
 
+  /** Those that its call waits with, and those that stay open without one. */
+  #openCards(agentId: string) {
+    const aside = this.#options.openCards?.of(agentId) ?? [];
+    return openCards(this.#live.get(agentId), aside);
+  }
+
   /**
    * What a tool call returns for one worker. It also counts as telling Kate its result, unless the
    * reply never reaches her thread: an Analysis replay asked, or the call was aborted. `callId` is
@@ -1696,6 +1853,9 @@ export class BrainSubagentCoordinator {
     const drafts = result ? undefined : this.#pendingDrafts(record.agentId);
     const live = this.#live.get(record.agentId);
     const awaited = live ? callsOnCards(live) : [];
+    const waiting = (this.#options.openCards?.of(record.agentId) ?? []).filter(
+      ({ state }) => state === "waiting",
+    );
     if (!unheard && !isOthers) for (const call of awaited) this.#toldOfCard.add(call);
     const outlives = live && asksOnlyForMessages(live) ? ` ${MESSAGE_CARD_STAYS}` : "";
     return {
@@ -1712,7 +1872,9 @@ export class BrainSubagentCoordinator {
             ? `This worker is to ask the owner on an approval card. That card comes up once they have answered the one of another request that is up now.${outlives}`
             : live?.checking
               ? "This worker has no card waiting for the owner."
-              : null,
+              : waiting.length
+                ? `The card for ${waiting.map(askedOn).join(" and ")} that this worker put up stays open until the owner answers it, on every device of theirs. The worker does not wait for it. Once they approve it, it sends the message by itself. If they have called it off, close the worker with withdraw_card: true.`
+                : null,
         ...(drafts?.length && { messageDrafts: drafts.map(draftText) }),
       }),
       ...(news && { ownerCards: news.text }),
@@ -2401,12 +2563,14 @@ export class BrainSubagentCoordinator {
     this.#closed = true;
     clearTimeout(this.#lookupTimer);
     for (const { abort } of this.#checkingLookups.values()) abort.abort();
+    for (const { abort } of this.#repeating.values()) abort.abort();
     this.#unsubscribe();
     void this.invalidatePluginInventory();
     const all = [...this.#live.values()];
     // The daemon stops, not the workers' jobs. After a restart their handles open again.
     await Promise.all(all.map((entry) => this.#breakOff(entry, true)));
-    await Promise.allSettled([...this.#checkingLookups.values()].map(({ done }) => done));
+    const checks = [...this.#checkingLookups.values(), ...this.#repeating.values()];
+    await Promise.allSettled(checks.map(({ done }) => done));
   }
 
   /** Bind the Codex-style subagent tools + `list_plugins` to one Brain dispatch turn. */
@@ -2670,7 +2834,7 @@ export class BrainSubagentCoordinator {
             return this.#phoneCallOnlyDenied(parsed.data.target);
           }
           const live = this.#live.get(parsed.data.target);
-          const open = openCards(live);
+          const open = this.#openCards(record.agentId);
           // Tidying up must not take away what the owner is about to answer.
           if (open && !parsed.data.withdraw_card)
             return {
@@ -2679,6 +2843,7 @@ export class BrainSubagentCoordinator {
             };
           const lookup = this.results.pendingLookups(record.agentId)[0];
           if (lookup) this.#endLookup(lookup);
+          this.#options.openCards?.withdraw(record.agentId);
           if (live) {
             await this.#closeLive(live);
           } else if (record.status !== "closed") {
@@ -3128,6 +3293,7 @@ export class BrainSubagentCoordinator {
           noteUse: this.#notePluginUse(() => liveRef),
           noteDraft: this.#noteDraft(() => liveRef),
           noteStop: () => this.#noteStop(liveRef),
+          isRepeat: () => liveRef?.isRepeat === true,
           files: handed,
           look,
           readsOnly: () => liveRef?.readsOnly ?? readsOnly,
@@ -3340,6 +3506,8 @@ export class BrainSubagentCoordinator {
 
     let runPromise: Promise<void>;
     let open: ReturnType<typeof openCards>;
+    /** A card of an earlier call that this instruction leaves as it is. */
+    let stays: ReturnType<typeof openCards>;
     const gone = () =>
       open
         ? ` The card for ${open.unnamed} that it had open was withdrawn before the owner answered it.`
@@ -3348,6 +3516,10 @@ export class BrainSubagentCoordinator {
     const withdrawn = () =>
       open && {
         card: `This call took away the card for ${open.named} that was open when it was made, before the owner answered it. Nothing was sent or done on that earlier card.${open.drafts()} This says nothing about what the subagent has done since, a new card included.`,
+      };
+    const stillOpen = () =>
+      stays && {
+        card: `The card for ${stays.named} that this subagent had put up is still open, and this call did not change it. If what you just asked for changes that message or calls it off, send it again with interrupt: true, which takes that card away.`,
       };
     try {
       if (
@@ -3376,10 +3548,15 @@ export class BrainSubagentCoordinator {
         // Dispatch operator abort WITHOUT closing the event stream first, so the prior turn's
         // #startTurn consumes its terminal cancelled/completed event cleanly before turn 2 starts.
         const run = live.activeRun;
-        open = openCards(live);
+        open = this.#openCards(live.agentId);
         await this.#abortTurn(live);
         await run.catch(() => undefined);
       }
+      const asides = this.#options.openCards;
+      if (input.interrupt) {
+        open ??= this.#openCards(live.agentId);
+        asides?.withdraw(live.agentId);
+      } else stays = this.#openCards(live.agentId);
 
       if (
         this.#closed ||
@@ -3436,7 +3613,7 @@ export class BrainSubagentCoordinator {
       if (!record)
         return { kind: "denied" as const, reason: "Subagent record is no longer present." };
       return this.#returned(
-        { ...summary(record), ...withdrawn() },
+        { ...summary(record), ...withdrawn(), ...stillOpen() },
         [record.agentId],
         taskId,
         summary,
@@ -3451,7 +3628,7 @@ export class BrainSubagentCoordinator {
     if (!record)
       return { kind: "denied" as const, reason: "Subagent record is no longer present." };
     return this.#returned(
-      { ...summary(record), ...withdrawn() },
+      { ...summary(record), ...withdrawn(), ...stillOpen() },
       [record.agentId],
       taskId,
       summary,
@@ -3603,6 +3780,7 @@ export class BrainSubagentCoordinator {
           noteUse: this.#notePluginUse(() => liveRef),
           noteDraft: this.#noteDraft(() => liveRef),
           noteStop: () => this.#noteStop(liveRef),
+          isRepeat: () => liveRef?.isRepeat === true,
           initialLoadedSkills: record.loadedSkills,
           initialScratchpad: this.#options.store.getScratchpad(agentId),
           readsOnly: () => liveRef?.readsOnly ?? readsOnly,
@@ -3773,7 +3951,7 @@ export class BrainSubagentCoordinator {
   #startTurn(
     live: LiveSubagent,
     request: string,
-    details: Parameters<WorkerResultStore["begin"]>[1] = {},
+    { repeats, ...details }: Parameters<WorkerResultStore["begin"]>[1] & { repeats?: string } = {},
     input?: { interrupt: boolean; messagePreview: string; readsOnly?: false },
     lookup?: LookupRun,
   ): Promise<void> {
@@ -3795,11 +3973,13 @@ export class BrainSubagentCoordinator {
         : undefined);
     live.runId = runId;
     live.taskId = details.taskId;
-    const own = this.#withSession(
+    live.isRepeat = repeats !== undefined;
+    const theirs = this.#withSession(
       live,
       runId === undefined ? live.pluginRuntime?.binding : this.#reads(live),
       () => live.activeAbort === abort && !live.closing,
     );
+    const own = repeats ? this.#withApprovedCall(live, theirs, repeats) : theirs;
     const tools =
       runId === undefined
         ? own
@@ -4125,7 +4305,11 @@ export class BrainSubagentCoordinator {
   #breakOff(live: LiveSubagent, resumable = false): Promise<void> {
     live.isBrokenOff = true;
     // Invalidation closes the old runtime. An interrupted read can reopen on the new one.
-    return this.#closeLive(live, resumable || this.results.pendingLookups(live.agentId).length > 0);
+    // So can one whose card stays open, which makes its call again after a yes.
+    const goesOn =
+      this.results.pendingLookups(live.agentId).length > 0 ||
+      this.#options.openCards?.outliveCall(live.agentId) === true;
+    return this.#closeLive(live, resumable || goesOn);
   }
 
   async #closeLive(live: LiveSubagent, resumable = false): Promise<void> {

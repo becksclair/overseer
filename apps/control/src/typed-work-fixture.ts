@@ -56,6 +56,21 @@ export type Card = { approvalId: string; state: string; taskId: string; reason?:
 
 export const CARDS = { actionApprovalCards: 1, pluginApprovalCards: 1, messageApprovalCards: 1 };
 
+type NotedCall = { tool: string; arguments: object };
+const callAgain = ({ tool, arguments: given }: NotedCall) => ({
+  code: `return await tools.${tool}(${JSON.stringify(given)});`,
+});
+/** What a worker on the real loop does once a message whose card had stayed open is approved. */
+export const repeatsApproved = (): Step[] => [
+  ["read_approved_call", {}],
+  (request) => {
+    const messages = JSON.parse(request) as { role: string; content: unknown }[];
+    const read = String(messages.findLast(({ role }) => role === "tool")!.content);
+    const noted = JSON.parse(read.slice(read.indexOf("{"), read.lastIndexOf("}") + 1));
+    return ["codemode", callAgain(noted as NotedCall)];
+  },
+];
+
 /** The client name of an enrolled phone or tablet, which its connections share. */
 export const phoneClient = (deviceId: string) => `android:${deviceId}`;
 
@@ -129,6 +144,12 @@ export async function startTypedWork(
   const brain = makeFakeBrainFactory(async (agentId, given, _turn, tools, signal) => {
     workers.at(-1)!.task = given;
     await mayStart;
+    const own = tools as OperatorToolBinding;
+    if (own.tools.some(({ name }) => name === "read_approved_call")) {
+      const noted = await own.invoke("read_approved_call", {}, { toolCallId: "read" });
+      const code = callAgain((noted as unknown as { data: NotedCall }).data);
+      return JSON.stringify(await own.invoke("codemode", code, { toolCallId: "again" }));
+    }
     if (helper) return helper(tools as OperatorToolBinding, given, signal!);
     if (given === "Break off") throw new Error("The worker's model broke off");
     if (given.startsWith("Write ")) {
@@ -240,6 +261,11 @@ export async function startTypedWork(
       onChanged: (id) => runtime?.workerResultsChanged(id),
       allowResults: (id) => runtime!.canHoldWorkerResults(id),
       isOwnerIn: (id) => runtime!.isOwnerIn(id),
+      openCards: {
+        of: (id) => runtime!.openCardsOf(id),
+        withdraw: (id) => runtime!.withdrawCardsOf(id),
+        outliveCall: (id) => runtime!.hasCardToKeep(id),
+      },
       readUpload: (id, upload) => runtime!.readUpload(id, upload),
       ...(extra.phoneFiles && { readPhoneFile: extra.phoneFiles.handOver }),
     });

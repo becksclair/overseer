@@ -22,6 +22,7 @@ import type { BrainSubagentStore, UnansweredCard } from "./brain-subagent-store.
 import { note } from "./diagnostic-note.ts";
 import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
 import { onePasswordToolNames } from "./onepassword-secrets.ts";
+import { RESTARTING } from "./open-cards.ts";
 import type { CachedMcpTool } from "./plugin-state-store.ts";
 import { PortableMcpAuthRequiredError } from "./portable-mcp-oauth.ts";
 import { isCodingConnector } from "./portable-mcp-pool.ts";
@@ -324,6 +325,8 @@ export type PluginSubagentRuntimeOptions = SessionChannelContext & {
   noteDraft?: () => (draft: NotedDraft, state: "saved" | "changed" | "gone") => void;
   /** Something became of this draft, or a job has news of it. */
   draftsChanged?: (key: string) => void;
+  /** Whether this turn is there to make a call again that the owner has approved. */
+  isRepeat?: () => boolean;
   timeoutMs?: number;
   maxConcurrentWorkers?: number;
   /** Per-run turn budget advertised in the subagent prompt (defaults to `DEFAULT_SUBAGENT_MAX_TURNS`). */
@@ -394,7 +397,6 @@ export async function createPluginSubagentRuntime(
   /** Approved sends finish even at shutdown. A resumable job has not withdrawn its draft. */
   const sending = new Set<Promise<unknown>>();
   const openDrafts = new Set<Promise<unknown>>();
-  const restarting = Symbol("restarting");
   // Only a pending draft needs extra context. After a decision the card record speaks for
   // itself. Even an uncertain send must never turn back into a suggestion to send.
   const drafts = new Map<string, Pick<PendingDraft, "number" | "state">>();
@@ -1022,6 +1024,14 @@ export async function createPluginSubagentRuntime(
                     ...invocation,
                     by: agentId,
                     onQueued: (card) => waits("queued", card),
+                    ...(invocation.message && {
+                      noteCall: (approvalId) =>
+                        store.noteCall(agentId, {
+                          approvalId,
+                          tool: `${bindingForNs!.namespace}.${matched!.name}`,
+                          arguments: args ?? {},
+                        }),
+                    }),
                     onCard(card) {
                       waits("waiting", card);
                       if (requested && invocation.message)
@@ -1038,7 +1048,7 @@ export async function createPluginSubagentRuntime(
                     },
                     ...(invocation.withdrawDraft && {
                       withdrawDraft() {
-                        if (turn.reason !== restarting) invocation.withdrawDraft?.();
+                        if (turn.reason !== RESTARTING) invocation.withdrawDraft?.();
                       },
                     }),
                     answered(given) {
@@ -1055,7 +1065,9 @@ export async function createPluginSubagentRuntime(
                       answer: says,
                     };
                     ownerApprovals.push(approval);
-                    store.noteOwnerCard(agentId, voiceSessionId, { ...card, state: outcome });
+                    // One that was put aside waits on, as it was noted.
+                    if (outcome !== "aside")
+                      store.noteOwnerCard(agentId, voiceSessionId, { ...card, state: outcome });
                     if (approved)
                       cameTo = invocation.outcome?.then((state) => {
                         if (card.sendsMessage && state === "done")
@@ -1263,7 +1275,10 @@ export async function createPluginSubagentRuntime(
             durationMs: c.durationMs,
           })),
           outputItems: result.output.length,
-          codePreview: source.length > 400 ? `${source.slice(0, 397)}...` : source,
+          // The one of an approved call can hold the key to a draft.
+          ...(!options.isRepeat?.() && {
+            codePreview: source.length > 400 ? `${source.slice(0, 397)}...` : source,
+          }),
           ...(!result.ok && {
             errorKind: result.error.kind,
             errorMessage: result.error.message,
@@ -1329,7 +1344,7 @@ export async function createPluginSubagentRuntime(
     },
     async stopAsking(resumable) {
       // Let the operator abort before an unanswered worker can complete. Recovery reports it.
-      asking.abort(resumable ? restarting : undefined);
+      asking.abort(resumable ? RESTARTING : undefined);
       const finishing = resumable ? [...sending] : [...sending, ...openDrafts];
       if (!finishing.length) return;
       await isSlowerThan(Promise.allSettled(finishing), SEND_GRACE_MS);

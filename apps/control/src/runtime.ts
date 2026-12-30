@@ -11514,7 +11514,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ...(before?.heard && { heard: before.heard }),
       });
       service.cardToldOnCall(change, callIdForUsage(connection));
-      if (change.state === "waiting") followWaitingCard(told, call);
+      // One that stays open can wait for days. She knows of it and need not bring it up on each call.
+      if (change.state === "waiting" && !change.isAside) followWaitingCard(told, call);
       if (change.message) tellCardText(change, change.message, call);
     }
   };
@@ -11881,8 +11882,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         return reach && noted !== state ? { state: "behind" } : reach;
       },
       onPluginApproval: (change) => {
-        if (change.state === "waiting") jobChanged(change.sessionId, change.taskId);
-        else moveCards(change.sessionId);
+        // An answer to a card whose call is over ends the job, as no worker is at it any more.
+        jobChanged(change.sessionId, change.taskId);
         noteApprovalCard(change);
       },
       onWorkDone: (done) => noteWorkDone(done),
@@ -16345,6 +16346,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           work.state === "ended" ||
           work.state === "cancelled" ||
           isUnconfirmedJob(work) ||
+          // A card whose request is over holds nothing up. A helper that waits with it is listed too.
+          (work.state === "waits_for_approval" && !work.job && !work.by) ||
           (work.job !== undefined &&
             answering?.sessionId === sessionId &&
             work.job.id === answering.taskId &&
@@ -20630,6 +20633,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   }
 
   options.brainSubagents?.resumeLookups();
+  service.resumeOpenCards();
   return {
     ...service,
     captureContextSnapshot(input: unknown) {
@@ -21568,6 +21572,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     analysisCompanion,
     pendingApprovalNodes: service.pendingApprovalNodes,
     ownerCardNews: service.ownerCardNews,
+    openCardsOf: service.openCardsOf,
+    withdrawCardsOf: service.withdrawCardsOf,
+    hasCardToKeep: service.hasCardToKeep,
     outboundErrands: outboundErrands!,
     watchRules,
     whatsappActivity,

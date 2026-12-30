@@ -555,7 +555,7 @@ test("one worker for both files what it found before the message, and again afte
   expect(c.sent()).toHaveLength(1);
 });
 
-test("after a restart they hear of the message, also when they were told what the worker found", async () => {
+test("after a restart the card is still up, and they hear of the message once it is sent", async () => {
   const c = await at();
   c.work.helpWith(async (tools) => {
     const found = { outcome: "answered", decision: "It closes at ten.", reference: "Menu, page 2" };
@@ -569,12 +569,17 @@ test("after a restart they hear of the message, also when they were told what th
     write("The kitchen closes at ten"),
     { says: "At ten. The message to Nora waits for you." },
   ]);
-  await c.desk.card();
+  const { approvalId } = await c.desk.card();
   await c.isOver("kitchen");
   await c.work.restart();
-  await until(() => c.inbox().some((item) => item.includes(UNSENT)));
-  expect(toTell(c)).toContain("went away before the owner had answered it");
+  const desk = await c.owner();
+  const card = await desk.card();
+  expect(card.approvalId).toBe(approvalId);
   expect(c.sent()).toEqual([]);
+  desk.approve(card);
+  await until(() => c.sent().length === 1);
+  await until(() => toTell(c).includes("accepted for sending"));
+  expect(c.inbox().join()).not.toContain("not sent");
 });
 
 /** A worker that files what it found, sends its message, and says no more of it. */
@@ -595,12 +600,8 @@ describe.each(["her own words", "the plain result"])(
     test.each([
       ["sent", "that means accepted for sending", "was accepted for sending"],
       ["declined", "and declined it", "because you declined it"],
-      [
-        "expired while they were away",
-        "before the owner had answered it",
-        "you had not approved it",
-      ],
-      ["expired in front of them", "which closed without an answer", "you had not approved it"],
+      ["sent a day later", "that means accepted for sending", "was accepted for sending"],
+      ["declined a day later", "and declined it", "because you declined it"],
       ["refused", "answered the call with an error", "came back with an error"],
       ["unknown", "nobody knows whether it went", "Nobody knows whether the message"],
     ])("%s", async (what, toHer, toThem) => {
@@ -619,15 +620,14 @@ describe.each(["her own words", "the plain result"])(
       const { results } = c.work.coordinator;
       const [found] = results.list(MAC, c.ledger.currentGenerations(MAC));
       expect(results.noteSaid(MAC, found!.handle, answerId(found!), "yes")).toBe(true);
-      // What she is told of a card that expires depends on whether they could see it.
-      if (what !== "expired in front of them") {
-        c.desk.socket.close();
-        await until(() => !c.runtime.appConnected(MAC));
-      }
-      if (what.startsWith("expired")) {
+      c.desk.socket.close();
+      await until(() => !c.runtime.appConnected(MAC));
+      if (what.endsWith("a day later")) {
         onTestFinished(() => void setSystemTime());
         setSystemTime(new Date(Date.now() + 25 * 60 * 60_000));
-      } else (await c.owner()).approve(card, what === "declined" ? "deny" : "approve");
+        await until(() => c.helpers()[0]!.status === "completed");
+      }
+      (await c.owner()).approve(card, what.startsWith("declined") ? "deny" : "approve");
       if (how === "her own words") await until(() => toTell(c).includes(toHer));
       else await until(() => c.inbox().some((item) => item.includes(toThem)));
     });
@@ -981,9 +981,8 @@ describe("a call on another device", () => {
   });
 });
 
-test("a card that expires while she writes of something else is told in her own words too", async () => {
+test("a card that is declined while she writes of something else is told in her own words too", async () => {
   const c = await at();
-  onTestFinished(() => void setSystemTime());
   const ferry = Promise.withResolvers<void>();
   onTestFinished(() => ferry.resolve());
   c.work.helpWith(async (...given) => {
@@ -996,28 +995,25 @@ test("a card that expires while she writes of something else is told in her own 
     write("It closes at ten"),
     { says: "At ten. The message to Nora waits for you, and I still look for the ferry." },
   ]);
-  const { expiresAt } = (await c.desk.card()) as unknown as PluginMcpApproval;
+  const card = await c.desk.card();
   await c.isOver("kitchen");
   c.desk.socket.close();
   await until(() => !c.runtime.appConnected(MAC));
 
   // The other worker ends shortly before the card does, and she is at work on that.
-  setSystemTime(new Date(expiresAt - 30_000));
   const before = c.work.requests.length;
   const goOn = c.work.keepBusy();
   onTestFinished(goOn);
   ferry.resolve();
   await until(() => c.helpers()[0]!.status === "completed");
-  // The clock stands still once it is set, and what ended in this millisecond waits for the next.
-  setSystemTime(new Date(expiresAt - 29_000));
   await until(() => c.work.requests.length > before);
   expect(toTell(c)).toContain("The ferry is at nine.");
-  expect(toTell(c)).not.toContain("went away before");
-  setSystemTime(new Date(expiresAt + 1));
+  expect(toTell(c)).not.toContain("declined it");
+  (await c.owner()).approve(card, "deny");
   const [, nora] = c.helpers();
   await until(() => c.work.coordinator.results.messagesOfTurn(nora!.id).length === 1);
   goOn();
-  await until(() => toTell(c).includes("went away before the owner had answered it"));
+  await until(() => toTell(c).includes("and declined it"));
 });
 
 test("only what a restart cut off is told as not sent, and not what was replaced before", async () => {

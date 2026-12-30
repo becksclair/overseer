@@ -96,6 +96,8 @@ export class OwnerCards {
       /** The cards that wait in a leg now, whether or not its device is connected. */
       read: (sessionId: string) => readonly ConversationCard[];
       isConnected: (sessionId: string) => boolean;
+      /** Why a card closed without its message going out, in the owner's language. */
+      closedBecause?: (sessionId: string, cardId: string) => string | undefined;
       /** The questions that this device can answer in the inbox. */
       inInbox?: (reader: CardListener) => readonly ConversationCard[];
       listeners: () => Iterable<CardListener>;
@@ -173,14 +175,19 @@ export class OwnerCards {
   /** What became of a card, for a device whose answer came too late. */
   decision(sessionId: string, cardId: string): CardDecision | undefined {
     const receipt = this.#receipt(sessionId, cardId);
-    if (!receipt && this.#last.get(sessionId) !== cardId) return;
+    const isDeclined = receipt?.answer === "deny";
+    const reason = isDeclined ? undefined : this.options.closedBecause?.(sessionId, cardId);
+    if (!receipt && !reason && this.#last.get(sessionId) !== cardId) return;
     const from = this.#answeredFrom.get(cardId);
     const device = from && this.#device(from);
+    const outcome = receipt ? this.#outcome(receipt) : "closed";
     return {
       sessionId,
       cardId,
-      outcome: receipt ? this.#outcome(receipt) : "closed",
+      // An app that does not know the reason still says that it did not work.
+      outcome: receipt && reason ? "failed" : outcome,
       ...(receipt && device && { device }),
+      ...(reason && { reason }),
     };
   }
 

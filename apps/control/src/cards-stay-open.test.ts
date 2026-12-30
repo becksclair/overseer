@@ -1,0 +1,360 @@
+import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
+import type { PluginMcpApproval } from "@overseer/protocol";
+import { until } from "@overseer/test-support";
+import { reset, useBrainDaemon } from "./brain-driver-daemon.ts";
+import { task } from "./brain-driver-fixture.ts";
+import { cardScreen } from "./card-screen-fixture.ts";
+import { addDiagnosticSink } from "./diagnostic-note.ts";
+import {
+  type Call,
+  type Card,
+  CARDS,
+  deleteHistory,
+  repeatsApproved,
+  startTypedWork,
+  type Step,
+} from "./typed-work-fixture.ts";
+
+useBrainDaemon();
+afterEach(() => void setSystemTime());
+
+const HOUR = 60 * 60 * 1000;
+const CAN = { ...CARDS, chatApprovalCards: 1, conversationCards: 1 };
+const EIGHT = "send_message See you at eight";
+const script = (text: string, proof = "k-81c2"): Call => [
+  "codemode",
+  { code: `return await tools.messenger.send_message(${JSON.stringify({ text, proof })});` },
+];
+const PLAIN = script("See you at eight");
+/** Saves a draft and sends it in one script, so that no model ever reads its key. */
+const KEYED: Call = [
+  "codemode",
+  {
+    code: `const saved = await tools.messenger.save_draft({ text: "Keyed see you at eight" });
+const { text, proof } = saved.structuredContent ?? saved.data ?? saved;
+return await tools.messenger.confirm_draft({ text, proof, decision: "send" });`,
+  },
+];
+const spawnsFor = (name: string): Step => [
+  "spawn_agent",
+  { task_name: name, message: "Tell Nora about it", plugins: ["messenger"] },
+];
+
+/** A helper has put up the card for a message to Nora, and the request for it is over. */
+async function waiting(call = PLAIN) {
+  const work = await startTypedWork({}, undefined, false, true);
+  const desk = await work.owner("mac", undefined, CAN);
+  const asks = async (id: string, steps: Step[], after?: Card, by: Step[] = [call]) => {
+    work.followInWorkers(by);
+    work.follow([...steps, { says: "It waits for you." }]);
+    desk.socket.send({ ...task("mac", desk.socket.epoch, id, `About ${id}`), source: "desktop" });
+    const card = await desk.card(after);
+    await until(() => work.state(id) === "completed");
+    return card;
+  };
+  const card = await asks("nora", [spawnsFor("nora")]);
+  const [helper] = work.ledger.subagents.listForSession("mac");
+  const { agentId } = helper!;
+  const sent = () => work.notes.filter((note) => /^send(_message)? /.test(note));
+  const status = () => work.ledger.subagents.get(agentId)?.status;
+  const stands = ({ approvalId } = card) =>
+    work.ledger.database
+      .query<{ state: string; closed: string | null; text: string | null }, [string]>(
+        "SELECT state, closed, text FROM open_cards WHERE approval_id = ?",
+      )
+      .get(approvalId);
+  const approved = () =>
+    work.ledger.database
+      .query<{ state: string }, [string]>("SELECT state FROM approved_cards WHERE approval_id = ?")
+      .get(card.approvalId)?.state;
+  return { work, desk, card, agentId, asks, sent, status, stands, approved };
+}
+type Waiting = Awaited<ReturnType<typeof waiting>>;
+type Desk = Waiting["desk"];
+const argsOf = (card: object) => (card as PluginMcpApproval).args;
+
+/** The same, once the call is over that put it up. */
+async function aside(call = PLAIN) {
+  const its = await waiting(call);
+  await ENDS["its hour is over"](its);
+  expect(its.stands()?.state).toBe("aside");
+  return its;
+}
+
+const helperOf = ({ agentId }: Waiting) => ({ target: agentId });
+
+/** What takes the call away from its card. */
+const ENDS = {
+  "its hour is over": async ({ desk, status }: Waiting) => {
+    setSystemTime(new Date(Date.now() + 1.1 * HOUR));
+    await until(() => status() === "completed");
+    return desk;
+  },
+  "a restart": async ({ work }: Waiting) => {
+    await work.restart();
+    return work.owner("mac", undefined, CAN);
+  },
+  "a kill": async ({ work }: Waiting) => {
+    await work.kill();
+    return work.owner("mac", undefined, CAN);
+  },
+};
+const ways = Object.entries(ENDS);
+
+/** What came back for an answer that was too late. */
+const lateReply = async ({ socket }: Desk, card: Card) => {
+  const found = () =>
+    [...socket.errors, ...socket.messages.filter(({ type }) => type === "conversation.decided")]
+      .map((message) => JSON.stringify(message))
+      .find((message) => message.includes("card") || message.includes(card.approvalId));
+  await until(() => found() !== undefined, "a reply to a late answer");
+  return found()!;
+};
+
+describe("the card of a helper's message stays open", () => {
+  test.each(ways)("after %s, and a yes sends it once", async (_, end) => {
+    const its = await waiting();
+    const desk = await end(its);
+    const card = await desk.card();
+    expect(card.approvalId).toBe(its.card.approvalId);
+    expect(argsOf(card)).toEqual(argsOf(its.card));
+    expect(card.reason).toContain("Written on");
+    expect(its.sent()).toEqual([]);
+
+    its.work.followInWorkers(repeatsApproved());
+    desk.approve(card);
+    await until(() => its.approved() === "done");
+    expect(its.sent()).toEqual([EIGHT]);
+    expect(its.stands()?.text).toBeNull();
+  });
+
+  test.each(ways)("with a key that no model has read, after %s", async (_, end) => {
+    const its = await waiting(KEYED);
+    const desk = await end(its);
+    its.work.followInWorkers(repeatsApproved());
+    desk.approve(await desk.card());
+    await until(() => its.approved() === "done");
+    expect(its.sent()).toEqual(["send Keyed see you at eight"]);
+  });
+});
+
+describe("a yes is used once", () => {
+  test("two taps on one device", async () => {
+    const its = await aside();
+    its.work.followInWorkers(repeatsApproved());
+    its.desk.approve(its.card);
+    its.desk.approve(its.card);
+    await until(() => its.approved() === "done");
+    its.desk.approve(its.card);
+    await until(() => its.status() === "completed");
+    expect(its.sent()).toEqual([EIGHT]);
+  });
+
+  test("a tap on two devices at once", async () => {
+    const its = await waiting();
+    const { socket } = await its.work.owner("table", undefined, CAN);
+    const table = cardScreen(socket, "table", "desktop");
+    await ENDS["its hour is over"](its);
+    const answer = table.approval(await table.sees(its.card.approvalId));
+    its.work.followInWorkers(repeatsApproved());
+    its.desk.approve(its.card);
+    table.elsewhere(answer);
+    await table.reply(answer);
+    await until(() => its.approved() === "done");
+    await table.noneOpen();
+    expect(its.sent()).toEqual([EIGHT]);
+  });
+
+  test("a kill after the yes and before the helper has made the call", async () => {
+    const its = await aside();
+    // Its model cannot be reached for now.
+    its.work.followInWorkers(["fails"]);
+    its.desk.approve(its.card);
+    await until(() => its.status() === "failed");
+    expect([its.stands()?.state, its.sent()]).toEqual(["approved", []]);
+    await its.work.kill(undefined, () => its.work.followInWorkers(repeatsApproved()));
+    await until(() => its.approved() === "done");
+    expect(its.sent()).toEqual([EIGHT]);
+  });
+
+  test("a model that cannot be reached is tried again", async () => {
+    const its = await aside();
+    its.work.followInWorkers(["fails", ...repeatsApproved()]);
+    its.desk.approve(its.card);
+    await until(() => its.approved() === "done");
+    expect(its.sent()).toEqual([EIGHT]);
+  });
+
+  test("a kill during the call leaves its outcome unknown, and it is not made again", async () => {
+    const its = await aside();
+    const release = its.work.holdAnswers();
+    its.work.followInWorkers(repeatsApproved());
+    its.desk.approve(its.card);
+    await until(() => its.sent().length === 1);
+    const copy = its.work.ledger.database.serialize();
+    release();
+    await its.work.kill(copy, () => its.work.followInWorkers(repeatsApproved()));
+    const desk = await its.work.owner("mac", undefined, CAN);
+    expect(its.approved()).toBe("unknown");
+    expect(its.stands()).toBeNull();
+    // Whatever is asked next is over, so nothing is left to be sent.
+    await desk.say("later", "What time is it?", [], [{ says: "Noon." }]);
+    expect(its.sent()).toEqual([EIGHT]);
+  });
+
+  test("a kill after the call does nothing again", async () => {
+    const its = await aside();
+    its.work.followInWorkers(repeatsApproved());
+    its.desk.approve(its.card);
+    await until(() => its.approved() === "done" && its.status() === "completed");
+    await its.work.kill(undefined, () => its.work.followInWorkers(repeatsApproved()));
+    const desk = await its.work.owner("mac", undefined, CAN);
+    await desk.say("later", "What time is it?", [], [{ says: "Noon." }]);
+    expect([its.approved(), its.sent()]).toEqual(["done", [EIGHT]]);
+  });
+});
+
+describe("a yes counts only for what the card showed", () => {
+  test.each([
+    ["other words", [script("See you at nine")]],
+    ["another draft", [script("See you at eight", "k-other")]],
+  ] as [string, Step[]][])("%s: nothing is sent, and the card says why", async (_, steps) => {
+    const its = await aside();
+    its.work.followInWorkers(steps);
+    its.desk.approve(its.card);
+    await until(() => its.stands()?.state === "closed");
+    await until(() => its.status() === "completed");
+    expect(its.stands()?.closed).toBe("changed");
+    expect(its.approved()).toBe("not_run");
+    expect(its.sent()).toEqual([]);
+  });
+
+  test.each([
+    ["does nothing with it", { says: "Done." }],
+    // It saves nothing either, so no second draft is left behind.
+    ["runs its script once more", KEYED],
+  ] as [string, Step][])("a helper that %s leaves it unused", async (_, step) => {
+    const its = await aside(KEYED);
+    const before = [...its.work.notes];
+    its.work.followInWorkers([step]);
+    its.desk.approve(its.card);
+    await until(() => its.stands()?.state === "closed");
+    expect([its.stands()?.closed, its.approved()]).toEqual(["unused", "not_run"]);
+    expect(its.work.notes).toEqual(before);
+  });
+});
+
+describe("what the owner does about it meanwhile closes it", () => {
+  test.each([
+    ["No", async ({ desk, card }) => desk.approve(card, "deny"), "declined"],
+    [
+      "a change of the message",
+      async (its) =>
+        void (await its.asks(
+          "nine",
+          [["send_input", { ...helperOf(its), message: "Make it nine", interrupt: true }]],
+          its.card,
+          [script("See you at nine")],
+        )),
+      "withdrawn",
+    ],
+    [
+      "calling it off",
+      async (its) =>
+        void (await its.desk.say(
+          "off",
+          "Leave it",
+          [],
+          [["close_agent", { ...helperOf(its), withdraw_card: true }], { says: "Left." }],
+        )),
+      "withdrawn",
+    ],
+  ] as [string, (its: Waiting) => Promise<void>, string][])("%s", async (_, act, closed) => {
+    const its = await aside();
+    await act(its);
+    await until(() => its.stands()?.state === "closed");
+    expect(its.stands()).toMatchObject({ closed, text: null });
+    its.desk.approve({ ...its.card, taskId: its.card.taskId });
+    const reply = await lateReply(its.desk, its.card);
+    expect(reply).toContain(closed === "declined" ? closed : "Nothing was sent");
+    expect(its.sent()).toEqual([]);
+  });
+
+  test.each(["a Reset", "a deleted history"])("%s, with all that it showed", async (how) => {
+    const its = await aside();
+    const { work, desk, card } = its;
+    if (how === "a Reset") {
+      desk.socket.send(reset("mac", desk.socket.epoch, "reset", 1));
+      await until(() => work.ledger.commandResult(reset("mac", desk.socket.epoch, "reset", 1)));
+    } else await deleteHistory(work, { sessionId: "mac", socket: desk.socket });
+    expect(its.stands()).toBeNull();
+    desk.approve(card);
+    if (how === "a Reset") expect(await lateReply(desk, card)).toContain('"closed"');
+    else await until(() => desk.socket.errors.length > 0);
+    expect(its.sent()).toEqual([]);
+  });
+});
+
+test("the same message asked for again leaves one card, which sends once", async () => {
+  const its = await aside();
+  const again = await its.asks("again", [spawnsFor("again")], its.card);
+  expect(its.stands()?.closed).toBe("replaced");
+  its.desk.approve(its.card);
+  await lateReply(its.desk, its.card);
+  its.desk.approve(again);
+  await until(() => its.sent().length > 0);
+  expect(its.sent()).toEqual([EIGHT]);
+});
+
+test("it holds up neither another card nor an update, and each is answered for itself", async () => {
+  const its = await aside();
+  const { work, desk, card } = its;
+  const url = `http://127.0.0.1:${work.runtime.port}/v1/android/devices/activity`;
+  const other = await its.asks("tide", [spawnsFor("tide")], card, [script("High water at nine")]);
+  desk.approve(other);
+  await until(() => its.sent().length === 1);
+  await until(() => work.ledger.subagents.atWork("mac", 1).length === 0);
+  expect(its.stands()?.state).toBe("aside");
+  const { losesWork } = (await (await fetch(url)).json()) as { losesWork: boolean };
+  expect(losesWork).toBe(false);
+  work.followInWorkers(repeatsApproved());
+  desk.approve(card);
+  await until(() => its.sent().length === 2);
+  expect(its.sent()).toEqual(["send_message High water at nine", EIGHT]);
+});
+
+test("the key of a draft is in the transcript of its helper and nowhere else", async () => {
+  const noted: string[] = [];
+  const remove = addDiagnosticSink({
+    record: (...given) => void noted.push(JSON.stringify(given)),
+    protect: () => {},
+  });
+  const its = await aside(KEYED);
+  const key = /key-[0-9a-f-]{36}/g;
+  /** The tables that have it, and for those of helpers in which records. */
+  const places = () => {
+    const { database } = its.work.ledger;
+    const tables = database
+      .query<{ name: string }, []>("SELECT name FROM sqlite_schema WHERE type = 'table'")
+      .all();
+    return tables.flatMap(({ name }) => {
+      const rows = database.query<{ kind?: string }, []>(`SELECT * FROM "${name}"`).all();
+      return rows.flatMap((row) =>
+        JSON.stringify(row).match(key) ? [row.kind ? `${name}: ${row.kind}` : name] : [],
+      );
+    });
+  };
+  expect(places()).toEqual(["brain_subagent_entries: noted_call"]);
+
+  its.work.followInWorkers(repeatsApproved());
+  its.desk.approve(its.card);
+  await until(() => its.approved() === "done" && its.status() === "completed");
+  expect(new Set(places().map((place) => place.split(":")[0]))).toEqual(
+    new Set(["brain_subagent_entries"]),
+  );
+  const { subagents } = its.work.ledger;
+  expect(JSON.stringify(subagents.readTranscriptTurns(its.agentId, 100))).not.toMatch(key);
+  expect(noted.join("\n")).not.toMatch(key);
+  expect(JSON.stringify(its.desk.socket.messages)).not.toMatch(key);
+  remove();
+});

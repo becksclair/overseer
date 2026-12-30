@@ -458,6 +458,8 @@ export type PortableMcpCallAuthorization = ((invocation: {
   plugin: string;
   server: string;
   tool: CachedMcpTool;
+  /** Recognises the sign-in that the call would use. */
+  account?: string;
   arguments: Record<string, unknown>;
   permissionTier: PluginPermissionTier;
   decision: PluginToolPermissionDecision;
@@ -502,6 +504,11 @@ export type PortableMcpCallAuthorization = ((invocation: {
   requestChanged?: boolean;
   /** Called when there is an actual card for the owner to answer. */
   onCard?: (card: CardToAnswer) => void;
+  /**
+   * Notes this exact call where only the helper that makes it can read it, so that it can be made
+   * again after a yes that comes once this one is over. Throws if it cannot be kept.
+   */
+  noteCall?: (approvalId: string) => void;
   /** Called when it has to wait until the card of another request has been answered. */
   onQueued?: (card: CardToAnswer) => void;
   /** Settles when the call is over, and never rejects. */
@@ -1646,6 +1653,7 @@ export class PortableMcpPool {
             plugin: id.plugin,
             server: id.server,
             tool,
+            account: fingerprint([conn.grantId, conn.actsAs]),
             arguments: structuredClone(args.shown),
             permissionTier: installation.permissionTier,
             decision,

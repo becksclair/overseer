@@ -1,4 +1,5 @@
 import { type OutgoingMessage, ownCardTitle, type VoiceLocale } from "@overseer/protocol";
+import type { CardClosed } from "./open-cards.ts";
 import type { PluginPermissionTier } from "./plugin-state-store.ts";
 import { quotedLabel } from "./prompts/en.ts";
 
@@ -552,3 +553,66 @@ export const missingDetail = (name: string) =>
     `${quotedLabel(name)} is missing, so please check that you want it like this.`,
     `Falta ${quotedLabel(name)}, así que comprueba que lo quieres así.`,
   );
+
+/** For a card that stays open, so that an old "see you at five" is recognised as one. */
+export const whenWritten = (at: number, timeZone: string | undefined): Words => {
+  const on = (locale: VoiceLocale) =>
+    new Intl.DateTimeFormat(locale === "en" ? "en-GB" : locale, {
+      dateStyle: "full",
+      timeStyle: "short",
+      ...(timeZone && { timeZone }),
+    }).format(at);
+  return { en: `Written on ${on("en")}.`, "es-ES": `Escrito el ${on("es-ES")}.` };
+};
+
+export const notAsApproved = reason(
+  "What would be sent now is not what you approved, so nothing was sent on that approval. This is the message as it stands now.",
+  "What would go out now is not what you approved, so nothing was sent. This is the message as it is now.",
+  "Lo que saldría ahora no es lo que aprobaste, así que no se envió nada. Este es el mensaje tal como está ahora.",
+);
+export const otherAccount = reason(
+  "The plugin's sign-in or settings are not those that you approved the message with, so nothing was sent on that approval.",
+  "The app's sign-in or settings are not the ones you approved this with, so nothing was sent. Please check it once more.",
+  "La cuenta o los ajustes de la aplicación no son los de cuando lo aprobaste, así que no se envió nada. Revísalo otra vez.",
+);
+
+/** Why a card is not open any more, for the owner who taps it or looks for it. */
+export const CARD_CLOSED: Readonly<Record<CardClosed, Words>> = {
+  declined: {
+    en: "You declined this. Nothing was sent.",
+    "es-ES": "Lo rechazaste. No se envió nada.",
+  },
+  withdrawn: {
+    en: "The request for this message was changed or stopped, so this card is closed. Nothing was sent on it. The draft may still be in the app.",
+    "es-ES":
+      "La solicitud de este mensaje se cambió o se detuvo, así que esta tarjeta está cerrada. No se envió nada con ella. El borrador puede seguir en la aplicación.",
+  },
+  replaced: {
+    en: "A newer card for this message took its place. Nothing was sent on this one.",
+    "es-ES": "Una tarjeta más reciente de este mensaje la sustituye. No se envió nada con esta.",
+  },
+  sent: {
+    en: "This message already went out another way, so this card is closed.",
+    "es-ES": "Este mensaje ya salió por otra vía, así que esta tarjeta está cerrada.",
+  },
+  changed: {
+    en: "What would have gone out was not what you approved, so nothing was sent. The earlier draft may still be in the app.",
+    "es-ES":
+      "Lo que habría salido no era lo que aprobaste, así que no se envió nada. El borrador anterior puede seguir en la aplicación.",
+  },
+  account: {
+    en: "The app's sign-in or settings are no longer the ones you approved this with, so nothing was sent. The draft may still be in the app.",
+    "es-ES":
+      "La cuenta o los ajustes de la aplicación ya no son los de cuando lo aprobaste, así que no se envió nada. El borrador puede seguir en la aplicación.",
+  },
+  unrepeatable: {
+    en: "This card could not be kept open. Nothing was sent, and the message has to be prepared again. The draft may still be in the app.",
+    "es-ES":
+      "Esta tarjeta no se pudo mantener abierta. No se envió nada, y hay que preparar el mensaje otra vez. El borrador puede seguir en la aplicación.",
+  },
+  unused: {
+    en: "You approved this, but it was not sent. The message has to be prepared again. The draft may still be in the app.",
+    "es-ES":
+      "Lo aprobaste, pero no se envió. Hay que preparar el mensaje otra vez. El borrador puede seguir en la aplicación.",
+  },
+};

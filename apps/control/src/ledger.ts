@@ -246,6 +246,7 @@ import { purgeObjectiveWake } from "./objective-wakes.ts";
 import { purgeSessionPlans } from "./session-plan-store.ts";
 import { purgeCallEpisodes } from "./call-episodes.ts";
 import { purgeApprovedCards } from "./approved-cards.ts";
+import { purgeOpenCards } from "./open-cards.ts";
 import { listMissing, migrateRequests, noteWork, RequestStore } from "./requests.ts";
 import { clearUnheard, purgeCallRecords } from "./call-records.ts";
 import {
@@ -4856,6 +4857,7 @@ export class Ledger {
       const begun = this.startOverInside(command.sessionId, current.threadGeneration, "reset", now);
       limitCallsAtReset(this.database, command.sessionId);
       purgeApprovedCards(this.database, command.sessionId);
+      purgeOpenCards(this.database, command.sessionId);
       clearUnheard(this.database, command.sessionId);
       // The phone line has no conversation leg to clear.
       if (forgetPhonePurchases(this.database, command.sessionId))
