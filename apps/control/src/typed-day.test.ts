@@ -26,9 +26,11 @@ import {
   obsidianReadNoteToolName,
 } from "./obsidian-read.ts";
 import { FakePhoneRealtime, openCall, RecordingOperator } from "./phone-runtime-fixture.ts";
+import { NodeReplWorkerPool } from "./node-repl-worker.ts";
 import { controlPrompts } from "./prompts/index.ts";
 import type { PhoneResult } from "./device-tools.ts";
 import { recordedSources } from "./source-labels.ts";
+import { inBothLanes } from "./test-support.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { type Call, type Card, CARDS, send, startTypedWork } from "./typed-work-fixture.ts";
 import { z } from "zod";
@@ -201,14 +203,51 @@ async function day(
 
 const dayTools = (tools: readonly string[]) => tools.filter((name) => DAY_TOOLS.includes(name));
 
-test("typed visit advice names the Maps lookup on every device", async () => {
+/** Has the daemon look for places at Google. No test lets it get there. */
+function withGoogleKey() {
+  const before = process.env.OVERSEER_GOOGLE_PLACES_API_KEY;
+  process.env.OVERSEER_GOOGLE_PLACES_API_KEY = "invented";
+  onCleanup(() => {
+    if (before === undefined) delete process.env.OVERSEER_GOOGLE_PLACES_API_KEY;
+    else process.env.OVERSEER_GOOGLE_PLACES_API_KEY = before;
+  });
+}
+
+test("what is typed on any device is told to get opening hours from Google Maps", async () => {
+  withGoogleKey();
   const { chat, owner } = await day("phone", { chatLane: true, persona: "marta" });
-  const [phone] = await chat.say("phone", "A walk this afternoon?", [], []);
-  expect(phone!.text).toContain("\\n\\n" + controlPrompts("es-ES").visitHours(true));
+  const [phone] = await chat.say("phone", "When does the bakery open?", [], []);
+  expect(phone!.text).toContain("\\n\\n" + controlPrompts("es-ES").visitHours("places"));
 
   const computer = await owner("computer");
   const [desktop] = await computer.say("computer", "Where next?", [], []);
-  expect(desktop!.text).toContain(controlPrompts("en").visitHours(true));
+  expect(desktop!.text).toContain(controlPrompts("en").visitHours("places"));
+});
+
+const runsNoCode = () => {
+  throw new Error("Nothing here runs code");
+};
+test("without a Google key, opening hours are not said to come from the search for places", async () => {
+  const { chat } = await day("phone", { chatLane: true });
+  const [alone] = await chat.say("alone", "When does the bakery open?", [], []);
+  expect(alone!.text).toContain(controlPrompts("en").visitHours("web"));
+
+  const nodeRepl = inBothLanes(
+    new NodeReplWorkerPool({ binaryPath: "node_repl", spawnProcess: runsNoCode as never }),
+  );
+  const withBrowser = await day("phone", { chatLane: true, runtime: { nodeRepl } });
+  const [browsing] = await withBrowser.chat.say("browsing", "When does the bakery open?", [], []);
+  expect(browsing!.text).toContain(controlPrompts("en").visitHours("browser"));
+});
+
+test("each way to opening hours is named only where it is there", () => {
+  for (const locale of ["en", "es-ES"] as const) {
+    const { visitHours } = controlPrompts(locale);
+    const ways = (["places", "browser", "web"] as const).map(visitHours);
+    for (const words of ways) expect(words).toContain("Google Maps");
+    expect(ways.map((words) => words.includes("includeHours"))).toEqual([true, false, false]);
+    expect(ways.map((words) => words.includes("(js)"))).toEqual([false, true, false]);
+  }
 });
 
 function nearbyListing() {

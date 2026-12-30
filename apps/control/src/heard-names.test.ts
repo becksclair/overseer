@@ -18,6 +18,7 @@ import { runningTask, SESSION } from "./interrupted-task-fixture.ts";
 import type { Ledger } from "./ledger.ts";
 import { formatHindsightMemories, noteTold, type ToldTimes } from "./live-context-briefing.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
+import { controlPrompts } from "./prompts/index.ts";
 import { AFTER_HIDDEN_QUESTION, HEARD, HEARD_IN_PUBLIC, HEARD_TOO } from "./source-facts.ts";
 import { REPLY_IS_FOR_VOICE } from "./voice-note.ts";
 
@@ -230,7 +231,10 @@ test.each(["kate-public", "marta-public"])(
     expect(talk.ledger.personaSnapshot(SESSION).id).toBe(persona);
     const told = await talk.says("Tell me a story about Andre");
     expect(told).toEndWith(HEARD_IN_PUBLIC);
-    expect(told).not.toMatch(/contact|chat|note/u);
+    const { visitHours } = controlPrompts(persona === "marta-public" ? "es-ES" : "en");
+    expect(told).toContain(visitHours("web"));
+    // That says where the link to a place goes, and nothing of names.
+    expect(told.replace(visitHours("web"), "")).not.toMatch(/contact|chat|note/u);
     expect(await talk.types("And one about Odile")).not.toContain(HEARD_IN_PUBLIC);
   },
 );

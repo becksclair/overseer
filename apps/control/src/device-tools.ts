@@ -108,7 +108,7 @@ export const deviceTools = [
   {
     name: "find_nearby_place",
     description:
-      "Get places matching a local business or category near the user. For an explicitly named starting area, supply its verified center coordinates to search there without requesting their location. For category searches include an osmTag such as shop:tobacco, amenity:pharmacy or amenity:cafe. Omit osmTag for a business name. Distances are straight-line meters. Set includeHours to request Google Maps opening hours, including special hours for the next seven days when listed. OpenStreetMap has no hours here.",
+      "Get places matching a local business or category near the user. For an explicitly named starting area, supply its verified center coordinates to search there without requesting their location. For category searches include an osmTag such as shop:tobacco, amenity:pharmacy or amenity:cafe. Omit osmTag for a business name. Distances are straight-line meters. Set includeHours to request Google Maps opening hours: the usual week, and the special hours that it lists for the next seven days. The usual week alone does not confirm a holiday or a day next to one. OpenStreetMap has no hours here.",
     validateRawArguments: true as const,
     inputSchema: z.strictObject({
       query: boundedText,
@@ -261,6 +261,9 @@ export function forHandset(action: PhoneAction): PhoneAction {
   const { kind, label, latitude, longitude } = action;
   return { kind, label: androidWalkingLabel(label), latitude, longitude };
 }
+
+/** Without a key, places come from OpenStreetMap, which has no opening hours here. */
+export const hasGoogleHours = () => !!process.env.OVERSEER_GOOGLE_PLACES_API_KEY;
 
 /** `Asker` is who asks, and from where, as the callbacks need it. */
 export function createDeviceActions<Asker>(options: {

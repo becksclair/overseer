@@ -616,7 +616,8 @@ import {
   type RequestRights,
   type SessionBootstrap,
 } from "./service.ts";
-import type { CallMotion } from "./device-tools.ts";
+import { hasGoogleHours, type CallMotion } from "./device-tools.ts";
+import { NODE_REPL_JS_TOOL_NAME } from "./node-repl-worker.ts";
 import {
   applicableCandidates,
   chooseTandem,
@@ -9358,12 +9359,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       .filter(Boolean)
                       .join("\n\n")
                   : "";
-              const visitHours =
-                isTyped && isTold
-                  ? controlPrompts(sessionLocale(claimed.sessionId)).visitHours(
-                      bound.has("find_nearby_place"),
-                    )
-                  : undefined;
+              const visitHours = isTold
+                ? controlPrompts(sessionLocale(claimed.sessionId)).visitHours(
+                    hasGoogleHours() && bound.has("find_nearby_place")
+                      ? "places"
+                      : bound.has(NODE_REPL_JS_TOOL_NAME)
+                        ? "browser"
+                        : "web",
+                  )
+                : undefined;
               const action =
                 (known || visitHours) && cued.kind === "prompt"
                   ? {

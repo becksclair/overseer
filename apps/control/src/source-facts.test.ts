@@ -234,11 +234,12 @@ const OUT_OF_REACH =
   "It cannot reach the owner's calendar, mail, or notes. What this conversation does not already hold of them is unknown here, not empty.";
 /** What it hears of texts is the same for each of these turns, and has a test of its own. */
 const TEXTS = `${WHAT_TEXTS_ARE} ${NO_SMS}`;
-// Typed requests get visit guidance after the device, and requests from a call who the reply is for.
+// The way to opening hours comes after the device, and on a call who the reply is for.
 const factsOf = (deviceContext: string) => {
   const [, ...parts] = deviceContext.split("\n\n").filter((part) => part !== REPLY_IS_FOR_VOICE);
   const { visitHours } = controlPrompts("en");
-  if ([true, false].some((hasMaps) => parts[0] === visitHours(hasMaps))) parts.shift();
+  if ((["places", "browser", "web"] as const).some((from) => parts[0] === visitHours(from)))
+    parts.shift();
   return parts.join("\n\n").replace(` ${TEXTS}`, "");
 };
 
@@ -301,13 +302,19 @@ async function asked(
     await until(() => outcomes(ledger, "chat").length === 1);
     const { deviceContext, tools, userTexts } = fixture.requests[0]!;
     expect(userTexts.join()).toContain("Am I free this afternoon?");
-    return { tools, facts: factsOf(deviceContext) };
+    return { tools, deviceContext, facts: factsOf(deviceContext) };
   } finally {
     control.close();
     await runtime.close();
     ledger.close();
   }
 }
+
+test("on a call she is told where opening hours come from, as in the chat", async () => {
+  const guidance = controlPrompts("en").visitHours("web");
+  for (const from of ["call", "phone"] as const)
+    expect((await asked(from)).deviceContext.split("\n\n")).toContain(guidance);
+});
 
 /** Workers that have found the plugin gmail, by a clock that the test can move. */
 async function inventory(signIn: SignIn | { expires_in: number }) {
