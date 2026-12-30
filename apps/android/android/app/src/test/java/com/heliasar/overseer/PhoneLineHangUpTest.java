@@ -418,6 +418,26 @@ public class PhoneLineHangUpTest {
     }
 
     @Test
+    public void withoutTelecomOnlyASecondCallPutsHerOnHoldAfterTheRadioWasOutOfSight() {
+        pickedUp();
+        guard.noteRadioOutOfSight();
+        assertTrue("nobody looks", guard.hasLine(null));
+        radio(PRECISE_IDLE, PRECISE_ACTIVE, PRECISE_IDLE);
+        assertTrue("one call before and after", guard.hasLine(null));
+
+        guard.noteRadioOutOfSight();
+        radio(PRECISE_IDLE, PRECISE_ACTIVE, PRECISE_HOLDING);
+        assertFalse("two calls after it", guard.hasLine(null));
+        radio(PRECISE_IDLE, PRECISE_ACTIVE, PRECISE_IDLE);
+        assertFalse(guard.hasLine(null));
+
+        guard.noteRadioOutOfSight();
+        assertFalse("two calls before it", guard.hasLine(null));
+        radio(PRECISE_IDLE, PRECISE_ACTIVE, PRECISE_IDLE);
+        assertFalse(guard.hasLine(null));
+    }
+
+    @Test
     public void aHoldThatTelecomNeverMentionsDoesNotLastForGood() {
         pickedUp();
         assertTrue(hasLineOnceTelecomSays(TELECOM_ACTIVE));

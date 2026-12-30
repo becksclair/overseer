@@ -229,12 +229,13 @@ final class PhoneLineCompanionGuard {
         return true;
     }
 
-    /** Nobody sees the radio for a while, and the owner can begin or take a call meanwhile. */
+    /**
+     * Nobody sees the radio for a while, and the owner can begin or take a call meanwhile. That is no
+     * reason to put the assistant on hold: without a second call before or after, the one call is hers.
+     */
     synchronized void noteRadioOutOfSight() {
         isRadioInSight = false;
-        if (phase == Phase.IDLE) return;
-        otherCallSeen = true;
-        twoCallsSeen = true;
+        if (phase != Phase.IDLE) otherCallSeen = true;
     }
 
     /**
