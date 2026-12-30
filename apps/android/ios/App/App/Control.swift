@@ -9,7 +9,7 @@ import Foundation
     "SessionRelease", "SessionReset", "HistoryDeleteSession", "HistoryDeleteAll",
     "analysis-mode.set", "analysis-mode.select", "analysis-mode.action",
     "btw.ask", "btw.cancel", "approval.file.request", "session.call.brief",
-    "conversation.seen", "conversation.answer", "conversation.attention",
+    "conversation.seen", "conversation.answer", "conversation.attention", "scene.here",
     "client.delivery.read", "client.delivery.ack", "client.late_outcome.retrieve",
     "client.command.lookup",
     "client.live_video.stats", "phone_inbox.request",
