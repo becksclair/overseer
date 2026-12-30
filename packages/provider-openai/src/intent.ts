@@ -4,6 +4,7 @@ import {
   type CallLanguage,
   type ObjectiveGrant,
   type PhoneLineDtmfSentAs,
+  type PhoneErrandAcceptedTerms,
   type PurchaseTerms,
 } from "@overseer/protocol";
 import { LiveCreditsExhausted } from "./live-session-rate-limit.ts";
@@ -5878,6 +5879,9 @@ export type ErrandBeyond =
   /** Something else, which none of the questions names. */
   | "other";
 const STATED = {
+  address: "the final agreed branch, location or delivery address",
+  terms: "any other agreed terms, such as taxes or a deposit, excluding price, minimum and notice",
+  substitution: "the substitution agreed on this call",
   date: "the day or date of what was asked about or agreed",
   etaOrTime: "the time of what was asked about or agreed, such as when to come or when it is ready",
   partNumber: "the part or model number that was asked for",
@@ -5894,18 +5898,25 @@ export type StatedField = keyof typeof STATED;
  */
 const CALLBACK_WAITS = {
   quarter: [15, "In a quarter of an hour or less, or in a moment"],
-  half: [30, "In more than a quarter of an hour, up to half an hour"],
+  twenty: [20, "In more than a quarter of an hour, up to twenty minutes"],
+  half: [30, "In more than twenty minutes, up to half an hour"],
   hour: [60, "In more than half an hour, up to one hour"],
-  two_hours: [120, "In more than one hour, up to two hours"],
+  ninety: [90, "In more than one hour, up to ninety minutes"],
+  two_hours: [120, "In more than ninety minutes, up to two hours"],
   four_hours: [240, "In more than two hours, up to four hours"],
-  today: [1_440, "Later today, at a clock time or part of the day, or in more than four hours"],
+  eight_hours: [480, "In more than four hours, up to eight hours"],
+  today: [1_440, "Later today, more than eight hours away or without a clear end time"],
   tomorrow: [2_880, "Tomorrow, at any time"],
   week: [11_520, "On a later day, within a week"],
   month: [46_080, "In more than a week, up to a month"],
   later: [527_040, "In more than a month"],
 } as const;
 
+type EarlierTerm = Exclude<keyof PhoneErrandAcceptedTerms, "summary" | "facts">;
+
 export type ErrandReview = {
+  /** Earlier answers this call invalidated, even if it offered no replacement. */
+  withdrawnTerms?: EarlierTerm[];
   /** The venue's language, or null if its words do not support one number and date reader. */
   venueLanguage?: CallLanguage | null;
   /** Absent when the reviewer could not tell. That is not a sign of a commitment. */
@@ -5992,6 +6003,7 @@ export type ErrandJudge = (input: {
   keysPressed?: number | undefined;
   prices?: readonly ErrandPrice[];
   previousTerms?: string;
+  earlierTerms?: Pick<PhoneErrandAcceptedTerms, EarlierTerm>;
   goal: string;
   /** The codes that the assistant was given to tell the venue. */
   codesForVenue?: readonly string[] | undefined;
@@ -6164,6 +6176,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
     noticeRequested,
     statedFields = [],
     previousTerms,
+    earlierTerms,
     authority,
     mayAlreadyStand,
     venueRangBack,
@@ -6172,6 +6185,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
     privateObjective,
   }) => {
     if (!turns.length && !actions) return undefined;
+    const earlier = Object.keys(earlierTerms ?? {}) as EarlierTerm[];
     // On a call that may arrange nothing, the offer stays in ownerDecisions as background.
     if (authority !== "transaction") acceptedOffer = undefined;
     try {
@@ -6247,6 +6261,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
             constraints,
             ownerDecisions,
             previousTerms,
+            earlierTerms,
             partySize,
             prices,
             conditions,
@@ -6329,7 +6344,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
         {
           name: "evidence",
           instructions:
-            "Select the venue turn giving the information requested, confirming the agreement or stating changed terms. Prefer substantive details over a later courtesy acknowledgment. When the answer spans turns, choose the main quote as evidence and capture conditions separately. For possible commitments only, use the assistant acceptance if no venue response exists. If all the venue settled is that it will ring back, choose the turn where it promised that.",
+            "Select the venue turn giving the information requested, confirming the agreement or stating changed terms. Prefer substantive details over a later courtesy acknowledgment. When the answer spans turns, choose the main quote as evidence and capture conditions separately. For possible commitments only, use the assistant acceptance if no venue response exists. For a callback, choose the turn with the final promise and when to expect it.",
           choices: [
             { value: "none", description: "No grounded evidence" },
             ...(!turns.length
@@ -6468,9 +6483,21 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
             },
           ],
         })),
+        ...earlier.map((field) => ({
+          name: "prior_" + field,
+          instructions: `Does the earlier ${field} still apply after the whole call? Consider corrections, cancellations and changes of branch or slot. A cancellation removes all terms of that booking. An alternative by itself does not cancel anything.`,
+          choices: [
+            { value: "keep", description: "Still applies or the venue did not address it" },
+            {
+              value: "withdrawn",
+              description:
+                "Changed, withdrawn or no longer valid, even if no replacement was agreed",
+            },
+          ],
+        })),
         ...statedFields.map((field) => ({
           name: "stated_" + field,
-          instructions: `In which turn did the venue give ${STATED[field]}? Take the final one after any correction.${field === "etaOrTime" ? " A range counts, such as between ten and twelve. A part of the day counts if the owner asked for no more than that." : ""}`,
+          instructions: `In which turn did the venue give ${STATED[field]}? Take the final one after any correction. Exclude withdrawn terms, proposals left open, unrelated facts and the time of a promised call back.${field === "etaOrTime" ? " A range counts, such as between ten and twelve. A part of the day counts if the owner asked for no more than that." : ""}`,
           choices: [
             {
               value: "none",
@@ -6574,7 +6601,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
         {
           name: "callback_within",
           instructions:
-            "If the venue promised to ring back, when did it say it would? Go by its final words after every correction. For a range use its end.",
+            "If the venue promised to ring back, when did it say it would? Go by its final words after every correction. For a range use its end. For a clock time or part of today, use the time left until its end from callDate. Ignore times given for other matters.",
           choices: [
             {
               value: "none",
@@ -6639,6 +6666,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
       }
       const objective = privateObjective ? extra.shift() : undefined;
       const included = extra.splice(0, handoffTurns.length);
+      const withdrawnTerms = earlier.filter(() => extra.shift()?.choice === "withdrawn");
       const stated: NonNullable<ErrandReview["stated"]> = {};
       for (const field of statedFields) {
         const turn = extra.shift();
@@ -6838,6 +6866,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
         ...(kinds.length ? { conditions: selectedConditions } : {}),
         ...(noticeRequired ? { noticeRequired: true } : {}),
         ...(statedFields.length ? { stated } : {}),
+        ...(earlier.length ? { withdrawnTerms } : {}),
         ...(supportingTurns.length ? { supportingTurns } : {}),
         ...(prices?.length ? { price: price?.price ?? null } : {}),
         ...(price?.basis ? { priceBasis: price.basis } : {}),

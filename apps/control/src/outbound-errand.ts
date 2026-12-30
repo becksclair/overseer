@@ -9298,23 +9298,36 @@ export class OutboundErrandOrchestrator {
         if (!updated.complete) allEffectsComplete = false;
       }
 
-      const priority = resultPriority(reopened);
-      const agreed = agreedTerms(outcome);
-      const inboxSummary = withUnsaid(inboxReport(outcome, locale), outcome);
+      // An earlier report may have been held up in the outbox until after the final answer.
+      // Keep that call's words, without publishing its old status or terms as current.
+      const superseded = isResolved && outcome.classification === "pending_callback";
+      const callbackTitle = title.calledBack(updatedErrand.venueName);
+      const historical =
+        superseded &&
+        withUnsaid(
+          [callbackTitle, outcome.notes, calendarNews(outcome, locale)].filter(Boolean).join("\n"),
+          outcome,
+        );
+      const summary =
+        historical || formatOwnerSummaryMessage(outcome, locale, { isCallback: true });
+      const priority = superseded ? "normal" : resultPriority(reopened);
+      const agreed = !superseded && agreedTerms(outcome);
+      const inboxSummary = historical || withUnsaid(inboxReport(outcome, locale), outcome);
       const fitsInbox = inboxSummary.length <= PHONE_INBOX_SUMMARY_MAX;
       const isSettling = isSettled && !legacyReplay;
       const chat = await this.#tellInChat(
         updatedErrand,
         isSettling ? `resolution:${updatedErrand.errandId}` : effectSuffix,
         {
-          text: formatOwnerSummaryMessage(outcome, locale, { isCallback: true }),
+          text: summary,
           turnId: callOutcomeTurnId(
             "callback",
             updatedErrand.errandId,
             isSettling ? "resolved" : input.phoneSessionId,
           ),
-          urgency: isSettled ? "normal" : "high",
-          hasEnded: isSettled && priority === "high" && fitsInbox,
+          urgency: isResolved ? "normal" : "high",
+          hasEnded:
+            outcome.classification !== "pending_callback" && priority === "high" && fitsInbox,
           sources: outcome.unsaid?.sources,
         },
       );
@@ -9329,16 +9342,17 @@ export class OutboundErrandOrchestrator {
         isHers: chat.isHers,
         locale,
         callSessionId: input.phoneSessionId,
-        title: truncateChars(title.calledBack(updatedErrand.venueName), 160),
+        title: truncateChars(callbackTitle, 160),
         summary: withinInbox(inboxSummary, locale),
         lockScreenSummary:
           outcome.classification === "confirmed" && !isAnswer(outcome) && !isLeftOpen(outcome)
             ? lockScreen.callbackConfirmed
             : lockScreen.callback,
         agreements: agreed ? [agreed] : [],
-        openItems: [isSettled ? undefined : outcome.openQuestion, outcome.unsureCodes].filter(
-          (open) => open !== undefined,
-        ),
+        openItems: [
+          isSettled || superseded ? undefined : outcome.openQuestion,
+          outcome.unsureCodes,
+        ].filter((open) => open !== undefined),
         scrubbedTranscript,
       });
       if (!inboxRes.complete) allEffectsComplete = false;
@@ -9407,12 +9421,9 @@ export class OutboundErrandOrchestrator {
           originatingSessionId: updatedErrand.originatingSessionId,
           originatingGeneration: updatedErrand.brief?.originatingGeneration,
           createdAt: updatedErrand.createdAt,
-          summary: reportWithin(
-            CONTEXT_POINTER_SHOWN_SUMMARY_CHARS,
-            formatOwnerSummaryMessage(outcome, locale, { isCallback: true }),
-            outcome,
-            locale,
-          ),
+          summary: superseded
+            ? callbackTitle + ". " + errandTexts(locale).report.wholeInInbox
+            : reportWithin(CONTEXT_POINTER_SHOWN_SUMMARY_CHARS, summary, outcome, locale),
         });
       } catch (error) {
         // The owner has been told, so the call must not be reported as well.

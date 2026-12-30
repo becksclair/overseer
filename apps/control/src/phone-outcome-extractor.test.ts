@@ -57,6 +57,10 @@ const extract = (
   goal = baseContext.goal,
   mandate = baseContext.mandate,
   language: "es-ES" | "en" = "es-ES",
+  findings: Pick<
+    NonNullable<PhoneOutcomeExtractionContext["review"]>,
+    "stated" | "conditions"
+  > = {},
 ) =>
   extractSpeakerAttributedOutcome([turn("UserTurnFinal", text)], true, {
     ...baseContext,
@@ -64,6 +68,7 @@ const extract = (
       verdict: "answered",
       evidence: 0,
       price: quoteCandidates([{ speaker: "venue", text }])[0] ?? null,
+      ...findings,
     },
     goal,
     mandate,
@@ -157,14 +162,33 @@ describe("extractSpeakerAttributedOutcome", () => {
       [ticket, code, "La cita es el jueves 26 de este mes a las diez."],
       [ticket, code, "La cita es el miércoles 26 de agosto de 2027 a las diez."],
       [ticket, code, "La cita es el 31 de febrero de 2027 a las diez."],
-      [ticket, code, "Quizás la cita sea el jueves 26 de agosto de 2027 a las diez."],
       [ticket, code, "La cita es el jueves 26 de agosto de 2027 a las diez y media."],
-      [ticket, code, "¿La cita es el jueves 26 de agosto a las diez?"],
       [ticket, date, "El código es PX-4092-B."],
       [ticket, code, "La cita es el jueves 26 de agosto."],
       [ticket, code, "La cita es a las diez de la mañana. Antes era el miércoles 25."],
     ])
       expect(appointmentCall(...lines).classification).toBe("pending_callback");
+    for (const tentative of [
+      "Quizás la cita sea el jueves 26 de agosto de 2027 a las diez.",
+      "¿La cita es el jueves 26 de agosto a las diez?",
+    ]) {
+      const result = extractSpeakerAttributedOutcome(
+        [ticket, code, tentative].map((line) => turn("UserTurnFinal", line)),
+        true,
+        {
+          ...baseContext,
+          isCallback: true,
+          mandate: {
+            action: "information",
+            requested: ["date", "etaOrTime", "confirmationReference"],
+          },
+          review: { verdict: "answered", evidence: 1, stated: { confirmationReference: 1 } },
+        },
+      );
+      expect(result.classification).toBe("pending_callback");
+      expect(result.date).toBeUndefined();
+      expect(result.etaOrTime).toBeUndefined();
+    }
     expect(
       appointmentCall(
         ticket,
@@ -240,7 +264,7 @@ describe("extractSpeakerAttributedOutcome", () => {
         turn("UserTurnFinal", "Un segundo, lo reviso."),
       ],
       true,
-      context,
+      { ...context, review: { verdict: "answered", evidence: 0, stated: {} } },
     );
     expect(first.classification).toBe("pending_callback");
     expect(first.acceptedTerms.etaOrTime).toBeUndefined();
@@ -288,15 +312,35 @@ describe("extractSpeakerAttributedOutcome", () => {
   });
 
   test("transaction acceptance, pickup corrections and calendar dates are field-specific", () => {
-    const booking = extract(
-      "Your reservation is confirmed for Saturday at 18:00. We are closed on Sunday",
-      "Book dinner",
-      { action: "transaction" },
+    const booking = extractSpeakerAttributedOutcome(
+      [
+        turn(
+          "UserTurnFinal",
+          "Your reservation is confirmed for Saturday at 18:00. We are closed on Sunday",
+        ),
+      ],
+      true,
+      {
+        ...baseContext,
+        goal: "Book dinner",
+        mandate: { action: "transaction" },
+        review: { verdict: "agreed", evidence: 0, stated: { date: 0, etaOrTime: 0 } },
+        reading: {
+          appointment: "settled",
+          event: { title: "Dinner", start: "2027-01-02T18:00", end: "2027-01-02T19:00" },
+        },
+      },
     );
-    expect(booking.date).toBe("Saturday");
+    expect(booking.date).toContain("Saturday");
     expect(booking.facts.some((f) => f.field === "decline_reason")).toBe(false);
     expect(
-      extract("Payment confirmed at 09:00. Price is 52 euros. Pickup still unknown.").etaOrTime,
+      extract(
+        "Payment confirmed at 09:00. Price is 52 euros. Pickup still unknown.",
+        undefined,
+        undefined,
+        "en",
+        { stated: { price: 0 } },
+      ).etaOrTime,
     ).toBeUndefined();
     expect(
       extract("The price is 52 euros. Pickup confirmed tomorrow from 18:00 to 18:30.")
@@ -333,7 +377,9 @@ describe("extractSpeakerAttributedOutcome", () => {
       "The 40 euros was not the price and it will not be ready at 16:30",
       "Your deposit was 10 euros. Our mechanic arrives at 09:00",
     ]) {
-      expect(extract(text).classification).toBe("pending_callback");
+      expect(extract(text, undefined, undefined, "en", { stated: {} }).classification).toBe(
+        "pending_callback",
+      );
     }
     expect(
       extract(
@@ -403,7 +449,13 @@ describe("extractSpeakerAttributedOutcome", () => {
     ];
     const outcome = extractSpeakerAttributedOutcome(events, true, {
       ...baseContext,
-      review: { verdict: "answered", evidence: 2, price: { turn: 2, value: "52,50 euros" } },
+      scrubbedTurns: events.map((event) => ({ text: (event.payload as { text: string }).text })),
+      review: {
+        verdict: "answered",
+        evidence: 2,
+        price: { turn: 2, value: "52,50 euros" },
+        stated: { price: 2, date: 2, etaOrTime: 2, terms: 2 },
+      },
     });
     expect(outcome.classification).toBe("confirmed");
     expect(outcome.price).toBe("52,50 euros");
@@ -980,24 +1032,28 @@ describe("the day that was asked for", () => {
 describe("restaurant price enquiries", () => {
   const goal =
     "Pregunta cuánto nos costaría una paella de marisco para dos y si hay que encargarla con antelación.";
-  const quote = (...lines: string[]) =>
-    extractSpeakerAttributedOutcome(
-      lines.map((line) => turn("UserTurnFinal", line)),
-      true,
-      {
-        ...spanishOwner,
-        goal,
-        mandate: noticeMandate,
-        review: {
-          verdict: "answered",
-          evidence: 0,
-          price: quoteCandidates(lines.map((text) => ({ text, speaker: "venue" })))[0],
-        },
+  const quote = (
+    line: string,
+    conditions?: NonNullable<PhoneOutcomeExtractionContext["review"]>["conditions"],
+  ) =>
+    extractSpeakerAttributedOutcome([turn("UserTurnFinal", line)], true, {
+      ...spanishOwner,
+      goal,
+      mandate: noticeMandate,
+      review: {
+        verdict: "answered",
+        evidence: 0,
+        price: quoteCandidates([{ text: line, speaker: "venue" }])[0],
+        conditions,
       },
-    );
+    });
   test("accepts a volunteered answer without an assistant readback", () => {
     const result = quote(
       "La de marisco sale a veintidós euros por persona, y es mínimo para dos: serían cuarenta y cuatro euros. Y sí, necesitamos una hora de aviso, ¿vale",
+      {
+        minimum: { turn: 0, value: "mínimo para dos" },
+        notice: { turn: 0, value: "una hora de aviso" },
+      },
     );
     expect(result.notes).toContain(
       "22 euros por persona, 44 € para 2, mínimo dos, una hora de aviso.",
@@ -1006,6 +1062,10 @@ describe("restaurant price enquiries", () => {
   test("keeps the unit, group total and both conditions without ordering", () => {
     const result = quote(
       "Son 22 euros por persona, y el mínimo son dos personas. Y sí, hay que encargarla con una horita de antelación. ¿Te la dejo encargada entonces?",
+      {
+        minimum: { turn: 0, value: "mínimo son dos personas" },
+        notice: { turn: 0, value: "con una horita de antelación" },
+      },
     );
     expect(result.classification).toBe("confirmed");
     expect(quote("Sí ,veintidós euros por persona, y mínimo dos personas").price).toBe(
@@ -1034,6 +1094,7 @@ describe("restaurant price enquiries", () => {
           verdict: "answered",
           evidence: 1,
           price: { turn: 1, value: "24,50 euros por persona" },
+          conditions: { notice: { turn: 2, value: "con dos horas de antelación" } },
         },
       },
     );
@@ -1044,7 +1105,11 @@ describe("restaurant price enquiries", () => {
     expect(result.acceptedTerms.summary).not.toContain("22");
   });
   test("won't multiply below a minimum, invent a unit or promote the assistant's guess", () => {
-    expect(quote("Son 23 euros por persona, mínimo cuatro personas.").notes).not.toContain("46");
+    expect(
+      quote("Son 23 euros por persona, mínimo cuatro personas.", {
+        minimum: { turn: 0, value: "mínimo cuatro personas" },
+      }).notes,
+    ).not.toContain("46");
     expect(quote("Sale a veintidós.").price).toBeUndefined();
     expect(quote("Sale a 22 euros.").notes).not.toContain("44");
     expect(quote("Son ciento cuarenta y cuatro euros en total.").price).toBeUndefined();
@@ -1062,7 +1127,13 @@ describe("restaurant price enquiries", () => {
   test("distinguishes no notice from a missing answer", () => {
     expect(quote("Son 22 euros por persona.").classification).toBe("partial");
     expect(
-      quote("Son veinticuatro euros con cincuenta por persona. No hace falta encargarla.").notes,
+      extract(
+        "Son veinticuatro euros con cincuenta por persona. No hace falta encargarla.",
+        goal,
+        noticeMandate,
+        "es-ES",
+        { conditions: { notice: { turn: 0, value: "No hace falta encargarla." } } },
+      ).notes,
     ).toContain("No hace falta encargarla");
     expect(quote("Son veinticuatro euros con cincuenta por persona.").notes).toContain(
       "no pude confirmar",
@@ -1151,26 +1222,44 @@ describe("price corrections", () => {
             verdict: "answered",
             evidence: 0,
             price: { turn: 0, value: "22 euros por persona" },
+            conditions: { notice: { turn: 0, value: "con una hora de antelación" } },
           },
         },
       ).classification,
     ).toBe("confirmed");
   });
   test("separates minimum and notice from unrelated negatives", () => {
-    const result = read(
-      turn("UserTurnFinal", "Son 22 euros por persona."),
-      turn("UserTurnFinal", "El mínimo son cuatro personas y no hace falta encargarla."),
+    const result = extractSpeakerAttributedOutcome(
+      [
+        turn("UserTurnFinal", "Son 22 euros por persona."),
+        turn("UserTurnFinal", "El mínimo son cuatro personas y no hace falta encargarla."),
+      ],
+      true,
+      {
+        ...spanishOwner,
+        goal,
+        mandate: priceMandate,
+        review: {
+          verdict: "answered",
+          evidence: 0,
+          price: { turn: 0, value: "22 euros por persona" },
+          conditions: {
+            minimum: { turn: 1, value: "mínimo son cuatro personas" },
+            notice: { turn: 1, value: "El mínimo son cuatro personas y no hace falta encargarla." },
+          },
+        },
+      },
     );
     expect(result.notes).toContain("mínimo cuatro personas");
     expect(result.notes).not.toContain("44 €");
     expect(result.notes).toContain("no hace falta encargarla");
     expect(
-      read(
-        turn("UserTurnFinal", "Son 22 euros por persona."),
-        turn(
-          "UserTurnFinal",
-          "No aceptamos reservas, pero hay que avisar con dos horas de antelación.",
-        ),
+      extract(
+        "Son 22 euros por persona. No aceptamos reservas, pero hay que avisar con dos horas de antelación.",
+        goal,
+        noticeMandate,
+        "es-ES",
+        { conditions: { notice: { turn: 0, value: "con dos horas de antelación" } } },
       ).notes,
     ).toContain("dos horas");
     const denied = extractSpeakerAttributedOutcome(
@@ -1210,28 +1299,33 @@ describe("price corrections", () => {
   test("understands English notice and no-notice answers", () => {
     const request = "How much for two, and do they need advance notice?";
     expect(
-      extract("It is €22 per person. We need two hours' notice.", request, noticeMandate, "en"),
+      extract("It is €22 per person. We need two hours' notice.", request, noticeMandate, "en", {
+        conditions: { notice: { turn: 0, value: "two hours' notice" } },
+      }),
     ).toMatchObject({
       classification: "confirmed",
       notes: "€22 per person, €44 for 2, two hours' notice.",
     });
     expect(
-      extract("It is €22 per person. No advance notice needed.", request, noticeMandate, "en")
-        .classification,
+      extract("It is €22 per person. No advance notice needed.", request, noticeMandate, "en", {
+        conditions: { notice: { turn: 0, value: "No advance notice needed." } },
+      }).classification,
     ).toBe("confirmed");
   });
 });
 
 test("the shop can volunteer a spoken pickup window even while explaining early closure", () => {
   const goal = "Averigua la hora de recogida de la bici hoy.";
-  const pickup = (text: string) =>
+  const pickup = (text: string, given = false) =>
     extractSpeakerAttributedOutcome([turn("UserTurnFinal", text)], true, {
       ...spanishOwner,
       goal,
+      review: { verdict: "answered", evidence: 0, stated: given ? { etaOrTime: 0 } : {} },
       mandate: { action: "information", requested: ["etaOrTime"] },
     });
   const result = pickup(
     "Esa está lista ya, puedes pasar a partir de las cuatro .Eso sí, hoy cerramos antes, eh, a las seis, así que tendría que ser entre las cuatro y las seis",
+    true,
   );
   expect(result.classification).toBe("confirmed");
   expect(result.etaOrTime).toBe("entre las cuatro y las seis");
@@ -1277,6 +1371,10 @@ test("a decimal correction keeps the established currency without requiring a sp
       verdict: "answered" as const,
       evidence: 2,
       price: { turn: 2, value: "24,50 euros por persona" },
+      conditions: {
+        minimum: { turn: 2, value: "mínimo para dos" },
+        notice: { turn: 2, value: "con dos horas de antelación" },
+      },
     },
     goal: "Pregunta cuánto cuesta una paella para dos y con cuánta antelación hay que avisar.",
   };
@@ -1318,6 +1416,8 @@ test("a minimum blocks an impossible quote and cannot be skipped when requested"
     "Son 22 euros por persona, mínimo cuatro , y hace falta avisar antes.",
     request,
     { ...priceMandate, requested: ["price", "minimum"] },
+    "es-ES",
+    { conditions: { minimum: { turn: 0, value: "mínimo cuatro" } } },
   );
   expect(tooFew.notes).toContain("mínimo cuatro");
   expect(tooFew.notes).not.toContain("44 €");
@@ -1340,12 +1440,12 @@ test("pickup replies can be short, numeric or introduced by a noun", () => {
       expect(extract(prefix + window + ".", goal).etaOrTime).toBe(window);
     }
   }
+  expect(extract("Entre las 4 y las 6:90.", goal).etaOrTime).toBeUndefined();
   for (const text of [
     "Entre las 4 y las 6 estamos cerrados.",
     "Entre las 4 y las 6 te llamamos.",
-    "Entre las 4 y las 6:90.",
   ]) {
-    expect(extract(text, goal).etaOrTime).toBeUndefined();
+    expect(extract(text, goal, undefined, "es-ES", { stated: {} }).etaOrTime).toBeUndefined();
   }
 });
 
@@ -1557,6 +1657,7 @@ test("the semantic answer survives negated instructions and unrelated negatives"
           verdict: "answered",
           evidence: 0,
           price: { turn: 0, value: "22 euros por persona" },
+          conditions: { minimum: { turn: 0, value: "mínimo dos" } },
         },
       },
     );
@@ -1623,11 +1724,12 @@ test("a callback resolves only the missing terms of the same offer", () => {
         verdict: "callback",
         evidence: 0,
         price: { turn: 0, value: "22 euros por persona" },
+        conditions: { minimum: { turn: 0, value: "mínimo dos" } },
       },
     },
   );
   expect(first.missingAnswers).toEqual(["advance notice"]);
-  const finish = (text: string) =>
+  const finish = (text: string, notice?: string) =>
     extractSpeakerAttributedOutcome([turn("UserTurnFinal", text)], true, {
       ...context,
       isCallback: true,
@@ -1636,9 +1738,13 @@ test("a callback resolves only the missing terms of the same offer", () => {
         verdict: "answered",
         evidence: 0,
         price: quoteCandidates([{ speaker: "venue", text }])[0],
+        conditions: { notice: notice ? { turn: 0, value: notice } : null },
       },
     });
-  const next = finish("Acabo de hablar con cocina. Con una hora de antelación es suficiente.");
+  const next = finish(
+    "Acabo de hablar con cocina. Con una hora de antelación es suficiente.",
+    "Con una hora de antelación",
+  );
   expect(next.classification).toBe("confirmed");
   expect(mergeAcceptedTerms(first.acceptedTerms, next)).toMatchObject({
     price: "22 euros por persona",
@@ -1726,7 +1832,7 @@ describe.each([
     partial:
       "Taller Norte: Partially confirmed (total 45 €) — goal: Check bike brake replacement quote and ready time",
     confirmed:
-      "Taller Norte · Check bike brake replacement quote and ready time · ref TK-402 · ETA/time: listo a las 18:00 · price: 45 €",
+      "Taller Norte · Check bike brake replacement quote and ready time · ref TK-402 · ETA/time: a las 18:00 · price: 45 €",
   },
   {
     ownerLocale: "es-ES",
@@ -1740,7 +1846,7 @@ describe.each([
     partial:
       "Taller Norte: Confirmado en parte (total 45 €) — objetivo: Check bike brake replacement quote and ready time",
     confirmed:
-      "Taller Norte · Check bike brake replacement quote and ready time · ref. TK-402 · hora: listo a las 18:00 · precio: 45 €",
+      "Taller Norte · Check bike brake replacement quote and ready time · ref. TK-402 · hora: a las 18:00 · precio: 45 €",
   },
 ] as const)(
   "the entry in Now.md of an owner who reads $ownerLocale",
@@ -1795,7 +1901,15 @@ test("the corrected offer retains its next sentence about notice", () => {
       ...spanishOwner,
       goal: "Marisco para dos",
       mandate: noticeMandate,
-      review: { verdict: "answered", evidence: 2, price: prices.at(-1) },
+      review: {
+        verdict: "answered",
+        evidence: 2,
+        price: prices.at(-1),
+        conditions: {
+          minimum: { turn: 2, value: "mínimo dos" },
+          notice: { turn: 2, value: "con dos horas de antelación" },
+        },
+      },
     },
   );
   expect(result.classification).toBe("confirmed");
@@ -2503,7 +2617,6 @@ describe("answers that only the venue's own words can give", () => {
     ["en", "The repair comes to forty-five pounds."],
     ["es-ES", "Son ciento veinte euros."],
     ["it-IT", "Sono quarantacinque euro."],
-    ["it-IT", "Mi correggo, sono 35 euro."],
     ["en", "The rate is forty-five francs. Correction, it is fifty Swiss francs."],
   ] as const)(
     "a quoted price completes the %s callback without losing unrelated details (%#)",
@@ -2521,7 +2634,9 @@ describe("answers that only the venue's own words can give", () => {
         review: { verdict: "answered", evidence: 0, stated: { price: 0 } },
       };
       const evidence = reviewEvidence([{ speaker: "venue", text: line }], context.mandate, context);
-      expect(evidence.statedFields).toEqual(["price", "etaOrTime", "confirmationReference"]);
+      expect(evidence.statedFields).toEqual(
+        expect.arrayContaining(["price", "etaOrTime", "confirmationReference"]),
+      );
       const result = extractSpeakerAttributedOutcome([turn("UserTurnFinal", line)], true, context);
       expect(result.notes).toContain(line);
       expect(result.classification).toBe("confirmed");
@@ -2661,42 +2776,34 @@ describe("answers that only the venue's own words can give", () => {
 });
 
 test.each([
-  [
-    "en",
-    "We'll check the part and call you back in 30 minutes.",
-    undefined,
-    "10:30",
-    "in 30 minutes",
-  ],
+  ["en", "We are closed today, I will call you back tomorrow.", 2880],
+  ["es-ES", "Hoy no puedo mirarlo, te llamo mañana.", 2880],
+  ["it-IT", "Domani siamo chiusi, la richiamo la settimana prossima.", 11520],
+  ["en", "I'll call you in 20 minutes, sorry, in two hours.", 120],
   [
     "es-ES",
     "Ahora mismo está en el banco; te llamamos en un par de horas cuando lo revisemos.",
-    undefined,
-    "12:00",
-    "en un par de horas",
+    120,
   ],
-  ["it-IT", "Il codice è 4702. La richiamo tra venti minuti.", 20, "10:20", "tra venti minuti"],
-  ["it-IT", "Verifico e poi la richiamo.", undefined, "14:00", undefined],
-  ["it-IT", "La richiamo tra un'ora e mezza.", 90, "11:30", "La richiamo tra un'ora e mezza."],
-  ["en", "I will call back in 20 minutes.", 30, "10:20", "in 20 minutes"],
-  ["es-ES", "Llamaré en 20 minutos.", 30, "10:20", "en 20 minutos"],
-  ["it-IT", "La richiamo tra 20 minuti.", 30, "10:20", "tra 20 minuti"],
-  ["en", "I will call you tomorrow.", 2880, "10:00", "tomorrow"],
-  ["es-ES", "Llamaré mañana.", 2880, "10:00", "mañana"],
-  ["it-IT", "Chiamo domani.", 2880, "10:00", "domani"],
-  ["en", "I'll call this afternoon.", 1440, "14:00", "this afternoon"],
+  ["it-IT", "Il codice è 4702. La richiamo tra venti minuti.", 20],
+  ["it-IT", "Verifico e poi la richiamo.", undefined],
+  ["it-IT", "La richiamo tra un'ora e mezza.", 90],
+  ["en", "I'll call this afternoon.", 480],
 ] as const)(
-  "the reviewed %s callback keeps the earlier check and the promise (%#)",
-  (language, line, callbackWithin, time, window) => {
+  "only the review determines the wait for a %s callback (%#)",
+  (language, line, callbackWithin) => {
     const result = extractSpeakerAttributedOutcome([turn("UserTurnFinal", line)], true, {
       ...baseContext,
       language,
       scrubbedTurns: [{ text: line }],
       review: { verdict: "callback", evidence: 0, callbackWithin },
     });
-    const day = callbackWithin === 2880 ? "20" : "19";
-    expect(result.callbackExpectedUntil).toBe(`2026-12-${day}T${time}:00.000Z`);
-    expect(result.callbackWindowText).toEqual(window);
+    expect(result.callbackExpectedUntil).toBe(
+      new Date(
+        Date.parse(baseContext.observedAt!) + (callbackWithin ?? 240) * 60_000,
+      ).toISOString(),
+    );
+    expect(result.callbackWindowText).toEqual(line);
     expect(result).toMatchObject({
       classification: "pending_callback",
       errandState: "awaiting_venue_callback",

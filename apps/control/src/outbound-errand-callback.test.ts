@@ -281,7 +281,9 @@ describe("First Acceptance Slice E2E: Repair shop outbound -> callback across si
     expect(initialWrapUp!.outcome.classification).toBe("pending_callback");
     expect(initialWrapUp!.outcome.errandState).toBe("awaiting_venue_callback");
     expect(initialWrapUp!.ownerChatPosted).toBe(true);
-    expect(chats[0]?.text).toContain("Callback window: en un par de horas");
+    expect(chats[0]?.text).toContain(
+      "Callback window: Hola, todavía estamos mirando la pieza; te llamamos en un par de horas cuando lo revisemos.",
+    );
     expect(initialWrapUp!.nowFollowupAppended).toBe(true);
     expect(initialWrapUp!.nowFollowupSection).toBe("Waiting");
     expect(initialWrapUp!.hindsightRetained).toBe(false);
@@ -1753,7 +1755,7 @@ describe("Autonomous guardrails: business hours, retry cap, alternate venues + s
     const control = new FakePhoneLineControl();
     let now = new Date("2026-12-18T16:30:00.000Z"); // Friday 16:30 UTC (open)
     const orch = new OutboundErrandOrchestrator({
-      judgeErrand: async () => ({ verdict: "callback", evidence: 0 }),
+      judgeErrand: async () => ({ verdict: "callback", evidence: 0, callbackWithin: 120 }),
       getPhoneLineSettings: () => makeSettings(),
       phoneLineControl: control,
       schedulerIntervalMs: 0,
@@ -3032,7 +3034,7 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
           expect(chats[0]?.text).toContain("Visita confermata");
           expect(state).toBe("confirmed");
           expect(outcome?.etaOrTime).toBe("17:00");
-          expect(outcome?.price).toBe(language === "it-IT" ? undefined : "45 euros");
+          expect(outcome?.price).toBe(language === "it-IT" ? "45 euro" : "45 euros");
           expect(chats).toHaveLength(1);
         }
       },
@@ -4641,9 +4643,11 @@ function recordedReview(answers: Answers, asked = new Map<string, string[]>()) {
 }
 
 function callbackFixture(
-  requested: ("price" | "etaOrTime" | "confirmationReference")[],
+  requested: ("price" | "etaOrTime" | "confirmationReference" | "date" | "partNumber")[],
   lines: Record<string, string>,
   judgeCallback: ErrandJudge,
+  options: Partial<OutboundErrandOrchestratorOptions> = {},
+  action: "information" | "transaction" = "information",
 ) {
   const chats: OwnerChatDeliveryInput[] = [];
   let offline = false;
@@ -4660,6 +4664,7 @@ function callbackFixture(
       chats.push(input);
       return deliveredChat();
     },
+    ...options,
   });
   cleanups.push(() => orch.close());
   const job = {
@@ -4681,7 +4686,7 @@ function callbackFixture(
       personaDisplayName: "Kate",
       orderOrDetails: "Blue bike",
       clientNameForExternalParty: "Rebecca",
-      mandate: { action: "information", requested },
+      mandate: { action, requested },
       officialBusiness: false,
     },
     createdAt: "2026-12-29T12:00:00.000Z",
@@ -4704,7 +4709,218 @@ function callbackFixture(
     },
   };
 }
+const reviewed = (language: string, outcome: string, other: Answers) =>
+  recordedReview({
+    outcome: [outcome, 1],
+    evidence: ["turn_0", 1],
+    commitment: ["none", 1],
+    venue_language: [language, 1],
+    ...other,
+  });
+
 describe("an answer belongs to its call", () => {
+  const callbacks = [
+    {
+      language: "en",
+      gone: "That time is gone, all I have is Friday.",
+      cancelled: "We had to cancel your booking.",
+      branch: "That reference has expired. Pick up at the Station branch instead.",
+      partial: "It is ready at 17:30, I don't have a price yet.",
+      part: "The new part number is AB-345.",
+      correction: "It is not TK-402, it is TK-777. £45.",
+      amount: "£45",
+    },
+    {
+      language: "es-ES",
+      gone: "Esa hora ya no está disponible, solo tengo el viernes.",
+      cancelled: "Hemos tenido que cancelar su reserva.",
+      branch: "Ese código ha caducado. Recójalo en la sucursal de la estación.",
+      partial: "Lista a las 17:30, falta el precio.",
+      part: "La nueva referencia de pieza es AB-345.",
+      correction: "No es TK-402, es TK-777. 45 euros.",
+      amount: "45 euros",
+    },
+    {
+      language: "it-IT",
+      gone: "Quell'orario non c'è più, ho solo venerdì.",
+      cancelled: "Abbiamo dovuto annullare la prenotazione.",
+      branch: "Il codice non vale più. Lo ritiri invece nella filiale della stazione.",
+      partial: "Pronta alle 17:30, il prezzo non lo so ancora.",
+      part: "Il nuovo modello è AB-345.",
+      correction: "Non è TK-402, è TK-777. 45 euro.",
+      amount: "45 euro",
+    },
+  ] as const;
+  const prior = {
+    date: "Thursday 31 December",
+    etaOrTime: "17:00",
+    confirmationReference: "TK-402",
+    address: "Old branch",
+    partNumber: "AA-123",
+    price: "£55",
+  };
+  describe.each(callbacks)(
+    "reports and saves the same terms in $language",
+    ({ language, gone, cancelled, branch, partial, part, correction, amount }) => {
+      test.each(["changed", "partial", "answered"] as const)(
+        "a withdrawn appointment has no current slot (%s)",
+        async (verdict) => {
+          const { orch, ring, chats } = callbackFixture(
+            ["date", "etaOrTime"],
+            { one: gone },
+            reviewed(language, verdict, {
+              prior_date: ["withdrawn", 1],
+              prior_etaOrTime: ["withdrawn", 1],
+              stated_date: [verdict === "answered" ? "none" : "turn_0", 1],
+            }),
+            {},
+            verdict === "answered" ? "information" : "transaction",
+          );
+          orch.store.updateErrand("job", { acceptedTerms: prior });
+          await ring("one", language);
+          const terms = orch.getErrand("job")?.acceptedTerms;
+          expect(orch.getErrand("job")?.state).not.toBe("confirmed");
+          expect(terms?.date).toBeUndefined();
+          expect(terms?.etaOrTime).toBeUndefined();
+          expect(terms?.price).toBe(prior.price);
+          expect(chats[0]?.text).toContain(gone);
+          expect(chats[0]?.text).toContain(prior.price);
+          expect(chats[0]?.text).not.toMatch(/Thursday|17:00/u);
+        },
+      );
+      test("a cancelled booking leaves no live terms", async () => {
+        const { orch, ring, chats } = callbackFixture(
+          ["date", "etaOrTime"],
+          { one: cancelled },
+          reviewed(
+            language,
+            "declined",
+            Object.fromEntries(
+              Object.keys(prior).map((key) => ["prior_" + key, ["withdrawn", 1] as const]),
+            ),
+          ),
+          {},
+          "transaction",
+        );
+        orch.store.updateErrand("job", { acceptedTerms: prior });
+        await ring("one", language);
+        expect(orch.getErrand("job")?.acceptedTerms?.summary).toBeUndefined();
+        expect(chats[0]?.text).toContain(cancelled);
+        for (const value of Object.values(prior)) expect(chats[0]?.text).not.toContain(value);
+      });
+      test("a change of branch and a withdrawn code leave the price alone", async () => {
+        const { orch, ring, chats } = callbackFixture(
+          ["price"],
+          { one: branch },
+          reviewed(language, "answered", {
+            prior_address: ["withdrawn", 1],
+            prior_confirmationReference: ["withdrawn", 1],
+            stated_address: ["turn_0", 1],
+          }),
+        );
+        orch.store.updateErrand("job", { acceptedTerms: prior });
+        await ring("one", language);
+        const terms = orch.getErrand("job")?.acceptedTerms;
+        expect(terms?.address).toContain(branch);
+        expect(terms?.confirmationReference).toBeUndefined();
+        expect(terms?.price).toBe(prior.price);
+        expect(chats[0]?.text).toContain(branch);
+        expect(chats[0]?.text).not.toMatch(/Old branch|TK-402/u);
+      });
+      test("a new part number replaces the old one even when it must be quoted", async () => {
+        const { orch, ring, chats } = callbackFixture(
+          ["partNumber"],
+          { one: part },
+          reviewed(language, "answered", { stated_partNumber: ["turn_0", 1] }),
+        );
+        orch.store.updateErrand("job", { acceptedTerms: prior });
+        await ring("one", language);
+        const terms = orch.getErrand("job")?.acceptedTerms;
+        expect(terms?.partNumber).not.toBe(prior.partNumber);
+        expect(terms?.summary).not.toContain(prior.partNumber);
+        expect(terms?.confirmationReference).toBe(prior.confirmationReference);
+        expect(chats[0]?.text).toContain("AB-345");
+        expect(chats[0]?.text).not.toContain(prior.partNumber);
+      });
+      test("a partial answer goes through her own chat in the owner's language", async () => {
+        const told: string[] = [];
+        const { orch, ring, chats } = callbackFixture(
+          ["price", "etaOrTime"],
+          { one: partial },
+          reviewed(language, "partial", { stated_etaOrTime: ["turn_0", 1] }),
+          {
+            ownerLocale: () => "es-ES",
+            chatLocale: () => "en",
+            ownPosts: {
+              mayTell: () => true,
+              tell: (_, key) => {
+                told.push(key);
+              },
+            },
+          },
+        );
+        await ring("one", language);
+        expect(orch.getErrand("job")?.state).toBe("partial");
+        expect(chats).toEqual([]);
+        expect(told).toHaveLength(1);
+        expect(orch.store.listInboxItems({ nowIso: "2026-12-30T13:22:00Z" })).toMatchObject([
+          { priority: "normal", title: errandTexts("es-ES").title.calledBack("Example Cycles") },
+        ]);
+      });
+      test.each([true, false])(
+        "literal amounts and corrected codes survive (language known %s)",
+        async (known) => {
+          const { orch, ring, chats } = callbackFixture(
+            ["price"],
+            { one: correction },
+            async (input) => {
+              const answers: Answers = { stated_price: ["turn_0", 1] };
+              expect(input.codes).toContain("TK777");
+              expect(input.codes).toContain("TK402");
+              input.codes!.forEach((code, i) => {
+                answers["code_" + i] = [code === "TK777" ? "yes" : "no", 1];
+                answers["corrected_" + i] = [code === "TK402" ? "yes" : "no", 1];
+              });
+              return reviewed(known ? language : "unknown", "answered", answers)(input);
+            },
+          );
+          orch.store.updateErrand("job", { acceptedTerms: prior });
+          const result = await ring("one", language);
+          expect(orch.getErrand("job")?.acceptedTerms).toMatchObject({
+            price: amount,
+            confirmationReference: "TK-777",
+            address: prior.address,
+          });
+          expect(result?.outcome.unsureCodes).toContain("TK-402");
+          expect(chats[0]?.text).toContain("TK-777");
+          expect(result?.outcome.acceptedTermsSummary).not.toContain("TK-402");
+        },
+      );
+    },
+  );
+  test.each([
+    ["es-ES", 0.75, true],
+    ["es-ES", 0.749, false],
+    ["unknown", 1, false],
+  ] as const)(
+    "uses a spoken number reader only for a confident language (%s %d)",
+    async (language, confidence, read) => {
+      const one = "Example Cycles. Son veintidós euros.";
+      const { orch, ring, chats } = callbackFixture(
+        ["price"],
+        { one },
+        reviewed(language, "answered", {
+          stated_price: ["turn_0", 1],
+          venue_language: [language, confidence],
+        }),
+      );
+      await ring("one", "es-ES");
+      expect(orch.getErrand("job")?.state).toBe("confirmed");
+      expect(orch.getErrand("job")?.acceptedTerms?.price).toBe(read ? "22 euros" : undefined);
+      expect(chats[0]?.text).toContain(one);
+    },
+  );
+
   test.each([
     ["en", "it-IT"],
     ["es-ES", "it-IT"],
@@ -4778,13 +4994,44 @@ describe("an answer belongs to its call", () => {
     expect(chats[0]?.text).not.toContain("È pronta alle cinque.");
     expect(orch.getErrand("job")?.state).toBe("awaiting_venue_callback");
   });
+  test("a failed note write cannot reopen an errand settled before recovery", async () => {
+    const vault = await createIsolatedVault("# Now\n\n## Waiting\n");
+    let writes = 0;
+    const { orch, ring } = callbackFixture(
+      ["price"],
+      { one: "We will ring back." },
+      reviewed("en", "callback", {}),
+      {
+        nowFollowup: () => ({
+          bind: vault.writer.bind.bind(vault.writer),
+          upsertFollowup: async (input) => {
+            if (++writes === 1) throw new Error("Vault offline");
+            return vault.writer.upsertFollowup(input);
+          },
+          resolveFollowup: vault.writer.resolveFollowup.bind(vault.writer),
+        }),
+      },
+    );
+    await ring("one");
+    expect(orch.store.pendingWrapups()).toHaveLength(1);
+    orch.store.updateErrand("job", { state: "confirmed" });
+    await orch.processScheduledWork();
+    expect(orch.store.pendingWrapups()).toHaveLength(0);
+    expect(writes).toBe(1);
+    expect(vault.readNow()).not.toContain("[id:job]");
+  });
+
   test.each([true, false])(
     "pending news and resolution each survive chat recovery (second offline %s)",
     async (second) => {
+      const vault = await createIsolatedVault("# Now\n\n## Waiting\n");
       const lines = {
-        one: "Example Cycles. The repair costs £45. We are still checking when it will be ready.",
+        one:
+          "Example Cycles. The repair costs £45. We are still checking when it will be ready. " +
+          "The part may take longer. ".repeat(8).trim(),
         two: "Example Cycles again. It is ready, pickup at 17:30, and £45.",
       };
+      const pointers: string[] = [];
       const { orch, ring, chats, setOffline } = callbackFixture(
         ["price", "etaOrTime"],
         lines,
@@ -4795,22 +5042,35 @@ describe("an answer belongs to its call", () => {
           price: { turn: 0, value: "£45" },
           stated: turns[0]!.text === lines.one ? { price: 0 } : { price: 0, etaOrTime: 0 },
         }),
+        {
+          nowFollowup: () => vault.writer,
+          onWrapUpComplete: (_, pointer) => {
+            pointers.push(pointer.summary);
+          },
+        },
       );
       setOffline(true);
       await ring("one");
+      expect(vault.readNow()).toContain("[id:job]");
       expect(orch.getErrand("job")?.state).toBe("awaiting_venue_callback");
       setOffline(second);
       await ring("two");
       expect(orch.getErrand("job")?.state).toBe("confirmed");
       setOffline(false);
+      pointers.length = 0;
       await orch.processScheduledWork();
       await orch.processScheduledWork();
+      expect(pointers.join(" ")).not.toContain("Awaiting");
       expect(orch.store.pendingWrapups()).toHaveLength(0);
       expect(chats.find((c) => c.turnId === "errand-callback:job:resolved")?.text).toContain(
         "17:30",
       );
       expect(chats.find((c) => c.turnId === "errand-callback:job:one")?.text).toContain(lines.one);
       expect(chats).toHaveLength(2);
+      expect(chats.find((c) => c.turnId === "errand-callback:job:one")?.text).not.toContain(
+        "Awaiting",
+      );
+      expect(summarizeNowFollowups(vault.readNow()).join(" ")).not.toContain("Example Cycles");
     },
   );
 });

@@ -940,6 +940,9 @@ test("the same review finds the callback wait and verifies codes", async () => {
     expect(result).not.toHaveProperty("callbackWithin");
   // From just after midnight to the last minute of the range.
   for (const [choice, hours] of [
+    ["twenty", 1 / 3],
+    ["ninety", 1.5],
+    ["eight_hours", 8],
     ["today", 24],
     ["tomorrow", 48],
     ["week", 8 * 24],

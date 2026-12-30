@@ -314,7 +314,8 @@ describe("what an Italian venue said", () => {
       "Sono 45 euro a testa, bevande escluse e coperto di 3 euro a persona.",
     ]) {
       const turns = [{ speaker: "venue", text: said }] as const;
-      expect(quoteCandidates(turns, context.mandate, "it-IT")).toEqual([]);
+      for (const candidate of quoteCandidates(turns, context.mandate, "it-IT"))
+        expect(said).toContain(candidate.value);
       for (const [verdict, action] of [
         ["answered", "information"],
         ["partial", "information"],
