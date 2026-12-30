@@ -427,7 +427,7 @@ export type CallAppointment = Readonly<{
   /** Nobody on the call said when it ends. */
   isEndEstimated?: boolean | undefined;
   /** The errand whose event it is. */
-  errandId?: string;
+  errandId?: string | undefined;
 }>;
 
 /** A call that came in, as the ledger has it for the report. */
@@ -2371,7 +2371,7 @@ const slotSchema = z.object({
 type Slot = z.infer<typeof slotSchema>;
 
 /** The same for every way to write these times. */
-const slotKey = ({ start, end }: Slot) => `${Date.parse(start)}/${Date.parse(end)}`;
+export const slotKey = ({ start, end }: Slot) => `${Date.parse(start)}/${Date.parse(end)}`;
 
 /** Whether these are the times that were settled. She chooses the end where nobody named one. */
 function isSlot(slot: Slot, settled: SettledAppointment): boolean {
@@ -2689,6 +2689,8 @@ type LooseSave = {
   sent: Promise<unknown>;
   isUnchecked: boolean;
   isEndEstimated: boolean | undefined;
+  /** The errand that took it as its event since. */
+  errandId?: string;
 };
 
 /** What was read of an appointment and of the errand it is for. */
@@ -3420,6 +3422,7 @@ export class OutboundErrandOrchestrator {
 
     const isUnchecked = !settled;
     const isEndEstimated = settled?.isEndEstimated;
+    let loose: LooseSave | undefined;
     const isNow = (state: CallAppointment["state"], end = slot.end) =>
       record?.note(slot, {
         start: slot.start,
@@ -3427,7 +3430,7 @@ export class OutboundErrandOrchestrator {
         state,
         isUnchecked,
         isEndEstimated,
-        ...(errand && { errandId: errand.errandId }),
+        errandId: errand?.errandId ?? loose?.errandId,
       });
     let isSent = false;
     const send = (guard?: { calendarEventId: string }) => {
@@ -3445,7 +3448,8 @@ export class OutboundErrandOrchestrator {
     else {
       // The calendar takes the same ID once, however often she asks for these times.
       sent = send(record && { calendarEventId: hashPayload([record.callId, slotKey(slot)]) });
-      if (inbound) (inbound.looseSaves ??= []).push({ ask, sent, isUnchecked, isEndEstimated });
+      loose = { ask, sent, isUnchecked, isEndEstimated };
+      if (inbound) (inbound.looseSaves ??= []).push(loose);
       ofCall.savingEvent = Promise.allSettled([ofCall.savingEvent, sent]);
     }
 
@@ -3604,8 +3608,9 @@ export class OutboundErrandOrchestrator {
   ): Promise<void> {
     if (!inbound?.looseSaves?.length || !record) return;
     const appointments = new Map(record.appointments().map((one) => [slotKey(one), one]));
-    for (const { ask, sent, isUnchecked, isEndEstimated } of inbound.looseSaves) {
-      const { args, slot } = ask;
+    for (const loose of inbound.looseSaves) {
+      const { sent, isUnchecked, isEndEstimated } = loose;
+      const { args, slot } = loose.ask;
       const saved = appointments.get(slotKey(slot));
       if (saved?.state !== "saved" && saved?.state !== "unconfirmed") continue;
       void this.#saveEvent(
@@ -3613,6 +3618,8 @@ export class OutboundErrandOrchestrator {
         inbound,
         args,
         () => {
+          // The calendar may still have to answer, and that is noted then.
+          loose.errandId = errandId;
           record.note(slot, { ...saved, errandId });
           inbound.isUnchecked = isUnchecked;
           return sent;

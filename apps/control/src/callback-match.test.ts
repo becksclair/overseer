@@ -18,6 +18,7 @@ import {
   OutboundErrandOrchestrator,
   type IncomingCallRecord,
   type OutboundErrandOrchestratorOptions,
+  slotKey,
 } from "./outbound-errand.ts";
 import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
 
@@ -100,9 +101,9 @@ function ring(
     startedAt: NOW.toISOString(),
     callerNumber: number,
     appointments: () => [...noted.values()],
-    note({ start, end }, appointment) {
-      if (appointment) noted.set(`${start}/${end}`, appointment);
-      else noted.delete(`${start}/${end}`);
+    note(slot, appointment) {
+      if (appointment) noted.set(slotKey(slot), appointment);
+      else noted.delete(slotKey(slot));
     },
   };
   let calendarAnswers: Promise<void> | undefined;
@@ -1225,6 +1226,39 @@ describe("an appointment that a caller wants saved", () => {
       answer();
     });
 
+    test("is told once if the calendar answers after its errand has taken it", async () => {
+      let isOver = false;
+      const line = ring(
+        ["optician"],
+        {
+          calendarSaveWaitMs: 600_000,
+          readAppointment: async () => undefined,
+          readCallBack: async () => (isOver ? 1 : undefined),
+        },
+        OFFER,
+        "C: Yes.",
+      );
+      const answer = line.holdCalendar();
+      await line.save(SLOT);
+      const saving = line.save(SLOT);
+      await until(() => line.saved.length === 1);
+      isOver = true;
+      // The report goes on without the save, and the errand then waits for the same one.
+      const { record } = line;
+      const ended = line.orch.handleInboundCallEnded({
+        phoneSessionId: "line",
+        callerNumber: STRANGE_NUMBER,
+        events: [turn(OFFER), turn("C: Yes.")],
+        record,
+      });
+      await until(() => line.noted[0]?.errandId === "optician");
+      expect(line.noted).toMatchObject([{ state: "unconfirmed" }]);
+      answer();
+      await Promise.all([saving, ended]);
+      expect(line.noted).toMatchObject([{ state: "saved", errandId: "optician" }]);
+      expect(reportOf(line)!.split("17:00–17:30")).toHaveLength(2);
+    });
+
     test("is not called unchecked any more once it was read and saved after all", async () => {
       const answers = [{ kind: "unavailable", reason: "Down" }, undefined];
       const line = ring(["optician"], readings(undefined, undefined, YES), OFFER, "C: Yes.");
@@ -1250,6 +1284,7 @@ describe("an appointment that a caller wants saved", () => {
       for (const slot of [SLOT, { start: start!, end: end! }]) await line.save(slot);
       expect(line.eventIds).toEqual([line.eventIds[0], line.eventIds[0]]);
       expect(line.eventIds[0]).toMatch(/^[a-f0-9]{32}$/u);
+      expect(line.noted).toHaveLength(1);
     });
 
     test("is told if the event of the errand cannot follow a change", async () => {

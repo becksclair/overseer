@@ -37,6 +37,7 @@ import {
   CALL_WORK_WAIT_MS,
   type CallAppointment,
   type IncomingCallRecord,
+  slotKey,
 } from "./outbound-errand.ts";
 import { callOf, recordSources } from "./source-labels.ts";
 import { voiceReason } from "./voice-watch.ts";
@@ -308,8 +309,8 @@ export class IncomingCallReports {
             )
             .get(callId)?.appointments,
         ),
-      note({ start, end }, appointment) {
-        const path = `$."${start}/${end}"`;
+      note(slot, appointment) {
+        const path = `$."${slotKey(slot)}"`;
         if (appointment)
           database
             .query(`

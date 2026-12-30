@@ -363,14 +363,23 @@ test.each([
         data: { eventId: "event-1", ...slot },
       }),
     });
-    expect(
-      await calendar.invoke(paCalendarCreateEventToolName, slot, { toolCallId: "save" }),
-    ).toMatchObject({ data: { eventId: "event-1" } });
+    // The same times can be written in another way, and are still one appointment.
+    for (const [start, end] of [
+      [slot.start, slot.end],
+      ["2099-01-07T18:00:00+01:00", "2099-01-07T19:30:00+01:00"],
+    ])
+      expect(
+        await calendar.invoke(
+          paCalendarCreateEventToolName,
+          { start, end },
+          { toolCallId: "save" },
+        ),
+      ).toMatchObject({ data: { eventId: "event-1" } });
     await call.hangUp();
     await isReported(line);
     for (const text of [line.items()[0]!.summary, line.told()[0]!]) {
       expect(text).toContain(REPORT);
-      expect(text).toContain("17:00–18:30");
+      expect(text.split("17:00–18:30")).toHaveLength(2);
       if (isEndEstimated) expect(text).toContain(says);
       else expect(text).not.toContain("estimate");
     }
