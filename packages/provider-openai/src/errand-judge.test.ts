@@ -603,7 +603,7 @@ test("a call that may follow an earlier booking is asked what stands, not only w
   expect(asked[1]).not.toContain("the earlier one");
 });
 
-test("on a call back that she only took down, a confirmed request counts as a commitment", async () => {
+test("when the venue rang back, a confirmed request counts as a commitment", async () => {
   const asked: { rules: string; commitment: string }[] = [];
   const judge = createErrandJudge({
     apiKey: "fixture",
@@ -627,10 +627,10 @@ test("on a call back that she only took down, a confirmed request counts as a co
       { speaker: "assistant" as const, text: "Grazie, riferisco." },
     ],
   };
-  await judge({ ...call, onlyTookMessage: true });
+  await judge({ ...call, venueRangBack: true });
   await judge(call);
-  expect(asked[0]!.rules).toContain("only took a message");
-  expect(asked[1]!.rules).not.toContain("only took a message");
+  expect(asked[0]!.rules).toContain("The venue rang back");
+  expect(asked[1]!.rules).not.toContain("The venue rang back");
   const olderIsNone = "confirming what was arranged before this call";
   expect(asked[0]!.commitment).not.toContain(olderIsNone);
   expect(asked[1]!.commitment).toContain(olderIsNone);

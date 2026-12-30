@@ -58,6 +58,7 @@ final class PhoneLineCallState {
         PhoneLineNativeAudioCapability.Status nativeAudio,
         long connectTimeMillis,
         String disconnectCauseLabel,
+        PhoneLineCallEnd callEnd,
         long sequence,
         long timestampMs
     ) {
@@ -76,6 +77,9 @@ final class PhoneLineCallState {
             if (nativeAudio != null) {
                 obj.put("nativeAudio", nativeAudio.toProtocolJson());
             }
+            if (callEnd != null) {
+                obj.put("callEnd", callEnd.toProtocolJson());
+            }
             obj.put("sequence", sequence);
             obj.put("timestamp", Instant.ofEpochMilli(timestampMs).toString());
             return obj;
@@ -90,7 +94,8 @@ final class PhoneLineCallState {
                 + "|" + audioRoute
                 + "|" + hasDialerRole
                 + "|" + usbHeadsetConnected
-                + "|" + (nativeAudio != null ? nativeAudio.protocolContentKey() : "null");
+                + "|" + (nativeAudio != null ? nativeAudio.protocolContentKey() : "null")
+                + "|" + callEnd;
         }
     }
 
@@ -167,6 +172,7 @@ final class PhoneLineCallState {
         private PhoneLineNativeAudioCapability.Status nativeAudio;
         private long connectTimeMillis;
         private String disconnectCauseLabel;
+        private PhoneLineCallEnd callEnd;
         private long sequence;
         private long timestampMs;
 
@@ -204,9 +210,24 @@ final class PhoneLineCallState {
                 nativeAudio,
                 connectTimeMillis,
                 disconnectCauseLabel,
+                // The idle state after it says so too, because an upload keeps only the newest state.
+                isOver() ? callEnd : null,
                 sequence,
                 timestampMs
             );
+        }
+
+        /** Goes out with the end of the call, so it is told just before that. */
+        synchronized void noteCallEnd(PhoneLineCallEnd end) {
+            this.callEnd = end;
+        }
+
+        private void forgetEarlierEnd() {
+            if (!isOver()) callEnd = null;
+        }
+
+        private boolean isOver() {
+            return STATE_ENDED.equals(state) || STATE_IDLE.equals(state);
         }
 
         /** Updates cellular call state from {@code InCallService} lifecycle callbacks. */
@@ -281,6 +302,7 @@ final class PhoneLineCallState {
                 : null;
             this.connectTimeMillis = nextConnectTimeMillis;
             this.disconnectCauseLabel = nextDisconnectCauseLabel;
+            forgetEarlierEnd();
             this.sequence++;
             this.timestampMs = nowMs;
             return snapshot();
@@ -324,6 +346,7 @@ final class PhoneLineCallState {
                 this.connectTimeMillis = 0L;
             }
             this.disconnectCauseLabel = null;
+            forgetEarlierEnd();
             this.sequence++;
             this.timestampMs = nowMs;
             return snapshot();
@@ -374,6 +397,7 @@ final class PhoneLineCallState {
                 this.connectTimeMillis = nowMs;
             }
             this.state = mapped;
+            forgetEarlierEnd();
             String normalized = domesticFormatter != null
                 ? PhoneLineNumberNormalizer.normalizeE164(rawCallerNumber, defaultCountryIso, domesticFormatter)
                 : PhoneLineNumberNormalizer.normalizeE164(rawCallerNumber, defaultCountryIso);

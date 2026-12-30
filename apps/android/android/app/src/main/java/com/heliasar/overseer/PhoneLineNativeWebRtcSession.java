@@ -617,7 +617,16 @@ final class PhoneLineNativeWebRtcSession {
         String callDirection,
         Listener listener
     ) {
-        this(appContext, callId, mode, callerNumber, callDirection, false, listener);
+        this(
+            appContext,
+            callId,
+            mode,
+            callerNumber,
+            callDirection,
+            false,
+            PhoneLineDuplexMonitor.Config.defaults(),
+            listener
+        );
     }
 
     PhoneLineNativeWebRtcSession(
@@ -627,6 +636,7 @@ final class PhoneLineNativeWebRtcSession {
         String callerNumber,
         String callDirection,
         boolean allowBluetoothListenIn,
+        PhoneLineDuplexMonitor.Config monitoring,
         Listener listener
     ) {
         this.appContext = appContext.getApplicationContext();
@@ -651,7 +661,7 @@ final class PhoneLineNativeWebRtcSession {
         this.duplexMonitor = new PhoneLineDuplexMonitor(
             this.callId,
             resolvedDeviceId,
-            PhoneLineDuplexMonitor.Config.defaults(),
+            monitoring,
             System::currentTimeMillis,
             (failedCallId, reason, alert, metrics) -> {
                 // S10: Claim metrics emission once so stopInternal never emits duplicate latency metrics.
@@ -1837,6 +1847,9 @@ final class PhoneLineNativeWebRtcSession {
 
         @Override
         protected void onConnection(PeerConnection.PeerConnectionState state, long atMs) {
+            if (state == PeerConnection.PeerConnectionState.CONNECTED) {
+                duplexMonitor.markMediaConnected(System.currentTimeMillis());
+            }
             if (state == PeerConnection.PeerConnectionState.FAILED
                     || state == PeerConnection.PeerConnectionState.CLOSED) {
                 stop("webrtc_connection_" + state.name());

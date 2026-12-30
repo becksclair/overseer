@@ -122,6 +122,26 @@ const answerLabels = {
 } as const satisfies Record<string, MissingAnswer>;
 type AnswerKey = keyof typeof answerLabels;
 
+/** How an answer is called: a venue that is asked for a date is asked for an appointment. */
+const answerLabel = (key: AnswerKey, isAppointment: boolean): MissingAnswer => {
+  if (isAppointment && key === "etaOrTime") return "appointment time";
+  if (isAppointment && key === "confirmationReference") return "confirmation code";
+  return answerLabels[key];
+};
+
+/** What the owner still wants to know from the venue, after what earlier calls came to. */
+export const openAnswers = (
+  requested: NonNullable<PhoneErrandMandate["requested"]>,
+  known: PhoneErrandAcceptedTerms | null | undefined,
+): MissingAnswer[] =>
+  requested
+    .filter((key) => !known?.[key])
+    .map((key) => {
+      if (key === "minimum") return "minimum";
+      if (key === "notice") return "advance notice";
+      return answerLabel(key, requested.includes("date"));
+    });
+
 const DEFAULT_CALLBACK_WINDOW_MS = 4 * 60 * 60 * 1000;
 
 function collapseWhitespace(value: string): string {
@@ -461,7 +481,7 @@ export function confirmedInterval(lastTurn: string) {
   // a unique date and clock range here, never a particular wording of consent.
   const ranges = [
     ...lastTurn.matchAll(
-      /\b(hoy|today|mañana|tomorrow|\d{4}-\d{2}-\d{2})\s+(?:de|from)\s+(\d{1,2}:\d{2})\s+(?:a|to)\s+(\d{1,2}:\d{2})\b/giu,
+      /\b(hoy|today|oggi|mañana|tomorrow|domani|\d{4}-\d{2}-\d{2})\s+(?:de|from|dalle)\s+(\d{1,2}:\d{2})\s+(?:a|to|alle)\s+(\d{1,2}:\d{2})\b/giu,
     ),
   ];
   return ranges.length === 1 && lastTurn.match(/\b\d{1,2}:\d{2}\b/gu)?.length === 2
@@ -1371,13 +1391,7 @@ export function extractSpeakerAttributedOutcome(
         !(stated && Object.hasOwn(stated, key)) &&
         (!previousTerms?.[key] || (referenceTakenBack && key === "confirmationReference")),
     )
-    .map((key) =>
-      appointment && key === "etaOrTime"
-        ? "appointment time"
-        : appointment && key === "confirmationReference"
-          ? "confirmation code"
-          : answerLabels[key],
-    );
+    .map((key) => answerLabel(key, appointment));
   if (isHourOpen)
     for (const answer of ["appointment date", "appointment time"] as const)
       if (!(answer === "appointment date" && dateFact) && !missing.includes(answer))

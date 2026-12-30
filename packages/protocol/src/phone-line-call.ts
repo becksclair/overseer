@@ -81,8 +81,46 @@ export const phoneLineCallEndSchema = z.object({
   disconnectCause: z.number().int().optional(),
   /** `android.telephony.PreciseDisconnectCause`, mostly the cause that the network gave. */
   networkCause: z.number().int().optional(),
+  /**
+   * Who hung up on this side. `owner` is a hand on the phone, `service` a command, and `app` the
+   * phone itself, because the assistant had no sound on the call. Absent if it ended elsewhere.
+   */
+  hungUpBy: z.enum(["owner", "service", "app"]).optional(),
 });
 export type PhoneLineCallEnd = z.infer<typeof phoneLineCallEndSchema>;
+
+const phoneForCallsRoleSchema = z.enum(["full_line", "outbound_companion"]);
+
+/** What an app shows of the phones that calls can go out from. Later services may add to it. */
+export const phonesForCallsSchema = z.object({
+  revision: z.number().int(),
+  /** `auto` takes whichever is connected. */
+  usual: z.enum(["auto", ...phoneForCallsRoleSchema.options]),
+  /** Whether the device that asks can place calls at all. A tablet cannot. */
+  canCall: z.boolean(),
+  /** Only those that are still paired, so there may be none for the usual one. */
+  phones: z.array(
+    z.object({
+      role: phoneForCallsRoleSchema,
+      name: z.string(),
+      isThisPhone: z.boolean(),
+      /** It is connected, or a push can wake it. */
+      isReachable: z.boolean(),
+      readiness: z.enum(["ready", "asleep", "not_ready", "not_known"]),
+      /** Each with what the owner does about it. In English, as the settings are. */
+      missing: z.array(z.string()),
+    }),
+  ),
+});
+export type PhonesForCalls = z.infer<typeof phonesForCallsSchema>;
+
+/** A phone offers or withdraws only itself, and may say which one is the usual one. */
+export const phonesForCallsUpdateSchema = z.strictObject({
+  expectedRevision: z.number().int(),
+  callsFromHere: z.boolean().optional(),
+  usual: phonesForCallsSchema.shape.usual.optional(),
+});
+export type PhonesForCallsUpdate = z.infer<typeof phonesForCallsUpdateSchema>;
 
 /**
  * Authoritative cellular call state event emitted strictly from Android `InCallService` /
