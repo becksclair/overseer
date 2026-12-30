@@ -678,9 +678,9 @@ final class PhoneLineNativeWebRtcSession {
             },
             () -> {
                 duplexMonitor.onAssistantPlaybackStopped(System.currentTimeMillis());
-                final long frameNs = TimeUnit.MILLISECONDS.toNanos(PhoneLineInBandDtmfSynthesizer.FRAME_MS);
-                final long[] nextFrameDeadlineNs = { System.nanoTime() };
-                return PhoneLineInBandDtmfSynthesizer.streamSequence(
+                final long startedNs = System.nanoTime();
+                final long[] writtenMs = { 0L };
+                PhoneLineDtmfPlayer.Result result = PhoneLineInBandDtmfSynthesizer.streamSequence(
                     digits,
                     SAMPLE_RATE,
                     toneDurationMs,
@@ -690,16 +690,16 @@ final class PhoneLineNativeWebRtcSession {
                         if (!txGate.offerDtmfFrame(frame, 50L, closed, aborted)) {
                             return false;
                         }
-                        nextFrameDeadlineNs[0] += frameNs;
-                        long remainingNs = nextFrameDeadlineNs[0] - System.nanoTime();
-                        if (remainingNs > 0L) {
-                            long ms = remainingNs / 1_000_000L;
-                            int nanos = (int) (remainingNs % 1_000_000L);
-                            Thread.sleep(ms, nanos);
-                        }
+                        writtenMs[0] += PhoneLineInBandDtmfSynthesizer.FRAME_MS;
+                        TimeUnit.NANOSECONDS.sleep(PhoneLineInBandDtmfSynthesizer.waitNs(
+                            writtenMs[0], System.nanoTime() - startedNs
+                        ));
                         return !closed.get();
                     }
                 );
+                // Her speech goes on only once the player has caught up, or it would stay late for good.
+                if (result.ok()) sleepQuietly(PhoneLineInBandDtmfSynthesizer.LEAD_SILENCE_MS);
+                return result.via(PhoneLineDtmfPlayer.SENT_AS_AUDIO_TONE);
             }
         );
     }
