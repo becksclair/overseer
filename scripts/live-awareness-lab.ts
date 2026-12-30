@@ -934,7 +934,7 @@ export async function openLab(options: {
           ? { OVERSEER_VOICE_REHEARSAL_URL: rehearsal.url("assistant") }
           : {
               OVERSEER_RECORD_CALLS_DIR: evidence,
-              // Calls with other people are never recorded otherwise. Here both sides are made up.
+              // Keep the original stereo WAV as lab evidence.
               OVERSEER_VOICE_SELFTEST_ALLOW_PHONE_RECORDING: "1",
             }),
         // Calls with other people are tried with the settings of an installation, where the notes are
@@ -1030,6 +1030,7 @@ export async function openLab(options: {
     await request("/v1/settings/phone-line", "PUT", {
       ...phoneLine,
       expectedRevision: revision,
+      recordPhoneCalls: !rehearsal,
       outboundCompanionDeviceId: deviceId,
       ...(phoneLinePersonaId && {
         inboundPersonaId: phoneLinePersonaId,

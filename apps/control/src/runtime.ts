@@ -1322,7 +1322,7 @@ export type OperatorRuntimeOptions = Omit<
       errand?: () => string | undefined;
       /** Startup-only GPT-Live reply pacing from the session's realtime settings. */
       speechEagerness?: OpenAiSpeechEagerness;
-      /** Per-call recording opt-out; always `false` for SkyPhone sessions. */
+      /** Phone recording is fixed at the first media offer. */
       recordCalls?: boolean;
       signal?: AbortSignal;
       sdp: string;
@@ -1651,6 +1651,8 @@ export type OperatorRuntimeOptions = Omit<
   whatsappRead?: WhatsAppRead;
   whatsappCall?: import("./portable-mcp-pool.ts").PortableMcpPool["callTool"];
   whatsappEnabled?: () => boolean | undefined;
+  phoneRecordings?: import("./phone-recordings.ts").PhoneRecordings;
+  recordingUnavailable?: boolean;
   readWhatsAppAudio?: (itemId: string) => Promise<Buffer>;
   backgroundChecksEnabled?: boolean;
   /** How long one background check may take before it is aborted. */
@@ -4451,6 +4453,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (id) incomingCalls.settled(id, "owner");
   };
   const emitPhoneCallToolEvent = (event: PhoneCallToolEvent) => {
+    outboundErrands?.recordCallAction(event);
     if (event.name === endPhoneCallToolName && event.outcome === "completed") {
       // Ending the phone call immediately retires phone-call mode for this session. The existing
       // per-connection binding still answers a repeated end_phone_call idempotently.
@@ -4486,8 +4489,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         wrapUpCallback(event.sessionId);
       }
     }
-    if (event.name === sendDtmfToolName && event.outcome === "completed")
-      outboundErrands?.keysPressed(event.sessionId, event.digits ?? "");
     try {
       options.onPhoneCallToolEvent?.(event);
     } catch (error) {
@@ -4684,6 +4685,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
   const rehearsal = new RestaurantRehearsal();
   type PhoneCallBootstrapMeta = {
+    recordCalls?: boolean;
     nativeCall?: SessionBootstrap["nativeCall"];
     rehearsal?: "venue" | "caller";
     callerNumber?: string | null;
@@ -12451,6 +12453,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           }
           return undefined;
         },
+        recording: (sessionId) => phoneCallMeta.get(sessionId)?.recordCalls === true,
         getAuthState: (sessionId) => sessionAuthState(sessionId),
         getPersona: (sessionId) => {
           try {
@@ -12860,6 +12863,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 if (resolvedSessionChannel === "phone_call") {
                   markPhoneCall(sessionId);
                   const existingMeta = phoneCallMeta.get(sessionId);
+                  const phone = existingMeta ?? mergePhoneCallMeta(sessionId);
+                  phone.recordCalls ??= ledger.phoneRecordingChoice(
+                    sessionId,
+                    !!options.recordingUnavailable,
+                  );
                   const bridge = options.phoneLineControl ?? service?.phoneLineControl;
                   const resolvedPhoneLineDeviceId =
                     phoneLineDeviceId ??
@@ -13366,9 +13374,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   }),
                 recordCalls:
                   resolvedSessionChannel === "phone_call"
-                    ? process.env.OVERSEER_VOICE_SELFTEST_ALLOW_PHONE_RECORDING === "1"
-                      ? recordCalls
-                      : false
+                    ? currentPhoneMeta?.recordCalls === true
                     : recordCalls,
                 sdp,
                 ...(supportsAnalysisSwap || analysisSwap ? { supportsAnalysisSwap: true } : {}),

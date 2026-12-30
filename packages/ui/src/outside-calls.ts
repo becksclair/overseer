@@ -41,6 +41,7 @@ export function outsideCalls(
     if (!callSessionId || !entries || !item.sessionId || !belongs(item.sessionId)) return [];
     if (item.state === "expired" || Date.parse(item.expiresAt) <= now) return [];
     return {
+      callSessionId,
       callId: item.itemId,
       title: item.title,
       startedAt: entries[0]?.createdAt ?? item.createdAt,

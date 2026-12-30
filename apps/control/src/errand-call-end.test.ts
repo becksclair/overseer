@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import type { ErrandJudge } from "@overseer/provider-openai";
+import { createErrandJudge, type ErrandJudge } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { phonesForCallsToolName } from "./outbound-errand.ts";
 import { enrollPhone } from "./main-conversation-fixture.ts";
@@ -60,7 +60,13 @@ test("a call that only met a phone menu was picked up, and the owner reads how f
   expect(report.summary).toContain("nobody came on the line. I pressed 2 keys.");
   expect(report.summary).toContain("Please hold.");
   expect(report.summary).toContain("They hung up.");
-  expect(read[0]).toMatchObject({ keysPressed: 2 });
+  expect(read[0]).toMatchObject({
+    keysPressed: 2,
+    actions: {
+      endedBy: "other_side",
+      keypad: Array.from({ length: 2 }, () => ({ count: 1, result: "sent", sentAs: "unknown" })),
+    },
+  });
   expect(attempt(line, errand.errandId)).toMatchObject({
     connected: true,
     outcomeClassification: "unanswered",
@@ -71,6 +77,71 @@ test("a call that only met a phone menu was picked up, and the owner reads how f
     spokenTurns: 0,
     keysPressed: 2,
   });
+});
+
+for (const outcome of ["menu", "voicemail"])
+  test(`an unsuccessful transfer to ${outcome} keeps the authorized retry`, async () => {
+    const choices: Record<string, string> = {
+      outcome,
+      evidence: "turn_0",
+      phone_task: "navigate",
+      performed: "yes",
+      navigation: "no",
+    };
+    const judge = createErrandJudge({
+      apiKey: "fixture",
+      fetch: (async (_, opts) => {
+        const { questions } = JSON.parse(String(opts?.body));
+        return Response.json({
+          answers: questions.map(({ name }: { name: string }) => ({
+            choice: choices[name] ?? "none",
+            confidence: 1,
+          })),
+        });
+      }) as typeof fetch,
+    });
+    const line = await voiceLine({ judge });
+    const errand = await line.runtime.outboundErrands.executeOutboundErrand("owner", {
+      policy: RETRIES,
+      goal: "Get through to the night desk.",
+      venueName: "Bar Alba",
+      phoneNumber: NUMBER,
+    });
+    await line.cellular("dialing");
+    await line.cellular("active");
+    const voice = await line.connectVoice();
+    await voice.press("1");
+    voice.said(
+      "they",
+      outcome === "menu"
+        ? "The night desk is closed. Press one to try again."
+        : "Please leave a message.",
+    );
+    await voice.leave();
+    await line.cellular("ended", "outbound", { callEnd: { cause: "remote" } });
+    await reported(line);
+    expect(attempt(line, errand.errandId).outcomeClassification).toBe("unanswered");
+    expect(line.ledger.phoneErrands.getErrand(errand.errandId)).toMatchObject({
+      state: "scheduled_retry",
+      nextRetryAt: expect.any(String),
+    });
+  });
+
+test("a completed hangup request does not override the phone when the other side got there first", async () => {
+  const { judge, read } = reviewer("menu");
+  const line = await voiceLine({ judge });
+  const { errand, voice } = await pickedUp(line);
+  voice.said("they", "Please stay on the line.");
+  const answer = await line.runtime.invokePhoneCallTool({
+    sessionId: voice.sessionId,
+    name: "end_phone_call",
+    arguments: { reason: "Stop waiting." },
+  });
+  expect(answer).toMatchObject({ ok: true });
+  await line.cellular("ended", "outbound", { callEnd: { cause: "remote", hungUpBy: "service" } });
+  await reported(line);
+  expect(read[0]?.actions).toMatchObject({ endedBy: "other_side", hangup: "completed" });
+  expect(ending(line, errand.errandId)?.by).toBe("other_side");
 });
 
 test("a person who came on after the menu and heard nothing is not reported as a menu", async () => {

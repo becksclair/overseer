@@ -330,7 +330,6 @@ describe("runPhoneLineBridgeCli", () => {
       sessionChannel: "phone_call",
       callerNumber: "+34600111222",
       callDirection: "inbound",
-      recordCalls: false,
     });
 
     // Audio frames now forward into the WebRTC peer, once the bridge has applied the answer.

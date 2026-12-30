@@ -957,3 +957,47 @@ test.each([
     expect(asked).not.toContain("venue_holds");
   },
 );
+
+test("the review can cite phone actions without making a venue agreement out of them", async () => {
+  const goal = "Try the keypad and hang up.";
+  const review = async (
+    result: string,
+    sent: boolean,
+    standing = "none",
+    task = "keypad",
+    navigation = "no",
+  ) => {
+    const actions = {
+      endedBy: "assistant",
+      hangup: "completed",
+      keypad: [
+        {
+          count: 3,
+          purpose: "number",
+          result: sent ? "sent" : "failed",
+          sentAs: sent ? "network_key" : undefined,
+        },
+      ],
+    } as const;
+    return createErrandJudge({
+      apiKey: "fixture",
+      fetch: (async (_, opts) => {
+        const body = JSON.parse(String(opts?.body));
+        expect(JSON.parse(body.input.at(-1).content[0].text).actions).toEqual(actions);
+        const choices = ["open", "none", standing, task, result, navigation];
+        return Response.json({ answers: choices.map((choice) => ({ choice, confidence: 1 })) });
+      }) as typeof fetch,
+    })({ goal, turns: [], actions, keysPressed: sent ? 3 : 0 });
+  };
+  expect(await review("no", true, "none", "navigate", "yes")).toMatchObject({
+    verdict: "not_performed",
+  });
+  expect(await review("yes", true, "none", "navigate")).toMatchObject({ verdict: "not_performed" });
+  expect(await review("yes", true)).toEqual({ verdict: "performed", commitment: "none" });
+  expect(await review("no", true)).toEqual({ verdict: "not_performed", commitment: "none" });
+  expect(await review("yes", false)).toMatchObject({ verdict: "unverified" });
+  expect(await review("yes", true, "made")).toMatchObject({
+    verdict: "unverified",
+    commitment: "made",
+  });
+});

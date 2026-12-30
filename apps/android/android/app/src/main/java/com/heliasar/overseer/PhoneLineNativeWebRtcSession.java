@@ -56,8 +56,7 @@ import rikka.shizuku.Shizuku;
  * ({@code setSpeakerMute(true)}), using {@code AudioTrack.addSink} + soft-limited
  * {@code outputGainDb}.
  *
- * Enforces strict {@code sessionChannel: "phone_call"} and {@code recordCalls: false} on every
- * signaling request.
+ * Identifies the phone channel. The daemon applies the owner recording setting.
  */
 final class PhoneLineNativeWebRtcSession {
     private static final String TAG = "PhoneLineNativeWebRtc";
@@ -103,7 +102,6 @@ final class PhoneLineNativeWebRtcSession {
      *    {@link #openMediaOnActive(long, long)} is invoked strictly on cellular {@code ACTIVE}.
      * 3. Aborting before {@code ACTIVE} guarantees {@code openAiCallSubmitted == false},
      *    {@code telephonyAudioOpened == false}, and zero frames forwarded in either direction.
-     * 4. {@link #recordCalls()} is permanently {@code false} (zero audio retention).
      */
     static final class MediaGate {
         enum Phase {
@@ -134,10 +132,6 @@ final class PhoneLineNativeWebRtcSession {
         private long forwardedCaptureFrames = 0L;
         private long forwardedPlaybackFrames = 0L;
         private String abortReason;
-
-        boolean recordCalls() {
-            return false;
-        }
 
         Phase phase() {
             synchronized (gateLock) {
@@ -473,7 +467,7 @@ final class PhoneLineNativeWebRtcSession {
 
     /**
      * Builds the strict wire payload for {@code POST /v1/openai/calls} with hard-coded
-     * {@code sessionChannel: "phone_call"} and {@code recordCalls: false}.
+     * {@code sessionChannel: "phone_call"}.
      */
     static JSONObject buildOpenAiCallCreatePayload(
         String sid,
@@ -497,8 +491,6 @@ final class PhoneLineNativeWebRtcSession {
                 ? PhoneLineCallState.DIRECTION_OUTBOUND
                 : PhoneLineCallState.DIRECTION_INBOUND
         );
-        // Strict zero-audio retention invariant.
-        body.put("recordCalls", false);
         return body;
     }
 
