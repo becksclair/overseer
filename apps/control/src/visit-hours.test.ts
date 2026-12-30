@@ -238,8 +238,9 @@ test.each([true, false])(
 test("the search ends with the check, brings the talk as it is, and nothing is told without one", async () => {
   let isWanted = true;
   let conversation = PLAN;
+  const out = Promise.withResolvers<[]>();
   const { tools, hasEvidence } = visitHoursTools(
-    nowhere,
+    () => out.promise,
     () => isWanted,
     () => conversation,
   );
@@ -250,8 +251,11 @@ test("the search ends with the check, brings the talk as it is, and nothing is t
   expect(await look()).toMatchObject({ kind: "denied" });
   expect(hasEvidence()).toBe(false);
   isWanted = true;
+  const found = look();
+  // Said while the search is still out.
   conversation = `${PLAN}\nHer: No, better at eleven.`;
-  expect(await look()).toMatchObject({
+  out.resolve([]);
+  expect(await found).toMatchObject({
     kind: "untrusted",
     data: { results: [], conversationNow: conversation },
   });
