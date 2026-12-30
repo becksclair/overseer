@@ -25,6 +25,7 @@ import { WHOLE_MENUS, type WholeMenu } from "./phone-menu-set.ts";
 import { projectOpenAiKey } from "./project-env.ts";
 import { startCall } from "./scripted-call.ts";
 import { createReader, RehearsalLine, WORDS_PER_SECOND } from "./voice-rehearsal.ts";
+import { WITHOUT_MENU_READER } from "./voice-rehearsal-preload.ts";
 import { loadSelftestBrainEnv, until } from "./voice-selftest.ts";
 
 export const PERSONAS = {
@@ -351,7 +352,10 @@ async function rehearse(options: { calls: readonly Call[]; out: string; withoutR
     await until("overseerd to listen", 120_000, async () => {
       const text = await readFile(join(evidence, "daemon.log"), "utf8");
       if (daemon.exitCode !== null) throw new Error(`overseerd exited: ${text}`);
-      return text.includes("overseerd listening") || undefined;
+      if (!text.includes("overseerd listening")) return;
+      if (withoutReader !== text.includes(WITHOUT_MENU_READER))
+        throw new Error("The daemon was not told whether to leave the keys to her work");
+      return true;
     });
     let speaks: CallLanguage | undefined;
     for (const [run, { name, language, machine, right }] of calls.entries()) {
