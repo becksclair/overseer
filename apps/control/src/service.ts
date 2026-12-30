@@ -8421,6 +8421,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
   const ownerChatLanguage = (input: OwnerChat) =>
     cardLanguage(ledger, ownerChatTarget(input).target?.sessionId ?? input.sessionId);
 
+  const escalationLanguage = (sessionId: string) =>
+    ownerChatLanguage({ sessionId: chatAskedFrom(ledger, sessionId), offFullLine: true });
+
   return {
     server,
     ledger,
@@ -8656,10 +8659,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             ? bindOwnerEscalationTool({
                 sessionId,
                 isAuthorized: isCurrent,
-                ownerLanguage: ownerChatLanguage({
-                  sessionId: chatAskedFrom(ledger, sessionId),
-                  offFullLine: true,
-                }),
+                ownerLanguage: escalationLanguage(sessionId),
                 onEscalate: options.onOwnerEscalation,
                 asyncScrubber: options.phoneDataScrubber,
               })
@@ -10809,6 +10809,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       };
     },
     ownerChatLanguage,
+    escalationLanguage,
     /** Tell the connected owner when the daemon or provider ends a call. */
     broadcastVoiceCallEnded(
       sessionId: string,

@@ -1210,6 +1210,7 @@ describe("Wave 1 phone end-to-end integration", () => {
   );
 
   test.each([
+    ["Italian", "renata", false],
     ["Spanish", "marta", false],
     ["English", "sky", false],
     ["English", "marta", true],
@@ -1252,6 +1253,11 @@ describe("Wave 1 phone end-to-end integration", () => {
         );
         const asks = operator.contexts[0]!.tools!.tools.find(
           ({ name }) => name === "escalate_to_owner",
+        );
+        const action = operator.actions[0]!;
+        if (action.kind !== "prompt") throw new Error("Expected prompt action");
+        expect(action.hostNote).toContain(
+          `summary and question in escalate_to_owner in ${language}`,
         );
         expect(asks!.description).toContain(`Bex reads all of it in ${language},`);
       } finally {

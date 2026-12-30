@@ -133,6 +133,7 @@ import {
   type Told,
   type UnheardChange,
 } from "./call-records.ts";
+import { escalateToOwnerToolName, ownerQuestionGuidance } from "./phone-escalation-tool.ts";
 import { cardLanguage, ownerLanguage, spokenWithOwner } from "./card-language.ts";
 import {
   partsTold,
@@ -9502,6 +9503,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 driverOf(operator.target) === "brain" && !lookup
                   ? [
                       facts?.text,
+                      isOutsideCaller &&
+                        has.has(escalateToOwnerToolName) &&
+                        ownerQuestionGuidance(service.escalationLanguage(claimed.sessionId)),
                       theirHours && `${prompts.visitHours(theirHours)} ${prompts.hoursOnTheLine}`,
                       heard,
                       stoppedMac && STOPPED_MAC,
