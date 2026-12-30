@@ -309,6 +309,7 @@ const play: Record<Kind, (said: string, world: World) => Promise<string>> = {
       rules: () => undefined,
       reads: () => ({ tools: [], invoke: async () => ({ kind: "unavailable" }) }),
       timeZone: TIME_ZONE,
+      language: "en",
     });
     return message ?? "(silent)";
   },

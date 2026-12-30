@@ -60,6 +60,7 @@ export async function freshCallNotes(options: {
   await untilAborted(
     runUnattended({
       ...brain,
+      ownerLanguage: undefined,
       runId,
       signal,
       rules,

@@ -133,7 +133,7 @@ import {
   type Told,
   type UnheardChange,
 } from "./call-records.ts";
-import { cardLanguage } from "./card-language.ts";
+import { cardLanguage, ownerLanguage } from "./card-language.ts";
 import {
   partsTold,
   repliesNotGiven,
@@ -229,9 +229,6 @@ import {
   recordCallersTold,
   tellOwnerOfCaller,
   findingsOfCall,
-  newestOwnerSession,
-  ownerLanguage,
-  ownerSessions,
   tellOwnerOfCallWork,
   toldSources,
 } from "./caller-messages.ts";
@@ -644,6 +641,8 @@ import type { PreviousTask } from "./learning/brain-learning-tools.ts";
 import { canCorrect, reviewBrainTask, type NativeReviewPaths } from "./learning/native-review.ts";
 import { endedSince, STOPPED_BY_ITSELF } from "./ended-work.ts";
 import { errandTexts } from "./errand-texts.ts";
+import { goalTexts } from "./goal-texts.ts";
+import { ownerSessions } from "./owner-sessions.ts";
 import type { ExternalPhoneBindOptions } from "./external-phone-policy.ts";
 import {
   PhoneAuthThrottle,
@@ -4390,7 +4389,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const incomingCalls = new IncomingCallReports({
     ledger,
     read: options.readIncomingCall,
-    localeOf: (sessionId) => sessionLocale(sessionId),
     scrub: (text) => scrubPersonalData(text, { stripForbiddenSections: true }),
     timeZone: options.phoneTimeZone,
     publish: (event) => service.publish(event),
@@ -5435,9 +5433,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       return undefined;
     }
   };
-  /** The language in which the owner reads of a call that had this session. */
-  const localeForOwner = (sessionId: string): VoiceLocale =>
-    sessionLocale(newestOwnerSession(ledger.database) ?? sessionId) ?? "en";
   const deviceContext = (task: ActiveTask, operator: OperatorContract) => {
     const { sessionId } = task;
     const voice = currentVoice(sessionId);
@@ -8192,20 +8187,20 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       ) ?? { running: false, onCard: false, onlyLooks: false, finished: [] },
     isReportDue: (sessionId, call) =>
       outboundErrands?.isReportDue(sessionId) === true || incomingCalls.isDue(sessionId, call),
-    lookUnfinished: (sessionId) => errandTexts(localeForOwner(sessionId)).calendar.unfinished,
+    lookUnfinished: (sessionId) => errandTexts(cardLanguage(ledger, sessionId)).calendar.unfinished,
     writeOfCall:
       options.writeCallWork &&
       (async (work) => {
         const written = await options.writeCallWork!(
           findingsOfCall(ledger, work),
-          localeForOwner(work.sessionId),
+          ownerLanguage(ledger),
           work.sessionId,
         );
         return written?.report;
       }),
     tellOfCall: (work, report) => {
       const { chat, about, text, event } = tellOwnerOfCallWork(ledger, work, {
-        locale: localeForOwner(work.sessionId),
+        locale: ownerLanguage(ledger),
         report,
       });
       const alert = jobAlerts.posted(chat, event, text, [{ about, status: work.status }]);
@@ -8416,9 +8411,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             dedupeKey: eventId,
             title,
             text:
-              message ??
-              failureSummary ??
-              "Several checks couldn’t finish. They’ll retry automatically.",
+              message ?? failureSummary ?? goalTexts(cardLanguage(ledger, sessionId)).checksFailed,
             status,
           });
           return () => service.resultSaved(sessionId, eventId);
@@ -8457,6 +8450,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             };
           },
           rules: () => ownerRules(sessionId),
+          language: cardLanguage(ledger, sessionId),
           timeZone: options.ownerClock?.timeZone,
         });
         const text = answer.message;
@@ -8489,6 +8483,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       isChat: true,
       standingInstructions: () => ownerRules(sessionId),
     }),
+    language: (sessionId) => cardLanguage(ledger, sessionId),
     transaction: (work) => ledger.database.transaction(work)(),
     callsAt(at) {
       const { full } = clockIn(options.ownerClock?.timeZone, true);
@@ -14468,7 +14463,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       },
       summarizeCall: options.summarizeCall,
       writeCallWork: options.writeCallWork,
-      ownerLocale: sessionLocale,
+      ownerLocale: (sessionId) => cardLanguage(ledger, sessionId),
+      chatLocale: (chat) => service.ownerChatLanguage(chat),
       timeZone: options.phoneTimeZone,
       ownerTimeZone: () => options.ownerClock?.timeZone,
       bookingCalendar: (phoneSessionId, isAuthorized) =>
