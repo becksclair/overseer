@@ -58,6 +58,7 @@ const options = {
   timeoutMs: 20_000,
   onUsage: meter.observe,
   onError: (error: unknown) => {
+    meter.lost();
     throw error;
   },
 };
@@ -72,7 +73,7 @@ const asks = Array.from({ length: Number(values.runs) }, () => HANG_UP_TURNS)
 const judged = await Promise.all(
   asks.map(async (turn) => {
     const release = await meter.hold(costUsd);
-    if (!release) throw new Error(meter.refusal());
+    if (!release) throw new Error(meter.refusal(costUsd));
     const { said, reply, askedEarlier } = turn;
     const dialogue = [{ role: "user" as const, text: said }];
     const [promised, onCall, afterwards, isOpen] = await Promise.all([

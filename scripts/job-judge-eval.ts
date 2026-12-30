@@ -81,13 +81,14 @@ if (import.meta.main) {
     const judged = await Promise.all(
       asks.map(async (one) => {
         const release = await meter.hold(costUsd);
-        if (!release) throw new Error(meter.refusal());
+        if (!release) throw new Error(meter.refusal(costUsd));
         const reads: string[] = [];
         const options = {
           apiKey,
           onUsage: meter.observe,
           onError: (error: unknown) => {
             failed++;
+            meter.lost();
             console.error(String(error));
           },
           // The judge only tells its verdict. What it read shows why.

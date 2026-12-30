@@ -2755,7 +2755,7 @@ export async function placeCall(
   let dialedAt: number | undefined;
   const extras = paidExtras();
   /** Clips of scripted lines, noted beside the call as each is made. */
-  const lineClips = meterCalls();
+  let lineClips: ReturnType<typeof meterCalls> | undefined;
   const removeFolders = async () => {
     for (const folder of [scratch, aside]) await rm(folder, { recursive: true, force: true });
   };
@@ -2784,6 +2784,8 @@ export async function placeCall(
       line: selected.line,
       usd: selected.line === "live" ? liveUsd(legs, planned) : rehearsalUsd(planned),
     });
+    // After the call, so that the call takes the place of what was held with the key.
+    lineClips = meterCalls();
     if (selected.line === "rehearsal") {
       reader = createReader(mergedEnv.OPENAI_API_KEY ?? "");
       rehearsal = await RehearsalLine.open(reader.read);
@@ -2944,7 +2946,7 @@ export async function placeCall(
       readAloud(text, {
         locale: personaLanguage,
         apiKey: mergedEnv.OPENAI_API_KEY ?? "",
-        purse: lineClips.openai,
+        purse: lineClips!.openai,
       });
     // A public persona speaks only on the phone line, which chooses its own.
     const phonePersona = personaMeta.audience === "public";
@@ -3776,7 +3778,7 @@ export async function placeCall(
     extras.addLedger(ledger);
     note?.settle({ usd, seconds, ...extras.spent });
     // The clips are in the spending record already, under a note of their own.
-    extras.addUsd(lineClips.usd);
+    extras.addUsd(lineClips?.usd ?? 0);
     Object.assign(report.voices as object, extras.spent);
     report.brain = brainRecord(ledger);
     if (selected.apparitionLab) report.labUsage = labUsage(ledger);

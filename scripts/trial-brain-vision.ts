@@ -7,6 +7,7 @@ import { randomInt } from "node:crypto";
 import { isAbsolute } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { crc32, deflateSync } from "node:zlib";
+import { openPaidRun } from "./project-env.ts";
 import {
   brainRunReceipt,
   FIREWORKS_BRAIN_MODEL,
@@ -22,7 +23,7 @@ import {
 } from "../packages/operator-contract/src/index.ts";
 
 export const FIREWORKS_ENDPOINT = "https://api.fireworks.ai/inference/v1/chat/completions";
-export const USAGE = "Usage: bun run scripts/trial-brain-vision.ts --live";
+export const USAGE = "Usage: OVERSEER_VOICE_PURPOSE=… bun run scripts/trial-brain-vision.ts --live";
 
 const { name: tool, inputSchema } = skyCuaObserveTool;
 const REASONING_FIELDS = ["reasoning_content", "reasoning", "reasoning_text"] as const;
@@ -717,6 +718,8 @@ if (import.meta.main) {
     console.error(USAGE);
     process.exitCode = 1;
   } else {
+    // Well over what its two requests cost, which it does not note.
+    openPaidRun(0.05);
     try {
       const path = process.env.OVERSEER_FIREWORKS_KEY_FILE;
       check(path && isAbsolute(path), "Missing key file");

@@ -63,6 +63,8 @@ type Sitting = {
   opening?: (desk: string | undefined) => unknown;
   /** Each time the run books what it has cost. */
   onBooked?: () => void;
+  /** What an earlier run of its kind has cost, which this one so holds. */
+  earlierUsd?: number;
 };
 
 /** Plays the scene on a lab that only keeps what her own model cost. */
@@ -77,6 +79,7 @@ async function sitting(
     openLine = () => ({ close: async () => {} }),
     opening,
     onBooked,
+    earlierUsd,
   }: Sitting = {},
 ) {
   const home = await freshTestDirectory("awareness-spend-");
@@ -100,6 +103,11 @@ async function sitting(
     close: async () => {},
     ...labbed,
   };
+  if (earlierUsd)
+    noteCall({ line, usd: 0, harness: "voices" }, { path, env: {} }).settle({
+      usd: earlierUsd,
+      seconds: 60,
+    });
   const env = limitUsd === undefined ? {} : { OVERSEER_VOICE_PURPOSE: "a limited run" };
   const opened: { programTool?: boolean | undefined; spend?: { url: string } | undefined }[] = [];
   const ran = run(
@@ -130,6 +138,10 @@ async function sitting(
           settle: (cost) => {
             onBooked?.();
             note.settle(cost);
+          },
+          soFar: (cost) => {
+            onBooked?.();
+            note.soFar(cost);
           },
         };
       },
@@ -412,9 +424,14 @@ async function capped(
         books?.(path);
         const note = noteCall({ ...call, harness: "voices" }, { path, env });
         return {
+          ...note,
           settle: (cost) => {
             books?.(path);
             note.settle(cost);
+          },
+          soFar: (cost) => {
+            books?.(path);
+            note.soFar(cost);
           },
         };
       },
@@ -805,6 +822,36 @@ test("a rehearsal is cut short once her own model's calls reach the limit", asyn
   // A leak is one however the sitting ended.
   await Bun.write(join(own, "typed.json"), JSON.stringify({ ...record, ledger: [CANARY] }));
   expect(await assessTyped(own, undefined, () => "invented")).toBe(1);
+});
+
+test("a rehearsal under way keeps what it holds, and gives the rest back once it is over", async () => {
+  judges = [greeted, judged({ claims: [], remarks: [] })];
+  let books = 0;
+  const thirdTime = Promise.withResolvers<void>();
+  let during: number | undefined;
+  let asked: number | undefined;
+  const started = await sitting("rehearsal", {
+    // Its hold takes all of it, and is there for the run's own calls.
+    limitUsd: 1,
+    earlierUsd: 1,
+    // By the third time the second is in the books.
+    onBooked: () => void (++books === 3 && thirdTime.resolve()),
+    send: async () => {
+      await thirdTime.promise;
+      during = started.spent().voices!.usd;
+      const room = await atDesk(started.opened[0]!.spend?.url, "/hold", request(0.1));
+      asked = room.status;
+      const { id } = (await room.json()) as { id: string };
+      await atDesk(started.opened[0]!.spend?.url, "/settle", { id, used: 0 });
+      return { askedAt: Date.now(), outcome: "TaskCompleted", declined: [] };
+    },
+  });
+  await started.ran;
+
+  expect(asked).toBe(200);
+  // The earlier run, and all that this one held, of which $0.25 is spent.
+  expect(during).toBeCloseTo(2);
+  expect(started.spent().voices!.usd).toBeCloseTo(1.25);
 });
 
 test("the voices count towards the limit, and words under way at the cut are booked", async () => {

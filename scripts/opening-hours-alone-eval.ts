@@ -185,8 +185,9 @@ const manager = new BrainOperatorManager({
   anthropicKeyFile,
   onUsage: meter.observe,
   onDiagnostic: ({ type, error }) => {
-    if (type === "model.request_failed" || type === "model.failed")
-      refused.push(`${type}: ${String(error)}`);
+    if (type !== "model.request_failed" && type !== "model.failed") return;
+    meter.lost();
+    refused.push(`${type}: ${String(error)}`);
   },
 });
 

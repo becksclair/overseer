@@ -278,6 +278,7 @@ async function main() {
       return { ...row, ...verdict };
     } catch (error) {
       lost++;
+      meter.lost();
       console.error(`${paper.id}: ${error instanceof Error ? error.message : String(error)}`);
     } finally {
       release();

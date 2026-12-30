@@ -130,7 +130,7 @@ if (import.meta.main) {
     let failed = 0;
     const ask = async (one: Case) => {
       const release = await meter.hold(priceOf(one));
-      if (!release) throw new Error(meter.refusal());
+      if (!release) throw new Error(meter.refusal(priceOf(one)));
       const answers: string[] = [];
       const since = Date.now();
       const judge = createToolIntentJudge({
@@ -138,6 +138,7 @@ if (import.meta.main) {
         onUsage: meter.observe,
         onError: (error) => {
           failed++;
+          meter.lost();
           console.error(String(error));
         },
         // The check only tells its verdict. Its answers show which of them stood in the way.

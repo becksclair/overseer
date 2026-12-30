@@ -59,6 +59,7 @@ export async function countedClassifier(options: {
     fetch: ask as typeof fetch,
     onUsage: meter.observe,
     onError: (error) => {
+      meter.lost();
       throw error;
     },
   });

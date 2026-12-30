@@ -240,6 +240,7 @@ if (import.meta.main) {
       onUsage: meter.observe,
       onError: (error) => {
         failed++;
+        meter.lost();
         console.error(String(error));
       },
       // The judge only tells a verdict it is sure of. This shows what it leaned to.
@@ -263,7 +264,7 @@ if (import.meta.main) {
       const when = isOnAll || !values.dates ? "" : `, on ${date}`;
       const isCompared = group === "added" || group === "dated" || spokenOver !== undefined;
       const release = await meter.hold(costUsd);
-      if (!release) throw new Error(meter.refusal());
+      if (!release) throw new Error(meter.refusal(costUsd));
       given = new Map();
       day = date;
       const started = performance.now();

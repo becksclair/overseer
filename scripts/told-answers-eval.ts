@@ -83,6 +83,7 @@ if (import.meta.main) {
       mayAsk: () => true,
       signal: new AbortController().signal,
     });
+    if (call.answers.some((_, index) => told[index] === undefined)) meter.lost();
     return call.answers.map((answer, index) => ({ call, answer, told: told[index] }));
   };
 
@@ -90,8 +91,10 @@ if (import.meta.main) {
   const calls = values.long ? longCalls(chosen) : chosen;
   for (let run = 1; run <= Number(values.runs); run++) {
     const verdicts: Awaited<ReturnType<typeof judge>> = [];
-    for (let at = 0; at < calls.length; at += 8)
+    for (let at = 0; at < calls.length; at += 8) {
+      meter.allow();
       verdicts.push(...(await Promise.all(calls.slice(at, at + 8).map(judge))).flat());
+    }
     const wrong = { hidden: 0, repeated: 0, "no verdict": 0 };
     for (const { call, answer, told } of verdicts) {
       const heard = wasTold(answer.how);

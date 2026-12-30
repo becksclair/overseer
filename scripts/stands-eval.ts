@@ -7,11 +7,10 @@
  * It also says how much later work starts for what the list of requests is asked besides.
  *
  * Usage: bun scripts/stands-eval.ts [--runs 1] [--group tuning|held|fresh] [--name <part of it>]
- *          [--at-once 40] [--verbose] [--limit 0.05] [--books <file>]
+ *          [--at-once 40] [--verbose] [--limit 0.05]
  *
  * `--at-once` is how many turns are judged at the same time. `--limit` is the most, in dollars, that
- * may be noted for the purpose in `OVERSEER_VOICE_PURPOSE`. `--books` notes the cost in another file
- * than the one that all scripts share.
+ * may be noted for the purpose in `OVERSEER_VOICE_PURPOSE`.
  */
 import { parseArgs } from "node:util";
 import {
@@ -34,15 +33,11 @@ const { values } = parseArgs({
     "at-once": { type: "string", default: "40" },
     verbose: { type: "boolean" },
     limit: { type: "string", default: "0.05" },
-    books: { type: "string" },
   },
 });
 const apiKey = projectOpenAiKey();
 if (!apiKey) throw new Error("Needs OPENAI_API_KEY");
-const meter = meterCalls({
-  limitUsd: Number(values.limit),
-  ...(values.books && { path: values.books }),
-});
+const meter = meterCalls({ limitUsd: Number(values.limit) });
 let failed = 0;
 let late = 0;
 
@@ -57,6 +52,7 @@ function timedJudge() {
     timeoutMs: 20_000,
     onUsage: meter.observe,
     onError: (error) => {
+      meter.lost();
       if (error instanceof Error && error.name === "TimeoutError") {
         late++;
         return;
@@ -152,7 +148,10 @@ const judged: Awaited<ReturnType<typeof judge>>[] = [];
 const next = wanted.values();
 await Promise.all(
   Array.from({ length: Number(values["at-once"]) }, async () => {
-    for (const { turn, call } of next) judged.push(await judge(turn, call));
+    for (const { turn, call } of next) {
+      meter.allow();
+      judged.push(await judge(turn, call));
+    }
   }),
 );
 

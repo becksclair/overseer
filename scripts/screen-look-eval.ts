@@ -84,13 +84,15 @@ if (import.meta.main) {
   const apiKey = projectOpenAiKey();
   if (!apiKey) throw new Error("Needs OPENAI_API_KEY");
   const inGroup = ({ group }: ScreenTurn) => !values.group || group === values.group;
+  const meter = meterCalls();
   let failed = 0;
   const classify = createDecisionsClassifier({
     apiKey,
     timeoutMs: 20_000,
-    onUsage: meterCalls().observe,
+    onUsage: meter.observe,
     onError: (error) => {
       failed++;
+      meter.lost();
       console.error(String(error));
     },
   });
@@ -100,7 +102,8 @@ if (import.meta.main) {
     const times: number[] = [];
     for (let run = 0; run < Number(values.runs); run++) {
       const verdicts: { turn: ScreenTurn; intent: string; answer?: TurnAnswer }[] = [];
-      for (let at = 0; at < turns.length; at += 12)
+      for (let at = 0; at < turns.length; at += 12) {
+        meter.allow();
         verdicts.push(
           ...(await Promise.all(
             turns.slice(at, at + 12).map(async (turn) => {
@@ -119,6 +122,7 @@ if (import.meta.main) {
             }),
           )),
         );
+      }
       const errors = verdicts.filter(({ turn, intent }) => faultOf(turn, intent));
       for (const kind of ["unasked", "missed", "undone"] as const)
         wrong[kind].push(

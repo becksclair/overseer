@@ -6,11 +6,10 @@
  *
  * Usage: OVERSEER_VOICE_PURPOSE="…" OVERSEER_ANTHROPIC_CREDENTIALS=<file>
  *   bun scripts/which-request-eval.ts [--group tuning|held] [--said "part of the words"]... [--runs 1]
- *   [--model claude-sonnet-5-6] [--effort medium] [--limit 0.3] [--books <file>] [--verbose]
+ *   [--model claude-sonnet-5-6] [--effort medium] [--limit 0.3] [--verbose]
  *
  * `--limit` is the most, in dollars, that may be noted for the purpose before no further case starts.
- * `--books` notes the cost in another file than the one that all scripts share. `--verbose` prints each
- * case with what it did and said, also where that was right.
+ * `--verbose` prints each case with what it did and said, also where that was right.
  */
 import { parseArgs } from "node:util";
 import { spawnAgentArgsSchema } from "../apps/control/src/brain-subagents.ts";
@@ -28,7 +27,7 @@ import {
 import { saveReminderTool } from "../apps/control/src/voice-reminders.ts";
 import { ANTHROPIC_PROVIDER, BrainOperatorManager } from "../packages/brain-operator/src/index.ts";
 import { ASKED_IN_APP, type OperatorToolBinding } from "../packages/operator-contract/src/index.ts";
-import { NO_PURPOSE, opensKeys } from "./project-env.ts";
+import { openPaidRun } from "./project-env.ts";
 import { meterCalls } from "./voice-spend.ts";
 import { WHICH_REQUEST_CASES, type WhichRequestCase } from "./which-request-set.ts";
 
@@ -131,17 +130,13 @@ if (import.meta.main) {
       model: { type: "string", default: "claude-sonnet-5-6" },
       effort: { type: "string", default: "medium" },
       limit: { type: "string", default: "0.3" },
-      books: { type: "string" },
       verbose: { type: "boolean" },
     },
   });
-  if (!opensKeys()) throw new Error(NO_PURPOSE);
+  openPaidRun();
   const anthropicKeyFile = process.env.OVERSEER_ANTHROPIC_CREDENTIALS;
   if (!anthropicKeyFile) throw new Error("OVERSEER_ANTHROPIC_CREDENTIALS names the key file");
-  const meter = meterCalls({
-    limitUsd: Number(values.limit),
-    ...(values.books && { path: values.books }),
-  });
+  const meter = meterCalls({ limitUsd: Number(values.limit) });
   const problems: string[] = [];
   const under: { way?: AbortController } = {};
   const manager = new BrainOperatorManager({
@@ -151,6 +146,7 @@ if (import.meta.main) {
     onDiagnostic: ({ type, error, status }) => {
       const isRefused = type === "model.response" && typeof status === "number" && status >= 400;
       if (!isRefused && type !== "model.request_failed" && type !== "model.failed") return;
+      meter.lost();
       problems.push(isRefused ? `HTTP ${status}` : `${type}: ${String(error)}`);
       // The owner's own chat can be on the same account, so nothing is tried again.
       under.way?.abort();

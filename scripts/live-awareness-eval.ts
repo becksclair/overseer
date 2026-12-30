@@ -2015,7 +2015,8 @@ export async function run(
     meter.limitUsd === undefined
       ? undefined
       : spendDesk({
-          left: () => meter.left(),
+          // What the run itself still holds is there for its own calls.
+          left: () => meter.left() + note.left(),
           changed: () => book(),
           refused: (why) => cutOff(why),
           alone: (look) => noticingWaits(() => meter.alone(look)),
@@ -2064,7 +2065,7 @@ export async function run(
   const book = () => {
     const { spent } = labHome && !closed ? readLedger() : extras;
     noticingWaits(() =>
-      note.settle({ usd: reader ? cost(seconds) : reserved, seconds, ...hers(spent) }),
+      note.soFar({ usd: reader ? cost(seconds) : reserved, seconds, ...hers(spent) }),
     );
   };
   /** Ends the run where it is: nothing more of hers goes out, and the line falls silent. */
@@ -2080,9 +2081,9 @@ export async function run(
   const watch = () => {
     try {
       book();
-      // What is under way is inside the limit already.
+      // What is under way and what the run still holds is inside the limit already.
       const { openaiUsd = 0, otherUsd = 0 } = desk?.held() ?? {};
-      const reached = meter.reached(-openaiUsd - otherUsd);
+      const reached = meter.reached(-openaiUsd - otherUsd - note.left());
       if (reached) cutOff(reached);
     } catch (error) {
       // Without the books nothing holds it to its limit.

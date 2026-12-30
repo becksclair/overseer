@@ -440,10 +440,21 @@ test("runs that start at the same moment cannot take the last room of the shared
 test("without a limit for all runs, or with one that says nothing clear, no run starts", () => {
   const path = record();
   const file = join(dirname(path), "voice-tests-limit.json");
-  for (const text of ["", "null", "5", '{"usd": 5}', '{"usd": "5", "since": "2026-12-24"}']) {
+  const unclear = [
+    "",
+    "null",
+    "5",
+    '{"usd": 5}',
+    '{"usd": "5", "since": "2026-12-24"}',
+    '{"usd": 1e999, "since": "2026-12-24"}',
+  ];
+  for (const text of unclear) {
     writeFileSync(file, text);
     expect(() => noteCall(call(0.1), { path, now })).toThrow("does not say");
   }
+  // Nothing booked until then would count against it.
+  setSharedLimit(path, 5, "9999-01-01T00:00Z");
+  expect(() => noteCall(call(0.1), { path, now })).toThrow("No paid test run starts before 9999");
   rmSync(file);
   expect(() => noteCall(call(0.1), { path, now })).toThrow("No paid test run starts without");
   expect(() => meterCalls({ usd: 0.1, path, env: {} })).toThrow(LimitReached);
@@ -477,6 +488,8 @@ test("a run that is under way starts no further call once all runs have spent th
 
   expect(meter.left()).toBeCloseTo(0.05, 8);
   expect(await meter.hold(0.1, 0.1)).toBeUndefined();
+  // Also one whose price is only a guess.
+  expect(await meter.hold(0.1)).toBeUndefined();
   expect(meter.refusal(0.1)).toContain("$0.950 is spent and held by all test runs");
   await expect(meter.openai.hold(0.1)).rejects.toThrow(LimitReached);
   expect(await meter.hold(0.04, 0.04)).toBeFunction();
@@ -505,6 +518,14 @@ test("a run holds what the dearest of its kind have cost, and its script's guess
   // The script knows that this one cannot cost more.
   noteCall({ ...call(0.02), isMost: true }, { path, now });
   expect(usd() - before).toBeCloseTo(0.52);
+  // However many of those there are, the one that cost something is not forgotten.
+  for (let i = 0; i < 25; i++)
+    noteCall(call(0.05), { path, now: new Date(now.getTime() + 1_000) }).settle({
+      usd: 0,
+      seconds: 0,
+    });
+  noteCall(call(0.05), { path, now });
+  expect(usd() - before).toBeCloseTo(0.97);
 });
 
 test("model calls draw on what their run holds, which is free again only once it ends by itself", async () => {
@@ -544,4 +565,56 @@ test("a run's first line takes the place of what it held as it took the key", as
   );
   expect(await run.exited).toBe(0);
   expect(spentIn(path)).toBeCloseTo(0.7, 8);
+});
+
+/** What a run that is killed after `does` leaves held, of $1 that all runs share. */
+async function left(does: string) {
+  const path = setSharedLimit(record(), 1);
+  const run = ownProcess(path, undefined, `${does}; process.kill(process.pid, "SIGKILL");`);
+  await run.exited;
+  expect(run.signalCode).toBe("SIGKILL");
+  return spentIn(path);
+}
+
+test("within a run nothing makes smaller what it held as it took the key", async () => {
+  const key = "holdRun({ usd: 1 }, { path })";
+  // Its own limit counts what is noted for the purpose, and that is its own hold.
+  expect(await left(`${key}; meterCalls({ limitUsd: 1, path })`)).toBeCloseTo(1, 8);
+  // `meter` was there before the key was taken.
+  expect(await left(`${key}; meter.add("openai", 0.01)`)).toBeCloseTo(1, 8);
+  expect(await left(`${key}; (await meter.hold(0.2))()`)).toBeCloseTo(1, 8);
+  expect(await left(`${key}; noteCall({ line: "rehearsal", usd: 0 }, { path })`)).toBeCloseTo(1, 8);
+  // A line that finds no room takes the place of nothing.
+  expect(
+    await left(`${key}; try { noteCall({ line: "live", usd: 2 }, { path }) } catch {}`),
+  ).toBeCloseTo(1, 8);
+});
+
+test("a call that says what it has cost so far keeps the rest of its hold until it is over", () => {
+  const path = setSharedLimit(record(), 0.5);
+  const note = noteCall(call(0.4), { path, now });
+  note.soFar({ usd: 0.01, seconds: 1, openaiUsd: 0.02 });
+  expect(spentIn(path)).toBeCloseTo(0.4);
+  expect(note.left()).toBeCloseTo(0.37);
+  expect(() => noteCall(call(0.2), { path, now })).toThrow(LimitReached);
+  // More than it held counts as it comes.
+  note.soFar({ usd: 0.3, seconds: 9, openaiUsd: 0.02, otherUsd: 0.1 });
+  expect(spentIn(path)).toBeCloseTo(0.42);
+  expect(note.left()).toBe(0);
+
+  note.settle({ usd: 0.03, seconds: 9 });
+  expect(spentIn(path)).toBeCloseTo(0.03);
+});
+
+test("a run with a call that got no answer gives nothing back", async () => {
+  const path = record();
+  const run = ownProcess(
+    path,
+    undefined,
+    `const run = meterCalls({ usd: 0.4, path });
+     run.add("openai", 0.1);
+     run.lost();`,
+  );
+  expect(await run.exited).toBe(0);
+  expect(spentIn(path)).toBeCloseTo(0.4, 8);
 });

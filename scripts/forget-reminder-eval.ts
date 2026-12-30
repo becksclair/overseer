@@ -21,11 +21,13 @@ const { values } = parseArgs({
 const apiKey = projectOpenAiKey();
 if (!apiKey) throw new Error("OPENAI_API_KEY is needed");
 
+const meter = meterCalls();
 const classify = createDecisionsClassifier({
   apiKey,
   timeoutMs: 20_000,
-  onUsage: meterCalls().observe,
+  onUsage: meter.observe,
   onError: (error) => {
+    meter.lost();
     throw error;
   },
 });
@@ -35,6 +37,7 @@ const kinds = ["Mac", "Mac, briefed", "Mac in use", "Mac in use, briefed", "plai
 for (const kind of kinds)
   for (const working of [true, false]) {
     const said = turns.filter(({ onlyRunning }) => working || !onlyRunning);
+    meter.allow();
     const verdicts = await Promise.all(
       said.map(async (turn) => {
         let answer: TurnAnswer | undefined;

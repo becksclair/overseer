@@ -7,7 +7,7 @@
  * Usage: OVERSEER_VOICE_PURPOSE="…" OVERSEER_ANTHROPIC_CREDENTIALS=<file>
  *   bun scripts/own-message-language-eval.ts [--chat en|es-ES|it-IT] [--call es-ES|it-IT|en]
  *   [--report "summed up"|quoted] [--runs 10] [--at-once 10] [--model claude-sonnet-5-6]
- *   [--effort medium] [--limit 1] [--books <file>] [--verbose]
+ *   [--effort medium] [--limit 1] [--verbose]
  *
  * `--runs` is for each kind of report of each pair of a chat and a call. `--limit` is the most, in
  * dollars, that may be noted for the purpose before no further run starts. `--verbose` prints every
@@ -21,7 +21,7 @@ import { ANTHROPIC_PROVIDER, BrainOperatorManager } from "../packages/brain-oper
 import { ASKED_IN_APP, type OperatorContract } from "../packages/operator-contract/src/index.ts";
 import type { VoiceLocale } from "../packages/protocol/src/index.ts";
 import { OWN_MESSAGE_CASES, writtenIn } from "./own-message-language-set.ts";
-import { NO_PURPOSE, opensKeys } from "./project-env.ts";
+import { openPaidRun } from "./project-env.ts";
 import { meterCalls } from "./voice-spend.ts";
 
 /** More than one message has cost. */
@@ -39,17 +39,13 @@ const { values } = parseArgs({
     effort: { type: "string", default: "medium" },
     "at-once": { type: "string", default: "10" },
     limit: { type: "string", default: "1" },
-    books: { type: "string" },
     verbose: { type: "boolean" },
   },
 });
-if (!opensKeys()) throw new Error(NO_PURPOSE);
+openPaidRun();
 const anthropicKeyFile = process.env.OVERSEER_ANTHROPIC_CREDENTIALS;
 if (!anthropicKeyFile) throw new Error("OVERSEER_ANTHROPIC_CREDENTIALS names the key file");
-const meter = meterCalls({
-  limitUsd: Number(values.limit),
-  ...(values.books && { path: values.books }),
-});
+const meter = meterCalls({ limitUsd: Number(values.limit) });
 const problems: string[] = [];
 /** What the chat of each thread is in. */
 const chats = new Map<string, VoiceLocale>();
@@ -62,8 +58,10 @@ const manager = new BrainOperatorManager({
   onDiagnostic: ({ type, error, status }) => {
     if (type === "model.response" && typeof status === "number" && status >= 400)
       problems.push(`HTTP ${status}`);
-    else if (type === "model.request_failed" || type === "model.failed")
+    else if (type === "model.request_failed" || type === "model.failed") {
+      meter.lost();
       problems.push(`${type}: ${String(error)}`);
+    }
   },
 });
 const selection = {

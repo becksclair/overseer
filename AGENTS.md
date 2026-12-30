@@ -57,7 +57,7 @@ This covers live calls, model comparisons and any other eval that spends credit.
 - **Share calls.** Put several checks, and compatible changes from other branches, into one call. Use a replayed opening where the scenario allows it.
 - **Use the ChatGPT plan** when it offers the same model through the path under test.
 - **Stay under the shared limit.** All paid runs draw on one sum, which only the coordinator sets, in `~/.overseer/voice-tests-limit.json` (`{"usd": 5, "since": "2026-12-30T20:00"}`). Without the file or without room no run gets the project's key.
-- **A run holds its price from the start**: what such runs have cost, or for a first one what the script or `OVERSEER_VOICE_USD` says. Calls metered with `meterCalls` stop at the limit, and a run that is killed keeps its hold.
+- **A run holds its price from the start**: what such runs have cost, or for a first one what the script or `OVERSEER_VOICE_USD` says. Calls metered with `meterCalls` stop at the limit. Only what a run has settled is given back, so one that is killed, or had a call without an answer, keeps its hold.
 
 Save on the number and length of calls, never on their realism. Both sides of a live call stay on a voice model that hears and speaks like a person. Never replace the simulated person with a text model and synthesized speech. `verify-overseer-voice` explains how to rehearse, probe, replay and see what was already spent.
 

@@ -4,9 +4,9 @@
  * what came of the job: whether it takes back what she said, and whether it still shows what failed.
  *
  * Usage: bun scripts/told-wrong-eval.ts [--runs 1] [--group tuning|held] [--name <part of it>]
- *          [--limit 0.05] [--books <file>] [--price]
+ *          [--limit 0.05] [--price]
  *
- * `--limit`, `--books` and `--price` are as in `job-judge-eval.ts`.
+ * `--limit` and `--price` are as in `job-judge-eval.ts`.
  */
 import { parseArgs } from "node:util";
 import { priceLlmUsage } from "../apps/control/src/usage-pricing.ts";
@@ -26,7 +26,6 @@ if (import.meta.main) {
       group: { type: "string" },
       name: { type: "string", default: "" },
       limit: { type: "string", default: "0.05" },
-      books: { type: "string" },
       price: { type: "boolean" },
     },
   });
@@ -41,23 +40,21 @@ if (import.meta.main) {
   if (!values.price) {
     const apiKey = projectOpenAiKey();
     if (!apiKey) throw new Error("Needs OPENAI_API_KEY");
-    const meter = meterCalls({
-      limitUsd: Number(values.limit),
-      ...(values.books && { path: values.books }),
-    });
+    const meter = meterCalls({ limitUsd: Number(values.limit) });
     let failed = 0;
     const judges = createEntryJudges({
       apiKey,
       onUsage: meter.observe,
       onError: (error) => {
         failed++;
+        meter.lost();
         console.error(String(error));
       },
     });
     const judged = await Promise.all(
       asks.map(async (one) => {
         const release = await meter.hold(costUsd);
-        if (!release) throw new Error(meter.refusal());
+        if (!release) throw new Error(meter.refusal(costUsd));
         const { request, parts, isOrderLost } = one;
         const goodbye = one.call.findIndex(([who]) => who === "bye");
         const call = one.call.map((step, place): CallStep => {

@@ -1233,8 +1233,8 @@ const rehearsalSummary =
  * The daemon's own reader on the model that the call's operator runs on. It reads outside the wall,
  * where a ChatGPT sign-in never goes, so it asks for that model with the project's API key.
  */
-function labReader(apiKey: string, onUsage: ReturnType<typeof meterCalls>["observe"]): CallReader {
-  const ask = async (instructions: string, input: string) => {
+function labReader(apiKey: string, meter: ReturnType<typeof meterCalls>): CallReader {
+  const read = async (instructions: string, input: string) => {
     const createdAt = new Date().toISOString();
     const response = await fetch("https://api.openai.com/v1/responses", {
       method: "POST",
@@ -1254,13 +1254,22 @@ function labReader(apiKey: string, onUsage: ReturnType<typeof meterCalls>["obser
       response,
       DEFAULT_BRAIN_MODEL,
       createdAt,
-      onUsage,
+      meter.observe,
     )) as { output: { content?: { type: string; text?: string }[] }[] };
     return output
       .flatMap(({ content }) => content ?? [])
       .findLast(({ type }) => type === "output_text")?.text;
   };
-  return { ask };
+  return { ask: (...asked) => answeredOr(meter, () => read(...asked)) };
+}
+
+/** Asks only while the limit has room, and keeps what the run holds if no answer comes. */
+async function answeredOr<T>(meter: ReturnType<typeof meterCalls>, ask: () => Promise<T>) {
+  meter.allow();
+  return ask().catch((error: unknown) => {
+    meter.lost();
+    throw error;
+  });
 }
 
 /** Written when the call happens, so a saved call can't be graded against another request. */
@@ -1400,12 +1409,14 @@ if (import.meta.main) {
   const apiKey = metered ? projectOpenAiKey() : undefined;
   if (metered && !apiKey) throw Error("OPENAI_API_KEY required for post-call review");
   const meter = metered ? meterCalls() : undefined;
+  const judgeErrand =
+    meter && createErrandJudge({ apiKey: apiKey!, onUsage: meter.observe, onError: meter.lost });
   const judge = rehearsalReview(
     () => join(dir!, "report.json"),
-    metered ? createErrandJudge({ apiKey: apiKey!, onUsage: meter!.observe }) : undefined,
+    judgeErrand && ((...asked) => answeredOr(meter!, async () => judgeErrand(...asked))),
   );
 
-  const reader = metered ? labReader(apiKey!, meter!.observe) : undefined;
+  const reader = meter && labReader(apiKey!, meter);
   const readBooking = rehearsalBooking(
     () => join(dir!, "report.json"),
     reader && createBookingReader(reader),

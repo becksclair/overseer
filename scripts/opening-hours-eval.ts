@@ -374,6 +374,7 @@ if (import.meta.main) {
       onDiagnostic: ({ type, error, status }) => {
         const isRefused = type === "model.response" && typeof status === "number" && status >= 400;
         if (!isRefused && type !== "model.request_failed" && type !== "model.failed") return;
+        meter.lost();
         problems.push(isRefused ? `HTTP ${status}` : `${type}: ${String(error)}`);
         // The owner's own chat can be on the same account, so nothing is tried again.
         for (const each of underWay) each.abort();

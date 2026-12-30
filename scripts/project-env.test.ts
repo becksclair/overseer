@@ -35,7 +35,7 @@ const purpose = { OVERSEER_VOICE_PURPOSE: "an invented purpose", OVERSEER_VOICE_
 
 /** Copies what hands out the key, so that the checkout it belongs to is the invented one. */
 async function ownScripts(root: string) {
-  for (const name of ["project-env.ts", "voice-spend.ts"])
+  for (const name of ["project-env.ts", "voice-spend.ts", "lab-clock.ts"])
     await copyFile(join(import.meta.dir, name), join(root, "scripts", name));
   await symlink(join(import.meta.dir, "../apps"), join(root, "apps"));
   return join(root, "scripts/project-env.ts");
