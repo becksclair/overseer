@@ -144,7 +144,7 @@ import { hasPhoneHandoff, phoneHandoff, phoneHandoffDialogue } from "./phone-han
 import { type KeyPress, PhoneMenuReader } from "./phone-keypad.ts";
 import { withMarkedCodes, withSpokenCodes } from "./spoken-codes.ts";
 export type { KeyPress };
-export { createCodeEar, writtenCodes } from "./code-ear.ts";
+export { codesAsWritten, createCodeEar, writtenCodes } from "./code-ear.ts";
 export { phoneHandoff, phoneHandoffDialogue };
 export { createPassphraseSpeller } from "./passphrase-speller.ts";
 export { withMarkedCodes, withSpokenCodes };

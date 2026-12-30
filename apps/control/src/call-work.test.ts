@@ -24,7 +24,7 @@ import { FakePhoneLines, openCall, putPhoneLineSettings } from "./phone-runtime-
 import { openAiCall } from "./runtime-fixture.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { type Call, CARDS, openRequestsIn, startTypedWork } from "./typed-work-fixture.ts";
-import { VOICE_SPEAKS_WITH_THEM } from "./voice-note.ts";
+import { VOICE_SPEAKS_WITH_THEM, voiceNoteTag } from "./voice-note.ts";
 
 useBrainDaemon();
 
@@ -2457,6 +2457,38 @@ for (const way of ["placed", "made back to her"])
     await line.work.runtime.outboundErrands.processScheduledWork();
     await until(() => summed.length > 1);
     expect(summed[1]!.foundOnCall).toEqual(summed[0]!.foundOnCall);
+  });
+
+const doubtsCodes = async () =>
+  ({
+    verdict: "answered",
+    evidence: 0,
+    codes: ["SN55027", "QF3085"].map((code) => ({ code, sure: false })),
+  }) as const;
+
+for (const [way, end] of [
+  ["placed", "."],
+  ["placed", ""],
+  ["placed", "..."],
+  ["made back to her", "."],
+] as const)
+  test(`a number that she looked up on a call ${way} is not to be checked, with "${end}"`, async () => {
+    const isBack = way === "made back to her";
+    const options = { judgeErrand: doubtsCodes, judgeCallback: doubtsCodes };
+    const line = isBack ? await callsOff(options) : { ...(await setup(options)), back: undefined };
+    if (!isBack) await line.places("en", { mandate: { action: "information" } });
+    const call = line.back ?? (await line.rings("outbound"));
+    call.says("user", "Which serial number does it have?", 2_000);
+    // What it leaves for the voice begins with a number of its own.
+    const note = `<${voiceNoteTag("line")}>2 pairs came with it.</${voiceNoteTag("line")}>`;
+    await call.ask("They want the serial number.", [{ says: `It is SN-55027${end}\n${note}` }]);
+    call.says("assistant", "It is SN-55027. Is my reference QF-3085?", 3_000);
+    call.says("user", "Yes, SN-55027. That is right.", 4_000);
+    await call.hangUp();
+
+    const reports = isBack ? line.ofBacks : line.reports;
+    await until(() => reports().length > 0);
+    expect(reports()).toEqual([expect.stringContaining("Codes to check with them: QF-3085.")]);
   });
 
 test("work that failed stays out of a report if nothing says which call it was for", async () => {

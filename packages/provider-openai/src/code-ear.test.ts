@@ -1,6 +1,13 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { ownClock } from "@overseer/test-support/clock";
-import { codesIn, createCodeEar, misread, writtenCodes, type CodeEar } from "./code-ear.ts";
+import {
+  codesAsWritten,
+  codesIn,
+  createCodeEar,
+  misread,
+  writtenCodes,
+  type CodeEar,
+} from "./code-ear.ts";
 import { FakeSocket } from "./gateway-fixture.ts";
 import { OpenAiLiveGateway } from "./index.ts";
 
@@ -115,6 +122,33 @@ test("a code that is said again beside itself is one code", () => {
     expect(writtenCodes(said)).toEqual([...written]);
 });
 
+test("a code keeps the hyphens it is written or said with", () => {
+  for (const [said, code, written] of [
+    ["The serial is SN-55027.", "SN55027", "SN-55027"],
+    ["S for Sierra, N for November, dash five five zero, two seven", "SN55027", "SN-55027"],
+    ["ese de Sevilla, ene de Navarra, guion cinco cinco cero, dos siete", "SN55027", "SN-55027"],
+    ["SN 55027, that is SN-55027.", "SN55027", "SN-55027"],
+    ["Ticket 7741-LM", "7741LM", "7741-LM"],
+    ["Order 300-055-866", "300055866", "300-055-866"],
+    ["SN 55027", "SN55027", "SN55027"],
+    // These only keep the figures apart, and the dash stands before the code.
+    ["It is 5-5-0-2-7.", "55027", "55027"],
+    ["It is 5-5-0-27.", "55027", "55027"],
+    ["Dash 4567", "4567", "4567"],
+    ["SN - 55027", "SN55027", "SN-55027"],
+    ["S-N-5-5-0-2-7", "SN55027", "SN55027"],
+    // One of them has it, whichever comes first.
+    ["SN55027, SN-55027", "SN55027", "SN-55027"],
+    ["SN-55027, SN55027", "SN55027", "SN-55027"],
+    ["QF3085: cu, efe, guion, tres cero ocho cinco", "QF3085", "QF-3085"],
+    ["QF3085: cu de Córdoba, efe de Francia, guion, tres, cero, ocho, cinco.", "QF3085", "QF-3085"],
+    ["300055866, 300-055-866", "300055866", "300-055-866"],
+    ["SN300055866: 300-055-866", "SN300055866", "SN300-055-866"],
+    ["QF3085, Q for Quebec, F for Foxtrot, dash, 3085, QF3085", "QF3085", "QF-3085"],
+  ] as const)
+    expect(codesAsWritten(said).get(code)).toBe(written);
+});
+
 test("a code said over and over is one code, unless something else follows", () => {
   for (const [said, code] of [
     ["QF-3085", "QF3085"],
@@ -126,8 +160,26 @@ test("a code said over and over is one code, unless something else follows", () 
     const again = `${said}, `.repeat(200);
     expect(writtenCodes(again)).toContain(code);
     expect(writtenCodes(`${again}9`)).not.toContain(code);
-    // Each of these words could be left out by itself.
-    expect(writtenCodes("OK ".repeat(200) + again)).toContain(code);
+  }
+});
+
+/** How often a part of this many words and repeats is taken out to be looked at. */
+function looksAt(said: string, times: number, end: string): number {
+  const slice = spyOn(Array.prototype, "slice");
+  try {
+    // Each of the words could be left out by itself.
+    writtenCodes("OK ".repeat(times) + said.repeat(times) + end);
+    return slice.mock.calls.length;
+  } finally {
+    slice.mockRestore();
+  }
+}
+
+test("twice as many words and repeats are not gone through four times as often", () => {
+  for (const said of ["QF-3085, ", "QF3085, "]) {
+    expect(writtenCodes("OK ".repeat(200) + said.repeat(200))).toContain("QF3085");
+    for (const end of ["", "9"])
+      expect(looksAt(said, 100, end)).toBeLessThan(2.5 * looksAt(said, 50, end));
   }
 });
 
