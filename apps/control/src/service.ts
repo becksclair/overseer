@@ -10442,6 +10442,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     openCardsOf: (agentId: string) => pluginApprovals.openOf(agentId),
     withdrawCardsOf: (agentId: string) => pluginApprovals.withdrawOf(agentId),
     hasCardToKeep: (agentId: string) => pluginApprovals.outlivesCall(agentId),
+    awaitsOwner: (agentId: string) => pluginApprovals.awaitsOwner(agentId),
     retellWaitingCards: (sessionId: string) => pluginApprovals.retellWaiting(sessionId),
     cardSince: (card: { sessionId: string; approvalId: string }) => pluginApprovals.cardSince(card),
     /** The sessions in which a card or a question waits for the owner. */

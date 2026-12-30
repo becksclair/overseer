@@ -193,6 +193,11 @@ const MAX_ACTIVE_AGENTS_PER_SESSION = 6;
 /** What a worker's message card means for the request that waits for the worker. */
 const MESSAGE_CARD_STAYS =
   "The card stays up after your answer, other requests can go on from then, and the owner is told by itself whether the message went out. But your answer ends this request: you are not called back for it when they tap, and nothing of it is done later. With wait_agent on this worker you are still at the request when they answer the card, however long they take, and learn how it went. What the owner wants done once the message has gone out can be done then, without their asking again. If nothing of this request comes after the message, there is nothing to wait for.";
+/** The same for a card that has outlived the work of its worker. */
+const COMES_BACK =
+  "What the owner wants done once it has gone out can still be done for this request: call wait_agent on this worker, and the request stays open until they have answered.";
+const REQUEST_STAYS =
+  "This request stays open until the owner has answered the card, however long they take. Do what can be done now and end your turn. You are called back here with what came of the card, and finish the rest then. They have the card on their screen, so there is nothing that you need to say about it meanwhile.";
 const LOOKUP_CALL_ONLY = "The source can now be read only during a phone call.";
 const LOOKUP_EXPIRED = "The delayed lookup could not finish in time.";
 const LOOKUP_UNAVAILABLE =
@@ -455,6 +460,13 @@ export type BrainSubagentCoordinatorOptions = {
     /** Whether a card of this worker would stay if its turn ended now. */
     outliveCall: (agentId: string) => boolean;
   };
+  /**
+   * A request waits for the owner's answer to the cards of these workers, because more of it follows.
+   * It then goes on also if its run ends before that. False if this one cannot.
+   */
+  waitsWithCards?: (sessionId: string, taskId: string, agentIds: readonly string[]) => boolean;
+  /** It has what it waited for, or something else to go by. */
+  cardWaitEnded?: (sessionId: string, taskId: string) => void;
   /** A file the owner attached in this session, for a plugin worker to pass on. */
   readUpload?: (voiceSessionId: string, id: string) => ReturnType<ReadUpload>;
   readPhoneFile?: ReadPhoneFile;
@@ -861,6 +873,8 @@ export class BrainSubagentCoordinator {
   readonly #outlivesWait = new WeakSet<Promise<void>>();
   /** Calls with a message whose card the thread that waited for the worker has been told of. */
   readonly #toldOfCard = new WeakSet<AwaitedCall>();
+  /** The same for a card that outlived its call, with the request that was told. */
+  readonly #toldOfOpenCard = new Set<string>();
   /** Turns that were told to stop. They go on until a message that is on its way is out. */
   readonly #stoppedRuns = new WeakSet<Promise<void>>();
   /** By request, the workers that its latest tool calls waited for. */
@@ -1873,7 +1887,7 @@ export class BrainSubagentCoordinator {
             : live?.checking
               ? "This worker has no card waiting for the owner."
               : waiting.length
-                ? `The card for ${waiting.map(askedOn).join(" and ")} that this worker put up stays open until the owner answers it, on every device of theirs. The worker does not wait for it. Once they approve it, it sends the message by itself. If they have called it off, close the worker with withdraw_card: true.`
+                ? `The card for ${waiting.map(askedOn).join(" and ")} that this worker put up stays open until the owner answers it, on every device of theirs. The worker does not wait for it. Once they approve it, it sends the message by itself. ${COMES_BACK} If they have called it off, close the worker with withdraw_card: true.`
                 : null,
         ...(drafts?.length && { messageDrafts: drafts.map(draftText) }),
       }),
@@ -1915,12 +1929,41 @@ export class BrainSubagentCoordinator {
       const result = this.results.get(other);
       return result?.undone !== undefined && !this.results.toldAt(result) ? [other] : [];
     });
+    if (taskId)
+      for (const id of agentIds)
+        for (const card of this.#openCardsFor(id, taskId)) this.#toldOfOpenCard.add(card);
     return {
       kind: "untrusted" as const,
       source: "portable-mcp",
       sourceLabels: this.#labels([...agentIds.map((agentId) => ({ agentId })), ...others]),
       data: { ...data, ...(others.length > 0 && { alsoEnded: others.map(summary) }) },
     };
+  }
+
+  /** The cards of a worker that stay without it, each as this request is told of it. */
+  #openCardsFor(agentId: string, taskId: string) {
+    return (this.#options.openCards?.of(agentId) ?? []).map(
+      ({ approvalId }) => `${taskId}/${approvalId}`,
+    );
+  }
+
+  /**
+   * Those of these workers for whose cards a request waits that knows of them already, if nothing
+   * else is left to wait for. So more of the request follows the answer.
+   */
+  #waitsForAnswer(taskId: string, agentIds: readonly string[]): string[] {
+    const onCards = agentIds.filter((id) => {
+      const live = this.#live.get(id);
+      if (live?.activeRun)
+        return (
+          asksOnlyForMessages(live) &&
+          callsOnCards(live).every((call) => this.#toldOfCard.has(call))
+        );
+      const cards = this.#openCardsFor(id, taskId);
+      return cards.length > 0 && cards.every((card) => this.#toldOfOpenCard.has(card));
+    });
+    const isElse = agentIds.some((id) => !onCards.includes(id) && this.isAtWork(id));
+    return isElse ? [] : onCards;
   }
 
   /** A tool call of this request returns only once these workers are done, or it is cut short. */
@@ -1948,6 +1991,10 @@ export class BrainSubagentCoordinator {
   /** Whether a worker has an approval card out that the owner has not answered. */
   isAwaitingApproval(agentId: string): boolean {
     return Boolean(this.#live.get(agentId)?.awaitingApproval.size);
+  }
+
+  isAtWork(agentId: string): boolean {
+    return this.#live.get(agentId)?.activeRun !== undefined;
   }
 
   /** The same, or whether its card first has to come up, behind another one. */
@@ -3888,6 +3935,10 @@ export class BrainSubagentCoordinator {
     }
 
     this.#waitsFor(taskId, validIds);
+    const onCards = taskId ? this.#waitsForAnswer(taskId, validIds) : [];
+    // Saved before the wait, which a restart can cut off.
+    const staysOpen =
+      onCards.length > 0 && this.#options.waitsWithCards?.(sessionId, taskId!, onCards) === true;
     const timeoutMs = input.timeout_ms ?? DEFAULT_WAIT_TIMEOUT_MS;
     const running = validIds
       .map((id) => this.#live.get(id))
@@ -3924,11 +3975,25 @@ export class BrainSubagentCoordinator {
       }
     }
     this.#waited(taskId, validIds);
+    // A run or a daemon that stops cuts the wait off, and then only its record says that more follows.
+    const isOver =
+      !parentSignal?.aborted &&
+      !this.#closed &&
+      (ownerAdded?.() === true || !onCards.some((id) => this.#openCardsFor(id, taskId!).length));
+    if (staysOpen && isOver) this.#options.cardWaitEnded?.(sessionId, taskId!);
 
     const records = validIds
       .map((id) => this.#options.store.get(id))
       .filter((rec): rec is BrainSubagentRecord => rec !== undefined);
-    return this.#returned({ agents: records.map(summary) }, validIds, taskId, summary);
+    return this.#returned(
+      {
+        agents: records.map(summary),
+        ...(staysOpen && !isOver && { thisRequest: REQUEST_STAYS }),
+      },
+      validIds,
+      taskId,
+      summary,
+    );
   }
 
   /** Ends the turn's row. A result the worker filed stands, even when the turn then broke off. */

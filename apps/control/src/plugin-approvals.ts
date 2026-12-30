@@ -1025,6 +1025,13 @@ export class PluginApprovals {
     );
   }
 
+  /** Whether the owner has yet to answer a card of this helper, or it has yet to act on their yes. */
+  awaitsOwner(agentId: string): boolean {
+    return [...this.#open.values()].some(
+      (card) => card.agentId === agentId && ["up", "aside", "approved"].includes(card.state),
+    );
+  }
+
   /** Whether a card of a helper goes on without its call, or would if that ended now. */
   outlivesCall(agentId: string): boolean {
     return [...this.#open.values()].some((card) => card.agentId === agentId && !!card.call);

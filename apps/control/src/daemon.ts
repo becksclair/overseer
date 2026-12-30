@@ -1011,6 +1011,8 @@ async function startDaemon(
       withdraw: (agentId) => voice?.withdrawCardsOf(agentId) ?? [],
       outliveCall: (agentId) => voice?.hasCardToKeep(agentId) === true,
     },
+    waitsWithCards: (...wait) => voice?.waitsWithCards(...wait) === true,
+    cardWaitEnded: (...wait) => voice?.cardWaitEnded(...wait),
     readUpload: async (voiceSessionId, id) => voice?.readUpload(voiceSessionId, id),
     readPhoneFile: phoneFiles.handOver,
     notesFolder:
@@ -1196,6 +1198,8 @@ async function startDaemon(
         | "openCardsOf"
         | "withdrawCardsOf"
         | "hasCardToKeep"
+        | "waitsWithCards"
+        | "cardWaitEnded"
         | "workerResultsChanged"
         | "codingJobEnded"
       >

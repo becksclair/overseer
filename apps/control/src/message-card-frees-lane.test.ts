@@ -287,18 +287,18 @@ describe("once the request has its answer", () => {
   });
 
   test.each(["restart", "kill"] as const)(
-    "a %s sends neither, and they are told of both",
+    "a %s leaves the first card up, and they are told that nobody asked about the second",
     async (how) => {
       const c = await twoCards();
       await c.work[how]();
-      await until(() => c.inbox().filter((item) => item.includes(UNSENT)).length === 2);
-      const told = toTell(c);
-      expect(told).toContain("went away before the owner had answered it");
-      expect(told).toContain("the owner was not asked about the message");
+      await until(() => c.inbox().some((item) => item.includes(UNSENT)));
+      expect(toTell(c)).toContain("the owner was not asked about the message");
       const desk = await c.owner();
-      desk.approve(c.card);
-      await until(() => desk.socket.errors.length === 1);
-      expect([c.sent(), c.work.runtime.openWork(MAC)]).toEqual([[], []]);
+      expect((await desk.card()).approvalId).toBe(c.card.approvalId);
+      desk.approve(c.card, "deny");
+      await until(() => c.work.runtime.openWork(MAC)!.length === 0);
+      expect(c.inbox().filter((item) => item.includes(UNSENT))).toHaveLength(1);
+      expect(c.sent()).toEqual([]);
     },
   );
 
@@ -361,17 +361,21 @@ describe("on the call that asked for it, the request is settled as its card was"
   test.each([
     ["declined", DECLINED],
     ["sent", SENT],
-    ["expired", UNSENT],
+    ["declined after its hour", DECLINED],
     ["refused", expect.stringContaining("error")],
     ["lost", expect.stringContaining("Nobody knows")],
   ])("a message that was %s", async (what, saved) => {
     const c = await onCall(what === "refused" ? "Refused by the messenger" : undefined);
     expect(stands(c)).toEqual([]);
     if (what === "lost") c.work.loseAnswers();
-    if (what === "expired") {
+    if (what.endsWith("its hour")) {
       onTestFinished(() => void setSystemTime());
       setSystemTime(new Date(Date.now() + 1.1 * 60 * 60_000));
-    } else c.desk.approve(c.card, what === "declined" ? "deny" : "approve");
+      // Her helper stepped back from it. The card is still up.
+      await until(() => c.work.runtime.openWork(MAC)!.every(({ by }) => by !== "helper"));
+      expect(stands(c)).toEqual([]);
+    }
+    c.desk.approve(c.card, what.startsWith("declined") ? "deny" : "approve");
     await until(() => stands(c).length === 1);
     expect(stands(c)).toMatchObject([{ what: "Tell Nora about eight", saved, ...before }]);
   });

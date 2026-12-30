@@ -247,6 +247,15 @@ import { purgeSessionPlans } from "./session-plan-store.ts";
 import { purgeCallEpisodes } from "./call-episodes.ts";
 import { purgeApprovedCards } from "./approved-cards.ts";
 import { purgeOpenCards } from "./open-cards.ts";
+import {
+  cardWaitOf,
+  createCardWaits,
+  forgetCardWait,
+  parkCardWait,
+  purgeCardWaits,
+  resumeCardWait,
+  tasksOnCards,
+} from "./card-waits.ts";
 import { listMissing, migrateRequests, noteWork, RequestStore } from "./requests.ts";
 import { clearUnheard, purgeCallRecords } from "./call-records.ts";
 import {
@@ -1305,6 +1314,7 @@ export class Ledger {
     }
     createCodingStarts(this.database);
     createT3Watches(this.database);
+    createCardWaits(this.database);
     this.addSteerColumn();
     migrateOwnWriting(this.database);
     markOutsideRecaps(this.database);
@@ -3719,7 +3729,7 @@ export class Ledger {
     lane: OperatorLane = "work",
   ): string | undefined {
     // The answer can go to another thread as well, and may never come.
-    const waiting = this.waitingForAnswer(sessionId).map(({ taskId }) => taskId);
+    const waiting = this.tasksWithOwner(sessionId);
     return (
       (lane === "chat"
         ? this.openChatInside(sessionId)
@@ -3845,7 +3855,7 @@ export class Ledger {
               SELECT 1 FROM session_events asked WHERE asked.session_id = request.session_id
                 AND asked.event_type = 'TaskQuestion'
                 AND json_extract(asked.envelope_json, '$.taskId') = request.task_id
-            ))
+            ) OR EXISTS (SELECT 1 FROM card_waits w WHERE w.command_id = request.command_id))
           JOIN delegations d ON d.session_id = request.session_id AND d.task_id = request.task_id
           WHERE b.voice_session_id = ? AND b.thread_generation = ? AND b.lane = 'chat' LIMIT 1
         `)
@@ -4272,6 +4282,8 @@ export class Ledger {
         .query<{ session_id: string }, string[]>(`
           SELECT session_id FROM task_dispatches
             WHERE state IN ('queued','pending','dispatching','active','indeterminate') AND session_id IN (${placeholders})
+              AND NOT EXISTS (SELECT 1 FROM card_waits WHERE card_waits.command_id = task_dispatches.command_id
+                AND card_waits.state = 'parked')
           UNION SELECT session_id FROM operator_actions
             WHERE state IN ('pending','dispatching','indeterminate') AND session_id IN (${placeholders})
           UNION SELECT session_id FROM delegation_steers
@@ -4361,8 +4373,7 @@ export class Ledger {
     return this.transaction(() => {
       const snapshot = this.deletionSnapshotInside(request.scope, androidDeviceId);
       for (const session of snapshot.sessions) {
-        this.assertSessionLifecycleIdleInside(session.session_id, "History deletion");
-        this.assertNoCodingWorkersInside(session.session_id);
+        this.assertMayDeleteInside(session.session_id);
       }
       const now = Date.now();
       const token = randomBytes(32).toString("base64url");
@@ -4443,8 +4454,8 @@ export class Ledger {
       if (snapshot.targetFingerprint !== preview.target_fingerprint)
         throw new Error("Deletion thread target set changed");
       for (const session of snapshot.sessions) {
-        this.assertSessionLifecycleIdleInside(session.session_id, "History deletion");
-        this.assertNoCodingWorkersInside(session.session_id);
+        this.assertMayDeleteInside(session.session_id);
+        this.endOnCardsInside(session.session_id);
       }
 
       const deletionOperationId = randomUUID();
@@ -4858,6 +4869,7 @@ export class Ledger {
       limitCallsAtReset(this.database, command.sessionId);
       purgeApprovedCards(this.database, command.sessionId);
       purgeOpenCards(this.database, command.sessionId);
+      purgeCardWaits(this.database, command.sessionId);
       clearUnheard(this.database, command.sessionId);
       // The phone line has no conversation leg to clear.
       if (forgetPhonePurchases(this.database, command.sessionId))
@@ -5932,8 +5944,9 @@ export class Ledger {
       if (!row) return null;
       const dispatch = this.mapDispatch(row);
       // Its request has a receipt already, so only this tells a restart what is on its way now.
-      const answer = this.askedOwner(dispatch)?.answer;
-      if (answer) this.recordFollowupSend(commandId, answeredId(answer));
+      const resumed = resumeCardWait(this.database, commandId);
+      const answer = resumed === undefined ? this.askedOwner(dispatch)?.answer : undefined;
+      if (resumed ?? answer) this.recordFollowupSend(commandId, resumed ?? answeredId(answer!));
       return dispatch;
     });
   }
@@ -5950,31 +5963,38 @@ export class Ledger {
         .get(new Date().toISOString(), commandId);
       if (!row) throw new Error(`Task dispatch ${commandId} is not a claimed queued task`);
       this.clearFollowupSends(commandId);
+      if (cardWaitOf(this.database, commandId)?.prompt) parkCardWait(this.database, commandId);
       return this.mapDispatch(row);
     });
   }
 
   /**
    * The task asked the owner something and waits in the queue, where it takes the operator from
-   * nobody. Its question and the wait are both saved, or neither.
+   * nobody. Its question and the wait are both saved, or neither. With `onCard` it is their answer
+   * to the card of a helper that it waits for.
    */
   parkTaskDispatch(
     commandId: string,
     question: EventDraft,
     publish: (event: EventEnvelope) => void,
+    onCard = false,
   ): void {
     const event = this.transaction(() => {
       const appended = this.appendTaskEvent(commandId, question);
       this.queueAgainInside(commandId, "active");
+      if (onCard) parkCardWait(this.database, commandId);
+      // What it asks now is what it goes on with.
+      else forgetCardWait(this.database, commandId);
       return appended;
     });
     publish(event);
   }
 
-  /** The owner's answer never reached the thread, so the task waits to be given it again. */
+  /** What it was to go on with never reached the thread, so the task waits to be given it again. */
   requeueAnsweredTask(commandId: string): void {
     this.transaction(() => {
       this.queueAgainInside(commandId, "indeterminate");
+      if (cardWaitOf(this.database, commandId)?.prompt) parkCardWait(this.database, commandId);
       this.clearFollowupSends(commandId);
     });
   }
@@ -6128,6 +6148,14 @@ export class Ledger {
         return asked && !asked.answer ? Object.assign(task, { asked }) : [];
       })
       .toSorted((a, b) => a.asked.event.sequence - b.asked.event.sequence);
+  }
+
+  /** The queued tasks that only the owner can bring back, with an answer or on a card. */
+  tasksWithOwner(sessionId?: string): string[] {
+    return [
+      ...this.waitingForAnswer(sessionId).map(({ taskId }) => taskId),
+      ...tasksOnCards(this.database, sessionId),
+    ];
   }
 
   /** The queued tasks, oldest first: the order they are sent in. */
@@ -6289,6 +6317,7 @@ export class Ledger {
             `UPDATE task_dispatches SET state=?, updated_at=?, completed_at=? WHERE command_id=?`,
           )
           .run(state, now, now, commandId);
+        forgetCardWait(this.database, commandId);
         this.database
           .query("UPDATE attachments SET terminal_at = ? WHERE bound_command_id = ?")
           .run(Date.now(), commandId);
@@ -7778,7 +7807,10 @@ export class Ledger {
         .get(input.sessionId, input.taskId);
       if (!task || task.connection_epoch !== input.connectionEpoch)
         throw new Error("Steering task identity mismatch");
-      if (task.state !== "active" && !(isFromBeside && isBeforeStart(task.state)))
+      const mayWait =
+        isBeforeStart(task.state) &&
+        (isFromBeside || tasksOnCards(this.database, input.sessionId).includes(input.taskId));
+      if (task.state !== "active" && !mayWait)
         throw new Error(`Task ${input.taskId} is not active`);
 
       const now = new Date().toISOString();
@@ -8586,6 +8618,26 @@ export class Ledger {
       .get(sessionId);
     if (outstanding !== null)
       throw new Error("History deletion is blocked by an outstanding coding job");
+  }
+
+  /** A request that waits with a card holds it up as little as the card does. */
+  private assertMayDeleteInside(sessionId: string): void {
+    const onCards = tasksOnCards(this.database, sessionId);
+    this.assertSessionLifecycleIdleInside(sessionId, "History deletion", onCards);
+    this.assertNoCodingWorkersInside(sessionId);
+  }
+
+  /** They end with the history that they are a part of, so there is no event to tell it. */
+  private endOnCardsInside(sessionId: string): void {
+    const now = new Date().toISOString();
+    for (const { command_id } of this.database
+      .query<{ command_id: string }, [string, string, string, string]>(`
+        UPDATE task_dispatches SET state = 'cancelled', updated_at = ?, completed_at = ?
+        WHERE state = 'queued' AND session_id = ? AND task_id IN (SELECT value FROM json_each(?))
+        RETURNING command_id
+      `)
+      .all(now, now, sessionId, JSON.stringify(tasksOnCards(this.database, sessionId))))
+      forgetCardWait(this.database, command_id);
   }
 
   private assertSessionLifecycleIdleInside(

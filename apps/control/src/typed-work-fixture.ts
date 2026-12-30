@@ -13,6 +13,7 @@ import {
   OperatorUnavailableError,
 } from "@overseer/operator-contract";
 import type { CodingAnswers, CodingWorkerHost, CodingWorkerState } from "@overseer/t3-operator";
+import { type VoiceSettings, withBrainChoice } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -266,6 +267,8 @@ export async function startTypedWork(
         withdraw: (id) => runtime!.withdrawCardsOf(id),
         outliveCall: (id) => runtime!.hasCardToKeep(id),
       },
+      waitsWithCards: (...wait) => runtime!.waitsWithCards(...wait),
+      cardWaitEnded: (...wait) => runtime!.cardWaitEnded(...wait),
       readUpload: (id, upload) => runtime!.readUpload(id, upload),
       ...(extra.phoneFiles && { readPhoneFile: extra.phoneFiles.handOver }),
     });
@@ -628,6 +631,24 @@ export async function startTypedWork(
       await startDaemon();
     },
   };
+}
+
+/** Saves the model in Settings, as an app does. */
+export async function pick(
+  { runtime }: Pick<Awaited<ReturnType<typeof startTypedWork>>, "runtime">,
+  model: string,
+) {
+  const url = `http://127.0.0.1:${runtime.port}/v1/settings/defaults`;
+  const { revision, settings } = (await (await fetch(url)).json()) as {
+    revision: number;
+    settings: VoiceSettings;
+  };
+  const operator = withBrainChoice(settings.operator, model, undefined);
+  const saved = await fetch(url, {
+    method: "PATCH",
+    body: JSON.stringify({ expectedRevision: revision, settings: { ...settings, operator } }),
+  });
+  expect(saved.status).toBe(200);
 }
 
 /** Deletes the part of the conversation that a device holds, or all of them, as its app does. */

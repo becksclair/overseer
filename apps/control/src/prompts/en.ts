@@ -185,6 +185,8 @@ export interface ControlPrompts {
   readonly sourceWithdrawnUntouched: string;
   /** The same, when what the owner added to that request still goes on. */
   readonly firstPartWithdrawn: string;
+  /** More of a request follows once the owner has answered the card of a message. */
+  readonly waitsForCard: string;
   /** Shows the owner what an operator left for the voice, once no call is there to be told. */
   readonly leftForCall: (note: string) => string;
   /** Shows the owner how something is, after she said it wrong on a call and it ended with that. */
@@ -852,6 +854,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     "This stopped because something it was using was removed. You can ask again.",
   firstPartWithdrawn:
     "The part before your addition stopped because something it was using was removed. Some of it may already be done. You can ask for it again.",
+  waitsForCard: "The rest follows once you have answered the card.",
   leftForCall: (note) => `This was left for your call, and you may not have heard it:\n\n${note}`,
   toldWrong: (text) => `I got this wrong on the call. This is how it is:\n\n${text}`,
   earlierInWork: (text) => `Earlier in this work: ${text}`,

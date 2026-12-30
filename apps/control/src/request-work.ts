@@ -9,6 +9,7 @@ import { awaitsCodingEnd, codingQuestions, isCodingAsking, questionText } from "
 import { openTaskRequest } from "./ledger-projections.ts";
 import type { TaskDispatchState } from "./ledger.ts";
 import { ASKED_BY_CALLER, tableExists } from "./main-conversation.ts";
+import { waitsOnCard } from "./card-waits.ts";
 import { openCardOf } from "./open-cards.ts";
 import { isTaskStopped } from "./stopped-tasks.ts";
 
@@ -79,7 +80,10 @@ function readTask(database: Database, work: TaskWork): WorkRecord | undefined {
     const request = openTaskRequest(database, sessionId, id);
     // One that left the operator with a question to the owner is queued until the answer is there.
     if (row.state === "queued" || row.state === "pending")
-      return request && isParkedQuestionId(request.requestId) ? "waiting" : "asked";
+      return (request && isParkedQuestionId(request.requestId)) ||
+        waitsOnCard(database, row.commandId)
+        ? "waiting"
+        : "asked";
     return request ? "waiting" : "working";
   };
   return { ...record, state: standing() };

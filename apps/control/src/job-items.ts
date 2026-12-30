@@ -54,6 +54,7 @@ export function saveJobItem(
     message,
     priority = "high",
     happenedAt,
+    expiresAt = 0,
   }: Pick<PhoneInboxItem, "dedupeKey" | "title"> &
     Pick<Job, "eventSequence"> & {
       sessionId: string;
@@ -66,6 +67,8 @@ export function saveJobItem(
       priority?: "critical" | "high" | "normal";
       /** When it was written or found, if it is saved later than that. */
       happenedAt?: string | undefined;
+      /** Until when it is about something that stays open, if that is longer than usual. */
+      expiresAt?: number | undefined;
     },
 ): PhoneInboxItem {
   const itemId = crypto.randomUUID();
@@ -88,7 +91,9 @@ export function saveJobItem(
       : `overseer://phone-inbox/${itemId}`,
     createdAt: happenedAt ?? at,
     updatedAt: at,
-    expiresAt: new Date(now + PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS).toISOString(),
+    expiresAt: new Date(
+      Math.max(now + PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS, expiresAt),
+    ).toISOString(),
     dedupeKey,
   });
 }

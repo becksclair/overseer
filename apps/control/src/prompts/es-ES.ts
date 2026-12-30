@@ -483,6 +483,7 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
     "Esto se ha detenido porque se ha eliminado algo que estaba usando. Puedes volver a pedirlo.",
   firstPartWithdrawn:
     "La parte anterior a lo que has añadido se ha detenido porque se ha eliminado algo que estaba usando. Puede que algo ya esté hecho. Puedes volver a pedirla.",
+  waitsForCard: "El resto sigue en cuanto respondas a la tarjeta.",
   leftForCall: (note) => `Esto era para tu llamada y puede que no lo hayas oído:\n\n${note}`,
   toldWrong: (text) => `Esto te lo dije mal en la llamada. Es así:\n\n${text}`,
   earlierInWork: (text) => `Antes, en este mismo trabajo: ${text}`,
