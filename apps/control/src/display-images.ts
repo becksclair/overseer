@@ -48,10 +48,24 @@ export async function losslessWebp(bytes: Uint8Array): Promise<Blob | undefined>
   const child = Bun.spawn([process.execPath, ...entry, "display-webp"], {
     cwd: "/",
     env: { HOME: homedir(), SKY_CUA_ROOT: process.env.SKY_CUA_ROOT },
-    stdin: png,
+    stdin: "pipe",
     stdout: "pipe",
     stderr: "ignore",
   });
+  // Passing a whole buffer to Bun.spawn copies it synchronously. Respect pipe
+  // backpressure even if the child has not finished starting.
+  try {
+    const chunk = 64 * 1024;
+    for (let at = 0; at < png.length; at += chunk) {
+      child.stdin.write(png.subarray(at, at + chunk));
+      await child.stdin.flush();
+    }
+    await child.stdin.end();
+  } catch {
+    child.kill();
+    await child.exited;
+    return;
+  }
   const result = await new Response(child.stdout).blob();
   if ((await child.exited) === 0 && result.size > 0 && result.size < png.length)
     return result.slice(0, result.size, "image/webp");
@@ -79,6 +93,8 @@ export class DisplayImages {
 
     this.queued += size;
     const job = this.tail.then(async () => {
+      // Let the attachment publisher finish its promise chain before starting work.
+      await new Promise<void>((ready) => setImmediate(ready));
       let copy: Blob | undefined;
       try {
         copy = await this.encode(await read());

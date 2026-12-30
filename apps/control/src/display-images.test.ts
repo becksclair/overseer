@@ -14,7 +14,13 @@ test("display never waits for a conversion, including on failure or a concurrent
     return started.promise;
   });
   const prepare = () => images.prepare("picture", 100, () => png(1, 1));
-  const pending = prepare();
+  let pending: ReturnType<typeof prepare>;
+  const resolveAttachment = async () => {
+    pending = prepare();
+  };
+  await resolveAttachment();
+  await Promise.resolve();
+  expect(conversions).toBe(0);
   expect(images.get("picture")).toBeUndefined();
   expect(prepare()).toBe(pending);
   started.resolve(new Blob(["copy"]));
