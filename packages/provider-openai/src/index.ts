@@ -14234,7 +14234,7 @@ export class OpenAiLiveGateway {
       return;
     const deadline = Date.now() + this.timing.callEndMaxWaitMs;
     for (;;) {
-      await this.drainPhoneSpeech(call, deadline);
+      await this.drainPhoneSpeech(call, deadline, target.evenIfWaiting);
       if (call.closed || target.evenIfWaiting || !this.opts.judgeHangup) return;
       const judgedAt = call.lastPhoneWords;
       // Words still being transcribed are often the ones that matter: "one second", "sure".
@@ -14289,24 +14289,34 @@ export class OpenAiLiveGateway {
     };
   }
 
-  private async drainPhoneSpeech(call: ActiveCall, deadline: number): Promise<void> {
+  private async drainPhoneSpeech(
+    call: ActiveCall,
+    deadline: number,
+    evenIfWaiting = false,
+  ): Promise<void> {
+    // Nobody judges here whether they still wait for her, so what she answers them has time to begin.
+    const herReplyMs = evenIfWaiting
+      ? this.timing.callEndNoSpeechMs
+      : this.timing.callEndPlayoutBufferMs;
     // Allow a return farewell even when the hangup tool arrives after playout.
     // The remote voice can start before its first transcript delta arrives.
     while (!call.closed && this.calls.get(call.voiceSessionId) === call) {
       // Silence deltas can continue while Live awaits the tool result. They
       // must not postpone hangup. Once the other side replies, drain that reply.
       const last = call.lastPhoneWords;
+      const heardAt = (last?.playoutUntil ?? 0) + this.timing.callEndPlayoutBufferMs;
       const queuedUntil = Math.max(
-        (last?.playoutUntil ?? 0) + this.timing.callEndPlayoutBufferMs,
+        heardAt,
         last?.role === "user"
-          ? last.at + this.timing.callEndPlayoutBufferMs
+          ? last.at + herReplyMs
           : last
             ? Math.max(last.playoutUntil, last.at) + this.timing.phoneReplyWindowMs
             : 0,
         call.userSpeechStopped === false ? Date.now() + 100 : 0,
         codeHold(call),
       );
-      const remaining = Math.min(deadline, queuedUntil) - Date.now();
+      // However long it has waited, the line stays open for what she is saying.
+      const remaining = Math.max(heardAt, Math.min(deadline, queuedUntil)) - Date.now();
       if (remaining <= 0) return;
       await new Promise((resolve) => setTimeout(resolve, Math.min(remaining, 100)));
     }

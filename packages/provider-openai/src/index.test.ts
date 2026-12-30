@@ -6141,6 +6141,37 @@ describe("Decisions judges", () => {
     live.gateway.closeCall(target.voiceSessionId);
   });
 
+  test("a line that closes although they wait does not close on her answer to them", async () => {
+    const live = harness({
+      sessionChannel: "phone_call",
+      timing: {
+        callEndPlayoutBufferMs: 10,
+        callEndNoSpeechMs: 200,
+        phoneReplyWindowMs: 100,
+        callEndMaxWaitMs: 1_000,
+      },
+      judgeHangup: async () => true,
+    });
+    const { providerSessionId } = await live.start();
+    const target = { voiceSessionId: "voice-1", providerSessionId, evenIfWaiting: true };
+    await live.gateway.waitUntilConnected(target);
+    const words = (role: "input" | "output", start_ms: number, end_ms: number) =>
+      live.push({ type: `session.${role}_transcript.delta`, delta: "Sure.", start_ms, end_ms });
+    words("input", 0, 500);
+    let finished = false;
+    const pending = live.gateway.finishPhoneSpeech(target).then(() => {
+      finished = true;
+    });
+    await Bun.sleep(150);
+    expect(finished).toBe(false);
+    // She is still speaking when the longest wait is over.
+    words("output", 700, 3_700);
+    await Bun.sleep(2_800);
+    expect(finished).toBe(false);
+    await pending;
+    live.gateway.closeCall(target.voiceSessionId);
+  });
+
   test("a locked line hangs up without a judge reading what is said on it", async () => {
     let isLocked = true;
     const heard: string[] = [];

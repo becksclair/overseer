@@ -264,7 +264,7 @@ export function bindOwnerEscalationTool(
               ? {
                   decision: "pending",
                   guidance:
-                    "The venue is on the line. Delivery is not approval. Never read the private question or calendar to them. Leave the offer unaccepted and end the call if there is no immediate owner decision.",
+                    "The question now waits for the owner, who mostly answers after the call, and then the venue can be rung again. Delivery is not approval, so leave the offer unaccepted. The venue is still on the line, and the voice there learns only from your answer how this stands. With it she can tell them and say goodbye. Never read the private question or calendar to them.",
                 }
               : {}),
             ...(note ? { note } : {}),
