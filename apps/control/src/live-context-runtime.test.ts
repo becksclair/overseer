@@ -5,7 +5,7 @@ import { describe, expect, spyOn, test } from "bun:test";
 import type { OperatorAction, OperatorContract, OperatorResult } from "@overseer/operator-contract";
 import { until } from "@overseer/test-support";
 import { IdleOperatorManager, openSocket } from "./live-context-test-support.ts";
-import { OpenAiLiveGateway } from "@overseer/provider-openai";
+import { type BackgroundTrust, OpenAiLiveGateway } from "@overseer/provider-openai";
 import { onOwnClock, stoppedClock } from "@overseer/test-support/clock";
 import { AnalysisContextLedger } from "./analysis-context-ledger.ts";
 import { renderPointerIndex } from "./context-pointers.ts";
@@ -31,7 +31,7 @@ describe("GPT-Live owner context integration", () => {
       voiceSessionId: string;
       providerSessionId: string;
       brief: string;
-      trust?: "untrusted" | "owner_memory" | "daemon";
+      trust?: BackgroundTrust;
     }> = [];
     let callCounter = 0;
 
@@ -85,7 +85,7 @@ describe("GPT-Live owner context integration", () => {
         voiceSessionId: string;
         providerSessionId: string;
         brief: string;
-        trust?: "untrusted" | "owner_memory" | "daemon";
+        trust?: BackgroundTrust;
       }) {
         backgrounds.push(input);
       },
@@ -500,7 +500,7 @@ describe("GPT-Live owner context integration", () => {
       voiceSessionId: string;
       providerSessionId: string;
       brief: string;
-      trust?: "untrusted" | "owner_memory" | "daemon";
+      trust?: BackgroundTrust;
     }> = [];
     const dispatchedPrompts: string[] = [];
     let liveRecallHits = 0;
@@ -562,7 +562,7 @@ describe("GPT-Live owner context integration", () => {
         voiceSessionId: string;
         providerSessionId: string;
         brief: string;
-        trust?: "untrusted" | "owner_memory" | "daemon";
+        trust?: BackgroundTrust;
       }) {
         backgrounds.push(input);
       },
@@ -930,7 +930,7 @@ describe("GPT-Live owner context integration", () => {
       const ledger = new Ledger(":memory:");
       type Background = {
         brief: string;
-        trust?: "untrusted" | "owner_memory" | "daemon";
+        trust?: BackgroundTrust;
         volatile?: boolean;
         isCurrent?: () => boolean;
         onSent?: () => void;
