@@ -2100,6 +2100,30 @@ for (const way of ["placed", "made back to her"])
     expect(summed[1]!.foundOnCall).toEqual(summed[0]!.foundOnCall);
   });
 
+test("work that failed stays out of a report if nothing says which call it was for", async () => {
+  const summed: SummarizedCall[] = [];
+  const line = await setup({
+    // The first one is still at it as the daemon ends.
+    summarizeCall: async (call) =>
+      summed.push(call) > 1 ? "It is settled." : new Promise<never>(() => {}),
+  });
+  const stranger = await line.rings("inbound", "+34600555666");
+  await stranger.ask("They want the lighthouse key.", ["fails", "fails"]);
+  await stranger.hangUp();
+  await line.places();
+  const call = await line.rings("outbound");
+  call.says("user", "Friday at five is fine.", 2_000);
+  await call.hangUp();
+  await until(() => summed.length > 0);
+
+  line.work.ledger.database.run("DELETE FROM call_records");
+  await line.work.kill();
+  await line.work.runtime.outboundErrands.processScheduledWork();
+  await until(() => summed.length > 1);
+  expect(summed.map(({ foundOnCall }) => foundOnCall)).toEqual([undefined, undefined]);
+  expect(JSON.stringify(summed[1])).toContain("Friday at five is fine.");
+});
+
 for (const way of ["placed", "that she ended", "placed after a restart", "made back to her"])
   test(`a call ${way} is looked at without the words of an earlier one`, async () => {
     const isBack = way === "made back to her";
