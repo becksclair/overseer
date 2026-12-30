@@ -1,3 +1,4 @@
+import { saveRecording, type RecordingChunk } from "./recording-save.ts";
 import {
   Capacitor,
   registerPlugin,
@@ -411,6 +412,7 @@ type NativeBridge = {
 const isIPad = Capacitor.getPlatform() === "ios";
 const Native = registerPlugin<NativeBridge>("SecureCredential");
 const ChatMedia = registerPlugin<{
+  recordingChunk(part: RecordingChunk): Promise<void>;
   save(media: { url: string; title: string }): Promise<{ gallery: boolean }>;
   share(media: { url: string; title: string }): Promise<void>;
 }>("ChatMedia");
@@ -639,6 +641,9 @@ function deactivatePhoneInbox(reason?: string, options?: AndroidPhoneInboxDeacti
   if (options?.clearNotifications) phoneInboxOpener.forget();
 }
 const phoneInboxClient = createAndroidPhoneInboxClient({
+  saveRecording: isIPad
+    ? undefined
+    : (blob) => saveRecording(blob, (part) => ChatMedia.recordingChunk(part)),
   onUnlockOffer: (approve) => {
     approvePhoneCall = approve;
     unlockPhoneButton.hidden = !approve;
@@ -1427,6 +1432,7 @@ const chatTimeline = mountChatTimeline(conversation, {
     putBackIntoComposer({ text: markdown, files: [] });
     setResult(because);
   },
+  recording: phoneInboxClient.recording,
   onRetryBrief: async (callId, sessionId) => {
     const { sent } = await sendControl({ type: "session.call.brief", sessionId, callId });
     if (!sent) throw new Error("Control is disconnected");

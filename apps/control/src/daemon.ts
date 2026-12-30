@@ -1,4 +1,5 @@
 import { whatsappServer, startWhatsAppSubscriptions } from "./whatsapp-awareness.ts";
+import { PhoneRecordings } from "./phone-recordings.ts";
 import { WhatsAppAudioReader } from "./whatsapp-audio.ts";
 import { readdirSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
@@ -1162,6 +1163,7 @@ async function startDaemon(
         | "handleOpenAiFunctionCall"
         | "handleLastWordsDropped"
         | "handleOpenAiMemoryRecall"
+        | "handleOpenAiContextDropped"
         | "handleOpenAiContextCompacted"
         | "handleOpenAiSidebandReconnected"
         | "handleOwnerBack"
@@ -1333,6 +1335,20 @@ async function startDaemon(
     },
     log: (message) => console.log(message),
   });
+  const phoneRecordings: PhoneRecordings = new PhoneRecordings(
+    ledger.database,
+    join(dirname(ledgerPath), "phone-recordings"),
+    (id, signal) => openAiRealtime.downloadRecording(id, signal),
+    (error) => console.error("Phone recording failed", errorMessage(error)),
+    recordingsDirectory && process.env.OVERSEER_VOICE_SELFTEST_ALLOW_PHONE_RECORDING === "1"
+      ? async (part, wav) => {
+          await mkdir(recordingsDirectory, { recursive: true, mode: 0o700 });
+          await writeFile(join(recordingsDirectory, `${part.session}-${part.started}.wav`), wav, {
+            mode: 0o600,
+          });
+        }
+      : undefined,
+  );
   const openAiRealtime = new OpenAiLiveGateway({
     classify: withoutCredentialsListed(classifier),
     judgeScreen: createScreenJudge(liveDecisions),
@@ -1467,6 +1483,7 @@ async function startDaemon(
         }
       }
     },
+    onContextDropped: (call) => voice?.handleOpenAiContextDropped(call),
     onContextCompacted({ voiceSessionId: session, providerSessionId, before, after }) {
       voice?.handleOpenAiContextCompacted({ voiceSessionId: session, providerSessionId });
       note("call.compacted", { session, before, after });
@@ -1518,11 +1535,13 @@ async function startDaemon(
       }
     },
     // Opt-in, for tests and demos: OpenAI stores a recorded call for 30 days.
-    // Hard retention policy (#20): production `phone_call` sessions NEVER record audio; only
-    // isolated voice-selftest evals opt in explicitly via OVERSEER_VOICE_SELFTEST_ALLOW_PHONE_RECORDING=1.
     recordCalls: Boolean(recordingsDirectory) && !zdr,
     allowAnalysisRecording: process.env.OVERSEER_VOICE_SELFTEST_ALLOW_ANALYSIS_RECORDING === "1",
-    allowPhoneCallRecording: process.env.OVERSEER_VOICE_SELFTEST_ALLOW_PHONE_RECORDING === "1",
+    allowPhoneCallRecording: !zdr,
+    onPhoneRecordingStarted: (session, provider, started) =>
+      phoneRecordings.start(session, provider, started),
+    onPhoneRecordingClosed: (id) =>
+      void phoneRecordings.finish(id).catch((error) => console.error(errorMessage(error))),
     onRecording({ voiceSessionId, startedAt, wav }) {
       const path = join(recordingsDirectory!, `${voiceSessionId}-${startedAt}.wav`);
       void mkdir(recordingsDirectory!, { recursive: true, mode: 0o700 })
@@ -1541,6 +1560,7 @@ async function startDaemon(
       noteLive(event);
     },
   });
+  void phoneRecordings.resume(zdr).catch((error) => console.error(errorMessage(error)));
   const { token, publish: publishControlToken } = await resolveControlToken({
     environmentToken: process.env.OVERSEER_CONTROL_TOKEN,
     port,
@@ -1782,6 +1802,8 @@ async function startDaemon(
       if (result.isError) throw new Error("WhatsApp read failed");
       return result.data;
     },
+    phoneRecordings,
+    recordingUnavailable: zdr,
     readWhatsAppAudio: (itemId) => whatsappAudio.read(itemId),
     connectorEvents,
     onePassword,
@@ -2248,6 +2270,7 @@ async function startDaemon(
             flightRecorder.close();
             spatialTrace.clearAll();
             lookRayPlaces?.clearAll();
+            phoneRecordings.close();
             ledger.close();
             await diagnostics?.close();
           }

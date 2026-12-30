@@ -224,6 +224,7 @@ interface Window {
       ): Promise<SettingsResponse>;
       review(itemId: string): Promise<SettingsResponse>;
       remove(itemId: string): Promise<SettingsResponse>;
+      recording(request: import("@overseer/protocol").RecordingRequest): Promise<SettingsResponse>;
       audio(itemId: string): Promise<SettingsResponse>;
     };
     devices: {

@@ -51,8 +51,12 @@ export class WhatsAppClips {
   }
 }
 
-export async function createClip(bytes: Uint8Array<ArrayBuffer>, seconds = 0): Promise<AudioClip> {
-  const source = URL.createObjectURL(new Blob([bytes]));
+export async function createClip(
+  bytes: Uint8Array<ArrayBuffer>,
+  seconds = 0,
+  file = new Blob([bytes]),
+): Promise<AudioClip> {
+  const source = URL.createObjectURL(file);
   try {
     // Decoding takes over its buffer, so it gets a copy.
     const decoded = await new OfflineAudioContext(1, 1, DECODE_RATE).decodeAudioData(
@@ -100,10 +104,12 @@ export function WhatsAppAudioPlayer({
 
 export function AudioPlayer({
   label,
+  pausable,
   seconds: expected,
   onLoad,
 }: {
   label: string;
+  pausable?: boolean;
   seconds?: number;
   /** Called again for each attempt, so it should keep what it has loaded. */
   onLoad: () => Promise<AudioClip>;
@@ -112,7 +118,7 @@ export function AudioPlayer({
   const [clip, setClip] = useState<AudioClip>();
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string>();
-  const { playing, failed, player } = useVoiceSample<AudioClip>(row);
+  const { playing, paused, failed, player } = useVoiceSample<AudioClip>(row);
   const active = playing !== undefined;
   const seconds = clip?.seconds || expected;
 
@@ -133,13 +139,13 @@ export function AudioPlayer({
   async function toggle() {
     const request = ++lastRequest;
     setError(undefined);
-    if (clip) return player.toggle(clip);
+    if (clip) return player.toggle(clip, pausable);
     setLoading(true);
     try {
       const loaded = await onLoad();
       if (!row.current) return;
       setClip(loaded);
-      if (request === lastRequest && !document.hidden) player.toggle(loaded);
+      if (request === lastRequest && !document.hidden) player.toggle(loaded, pausable);
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : "Couldn’t load the audio.");
     } finally {
@@ -150,17 +156,21 @@ export function AudioPlayer({
   const problem = failed ? "Couldn’t play. Tap to retry." : error;
   return (
     <>
-      <div ref={row} className="ui-voice-row whatsapp-audio__player" data-playing={active}>
+      <div
+        ref={row}
+        className="ui-voice-row whatsapp-audio__player"
+        data-playing={active || !!paused}
+      >
         <button
           type="button"
           className="ui-voice-play"
           data-playing={active}
-          aria-label={`${active ? "Stop" : "Play"} ${label}`}
+          aria-label={`${active ? (pausable ? "Pause" : "Stop") : "Play"} ${label}`}
           aria-busy={loading}
           disabled={loading}
           onClick={() => void toggle()}
         >
-          <VoiceSampleGlyph playing={active} />
+          <VoiceSampleGlyph playing={active} pausable={pausable} />
         </button>
         <span className="ui-voice-strip">
           <VoiceWaveform clip={clip ?? { source: "", seconds: 0, levels: SILENT }} />
