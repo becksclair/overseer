@@ -13,7 +13,11 @@ import type { AppointmentCall, AppointmentReading } from "./booking-reader.ts";
 import type { CallBack, CallBackReader, CallBackReading } from "./callback-reader.ts";
 import { Ledger } from "./ledger.ts";
 import { PHONE_WORK } from "./phone-call-rules.ts";
-import { ORDINARY_CHARGES } from "./phone-errand-policy.ts";
+import {
+  formatPolicyPromptConstraints,
+  keepLimitsPrivate,
+  ORDINARY_CHARGES,
+} from "./phone-errand-policy.ts";
 import { makeSettings, ringsAbout, settlesOn } from "./outbound-errand-fixture.ts";
 import {
   type CallAppointment,
@@ -370,9 +374,14 @@ describe("a matched errand", () => {
     ["cerrajero", "es-ES"],
     ["sarta", "it-IT"],
   ] as const)(
-    "comes with the same words on charges as a call that she places (%s)",
+    "comes with the same words on charges and limits as a call that she places (%s)",
     async (venue, language) => {
-      expect(await matchedWith({}, { venue })).toContain(ORDINARY_CHARGES[language]);
+      const [onHerCall] = formatPolicyPromptConstraints({ maxBudgetEur: 70 }, language);
+      expect(onHerCall).toContain(keepLimitsPrivate(language));
+      const errand = await matchedWith({}, { venue });
+      expect(errand).toContain(ORDINARY_CHARGES[language]);
+      // A limit can also stand in the goal alone.
+      expect(errand).toContain(keepLimitsPrivate(language));
     },
   );
 
