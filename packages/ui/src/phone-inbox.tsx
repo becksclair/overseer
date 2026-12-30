@@ -103,6 +103,8 @@ export type PhoneInboxItemCardProps = {
   below?: PhoneInboxItem;
   /** What it asks, if that waits for an answer that can be given here. */
   question?: InboxQuestion;
+  /** What was decided about the card that it leads to, if this device knows. */
+  decision?: string | undefined;
   focused?: boolean;
   /** Set by the host when this snapshot is older than the durable inbox. */
   stale?: boolean;
@@ -351,6 +353,7 @@ export function PhoneInboxItemCard({
   item,
   below,
   question,
+  decision,
   focused = false,
   stale = false,
   onAction,
@@ -596,7 +599,8 @@ export function PhoneInboxItemCard({
         </>
       ) : isClosedCard ? (
         <p className="phone-inbox__summary">
-          This does not wait for you any more. It was answered, or it ended without an answer.
+          {decision ??
+            "This does not wait for you any more. It was answered, or it ended without an answer."}
         </p>
       ) : isWritten && !isAsked ? (
         <JobResult text={item.summary} openLink={openLink} />
@@ -960,6 +964,8 @@ export type PhoneInboxDrawerProps = {
   onLoadAudio?: LoadWhatsAppClip;
   /** The question of a card, if this device can answer it or could while the inbox was open. */
   questionOf?: (cardId: string) => InboxQuestion | undefined;
+  /** What was decided about a card that waited, if this device knows. */
+  decisionOf?: InboxChat["decisionOf"];
   /** Goes to what waits in the conversation and is not answered here. */
   onShowWaiting?: (() => void) | undefined;
   /** An entry ran out while it was on the screen. */
@@ -995,6 +1001,7 @@ export function PhoneInboxDrawer({
   onDraftReply,
   onLoadAudio,
   questionOf,
+  decisionOf,
   onShowWaiting,
   onExpired,
 }: PhoneInboxDrawerProps) {
@@ -1330,6 +1337,7 @@ export function PhoneInboxDrawer({
                               item={item.kind === "whatsapp" ? item : { ...item, actions }}
                               below={below}
                               question={cardId === undefined ? undefined : questionOf?.(cardId)}
+                              decision={cardId === undefined ? undefined : decisionOf?.(cardId)}
                               focused={[item.itemId, below?.itemId].includes(focusedItemId ?? "")}
                               stale={stale}
                               onReview={onReview}
@@ -1530,6 +1538,7 @@ export function mountPhoneInbox(
         onDraftReply={chat ? handleDraftReply : undefined}
         onLoadAudio={clips.load}
         questionOf={questionOf}
+        decisionOf={chat?.decisionOf}
         onExpired={render}
         onShowWaiting={
           elsewhere === undefined

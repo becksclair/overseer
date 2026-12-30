@@ -1,6 +1,7 @@
 import type { OperatorLane, OperatorToolBinding } from "@overseer/operator-contract";
 import type { PhoneAuthState } from "@overseer/protocol";
 import type { NodeReplWorkerPool } from "./node-repl-worker.ts";
+import type { Ledger } from "./ledger.ts";
 import { LANES } from "./operator-lanes.ts";
 
 /** Each lane has a kernel of its own, so that neither finds in it what the other has read. */
@@ -27,6 +28,16 @@ type Line = {
 const LINE = "#line-";
 /** The conversation that a kernel belongs to, by the key it has in its pool. */
 export const conversationOf = (key: string) => key.split(LINE)[0]!;
+
+/**
+ * Whether the owner can go on with what a session was used for, however long the break: it is one of
+ * their main conversation, and not on a phone that was removed. A phone call never comes back.
+ */
+export function canComeBack(ledger: Ledger, key: string): boolean {
+  if (key.includes(LINE) || !ledger.conversation.has(key)) return false;
+  const phone = ledger.sessionDeviceId(key);
+  return !phone || ledger.androidDevices().some((one) => one.deviceId === phone && !one.revokedAt);
+}
 
 /**
  * Her JavaScript sessions in the owner's conversations. A conversation has one in each lane. A phone

@@ -177,7 +177,33 @@ describe.each(WHERE)("after a call %s", (_where, onApp) => {
     expect(work.notes).toEqual([]);
   });
 
-  test("a card that they leave is over when it expires", async () => {
+  /** That of a call in the app stays open for as long as they need. */
+  const testOnLine = test.skipIf(onApp);
+  test.skipIf(!onApp).each(["after its hour", "through a restart"])(
+    "a card that they leave stays open %s",
+    async (when) => {
+      const { card, ledger, screen, work } = await left();
+      let pocket = screen;
+      if (when === "after its hour") {
+        setSystemTime(new Date(Date.now() + 1.1 * HOUR));
+        await until(() => ledger.subagents.listForSession("mac")[0]!.status === "completed");
+      } else {
+        await work.restart();
+        const { socket } = await work.owner("chat", "pocket", { conversationCards: 1 });
+        pocket = cardScreen(socket, "chat", "android");
+      }
+      const again = await pocket.sees(card.cardId);
+      expect(cardNote(work)).toEqual(["unread"]);
+      expect(work.notes).toEqual([]);
+
+      pocket.elsewhere(pocket.approval(again));
+      await until(() => work.notes.length > 0);
+      expect(work.notes).toEqual([`send_message ${TEXT}`]);
+      expect(cardNote(work)).toEqual(["acted"]);
+    },
+  );
+
+  testOnLine("a card that they leave is over when it expires", async () => {
     const { card, ledger, screen, work } = await left();
     setSystemTime(new Date(Date.now() + 1.1 * HOUR));
     await screen.noneOpen();
@@ -242,7 +268,7 @@ describe.each(WHERE)("after a call %s", (_where, onApp) => {
     expect(at.ledger.reminders.scheduled().map(({ title }) => title)).toEqual([WATER.title]);
   });
 
-  test("a card is over when the daemon restarts", async () => {
+  testOnLine("a card is over when the daemon restarts", async () => {
     const { card, screen, work } = await left();
     const answer = screen.approval(card);
     await work.restart();
