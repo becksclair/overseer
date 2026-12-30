@@ -9,6 +9,10 @@ export type NoPickup =
   | "rejected"
   /** No call can reach this number. */
   | "bad_number"
+  /** The owner hung up on the phone. */
+  | "by_owner"
+  /** The phone hung up, as the assistant had no sound. Somebody may just have picked up. */
+  | "no_sound"
   /** It was hung up on this side before anybody picked up. */
   | "hung_up"
   /** The network ended it without it ever ringing, often with an announcement. */
@@ -34,10 +38,19 @@ const NETWORK_BAD_NUMBER = new Set([1, 22, 28]);
 const has = (set: ReadonlySet<number>, code: number | undefined) =>
   code !== undefined && set.has(code);
 
+/** A phone can be about to hang up when the call ends elsewhere, and then its cause decides. */
+const hungUpHere = ({ cause, hungUpBy }: PhoneLineCallEnd) =>
+  cause === undefined || cause === "local" || cause === "canceled" || cause === "unknown"
+    ? hungUpBy
+    : undefined;
+
 /** Undefined where the phone did not say enough. An older app says nothing. */
 export function noPickup(end: PhoneLineCallEnd | undefined): NoPickup | undefined {
   if (!end) return undefined;
   const { cause, disconnectCause, networkCause, rang } = end;
+  const hungUpBy = hungUpHere(end);
+  if (hungUpBy === "app") return "no_sound";
+  if (hungUpBy === "owner") return "by_owner";
   if (cause === "busy" || disconnectCause === BUSY || networkCause === NETWORK_BUSY) return "busy";
   if (cause === "rejected" || networkCause === NETWORK_REJECTED) return "rejected";
   if (has(BAD_NUMBER, disconnectCause) || has(NETWORK_BAD_NUMBER, networkCause))
@@ -51,10 +64,19 @@ export function noPickup(end: PhoneLineCallEnd | undefined): NoPickup | undefine
 
 /** No call from this phone gets out, whatever the number. */
 export const isPhoneStuck = (why: NoPickup | undefined) =>
-  why === "network_ended" || why === "not_sent";
+  why === "network_ended" || why === "not_sent" || why === "no_sound";
 
 /** Who ended a call that had been picked up. */
-export type EndedBy = "assistant" | "other_side" | "network" | "this_phone" | "voice" | "unknown";
+export type EndedBy =
+  | "assistant"
+  | "owner"
+  /** A command from here that was not hers, as when a call is left without a voice. */
+  | "overseer"
+  | "other_side"
+  | "network"
+  | "this_phone"
+  | "voice"
+  | "unknown";
 
 /** What is on record of the end of a call, next to its outcome. */
 export type CallEnding = {
@@ -74,6 +96,8 @@ export type CallEnding = {
 export function endedBy(end: PhoneLineCallEnd | undefined): EndedBy {
   if (!end) return "unknown";
   const { cause, disconnectCause } = end;
+  const hungUpBy = hungUpHere(end);
+  if (hungUpBy) return ({ owner: "owner", service: "overseer", app: "voice" } as const)[hungUpBy];
   if (cause === "remote" || disconnectCause === REMOTE) return "other_side";
   if (cause === "local" || cause === "canceled" || has(LOCAL, disconnectCause)) return "this_phone";
   if (cause === "error") return "network";

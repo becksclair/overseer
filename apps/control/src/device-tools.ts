@@ -5,9 +5,11 @@ import {
   photonPlaceSearch,
   isCoordinates,
   NEARBY_RADIUS_METERS,
+  type NamedPlaceSearch,
   type NearbyPlace,
-  type PlaceSearch,
 } from "./phone-places.ts";
+import { NODE_REPL_JS_TOOL_NAME } from "./node-repl-worker.ts";
+import type { HoursFrom } from "./prompts/en.ts";
 
 type Coordinates = Pick<NearbyPlace, "latitude" | "longitude" | "googlePlaceId">;
 
@@ -108,7 +110,7 @@ export const deviceTools = [
   {
     name: "find_nearby_place",
     description:
-      "Get places matching a local business or category near the user. For an explicitly named starting area, supply its verified center coordinates to search there without requesting their location. For category searches include an osmTag such as shop:tobacco, amenity:pharmacy or amenity:cafe. Omit osmTag for a business name. Distances are straight-line meters. Set includeHours to request Google Maps opening hours, including special hours for the next seven days when listed. OpenStreetMap has no hours here.",
+      "Find a business by its name, or places of a category, anywhere in the world. Put the town or country they asked about in the query. Without a center the search leans towards where the device is, which helps to choose between places of the same name and limits nothing. For what is near an area they named, supply its verified center coordinates. For category searches include an osmTag such as shop:tobacco, amenity:pharmacy or amenity:cafe. Omit osmTag for a business name. Distances are straight-line meters. Set includeHours to request Google Maps opening hours: the usual week, and before it the special hours of the next seven days, each with its date. Those confirm that date. The usual week alone does not confirm a holiday or a day next to one. OpenStreetMap has no hours here, and looks for a category only within 10 km of the center.",
     validateRawArguments: true as const,
     inputSchema: z.strictObject({
       query: boundedText,
@@ -262,6 +264,17 @@ export function forHandset(action: PhoneAction): PhoneAction {
   return { kind, label: androidWalkingLabel(label), latitude, longitude };
 }
 
+/** Where a turn with these tools can look opening hours up, if anywhere. */
+export function hoursFrom(bound: { has(name: string): boolean }): HoursFrom | undefined {
+  const hasPlaces = bound.has("find_nearby_place");
+  const hasBrowser = bound.has(NODE_REPL_JS_TOOL_NAME);
+  // Without a key, places come from OpenStreetMap, which has no hours here.
+  if (hasPlaces && process.env.OVERSEER_GOOGLE_PLACES_API_KEY)
+    return hasBrowser ? "places, then browser" : "places";
+  if (hasBrowser) return hasPlaces ? "browser, not places" : "browser";
+  return bound.has("public_web_search") || bound.has("public_web_fetch") ? "web" : undefined;
+}
+
 /** `Asker` is who asks, and from where, as the callbacks need it. */
 export function createDeviceActions<Asker>(options: {
   dispatch: (asker: Asker, action: PhoneAction) => Promise<PhoneResult>;
@@ -271,7 +284,7 @@ export function createDeviceActions<Asker>(options: {
   ) => Promise<{ status: "queued" | "awaiting_tap" | "unavailable"; message?: string }>;
   /** Leaves a link in their chat, for one who cannot be given it in the reply and still wants it. */
   leaveLink?: (asker: Asker, link: string) => boolean;
-  search?: PlaceSearch;
+  search?: NamedPlaceSearch;
   now?: () => number;
 }) {
   const apiKey = process.env.OVERSEER_GOOGLE_PLACES_API_KEY;
@@ -372,59 +385,73 @@ export function createDeviceActions<Asker>(options: {
         )
           return failure("Supply a place name or category.");
         signal.throwIfAborted();
-        let center = args.center;
-        if (center === undefined) {
+        const osmTag = typeof args.osmTag === "string" ? args.osmTag : undefined;
+        let center: Coordinates | undefined;
+        let withoutLocation: string | undefined;
+        if (args.center === undefined) {
           const fix = await options.dispatch(asker, { kind: "location" });
           signal.throwIfAborted();
-          if (fix.status !== "location" || !isCoordinates(fix))
-            return failure(fix.message ?? "Could not obtain their current location.");
-          center = { latitude: fix.latitude, longitude: fix.longitude };
-        }
-        if (
-          !record(center) ||
-          !hasKeys(center, ["latitude", "longitude"]) ||
-          !isCoordinates(center)
+          if (fix.status === "location" && isCoordinates(fix))
+            center = { latitude: fix.latitude, longitude: fix.longitude };
+          else withoutLocation = fix.message ?? "Could not obtain their current location.";
+        } else if (
+          record(args.center) &&
+          hasKeys(args.center, ["latitude", "longitude"]) &&
+          isCoordinates(args.center)
         )
-          return failure("Supply verified latitude and longitude for the search center.");
+          center = args.center;
+        else return failure("Supply verified latitude and longitude for the search center.");
         const places = await search(
           args.query.trim(),
           center,
-          typeof args.osmTag === "string" ? args.osmTag : undefined,
+          osmTag,
           signal,
           args.includeHours === true,
+          !osmTag,
         );
         signal.throwIfAborted();
         const time = now();
         for (const [id, entry] of destinations)
           if (entry.expiresAt <= time) destinations.delete(id);
-        const candidates = places
-          .map((place) => ({ place, straightLineDistanceMeters: distanceMeters(center, place) }))
-          .filter((candidate) => candidate.straightLineDistanceMeters <= NEARBY_RADIUS_METERS)
-          .toSorted((a, b) => a.straightLineDistanceMeters - b.straightLineDistanceMeters)
-          .slice(0, 5)
-          .map(({ place, straightLineDistanceMeters }) => {
-            if (destinations.size >= maxDestinations) {
-              const oldest = destinations.keys().next();
-              if (!oldest.done) destinations.delete(oldest.value);
-            }
-            const placeId = crypto.randomUUID();
-            destinations.set(placeId, { contextId, expiresAt: time + destinationTtlMs, place });
-            return {
-              placeId,
-              name: place.name,
-              address: place.address,
-              latitude: place.latitude,
-              longitude: place.longitude,
-              openingHours: place.openingHours,
-              straightLineDistanceMeters,
-            };
-          });
+        const found = places.map((place) => ({
+          place,
+          straightLineDistanceMeters: center && distanceMeters(center, place),
+        }));
+        // A name goes by how well it matches, since the one they asked for can be far away.
+        if (osmTag)
+          found.sort(
+            (a, b) => (a.straightLineDistanceMeters ?? 0) - (b.straightLineDistanceMeters ?? 0),
+          );
+        const candidates = found.map(({ place, straightLineDistanceMeters }) => {
+          if (destinations.size >= maxDestinations) {
+            const oldest = destinations.keys().next();
+            if (!oldest.done) destinations.delete(oldest.value);
+          }
+          const placeId = crypto.randomUUID();
+          destinations.set(placeId, { contextId, expiresAt: time + destinationTtlMs, place });
+          return {
+            placeId,
+            name: place.name,
+            address: place.address,
+            latitude: place.latitude,
+            longitude: place.longitude,
+            openingHours: place.openingHours,
+            straightLineDistanceMeters,
+          };
+        });
         return toolResult({
           status: "places",
           source: apiKey ? "Google Maps" : "© OpenStreetMap contributors (Photon)",
-          ...(apiKey ? {} : { attributionUrl: "https://www.openstreetmap.org/copyright" }),
-          radiusMeters: NEARBY_RADIUS_METERS,
+          ...(!apiKey && { attributionUrl: "https://www.openstreetmap.org/copyright" }),
+          // OpenStreetMap looks for a category within this distance alone.
+          ...(!apiKey && osmTag && center && { radiusMeters: NEARBY_RADIUS_METERS }),
+          ...(withoutLocation && {
+            withoutLocation: `${withoutLocation} The search went by the query alone, so nothing says that these are near them.`,
+          }),
           candidates,
+          ...(places.hasMore && {
+            hasMore: "There are more matches than these. A more exact query brings others.",
+          }),
         });
       }
       case "send_walking_directions_to_phone": {

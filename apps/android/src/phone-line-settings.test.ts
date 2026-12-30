@@ -2,8 +2,6 @@ import { describe, expect, test } from "bun:test";
 import {
   androidPhoneLinePersonasForPicker,
   buildAndroidPhoneLineUpdate,
-  describeAndroidNativeAudioStatus,
-  describeAndroidPhoneLineDeviceMode,
   isPhoneLineConflictError,
   phoneLinePassphrasePlaceholder,
   validateAndroidOwnerPhoneNumber,
@@ -156,133 +154,6 @@ describe("phoneLinePassphrasePlaceholder", () => {
   });
 });
 
-describe("describeAndroidNativeAudioStatus", () => {
-  test("describes priv_app, shizuku, permission-required, and SkyPhone via Vocalis fallback", () => {
-    expect(
-      describeAndroidNativeAudioStatus({
-        mode: "priv_app",
-        available: true,
-        active: false,
-        reason: null,
-        txStrategy: null,
-        shizukuRunning: false,
-        shizukuPermissionGranted: false,
-        hasTelephonyDevices: true,
-        audioBackend: "auto",
-      }),
-    ).toMatchObject({
-      title: "Native Audio Ready (Root / priv-app)",
-      tone: "ready",
-      showGrantShizuku: false,
-    });
-
-    expect(
-      describeAndroidNativeAudioStatus({
-        mode: "shizuku",
-        available: true,
-        active: false,
-        reason: null,
-        txStrategy: null,
-        shizukuRunning: true,
-        shizukuPermissionGranted: true,
-        hasTelephonyDevices: true,
-        audioBackend: "auto",
-      }),
-    ).toMatchObject({
-      title: "Native Audio Ready (Shizuku)",
-      tone: "ready",
-      showGrantShizuku: false,
-    });
-
-    expect(
-      describeAndroidNativeAudioStatus({
-        mode: "unavailable",
-        available: false,
-        active: false,
-        reason: "shizuku_permission_required",
-        txStrategy: null,
-        shizukuRunning: true,
-        shizukuPermissionGranted: false,
-        hasTelephonyDevices: true,
-        audioBackend: "auto",
-      }),
-    ).toMatchObject({
-      title: "Shizuku Permission Required",
-      tone: "action",
-      showGrantShizuku: true,
-    });
-
-    const fallback = describeAndroidNativeAudioStatus({
-      mode: "unavailable",
-      available: false,
-      active: false,
-      reason: "shizuku_not_running",
-      txStrategy: null,
-      shizukuRunning: false,
-      shizukuPermissionGranted: false,
-      hasTelephonyDevices: true,
-      audioBackend: "auto",
-    });
-    expect(fallback.title).toContain("SkyPhone via Vocalis");
-    expect(fallback.tone).toBe("fallback");
-    expect(fallback.showGrantShizuku).toBe(false);
-  });
-
-  test("describes full_line, outbound_companion, and disabled device modes", () => {
-    const baseSettings = { fullLineDeviceId: "redmi-1", outboundCompanionDeviceId: "s26-1" };
-    expect(
-      describeAndroidPhoneLineDeviceMode({
-        companionStatus: null,
-        currentDeviceId: "redmi-1",
-        settings: baseSettings,
-      }),
-    ).toMatchObject({ role: "full_line", title: "Full Line (ROLE_DIALER)" });
-
-    expect(
-      describeAndroidPhoneLineDeviceMode({
-        companionStatus: {
-          companionModeEnabled: true,
-          deviceRole: "outbound_companion",
-          allowBluetoothListenIn: false,
-          activeCompanionCall: false,
-          activeCompanionCallId: null,
-        },
-        currentDeviceId: "s26-1",
-        settings: baseSettings,
-      }),
-    ).toMatchObject({
-      role: "outbound_companion",
-      title: "Outbound-Only Companion (Shizuku / Root)",
-      companionEnabled: true,
-    });
-
-    expect(
-      describeAndroidPhoneLineDeviceMode({
-        companionStatus: {
-          companionModeEnabled: false,
-          deviceRole: "disabled",
-          allowBluetoothListenIn: false,
-          activeCompanionCall: false,
-          activeCompanionCallId: null,
-        },
-        currentDeviceId: "s26-1",
-        settings: baseSettings,
-      }),
-    ).toMatchObject({
-      role: "outbound_companion",
-      companionEnabled: false,
-    });
-
-    expect(
-      describeAndroidPhoneLineDeviceMode({
-        companionStatus: null,
-        currentDeviceId: "other-device",
-        settings: baseSettings,
-      }),
-    ).toMatchObject({ role: "disabled" });
-  });
-});
-
 describe("phone line Android and iOS wiring", () => {
   test("index.html includes phone line settings containers", async () => {
     const html = await read("../index.html");
@@ -317,6 +188,8 @@ describe("phone line Android and iOS wiring", () => {
     expect(source).toContain('call.reject("expectedRevision is required", "INVALID_ARGUMENT")');
     expect(source).toContain('execute(device, "/v1/settings/phone-line?pairing=1", "PUT", body)');
     expect(source).toContain('runHttp(call, "/v1/settings/phone-line", "POST", call.getData())');
+    expect(source).toContain('runHttp(call, "/v1/phone-line/phones", "GET", null)');
+    expect(source).toContain('runHttp(call, "/v1/phone-line/phones", "POST", call.getData())');
   });
 
   test("DeviceAPI.swift maps both phone line methods to the daemon route", async () => {

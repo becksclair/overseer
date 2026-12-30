@@ -229,6 +229,8 @@ export type CallWorkFailure = {
 };
 
 export type OpenAiLivePrompts = {
+  /** A key of a phone menu went out without her handing it over. */
+  readonly menuKeyPressed: (key: string) => string;
   /** For a handoff that started nothing, and is no part of work that ends now. */
   readonly folded: string;
   /** For one that went into work which ends now. What came of that work is told right after. */
@@ -540,6 +542,8 @@ const EN_PROMPTS: OpenAiLivePrompts = {
   codeSlip: ({ said, code, heard }) =>
     `A code or number you just said came out wrong, though you meant it right. What you meant: "${said}" What they heard: "${heard}" The one to put right: "${code}" They may be writing down the wrong one, so correct it now in your own words, the way you would catch any slip of the tongue. If they already have it right, leave it.`,
 
+  menuKeyPressed: (key) =>
+    `Key ${key} was just pressed for you on the phone, as the menu at the other end offers it for what you need. The menu hears the key itself.`,
   folded:
     "This handoff started nothing of its own. Whatever you were last told about these words, if anything, still stands. No separate reply.",
   foldedInto: {

@@ -253,6 +253,8 @@ export class PhoneLineControlBridge {
   readonly #subscribers = new Map<string, Subscriber>();
   readonly #deviceStates = new Map<string, { event: PhoneLineCallStateEvent; updatedAt: string }>();
   readonly #sessionDevices = new Map<string, string>();
+  /** The role that a phone keeps for its running call, although the owner has chosen anew since. */
+  readonly #rolesOnCall = new Map<string, PhoneLineDeviceRole>();
   readonly #pendingCommands = new Map<string, PendingCommand>();
   readonly #listeners = new Set<PhoneLineCallStateListener>();
   readonly #reachListeners = new Set<() => void>();
@@ -341,6 +343,9 @@ export class PhoneLineControlBridge {
 
   /** Updates DB-configured multi-device routing (`full_line`, `outbound_companion`, default outbound role). */
   configureDevices(config: PhoneLineDeviceRoutingConfig): void {
+    const onCall = this.#authorizedDeviceIds()
+      .filter((id) => this.#isOnCall(id))
+      .map((id) => [id, this.roleOnCall(id)] as const);
     if (config.fullLineDeviceId !== undefined) {
       this.#dbFullLineDeviceId = config.fullLineDeviceId?.trim() || null;
     }
@@ -350,10 +355,13 @@ export class PhoneLineControlBridge {
     if (config.defaultOutboundDeviceRole !== undefined) {
       this.#defaultOutboundDeviceRole = config.defaultOutboundDeviceRole;
     }
+    for (const [id, role] of onCall)
+      if (this.deviceRole(id) === role) this.#rolesOnCall.delete(id);
+      else this.#rolesOnCall.set(id, role);
     if (
       this.#activeDeviceId &&
       this.#activeDeviceId !== "admin" &&
-      this.deviceRole(this.#activeDeviceId) === "disabled"
+      this.roleOnCall(this.#activeDeviceId) === "disabled"
     ) {
       this.#activeDeviceId = null;
     }
@@ -392,33 +400,29 @@ export class PhoneLineControlBridge {
           : {}),
       });
     }
-    const timestamp = this.#now().toISOString();
-    const vocalisGatewayHealthy = settings.vocalisGatewayHealthy ?? this.isVocalisGatewayHealthy();
-    const toDisconnect: string[] = [];
     for (const subscriber of Array.from(this.#subscribers.values())) {
-      const role: PhoneLineDeviceRole =
-        subscriber.deviceId === "admin" ? "full_line" : this.deviceRole(subscriber.deviceId);
-      subscriber.send(
-        formatSseEvent("settings_updated", {
-          revision: settings.revision,
-          answerRingDelay: this.#picksUp ? settings.answerRingDelay : NEVER_PICKS_UP,
-          audioBackend: settings.audioBackend,
-          allowBluetoothListenIn: settings.allowBluetoothListenIn ?? false,
-          vocalisGatewayHealthy,
-          deviceRole: role,
-          timestamp,
-        }),
-      );
-      if (subscriber.deviceId !== "admin" && role === "disabled") {
-        toDisconnect.push(subscriber.deviceId);
-      }
-    }
-    for (const deviceId of toDisconnect) {
-      this.disconnectDevice(deviceId);
+      this.#sendSettings(subscriber, settings);
+      if (subscriber.deviceId !== "admin" && this.roleOnCall(subscriber.deviceId) === "disabled")
+        this.disconnectDevice(subscriber.deviceId);
     }
     // A phone that has just become the line may be asleep and cannot know it yet.
     const line = this.fullLineDeviceId();
     if (line && line !== previousLine && !this.#subscribers.has(line)) void this.#wake(line);
+  }
+
+  #sendSettings(subscriber: Subscriber, settings: PhoneLineLiveSettingsPayload): void {
+    const { deviceId } = subscriber;
+    subscriber.send(
+      formatSseEvent("settings_updated", {
+        revision: settings.revision,
+        answerRingDelay: this.#picksUp ? settings.answerRingDelay : NEVER_PICKS_UP,
+        audioBackend: settings.audioBackend,
+        allowBluetoothListenIn: settings.allowBluetoothListenIn ?? false,
+        vocalisGatewayHealthy: settings.vocalisGatewayHealthy ?? this.isVocalisGatewayHealthy(),
+        deviceRole: deviceId === "admin" ? "full_line" : this.roleOnCall(deviceId),
+        timestamp: this.#now().toISOString(),
+      }),
+    );
   }
 
   /** Restricts the env-fallback full-line device ID (overridden when DB `fullLineDeviceId` is set). */
@@ -469,6 +473,32 @@ export class PhoneLineControlBridge {
     return "disabled";
   }
 
+  /**
+   * The role that a phone has on its line right now. Taking it away during a call would cut off the
+   * assistant and leave the other side in silence, so a new choice waits for the end of the call.
+   */
+  roleOnCall(deviceId: string): PhoneLineDeviceRole {
+    return this.#rolesOnCall.get(deviceId) ?? this.deviceRole(deviceId);
+  }
+
+  /** It is on a call, or may just be placing one. */
+  #isOnCall(deviceId: string): boolean {
+    return (
+      this.isCellularCallInProgress(deviceId) ||
+      [...this.#pendingCommands.values()].some((pending) => pending.targetDeviceId === deviceId)
+    );
+  }
+
+  /** The call that held back a new choice is over, so the phone gets its new role. */
+  #followChoice(deviceId: string): void {
+    if (this.#isOnCall(deviceId) || !this.#rolesOnCall.delete(deviceId)) return;
+    const subscriber = this.#subscribers.get(deviceId);
+    const settings = this.#liveSettingsProvider?.();
+    if (subscriber && settings) this.#sendSettings(subscriber, settings);
+    if (this.deviceRole(deviceId) === "disabled") this.disconnectDevice(deviceId);
+    this.#reachChanged();
+  }
+
   /** Explicitly releases the bound first-claim phone-line device slot. */
   clearActiveDevice(): void {
     this.#activeDeviceId = null;
@@ -503,7 +533,7 @@ export class PhoneLineControlBridge {
    * is explicitly configured AND matches `principal.deviceId`.
    */
   assertDeviceAuthorized(principal: PhoneLinePrincipal): void {
-    if (principal.kind === "admin") return;
+    if (principal.kind === "admin" || this.roleOnCall(principal.deviceId) !== "disabled") return;
     if (!this.hasAnyAuthorizedDevice()) {
       throw new PhoneLineControlError(
         "forbidden",
@@ -511,13 +541,11 @@ export class PhoneLineControlBridge {
         403,
       );
     }
-    if (this.deviceRole(principal.deviceId) === "disabled") {
-      throw new PhoneLineControlError(
-        "forbidden",
-        "This Android device is not authorized for phone-line control.",
-        403,
-      );
-    }
+    throw new PhoneLineControlError(
+      "forbidden",
+      "This Android device is not authorized for phone-line control.",
+      403,
+    );
   }
 
   /** Returns the most recently reported authoritative cellular call state for the active line device. */
@@ -651,7 +679,7 @@ export class PhoneLineControlBridge {
     const event = parsed.data;
     if (
       principal?.kind === "device" &&
-      this.deviceRole(principal.deviceId) === "outbound_companion" &&
+      this.roleOnCall(principal.deviceId) === "outbound_companion" &&
       (event.direction === "inbound" || event.state === "ringing")
     ) {
       throw new PhoneLineControlError(
@@ -669,7 +697,7 @@ export class PhoneLineControlBridge {
     const previousForDevice = existingForDevice ?? null;
     this.#deviceStates.set(deviceId, { event, updatedAt });
 
-    const isAuthorizedDevice = deviceId === "admin" || this.deviceRole(deviceId) !== "disabled";
+    const isAuthorizedDevice = deviceId === "admin" || this.roleOnCall(deviceId) !== "disabled";
     if (isAuthorizedDevice) {
       if (callStatePriority(event.state) > 0) {
         this.#activeDeviceId = deviceId;
@@ -686,6 +714,9 @@ export class PhoneLineControlBridge {
         }
       }
     }
+    // The phone is idle only once it has told the end of its call. The answer to this report still
+    // goes to the role that sent it.
+    if (event.state === "idle") queueMicrotask(() => this.#followChoice(deviceId));
     return event;
   }
 
@@ -758,13 +789,11 @@ export class PhoneLineControlBridge {
         existing?.close();
         if (
           this.#activeDeviceId === null &&
-          (deviceId === "admin" || this.deviceRole(deviceId) !== "disabled")
+          (deviceId === "admin" || this.roleOnCall(deviceId) !== "disabled")
         ) {
           this.#activeDeviceId = deviceId;
         }
 
-        const role: PhoneLineDeviceRole =
-          deviceId === "admin" ? "full_line" : this.deviceRole(deviceId);
         subscriber.send(
           formatSseEvent("connected", {
             deviceId,
@@ -774,20 +803,7 @@ export class PhoneLineControlBridge {
         if (this.#liveSettingsProvider) {
           try {
             const liveSettings = this.#liveSettingsProvider();
-            if (liveSettings) {
-              subscriber.send(
-                formatSseEvent("settings_updated", {
-                  revision: liveSettings.revision,
-                  answerRingDelay: this.#picksUp ? liveSettings.answerRingDelay : NEVER_PICKS_UP,
-                  audioBackend: liveSettings.audioBackend,
-                  allowBluetoothListenIn: liveSettings.allowBluetoothListenIn ?? false,
-                  vocalisGatewayHealthy:
-                    liveSettings.vocalisGatewayHealthy ?? this.isVocalisGatewayHealthy(),
-                  deviceRole: role,
-                  timestamp: this.#now().toISOString(),
-                }),
-              );
-            }
+            if (liveSettings) this.#sendSettings(subscriber, liveSettings);
           } catch (error) {
             this.#onError?.(error);
           }
@@ -866,6 +882,7 @@ export class PhoneLineControlBridge {
       this.#subscribers.delete(deviceId);
     }
     this.#deviceStates.delete(deviceId);
+    this.#rolesOnCall.delete(deviceId);
     if (this.#activeDeviceId === deviceId) {
       this.#activeDeviceId = null;
     }
@@ -911,6 +928,8 @@ export class PhoneLineControlBridge {
     clearTimeout(pending.timer);
     this.#pendingCommands.delete(ack.commandId);
     pending.resolve(ack);
+    // If it did place a call, that is about to say so.
+    if (!ack.ok) this.#followChoice(pending.targetDeviceId);
     return ack;
   }
 
@@ -1328,6 +1347,7 @@ export class PhoneLineControlBridge {
     if (this.#closed) return;
     this.#closed = true;
     this.#sessionDevices.clear();
+    this.#rolesOnCall.clear();
     for (const waiter of Array.from(this.#wakeWaiters)) {
       clearTimeout(waiter.timer);
       this.#wakeWaiters.delete(waiter);
@@ -1355,6 +1375,7 @@ export class PhoneLineControlBridge {
     if (this.#outboundCompanionDeviceId && !ids.includes(this.#outboundCompanionDeviceId)) {
       ids.push(this.#outboundCompanionDeviceId);
     }
+    for (const id of this.#rolesOnCall.keys()) if (!ids.includes(id)) ids.push(id);
     return ids;
   }
 
@@ -1393,7 +1414,7 @@ export class PhoneLineControlBridge {
     if (inProgress) return inProgress;
     if (
       this.#activeDeviceId &&
-      (this.#activeDeviceId === "admin" || this.deviceRole(this.#activeDeviceId) !== "disabled")
+      (this.#activeDeviceId === "admin" || this.roleOnCall(this.#activeDeviceId) !== "disabled")
     ) {
       return this.#activeDeviceId;
     }
@@ -1435,12 +1456,10 @@ export class PhoneLineControlBridge {
   ): Subscriber | undefined {
     if (options.targetDeviceId) {
       const trimmed = options.targetDeviceId.trim();
-      if (trimmed === "admin" || this.deviceRole(trimmed) !== "disabled") {
-        return request.type === "place_call"
-          ? this.#reachable(trimmed)
-          : this.#subscribers.get(trimmed);
-      }
-      return undefined;
+      const isNewCall = request.type === "place_call";
+      const role = isNewCall ? this.deviceRole(trimmed) : this.roleOnCall(trimmed);
+      if (trimmed !== "admin" && role === "disabled") return undefined;
+      return isNewCall ? this.#reachable(trimmed) : this.#subscribers.get(trimmed);
     }
     if (request.type === "place_call") {
       const role =
@@ -1453,12 +1472,9 @@ export class PhoneLineControlBridge {
     }
     if (request.type === "answer") {
       // Never route inbound call answers to an outbound-only companion phone.
-      const fullLine = this.fullLineDeviceId();
-      if (fullLine) {
-        const sub = this.#subscribers.get(fullLine);
-        if (sub) return sub;
-      }
-      return this.#subscribers.get("admin");
+      const lines = this.#authorizedDeviceIds().filter((id) => this.roleOnCall(id) === "full_line");
+      const line = lines.find((id) => this.isCellularCallInProgress(id)) ?? lines[0];
+      return (line && this.#subscribers.get(line)) || this.#subscribers.get("admin");
     }
     const callId = "callId" in request ? request.callId : undefined;
     const byCallId = this.#deviceIdForCallId(callId);
