@@ -62,6 +62,7 @@ import {
   removalTimes,
   savesOutdated,
 } from "./standing-instructions.ts";
+import { IS_POST_OF_A_RUN } from "./own-post-events.ts";
 import { type Clock, clockIn } from "./owner-clock.ts";
 import type { OwnerCard } from "./plugin-approvals.ts";
 import { saidPiece } from "./said-reads.ts";
@@ -146,7 +147,10 @@ function readMarks(marks: readonly unknown[]) {
 }
 
 /** The parts of a leg that no span covers. */
-function gapsBetween(spans: readonly Span[], { archived, last }: Leg): Span[] {
+function gapsBetween(
+  spans: readonly Span[],
+  { archived, last }: Pick<Leg, "archived" | "last">,
+): Span[] {
   const gaps: Span[] = [];
   let through = archived;
   for (const [from, to] of spans.toSorted((a, b) => a[0] - b[0])) {
@@ -2081,7 +2085,8 @@ export const historyThrough = (told: readonly unknown[]) =>
 
 /**
  * Notes for a thread that begins with the history of the other lane that it knows all of that until
- * now. How a request ends that is still open there is news to it.
+ * now. How a request ends that is still open there is news to it. So is a post that a run of its own
+ * wrote, which that history does not have.
  */
 export function knownFromHistory(
   database: Database,
@@ -2097,8 +2102,18 @@ export function knownFromHistory(
     lane: otherLane(lane),
   });
   const open = watched.open.filter((sequence) => !watched.told.includes(sequence));
+  const posts = database
+    .query<{ sequence: number }, [string]>(`
+      SELECT e.sequence FROM session_events e
+      WHERE e.session_id = ? AND e.event_type = 'AssistantTurnFinal' AND ${IS_POST_OF_A_RUN("e")}
+    `)
+    .all(sessionId);
+  const spans = gapsBetween(
+    posts.map(({ sequence }) => [sequence - 1, sequence]),
+    { archived: 0, last },
+  );
   const key = markOf({ sessionId, lane: otherLane(lane) });
-  return { said: { [key]: { spans: [[0, last]], open } }, history: last };
+  return { said: { [key]: { spans, open } }, history: last };
 }
 
 /** One text for a prompt from what several readers found. */

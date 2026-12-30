@@ -18,13 +18,18 @@ const TIP = "Lunch with Ilo on Monday runs into your pottery class.";
 async function owner(clock: ReturnType<typeof stoppedClock>) {
   const wakes = fixture();
   const realtime = new FakePhoneRealtime();
-  const { work } = await session({ ...wakes.options, whatsappEnabled: () => true, realtime });
+  const { work, onCall: askOnCall } = await session({
+    ...wakes.options,
+    whatsappEnabled: () => true,
+    realtime,
+  });
   const posts = () =>
     work.ledger.replay(MAC, 0).events.filter(({ eventId }) => eventId.startsWith("own-post:"));
 
   return {
     work,
     posts,
+    askOnCall,
     /** What the owner types, and all that her thread then has. */
     async typed(words: string, says = "Fine.") {
       const { say } = await work.owner(MAC);
@@ -86,6 +91,20 @@ test("a tip stays known to later wakes and in the chat, and so does what the own
   // Memory gets neither of them, and goes on with the rest of the chat.
   for (const text of [TIP, again]) expect(offeredToMemory()).not.toContain(text);
   expect(offeredToMemory()).toContain("Then I leave it be.");
+});
+
+test("the first thread of the chat is told the tip once, though it begins with the history of a call", async () => {
+  using clock = stoppedClock();
+  const { askOnCall, typed, wake, posts } = await owner(clock);
+  await clock.through(askOnCall("Check on the ferns", "They need water."));
+  await clock.pass(1000);
+  await wake(TIP);
+  expect(posts()).toHaveLength(1);
+
+  const first = await typed("What meeting is that?");
+  expect(first).toContain("Check on the ferns");
+  expect(count(first, TIP)).toBe(1);
+  expect(count(await typed("Thanks"), TIP)).toBe(1);
 });
 
 test("a call with the owner and its work know the tip, and somebody else's call does not", async () => {
