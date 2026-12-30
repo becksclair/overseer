@@ -839,8 +839,6 @@ async function sendThatEnds(
   desk.socket.send({ ...input, source: "desktop" });
   const card = await desk.card();
   await nextStep(work, "wait_agent");
-  // Then its result is still to be told as well, in the thread that asked for it.
-  if (how === "restart") work.holdReports();
   let finish = how === "fails" ? undefined : work.keepBusy();
   desk.approve(card);
   if (finish) {
@@ -854,7 +852,11 @@ async function sendThatEnds(
       await until(() => work.stored().includes("picnic is on"));
     }
     if (pocket) work.ledger.conversation.withhold(pocket.sessionId);
-    else await work.restart();
+    else {
+      // Interrupt the reply after the worker has finished. An outstanding wait can resume.
+      await nextStep(work, "Done");
+      await work.restart();
+    }
   }
   await until(() => ["failed", "cancelled"].includes(work.state("send") ?? ""));
   finish?.();
