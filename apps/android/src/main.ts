@@ -632,6 +632,17 @@ function deactivatePhoneInbox(reason?: string, options?: AndroidPhoneInboxDeacti
   if (options?.clearNotifications) phoneInboxOpener.forget();
 }
 const phoneInboxClient = createAndroidPhoneInboxClient({
+  saveRecording: isIPad
+    ? undefined
+    : async (blob) => {
+        const url = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.addEventListener("load", () => resolve(String(reader.result)));
+          reader.addEventListener("error", () => reject(reader.error));
+          reader.readAsDataURL(blob);
+        });
+        await ChatMedia.save({ url, title: "Phone call.mp3" });
+      },
   onUnlockOffer: (approve) => {
     approvePhoneCall = approve;
     unlockPhoneButton.hidden = !approve;
@@ -1416,6 +1427,7 @@ const chatTimeline = mountChatTimeline(conversation, {
     putBackIntoComposer({ text: markdown, files: [] });
     setResult(because);
   },
+  recording: phoneInboxClient.recording,
   onRetryBrief: async (callId, sessionId) => {
     const { sent } = await sendControl({ type: "session.call.brief", sessionId, callId });
     if (!sent) throw new Error("Control is disconnected");

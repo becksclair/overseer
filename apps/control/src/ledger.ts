@@ -1308,6 +1308,7 @@ export class Ledger {
     });
     try {
       this.migrate(path);
+      this.transaction(() => migratePhoneLineSettings(this.database));
     } catch (error) {
       // The ledger stays as it was found, also without the files of a log beside it.
       this.close();

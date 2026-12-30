@@ -1,11 +1,12 @@
 import { OPENAI_OUT_OF_CREDITS } from "@overseer/protocol";
-import { Play, Square } from "lucide-react";
+import { Pause, Play, Square } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { fallSilent, isSounding, takeOver, type Sound } from "./sounding.ts";
 import { voiceClipUrl, type AudioClip, type VoiceClip } from "./voice-clips.ts";
 
 export type VoiceSampleState<Clip extends AudioClip = VoiceClip> = {
   playing?: Clip;
+  paused?: Clip;
   failed?: Clip;
   loading?: string;
   loadFailed?: string;
@@ -56,8 +57,23 @@ export class VoiceSamplePlayer<Clip extends AudioClip = VoiceClip> {
     }
   }
 
-  toggle(clip: Clip) {
-    if (this.#clip === clip) return this.stop();
+  toggle(clip: Clip, pausable = false) {
+    if (this.#clip === clip) {
+      if (!pausable || !this.#audio) return this.stop();
+      const audio = this.#audio;
+      if (!audio.paused) {
+        audio.pause();
+        this.#view.state({ paused: clip });
+      } else {
+        this.#view.state({ playing: clip });
+        void audio.play().catch(() => {
+          if (this.#audio !== audio) return;
+          this.stop();
+          this.#view.state({ failed: clip });
+        });
+      }
+      return;
+    }
     this.#begin();
     const audio = new Audio(voiceClipUrl(clip));
     this.#audio = audio;
@@ -130,8 +146,8 @@ export function useVoiceSample<Clip extends AudioClip = VoiceClip>(
   return { ...state, player };
 }
 
-export function VoiceSampleGlyph({ playing }: { playing: boolean }) {
-  const Icon = playing ? Square : Play;
+export function VoiceSampleGlyph({ playing, pausable }: { playing: boolean; pausable?: boolean }) {
+  const Icon = playing ? (pausable ? Pause : Square) : Play;
   return (
     <span className="ui-voice-play-face" aria-hidden="true">
       <Icon fill="currentColor" />

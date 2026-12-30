@@ -14,6 +14,7 @@ import {
 import type { PhoneInboxApi } from "@overseer/ui";
 
 export type AndroidPhoneInboxTransport = {
+  saveRecording?: (blob: Blob) => Promise<void>;
   send(message: PhoneInboxWsRequest): Promise<{ sent: boolean; reason?: string }>;
   timeoutMs?: number;
   createId?: () => string;
@@ -211,6 +212,20 @@ export function createAndroidPhoneInboxClient(
       if (response.action !== "remove") throw new Error("Invalid phone inbox remove response.");
     },
 
+    recording: {
+      save: transport.saveRecording,
+      request: async (command) => {
+        const response = await request("recording", (requestId) => ({
+          type: "phone_inbox.request",
+          requestId,
+          action: "recording",
+          request: command,
+        }));
+        if (!response.ok || response.action !== "recording")
+          throw new Error("Recording unavailable.");
+        return response.result;
+      },
+    },
     async audio(itemId) {
       const parsedId = phoneInboxItemIdSchema.safeParse(itemId);
       if (!parsedId.success) throw new Error("Invalid phone inbox item id.");

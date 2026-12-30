@@ -56,12 +56,13 @@ function updateBody(overrides: Record<string, unknown> = {}) {
   };
 }
 
-function makeService() {
+function makeService(recordingUnavailable = false) {
   const { dir, ledgerPath } = makeTempState();
   const store = new PhoneLinePassphraseStore(dir);
   const service = createControlService({
     port: 0,
     ledgerPath,
+    recordingUnavailable,
     phoneLinePassphrase: store,
     authenticate: (request) => {
       const value = request.headers.get("authorization");
@@ -117,6 +118,7 @@ describe("phone line settings migration and storage", () => {
       fullLineDeviceId: null,
       outboundCompanionDeviceId: null,
       defaultOutboundDeviceRole: "auto",
+      recordPhoneCalls: false,
       allowBluetoothListenIn: false,
     });
 
@@ -233,6 +235,7 @@ describe("phone line settings HTTP routes", () => {
       fullLineDeviceId: null,
       outboundCompanionDeviceId: null,
       defaultOutboundDeviceRole: "auto",
+      recordPhoneCalls: false,
       allowBluetoothListenIn: false,
       hasOwnerPassphrase: false,
     });
@@ -1167,5 +1170,29 @@ describe("phone-line fail-closed device authorization and live settings SSE", ()
       outboundCompanionDeviceId: "s26-companion",
       defaultOutboundDeviceRole: "outbound_companion",
     });
+  });
+});
+
+test("upgrades an already-current ledger and keeps recording off until explicitly enabled", () => {
+  const { ledgerPath } = makeTempState();
+  const old = new Ledger(ledgerPath);
+  old.database.exec("ALTER TABLE phone_line_settings DROP COLUMN record_phone_calls");
+  expect(old.database.query("PRAGMA user_version").get()).toEqual({ user_version: SCHEMA_VERSION });
+  old.close();
+  const ledger = new Ledger(ledgerPath);
+  const settings = ledger.phoneLineSettings();
+  expect(settings.recordPhoneCalls).toBe(false);
+  ledger.setPhoneLineSettings(settings.revision, { ...settings, recordPhoneCalls: true });
+  ledger.close();
+  const reopened = new Ledger(ledgerPath);
+  expect(reopened.phoneLineSettings().recordPhoneCalls).toBe(true);
+  reopened.close();
+});
+
+test("Zero Data Retention reports recording as unavailable", async () => {
+  const { get } = makeService(true);
+  expect(await (await get()).json()).toMatchObject({
+    recordingUnavailable: true,
+    recordPhoneCalls: false,
   });
 });

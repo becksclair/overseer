@@ -580,6 +580,8 @@ const phoneOutboundCompanionDeviceSelect = element<HTMLSelectElement>(
 const phoneDefaultOutboundRoleSelect = element<HTMLSelectElement>(
   "#settings-phone-default-outbound-role",
 );
+const phoneRecordInput = element<HTMLInputElement>("#settings-phone-record");
+let recordingUnavailable = false;
 const phoneAllowBluetoothListenInInput = element<HTMLInputElement>(
   "#settings-phone-allow-bluetooth-listen-in",
 );
@@ -1099,6 +1101,7 @@ function readPhoneLineDraft(): PhoneLineDraft {
     fullLineDeviceId: phoneFullLineDeviceSelect.value.trim() || null,
     outboundCompanionDeviceId: phoneOutboundCompanionDeviceSelect.value.trim() || null,
     defaultOutboundDeviceRole,
+    ...(!recordingUnavailable && { recordPhoneCalls: phoneRecordInput.checked }),
     allowBluetoothListenIn: phoneAllowBluetoothListenInInput.checked,
     passphraseInput: phonePassphraseInput.value,
   };
@@ -1179,6 +1182,7 @@ function setPhoneLineBusy(busy: boolean) {
     phoneFullLineDeviceSelect,
     phoneOutboundCompanionDeviceSelect,
     phoneDefaultOutboundRoleSelect,
+    ...(!recordingUnavailable ? [phoneRecordInput] : []),
     phoneAllowBluetoothListenInInput,
     phoneLineSaveButton,
     phoneLineDiscard,
@@ -1248,6 +1252,12 @@ const phoneLineSettings = phoneLineSettingsForm({
     });
     phoneDefaultOutboundRoleSelect.value = setting.defaultOutboundDeviceRole;
     refreshEnhancedSelect(phoneDefaultOutboundRoleSelect);
+    recordingUnavailable = !!setting.recordingUnavailable;
+    phoneRecordInput.checked = !recordingUnavailable && !!setting.recordPhoneCalls;
+    phoneRecordInput.disabled = recordingUnavailable;
+    element("#settings-phone-record-note").textContent = recordingUnavailable
+      ? "Recording is unavailable with Zero Data Retention."
+      : "Starting with your next call, save both voices until you delete the recording.";
     phoneAllowBluetoothListenInInput.checked = setting.allowBluetoothListenIn;
     phonePassphraseInput.placeholder = view.passphrasePlaceholder;
     phonePassphraseClearButton.hidden = !view.showClearPassphrase;
@@ -1732,6 +1742,7 @@ const chatTimeline = mountChatTimeline(timeline, {
     chatTimeline.jumpToLatest();
     if (!identity) void ensureComposerControl().catch(() => {});
   },
+  recording: desktopPhoneInboxApi.recording,
   onRetryBrief: async (callId, sessionId) => {
     await ensureComposerControl();
     const { sent, reason } = await window.overseer.control.send({

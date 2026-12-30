@@ -389,6 +389,7 @@ import {
   inboxEntries,
   inboxRefSchema,
   isUnreadEntry,
+  recordingRequestSchema,
   phoneInboxWsRequestSchema,
   type PhoneInboxItem,
   type PhoneInboxSnapshot,
@@ -658,7 +659,7 @@ export type OpenAiCallRequest = {
   phoneLineDeviceId?: string;
   /** Optional outbound errand brief for SkyPhone outbound calls. */
   outboundBrief?: string;
-  /** Per-call audio recording opt-out; always forced `false` for production `phone_call` sessions. */
+  /** Phone calls follow the owner setting. Standard calls may opt out. */
   recordCalls?: boolean;
   /** The authenticated control owner and generation at signaling. */
   toolContext?: Omit<DaemonToolScope, "taskId" | "dispatchId">;
@@ -971,6 +972,8 @@ export type ControlServiceOptions = {
     reply: PhoneDecisionReplyRequest,
     isCurrent?: () => boolean,
   ) => Promise<PhoneDecisionReplyResponse>;
+  phoneRecordings?: import("./phone-recordings.ts").PhoneRecordings;
+  recordingUnavailable?: boolean;
   /** Original audio of a current WhatsApp inbox item. Rejects with a reason the owner can read. */
   readWhatsAppAudio?: (itemId: string) => Promise<Buffer>;
   /** Safe inbound callback corroboration tool (`match_pending_callback`), bound only when open callbacks exist. */
@@ -5871,6 +5874,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
             error instanceof RequestBodyTooLarge ? 413 : 400,
           );
         }
+        if (url.pathname === "/v1/phone-inbox/recording") {
+          const parsed = recordingRequestSchema.safeParse(body);
+          if (!parsed.success) return errorResponse("invalid_request", "Invalid recording request");
+          return privateJson(
+            (await options.phoneRecordings?.request(parsed.data)) ?? { status: "absent" },
+          );
+        }
         if (url.pathname === "/v1/phone-inbox/device-health") {
           const parsed = deviceHealthReportSchema.safeParse(body);
           if (!parsed.success) return errorResponse("invalid_request", "Invalid device report");
@@ -5927,6 +5937,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           const hasOwnerPassphrase = await phoneLinePassphrase.hasPassphrase();
           const record = ledger.phoneLineSettings();
           return phoneLineSettingsSchema.parse({
+            ...(options.recordingUnavailable && { recordingUnavailable: true }),
             ...record,
             routing:
               url.searchParams.has("pairing") || request.method === "POST"
@@ -6770,8 +6781,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 ? authenticated.deviceId
                 : (phoneLineControl.fullLineDeviceId() ?? "admin")
               : undefined;
-          const allowPhoneCallRecording =
-            process.env.OVERSEER_VOICE_SELFTEST_ALLOW_PHONE_RECORDING === "1";
           const forkPointerId = body.forkPointerId;
           if (
             forkPointerId !== undefined &&
@@ -6783,16 +6792,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
               body.analysisSwap !== undefined)
           )
             throw new Error("Invalid owner topic fork request");
-          const recordCalls =
-            sessionChannel === "phone_call"
-              ? allowPhoneCallRecording
-                ? body.recordCalls === false
-                  ? false
-                  : undefined
-                : false
-              : body.recordCalls === false
-                ? false
-                : undefined;
+          const recordCalls = requestsPhoneCall
+            ? !options.recordingUnavailable && ledger.phoneLineSettings().recordPhoneCalls === true
+            : body.recordCalls === false
+              ? false
+              : undefined;
           return json(
             await options.createOpenAiCall({
               desktopAttemptId: desktopAttemptId(body.desktopAttemptId, authenticated),
@@ -7810,6 +7814,18 @@ export function createControlService(options: ControlServiceOptions = {}) {
               const { action } = command;
               const { deviceId } = data.principal;
               if (access === "whatsapp") {
+                if (action === "recording") {
+                  send({
+                    ...envelope,
+                    ok: true,
+                    action,
+                    result:
+                      command.request.kind === "list"
+                        ? { status: "list", calls: [] }
+                        : { status: "absent" },
+                  });
+                  return;
+                }
                 /** The cards that alert this phone. */
                 const cards = store
                   .getInboxSnapshot()
@@ -7873,6 +7889,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 )
                   return deny();
                 const result = await options.answerPhoneDecision(reply, isCurrent);
+                if (!isCurrent()) return deny();
+                send({ ...envelope, ok: true, action, result });
+              } else if (action === "recording") {
+                const result = (await options.phoneRecordings
+                  ?.request(command.request)
+                  .catch(() => ({ status: "failed" as const }))) ?? { status: "absent" as const };
                 if (!isCurrent()) return deny();
                 send({ ...envelope, ok: true, action, result });
               } else if (action === "audio") {
