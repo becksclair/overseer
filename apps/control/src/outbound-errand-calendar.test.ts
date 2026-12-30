@@ -2134,7 +2134,7 @@ describe("an ordinary errand after take-over, an unclear call, or a status check
 
       expect(call.ledger.phoneErrands.getErrand(call.errandId)).toMatchObject({
         commitmentLocked: true,
-        brief: { checkStatusFirst: true, earlierCommitment: "possible" },
+        brief: { checkStatusFirst: true },
       });
       expect(await call.resume("resume", "Sí, sigue adelante.")).toMatchObject({
         action: "dialing",
@@ -2160,7 +2160,7 @@ describe("an ordinary errand after take-over, an unclear call, or a status check
 
     expect(call.ledger.phoneErrands.getErrand(call.errandId)).toMatchObject({
       commitmentLocked: true,
-      brief: { checkStatusFirst: true, earlierCommitment: "possible" },
+      brief: { checkStatusFirst: true },
     });
     expect(await call.resume("resume", "Sí, adelante.")).toMatchObject({ action: "dialing" });
     expect(call.pending()?.checkStatusFirst).toBe(true);

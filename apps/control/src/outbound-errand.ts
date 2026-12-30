@@ -2075,18 +2075,8 @@ const asDialed = (
 ) => brief && { ...brief, checkStatusFirst: checkStatusFirst || undefined };
 
 /** The venue may have been on the phone unseen, so it is asked how things stand before acting. */
-const inDoubt = (
-  brief: PhoneErrandRecord["brief"],
-  commitmentLocked?: boolean,
-): PhoneErrandBriefSnapshot | null => {
-  if (!brief) return null;
-  const earlier = brief.earlierCommitment ?? (commitmentLocked ? "made" : undefined);
-  return {
-    ...brief,
-    checkStatusFirst: true,
-    earlierCommitment: earlier === "made" ? "made" : "possible",
-  };
-};
+const inDoubt = (brief: PhoneErrandRecord["brief"]): PhoneErrandBriefSnapshot | null =>
+  brief ? { ...brief, checkStatusFirst: true } : null;
 
 /** The errands that a call back was matched to, or saved an event for, while it was up. */
 const foundDuring = (call: InboundCallbackSessionState | undefined): string[] => [
@@ -3490,7 +3480,7 @@ export class OutboundErrandOrchestrator {
       if (!errand?.brief || ["confirmed", "declined", "cancelled", "failed"].includes(errand.state))
         continue;
       this.#store.updateErrand(errandId, {
-        brief: inDoubt(errand.brief, errand.commitmentLocked),
+        brief: inDoubt(errand.brief),
         commitmentLocked: true,
         updatedAt: this.#now().toISOString(),
       });

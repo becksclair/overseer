@@ -2576,7 +2576,11 @@ export class PhoneErrandStore {
           activePhoneSessionId: null,
           commitmentLocked: lockCommitment,
           brief: interruptedBrief(existing, {
-            keepQuestionAuthority: hasPendingCard && existing.state === "active",
+            keepQuestionAuthority:
+              hasPendingCard &&
+              existing.state === "active" &&
+              !this.isOwnerCancelledLive(existing.errandId) &&
+              !this.isOwnerStatusOnly(existing.errandId),
           }),
           pendingQuestion,
           updatedAt: canonicalNow,
