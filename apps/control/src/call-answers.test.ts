@@ -4,6 +4,7 @@ import { until } from "@overseer/test-support";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { CallRecords } from "./call-records.ts";
 import { toldOn } from "./conversation-fixture.ts";
+import { addDiagnosticSink, type DiagnosticFields } from "./diagnostic-note.ts";
 import { BRAIN_PROJECT_ID } from "./operator-drivers.ts";
 import {
   createT3OperatorRuntime,
@@ -177,6 +178,27 @@ test("a failure the voice was told about is no answer", async () => {
     live.toldAll();
     expect(await live.reopened()).toBeUndefined();
   } finally {
+    await live.stop();
+  }
+});
+
+test("the log shows when a part was due and what became of it, without its words", async () => {
+  const noted: [string, DiagnosticFields][] = [];
+  const stopNoting = addDiagnosticSink({
+    record: (type, fields) => void (type.startsWith("part.") && noted.push([type, fields])),
+    protect() {},
+  });
+  const live = await call({ partialReplyDelayMs: 0 });
+  try {
+    operatorReply(live.operator, "one", "It opens at nine.");
+    await until(() => noted.length === 2);
+    const scope = { session: "voice-1", task: expect.any(String) };
+    expect(noted).toEqual([
+      ["part.due", { ...scope, isOver: false }],
+      ["part.told", { ...scope, outcome: "told" }],
+    ]);
+  } finally {
+    stopNoting();
     await live.stop();
   }
 });

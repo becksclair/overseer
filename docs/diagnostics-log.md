@@ -30,6 +30,10 @@ Each file is JSON Lines, one event per line, named
   (`delegationId`), also if it was only noted. `appends` has the numbers of the
   first and the last thing that was sent to the voice model with it, on the
   session in `providerSessionId`.
+- **Parts of a result.** `part.due` when an answer that came while the work goes on
+  is due on the call, with `isOver` if the work had ended by then. `part.told` has
+  what became of it: `told`, `held_back`, `dropped` or `failed`. A `part.due` that
+  no `part.told` follows was still waiting, or everything had been told.
 - **[Speech timing](testing/owner-speech.md).** `owner.speech` records speech
   edges and when reporting starts or recovers. `owner.speech.summary` counts
   reports and gaps at call end, including calls with no reports. These events

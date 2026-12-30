@@ -15116,7 +15116,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // What it wrote beside a question is told with that. A daemon that stops tells nothing more.
     if (task.asks || closing) return;
     task.partialTimer = setTimeout(() => {
-      if (isActive(task) && !task.finishing) tellPart(task);
+      const isOver = !isActive(task) || task.finishing === true;
+      note("part.due", { session: task.sessionId, task: task.commandId, isOver });
+      if (!isOver) tellPart(task);
     }, options.partialReplyDelayMs ?? 2_500);
     task.partialTimer.unref?.();
   }
@@ -15135,6 +15137,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       () => !fresh.some((reply) => withdrawnReplies.has(reply)),
       fresh,
     ).then((outcome) => {
+      note("part.told", { session: task.sessionId, task: task.commandId, outcome });
       const isRefused = outcome === "held_back" || outcome === "failed";
       if (!isRefused) return;
       // Not spoken after all, so the end still has to carry them, also if it came meanwhile.
