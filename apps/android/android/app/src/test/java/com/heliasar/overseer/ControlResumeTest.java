@@ -8,12 +8,15 @@ public class ControlResumeTest {
 
     @Test public void aBackgroundCallDefersOnlyTheWatchedReadUntilForegroundReturn() throws Exception {
         var hint = new org.json.JSONObject().put("type", "reminders.changed").put("watch", "socket").put("read", 4);
-        assertNull(ControlResume.deferReminders(true, hint));
-        var deferred = ControlResume.deferReminders(false, hint);
+        assertNull(ControlResume.deferList(true, hint));
+        var deferred = ControlResume.deferList(false, hint);
         assertEquals("reminders.hidden", deferred.getString("type"));
         assertEquals("socket", deferred.getString("watch"));
         assertEquals(4, deferred.getLong("read"));
-        assertNull(ControlResume.deferReminders(false, hint.put("type", "event")));
+        hint.put("type", "objectives.changed");
+        assertNull(ControlResume.deferList(true, hint));
+        assertEquals("objectives.hidden", ControlResume.deferList(false, hint).getString("type"));
+        assertNull(ControlResume.deferList(false, hint.put("type", "event")));
     }
 
     @Test public void speechNeedsAnAcknowledgementOnEachConnection() throws Exception {
@@ -21,6 +24,7 @@ public class ControlResumeTest {
         assertEquals(1, request.getInt("ownerSpeech"));
         assertEquals(1, request.getInt("phoneCallAlerts"));
         assertEquals(1, request.getInt("reminderWatch"));
+        assertEquals(1, request.getInt("objectiveWatch"));
         assertTrue(call.session(request.put("connectionEpoch", 1), null));
         assertTrue(call.ownerSpeech);
         call.beginAttempt();

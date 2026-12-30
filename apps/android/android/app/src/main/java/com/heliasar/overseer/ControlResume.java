@@ -51,7 +51,7 @@ final class ControlResume {
             .put("messageApprovalReasons", 1)
             .put("longApprovalCards", 1).put("approvalFilePreviews", 2).put("draftCards", 1).put("conversationCards", 1)
             .put("phoneActions", 1).put("intentActions", 1).put("callLocality", 1);
-        if (!visit) message.put("reminderWatch", 1);
+        if (!visit) message.put("reminderWatch", 1).put("objectiveWatch", 1);
         message.put("ownerSpeech", 1);
         if (visit) message.put("visit", true);
         else message.put("phoneCallAlerts", 1);
@@ -71,10 +71,16 @@ final class ControlResume {
         return message;
     }
 
-    /** Background calls retain control but cannot read the private reminder list. */
-    static JSONObject deferReminders(boolean foreground, JSONObject hint) throws JSONException {
-        if (foreground || !"reminders.changed".equals(hint.optString("type"))) return null;
-        return new JSONObject().put("type", "reminders.hidden").put("watch", hint.getString("watch"))
+    /** Background calls retain control but cannot read private lists. */
+    static JSONObject deferList(boolean foreground, JSONObject hint) throws JSONException {
+        if (foreground) return null;
+        String deferred = switch (hint.optString("type")) {
+            case "reminders.changed" -> "reminders.hidden";
+            case "objectives.changed" -> "objectives.hidden";
+            default -> null;
+        };
+        if (deferred == null) return null;
+        return new JSONObject().put("type", deferred).put("watch", hint.getString("watch"))
             .put("read", hint.getLong("read"));
     }
 

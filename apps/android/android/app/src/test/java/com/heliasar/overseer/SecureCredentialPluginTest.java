@@ -35,6 +35,9 @@ public class SecureCredentialPluginTest {
     @Test
     public void objectivesOnlyAddressOneObjectiveOrItsNamedAction() {
         assertEquals("/v1/objectives", SecureCredentialPlugin.objectivePath("list", null));
+        assertEquals("/v1/objectives", SecureCredentialPlugin.objectiveListPath(new org.json.JSONObject()));
+        assertEquals("/v1/objectives?watch=a%26b&read=3", SecureCredentialPlugin.objectiveListPath(
+            new org.json.JSONObject(java.util.Map.of("watch", "a&b", "read", 3))));
         for (String action : List.of("read", "update", "pause", "end")) {
             String suffix = action.equals("pause") || action.equals("end") ? "/" + action : "";
             assertEquals("/v1/objectives/one-2_a" + suffix, SecureCredentialPlugin.objectivePath(action, "one-2_a"));

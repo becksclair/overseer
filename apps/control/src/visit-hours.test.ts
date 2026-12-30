@@ -86,6 +86,12 @@ async function call({
     kinds,
     instructions: openAiRealtime.created[0]!.persona.effectiveLiveInstructions,
     hangsUp,
+    /** The line dropped, and the app is back for the same call. */
+    async reconnects() {
+      await openAiCall(runtime, "DELETE", { connectionEpoch, reason: "media-recovery" });
+      openAiRealtime.providerSessionId = "rtc_voice_2";
+      expect((await openAiCall(runtime, "POST", { connectionEpoch })).ok).toBe(true);
+    },
     entersAnalysis: () =>
       runtime.recordVoiceAnalysisMode({
         voiceSessionId: "voice-1",
@@ -107,11 +113,13 @@ async function call({
         instruction: PLAN,
       }),
     told,
+    toldOn: (key: string) => openAiRealtime.watchedOn.get(key),
     tells: (conversation: string) =>
       runtime.handleOpenAiVisit({
         voiceSessionId: "voice-1",
         providerSessionId: "rtc_voice_1",
         conversation: () => conversation,
+        said: conversation,
       }),
     /** The helper has got its prompt, and answers. */
     async finds(at: number, text: string) {
@@ -145,6 +153,32 @@ test.each([
   await looked;
   expect(c.told()).toMatchObject([{ brief }]);
   expect(c.told()[0]!.toSay).toBeUndefined();
+});
+
+test.each([
+  [CLOSED, visitChanged(CLOSED)],
+  [`Plan holds: ${OPEN}`, visitHolds(OPEN)],
+])("she gets to know on the next connection of %p", async (reply, brief) => {
+  const c = await call();
+  const looked = c.tells(PLAN);
+  await until(() => c.helpers[0]?.helper.actions.length === 1);
+  await c.reconnects();
+  await c.finds(0, reply);
+  await looked;
+  expect(c.told()).toMatchObject([{ brief }]);
+  expect(c.toldOn("visit:1")).toBe("rtc_voice_2");
+});
+
+test("hours still to be told wait for the next connection", async () => {
+  const c = await call();
+  const looked = c.tells(PLAN);
+  await c.finds(0, CLOSED);
+  await looked;
+  await c.reconnects();
+  expect(c.told()[0]!.toSay!()).toBeDefined();
+  c.resets();
+  await until(() => c.generation() === 2);
+  expect(c.told()[0]!.toSay!()).toBeUndefined();
 });
 
 test("she hears nothing of a look that had nothing to find", async () => {
@@ -235,11 +269,14 @@ test.each([{}, { visits: false }, { checks: false }])(
   },
 );
 
-test("the look ends with the call", async () => {
+test("the look outlasts the call, and ends with the daemon", async () => {
   const c = await call();
   const looked = c.tells(PLAN);
   await until(() => c.helpers[0]?.helper.actions.length === 1);
   await c.hangsUp();
+  expect(c.helpers[0]!.signal.aborted).toBe(false);
+  await close();
+  close = async () => {};
   expect(c.helpers[0]!.signal.aborted).toBe(true);
   await looked;
   expect(c.told()).toEqual([]);
@@ -291,6 +328,7 @@ test.each([true, false])(
       voiceSessionId: sessionId,
       providerSessionId,
       conversation: () => PLAN,
+      said: PLAN,
     });
     expect(!!looked).toBe(unlock);
     if (!looked) return;

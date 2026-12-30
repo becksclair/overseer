@@ -1333,6 +1333,58 @@ describe("an appointment that a caller wants saved", () => {
       expect(reportOf(line)).not.toContain(UNCHECKED);
     });
 
+    test("is saved beside one that the phone still keeps, and each is told with its calendar", async () => {
+      const line = ring(
+        ["optician"],
+        { ...matched, readAppointment: async () => settledAs({}, NEXT) },
+        OFFER,
+        "C: Yes, and the hour after.",
+      );
+      const ids: unknown[] = [];
+      const calendar = line.orch.wrapPhoneCalendarBinding("line", {
+        tools: [],
+        invoke: async (_, args, { calendarEventId }) => {
+          ids.push(calendarEventId);
+          return ids.length === 1
+            ? { kind: "unavailable", reason: "Not done yet.", isKept: true }
+            : {
+                kind: "untrusted",
+                data: { eventId: "saved", calendarName: "Family", ...(args as typeof NEXT) },
+              };
+        },
+      });
+      for (const slot of [SLOT, NEXT])
+        await calendar.invoke(paCalendarCreateEventToolName, slot, { toolCallId: "save" });
+      expect(new Set(ids).size).toBe(2);
+      await line.end();
+      expect(ids).toHaveLength(2);
+      const report = reportOf(line);
+      expect(report).toContain("Not saved yet, because your phone could not do it.");
+      expect(report).toContain('31 December 2026, 18:00–18:30 is in your calendar "Family".');
+    });
+
+    test("is told once for its errand if the phone keeps it and only the whole call shows whose it is", async () => {
+      let isOver = false;
+      const line = ring(
+        ["optician"],
+        { readAppointment: settled, readCallBack: async () => (isOver ? 1 : undefined) },
+        OFFER,
+        "C: Yes.",
+      );
+      const calendar = line.orch.wrapPhoneCalendarBinding("line", {
+        tools: [],
+        invoke: async () => ({ kind: "unavailable", reason: "Not done yet.", isKept: true }),
+      });
+      for (const toolCallId of ["first", "again"])
+        await calendar.invoke(paCalendarCreateEventToolName, SLOT, { toolCallId });
+      isOver = true;
+      await line.end();
+      expect(line.noted).toMatchObject([{ state: "kept", errandId: "optician" }]);
+      const report = reportOf(line)!;
+      expect(report.split("because your phone could not do it")).toHaveLength(2);
+      expect(report).not.toContain("No event was saved");
+    });
+
     test("has the same event however often it is sent for a caller", async () => {
       const line = ring([], { readAppointment: settled }, OFFER, "C: Yes.");
       const [start, end] = [SLOT.start, SLOT.end].map((time) => time.replace("Z", "+00:00"));

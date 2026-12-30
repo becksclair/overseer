@@ -270,7 +270,7 @@ function submillisecond(value: string): string {
   return (/\.\d{3}(\d+)/u.exec(value)?.[1] ?? "").replace(/0+$/u, "");
 }
 
-function isStrictlyAfter(start: string, end: string): boolean {
+export function isStrictlyAfter(start: string, end: string): boolean {
   const startMs = Date.parse(start);
   const endMs = Date.parse(end);
   if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) return false;
@@ -744,6 +744,32 @@ export function phoneCalendarList(
   };
 }
 
+/** What goes into the calendar from a call, without personal data that nobody needs there. */
+export async function cleanEvent(
+  {
+    title,
+    location,
+    notes,
+  }: Pick<z.infer<typeof createEventInputSchema>, "title" | "location" | "notes">,
+  config: Pick<PaCalendarWriteConfig, "extraSecrets" | "extraScrubber" | "asyncScrubber">,
+) {
+  const { extraSecrets, extraScrubber, asyncScrubber } = config;
+  const scrubbed = async (value: string, controls: RegExp, maxChars: number) => {
+    const text = scrubPersonalData(value, { extraSecrets, extraScrubber });
+    const clean = await applyAsyncScrubber(text, asyncScrubber);
+    return truncateCodePoints(clean.replace(controls, " ").trim(), maxChars);
+  };
+  const cleanTitle = await scrubbed(title, /[\r\n\t\p{Cc}]+/gu, 200);
+  if (!cleanTitle) return;
+  const cleanLocation = location && (await scrubbed(location, /[\r\n\t\p{Cc}]+/gu, 300));
+  const cleanNotes = notes && (await scrubbed(notes, /(?:(?!\n|\r|\t)\p{Cc})+/gu, MAX_NOTES_CHARS));
+  return {
+    title: cleanTitle,
+    ...(cleanLocation && { location: cleanLocation }),
+    ...(cleanNotes && { notes: cleanNotes }),
+  };
+}
+
 /**
  * Writes bookings exclusively to Bex's dedicated `"PA Calendar"` (resolving or auto-creating it).
  * Hard invariant: NEVER writes to `"primary"` (neither by alias nor by primary calendar email ID).
@@ -943,45 +969,9 @@ export function paCalendarCreateEvent(
           const { title, start, end, location, notes, timeZone } = parsed.data;
           if (!isStrictlyAfter(start, end)) return createInvalid;
 
-          const scrubOptions = {
-            extraSecrets: config.extraSecrets,
-            extraScrubber: config.extraScrubber,
-          };
-          const cleanTitle = truncateCodePoints(
-            (await applyAsyncScrubber(scrubPersonalData(title, scrubOptions), config.asyncScrubber))
-              .replace(/[\r\n\t\p{Cc}]+/gu, " ")
-              .trim(),
-            200,
-          );
-          if (!cleanTitle) return createInvalid;
-
-          const cleanLocation = location
-            ? truncateCodePoints(
-                (
-                  await applyAsyncScrubber(
-                    scrubPersonalData(location, scrubOptions),
-                    config.asyncScrubber,
-                  )
-                )
-                  .replace(/[\r\n\t\p{Cc}]+/gu, " ")
-                  .trim(),
-                300,
-              )
-            : undefined;
-
-          const cleanNotes = notes
-            ? truncateCodePoints(
-                (
-                  await applyAsyncScrubber(
-                    scrubPersonalData(notes, scrubOptions),
-                    config.asyncScrubber,
-                  )
-                )
-                  .replace(/(?:(?!\n|\r|\t)\p{Cc})+/gu, " ")
-                  .trim(),
-                MAX_NOTES_CHARS,
-              )
-            : undefined;
+          const clean = await cleanEvent({ title, location, notes }, config);
+          if (!clean) return createInvalid;
+          const { title: cleanTitle, location: cleanLocation, notes: cleanNotes } = clean;
           if (!current()) return createStale;
 
           const lifetime = new AbortController();

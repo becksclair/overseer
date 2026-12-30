@@ -116,7 +116,7 @@ The tag must be the current stable release. Use an Android 16 (API 36) or newer 
 
 - **Mac microphone grant** — The installed app has the released version, signing identity and main executable, its signature is valid, and macOS still grants it the microphone. This only reads. It never prompts, records, or restarts the app.
 - **Android release install** — The emulator has room for the APK, which is checked first. Android then holds the published bytes, and the app reaches its first screen.
-- **Android calendar consent** — Sharing starts off, Android asks only after opting in, denial keeps it off, a retry grants `READ_CALENDAR` and nothing else, the choice survives a relaunch, and opting out leaves Android's permission alone. The signed app cannot be enrolled without a server, so this uses a debug build of the released commit with a made-up offline enrollment.
+- **Android calendar consent** — Sharing starts off, Android asks only after opting in, denial keeps it off, a retry grants `READ_CALENDAR` and `WRITE_CALENDAR` and nothing else, the choice survives a relaunch, and opting out leaves Android's permission alone. The signed app cannot be enrolled without a server, so this uses a debug build of the released commit with a made-up offline enrollment.
 
 The exit status is 0 only when all three passed. It is 1 if any failed and 2 if none failed but any was skipped. An emulator that crashes during a check counts as skipped, because that says nothing about the app. A skipped check is unverified: say so in the release report, or fix the reason and run the command again.
 

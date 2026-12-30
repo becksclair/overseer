@@ -438,6 +438,8 @@ export class FakeOpenAiRealtime {
     isPassing?: boolean;
     outcomeKnownAt?: number | undefined;
   }[] = [];
+  /** The connection that each of these was last given to, by its key. */
+  readonly watchedOn = new Map<string, string>();
   /** How far each of these has got, by its key. */
   readonly reached = new Map<string, FactReach>();
   reachOf(_voiceSessionId: string, key: string) {
@@ -452,7 +454,9 @@ export class FakeOpenAiRealtime {
     isPassing,
     outcomeKnownAt,
     onGiven,
-  }: (typeof this.watched)[number] & { onGiven?: () => void }) {
+    providerSessionId,
+  }: (typeof this.watched)[number] & { onGiven?: () => void; providerSessionId: string }) {
+    this.watchedOn.set(key, providerSessionId);
     this.watched.push({
       key,
       brief,
@@ -917,6 +921,7 @@ export const operatorReply = (
   eventId: string,
   text: string,
   lastPromptId?: string,
+  sources?: Sources,
 ) =>
   operator.emit({
     kind: "assistant-text",
@@ -926,6 +931,7 @@ export const operatorReply = (
     text,
     finalized: true,
     ...(lastPromptId !== undefined && { lastPromptId }),
+    ...(sources && { sources }),
   });
 export const operatorFail = (operator: FakeOperator, eventId: string, message = "T3 run failed") =>
   operator.emit({ kind: "failed", eventId, threadId: operator.target.threadId, message });

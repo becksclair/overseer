@@ -155,6 +155,12 @@ import { SQLiteError } from "bun:sqlite";
 import { askOwnerTool, bindAskOwner } from "./ask-owner.ts";
 import { bindRequestTools, type RequestChanges } from "./request-tools.ts";
 import { PhoneActions, parseCallMotion } from "./phone-actions.ts";
+import {
+  appointmentAnswer,
+  removeAppointment,
+  saveAppointment,
+  type PhoneAppointments,
+} from "./phone-appointments.ts";
 import { calendarDays, phoneReadNames, phoneUpdate, type PhoneReadings } from "./phone-readings.ts";
 import { contactsUpdate, phoneContactsTool, type PhoneContacts } from "./phone-contacts.ts";
 import {
@@ -579,6 +585,8 @@ type PhoneUnlockOffer = {
   expiresAt: string;
   approve: () => Promise<boolean>;
 };
+type ListWatch = { id: string; read: number; seen?: string };
+
 type SocketData = {
   phoneCallAlerts?: boolean;
   pendingCallAlert?: () => boolean;
@@ -591,7 +599,8 @@ type SocketData = {
   principal: AuthPrincipal;
   actionProvider?: VoiceProvider;
   callLocality?: boolean;
-  reminderWatch?: { id: string; read: number; seen?: string };
+  reminderWatch?: ListWatch;
+  objectiveWatch?: ListWatch;
   callCalendar?: CallCalendarInbox;
   intentActions?: boolean;
   desktopSnapshotActions?: boolean;
@@ -836,6 +845,7 @@ export type ControlServiceOptions = {
   obsidianRead?: () => ObsidianReadBinding | undefined;
   dashboardRead?: () => ObsidianReadBinding | undefined;
   phoneReadings?: PhoneReadings;
+  phoneAppointments?: PhoneAppointments;
   phoneTexts?: PhoneTexts;
   phoneContacts?: PhoneContacts;
   phoneFiles?: PhoneFiles;
@@ -2234,7 +2244,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
       owner: routineOwner!,
       ownerLanguage: (sessionId) => ownerLanguage(ledger, sessionId),
       ownerTimeZone: () => ownerClock.timeZone,
-      onArmed: () => reminders.changed(),
+      onArmed: () => {
+        reminders.changed();
+        objectiveLists.changed();
+      },
       onError: options.onError,
     });
   const routineExecutors = {
@@ -2253,7 +2266,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
   const reminders = new ReminderClock(ledger.reminders, {
     routineTandems: options.routineTandems,
     onFired: () => {
-      remindersChanged();
+      reminderLists.changed();
       inboxDelivery.wake();
       try {
         refreshOpenPointers(ledger);
@@ -2263,7 +2276,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     },
     onSettled: () => {
       routines.drain();
-      remindersChanged();
+      reminderLists.changed();
       options.onRemindersMoved?.();
     },
     onError: options.onError,
@@ -2275,55 +2288,100 @@ export function createControlService(options: ControlServiceOptions = {}) {
     pausedReminders,
   }: Pick<ReturnType<typeof reminders.list>, "items" | "pausedReminders">) =>
     new Bun.CryptoHasher("sha256").update(JSON.stringify([items, pausedReminders])).digest("hex");
-  const reminderVersion = ledgerHint(ledger.database, () =>
+  const reminderLists = watchLists("reminderWatch", "reminders", 5000, () =>
     reminderFingerprint({
       items: ledger.reminders.unacknowledged(),
       pausedReminders: ledger.reminders.paused(),
     }),
   );
-  let reminderTimer: ReturnType<typeof setInterval> | undefined;
-  // The list belongs to the enrolled owner device. Deleting its chat history can
-  // remove a session while the same socket and the right to read reminders survive.
-  function canWatchReminders(data: SocketData) {
+  const objectiveFingerprint = (list: ReturnType<typeof ledger.objectives.list>) =>
+    new Bun.CryptoHasher("sha256").update(JSON.stringify(list)).digest("hex");
+  const objectiveLists = watchLists("objectiveWatch", "objectives", 30000, () =>
+    objectiveFingerprint(ledger.objectives.list()),
+  );
+
+  // Match each GET's device access, including when a connected phone becomes the
+  // full line. It can still read objectives, but never reminders. Neither list
+  // depends on a chat session that may have been cleared.
+  function canWatchList(data: SocketData, key: "reminderWatch" | "objectiveWatch") {
     return (
       !closed &&
       data.principal.kind === "device" &&
       data.sessionChannel !== "phone_call" &&
-      isOwnersDevice(data.principal.deviceId)
+      (key === "objectiveWatch"
+        ? handoffs.active(data.principal.deviceId)
+        : isOwnersDevice(data.principal.deviceId))
     );
   }
-  // Most changes are known here. The five-second backstop also covers another writer
-  // and a lost notification. Coalesce changes made in one turn before reading the ledger.
-  let checkingReminders = false;
-  function remindersChanged() {
-    if (!reminderTimer || checkingReminders) return;
-    checkingReminders = true;
-    queueMicrotask(() => {
-      checkingReminders = false;
-      if (!closed) checkReminderWatches();
-    });
-  }
-  function checkReminderWatches() {
-    let watching = false;
-    let version: string | undefined;
-    for (const [socket, data] of clients) {
-      const watch = data.reminderWatch;
-      if (!watch?.seen || socket.readyState !== 1) continue;
-      watching = true;
-      try {
-        version ??= reminderVersion();
-        if (version !== watch.seen && canWatchReminders(data))
-          socket.send(
-            JSON.stringify({ type: "reminders.changed", watch: watch.id, read: watch.read }),
-          );
-      } catch {
-        // A busy ledger or a lost hint retries until this socket's next successful read.
+  function watchLists(
+    key: "reminderWatch" | "objectiveWatch",
+    type: "reminders" | "objectives",
+    interval: number,
+    fingerprint: () => string,
+  ) {
+    const current = ledgerHint(ledger.database, fingerprint);
+    let timer: ReturnType<typeof setInterval> | undefined;
+    let queued = false;
+    function stop() {
+      clearInterval(timer);
+      timer = undefined;
+    }
+    function check() {
+      let watching = false;
+      let version: string | undefined;
+      for (const [socket, data] of clients) {
+        const watch = data[key];
+        if (!watch?.seen || socket.readyState !== 1) continue;
+        watching = true;
+        try {
+          version ??= current();
+          if (version !== watch.seen && canWatchList(data, key))
+            socket.send(
+              JSON.stringify({ type: type + ".changed", watch: watch.id, read: watch.read }),
+            );
+        } catch {
+          // A busy ledger or a lost hint retries until this socket's next successful read.
+        }
       }
+      if (!watching) stop();
     }
-    if (!watching) {
-      clearInterval(reminderTimer);
-      reminderTimer = undefined;
-    }
+    return {
+      stop,
+      // Most changes are known here. The old polling interval on the service covers other
+      // writers and lost hints. Check once after all writes in the current turn.
+      changed() {
+        if (!timer || queued) return;
+        queued = true;
+        queueMicrotask(() => {
+          queued = false;
+          if (!closed) check();
+        });
+      },
+      confirm(caller: AuthPrincipal, url: URL, seen: () => string) {
+        const id = url.searchParams.get("watch");
+        if (!id || caller.kind !== "device") return;
+        for (const [socket, data] of clients) {
+          const watch = data[key];
+          if (
+            socket.readyState !== 1 ||
+            watch?.id !== id ||
+            data.principal.kind !== "device" ||
+            data.principal.deviceId !== caller.deviceId ||
+            !canWatchList(data, key)
+          )
+            continue;
+          // Reminder reads are serialized. Concurrent objectives reads can arrive out of
+          // order. Never let a superseded request settle a change the phone hasn't seen.
+          const read =
+            key === "objectiveWatch" ? Number(url.searchParams.get("read")) : watch.read + 1;
+          if (!Number.isSafeInteger(read) || read <= watch.read) return;
+          watch.seen = seen();
+          watch.read = read;
+          timer ??= setInterval(check, interval).unref();
+          return id;
+        }
+      },
+    };
   }
 
   function targetFor(session: ReturnType<Ledger["actionSession"]>, requireActionProvider = true) {
@@ -3874,6 +3932,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
           match: objectiveRoute,
           store: ledger.objectives,
           enabled: !!objectiveWakes,
+          confirm: (list) =>
+            objectiveLists.confirm(authenticated, url, () => objectiveFingerprint(list)),
           readBody: readBoundedRequestBody,
         });
       const conversationRoute = matchConversationRoute(url.pathname);
@@ -4963,7 +5023,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (reminderAckMatch && request.method === "POST") {
             if (!reminders.acknowledge(reminderAckMatch[1]!))
               return errorResponse("not_found", "Reminder item unavailable", 404);
-            remindersChanged();
+            reminderLists.changed();
             // Takes the notification down on a locked phone.
             inboxDelivery.wake();
             return new Response(null, { status: 204 });
@@ -4987,24 +5047,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
           }
           if (reminderMatch && !reminderMatch[1] && request.method === "GET") {
             const list = reminders.list();
-            const watch = url.searchParams.get("watch");
-            if (watch && authenticated.kind === "device") {
-              for (const [socket, data] of clients) {
-                if (
-                  socket.readyState !== 1 ||
-                  data.reminderWatch?.id !== watch ||
-                  data.principal.kind !== "device" ||
-                  data.principal.deviceId !== authenticated.deviceId ||
-                  !canWatchReminders(data)
-                )
-                  continue;
-                data.reminderWatch.read++;
-                data.reminderWatch.seen = reminderFingerprint(list);
-                reminderTimer ??= setInterval(checkReminderWatches, 5000).unref();
-                return json({ ...list, watch });
-              }
-            }
-            return json(list);
+            const watch = reminderLists.confirm(authenticated, url, () =>
+              reminderFingerprint(list),
+            );
+            return json(watch ? { ...list, watch } : list);
           }
           if (reminderMatch && !reminderMatch[1] && request.method === "POST") {
             try {
@@ -5269,19 +5315,43 @@ export function createControlService(options: ControlServiceOptions = {}) {
         } catch {
           return errorResponse("invalid_request", "Invalid phone reading", 400);
         }
-        if (
-          !handoffs.active(authenticated.deviceId) ||
-          !options.phoneReadings.accept(
+        const accepted =
+          handoffs.active(authenticated.deviceId) &&
+          options.phoneReadings.accept(
             authenticated.deviceId,
             update,
             url.searchParams.has("days"),
-          )
-        )
-          return errorResponse("forbidden", "Active owner device required", 403);
-        // An app from before it could answer for given days does not say that it can.
-        if (update.kind !== "calendar" || !url.searchParams.has("days"))
-          return new Response(null, { status: 204 });
-        return json({ asked: options.phoneReadings.asked(authenticated.deviceId) });
+          );
+        if (!accepted) return errorResponse("forbidden", "Active owner device required", 403);
+        if (update.kind !== "calendar") return new Response(null, { status: 204 });
+        const { deviceId } = authenticated;
+        const { phoneAppointments } = options;
+        // An app from before it could do one of these does not say that it can.
+        const saves = url.searchParams.get("saves");
+        const isShared = update.reading !== null;
+        if (accepted.isLatest && !isShared) phoneAppointments?.withdrawn(deviceId);
+        if (accepted.isLatest && isShared && !saves) phoneAppointments?.olderApp(deviceId);
+        if (!url.searchParams.has("days")) return new Response(null, { status: 204 });
+        return json({
+          asked: options.phoneReadings.asked(deviceId),
+          // With "later" it can save them but takes none now, so none counts as sent.
+          ...(saves === "1" && {
+            appointments:
+              (accepted.isLatest && isShared && phoneAppointments?.open(deviceId)) || [],
+          }),
+        });
+      }
+      if (
+        request.method === "POST" &&
+        url.pathname === "/v1/android/devices/self/appointment" &&
+        options.phoneAppointments
+      ) {
+        if (authenticated.kind !== "device" || !handoffs.active(authenticated.deviceId))
+          return errorResponse("forbidden", "Active Android device authorization required", 403);
+        const answer = appointmentAnswer.safeParse(await request.json().catch(() => undefined));
+        if (!answer.success) return errorResponse("invalid_request", "Invalid answer", 400);
+        options.phoneAppointments.answer(authenticated.deviceId, answer.data);
+        return new Response(null, { status: 204 });
       }
       if (
         request.method === "POST" &&
@@ -7209,15 +7279,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
               init.owner === "android" &&
               data.principal.kind === "device" &&
               !init.visit;
-            if (
-              value.reminderWatch === 1 &&
-              init.owner === "android" &&
-              !phoneCall &&
-              !init.visit &&
-              data.principal.kind === "device" &&
-              isOwnersDevice(data.principal.deviceId)
-            )
-              data.reminderWatch = { id: crypto.randomUUID(), read: 0 };
+            if (init.owner === "android" && !phoneCall && !init.visit) {
+              if (value.reminderWatch === 1 && canWatchList(data, "reminderWatch"))
+                data.reminderWatch = { id: crypto.randomUUID(), read: 0 };
+              if (value.objectiveWatch === 1 && canWatchList(data, "objectiveWatch"))
+                data.objectiveWatch = { id: crypto.randomUUID(), read: 0 };
+            }
             data.callDevice = readCallDevice(
               value.callDevice,
               init.owner,
@@ -7343,6 +7410,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 ...(value.ownerSpeech === 1 && { ownerSpeech: 1 }),
                 ...(value.phoneHold === 1 && { phoneHold: 1 }),
                 ...(data.reminderWatch && { reminderWatch: data.reminderWatch.id }),
+                ...(data.objectiveWatch && { objectiveWatch: data.objectiveWatch.id }),
                 ...(data.callCalendar && {
                   callCalendar: 1,
                   // Only then does the device send the owner's answers and what they declined.
@@ -7474,10 +7542,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
               options.onPhoneHold?.(report.data);
             return;
           }
-          if (value?.type === "reminders.hidden") {
+          if (value?.type === "reminders.hidden" || value?.type === "objectives.hidden") {
             // Foreground return reads the list again. A delayed deferral must not
             // silence that newer read, including on the very same socket.
-            const watch = data.reminderWatch;
+            const watch =
+              value.type === "reminders.hidden" ? data.reminderWatch : data.objectiveWatch;
             if (watch && watch.id === value.watch && watch.read === value.read) delete watch.seen;
             return;
           }
@@ -9543,6 +9612,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
           name === phoneContactsTool.name ||
           phoneFileReadNames.has(name) ||
           name === saveToPhone.name ||
+          name === saveAppointment.name ||
+          name === removeAppointment.name ||
           name === googleDriveReadToolName ||
           name === googleContactsReadToolName ||
           name === skyCuaObserveToolName ||
@@ -9633,6 +9704,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const savesToPhone =
         ownerRequest && isPrivate && options.phoneFiles?.isThere() !== false
           ? options.saveToPhone
+          : undefined;
+      const appointments =
+        ownerRequest && isPrivate && options.phoneAppointments?.isThere()
+          ? options.phoneAppointments
           : undefined;
       const lookAtScreen = ownerRequest && isPrivate ? options.lookAtPhoneScreen : undefined;
       const sceneHost = ownerVisuals
@@ -10054,6 +10129,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...(placesTool ? [placesTool] : []),
           ...(showFiles ? [showInConversation] : []),
           ...(savesToPhone ? [saveToPhone] : []),
+          ...(appointments ? [saveAppointment, removeAppointment] : []),
           ...(lookAtScreen ? [lookAtPhoneScreen] : []),
           ...(memory?.tools ?? []),
           ...ownerTools.flatMap((group) => group?.tools ?? []),
@@ -10169,6 +10245,18 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (!jobContinues()) return denied;
             const { taskId } = expected;
             return savesToPhone({ sessionId, taskId, onLine: unlocked }, input.data, call.signal);
+          }
+          if (appointments && name === saveAppointment.name) {
+            const input = saveAppointment.inputSchema.safeParse(args);
+            if (!input.success) return { kind: "denied", reason: z.prettifyError(input.error) };
+            if (!jobContinues()) return denied;
+            return appointments.save(input.data, call.signal);
+          }
+          if (appointments && name === removeAppointment.name) {
+            const input = removeAppointment.inputSchema.safeParse(args);
+            if (!input.success) return { kind: "denied", reason: z.prettifyError(input.error) };
+            if (!jobContinues()) return denied;
+            return appointments.remove(input.data, call.signal);
           }
           if (lookAtScreen && name === lookAtPhoneScreen.name) {
             const input = lookAtPhoneScreen.inputSchema.safeParse(args);
@@ -11215,7 +11303,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
       options.camera?.closeAll();
       pluginApprovals.close();
       notifyDecisionWaiters();
-      clearInterval(reminderTimer);
+      reminderLists.stop();
+      objectiveLists.stop();
       reminders.stop();
       objectiveWakes?.stop();
       await routines.stop();

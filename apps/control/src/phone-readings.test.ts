@@ -295,7 +295,9 @@ test("an existing enrollment can share after upgrade and the copy survives a res
     db.database.exec("DROP TABLE phone_readings; PRAGMA user_version=96");
     db.close();
     db = new Ledger(path);
-    expect(new PhoneReadings(db.database, () => true).accept(id, calendar)).toBe(true);
+    expect(new PhoneReadings(db.database, () => true).accept(id, calendar)).toEqual({
+      isLatest: true,
+    });
     db.close();
     db = new Ledger(path);
     const reads = new PhoneReadings(
@@ -499,18 +501,32 @@ test.each([
   });
 });
 
-test("days that a new copy holds need no answer of their own, so an older app has them too", async () => {
+test("a day of a copy that is still new is asked of the phone too, which knows what was saved there", async () => {
+  const saved = { ...lunch("2026-03-02"), entry: "0".repeat(32) };
+  await using f = sleeper(async (asked, { send }) => {
+    for (const { id } of asked)
+      await send("POST", "calendar-days", {
+        id,
+        reading: { observedAt: then, timeZone: "Etc/UTC", events: [saved] },
+      });
+  });
+  await f.put(calendar);
+  expect(await f.read({ from: "2026-03-02" })).toMatchObject({
+    data: { readings: [{ events: [saved] }] },
+  });
+});
+
+test("an older app that is asked for near days sends a new copy, which holds them", async () => {
   await using f = sleeper(() => {}, "");
   await f.put(calendar);
   const near = { from: "2026-03-01", to: "2026-03-04" };
   const found = { data: { readings: [{ ...near, events: calendar.reading.events }] } };
   expect(await f.read(near)).toMatchObject(found);
-  expect(f.pushes).toEqual([]);
   f.clock.now += 120_000;
   const later = await f.read(near);
   expect(later).toMatchObject(found);
   expect(JSON.stringify(later)).not.toContain("unknown");
-  expect(f.pushes).toEqual(["calendar urgent"]);
+  expect(f.pushes).toEqual(["calendar urgent", "calendar urgent"]);
 });
 
 test("what does not fit is left out in whole days, and can be read from there", async () => {

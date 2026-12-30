@@ -362,6 +362,8 @@ const onEitherCall = [
   "note_on_open_goal",
   "find_nearby_place",
   "read_phone_calendar",
+  // The phone that shares its calendar also saves what is agreed.
+  "pa_calendar_create_event",
   "read_phone_texts",
   "read_phone_contacts",
   "find_phone_files",

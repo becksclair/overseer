@@ -76,22 +76,26 @@ export async function handleObjectiveRoute({
   match: { id, action },
   store,
   enabled,
+  confirm,
   readBody,
 }: {
   request: Request;
   match: { id?: string; action?: string };
   store: ObjectiveStore;
   enabled: boolean;
+  confirm?: (list: ReturnType<ObjectiveStore["list"]>) => string | undefined;
   readBody: (request: Request, maxBytes: number) => Promise<string>;
 }): Promise<Response> {
   if (!store.isAvailable)
     return errorResponse("unavailable", "The main conversation is not available", 503);
   const { method } = request;
   try {
-    if (!id)
-      return method === "GET"
-        ? respond({ enabled, objectives: store.list() })
-        : errorResponse("method_not_allowed", "Objectives start in the conversation", 405);
+    if (!id) {
+      if (method !== "GET")
+        return errorResponse("method_not_allowed", "Objectives start in the conversation", 405);
+      const objectives = store.list();
+      return respond({ enabled, objectives, watch: confirm?.(objectives) });
+    }
     if (method === "GET" && !action) {
       const objective = store.read(id);
       return objective

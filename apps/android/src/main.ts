@@ -2181,6 +2181,10 @@ async function onControlMessage(raw: string) {
     refreshPhoneCalls();
     return;
   }
+  if (message.type === "objectives.changed" && typeof message.watch === "string") {
+    if (!suspended) objectives.changed(message.watch);
+    return;
+  }
   if (message.type === "reminders.changed" && typeof message.watch === "string") {
     if (!suspended) reminderStrip.changed(message.watch);
     return;
@@ -2816,7 +2820,7 @@ function onConnected(session: OwningClientSession) {
   sceneActivity.update();
   reminderStrip.watch(session.reminderWatch);
   // An answer names its own part, so any connection will do.
-  objectives.connected();
+  objectives.connected(session.objectiveWatch);
   ownerCards.connected(session.sessionId);
   attention.connected();
   if (visiting) return;
@@ -4440,6 +4444,7 @@ void Native.addListener("foregroundReady", (event) => {
   refreshPhoneCalls();
   chat.back();
   reminderStrip.refresh();
+  objectives.returned();
   deactivatePhoneInbox("Device resumed.");
   if (enrolled && thread.ready) void phoneInboxHost?.sync().then(phoneInboxOpener.run);
   if (enrolled) document.dispatchEvent(new CustomEvent("overseer-plugins-changed"));

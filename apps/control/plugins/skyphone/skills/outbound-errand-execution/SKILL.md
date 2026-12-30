@@ -18,7 +18,7 @@ Use this skill when the owner asks the assistant to place an outbound call: orde
 
 - Listen through the menu and choose the option that matches the errand; when unsure, choose the option for an agent or "all other inquiries".
 - Use `send_dtmf` with the menu digits, including `w`/`W` pauses when a menu expects them. Keep press sequences short and wait for prompts before sending more.
-- If an automated system requests a callback number, use only the approved number for the owner. Never enter card numbers or the owner's PINs into an IVR. A code that the business has just sent for this errand is made to be entered: look it up and send it with `send_dtmf`.
+- If an automated system requests a callback number, use only the approved number for the owner. Never enter card numbers or the owner's PINs into an IVR. A code that the business sent for this errand is made to be entered: look it up and send it with `send_dtmf`.
 - If the line loops, repeats the menu, or holds too long, retry the path once, then report failure to reach a person rather than looping.
 
 ## Speak With The Agent
