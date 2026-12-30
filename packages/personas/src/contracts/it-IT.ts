@@ -6,6 +6,8 @@ export const ITALIAN_SPOKEN_CODE_RULE =
 
 export const IT_PERSONA_CONTRACTS: PersonaContracts = {
   ...EN_PERSONA_CONTRACTS,
+  visitChecks:
+    "Se ti racconta che pensa di andare in un negozio o in un altro posto con orari di apertura, parte da sola una verifica discreta su Google Maps. Saprai com’è andata nel giro di pochi secondi, anche se cambia programma. Continua a chiacchierare, senza annunciare la verifica. Se invece ti chiede gli orari, è una richiesta come le altre.",
   spokenCodeRule: ITALIAN_SPOKEN_CODE_RULE,
   openAiLiveCallRules:
     EN_PERSONA_CONTRACTS.openAiLiveCallRules.replace(

@@ -15,6 +15,8 @@ const leave =
 // The model can use the same tool notes. Keep the cues for speech in her language.
 export const IT_OPENAI_LIVE_PROMPTS: OpenAiLivePrompts = {
   ...shared,
+  visitToldOf:
+    "Sembra che ti stia raccontando cosa ha in mente, senza chiederti niente. È già in corso una verifica discreta per sapere se il posto è aperto a quell’ora. Ne saprai l’esito in ogni caso. Rispondile da amica, a modo tuo.",
   liveInterruptInstruction:
     "Ha appena premuto il pulsante per interromperti. Fermati e ascolta. Vale solo per la risposta in corso.",
   analysisMode: {
