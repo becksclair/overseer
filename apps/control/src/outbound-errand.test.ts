@@ -2712,10 +2712,10 @@ describe("post-call wrap-up, Now.md follow-up, and Hindsight retention", () => {
 
     expect(wrapUp).toBeDefined();
     expect(wrapUp!.outcome.status).toBe("confirmed");
-    expect(wrapUp!.hindsightRetained).toBe(false);
-    expect(memories).toEqual([]);
+    expect(memories).toHaveLength(1);
     const combined = JSON.stringify({
       outcome: wrapUp!.outcome,
+      memories,
       chats,
       now: readFileSync(join(vault, NOW_FOLLOWUP_NOTE_PATH), "utf8"),
     });

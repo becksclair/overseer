@@ -1322,7 +1322,7 @@ const BRIEF_LABELS: CallLanguageCatalog<
   en: {
     venue: "Venue / callee",
     goal: "Errand goal",
-    details: "Order / details",
+    details: "For you to know",
     usual: '"The usual" (verified)',
     preferredTime: "Preferred time",
     openingHours: "Known opening hours",
@@ -1332,7 +1332,7 @@ const BRIEF_LABELS: CallLanguageCatalog<
   "es-ES": {
     venue: "Local / destinatario",
     goal: "Objetivo del recado",
-    details: "Detalles / pedido",
+    details: "Para que lo sepas",
     usual: "Lo de siempre (verificado)",
     preferredTime: "Hora preferida",
     openingHours: "Horario conocido",
@@ -1342,7 +1342,7 @@ const BRIEF_LABELS: CallLanguageCatalog<
   "it-IT": {
     venue: "Locale / chi risponde",
     goal: "Cosa serve",
-    details: "Dettagli / ordine",
+    details: "Da sapere",
     usual: "Il solito (verificato)",
     preferredTime: "Orario preferito",
     openingHours: "Orari conosciuti",
@@ -7534,11 +7534,15 @@ export class OutboundErrandOrchestrator {
             "automatically selects the matching public phone persona (`marta-public` for Spanish / " +
             "+34 venues, `renata-public` for Italian / +39 venues, `kate-public` for English / +44/+1 venues). It looks up the number, hours " +
             "and address of the venue by itself, in the business notes, the memory, places and the " +
-            "web, and dials directly without an approval card when those are clear. Do not count on it " +
-            "for email, messages or the calendar. Before you place the call, look up there whatever it " +
-            "can turn on, such as the confirmation of the booking, what somebody wrote about it or " +
-            "when the owner is free, and put what the call needs into contextNotes. On the call you " +
-            "can look up everything that you can look up here, also a message that arrives meanwhile. " +
+            "web, and dials directly without an approval card when those are clear. It does not read " +
+            "the owner's notes, email, messages or calendar, so look there before you place the call, at " +
+            "all that can matter in one go: the notes for what the other side is likely to ask about the " +
+            "owner, the email and the messages for the confirmation of a booking or what somebody wrote " +
+            "about it, and the calendar for all the times that suit the owner on every day that would do. " +
+            "Put what belongs to this matter into contextNotes. The caller reads them as her own " +
+            "knowledge, so an answer that is there is given at once, without keeping anybody waiting. On " +
+            "the call you can look up everything that you can look up here, also a message that arrives " +
+            "meanwhile. " +
             "couldNotRead names what gave no answer. Tell the owner if that matters.",
           inputSchema: ownerErrandArgsSchema,
           validateRawArguments: true as const,
