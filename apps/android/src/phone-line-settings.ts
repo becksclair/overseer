@@ -38,6 +38,7 @@ export type AndroidPhoneLineDraft = {
   kateSurname: string;
   ownerPhoneNumbers: string[];
   ownerNumberTestBypass: boolean;
+  askOwnerPassphrase?: boolean;
   paCalendarName: string;
   paCalendarId: string | null;
   answerRingDelay: number;
@@ -106,6 +107,7 @@ export function buildAndroidPhoneLineUpdate(
     kateSurname: draft.kateSurname,
     ownerPhoneNumbers: draft.ownerPhoneNumbers,
     ownerNumberTestBypass: draft.ownerNumberTestBypass,
+    askOwnerPassphrase: draft.askOwnerPassphrase,
     paCalendarName: draft.paCalendarName,
     paCalendarId: draft.paCalendarId,
     answerRingDelay: draft.answerRingDelay,
@@ -403,6 +405,22 @@ export async function renderAndroidPhoneLineSettings(options: {
     passphraseRow.append(passphraseInput, clearButton);
     passphraseGroup.append(passphraseLabel, passphraseRow);
 
+    const askPassphraseInput = document.createElement("input");
+    askPassphraseInput.id = "android-phone-ask-passphrase";
+    askPassphraseInput.checked = current.askOwnerPassphrase;
+    const askPassphrase = document.createElement("div");
+    askPassphrase.className = "phone-line-toggle-group";
+    const askPassphraseHint = document.createElement("small");
+    askPassphraseHint.id = "android-phone-ask-passphrase-hint";
+    askPassphraseHint.className = "settings-note";
+    askPassphraseHint.textContent =
+      "Off: a call from your own number is yours from the first word. On: from the next call, it stays locked until you say your passphrase.";
+    askPassphraseInput.setAttribute("aria-describedby", askPassphraseHint.id);
+    askPassphrase.append(
+      toggleRow("Ask for the passphrase when I call from my own number", askPassphraseInput),
+      askPassphraseHint,
+    );
+
     const bypassInput = document.createElement("input");
     bypassInput.checked = current.ownerNumberTestBypass;
 
@@ -471,6 +489,7 @@ export async function renderAndroidPhoneLineSettings(options: {
         kateSurname: kateSurname.value,
         ownerPhoneNumbers: [...ownerNumbers],
         ownerNumberTestBypass: bypassInput.checked,
+        askOwnerPassphrase: askPassphraseInput.checked,
         paCalendarName: paCalendarName.value,
         paCalendarId: current.paCalendarId,
         answerRingDelay: Number.isNaN(parsedDelay) ? -1 : parsedDelay,
@@ -495,6 +514,7 @@ export async function renderAndroidPhoneLineSettings(options: {
         addButton,
         passphraseInput,
         clearButton,
+        askPassphraseInput,
         bypassInput,
         paCalendarName,
         ringDelay,
@@ -616,6 +636,7 @@ export async function renderAndroidPhoneLineSettings(options: {
         "android-phone-security-title",
         "Owner verification & testing",
         numbersGroup,
+        askPassphrase,
         passphraseGroup,
         toggleRow("Treat owner number as external caller (test mode)", bypassInput),
       ),

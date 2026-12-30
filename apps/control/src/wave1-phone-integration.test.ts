@@ -170,6 +170,7 @@ async function requireOwnerPassphrase(fixture: Wave1Fixture): Promise<void> {
   await putPhoneLineSettings(fixture.runtime, {
     ownerPhoneNumbers: [OWNER_NUMBER],
     ownerNumberTestBypass: false,
+    askOwnerPassphrase: true,
     ownerPassphrase: PASSPHRASE,
   });
 }
@@ -730,6 +731,7 @@ describe("Wave 1 phone end-to-end integration", () => {
       await putPhoneLineSettings(fixture.runtime, {
         ownerPhoneNumbers: [OWNER_NUMBER],
         ownerNumberTestBypass: false,
+        askOwnerPassphrase: true,
         ownerPassphrase: PASSPHRASE,
         martaSurname: "Navarro",
         kateSurname: "Mercer",
@@ -1020,6 +1022,7 @@ describe("Wave 1 phone end-to-end integration", () => {
       await putPhoneLineSettings(fixture.runtime, {
         ownerPhoneNumbers: [OWNER_NUMBER],
         ownerNumberTestBypass: false,
+        askOwnerPassphrase: true,
         ownerPassphrase: PASSPHRASE,
         kateSurname: "Mercer",
       });
@@ -1537,6 +1540,7 @@ describe("Wave 1 phone end-to-end integration", () => {
     const settings = {
       ownerPhoneNumbers: [OWNER_NUMBER],
       ownerNumberTestBypass: false,
+      askOwnerPassphrase: true,
       ownerPassphrase: PASSPHRASE,
     };
     try {
@@ -2481,6 +2485,7 @@ describe("Wave 1 phone end-to-end integration", () => {
       await putPhoneLineSettings(fixture.runtime, {
         ownerPhoneNumbers: [OWNER_NUMBER],
         ownerNumberTestBypass: false,
+        askOwnerPassphrase: true,
         ownerPassphrase: PASSPHRASE,
         martaSurname: "Navarro",
         kateSurname: "Mercer",
@@ -2700,6 +2705,7 @@ describe("Wave 1 phone end-to-end integration", () => {
       await putPhoneLineSettings(fixture.runtime, {
         ownerPhoneNumbers: [OWNER_NUMBER],
         ownerNumberTestBypass: false,
+        askOwnerPassphrase: true,
         ownerPassphrase: PASSPHRASE,
         inboundPersonaId: "marta-public",
         outboundPersonaId: "kate-public",

@@ -808,6 +808,22 @@ describe("direct phone-call function events", () => {
     }
   });
 
+  test("greets the owner as in their app when the line is theirs from the start", async () => {
+    const ctx = await setupCall({
+      sessionChannel: "phone_call",
+      callDirection: "inbound",
+      isExternalPhoneSession: () => false,
+    });
+    try {
+      const offer = ctx.requests.find((entry) => entry.url.endsWith("/v1/live/sessions"));
+      const input = JSON.stringify(offer?.body);
+      expect(input).toContain("for someone you know");
+      expect(input).not.toContain(openAiPrompts("en").phoneCallConnectGreeting);
+    } finally {
+      ctx.gateway.closeAll();
+    }
+  });
+
   test("dispatches unlocked phone_call delegations to operator without owner-chat classifier holdback", async () => {
     let classifyCalls = 0;
     const ctx = await setupCall({

@@ -106,6 +106,7 @@ async function lockedGate(
     callId,
     callerId: OWNER_NUMBER,
     ownerPhoneNumbers: [OWNER_NUMBER],
+    askOwnerPassphrase: true,
     verifier,
     now: () => START_MS,
   });
@@ -1570,6 +1571,7 @@ describe("external phone runtime integration", () => {
       await putPhoneLineSettings(fixture.runtime, {
         ownerPhoneNumbers: [OWNER_NUMBER],
         ownerNumberTestBypass: false,
+        askOwnerPassphrase: true,
         ownerPassphrase: PASSPHRASE,
       });
 
@@ -1923,6 +1925,7 @@ describe("external phone runtime integration", () => {
       try {
         await putPhoneLineSettings(runtime, {
           ownerPhoneNumbers: [OWNER_NUMBER],
+          askOwnerPassphrase: true,
           ownerPassphrase: PASSPHRASE,
           ownerNumberTestBypass: false,
         });
@@ -2076,7 +2079,8 @@ describe("external phone runtime integration", () => {
       const s3 = await ControlSocket.open(`ws://127.0.0.1:${fixture.runtime.port!}/v1/control`);
       const s4 = await ControlSocket.open(`ws://127.0.0.1:${fixture.runtime.port!}/v1/control`);
       try {
-        // 1. Owner number + NO passphrase configured -> fail closed to external_public / external_phone.
+        // 1. The passphrase is asked for and there is none -> external_public / external_phone.
+        await putPhoneLineSettings(fixture.runtime, { askOwnerPassphrase: true });
         const e1 = await s1.start("prod-no-pass");
         await openCall(fixture.runtime, "prod-no-pass", e1, {
           sessionChannel: "phone_call",
@@ -2090,6 +2094,7 @@ describe("external phone runtime integration", () => {
         await putPhoneLineSettings(fixture.runtime, {
           ownerPhoneNumbers: [OWNER_NUMBER],
           ownerNumberTestBypass: false,
+          askOwnerPassphrase: true,
           ownerPassphrase: PASSPHRASE,
         });
         const e2 = await s2.start("prod-owner-locked", {

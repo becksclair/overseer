@@ -129,6 +129,7 @@ function makeSettings(overrides: Partial<PhoneLineSettingsRecord> = {}): PhoneLi
     kateSurname: "Vance",
     ownerPhoneNumbers: [OWNER_NUMBER],
     ownerNumberTestBypass: false,
+    askOwnerPassphrase: false,
     paCalendarName: "PA Calendar",
     paCalendarId: null,
     answerRingDelay: 2,
@@ -3136,6 +3137,7 @@ describe("strict owner-only security invariant", () => {
     await putPhoneLineSettings(fixture.runtime, {
       ownerPhoneNumbers: [OWNER_NUMBER],
       ownerNumberTestBypass: false,
+      askOwnerPassphrase: true,
       ownerPassphrase: PASSPHRASE,
     });
 
@@ -3626,6 +3628,7 @@ describe("Wave 4A security and correctness regressions", () => {
     await putPhoneLineSettings(fixture.runtime, {
       ownerPhoneNumbers: [OWNER_NUMBER],
       ownerNumberTestBypass: false,
+      askOwnerPassphrase: true,
       ownerPassphrase: PASSPHRASE,
     });
 
@@ -3732,6 +3735,7 @@ describe("Wave 4A security and correctness regressions", () => {
     await putPhoneLineSettings(fixture.runtime, {
       ownerPhoneNumbers: [OWNER_NUMBER],
       ownerNumberTestBypass: true,
+      askOwnerPassphrase: true,
       ownerPassphrase: PASSPHRASE,
     });
 

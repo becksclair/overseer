@@ -845,7 +845,11 @@ test.each(["fails", "is answered after they hung up"])(
       } as unknown as PhoneLinePassphraseStore,
     });
     const { revision, ...settings } = line.ledger.phoneLineSettings();
-    line.ledger.setPhoneLineSettings(revision, { ...settings, ownerPhoneNumbers: [NUMBER] });
+    line.ledger.setPhoneLineSettings(revision, {
+      ...settings,
+      ownerPhoneNumbers: [NUMBER],
+      askOwnerPassphrase: true,
+    });
     // After five wrong ones no more are taken, and the call goes on as that of a stranger.
     for (const [nth, tries] of [3, 2].entries()) {
       const earlier = await line.ring(`try-${nth}`);

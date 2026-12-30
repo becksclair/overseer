@@ -404,6 +404,7 @@ test.each(["inbound", "outbound"] as const)(
       await putPhoneLineSettings(runtime, {
         ownerPhoneNumbers: [line.callerNumber],
         ownerNumberTestBypass: false,
+        askOwnerPassphrase: true,
         ownerPassphrase: "paper forest maple",
       });
     const phone = await connect(runtime.port!, sessionId, {
@@ -789,6 +790,7 @@ test.each([
     await putPhoneLineSettings(runtime, {
       ownerPhoneNumbers: [callerNumber],
       ownerNumberTestBypass: false,
+      askOwnerPassphrase: true,
       ownerPassphrase,
     });
     const line = {
@@ -1036,6 +1038,7 @@ async function unlockedLine(
   await putPhoneLineSettings(runtime, {
     ownerPhoneNumbers: [line.callerNumber],
     ownerNumberTestBypass: false,
+    askOwnerPassphrase: true,
     ownerPassphrase,
   });
   const phone = await connect(runtime.port!, sessionId, {

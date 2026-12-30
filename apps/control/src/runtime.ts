@@ -673,6 +673,7 @@ import {
   buildOwnerUncheckedAttemptPrompt,
   buildOwnerLockedVerificationPrompt,
   buildOwnerLockoutPrompt,
+  buildOwnerLinePrompt,
   buildOwnerUnlockedHotSwapPrompt,
   buildPhoneCallContextBlock,
   formatSkyphoneSkillsPrompt,
@@ -4679,8 +4680,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     saving?: Promise<void>;
     /** True once the permanent lockout update + broadcast have been emitted. */
     lockoutNotified?: boolean;
-    /** Regular owner persona ID activated upon `owner_locked` -> `owner_unlocked`. */
+    /** The private persona that the owner has on the open line. */
     unlockedPersonaId?: string;
+    /** The voice of their chat, on a line that was theirs from the first word. */
+    ownerVoice?: string;
   };
   const rehearsal = new RestaurantRehearsal();
   type PhoneCallBootstrapMeta = {
@@ -4763,6 +4766,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     } catch {
       return ledger.personaPackage("sky");
     }
+  };
+  /** Who the owner talks to in their chat, and in which voice. A public persona is for others. */
+  const chatPersona = () => {
+    const chat = newestOwnerSession(ledger.database);
+    const persona = chat && ledger.personaSnapshot(chat);
+    const settings =
+      persona && isPrivatePersona(persona.id)
+        ? ledger.sessionSettings(chat).desired
+        : ledger.defaultSettings().settings;
+    return { unlockedPersonaId: settings.persona_id, ownerVoice: settings.realtime.voice };
   };
   const resolveSessionLocale = (sessionId: string): VoiceLocale => sessionLocale(sessionId) ?? "en";
   const handlePhoneUnlocked = (
@@ -4983,6 +4996,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const effectiveCallerId =
       meta?.callDirection === "outbound" ? null : (meta?.callerNumber ?? null);
     const callId = `phone-call:${sessionId}:${crypto.randomUUID()}`;
+    const lineDeviceId =
+      meta?.phoneLineDeviceId ??
+      (options.phoneLineControl ?? service.phoneLineControl).fullLineDeviceId();
     return await createPhoneTrustGate({
       callId,
       callerId: effectiveCallerId,
@@ -4990,6 +5006,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       enrolledDeviceUnlock: new PhoneEnrolledDeviceUnlockCoordinator(),
       ownerPhoneNumbers: phoneLine.ownerPhoneNumbers,
       ownerNumberTestBypass: meta?.rehearsal === "venue" || phoneLine.ownerNumberTestBypass,
+      askOwnerPassphrase: phoneLine.askOwnerPassphrase,
+      isOwnCall: outboundErrands?.isCallingLine(lineDeviceId, ledger.sessionCreatedAt(sessionId)),
       verifier,
       onAuthUpgrade: (event) => {
         note("phone_trust.upgrade", event);
@@ -5059,8 +5077,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         asyncScrubber: options.phoneDataScrubber,
       }).bind({ callId: gate.callId, isAuthorized });
     }
+    const isOwners = gate.authState === "owner_unlocked";
+    if (isOwners) {
+      delete mergedMeta.personaIdOverride;
+      delete mergedMeta.voiceOverride;
+    }
     phoneTrustSessions.set(sessionId, {
       gate,
+      ...(isOwners && chatPersona()),
       ...(courier ? { phoneBindings: [courier] } : {}),
       ...(allowOwnerEscalation ? { allowOwnerEscalation: true } : {}),
       autoAttached: true,
@@ -12754,7 +12778,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 ? intent?.callDevice
                 : service.connectedCallDevice(sessionId, connectionEpoch);
             // Decided once, as whatever the call starts with is compared by its times.
-            const callZone = zoneOf(sessionId, callDevice);
+            let callZone = zoneOf(sessionId, callDevice);
             if (creatingOpenAiCalls.has(sessionId))
               throw new Error("Voice call creation is already in progress");
             // Decided once: whatever a call keeps over new media goes by this, from what it may
@@ -12828,20 +12852,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             };
             creatingOpenAiCalls.set(sessionId, creation);
             beginLooks();
-            // The call comes first, and she may tell them there. It does not wait for this.
-            if (isOwnersSession(sessionId)) {
-              messageWakes?.interrupt();
-              void ownPosts.stop();
-              jobAlerts.callStarted();
-            }
-            // The passphrase opened one call. Whoever is on the line after it has to give it again.
-            // A gate that is still locked stays, with the attempts already made.
+            // Who was on one call says nothing about the next. A gate that still waits for the
+            // passphrase stays, with the attempts already made, as long as it is asked for.
             if (
               !analysisSwap &&
               !recoveringMediaConnection &&
               continued?.isLineDead &&
               phoneTrustSessions.get(sessionId)?.autoAttached &&
-              sessionAuthState(sessionId) === "owner_unlocked"
+              !(canHoldPassphrase(sessionId) && ledger.phoneLineSettings().askOwnerPassphrase)
             ) {
               phoneTrustSessions.delete(sessionId);
               lineEnded(sessionId);
@@ -12932,6 +12950,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                         }
                       : {}),
                   });
+                  // The number can come with the call itself, after the session was prepared.
+                  later.timeZone = callZone = zoneOf(sessionId, callDevice);
                   // A call that Kate places runs on the model it was placed with. A simulated call
                   // brings only a brief, so its model is read here. A call whose thread was already
                   // created stays on that thread's model, unless that was made for an earlier call.
@@ -13022,6 +13042,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               }
               const currentAuthState = sessionAuthState(sessionId);
               const isOwnerSession = sessionTrustTier(sessionId) === "owner";
+              // The call comes first, and she may tell them there. It does not wait for this.
+              if (isOwnerSession) {
+                messageWakes?.interrupt();
+                void ownPosts.stop();
+                jobAlerts.callStarted();
+              }
+              const ownerLine =
+                phoneTrustSessions.get(sessionId)?.gate.routeReason === "owner_number"
+                  ? unlockedLine(sessionId)
+                  : undefined;
+              const callPersona = ownerLine ? effectivePhonePersona(sessionId, persona) : persona;
               const currentPhoneMeta = phoneCallMeta.get(sessionId);
               const effectiveCallDirection: PhoneCallDirection =
                 callDirection ?? currentPhoneMeta?.callDirection ?? "inbound";
@@ -13070,7 +13101,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 ? existingConnection?.ambient
                 : isOwnerSession &&
                     (resolvedSessionChannel !== "phone_call" || unlockedLine(sessionId))
-                  ? ambientFor(sessionId, persona, callDevice, recoveringMediaConnection)
+                  ? ambientFor(sessionId, callPersona, callDevice, recoveringMediaConnection)
                   : undefined;
               creation.ambient = ambient;
               let ownerBriefing: OwnerBriefing | undefined;
@@ -13097,7 +13128,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 try {
                   read = readTypedElsewhere(ledger.database, {
                     sessionId,
-                    locale: personaLanguage(persona),
+                    locale: personaLanguage(callPersona),
                     timeZone: callZone,
                     allowOutside,
                     waitingCards: service.cardsWaitingFor,
@@ -13234,8 +13265,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   : undefined;
               const rules = analysisSwap !== "enter" ? liveRules(sessionId, callZone) : "";
               const ownerInstructions = () => {
-                const locale = personaLanguage(persona);
+                const locale = personaLanguage(callPersona);
                 const contracts = personaContracts(locale);
+                if (ownerLine)
+                  return [
+                    buildOwnerLinePrompt({ locale, timeZone: callZone }),
+                    ledger.privateLivePrompt(callPersona) + rules,
+                    contracts.openAiLiveCallRules,
+                    contracts.phoneFarewellRule +
+                      ambientGuidance(callPersona.id) +
+                      afterCallGuidance(callPersona.id, contracts),
+                    ...startBriefing(),
+                  ].join("\n\n");
                 const base = `${ledger.privateLivePrompt(persona)}${rules}\n\n${contracts.openAiLiveCallRules}${desktopAccess?.mode(effectiveToolContext) ? `\n\n${contracts.openAiLiveDesktopRules}` : ""}\n\n${contracts.spokenFarewellRule}\n\n${localDeviceContext(service.conversationDeviceContext(sessionId, undefined, callDevice), surroundings, locale)}${ambientGuidance(persona.id)}${afterCallGuidance(persona.id, contracts)}`;
                 return [base, ...startBriefing()].join("\n\n");
               };
@@ -13394,7 +13435,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   const effectivePersona =
                     resolvedSessionChannel === "phone_call" && !isOwnerSession
                       ? resolvePersonaOverride(currentPhoneMeta?.personaIdOverride, persona)
-                      : persona;
+                      : callPersona;
                   const locale = personaLanguage(effectivePersona);
                   const contracts = personaContracts(locale);
                   const requestedVoice =
@@ -13402,7 +13443,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     !isOwnerSession &&
                     currentPhoneMeta?.personaIdOverride
                       ? (currentPhoneMeta.voiceOverride ?? undefined)
-                      : settings.desired.realtime.voice;
+                      : (ownerLine?.ownerVoice ?? settings.desired.realtime.voice);
                   const voice = resolvePersonaVoice(effectivePersona, "openai", requestedVoice, {
                     fallbackToDefault: true,
                   });
@@ -13469,7 +13510,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     effectiveLiveInstructions: isOwnerSession
                       ? ownerInstructions()
                       : `${persona.raw.live}\n\n${contracts.openAiLiveCallRules}\n\n${contracts.spokenFarewellRule}`,
-                    assistantName: persona.id === "base" ? "Overseer" : persona.displayName,
+                    assistantName:
+                      effectivePersona.id === "base" ? "Overseer" : effectivePersona.displayName,
                     voice,
                     language: locale,
                   };

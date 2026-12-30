@@ -511,6 +511,7 @@ test("forking rejects recording opt-out and phone controls even without phone_ca
     ["--caller-number", "+34600000101"],
     ["--call-direction", "inbound"],
     ["--owner-passphrase", "demo"],
+    ["--owner-number"],
     ["--owner-bypass"],
     ["--outbound-brief", "demo"],
     ["--fixture-phone-tools", "fixture.json"],
@@ -856,6 +857,16 @@ test("parseVoiceSelftestOptions parses phone_call options and validates them", (
   expect(() =>
     parseVoiceSelftestOptions(["--say", "Hello", "--owner-passphrase", "amber\0falcon"]),
   ).toThrow("Invalid --owner-passphrase");
+});
+
+test("an owner's number that is asked for nothing needs the number and no passphrase", () => {
+  const say = ["--say", "Hello", "--session-channel", "phone_call", "--owner-number"];
+  const number = ["--caller-number", "+34600000101"];
+  expect(parseVoiceSelftestOptions([...say, ...number]).ownerNumber).toBe(true);
+  expect(() => parseVoiceSelftestOptions(say)).toThrow("--owner-number");
+  expect(() =>
+    parseVoiceSelftestOptions([...say, ...number, "--owner-passphrase", "amber falcon"]),
+  ).toThrow("--owner-number");
 });
 
 test("resolveOutboundBrief reads existing regular files and otherwise returns inline text", async () => {

@@ -688,7 +688,7 @@ is told the home folder and where the notes are (`OVERSEER_AMBIENT_VAULT_ROOT`, 
 - **macOS asks once** before Overseer may open Desktop, Documents or Downloads. Until the owner
   allows it, the worker reports that the system refused.
 - Phone calls, public personas and anyone but the owner get no file tools, as with results. The phone
-  line has them once the owner has unlocked it. A plugin worker keeps to its plugins.
+  line has them on the owner's own call. A plugin worker keeps to its plugins.
 
 ## Files a plugin worker passes on
 
@@ -904,7 +904,7 @@ an item that says so. A call that is only lost starts nothing.
 
 Phone calls, public personas, excluded sessions and anyone but the owner receive none of this. Their
 workers answer in plain text, as they did before. On the phone line, the owner's workers file results
-once it is unlocked, and what comes of them after the call goes to the inbox.
+on the owner's own call, and what comes of them after the call goes to the inbox.
 
 ## What she writes by herself
 

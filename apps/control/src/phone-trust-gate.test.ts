@@ -130,6 +130,7 @@ async function openWith(verifier: PhoneLinePassphraseStore, said: string) {
     callId: "finders",
     callerId: OWNER_NUMBER,
     ownerPhoneNumbers: [OWNER_NUMBER],
+    askOwnerPassphrase: true,
     verifier,
   });
   expect(await gate.handleCallerUtterance(said)).toMatchObject({ outcome: "unlocked" });
@@ -180,6 +181,7 @@ describe("phone trust gate", () => {
           callId: "spelled",
           callerId: OWNER_NUMBER,
           ownerPhoneNumbers: [OWNER_NUMBER],
+          askOwnerPassphrase: true,
           verifier,
         });
         const wrong = await gate.handleCallerUtterance("Hi, it's the harbour 43 grey");
@@ -246,6 +248,7 @@ describe("phone trust gate", () => {
           callId: "logged",
           callerId: OWNER_NUMBER,
           ownerPhoneNumbers: [OWNER_NUMBER],
+          askOwnerPassphrase: true,
           verifier,
         });
         expect(await gate.handleCallerUtterance(said)).toMatchObject({ outcome: "unlocked" });
@@ -348,6 +351,7 @@ describe("phone trust gate", () => {
       createPhoneTrustGate({
         callId: "c1",
         ownerPhoneNumbers: [OWNER_NUMBER],
+        askOwnerPassphrase: true,
         maxAttempts: 0,
       }),
     ).rejects.toThrow("maxAttempts must be a positive integer");
@@ -355,6 +359,7 @@ describe("phone trust gate", () => {
       createPhoneTrustGate({
         callId: "c1",
         ownerPhoneNumbers: [OWNER_NUMBER],
+        askOwnerPassphrase: true,
         verificationWindowMs: 0,
       }),
     ).rejects.toThrow("verificationWindowMs must be a positive integer");
@@ -379,6 +384,7 @@ describe("phone trust gate", () => {
       callId: "external-1",
       callerId: "+34600111222",
       ownerPhoneNumbers: [OWNER_NUMBER],
+      askOwnerPassphrase: true,
       verifier: fmt.verifier,
       now: () => START_MS,
       onAuthUpgrade: (event) => upgrades.push(event),
@@ -425,6 +431,7 @@ describe("phone trust gate", () => {
         callId: `no-passphrase-${callerId}`,
         callerId,
         ownerPhoneNumbers: [OWNER_NUMBER],
+        askOwnerPassphrase: true,
         verifier: fmt.verifier,
         now: () => START_MS,
       });
@@ -450,6 +457,7 @@ describe("phone trust gate", () => {
       callId: "no-verifier",
       callerId: OWNER_NUMBER,
       ownerPhoneNumbers: [OWNER_NUMBER],
+      askOwnerPassphrase: true,
       now: () => START_MS,
     });
     expect(gate.routeReason).toBe("passphrase_not_configured");
@@ -472,6 +480,7 @@ describe("phone trust gate", () => {
       callId: "has-fail",
       callerId: OWNER_NUMBER,
       ownerPhoneNumbers: [OWNER_NUMBER],
+      askOwnerPassphrase: true,
       verifier,
       now: () => START_MS,
     });
@@ -479,6 +488,59 @@ describe("phone trust gate", () => {
     expect(gate.authState).toBe("external_public");
     expect(gate.trustTier).toBe("external_phone");
   });
+
+  test.each([
+    ["with a passphrase saved", true],
+    ["with none", false],
+  ])("the owner's number is the owner from the first word, %s", async (_label, configured) => {
+    const fmt = makeVerifier({ configured });
+    const upgrades: PhoneAuthUpgradeEvent[] = [];
+    const gate = await createPhoneTrustGate({
+      callId: "owner-number",
+      callerId: OWNER_NUMBER_FORMATTED,
+      ownerPhoneNumbers: [OWNER_NUMBER],
+      verifier: fmt.verifier,
+      now: () => START_MS,
+      onAuthUpgrade: (event) => upgrades.push(event),
+    });
+    expect(gate.snapshot()).toMatchObject({
+      authState: "owner_unlocked",
+      trustTier: "owner",
+      routeReason: "owner_number",
+      lockedOut: false,
+    });
+    expect(gate.verificationCue).toBeUndefined();
+    expect(await gate.handleCallerUtterance("What is on today?")).toMatchObject({
+      outcome: "already_unlocked",
+      sanitizedText: "What is on today?",
+      excludeFromHindsight: false,
+    });
+    expect(fmt.hasPassphraseCalls).toBe(0);
+    expect(upgrades).toEqual([]);
+  });
+
+  test.each([
+    ["with the number enough", false],
+    ["with the passphrase asked for", true],
+  ])(
+    "Overseer calling its own line is asked for nothing and is not the owner, %s",
+    async (_label, askOwnerPassphrase) => {
+      const gate = await createPhoneTrustGate({
+        callId: "own-call",
+        callerId: OWNER_NUMBER,
+        ownerPhoneNumbers: [OWNER_NUMBER],
+        askOwnerPassphrase,
+        isOwnCall: true,
+        verifier: makeVerifier().verifier,
+        now: () => START_MS,
+      });
+      expect(gate.snapshot()).toMatchObject({
+        authState: "external_public",
+        trustTier: "external_phone",
+        routeReason: "own_call",
+      });
+    },
+  );
 
   test("a check that fails is reported and is no attempt", async () => {
     const failure = new Error("store unreadable");
@@ -493,6 +555,7 @@ describe("phone trust gate", () => {
       callId: "check-fail",
       callerId: OWNER_NUMBER,
       ownerPhoneNumbers: [OWNER_NUMBER],
+      askOwnerPassphrase: true,
       verifier,
       maxAttempts: 1,
       now: () => START_MS,
@@ -523,6 +586,7 @@ describe("phone trust gate", () => {
       callId: "check-fail-late",
       callerId: OWNER_NUMBER,
       ownerPhoneNumbers: [OWNER_NUMBER],
+      askOwnerPassphrase: true,
       verifier,
       now: () => now,
     });
@@ -541,6 +605,7 @@ describe("phone trust gate", () => {
       callId: "roleplay",
       callerId: OWNER_NUMBER_FORMATTED,
       ownerPhoneNumbers: [OWNER_NUMBER],
+      askOwnerPassphrase: true,
       ownerNumberTestBypass: true,
       verifier: fmt.verifier,
       now: () => START_MS,
@@ -570,6 +635,7 @@ describe("phone trust gate", () => {
       callId: "spoofed-owner",
       callerId: OWNER_NUMBER,
       ownerPhoneNumbers: [OWNER_NUMBER],
+      askOwnerPassphrase: true,
       verifier: fmt.verifier,
       now: () => START_MS,
     });
@@ -604,6 +670,7 @@ describe("phone trust gate", () => {
       callId: "unlock-call",
       callerId: OWNER_NUMBER,
       ownerPhoneNumbers: [OWNER_NUMBER],
+      askOwnerPassphrase: true,
       verifier: fmt.verifier,
       now: () => START_MS,
       onAuthUpgrade: (event) => upgrades.push(event),
@@ -665,6 +732,7 @@ describe("phone trust gate", () => {
       callId: "lockout-call",
       callerId: OWNER_NUMBER,
       ownerPhoneNumbers: [OWNER_NUMBER],
+      askOwnerPassphrase: true,
       verifier: fmt.verifier,
       now: () => START_MS,
       onAuthUpgrade: (event) => upgrades.push(event),
@@ -743,6 +811,7 @@ describe("phone trust gate", () => {
       callId: "two-attempts",
       callerId: OWNER_NUMBER,
       ownerPhoneNumbers: [OWNER_NUMBER],
+      askOwnerPassphrase: true,
       verifier: fmt.verifier,
       maxAttempts: 2,
       now: () => START_MS,
@@ -764,6 +833,7 @@ describe("phone trust gate", () => {
       callId: "timeout-call",
       callerId: OWNER_NUMBER,
       ownerPhoneNumbers: [OWNER_NUMBER],
+      askOwnerPassphrase: true,
       verifier: fmt.verifier,
       verificationWindowMs: 60_000,
       now: () => now,
@@ -820,6 +890,7 @@ describe("phone trust gate", () => {
       callId: "pending-timeout",
       callerId: OWNER_NUMBER,
       ownerPhoneNumbers: [OWNER_NUMBER],
+      askOwnerPassphrase: true,
       verifier: fmt.verifier,
       verificationWindowMs: 60_000,
       now: () => now,
@@ -865,6 +936,7 @@ describe("phone trust gate", () => {
       callId: "concurrent-unlock",
       callerId: OWNER_NUMBER,
       ownerPhoneNumbers: [OWNER_NUMBER],
+      askOwnerPassphrase: true,
       verifier: fmt.verifier,
       now: () => START_MS,
       onAuthUpgrade: (event) => upgrades.push(event),
@@ -909,6 +981,7 @@ describe("phone trust gate", () => {
       callId: "concurrent-fail",
       callerId: OWNER_NUMBER,
       ownerPhoneNumbers: [OWNER_NUMBER],
+      askOwnerPassphrase: true,
       verifier: fmt.verifier,
       now: () => START_MS,
       onLockout: (event) => lockouts.push(event),
@@ -944,6 +1017,7 @@ describe("phone trust gate", () => {
       callId: "empty",
       callerId: OWNER_NUMBER,
       ownerPhoneNumbers: [OWNER_NUMBER],
+      askOwnerPassphrase: true,
       verifier: fmt.verifier,
       now: () => START_MS,
     });
@@ -1024,6 +1098,7 @@ describe("phone trust gate", () => {
       callId: "sanitize-gate",
       callerId: OWNER_NUMBER,
       ownerPhoneNumbers: [OWNER_NUMBER],
+      askOwnerPassphrase: true,
       verifier: fmt.verifier,
       verificationWindowMs: 60_000,
       now: () => now,
@@ -1040,6 +1115,7 @@ describe("phone trust gate", () => {
       callId: "sanitize-throw",
       callerId: OWNER_NUMBER,
       ownerPhoneNumbers: [OWNER_NUMBER],
+      askOwnerPassphrase: true,
       verifier: throwing.verifier,
       now: () => START_MS,
     });
@@ -1064,6 +1140,7 @@ describe("phone trust gate", () => {
         callId: "diag-call",
         callerId: OWNER_NUMBER,
         ownerPhoneNumbers: [OWNER_NUMBER],
+        askOwnerPassphrase: true,
         verifier: fmt.verifier,
         now: () => START_MS,
       });
@@ -1172,6 +1249,7 @@ describe("phone trust gate", () => {
       callId: "helper",
       callerId: OWNER_NUMBER,
       ownerPhoneNumbers: [OWNER_NUMBER],
+      askOwnerPassphrase: true,
       verifier: fmt.verifier,
       now: () => START_MS,
     });
@@ -1202,6 +1280,7 @@ describe("phone trust gate", () => {
       callId: "cross-1",
       callerId: syntheticOwner,
       ownerPhoneNumbers: [syntheticOwner],
+      askOwnerPassphrase: true,
       verifier: fmt.verifier,
       throttle,
       now: () => now,
@@ -1219,6 +1298,7 @@ describe("phone trust gate", () => {
       callId: "cross-2",
       callerId: syntheticOwner,
       ownerPhoneNumbers: [syntheticOwner],
+      askOwnerPassphrase: true,
       verifier: fmt.verifier,
       throttle,
       now: () => now,
@@ -1240,6 +1320,7 @@ describe("phone trust gate", () => {
       callId: "cross-3",
       callerId: syntheticOwner,
       ownerPhoneNumbers: [syntheticOwner],
+      askOwnerPassphrase: true,
       verifier: fmt.verifier,
       throttle,
       now: () => now,
@@ -1270,6 +1351,7 @@ describe("phone trust gate", () => {
       callId: "cross-4",
       callerId: syntheticOwner,
       ownerPhoneNumbers: [syntheticOwner],
+      askOwnerPassphrase: true,
       verifier: fmt.verifier,
       throttle,
       now: () => now,
@@ -1297,6 +1379,7 @@ describe("phone trust gate", () => {
       callId: "dev-unlock-1",
       callerId: syntheticOwner,
       ownerPhoneNumbers: [syntheticOwner],
+      askOwnerPassphrase: true,
       verifier: fmt.verifier,
       enrolledDeviceUnlock: coordinator,
       now: () => now,
@@ -1379,6 +1462,7 @@ describe("phone trust gate", () => {
       callId: "dev-unlock-2",
       callerId: syntheticOwner,
       ownerPhoneNumbers: [syntheticOwner],
+      askOwnerPassphrase: true,
       verifier: fmt.verifier,
       enrolledDeviceUnlock: coordinator,
       now: () => now,
@@ -1400,6 +1484,7 @@ describe("phone trust gate", () => {
       callId: "public-no-escalate",
       callerId: "+34600000999",
       ownerPhoneNumbers: [syntheticOwner],
+      askOwnerPassphrase: true,
       verifier: fmt.verifier,
       enrolledDeviceUnlock: coordinator,
       now: () => now,
@@ -1423,6 +1508,7 @@ describe("phone trust gate", () => {
       callId: "bypass-no-escalate",
       callerId: syntheticOwner,
       ownerPhoneNumbers: [syntheticOwner],
+      askOwnerPassphrase: true,
       ownerNumberTestBypass: true,
       verifier: fmt.verifier,
       enrolledDeviceUnlock: coordinator,
@@ -1443,6 +1529,7 @@ describe("phone trust gate", () => {
       callId: "ended-call",
       callerId: syntheticOwner,
       ownerPhoneNumbers: [syntheticOwner],
+      askOwnerPassphrase: true,
       verifier: fmt.verifier,
       enrolledDeviceUnlock: coordinator,
       now: () => now,
@@ -1475,6 +1562,7 @@ describe("phone trust gate", () => {
       callId: "cooldown-device-1",
       callerId: syntheticOwner,
       ownerPhoneNumbers: [syntheticOwner],
+      askOwnerPassphrase: true,
       verifier: fmt.verifier,
       throttle,
       enrolledDeviceUnlock: coordinator,
@@ -1515,6 +1603,7 @@ describe("phone trust gate", () => {
       callId: "race-call",
       callerId: "+34600000111",
       ownerPhoneNumbers: ["+34600000111"],
+      askOwnerPassphrase: true,
       verifier: fmt.verifier,
       enrolledDeviceUnlock: coordinator,
       now: () => START_MS,
@@ -1544,6 +1633,7 @@ describe("phone trust gate", () => {
       callId: "cue-public",
       callerId: "+34600000999",
       ownerPhoneNumbers: ["+34600000111"],
+      askOwnerPassphrase: true,
       verifier: fmt.verifier,
       now: () => START_MS,
     });
@@ -1554,6 +1644,7 @@ describe("phone trust gate", () => {
       callId: "cue-locked",
       callerId: "+34600000111",
       ownerPhoneNumbers: ["+34600000111"],
+      askOwnerPassphrase: true,
       verifier: fmt.verifier,
       now: () => START_MS,
     });
@@ -1641,6 +1732,7 @@ describe("phone trust gate", () => {
           callId,
           callerId: syntheticOwner,
           ownerPhoneNumbers: [syntheticOwner],
+          askOwnerPassphrase: true,
           verifier: fmt.verifier,
           throttle,
           now: () => START_MS,
@@ -1678,6 +1770,7 @@ describe("phone trust gate", () => {
       callId: "end-mid-scrub",
       callerId: syntheticOwner,
       ownerPhoneNumbers: [syntheticOwner],
+      askOwnerPassphrase: true,
       verifier: fmt.verifier,
       throttle,
       now: () => START_MS,
@@ -1726,6 +1819,7 @@ describe("phone trust gate", () => {
       callId: "late-wrong-guess",
       callerId: syntheticOwner,
       ownerPhoneNumbers: [syntheticOwner],
+      askOwnerPassphrase: true,
       verifier: fmt.verifier,
       throttle,
       verificationWindowMs: 60_000,
@@ -1764,6 +1858,7 @@ describe("phone trust gate", () => {
       callId: "mid-await-unlock",
       callerId: syntheticOwner,
       ownerPhoneNumbers: [syntheticOwner],
+      askOwnerPassphrase: true,
       verifier: fmtA.verifier,
       throttle: throttleA,
       now: () => START_MS,
@@ -1804,6 +1899,7 @@ describe("phone trust gate", () => {
       callId: "mid-await-fail",
       callerId: syntheticOwner,
       ownerPhoneNumbers: [syntheticOwner],
+      askOwnerPassphrase: true,
       verifier: fmtB.verifier,
       throttle: throttleB,
       enrolledDeviceUnlock: coordinatorB,

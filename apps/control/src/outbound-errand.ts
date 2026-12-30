@@ -5109,6 +5109,24 @@ export class OutboundErrandOrchestrator {
   }
 
   /**
+   * Whether Overseer is ringing its own line: another phone of the owner's is dialing, or got its
+   * call through only after the line's call had begun. A call that was already up is with somebody
+   * else.
+   */
+  isCallingLine(lineDeviceId: string | null, lineCallBeganAt?: string): boolean {
+    this.#pruneExpiredPending();
+    const isFromOther = ({ deviceId }: Pick<PendingOutboundCallContext, "deviceId">) =>
+      deviceId !== undefined && deviceId !== lineDeviceId;
+    return (
+      [...this.#pendingByErrandId.values()].some(isFromOther) ||
+      (lineCallBeganAt !== undefined &&
+        [...this.#activeByPhoneSessionId.values()].some(
+          (call) => isFromOther(call) && call.connectedAt >= lineCallBeganAt,
+        ))
+    );
+  }
+
+  /**
    * Restores a claimed outbound context back to pending if `createOpenAiCall` aborts or throws
    * before establishing the live WebRTC call. The phone can try again for as long as the venue is
    * on the line, and the end of the call reports what is still pending then.

@@ -361,7 +361,7 @@ Whether a ChatGPT account may use Astra, and at which efforts, [depends on its p
 
 **A new choice applies from your next message.** An answer that is being written is finished by the model and at the effort that it began with. What you typed in the meantime goes to the new model. It takes along the conversation, the plan, helpers' results, open work and answered approvals. While an approval card waits or a helper of the chat still runs, the chat keeps its present model until that is done. A call and its work do not hold it up.
 
-**Calls and what they ask for run on the Brain model,** also when you ask for something on the unlocked phone line while a call on another device has work in progress and the free thread of the chat takes it. Your next typed message goes to the chat model again.
+**Calls and what they ask for run on the Brain model,** also when you ask for something on your own call to the phone line while a call on another device has work in progress and the free thread of the chat takes it. Your next typed message goes to the chat model again.
 
 **Some work of her own follows this choice too:** the checks on your goals, and deciding whether an incoming message is worth telling you about. What she writes to you by herself follows the Brain model.
 
@@ -497,8 +497,8 @@ What the brain offers to memory capture (Hindsight) is narrower than its transcr
 
 ### Hear when a job is done
 
-Hand over a job on an app call or after you unlock the phone line. You can correct the request
-right up to hang-up, then lock your phone. A job from the unlocked line keeps its tools, including
+Hand over a job on an app call or on your own call to the phone line. You can correct the request
+right up to hang-up, then lock your phone. A job from your call on that line keeps its tools, including
 the session plan, after the call ends. A card that it needs waits in the app for up to an hour, also
 if the line dropped. You can also type a request on any device and close the app.
 
@@ -542,7 +542,7 @@ The phone that carries the public line stays silent, and so does the watch.
 
 ### Manage reminders
 
-Ask for a reminder in chat, on your own call in the app or after you unlock the phone line.
+Ask for a reminder in chat, on your own call in the app or on your own call to the phone line.
 For example, "remind me at six to call the vet". A one-off reminder is saved at once,
 without a card, and you are told what was saved (`save_reminder`).
 When it is due, [your devices alert you](#get-alerts-on-every-device), whichever one you set it on.
@@ -562,14 +562,14 @@ has passed, create a new reminder.
 
 ### Hear when a T3 Code thread is done
 
-Ask in chat, on your own call in the app or after you unlock the phone line. For example,
+Ask in chat, on your own call in the app or on your own call to the phone line. For example,
 "tell me when the one about the calendar is done". Overseer looks for the thread in T3 Code,
 asks if several fit, and then watches it until its next run ends. Say so if you want it to go
 on after that. You also hear when the thread waits for your answer or approval. Overseer
 only reads there. It never writes to the thread or approves anything. If nothing runs in it,
 you are told so at once.
 
-You can hear updates on your own app call or while the phone line is unlocked. Anything you
+You can hear updates on your own call, in the app or to the phone line. Anything you
 hear there stays out of the inbox. If you hang up before an update is spoken, or you have no
 private call, it goes to the inbox once and [your devices alert you](#get-alerts-on-every-device).
 
@@ -1225,6 +1225,14 @@ The same page says whether the phone is ready. If something is missing, it names
 
 If you choose another phone while a call is going on, that call stays where it is. The new choice applies to the next one. A phone that you removed is no longer offered, and if no phone is left, the page says so.
 
+### Call from your own number
+
+Add your numbers under **Phone line** in Settings, on Android or the desktop. A call from one of them is yours from the first word: your assistant greets you as in your chat and has your calendar, notes, standing rules, helpers and memory.
+
+**Ask for the passphrase when I call from my own number** is off unless you switch it on. When it is on, such a call stays locked until you say your passphrase. The setting is the same on every device and counts from the next call. Every other number, and a hidden one, is treated as somebody else's.
+
+If your assistant uses your phone to call its own line, what is said there does not count as yours.
+
 ### Keep the phone line reachable
 
 The Android phone chosen as the full line, with Overseer as its default phone app, stays connected while the app is closed. It shows a quiet **Phone line on** notification for this and comes back by itself after a restart, an app update or a lost network. Phones from some makers also need **Autostart** on and no battery restriction for Overseer. Any other phone, also one that only places calls, holds no such connection and is woken by a push when a call is due. A call waits up to 20 seconds for a phone that is away.
@@ -1466,7 +1474,7 @@ remove the old host and credential overrides and verify the three IDs on the ope
 Resolve unfinished restricted jobs manually in T3 Code. Overseer never replays them with full access.
 
 Kate checks, starts, steers, answers and stops coding threads without an approval card.
-This applies in chat, on an app call or the unlocked phone line, and when she follows up
+This applies in chat, on an app call or your own call to the phone line, and when she follows up
 on your behalf, including a scheduled goal. It also applies through the coding connector.
 She uses the conversation to decide what you want and tells you what she did. If a thread
 asks a question she can answer, she does. Otherwise she brings it to you in conversation.
@@ -1477,7 +1485,7 @@ during an update closes with its request. A late answer cannot start work. A dec
 already recorded keeps its receipt. Hindsight keeps Kate's replies about coding as
 [claims of coding work](#capture-boundaries).
 
-You can check, steer or stop a job from another device or an unlocked call. Ask Kate
+You can check, steer or stop a job from another device or on your own call. Ask Kate
 which jobs she started. She can see each new job's task, where it started, its ID and
 its state. Withheld conversations and private work stay separate.
 
@@ -1538,7 +1546,7 @@ without a card if you said who gets it and what it says: "Tell Ilse that Tuesday
 says what went to whom. "Tell Ilse Tuesday works and Oskar noon is fine" sends both. You see the exact
 message on a card first if she worded any of it, or if it is unclear who or what you meant. A group, a
 file, a copy, a quoted message or a reaction also shows the card. Sending without a card works
-in chat and on your own calls in the app. On the unlocked phone line, review the card in your
+in chat and on your own calls in the app. On your own call to the phone line, review the card in your
 app before the message goes out. If you choose **Ask every time** for the plugin, you get a
 card even for a clear message.
 

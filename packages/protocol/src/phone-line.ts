@@ -116,6 +116,7 @@ export const DEFAULT_PHONE_LINE_SETTINGS = {
   kateSurname: "Vance",
   ownerPhoneNumbers: [DEFAULT_OWNER_PHONE_NUMBER],
   ownerNumberTestBypass: false,
+  askOwnerPassphrase: false,
   paCalendarName: "PA Calendar",
   paCalendarId: null,
   answerRingDelay: 2,
@@ -151,6 +152,8 @@ export const phoneLineSettingsSchema = z
       ...DEFAULT_PHONE_LINE_SETTINGS.ownerPhoneNumbers,
     ]),
     ownerNumberTestBypass: z.boolean().default(DEFAULT_PHONE_LINE_SETTINGS.ownerNumberTestBypass),
+    /** Off: a call from an owner number is the owner's from its first word. */
+    askOwnerPassphrase: z.boolean().default(DEFAULT_PHONE_LINE_SETTINGS.askOwnerPassphrase),
     paCalendarName: phoneLinePaCalendarNameSchema.default(
       DEFAULT_PHONE_LINE_SETTINGS.paCalendarName,
     ),
@@ -218,6 +221,7 @@ export const phoneLineSettingsUpdateSchema = z
     kateSurname: phoneLineSurnameSchema,
     ownerPhoneNumbers: ownerPhoneNumbersSchema,
     ownerNumberTestBypass: z.boolean(),
+    askOwnerPassphrase: z.boolean().optional(),
     paCalendarName: phoneLinePaCalendarNameSchema,
     paCalendarId: phoneLinePaCalendarIdSchema.nullable(),
     answerRingDelay: z

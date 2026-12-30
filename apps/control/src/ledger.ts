@@ -1318,6 +1318,8 @@ export class Ledger {
     createCardWaits(this.database);
     this.addSteerColumn();
     addQuestionColumns(this.database);
+    // Adds later settings without a schema version, so an older service can still open the ledger.
+    this.transaction(() => migratePhoneLineSettings(this.database));
     migrateOwnWriting(this.database);
     markOutsideRecaps(this.database);
     this.conversation = new MainConversation(this.database);
@@ -3268,6 +3270,14 @@ export class Ledger {
 
   sessionEventSequence(sessionId: string): number {
     return this.session(sessionId).last_event_sequence;
+  }
+
+  sessionCreatedAt(sessionId: string): string | undefined {
+    return this.database
+      .query<{ created_at: string }, [string]>(
+        "SELECT created_at FROM sessions WHERE session_id = ?",
+      )
+      .get(sessionId)?.created_at;
   }
 
   /** When the event at `sequence` in a session was recorded, if it exists. */

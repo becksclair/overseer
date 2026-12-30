@@ -254,6 +254,19 @@ test("choosing a phone keeps the current settings draft and saves against the ne
   });
 });
 
+test("the passphrase is asked for on calls from the owner's number only if they switch it on", async () => {
+  const form = await mount();
+  const ask = form.byId("android-phone-ask-passphrase");
+  expect(ask.checked).toBe(false);
+  expect(form.root.textContent).toContain("Ask for the passphrase when I call from my own number");
+  await form.submit();
+  expect(form.puts.at(-1)).toMatchObject({ askOwnerPassphrase: false });
+  // Saving draws the form again.
+  form.byId("android-phone-ask-passphrase").checked = true;
+  await form.submit();
+  expect(form.puts.at(-1)).toMatchObject({ askOwnerPassphrase: true });
+});
+
 test("the phone for calls is chosen in place and keeps the unsaved draft", async () => {
   const form = await mount({ phones: [HOME, { ...OWN, isThisPhone: false }] });
   const surname = form.field("Kate surname");
