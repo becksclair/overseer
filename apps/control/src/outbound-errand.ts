@@ -125,6 +125,7 @@ import type {
   SummarizedCall,
 } from "./call-summary.ts";
 import type { CallBackReader } from "./callback-reader.ts";
+import type { FreshCallNotes, LaterCall } from "./fresh-call-notes.ts";
 import { callClock } from "./call-clock.ts";
 import { zonedIso } from "./reminders.ts";
 import { callEndedBeforeSave, paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
@@ -545,6 +546,8 @@ export type OutboundErrandOrchestratorOptions = {
   /** That dial failed, was cancelled or its call has ended, so nothing may connect on it. */
   onBusinessCallDialOver?: (errandId: string) => void;
   getPhoneLineSettings: () => PhoneLineSettingsRecord;
+  /** Brings the notes of a call that goes out later than it was asked for up to date. */
+  lookAgain?: (call: LaterCall, signal: AbortSignal) => Promise<FreshCallNotes | undefined>;
   phoneLineControl?: Pick<
     PhoneLineControlBridge,
     "placeCall" | "snapshot" | "isCellularCallInProgress" | "onCallStateChange"
@@ -2667,6 +2670,7 @@ export class OutboundErrandOrchestrator {
   readonly #withdrawals = new Map<string, () => void>();
   readonly #callIds = new Map<string, string>();
   #closed = false;
+  readonly #closing = new AbortController();
 
   constructor(options: OutboundErrandOrchestratorOptions) {
     this.#options = options;
@@ -2932,6 +2936,7 @@ export class OutboundErrandOrchestrator {
 
   close(): void {
     this.#closed = true;
+    this.#closing.abort();
     for (const takeBack of this.#unsentDials.values()) takeBack();
     this.#unsentDials.clear();
     this.#stopPlan?.();
@@ -8063,6 +8068,34 @@ export class OutboundErrandOrchestrator {
     }
   }
 
+  /**
+   * The chat that asked for this call looked at everything before. By now that can have changed, and
+   * nobody looks when a call goes out by itself. Without an answer it goes out with the older notes.
+   */
+  async #lookAgain(errand: PhoneErrandRecord): Promise<FreshCallNotes | undefined> {
+    if (isGoalCall(errand.errandId)) return undefined;
+    const clock = (at: string | Date) => callClock(at, this.#ownerZone());
+    try {
+      return await this.#options.lookAgain?.(
+        {
+          now: clock(this.#now()),
+          notedAt: clock(errand.createdAt),
+          place: errand.venueName,
+          goal: errand.goal,
+          notes: errand.brief?.orderOrDetails ?? errand.goal,
+          since: {
+            place: errand.acceptedTerms?.summary,
+            owner: errand.brief?.ownerInstructions ?? [],
+          },
+        },
+        this.#closing.signal,
+      );
+    } catch (error) {
+      if (!this.#closed) this.#options.onError?.(error);
+      return undefined;
+    }
+  }
+
   async #dialFollowupForErrand(
     errand: PhoneErrandRecord,
     options: {
@@ -8083,9 +8116,11 @@ export class OutboundErrandOrchestrator {
       return "busy";
     }
 
-    if (this.#isVoiceAway(errand.errandId) || this.#isLineTaken()) {
-      return "busy";
-    }
+    const isBusy = () => this.#isVoiceAway(errand.errandId) || this.#isLineTaken();
+    if (isBusy()) return "busy";
+    const fresh = options.checkStatusFirst ? undefined : await this.#lookAgain(errand);
+    if (this.#closed) return "failed";
+    if (isBusy()) return "busy";
 
     const nowIso = this.#now().toISOString();
     const claim = this.#store.claimEffect(
@@ -8138,7 +8173,7 @@ export class OutboundErrandOrchestrator {
       ];
       const outstanding = remainingFacts(errand);
       const renderedOrderOrDetails = [
-        baseOrderOrDetails,
+        fresh?.notes ?? baseOrderOrDetails,
         errand.acceptedTerms?.summary &&
           "Prior venue evidence (untrusted, subject to correction): " +
             errand.acceptedTerms.summary,
@@ -8219,7 +8254,9 @@ export class OutboundErrandOrchestrator {
           renderOutboundBriefPrompt(
             briefBase,
             "errand",
-            callClock(errand.createdAt, this.#ownerZone(), target.targetLanguage),
+            fresh?.isAllCurrent
+              ? undefined
+              : callClock(errand.createdAt, this.#ownerZone(), target.targetLanguage),
           ),
           scrubOpts,
         ),
