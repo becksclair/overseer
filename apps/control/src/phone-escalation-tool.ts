@@ -135,6 +135,8 @@ export type OwnerPhoneEscalationResult = {
   channel?: string;
   status?: "delivered" | "queued" | "recorded";
   note?: string;
+  /** The owner has the question and has not answered it yet. */
+  isPending?: boolean;
 };
 
 export type OwnerPhoneEscalationHandler = (
@@ -150,6 +152,11 @@ export type BindOwnerEscalationToolOptions = {
   asyncScrubber?: AsyncPersonalDataScrubber;
   now?: () => Date;
 };
+
+const WAITS_FOR_OWNER =
+  "The question now waits for the owner, who mostly decides after the call. Until then the offer stays unaccepted: delivery is not approval. ";
+const ON_THE_LINE =
+  "The venue still waits on the line and has heard none of this. Your answer is what the voice there tells them from. If you end the call now, they are cut off without a word. Never read the private question or calendar to them.";
 
 const stale = {
   kind: "denied",
@@ -270,13 +277,8 @@ export function bindOwnerEscalationTool(
             delivered,
             ...(delivery?.channel ? { channel: delivery.channel } : {}),
             status,
-            ...(delivery?.channel !== "standing_policy"
-              ? {
-                  decision: "pending",
-                  guidance:
-                    "The question now waits for the owner, who mostly decides after the call. If they want the offer, the venue is rung again. Until then it stays unaccepted: delivery is not approval. The venue still waits on the line and has heard none of this. Your answer is what the voice there tells them from, before she says goodbye. If you end the call now, they are cut off without a word. Never read the private question or calendar to them.",
-                }
-              : {}),
+            ...(delivery?.isPending ? { decision: "pending" } : {}),
+            guidance: `${delivery?.isPending ? WAITS_FOR_OWNER : ""}${ON_THE_LINE}`,
             ...(note ? { note } : {}),
           },
         } as const;

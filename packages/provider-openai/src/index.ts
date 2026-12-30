@@ -14261,9 +14261,11 @@ export class OpenAiLiveGateway {
       call.providerSessionId !== target.providerSessionId
     )
       return;
-    const deadline = Date.now() + this.timing.callEndMaxWaitMs;
+    const startedAt = Date.now();
+    const deadline = startedAt + this.timing.callEndMaxWaitMs;
+    const limitAt = startedAt + this.timing.callEndLimitMs;
     for (;;) {
-      await this.drainPhoneSpeech(call, deadline, target.evenIfWaiting);
+      await this.drainPhoneSpeech(call, deadline, limitAt, target.evenIfWaiting);
       if (call.closed || target.evenIfWaiting || !this.opts.judgeHangup) return;
       const judgedAt = call.lastPhoneWords;
       // Words still being transcribed are often the ones that matter: "one second", "sure".
@@ -14321,6 +14323,7 @@ export class OpenAiLiveGateway {
   private async drainPhoneSpeech(
     call: ActiveCall,
     deadline: number,
+    limitAt: number,
     evenIfWaiting = false,
   ): Promise<void> {
     // Nobody judges here whether they still wait for her, so what she answers them has time to begin.
@@ -14344,8 +14347,9 @@ export class OpenAiLiveGateway {
         call.userSpeechStopped === false ? Date.now() + 100 : 0,
         codeHold(call),
       );
-      // However long it has waited, the line stays open for what she is saying.
-      const remaining = Math.max(heardAt, Math.min(deadline, queuedUntil)) - Date.now();
+      // After the deadline the line stays open only for what she is saying, and that has a limit too.
+      const doneAt = Math.min(limitAt, Math.max(heardAt, Math.min(deadline, queuedUntil)));
+      const remaining = doneAt - Date.now();
       if (remaining <= 0) return;
       await new Promise((resolve) => setTimeout(resolve, Math.min(remaining, 100)));
     }

@@ -1526,7 +1526,7 @@ export function buildFallbackConstraints(
       CONTACT_RULE[targetLanguage],
       ...policyRules,
       "Nunca inventes preferencias, direcciones ni autorizaciones de pago no confirmadas.",
-      "Si el local propone algo que la clienta no ha autorizado, como otro producto o servicio en vez del pedido, una señal o el pago completo por adelantado, una tarjeta como garantía, un cargo por cancelar o un recargo inesperado, o pide un dato crítico que no está en ningún sitio donde puedas mirar, usa `escalate_to_owner`. Si solo te confirman el envío de la consulta, queda pendiente. Deja libre al local sin comprometerte.",
+      "Si el local propone algo que la clienta no ha autorizado, como otro producto o servicio en vez del pedido, una señal o el pago completo por adelantado, una tarjeta como garantía, un cargo por cancelar o un recargo inesperado, o pide un dato crítico que no está en ningún sitio donde puedas mirar, usa `escalate_to_owner`. Si solo te confirman el envío de la consulta, queda pendiente. Si luego dice que sí, vuelves a llamar tú: díselo al local y déjalo libre sin comprometerte.",
       "Una petición de reservar o encargar ya te autoriza a hacerlo en esas condiciones. Si os entendéis, basta con dar el sí, sin repetir lo que acaba de decirte ni pedirle permiso otra vez a la clienta. Usa solo el nombre de pila cuando baste. Si solo pregunta por disponibilidad o precio, no des sus datos ni aceptes nada.",
     ];
   }
@@ -1537,7 +1537,7 @@ export function buildFallbackConstraints(
     CONTACT_RULE[targetLanguage],
     ...policyRules,
     "Never invent unconfirmed preferences, addresses, or payment authorizations.",
-    "If the venue asks for something that is not approved, such as a substitution, a deposit or the full price in advance, a card guarantee, a cancellation charge or an unexpected fee, or for a critical detail that is in none of the places you can look, call `escalate_to_owner`. If all you have is a delivery receipt, the decision is pending. Let the venue go without committing.",
+    "If the venue asks for something that is not approved, such as a substitution, a deposit or the full price in advance, a card guarantee, a cancellation charge or an unexpected fee, or for a critical detail that is in none of the places you can look, call `escalate_to_owner`. If all you have is a delivery receipt, the decision is pending. If the answer is yes later, you ring the venue again: tell them that and let them go without committing.",
     "A request to book or order already authorizes that action on those terms. When terms are clear, a simple yes is enough. No need to recite them or ask the owner again. Use just the first name when sufficient. A request for availability or price alone authorizes no personal details or commitment.",
   ];
 }
@@ -5502,7 +5502,7 @@ export class OutboundErrandOrchestrator {
         delivered: false,
         status: "recorded",
         channel: "none",
-        note: `Escalation limit (${MAX_ESCALATIONS_PER_ERRAND}) reached for this outbound errand; recorded without notifying or calling Bex. Do not tell the caller that Bex has been notified.`,
+        note: `Escalation limit (${MAX_ESCALATIONS_PER_ERRAND}) reached for this outbound errand; recorded without notifying or calling Bex. Leave the offer unaccepted and do not tell the caller that Bex has been notified.`,
       };
     }
 
@@ -5591,7 +5591,7 @@ export class OutboundErrandOrchestrator {
       ],
     });
 
-    return this.#deliverOwnerEscalation(cleanEscalation, {
+    const delivery = await this.#deliverOwnerEscalation(cleanEscalation, {
       originatingSessionId: activeErrand.originatingSessionId,
       venueName: activeErrand.brief.venueName,
       errandId: activeErrand.errandId,
@@ -5600,6 +5600,8 @@ export class OutboundErrandOrchestrator {
       activeErrand,
       decisionCardId: card.cardId,
     });
+    const isPending = !this.#closed && this.#isPendingDecision(card.cardId);
+    return { isPending, ...delivery };
   }
 
   async #deliverOwnerEscalation(
@@ -5691,6 +5693,7 @@ export class OutboundErrandOrchestrator {
             delivered: true,
             status: "delivered",
             channel: "overseer_owner_chat",
+            isPending: false,
             note: `Owner replied in Overseer chat: ${truncateChars(collapseWhitespace(await scrubStrict(reply, scrubOpts)), 300)}`,
           };
         }

@@ -6240,6 +6240,41 @@ describe("Decisions judges", () => {
     live.gateway.closeCall(target.voiceSessionId);
   });
 
+  test.each([true, false])(
+    "a voice that never stops cannot hold the line open, even if waiting: %s",
+    async (evenIfWaiting) => {
+      const live = harness({
+        sessionChannel: "phone_call",
+        timing: { callEndPlayoutBufferMs: 100, callEndMaxWaitMs: 500, callEndLimitMs: 2_000 },
+        judgeHangup: async () => false,
+      });
+      const { providerSessionId } = await live.start();
+      const target = { voiceSessionId: "voice-1", providerSessionId, evenIfWaiting };
+      await live.gateway.waitUntilConnected(target);
+      let finished = false;
+      const says = (from: number) =>
+        live.push({
+          type: "session.output_transcript.delta",
+          delta: "And then. ",
+          start_ms: from,
+          end_ms: from + 300,
+        });
+      says(0);
+      const pending = live.gateway.finishPhoneSpeech(target).then(() => {
+        finished = true;
+      });
+      for (let at = 100; at <= 1_900; at += 100) {
+        await Bun.sleep(100);
+        expect(finished).toBe(false);
+        says(at);
+      }
+      await Bun.sleep(150);
+      expect(finished).toBe(true);
+      await pending;
+      live.gateway.closeCall(target.voiceSessionId);
+    },
+  );
+
   test("a locked line hangs up without a judge reading what is said on it", async () => {
     let isLocked = true;
     const heard: string[] = [];
