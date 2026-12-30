@@ -1376,6 +1376,7 @@ export type OperatorRuntimeOptions = Omit<
       isIncoming?: boolean;
       evenIfWaiting?: boolean | undefined;
     }): Promise<string[] | undefined>;
+    hangUpFailed?(of: { voiceSessionId: string; providerSessionId: string }): void;
     phoneRequest?(input: {
       voiceSessionId: string;
       providerSessionId: string;
@@ -4558,6 +4559,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             ? Promise.all(lastWords.map((line) => gate.sanitizeTranscript(line)))
             : lastWords;
         },
+        onHangUpFailed: () =>
+          options.openAiRealtime?.hangUpFailed?.({
+            voiceSessionId: sessionId,
+            providerSessionId: connection.providerSessionId,
+          }),
         afterCall() {
           if (connection.afterCall) return connection.afterCall.note;
           // A call that lost its line and may get it back is not over yet.
@@ -6590,8 +6596,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     await handleOpenAiSidebandReconnected(call);
     if (closing || openAiConnections.get(call.voiceSessionId)?.state !== "ready") return;
     giveWaitingReentries(call.voiceSessionId);
+    // Somebody else on the line may be waiting for it in silence, and it has waited long enough.
+    const delayMs = sessionTrustTier(call.voiceSessionId) === "external_phone" ? 0 : undefined;
     for (const task of runningIn(call.voiceSessionId))
-      if (task.replies?.some(isUntold)) schedulePartial(task);
+      if (task.replies?.some(isUntold)) schedulePartial(task, delayMs);
   };
 
   /** Tells the owner what a caller asked for and has no answer to. Returns whether they have it. */
@@ -15210,13 +15218,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    * threads and answers each part as it is done). If it is still going a moment later, speak
    * what came in as a partial result instead of holding it for the end.
    */
-  function schedulePartial(task: ActiveTask) {
+  function schedulePartial(task: ActiveTask, delayMs = options.partialReplyDelayMs ?? 2_500) {
     clearTimeout(task.partialTimer);
     // What it wrote beside a question is told with that. A daemon that stops tells nothing more.
     if (task.asks || closing) return;
     task.partialTimer = setTimeout(
       () => tellPart(task, !isActive(task) || task.finishing),
-      options.partialReplyDelayMs ?? 2_500,
+      delayMs,
     );
     task.partialTimer.unref?.();
   }
@@ -15877,13 +15885,20 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const eventId = `t3:${event.eventId}:${event.kind}`;
     const alreadyRecorded = ledger.hasEvent(eventId);
     const terminal = isEnding(event);
-    if (terminal && !alreadyRecorded && !task.requestTools) task.foregroundToolsClosed = true;
     if (event.kind === "completed" && task.cancelledBy)
       (task.completionsDuringCancel ??= new Set()).add(eventId);
     // Pi may finish while checking a steer's credentials, or before consuming it. Which part ended
     // is known once every send has its answer. Only a stop of a part that another accepted one
     // followed is certain before: it is recorded at once, because the daemon may end first.
     const followups = task.acceptedFollowups ?? [];
+    // The tools of a part end with it, but one that was accepted after it has them now.
+    if (
+      terminal &&
+      !alreadyRecorded &&
+      !task.requestTools &&
+      (!event.lastPromptId || [undefined, event.lastPromptId].includes(followups.at(-1)))
+    )
+      task.foregroundToolsClosed = true;
     const isAnswered = slot.state !== "sending" && task.state !== "indeterminate";
     if (
       terminal &&
@@ -20021,7 +20036,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       if (Date.now() < connection.leaveBy) return { ...goesOn, leaveBy: connection.leaveBy };
     }
     // Another call has the line, or may have it.
-    if ((options.phoneCallControl?.callId?.(voiceSessionId) ?? theirs) !== theirs) return goesOn;
+    if ((options.phoneCallControl?.callId?.(voiceSessionId) ?? theirs) !== theirs) {
+      options.openAiRealtime?.hangUpFailed?.(target);
+      return goesOn;
+    }
     // This also refuses if the caller hung up meanwhile. It does not wait again.
     const args = { reason: "The assistant ended the call" };
     const result = await invokePhoneCallToolFor(
