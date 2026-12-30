@@ -2,7 +2,7 @@
  * Work of the owner's phone line that asks them something as the call ends. The phone gives each call
  * a session of its own, so the answer always comes from another one.
  */
-import { describe, expect, test } from "bun:test";
+import { describe, expect, jest, spyOn, test } from "bun:test";
 import { until } from "@overseer/test-support";
 import { stoppedClock } from "@overseer/test-support/clock";
 import {
@@ -202,10 +202,15 @@ async function asked({
     let providerSessionId = "rtc_mac";
     return {
       finished: () => work.runtime.finishedWork("mac", providerSessionId),
-      /** The line drops, and the same call goes on with a new connection. */
+      /** The line drops, and the same call can go on with a new connection. */
+      drops: () =>
+        openAiCall(work.runtime, "DELETE", {
+          sessionId: "mac",
+          connectionEpoch: socket.epoch,
+          reason: "media-recovery",
+        }),
       async reconnects() {
-        const call = { sessionId: "mac", connectionEpoch: socket.epoch };
-        await openAiCall(work.runtime, "DELETE", { ...call, reason: "media-recovery" });
+        await this.drops();
         providerSessionId = "rtc_mac_again";
         live?.dials("mac", providerSessionId);
         await openCall(work.runtime, "mac", socket.epoch);
@@ -1101,6 +1106,32 @@ test("what they were asked on that call and did not answer is in the inbox after
   await at.ended();
   expect(at.waiting()).toBe(0);
 });
+
+test.each([
+  ["nothing has replaced it", false],
+  ["the call goes on with a new connection", true],
+])(
+  "a connection that was lost before the daemon stopped is let go of, if %s",
+  async (_, goesOn) => {
+    const { live, at, next } = await onLiveCall("their call in the app");
+    if (!("drops" in next)) throw new Error("It is a call on the phone line");
+    await next.asks("The dark green", [asks(FINISH)]);
+    await until(() => live.asked(FINISH).length > 0, "the question");
+    using clock = stoppedClock();
+    await clock.through<unknown>(goesOn ? next.reconnects() : next.drops());
+    await clock.through(
+      at.work.restart(() => {
+        const read = spyOn(at.ledger.database, "query");
+        jest.advanceTimersByTime(CALL_RECOVERY_MS);
+        const reads = read.mock.calls.length;
+        read.mockRestore();
+        expect(reads).toBe(0);
+      }),
+    );
+    // Nobody can answer it on that call any more.
+    await clock.until(() => at.unread().includes(FINISH), "it in the inbox");
+  },
+);
 
 test.each([
   ["they have hung up", undefined],

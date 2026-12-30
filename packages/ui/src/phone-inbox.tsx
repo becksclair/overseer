@@ -6,6 +6,7 @@ import {
   inboxRef,
   isCodingQuestion,
   isUnreadEntry,
+  type PhoneDecisionCard as PhoneDecisionCardData,
   type PhoneDecisionReplyRequest,
   type PhoneDecisionReplyResponse,
   type PhoneInboxAction,
@@ -48,7 +49,12 @@ import { Button } from "./button.tsx";
 import { ChatMarkdown } from "./chat/timeline.tsx";
 import { WhatsAppAudioPlayer, WhatsAppClips, type LoadWhatsAppClip } from "./whatsapp-audio.tsx";
 import { TRANSCRIPT_ROLE_LABELS } from "./outside-calls.ts";
-import { PhoneDecisionCard, type PhoneDecisionReplyHandler } from "./phone-decision-card.tsx";
+import { when } from "./objective-words.ts";
+import {
+  interpretReplyResponse,
+  PhoneDecisionCard,
+  type PhoneDecisionReplyHandler,
+} from "./phone-decision-card.tsx";
 import {
   EMPTY_FORM,
   QuestionCard,
@@ -557,6 +563,11 @@ export function PhoneInboxItemCard({
           {settled}
         </p>
       )}
+      {isAsked && (
+        <p className="phone-inbox__asked">
+          Asked <time dateTime={item.createdAt}>{when(item.createdAt)}</time>
+        </p>
+      )}
       {/* What became of it stands above what the owner had entered and not sent. */}
       {isAsked && question?.decided && (
         <p className="phone-inbox__summary" dir="auto">
@@ -924,6 +935,8 @@ export type PhoneInboxController = {
 
 export type PhoneInboxDrawerProps = {
   snapshot: PhoneInboxSnapshot | null;
+  /** Answered here since the drawer opened. Each stays to show what became of the answer. */
+  answeredCards?: readonly PhoneDecisionCardData[];
   open: boolean;
   loading: boolean;
   error: string | null;
@@ -959,6 +972,7 @@ function describeDrawerFailure(failure: unknown, fallback: string): string {
 
 export function PhoneInboxDrawer({
   snapshot,
+  answeredCards = [],
   open,
   loading,
   error,
@@ -1003,6 +1017,10 @@ export function PhoneInboxDrawer({
   const unreadCount = snapshot?.unreadCount ?? 0;
   const pendingCards = snapshot?.pendingDecisions.filter((card) => card.state === "pending") ?? [];
   const pendingCount = pendingCards.length;
+  const shownCards = [
+    ...pendingCards,
+    ...answeredCards.filter(({ cardId }) => !pendingCards.some((card) => card.cardId === cardId)),
+  ].toSorted((a, b) => b.createdAt.localeCompare(a.createdAt));
   const unreadWhatsApp: PhoneInboxItem[] = [];
   const history: InboxEntry[] = [];
   for (const entry of inboxEntries(snapshot?.items ?? [])) {
@@ -1223,16 +1241,16 @@ export function PhoneInboxDrawer({
 
           {snapshot && (
             <>
-              {pendingCards.length > 0 && (
+              {shownCards.length > 0 && (
                 <section
                   className="phone-inbox-drawer__decisions"
                   aria-labelledby={decisionsLabelId}
                 >
                   <p id={decisionsLabelId} className="phone-inbox__section-label">
-                    Pending decisions ({pendingCount})
+                    {pendingCount > 0 ? `Pending decisions (${pendingCount})` : "Your answer"}
                   </p>
                   <div className="phone-inbox-drawer__decision-list">
-                    {pendingCards.map((card) => (
+                    {shownCards.map((card) => (
                       <PhoneDecisionCard
                         key={`${card.cardId}:${card.revision}`}
                         draft={
@@ -1462,12 +1480,16 @@ export function mountPhoneInbox(
     { waiting: WaitingQuestion; form: QuestionForm; isSent?: boolean }
   >();
 
+  /** The decisions that they have answered in it since it was opened. */
+  const answered = new Map<string, PhoneDecisionCardData>();
+
   const render = () => {
     if (disposed || !rootInstance) return;
     const elsewhere = state.open ? waitingElsewhere() : undefined;
     rootInstance.render(
       <PhoneInboxDrawer
         snapshot={state.snapshot}
+        answeredCards={[...answered.values()]}
         open={state.open}
         loading={state.loading}
         error={state.error}
@@ -1596,6 +1618,7 @@ export function mountPhoneInbox(
     state = { ...state, open: false, loading: false };
     for (const cardId of questions.keys())
       if (!chat?.waitingQuestion?.(cardId)) questions.delete(cardId);
+    answered.clear();
     render();
   };
 
@@ -1633,14 +1656,21 @@ export function mountPhoneInbox(
   };
 
   async function handleReply(
-    _card: Parameters<PhoneDecisionReplyHandler>[0],
+    card: Parameters<PhoneDecisionReplyHandler>[0],
     request: PhoneDecisionReplyRequest,
   ): Promise<PhoneDecisionReplyResponse> {
-    const response = await api.reply(request);
-    if (!disposed && response.status !== "invalid") {
-      await refresh();
+    // The list can lose it before the response is here.
+    answered.set(card.cardId, card);
+    let isFinal = false;
+    try {
+      const response = await api.reply(request);
+      isFinal = !!interpretReplyResponse(response).outcome;
+      if (!disposed && response.status !== "invalid") await refresh();
+      return response;
+    } finally {
+      // Without a final answer it stays only as long as it is on the list.
+      if (!isFinal && answered.delete(card.cardId)) render();
     }
-    return response;
   }
 
   function questionOf(cardId: string): InboxQuestion | undefined {

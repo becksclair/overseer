@@ -3,6 +3,7 @@ import {
   bindOwnerEscalationTool,
   escalateToOwnerToolName,
   type OwnerPhoneEscalation,
+  type OwnerPhoneEscalationResult,
 } from "./phone-escalation-tool.ts";
 
 const proposal = {
@@ -13,13 +14,18 @@ const proposal = {
   otherTerms: ["Pickup is private-place"],
 };
 
-async function escalate(args: Record<string, unknown>, redaction = "[redacted]") {
+async function escalate(
+  args: Record<string, unknown>,
+  redaction = "[redacted]",
+  delivery?: OwnerPhoneEscalationResult,
+) {
   const received: OwnerPhoneEscalation[] = [];
   const binding = bindOwnerEscalationTool({
     sessionId: "phone-1",
     isAuthorized: () => true,
     onEscalate: (escalation) => {
       received.push(escalation);
+      return delivery;
     },
     asyncScrubber: async (text) => text.replaceAll("private-place", redaction),
   });
@@ -30,6 +36,46 @@ async function escalate(args: Record<string, unknown>, redaction = "[redacted]")
   );
   return { received, result };
 }
+
+const read = async (delivery: OwnerPhoneEscalationResult) => {
+  const { result } = await escalate({}, undefined, delivery);
+  const { data } = result as { data: { decision?: string; guidance: string; note?: string } };
+  return data;
+};
+
+describe("what the work behind the call reads after a question", () => {
+  const onTheLine = "The venue still waits on the line and has heard none of this.";
+
+  test("an open question waits for the owner", async () => {
+    const open = await read({ delivered: true, status: "delivered", isPending: true });
+    expect(open.decision).toBe("pending");
+    expect(open.guidance).toStartWith("The question now waits for the owner");
+    expect(open.guidance).toContain(onTheLine);
+  });
+
+  test.each<[string, OwnerPhoneEscalationResult]>([
+    [
+      "the owner answered during the call",
+      {
+        delivered: true,
+        channel: "overseer_owner_chat",
+        isPending: false,
+        note: "Owner replied in Overseer chat: Yes, proceed",
+      },
+    ],
+    [
+      "nobody was asked",
+      { delivered: false, status: "recorded", channel: "none", note: "Status inquiry only." },
+    ],
+    ["a standing policy covers it", { delivered: true, channel: "standing_policy", note: "Yes." }],
+  ])("nothing waits if %s", async (_what, delivery) => {
+    const settled = await read(delivery);
+    expect(settled).not.toHaveProperty("decision");
+    expect(settled.guidance).toStartWith(onTheLine);
+    expect(settled.guidance).toContain("Never read the private question or calendar to them.");
+    expect(settled.note).toBe(delivery.note!);
+  });
+});
 
 describe("owner escalation proposals", () => {
   test("carries every proposal term and scrubs its text", async () => {
@@ -45,6 +91,13 @@ describe("owner escalation proposals", () => {
     const { received } = await escalate({});
     expect(received).toHaveLength(1);
     expect(received[0]).not.toHaveProperty("proposal");
+  });
+
+  test("says until when a yes would help, and still asks if that cannot be read", async () => {
+    for (const usefulUntil of ["2026-12-25T21:15", "Friday"]) {
+      const { received } = await escalate({ usefulUntil });
+      expect(received).toMatchObject([{ usefulUntil }]);
+    }
   });
 
   test("drops the whole proposal when scrubbing empties a term", async () => {

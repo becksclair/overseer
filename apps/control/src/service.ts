@@ -1071,6 +1071,8 @@ export type ControlServiceOptions = {
   prepareSession?: (session: SessionBootstrap) => Promise<PreparedSession>;
   /** Ends work that would block this Reset although its outcome can no longer be known. */
   beforeReset?: (command: Extract<CommandEnvelope, { type: "SessionReset" }>) => Promise<void>;
+  /** Throws if a Reset can no longer be made. Nothing is awaited between this and saving it. */
+  assertMayReset?: () => void;
   /** Clears in-process state of the generation a committed Reset superseded. */
   afterReset?: (sessionId: string) => void;
   /** A device has taken what it was given until now, such as a late result to tell. */
@@ -2698,6 +2700,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         if (!isQueued) {
           note("approval.queued", { session: sessionId });
           onQueued?.();
+          // Its work waits for the owner from here on, as with a card of its own.
+          options.onCardsChanged?.(sessionId);
         }
         const { promise, resolve } = Promise.withResolvers<void>();
         place.look = resolve;
@@ -7978,6 +7982,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           }
           if (command.type === "SessionReset") {
             await options.beforeReset?.(command);
+            options.assertMayReset?.();
             const result = ledger.commitSessionReset(command);
             if (!result.duplicate) {
               try {

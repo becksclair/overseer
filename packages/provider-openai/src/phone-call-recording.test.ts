@@ -6,11 +6,14 @@ import {
   HeldByWork,
   openAiPrompts,
   OpenAiLiveGateway,
+  phoneHandoff,
   phoneHandoffDialogue,
+  type ActiveWork,
   type CallWorkFailure,
   type FunctionCall,
   type LiveDiagnostic,
 } from "./index.ts";
+import type { WorkState } from "./prompts/index.ts";
 
 ownClock();
 
@@ -55,6 +58,9 @@ type TestCallOptions = {
   isPhoneAuthLockedOut?: GatewayOptions["isPhoneAuthLockedOut"];
   isExternalPhoneSession?: GatewayOptions["isExternalPhoneSession"];
   activeTask?: GatewayOptions["activeTask"];
+  waitingTask?: GatewayOptions["waitingTask"];
+  activeWork?: GatewayOptions["activeWork"];
+  locale?: "en" | "es-ES";
   classify?: GatewayOptions["classify"];
   judgeRegister?: GatewayOptions["judgeRegister"];
   judgeBackground?: GatewayOptions["judgeBackground"];
@@ -92,6 +98,8 @@ async function setupCall(options: TestCallOptions = {}) {
       ? { isExternalPhoneSession: options.isExternalPhoneSession }
       : {}),
     ...(options.activeTask ? { activeTask: options.activeTask } : {}),
+    ...(options.waitingTask && { waitingTask: options.waitingTask }),
+    ...(options.activeWork ? { activeWork: options.activeWork } : {}),
     ...(options.classify ? { classify: options.classify } : {}),
     ...(options.judgeRegister ? { judgeRegister: options.judgeRegister } : {}),
     ...(options.judgeBackground ? { judgeBackground: options.judgeBackground } : {}),
@@ -156,6 +164,7 @@ async function setupCall(options: TestCallOptions = {}) {
       effectiveLiveInstructions: "Be concise.",
       voice: "marin",
       assistantName: "Kate",
+      ...(options.locale ? { language: options.locale } : {}),
     },
   });
   await Bun.sleep(5);
@@ -1047,6 +1056,71 @@ describe("direct phone-call function events", () => {
     },
   );
 
+  test("asks them for a moment, without a reason, if it has to wait", async () => {
+    const { gateway, socket, told } = await handOver({});
+    try {
+      await gateway.sendFunctionOutput({
+        voiceSessionId: "sess-phone",
+        providerSessionId: "live_phone_1",
+        providerCallId: "del-failed",
+        output: { status: "queued" },
+      });
+      expect(socket.sent.at(-1)).toMatchObject({
+        type: "session.commentary.append",
+        content: openAiPrompts("en").callWorkWaits,
+      });
+      // What comes of it can still answer the handoff.
+      expect(told()).toEqual([]);
+      for (const locale of ["en", "es-ES"] as const) {
+        const { callWorkWaits } = openAiPrompts(locale);
+        expect(new TextEncoder().encode(callWorkWaits).length).toBeLessThanOrEqual(APPEND_TOKENS);
+      }
+    } finally {
+      gateway.closeAll();
+    }
+  });
+
+  test.each(["en", "es-ES"] as const)(
+    "says that it has started only once it has, and since when (%s)",
+    async (locale) => {
+      let active: ActiveWork | undefined;
+      const { gateway, socket } = await handOver({
+        locale,
+        timing: { workingNudgeMs: Array.from({ length: 50 }, () => 20) },
+        activeWork: () => active,
+      });
+      const cues = () =>
+        socket.sent
+          .filter(({ type }) => type === "session.commentary.append")
+          .map(({ content }) => String(content))
+          .slice(1);
+      const { stillWorking } = openAiPrompts(locale);
+      const opening = (state: Partial<WorkState>) =>
+        stillWorking({ seconds: 0, quietFor: 0, isWithOthers: true, ...state }).split(". ")[0]!;
+      try {
+        await gateway.sendFunctionOutput({
+          voiceSessionId: "sess-phone",
+          providerSessionId: "live_phone_1",
+          providerCallId: "del-failed",
+          output: { status: "queued" },
+        });
+        await until(() => cues().length > 1);
+        const waits = cues();
+        expect(waits.length).toBeGreaterThan(1);
+        for (const cue of waits) {
+          expect(cue).toStartWith(opening({ isQueued: true }));
+          expect(cue).not.toMatch(/was started|empezó/u);
+        }
+        active = { startedAt: Date.now() - 40_000, sources: [] };
+        const before = cues().length;
+        await until(() => cues().length > before + 1);
+        expect(cues().at(-1)).toStartWith(opening({ seconds: 40 }));
+      } finally {
+        gateway.closeAll();
+      }
+    },
+  );
+
   test("restates it as private once the call was compacted, also with what had come in", async () => {
     const { gateway, socket, told } = await handOver({ activeTask: () => task });
     try {
@@ -1075,6 +1149,58 @@ describe("direct phone-call function events", () => {
       expect(restated().join()).toContain(compactionPrivateFailure(0, what));
       expect(restated().join()).toContain("The table is at eight.");
       expect(restated().join()).not.toContain("she was told");
+    } finally {
+      gateway.closeAll();
+    }
+  });
+
+  const handoff = phoneHandoff(["Caller: Tuesday at eleven is taken.", "Assistant: One moment."]);
+  const long = `Thursday at five is free. ${"Ask what she has to bring. ".repeat(30)}Say goodbye.`;
+  const goesOn = { activeTask: () => handoff };
+  const waits = {
+    waitingTask: () => ({ state: "queued" as const, instruction: handoff, taskId: "save-1" }),
+  };
+  test.each<[string, Record<string, unknown>, Parameters<typeof handOver>[0], string]>([
+    [
+      "part of a result",
+      { status: "partial", summary: "It clashes.", added: [handoff] },
+      goesOn,
+      "Work is in progress.",
+    ],
+    [
+      "a long part of one",
+      { status: "partial", summary: long, added: [handoff, handoff] },
+      goesOn,
+      "Work is in progress.",
+    ],
+    ["a long result", { status: "completed", summary: long }, waits, "for a later attempt."],
+  ])("gives the voice %s without the handoff behind it", async (_, output, work, state) => {
+    const { gateway, socket, told } = await handOver(work);
+    const given = () =>
+      socket.sent.flatMap(({ type, content }) =>
+        /^session\.\w+\.append$/u.test(String(type)) && content ? [String(content)] : [],
+      );
+    try {
+      await gateway.sendFunctionOutput({
+        voiceSessionId: "sess-phone",
+        providerSessionId: "live_phone_1",
+        providerCallId: "del-failed",
+        output,
+        request: `Tuesday at eleven is taken.\n${handoff}`,
+      });
+      // What makes her speak is the end of the result itself.
+      expect(told().at(-1)).toContain(String(output.summary).slice(-11));
+      const before = given().length;
+      for (const usage_ratio of [0.92, 0.31])
+        socket.emit({
+          type: "session.usage.updated",
+          usage: { seconds: 60 },
+          context_window: { usage_ratio },
+        });
+      const restated = () => given().slice(before).join("\n");
+      await until(() => restated().includes(String(output.summary).slice(0, 11)));
+      expect(restated()).toContain(state);
+      expect(given().join("\n")).not.toMatch(/Phone call handoff|Caller:|One moment/u);
     } finally {
       gateway.closeAll();
     }
