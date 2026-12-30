@@ -16,7 +16,7 @@ test("one request selects an outcome and a real source turn, without tool access
       fetch: (async (_url, opts) => {
         calls++;
         const body = JSON.parse(String(opts?.body));
-        expect(body.questions).toHaveLength(4);
+        expect(body.questions).toHaveLength(5);
         expect(body.tools).toBeUndefined();
         return Response.json({
           answers: [
@@ -61,6 +61,7 @@ test("one review chooses a specific offer within a venue turn", async () => {
         "evidence",
         "quote",
         "commitment",
+        "callback_within",
       ]);
       return Response.json({
         answers: ["answered", "turn_0", "price_0"].map((choice) => ({ choice, confidence: 1 })),
@@ -154,6 +155,7 @@ test("one request selects the price and conditions independently of punctuation 
         "notice",
         "objective",
         "commitment",
+        "callback_within",
       ]);
       return Response.json({
         answers: ["answered", "turn_0", "price_0", "term_0", "term_2", "continue"].map(
@@ -198,6 +200,7 @@ test("an advance order can be required without a usable duration", async () => {
         "evidence",
         "notice",
         "commitment",
+        "callback_within",
       ]);
       return Response.json({
         answers: ["answered", "turn_0", "required"].map((choice) => ({ choice, confidence: 1 })),
@@ -303,6 +306,7 @@ test.each([
           "notice_excerpt_0",
           "objective",
           "commitment",
+          "callback_within",
         ]);
         return Response.json({
           answers: ["answered", "turn_0", "term_0", choice, "resolved"].map((item, i) => ({
@@ -790,10 +794,7 @@ test("tells the codes the venue settled on from the ones it corrected or left in
   ]);
 });
 
-const reviewOfHerReadback = async (
-  own: { choice: string; confidence: number },
-  onlyQuoted = true,
-) => {
+const reviewOfHerReadback = async (own: { choice: string; confidence: number }) => {
   const asked: unknown[] = [];
   const answers = [
     [
@@ -812,7 +813,6 @@ const reviewOfHerReadback = async (
   });
   const review = await judge({
     goal: "Chiedi a che ora aprono",
-    onlyQuoted,
     turns: [
       { speaker: "assistant", text: "A che ora aprite domani?" },
       { speaker: "venue", text: "Dalle dieci alle due." },
@@ -832,11 +832,6 @@ test("an answer that only she said is not the venue's, whatever it said before",
     { choice: "turn_1", confidence: 0.3 },
   ])
     expect(await reviewOfHerReadback(own)).toMatchObject({ review: { verdict: "unverified" } });
-  // Where patterns read the venue's words, her readback leaves the answer unverified.
-  expect(await reviewOfHerReadback({ choice: "turn_1", confidence: 0.9 }, false)).toMatchObject({
-    requests: 1,
-    review: { verdict: "unverified" },
-  });
 });
 
 test("a requested fact is found in a venue turn", async () => {
@@ -905,7 +900,7 @@ test.each([
   expect(review?.stated).toEqual(stated);
 });
 
-const reviewOfCallback = async (onlyQuoted: boolean, choice = "two_hours", confidence = 0.8) => {
+const reviewOfCallback = async (choice = "two_hours", confidence = 0.8) => {
   let names: string[] = [];
   const result = await createErrandJudge({
     apiKey: "fixture",
@@ -923,21 +918,20 @@ const reviewOfCallback = async (onlyQuoted: boolean, choice = "two_hours", confi
     }) as typeof fetch,
   })({
     goal: "Chiedi se il pezzo è arrivato",
-    onlyQuoted,
     codes: ["4702"],
     turns: [{ speaker: "venue", text: "Il codice è 4702. La richiamo tra un'ora e venti." }],
   });
   return { asked: names.includes("callback_within"), result };
 };
 
-test("the wait for a call back is chosen by the review, and only where it is asked for", async () => {
-  expect(await reviewOfCallback(true)).toMatchObject({
+test("the same review finds the callback wait and verifies codes", async () => {
+  expect(await reviewOfCallback()).toMatchObject({
     asked: true,
     result: { callbackWithin: 120, codes: [{ code: "4702", sure: true }] },
   });
   for (const { result } of [
-    await reviewOfCallback(true, "none"),
-    await reviewOfCallback(true, "two_hours", 0.3),
+    await reviewOfCallback("none"),
+    await reviewOfCallback("two_hours", 0.3),
   ])
     expect(result).not.toHaveProperty("callbackWithin");
   // From just after midnight to the last minute of the range.
@@ -948,11 +942,7 @@ test("the wait for a call back is chosen by the review, and only where it is ask
     ["month", 32 * 24],
     ["later", 366 * 24],
   ] as const)
-    expect((await reviewOfCallback(true, choice)).result?.callbackWithin).toBe(hours * 60);
-  const { asked, result } = await reviewOfCallback(false);
-  expect(asked).toBe(false);
-  expect(result).not.toHaveProperty("callbackWithin");
-  expect(result?.codes).toEqual([{ code: "4702", sure: true }]);
+    expect((await reviewOfCallback(choice)).result?.callbackWithin).toBe(hours * 60);
 });
 
 test("what was looked up on the call is told apart from what was known before it", async () => {

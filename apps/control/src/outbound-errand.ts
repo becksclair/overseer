@@ -116,12 +116,9 @@ import { voiceReason } from "./voice-watch.ts";
 import type { PhoneLineSettingsRecord } from "./phone-line-settings.ts";
 import {
   extractSpeakerAttributedOutcome,
-  quoteCandidates,
-  codeCandidates,
-  conditionCandidates,
+  reviewEvidence,
   extractTranscriptTurns,
   mergeAcceptedTerms,
-  statedFields,
   type PhoneOutcomeExtraction,
   type PhoneOutcomeExtractionContext,
 } from "./phone-outcome-extractor.ts";
@@ -771,7 +768,7 @@ export type OutboundErrandOrchestratorOptions = {
   incomingCall?: (phoneSessionId: string) => IncomingCallRecord | undefined;
   /** How long somebody on the line waits for it. */
   callBackWaitMs?: number;
-  /** Tells the owner in their language what came of an Italian call. */
+  /** Tells the owner in their language what came of a call. */
   summarizeCall?: CallSummarizer;
   writeCallWork?: CallWorkWriter | undefined;
   /** The language of this chat. */
@@ -2152,11 +2149,7 @@ const inboxEntries = (texts: string[]) =>
  * What the inbox says of a call, without what was not said on it. It shows one text, so what is
  * still open and what was saved belong in it. The result comes before any words of the call.
  */
-function inboxReport(
-  outcome: OutboundCallOutcome,
-  language: string | undefined,
-  locale: VoiceLocale | undefined,
-): string {
+function inboxReport(outcome: OutboundCallOutcome, locale: VoiceLocale | undefined): string {
   const { acceptedOffer, agreement, classification, openQuestion, notes, isWritten, calledFrom } =
     outcome;
   const open =
@@ -2167,7 +2160,7 @@ function inboxReport(
   // An offer that waits for the owner is what came of the call. Any other question is about that.
   const isOffer = classification === "escalated";
   const question = open ? openQuestion : undefined;
-  const report = [
+  return [
     acceptedOffer && errandTexts(locale).report.saidYes(acceptedOffer),
     isOffer && question,
     isWritten ? notes : settled,
@@ -2184,8 +2177,6 @@ function inboxReport(
   ]
     .filter(Boolean)
     .join(" ");
-  // Italian words whole, because the end of a call can correct its start.
-  return isWritten || language === "it-IT" ? report : truncateChars(report, 1_100);
 }
 
 function withinInbox(summary: string, locale: VoiceLocale | undefined): string {
@@ -2231,24 +2222,15 @@ const ringsAgainNews = (
   locale: VoiceLocale | undefined,
 ): string | undefined => ringsAgain && errandTexts(locale).report.ringsAgain(ringsAgain);
 
-/**
- * A report for a place that holds only so much. A cut could end a written result, or the venue's own
- * words on an Italian call, before what corrects them. The result is named there instead.
- */
 function reportWithin(
   maxChars: number,
   report: string,
   outcome: OutboundCallOutcome,
   locale: VoiceLocale | undefined,
-  {
-    targetLanguage,
-    errandId,
-  }: { targetLanguage?: OutboundTargetLanguage | undefined; errandId: string },
 ): string {
-  const isWhole = outcome.isWritten || targetLanguage === "it-IT";
-  if (!isWhole || report.length <= maxChars) return report;
+  if (report.length <= maxChars) return report;
   const { wholeWithGoal, wholeInInbox } = errandTexts(locale).report;
-  const place = isGoalCall(errandId) ? wholeWithGoal : wholeInInbox;
+  const place = isGoalCall(outcome.errandId) ? wholeWithGoal : wholeInInbox;
   return `${outcomeLabel(outcome, locale)}. ${place}`;
 }
 
@@ -2609,14 +2591,6 @@ function callerTurns(events: readonly EventEnvelope[]): string[] {
     )
     .filter(Boolean);
 }
-
-/** What the venue speaks as it rings back. Whoever does so from or for an Italian number gets Renata. */
-const callBackLanguage = (errand: PhoneErrandRecord, callerNumber?: string | null) =>
-  [callerNumber, errand.normalizedPhone].some(
-    (number) => inferLanguageFromPhoneNumber(number) === "it-IT",
-  )
-    ? "it-IT"
-    : errand.brief?.targetLanguage;
 
 const slotSchema = z.object({
   start: z.iso.datetime({ offset: true }),
@@ -2988,6 +2962,8 @@ type JudgedAppointment = {
 } & (ReadAppointment | { refused: Awaited<ReturnType<OperatorToolBinding["invoke"]>> });
 
 type InboundCallbackSessionState = CalendarSaves & {
+  /** Present on a live call, absent when recovering calendar saves after restart. */
+  language?: CallLanguage;
   /** The owner went on with the venue themselves. */
   isTakenOver?: boolean;
   phoneSessionId: string;
@@ -4438,6 +4414,7 @@ export class OutboundErrandOrchestrator {
     ).map((e) => e.errandId);
 
     this.#inboundCallbacksBySessionId.set(input.phoneSessionId, {
+      language: input.locale,
       phoneSessionId: input.phoneSessionId,
       ...(normalizedCaller ? { callerNumberNormalized: normalizedCaller } : {}),
       matchMode: candidates.matchMode,
@@ -7647,8 +7624,6 @@ export class OutboundErrandOrchestrator {
             authority: active.brief.mandate?.action,
             partySize: active.brief.mandate?.partySize,
             noticeRequested: active.brief.mandate?.requested?.includes("notice"),
-            statedFields: statedFields(active.brief.mandate, active.brief.targetLanguage),
-            onlyQuoted: active.brief.targetLanguage === "it-IT",
             keysPressed,
             actions,
             privateObjective: await scrubObjective(snapshot, scrubOpts),
@@ -7665,19 +7640,12 @@ export class OutboundErrandOrchestrator {
               !active.checkStatusFirst &&
               this.#store.getErrand(active.errandId)?.brief?.earlierCommitment === "possible",
             turns,
-            prices: quoteCandidates(turns, active.brief.mandate, active.brief.targetLanguage),
-            codes: codeCandidates(turns, {
+            ...reviewEvidence(turns, active.brief.mandate, {
               goal: active.brief.goal,
               language: active.brief.targetLanguage,
               orderOrDetails: active.brief.orderOrDetails,
               previousTerms: this.#store.getErrand(active.errandId)?.acceptedTerms,
             }),
-            conditions: active.brief.mandate?.requested?.some(
-              (key) => key === "minimum" || key === "notice" || key === "price",
-            )
-              ? conditionCandidates(turns, true, true, active.brief.targetLanguage)
-              : [],
-            previousTerms: this.#store.getErrand(active.errandId)?.acceptedTerms?.summary,
           }).catch(() => undefined)) ?? null;
         noteUndecided(review, active.phoneSessionId);
       }
@@ -7995,13 +7963,7 @@ export class OutboundErrandOrchestrator {
         outcomeClassification: effectiveClassification,
         extractedFacts: extraction.facts,
         scrubbedSummary: truncateChars(
-          reportWithin(
-            MAX_ATTEMPT_SUMMARY_CHARS,
-            scrubbedNotes,
-            reachedForOwner,
-            locale,
-            active.brief,
-          ),
+          reportWithin(MAX_ATTEMPT_SUMMARY_CHARS, scrubbedNotes, reachedForOwner, locale),
           MAX_ATTEMPT_SUMMARY_CHARS,
         ),
         createdAt: nowIso,
@@ -8087,7 +8049,6 @@ export class OutboundErrandOrchestrator {
         {
           ...active,
           locale,
-          targetLanguage: active.brief.targetLanguage,
           call: {
             callClock: callClock(active.connectedAt, this.#options.timeZone),
             caller: active.brief.personaDisplayName,
@@ -8119,10 +8080,7 @@ export class OutboundErrandOrchestrator {
           : resultPriority(persistedErrand);
 
       const agreed = agreedTerms(outcome);
-      const inboxSummary = withUnsaid(
-        inboxReport(outcome, active.brief.targetLanguage, locale),
-        outcome,
-      );
+      const inboxSummary = withUnsaid(inboxReport(outcome, locale), outcome);
       const fitsInbox = inboxSummary.length <= PHONE_INBOX_SUMMARY_MAX;
 
       // 1. Post concise structured outcome summary to Bex's originating Overseer chat (idempotent).
@@ -8280,7 +8238,6 @@ export class OutboundErrandOrchestrator {
           formatOwnerSummaryMessage(outcome, locale),
           outcome,
           locale,
-          active.brief,
         ),
       });
       if (this.queuedOwnerCallbacks().length) this.#triggerScheduledWork();
@@ -8301,7 +8258,6 @@ export class OutboundErrandOrchestrator {
     {
       phoneSessionId,
       locale = "en",
-      targetLanguage,
       connectedAt,
       call,
       reportOf,
@@ -8312,7 +8268,6 @@ export class OutboundErrandOrchestrator {
     }: {
       phoneSessionId: string;
       locale: VoiceLocale | undefined;
-      targetLanguage: OutboundTargetLanguage | undefined;
       connectedAt: string;
       call: Omit<SummarizedCall, "record">;
       reportOf: PersonalDataScrubOptions["reportOf"];
@@ -8435,10 +8390,7 @@ export class OutboundErrandOrchestrator {
       this.#store.updatePendingOutcome(
         phoneSessionId,
         reported,
-        reportWithin(MAX_ATTEMPT_SUMMARY_CHARS, summary, reported, locale, {
-          targetLanguage,
-          errandId: outcome.errandId,
-        }),
+        reportWithin(MAX_ATTEMPT_SUMMARY_CHARS, summary, reported, locale),
       );
     }
     if (!unsaid?.findings) return reported;
@@ -8452,11 +8404,7 @@ export class OutboundErrandOrchestrator {
         dialogue: dialogueOf(call.turns),
         actions: call.actions,
         // Not all of it goes to the chat, and all of them get this.
-        toldAlready: [
-          outcome.venueName,
-          inboxReport(reported, targetLanguage, locale),
-          outcome.openQuestion,
-        ]
+        toldAlready: [outcome.venueName, inboxReport(reported, locale), outcome.openQuestion]
           .filter(Boolean)
           .join("\n"),
         isPartOfReport: true,
@@ -8756,7 +8704,7 @@ export class OutboundErrandOrchestrator {
    * venue callback:
    * - Requires that the caller's own words show which errand they rang about, which `readCallBack`
    *   finds — unrelated callers, spoofed caller IDs, or public shop name alone leave ALL open
-   *   errands 100% untouched! An answer in Italian that could not be reviewed settles nothing.
+   *   errands 100% untouched!
    * - ONLY matches `awaiting_venue_callback` errands (NEVER `awaiting_owner_input`!).
    * - Guarded synchronously against concurrent hooks AND gated on durable wrap-up completion so
    *   mid-wrap-up crashes safely reconcile through downstream idempotency with ZERO duplicates!
@@ -8907,8 +8855,7 @@ export class OutboundErrandOrchestrator {
         (!isReconcilingReplay && matchedErrand.state !== "awaiting_venue_callback")
       )
         return undefined;
-      const language = callBackLanguage(matchedErrand, effectiveCaller);
-      const isItalian = language === "it-IT";
+      const language = inboundState?.language ?? matchedErrand.brief?.targetLanguage;
       const { state } = matchedErrand;
       /** The owner or the daemon ended it while the call was being read. */
       const hasEnded = () =>
@@ -8960,23 +8907,14 @@ export class OutboundErrandOrchestrator {
             authority: callbackAuthority,
             partySize: matchedErrand.brief?.mandate?.partySize,
             noticeRequested: matchedErrand.brief?.mandate?.requested?.includes("notice"),
-            statedFields: statedFields(matchedErrand.brief?.mandate, language),
-            onlyQuoted: isItalian,
-            venueRangBack: isItalian && !isStatusCallback,
-            previousTerms: matchedErrand.acceptedTerms?.summary,
+            venueRangBack: !isStatusCallback,
             turns,
-            prices: quoteCandidates(turns, matchedErrand.brief?.mandate, language),
-            codes: codeCandidates(turns, {
+            ...reviewEvidence(turns, matchedErrand.brief?.mandate, {
               goal: matchedErrand.goal,
               language,
               orderOrDetails: matchedErrand.brief?.orderOrDetails,
               previousTerms: matchedErrand.acceptedTerms,
             }),
-            conditions: matchedErrand.brief?.mandate?.requested?.some(
-              (key) => key === "minimum" || key === "notice" || key === "price",
-            )
-              ? conditionCandidates(turns, true, true, language)
-              : [],
           }).catch(() => undefined);
         if (hasEnded()) return undefined;
       }
@@ -9012,9 +8950,8 @@ export class OutboundErrandOrchestrator {
         );
       const ownLocale = this.#ownerLocale(called);
       const inOwn = readIn(ownLocale);
-      // They have yet to answer, so the errand goes on, and only the call of an Italian one is told.
-      const isWaiting = inOwn.extraction.classification === "pending_callback";
-      const inOwnChat = isWaiting ? !isItalian : this.#isHers(called);
+      const inOwnChat =
+        inOwn.extraction.classification !== "pending_callback" && this.#isHers(called);
       const locale = savedOutcome?.locale ?? this.#chatLocale(called, { inOwnChat });
       const { lockScreen, title } = errandTexts(locale);
       const { extraction, mergedTerms } = locale === ownLocale ? inOwn : readIn(locale);
@@ -9105,7 +9042,6 @@ export class OutboundErrandOrchestrator {
           : { learnedMemory: undefined }),
       };
 
-      const place = { targetLanguage: language, errandId: id };
       const normalizedCaller = normalizeE164PhoneNumber(effectiveCaller);
       const updatedAltPhones =
         normalizedCaller &&
@@ -9218,7 +9154,7 @@ export class OutboundErrandOrchestrator {
           outcomeClassification: inboundEffectiveClassification,
           extractedFacts: extraction.facts,
           scrubbedSummary: truncateChars(
-            reportWithin(MAX_ATTEMPT_SUMMARY_CHARS, scrubbedNotes, inboundReached, locale, place),
+            reportWithin(MAX_ATTEMPT_SUMMARY_CHARS, scrubbedNotes, inboundReached, locale),
             MAX_ATTEMPT_SUMMARY_CHARS,
           ),
           createdAt: nowIso,
@@ -9279,7 +9215,6 @@ export class OutboundErrandOrchestrator {
         {
           phoneSessionId: input.phoneSessionId,
           locale,
-          targetLanguage: language,
           connectedAt: startedAt,
           call: {
             callClock: callClock(startedAt, this.#options.timeZone),
@@ -9338,40 +9273,33 @@ export class OutboundErrandOrchestrator {
 
       const priority = resultPriority(reopened);
       const agreed = agreedTerms(outcome);
-      const inboxSummary = withUnsaid(inboxReport(outcome, language, locale), outcome);
+      const inboxSummary = withUnsaid(inboxReport(outcome, locale), outcome);
       const fitsInbox = inboxSummary.length <= PHONE_INBOX_SUMMARY_MAX;
-      // Incomplete callbacks update the tracked item and private inbox, not
-      // the owner chat. Send one resolution when the remaining answers arrive. An Italian one is
-      // told each time: its answer is what was said, and nothing else tells the owner of the call.
-      // So is what the work for the call found.
       const isSettling = isSettled && !legacyReplay;
-      const chat =
-        outcome.classification === "pending_callback" && !isItalian && !outcome.unsaid?.text
-          ? undefined
-          : await this.#tellInChat(
-              updatedErrand,
-              isSettling ? `resolution:${updatedErrand.errandId}` : effectSuffix,
-              {
-                text: formatOwnerSummaryMessage(outcome, locale, { isCallback: true }),
-                turnId: callOutcomeTurnId(
-                  "callback",
-                  updatedErrand.errandId,
-                  isSettling ? "resolved" : input.phoneSessionId,
-                ),
-                urgency: isSettled ? "normal" : "high",
-                hasEnded: priority === "high" && fitsInbox,
-                sources: outcome.unsaid?.sources,
-              },
-            );
-      const ownerChatPosted = chat?.posted === true;
-      if (chat && !chat.complete) allEffectsComplete = false;
+      const chat = await this.#tellInChat(
+        updatedErrand,
+        isSettling ? `resolution:${updatedErrand.errandId}` : effectSuffix,
+        {
+          text: formatOwnerSummaryMessage(outcome, locale, { isCallback: true }),
+          turnId: callOutcomeTurnId(
+            "callback",
+            updatedErrand.errandId,
+            isSettling ? "resolved" : input.phoneSessionId,
+          ),
+          urgency: isSettled ? "normal" : "high",
+          hasEnded: priority === "high" && fitsInbox,
+          sources: outcome.unsaid?.sources,
+        },
+      );
+      const ownerChatPosted = chat.posted;
+      if (!chat.complete) allEffectsComplete = false;
 
       // Upsert Phone Inbox callback update item.
       const scrubbedTranscript = buildScrubbedTranscriptEntries(events, this.#options, nowIso);
       const inboxRes = await this.#upsertInboxItemIdempotent(updatedErrand, effectSuffix, {
         kind: "callback_update",
         priority,
-        isHers: chat?.isHers,
+        isHers: chat.isHers,
         locale,
         callSessionId: input.phoneSessionId,
         title: truncateChars(title.calledBack(updatedErrand.venueName), 160),
@@ -9457,7 +9385,6 @@ export class OutboundErrandOrchestrator {
             formatOwnerSummaryMessage(outcome, locale, { isCallback: true }),
             outcome,
             locale,
-            place,
           ),
         });
       } catch (error) {

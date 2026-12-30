@@ -453,7 +453,14 @@ describe("First Acceptance Slice E2E: Repair shop outbound -> callback across si
     );
     expect(chats[1]!.text).toContain("52,50 euros");
     expect(chats[1]!.text).toContain("TK-402");
-    expect(wrapUps).toMatchObject([{ summary: chats[1]!.text, originatingGeneration: 3 }]);
+    expect(cbInboxItem.summary).toContain("52,50 euros");
+    expect(cbInboxItem.summary).toContain("TK-402");
+    expect(wrapUps).toMatchObject([
+      {
+        summary: expect.stringContaining(errandTexts("en").report.wholeInInbox),
+        originatingGeneration: 3,
+      },
+    ]);
     expect(retainedMemories).toHaveLength(1);
     expect(retainedMemories[0]?.scope.threadGeneration).toBe(3);
 
@@ -2562,7 +2569,7 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
         isItsNumber: callerNumber === italianPhone,
       });
       const foundOnCall = [{ text: "Rebecca voleva le otto e mezza." }];
-      expect(judged).toMatchObject([{ onlyQuoted: true, venueRangBack: true, foundOnCall }]);
+      expect(judged).toMatchObject([{ venueRangBack: true, foundOnCall }]);
       expect(summed).toMatchObject([
         [{ isCallBack: true, caller: "Marta", foundOnCall }, "es-ES", "civetta-back"],
       ]);
@@ -2600,7 +2607,6 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
 
     test.each<[string, PhoneErrandState, string, ErrandJudge]>([
       ["settled", "confirmed", italianPhone, reviewAgreed],
-      // It was called on its Spanish number, so only the caller's number tells the language.
       [
         "left open",
         "awaiting_venue_callback",
@@ -2873,8 +2879,19 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
       answers: Answers = {},
       reading: BookingReading = settled,
       options: Partial<OutboundErrandOrchestratorOptions> = {},
+      {
+        phone = calls[language].phone,
+        callerNumber = phone,
+        assistant = "Renata",
+        original = language,
+      }: {
+        phone?: string;
+        callerNumber?: string;
+        assistant?: string;
+        original?: keyof typeof calls;
+      } = {},
     ) {
-      const { phone, goal, turns } = calls[language];
+      const { goal, turns } = calls[language];
       const chats: OwnerChatDeliveryInput[] = [];
       const orch = new OutboundErrandOrchestrator({
         now: () => new Date("2026-12-30T13:22:00Z"),
@@ -2924,7 +2941,7 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
         goal,
         state: "awaiting_venue_callback",
         brief: {
-          targetLanguage: language,
+          targetLanguage: original,
           personaId: "renata-public",
           personaDisplayName: "Renata Valli",
           goal,
@@ -2937,7 +2954,7 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
         },
         createdAt: "2026-12-29T12:00:00.000Z",
       });
-      const call = { phoneSessionId: "eyes-back", callerNumber: phone, assistant: "Renata" };
+      const call = { phoneSessionId: "eyes-back", callerNumber, assistant };
       orch.matchInboundCallbackContext({ ...call, locale: language });
       const result = await orch.handleInboundCallEnded(call);
       const items = orch.store.listInboxItems({ nowIso: "2026-12-30T13:22:00.000Z" });
@@ -2969,28 +2986,64 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
       expect(state).toBe("partial");
     });
 
-    test.each([
-      ["it-IT", "en", 1],
-      ["es-ES", "es-ES", 0],
-      ["en", "es-ES", 0],
-    ] as const)(
-      "one left open in %s is in %s, as its Spanish chat is closed and an English one open",
-      async (language, readIn, posted) => {
-        const { chats, items } = await ring(
-          language,
-          {},
-          { appointment: "unclear" },
-          {
-            ownerLocale: () => "es-ES",
-            chatLocale: () => "en",
-            ownPosts: { mayTell: () => true, tell: () => {} },
-          },
-        );
-        const { report, title } = errandTexts(readIn);
-        // Only the Italian one is posted, so only that one is read in the open chat.
-        expect(chats).toHaveLength(posted);
-        for (const { text } of chats) expect(text).toContain(`${report.goal}: `);
-        expect(items).toMatchObject([{ title: title.calledBack("Example Opticians") }]);
+    test.each(languages)(
+      "an unfinished %s callback reaches the current chat exactly once",
+      async (language) => {
+        for (const readIn of languages) {
+          const { chats, items, state } = await ring(
+            language,
+            {},
+            { appointment: "unclear" },
+            {
+              ownerLocale: () => "es-ES",
+              chatLocale: () => readIn,
+              ownPosts: { mayTell: () => true, tell: () => {} },
+            },
+          );
+          const { report, title } = errandTexts(readIn);
+          expect(state).toBe("awaiting_venue_callback");
+          expect(chats).toHaveLength(1);
+          expect(chats[0]!.text).toContain(`${report.goal}: `);
+          expect(items).toMatchObject([{ title: title.calledBack("Example Opticians") }]);
+        }
+      },
+    );
+
+    test.each(languages)(
+      "the %s evidence survives a change of number or speaker",
+      async (language) => {
+        const { phone } = calls["it-IT"];
+        for (const route of [
+          { phone },
+          { callerNumber: phone },
+          { phone: calls.en.phone, callerNumber: calls["es-ES"].phone, original: "en" },
+          { assistant: "Kate" },
+          { assistant: "Marta" },
+          { assistant: "Noor Haddad" },
+        ] as const) {
+          const summaries: Parameters<CallSummarizer>[] = [];
+          const { outcome, state, chats } = await ring(
+            language,
+            {},
+            settled,
+            {
+              ownerLocale: () => "it-IT",
+              summarizeCall: async (...call) => {
+                summaries.push(call);
+                return "Visita confermata il 7 gennaio alle 17:00, per 45 euro.";
+              },
+            },
+            route,
+          );
+          expect(summaries).toMatchObject([
+            [{ caller: "assistant" in route ? route.assistant : "Renata" }, "it-IT", "eyes-back"],
+          ]);
+          expect(chats[0]?.text).toContain("Visita confermata");
+          expect(state).toBe("confirmed");
+          expect(outcome?.etaOrTime).toBe("17:00");
+          expect(outcome?.price).toBe(language === "it-IT" ? undefined : "45 euros");
+          expect(chats).toHaveLength(1);
+        }
       },
     );
 
@@ -3179,11 +3232,13 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
 
   const aside = "Il parcheggio è dietro la chiesa e la cena si serve fino alle dieci. ".repeat(9);
   test.each([
-    ["short", []],
-    ["long", [aside, aside, aside]],
-  ])(
-    "a correction in a %s Italian call is never cut off after the old price",
-    async (_, asides) => {
+    ["it-IT", "+390550000000", []],
+    ["it-IT", "+390550000000", [aside, aside, aside]],
+    ["es-ES", REPAIR_SHOP_NUMBER, [aside, aside, aside]],
+    ["en", "+442079460001", [aside, aside, aside]],
+  ] as const)(
+    "a correction survives in full with %s on %s (%#)",
+    async (targetLanguage, phoneNumber, asides) => {
       const said = [
         "Centoventi euro. Colazione inclusa.",
         ...asides,
@@ -3217,12 +3272,13 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
       const placed = await orch.executeOutboundErrand("owner", {
         goal: "Book a room for Saturday.",
         venueName: "Locanda del Girasole Blu",
-        phoneNumber: "+390550000000",
+        phoneNumber,
+        targetLanguage,
       });
       if (placed.status !== "dialing") throw new Error("not dialing");
       orch.claimPendingOutboundCall({
         phoneSessionId: "locanda",
-        dialedNumber: "+390550000000",
+        dialedNumber: phoneNumber,
         callDirection: "outbound",
       });
       await orch.handlePhoneCallEnded({

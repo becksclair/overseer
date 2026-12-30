@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  callOutcomeTurnId,
   DEFAULT_VOICE_SETTINGS,
   type PhoneCallDirection,
   type PhoneLineCallCommandAck,
@@ -530,7 +531,10 @@ describe("Callback recovery through the control runtime", () => {
         "callback wrap-up " + sessionId,
       );
     };
-    const checkOpen = () => {
+    const updates = ["phone-identification-only", "phone-prod-in-cb-1", "resolved"].map((id) =>
+      callOutcomeTurnId("callback", dialed.errandId, id),
+    );
+    const checkOpen = (count: number) => {
       const current = store.getErrand(dialed.errandId)!;
       expect(current.state).toBe("awaiting_venue_callback");
       expect(current.completedAt).toBeFalsy();
@@ -540,7 +544,9 @@ describe("Callback recovery through the control runtime", () => {
         .filter((line) => line.includes(`[id:${dialed.errandId}]`));
       expect(lines).toHaveLength(1);
       expect(lines[0]).toContain("- [ ]");
-      expect(readOwnerChatNotifications(stack2.ledger, ownerSessionId)).toHaveLength(1);
+      const chats = readOwnerChatNotifications(stack2.ledger, ownerSessionId);
+      expect(chats.slice(1).map(({ turnId }) => turnId)).toEqual(updates.slice(0, count));
+      expect(chats.at(-1)!.text).toContain("Awaiting callback");
       expect(stack2.phoneControl.placeCalls).toHaveLength(0);
       return current;
     };
@@ -586,7 +592,7 @@ describe("Callback recovery through the control runtime", () => {
     };
     const first = await identify("phone-identification-only");
     await finishCallback("phone-identification-only");
-    const unanswered = checkOpen();
+    const unanswered = checkOpen(1);
     expect(unanswered.acceptedTerms?.etaOrTime).toBeUndefined();
     expect(unanswered.pendingQuestion).toContain("price");
     expect(unanswered.pendingQuestion).toContain("pickup time");
@@ -743,7 +749,7 @@ describe("Callback recovery through the control runtime", () => {
     expect(calendarPostCount).toBe(0);
 
     await finishCallback("phone-prod-in-cb-1");
-    const partial = checkOpen();
+    const partial = checkOpen(2);
     expect(partial.acceptedTerms?.price).toBeUndefined();
     expect(
       store.getEffect(`hindsight_retain:callback:${dialed.errandId}:phone-prod-in-cb-1`),
@@ -769,7 +775,7 @@ describe("Callback recovery through the control runtime", () => {
       "errand confirmed after inbound callback",
     );
     await until(
-      () => readOwnerChatNotifications(stack2.ledger, ownerSessionId).length === 2,
+      () => readOwnerChatNotifications(stack2.ledger, ownerSessionId).length === 4,
       "callback owner notification persisted in session_events",
     );
 
@@ -823,12 +829,11 @@ describe("Callback recovery through the control runtime", () => {
       summarizeNowFollowups(finalNowMd).some((line) => line.includes("Manual waiting note")),
     ).toBe(true);
 
-    // REAL SQLite `session_events` check: 1 initial outbound + EXACTLY 1 callback notification = 2 total!
     const finalNotifications = readOwnerChatNotifications(stack2.ledger, ownerSessionId);
     const callbackNotifications = finalNotifications.filter((n) =>
       n.text.includes("Callback update — Taller Ciclos Norte (Information received)"),
     );
-    expect(finalNotifications).toHaveLength(2);
+    expect(finalNotifications.slice(1).map(({ turnId }) => turnId)).toEqual(updates);
     expect(callbackNotifications).toHaveLength(1);
     expect(callbackNotifications[0]!.text).toContain("52,50 euros");
     expect(callbackNotifications[0]!.text).toContain("TK-402");

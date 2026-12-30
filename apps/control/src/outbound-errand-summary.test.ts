@@ -246,11 +246,11 @@ test("an unanswered enquiry says what is missing and raises no commitment warnin
       "- Goal: " + enquiry,
       "- Number: " + phoneNumber,
       "- Open: Nothing was agreed, booked or ordered on this call. Still missing: price and part number. Decide whether to call again.",
-      "- Notes: Venue: “Tengo una de 45 por 29 euros.”",
+      "- Notes: Venue: “Recambios, dígame.” Assistant: “¿Tenéis la bandeja de 40 cm y cuánto cuesta?” Venue: “Tengo una de 45 por 29 euros.” Assistant: “Tiene que ser la de 40. ¿Puedes mirarla?” Venue: “Un segundo, sigo mirando.”",
     ),
   );
   expect(inbox).toBe(
-    "Nothing was agreed, booked or ordered on this call. Still missing: price and part number. Decide whether to call again. Venue: “Tengo una de 45 por 29 euros.”",
+    "Nothing was agreed, booked or ordered on this call. Still missing: price and part number. Decide whether to call again. Venue: “Recambios, dígame.” Assistant: “¿Tenéis la bandeja de 40 cm y cuánto cuesta?” Venue: “Tengo una de 45 por 29 euros.” Assistant: “Tiene que ser la de 40. ¿Puedes mirarla?” Venue: “Un segundo, sigo mirando.”",
   );
   // An unverified price is quoted as heard, never recorded as an accepted term.
   expect(errand.acceptedTerms?.price).toBeUndefined();
@@ -275,7 +275,7 @@ test("a refusal is reported as a refusal, verified or not", async () => {
       "Outbound call summary — Taberna del Mar (Declined)",
       "- Goal: " + booking,
       "- Number: " + phoneNumber,
-      "- Notes: Venue declined: “Mañana no puedo guardaros la mesa. Tendréis que llamar más tarde.” Nothing was agreed, booked or ordered on this call.",
+      "- Notes: Assistant: “¿Tenéis mesa para dos mañana a las 21:30?” Venue: “Mañana no puedo guardaros la mesa. Tendréis que llamar más tarde.” Assistant: “Queda pendiente, gracias.” Venue: “Hasta luego.” Nothing was agreed, booked or ordered on this call.",
     ),
   );
   const unsure = await finish({
@@ -290,7 +290,7 @@ test("a refusal is reported as a refusal, verified or not", async () => {
       "- Goal: " + booking,
       "- Number: " + phoneNumber,
       "- Open: Nothing was agreed, booked or ordered on this call. Decide whether to call again.",
-      "- Notes: Venue: “No puedo guardaros la mesa. Tendréis que llamar más tarde.”",
+      "- Notes: Assistant: “¿Tenéis mesa para dos mañana a las 21:30?” Venue: “No puedo guardaros la mesa. Tendréis que llamar más tarde.” Assistant: “Queda pendiente, gracias.” Venue: “Hasta luego.”",
     ),
   );
   // A repeat still starts as a status check, so nothing can be booked twice.
@@ -339,7 +339,7 @@ test("a confirmed booking gives the saved time and exactly one event", async () 
       "- Number: " + phoneNumber,
       "- Date: jueves 24 de diciembre",
       "- Calendar: Event saved for Thursday, 24 December 2026, 21:30–23:00.",
-      "- Notes: The venue confirmed the requested action. Assistant: A las nueve y media, por favor. Venue: Anotada queda, mañana jueves 24 de diciembre a las nueve y media, dos personas.",
+      "- Notes: The venue confirmed the requested action. Venue: “A las ocho o a las nueve y media.” Assistant: “A las nueve y media, por favor.” Venue: “Anotada queda, mañana jueves 24 de diciembre a las nueve y media, dos personas.”",
     ),
   );
 });
@@ -677,7 +677,8 @@ test("a callback that could not be verified still reports what the venue did", a
     ...ringBack,
     callback: { turns: [taken], review: { verdict: "unverified" } },
   });
-  expect(quiet.message).toBe("");
+  expect(quiet.message).toContain("(Awaiting callback)");
+  expect(quiet.message).toContain(taken.slice(2));
   expect(quiet.errand.state).toBe("awaiting_venue_callback");
 });
 
@@ -730,7 +731,7 @@ describe("an owner who reads Spanish", () => {
         "- Número: " + phoneNumber,
         "- Fecha: jueves 24 de diciembre",
         "- Calendario: Evento guardado para el jueves, 24 de diciembre de 2026, 21:30–23:00.",
-        "- Notas: El local confirmó lo que se pedía. Asistente: A las nueve y media, por favor. Local: Anotada queda, mañana jueves 24 de diciembre a las nueve y media, dos personas.",
+        "- Notas: El local confirmó lo que se pedía. Local: «A las ocho o a las nueve y media.» Asistente: «A las nueve y media, por favor.» Local: «Anotada queda, mañana jueves 24 de diciembre a las nueve y media, dos personas.»",
       ),
     );
     expect(inbox).toContain("Calendario: Evento guardado para el jueves, 24 de diciembre de 2026");
@@ -752,7 +753,7 @@ describe("an owner who reads Spanish", () => {
         "- Objetivo: " + enquiry,
         "- Número: " + phoneNumber,
         "- Pendiente: En esta llamada no se acordó, reservó ni pidió nada. Falta confirmar el precio y el número de pieza. Decide si hay que volver a llamar.",
-        "- Notas: Local: «Un segundo, sigo mirando.»",
+        "- Notas: Asistente: «¿Tenéis la bandeja de 40 cm y cuánto cuesta?» Local: «Un segundo, sigo mirando.»",
       ),
     );
     expect(title).toBe("Taberna del Mar — por comprobar");
@@ -800,7 +801,7 @@ describe("an owner who reads Spanish", () => {
       },
     });
     expect(message).toStartWith("Han devuelto la llamada — Taberna del Mar (Rechazado)\n");
-    expect(message).toContain("- Notas: El local dijo que no: «Hola, de Taberna del Mar");
+    expect(message).toContain("- Notas: Local: «Hola, de Taberna del Mar");
     expect(title).toBe("Taberna del Mar ha devuelto la llamada");
     expect(lockScreen).toBe("Han devuelto la llamada");
   });

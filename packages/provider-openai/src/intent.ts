@@ -5968,11 +5968,7 @@ export type ErrandJudge = (input: {
   noticeRequested?: boolean;
   /** Requested facts that no pattern looks for in the language of this call. */
   statedFields?: readonly StatedField[];
-  /**
-   * No pattern reads the language of this call, so its result is the venue's words. The review then
-   * also finds when the venue will ring back, which turns hold a code, and which turn an answer read
-   * back to it came from.
-   */
+  /** Legacy input from call-reach-eval. Review no longer depends on the evidence reader. */
   onlyQuoted?: boolean;
   conditions?: readonly Condition[];
   /** Every code said on the call that the caller did not already have. */
@@ -6162,7 +6158,6 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
     codes = [],
     noticeRequested,
     statedFields = [],
-    onlyQuoted,
     previousTerms,
     authority,
     mayAlreadyStand,
@@ -6329,10 +6324,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
         {
           name: "evidence",
           instructions:
-            "Select the venue turn giving the information requested, confirming the agreement or stating changed terms. Prefer substantive details over a later courtesy acknowledgment. When the answer spans turns, choose the main quote as evidence and capture conditions separately. For possible commitments only, use the assistant acceptance if no venue response exists." +
-            (onlyQuoted
-              ? " If all the venue settled is that it will ring back, choose the turn where it promised that."
-              : ""),
+            "Select the venue turn giving the information requested, confirming the agreement or stating changed terms. Prefer substantive details over a later courtesy acknowledgment. When the answer spans turns, choose the main quote as evidence and capture conditions separately. For possible commitments only, use the assistant acceptance if no venue response exists. If all the venue settled is that it will ring back, choose the turn where it promised that.",
           choices: [
             { value: "none", description: "No grounded evidence" },
             ...(!turns.length
@@ -6485,25 +6477,6 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
             })),
           ],
         })),
-        ...(onlyQuoted
-          ? [
-              {
-                name: "callback_within",
-                instructions:
-                  "If the venue promised to ring back, when did it say it would? Go by its final words after every correction. For a range use its end.",
-                choices: [
-                  {
-                    value: "none",
-                    description: "No call back was promised, or the venue gave no idea when",
-                  },
-                  ...Object.entries(CALLBACK_WAITS).map(([value, [, description]]) => ({
-                    value,
-                    description,
-                  })),
-                ],
-              },
-            ]
-          : []),
         ...codes.map((code, index) => ({
           name: "code_" + index,
           instructions: `By the end of the call, is ${code} exactly a complete reference, order number or code that the venue gave the caller? It may have been dictated in pieces. The assistant's readback counts if the venue accepted it or let it stand.`,
@@ -6584,6 +6557,21 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
           : []),
         ...(actions ? PHONE_TASK_QUESTIONS : []),
         ...(authority === "transaction" ? BEYOND_QUESTIONS : []),
+        {
+          name: "callback_within",
+          instructions:
+            "If the venue promised to ring back, when did it say it would? Go by its final words after every correction. For a range use its end.",
+          choices: [
+            {
+              value: "none",
+              description: "No call back was promised, or the venue gave no idea when",
+            },
+            ...Object.entries(CALLBACK_WAITS).map(([value, [, description]]) => ({
+              value,
+              description,
+            })),
+          ],
+        },
       ]);
       const selected = prices?.length ? extra.shift() : undefined;
       /**
@@ -6639,12 +6627,6 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
         )
           stated[field] = Number(turn.choice.slice(5));
       }
-      const wait = onlyQuoted ? extra.shift() : undefined;
-      const callbackWithin =
-        // Neighbouring ranges share the confidence, and either serves better than the usual wait.
-        wait && wait.confidence >= 0.4
-          ? CALLBACK_WAITS[wait.choice as keyof typeof CALLBACK_WAITS]?.[0]
-          : undefined;
       const settled = extra.splice(0, codes.length);
       const withdrawn = extra.splice(0, codes.length);
       const given = codes.flatMap((code, i) => {
@@ -6670,16 +6652,21 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
         task?.choice === "navigate" && operation?.choice === "yes" && operation.confidence >= 0.5
           ? navigation
           : operation;
-      const [when, cost, more, subject, permission] = authority === "transaction" ? extra : [];
+      const [when, cost, more, subject, permission] =
+        authority === "transaction" ? extra.splice(0, BEYOND_QUESTIONS.length) : [];
+      const wait = extra.shift();
+      const callbackWithin =
+        // Neighbouring ranges share the confidence, and either serves better than the usual wait.
+        wait && wait.confidence >= 0.4
+          ? CALLBACK_WAITS[wait.choice as keyof typeof CALLBACK_WAITS]?.[0]
+          : undefined;
       if (!verdict) return undefined;
       const chosen = source?.choice.startsWith("turn_") ? Number(source.choice.slice(5)) : -1;
       // The caller's readback can win over the answer it repeats. It counts only if the venue gave
-      // that answer in words of its own. Elsewhere a pattern would read that turn, and could take
-      // "seven, in the evening" for a certain 07:00.
+      // that answer in words of its own.
       let evidence = chosen;
       const before = venueTurns.filter((turn) => turn < chosen);
       if (
-        onlyQuoted &&
         verdict.choice === "answered" &&
         verdict.confidence >= 0.75 &&
         turns[chosen]?.speaker === "assistant" &&

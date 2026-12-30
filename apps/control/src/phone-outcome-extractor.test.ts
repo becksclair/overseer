@@ -6,6 +6,7 @@ import {
   codeCandidates,
   conditionCandidates,
   quoteCandidates,
+  reviewEvidence,
   jobTickets,
   mergeAcceptedTerms,
   type PhoneOutcomeExtractionContext,
@@ -482,6 +483,19 @@ describe("extractSpeakerAttributedOutcome", () => {
     expect(outcome.openQuestion).toContain("Partial confirmation");
     expect(outcome.learnedMemory).toBeUndefined();
   });
+
+  test.each(["voicemail", "menu"] as const)(
+    "keeps the end of a long %s announcement",
+    (verdict) => {
+      const message =
+        "Our opening hours have changed. ".repeat(15) + "Please call again after 14:00.";
+      const outcome = extractSpeakerAttributedOutcome([turn("UserTurnFinal", message)], true, {
+        ...baseContext,
+        review: { verdict, evidence: 0 },
+      });
+      expect(outcome.notes).toContain(message);
+    },
+  );
 
   test("Rule 3: classifies declined, unanswered, voicemail, and escalated accurately", () => {
     const declined = extractSpeakerAttributedOutcome(
@@ -1192,21 +1206,22 @@ describe("price corrections", () => {
         ),
       ).notes,
     ).toContain("dos horas");
-    expect(
-      extractSpeakerAttributedOutcome(
-        [
-          turn("UserTurnFinal", "Son 22 euros por persona."),
-          turn("UserTurnFinal", "No hay un mínimo de cuatro personas."),
-        ],
-        true,
-        {
-          ...spanishOwner,
-          goal,
-          mandate: priceMandate,
-          review: { verdict: "answered", evidence: 0, conditions: { minimum: null } },
-        },
-      ).notes,
-    ).not.toContain("mínimo");
+    const denied = extractSpeakerAttributedOutcome(
+      [
+        turn("UserTurnFinal", "Son 22 euros por persona."),
+        turn("UserTurnFinal", "No hay un mínimo de cuatro personas."),
+      ],
+      true,
+      {
+        ...spanishOwner,
+        goal,
+        mandate: priceMandate,
+        review: { verdict: "answered", evidence: 0, conditions: { minimum: null } },
+      },
+    );
+    expect(denied.notes).toContain("No hay un mínimo de cuatro personas.");
+    expect(denied.acceptedTerms.minimum).toBeUndefined();
+    expect(denied.acceptedTermsSummary).toBeUndefined();
   });
   test("a courtesy sí cannot confirm a contradictory readback", () => {
     expect(
@@ -1621,6 +1636,30 @@ test.each([16, 22, 18])(
     ).not.toBe("confirmed");
   },
 );
+test.each(["en", "es-ES", "it-IT"] as const)(
+  "a correction that can only be quoted supersedes the earlier price in %s",
+  (language) => {
+    const earlier = { price: "45 euros", minimum: "minimum four at 45 euros" };
+    const lines = ["The rate is forty-five francs.", "Correction, it is fifty Swiss francs."];
+    const call = { ...baseContext, language, mandate: priceMandate, previousTerms: earlier };
+    const evidence = reviewEvidence(
+      lines.map((text) => ({ speaker: "venue", text })),
+      call.mandate,
+      call,
+    );
+    expect(evidence.prices).toEqual([]);
+    expect(evidence.statedFields).toContain("price");
+    const result = extractSpeakerAttributedOutcome(
+      lines.map((line) => turn("UserTurnFinal", line)),
+      true,
+      { ...call, review: { verdict: "answered", evidence: 1, stated: { price: 1 } } },
+    );
+    expect(result.notes).toContain(lines.join(" "));
+    expect(mergeAcceptedTerms(earlier, result, language)).not.toHaveProperty("price");
+    expect(mergeAcceptedTerms(earlier, result, language)).not.toHaveProperty("minimum");
+  },
+);
+
 test("a callback resolves only the missing terms of the same offer", () => {
   const context: PhoneOutcomeExtractionContext = {
     ...spanishOwner,
@@ -1667,12 +1706,13 @@ test("a callback resolves only the missing terms of the same offer", () => {
 });
 
 describe.each([
+  { ownerLocale: "it-IT", other: "en", summary: "rif. TK-402 · total 45 €", each: "a persona" },
   { ownerLocale: "en", other: "es-ES", summary: "ref TK-402 · total 45 €", each: "per person" },
   { ownerLocale: "es-ES", other: "en", summary: "ref. TK-402 · total 45 €", each: "por persona" },
 ] as const)(
   "terms for an owner who reads $ownerLocale",
   ({ ownerLocale, other, summary, each }) => {
-    const part = ownerLocale === "en" ? "part 98-A" : "pieza 98-A";
+    const part = { en: "part 98-A", "es-ES": "pieza 98-A", "it-IT": "pezzo 98-A" }[ownerLocale];
     const quote = (
       text: string,
       value: string,
@@ -1698,9 +1738,10 @@ describe.each([
 
     test("say in it that a price is for each guest, and keep what was agreed with it", () => {
       const forGuests = { mandate: priceMandate, language: other };
-      const each45 = (locale: "en" | "es-ES") =>
+      const each45 = (locale: typeof ownerLocale) =>
         quote("Son 45 €.", "45 €", { ...forGuests, ownerLocale: locale }, "each");
       expect(each45(ownerLocale).acceptedTerms.price).toBe(`45 € ${each}`);
+      expect(each45(ownerLocale).acceptedTerms.summary).not.toContain("total");
       // The owner read another language when the first of these was saved.
       const earlier = { ...each45(other).acceptedTerms, minimum: "mínimo dos" };
       expect(earlier.price).not.toBe(`45 € ${each}`);
