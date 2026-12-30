@@ -2293,13 +2293,17 @@ export function createControlService(options: ControlServiceOptions = {}) {
     objectiveFingerprint(ledger.objectives.list()),
   );
 
-  // Both lists belong to the owner device even when clearing history removes the session.
-  function canWatchLists(data: SocketData) {
+  // Match each GET's device access, including when a connected phone becomes the
+  // full line. It can still read objectives, but never reminders. Neither list
+  // depends on a chat session that may have been cleared.
+  function canWatchList(data: SocketData, key: "reminderWatch" | "objectiveWatch") {
     return (
       !closed &&
       data.principal.kind === "device" &&
       data.sessionChannel !== "phone_call" &&
-      isOwnersDevice(data.principal.deviceId)
+      (key === "objectiveWatch"
+        ? handoffs.active(data.principal.deviceId)
+        : isOwnersDevice(data.principal.deviceId))
     );
   }
   function watchLists(
@@ -2324,7 +2328,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         watching = true;
         try {
           version ??= current();
-          if (version !== watch.seen && canWatchLists(data))
+          if (version !== watch.seen && canWatchList(data, key))
             socket.send(
               JSON.stringify({ type: type + ".changed", watch: watch.id, read: watch.read }),
             );
@@ -2356,7 +2360,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             watch?.id !== id ||
             data.principal.kind !== "device" ||
             data.principal.deviceId !== caller.deviceId ||
-            !canWatchLists(data)
+            !canWatchList(data, key)
           )
             continue;
           // Reminder reads are serialized. Concurrent objectives reads can arrive out of
@@ -7244,17 +7248,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
               init.owner === "android" &&
               data.principal.kind === "device" &&
               !init.visit;
-            if (
-              (value.reminderWatch === 1 || value.objectiveWatch === 1) &&
-              init.owner === "android" &&
-              !phoneCall &&
-              !init.visit &&
-              data.principal.kind === "device" &&
-              isOwnersDevice(data.principal.deviceId)
-            ) {
-              if (value.reminderWatch === 1)
+            if (init.owner === "android" && !phoneCall && !init.visit) {
+              if (value.reminderWatch === 1 && canWatchList(data, "reminderWatch"))
                 data.reminderWatch = { id: crypto.randomUUID(), read: 0 };
-              if (value.objectiveWatch === 1)
+              if (value.objectiveWatch === 1 && canWatchList(data, "objectiveWatch"))
                 data.objectiveWatch = { id: crypto.randomUUID(), read: 0 };
             }
             data.callDevice = readCallDevice(

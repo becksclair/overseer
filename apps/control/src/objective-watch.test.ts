@@ -52,7 +52,7 @@ test("the objectives watch ignores stale reads and retries a missed change on th
   try {
     expect((await connect("legacy", false)).watch).toBeUndefined();
     service.phoneLineControl.setAuthorizedDeviceId("phone");
-    expect((await connect("dedicated", true)).watch).toBeUndefined();
+    expect((await connect("dedicated", true)).watch).toBeString();
     service.phoneLineControl.setAuthorizedDeviceId(null);
     const { ws, watch } = await connect("owner", true);
     expect(watch).toBeString();
@@ -99,6 +99,8 @@ test("the objectives watch ignores stale reads and retries a missed change on th
     expect(await read(3)).toMatchObject({ watch, objectives: [{ id: created.objective.id }] });
     ws.send(JSON.stringify({ type: "objectives.hidden", watch, read: 1 }));
     await clock.pass(0, ws);
+    // The full line keeps access to objectives even though it cannot read reminders.
+    service.phoneLineControl.setAuthorizedDeviceId("phone");
     expect(
       ledger.objectives.pause(created.objective.id, { expectedRevision: 1 }, { by: "user" }).ok,
     ).toBe(true);
@@ -108,7 +110,11 @@ test("the objectives watch ignores stale reads and retries a missed change on th
     expect((await read(2)).watch).toBeUndefined();
     await clock.pass(30_000, ws);
     expect(hints).toHaveLength(4);
+    expect((await read(4)).watch).toBe(watch);
+    await clock.pass(60_000, ws);
+    expect(hints).toHaveLength(4);
     revokePhone(ledger, "phone");
+    ledger.database.run("DELETE FROM objectives");
     await clock.pass(30_000, ws);
     expect(hints).toHaveLength(4);
   } finally {
