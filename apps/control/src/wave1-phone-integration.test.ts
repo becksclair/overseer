@@ -1432,7 +1432,9 @@ describe("Wave 1 phone end-to-end integration", () => {
           const heard = fixture.realtime.created.at(-1)!.persona.effectiveLiveInstructions;
           const { operator } = fixture.runtime.operatorPersonaSnapshot(sessionId).effective;
           for (const rules of [heard, operator])
-            expect(rules?.match(/(?:Internal hint|Nota interna) \([^)]+\)/gu)).toEqual([note]);
+            expect(
+              rules?.match(/(?:Private note|Nota priva[dt]a): [^,]+?(?= belongs| es de| è di)/gu),
+            ).toEqual([note]);
         } finally {
           call.socket.close();
         }
