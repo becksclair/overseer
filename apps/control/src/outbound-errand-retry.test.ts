@@ -390,6 +390,25 @@ describe("a Yes to the question a call left behind", () => {
       expect(renderedPrompt).not.toContain(secret);
   });
 
+  test("keeps the PIN of a card from the next call if they were asked about the card", async () => {
+    const line = start({ review: noCommitment });
+    const errandId = await line.place();
+    line.answerCall("first");
+    await line.askOwner("first", "Quieren cobrar la tarjeta. ¿Qué PIN tiene?");
+    await line.answer(errandId, {
+      selectedOptionId: "yes",
+      freeTextReply: "PIN: 4802. El jueves no puedo.",
+    });
+    await line.hangUp("first", ...offer);
+    await line.errands.resumeErrandWithOwnerAnswer(errandId, "Llama otra vez.", {
+      source: "owner_chat",
+      decision: "resume",
+    });
+    const { renderedPrompt } = line.followUp().brief;
+    expect(renderedPrompt).toContain("El jueves no puedo.");
+    expect(renderedPrompt).not.toContain("4802");
+  });
+
   describe("that comes days later", () => {
     test("calls back like an early one, with the day the offer was made", async () => {
       const line = await questionLeft();

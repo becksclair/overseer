@@ -1862,58 +1862,65 @@ describe("missing-info escalation before and during calls", () => {
     expect(orch.recordOwnerChatReply("owner-origin", "unrelated follow-up")).toBe(false);
   });
 
-  test("high-urgency escalation wakes immediately when recordOwnerChatReply receives an owner reply", async () => {
-    const control = new FakePhoneLineControl();
-    const chats: OwnerChatDeliveryInput[] = [];
-    const orchestrator = createOrchestrator({
-      getPhoneLineSettings: () => makeSettings(),
-      phoneLineControl: control,
-      researchSources: {},
-      asyncScrubber: passphraseScrubber,
-      // Only the reply can end the wait.
-      urgentEscalationChatWaitMs: 2 ** 31 - 1,
-      deliverOwnerChat: async (input) => {
-        chats.push(input);
-        return makeChatDelivery({ sessionId: "owner-chat-urgent" });
-      },
-    });
-
-    activateErrandForEscalation(orchestrator, "phone-active", {
-      originatingSessionId: "owner-chat-urgent",
-    });
-    const escalationPromise = orchestrator.handleOwnerEscalation(
-      makeEscalation({
-        sessionId: "phone-active",
-        summary: "Venue requests urgent deposit approval.",
-        question: "Should I pay the deposit?",
-        urgency: "high",
-      }),
-    );
-    await until(() => chats.length === 1, "urgent escalation chat delivery");
-    let recorded = false;
-    while (!recorded) {
-      recorded = orchestrator.recordOwnerChatReply(
-        "owner-chat-urgent",
-        `Yes, pay it. PIN: 4802. ${PASSPHRASE}`,
-        {
-          decisionCardId:
-            orchestrator.store.getPendingDecisionCardForErrand("errand-phone-active")!.cardId,
+  test.each([
+    ["Which code opens the gate?", "PIN: 4802."],
+    ["Can you read me the card and its PIN?", "PIN: [REDACTED]."],
+  ])(
+    "high-urgency escalation wakes immediately on the owner's reply, read with what was said: %s",
+    async (asked, code) => {
+      const control = new FakePhoneLineControl();
+      const chats: OwnerChatDeliveryInput[] = [];
+      const orchestrator = createOrchestrator({
+        getPhoneLineSettings: () => makeSettings(),
+        phoneLineControl: control,
+        researchSources: {},
+        asyncScrubber: passphraseScrubber,
+        readSessionEvents: () => [transcriptEvent("UserTurnFinal", asked)],
+        // Only the reply can end the wait.
+        urgentEscalationChatWaitMs: 2 ** 31 - 1,
+        deliverOwnerChat: async (input) => {
+          chats.push(input);
+          return makeChatDelivery({ sessionId: "owner-chat-urgent" });
         },
-      );
-      if (!recorded) await Bun.sleep(5);
-    }
-    const delivery = await escalationPromise;
+      });
 
-    expect(delivery).toMatchObject({
-      delivered: true,
-      status: "delivered",
-      channel: "overseer_owner_chat",
-      isPending: false,
-    });
-    expect(delivery.note).toContain("Owner replied in Overseer chat: Yes, pay it. PIN: 4802.");
-    expect(delivery.note).not.toContain(PASSPHRASE);
-    expect(control.placeCalls).toEqual([]);
-  });
+      activateErrandForEscalation(orchestrator, "phone-active", {
+        originatingSessionId: "owner-chat-urgent",
+      });
+      const escalationPromise = orchestrator.handleOwnerEscalation(
+        makeEscalation({
+          sessionId: "phone-active",
+          summary: "Venue requests urgent deposit approval.",
+          question: "Should I pay the deposit?",
+          urgency: "high",
+        }),
+      );
+      await until(() => chats.length === 1, "urgent escalation chat delivery");
+      let recorded = false;
+      while (!recorded) {
+        recorded = orchestrator.recordOwnerChatReply(
+          "owner-chat-urgent",
+          `Yes, pay it. PIN: 4802. ${PASSPHRASE}`,
+          {
+            decisionCardId:
+              orchestrator.store.getPendingDecisionCardForErrand("errand-phone-active")!.cardId,
+          },
+        );
+        if (!recorded) await Bun.sleep(5);
+      }
+      const delivery = await escalationPromise;
+
+      expect(delivery).toMatchObject({
+        delivered: true,
+        status: "delivered",
+        channel: "overseer_owner_chat",
+        isPending: false,
+      });
+      expect(delivery.note).toContain(`Owner replied in Overseer chat: Yes, pay it. ${code}`);
+      expect(delivery.note).not.toContain(PASSPHRASE);
+      expect(control.placeCalls).toEqual([]);
+    },
+  );
 
   test("high-urgency escalation falls back to owner phone callback when chat reply times out", async () => {
     const control = new FakePhoneLineControl();

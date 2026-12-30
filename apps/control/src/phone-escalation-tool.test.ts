@@ -18,11 +18,13 @@ async function escalate(
   args: Record<string, unknown>,
   redaction = "[redacted]",
   delivery?: OwnerPhoneEscalationResult,
+  said = "",
 ) {
   const received: OwnerPhoneEscalation[] = [];
   const binding = bindOwnerEscalationTool({
     sessionId: "phone-1",
     isAuthorized: () => true,
+    saidOnCall: () => said,
     onEscalate: (escalation) => {
       received.push(escalation);
       return delivery;
@@ -86,6 +88,17 @@ test("the owner is asked with all that the place said, codes too", async () => {
   });
   expect(received).toMatchObject([
     { summary, proposal: { otherTerms: [term, "Password: [REDACTED], at the door"] } },
+  ]);
+});
+
+test("numbers of a card that was talked of before stay out of the question", async () => {
+  const summary = "They read back verification code: 7 3 9 and PIN: 4802 for Thursday.";
+  const said = "My number is 4111 1111 1111 1111.";
+  const { received } = await escalate({ summary }, undefined, undefined, said);
+  expect(received).toMatchObject([
+    {
+      summary: "They read back verification code: [REDACTED] and PIN: [REDACTED] for Thursday.",
+    },
   ]);
 });
 

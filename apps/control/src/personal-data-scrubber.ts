@@ -26,6 +26,8 @@ export type PersonalDataScrubOptions = {
    * details, passwords and the secrets below are redacted as ever.
    */
   matterCodes?: readonly string[];
+  /** For the same: whether a card was talked of around this text, so that a PIN can be of that card. */
+  isAboutCard?: boolean;
   /**
    * For what the owner reads of a call: the cards that were talked of on it, from `cardsIn`. The
    * codes that the place gave stay, however they are labeled, and so does a date that is of no card.
@@ -446,6 +448,9 @@ function secretLength(line: string): number {
   const quote = /^["'`]/.exec(line)?.[0];
   const closing = quote ? line.indexOf(quote, 1) : -1;
   if (closing > 0) return closing + 1;
+  // "7 3 9"
+  const figures = /^\d(?:[ -]\d){2,}(?!\w)/.exec(line);
+  if (figures) return figures[0].length;
 
   let end = 0;
   for (const { 0: whole, index } of line.matchAll(/\S+/g)) {
@@ -521,7 +526,7 @@ export const codePattern = (code: string) =>
   [...code.replaceAll(/[\s-]/gu, "")].map(escapeRegExp).join("[\\s\\u2060-]{0,2}");
 
 // The card's own verification code has three or four figures.
-const NOT_OF_CARD = "(?!\\D{0,12}\\d{3,4}(?![\\s\\u2060-]{0,2}\\d))";
+const NOT_OF_CARD = "(?!\\D{0,12}\\d(?:[\\s\\u2060-]{0,2}\\d){2,3}(?![\\s\\u2060-]{0,2}\\d))";
 
 /** The labels that stand before a code that the place gave, and not before a detail of a card. */
 function reportedCodeLabels({ hasCard, hasDetails }: CardTalk): RegExp {
@@ -537,11 +542,15 @@ function reportedCodeLabels({ hasCard, hasDetails }: CardTalk): RegExp {
 }
 
 /** The labels that stand before a code of the matter, and not before a detail of a card. */
-function matterCodeLabels(text: string, matterCodes: readonly string[]): RegExp {
+function matterCodeLabels(
+  text: string,
+  matterCodes: readonly string[],
+  isAboutCard = false,
+): RegExp {
   const codes = matterCodes.filter((code) => /[\p{L}\d]/u.test(code));
   // Anything but figures after "clave" can be a password.
   const pins = codes.filter((code) => /^[\d\s-]+$/u.test(code)).map(codePattern);
-  const hasCard = hasCardDetails(text);
+  const hasCard = isAboutCard || hasCardDetails(text);
   const oneTime = `(?<!\\bcard[ \\t]+)\\b(?:${ONE_TIME_LABEL})${hasCard ? NOT_OF_CARD : ""}`;
   const labels = [labelBefore(oneTime, [...codes.map(codePattern), ONE_TIME_FIGURES])];
   if (pins.length && !hasCard) labels.push(labelBefore(PIN_LABEL, pins));
@@ -811,7 +820,9 @@ export function scrubPersonalDataDetailed(
   const isForCall = !!(matterCodes || reportOf);
   if (isForCall)
     text = text.replace(
-      reportOf ? reportedCodeLabels(reportOf) : matterCodeLabels(text, matterCodes!),
+      reportOf
+        ? reportedCodeLabels(reportOf)
+        : matterCodeLabels(text, matterCodes!, options.isAboutCard),
       (label) => `\uE000${labels.push(label) - 1}\uE000`,
     );
 

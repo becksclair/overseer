@@ -960,6 +960,8 @@ export type ControlServiceOptions = {
   personalLookup?: (sessionId: string) => PersonalLookupSubagentBinding | undefined;
   /** Outbound errand escalation handler for `escalate_to_owner` (Wave 2 evals & Wave 4). */
   onOwnerEscalation?: OwnerPhoneEscalationHandler;
+  /** All that both sides have said so far on the call that is up in this session. */
+  saidOnPhoneCall?: (sessionId: string) => string;
   issuePhoneUnlock?: (deviceId: string, isCurrent: () => boolean) => PhoneUnlockOffer | undefined;
   answerPhoneDecision?: (
     reply: PhoneDecisionReplyRequest,
@@ -8538,6 +8540,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 sessionId,
                 isAuthorized: isCurrent,
                 onEscalate: options.onOwnerEscalation,
+                saidOnCall: () => options.saidOnPhoneCall?.(sessionId) ?? "",
                 asyncScrubber: options.phoneDataScrubber,
               })
             : undefined;

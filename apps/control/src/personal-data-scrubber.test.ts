@@ -633,6 +633,7 @@ test.each([
   ["Password: Tr0ub4dor &3 on Thursday", "Tr0ub4dor &3", " on Thursday"],
   ["Password: ab12 cdef gh34, on Thursday", "ab12 cdef gh34", ", on Thursday"],
   ["Password: correct horse, battery. Thursday", "correct horse, battery", ". Thursday"],
+  ["Password: 7 3 9 1 on Thursday", "7 3 9 1", " on Thursday"],
   ['The secret: "red door 7" until Thursday', '"red door 7"', " until Thursday"],
   ["Contraseña: puerto7. Disponible el jueves", "puerto7", ". Disponible el jueves"],
   ["wifi pass: harbour7; Thursday", "harbour7", "; Thursday"],
@@ -665,6 +666,7 @@ test("a card's own numbers stay out of a report, however they are labeled", () =
     ["Card PIN: 4802", "4802"],
     ["CVV: 739, PIN: 4802", "4802"],
     ["4111 1111 1111 1111, verification code: 739", "739"],
+    ["4111 1111 1111 1111, verification code: 7-3-9", "7-3-9"],
   ] as const)
     expect(reported(said)).not.toContain(secret);
 });

@@ -11927,6 +11927,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           }
           return outboundErrands.handleOwnerEscalation(escalation);
         }),
+      saidOnPhoneCall: (sessionId) => outboundErrands?.saidOnCall(sessionId) ?? "",
       canPeekContext,
       recordedTopics: forkRegistry ? (id) => forkRegistry.topics(id) : undefined,
       ...(t3Inspector && { pointerInspector: t3Inspector }),

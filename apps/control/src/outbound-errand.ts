@@ -1173,12 +1173,13 @@ async function scrubStrict(
     OutboundErrandOrchestratorOptions,
     "extraSecrets" | "extraScrubber" | "asyncScrubber"
   > &
-    Pick<PersonalDataScrubOptions, "matterCodes" | "reportOf">,
+    Pick<PersonalDataScrubOptions, "matterCodes" | "isAboutCard" | "reportOf">,
 ): Promise<string> {
   const sync = scrubPersonalData(raw, {
     // The sections are those of the owner's notes.
     stripForbiddenSections: !options.reportOf,
     matterCodes: options.matterCodes,
+    isAboutCard: options.isAboutCard,
     reportOf: options.reportOf,
     extraSecrets: options.extraSecrets,
     extraScrubber: options.extraScrubber,
@@ -3550,7 +3551,7 @@ export class OutboundErrandOrchestrator {
       extraSecrets: this.#options.extraSecrets,
       extraScrubber: this.#options.extraScrubber,
       asyncScrubber: this.#options.asyncScrubber,
-      matterCodes: this.#matterCodes(candidate?.errandId, request.freeTextReply),
+      ...this.#answerCodes(candidate?.errandId, request.freeTextReply, candidate?.question),
     };
     const scrubbedFreeText =
       request.freeTextReply !== undefined
@@ -3765,7 +3766,7 @@ export class OutboundErrandOrchestrator {
     });
   }
 
-  /** An owner's answer is meant for the call, so its figures count as codes, named or not. */
+  /** The codes that her calls for this errand can need, the figures of the owner's answers too. */
   #matterCodes(errandId: string | null | undefined, answer = ""): string[] {
     const brief = errandId ? this.#store.getErrand(errandId)?.brief : undefined;
     const answers = [...(brief?.ownerInstructions ?? []), answer];
@@ -3773,6 +3774,32 @@ export class OutboundErrandOrchestrator {
       ...(brief?.mandate?.codes ?? []),
       ...answers.flatMap((text) => text.match(/(?<!\d)\d(?:[ -]?\d){3,}(?!\d)/gu) ?? []),
     ];
+  }
+
+  /**
+   * An owner's answer is meant for the call, so its figures go there without being named as codes.
+   * If a card was talked of when they were asked, a PIN can be of that card, and stays here.
+   */
+  #answerCodes(errandId: string | null | undefined, answer = "", question = "") {
+    const errand = errandId ? this.#store.getErrand(errandId) : undefined;
+    const live = [...this.#activeByPhoneSessionId.values()].find(
+      (active) => active.kind === "errand" && active.errandId === errandId,
+    );
+    const around = [
+      question,
+      errand?.pendingQuestion,
+      errandId && this.#store.listAttempts(errandId).at(-1)?.scrubbedSummary,
+      live && this.saidOnCall(live.phoneSessionId),
+    ];
+    return {
+      matterCodes: this.#matterCodes(errandId, answer),
+      isAboutCard: cardsIn(around.filter(Boolean).join(" ")).hasCard,
+    };
+  }
+
+  /** All that both sides have said so far on the call that is up in this session. */
+  saidOnCall(phoneSessionId: string): string {
+    return allSaid(this.#options.readSessionEvents?.(phoneSessionId, "current") ?? []);
   }
 
   /** Direct targeted owner instruction without a pending card. */
@@ -3784,7 +3811,7 @@ export class OutboundErrandOrchestrator {
     const clean = collapseWhitespace(
       await scrubStrict(rawAnswer, {
         ...this.#options,
-        matterCodes: this.#matterCodes(errandId, rawAnswer),
+        ...this.#answerCodes(errandId, rawAnswer),
       }),
     );
     const decision = meta?.decision;
@@ -5518,7 +5545,9 @@ export class OutboundErrandOrchestrator {
     };
     const reportOpts = {
       ...scrubOpts,
-      reportOf: cardsIn(`${escalation.summary} ${escalation.question}`),
+      reportOf: cardsIn(
+        `${this.saidOnCall(escalation.sessionId)} ${escalation.summary} ${escalation.question}`,
+      ),
     };
     const cleanSummary = collapseWhitespace(await scrubStrict(escalation.summary, reportOpts));
     const cleanQuestion = collapseWhitespace(await scrubStrict(escalation.question, reportOpts));
@@ -5632,7 +5661,9 @@ export class OutboundErrandOrchestrator {
     };
     const reportOpts = {
       ...scrubOpts,
-      reportOf: cardsIn(`${escalation.summary} ${escalation.question}`),
+      reportOf: cardsIn(
+        `${this.saidOnCall(escalation.sessionId)} ${escalation.summary} ${escalation.question}`,
+      ),
     };
     const cleanEscalation: OwnerPhoneEscalation = meta.alreadyScrubbed
       ? escalation
@@ -5707,7 +5738,7 @@ export class OutboundErrandOrchestrator {
             status: "delivered",
             channel: "overseer_owner_chat",
             isPending: false,
-            note: `Owner replied in Overseer chat: ${truncateChars(collapseWhitespace(await scrubStrict(reply, { ...scrubOpts, matterCodes: this.#matterCodes(meta.errandId, reply) })), 300)}`,
+            note: `Owner replied in Overseer chat: ${truncateChars(collapseWhitespace(await scrubStrict(reply, { ...scrubOpts, ...this.#answerCodes(meta.errandId, reply, `${cleanEscalation.summary} ${cleanEscalation.question}`) })), 300)}`,
           };
         }
         // Urgent chat escalation timed out with no reply -> fall through to Channel 2 callback!
@@ -6316,6 +6347,7 @@ export class OutboundErrandOrchestrator {
             venueName: active.brief.venueName,
             turns,
           },
+          reportOf: reportOpts.reportOf,
           earlierTerms: existingErrand.acceptedTerms?.summary,
           askAfter: input.askAfter,
           closedObjective,
@@ -6510,6 +6542,7 @@ export class OutboundErrandOrchestrator {
       targetLanguage,
       connectedAt,
       call,
+      reportOf,
       earlierTerms,
       askAfter,
       closedObjective,
@@ -6519,6 +6552,7 @@ export class OutboundErrandOrchestrator {
       targetLanguage: OutboundTargetLanguage | undefined;
       connectedAt: string;
       call: Omit<SummarizedCall, "record">;
+      reportOf: PersonalDataScrubOptions["reportOf"];
       earlierTerms: string | undefined;
       askAfter: AskAfterCall | undefined;
       closedObjective: SessionPlanItem | undefined;
@@ -6559,6 +6593,7 @@ export class OutboundErrandOrchestrator {
             },
             locale,
             phoneSessionId,
+            reportOf,
           );
     let { unsaid } = outcome;
     let reported = outcome;
@@ -6782,6 +6817,7 @@ export class OutboundErrandOrchestrator {
     call: SummarizedCall,
     locale: VoiceLocale,
     phoneSessionId: string,
+    reportOf: PersonalDataScrubOptions["reportOf"],
   ): Promise<string | undefined> {
     if (!call.turns.some(({ speaker }) => speaker === "venue")) return undefined;
     const { extraSecrets, extraScrubber, asyncScrubber } = this.#options;
@@ -6794,7 +6830,7 @@ export class OutboundErrandOrchestrator {
             extraSecrets,
             extraScrubber,
             asyncScrubber,
-            reportOf: cardsIn(call.turns.map(({ text }) => text).join(" ")),
+            reportOf,
           }),
         )
       );
@@ -7302,6 +7338,7 @@ export class OutboundErrandOrchestrator {
             venueName: matchedErrand.venueName,
             turns,
           },
+          reportOf: reportOpts.reportOf,
           earlierTerms: matchedErrand.acceptedTerms?.summary,
           askAfter: input.askAfter,
           closedObjective,

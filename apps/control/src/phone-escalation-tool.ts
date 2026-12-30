@@ -148,6 +148,8 @@ export type BindOwnerEscalationToolOptions = {
   sessionId: string;
   isAuthorized: () => boolean;
   onEscalate: OwnerPhoneEscalationHandler;
+  /** All that both sides have said so far. */
+  saidOnCall?: () => string;
   extraSecrets?: PersonalDataScrubOptions["extraSecrets"];
   extraScrubber?: PersonalDataScrubOptions["extraScrubber"];
   asyncScrubber?: AsyncPersonalDataScrubber;
@@ -242,7 +244,7 @@ export function bindOwnerEscalationTool(
       if (!parsed.success) return invalid;
 
       // The owner reads all that the place said, codes too.
-      const cards = cardsIn(JSON.stringify(parsed.data));
+      const cards = cardsIn(`${options.saidOnCall?.() ?? ""} ${JSON.stringify(parsed.data)}`);
       const clean = (raw: string) => cleanField(raw, cards, options);
       const summary = await clean(parsed.data.summary);
       const question = await clean(parsed.data.question);
