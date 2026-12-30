@@ -621,6 +621,8 @@ describe("host integration", () => {
     controller.applyMessage(frame(1));
     expect(html()).toContain("6 minutes and 14 seconds");
     expect(html()).not.toContain("Mute microphone");
+    expect(html()).toContain("ac-dial__face");
+    expect(html()).not.toContain("data-persona");
     controller.setCall({
       identity: { personaId: "atlas", name: "Atlas", detail: "Live voice" },
       elapsed: "06:14",
