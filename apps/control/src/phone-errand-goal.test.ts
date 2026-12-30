@@ -217,6 +217,7 @@ function setup(terms = grant, paid = false, bridge?: PhoneLineControlBridge) {
     const binding = bindOwnerEscalationTool({
       sessionId: phoneSessionId,
       isAuthorized: () => true,
+      ownerLanguage: "en",
       onEscalate: (e) => calls.handleOwnerEscalation(e),
     });
     return binding.invoke(

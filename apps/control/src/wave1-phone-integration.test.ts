@@ -1150,6 +1150,7 @@ describe("Wave 1 phone end-to-end integration", () => {
         const tool = bindOwnerEscalationTool({
           sessionId,
           isAuthorized: () => true,
+          ownerLanguage: "en",
           onEscalate: async () => undefined,
         });
         for (const told of [voice, operator, tool.tools[0]!.description]) {
@@ -2602,6 +2603,7 @@ describe("Wave 1 phone end-to-end integration", () => {
     const queuedBinding = bindOwnerEscalationTool({
       sessionId: "esc-queued-session",
       isAuthorized: () => true,
+      ownerLanguage: "en",
       onEscalate: async () => ({
         delivered: false,
         status: "queued",
@@ -2633,6 +2635,7 @@ describe("Wave 1 phone end-to-end integration", () => {
     const voidBinding = bindOwnerEscalationTool({
       sessionId: "esc-void-session",
       isAuthorized: () => true,
+      ownerLanguage: "en",
       onEscalate: () => undefined,
     });
     const voidResult = await voidBinding.invoke(

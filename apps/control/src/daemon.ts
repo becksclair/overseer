@@ -87,6 +87,7 @@ import { PhoneLineControlBridge } from "./phone-line-control.ts";
 import { createDaemonPreCallSources } from "./outbound-errand.ts";
 import { configureObsidianBusinessStore, type ObsidianBusinessStore } from "./obsidian-business.ts";
 import { configurePersonalReferenceRead } from "./personal-reference-tool.ts";
+import { cardLanguage } from "./card-language.ts";
 import { configureNowFollowupWrite } from "./now-followup-tool.ts";
 import {
   createBrainPersonalLookupRunner,
@@ -1006,6 +1007,7 @@ async function startDaemon(
     ...(brain.speed && { brainSpeed: brain.speed }),
     timeZone: () => ownerClock.timeZone,
     allowResults: (voiceSessionId) => voice?.canHoldWorkerResults(voiceSessionId) === true,
+    ownerLanguage: (voiceSessionId) => cardLanguage(ledger, voiceSessionId),
     isOwnerIn: (voiceSessionId) => voice?.isOwnerIn(voiceSessionId) === true,
     ownerCardNews: (voiceSessionId, generation) => voice?.ownerCardNews(voiceSessionId, generation),
     openCards: {

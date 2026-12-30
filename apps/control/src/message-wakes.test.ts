@@ -95,16 +95,16 @@ test("a restart during the burst preserves the whole text, a restart after a dec
 });
 
 function fixture(events?: FakeOperator["events"]) {
-  const turns: { operator: FakeOperator; tools: OperatorToolBinding }[] = [];
+  const turns: { operator: FakeOperator; tools: OperatorToolBinding; prompt: string }[] = [];
   const discarded: string[] = [];
   const messageBrain: ObjectiveBrain = {
     brain: {
-      async createEphemeral(id) {
+      async createEphemeral(id, _model, prompt) {
         const operator = new FakeOperator(id);
         if (events) operator.events = events;
         const dispatch = operator.dispatch.bind(operator);
         operator.dispatch = async (action, context) => {
-          turns.push({ operator, tools: context!.tools! });
+          turns.push({ operator, tools: context!.tools!, prompt });
           return dispatch(action, context);
         };
         return operator;
@@ -179,6 +179,7 @@ for (const end of ["failed event", "stream error", "end of stream", "owner inter
       messages: [{ key: "one", title: "Friend", summary: "Lunch?", time: now() }],
       conversation: () => ({ lines: [], sources: [] }),
       rules: () => undefined,
+      language: "en",
       reads: () => ({ tools: [], async invoke() {} }),
     });
     if (end === "owner interruption")
@@ -199,9 +200,11 @@ test("a wake for messages has a JavaScript session of its own, which ends with i
     messages: [{ key: "one", title: "Friend", summary: "Split the bill?", time: now() }],
     conversation: () => ({ lines: [], sources: [] }),
     rules: () => undefined,
+    language: "es-ES",
     reads: () => ({ tools: [], async invoke() {} }),
   });
   await until(() => f.turns[0]);
+  expect(f.turns[0]!.prompt).toContain("You speak Spanish with the owner in this conversation");
   const { tools } = f.turns[0]!;
   const call = { toolCallId: "split", untrustedSources: ["whatsapp"] };
   expect(await tools.invoke("js", { code: "84 / 2" }, call)).toMatchObject({
@@ -659,6 +662,7 @@ for (const stage of ["reading the calendar", "opening the thread"]) {
       messages: [{ key: "one", title: "Friend", summary: "Lunch?", time: now() }],
       conversation: () => ({ lines: [], sources: [] }),
       rules: () => undefined,
+      language: "en",
       reads: () => ({
         tools:
           stage === "reading the calendar"

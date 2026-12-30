@@ -922,6 +922,9 @@ does, and so does an errand or a coding job that ended. Kate writes those to the
 - **One turn, no task.** Once the thread of the work is free and the chat answers nothing, she gets
   everything of that conversation that is untold at that moment, so jobs that end close together
   share a turn. No waiting time decides that.
+  The work can have been done in another language, as a call abroad is, so she is told which one she
+  speaks with the owner in that conversation (`card-language.ts`). Goals, incoming messages and
+  helpers are told the same.
   Her only tool is `write_to_owner`. A waiting coding question has its own receipt. She can
   answer it directly through this tool from what she knows or ask the owner in chat with an
   alert. The owner can also [answer it in the inbox](#answer-a-coding-job-in-the-inbox).

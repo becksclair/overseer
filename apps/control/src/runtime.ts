@@ -8422,6 +8422,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             };
           },
           rules: () => ownerRules(sessionId),
+          language: cardLanguage(ledger, sessionId),
           timeZone: options.ownerClock?.timeZone,
         });
         const text = answer.message;
@@ -8454,6 +8455,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       isChat: true,
       standingInstructions: () => ownerRules(sessionId),
     }),
+    language: (sessionId) => cardLanguage(ledger, sessionId),
     transaction: (work) => ledger.database.transaction(work)(),
     callsAt(at) {
       const { full } = clockIn(options.ownerClock?.timeZone, true);

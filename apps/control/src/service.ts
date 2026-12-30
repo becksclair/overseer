@@ -8569,6 +8569,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             ? bindOwnerEscalationTool({
                 sessionId,
                 isAuthorized: isCurrent,
+                ownerLanguage: ownerLanguage(ledger),
                 onEscalate: options.onOwnerEscalation,
                 asyncScrubber: options.phoneDataScrubber,
               })

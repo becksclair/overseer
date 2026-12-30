@@ -28,6 +28,7 @@ import type {
   BrainSubagentType,
   WorkerCard,
 } from "./brain-subagent-store.ts";
+import { LANGUAGE_NAMES } from "./card-language.ts";
 import { spokenFailureReason } from "./brain-failure.ts";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import { note } from "./diagnostic-note.ts";
@@ -516,6 +517,8 @@ export type BrainSubagentCoordinatorOptions = {
    * for the owner's phrase may not, and their workers answer in plain text as before.
    */
   allowResults?: (voiceSessionId: string) => boolean;
+  /** What the owner speaks in this session. They can read what a worker files as it stands. */
+  ownerLanguage?: (voiceSessionId: string) => VoiceLocale;
   /**
    * Whether the owner alone is in this session. Only then can a worker that was started to read be
    * given more than that. A session with somebody else in it may hold results as well.
@@ -1442,9 +1445,15 @@ export class BrainSubagentCoordinator {
   }
 
   /** What a worker of the owner's private session is told on top of its own prompt. */
-  #ownerRules(agentType: BrainSubagentType) {
+  #ownerRules(agentType: BrainSubagentType, voiceSessionId: string) {
     const reads = agentType === "general" ? [workerFilesRule(this.#options.notesFolder)] : [];
-    return ["", OWNER_NAME, ...reads, WORKER_REPORT_RULE].join("\n\n");
+    const language = this.#options.ownerLanguage?.(voiceSessionId);
+    const reader = language
+      ? [
+          `The owner speaks ${LANGUAGE_NAMES[language]} in the conversation that this work is for, and can read what you file as it stands.`,
+        ]
+      : [];
+    return ["", OWNER_NAME, ...reads, WORKER_REPORT_RULE, ...reader].join("\n\n");
   }
 
   /** A general worker of the owner's private session reads files. A plugin worker has its plugins. */
@@ -3501,7 +3510,7 @@ export class BrainSubagentCoordinator {
         systemPrompt = pluginRuntime.systemPrompt;
       }
       if (this.#hasSession({ readsOnly, look })) systemPrompt += `\n\n${NODE_REPL_GUIDANCE}`;
-      if (files) systemPrompt += this.#ownerRules(agentType);
+      if (files) systemPrompt += this.#ownerRules(agentType, sessionId);
       if (handed.length) systemPrompt += `\n\n${handedFilesRule(handed)}`;
 
       operator = await this.#options.brain.createSubagent(agentId, model, systemPrompt, {
@@ -3994,7 +4003,7 @@ export class BrainSubagentCoordinator {
       }
       const files = this.#filesResults(sessionId) && !phoneCallOnlyPlugins.size;
       if (this.#hasSession({ readsOnly })) systemPrompt += `\n\n${NODE_REPL_GUIDANCE}`;
-      if (files) systemPrompt += this.#ownerRules(record.agentType);
+      if (files) systemPrompt += this.#ownerRules(record.agentType, sessionId);
 
       // Pi restores the subagent's whole transcript from brain_subagent_entries.
       operator = await this.#options.brain.createSubagent(agentId, record.model, systemPrompt, {
