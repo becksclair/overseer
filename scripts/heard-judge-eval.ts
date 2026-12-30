@@ -36,6 +36,8 @@
  *           told       12      0        1                  0          0
  *   outcome awaited    8       0        0                  0          0
  *           told       2       1        1                  0          0
+ *   spoken  awaited    4       0        0                  0          0
+ *           told       2       1        1                  0          0
  *
  * The question about a card is one of its own (`waitsForUser`). With the general one, a card that she
  * or they had already spoken of was open in all of these moments, and she was given it once more as
@@ -89,6 +91,10 @@
  * made it doubt other moments. Told the day for every result, the judge missed 7 of 30 other mistakes
  * of hers that it finds without it (6 moments of `added`, on five dates). So these are asked
  * about in a request of their own, and only that has the day.
+ *
+ * `spoken` was asked once on one date, on 30 December 2026. A greeting that she gave in her own words
+ * and another language, with laughter over it, was taken for a part of the written one (closed 0.42), so
+ * it stays open. A translation that she gave after asking back was left in doubt (closed 0.70).
  *
  * In the `unseen` ones she told it before the moment begins. On a call the judge has read that turn
  * by then, and goes on asking only about what is still open.

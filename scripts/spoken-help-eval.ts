@@ -3,6 +3,11 @@
  * work. A greeting for a guest in the room that becomes work comes back when she has long given it.
  * Work that is taken for talk is started by nobody, which is worse.
  *
+ * On 30 December 2026 all 14 came out right. What is hers got 0.86 or more for `none`, and work 0.94 or
+ * more for work. Only the yes to her offer to translate was unsure (`delegate` 0.48, `none` 0.45), which
+ * leaves it with her. Said at `none` while work runs, that a message to somebody absent is no such
+ * request took such a message from 0.94 to 0.56, so it is said at `steer`.
+ *
  * Usage: bun scripts/spoken-help-eval.ts [--only 1,2] [--version intent.ts] [--limit 0.02] [--price]
  *
  * `--only` asks these cases, counted from 1. `--version` is the path of another `intent.ts` to ask.
