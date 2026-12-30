@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
 import { createPhoneMenuJudge } from "./intent.ts";
 
-type Answer = [choice: string, confidence: number];
+/** `beside` is another choice that it did not take, and how likely that was. */
+type Answer = [choice: string, confidence: number, beside?: [choice: string, probability: number]];
 
 /** What the judge makes of these answers to its questions. */
 async function judge(
@@ -11,6 +12,8 @@ async function judge(
   line: Answer,
   next?: Answer,
   effect: Answer = ["leads", 0.9],
+  /** The key that was pressed last. */
+  pressed?: string,
 ) {
   let asked = "";
   const verdict = await createPhoneMenuJudge({
@@ -19,10 +22,12 @@ async function judge(
       asked = String(options?.body);
       return Response.json({
         answers: [key, fit, effect, menu, line, ...(next ? [next] : [])].map(
-          ([choice, confidence]) => ({
+          ([choice, confidence, beside]) => ({
             choice,
             confidence,
-            probabilities: [{ value: choice, probability: confidence }],
+            probabilities: [[choice, confidence], ...(beside ? [beside] : [])].map(
+              ([value, probability]) => ({ value, probability }),
+            ),
           }),
         ),
       });
@@ -32,6 +37,7 @@ async function judge(
     language: "it-IT",
     before: next ? ["other end: Per i biglietti, uno.", "note: The assistant pressed 1."] : [],
     now: ["other end: Per gli orari, due."],
+    pressed,
   });
   expect(asked).toContain("Ask for the opening hours.");
   expect(asked).toContain("Per gli orari, due.");
@@ -108,6 +114,47 @@ test("a key that was clear a moment ago needs to be less sure to hold, but nothi
   for (const one of against) expect(await holds(one)).toBeUndefined();
 });
 
+test("the key that a menu turned down needs to be less sure to go out again, and no other", async () => {
+  type Reading = Partial<
+    Record<"key" | "fit" | "menu" | "line" | "effect" | "next" | "pressed", Answer>
+  >;
+  // Two questions are open, so the menu has a key for each.
+  const press = async (of: Reading = {}) => {
+    const { key = ["3", 0.35], fit = ["general", 0.5], menu = ["waits", 0.5] } = of;
+    const { line = ["machine", 0.6], effect = ["leads", 0.6], pressed = ["2", 0.2] } = of;
+    const verdict = await judge(
+      [key[0], key[1], [pressed[0], pressed[1]]],
+      fit,
+      menu,
+      line,
+      of.next ?? ["refused", 0.7],
+      effect,
+      pressed[0],
+    );
+    expect(verdict?.holds).toBe(verdict?.press);
+    return verdict?.press;
+  };
+  expect(await press()).toBe("2");
+  expect(await press({ effect: ["commits", 0.2] })).toBe("2");
+  expect(await press({ key: ["2", 0.3], pressed: ["2", 0.3] })).toBe("2");
+
+  const against: Reading[] = [
+    { pressed: ["2", 0.1] },
+    { menu: ["waits", 0.4] },
+    { menu: ["tells", 0.9] },
+    { line: ["machine", 0.5] },
+    { line: ["person", 0.9] },
+    { next: ["refused", 0.6] },
+    // It may have taken that one.
+    { next: ["repeat", 0.9] },
+    { next: ["another", 0.9] },
+    { effect: ["commits", 0.3] },
+    // Something else is clear by now.
+    { key: ["3", 0.6] },
+  ];
+  for (const one of against) expect(await press(one)).toBeUndefined();
+});
+
 const nextOf = async (answer: Answer, line: Answer = ["machine", 0.9]) =>
   (await judge(["2", 0.9], ["exact", 0.9], ["waits", 0.9], line, answer))?.next;
 
@@ -118,4 +165,11 @@ test("what a menu made of the last key is told only if that is clear, and of a m
     expect(await nextOf([what, 0.9], ["machine", 0.5])).toBeUndefined();
     expect(await nextOf([what, 0.9], ["person", 0.9])).toBeUndefined();
   }
+
+  // The same menu once more either way, so no more is said of the key than that.
+  expect(await nextOf(["refused", 0.4, ["repeat", 0.3]])).toBe("repeat");
+  expect(await nextOf(["repeat", 0.4, ["refused", 0.3]])).toBe("repeat");
+  expect(await nextOf(["refused", 0.4, ["repeat", 0.2]])).toBeUndefined();
+  expect(await nextOf(["refused", 0.4, ["another", 0.4]])).toBeUndefined();
+  expect(await nextOf(["refused", 0.4, ["repeat", 0.3]], ["person", 0.9])).toBeUndefined();
 });
