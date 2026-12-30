@@ -864,6 +864,81 @@ describe("the day that was asked for", () => {
     for (const line of said.slice(0, 2)) expect(notes).toContain(line);
   });
 
+  describe("on a later call", () => {
+    const apart = { date: "Wednesday 6 January", etaOrTime: "9:00" };
+    const inOne = { etaOrTime: "“Wednesday 6 January, between ten and twelve.”" };
+    const long = `It comes on Thursday 7 January, ${"as we wrote to you, ".repeat(8)}between ten and twelve.`;
+    const later = (
+      earlier: typeof inOne,
+      lines: string[],
+      stated: Parameters<typeof moved>[2],
+      verdict?: Parameters<typeof moved>[4],
+      scrubbedTurns = lines.map((text) => ({ text })),
+    ) => {
+      const context = { ...noAppointment, isCallback: true, previousTerms: earlier, scrubbedTurns };
+      const outcome = moved("en", lines, stated, context, verdict);
+      return { outcome, terms: mergeAcceptedTerms(earlier, outcome, "en") };
+    };
+
+    test.each([
+      ["apart", apart],
+      ["in one sentence", inOne],
+    ])("replaces an earlier day and time that were given %s", (_, earlier) => {
+      const lines = ["It comes on Thursday 7 January.", "Between ten and twelve.", "Confirmed."];
+      const { outcome, terms } = later(earlier, lines, { date: 0, etaOrTime: 1 });
+      expect(outcome).toMatchObject({ classification: "confirmed", missingAnswers: [] });
+      expect(terms).toMatchObject({ date: `“${lines[0]}”`, etaOrTime: `“${lines[1]}”` });
+      expect(terms.summary).toBe(`“${lines[0]}” · “${lines[1]}”`);
+    });
+
+    test.each([
+      ["It comes on Thursday 7 January, between ten and twelve."],
+      ["It comes on Thursday 7 January at 9:00."],
+    ])("is kept once with its time: %s", (said) => {
+      const { terms } = later(apart, [said, "Confirmed."], { date: 0, etaOrTime: 0 });
+      expect(terms).toMatchObject({ etaOrTime: `“${said}”`, summary: `“${said}”` });
+      expect(terms.date).toBeUndefined();
+    });
+
+    test.each([
+      ["apart", apart],
+      ["in one sentence", inOne],
+    ])("ends the time of the earlier day, given %s, if they name no new one", (_, earlier) => {
+      const said = "It comes on Thursday 7 January.";
+      const { outcome, terms } = later(earlier, [said, "Confirmed."], { date: 0 });
+      expect(outcome).toMatchObject({
+        classification: "partial",
+        missingAnswers: ["appointment time"],
+      });
+      expect(terms.summary).toBe(`“${said}”`);
+    });
+
+    test("ends the earlier ones also if it is too long to be saved", () => {
+      const { outcome, terms } = later(inOne, [long, "Confirmed."], { date: 0, etaOrTime: 0 });
+      expect(outcome.classification).toBe("confirmed");
+      expect(outcome.notes).toContain(long);
+      expect(terms.summary).toBeUndefined();
+    });
+
+    test("is saved as it was scrubbed", () => {
+      const lines = ["Thursday 7 January, the gate code is 4711.", "Between ten and twelve."];
+      const scrubbed = [{ text: "Thursday 7 January, the gate code is [removed]." }, { text: "" }];
+      const { terms } = later(apart, lines, { date: 0, etaOrTime: 1 }, "agreed", scrubbed);
+      expect(terms.date).toBe(`“${scrubbed[0]!.text}”`);
+      expect(JSON.stringify(terms)).not.toContain("4711");
+    });
+
+    test.each([
+      ["apart", apart],
+      ["in one sentence", inOne],
+    ])("leaves the earlier ones, given %s, if it was only offered", (_, earlier) => {
+      const said = ["We could do Thursday 7 January, between ten and twelve."];
+      const { terms } = later(earlier, said, { date: 0, etaOrTime: 0 }, "changed");
+      expect(terms).toMatchObject(earlier);
+      expect(terms.summary).not.toContain("Thursday");
+    });
+  });
+
   test("is missing if the review found none, whatever else has a day", () => {
     const said = "It is no longer Wednesday 6 January. We will write to you with the new day.";
     expect(moved("en", [said], {}, noAppointment)).toMatchObject({
