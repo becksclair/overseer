@@ -913,10 +913,11 @@ export class JobAlerts {
       return { standings, judged, asksThem };
     };
 
-    // The answer can only cover what the job had received by then. That something was not done is
-    // read beside it all the same: the answer can be about what was done, and leave this out.
+    // The answer can only cover what the job had received by then, and a silent end covers nothing.
+    // That something was not done is read beside it all the same: the answer can be about what was
+    // done, and leave this out.
     const wasAtHand = ({ toldAt }: JobWorkers["finished"][number]) =>
-      toldAt !== undefined && toldAt <= terminal.createdAt;
+      !isSilent && toldAt !== undefined && toldAt <= terminal.createdAt;
     const received = workers.finished.filter(
       (result) =>
         (!isCalledOff || result.isOwed) &&

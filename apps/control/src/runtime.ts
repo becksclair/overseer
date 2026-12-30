@@ -18559,6 +18559,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ledger.eventAt(sessionId, latest.terminalEventSequence) ?? {};
       return {
         isCompleted: type === "TaskCompleted",
+        isSilent: type === "TaskCompleted" && (payload as { isSilent?: true }).isSilent,
         // Work that stopped by itself says why.
         isCalledOff: type === "TaskCancelled" && !(payload as { reason?: string }).reason,
         commandId: latest.commandId,
@@ -18591,7 +18592,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       const asked = workers.results.requestOf(result.handle);
       const end = asked === undefined ? undefined : endOf(asked);
       const toldAt = workers.results.toldAt(result);
-      const isAnswered = end?.isCompleted && end.at && toldAt && toldAt <= end.at;
+      const isAnswered = end?.isCompleted && !end.isSilent && end.at && toldAt && toldAt <= end.at;
       const wasInterim = ambient.results?.some(
         ({ key, isInterim }) => key === result.handle && isInterim,
       );

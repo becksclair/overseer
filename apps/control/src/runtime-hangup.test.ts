@@ -1,6 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
 import { CONTROL_CALL_ELSEWHERE, CONTROL_TAKEN_OVER } from "@overseer/protocol";
-import { HeldByWork } from "@overseer/provider-openai";
+import { HeldByWork, type ReplyJudge } from "@overseer/provider-openai";
 import { arrival, roundTrip, until } from "@overseer/test-support";
 import { stoppedClock } from "@overseer/test-support/clock";
 import type {
@@ -21,6 +21,8 @@ import {
   Inbox,
   managerFor,
   openAiCall,
+  operatorFinish,
+  operatorReply,
   resetCommand,
 } from "./runtime-fixture.ts";
 
@@ -33,6 +35,7 @@ async function delegatedJob(
     start?: Record<string, unknown>;
     /** The client ID of that app. */
     app?: string;
+    judgeReply?: ReplyJudge;
   } = {},
 ) {
   let tools: OperatorToolBinding | undefined;
@@ -61,6 +64,7 @@ async function delegatedJob(
     openAiRealtime: realtime,
     authenticate: () => ({ kind: "admin" }),
     lastWordsWaitMs: options.lastWordsWaitMs,
+    ...(options.judgeReply && { judgeReply: options.judgeReply }),
     jobAlertTiming: { seenWaitMs: 20 },
   });
   const inboxes: Inbox[] = [];
@@ -487,6 +491,22 @@ test("work that has nothing to tell after the call ends without a word, and is n
   expect(job.alerts()).toHaveLength(1);
   // Left open, it would count as work of the conversation for good.
   expect(job.ledger.delegationForTask("voice-1", ended.taskId!)?.callbackState).toBe("sent");
+});
+
+test("work that is asked whether it left something out can still end without a word", async () => {
+  await using job = await delegatedJob({
+    judgeReply: async ({ reply }) => (reply ? "complete" : "partial"),
+  });
+  await job.finish();
+  await job.hangUp();
+  await job.lastWords("Hang up now");
+  operatorReply(job.operator, "nothing", NOTHING_TO_ADD);
+  operatorFinish(job.operator, "nothing-done");
+  await until(() => job.operator.actions.length === 3);
+  await job.finish(NOTHING_TO_ADD);
+  const { events } = job.ledger.replay("voice-1", 0);
+  const ended = events.findLast(({ type }) => type === "TaskCompleted")!;
+  expect(ended.payload).toEqual({ isSilent: true });
 });
 
 /** The gateway keeps what she promised, and hands it over with the hang-up or once nobody came back. */
