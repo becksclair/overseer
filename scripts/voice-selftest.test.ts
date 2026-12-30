@@ -45,6 +45,7 @@ import {
   parsePhoneHolds,
   parseVoiceSelftestOptions,
   phoneTurn,
+  wordsThatCameThrough,
   copySignIns,
   readBrainEvidence,
   partnerDelegationAnswer,
@@ -1600,6 +1601,10 @@ test("a phone hold falls into the turn that was asked for", () => {
   const them = { at: 0, type: "partner.session.output_transcript.delta", transcript: "Yes" };
   // What the assistant hears of the partner is not another turn of theirs.
   const echo = { at: 0, type: "session.input_transcript.delta", transcript: "Yes" };
+  const onHold = { at: 0, type: "phone_line.on_hold" };
+  const offHold = { at: 0, type: "phone_line.off_hold" };
+  const heard = [her, onHold, offHold, her];
+  expect(wordsThatCameThrough([her, onHold, them, offHold, her])).toEqual(heard);
   expect(phoneTurn([])).toEqual({ side: undefined, turns: { her: 0, them: 0 } });
   expect(phoneTurn([her, her, them, echo, them, her])).toEqual({
     side: "her",

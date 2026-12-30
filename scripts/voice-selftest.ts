@@ -664,6 +664,15 @@ export const parsePhoneHolds = (value: string | undefined): PhoneHoldAt[] =>
 
 export type PartnerTraceEvent = { at: number; type: string; transcript?: string };
 
+/** The words that the other side can have heard, which are none while the phone has the call on hold. */
+export function wordsThatCameThrough(trace: readonly PartnerTraceEvent[]) {
+  let onHold = false;
+  return trace.filter(({ type, transcript }) => {
+    if (type.startsWith("phone_line.o")) onHold = type === "phone_line.on_hold";
+    return !onHold || transcript === undefined;
+  });
+}
+
 /** Whose turn it is and how many each side has had. A turn lasts until the other side speaks. */
 export function phoneTurn(trace: readonly PartnerTraceEvent[]) {
   const turns = { her: 0, them: 0 };
@@ -3576,9 +3585,12 @@ export async function placeCall(
         while (Date.now() < deadline) {
           const { farewellEnded, working } = await snapshot();
           if (farewellEnded) break;
-          const trace = await page!
-            .evaluate<PartnerTraceEvent[]>("window.overseerSyntheticMic?.trace ?? []")
-            .catch(() => [] as PartnerTraceEvent[]);
+          // Nobody has taken leave with a goodbye that went into a dead line.
+          const trace = wordsThatCameThrough(
+            await page!
+              .evaluate<PartnerTraceEvent[]>("window.overseerSyntheticMic?.trace ?? []")
+              .catch(() => [] as PartnerTraceEvent[]),
+          );
           if (hold) {
             if (Date.now() >= hold.until) {
               await setHold(false);
