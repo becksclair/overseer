@@ -1,6 +1,8 @@
 import { areNamed } from "@overseer/protocol";
 import type { LiveTurn } from "./index.ts";
 
+export { RESULT_IS_IN, RESULT_WITH_A_PERSON } from "./prompts/phone-line.ts";
+
 export class FakeSocket {
   readonly sent: Array<Record<string, unknown>> = [];
   onmessage: ((event: { data: string }) => void) | null = null;

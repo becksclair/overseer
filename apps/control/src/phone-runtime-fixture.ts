@@ -170,6 +170,8 @@ export class FakePhoneRealtime implements Realtime {
   readonly delivered: Array<Parameters<NonNullable<Realtime["deliverVisualAnswer"]>>[0]> = [];
   readonly backgrounds: Array<Parameters<NonNullable<Realtime["addBackground"]>>[0]> = [];
 
+  readonly readings: Array<Parameters<NonNullable<Realtime["giveReading"]>>[0]> = [];
+
   readonly active = new Set<string>();
   finishPhoneSpeech?: Realtime["finishPhoneSpeech"];
   hangUpFailed?: Realtime["hangUpFailed"];
@@ -198,6 +200,11 @@ export class FakePhoneRealtime implements Realtime {
 
   async sendFunctionOutput(input: Parameters<Realtime["sendFunctionOutput"]>[0]): Promise<void> {
     this.outputs.push(input);
+  }
+
+  giveReading(input: Parameters<NonNullable<Realtime["giveReading"]>>[0]): boolean {
+    this.readings.push(input);
+    return true;
   }
 
   closeCall(voiceSessionId: string): void {

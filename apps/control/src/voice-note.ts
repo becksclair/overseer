@@ -5,6 +5,7 @@
  */
 
 import { createHash } from "node:crypto";
+import { z } from "zod";
 
 /**
  * The tag of one conversation, the only one read in it. It is made from the conversation's ID, so a
@@ -13,6 +14,12 @@ import { createHash } from "node:crypto";
  */
 export const voiceNoteTag = (sessionId: string) =>
   `for-voice-${createHash("sha256").update(sessionId).digest("hex").slice(0, 8)}`;
+
+/**
+ * The whole answer of an operator that was asked whether its reply left something out, when nothing
+ * is missing or the rest waits for the owner. Its reply then stands, and they get no second one.
+ */
+export const NOTHING_TO_ADD = "<nothing-to-add/>";
 
 /**
  * Goes with each prompt of a request from a call. Told only that its reply is read back, the operator
@@ -28,8 +35,22 @@ export const REPLY_IS_FOR_VOICE =
  * voice was given both as results to tell. Told only that the voice says goodbye, it left the call
  * open, because nothing else hangs up.
  */
-export const VOICE_SPEAKS_WITH_THEM =
-  "On this call the voice assistant does all of the speaking, thanks and goodbyes too, and you do the rest. It cannot look anything up, press a key or hang up. When the talk is over, the line stays open on this side until you end the call. All that you write reaches the voice assistant as the result of your work, also what stands beside a tool call.";
+export const VOICE_SPEAKS_WITH_THEM = `On this call the voice assistant does all of the speaking, thanks and goodbyes too, and you do the rest. It cannot look anything up, press a key or hang up. When the talk is over, the line stays open on this side until you end the call. All that you write reaches the voice assistant as the result of your work, also what stands beside a tool call. It hears the whole call itself and knows what it has said there, so what helps it is what it does not have yet: what you found, and what follows from that. If there is nothing new for it since your last answer, answer with only ${NOTHING_TO_ADD}.`;
+
+/**
+ * Goes with what is added while that work runs. Its last answer reaches the voice at once, which the
+ * work cannot see: it wrote the same once more for each thing that was said meanwhile.
+ */
+export const VOICE_HAS_YOUR_ANSWERS = `The voice assistant has all that you have written for this call until now, so write only what is new since then. If nothing is, answer with only ${NOTHING_TO_ADD}.`;
+
+const VOICE_HAS_IT = `The voice assistant on the call was given all of this as you read it. Write only what it adds for the call and cannot be seen from it. If that is nothing, answer with only ${NOTHING_TO_ADD}.`;
+const readData = z.object({ kind: z.literal("untrusted"), data: z.looseObject({}) });
+/** What a tool of such a call returns, and that the voice has it already if it could be given it. */
+export function markedIfGiven(result: unknown, give: (data: unknown) => boolean): unknown {
+  const read = readData.safeParse(result);
+  if (!read.success || !give(read.data.data)) return result;
+  return { ...(result as object), data: { ...read.data.data, voiceHasIt: VOICE_HAS_IT } };
+}
 
 const NOTE_TURN = "voice-note:";
 /**
@@ -42,11 +63,6 @@ export const isNoteTurn = (eventId: string) => eventId.startsWith(NOTE_TURN);
 /** A reply, or a result, as the record holds it. */
 export type Reply = { text: string; forVoice?: string };
 
-/**
- * The whole answer of an operator that was asked whether its reply left something out, when nothing
- * is missing or the rest waits for the owner. Its reply then stands, and they get no second one.
- */
-export const NOTHING_TO_ADD = "<nothing-to-add/>";
 const NAME = [..."nothing-to-add"].join("\\p{Cf}*");
 const GAP = "[\\s\\p{Cf}]*";
 const CLOSES = `<${GAP}/${GAP}${NAME}${GAP}>`;

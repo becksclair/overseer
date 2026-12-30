@@ -124,6 +124,7 @@ import {
   snapshotBasis,
 } from "./call-reads.ts";
 import { recordedVoice } from "./call-voice.ts";
+import { calendarOnCall } from "./calendar-on-call.ts";
 import type { Opened } from "./leg-reads.ts";
 import type { OpenCall } from "./hindsight-live.ts";
 import {
@@ -255,6 +256,7 @@ import {
   OPENAI_LIVE_MODEL,
   type BackgroundTrust,
   type LiveGatewayOptions,
+  lastWordsOfCaller,
   phoneHandoffDialogue,
   voiceTroubleOf,
 } from "@overseer/provider-openai";
@@ -699,6 +701,7 @@ import {
   addsNothing,
   NOTHING_TO_ADD,
   REPLY_IS_FOR_VOICE,
+  VOICE_HAS_YOUR_ANSWERS,
   VOICE_SPEAKS_WITH_THEM,
   replyForVoice,
   splitVoiceNote,
@@ -1482,6 +1485,13 @@ export type OperatorRuntimeOptions = Omit<
       trust?: BackgroundTrust;
       sources?: Sources;
     }): void;
+    /** What the work of a call with somebody else has just read, given to her silently. */
+    giveReading?(input: {
+      voiceSessionId: string;
+      providerSessionId: string;
+      reading: string;
+      sources: Sources;
+    }): boolean;
     /** Silent owner whisper-steer injected into an active SkyPhone call. */
     deliverPhoneWhisper?(input: {
       voiceSessionId: string;
@@ -10516,6 +10526,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           const heard = isBrain
             ? [
                 isTypedAddition(claimed) ? TYPED_TOO : HEARD_TOO,
+                taskTrustTier(task) === "external_phone" &&
+                  !isCallOver(claimed.sessionId, claimed.providerSessionId) &&
+                  VOICE_HAS_YOUR_ANSWERS,
                 ...passedOnNotes(claimed),
                 steerOwner &&
                   !isTypedAddition(claimed) &&
@@ -12225,6 +12238,22 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         return connection ? phoneCallBindingForConnection(sessionId, connection) : undefined;
       },
       onPhoneCallToolEvent: emitPhoneCallToolEvent,
+      givenToVoice: (sessionId, tool, data) => {
+        const connection = openAiConnections.get(sessionId);
+        if (connection?.state !== "ready") return false;
+        const locale = sessionLocale(sessionId) ?? "en";
+        const reading = calendarOnCall(tool, data, locale);
+        return (
+          reading !== undefined &&
+          options.openAiRealtime?.giveReading?.({
+            voiceSessionId: sessionId,
+            providerSessionId: connection.providerSessionId,
+            reading,
+            sources: [{ kind: "calendar" }],
+            restsOn: NOTHING,
+          }) === true
+        );
+      },
       isVoiceCallActive,
       whetherCallOver: (sessionId) => {
         const callId = unendedCallId(sessionId);
@@ -15296,6 +15325,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     task.partialTimer.unref?.();
   }
 
+  /** An answer is there and the task goes on with what was added, so it is told at once. */
+  function tellAnswer(task: ActiveTask) {
+    void (task.replyChecks ?? Promise.resolve()).then(() => {
+      if (isActive(task) && task.replies?.some(isUntold)) schedulePartial(task, 0);
+    });
+  }
+
   /**
    * Tells the call what came in and was not told yet, as a part of the result. The log has one
    * outcome for each time that it was due, also if there was nothing to tell.
@@ -15528,6 +15564,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             ...spoken,
             ...(added.length > 0 && { added }),
             ...(pendingAdditions.length > 0 && { pendingAdditions }),
+            ...(newest &&
+              (open.length > 0 || pendingAdditions.length > 0) && {
+                upTo: theirLastWords(task, newest, additions),
+              }),
           },
           repliesOf(task),
         ),
@@ -15985,6 +16025,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         : isAnswered)
     ) {
       if (event.kind === "cancelled" && !alreadyRecorded) stopFirstPart(task, eventId);
+      if (event.kind === "completed") tellAnswer(task);
       // The task goes on with what was added later, so its result has to tell of this one.
       if (
         event.kind === "failed" &&
@@ -16123,6 +16164,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           repliedAt.set(reply, Date.now());
           if (event.lastPromptId !== undefined) answersUntil.set(reply, event.lastPromptId);
           takeReply(task, reply);
+          const latest = task.acceptedFollowups?.at(-1);
+          if (event.isAnswer && latest !== undefined && event.lastPromptId !== latest)
+            tellAnswer(task);
           append(task, {
             ...base,
             type: "AssistantTurnFinal",
@@ -16306,6 +16350,20 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         !task.givenAtStart?.includes(steerId) &&
         (isTheirs ? index > last : at >= 0 && sent.indexOf(steerId) > at),
     );
+  };
+
+  /** What somebody else on the line had said last when that was handed over which a reply answers. */
+  const theirLastWords = (
+    task: ActiveTask,
+    reply: Reply,
+    additions: readonly DurableDelegationSteer[],
+  ) => {
+    const until = answersUntil.get(reply);
+    const handedOver =
+      until === task.commandId
+        ? task.instruction
+        : additions.find(({ steerId }) => steerId === until)?.instruction;
+    return lastWordsOfCaller(handedOver ?? "");
   };
 
   /**

@@ -1682,6 +1682,9 @@ describe("brain operator", () => {
     expect(
       run.flatMap((event) => (event.kind === "assistant-text" ? event.lastPromptId : [])),
     ).toEqual(["c1", "c2"]);
+    expect(
+      run.flatMap((event) => (event.kind === "assistant-text" ? [event.isAnswer] : [])),
+    ).toEqual([true, true]);
     expect(run.at(-1)?.kind).toBe("completed");
     expect(fixture.requests.map((r) => r.lastUserText)).toEqual(["first", "actually, second"]);
   });

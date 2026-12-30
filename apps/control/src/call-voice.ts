@@ -11,6 +11,7 @@ const TELLING = [
   "enqueueIdleNudge",
   "deliverVisualAnswer",
   "deliverPhoneWhisper",
+  "giveReading",
 ] as const satisfies readonly (keyof Voice)[];
 type Telling = (typeof TELLING)[number];
 
