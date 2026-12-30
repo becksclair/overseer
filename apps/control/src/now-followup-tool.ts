@@ -6,6 +6,7 @@ import { z } from "zod";
 import { ContainedDirectory } from "./contained-directory.ts";
 import {
   applyAsyncScrubber,
+  cardsIn,
   findClosedFenceLineIndices,
   isPlainSetextHeadingCandidate,
   normalizeMarkdownHeadingTitle,
@@ -197,7 +198,9 @@ export type NowFollowupOptions = {
 };
 
 function sanitizeInlineFragment(raw: string, options: NowFollowupOptions): string {
+  // The note is the owner's own, like the report of a call.
   const scrubbed = scrubPersonalData(raw, {
+    reportOf: cardsIn(raw),
     extraSecrets: options.extraSecrets,
     extraScrubber: options.extraScrubber,
   });
@@ -897,7 +900,7 @@ class NowFollowupWriter {
           name: appendNowFollowupToolName,
           description:
             "Append a single follow-up bullet to Bex's `00 System/Now.md` note under `Needs review`, `Assistant Tasks`, or `Waiting`. " +
-            "Append-only: never modifies or deletes existing notes. Accidental sensitive tokens are scrubbed automatically before writing.",
+            "Append-only: never modifies or deletes existing notes. Card details and passwords are scrubbed automatically before writing.",
           inputSchema: inputSchema.omit({ trackingId: true }),
           validateRawArguments: true as const,
         },

@@ -29,8 +29,8 @@ export type PersonalDataScrubOptions = {
   /** For the same: details of a card stand near this text, so a short code can be one of them. */
   isNearCard?: boolean;
   /**
-   * For what the owner reads of a call: the cards that were talked of on it. Codes that were said
-   * there stay with the rest of the line, and so does a date if there was no card.
+   * For what the owner reads of a call: the cards that were talked of on it. Codes, account numbers
+   * and identity numbers that were said there stay, and so does a date if there was no card.
    */
   reportOf?: ReturnType<typeof cardsIn>;
   /** Optional additional daemon-side scrubber callback (for example passphrase scrubbing). */
@@ -514,12 +514,23 @@ const CARD_DETAILS = [
   /\b(?:cvv|cvc)2?\b|\bcard[ \t]+(?:pin|verification|security)\b/i,
 ];
 
+const blank = (match: string) => " ".repeat(match.length);
+
+const replaceIbans = (text: string, replacement: (iban: string) => string) =>
+  text.replace(GENERAL_IBAN_CANDIDATE_RE, (match) => {
+    const end = Math.max(findValidIsoIbanPrefixEnd(match), 0);
+    return (end ? replacement(match.slice(0, end)) : "") + match.slice(end);
+  });
+
 /** The cards in all that was said on a call. An offer can expire too, so a date alone is none. */
-export const cardsIn = (said: string) => ({
-  hasCard:
-    CARD_DETAILS.some((detail) => said.search(detail) >= 0) ||
-    !!said.match(CARD_CANDIDATE_RE)?.some(isCardNumber),
-});
+export function cardsIn(said: string) {
+  // Some groups of an account number look like a card.
+  const text = replaceIbans(said, blank);
+  const hasCard =
+    CARD_DETAILS.some((detail) => text.search(detail) >= 0) ||
+    !!text.match(CARD_CANDIDATE_RE)?.some(isCardNumber);
+  return { hasCard };
+}
 
 /** Whether `text` has details of a payment card. */
 export const hasCardDetails = (text: string) =>
@@ -555,24 +566,20 @@ const SAID_CODE = "\\d(?:[ -]?\\d){2,7}";
 const saidCodes = (code: string) =>
   `(?:(?<=\\b(?:${ONE_TIME_LABEL}|pin(?:[ \\t]+code)?|clave|security[ \\t]+code|c[oó]digo[ \\t]+de[ \\t]+seguridad)[*_\`"' \\t:=#-]{0,12})${code}(?:(?:[,/][ \\t]*|[ \\t]+)${code})*|(?<=\\b(?:${ONE_TIME_LABEL})[*_\`"' \\t]{0,6}[:=][*_\`"' \\t]{0,6})[\\p{L}\\d]{4,10})${CODE_ENDS}`;
 
-const blank = (match: string) => " ".repeat(match.length);
-
 /** Puts the codes of the matter out of sight, so that no rule redacts them, and lists them. */
 function hideCodes(
   input: string,
   { matterCodes = [], isNearCard, reportOf }: PersonalDataScrubOptions,
 ) {
-  const text = input.replaceAll("\uE000", "");
   const hidden: string[] = [];
+  const hide = (value: string) => `\uE000${hidden.push(value) - 1}\uE000`;
+  let text = input.replaceAll("\uE000", "");
+  if (reportOf) text = replaceIbans(text, hide);
   const hasCard = reportOf ? reportOf.hasCard : isNearCard || hasCardDetails(text);
   // A group of a longer number is no code either.
-  const searched = text
+  const searched = replaceIbans(text, blank)
     .replace(LABELED_CARD_RE, blank)
-    .replace(CARD_CANDIDATE_RE, (match) => (isCardNumber(match) ? blank(match) : match))
-    .replace(GENERAL_IBAN_CANDIDATE_RE, (match) => {
-      const end = Math.max(findValidIsoIbanPrefixEnd(match), 0);
-      return blank(match.slice(0, end)) + match.slice(end);
-    });
+    .replace(CARD_CANDIDATE_RE, (match) => (isCardNumber(match) ? blank(match) : match));
 
   const named = matterCodes
     .filter(isCode)
@@ -586,7 +593,7 @@ function hideCodes(
   for (const { 0: code, index } of searched.matchAll(new RegExp(wanted.join("|"), "giu"))) {
     // As short as a card's own codes.
     if (hasCard && /^(?:\d[^\p{L}\d]*){3,4}$/u.test(code)) continue;
-    kept += `${text.slice(from, index)}\uE000${hidden.push(code) - 1}\uE000`;
+    kept += text.slice(from, index) + hide(code);
     from = index + code.length;
   }
   return { text: kept + text.slice(from), hidden };
@@ -879,27 +886,27 @@ export function scrubPersonalDataDetailed(
   replace(BEARER_TOKEN_RE, `$1 ${REDACTED_PLACEHOLDER}`);
 
   // 5. IBANs (labeled, Spanish ES..., and general ISO 13616 including 1-char trailing groups)
-  replace(LABELED_IBAN_RE, (match, label) => {
-    const bodyStart = match.search(/[A-Za-z]{2}\d{2}/);
-    if (bodyStart < 0) {
+  if (!reportOf) {
+    replace(LABELED_IBAN_RE, (match, label) => {
+      const bodyStart = match.search(/[A-Za-z]{2}\d{2}/);
+      if (bodyStart < 0) {
+        redactionCount++;
+        return `${label}: ${REDACTED_PLACEHOLDER}`;
+      }
+      const candidate = match.slice(bodyStart);
+      const prefixEnd = findValidIsoIbanPrefixEnd(candidate);
       redactionCount++;
+      if (prefixEnd > 0 && prefixEnd < candidate.length) {
+        return `${label}: ${REDACTED_PLACEHOLDER}${candidate.slice(prefixEnd)}`;
+      }
       return `${label}: ${REDACTED_PLACEHOLDER}`;
-    }
-    const candidate = match.slice(bodyStart);
-    const prefixEnd = findValidIsoIbanPrefixEnd(candidate);
-    redactionCount++;
-    if (prefixEnd > 0 && prefixEnd < candidate.length) {
-      return `${label}: ${REDACTED_PLACEHOLDER}${candidate.slice(prefixEnd)}`;
-    }
-    return `${label}: ${REDACTED_PLACEHOLDER}`;
-  });
-  replace(SPANISH_IBAN_RE, REDACTED_PLACEHOLDER);
-  text = text.replace(GENERAL_IBAN_CANDIDATE_RE, (match) => {
-    const prefixEnd = findValidIsoIbanPrefixEnd(match);
-    if (prefixEnd < 0) return match;
-    redactionCount++;
-    return `${REDACTED_PLACEHOLDER}${match.slice(prefixEnd)}`;
-  });
+    });
+    replace(SPANISH_IBAN_RE, REDACTED_PLACEHOLDER);
+    text = replaceIbans(text, () => {
+      redactionCount++;
+      return REDACTED_PLACEHOLDER;
+    });
+  }
 
   // 6. Payment card numbers + labeled CVV/CVC/expiry/PINs
   replace(LABELED_CARD_RE, `$1$2${REDACTED_PLACEHOLDER}`);
@@ -914,13 +921,15 @@ export function scrubPersonalDataDetailed(
   replace(LABELED_PIN_CONTEXT_RE, `$1$2: ${REDACTED_PLACEHOLDER}`);
 
   // 7. Spanish DNI, NIE, and labeled Passport/NIF/NSS/SSN
-  replace(LABELED_GOV_ID_RE, (match, label, value) => {
-    if (!/\d/.test(value)) return match;
-    redactionCount++;
-    return `${label}: ${REDACTED_PLACEHOLDER}`;
-  });
-  replace(SPANISH_DNI_RE, REDACTED_PLACEHOLDER);
-  replace(SPANISH_NIE_RE, REDACTED_PLACEHOLDER);
+  if (!reportOf) {
+    replace(LABELED_GOV_ID_RE, (match, label, value) => {
+      if (!/\d/.test(value)) return match;
+      redactionCount++;
+      return `${label}: ${REDACTED_PLACEHOLDER}`;
+    });
+    replace(SPANISH_DNI_RE, REDACTED_PLACEHOLDER);
+    replace(SPANISH_NIE_RE, REDACTED_PLACEHOLDER);
+  }
 
   if (kept)
     text = text.replace(/\uE000(\d+)\uE000/gu, (_, index) => kept.hidden[Number(index)] ?? "");

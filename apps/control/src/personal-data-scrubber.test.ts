@@ -635,6 +635,11 @@ test("what else a call can go on about reaches the owner as it was said", () => 
     "Verification code: 4 4 7 1 and it holds until Thursday.",
     "You can pay by card. PIN: 4471 for the gate.",
     "# Documents\nBring the lease.",
+    "The deposit goes to IBAN ES91 2100 0418 4502 0005 1332, by Thursday. PIN: 4471.",
+    "IBAN: GB82 WEST 1234 5698 7654 32 today",
+    // Four of its groups look like a card.
+    "Pay to ES88 4111 1111 1111 1111 1332, clave: 4471",
+    "DNI: 12345678Z, NIE X1234567L, passport AAB123456",
   ])
     expect(reported(said)).toBe(said);
 });
