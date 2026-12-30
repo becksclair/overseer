@@ -2466,8 +2466,13 @@ const doubtsCodes = async () =>
     codes: ["SN55027", "QF3085"].map((code) => ({ code, sure: false })),
   }) as const;
 
-for (const way of ["placed", "made back to her"])
-  test(`a number that she looked up on a call ${way} is not for the owner to check`, async () => {
+for (const [way, end] of [
+  ["placed", "."],
+  ["placed", ""],
+  ["placed", "..."],
+  ["made back to her", "."],
+] as const)
+  test(`a number that she looked up on a call ${way} is not to be checked, with "${end}"`, async () => {
     const isBack = way === "made back to her";
     const options = { judgeErrand: doubtsCodes, judgeCallback: doubtsCodes };
     const line = isBack ? await callsOff(options) : { ...(await setup(options)), back: undefined };
@@ -2476,7 +2481,7 @@ for (const way of ["placed", "made back to her"])
     call.says("user", "Which serial number does it have?", 2_000);
     // What it leaves for the voice begins with a number of its own.
     const note = `<${voiceNoteTag("line")}>2 pairs came with it.</${voiceNoteTag("line")}>`;
-    await call.ask("They want the serial number.", [{ says: `It is SN-55027\n${note}` }]);
+    await call.ask("They want the serial number.", [{ says: `It is SN-55027${end}\n${note}` }]);
     call.says("assistant", "It is SN-55027. Is my reference QF-3085?", 3_000);
     call.says("user", "Yes, SN-55027. That is right.", 4_000);
     await call.hangUp();

@@ -2133,7 +2133,7 @@ function outcomeOfWork(event: EventEnvelope): string {
     case "AssistantTurnFinal":
       return spokenOnCall([event]).length
         ? ""
-        : [event.payload.text, event.payload.forVoice].filter(Boolean).join(". ");
+        : [event.payload.text, event.payload.forVoice].filter(Boolean).join("\n");
     case "TaskFailed":
       return `This ended without a result: ${event.payload.message}`;
     case "TaskCancelled":

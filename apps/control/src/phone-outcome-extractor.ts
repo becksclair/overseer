@@ -957,7 +957,9 @@ const foundCodes = (
         turn.speaker === "venue" ? digitPairs(writtenCodes(turn.text, 1).join("")) : [],
       ),
     );
-    return writtenCodes(text).filter(
+    // What it wrote and what it left for the voice are lines of their own.
+    const written = text.split(/\r?\n/u).flatMap((line) => writtenCodes(line));
+    return written.filter(
       (code) => !said.has(code) && !digitPairs(code).some((pair) => theirs.has(pair)),
     );
   });
