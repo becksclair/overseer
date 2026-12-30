@@ -77,6 +77,28 @@ test("writes down a code as it was spoken", () => {
     expect(writtenCodes(said)).toEqual([...written]);
 });
 
+test("a code that is said again beside itself is one code", () => {
+  for (const [said, ...written] of [
+    ["La referencia es QF-3085 —cu de queso, efe de Francia—.", "QF3085", "3085"],
+    ["QF-3085, cu de queso y efe de Francia. Gracias", "QF3085", "3085"],
+    // The word for the first letter is wrong.
+    ["Es cu de Córdoba, efe de Francia: QF-3085, tres, cero, ocho, cinco.", "QF3085", "3085"],
+    ["QF-3085: cu de queso, efe de Francia, guion, tres, cero, ocho, cinco.", "QF3085", "3085"],
+    ["Q for Quebec, F for Foxtrot, three zero eight five, QF3085, QF-3085", "QF3085", "3085"],
+    ["7741-LM, L for Lima, M for Mike", "7741LM", "7741"],
+    ["M-300, M for Mike", "M300"],
+    ["300055866, three zero zero zero, five five, eight six six", "300055866"],
+    // What says something new goes on with it.
+    ["QF-3085, two", "QF30852", "30852"],
+    ["QF-3085, three zero eight six", "QF30853086", "30853086"],
+    ["W for Whiskey, one two three, W for Whiskey", "W123W"],
+    ["K-4408, K", "K4408K"],
+    ["AB-12, 12", "AB1212", "1212"],
+    ["4567 4567", "45674567"],
+  ] as const)
+    expect(writtenCodes(said)).toEqual([...written]);
+});
+
 test("accepts a code however the listener writes it", () => {
   for (const [said, ...heard] of [
     [
