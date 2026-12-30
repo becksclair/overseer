@@ -793,6 +793,7 @@ function leavesAll() {
     },
     open: async () => operator,
     context: () => ({}),
+    language: () => "en",
     answersSince: () => ({ texts: [], sources: [] }),
     transaction: (work) => work(),
     post: () => () => {},

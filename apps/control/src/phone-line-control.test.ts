@@ -901,6 +901,7 @@ describe("PhoneLineControlBridge asPhoneCallControlAdapter", () => {
     let resolved = false;
     const resultPromise = invoke(sendDtmfToolName, {
       digits: "123#",
+      purpose: "number",
       pauseMs: 400,
       sendAs: "audio_tone",
     }).then((result) => {
@@ -939,6 +940,8 @@ describe("PhoneLineControlBridge asPhoneCallControlAdapter", () => {
         at: TIMESTAMP,
         outcome: "completed",
         digits: "123#",
+        purpose: "number",
+        sentAs: "audio_tone",
         pauseMs: 400,
       },
     ]);

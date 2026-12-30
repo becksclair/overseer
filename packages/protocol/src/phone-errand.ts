@@ -252,7 +252,7 @@ export const phoneErrandBriefSnapshotSchema = z
   .strict();
 export type PhoneErrandBriefSnapshot = z.infer<typeof phoneErrandBriefSnapshotSchema>;
 
-/** Durable scrubbed operational state for an outbound phone errand (`recordCalls` is always false). */
+/** An errand itself keeps no audio. Each phone call has its own recording policy. */
 export const phoneErrandRecordSchema = z
   .object({
     errandId: boundedSafeString(128),

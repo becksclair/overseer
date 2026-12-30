@@ -174,7 +174,7 @@ describe("PhoneInbox rendering", () => {
     expect(html).toContain('aria-label="Phone inbox"');
     expect(html).toContain("Phone inbox");
     expect(html).toContain("1 unread");
-    expect(html).toContain("No call audio recorded");
+    expect(html).not.toContain("No call audio recorded");
     expect(html).toContain("Pending decisions (1)");
     expect(html).toContain("Approve repair quote?");
     expect(html).toContain("Updates (1)");
@@ -193,7 +193,7 @@ describe("PhoneInbox rendering", () => {
     expect(html).toContain("Open items");
     expect(html).toContain("Bring the registration document");
     expect(html).toContain("Scrubbed transcript (4)");
-    expect(html).toContain("Passphrase-scrubbed. Call audio is not recorded.");
+    expect(html).not.toContain("Call audio is not recorded.");
     expect(html).toContain("Caller");
     expect(html).toContain("Hola, la reparación está lista.");
     expect(html).toContain("Assistant");

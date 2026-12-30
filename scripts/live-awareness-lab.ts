@@ -102,12 +102,20 @@ export type LabMessage = {
 };
 export type LabMemory = { text: string; domain: "relationship" | "private" };
 
+/** The calendar that the phone line keeps for itself beside the owner's. */
+const SAVED_BY_HER = "phone-line@lab.invalid";
+
 export type LabDay = {
   /** A closed web for objectives. Unknown addresses return 404 from the fixture. */
   publicWeb?: {
     pages: Record<string, { title?: string; text: string }>;
     searchResults?: { title: string; url: string; snippet: string }[];
   };
+  /**
+   * The calendar that the phone line reads and saves to with its own tools, as in an installation.
+   * What is saved there is in `controls.jsonl`. Times have their offset.
+   */
+  phoneCalendar?: readonly { title: string; start: string; end: string }[];
   notes: Record<Note, string>;
   /** Further notes in the vault, by name. */
   otherNotes?: Readonly<Record<string, string>>;
@@ -862,8 +870,23 @@ export async function openLab(options: {
       closers.push(connector.stop);
       await connector.setup(home);
     }
-    const webFixture = day.publicWeb && join(home, "webFixture.json");
-    if (webFixture) await writeFile(webFixture, JSON.stringify({ publicWeb: day.publicWeb }));
+    const phoneTools = (day.publicWeb || day.phoneCalendar) && join(home, "phoneToolsFixture.json");
+    if (phoneTools)
+      await writeFile(
+        phoneTools,
+        JSON.stringify({
+          publicWeb: day.publicWeb,
+          calendar: day.phoneCalendar && {
+            calendars: [{ calendarId: "primary" }, { calendarId: SAVED_BY_HER }],
+            paCalendarId: SAVED_BY_HER,
+            events: day.phoneCalendar.map(({ title, start, end }) => ({
+              summary: title,
+              start,
+              end,
+            })),
+          },
+        }),
+      );
     const credentials = options.standalone ? {} : await loadSelftestBrainEnv({ walled: true });
     const apiKey = projectOpenAiKey(options.standalone ? { daemon: "" } : {});
     if (!apiKey) throw new Error("OPENAI_API_KEY is needed");
@@ -911,7 +934,7 @@ export async function openLab(options: {
       env: {
         ...environment,
         ...memory.env,
-        ...(webFixture && { OVERSEER_SELFTEST_PHONE_TOOLS_FIXTURE: webFixture }),
+        ...(phoneTools && { OVERSEER_SELFTEST_PHONE_TOOLS_FIXTURE: phoneTools }),
         ...(phoneLinePersonaId && {
           OVERSEER_SELFTEST_PHONE_TOOLS_LOG: join(evidence, "controls.jsonl"),
         }),
@@ -934,7 +957,7 @@ export async function openLab(options: {
           ? { OVERSEER_VOICE_REHEARSAL_URL: rehearsal.url("assistant") }
           : {
               OVERSEER_RECORD_CALLS_DIR: evidence,
-              // Calls with other people are never recorded otherwise. Here both sides are made up.
+              // Keep the original stereo WAV as lab evidence.
               OVERSEER_VOICE_SELFTEST_ALLOW_PHONE_RECORDING: "1",
             }),
         // Calls with other people are tried with the settings of an installation, where the notes are
@@ -1030,6 +1053,7 @@ export async function openLab(options: {
     await request("/v1/settings/phone-line", "PUT", {
       ...phoneLine,
       expectedRevision: revision,
+      recordPhoneCalls: !rehearsal,
       outboundCompanionDeviceId: deviceId,
       ...(phoneLinePersonaId && {
         inboundPersonaId: phoneLinePersonaId,

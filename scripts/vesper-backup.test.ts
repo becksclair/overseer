@@ -328,6 +328,20 @@ describe("Vesper backup tooling", () => {
     writeFileSync(join(spool, id), "payload");
     writeFileSync(join(spool, "unrelated"), "ignore");
     symlinkSync("original-ledger", join(spool, ".overseer-attachment-spool-v1"));
+    const profile = Bun.spawnSync(
+      [
+        "bash",
+        "-c",
+        'source "$1"; printf "%s" "$OPTIONAL_FILES"',
+        "backup",
+        join(dirname(script), "svartal.env"),
+      ],
+      { env: { HOME: root, PATH: process.env.PATH } },
+    );
+    expect(profile.exitCode).toBe(0);
+    const recordings = join(root, "Library/Application Support/Overseer/phone-recordings");
+    mkdirSync(recordings, { recursive: true });
+    writeFileSync(join(recordings, "call.mp3"), "both voices");
     const settings = join(root, "test settings");
     writeFileSync(settings, "fixture");
     const { path, db } = walDatabase(root, "overseer.sqlite", "row");
@@ -337,7 +351,9 @@ describe("Vesper backup tooling", () => {
       PATH: `${root}:${process.env.PATH}`,
       OVERSEER_SQLITE_DBS: path,
       OVERSEER_ATTACHMENTS: spool,
-      OPTIONAL_FILES: [settings, join(root, "cleared-setting")].join("\n"),
+      OPTIONAL_FILES: [settings, join(root, "cleared-setting"), profile.stdout.toString()].join(
+        "\n",
+      ),
       RESTIC_REPOSITORY: "local:/tmp/unused-repo",
       STUB_RESTIC_LOG: join(root, "restic.log"),
       STUB_CAPTURE_DIR: capture,
@@ -354,6 +370,9 @@ describe("Vesper backup tooling", () => {
       expect(readdirSync(staged)).toEqual([id]);
       expect(readFileSync(join(staged, id), "utf8")).toBe("payload");
       expect(readFileSync(join(capture, "staged", "files", settings), "utf8")).toBe("fixture");
+      expect(readFileSync(join(capture, "staged", "files", recordings, "call.mp3"), "utf8")).toBe(
+        "both voices",
+      );
       expect((await runBackup({ ...env, BACKUP_FILES: join(root, "missing") })).code).not.toBe(0);
       writeFileSync(join(spool, id), "corrupted");
       expect((await runBackup(env)).stderr).toContain("Attachment integrity check failed");
