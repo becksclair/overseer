@@ -202,6 +202,16 @@ describe.skipIf(!resolveNodeReplBinary())("variables over a restart", () => {
     expect(readdirSync(savedIn)).toEqual(["main@0"]);
   });
 
+  test("an error that nothing caught takes no variables with it", async () => {
+    const { run } = startedOn(savedHere());
+    await run(`let kept = { seen: 1 };`);
+    await run(`Promise.reject(new Error("nobody waits"));`).catch(() => undefined);
+    expect(await run(`kept.more = 2; nodeRepl.write(JSON.stringify(kept))`)).toEndWith(
+      '{"seen":1,"more":2}',
+    );
+    expect(await run(`nodeRepl.write(kept.more)`)).toBe("2");
+  });
+
   test("only the last script's large values come back, each under its own number", async () => {
     const savedIn = savedHere();
     const before = startedOn(savedIn);

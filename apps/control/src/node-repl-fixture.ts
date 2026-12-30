@@ -68,7 +68,7 @@ export const sessionHere = (): OperatorToolBinding => ({
       isError = true;
       written.push(String(error));
     }
-    await access.settled(await Reflect.get(own, "__overseer")?.left(access.key));
+    await access.settled(async () => Reflect.get(own, "__overseer")?.left(access.key) ?? null);
     const data = { text: written.join("\n"), images: [], isError };
     return { kind: "untrusted", source: "node-repl", data };
   },
