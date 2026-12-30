@@ -1954,6 +1954,8 @@ type ActiveCall = {
    * thinking or commentary append cancels pending acknowledgements, so watch updates wait.
    */
   ackDueUntil?: number;
+  /** The same, whatever is heard of her meanwhile: that can be older than the handover. */
+  ackOpenUntil?: number | undefined;
   /** How long Live was told to wait before it asks for one. Without it, not at all. */
   ackDelayMs?: number;
   /** One that a recording would get, if it was a recording that she had heard up to `since`. */
@@ -7179,7 +7181,8 @@ export class OpenAiLiveGateway {
       return this.tell(call, delegationId, openAiPrompts(call.locale).desktopRetired);
     if (call.standby) this.setStandby(call, false, eventId);
     const { phoneMenu, ackDelayMs = 0 } = call;
-    if (!call.analysis) call.ackDueUntil = Date.now() + ackDelayMs + this.timing.ackWindowMs;
+    if (!call.analysis)
+      call.ackDueUntil = call.ackOpenUntil = Date.now() + ackDelayMs + this.timing.ackWindowMs;
     if (phoneMenu?.isKnownMachine()) {
       const since = phoneMenu.heardThem;
       call.ackForNobody = { delegationId, since, until: Date.now() + ackDelayMs };
@@ -11038,16 +11041,18 @@ export class OpenAiLiveGateway {
     // Live has asked for it by then.
     if (Date.now() >= until) call.ackForNobody = undefined;
     else if (phoneMenu.isMachine(since) && this.append(call, "thinking", delegationId, "", []))
-      call.ackForNobody = call.ackDueUntil = undefined;
+      call.ackForNobody = call.ackDueUntil = call.ackOpenUntil = undefined;
   }
 
-  /** She learns who is on the line now. That a person is must not call off what is said to them. */
-  private noteLine(call: ActiveCall, who: "machine" | "person", holds: () => boolean): void {
-    const waitMs = who === "person" ? (call.ackDueUntil ?? 0) - Date.now() : 0;
-    const again = () => holds() && this.noteLine(call, who, holds);
+  /**
+   * A silent note on what goes on at the other end. It would call off an acknowledgement that a
+   * person may be waiting for, so it comes after that, also when it is given once more.
+   */
+  private noteLine(call: ActiveCall, note: string, holds: () => boolean = () => true): void {
+    const again = () => holds() && this.noteLine(call, note, holds);
+    const waitMs = (call.ackOpenUntil ?? 0) - Date.now();
     if (waitMs > 0) setTimeout(again, waitMs).unref?.();
-    else if (this.append(call, "thinking", undefined, ON_THE_LINE_NOW[call.language][who], []))
-      this.ifRefused(call, again);
+    else if (this.append(call, "thinking", undefined, note, [])) this.ifRefused(call, again);
   }
 
   /** A phone-call handoff for the sandboxed Brain operator, with everything said on the call. */
@@ -11091,11 +11096,11 @@ export class OpenAiLiveGateway {
         last = now;
         this.callOffAcknowledgement(call);
       },
-      onPressed: (key) => this.giveNote(call, openAiPrompts(call.locale).menuKeyPressed(key)),
+      onPressed: (key) => this.noteLine(call, openAiPrompts(call.locale).menuKeyPressed(key)),
       onLine: (who, holds) => {
         this.timeAcknowledgements(call);
         if (who === "person") call.ackForNobody = undefined;
-        this.noteLine(call, who, holds);
+        this.noteLine(call, ON_THE_LINE_NOW[call.language][who], holds);
       },
       onNotTaken: (tries) => {
         // A call can be over by now, but not replaced by a voice that met no menu yet.

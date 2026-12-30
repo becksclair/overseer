@@ -1463,6 +1463,49 @@ test("a handover right after new words is acknowledged only if they turn out to 
     }
 });
 
+test("no note on the line takes the acknowledgement from a person who has just come on", async () => {
+  const { machine, person } = ON_THE_LINE_NOW["it-IT"];
+  const pressed = "Key 2 was just pressed";
+  for (const meanwhile of ["she is heard", "it is refused", "a key is refused"] as const) {
+    const late = Promise.withResolvers<void>();
+    using call = await ring(async ({ now }) => {
+      if (!now.join().includes("Per che giorno?"))
+        return verdict(meanwhile === "a key is refused" ? "2" : undefined);
+      await late.promise;
+      return verdict(undefined, "person");
+    });
+    call.say("Per gli orari, due.");
+    await until(() =>
+      call
+        .given("thinking")
+        .some((note) =>
+          meanwhile === "a key is refused" ? note.startsWith(pressed) : note === machine,
+        ),
+    );
+    call.say(" Per che giorno?");
+    call.handOver();
+    const silent = call.given("thinking");
+    if (meanwhile === "she is heard") call.say(" ", "output");
+    else {
+      call.takesAllBut(
+        silent.find((note) =>
+          meanwhile === "a key is refused" ? note.startsWith(pressed) : note === machine,
+        )!,
+      );
+      await until(() => call.log.some(({ type }) => type === "append.refused"));
+    }
+    await Bun.sleep(300);
+    late.resolve();
+    await until(() => call.ackDelays().length === 2);
+    await Bun.sleep(2_400);
+    expect(call.given("thinking")).toEqual(silent);
+
+    await until(() => call.given("thinking").includes(person));
+    // By then nobody needs to hear of the recording any more.
+    expect(call.given("thinking").filter((note) => note === machine)).toHaveLength(1);
+  }
+});
+
 test("who hears her acknowledge a handover is known after a gap in the connection", async () => {
   using call = await ring(async () => verdict());
   call.say("Per gli orari,");
