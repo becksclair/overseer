@@ -36,7 +36,7 @@ async function setup({
   /** What the owner has their conversation in. */
   locale?: "en" | "es-ES";
 } & Partial<OperatorRuntimeOptions> = {}) {
-  const realtime = new FakePhoneLines();
+  const realtime = new FakePhoneLines({ namesSession: true });
   const work = await startTypedWork({
     openAiRealtime: realtime,
     jobAlertTiming: { seenWaitMs: 1, reconnectWaitMs: 1, startDelayMs: 0 },
