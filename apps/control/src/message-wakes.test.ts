@@ -302,14 +302,18 @@ test("no app is needed, only reads are offered, and the next wake sees her own w
 });
 
 test.each([
-  ["the one used last", { withheld: false, goesTo: "owner", language: "en" }],
+  ["the one used last", { change: undefined, goesTo: "owner", language: "en" }],
+  [
+    "also one from the archive",
+    { change: "kind = 'archived_session'", goesTo: "owner", language: "en" },
+  ],
   [
     "the next one if that left memory",
-    { withheld: true, goesTo: "opened later", language: "es-ES" },
+    { change: "withheld = 1", goesTo: "opened later", language: "es-ES" },
   ],
 ] as const)(
   "her own post goes to the conversation whose language notices have: %s",
-  async (_, { withheld, goesTo, language }) => {
+  async (_, { change, goesTo, language }) => {
     using clock = stoppedClock();
     const f = await setup();
     const { ledger } = f;
@@ -318,7 +322,8 @@ test.each([
       exchange(ledger, "opened later", "¿Limones?", "Dos.");
       await clock.pass(1000);
       exchange(ledger, "owner", "Lemons?", "Two.");
-      if (withheld) ledger.conversation.withhold("owner");
+      if (change)
+        ledger.database.run(`UPDATE conversation_legs SET ${change} WHERE session_id = 'owner'`);
       expect(ownerLanguage(ledger)).toBe(language);
 
       await f.receive();
