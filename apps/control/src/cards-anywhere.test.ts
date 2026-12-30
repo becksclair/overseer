@@ -36,6 +36,9 @@ import {
   type Card,
   codingLane,
   openRequestsIn,
+  lastBlock,
+  waitsAgain,
+  writes,
   send,
   startTypedWork,
   type Step,
@@ -111,17 +114,87 @@ async function devices(options: Partial<OperatorRuntimeOptions> = {}) {
  * Asks for something that a plugin only does with approval, and waits for its card. A helper that
  * is not waited for asks after the turn that started it.
  */
-async function ask(work: Work, on: Device, isWaitedFor = true) {
+async function ask(
+  work: Work,
+  on: Device,
+  wait: "spawn" | "answer" | "neither" = "spawn",
+  to = "Ana",
+) {
   const id = await on.upload("menu.txt", "Menu");
-  const [name, args] = send("Ana", `overseer-file:${id}`);
-  work.follow([[name, { ...args, ...(!isWaitedFor && { wait: false }) }]]);
-  const input = task(on.sessionId, on.socket.epoch, "send", "Order the menu for Ana");
+  const [name, args] = send(to, `overseer-file:${id}`);
+  work.follow([
+    [name, { ...args, ...(wait === "neither" && { wait: false }) }],
+    ...(wait === "answer" ? [waitsAgain] : []),
+  ]);
+  const input = task(on.sessionId, on.socket.epoch, "send", `Order the menu for ${to}`);
   input.payload.attachmentIds.push(id);
   on.socket.send({ ...input, source: on.sessionId === "mac" ? "desktop" : "android" });
   return (await on.card()) as Card;
 }
-const isDone = (work: Work, id = "send") => until(() => work.state(id) === "completed");
+const requestEnded = (work: Work, id = "send") => until(() => work.state(id) === "completed");
+/** A spawn can return with the card still up. Its request ending says nothing about the action. */
+async function isDone(work: Work, id = "send") {
+  await requestEnded(work, id);
+  await work.coordinator.whenDone(`task-${id}`);
+}
 const quiet = () => Bun.sleep(150);
+
+describe("a helper whose request ended with its card still up", () => {
+  for (const restart of [false, true]) {
+    test.each([
+      ["approve", "Ana", "The plugin answered the call.", "The menu went out."],
+      [
+        "approve",
+        "Nobody",
+        "The plugin answered the call with an error.",
+        "The attachment failed.",
+      ],
+      ["deny", "Ana", "declined it.", "You declined the attachment."],
+    ] as const)(
+      `%s for %s, ${restart ? "restart before the report" : "without a restart"}`,
+      async (decision, to, outcome, message) => {
+        const { work, mac, tablet } = await devices();
+        const other = await tablet();
+        const { approvalId } = await ask(work, await mac(), "spawn", to);
+        await requestEnded(work);
+        expect(work.received).toEqual([]);
+        const posts = () =>
+          work.ledger
+            .replay("mac", 0)
+            .events.filter(({ eventId }) => eventId.startsWith("own-post:"))
+            .map(({ payload }) => (payload as { text: string }).text);
+        const pending = () =>
+          work.ledger.database.query("SELECT 1 FROM job_alerts WHERE task_id = 'task-send'").get();
+        if (restart) work.holdReports();
+        work.follow([writes(message)]);
+        other.elsewhere(other.approval(await other.sees(approvalId), decision));
+        if (restart) {
+          await until(
+            () =>
+              work.ledger.database
+                .query(
+                  "SELECT 1 FROM brain_subagent_events WHERE event_type = 'owner_card' AND detail_json ->> 'state' = ?",
+                )
+                .get(decision === "deny" ? "declined" : to === "Nobody" ? "refused" : "done"),
+            "the recorded card outcome",
+          );
+          expect(posts()).toEqual([]);
+          await work.restart();
+        }
+        await until(() => !pending(), "the job to settle");
+        const turns = () => work.requests.filter((r) => r.tools.includes("write_to_owner"));
+        expect(turns()).toHaveLength(1);
+        expect(lastBlock(turns()[0]!.text)).toContain(outcome);
+        expect(posts()).toEqual([message]);
+        await work.restart();
+        await (await mac()).say("next", "What time is it?", [], []);
+        expect(turns()).toHaveLength(1);
+        expect(posts()).toEqual([message]);
+        expect(work.received).toEqual(decision === "approve" && to === "Ana" ? [FILE] : []);
+      },
+    );
+  }
+});
 
 async function pairAgain(work: Work) {
   const phoneKey = "a".repeat(64);
@@ -156,7 +229,7 @@ test("a pending approval can still run exactly once after the phone pairs again"
   const { approvalId } = await ask(work, pocket);
   const answer = desk.approval(await desk.sees(approvalId));
   await pairAgain(work);
-  expect(work.state("send")).toBe("active");
+  expect(desk.shown().open.map((c) => c.cardId)).toContain(approvalId);
   desk.elsewhere(answer);
   expect(await desk.reply(answer)).toMatchObject({ outcome: { status: "succeeded" } });
   await isDone(work);
@@ -250,8 +323,8 @@ describe("a card is answered on whichever device the owner has", () => {
     const { work, mac, phone } = await devices();
     const desk = await mac();
     const pocket = await phone();
-    const { approvalId } = await ask(work, desk, false);
-    await isDone(work);
+    const { approvalId } = await ask(work, desk, "neither");
+    await requestEnded(work);
     await desk.left();
     const answer = pocket.approval(await pocket.sees(approvalId));
     pocket.elsewhere(answer);
@@ -498,17 +571,23 @@ describe("one card has one answer", () => {
 });
 
 /** A card that waits on the phone's screen, and an answer to it that was not sent yet. */
-async function waiting() {
+async function waiting(kind: "unsaved" | "cancellable" = "cancellable") {
   const { work, mac, phone } = await devices();
   const desk = await mac();
   const pocket = await phone();
-  const { approvalId } = await ask(work, desk);
+  // Only a call that could not be saved expires with its run or a restart.
+  if (kind === "unsaved")
+    work.ledger.database.run(`
+      CREATE TRIGGER no_room BEFORE INSERT ON brain_subagent_entries
+      WHEN NEW.kind = 'noted_call' BEGIN SELECT RAISE(ABORT, 'no room'); END
+    `);
+  const { approvalId } = await ask(work, desk, kind === "unsaved" ? "spawn" : "answer");
   return { work, desk, pocket, answer: pocket.approval(await pocket.sees(approvalId)) };
 }
 
 describe("an answer that comes after the card is over does nothing", () => {
-  test("it expired", async () => {
-    const { work, pocket, answer } = await waiting();
+  test("the unsaved call expired", async () => {
+    const { work, pocket, answer } = await waiting("unsaved");
     setSystemTime(new Date(Date.now() + 1.1 * HOUR));
     await pocket.noneOpen();
     pocket.elsewhere(answer);
@@ -555,8 +634,8 @@ describe("an answer that comes after the card is over does nothing", () => {
     expect(work.received).toEqual([]);
   });
 
-  test("the daemon restarted while it waited", async () => {
-    const { work, answer } = await waiting();
+  test("the daemon restarted while the unsaved call waited", async () => {
+    const { work, answer } = await waiting("unsaved");
     await work.restart();
     const pocket = await phoneAgain(work);
     pocket.elsewhere(answer);
@@ -1192,7 +1271,7 @@ describe("who sees and answers nothing", () => {
       pocket.elsewhere({ ...answer, ...change, commandId, eventId: commandId });
       expect(await pocket.reply({ commandId })).toMatchObject({ type: "error" });
     }
-    expect(work.state("send")).toBe("active");
+    expect(pocket.shown().open.map((c) => c.cardId)).toContain(approvalId);
     expect(work.received).toEqual([]);
   });
 });
@@ -1217,7 +1296,8 @@ describe("a card alerts the owner", () => {
     const desk = await mac();
     const pocket = await phone();
     expect(await onMac(work, 1)).toEqual([]);
-    const { approvalId } = await ask(work, pocket);
+    // Wait for the answer so a separate alert for the finished request cannot arrive here.
+    const { approvalId } = await ask(work, pocket, "answer");
     await desk.sees(approvalId);
     await until(async () => (await onMac(work, 1)).length === 1);
     // The older app on another Mac could not open it.
@@ -1225,7 +1305,7 @@ describe("a card alerts the owner", () => {
 
     desk.socket.send({ type: "conversation.attention", here: true, cards: [approvalId] });
     await until(async () => (await onMac(work, 1)).length === 0);
-    expect(work.state("send")).toBe("active");
+    expect(desk.shown().open.map((c) => c.cardId)).toContain(approvalId);
     expect(work.received).toEqual([]);
   });
 });
@@ -1348,7 +1428,10 @@ describe("the owner's phones", () => {
     await isDone(work);
     expect(work.received).toEqual([FILE]);
     expect(await alerts("tablet")).toMatchObject({ current: [], items: [] });
-    expect(await alerts("phone")).toMatchObject({ current: ["item:ferns"] });
+    // The phone with errands can already have an alert for the result, too.
+    const phone = await alerts("phone");
+    expect(phone).toMatchObject({ current: expect.arrayContaining(["item:ferns"]) });
+    expect(JSON.stringify(phone)).not.toContain(itemId);
   });
 
   test("a phone that a notification opens has the card before the inbox says what it was about", async () => {

@@ -26,7 +26,7 @@ import {
 import { scrubOwnerPointerText } from "./context-pointers.ts";
 import { RUNS_NOW } from "./ended-work.ts";
 import { notSent } from "./open-cards.ts";
-import { recipients } from "./plugin-approvals.ts";
+import { cameToNothing, recipients } from "./plugin-approvals.ts";
 import { quotedLabel } from "./prompts/en.ts";
 import { HAND_OVER_FIELD } from "./purchase-order.ts";
 import { helperWorkSources, parseSources, REPLY_NOT_SHOWN } from "./source-labels.ts";
@@ -1266,7 +1266,7 @@ export class WorkerResultStore {
   }
 
   /**
-   * What became of each message that a worker was to send since its last instruction, and since when
+   * What became of each action owed to the owner since the last instruction, and since when
    * that is known, and each purchase that nobody knows the end of. A card that an earlier instruction
    * had left behind is not among them. With `turn` they are those that came up in it, also if the
    * worker is at something else since.
@@ -1352,7 +1352,7 @@ export class WorkerResultStore {
     return { cutOff: those(true), doneBefore: those(false), stoppedAt: actions[0]?.at };
   }
 
-  /** Whether it sent a message or did something without a card before the daemon stopped it. */
+  /** Whether an action or an answer to a card needs reporting after the daemon stopped the worker. */
   #hasActed(agentId: string, turn?: Span): boolean {
     const { cutOff, doneBefore } = this.#actions(agentId, false, turn);
     return cutOff.length + doneBefore.length > 0 || this.messagesOfTurn(agentId, turn).length > 0;
@@ -2017,7 +2017,10 @@ export const isMadeUpFor = ({
 
 /** What the owner is told of a card even if the worker that had it says nothing of it. */
 export const isForOwner = ({ sendsMessage, isPurchase, state }: WorkerCard) =>
-  sendsMessage || (isPurchase === true && state === "unknown");
+  sendsMessage ||
+  (isPurchase
+    ? state === "unknown"
+    : state === "done" || state === "declined" || cameToNothing(state));
 
 /** What became of a message or another call of a worker, by the record of its card, for the owner. */
 export function cardOutcome(card: WorkerCard | UnansweredCard, locale: VoiceLocale = "en"): string {

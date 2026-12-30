@@ -1952,7 +1952,7 @@ export class BrainSubagentCoordinator {
             : (this.results.finishedAt(agentId) ?? record.updatedAt);
           const shown = result.isHidden ? [] : this.results.cardsOfTurn(agentId, turn);
           const taken = shown.filter(({ replacedBy }) => replacedBy);
-          // Of another action it tells by itself, unless it was given something else to go on with.
+          // An answer to a card that was taken over belongs to the new request.
           const cards = shown.filter(
             (card) => !card.replacedBy && (isForOwner(card) || taken.length > 0),
           );
@@ -1972,18 +1972,22 @@ export class BrainSubagentCoordinator {
             return [];
           // The card's own record tells it. What the worker filed before does not have it, and one
           // that broke off files nothing any more.
-          const messages = cards.filter(
+          const unreported = cards.filter(
             ({ settledAt }) => result.outcome === "failed" || settledAt > filedAt,
           );
-          // An answer that it filed after that does not say that the message went out.
+          // A later report can cover a successful retry of an action. It cannot establish
+          // that a message went out or settle a purchase of unknown outcome.
           const recorded = cards.filter(
-            (card) => messages.includes(card) || cameToNothing(card.state),
+            (card) =>
+              unreported.includes(card) ||
+              ((card.sendsMessage || card.isPurchase || taken.length > 0) &&
+                cameToNothing(card.state)),
           );
           const said = this.results.saidOnCall(voiceSessionId, agentId, task);
           const toldAt = received ?? undefined;
           // What came of a card since is not in what the job was told of that turn, nor is what the
           // worker did after it had filed that and before it was stopped.
-          const later = messages.map(({ settledAt }) => settledAt);
+          const later = unreported.map(({ settledAt }) => settledAt);
           if (result.stoppedAt && !result.isHidden) later.push(result.stoppedAt);
           const hasNews = turn && later.some((at) => at > (toldAt ?? ""));
           const text = [
