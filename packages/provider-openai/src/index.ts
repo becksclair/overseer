@@ -1956,6 +1956,8 @@ type ActiveCall = {
   ackDueUntil?: number;
   /** How long Live was told to wait before it asks for one. Without it, not at all. */
   ackDelayMs?: number;
+  /** One that a recording would get, if it was a recording that she had heard up to `since`. */
+  ackForNobody?: { delegationId: string; since: number; until: number } | undefined;
   /** The latest watch update per watched thing, and those not yet given to the voice model. */
   watchFacts: Map<string, WatchFact>;
   watchPending: Set<string>;
@@ -7176,13 +7178,13 @@ export class OpenAiLiveGateway {
     if (this.awaitingDesktopOnset(call))
       return this.tell(call, delegationId, openAiPrompts(call.locale).desktopRetired);
     if (call.standby) this.setStandby(call, false, eventId);
-    // Live asks her to say that she sees to it. That is for a person who waits, not for a recording,
-    // and any silent note calls it off. What she says of her own accord goes on.
-    const isForNobody =
-      call.phoneMenu?.isStillMachine() === true &&
-      this.append(call, "thinking", delegationId, "", []);
-    if (isForNobody) call.ackDueUntil = undefined;
-    else if (!call.analysis) call.ackDueUntil = Date.now() + this.timing.ackWindowMs;
+    const { phoneMenu, ackDelayMs = 0 } = call;
+    if (!call.analysis) call.ackDueUntil = Date.now() + ackDelayMs + this.timing.ackWindowMs;
+    if (phoneMenu?.isKnownMachine()) {
+      const since = phoneMenu.heardThem;
+      call.ackForNobody = { delegationId, since, until: Date.now() + ackDelayMs };
+      this.callOffAcknowledgement(call);
+    }
     const speaking = call.open.user;
     const speech = call.desktopSpeech;
     if (speech && !speech.finished && (!speech.resumedAt || speech.endedAt !== undefined))
@@ -11024,6 +11026,30 @@ export class OpenAiLiveGateway {
     if (isSent) call.ackDelayMs = delayMs;
   }
 
+  /**
+   * Live asks her to say that she sees to a handover. That is for a person who waits, not for a
+   * recording, and any silent note calls it off. What she says of her own accord goes on. A person may
+   * just have come on, so it has to have been read that all that she had heard is a recording.
+   */
+  private callOffAcknowledgement(call: ActiveCall): void {
+    const { ackForNobody, phoneMenu } = call;
+    if (!ackForNobody || !phoneMenu?.isKnownMachine()) return;
+    const { delegationId, since, until } = ackForNobody;
+    // Live has asked for it by then.
+    if (Date.now() >= until) call.ackForNobody = undefined;
+    else if (phoneMenu.isMachine(since) && this.append(call, "thinking", delegationId, "", []))
+      call.ackForNobody = call.ackDueUntil = undefined;
+  }
+
+  /** She learns who is on the line now. That a person is must not call off what is said to them. */
+  private noteLine(call: ActiveCall, who: "machine" | "person", holds: () => boolean): void {
+    const waitMs = who === "person" ? (call.ackDueUntil ?? 0) - Date.now() : 0;
+    const again = () => holds() && this.noteLine(call, who, holds);
+    if (waitMs > 0) setTimeout(again, waitMs).unref?.();
+    else if (this.append(call, "thinking", undefined, ON_THE_LINE_NOW[call.language][who], []))
+      this.ifRefused(call, again);
+  }
+
   /** A phone-call handoff for the sandboxed Brain operator, with everything said on the call. */
   private buildPhoneCallDelegationInstruction(
     call: ActiveCall,
@@ -11063,11 +11089,13 @@ export class OpenAiLiveGateway {
         const now = [verdict.press, verdict.key, verdict.line, verdict.next].join();
         if (now !== last) this.diagnose(call, "phone_menu", { ...verdict, latencyMs });
         last = now;
+        this.callOffAcknowledgement(call);
       },
       onPressed: (key) => this.giveNote(call, openAiPrompts(call.locale).menuKeyPressed(key)),
       onLine: (who, holds) => {
         this.timeAcknowledgements(call);
-        this.giveNote(call, ON_THE_LINE_NOW[call.language][who], holds);
+        if (who === "person") call.ackForNobody = undefined;
+        this.noteLine(call, who, holds);
       },
       onNotTaken: (tries) => {
         // A call can be over by now, but not replaced by a voice that met no menu yet.

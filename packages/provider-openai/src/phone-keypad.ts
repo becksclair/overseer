@@ -74,8 +74,6 @@ export class PhoneMenuReader {
   private saidAt = -Infinity;
   /** Who she was last told is there. */
   private toldOf: "machine" | "person" | undefined;
-  /** The last of their turns of which something was read. */
-  private readTurns = 0;
   private readAt = 0;
   /**
    * How many keys went out, and how many turns the other end has begun. What was decided before the
@@ -182,11 +180,6 @@ export class PhoneMenuReader {
   /** She was told that a machine is on the line, and not yet that a person came on after it. */
   isKnownMachine(): boolean {
     return this.toldOf === "machine";
-  }
-
-  /** The same, and nobody has begun since then of whom it is not known yet what they are. */
-  isStillMachine(): boolean {
-    return this.isKnownMachine() && this.readTurns === this.turns;
   }
 
   /** A side has finished what it said. A person at the other end may have given way to a menu. */
@@ -406,7 +399,6 @@ export class PhoneMenuReader {
 
     const line = verdict.lineConfidence >= LINE_CONFIDENCE ? verdict.line : "unknown";
     this.isPerson = line === "person";
-    this.readTurns = turns;
     this.machineAt = line === "machine" ? { heardThem, saidAt, turns } : undefined;
     // Also of a call that is over by now, as a menu can turn a key down and hang up.
     this.noteNext(verdict);
