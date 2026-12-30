@@ -192,7 +192,7 @@ describe.skipIf(!CAN_RUN_FAKE_GATEWAY)(
       await Bun.sleep(100);
     });
 
-    it("gates strictly on cellular call state, bridges 48kHz audio <-> WebRTC createCall with recordCalls=false, and writes zero audio files to disk", async () => {
+    it("gates strictly on cellular call state, bridges 48kHz audio <-> WebRTC createCall without a client recording policy, and writes zero audio files to disk", async () => {
       const createCallLog: Array<Record<string, unknown>> = [];
       const endCallLog: Array<Record<string, unknown>> = [];
 
@@ -295,7 +295,7 @@ describe.skipIf(!CAN_RUN_FAKE_GATEWAY)(
         expect(bridge.mediaGate.mediaGateOpen).toBe(false);
         expect(callerAudioChunks.length).toBe(0);
 
-        // 3. Cellular "active" promotes the prewarmed peer with strict phone_call + recordCalls=false.
+        // 3. Cellular "active" promotes the prewarmed peer with strict phone_call.
         await bridge.handleCellularCallState({
           state: "active",
           callId: "call-e2e-1",
@@ -309,7 +309,6 @@ describe.skipIf(!CAN_RUN_FAKE_GATEWAY)(
           sessionChannel: "phone_call",
           callerNumber: "+34600111222",
           callDirection: "inbound",
-          recordCalls: false,
         });
 
         // 4. Verify real 440 Hz 48 kHz capture frames from Go fake gateway arrive resampled at 24 kHz!

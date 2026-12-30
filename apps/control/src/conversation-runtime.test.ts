@@ -533,6 +533,38 @@ test("a phone opens a file of another leg only while its chat shows it", async (
   expect(await open("desk", "plan", "phone")).toBe(404);
 });
 
+test("every repeat image view needs current permission even with the exact validator", async () => {
+  const id = "a".repeat(64);
+  showPicture(id);
+  const path = `/v1/sessions/${id}/assets/${id}`;
+  const view = (headers: Record<string, string> = {}) =>
+    fetch(`http://127.0.0.1:${runtime.port}${path}`, {
+      headers: { ...headersOf("phone"), "X-Overseer-Image-Cache": "memory", ...headers },
+    });
+
+  const legacy = await get(path, "phone");
+  expect(legacy.headers.get("cache-control")).toContain("no-store");
+  expect(legacy.headers.has("etag")).toBeFalse();
+  const first = await view();
+  expect(await first.text()).toBe(await legacy.text());
+  expect(first.headers.get("cache-control")).toContain("must-revalidate");
+  const tag = first.headers.get("etag")!;
+  expect(tag).toBe(`"${id}"`);
+  const conditional = { "If-None-Match": tag };
+  const again = await view(conditional);
+  expect(again.status).toBe(304);
+  expect((await again.bytes()).length).toBe(0);
+  expect(again.headers.get("etag")).toBe(tag);
+  expect((await view({ ...conditional, Range: "bytes=0-2" })).status).toBe(206);
+  expect(await (await view({ "If-None-Match": '"different"' })).text()).toBe("picture");
+  ledger.conversation.withhold(id);
+  expect((await view(conditional)).status).toBe(404);
+  recordSources(ledger.database, id, `task-${id}`, []);
+  expect((await view(conditional)).status).toBe(304);
+  revokePhone(ledger, "phone");
+  expect((await view(conditional)).status).toBe(404);
+});
+
 /** A session with a picture that its chat shows. */
 function showPicture(sessionId: string, device?: string) {
   startSession(ledger, sessionId, device ? { device } : {});

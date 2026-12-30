@@ -1,6 +1,7 @@
 import {
   TASK_STEER_TRANSCRIPT_TAIL_LIMITS,
   type ObjectiveGrant,
+  type PhoneLineDtmfSentAs,
   type PurchaseTerms,
 } from "@overseer/protocol";
 import { LiveCreditsExhausted } from "./live-session-rate-limit.ts";
@@ -144,6 +145,8 @@ export type TurnIntentRequest = {
   allowVisual?: boolean;
   /** True on standard voice calls where the gateway can end the voice call directly. */
   allowHangup?: boolean;
+  /** The call has ended after this turn, and with that a wish to end it is met. */
+  isCallOver?: boolean;
   /** The user's camera is on. `visual` then means a question about what it shows. */
   cameraOn?: boolean;
   /** The user has offered what is on her phone screen, and no turn has used it yet. */
@@ -1067,6 +1070,10 @@ const DESKTOP_HANGUP_CHOICE: Choice = {
     "Asks the assistant to hang up or end this voice call itself now, or, given the conversation, clearly takes leave of the assistant to end the call (says goodbye while leaving or heading off, confirms they are done, or returns the assistant's goodbye). Excludes a passing goodbye-like word with no sign the caller is leaving, questions about hanging up, quoted speech, farewells to someone else, cancelling a Mac task, and requests that also ask for work first (choose other_work or desktop for those).",
 };
 
+/** For a judge that reads words from a call which nobody can end any more. */
+const CALL_OVER =
+  "The call has ended since, so all that was said about hanging up or ending the call is done and is no work. Only what else was asked for or promised can be left to do, such as calling back later.";
+
 const ANALYSIS_CHOICE: Choice = {
   value: "analysis",
   description:
@@ -1512,6 +1519,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       stoppable,
       allowVisual,
       allowHangup,
+      isCallOver,
       cameraOn,
       screenOffered,
       saidSinceOffer = 1,
@@ -1689,6 +1697,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         role: "developer",
         text: "Judge only what the user asks now. Earlier edits are already with the running job. Choose cancel when the user gives up work, even part of it. Requests already called off are no longer running. Stopping work in progress leaves saved arrangements alone unless the user asks to change them too. Acknowledging an edit does not ask for it again.",
       });
+    if (isCallOver) heard.splice(-1, 0, { role: "developer", text: CALL_OVER });
     // Said where it happened, because what she points at is often what she has just shared.
     if (askShown)
       heard.splice(-saidSinceOffer, 0, {
@@ -2500,6 +2509,10 @@ export type PromiseJudge = (
     askedEarlier: readonly string[];
     /** The same of what is done by now. She can still take on something new about it. */
     done?: readonly string[];
+    /** The call has ended, or is about to. If she said that she would end it, that is done. */
+    isCallOver?: boolean;
+    /** The same was read as a promise already. Only that nothing is left after the call undoes it. */
+    isPromised?: boolean;
   },
   owner?: UsageOwner,
 ) => Promise<boolean>;
@@ -2528,19 +2541,39 @@ const PROMISE_CHOICES = [
 ];
 const PROMISE_MIN_CONFIDENCE = 0.6;
 
+/** Asked beside it once the call is over. A job that is lost costs more than one that is not there. */
+const LEFT_AFTER_CALL: Question = {
+  name: "left",
+  instructions:
+    "The call is over, so whatever the two said about ending it is done. Is anything else left for the assistant to do?",
+  choices: [
+    {
+      value: "nothing",
+      description:
+        "No. All that the user asked for here and all that the assistant took on was to hang up, close or end the call, beside goodbyes, talk and work that had been asked for earlier",
+    },
+    {
+      value: "more",
+      description:
+        "Yes. The user asked for something besides, or the assistant took it on: to note, change, book, send or look something up, to remind the user, to tell somebody something, or to call somebody or the user again",
+    },
+  ],
+};
+const NOTHING_LEFT_MIN_CONFIDENCE = 0.75;
+
 /**
  * Reads what she said to words that were taken for talk. Nothing was started for those, so if she
  * takes something on there, nobody does it.
  */
 export function createPromiseJudge(options: DecisionsOptions): PromiseJudge {
-  return async ({ said, reply, askedEarlier, done = [] }, owner) => {
+  return async ({ said, reply, askedEarlier, done = [], isCallOver, isPromised }, owner) => {
     const earlier = [
       askedEarlier.length > 0 &&
         `Work that the user had asked for earlier: ${JSON.stringify(askedEarlier)}`,
       done.length > 0 &&
         `Work that the user had asked for earlier and that is done by now: ${JSON.stringify(done)}`,
     ].filter(Boolean);
-    const [answer] = await decideWithConfidence(
+    const [answer, left] = await decideWithConfidence(
       { ...options, owner },
       [
         {
@@ -2557,9 +2590,12 @@ export function createPromiseJudge(options: DecisionsOptions): PromiseJudge {
           instructions: "What does the assistant's reply do about what the user said?",
           choices: PROMISE_CHOICES,
         },
+        ...(isCallOver ? [LEFT_AFTER_CALL] : []),
       ],
     );
     if (!answer) throw new Error("The promise judge gave no answer");
+    if (left?.choice === "nothing" && left.confidence >= NOTHING_LEFT_MIN_CONFIDENCE) return false;
+    if (isPromised) return true;
     return answer.choice === "takes_on" && answer.confidence >= PROMISE_MIN_CONFIDENCE;
   };
 }
@@ -3200,6 +3236,11 @@ export type PhoneMenuJudge = (heard: {
   before: readonly string[];
   /** The same since then. */
   now: readonly string[];
+  /**
+   * The last key, if one of these readings chose it. Of one that her work chose nobody has judged
+   * whether it commits her to something.
+   */
+  pressed?: string | undefined;
   owner?: UsageOwner | undefined;
 }) => Promise<PhoneMenuVerdict | undefined>;
 
@@ -3328,6 +3369,11 @@ const PHONE_MENU_QUESTIONS: readonly Question[] = [
  * them from 0.5 to 0.6.
  */
 const MENU_CONFIDENCE = { key: 0.6, holds: 0.4, menu: 0.5, next: 0.7, effect: 0.7, line: 0.6 };
+/**
+ * For the key that the other end just turned down. Pressing it again opens nothing that it did not
+ * before. With two open questions the menu offers a key for each, and `key` is torn between them.
+ */
+const RETRY_CONFIDENCE = { key: 0.2, commits: 0.2 };
 
 /**
  * Tells which key of a phone menu to press now, asked while the menu is still talking. It names one
@@ -3336,7 +3382,7 @@ const MENU_CONFIDENCE = { key: 0.6, holds: 0.4, menu: 0.5, next: 0.7, effect: 0.
  * or cancel something. Her work knows what was asked for, and may press those.
  */
 export function createPhoneMenuJudge(options: DecisionsOptions): PhoneMenuJudge {
-  return async ({ errand, language, before, now, owner }) => {
+  return async ({ errand, language, before, now, pressed, owner }) => {
     const [key, fit, effect, menu, line, next] = await decideWithConfidence(
       { ...options, owner, timeoutMs: options.timeoutMs ?? 2_000 },
       [
@@ -3346,7 +3392,7 @@ export function createPhoneMenuJudge(options: DecisionsOptions): PhoneMenuJudge 
       before.length ? [...PHONE_MENU_QUESTIONS, PHONE_MENU_NEXT] : PHONE_MENU_QUESTIONS,
     );
     if (!key || !fit || !effect || !menu || !line) return;
-    const { another = 0, refused = 0 } = next?.probabilities ?? {};
+    const { another = 0, refused = 0, repeat = 0 } = next?.probabilities ?? {};
     const best = MENU_KEYS.find((value) => value === key.choice);
     const isMachine = line.choice === "machine" && line.confidence >= MENU_CONFIDENCE.line;
     // Whatever this asks for holds of every reading that a key goes out on.
@@ -3366,11 +3412,29 @@ export function createPhoneMenuJudge(options: DecisionsOptions): PhoneMenuJudge 
       key.confidence >= MENU_CONFIDENCE.key &&
       menu.choice === "waits" &&
       menu.confidence >= MENU_CONFIDENCE.menu;
+    const retry = MENU_KEYS.find((value) => value === pressed);
+    const isRetry =
+      retry !== undefined &&
+      isMachine &&
+      refused >= MENU_CONFIDENCE.next &&
+      (key.probabilities[retry] ?? 0) >= RETRY_CONFIDENCE.key &&
+      (effect.probabilities.commits ?? 0) <= RETRY_CONFIDENCE.commits &&
+      // A clear one for something else speaks against it.
+      (key.choice === retry || key.confidence < MENU_CONFIDENCE.key) &&
+      menu.choice === "waits" &&
+      menu.confidence >= MENU_CONFIDENCE.menu;
     return {
-      press: isClear ? best : undefined,
-      holds: isHolding ? best : undefined,
+      press: isRetry ? retry : isClear ? best : undefined,
+      holds: isRetry ? retry : isHolding ? best : undefined,
       isRefused: refused > another,
-      next: isMachine && next && next.confidence >= MENU_CONFIDENCE.next ? next.choice : undefined,
+      next: !isMachine
+        ? undefined
+        : next && next.confidence >= MENU_CONFIDENCE.next
+          ? next.choice
+          : // The menu begins again either way, and only what it said of the key is open.
+            refused + repeat >= MENU_CONFIDENCE.next
+            ? "repeat"
+            : undefined,
       key: key.choice,
       confidence: key.confidence,
       line: line.choice as PhoneMenuVerdict["line"],
@@ -3485,7 +3549,7 @@ const LAST_WORDS_CHOICES = [
   {
     value: "nothing",
     description:
-      "It leaves nothing to do: a goodbye, thanks, chat, a feeling, or repeating or agreeing with what the assistant already has right",
+      "It leaves nothing to do: a goodbye, thanks, chat, a feeling, asking only that the assistant hang up, which has happened, or repeating or agreeing with what the assistant already has right",
   },
 ];
 /** In English and Spanish calls, open requests scored 0.64 and more, goodbyes and chat 0.22 and less. */
@@ -3500,7 +3564,7 @@ export function createLastWordsJudge(options: DecisionsOptions): LastWordsJudge 
         [
           {
             role: "developer",
-            text: "A voice call between a user and her assistant. The user hung up right after their last turn, so nobody answered it.",
+            text: `A voice call between a user and her assistant. The user hung up right after their last turn, so nobody answered it. ${CALL_OVER}`,
           },
           ...dialogue,
         ],
@@ -5801,6 +5865,8 @@ const CALLBACK_WAITS = {
 export type ErrandReview = {
   /** Absent when the reviewer could not tell. That is not a sign of a commitment. */
   commitment?: ErrandCommitment;
+  /** On a status call (`authority: "status"`), whether the venue holds an existing booking or order. */
+  venueHolds?: "yes" | "no" | "unclear";
   priceBasis?: "each" | "total";
   supportingTurns?: number[];
   noticeRequired?: boolean;
@@ -5825,10 +5891,37 @@ export type ErrandReview = {
   codes?: { code: string; sure: boolean; corrected?: true }[];
 } & (
   | { verdict: ErrandVerdict; evidence: number }
+  /** The phone record itself is the evidence. No venue turn establishes these. */
+  | { verdict: "performed" | "not_performed"; evidence?: undefined }
   /** The outcome failed the confidence or speaker check. */
-  | { verdict: "unverified"; evidence?: undefined }
+  | {
+      verdict: "unverified";
+      evidence?: undefined;
+      /**
+       * What to go by if another reading of the whole call shows that an appointment was settled.
+       * Absent where this review speaks against that.
+       */
+      ifSettled?: ErrandReview & { verdict: "agreed" };
+    }
 );
+/** Only observed results. Keypad sequences can contain private codes. */
+export type CallActions = Readonly<{
+  endedBy: string;
+  /** Older calls kept only the total, without a breakdown by attempt. */
+  keysPressed?: number;
+  hangup?: "completed" | "denied" | "held" | undefined;
+  keypad?:
+    | readonly {
+        count: number;
+        purpose?: "menu" | "number" | undefined;
+        result: "sent" | "failed" | "held";
+        sentAs?: PhoneLineDtmfSentAs | "unknown" | undefined;
+      }[]
+    | undefined;
+}>;
+
 export type ErrandJudge = (input: {
+  actions?: CallActions | undefined;
   /** Local day and time of the call, so relative days can be checked against dates. */
   callDate?: string;
   partySize?: number;
@@ -5963,6 +6056,51 @@ const BEYOND_QUESTIONS: readonly Question[] = [
   },
 ];
 
+const PHONE_TASK_QUESTIONS: readonly Question[] = [
+  {
+    name: "phone_task",
+    instructions:
+      "Is the entire goal a phone operation? Separate sending keys from needing the menu to accept them. Both can include hanging up. A call to get information or make arrangements is other, even if a phone menu came first.",
+    choices: [
+      { value: "keypad", description: "Press keys. No particular response is needed." },
+      {
+        value: "navigate",
+        description: "Navigate a menu, gain access or reach a particular destination.",
+      },
+      { value: "hangup", description: "Hang up as requested, without a keypad task." },
+      { value: "other", description: "Anything else." },
+    ],
+  },
+  {
+    name: "performed",
+    instructions:
+      "Did the assistant perform every phone operation requested, including hanging up if asked? Only endedBy assistant shows she hung up. Check the count and any requested method. Ignore whether keys were accepted here.",
+    choices: [
+      {
+        value: "yes",
+        description:
+          "All requested actions succeeded on this phone. Sent keys count even if rejected.",
+      },
+      {
+        value: "no",
+        description:
+          "A requested action failed, differed or was interrupted. The other end hung up first when she was meant to, or the specified keypad method is unverified.",
+      },
+    ],
+  },
+  {
+    name: "navigation",
+    instructions: "Did the menu accept the selection and get the assistant where the owner wanted?",
+    choices: [
+      { value: "yes", description: "The call shows the intended selection worked." },
+      {
+        value: "no",
+        description: "The selection failed, was refused or never took effect.",
+      },
+    ],
+  },
+];
+
 /** Post-call only. No tools, no authority to approve anything, and no generated text in the report. */
 export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
   return async ({
@@ -5987,9 +6125,10 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
     mayAlreadyStand,
     venueRangBack,
     keysPressed,
+    actions,
     privateObjective,
   }) => {
-    if (!turns.length) return undefined;
+    if (!turns.length && !actions) return undefined;
     // On a call that may arrange nothing, the offer stays in ownerDecisions as background.
     if (authority !== "transaction") acceptedOffer = undefined;
     try {
@@ -6044,6 +6183,9 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
             (foundOnCall
               ? " The details were written before the call. foundOnCall is what the assistant looked up while it went on, so where the two differ, it counts. It shows what is so, not what the owner allows."
               : "") +
+            (actions
+              ? " The phone recorded actions independently of speech. network_key means the normal keypad. audio_tone means sound played instead of pressing the normal keys. With sentAs unknown the method cannot be verified. A failed or held attempt does not establish delivery. endedBy says who ended the call even when someone else also tried to hang up. A menu can reject a key that was successfully sent. Judge against what the owner asked to accomplish."
+              : "") +
             (callDate ? ` The call took place on ${callDate}.` : ""),
         },
         {
@@ -6060,6 +6202,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
             conditions,
             authority,
             privateObjective,
+            actions,
             ...((keysPressed || saidNothing) && {
               assistantOnTheCall: {
                 turnsSpoken: turns.filter((t) => t.speaker === "assistant").length,
@@ -6142,6 +6285,14 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
               : ""),
           choices: [
             { value: "none", description: "No grounded evidence" },
+            ...(!turns.length
+              ? [
+                  {
+                    value: "actions",
+                    description: "The phone record establishes what the assistant did.",
+                  },
+                ]
+              : []),
             ...turns.map(({ speaker }, index) => ({
               value: "turn_" + index,
               description: speaker + " turn " + index,
@@ -6272,7 +6423,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
         })),
         ...statedFields.map((field) => ({
           name: "stated_" + field,
-          instructions: `In which turn did the venue give ${STATED[field]}? Take the final one after any correction.`,
+          instructions: `In which turn did the venue give ${STATED[field]}? Take the final one after any correction.${field === "etaOrTime" ? " A range counts, such as between ten and twelve. A part of the day counts if the owner asked for no more than that." : ""}`,
           choices: [
             {
               value: "none",
@@ -6355,6 +6506,33 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
             },
           ],
         },
+        ...(authority === "status"
+          ? [
+              {
+                name: "venue_holds",
+                instructions:
+                  "By the end of this call, does the venue hold an existing booking, order or arrangement for this errand?",
+                choices: [
+                  {
+                    value: "yes",
+                    description:
+                      "The venue clearly confirmed that it holds a booking, order or arrangement for this errand.",
+                  },
+                  {
+                    value: "no",
+                    description:
+                      "The venue clearly established that it holds no booking, order or arrangement for this errand.",
+                  },
+                  {
+                    value: "unclear",
+                    description:
+                      "The venue did not check, could not tell, gave an ambiguous answer, or the call ended before it was clear.",
+                  },
+                ],
+              },
+            ]
+          : []),
+        ...(actions ? PHONE_TASK_QUESTIONS : []),
         ...(authority === "transaction" ? BEYOND_QUESTIONS : []),
       ]);
       const selected = prices?.length ? extra.shift() : undefined;
@@ -6386,7 +6564,12 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
       const stated: NonNullable<ErrandReview["stated"]> = {};
       for (const field of statedFields) {
         const turn = extra.shift();
-        if (turn && turn.choice !== "none" && turn.confidence >= 0.5)
+        // Two turns that both give it share the confidence.
+        if (
+          turn &&
+          turn.choice !== "none" &&
+          (turn.probabilities.none ?? 1 - turn.confidence) <= 0.5
+        )
           stated[field] = Number(turn.choice.slice(5));
       }
       const wait = onlyQuoted ? extra.shift() : undefined;
@@ -6405,9 +6588,24 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
         return confidence < 0.5 ? { code, sure: false } : [];
       });
       const standing = extra.shift();
+      const holds = authority === "status" ? extra.shift() : undefined;
+      const venueHolds: ErrandReview["venueHolds"] = !holds
+        ? undefined
+        : holds.choice === "yes" && holds.confidence >= 0.75
+          ? "yes"
+          : holds.choice === "no" && holds.confidence >= 0.75
+            ? "no"
+            : "unclear";
+      const [task, operation, navigation] = actions
+        ? extra.splice(0, PHONE_TASK_QUESTIONS.length)
+        : [];
+      const performed =
+        task?.choice === "navigate" && operation?.choice === "yes" && operation.confidence >= 0.5
+          ? navigation
+          : operation;
       const [when, cost, more, subject, permission] = authority === "transaction" ? extra : [];
       if (!verdict) return undefined;
-      const chosen = source && source.choice !== "none" ? Number(source.choice.slice(5)) : -1;
+      const chosen = source?.choice.startsWith("turn_") ? Number(source.choice.slice(5)) : -1;
       // The caller's readback can win over the answer it repeats. It counts only if the venue gave
       // that answer in words of its own. Elsewhere a pattern would read that turn, and could take
       // "seven, in the evening" for a certain 07:00.
@@ -6441,7 +6639,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
       if (reachedNobody)
         evidence = turns[chosen]?.speaker === "venue" ? chosen : (venueTurns.at(-1) ?? -1);
       const certain = standing && standing.confidence >= 0.75;
-      const beyond: ErrandBeyond[] = [
+      const points: ErrandBeyond[] = [
         ...(when?.choice === "ruled_out" ? (["time"] as const) : []),
         ...(cost?.choice === "yes" ? (["cost"] as const) : []),
         ...(more?.choice === "yes" ? (["extra"] as const) : []),
@@ -6449,8 +6647,9 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
         ...(permission?.choice === "yes" ? (["permission"] as const) : []),
       ];
       // An outcome that is surely outside the mandate always reaches the owner.
-      if (!beyond.length && verdict.choice === "outside" && verdict.confidence >= 0.75)
-        beyond.push("permission");
+      if (!points.length && verdict.choice === "outside" && verdict.confidence >= 0.75)
+        points.push("permission");
+      const beyond = [...points];
       // Other terms than the owner's are a point as well, also when no question can name them.
       if (!beyond.length && verdict.choice === "changed") beyond.push("other");
       if (standing && standing.choice !== "made") beyond.push("standing");
@@ -6469,9 +6668,15 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
       // that they could check.
       const hasBooked = authority === "transaction" && outcome === "agreed";
       const undecided =
-        hasBooked &&
         !beyond.length &&
         (!booked || verdict.choice !== "agreed" || (!certain && verdict.confidence < 0.75));
+      const agreedDespite = (doubts: ErrandBeyond[], isUndecided: boolean) => ({
+        ...(doubts.length ? { doubts } : {}),
+        ...(isUndecided ? { undecided: verdict.choice } : {}),
+        ...(isUndecided && verdict.choice === "outside" && verdict.confidence >= 0.5
+          ? { mayDiffer: true as const }
+          : {}),
+      });
       // A refusal, an offer that awaits the owner or an answer on a call that only asks leaves nothing
       // standing. A sure "none" bears it out. An offer needs less, because a wrong one only asks the
       // owner a question. Where the assistant never spoke, a wrong one only misnames who or what came
@@ -6486,6 +6691,40 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
           (verdict.choice === "changed" && verdict.confidence >= 0.4)) &&
         certain &&
         standing.choice === "none";
+      if (
+        actions &&
+        task &&
+        task.choice !== "other" &&
+        task.confidence >= 0.75 &&
+        performed &&
+        performed.confidence >= 0.5 &&
+        !(
+          task.choice === "navigate" &&
+          performed.choice === "no" &&
+          ["menu", "voicemail"].includes(outcome)
+        ) &&
+        certain &&
+        standing.choice === "none" &&
+        !(
+          verdict.confidence >= 0.5 &&
+          ["agreed", "possible", "outside", "changed", "callback"].includes(outcome)
+        )
+      ) {
+        const observed =
+          task.choice !== "hangup"
+            ? actions.keypad?.some((press) => press.result === "sent" && press.count > 0)
+            : actions.endedBy === "assistant";
+        if (performed.choice === "yes" && !observed)
+          return { verdict: "unverified", commitment: "none" };
+        return {
+          verdict: performed.choice === "yes" ? "performed" : "not_performed",
+          commitment: "none",
+          ...(codes.length ? { codes: given } : {}),
+          ...(objective
+            ? { objectiveResolved: objective.choice === "resolved" && objective.confidence >= 0.9 }
+            : {}),
+        };
+      }
       const grounded =
         (verdict.confidence >= 0.75 || booked || nothingStands) &&
         turns[evidence] &&
@@ -6507,6 +6746,21 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
           !turn || turn.choice === "include" || (grounded && answers && turn.confidence < 0.75)
         );
       });
+      const price =
+        selected && selected.confidence >= 0.75 && selected.choice !== "none"
+          ? quoteOptions?.find((option) => option.value === selected.choice)
+          : null;
+      const findings = {
+        ...(commitment ? { commitment } : {}),
+        ...(venueHolds ? { venueHolds } : {}),
+        ...(codes.length ? { codes: given } : {}),
+        ...(kinds.length ? { conditions: selectedConditions } : {}),
+        ...(noticeRequired ? { noticeRequired: true } : {}),
+        ...(statedFields.length ? { stated } : {}),
+        ...(supportingTurns.length ? { supportingTurns } : {}),
+        ...(prices?.length ? { price: price?.price ?? null } : {}),
+        ...(price?.basis ? { priceBasis: price.basis } : {}),
+      };
       if (!grounded) {
         // A likely agreement contradicts "none", so the call cannot be reported as clear.
         const suspected =
@@ -6518,31 +6772,32 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
             : verdict.choice === "outside" || beyond.length
               ? "beyond"
               : "made";
+        const speaksAgainst =
+          (certain && standing.choice === "none") ||
+          (verdict.confidence >= 0.5 && !["agreed", "outside"].includes(verdict.choice));
+        const heard = venueTurns.findLast((turn) => turn <= chosen) ?? venueTurns.at(-1);
         return {
           verdict: "unverified",
           ...(known ? { commitment: known } : {}),
           ...(codes.length ? { codes: given } : {}),
           ...(supportingTurns.length ? { supportingTurns } : {}),
+          ...(authority === "transaction" && !speaksAgainst && heard !== undefined
+            ? {
+                ifSettled: {
+                  verdict: "agreed" as const,
+                  evidence: heard,
+                  ...agreedDespite(points, !points.length),
+                  ...findings,
+                },
+              }
+            : {}),
         };
       }
-      const price =
-        selected && selected.confidence >= 0.75 && selected.choice !== "none"
-          ? quoteOptions?.find((option) => option.value === selected.choice)
-          : null;
       return {
         verdict: outcome as ErrandVerdict,
-        ...(hasBooked && beyond.length ? { doubts: beyond } : {}),
-        ...(undecided ? { undecided: verdict.choice } : {}),
-        ...(undecided && verdict.choice === "outside" && verdict.confidence >= 0.5
-          ? { mayDiffer: true as const }
-          : {}),
-        ...(commitment ? { commitment } : {}),
-        ...(codes.length ? { codes: given } : {}),
-        ...(kinds.length ? { conditions: selectedConditions } : {}),
-        ...(noticeRequired ? { noticeRequired: true } : {}),
-        ...(statedFields.length ? { stated } : {}),
+        ...(hasBooked ? agreedDespite(beyond, undecided) : {}),
+        ...findings,
         ...(callbackWithin ? { callbackWithin } : {}),
-        ...(supportingTurns.length ? { supportingTurns } : {}),
         evidence,
         ...(objective
           ? { objectiveResolved: objective.choice === "resolved" && objective.confidence >= 0.9 }
@@ -6553,8 +6808,6 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
         turns[evidence - 1]?.speaker === "assistant"
           ? { acceptedReadback: true }
           : {}),
-        ...(prices?.length ? { price: price?.price ?? null } : {}),
-        ...(price?.basis ? { priceBasis: price.basis } : {}),
       };
     } catch (error) {
       options.onError?.(error);

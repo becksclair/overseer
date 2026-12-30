@@ -43,6 +43,17 @@ final class AssistantVoiceControl extends WebSocketListener {
         return "session.closed".equals(type) ? "Voice call ended." : null;
     }
 
+    /** Whether the media says that the call is over. */
+    static boolean endsCall(String event, JSONObject data) {
+        if ("state".equals(event)) return "closed".equals(data.optString("state")) || "failed".equals(data.optString("state"));
+        if (!"event".equals(event)) return false;
+        try {
+            return mediaEndReason(new JSONObject(data.optString("message"))) != null;
+        } catch (JSONException invalid) {
+            return false;
+        }
+    }
+
     private static final String CALLS = "/v1/openai/calls";
     private static final int DCID = 4;
     private static final int MAX_CONTROL_BYTES = 256 * 1024;
@@ -53,19 +64,24 @@ final class AssistantVoiceControl extends WebSocketListener {
     private final SecureCredentialPlugin.DeviceConfig device;
     private final Handler main;
     private final ControlResume session;
+    private final Runnable reopen = this::open;
     private volatile WebSocket socket;
 
     AssistantVoiceControl(AssistantVoice owner, SecureCredentialPlugin.DeviceConfig device,
-                          Handler main, String sessionId, String callId) {
+                          Handler main, ControlResume session) {
         this.owner = owner;
         this.device = device;
         this.main = main;
-        session = new ControlResume(sessionId, "openai", callId, 0);
+        this.session = session;
     }
+
+    int sequence() { return session.sequence; }
 
     boolean acceptsSpeech() { return session.ownerSpeech; }
 
     void open() {
+        main.removeCallbacks(reopen);
+        session.beginAttempt();
         Request request = new Request.Builder()
             .url(SecureCredentialPlugin.endpointFor(device, "/v1/control"))
             .header("Authorization", "Bearer " + device.credential())
@@ -73,9 +89,11 @@ final class AssistantVoiceControl extends WebSocketListener {
         socket = HTTP.newWebSocket(request, this);
     }
 
-    static JSONObject bootstrap(String sessionId, String callId, String phoneName) throws JSONException {
-        return new JSONObject().put("type", "start").put("sessionId", sessionId)
-            .put("provider", "openai").put("owner", "android").put("voiceCallId", callId)
+    static JSONObject bootstrap(ControlResume session, String phoneName) throws JSONException {
+        JSONObject message = new JSONObject().put("type", session.established ? "resume" : "start");
+        if (session.established) message.put("afterSequence", session.sequence);
+        return message.put("sessionId", session.sessionId)
+            .put("provider", "openai").put("owner", "android").put("voiceCallId", session.voiceCallId)
             .put("callDevice", new JSONObject().put("kind", "phone").put("name", phoneName)
                 .put("timeZone", TimeZone.getDefault().getID()))
             .put("callLocality", 1).put("callCalendar", 1).put("callCalendarAnswers", 1).put("ownerSpeech", 1);
@@ -85,9 +103,8 @@ final class AssistantVoiceControl extends WebSocketListener {
         main.post(() -> {
             if (ws != socket) return;
             try {
-                if (!owner.mayContinueStartup()) return;
-                if (!send(bootstrap(session.sessionId, session.voiceCallId, Build.MODEL)))
-                    owner.finish("Voice control is unavailable.");
+                if (!session.established && !owner.mayContinueStartup()) return;
+                if (!send(bootstrap(session, Build.MODEL))) lost(ws, false);
             } catch (JSONException invalid) {
                 owner.finish("Voice control is unavailable.");
             }
@@ -123,13 +140,16 @@ final class AssistantVoiceControl extends WebSocketListener {
 
     private void receive(JSONObject frame) throws JSONException {
         String type = frame.optString("type");
+        JSONObject applied = "event".equals(type) ? frame.optJSONObject("event") : null;
+        if (applied != null && session.sessionId.equals(applied.optString("sessionId")))
+            session.sequence = Math.max(session.sequence, applied.optInt("sequence"));
         if (!session.ready) {
             switch (type) {
                 case "session" -> {
                     if (session.acceptsCommands() || !acceptsSession(frame, device.deviceId()) ||
                         !session.session(frame, "android:" + device.deviceId())) {
                         owner.finish("Voice control returned an invalid session.");
-                    }
+                    } else owner.named(frame);
                 }
                 case "event" -> {
                     JSONObject event = frame.getJSONObject("event");
@@ -140,7 +160,8 @@ final class AssistantVoiceControl extends WebSocketListener {
                         session.sessionId, session.epoch, session.voiceCallId), session.takeCalendarRequest(),
                         session.calendarAnswers);
                 }
-                case "error" -> owner.finish("The server could not start a voice session.");
+                case "error" -> owner.finish(session.established ? "The server ended the voice call."
+                    : "The server could not start a voice session.");
                 default -> {}
             }
             return;
@@ -159,8 +180,13 @@ final class AssistantVoiceControl extends WebSocketListener {
 
     private void lost(WebSocket ws, boolean revoked) {
         main.post(() -> {
-            if (ws == socket) owner.finish(revoked ? "Enroll this phone to use Overseer voice."
-                : "Voice control disconnected.");
+            if (ws != socket) return;
+            socket = null;
+            session.ready = false;
+            if (revoked) owner.finish("Enroll this phone to use Overseer voice.");
+            // The media of a call that runs does not need this connection. Look for it again.
+            else if (session.established && owner.isLive()) main.postDelayed(reopen, session.nextDelayMillis());
+            else owner.finish("Voice control disconnected.");
         });
     }
 
@@ -172,6 +198,7 @@ final class AssistantVoiceControl extends WebSocketListener {
     }
 
     void close() {
+        main.removeCallbacks(reopen);
         WebSocket closing = socket;
         socket = null;
         if (closing != null && !closing.close(1000, null)) closing.cancel();

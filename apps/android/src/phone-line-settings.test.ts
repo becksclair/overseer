@@ -237,3 +237,11 @@ describe("phone line Android and iOS wiring", () => {
     }
   });
 });
+
+test("forwards the phone recording switch in either direction", () => {
+  for (const recordPhoneCalls of [true, false]) {
+    expect(buildAndroidPhoneLineUpdate(2, baseDraft({ recordPhoneCalls })).recordPhoneCalls).toBe(
+      recordPhoneCalls,
+    );
+  }
+});

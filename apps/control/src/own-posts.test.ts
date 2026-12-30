@@ -193,6 +193,8 @@ describe("a worker that finishes while the owner is away", () => {
         job: { status: "finished", eventSequence: expect.any(Number) },
       },
     ]);
+    // The owner reads what the worker filed if she does not write.
+    expect(work.workers[0]!.prompt).toContain("The owner speaks English in the conversation");
     // She has that one tool, and reads what came of the work as data.
     const [first] = turns();
     expect(first!.tools).toEqual(["write_to_owner"]);
@@ -2256,6 +2258,7 @@ function alone(isHeld = false, opens = true) {
       return opens ? operator : new Promise(() => {});
     },
     context: () => ({}),
+    language: (sessionId) => (sessionId === "marta" ? "es-ES" : "en"),
     answersSince: () => ({ texts: [], sources: [] }),
     transaction: (work) => work(),
     post(_sessionId, text) {
@@ -2332,6 +2335,33 @@ const endOf = (lastPromptId: string): OperatorEvent => ({
 });
 
 describe("one turn, without a daemon", () => {
+  test.each([
+    ["mac", "English"],
+    ["marta", "Spanish"],
+  ])("she knows what she speaks with the owner in the chat of %s", async (sessionId, language) => {
+    const { ends, turn } = alone();
+    ends(sessionId, "Taller Lince: tres días, dieciocho euros. Lampade Corvino: una sola, blu.");
+    await until(() => turn() !== undefined);
+    const told = turn()!.context.standingInstructions!();
+    expect(told).toContain(`You speak ${language} with the owner in this conversation`);
+  });
+
+  test("a turn that fails after her message changes nothing of it", async () => {
+    const { posts, commandId, ends, posted, settled, turns, writes: calls } = await begunAlone();
+    expect(await calls()).toEqual({ written: true, open: [] });
+    posts.takes({
+      kind: "failed",
+      eventId: "ended",
+      threadId: "thread",
+      lastPromptId: commandId,
+      message: "The brain finished without a reply",
+    });
+    // Other work gets its turn only once this one is over.
+    ends("marta");
+    await until(() => turns() === 2);
+    expect([posted, settled]).toEqual([["It opens at nine."], ["told"]]);
+  });
+
   test("a late verdict cannot settle a changed result or hold the operator", async () => {
     const { ends, turn, settled, posts, turns } = alone();
     const verdict = Promise.withResolvers<boolean>();

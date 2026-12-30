@@ -1,4 +1,7 @@
 import {
+  recordingResultSchema,
+  type RecordingApi,
+  type RecordingRequest,
   inboxForDisplay,
   inboxRefSchema,
   PhoneDecisionReplyRequestSchema,
@@ -18,6 +21,7 @@ export type DesktopPhoneInboxBridge = {
   reply(body: PhoneDecisionReplyRequest): Promise<ControlResult>;
   review(itemId: string): Promise<ControlResult>;
   remove(itemId: string): Promise<ControlResult>;
+  recording?(request: RecordingRequest): Promise<ControlResult>;
   audio(itemId: string): Promise<ControlResult>;
 };
 
@@ -26,6 +30,7 @@ export type DesktopPhoneInboxApi = {
   reply(request: PhoneDecisionReplyRequest): Promise<PhoneDecisionReplyResponse>;
   review(itemId: string): Promise<void>;
   remove(itemId: string): Promise<void>;
+  recording?: RecordingApi;
   audio(itemId: string): Promise<Uint8Array<ArrayBuffer>>;
 };
 
@@ -92,6 +97,13 @@ export function createDesktopPhoneInboxApi(bridge: DesktopPhoneInboxBridge): Des
         throw new Error("Invalid phone inbox response from daemon.");
     },
 
+    recording: bridge.recording && {
+      async request(command) {
+        const result = await bridge.recording!(command);
+        if (!result.available) throw new Error(result.reason);
+        return recordingResultSchema.parse(result.body);
+      },
+    },
     async audio(itemId) {
       const parsedId = phoneInboxItemIdSchema.safeParse(itemId);
       if (!parsedId.success) throw new Error("Invalid phone inbox item id.");

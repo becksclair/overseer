@@ -92,7 +92,7 @@ function chatBrain({
   const manager = new OwnersManager({
     projectId: BRAIN_PROJECT_ID,
     systemPrompt: "Unused: every question here is typed in the chat.",
-    chatSystemPrompt: () => brainChatPrompt(undefined, true, true, false),
+    chatSystemPrompt: () => brainChatPrompt("en", undefined, true, true, false),
     fireworksKeyFile: keyFile,
     speed: () => tier,
     onUsage: (event) => {

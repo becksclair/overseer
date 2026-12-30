@@ -9,7 +9,10 @@ import {
  * Non-secret Phone Line settings persisted in SQLite.
  * The owner spoken passphrase is NEVER stored here — it lives encrypted in `PhoneLinePassphraseStore`.
  */
-export type PhoneLineSettingsRecord = Omit<PhoneLineSettings, "hasOwnerPassphrase" | "routing">;
+export type PhoneLineSettingsRecord = Omit<
+  PhoneLineSettings,
+  "hasOwnerPassphrase" | "routing" | "recordingUnavailable"
+>;
 export type PhoneLineSettingsWrite = Omit<
   PhoneLineSettingsRecord,
   | "revision"
@@ -35,6 +38,7 @@ type PhoneLineSettingsRow = {
   kate_surname: string;
   owner_phone_numbers_json: string;
   owner_number_test_bypass: number;
+  verify_owner_number: number;
   pa_calendar_name: string;
   pa_calendar_id: string | null;
   answer_ring_delay: number;
@@ -42,12 +46,17 @@ type PhoneLineSettingsRow = {
   full_line_device_id: string | null;
   outbound_companion_device_id: string | null;
   default_outbound_device_role: string;
+  record_phone_calls: number;
   allow_bluetooth_listen_in: number;
   revision: number;
 };
 
 export function migratePhoneLineSettings(database: Database): void {
   database.exec(`
+    CREATE TABLE IF NOT EXISTS phone_recording_choices (
+      session_id TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE,
+      enabled INTEGER NOT NULL CHECK (enabled IN (0,1))
+    ) STRICT;
     CREATE TABLE IF NOT EXISTS phone_line_settings (
       singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
       inbound_persona_id TEXT NOT NULL,
@@ -74,6 +83,11 @@ export function migratePhoneLineSettings(database: Database): void {
     .query<{ name: string }, []>(`PRAGMA table_info(phone_line_settings)`)
     .all();
   const hasColumn = (name: string) => existingColumns.some((column) => column.name === name);
+  if (!hasColumn("verify_owner_number")) {
+    database.exec(
+      `ALTER TABLE phone_line_settings ADD COLUMN verify_owner_number INTEGER NOT NULL DEFAULT 0 CHECK (verify_owner_number IN (0, 1))`,
+    );
+  }
   if (!hasColumn("audio_backend")) {
     database.exec(
       `ALTER TABLE phone_line_settings ADD COLUMN audio_backend TEXT NOT NULL DEFAULT 'auto' CHECK (audio_backend IN ('auto', 'native', 'vocalis'))`,
@@ -88,6 +102,11 @@ export function migratePhoneLineSettings(database: Database): void {
   if (!hasColumn("default_outbound_device_role")) {
     database.exec(
       `ALTER TABLE phone_line_settings ADD COLUMN default_outbound_device_role TEXT NOT NULL DEFAULT 'auto' CHECK (default_outbound_device_role IN ('auto', 'full_line', 'outbound_companion'))`,
+    );
+  }
+  if (!hasColumn("record_phone_calls")) {
+    database.exec(
+      "ALTER TABLE phone_line_settings ADD COLUMN record_phone_calls INTEGER NOT NULL DEFAULT 0 CHECK (record_phone_calls IN (0, 1))",
     );
   }
   if (!hasColumn("allow_bluetooth_listen_in")) {
@@ -152,6 +171,7 @@ export function readPhoneLineSettings(database: Database): PhoneLineSettingsReco
         kate_surname,
         owner_phone_numbers_json,
         owner_number_test_bypass,
+        verify_owner_number,
         pa_calendar_name,
         pa_calendar_id,
         answer_ring_delay,
@@ -159,6 +179,7 @@ export function readPhoneLineSettings(database: Database): PhoneLineSettingsReco
         full_line_device_id,
         outbound_companion_device_id,
         default_outbound_device_role,
+        record_phone_calls,
         allow_bluetooth_listen_in,
         revision
       FROM phone_line_settings
@@ -176,6 +197,7 @@ export function readPhoneLineSettings(database: Database): PhoneLineSettingsReco
     kateSurname: row.kate_surname,
     ownerPhoneNumbers: JSON.parse(row.owner_phone_numbers_json),
     ownerNumberTestBypass: row.owner_number_test_bypass === 1,
+    askOwnerPassphrase: row.verify_owner_number === 1,
     paCalendarName: row.pa_calendar_name,
     paCalendarId: row.pa_calendar_id,
     answerRingDelay: row.answer_ring_delay,
@@ -183,6 +205,7 @@ export function readPhoneLineSettings(database: Database): PhoneLineSettingsReco
     fullLineDeviceId: row.full_line_device_id,
     outboundCompanionDeviceId: row.outbound_companion_device_id,
     defaultOutboundDeviceRole: row.default_outbound_device_role,
+    recordPhoneCalls: row.record_phone_calls === 1,
     allowBluetoothListenIn: row.allow_bluetooth_listen_in === 1,
     hasOwnerPassphrase: false,
   });
@@ -207,6 +230,7 @@ export function writePhoneLineSettings(
     );
   }
   const dedupedNumbers = [...new Set(next.ownerPhoneNumbers)];
+  const nextAskOwnerPassphrase = next.askOwnerPassphrase ?? current.askOwnerPassphrase;
   const nextAudioBackend = next.audioBackend ?? current.audioBackend;
   const nextFullLineDeviceId =
     next.fullLineDeviceId !== undefined ? next.fullLineDeviceId : current.fullLineDeviceId;
@@ -231,6 +255,7 @@ export function writePhoneLineSettings(
            kate_surname = ?,
            owner_phone_numbers_json = ?,
            owner_number_test_bypass = ?,
+           verify_owner_number = ?,
            pa_calendar_name = ?,
            pa_calendar_id = ?,
            answer_ring_delay = ?,
@@ -238,6 +263,7 @@ export function writePhoneLineSettings(
            full_line_device_id = ?,
            outbound_companion_device_id = ?,
            default_outbound_device_role = ?,
+           record_phone_calls = ?,
            allow_bluetooth_listen_in = ?,
            revision = revision + 1,
            updated_at = ?
@@ -252,6 +278,7 @@ export function writePhoneLineSettings(
       next.kateSurname,
       JSON.stringify(dedupedNumbers),
       next.ownerNumberTestBypass ? 1 : 0,
+      nextAskOwnerPassphrase ? 1 : 0,
       next.paCalendarName,
       next.paCalendarId,
       next.answerRingDelay,
@@ -259,6 +286,7 @@ export function writePhoneLineSettings(
       nextFullLineDeviceId,
       nextOutboundCompanionDeviceId,
       nextDefaultOutboundDeviceRole,
+      (next.recordPhoneCalls ?? current.recordPhoneCalls) ? 1 : 0,
       nextAllowBluetoothListenIn ? 1 : 0,
       new Date().toISOString(),
       expectedRevision,
@@ -270,10 +298,12 @@ export function writePhoneLineSettings(
   }
   return {
     ...next,
+    askOwnerPassphrase: nextAskOwnerPassphrase,
     audioBackend: nextAudioBackend,
     fullLineDeviceId: nextFullLineDeviceId,
     outboundCompanionDeviceId: nextOutboundCompanionDeviceId,
     defaultOutboundDeviceRole: nextDefaultOutboundDeviceRole,
+    recordPhoneCalls: next.recordPhoneCalls ?? current.recordPhoneCalls ?? false,
     allowBluetoothListenIn: nextAllowBluetoothListenIn,
     ownerPhoneNumbers: dedupedNumbers,
     revision: expectedRevision + 1,
@@ -301,6 +331,7 @@ export function restorePhoneLineSettings(
            kate_surname = ?,
            owner_phone_numbers_json = ?,
            owner_number_test_bypass = ?,
+           verify_owner_number = ?,
            pa_calendar_name = ?,
            pa_calendar_id = ?,
            answer_ring_delay = ?,
@@ -308,6 +339,7 @@ export function restorePhoneLineSettings(
            full_line_device_id = ?,
            outbound_companion_device_id = ?,
            default_outbound_device_role = ?,
+           record_phone_calls = ?,
            allow_bluetooth_listen_in = ?,
            revision = revision + 1,
            updated_at = ?
@@ -322,6 +354,7 @@ export function restorePhoneLineSettings(
       previous.kateSurname,
       JSON.stringify(previous.ownerPhoneNumbers),
       previous.ownerNumberTestBypass ? 1 : 0,
+      previous.askOwnerPassphrase ? 1 : 0,
       previous.paCalendarName,
       previous.paCalendarId,
       previous.answerRingDelay,
@@ -329,6 +362,7 @@ export function restorePhoneLineSettings(
       previous.fullLineDeviceId ?? DEFAULT_PHONE_LINE_SETTINGS.fullLineDeviceId,
       previous.outboundCompanionDeviceId ?? DEFAULT_PHONE_LINE_SETTINGS.outboundCompanionDeviceId,
       previous.defaultOutboundDeviceRole ?? DEFAULT_PHONE_LINE_SETTINGS.defaultOutboundDeviceRole,
+      previous.recordPhoneCalls ? 1 : 0,
       (previous.allowBluetoothListenIn ?? DEFAULT_PHONE_LINE_SETTINGS.allowBluetoothListenIn)
         ? 1
         : 0,

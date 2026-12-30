@@ -40,6 +40,7 @@ const baseSetting = (overrides: Partial<PhoneLineSettings> = {}): PhoneLineSetti
   kateSurname: "Vance",
   ownerPhoneNumbers: ["+34669910242"],
   ownerNumberTestBypass: false,
+  askOwnerPassphrase: false,
   paCalendarName: "PA Calendar",
   paCalendarId: null,
   answerRingDelay: 2,
@@ -61,6 +62,7 @@ const baseDraft = (overrides: Partial<PhoneLineDraft> = {}): PhoneLineDraft => (
   kateSurname: "Vance",
   ownerPhoneNumbers: ["+34669910242"],
   ownerNumberTestBypass: false,
+  askOwnerPassphrase: false,
   paCalendarName: "PA Calendar",
   paCalendarId: null,
   answerRingDelay: 2,
@@ -147,6 +149,7 @@ describe("buildPhoneLineUpdatePayload", () => {
       kateSurname: "Vance",
       ownerPhoneNumbers: ["+34669910242"],
       ownerNumberTestBypass: false,
+      askOwnerPassphrase: false,
       paCalendarName: "PA Calendar",
       paCalendarId: null,
       answerRingDelay: 2,
@@ -267,6 +270,7 @@ describe("phoneLineSettingsForm", () => {
           kateSurname: body.kateSurname,
           ownerPhoneNumbers: body.ownerPhoneNumbers,
           ownerNumberTestBypass: body.ownerNumberTestBypass,
+          askOwnerPassphrase: body.askOwnerPassphrase ?? current.askOwnerPassphrase,
           paCalendarName: body.paCalendarName,
           paCalendarId: body.paCalendarId,
           answerRingDelay: body.answerRingDelay,
@@ -308,6 +312,7 @@ describe("phoneLineSettingsForm", () => {
       baseDraft({
         martaSurname: "Navarro",
         ownerNumberTestBypass: true,
+        askOwnerPassphrase: true,
         passphraseInput: "saffron velvet",
       }),
     );
@@ -316,6 +321,7 @@ describe("phoneLineSettingsForm", () => {
       expectedRevision: 1,
       martaSurname: "Navarro",
       ownerNumberTestBypass: true,
+      askOwnerPassphrase: true,
       ownerPassphrase: "saffron velvet",
     });
     expect(form.current()).toMatchObject({ revision: 2, hasOwnerPassphrase: true });
@@ -444,6 +450,8 @@ describe("phone line desktop wiring", () => {
       "settings-phone-owner-number-add",
       "settings-phone-passphrase",
       "settings-phone-passphrase-clear",
+      "settings-phone-ask-passphrase",
+      "settings-phone-ask-passphrase-note",
       "settings-phone-test-bypass",
       "settings-phone-test-bypass-note",
       "settings-phone-pa-calendar-name",
@@ -591,4 +599,12 @@ describe("phone line desktop wiring", () => {
     expect(forcedBlock).toContain(".phone-line-toggle");
     expect(forcedBlock).toContain(".phone-number-item");
   });
+});
+
+test("forwards the phone recording switch in either direction", () => {
+  for (const recordPhoneCalls of [true, false]) {
+    expect(buildPhoneLineUpdatePayload(2, baseDraft({ recordPhoneCalls })).recordPhoneCalls).toBe(
+      recordPhoneCalls,
+    );
+  }
 });

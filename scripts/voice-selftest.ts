@@ -82,6 +82,8 @@
  *   --call-direction <dir> optional phone_call direction: inbound (default) or outbound
  *   --owner-passphrase <s> optional spoken passphrase seeded into the disposable daemon's encrypted
  *                          PhoneLinePassphraseStore (never logged to daemon.log, report.json, or stdout)
+ *                          With --caller-number, that number is the owner's and is asked for it
+ *   --owner-number         --caller-number is the owner's, and the line asks it for nothing
  *   --owner-bypass         set ownerNumberTestBypass=true on the disposable daemon
  *   --outbound-brief <v>   optional outbound errand brief (file path or inline text)
  *   --fixture-vault <dir>  point the disposable daemon's Obsidian root at a synthetic fixture vault
@@ -316,6 +318,7 @@ export type VoiceSelftestOptions = {
   callerNumber: string | undefined;
   callDirection: PhoneCallDirection | undefined;
   ownerPassphrase: string | undefined;
+  ownerNumber: boolean;
   ownerBypass: boolean;
   outboundBrief: string | undefined;
   fixtureVault: string | undefined;
@@ -386,6 +389,7 @@ export function parseVoiceSelftestOptions(
     if (
       argument === "--no-build" ||
       argument === "--no-record" ||
+      argument === "--owner-number" ||
       argument === "--owner-bypass" ||
       argument === "--no-live-context" ||
       argument === "--analysis-evidence" ||
@@ -411,6 +415,7 @@ export function parseVoiceSelftestOptions(
       "--caller-number",
       "--call-direction",
       "--owner-passphrase",
+      "--owner-number",
       "--owner-bypass",
       "--outbound-brief",
       "--fixture-phone-tools",
@@ -504,6 +509,8 @@ export function parseVoiceSelftestOptions(
     }
     ownerPassphrase = parsed.data;
   }
+  if (flags.has("--owner-number") && (!callerNumber || ownerPassphrase))
+    throw new Error("--owner-number needs --caller-number and no --owner-passphrase");
   const outboundBrief = values.get("--outbound-brief")?.trim() || undefined;
   const fixtureVault = values.get("--fixture-vault")?.trim() || undefined;
   const fixturePhoneTools = values.get("--fixture-phone-tools")?.trim() || undefined;
@@ -625,6 +632,7 @@ export function parseVoiceSelftestOptions(
     callerNumber,
     callDirection,
     ownerPassphrase,
+    ownerNumber: flags.has("--owner-number"),
     ownerBypass: flags.has("--owner-bypass"),
     outboundBrief,
     fixtureVault,
@@ -3013,8 +3021,15 @@ export async function placeCall(
       };
     }
 
-    const enrollCallerAsOwner = Boolean(selected.ownerPassphrase && selected.callerNumber);
-    if (selected.ownerBypass || enrollCallerAsOwner || phonePersona) {
+    const enrollCallerAsOwner = Boolean(
+      (selected.ownerPassphrase || selected.ownerNumber) && selected.callerNumber,
+    );
+    if (
+      selected.ownerBypass ||
+      enrollCallerAsOwner ||
+      phonePersona ||
+      selected.sessionChannel === "phone_call"
+    ) {
       const phoneRes = await fetch(`http://127.0.0.1:${controlPort}/v1/settings/phone-line`, {
         headers: controlHeaders,
       });
@@ -3034,6 +3049,8 @@ export async function placeCall(
           expectedRevision: phoneRevision,
           ...restPhone,
           ownerPhoneNumbers,
+          askOwnerPassphrase: Boolean(selected.ownerPassphrase),
+          recordPhoneCalls: selected.record,
           ...(selected.ownerBypass ? { ownerNumberTestBypass: true } : {}),
           ...(phonePersona && {
             inboundPersonaId: targetPersonaId,

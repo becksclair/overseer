@@ -133,7 +133,7 @@ import {
   type Told,
   type UnheardChange,
 } from "./call-records.ts";
-import { cardLanguage } from "./card-language.ts";
+import { cardLanguage, ownerLanguage } from "./card-language.ts";
 import {
   partsTold,
   repliesNotGiven,
@@ -229,9 +229,6 @@ import {
   recordCallersTold,
   tellOwnerOfCaller,
   findingsOfCall,
-  newestOwnerSession,
-  ownerLanguage,
-  ownerSessions,
   tellOwnerOfCallWork,
   toldSources,
 } from "./caller-messages.ts";
@@ -241,7 +238,6 @@ import {
   IncomingCallReports,
   saidOnCall,
 } from "./incoming-call-reports.ts";
-import { scrubPersonalData } from "./personal-data-scrubber.ts";
 import { desktopTelemetry } from "./desktop-telemetry.ts";
 import { note } from "./diagnostic-note.ts";
 import { withToolDiagnostics } from "./diagnostic-tools.ts";
@@ -256,6 +252,7 @@ import {
   isUnconfirmedJob,
   type KeyPress,
   OPENAI_LIVE_MODEL,
+  type BackgroundTrust,
   type LiveGatewayOptions,
   phoneHandoffDialogue,
   voiceTroubleOf,
@@ -427,6 +424,7 @@ import {
   HEARD,
   HEARD_IN_PUBLIC,
   HEARD_LASTING,
+  CALL_OVER,
   HEARD_TOO,
   STOPPED_MAC,
   ABOUT_REQUEST,
@@ -643,6 +641,8 @@ import type { PreviousTask } from "./learning/brain-learning-tools.ts";
 import { canCorrect, reviewBrainTask, type NativeReviewPaths } from "./learning/native-review.ts";
 import { endedSince, STOPPED_BY_ITSELF } from "./ended-work.ts";
 import { errandTexts } from "./errand-texts.ts";
+import { goalTexts } from "./goal-texts.ts";
+import { newestOwnerSession, ownerSessions } from "./owner-sessions.ts";
 import type { ExternalPhoneBindOptions } from "./external-phone-policy.ts";
 import {
   PhoneAuthThrottle,
@@ -673,6 +673,7 @@ import {
   buildOwnerUncheckedAttemptPrompt,
   buildOwnerLockedVerificationPrompt,
   buildOwnerLockoutPrompt,
+  buildOwnerLinePrompt,
   buildOwnerUnlockedHotSwapPrompt,
   buildPhoneCallContextBlock,
   formatSkyphoneSkillsPrompt,
@@ -783,6 +784,8 @@ type ActiveTask = TaskDispatch & {
   awaitsApproval?: boolean;
   /** The operator's reply so far. */
   replyText?: string;
+  /** It answered with `NOTHING_TO_ADD` alone, so without other words nobody hears of its end. */
+  hasNothingToTell?: boolean;
   /** Media already published for this task, including rows replayed after a restart. */
   displayedAssetIds?: Set<string>;
   publishedDisplayEvents?: Set<string>;
@@ -1322,7 +1325,7 @@ export type OperatorRuntimeOptions = Omit<
       errand?: () => string | undefined;
       /** Startup-only GPT-Live reply pacing from the session's realtime settings. */
       speechEagerness?: OpenAiSpeechEagerness;
-      /** Per-call recording opt-out; always `false` for SkyPhone sessions. */
+      /** Phone recording is fixed at the first media offer. */
       recordCalls?: boolean;
       signal?: AbortSignal;
       sdp: string;
@@ -1373,6 +1376,7 @@ export type OperatorRuntimeOptions = Omit<
       isIncoming?: boolean;
       evenIfWaiting?: boolean | undefined;
     }): Promise<string[] | undefined>;
+    hangUpFailed?(of: { voiceSessionId: string; providerSessionId: string }): void;
     phoneRequest?(input: {
       voiceSessionId: string;
       providerSessionId: string;
@@ -1468,7 +1472,7 @@ export type OperatorRuntimeOptions = Omit<
       voiceSessionId: string;
       providerSessionId: string;
       brief: string;
-      trust?: "untrusted" | "owner_memory" | "daemon";
+      trust?: BackgroundTrust;
       sources?: Sources;
     }): void;
     /** Silent owner whisper-steer injected into an active SkyPhone call. */
@@ -1651,6 +1655,8 @@ export type OperatorRuntimeOptions = Omit<
   whatsappRead?: WhatsAppRead;
   whatsappCall?: import("./portable-mcp-pool.ts").PortableMcpPool["callTool"];
   whatsappEnabled?: () => boolean | undefined;
+  phoneRecordings?: import("./phone-recordings.ts").PhoneRecordings;
+  recordingUnavailable?: boolean;
   readWhatsAppAudio?: (itemId: string) => Promise<Buffer>;
   backgroundChecksEnabled?: boolean;
   /** How long one background check may take before it is aborted. */
@@ -2361,6 +2367,8 @@ const localDay = (ms: number, timeZone?: string) =>
 const deviceOf = (device?: CallDevice) => JSON.stringify([device?.kind, device?.name]);
 
 type PendingQuietContext = {
+  /** The call may compact while this excerpt waits or is being read. */
+  compaction: number;
   call: FunctionCall;
   connectionEpoch: number;
   conversation: string;
@@ -2376,6 +2384,12 @@ const FOUND_AGAIN: Record<VoiceLocale, string> = {
 };
 /** What was looked up for the conversation of a call. */
 type QuietTalk = {
+  compaction: number;
+  /** The same owner's call can span several connections. Each gets its own reminders. */
+  transcript?: {
+    ownerEventId: string | null;
+    quotes: (LabelledText & { toldOn?: string })[];
+  };
   briefs: LabelledText[];
   /** The latest of the briefs in which each line was found, whether it was told again there or not. */
   foundIn: Map<string, number>;
@@ -2394,6 +2408,7 @@ type QuietTalk = {
   lastMemoryRecallKey?: string;
 };
 const newTalk = (): QuietTalk => ({
+  compaction: 0,
   briefs: [],
   foundIn: new Map(),
   memoryBriefs: [],
@@ -2718,6 +2733,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    */
   const endedTasks = new Map<string, ActiveTask>();
   const terminalOutputForVoice = (event: EventEnvelope, scenes?: VoiceScenes) => {
+    // Without the mark she would be given to say that it is done.
+    if (event.type === "TaskCompleted" && event.payload.isSilent)
+      return { status: "completed", isSilent: true };
     const lead = controlPrompts(sessionLocale(event.sessionId)).leftToVoice;
     const task = event.taskId ? endedTasks.get(event.taskId) : undefined;
     if (scenes && event.type === "TaskCompleted" && !task?.stoppedPart) {
@@ -3094,6 +3112,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     heard?: readonly HeardState[];
   };
   let thingsDone = 0;
+  /** Tells the times that a part of a result was due from each other in the log. */
+  let partsDue = 0;
   /** What the requests that still go on have done so far, by thing, and when. */
   const doneSoFar = new Map<string, DoneSoFar>();
   /** The `nth` of what was last done to each thing. What came before is over, whatever it left. */
@@ -3538,6 +3558,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       )
         connection.voiceLostAtMs ??= Date.now();
       connection.isLineDead = true;
+      const ended = phoneCallMeta.get(sessionId);
+      if (ended) ended.isEarlierNumber = true;
       if (code === "out_of_credits") {
         connection.voiceTrouble = "credit";
         hangUpSilentLine(sessionId);
@@ -4378,8 +4400,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const incomingCalls = new IncomingCallReports({
     ledger,
     read: options.readIncomingCall,
-    localeOf: (sessionId) => sessionLocale(sessionId),
-    scrub: (text) => scrubPersonalData(text, { stripForbiddenSections: true }),
     timeZone: options.phoneTimeZone,
     publish: (event) => service.publish(event),
     workOf: (sessionId, voiceCall, waitMs) =>
@@ -4451,6 +4471,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (id) incomingCalls.settled(id, "owner");
   };
   const emitPhoneCallToolEvent = (event: PhoneCallToolEvent) => {
+    outboundErrands?.recordCallAction(event);
     if (event.name === endPhoneCallToolName && event.outcome === "completed") {
       // Ending the phone call immediately retires phone-call mode for this session. The existing
       // per-connection binding still answers a repeated end_phone_call idempotently.
@@ -4486,8 +4507,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         wrapUpCallback(event.sessionId);
       }
     }
-    if (event.name === sendDtmfToolName && event.outcome === "completed")
-      outboundErrands?.keysPressed(event.sessionId, event.digits ?? "");
     try {
       options.onPhoneCallToolEvent?.(event);
     } catch (error) {
@@ -4540,6 +4559,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             ? Promise.all(lastWords.map((line) => gate.sanitizeTranscript(line)))
             : lastWords;
         },
+        onHangUpFailed: () =>
+          options.openAiRealtime?.hangUpFailed?.({
+            voiceSessionId: sessionId,
+            providerSessionId: connection.providerSessionId,
+          }),
         afterCall() {
           if (connection.afterCall) return connection.afterCall.note;
           // A call that lost its line and may get it back is not over yet.
@@ -4679,14 +4703,19 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     saving?: Promise<void>;
     /** True once the permanent lockout update + broadcast have been emitted. */
     lockoutNotified?: boolean;
-    /** Regular owner persona ID activated upon `owner_locked` -> `owner_unlocked`. */
+    /** The private persona that the owner has on the open line. */
     unlockedPersonaId?: string;
+    /** The voice of their chat, on a line that was theirs from the first word. */
+    ownerVoice?: string;
   };
   const rehearsal = new RestaurantRehearsal();
   type PhoneCallBootstrapMeta = {
+    recordCalls?: boolean;
     nativeCall?: SessionBootstrap["nativeCall"];
     rehearsal?: "venue" | "caller";
     callerNumber?: string | null;
+    /** The call that this number came with is over, and nobody has given one since. */
+    isEarlierNumber?: boolean;
     callDirection?: PhoneCallDirection;
     outboundBrief?: string;
     inboundCallbackHint?: string;
@@ -4712,8 +4741,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       ?.tools.some((tool) => tool.name === paCalendarCreateEventToolName) === true;
   const phoneCallMeta = new Map<string, PhoneCallBootstrapMeta>();
   const phoneTurnQueues = new Map<string, Promise<unknown>>();
+  /** Whether it is settled who is on the line. Of a call that comes in, only the number tells that. */
   const hasExplicitCallerMeta = (meta?: PhoneCallBootstrapMeta): boolean =>
-    meta?.callerNumber !== undefined || meta?.callDirection !== undefined;
+    meta?.callerNumber !== undefined || meta?.callDirection === "outbound";
+  /** Nobody else takes over a call that is going on, also not while its media is replaced. */
+  const isOnPhoneCall = (sessionId: string) => {
+    const call = openAiConnections.get(sessionId);
+    return (
+      !!call?.isPhoneCall &&
+      !call.isLineDead &&
+      (call.state !== "closed" || !!call.pendingMediaReplacement)
+    );
+  };
   const mergePhoneCallMeta = (
     sessionId: string,
     meta?: PhoneCallBootstrapMeta,
@@ -4723,7 +4762,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       ...existing,
       ...(meta?.nativeCall && { nativeCall: meta.nativeCall }),
       ...(meta?.rehearsal && { rehearsal: meta.rehearsal }),
-      ...(meta?.callerNumber !== undefined ? { callerNumber: meta.callerNumber } : {}),
+      ...(meta?.callerNumber !== undefined
+        ? { callerNumber: meta.callerNumber, isEarlierNumber: false }
+        : {}),
       ...(meta?.callDirection !== undefined ? { callDirection: meta.callDirection } : {}),
       ...(meta?.outboundBrief !== undefined ? { outboundBrief: meta.outboundBrief } : {}),
       ...(meta?.inboundCallbackHint !== undefined
@@ -4763,6 +4804,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     } catch {
       return ledger.personaPackage("sky");
     }
+  };
+  /** Who the owner talks to in their chat, and in which voice. A public persona is for others. */
+  const chatPersona = () => {
+    const chat = newestOwnerSession(ledger.database);
+    const persona = chat && ledger.personaSnapshot(chat);
+    const settings =
+      persona && isPrivatePersona(persona.id)
+        ? ledger.sessionSettings(chat).desired
+        : ledger.defaultSettings().settings;
+    return { unlockedPersonaId: settings.persona_id, ownerVoice: settings.realtime.voice };
   };
   const resolveSessionLocale = (sessionId: string): VoiceLocale => sessionLocale(sessionId) ?? "en";
   const handlePhoneUnlocked = (
@@ -4983,6 +5034,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const effectiveCallerId =
       meta?.callDirection === "outbound" ? null : (meta?.callerNumber ?? null);
     const callId = `phone-call:${sessionId}:${crypto.randomUUID()}`;
+    const lineDeviceId =
+      meta?.phoneLineDeviceId ??
+      (options.phoneLineControl ?? service.phoneLineControl).fullLineDeviceId();
     return await createPhoneTrustGate({
       callId,
       callerId: effectiveCallerId,
@@ -4990,6 +5044,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       enrolledDeviceUnlock: new PhoneEnrolledDeviceUnlockCoordinator(),
       ownerPhoneNumbers: phoneLine.ownerPhoneNumbers,
       ownerNumberTestBypass: meta?.rehearsal === "venue" || phoneLine.ownerNumberTestBypass,
+      askOwnerPassphrase: phoneLine.askOwnerPassphrase,
+      isOwnCall: outboundErrands?.isCallingLine(lineDeviceId, ledger.sessionCreatedAt(sessionId)),
       verifier,
       onAuthUpgrade: (event) => {
         note("phone_trust.upgrade", event);
@@ -5059,8 +5115,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         asyncScrubber: options.phoneDataScrubber,
       }).bind({ callId: gate.callId, isAuthorized });
     }
+    const isOwners = gate.authState === "owner_unlocked";
+    if (isOwners) {
+      delete mergedMeta.personaIdOverride;
+      delete mergedMeta.voiceOverride;
+    }
     phoneTrustSessions.set(sessionId, {
       gate,
+      ...(isOwners && chatPersona()),
       ...(courier ? { phoneBindings: [courier] } : {}),
       ...(allowOwnerEscalation ? { allowOwnerEscalation: true } : {}),
       autoAttached: true,
@@ -5077,7 +5139,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const nextHasMeta = hasExplicitCallerMeta(mergedMeta);
     if (existing?.autoAttached) {
       if (existing.gate.authState === "owner_unlocked") return;
-      if (existing.hasExplicitCallerMeta || !nextHasMeta) {
+      if (existing.hasExplicitCallerMeta || !nextHasMeta || isOnPhoneCall(sessionId)) {
         if (mergedMeta.allowOwnerEscalation !== undefined) {
           existing.allowOwnerEscalation = mergedMeta.allowOwnerEscalation;
         } else if (mergedMeta.callDirection === "outbound") {
@@ -5423,9 +5485,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       return undefined;
     }
   };
-  /** The language in which the owner reads of a call that had this session. */
-  const localeForOwner = (sessionId: string): VoiceLocale =>
-    sessionLocale(newestOwnerSession(ledger.database) ?? sessionId) ?? "en";
   const deviceContext = (task: ActiveTask, operator: OperatorContract) => {
     const { sessionId } = task;
     const voice = currentVoice(sessionId);
@@ -5655,6 +5714,19 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
 
   const callIdOfLeg = (sessionId: string, leg: string) =>
     ledger.usage.logicalCallForLeg(sessionId, leg) ?? leg;
+  /**
+   * Whether the owner's call with this leg has ended or is ending, so that a wish to hang up is met.
+   * One that lost its media can still go on, unless what it left to do is being done already.
+   */
+  const isCallOver = (sessionId: string, leg: string) => {
+    const going = unendedCallId(sessionId);
+    return (
+      going === undefined ||
+      going !== callIdOfLeg(sessionId, leg) ||
+      hungUpCalls.get(leg)?.goesOn === false ||
+      openAiConnections.get(sessionId)?.endingReason !== undefined
+    );
+  };
   /** What cannot be kept leaves an answer open, so that the owner is told once too often. */
   const keepUnheard = (sessionId: string, leg: string, change: UnheardChange) => {
     if (hasClosed) return;
@@ -6085,6 +6157,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const delegation = ledger.delegationForTask(event.sessionId, event.taskId);
     const binding = ledger.operatorGeneration(event.sessionId);
     if (!delegation?.terminalEventSequence || !binding) return;
+    if (event.type === "TaskCompleted" && event.payload.isSilent) {
+      const { delegationId, sessionId, providerSessionId, providerCallId } = delegation;
+      const callback = [delegationId, sessionId, providerSessionId, providerCallId] as const;
+      if (ledger.claimDelegationCallback(...callback))
+        ledger.completeDelegationCallback(...callback);
+      return;
+    }
     const closedCall = closedOpenAiCalls.get(delegation.providerSessionId);
     ledger.createLateOutcomeCandidate(
       {
@@ -6517,8 +6596,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     await handleOpenAiSidebandReconnected(call);
     if (closing || openAiConnections.get(call.voiceSessionId)?.state !== "ready") return;
     giveWaitingReentries(call.voiceSessionId);
+    // Somebody else on the line may be waiting for it in silence, and it has waited long enough.
+    const delayMs = sessionTrustTier(call.voiceSessionId) === "external_phone" ? 0 : undefined;
     for (const task of runningIn(call.voiceSessionId))
-      if (task.replies?.some(isUntold)) schedulePartial(task);
+      if (task.replies?.some(isUntold)) schedulePartial(task, delayMs);
   };
 
   /** Tells the owner what a caller asked for and has no answer to. Returns whether they have it. */
@@ -6758,7 +6839,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         (existing.autoAttached === true &&
           existing.gate.authState !== "owner_unlocked" &&
           !existing.hasExplicitCallerMeta &&
-          hasExplicitCallerMeta(meta));
+          hasExplicitCallerMeta(meta) &&
+          !isOnPhoneCall(session.sessionId));
       const preparedGate = needsAutoGate
         ? await buildAutoPhoneTrustGate(session.sessionId, meta)
         : undefined;
@@ -8180,20 +8262,20 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       ) ?? { running: false, onCard: false, onlyLooks: false, finished: [] },
     isReportDue: (sessionId, call) =>
       outboundErrands?.isReportDue(sessionId) === true || incomingCalls.isDue(sessionId, call),
-    lookUnfinished: (sessionId) => errandTexts(localeForOwner(sessionId)).calendar.unfinished,
+    lookUnfinished: (sessionId) => errandTexts(cardLanguage(ledger, sessionId)).calendar.unfinished,
     writeOfCall:
       options.writeCallWork &&
       (async (work) => {
         const written = await options.writeCallWork!(
           findingsOfCall(ledger, work),
-          localeForOwner(work.sessionId),
+          ownerLanguage(ledger),
           work.sessionId,
         );
         return written?.report;
       }),
     tellOfCall: (work, report) => {
       const { chat, about, text, event } = tellOwnerOfCallWork(ledger, work, {
-        locale: localeForOwner(work.sessionId),
+        locale: ownerLanguage(ledger),
         report,
       });
       const alert = jobAlerts.posted(chat, event, text, [{ about, status: work.status }]);
@@ -8404,9 +8486,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             dedupeKey: eventId,
             title,
             text:
-              message ??
-              failureSummary ??
-              "Several checks couldn’t finish. They’ll retry automatically.",
+              message ?? failureSummary ?? goalTexts(cardLanguage(ledger, sessionId)).checksFailed,
             status,
           });
           return () => service.resultSaved(sessionId, eventId);
@@ -8445,6 +8525,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             };
           },
           rules: () => ownerRules(sessionId),
+          language: cardLanguage(ledger, sessionId),
           timeZone: options.ownerClock?.timeZone,
         });
         const text = answer.message;
@@ -8477,6 +8558,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       isChat: true,
       standingInstructions: () => ownerRules(sessionId),
     }),
+    language: (sessionId) => cardLanguage(ledger, sessionId),
     transaction: (work) => ledger.database.transaction(work)(),
     callsAt(at) {
       const { full } = clockIn(options.ownerClock?.timeZone, true);
@@ -9493,6 +9575,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       facts?.text,
                       theirHours && `${prompts.visitHours(theirHours)} ${prompts.hoursOnTheLine}`,
                       heard,
+                      delegated &&
+                        !isOutsideCaller &&
+                        isCallOver(claimed.sessionId, delegated.providerSessionId) &&
+                        CALL_OVER,
                       stoppedMac && STOPPED_MAC,
                       // Once they have hung up, nobody speaks with them any more.
                       afterCall?.note ??
@@ -10375,6 +10461,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             ? [
                 isTypedAddition(claimed) ? TYPED_TOO : HEARD_TOO,
                 ...passedOnNotes(claimed),
+                steerOwner &&
+                  !isTypedAddition(claimed) &&
+                  isCallOver(claimed.sessionId, claimed.providerSessionId) &&
+                  CALL_OVER,
                 isLasting && HEARD_LASTING,
                 stoppedMac && STOPPED_MAC,
                 claimed.afterHiddenQuestion && transcriptTail && AFTER_HIDDEN_QUESTION,
@@ -12029,6 +12119,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           }
           return outboundErrands.handleOwnerEscalation(escalation);
         }),
+      saidOnPhoneCall: (sessionId) => outboundErrands?.saidOnCall(sessionId) ?? "",
       canPeekContext,
       recordedTopics: forkRegistry ? (id) => forkRegistry.topics(id) : undefined,
       ...(t3Inspector && { pointerInspector: t3Inspector }),
@@ -12071,6 +12162,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       },
       onPhoneCallToolEvent: emitPhoneCallToolEvent,
       isVoiceCallActive,
+      whetherCallOver: (sessionId) => {
+        const callId = unendedCallId(sessionId);
+        return () => unendedCallId(sessionId) !== callId;
+      },
       requestVoiceCallEnd,
       callsUp: () => callSessions().filter(isCallUp),
       isAskedElsewhere: (card) =>
@@ -12451,6 +12546,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           }
           return undefined;
         },
+        recording: (sessionId) => phoneCallMeta.get(sessionId)?.recordCalls === true,
         getAuthState: (sessionId) => sessionAuthState(sessionId),
         getPersona: (sessionId) => {
           try {
@@ -12754,7 +12850,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 ? intent?.callDevice
                 : service.connectedCallDevice(sessionId, connectionEpoch);
             // Decided once, as whatever the call starts with is compared by its times.
-            const callZone = zoneOf(sessionId, callDevice);
+            let callZone = zoneOf(sessionId, callDevice);
             if (creatingOpenAiCalls.has(sessionId))
               throw new Error("Voice call creation is already in progress");
             // Decided once: whatever a call keeps over new media goes by this, from what it may
@@ -12828,22 +12924,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             };
             creatingOpenAiCalls.set(sessionId, creation);
             beginLooks();
-            // The call comes first, and she may tell them there. It does not wait for this.
-            if (isOwnersSession(sessionId)) {
-              messageWakes?.interrupt();
-              void ownPosts.stop();
-              jobAlerts.callStarted();
-            }
-            // The passphrase opened one call. Whoever is on the line after it has to give it again.
-            // A gate that is still locked stays, with the attempts already made.
+            // Who was on one call says nothing about the next. A gate that still waits for the
+            // passphrase stays, with the attempts already made, as long as it is asked for.
             if (
               !analysisSwap &&
               !recoveringMediaConnection &&
               continued?.isLineDead &&
               phoneTrustSessions.get(sessionId)?.autoAttached &&
-              sessionAuthState(sessionId) === "owner_unlocked"
+              !(canHoldPassphrase(sessionId) && ledger.phoneLineSettings().askOwnerPassphrase)
             ) {
               phoneTrustSessions.delete(sessionId);
+              const next = phoneCallMeta.get(sessionId);
+              if (next?.isEarlierNumber) delete next.callerNumber;
               lineEnded(sessionId);
             }
             const hadPhoneCallBefore = phoneCallSessions.has(sessionId);
@@ -12860,6 +12952,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 if (resolvedSessionChannel === "phone_call") {
                   markPhoneCall(sessionId);
                   const existingMeta = phoneCallMeta.get(sessionId);
+                  const phone = existingMeta ?? mergePhoneCallMeta(sessionId);
+                  phone.recordCalls ??= ledger.phoneRecordingChoice(
+                    sessionId,
+                    !!options.recordingUnavailable,
+                  );
                   const bridge = options.phoneLineControl ?? service?.phoneLineControl;
                   const resolvedPhoneLineDeviceId =
                     phoneLineDeviceId ??
@@ -12932,6 +13029,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                         }
                       : {}),
                   });
+                  // The number can come with the call itself, after the session was prepared.
+                  later.timeZone = callZone = zoneOf(sessionId, callDevice);
                   // A call that Kate places runs on the model it was placed with. A simulated call
                   // brings only a brief, so its model is read here. A call whose thread was already
                   // created stays on that thread's model, unless that was made for an earlier call.
@@ -13022,6 +13121,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               }
               const currentAuthState = sessionAuthState(sessionId);
               const isOwnerSession = sessionTrustTier(sessionId) === "owner";
+              // The call comes first, and she may tell them there. It does not wait for this.
+              if (isOwnerSession) {
+                messageWakes?.interrupt();
+                void ownPosts.stop();
+                jobAlerts.callStarted();
+              }
+              const ownerLine =
+                phoneTrustSessions.get(sessionId)?.gate.routeReason === "owner_number"
+                  ? unlockedLine(sessionId)
+                  : undefined;
+              const callPersona = ownerLine ? effectivePhonePersona(sessionId, persona) : persona;
               const currentPhoneMeta = phoneCallMeta.get(sessionId);
               const effectiveCallDirection: PhoneCallDirection =
                 callDirection ?? currentPhoneMeta?.callDirection ?? "inbound";
@@ -13070,7 +13180,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 ? existingConnection?.ambient
                 : isOwnerSession &&
                     (resolvedSessionChannel !== "phone_call" || unlockedLine(sessionId))
-                  ? ambientFor(sessionId, persona, callDevice, recoveringMediaConnection)
+                  ? ambientFor(sessionId, callPersona, callDevice, recoveringMediaConnection)
                   : undefined;
               creation.ambient = ambient;
               let ownerBriefing: OwnerBriefing | undefined;
@@ -13097,7 +13207,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 try {
                   read = readTypedElsewhere(ledger.database, {
                     sessionId,
-                    locale: personaLanguage(persona),
+                    locale: personaLanguage(callPersona),
                     timeZone: callZone,
                     allowOutside,
                     waitingCards: service.cardsWaitingFor,
@@ -13234,8 +13344,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   : undefined;
               const rules = analysisSwap !== "enter" ? liveRules(sessionId, callZone) : "";
               const ownerInstructions = () => {
-                const locale = personaLanguage(persona);
+                const locale = personaLanguage(callPersona);
                 const contracts = personaContracts(locale);
+                if (ownerLine)
+                  return [
+                    buildOwnerLinePrompt({ locale, timeZone: callZone }),
+                    ledger.privateLivePrompt(callPersona) + rules,
+                    contracts.openAiLiveCallRules,
+                    contracts.phoneFarewellRule +
+                      ambientGuidance(callPersona.id) +
+                      afterCallGuidance(callPersona.id, contracts),
+                    ...startBriefing(),
+                  ].join("\n\n");
                 const base = `${ledger.privateLivePrompt(persona)}${rules}\n\n${contracts.openAiLiveCallRules}${desktopAccess?.mode(effectiveToolContext) ? `\n\n${contracts.openAiLiveDesktopRules}` : ""}\n\n${contracts.spokenFarewellRule}\n\n${localDeviceContext(service.conversationDeviceContext(sessionId, undefined, callDevice), surroundings, locale)}${ambientGuidance(persona.id)}${afterCallGuidance(persona.id, contracts)}`;
                 return [base, ...startBriefing()].join("\n\n");
               };
@@ -13366,9 +13486,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   }),
                 recordCalls:
                   resolvedSessionChannel === "phone_call"
-                    ? process.env.OVERSEER_VOICE_SELFTEST_ALLOW_PHONE_RECORDING === "1"
-                      ? recordCalls
-                      : false
+                    ? currentPhoneMeta?.recordCalls === true
                     : recordCalls,
                 sdp,
                 ...(supportsAnalysisSwap || analysisSwap ? { supportsAnalysisSwap: true } : {}),
@@ -13394,7 +13512,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   const effectivePersona =
                     resolvedSessionChannel === "phone_call" && !isOwnerSession
                       ? resolvePersonaOverride(currentPhoneMeta?.personaIdOverride, persona)
-                      : persona;
+                      : callPersona;
                   const locale = personaLanguage(effectivePersona);
                   const contracts = personaContracts(locale);
                   const requestedVoice =
@@ -13402,7 +13520,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     !isOwnerSession &&
                     currentPhoneMeta?.personaIdOverride
                       ? (currentPhoneMeta.voiceOverride ?? undefined)
-                      : settings.desired.realtime.voice;
+                      : (ownerLine?.ownerVoice ?? settings.desired.realtime.voice);
                   const voice = resolvePersonaVoice(effectivePersona, "openai", requestedVoice, {
                     fallbackToDefault: true,
                   });
@@ -13469,7 +13587,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     effectiveLiveInstructions: isOwnerSession
                       ? ownerInstructions()
                       : `${persona.raw.live}\n\n${contracts.openAiLiveCallRules}\n\n${contracts.spokenFarewellRule}`,
-                    assistantName: persona.id === "base" ? "Overseer" : persona.displayName,
+                    assistantName:
+                      effectivePersona.id === "base" ? "Overseer" : effectivePersona.displayName,
                     voice,
                     language: locale,
                   };
@@ -14452,7 +14571,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       },
       summarizeCall: options.summarizeCall,
       writeCallWork: options.writeCallWork,
-      ownerLocale: sessionLocale,
+      ownerLocale: (sessionId) => cardLanguage(ledger, sessionId),
+      chatLocale: (chat) => service.ownerChatLanguage(chat),
       timeZone: options.phoneTimeZone,
       ownerTimeZone: () => options.ownerClock?.timeZone,
       bookingCalendar: (phoneSessionId, isAuthorized) =>
@@ -14484,8 +14604,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       nowFollowup: () => options.nowFollowup?.(),
       injectLiveCallContext: ({ phoneSessionId, brief, trust, withdraws }) => {
         const conn = openAiConnections.get(phoneSessionId);
-        if (conn?.state !== "ready") return;
-        options.openAiRealtime?.addBackground?.({
+        if (conn?.state !== "ready" || !options.openAiRealtime?.addBackground) return false;
+        options.openAiRealtime.addBackground({
           voiceSessionId: phoneSessionId,
           providerSessionId: conn.providerSessionId,
           brief,
@@ -14493,6 +14613,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           withdraws,
           restsOn: NOTHING,
         });
+        return true;
       },
       isSessionExcludedFromHindsight: options.isSessionExcludedFromHindsight,
       retainHindsight: options.hindsight?.retainLearnedFact
@@ -14932,7 +15053,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // Parts already spoken are not spoken again: the voice gets only the rest.
     if (task.stoppedPart || task.replies?.some(isSpoken)) endedTasks.set(task.taskId, task);
     // Empty when the whole reply was for the voice.
-    const payload = task.replyText ? { summary: task.replyText } : {};
+    const isSilent = task.hasNothingToTell && !notesOwed(task);
+    const payload = task.replyText
+      ? { summary: task.replyText }
+      : { ...(isSilent && { isSilent }) };
     append(task, { ...base, type: "TaskCompleted", payload }, "completed");
     const slot = slotOf(task);
     slot.endTask(task, settle);
@@ -15095,20 +15219,28 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    * threads and answers each part as it is done). If it is still going a moment later, speak
    * what came in as a partial result instead of holding it for the end.
    */
-  function schedulePartial(task: ActiveTask) {
+  function schedulePartial(task: ActiveTask, delayMs = options.partialReplyDelayMs ?? 2_500) {
     clearTimeout(task.partialTimer);
     // What it wrote beside a question is told with that. A daemon that stops tells nothing more.
     if (task.asks || closing) return;
-    task.partialTimer = setTimeout(() => {
-      if (isActive(task) && !task.finishing) tellPart(task);
-    }, options.partialReplyDelayMs ?? 2_500);
+    task.partialTimer = setTimeout(
+      () => tellPart(task, !isActive(task) || task.finishing),
+      delayMs,
+    );
     task.partialTimer.unref?.();
   }
 
-  /** Tells the call what came in and was not told yet, as a part of the result. */
-  function tellPart(task: ActiveTask) {
+  /**
+   * Tells the call what came in and was not told yet, as a part of the result. The log has one
+   * outcome for each time that it was due, also if there was nothing to tell.
+   */
+  function tellPart(task: ActiveTask, isOver = false) {
+    const part = { session: task.sessionId, task: task.commandId, part: ++partsDue };
+    const noteOutcome = (outcome: string) => note("part.outcome", { ...part, outcome });
+    note("part.due", part);
+    if (isOver) return noteOutcome("work_over");
     const fresh = task.replies?.filter(isUntold) ?? [];
-    if (!fresh.length || !task.replies) return;
+    if (!fresh.length || !task.replies) return noteOutcome("nothing_new");
     for (const reply of fresh) spokenReplies.add(reply);
     const count = task.replies.length;
     keepAsParts(task);
@@ -15119,6 +15251,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       () => !fresh.some((reply) => withdrawnReplies.has(reply)),
       fresh,
     ).then((outcome) => {
+      noteOutcome(outcome);
       const isRefused = outcome === "held_back" || outcome === "failed";
       if (!isRefused) return;
       // Not spoken after all, so the end still has to carry them, also if it came meanwhile.
@@ -15753,13 +15886,20 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const eventId = `t3:${event.eventId}:${event.kind}`;
     const alreadyRecorded = ledger.hasEvent(eventId);
     const terminal = isEnding(event);
-    if (terminal && !alreadyRecorded && !task.requestTools) task.foregroundToolsClosed = true;
     if (event.kind === "completed" && task.cancelledBy)
       (task.completionsDuringCancel ??= new Set()).add(eventId);
     // Pi may finish while checking a steer's credentials, or before consuming it. Which part ended
     // is known once every send has its answer. Only a stop of a part that another accepted one
     // followed is certain before: it is recorded at once, because the daemon may end first.
     const followups = task.acceptedFollowups ?? [];
+    // The tools of a part end with it, but one that was accepted after it has them now.
+    if (
+      terminal &&
+      !alreadyRecorded &&
+      !task.requestTools &&
+      (!event.lastPromptId || [undefined, event.lastPromptId].includes(followups.at(-1)))
+    )
+      task.foregroundToolsClosed = true;
     const isAnswered = slot.state !== "sending" && task.state !== "indeterminate";
     if (
       terminal &&
@@ -15903,6 +16043,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         if (isDone) {
           reply.text = "";
           task.replyText ??= postedReplies(task);
+          task.hasNothingToTell = true;
         } else if (task.askedForRest) reply.text = withoutMark(reply.text);
         if (!isDone || reply.forVoice) {
           replyEvents.set(reply, base.eventId);
@@ -17196,6 +17337,22 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           liveCallId(at!) !== undefined;
         // Outside a conversation, only a watch can be set and go on. It has a name of its own.
         const watched = asked ? undefined : ledger.requests.wordsOf(entry);
+        const errandWork = goingOn.find(({ kind }) => kind === "errand");
+        const errandRecord = errandWork ? ledger.phoneErrands.getErrand(errandWork.id) : undefined;
+        const errandCard = errandRecord
+          ? ledger.phoneErrands.getPendingDecisionCardForErrand(errandRecord.errandId)
+          : undefined;
+        const errand = errandRecord
+          ? {
+              id: errandRecord.errandId,
+              venue: errandRecord.venueName,
+              state: errandRecord.state,
+              waitingFor: errandRecord.pendingQuestion ?? undefined,
+              toPutRight: errandRecord.brief?.toPutRight,
+              asksStatusFirst: errandRecord.brief?.checkStatusFirst ? (true as const) : undefined,
+              openCardQuestion: errandCard?.question,
+            }
+          : undefined;
         return {
           id: entry.id,
           what: isShown ? what : watched,
@@ -17208,6 +17365,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           questionId: now?.questionId,
           state: now?.state ?? state,
           by,
+          errand,
           askedOn: now?.job?.askedOn,
           call: askedOn === undefined ? undefined : isUp ? ("up" as const) : ("over" as const),
           takesChanges: typeof takerOf(request, entry, fromOwnerLine) !== "string",
@@ -17792,6 +17950,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     return pending;
   };
 
+  const transcriptFor = (sessionId: string, talk: QuietTalk) => {
+    const { transcript } = talk;
+    return transcript && ownsSessionSince(ledger.database, sessionId, transcript.ownerEventId)
+      ? transcript
+      : undefined;
+  };
+
   const deliverContextBrief = (
     call: CallIdentity,
     lane: QuietLane,
@@ -17835,13 +18000,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     });
     if (kept.length === 0) return;
     const filteredBrief = kept.join("\n");
-    for (const fp of found) foundIn.set(fp, briefs.length);
-    briefs.push({ text: filteredBrief, sources });
+    // Transcript excerpts are already available to delegated work, even before compaction.
+    if (!isQuoted) {
+      for (const fp of found) foundIn.set(fp, briefs.length);
+      briefs.push({ text: filteredBrief, sources });
+    }
     console.log(`Quiet background lookup injected ${kept.length} line(s)`);
     options.openAiRealtime?.addBackground?.({
       voiceSessionId: call.voiceSessionId,
       providerSessionId: call.providerSessionId,
       brief: filteredBrief,
+      ...(isQuoted && { trust: "transcript" as const }),
       sources,
       // It read mail, calendars and the like, and the words of the call itself.
       restsOn: NOTHING,
@@ -18568,6 +18737,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ledger.eventAt(sessionId, latest.terminalEventSequence) ?? {};
       return {
         isCompleted: type === "TaskCompleted",
+        isSilent: type === "TaskCompleted" && (payload as { isSilent?: true }).isSilent,
         // Work that stopped by itself says why.
         isCalledOff: type === "TaskCancelled" && !(payload as { reason?: string }).reason,
         commandId: latest.commandId,
@@ -18600,7 +18770,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       const asked = workers.results.requestOf(result.handle);
       const end = asked === undefined ? undefined : endOf(asked);
       const toldAt = workers.results.toldAt(result);
-      const isAnswered = end?.isCompleted && end.at && toldAt && toldAt <= end.at;
+      const isAnswered = end?.isCompleted && !end.isSilent && end.at && toldAt && toldAt <= end.at;
       const wasInterim = ambient.results?.some(
         ({ key, isInterim }) => key === result.handle && isInterim,
       );
@@ -18829,9 +18999,25 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (motion && hasMotion())
       sendFact(motionBrief(motion, locale), hasMotion, "owner_memory", given("location"));
   };
+  // Neither full compaction nor a smaller engine replacement identifies the lost turns.
+  // Release only excerpts requested before this boundary. Earlier instructions survive it.
+  const handleOpenAiContextDropped = (call: CallIdentity) => {
+    const lane = quietLanes.get(call.voiceSessionId);
+    if (!lane) return;
+    const current = quietTalkCurrent(call, lane);
+    if (!current()) return;
+    lane.talk.compaction++;
+    for (const quote of transcriptFor(call.voiceSessionId, lane.talk)?.quotes ?? []) {
+      if (quote.toldOn === call.providerSessionId) continue;
+      quote.toldOn = call.providerSessionId;
+      deliverContextBrief(call, lane, current, quote, true);
+    }
+  };
+
   const handleOpenAiContextCompacted = (call: CallIdentity) => {
     const compacted = openAiConnections.get(call.voiceSessionId);
     if (!closing && compacted?.providerSessionId === call.providerSessionId) {
+      handleOpenAiContextDropped(call);
       delete compacted.cardTexts;
       service.retellWaitingCards(call.voiceSessionId);
     }
@@ -19002,6 +19188,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     }
     if (!canRunQuietLookup) return;
     let next: PendingQuietContext | undefined = {
+      compaction: lane.talk.compaction,
       call,
       connectionEpoch,
       conversation: initialConversation,
@@ -19061,6 +19248,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               conversation: request.conversation,
               earlierBriefs: [
                 ...lane.talk.briefs.map(({ text }) => text),
+                ...(transcriptFor(request.call.voiceSessionId, lane.talk)?.quotes ?? []).map(
+                  ({ text }) => text,
+                ),
                 ...lane.talk.memoryBriefs.flatMap(({ brief, isAllowed }) =>
                   isAllowed() ? brief : [],
                 ),
@@ -19078,16 +19268,30 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       );
       if (result.completed && result.brief) {
         // It was written from the conversation and the briefs before it too.
-        const spoken = openAiConnections.get(request.call.voiceSessionId)?.spoken.current;
+        const connection = openAiConnections.get(request.call.voiceSessionId);
+        const transcript = transcriptFor(request.call.voiceSessionId, lane.talk);
         const sources = joinSources([
           result.sources ?? "unknown",
-          asCarried(spoken ?? "unknown"),
-          ...[...lane.talk.briefs, ...lane.talk.memoryBriefs].map((told) =>
-            asCarried(told.sources),
+          asCarried(connection?.spoken.current ?? "unknown"),
+          ...[...lane.talk.briefs, ...(transcript?.quotes ?? []), ...lane.talk.memoryBriefs].map(
+            (told) => asCarried(told.sources),
           ),
         ]);
         const found = { text: result.brief, sources };
-        deliverContextBrief(request.call, lane, request.current, found, !!quietPrep);
+        if (!quietPrep) {
+          deliverContextBrief(request.call, lane, request.current, found, false);
+        } else if (connection && request.current()) {
+          const compacted = request.compaction !== lane.talk.compaction;
+          lane.talk.transcript = transcript ?? {
+            ownerEventId: connection.ownerEventId,
+            quotes: [],
+          };
+          lane.talk.transcript.quotes.push({
+            ...found,
+            ...(compacted && { toldOn: request.call.providerSessionId }),
+          });
+          if (compacted) deliverContextBrief(request.call, lane, request.current, found, true);
+        }
       } else if (request.current()) {
         contextLedger?.lookup(request.call.voiceSessionId, "background_lookup", {
           status: result.completed ? "empty" : "failed",
@@ -19541,7 +19745,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       waiting.length && whatsappAvailable()
         ? [heading, ...waiting.map(({ item }) => item.text)].filter(Boolean).join("\n")
         : undefined;
-    const briefs = lane ? [...lane.failures, ...lane.talk.briefs] : [];
+    const briefs = lane
+      ? [
+          ...lane.failures,
+          ...lane.talk.briefs,
+          ...(transcriptFor(sessionId, lane.talk)?.quotes ?? []),
+        ]
+      : [];
     if (!unread && briefs.length === 0) return undefined;
     const parts: LabelledText[] = [
       ...(unread ? [{ text: unread, sources: from("whatsapp") }] : []),
@@ -19844,7 +20054,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       if (Date.now() < connection.leaveBy) return { ...goesOn, leaveBy: connection.leaveBy };
     }
     // Another call has the line, or may have it.
-    if ((options.phoneCallControl?.callId?.(voiceSessionId) ?? theirs) !== theirs) return goesOn;
+    if ((options.phoneCallControl?.callId?.(voiceSessionId) ?? theirs) !== theirs) {
+      options.openAiRealtime?.hangUpFailed?.(target);
+      return goesOn;
+    }
     // This also refuses if the caller hung up meanwhile. It does not wait again.
     const args = { reason: "The assistant ended the call" };
     const result = await invokePhoneCallToolFor(
@@ -21839,6 +22052,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     handleOpenAiFunctionCall,
     handleLastWordsDropped,
     handleOpenAiMemoryRecall,
+    handleOpenAiContextDropped,
     handleOpenAiContextCompacted,
     canPeekContext,
     isThreadAtRest,

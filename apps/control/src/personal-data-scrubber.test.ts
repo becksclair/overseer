@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { growth } from "@overseer/test-support";
 import {
   DEFAULT_FORBIDDEN_MARKDOWN_SECTIONS,
+  cardsIn,
   REDACTED_PLACEHOLDER,
   scrubPersonalData,
   scrubPersonalDataDetailed,
@@ -620,4 +621,84 @@ test("records canonical section names only, redacts NBSP/Unicode-space IBANs and
     polluted: true,
   });
   expect(scrubbed.note).toBe("[REDACTED]");
+});
+
+/** What the owner reads of a call on which only this was said. */
+const reported = (text: string) => scrubPersonalData(text, { reportOf: cardsIn(text) });
+
+test("what else a call can go on about reaches the owner as it was said", () => {
+  for (const said of [
+    "Security code: 447 for the gate.",
+    "The offer expires 12/06.",
+    "Clave: 4471, 5582. El jueves.",
+    "PIN: 4471/5582, from 17:00 on Thursday.",
+    "Verification code: 4 4 7 1 and it holds until Thursday.",
+    "You can pay by card. PIN: 4471 for the gate.",
+    "# Documents\nBring the lease.",
+    "The deposit goes to IBAN ES91 2100 0418 4502 0005 1332, by Thursday. PIN: 4471.",
+    "IBAN: GB82 WEST 1234 5698 7654 32 today",
+    // Four of its groups look like a card.
+    "Pay to ES88 4111 1111 1111 1111 1332, clave: 4471",
+    "DNI: 12345678Z, NIE X1234567L, passport AAB123456",
+    "Verification code: QF-3085. Bring it Thursday.",
+    "Verification code: 4471 and booking reference QF-3085.",
+    "Verification code: 4471 and DNI 12345678Z.",
+  ])
+    expect(reported(said)).toBe(said);
+});
+
+test("a card's own numbers stay out of a report, however they are labeled", () => {
+  for (const [said, secret] of [
+    ["Card verification code: 739", "739"],
+    ["Card PIN: 4802", "4802"],
+    ["CVV: 739, PIN: 4802", "4802"],
+    ["4111 1111 1111 1111, verification code: 739", "739"],
+    ["4111 1111 1111 1111, verification code: 7-3-9", "7-3-9"],
+    ["4111 1111 1111 1111, verification code: 739 28 May", "739"],
+    ["4111 1111 1111 1111, expires 12/27", "12/27"],
+    ["Card PIN: 123456", "123456"],
+    ["ATM pin code: 1111", "1111"],
+    ["Card PIN: 4802, expires 12/27", "12/27"],
+    ["Card **PIN:** 4802, expires 12/27", "4802"],
+    ["Card **PIN:** 4802, expires 12/27", "12/27"],
+    ["**ATM** *PIN* 4802", "4802"],
+  ] as const)
+    // What was looked up can have a card that nobody spoke of on the call.
+    for (const heard of [said, "We open on Thursday."])
+      expect(scrubPersonalData(said, { reportOf: cardsIn(heard) })).not.toContain(secret);
+});
+
+test.each([
+  ["Password: harbour7. Available Thursday.", "harbour7", ". Available Thursday."],
+  ["Wifi password: harbour7 and we open at nine", "harbour7", " and we open at nine"],
+  ["**Password:** harbour7, 17:00 on Thursday", "harbour7", ", 17:00 on Thursday"],
+  ["Password: Tr0ub4dor &3 on Thursday", "Tr0ub4dor &3", " on Thursday"],
+  [
+    "Password: harbour7 on Thursday for parcel EP-552",
+    "harbour7",
+    " on Thursday for parcel EP-552",
+  ],
+  ["Password: correct horse, battery. Thursday", "correct horse, battery", ". Thursday"],
+  ["Password: 7 3 9 1 on Thursday", "7 3 9 1", " on Thursday"],
+  ['The secret: "red door 7" until Thursday', '"red door 7"', " until Thursday"],
+  ["Contraseña: puerto7. Disponible el jueves", "puerto7", ". Disponible el jueves"],
+  ["wifi pass: harbour7; Thursday", "harbour7", "; Thursday"],
+  ["Recovery codes: 1. abcd1234 2. efgh5678", "1. abcd1234 2. efgh5678", ""],
+  ["Seed phrase: apple. river, stone", "apple. river, stone", ""],
+])("a secret takes no more than itself: %s", (text, secret, rest) => {
+  const kept = text.slice(0, text.indexOf(secret)) + REDACTED_PLACEHOLDER + rest;
+  expect(scrubPersonalData(text, { matterCodes: [] })).toBe(kept);
+  expect(reported(text)).toBe(kept);
+  // With the line breaks gone, it is scrubbed once more.
+  expect(scrubPersonalData(kept, { matterCodes: [] })).toBe(kept);
+});
+
+const forCall = (text: string) => scrubPersonalData(text, { matterCodes: ["4802"] });
+
+test("scrubbing for a call and its report takes no longer for each secret or code there is", async () => {
+  for (const part of ["password: ", 'password: "a1 ', "otp: 480216, ", "wifi pass ", "4802, "])
+    for (const scrub of [forCall, reported])
+      expect(
+        await growth(8_000, (size) => `password: ${part.repeat(size / part.length)}`, scrub),
+      ).toBeLessThan(8);
 });

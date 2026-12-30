@@ -84,6 +84,7 @@ async function call({ from = OWNER, app = "sky", line = "kate-public", chat = fa
     inboundPersonaId: line,
     ownerPhoneNumbers: [OWNER],
     ownerNumberTestBypass: false,
+    askOwnerPassphrase: true,
     ownerPassphrase: PASSPHRASE,
   });
   const bootstrap = {

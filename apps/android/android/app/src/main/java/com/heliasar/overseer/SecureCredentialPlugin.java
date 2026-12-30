@@ -117,12 +117,14 @@ public class SecureCredentialPlugin extends Plugin {
         "client.live_video.stats"
     );
     private static volatile SecureCredentialPlugin current;
+    private static final ChatImageCache chatImages = new ChatImageCache();
 
     // Registering the bridge plugin does not require a network client.
     private static final class Clients {
         static final MediaType JSON = MediaType.get("application/json; charset=utf-8");
         static final OkHttpClient REQUEST = new OkHttpClient.Builder().retryOnConnectionFailure(false).build();
         static final OkHttpClient CATALOG = REQUEST.newBuilder().retryOnConnectionFailure(true).build();
+        static final OkHttpClient ASSETS = CATALOG.newBuilder().addInterceptor(chatImages).build();
         static final OkHttpClient CONTROL = REQUEST.newBuilder().pingInterval(5, TimeUnit.SECONDS).build();
         static final OkHttpClient REPORT = REQUEST.newBuilder().readTimeout(2, TimeUnit.MINUTES).build();
         static final OkHttpClient SCENE = REQUEST.newBuilder().readTimeout(3, TimeUnit.MINUTES).build();
@@ -152,6 +154,8 @@ public class SecureCredentialPlugin extends Plugin {
     private ConnectivityManager connectivity;
     private Network defaultNetwork;
     private ControlResume resume;
+    /** The call that this page took over from the assistant button. */
+    private AssistantVoice.Binding received;
     private String screenCaptureId;
     private boolean assistantOwnsCapture;
     private boolean screenOffered;
@@ -242,6 +246,9 @@ public class SecureCredentialPlugin extends Plugin {
             plugin.suspendControl();
             plugin.notifyListeners("foregroundLost", new JSObject());
         } else {
+            // First, so that the page does not look for something else to connect to.
+            assistantCallRuns();
+            AssistantVoice.pageReturned();
             synchronized (plugin) {
                 JSObject status = new JSObject()
                     .put("resuming", plugin.resume != null && plugin.resume.established)
@@ -252,6 +259,52 @@ public class SecureCredentialPlugin extends Plugin {
                 plugin.notifyListeners("foregroundReady", status);
                 if (!assistantLaunch || CallAudioPlugin.protectsVoice()) plugin.scheduleResume(true);
             }
+        }
+    }
+
+    static boolean inForeground() {
+        SecureCredentialPlugin plugin = current;
+        return plugin != null && plugin.foreground;
+    }
+
+    /** The page shows the call that the assistant button started, and then runs it. */
+    static void assistantCallRuns() {
+        JSObject call = AssistantVoice.describe();
+        if (call != null && inForeground()) current.notifyListeners("assistantCall", call);
+    }
+
+    @PluginMethod
+    public void assistantCall(PluginCall call) {
+        JSObject running = AssistantVoice.describe();
+        call.resolve(running == null ? new JSObject() : new JSObject().put("call", running));
+    }
+
+    /** The page can end this call and connect to its session from now on. */
+    static void receiveCall(AssistantVoice.Binding call) {
+        SecureCredentialPlugin plugin = current;
+        synchronized (plugin) {
+            plugin.callbackState.detachActiveCall();
+            plugin.callbackState.claimActiveCall(call.sessionId(), call.epoch(), call.callId());
+            plugin.received = call;
+        }
+    }
+
+    /** Leaves a running call to somebody else. Null if this page does not run it. */
+    static AssistantVoice.Binding releaseCall(String callId) {
+        SecureCredentialPlugin plugin = current;
+        if (plugin == null) return null;
+        synchronized (plugin) {
+            NativeCallbackState.ActiveCall active = plugin.callbackState.detachActiveCall();
+            if (active == null || !callId.equals(active.voiceCallId())) return null;
+            return new AssistantVoice.Binding(active.sessionId(), active.connectionEpoch(), callId);
+        }
+    }
+
+    static int sequenceOf(AssistantVoice.Binding call) {
+        SecureCredentialPlugin plugin = current;
+        if (plugin == null) return 0;
+        synchronized (plugin) {
+            return plugin.resume != null && plugin.resume.sessionId.equals(call.sessionId()) ? plugin.resume.sequence : 0;
         }
     }
 
@@ -433,6 +486,7 @@ public class SecureCredentialPlugin extends Plugin {
     }
 
     private static void removeCredential(Context context) throws IOException {
+        chatImages.clear();
         if (!preferences(context).edit().remove(VALUE).remove(PAIRING).commit())
             throw new IOException("Credential removal failed");
     }
@@ -706,7 +760,7 @@ public class SecureCredentialPlugin extends Plugin {
             .header("Authorization", "Bearer " + device.credential())
             .header("X-Client-Id", "android:" + device.deviceId());
         headers.forEach((key, value) -> { if (key.equalsIgnoreCase("Range")) request.header("Range", value); });
-        Response response = Clients.CATALOG.newCall(request.build()).execute();
+        Response response = Clients.ASSETS.newCall(request.build()).execute();
         ResponseBody body = response.body();
         if (!response.isSuccessful() || body == null || body.contentType() == null) {
             response.close();
@@ -2345,7 +2399,10 @@ public class SecureCredentialPlugin extends Plugin {
             call.reject("Invalid control connection", "INVALID_ARGUMENT");
             return;
         }
-        if (!foreground) {
+        AssistantVoice.Binding running = received;
+        boolean joins = running != null && running.sessionId().equals(sessionId)
+            && running.callId().equals(call.getString("voiceCallId")) && CallAudioPlugin.ownsCall(running.callId());
+        if (!foreground && !joins) {
             call.reject("Android voice is foreground-only", "CONTROL_UNAVAILABLE");
             return;
         }
@@ -2375,6 +2432,8 @@ public class SecureCredentialPlugin extends Plugin {
         }
         resume = new ControlResume(sessionId, provider, call.getString("voiceCallId"), afterSequence,
             Boolean.TRUE.equals(call.getBoolean("visit")));
+        // The call runs whether or not this connection comes up at once, so it is tried again.
+        if (joins) resume.established = true;
         if (resume.voiceCallId != null && "openai".equals(provider)) screenCaptureId = call.getString("captureId");
         controlRequest = request;
         openSocket(mode, call);
@@ -2393,6 +2452,8 @@ public class SecureCredentialPlugin extends Plugin {
     // Called under the plugin lock. A network change can wake a pending retry, but cannot evict a healthy socket.
     private void scheduleResume(boolean immediately) {
         ControlResume target = resume;
+        // The page connects to the session of that call instead.
+        if (AssistantVoice.hasCall()) return;
         if (target == null || controlSocket != null || defaultNetwork == null || WearPhoneService.negotiating(target.sessionId) ||
             !target.canResume(foreground, CallAudioPlugin.ownsCall(target.voiceCallId))) return;
         if (retry != null && !immediately) return;
@@ -2560,6 +2621,7 @@ public class SecureCredentialPlugin extends Plugin {
                             if ("session".equals(type) && target.session(value,
                                 socket.request().header("X-Client-Id"))) {
                                 stopCallCalendar();
+                                CallPersona.save(getContext(), value);
                                 callbackState.advanceActiveCallEpoch(target.sessionId, target.epoch);
                             } else if ("event".equals(type)) {
                                 JSONObject event = value.optJSONObject("event");
@@ -2574,6 +2636,8 @@ public class SecureCredentialPlugin extends Plugin {
                                                 CallLocality.enabled(getContext())).toString());
                                         sendCallMotion(socket, target, CallMotion.currentSnapshot(getContext()));
                                         watchCallCalendar(socket, generation, target);
+                                        // A window that waits for this connection can show its scenes now.
+                                        if (target.voiceCallId != null) CallWindow.connected();
                                     }
                                 }
                             } else if ("error".equals(type) && !target.ready) {

@@ -743,6 +743,11 @@ export {
   cardItemKey,
   ownerMessageEventId,
   phoneInboxSnapshotSchema,
+  recordingRequestSchema,
+  recordingResultSchema,
+  type RecordingApi,
+  type RecordingRequest,
+  type RecordingResult,
   phoneInboxWsRequestSchema,
   phoneInboxWsResponseSchema,
   deviceHealthReportSchema,
@@ -2477,6 +2482,8 @@ const eventPayloadSchemas = {
   TaskCompleted: z.object({
     summary: z.string().optional(),
     forVoice: z.string().min(1).optional(),
+    /** The work answered that it has nothing to tell the owner, so they get no word of its end. */
+    isSilent: z.literal(true).optional(),
   }),
   TaskFailed: z.object({
     code: z.string().min(1),
