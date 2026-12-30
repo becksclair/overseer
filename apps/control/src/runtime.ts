@@ -15402,6 +15402,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   }
 
   function handleOperatorEvent(line: Line, event: OperatorEvent, operatorSessionId: string) {
+    // One that waited for the judge of a reply can come back after the stop.
+    if (hasClosed) return;
     // She writes on the thread of the work.
     if (line === lineOf.work && ownPosts.takes(event)) return;
     const { slot } = line;
