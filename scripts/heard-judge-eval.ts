@@ -219,10 +219,10 @@ if (import.meta.main) {
     },
   });
   const only = values.only?.split(",").map(Number);
-  const cases = Array.from({ length: Number(values.runs) }, () => HEARD_CASES)
-    .flat()
-    .filter(({ group }) => !values.group || group === values.group)
-    .filter((_, index) => !only || only.includes(index + 1));
+  const once = HEARD_CASES.filter(({ group }) => !values.group || group === values.group).filter(
+    (_, index) => !only || only.includes(index + 1),
+  );
+  const cases = Array.from({ length: Number(values.runs) }, () => once).flat();
   const dates = values.dates ? DATES : DATES.slice(0, 1);
   const asks = planned(cases, dates);
   const { costUsd } = priceLlmUsage({ provider: "openai", model: "gpt-6-luna", ...TOKENS });
