@@ -106,6 +106,10 @@ export const phoneErrandProposalSchema = z
   );
 export type PhoneErrandProposal = z.infer<typeof phoneErrandProposalSchema>;
 
+/** The venue and the owner may be speaking different languages on this turn. */
+export const ownerQuestionGuidance = (language: VoiceLocale) =>
+  `Write both summary and question in escalate_to_owner in ${LANGUAGE_NAMES[language]}. The owner reads these fields directly. Keep speaking the language of the call with the venue.`;
+
 export const escalateToOwnerArgsSchema = z.strictObject({
   summary: boundedText(500),
   question: boundedText(500),

@@ -708,6 +708,7 @@ const openQuestions = (database: Database) =>
 const DEVICE_NEEDS_THEM: Record<VoiceLocale, string> = {
   en: "A device needs your attention.",
   "es-ES": "Un dispositivo necesita tu atención.",
+  "it-IT": "Un dispositivo richiede la tua attenzione.",
 };
 
 /**

@@ -134,3 +134,16 @@ test("an event says what the owner answered, and one without an answer says noth
     deviceCalendar.safeParse({ events: [event("Odd", 10, { responseStatus: "maybe" })] }).success,
   ).toBeFalse();
 });
+
+test("Renata can ask the phone about dates beyond its last calendar update", () => {
+  const now = Date.parse("2026-03-05T18:05:00Z");
+  const [reach] = deviceCalendarItems(
+    deviceCalendar.parse({ events: [] }),
+    "it-IT",
+    "Europe/Rome",
+    now,
+    now,
+  );
+  expect(reach!.text).toContain("2026-03-05 19:05");
+  expect(reach!.text).toContain("puoi chiedere al telefono di controllare qualsiasi data");
+});

@@ -2,7 +2,6 @@ import { expect, onTestFinished, test } from "bun:test";
 import { REDACTED_PASSPHRASE_MARKER } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
 import { captured, connect, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
-import type { Ledger } from "./ledger.ts";
 import { makeSettings, phoneLine } from "./outbound-errand-fixture.ts";
 import { OutboundErrandOrchestrator } from "./outbound-errand.ts";
 import {
@@ -15,7 +14,7 @@ import {
   setup,
 } from "./owner-line-fixture.ts";
 import type { PhoneLineControlBridge } from "./phone-line-control.ts";
-import { openCall, putPhoneLineSettings } from "./phone-runtime-fixture.ts";
+import { choosePersona, openCall, putPhoneLineSettings } from "./phone-runtime-fixture.ts";
 
 useBrainDaemon();
 
@@ -25,10 +24,6 @@ type Setup = NonNullable<Parameters<typeof setup>[0]>;
 type OnLine = Awaited<ReturnType<typeof setup>>;
 
 const ring = (options: Setup = {}) => setup({ asks: false, ...options });
-const useDefaultPersona = (ledger: Ledger, persona_id: "sky" | "marta") => {
-  const { revision, settings } = ledger.defaultSettings();
-  ledger.updateDefaultSettings(revision, { ...settings, persona_id });
-};
 const reports = ({ ledger }: OnLine) =>
   ledger.database.query("SELECT 1 FROM incoming_calls").all().length;
 /** The same line rings again, in place of the call before it. */
@@ -46,18 +41,17 @@ async function ringAgain(at: OnLine, callerNumber: string | null, sessionId = li
 test.each([
   ["en", "sky", "marta"],
   ["es-ES", "marta", "sky"],
+  ["it-IT", "renata", "sky"],
 ] as const)(
   "from the owner's number, the call starts as theirs in the persona of their chat (%s)",
   async (language, persona, other) => {
     const { extra } = dayWith("Choir rehearsal");
     const at = await ring({
-      extra: (ledger) => {
-        useDefaultPersona(ledger, persona);
-        return extra;
-      },
+      personaId: persona,
+      extra,
       // The session of the line starts with whatever is the default by then.
       before: async (work) => {
-        useDefaultPersona(work.ledger, other);
+        choosePersona(work.ledger, other);
         await saveRule(work, RULE);
       },
     });
@@ -70,6 +64,10 @@ test.each([
     const [started] = calls.created;
     expect(started!.persona).toMatchObject({ assistantName: displayName, language });
     const told = started!.persona!.effectiveLiveInstructions;
+    if (language === "it-IT") {
+      expect(told).toContain("[TI CHIAMA BEX]");
+      expect(started!.persona!.voice).toBe("voice_6b3305bc96b48191b9e3161f76fea45b");
+    }
     for (const own of [raw.live, RULE, "Choir rehearsal"]) expect(told).toContain(own);
     // The day goes by the zone of the owner, and not by the one of this computer.
     expect(told).toContain("Kiritimati");

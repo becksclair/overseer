@@ -49,6 +49,7 @@ const read = async (delivery: OwnerPhoneEscalationResult) => {
 test.each([
   ["en", "English"],
   ["es-ES", "Spanish"],
+  ["it-IT", "Italian"],
 ] as const)("the work behind the call knows that the owner reads %s", (ownerLanguage, language) => {
   const { tools } = bindOwnerEscalationTool({
     sessionId: "phone-1",

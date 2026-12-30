@@ -144,7 +144,7 @@ export type Clock = ReturnType<typeof clockIn>;
 /** A day and time as the owner writes them, in the zone that it names. */
 export function writtenTime(at: string, timeZone?: string, locale?: VoiceLocale): string {
   const clock = clockIn(timeZone);
-  if (locale !== "es-ES") return clock.full(at);
+  if (!locale || locale === "en") return clock.full(at);
   const style = { dateStyle: "full", timeStyle: "short", timeZone: clock.zone } as const;
   return `${new Intl.DateTimeFormat(locale, style).format(new Date(at))} (${clock.zone})`;
 }

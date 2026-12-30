@@ -29,6 +29,7 @@ import {
 } from "./voice-scenes.ts";
 import { z } from "zod";
 import {
+  isPrivatePersona,
   personaLanguage,
   personaReadingStyle,
   resolvePersonaVoice,
@@ -63,6 +64,7 @@ import {
   type VoiceLocale,
   VOICE_TROUBLE_STATUS,
   voiceTroubleText,
+  personaLanguageField,
 } from "@overseer/protocol";
 import {
   LiveCreditsExhausted,
@@ -7228,7 +7230,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               init.owner === "android" &&
               init.provider === "openai" &&
               !requestsPhoneCall &&
-              (persona.id === "sky" || persona.id === "marta") &&
+              isPrivatePersona(persona.id) &&
               !options.isPhoneCallSession?.(init.sessionId) &&
               options.sessionTrustTier?.(init.sessionId) === "owner";
             if (acceptsCalendar)
@@ -7263,7 +7265,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   id: persona.id,
                   revision: persona.revision,
                   displayName: persona.displayName,
-                  ...(persona.language ? { language: persona.language } : {}),
+                  ...personaLanguageField(persona.language),
                 },
                 ...(init.provider === "openai" && data.useOpenAiNegotiatedChannel
                   ? { openaiDataChannelId: OPENAI_WEBRTC_DATA_CHANNEL_ID }
@@ -8506,6 +8508,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
   const ownerChatLanguage = (input: OwnerChat) =>
     cardLanguage(ledger, ownerChatTarget(input).target?.sessionId ?? input.sessionId);
 
+  const escalationLanguage = (sessionId: string) =>
+    ownerChatLanguage({ sessionId: chatAskedFrom(ledger, sessionId), offFullLine: true });
+
   return {
     server,
     ledger,
@@ -8741,10 +8746,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             ? bindOwnerEscalationTool({
                 sessionId,
                 isAuthorized: isCurrent,
-                ownerLanguage: ownerChatLanguage({
-                  sessionId: chatAskedFrom(ledger, sessionId),
-                  offFullLine: true,
-                }),
+                ownerLanguage: escalationLanguage(sessionId),
                 onEscalate: options.onOwnerEscalation,
                 saidOnCall: () => options.saidOnPhoneCall?.(sessionId) ?? "",
                 asyncScrubber: options.phoneDataScrubber,
@@ -10913,6 +10915,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       };
     },
     ownerChatLanguage,
+    escalationLanguage,
     /** Tell the connected owner when the daemon or provider ends a call. */
     broadcastVoiceCallEnded(
       sessionId: string,

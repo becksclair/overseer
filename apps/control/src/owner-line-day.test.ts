@@ -27,6 +27,7 @@ async function ownersCall(
   const judged: (readonly string[])[] = [];
   const handedOver: string[] = [];
   const call = await incoming(extra, false, undefined, {
+    personaId: "marta",
     // Each millisecond of a test is costly here, so no turn waits for long.
     timing: { userTurnGapMs: 5, delegatedTurnGapMs: 5, missedDelegationMs: 5 },
     classify: async ({ ownerBriefingCovers, onKnownPlans }) => {

@@ -36,6 +36,7 @@ import {
   voiceCallEndedControlMessageSchema,
   OPENAI_OUT_OF_CREDITS,
   voiceTroubleText,
+  personaSummaryLanguage,
   alertedCard,
   assistantMessageSequence,
   type CallConnectLatencySample,
@@ -1508,12 +1509,13 @@ $("#jump-latest").addEventListener("click", () => chatTimeline.jumpToLatest());
 function closePanel() {
   setPanel();
 }
-function assistantNameForPersona(personaId?: string, displayName?: string): string {
-  if (personaId === "base") return "Overseer";
-  return displayName?.trim() || "Kate";
-}
 function setActiveAssistantName(displayName?: string, personaId?: string) {
-  const name = assistantNameForPersona(personaId, displayName);
+  const name =
+    displayName?.trim() ||
+    settingsCapabilities?.personas.find(
+      (item) => item.id === voiceDefaults.view()?.saved.settings.persona_id,
+    )?.displayName ||
+    "Kate";
   chatTimeline.setAssistantName(name);
   taskInput.placeholder = `Message ${name}…`;
   taskInput.setAttribute("aria-label", `Message ${name}`);
@@ -2548,10 +2550,10 @@ async function startOpenAiMedia(
                   .catch(showError);
               },
               isCurrent,
-              thread.identity?.persona.language,
+              personaSummaryLanguage(thread.identity?.persona),
             )
           : post().catch((error: unknown) => {
-              throw voiceRefusal(error, thread.identity?.persona.language) ?? error;
+              throw voiceRefusal(error, personaSummaryLanguage(thread.identity?.persona)) ?? error;
             });
       },
     },
@@ -3042,7 +3044,7 @@ async function endCall() {
 
 function endForCredits() {
   if (voiceCall.phase !== "active" && voiceCall.phase !== "connecting") return;
-  const reason = voiceTroubleText("credit", thread.identity?.persona.language);
+  const reason = voiceTroubleText("credit", personaSummaryLanguage(thread.identity?.persona));
   void stopVoice()
     .finally(() => setResult(reason))
     .catch(showError);
@@ -3976,7 +3978,7 @@ taskInput.addEventListener("focus", () => chatDrawerController.open());
 interruptButton.addEventListener("click", () => {
   void sendOpenAiAppend(
     "instructions",
-    liveInterruptInstruction(thread.identity?.persona.language),
+    liveInterruptInstruction(personaSummaryLanguage(thread.identity?.persona)),
   ).catch(showError);
 });
 cancelButton.addEventListener("click", () => {

@@ -454,6 +454,18 @@ const TEXTS = {
       "Lo dijiste al colgar, pero puede que no haya llegado. Pídelo otra vez si todavía lo quieres.",
     noResult: "El trabajo ha terminado sin un resultado escrito.",
   },
+  "it-IT": {
+    call: "La tua chiamata",
+    request: "La tua richiesta",
+    lastRequest: "L’ultima cosa che hai chiesto al telefono",
+    wrote: (name: string) => `${name} ti ha scritto.`,
+    assistant: "La tua assistente",
+    locked:
+      "Non ho potuto usare quello che hai detto insieme alla password. Se volevi chiedermi qualcosa, ripetilo o scrivilo in chat.",
+    notStarted:
+      "L’hai detto mentre riagganciavi e potrebbe non essere arrivato. Se ti serve ancora, chiedimelo di nuovo.",
+    noResult: "Il lavoro è finito senza un risultato scritto.",
+  },
 } satisfies Record<VoiceLocale, unknown>;
 
 /**
@@ -776,10 +788,11 @@ export class JobAlerts {
     const { wrote, assistant } = this.#texts(sessionId);
     try {
       const persona = this.options.ledger.personaSnapshot(sessionId);
-      const name = persona.id === "base" ? "Overseer" : persona.displayName;
+      const name = persona.displayName;
       if (name.trim() && name.length <= 145 && !/\p{Cc}/u.test(name)) return wrote(name);
     } catch {
       // A conversation can predate persona snapshots.
+      return wrote(this.options.ledger.defaultPersona().displayName);
     }
     return wrote(assistant);
   }

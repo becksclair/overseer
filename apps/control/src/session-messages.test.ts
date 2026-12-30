@@ -218,3 +218,27 @@ test("a reply that was all for the voice adds no message and repeats no result",
     ledger.close();
   }
 });
+
+test("history without a snapshot keeps the messages and uses the chosen name without inventing a snapshot", () => {
+  const ledger = new Ledger(":memory:");
+  try {
+    const epoch = ledger.startSessionConnection("desk", "openai", "desktop");
+    ledger.appendEvent("desk", epoch, {
+      eventId: "hello",
+      ingestionPolicy: "eligible",
+      type: "UserTurnFinal",
+      source: "openai",
+      payload: { turnId: "hello", text: "Buongiorno" },
+    });
+    const { revision, settings } = ledger.defaultSettings();
+    ledger.updateDefaultSettings(revision, { ...settings, persona_id: "renata" });
+    ledger.database.run("DELETE FROM session_persona_snapshots WHERE session_id = 'desk'");
+
+    const history = ledger.sessionChatMessages("desk");
+    expect(history.assistantName).toBe("Renata");
+    expect(history.messages.map(({ text }) => text)).toEqual(["Buongiorno"]);
+    expect(() => ledger.personaSnapshot("desk")).toThrow("has no persona snapshot");
+  } finally {
+    ledger.close();
+  }
+});
