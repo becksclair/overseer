@@ -10,6 +10,7 @@ public final class OverseerVoiceInteractionService extends VoiceInteractionServi
         super.onReady();
         AssistantScreenPlugin.preferences(this).registerOnSharedPreferenceChangeListener(this);
         updateDisabledContext();
+        CallWindow.serviceReady(this);
     }
 
     @Override public void onSharedPreferenceChanged(SharedPreferences prefs, String key) {
@@ -23,6 +24,7 @@ public final class OverseerVoiceInteractionService extends VoiceInteractionServi
     }
 
     @Override public void onShutdown() {
+        CallWindow.serviceGone(this);
         AssistantScreenPlugin.preferences(this).unregisterOnSharedPreferenceChangeListener(this);
         AssistantScreenPlugin.clearCapture(null);
         super.onShutdown();

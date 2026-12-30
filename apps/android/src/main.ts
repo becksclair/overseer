@@ -134,7 +134,7 @@ import {
   type UnsentMessage,
 } from "@overseer/ui/outbox";
 import { createOwnWork } from "@overseer/ui/own-work";
-import { createCallAudioControls } from "./call-audio.ts";
+import { createCallAudioControls, type RunningCallAudio } from "./call-audio.ts";
 import { createLiveCameraControls } from "./live-camera.ts";
 import { createMobileLiveVideoStatsPublisher } from "./live-video-stats.ts";
 import type { ControlMessage } from "./control-messages.ts";
@@ -229,7 +229,10 @@ type PhoneMessagesPreferences = {
   codesHeldBack: boolean;
 };
 type CallMotionPreferences = { enabled: boolean; permission: "allowed" | "off" };
+/** A call that the phone's assistant button started. It can run without the app. */
+type AssistantCall = { id: string; sessionId: string };
 type NativeBridge = {
+  assistantCall(): Promise<{ call?: AssistantCall }>;
   musicPlaybackAccess(options: { settings?: boolean }): Promise<{ enabled: boolean }>;
   defaultAssistantAccess(options: {
     settings?: boolean;
@@ -400,6 +403,10 @@ type NativeBridge = {
     }) => void,
   ): Promise<PluginListenerHandle>;
   addListener(eventName: "phoneInboxAction", listener: () => void): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: "assistantCall",
+    listener: (call: AssistantCall) => void,
+  ): Promise<PluginListenerHandle>;
 };
 
 const isIPad = Capacitor.getPlatform() === "ios";
@@ -1040,8 +1047,12 @@ function onVoicePhaseChanged() {
     syncVoiceOrb(false);
   }
   renderControls();
-  // The daemon can choose another leg after a call, and never during one.
-  if (voiceCall.phase === "idle") void legConnection.check();
+  if (voiceCall.phase === "idle") void goOnAfterCall();
+}
+
+/** The daemon can choose another leg after a call, and never during one. */
+async function goOnAfterCall() {
+  if (!(await joinRunningCall())) await legConnection.check();
 }
 
 voiceCall = new AndroidVoiceLifecycle(onVoicePhaseChanged);
@@ -1782,10 +1793,20 @@ async function showInChat(sessionId: string, item: PhoneInboxItem) {
     setResult("Could not load that far back. Try again once you are connected.");
 }
 
+/** A call that already runs can be ended from the first moment, also while the app connects to it. */
+function canToggleVoice() {
+  if (lifecycleBusy || voiceCall.ending) return false;
+  const { phase } = voiceCall;
+  return (
+    phase === "idle" ||
+    phase === "active" ||
+    (phase === "connecting" && joined === voiceCall.generation)
+  );
+}
+
 function renderControls() {
   publishSettingsScope();
-  voiceToggle.disabled =
-    lifecycleBusy || (voiceCall.phase !== "idle" && voiceCall.phase !== "active");
+  voiceToggle.disabled = !canToggleVoice();
   revokeButton.disabled = lifecycleBusy || revoking;
   updateComposer();
 }
@@ -2341,6 +2362,7 @@ async function startOpenAiMedia(
   callId: string,
   replacing = false,
   swap?: { mode: "enter" | "exit"; generation: number; signal?: AbortSignal },
+  running?: RunningCallAudio,
 ) {
   if (!replacing) {
     analysisSwapQueue.reset();
@@ -2383,7 +2405,7 @@ async function startOpenAiMedia(
   const surface: CallConnectSurface = isIPad ? "ios" : "android";
   const tapAtMs = performance.now();
   const media: AndroidOpenAiMedia = new AndroidOpenAiMedia(
-    replacing ? crypto.randomUUID() : callId,
+    replacing ? crypto.randomUUID() : (running?.mediaId ?? callId),
     current,
     {
       current: isCurrent,
@@ -2506,14 +2528,21 @@ async function startOpenAiMedia(
   pendingMedia.install(cleanup);
   try {
     const enabled = callAudio.inputEnabled;
-    await media.connect(
-      import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_OPENAI_SENDONLY === "1",
-      enabled,
-      acceptance,
-      activeAndroidOutputGain(current),
-      true,
-      tapAtMs,
-    );
+    if (running) {
+      openAiSignalingIdentity = {
+        sessionId: current.sessionId,
+        connectionEpoch: current.connectionEpoch,
+      };
+      await media.adopt(enabled);
+    } else
+      await media.connect(
+        import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_OPENAI_SENDONLY === "1",
+        enabled,
+        acceptance,
+        activeAndroidOutputGain(current),
+        true,
+        tapAtMs,
+      );
     if (enabled !== callAudio.inputEnabled) await media.setInputEnabled(callAudio.inputEnabled);
     if (analysisAudioGate.isMuted()) await media.setOutputEnabled(false);
     voiceCall.assertCurrent(generation);
@@ -2816,6 +2845,107 @@ async function requestMicrophone(assistant = false) {
   if (document.hidden) throw new Error("Return to Overseer to start voice.");
 }
 
+/** The app runs this call from now on. Its media starts here, unless the call already ran. */
+async function runCall(
+  current: OwningClientSession,
+  generation: number,
+  id: string,
+  options?: { assistant?: boolean; captureId?: string },
+  running?: RunningCallAudio,
+) {
+  if (thread.identity !== current) throw new Error("Voice control connection was replaced");
+  voiceCallMinEpoch = current.connectionEpoch;
+  voiceCallMinSequence = thread.sequence;
+  if (options?.captureId)
+    screenShare.bind(options.captureId, {
+      sessionId: current.sessionId,
+      connectionEpoch: current.connectionEpoch,
+      voiceCallId: id,
+    });
+  await startOpenAiMedia(current, generation, id, false, undefined, running);
+  voiceCall.assertCurrent(generation);
+  publishUsageCall({ voiceSessionId: current.sessionId, logicalCallId: id });
+  finishCostReceipt = callCostReceipt(current.sessionId, id, () =>
+    Native.getUsage({ sessionId: current.sessionId, callId: id }),
+  );
+  callAudio.showControls(options?.assistant === true);
+  void liveCamera.syncAvailability();
+  interruptButton.disabled = !openAiMedia?.sessionStarted || liveSpeaking?.activity === "standby";
+}
+
+/** While it is set, the call is not up yet or the app is not in front, so the phone still runs it. */
+let joining: AssistantCall | undefined;
+/** The start of voice that goes into a call that runs already. */
+let joined: number | undefined;
+
+/** The call that the phone's assistant button started goes on in the app, as the same call. */
+async function joinAssistantCall(call: AssistantCall) {
+  if (!enrolled || lifecycleBusy || voiceCall.phase !== "idle") return;
+  closePanel();
+  joining = call;
+  let wasStopped = false;
+  try {
+    await voiceCall.start(
+      async () => {},
+      async (generation) => {
+        joined = generation;
+        renderControls();
+        dismissCallReceipt();
+        setResult("");
+        setActivity("connecting");
+        callShell.trackCost({ voiceSessionId: call.sessionId, logicalCallId: call.id });
+        const running = await callAudio.takeOver(call.id).finally(() => (joining = undefined));
+        voiceCall.assertCurrent(generation);
+        callShell.startedAgo(running.connectedForMs);
+        // Hanging up tells the daemon from here on, before there is a connection to it.
+        activeOpenAiCallId = call.id;
+        openAiSignalingIdentity = {
+          sessionId: call.sessionId,
+          connectionEpoch: running.connectionEpoch,
+        };
+        try {
+          const current = await connectToCall(call, generation);
+          voiceCall.assertCurrent(generation);
+          await runCall(current, generation, call.id, { assistant: true }, running);
+        } catch (error) {
+          wasStopped = !voiceCall.isCurrent(generation);
+          throw error;
+        }
+      },
+      () => releaseVoice(true, false),
+    );
+  } catch (error) {
+    // The owner hung up, or the voice did.
+    if (!wasStopped && (error as { code?: unknown } | null)?.code !== "CALL_ENDED") throw error;
+  } finally {
+    syncVoiceUiAfterAction();
+  }
+}
+
+/** The call goes on without this connection, so a try that fails is not the end of it. */
+async function connectToCall({ id, sessionId }: AssistantCall, generation: number) {
+  const named = await chat.next().catch(() => undefined);
+  // After a hang-up meanwhile, the connection would be one to a call that is over.
+  voiceCall.assertCurrent(generation);
+  const leg: ConversationLeg =
+    named?.sessionId === sessionId
+      ? { ...named, mode: "resume" }
+      : { sessionId, provider: "openai", mode: "resume", afterSequence: 0 };
+  return connectThread(leg, id).catch(() => {
+    voiceCall.assertCurrent(generation);
+    return thread.whenReady();
+  });
+}
+
+/** Whether there is a call outside the app, which the app then shows. */
+async function joinRunningCall(): Promise<boolean> {
+  if (isIPad || !enrolled || suspended) return false;
+  const { call } = await Native.assistantCall().catch((): { call?: AssistantCall } => ({}));
+  if (!call) return false;
+  void joinAssistantCall(call).catch(showError);
+  return true;
+}
+
 async function startVoice(options?: { assistant?: boolean; captureId?: string }) {
   if (lifecycleBusy) return;
   try {
@@ -2848,25 +2978,7 @@ async function startVoice(options?: { assistant?: boolean; captureId?: string })
           }),
         ]);
         voiceCall.assertCurrent(generation);
-        if (thread.identity !== current) throw new Error("Voice control connection was replaced");
-        voiceCallMinEpoch = current.connectionEpoch;
-        voiceCallMinSequence = thread.sequence;
-        if (options?.captureId)
-          screenShare.bind(options.captureId, {
-            sessionId: current.sessionId,
-            connectionEpoch: current.connectionEpoch,
-            voiceCallId: id,
-          });
-        await startOpenAiMedia(current, generation, id);
-        voiceCall.assertCurrent(generation);
-        publishUsageCall({ voiceSessionId: current.sessionId, logicalCallId: id });
-        finishCostReceipt = callCostReceipt(current.sessionId, id, () =>
-          Native.getUsage({ sessionId: current.sessionId, callId: id }),
-        );
-        callAudio.showControls(options?.assistant === true);
-        void liveCamera.syncAvailability();
-        interruptButton.disabled =
-          !openAiMedia?.sessionStarted || liveSpeaking?.activity === "standby";
+        await runCall(current, generation, id, options);
       },
       () => releaseVoice(true, false),
     );
@@ -3699,6 +3811,7 @@ async function displayApp(status: EnrollmentStatus | { pending: true }, paired =
     await openPhoneInboxAction();
     return;
   }
+  await joinRunningCall();
   await coordinateStartupAssistantLaunch({
     enrolled,
     voicePhase: () => voiceCall.phase,
@@ -3712,7 +3825,9 @@ async function displayApp(status: EnrollmentStatus | { pending: true }, paired =
     onEnrolledReady: () => {
       renderConnectionBadge();
     },
-    openChat,
+    openChat: () => {
+      if (voiceCall.phase === "idle") openChat();
+    },
     showFirstScreen: finishInitialScreen,
     offerLocation: async () => {
       await Native.callLocation({ offer: true }).then(renderCallLocation).catch(showError);
@@ -3803,14 +3918,8 @@ function connectPhone(pair: () => Promise<EnrollmentStatus>) {
     });
 }
 function toggleVoice() {
-  if (
-    voiceCall.phase === "connecting" ||
-    voiceCall.ending ||
-    voiceCall.phase === "permission" ||
-    lifecycleBusy
-  )
-    return;
-  void (voiceCall.phase === "active" ? finishConversation() : startVoice())
+  if (!canToggleVoice()) return;
+  void (voiceCall.phase === "idle" ? startVoice() : finishConversation())
     .catch(showError)
     .finally(syncVoiceUiAfterAction);
 }
@@ -4244,6 +4353,10 @@ void Native.addListener("controlStatus", (event) => {
 void Native.addListener("phoneInboxAction", () => {
   void openPhoneInboxAction().catch(showError);
 });
+if (!isIPad)
+  void Native.addListener("assistantCall", (call) => {
+    if (appReady) void joinAssistantCall(call).catch(showError);
+  });
 void Native.addListener("foregroundLost", () => {
   actionApprovalCard.show(null);
   draftCard.show(null);
@@ -4256,7 +4369,7 @@ void Native.addListener("foregroundLost", () => {
   chat.away();
   legConnection.wake();
   syncHealthPolling();
-  if (voiceCall.phase === "active" || voiceCall.phase === "connecting")
+  if (!joining && (voiceCall.phase === "active" || voiceCall.phase === "connecting"))
     void stopVoice(true, true).catch(showError);
   else {
     thread.disconnect("Control suspended");

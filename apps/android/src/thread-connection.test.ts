@@ -72,6 +72,32 @@ test("scene taps use the active connection once, even when the message came from
   expect(requests).toEqual([{ sessionId: "phone", connectionEpoch: 7, source, input: select }]);
 });
 
+test("who waits for the thread gets it after any number of tries, and hears when it is given up", async () => {
+  const thread = new AndroidThreadConnection();
+  const waiting = thread.whenReady();
+  const connect = (epoch: number) => {
+    const session = owner("phone", epoch);
+    const opened = thread.connect({ ...session, mode: "resume", afterSequence: 0 }, noop);
+    return { session, opened };
+  };
+
+  const lost = connect(1);
+  thread.disconnect();
+  await expect(lost.opened).rejects.toThrow();
+
+  const { session, opened } = connect(2);
+  thread.acceptSession(session);
+  thread.acceptEvent(readyEvent(session, 1), false);
+  await opened;
+  expect((await waiting).connectionEpoch).toBe(2);
+  expect((await thread.whenReady()).connectionEpoch).toBe(2);
+
+  thread.disconnect();
+  const givenUp = thread.whenReady();
+  thread.forget();
+  await expect(givenUp).rejects.toThrow("closed");
+});
+
 test("the chat hears when the connection is ready and each time it is gone", async () => {
   const heard: string[] = [];
   const thread = new AndroidThreadConnection({
