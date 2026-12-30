@@ -34,6 +34,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 
 /**
  * Public-SDK {@link InCallService} active ONLY when Overseer holds {@code RoleManager.ROLE_DIALER}
@@ -257,7 +258,7 @@ public final class PhoneLineInCallService extends InCallService {
         return PhoneLineCallController.CommandOutcome.success(target.getKey());
     }
 
-    PhoneLineCallController.CommandOutcome endCall(String requestedCallId) {
+    PhoneLineCallController.CommandOutcome endCall(String requestedCallId, Consumer<String> beforeEnd) {
         Map.Entry<String, Call> target = (requestedCallId != null && !requestedCallId.isBlank())
             ? resolveCall(requestedCallId, call -> callStateOf(call) != Call.STATE_DISCONNECTED)
             : selectPrimaryCall(true);
@@ -266,6 +267,7 @@ public final class PhoneLineInCallService extends InCallService {
         }
         Call call = target.getValue();
         int state = callStateOf(call);
+        beforeEnd.accept(target.getKey());
         if (state == Call.STATE_RINGING || state == Call.STATE_SIMULATED_RINGING) {
             call.reject(Call.REJECT_REASON_DECLINED);
         } else {
@@ -413,6 +415,7 @@ public final class PhoneLineInCallService extends InCallService {
             displayName,
             connectTime,
             disconnectLabel,
+            disconnectCodeOf(details),
             accountHandle
         );
 
@@ -425,7 +428,7 @@ public final class PhoneLineInCallService extends InCallService {
 
     /**
      * Shared deterministic primary-call selector used by BOTH current-state reporting and
-     * omitted-callId {@link #endCall(String)}.
+     * omitted-callId {@link #endCall}.
      */
     private Map.Entry<String, Call> selectPrimaryCall(boolean excludeDisconnected) {
         synchronized (callsLock) {
@@ -615,6 +618,11 @@ public final class PhoneLineInCallService extends InCallService {
             return PhoneLineCallState.DIRECTION_OUTBOUND;
         }
         return null;
+    }
+
+    private static Integer disconnectCodeOf(Call.Details details) {
+        DisconnectCause cause = details != null ? details.getDisconnectCause() : null;
+        return cause != null ? cause.getCode() : null;
     }
 
     private static String disconnectLabelOf(Call.Details details, int state) {
