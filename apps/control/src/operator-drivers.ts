@@ -58,7 +58,6 @@ import {
   isPrivatePersona,
   kateOnCallPrompt,
   kateTextPrompt,
-  personaCallLanguage,
   personaLanguage,
   type PersonaSnapshot,
 } from "@overseer/personas";
@@ -174,7 +173,7 @@ export function brainForegroundPrompt(
   // owner's own Kate works for her is nothing for a caller either.
   if (options?.trustTier === "external_phone")
     return [
-      options.externalPhoneContext ?? PHONE_WORK.role(personaCallLanguage(persona)),
+      options.externalPhoneContext ?? PHONE_WORK.role,
       ...(offersNodeRepl ? [nodeReplPromptBlock()] : []),
       BRAIN_OPERATOR_CONTRACT,
     ].join("\n\n");

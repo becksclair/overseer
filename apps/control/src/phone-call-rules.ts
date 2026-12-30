@@ -2,12 +2,17 @@ import type { CallLanguage } from "@overseer/protocol";
 import { LANGUAGE_NAMES } from "./card-language.ts";
 
 /**
+ * Goes with each request of a call with other people. The owner can write in the same thread later,
+ * in another language.
+ */
+export const answerIn = (language: CallLanguage) => `Answer in ${LANGUAGE_NAMES[language]}.`;
+
+/**
  * What the work behind a call with other people is told, piece by piece. A call takes the pieces that
  * are true of it. They are English for every persona, and nothing in them depends on who speaks.
  */
 export const PHONE_WORK = {
-  role: (language: CallLanguage) =>
-    `You do the work behind a phone call that a voice assistant has with other people for the owner, Rebecca. Answer in ${LANGUAGE_NAMES[language]}. What to say or ask on the line is up to the voice, so give it no lines, questions or warnings.
+  role: `You do the work behind a phone call that a voice assistant has with other people for the owner, Rebecca. What to say or ask on the line is up to the voice, so give it no lines, questions or warnings.
 
 For the matter of this call you can read everything her own chat can, and send the same subagents. An open matter holds only the goal and the plan, so look in the notes, the email and the messages too. That one of them has nothing says nothing about the others. A single look into a connected app is quickest with read_connected_app. For longer work name the plugin, because a general subagent cannot open those apps. If the person on the line needs the result, wait for it before you answer.
 

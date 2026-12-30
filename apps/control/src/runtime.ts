@@ -693,6 +693,7 @@ import {
   loadSkyphoneSkills,
   type LoadedSkyphoneSkill,
 } from "./phone-call-prompt.ts";
+import { answerIn } from "./phone-call-rules.ts";
 import {
   buildValidatedPhoneCallLessonsSection,
   type PhoneCallLearningStore,
@@ -5521,7 +5522,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       goalCall: isGoalCall(meta?.errandId ?? ""),
       isWithheld: canHoldPassphrase(sessionId),
       inboundCallback: meta?.inboundCallback,
-      locale,
       allowOwnerEscalation: meta?.allowOwnerEscalation ?? callDirection === "outbound",
       timeZone: options.phoneTimeZone,
     });
@@ -9652,6 +9652,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                         ownerQuestionGuidance(service.escalationLanguage(claimed.sessionId)),
                       theirHours && `${prompts.visitHours(theirHours)} ${prompts.hoursOnTheLine}`,
                       heard,
+                      // The note after a call says by itself what the owner reads.
+                      isOutsideCaller &&
+                        !afterCall &&
+                        answerIn(
+                          personaCallLanguage(
+                            ledger.personaSnapshot(claimed.sessionId, heardOnCall?.personaId),
+                          ),
+                        ),
                       delegated &&
                         !isOutsideCaller &&
                         isCallOver(claimed.sessionId, delegated.providerSessionId) &&

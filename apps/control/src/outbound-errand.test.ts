@@ -3771,7 +3771,7 @@ describe("Wave 4A security and correctness regressions", () => {
     expect(fixture.runtime.phoneTrustGate("callback-outbound")?.authState).toBe("external_public");
     expect(orchestrator.activeCallForSession("callback-outbound")?.kind).toBe("owner_callback");
     const work = fixture.runtime.externalPhoneOperatorContext("callback-outbound");
-    expect(work).toContain(PHONE_WORK.role("es-ES"));
+    expect(work).toContain(PHONE_WORK.role);
     for (const canSave of [true, false]) expect(work).not.toContain(PHONE_WORK.time(canSave));
     expect(work).not.toContain(PHONE_WORK.placed);
     expect(work).not.toContain("escalate_to_owner");

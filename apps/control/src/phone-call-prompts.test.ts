@@ -15,7 +15,7 @@ import {
   type buildPhoneCallContextBlock,
   loadSkyphoneSkills,
 } from "./phone-call-prompt.ts";
-import { PHONE_WORK } from "./phone-call-rules.ts";
+import { answerIn, PHONE_WORK } from "./phone-call-rules.ts";
 import { ownerQuestionGuidance } from "./phone-escalation-tool.ts";
 import { HEARD_IN_PUBLIC } from "./source-facts.ts";
 import { VOICE_SPEAKS_WITH_THEM } from "./voice-note.ts";
@@ -122,7 +122,7 @@ test.each(CASES)(
 
     const { role, time, ...fixed } = PHONE_WORK;
     const work = [
-      role(language),
+      role,
       ...pieces.map((piece) => (piece === "time" ? time(false) : fixed[piece])),
       `It is now: ${callClock(new Date(), TIME_ZONE)}. Count "tomorrow" or "Friday" from there. The time zone is only for you.`,
       ...(asked.length ? [BRIEF] : []),
@@ -136,7 +136,7 @@ test.each(CASES)(
     expect(briefIn(call.voice, told(persona, facts))).toBe(withSpokenCodes(brief, language));
 
     const asksOwner = facts.allowOwnerEscalation ? [ownerQuestionGuidance("en")] : [];
-    const note = [...asksOwner, HEARD_IN_PUBLIC, VOICE_SPEAKS_WITH_THEM];
+    const note = [...asksOwner, HEARD_IN_PUBLIC, answerIn(language), VOICE_SPEAKS_WITH_THEM];
     expect(call.note).toBe(note.join("\n\n"));
   },
 );
@@ -178,5 +178,5 @@ test("the wording is what was last read, and one for each language", async () =>
     .toSorted()
     .join("\n")
     .replace(/\d+:\d\d/gu, "<time>");
-  expect(createHash("sha256").update(text).digest("hex").slice(0, 16)).toBe("97a8703727e5146e");
+  expect(createHash("sha256").update(text).digest("hex").slice(0, 16)).toBe("db17f512da1a0446");
 });

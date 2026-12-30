@@ -24,6 +24,7 @@ import { addDiagnosticSink, type DiagnosticFields } from "./diagnostic-note.ts";
 import { settlesOn } from "./outbound-errand-fixture.ts";
 import { openCall } from "./phone-runtime-fixture.ts";
 import { createPublicWebVerifyBinding } from "./public-web-verify.ts";
+import { answerIn } from "./phone-call-rules.ts";
 import { HEARD_IN_PUBLIC, NO_TOOLS } from "./source-facts.ts";
 import { type Call, codingLane, send, type Step, startTypedWork } from "./typed-work-fixture.ts";
 import { NOTHING_TO_ADD, VOICE_SPEAKS_WITH_THEM } from "./voice-note.ts";
@@ -430,7 +431,7 @@ describe.each(ENDS)("a first run that %s", (_, ending) => {
     const told = (JSON.parse(followUp.text) as { content: { text: string }[] }[]).at(-1)!;
     expect(told.content.slice(1).map(({ text }) => text)).toEqual([NO_TOOLS]);
 
-    const ON_CALL = `${HEARD_IN_PUBLIC}\n\n${VOICE_SPEAKS_WITH_THEM}`;
+    const ON_CALL = [HEARD_IN_PUBLIC, answerIn("es-ES"), VOICE_SPEAKS_WITH_THEM].join("\n\n");
     // That stays in the history, so the next request says once that it is over.
     for (const [id, note] of [
       ["next", `This turn has tools.\n\n${ON_CALL}`],

@@ -1371,7 +1371,7 @@ test("on the owner's calls Kate does the work herself, and on nobody else's", ()
     const withOthers = brainForegroundPrompt(persona, ...guided, false, {
       trustTier: "external_phone",
     });
-    expect(withOthers).toStartWith(PHONE_WORK.role(language));
+    expect(withOthers).toStartWith(PHONE_WORK.role);
     // Nothing of it is for a caller, not even how it would work for her.
     expect(withOthers).not.toContain(persona.raw.operator);
     expect(withOthers).not.toContain("Bex");

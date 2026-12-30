@@ -4,7 +4,7 @@ import type { ReplyJudge } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { connect, onCleanup, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { brainSubagentToolNames } from "./brain-subagents.ts";
-import { PHONE_WORK } from "./phone-call-rules.ts";
+import { answerIn, PHONE_WORK } from "./phone-call-rules.ts";
 import { FakePhoneLines, openCall } from "./phone-runtime-fixture.ts";
 import { PhoneTrustGate } from "./phone-trust-gate.ts";
 import { AFTER_HIDDEN_QUESTION } from "./source-facts.ts";
@@ -116,6 +116,8 @@ test.each(["before her thread is made", "while her thread is made", "while she w
     // The line is over before she begins, so there is nothing for her to do on it.
     const tools = moment === "while she works on it" ? TOOLS : [];
     expectFromCaller(requests, tools, tools);
+    // The session no longer says what was spoken on it.
+    expect(requests[0]!.text).toContain(answerIn("es-ES"));
   },
 );
 

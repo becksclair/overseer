@@ -561,7 +561,13 @@ test("what the caller answers reaches the work that lacked it, with what it had 
   const added = now!.slice(before!.length);
   expect(added.map(({ role, content }) => [role, JSON.stringify(content)])).toEqual([
     ["assistant", expect.stringContaining("It takes the name of theirs.")],
-    ["user", expect.stringContaining("Caller: Marlow Nurseries.")],
+    // On a line of its own right after her question, and not quoted in something else that was said.
+    [
+      "user",
+      expect.stringMatching(
+        /\\+nAssistant: Which grower are you with\?\\+nCaller: Marlow Nurseries\./u,
+      ),
+    ],
   ]);
   // The caller answers aloud. A formal question would go to the owner.
   for (const { tools } of requests) expect(tools).not.toContain(askOwnerTool.name);

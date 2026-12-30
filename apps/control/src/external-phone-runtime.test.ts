@@ -56,6 +56,7 @@ import {
   SwitchableOperator,
 } from "./runtime-fixture.ts";
 import { AFTER_CALL_WITH_OTHERS } from "./phone-call-tools.ts";
+import { answerIn } from "./phone-call-rules.ts";
 import { HEARD, HEARD_IN_PUBLIC } from "./source-facts.ts";
 import { VOICE_SPEAKS_WITH_THEM } from "./voice-note.ts";
 import { until } from "@overseer/test-support";
@@ -1042,7 +1043,9 @@ describe("external phone runtime integration", () => {
         expect("deviceContext" in action).toBe(false);
         expect(action.deviceContext).toBeUndefined();
         // The name a caller gives was heard too. That the owner keeps names somewhere stays unsaid.
-        expect(action.hostNote).toEndWith(`${HEARD_IN_PUBLIC}\n\n${VOICE_SPEAKS_WITH_THEM}`);
+        expect(action.hostNote).toEndWith(
+          [HEARD_IN_PUBLIC, answerIn("en"), VOICE_SPEAKS_WITH_THEM].join("\n\n"),
+        );
         expect(JSON.stringify(action)).not.toContain(HEARD);
         expect(JSON.stringify(action)).not.toMatch(/contact|Ondra/u);
 

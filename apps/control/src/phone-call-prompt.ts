@@ -131,8 +131,6 @@ export function buildPhoneWorkInstructions(input: {
   callDirection: PhoneCallDirection;
   outboundBrief?: string | undefined;
   inboundCallback?: InboundCallback | undefined;
-  /** The language of the call, which the answers are in. */
-  locale: CallLanguage;
   /** Not on a call that tells whoever picks up only that a decision waits for the owner. */
   allowOwnerEscalation: boolean;
   goalCall: boolean;
@@ -147,7 +145,7 @@ export function buildPhoneWorkInstructions(input: {
   const callBack = isInbound ? input.inboundCallback : undefined;
   const isPlaced = !isInbound && input.allowOwnerEscalation;
   return [
-    PHONE_WORK.role(input.locale),
+    PHONE_WORK.role,
     isInbound && PHONE_WORK.incoming,
     isInbound && !input.isWithheld && PHONE_WORK.reported,
     callBack && callBack.matchMode !== "no_number_match" && PHONE_WORK.callback,
