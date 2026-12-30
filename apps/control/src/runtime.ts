@@ -289,6 +289,7 @@ import type {
   EntryJudges,
   JobJudge,
   NarrationJudge,
+  PhoneCutOff,
   ReplyJudge,
   StillUnheard,
   StoredAnswer,
@@ -1377,6 +1378,11 @@ export type OperatorRuntimeOptions = Omit<
       voiceSessionId: string;
       providerSessionId: string;
     }): (() => string) | undefined;
+    /** Asked as the phone puts a call on hold, and read once it is back. */
+    phoneCutOff?(input: {
+      voiceSessionId: string;
+      providerSessionId: string;
+    }): (() => PhoneCutOff) | undefined;
     isCallActive?(input: { voiceSessionId: string; providerSessionId: string }): boolean;
     ownerSpeechPending?(voiceSessionId: string): boolean;
     hasUnsettledTurns?(input: { voiceSessionId: string; providerSessionId: string }): boolean;
@@ -3050,8 +3056,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     /** Direct live/bridge phone-call tool binding, shared with runtime.invokePhoneCallTool. */
     phoneCallTools?: OperatorToolBinding;
     phoneObservation?: PhoneCallObservation;
-    /** Since when the phone has had this call on hold. */
-    onHoldSinceMs?: number | undefined;
+    /** The phone has had this call on hold since then, which cut off what was being said. */
+    hold?: { sinceMs: number; cutOff?: (() => PhoneCutOff) | undefined } | undefined;
     pendingMediaReplacement?: boolean;
     /** Runs from when the media dropped until the call ends or can no longer recover. */
     recovery?: ReturnType<typeof setTimeout>;
@@ -4540,6 +4546,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             ? Promise.all(lastWords.map((line) => gate.sanitizeTranscript(line)))
             : lastWords;
         },
+        isOnHold: () => connection.hold !== undefined,
         afterCall() {
           if (connection.afterCall) return connection.afterCall.note;
           // A call that lost its line and may get it back is not over yet.
@@ -12227,18 +12234,22 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       onPhoneHold({ sessionId, connectionEpoch, onHold }) {
         const call = openAiConnections.get(sessionId);
         if (call?.state !== "ready" || call.connectionEpoch !== connectionEpoch) return;
-        const { onHoldSinceMs } = call;
-        if (onHold === (onHoldSinceMs !== undefined)) return;
-        call.onHoldSinceMs = onHold ? Date.now() : undefined;
+        const { hold } = call;
+        if (onHold === (hold !== undefined)) return;
+        const target = { voiceSessionId: sessionId, providerSessionId: call.providerSessionId };
+        call.hold = onHold
+          ? { sinceMs: Date.now(), cutOff: options.openAiRealtime?.phoneCutOff?.(target) }
+          : undefined;
         const prompts = controlPrompts(sessionLocale(sessionId));
         options.openAiRealtime?.noteWatch?.({
-          voiceSessionId: sessionId,
-          providerSessionId: call.providerSessionId,
+          ...target,
           key: "phone-hold",
-          brief:
-            onHoldSinceMs === undefined
-              ? prompts.phoneOnHold
-              : prompts.phoneOffHold(Math.max(1, Math.round((Date.now() - onHoldSinceMs) / 1_000))),
+          brief: hold
+            ? prompts.phoneOffHold(
+                Math.max(1, Math.round((Date.now() - hold.sinceMs) / 1_000)),
+                hold.cutOff?.(),
+              )
+            : prompts.phoneOnHold,
           sources: [],
           restsOn: NOTHING,
           bare: true,
@@ -19843,6 +19854,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       connection.leaveBy ??= Date.now() + LEAVE_MS;
       if (Date.now() < connection.leaveBy) return { ...goesOn, leaveBy: connection.leaveBy };
     }
+    // They heard no goodbye yet.
+    if (connection.hold) return goesOn;
     // Another call has the line, or may have it.
     if ((options.phoneCallControl?.callId?.(voiceSessionId) ?? theirs) !== theirs) return goesOn;
     // This also refuses if the caller hung up meanwhile. It does not wait again.

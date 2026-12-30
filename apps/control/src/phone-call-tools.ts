@@ -116,6 +116,8 @@ export type BindPhoneCallToolsOptions = {
    */
   finishSpeech?: (evenIfWaiting?: boolean) => Promise<readonly string[] | undefined> | undefined;
   onEvent?: (event: PhoneCallToolEvent) => void;
+  /** The phone has the call on hold, so that nobody on it hears anything. */
+  isOnHold?: () => boolean;
   /** What an answer that is written once the line is closed is for. Read before that. */
   afterCall?: () => string | undefined;
   /** Whoever else presses the keys of a phone menu on this call. */
@@ -198,6 +200,16 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
         return denied("Invalid end_phone_call arguments.");
       }
       const { reason, evenIfWaiting } = parsed.data;
+      const staysOnHold = () => {
+        if (evenIfWaiting || ended || ending || !options.isOnHold?.()) return;
+        emit({ name: endPhoneCallToolName, outcome: "held", reason });
+        return {
+          ok: false as const,
+          ended: false as const,
+          onHold: true as const,
+          note: "The phone has this call on hold, so nobody on it hears anything, not even a goodbye that was just said, and nothing was hung up. The voice on the call is told when it is back and can finish then. Ask again after that, or with evenIfWaiting to hang up regardless.",
+        };
+      };
       const callId = options.callId && (options.callId() ?? null);
       // Wait outside the shared hangup promise so a manual hangup can preempt speech.
       if (
@@ -206,8 +218,13 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
         !call.toolCallId.startsWith(HANGS_UP_AT_ONCE) &&
         readPredicate(options.isCallActive)
       ) {
+        const onHold = staysOnHold();
+        if (onHold) return onHold;
         const pending = options.finishSpeech?.(evenIfWaiting);
         const lastWords = pending && (await pending);
+        // It can have begun while her last words were played.
+        const onHoldSince = readPredicate(options.isCallActive) && staysOnHold();
+        if (onHoldSince) return onHoldSince;
         if (
           lastWords?.length &&
           !evenIfWaiting &&

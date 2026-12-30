@@ -6209,6 +6209,31 @@ describe("Decisions judges", () => {
     live.gateway.closeCall(target.voiceSessionId);
   });
 
+  test("a line that is cut tells which words it broke off, also those transcribed after it", async () => {
+    const live = harness({
+      sessionChannel: "phone_call",
+      timing: { userTurnGapMs: 5_000, assistantTurnGapMs: 5_000 },
+    });
+    const { providerSessionId } = await live.start();
+    const target = { voiceSessionId: "voice-1", providerSessionId };
+    await live.gateway.waitUntilConnected(target);
+    expect(live.gateway.phoneCutOff({ ...target, providerSessionId: "stale" })).toBeUndefined();
+    // Nobody is speaking, so nothing breaks off, whatever is said after it.
+    const inSilence = live.gateway.phoneCutOff(target)!;
+
+    live.say("Mañana abrimos de");
+    const cutOff = live.gateway.phoneCutOff(target)!;
+    live.say(" nueve");
+    expect(cutOff()).toEqual({ theirs: "Mañana abrimos de nueve" });
+    expect(inSilence()).toEqual({});
+
+    live.say(" a una y por la tarde estamos cerrados por el inventario de fin");
+    expect(cutOff().theirs).toBe("… una y por la tarde estamos cerrados por el inventario de fin");
+    live.reply("Perfecto, entonces");
+    expect(live.gateway.phoneCutOff(target)!()).toMatchObject({ hers: true });
+    live.gateway.closeCall(target.voiceSessionId);
+  });
+
   test("a line that closes although they wait does not close on her answer to them", async () => {
     const live = harness({
       sessionChannel: "phone_call",

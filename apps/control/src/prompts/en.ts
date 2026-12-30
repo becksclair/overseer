@@ -1,5 +1,10 @@
 import type { BRAIN_FAILURES } from "@overseer/brain-operator";
-import { APPEND_TOKENS, roomWithin, type AskedOn } from "@overseer/provider-openai";
+import {
+  APPEND_TOKENS,
+  roomWithin,
+  type AskedOn,
+  type PhoneCutOff,
+} from "@overseer/provider-openai";
 import type { TimeUntil } from "../device-calendar.ts";
 import type { MotionActivity } from "../device-tools.ts";
 import type { LocalClock } from "../owner-clock.ts";
@@ -126,7 +131,7 @@ export interface ControlPrompts {
   /** The phone that carries this call put it on hold. */
   readonly phoneOnHold: string;
   /** It is back after so many seconds. What was said meanwhile is lost, and she is not to guess it. */
-  readonly phoneOffHold: (seconds: number) => string;
+  readonly phoneOffHold: (seconds: number, cutOff?: PhoneCutOff) => string;
   /** Takes the place of such a brief if what became of the thing since is private. */
   readonly doneNoLongerHolds: string;
   /** What the message on a waiting card says. Each part is on one line, behind its label. */
@@ -722,8 +727,17 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     withQuotedNames(["", nameOfDone(done)], (_, name) => `Done: ${doneInWords(done, name)}.`),
   phoneOnHold:
     "This call is on hold at the phone that carries it, as happens while another call is taken there. Until it is back, nobody on it hears you, and nothing that they say reaches you. The silence does not mean that the call is over. You are told here when it is back.",
-  phoneOffHold: (seconds) =>
-    `This call is back. It was on hold at the phone for ${spelledDuration("en", seconds)}. Nobody on it heard you during that time. Whatever they said then did not reach you and is recorded nowhere, so you do not know whether they said anything.`,
+  phoneOffHold: (seconds, cutOff) =>
+    [
+      `This call is back. It was on hold at the phone for ${spelledDuration("en", seconds)}.`,
+      cutOff?.theirs &&
+        `The line was cut while they were speaking. The last that reached you is “${cutOff.theirs}”, and it broke off there, so a time or a number at its end can be only half of what they said.`,
+      cutOff?.hers &&
+        "The line was cut while you were speaking, so they may not have heard the end of it.",
+      "Nobody on it heard you during that time. Whatever they said then did not reach you and is recorded nowhere, so you do not know whether they said anything.",
+    ]
+      .filter(Boolean)
+      .join(" "),
   doneNoLongerHolds:
     "One of the things that you were told on this call as already done has been changed or removed since. What became of it belongs to something private, so you are not told which one it is or how it stands. Before you say how any of them stands, have it looked up, or say that it may have changed.",
   approvalCardText: ({ plugin, to }, message) =>

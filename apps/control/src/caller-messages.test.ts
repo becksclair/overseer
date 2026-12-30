@@ -479,6 +479,14 @@ async function phoneLine(options: Partial<OperatorRuntimeOptions> = {}) {
           const ended = { sessionId, connectionEpoch: line.epoch };
           expect((await openAiCall(work.runtime, "DELETE", ended)).ok).toBe(true);
         },
+        /** The phone puts them on hold. */
+        async hold() {
+          let isOnHold = false;
+          Object.assign(voice, { phoneCutOff: () => void (isOnHold = true) });
+          const hold = { sessionId, connectionEpoch: line.epoch, onHold: true };
+          line.send({ type: "client.phone-hold", ...hold });
+          await until(() => isOnHold);
+        },
         ended: (count = 1) =>
           until(
             () =>
@@ -1106,24 +1114,31 @@ describe("a call that its assistant wants to end while other work runs", () => {
     expect(await line.chat()).toEqual(messages);
   });
 
-  test.each(["is more to do", "is more that the caller wants", "is no way to hang up"])(
-    "goes on if there %s, and its assistant hears that it has not ended",
-    async (why) => {
-      const line = await busyLine(
-        async () => why !== "is more to do",
-        () => {
-          if (why === "is no way to hang up") throw new Error("The line does not answer");
-        },
-      );
-      if (why === "is more that the caller wants")
-        line.voice.finishPhoneSpeech = async () => ["Caller: Wait, one more thing."];
-      await line.caller.ask(...CALLER);
-      await line.caller.ended();
-      expect(line.ended).toEqual([]);
-      expect(await line.chat()).toHaveLength(1);
-      expect(line.caller.heard()).toMatch(/the call has not ended/iu);
-    },
-  );
+  test.each([
+    "is more to do",
+    "is more that the caller wants",
+    "is no way to hang up",
+    "was a hold during the goodbye",
+  ])("goes on if there %s, and its assistant hears that it has not ended", async (why) => {
+    const line = await busyLine(
+      async () => why !== "is more to do",
+      () => {
+        if (why === "is no way to hang up") throw new Error("The line does not answer");
+      },
+    );
+    if (why === "is more that the caller wants")
+      line.voice.finishPhoneSpeech = async () => ["Caller: Wait, one more thing."];
+    if (why === "was a hold during the goodbye")
+      line.voice.finishPhoneSpeech = async () => {
+        await line.caller.hold();
+        return undefined;
+      };
+    await line.caller.ask(...CALLER);
+    await line.caller.ended();
+    expect(line.ended).toEqual([]);
+    expect(await line.chat()).toHaveLength(1);
+    expect(line.caller.heard()).toMatch(/the call has not ended/iu);
+  });
 
   test.each([
     ["leaves the call alone that took the line", "theirs", "next", []],

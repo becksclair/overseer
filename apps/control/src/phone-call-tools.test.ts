@@ -15,6 +15,7 @@ function fixture(
     isCallActive?: boolean;
     fail?: "endCall" | "sendDtmf";
     finishSpeech?: () => Promise<readonly string[] | undefined>;
+    isOnHold?: () => boolean;
     afterCall?: string;
     keypad?: BindPhoneCallToolsOptions["keypad"];
   } = {},
@@ -43,6 +44,7 @@ function fixture(
     isCallActive: () => active,
     adapter,
     finishSpeech: options.finishSpeech,
+    isOnHold: options.isOnHold,
     keypad: options.keypad,
     // Only an open line can tell it.
     afterCall: () => (active ? options.afterCall : undefined),
@@ -326,6 +328,42 @@ test("a call is not cut while the other party waits, unless the operator insists
   expect(calls).toEqual([]);
 
   expect(await end(true)).toMatchObject({ ok: true, ended: true });
+  expect(calls).toHaveLength(1);
+});
+
+test("a call that the phone has on hold is not hung up, unless the operator insists", async () => {
+  let onHold = true;
+  let judged = 0;
+  const { binding, calls, events } = fixture({
+    isOnHold: () => onHold,
+    // Her goodbye plays while the hold begins.
+    finishSpeech: async () => {
+      judged++;
+      onHold = true;
+      return undefined;
+    },
+  });
+  const end = (args = {}, toolCallId = "end") =>
+    binding.invoke(endPhoneCallToolName, { reason: "done", ...args }, { toolCallId });
+
+  expect(await end()).toMatchObject({ ok: false, ended: false, onHold: true });
+  expect(judged).toBe(0);
+  onHold = false;
+  expect(await end()).toMatchObject({ ok: false, ended: false, onHold: true });
+  expect(judged).toBe(1);
+  expect(events.map(({ outcome }) => outcome)).toEqual(["held", "held"]);
+  expect(calls).toEqual([]);
+
+  expect(await end({ evenIfWaiting: true })).toMatchObject({ ok: true, ended: true });
+  expect(calls).toHaveLength(1);
+});
+
+test("the owner hangs up a call on hold at once", async () => {
+  const { binding, calls } = fixture({ isOnHold: () => true });
+  const manual = { toolCallId: "owner-hangup:manual" };
+  expect(await binding.invoke(endPhoneCallToolName, { reason: "done" }, manual)).toMatchObject({
+    ok: true,
+  });
   expect(calls).toHaveLength(1);
 });
 

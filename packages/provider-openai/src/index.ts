@@ -1493,6 +1493,10 @@ type OpenTurn = {
 /** What anybody may read of a turn that is not finished. */
 const wordsSoFar = (turn: OpenTurn | undefined): string =>
   turn?.whileLocked ? "" : (turn?.text.trim() ?? "");
+/** Whose words the line cut off: the last of theirs that came through, and whether she was speaking. */
+export type PhoneCutOff = { theirs?: string; hers?: true };
+/** Enough to know which sentence it was. */
+const CUT_OFF_WORDS = 12;
 /** Something that is given to her once more if Live refuses it. */
 type GivenAgain = {
   /** Gives it as it stands by then, or not at all if it no longer holds. */
@@ -14445,6 +14449,27 @@ export class OpenAiLiveGateway {
       for (let next; (next = this.dialogueAfterReset.get(part)); part = next)
         lines.push(...phoneLinesOf(part));
       return phoneHandoff([...lines, ...this.phoneLines(call, wordsSoFar(call.open.user))]);
+    };
+  }
+
+  /**
+   * What is being said on a phone call right now, for when the line is cut in the middle of it. Read
+   * it later: the last words before the cut are still being transcribed.
+   */
+  phoneCutOff(target: {
+    voiceSessionId: string;
+    providerSessionId: string;
+  }): (() => PhoneCutOff) | undefined {
+    const call = this.calls.get(target.voiceSessionId);
+    if (!call || call.providerSessionId !== target.providerSessionId) return;
+    const { user, assistant } = call.open;
+    return () => {
+      const words = wordsSoFar(user).split(/\s+/u);
+      const theirs = words.slice(-CUT_OFF_WORDS).join(" ");
+      return {
+        ...(theirs && { theirs: words.length > CUT_OFF_WORDS ? `… ${theirs}` : theirs }),
+        ...(wordsSoFar(assistant) && { hers: true as const }),
+      };
     };
   }
 

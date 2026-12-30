@@ -14,7 +14,10 @@ import {
 afterEach(() => setSystemTime());
 
 test("she is told that her phone call is on hold, and for how long once it is back", async () => {
-  const realtime = new FakeOpenAiRealtime();
+  let theirs = "Abrimos de";
+  const realtime = Object.assign(new FakeOpenAiRealtime(), {
+    phoneCutOff: () => () => ({ theirs }),
+  });
   const runtime = await createOperatorRuntime({
     ledger: new Ledger(":memory:"),
     operators: managerFor(new FakeOperator()),
@@ -47,10 +50,16 @@ test("she is told that her phone call is on hold, and for how long once it is ba
     hold(true);
     hold(true);
     await until(() => told().length === 1);
+    // The last words before the cut were still being transcribed.
+    theirs = "Abrimos de nueve";
     setSystemTime(new Date("2026-12-30T10:02:10.000Z"));
     hold(false);
     await until(() => told().length === 2);
-    expect(told().map(({ brief }) => brief)).toEqual([phoneOnHold, phoneOffHold(130)]);
+    expect(told().map(({ brief }) => brief)).toEqual([phoneOnHold, phoneOffHold(130, { theirs })]);
+    expect(told()[1]!.brief).toContain("«Abrimos de nueve»");
+    // Nobody was speaking, so nothing broke off.
+    expect(phoneOffHold(130, {})).toBe(phoneOffHold(130));
+    expect(phoneOffHold(130)).not.toContain("se cortó");
     expect(phoneOffHold(130)).toContain("130 segundos");
     expect(controlPrompts("en").phoneOffHold(130)).toContain("130 seconds");
   } finally {
