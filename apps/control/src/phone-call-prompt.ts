@@ -455,6 +455,15 @@ export function buildOwnerUnlockedHotSwapPrompt(input: {
   return [header, input.standingRules, input.ownerPersona.raw.live].filter(Boolean).join("\n\n");
 }
 
+/** Goes before the owner's persona on a call from their own number, which is theirs from the start. */
+export function buildOwnerLinePrompt(input: { locale: VoiceLocale; timeZone?: string }): string {
+  const locale = resolveVoiceLocale(input.locale);
+  const now = callClock(new Date(), input.timeZone);
+  return locale === "es-ES"
+    ? `[BEX LLAMA A TU LÍNEA]\nEs una llamada de teléfono normal, y es Bex, la persona para la que estás aquí, desde su propio número. Eres tú del todo desde la primera palabra, con todo lo que sabes de Bex y todo lo que puedes hacer. No hay nada que comprobar: ni quién llama, ni ninguna frase. Solo oye tu voz, así que lo que haya que ver le llega en su app.\nAhora es: ${now}. Cuenta desde ahí «mañana» o «el viernes». La zona horaria es solo para ti.`
+    : `[BEX IS CALLING YOUR LINE]\nThis is a regular phone call, and it is Bex, your owner, from Bex's own number. You are wholly yourself from the first word, with everything you know of Bex and everything you can do. There is nothing to verify: not who is calling, and no phrase. All Bex has of you here is your voice, so anything to look at goes to the app.\nIt is now: ${now}. Count "tomorrow" or "Friday" from there. The time zone is only for you.`;
+}
+
 /** Brief silent hint sent after a failed spoken passphrase attempt (never echoes caller text). */
 export function buildOwnerFailedAttemptPrompt(input: {
   locale: VoiceLocale;

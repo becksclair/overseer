@@ -771,7 +771,11 @@ test.each(["while they can try", "while no more tries are taken"])(
       } as unknown as PhoneLinePassphraseStore,
     });
     const { revision, ...settings } = line.ledger.phoneLineSettings();
-    line.ledger.setPhoneLineSettings(revision, { ...settings, ownerPhoneNumbers: [NUMBER] });
+    line.ledger.setPhoneLineSettings(revision, {
+      ...settings,
+      ownerPhoneNumbers: [NUMBER],
+      askOwnerPassphrase: true,
+    });
     // An errand that waits on this number does not make it any louder.
     line.ledger.phoneErrands.createErrand({
       errandId: "lamp",

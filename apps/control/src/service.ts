@@ -5943,6 +5943,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return phoneLineSettingsSchema.parse({
             ...(options.recordingUnavailable && { recordingUnavailable: true }),
             ...record,
+            askOwnerPassphrase: record.askOwnerPassphrase || undefined,
             routing:
               url.searchParams.has("pairing") || request.method === "POST"
                 ? pairingRouting(ledger, record, environmentId, caller, resolved)

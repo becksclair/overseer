@@ -2781,12 +2781,13 @@ function connectGreetingMessages(
   prompts: ReturnType<typeof openAiPrompts>,
   deviceNote: string,
   reconnected: boolean,
+  isOwnerLine = false,
 ) {
   if (!reconnected && input.sessionChannel === "phone_call" && input.callDirection === "outbound")
     return [];
   const greeting = reconnected
     ? prompts.reconnectGreeting
-    : input.sessionChannel === "phone_call"
+    : input.sessionChannel === "phone_call" && !isOwnerLine
       ? prompts.phoneCallConnectGreeting
       : `${prompts.connectGreeting(pickGreeting(prompts.greetingStyles))}${input.greetingHint?.trim() ? " " + input.greetingHint.trim() : ""}`;
   return [developerMessage(deviceNote + greeting)];
@@ -3331,7 +3332,13 @@ export class OpenAiLiveGateway {
             ? prompts.earlierCallNote(input.priorDialogueAgeMs)
             : undefined,
         ),
-        ...connectGreetingMessages(input, prompts, deviceNote, reconnected),
+        ...connectGreetingMessages(
+          input,
+          prompts,
+          deviceNote,
+          reconnected,
+          this.opts.isExternalPhoneSession?.(input.voiceSessionId) === false,
+        ),
       ],
     });
     const start = (): ReturnType<typeof opening> => {

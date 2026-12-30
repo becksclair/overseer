@@ -672,6 +672,7 @@ test("the report of a call does not wait for the passphrase, and what nobody cou
   await putPhoneLineSettings(work.runtime, {
     ownerPhoneNumbers: [OWNER_NUMBER],
     ownerNumberTestBypass: false,
+    askOwnerPassphrase: true,
     ownerPassphrase: "quiet harbour lantern",
   });
   const release = work.holdWorkers();
@@ -722,6 +723,7 @@ test("a line that waits for the passphrase gets nothing of an earlier call, and 
   await putPhoneLineSettings(work.runtime, {
     ownerPhoneNumbers: [OWNER_NUMBER],
     ownerNumberTestBypass: false,
+    askOwnerPassphrase: true,
     ownerPassphrase: "quiet harbour lantern",
   });
   const stranger = await rings("inbound");
@@ -846,6 +848,7 @@ async function calledBy(
   await putPhoneLineSettings(line.work.runtime, {
     ownerPhoneNumbers: [OWNER_NUMBER],
     ownerNumberTestBypass: false,
+    askOwnerPassphrase: true,
     ownerPassphrase: "quiet harbour lantern",
   });
   const call = await line.rings("inbound", from);
