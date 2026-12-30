@@ -26,6 +26,7 @@ function fixture(
     | { kind: "sendDtmf"; sessionId: string; digits: string; pauseMs: number }
   > = [];
   const events: PhoneCallToolEvent[] = [];
+  let failedHangUps = 0;
   let phoneCall = options.isPhoneCallSession ?? true;
   let active = options.isCallActive ?? true;
   const adapter: PhoneCallControlAdapter = {
@@ -46,6 +47,7 @@ function fixture(
     isCallActive: () => active,
     adapter,
     finishSpeech: options.finishSpeech,
+    onHangUpFailed: () => (failedHangUps += 1),
     keypad: options.keypad,
     // Only an open line can tell it.
     afterCall: () => (active ? options.afterCall : undefined),
@@ -56,6 +58,7 @@ function fixture(
     binding,
     calls,
     events,
+    failedHangUps: () => failedHangUps,
     setPhoneCall(value: boolean) {
       phoneCall = value;
     },
@@ -235,6 +238,8 @@ test("send_dtmf and end_phone_call stop after end and report adapter failures", 
   ).toMatchObject({ kind: "denied" });
   // A failed end does not mark the call ended, so a later attempt can retry.
   expect(failingEnd.events[0]).toMatchObject({ outcome: "denied" });
+  // The voice held results back for it, as the line was to close.
+  expect(failingEnd.failedHangUps()).toBe(1);
 
   const failingDtmf = fixture({ fail: "sendDtmf" });
   expect(

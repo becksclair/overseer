@@ -291,6 +291,26 @@ describe("an errand whose chat is closed while another is open", () => {
     },
   );
 
+  test("has its report in its own language if they are to call back and the owner stopped it", async () => {
+    const lab = elsewhere(true, {
+      judgeErrand: async () => {
+        // The owner decides while the call is up.
+        const [errand] = lab.errands.store.listErrands();
+        lab.errands.store.setOwnerCancelledLive(
+          errand!.errandId,
+          true,
+          lab.clock.now.toISOString(),
+        );
+        return { verdict: "callback", evidence: 0 } as const;
+      },
+    });
+    const errandId = await call(lab, {}, [venueSays("We will call you back in an hour.")]);
+    expect(lab.errands.getErrand(errandId)?.state).toBe("cancelled");
+    expect(lab.posts).toEqual([]);
+    expect(lab.hers).toHaveLength(1);
+    expect(lab.items()).toMatchObject([{ lockScreenSummary: own.lockScreen.waiting }]);
+  });
+
   test.each([true, false])(
     "tells that the venue never called back where that is read (by herself: %p)",
     async (sheMayWrite) => {

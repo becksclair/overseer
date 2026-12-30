@@ -68,7 +68,8 @@ public class CallCalendarTest {
     }
 
     @Test public void answersAreSentOnlyToAServerThatSaysItReadsThem() throws Exception {
-        assertEquals(1, AssistantVoiceControl.bootstrap("thread", "voice", "phone").getInt("callCalendarAnswers"));
+        assertEquals(1, AssistantVoiceControl.bootstrap(
+            new ControlResume("thread", "openai", "voice", 0), "phone").getInt("callCalendarAnswers"));
         var call = new ControlResume("thread", "openai", "voice", 0);
         assertEquals(1, call.bootstrap("start", "phone", null).getInt("callCalendarAnswers"));
         assertFalse(new ControlResume("thread", "openai", null, 0).bootstrap("resume", "phone", null)
@@ -139,7 +140,8 @@ public class CallCalendarTest {
             .put("provider", "openai").put("connectionEpoch", 1).put("recipientId", "android:owner");
         var call = new ControlResume("thread", "openai", "voice", 0);
         assertEquals(1, call.bootstrap("start", "phone", null).getInt("callCalendar"));
-        assertEquals(1, AssistantVoiceControl.bootstrap("thread", "voice", "phone").getInt("callCalendar"));
+        assertEquals(1, AssistantVoiceControl.bootstrap(
+            new ControlResume("thread", "openai", "voice", 0), "phone").getInt("callCalendar"));
         assertTrue(call.session(session, "android:owner"));
         call.ready("thread", 1, false);
         assertFalse(call.takeCalendarRequest());

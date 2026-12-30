@@ -8,7 +8,7 @@ An offer does not make a turn about the phone's screen. While the camera is on, 
 
 ## Capture and lifetime
 
-Since v13.0.0, Android’s voice interaction session shows a floating panel over the current app. It starts voice directly or reuses an active call, leaving the underlying activity in place. A process-local ticket ties the focused activity’s assist callback to that invocation, whether the text arrives before or after voice is ready. The separate `ASSIST` and `VOICE_COMMAND` intents can still open `MainActivity`. Their extras cannot register a capture.
+Since v13.0.0, Android’s voice interaction session shows a floating panel over the current app. It starts voice directly or reuses an active call, leaving the underlying activity in place. [Calls from the assistant button](android-assistant-calls.md) says how that window and the call live on. A process-local ticket ties the focused activity’s assist callback to that invocation, whether the text arrives before or after voice is ready. The separate `ASSIST` and `VOICE_COMMAND` intents can still open `MainActivity`. Their extras cannot register a capture.
 
 On Android 17 an upgrade from the activity-only assistant can retain the selected role with no active voice service. When this happens, the app opens assistant settings and directs the user to choose None and then Overseer again.
 

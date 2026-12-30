@@ -12,6 +12,8 @@ import { toolParameters } from "@overseer/brain-operator";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { PURCHASE_CARD_TOOL } from "@overseer/protocol";
 import { z } from "zod";
+import { readOpenMattersToolName } from "./open-matters.ts";
+import { decidePhoneErrandToolName } from "./outbound-errand.ts";
 import { endPhoneCallToolName, sendDtmfToolName } from "./phone-call-tools.ts";
 import { useComputerTool } from "./use-computer.ts";
 import { endVoiceCallToolName } from "./voice-call-tools.ts";
@@ -30,6 +32,8 @@ export const DEFAULT_CORE_BRAIN_TOOLS: ReadonlySet<string> = new Set([
   ...standingTools.map((tool) => tool.name),
   saveReminderTool.name,
   "objectives",
+  readOpenMattersToolName,
+  decidePhoneErrandToolName,
   "list_reminders",
   ...reminderChangeTools.map((tool) => tool.name),
   "memory_recall",

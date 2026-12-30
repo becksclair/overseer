@@ -117,6 +117,8 @@ export type BindPhoneCallToolsOptions = {
    * `evenIfWaiting` nobody judges that.
    */
   finishSpeech?: (evenIfWaiting?: boolean) => Promise<readonly string[] | undefined> | undefined;
+  /** The line stays open although speech has ended, because it could not be closed. */
+  onHangUpFailed?: () => void;
   onEvent?: (event: PhoneCallToolEvent) => void;
   /** What an answer that is written once the line is closed is for. Read before that. */
   afterCall?: () => string | undefined;
@@ -268,6 +270,7 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
         try {
           await adapter.endCall({ sessionId, reason, callId });
         } catch {
+          options.onHangUpFailed?.();
           emit({
             name: endPhoneCallToolName,
             outcome: "denied",

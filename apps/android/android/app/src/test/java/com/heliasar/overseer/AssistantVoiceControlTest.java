@@ -35,7 +35,7 @@ public final class AssistantVoiceControlTest {
     }
 
     @Test public void coldStartUsesItsOwnPhoneVoiceFenceAndOnlyAdvertisesSupportedActions() throws Exception {
-        JSONObject start = AssistantVoiceControl.bootstrap("thread", "call", "Pixel");
+        JSONObject start = AssistantVoiceControl.bootstrap(new ControlResume("thread", "openai", "call", 0), "Pixel");
         assertEquals("start", start.getString("type"));
         assertEquals("thread", start.getString("sessionId"));
         assertEquals("call", start.getString("voiceCallId"));
@@ -46,6 +46,30 @@ public final class AssistantVoiceControlTest {
         assertEquals(1, start.getInt("callLocality"));
         assertFalse(start.has("phoneActions"));
         assertFalse(start.has("intentActions"));
+    }
+
+    @Test public void aCallGivenBackByThePageResumesWhereThePageStopped() throws Exception {
+        var given = new ControlResume("thread", "openai", "call", 42);
+        given.established = true;
+        given.epoch = 2;
+        JSONObject resume = AssistantVoiceControl.bootstrap(given, "Pixel");
+        assertEquals("resume", resume.getString("type"));
+        assertEquals("call", resume.getString("voiceCallId"));
+        assertEquals(42, resume.getInt("afterSequence"));
+        assertFalse(given.session("thread", "android", "openai", 2));
+        assertTrue(given.session("thread", "android", "openai", 3));
+    }
+
+    @Test public void onlyTheEndOfTheMediaEndsACallThatThePageDoesNotHearYet() throws Exception {
+        assertTrue(AssistantVoiceControl.endsCall("state", new JSONObject().put("state", "closed")));
+        assertTrue(AssistantVoiceControl.endsCall("state", new JSONObject().put("state", "failed")));
+        assertFalse(AssistantVoiceControl.endsCall("state", new JSONObject().put("state", "open")));
+        assertTrue(AssistantVoiceControl.endsCall("event",
+            new JSONObject().put("message", "{\"type\":\"session.closed\"}")));
+        assertFalse(AssistantVoiceControl.endsCall("event",
+            new JSONObject().put("message", "{\"type\":\"session.input_transcript.delta\"}")));
+        assertFalse(AssistantVoiceControl.endsCall("event", new JSONObject().put("message", "not JSON")));
+        assertFalse(AssistantVoiceControl.endsCall("connection", new JSONObject().put("state", "closed")));
     }
 
     @Test public void bootstrapRequiresPairedRecipientAndNegotiatedMediaChannel() throws Exception {
