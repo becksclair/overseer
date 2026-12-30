@@ -3198,6 +3198,11 @@ export class OutboundErrandOrchestrator {
       return;
     }
     if (this.#withdrawals.has(id)) return;
+    const tellCall = () => {
+      const session = this.#store.getErrand(id)?.activePhoneSessionId;
+      if (session) this.refreshGoalCall(session);
+      this.#updateCallBacks(id);
+    };
     const stop = goals.bookings.store.grants.onWithdrawal(
       row.objective,
       goals.live(id)?.id ?? row.grant_id,
@@ -3207,7 +3212,7 @@ export class OutboundErrandOrchestrator {
         if (!current) return;
         if (goals.renew(current)) {
           this.#observeGoalCall(id);
-          if (current.activePhoneSessionId) this.refreshGoalCall(current.activePhoneSessionId);
+          tellCall();
           return;
         }
         if (current.state === "awaiting_venue_callback") {
@@ -3239,11 +3244,7 @@ export class OutboundErrandOrchestrator {
           if (callId) this.#hangUp(id, callId);
         }
       },
-      () => {
-        const session = this.#store.getErrand(id)?.activePhoneSessionId;
-        if (session) this.refreshGoalCall(session);
-        this.#updateCallBacks(id);
-      },
+      tellCall,
     );
     if (goals.live(id)) this.#withdrawals.set(id, stop);
   }
