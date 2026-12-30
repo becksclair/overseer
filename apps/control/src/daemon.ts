@@ -167,7 +167,7 @@ import {
   ollamaCloudFromEnvironment,
 } from "./operator-drivers.ts";
 import { LANES } from "./operator-lanes.ts";
-import { conversationOf } from "./script-sessions.ts";
+import { canComeBack, conversationOf } from "./script-sessions.ts";
 import { brainPointerIndex, refreshOpenPointers } from "./context-pointer-sources.ts";
 import { PhoneReadings } from "./phone-readings.ts";
 import { PhoneContacts } from "./phone-contacts.ts";
@@ -846,6 +846,7 @@ async function startDaemon(
   });
   const newNodeRepl = () =>
     new NodeReplWorkerPool({
+      staysOpen: (key) => canComeBack(ledger, key),
       onStatusChange: (status) => workGraph.markDirty(conversationOf(status.sessionId)),
     });
   const nodeRepls = { work: newNodeRepl(), chat: newNodeRepl() };
@@ -1006,6 +1007,13 @@ async function startDaemon(
     allowResults: (voiceSessionId) => voice?.canHoldWorkerResults(voiceSessionId) === true,
     isOwnerIn: (voiceSessionId) => voice?.isOwnerIn(voiceSessionId) === true,
     ownerCardNews: (voiceSessionId, generation) => voice?.ownerCardNews(voiceSessionId, generation),
+    openCards: {
+      of: (agentId) => voice?.openCardsOf(agentId) ?? [],
+      withdraw: (agentId) => voice?.withdrawCardsOf(agentId) ?? [],
+      outliveCall: (agentId) => voice?.hasCardToKeep(agentId) === true,
+    },
+    waitsWithCards: (...wait) => voice?.waitsWithCards(...wait) === true,
+    cardWaitEnded: (...wait) => voice?.cardWaitEnded(...wait),
     readUpload: async (voiceSessionId, id) => voice?.readUpload(voiceSessionId, id),
     readPhoneFile: phoneFiles.handOver,
     notesFolder:
@@ -1188,6 +1196,11 @@ async function startDaemon(
         | "canHoldWorkerResults"
         | "isOwnerIn"
         | "ownerCardNews"
+        | "openCardsOf"
+        | "withdrawCardsOf"
+        | "hasCardToKeep"
+        | "waitsWithCards"
+        | "cardWaitEnded"
         | "workerResultsChanged"
         | "codingJobEnded"
       >

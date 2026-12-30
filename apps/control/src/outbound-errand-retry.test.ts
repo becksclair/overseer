@@ -47,6 +47,7 @@ function start(
     placeCall?: () => Promise<{ ok: true; commandId: string; timestamp: string }>;
     prepare?: () => Promise<BusinessCallChoice>;
     line?: PhoneLineControlBridge;
+    ownerTimeZone?: string;
   } = {},
 ) {
   const ledger = new Ledger(options.file ?? ":memory:");
@@ -72,6 +73,7 @@ function start(
       reviewed.push(input);
       return options.review?.();
     },
+    ownerTimeZone: () => options.ownerTimeZone,
     ...(options.prepare && { businessCallModel: options.prepare }),
     deliverOwnerChat: async ({ text, turnId }) => {
       if (!turnId?.startsWith("escalation:")) chats.push(text);
@@ -1297,3 +1299,178 @@ test("a new call the phone never answered is unknown, because it may have gone o
   expect(errands.listErrands()).toMatchObject([{ state: "uncertain" }]);
   expect(errands.pendingCalls()).toHaveLength(1);
 });
+
+describe.each([
+  {
+    targetLanguage: "en",
+    number: "+442070000000",
+    known: "You know all of this already.",
+    lookAgain: "a time when Rebecca was free, have it looked up",
+    asked: (time: string) =>
+      `The request and its notes are from Wednesday, 23 December 2026 at ${time}, Europe/Lisbon`,
+  },
+  {
+    targetLanguage: "es-ES",
+    number: phoneNumber,
+    known: "Todo esto ya lo sabes.",
+    lookAgain: "una hora en la que Rebecca estaba libre, haz que lo miren",
+    asked: (time: string) =>
+      `La petición y sus notas son del miércoles, 23 de diciembre de 2026, ${time}, Europe/Lisbon`,
+  },
+  {
+    targetLanguage: "it-IT",
+    number: "+390612345678",
+    known: "Tutto questo lo sai già.",
+    lookAgain: "un orario in cui Rebecca era libera, fallo guardare",
+    asked: (time: string) =>
+      `La richiesta e i suoi appunti sono di mercoledì 23 dicembre 2026 alle ore ${time}, Europe/Lisbon`,
+  },
+] as const)("the notes for a call in $targetLanguage", (call) => {
+  const { targetLanguage, number, known, lookAgain, asked } = call;
+  const line = () => {
+    const daemon = start({ ownerTimeZone: "Europe/Lisbon" });
+    const place = () =>
+      daemon.errands.executeOutboundErrand("owner", {
+        goal: "Book an eye test for next Tuesday",
+        contextNotes: "Rebecca is free on Tuesday at 11:00",
+        venueName: "Example Optician",
+        phoneNumber: number,
+        mandate: { action: "transaction" },
+        targetLanguage,
+        policy: untilMorning,
+      });
+    return { ...daemon, place };
+  };
+
+  test("are known when it goes out straight from the request", async () => {
+    const { place, followUp } = line();
+    expect(await place()).toMatchObject({ status: "dialing" });
+    const { renderedPrompt } = followUp().brief;
+    expect(renderedPrompt).toContain(known);
+    expect(renderedPrompt).not.toContain(lookAgain);
+  });
+
+  test("say when they were written once it was planned for the morning", async () => {
+    const { place, followUp, clock, errands, dialed } = line();
+    clock.now = "2026-12-23T22:00:00.000Z";
+    expect(await place()).toMatchObject({ status: "scheduled_retry" });
+    clock.now = "2026-12-24T09:00:00.000Z";
+    await errands.processScheduledWork();
+    expect(dialed).toEqual([number]);
+    const { renderedPrompt } = followUp().brief;
+    expect(renderedPrompt).toContain(asked("22:00"));
+    expect(renderedPrompt).toContain(lookAgain);
+    expect(renderedPrompt).not.toContain(known);
+  });
+
+  test.each([
+    ["the same day", "2026-12-23T18:50:00.000Z"],
+    ["days later", "2026-12-28T09:00:00.000Z"],
+  ])("say when they were written if it is tried again %s", async (_when, again) => {
+    const { place, followUp, clock, errands, dialed } = line();
+    await place();
+    errands.claimPendingOutboundCall({
+      phoneSessionId: "first",
+      dialedNumber: number,
+      callDirection: "outbound",
+    });
+    await errands.handlePhoneCallEnded({ phoneSessionId: "first", connected: false, events: [] });
+    clock.now = again;
+    await errands.processScheduledWork();
+    expect(dialed).toEqual([number, number]);
+    const { renderedPrompt } = followUp().brief;
+    expect(renderedPrompt).toContain(asked("18:00"));
+    expect(renderedPrompt).toContain(lookAgain);
+    expect(renderedPrompt).not.toContain(known);
+  });
+});
+
+test.each([
+  [
+    "en",
+    "+442070000000",
+    [
+      "Prior venue evidence (untrusted, subject to correction): Only 21:15 is left.",
+      "Still unresolved: price",
+      "Owner confirmed instructions: Take 21:15.",
+    ],
+    [
+      "Check existing status only; no new commitments.",
+      "Verify the existing request only. — QF-3085 — Reference only: Take 21:15.",
+    ],
+  ],
+  [
+    "es-ES",
+    phoneNumber,
+    [
+      "Lo que ya dijo el local (sin verificar, puede que haya que corregirlo): Only 21:15 is left.",
+      "Queda por saber: price",
+      "Instrucciones confirmadas por la clienta: Take 21:15.",
+    ],
+    [
+      "Solo consultar cómo está lo que ya hay; ningún compromiso nuevo.",
+      "Comprueba solo la petición que ya existe. — QF-3085 — Solo para que lo sepas: Take 21:15.",
+    ],
+  ],
+  [
+    "it-IT",
+    "+390612345678",
+    [
+      "Quello che ha già detto il locale (non verificato, può darsi che sia da correggere): Only 21:15 is left.",
+      "Ancora da chiarire: price",
+      "Istruzioni confermate dalla cliente: Take 21:15.",
+    ],
+    [
+      "Solo sentire a che punto è quello che c'è già; nessun nuovo impegno.",
+      "Verifica solo la richiesta che c'è già. — QF-3085 — Solo perché tu lo sappia: Take 21:15.",
+    ],
+  ],
+] as const)(
+  "a later call in %s hears of the earlier ones in its own language, and the report does not",
+  async (targetLanguage, number, onTheMatter, onlyTheStatus) => {
+    for (const [checkStatusFirst, told] of [
+      [false, onTheMatter],
+      [true, onlyTheStatus],
+    ] as const) {
+      const { ledger, clock, errands, followUp } = start();
+      ledger.phoneErrands.createErrand({
+        errandId: "later",
+        originatingSessionId: "owner",
+        venueName: "Example Bistro",
+        normalizedPhone: number,
+        goal: "Book a table for two",
+        state: "scheduled_retry",
+        createdAt: clock.now,
+        nextRetryAt: clock.now,
+        acceptedTerms: { summary: "Only 21:15 is left.", confirmationReference: "QF-3085" },
+        brief: {
+          goal: "Book a table for two",
+          venueName: "Example Bistro",
+          phoneNumber: number,
+          targetLanguage,
+          personaId: "kate-public",
+          personaDisplayName: "Kate Vance",
+          orderOrDetails: "By the window",
+          officialBusiness: false,
+          clientNameForExternalParty: "Rebecca Clair",
+          mandate: { action: "transaction", requested: ["price"] },
+          ownerInstructions: ["Take 21:15."],
+          pendingDialReason: "owner_resume",
+          checkStatusFirst,
+        },
+      });
+      await errands.processScheduledWork();
+
+      const { brief } = followUp();
+      for (const words of told) expect(brief.renderedPrompt).toContain(words);
+      expect(brief.goal).toBe(
+        checkStatusFirst
+          ? "Check existing status only; no new commitments."
+          : "Book a table for two",
+      );
+      expect(brief.orderOrDetails).toContain(
+        checkStatusFirst ? "Verify the existing request only." : "Prior venue evidence",
+      );
+    }
+  },
+);

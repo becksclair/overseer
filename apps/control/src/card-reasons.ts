@@ -1,4 +1,5 @@
 import { type OutgoingMessage, ownCardTitle, type VoiceLocale } from "@overseer/protocol";
+import type { CardClosed } from "./open-cards.ts";
 import type { PluginPermissionTier } from "./plugin-state-store.ts";
 import { quotedLabel } from "./prompts/en.ts";
 
@@ -552,3 +553,140 @@ export const missingDetail = (name: string) =>
     `${quotedLabel(name)} is missing, so please check that you want it like this.`,
     `Falta ${quotedLabel(name)}, así que comprueba que lo quieres así.`,
   );
+
+/** For a card that stays open, so that an old "see you at five" is recognised as one. */
+export const whenWritten = (at: number, timeZone: string | undefined): Words => {
+  const on = (locale: VoiceLocale) =>
+    new Intl.DateTimeFormat(locale === "en" ? "en-GB" : locale, {
+      dateStyle: "full",
+      timeStyle: "short",
+      ...(timeZone && { timeZone }),
+    }).format(at);
+  return { en: `Written on ${on("en")}.`, "es-ES": `Escrito el ${on("es-ES")}.` };
+};
+
+const comma = new Intl.ListFormat("en", { type: "unit" });
+
+/** Whom a message goes to, as its card shows them. */
+const recipients = (message: OutgoingMessage) =>
+  "recipient" in message
+    ? [message.recipient.name, message.recipient.number].filter((part) => part !== undefined)
+    : [...message.to, ...message.cc, ...message.bcc].map(({ email }) => email);
+
+function partsOf(message: OutgoingMessage) {
+  const {
+    attachments,
+    text,
+    hiddenCharacters: _hidden,
+    mayAlreadyBeSent: _sent,
+    ...rest
+  } = message;
+  const { subject, plainText, recipient, to, cc, bcc, ...others }: Record<string, unknown> = rest;
+  return {
+    to: [recipient, to, cc, bcc],
+    words: [text, subject, plainText],
+    files: attachments.map(({ name, size }) => [name, size]),
+    others,
+  };
+}
+
+/** In what the message that would go out now differs from the one that the owner approved. */
+function differences(approved: OutgoingMessage, now: OutgoingMessage): Reason[] {
+  const [before, after] = [partsOf(approved), partsOf(now)];
+  const isOther = (part: keyof typeof before) => !Bun.deepEquals(before[part], after[part]);
+  const earlier = comma.format(recipients(approved));
+  const found = [
+    isOther("to") &&
+      reason(
+        `the recipient, which was ${quotedLabel(earlier)}`,
+        `who it goes to (before: ${earlier})`,
+        `a quién va (antes: ${earlier})`,
+      ),
+    isOther("words") && reason("the words", "the words", "el texto"),
+    isOther("files") && reason("the attachments", "the attachments", "los archivos adjuntos"),
+    isOther("others") &&
+      reason(
+        "how it is sent or what it answers",
+        "how it is sent or what it answers",
+        "cómo sale o a qué responde",
+      ),
+  ].filter((part) => part !== false);
+  // Such as another draft with the same words, or another file with the same name.
+  return found.length
+    ? found
+    : [
+        reason(
+          "nothing that a card shows, but it is another draft or file",
+          "nothing you can see, but it is another draft or file",
+          "nada que se vea, pero es otro borrador u otro archivo",
+        ),
+      ];
+}
+
+/** After a restart nobody knows any more what the approved card said. */
+export function notAsApproved(approved: OutgoingMessage | undefined, now: OutgoingMessage): Reason {
+  const [exact, en, es] = [
+    "What would be sent now is not what you approved, so nothing was sent on that approval.",
+    "What would go out now is not what you approved, so nothing was sent.",
+    "Lo que saldría ahora no es lo que aprobaste, así que no se envió nada.",
+  ];
+  const parts = approved && differences(approved, now);
+  const list = (label: string, part: keyof Reason) =>
+    parts ? `${label}: ${comma.format(parts.map((one) => one[part]))}. ` : "";
+  return reason(
+    `${exact} ${list("What is different", "exact")}This is the message as it stands now.`,
+    `${en} ${list("What is different", "en")}This is the message as it is now.`,
+    `${es} ${list("Lo que ha cambiado", "es-ES")}Este es el mensaje tal como está ahora.`,
+  );
+}
+export const otherAccount = reason(
+  "The plugin's sign-in or settings are not those that you approved the message with, so nothing was sent on that approval.",
+  "The app's sign-in or settings are not the ones you approved this with, so nothing was sent. Please check it once more.",
+  "La cuenta o los ajustes de la aplicación no son los de cuando lo aprobaste, así que no se envió nada. Revísalo otra vez.",
+);
+
+/** Why a card is not open any more, for the owner who taps it or looks for it. */
+export const CARD_CLOSED: Readonly<Record<CardClosed, Words>> = {
+  declined: {
+    en: "You declined this. Nothing was sent.",
+    "es-ES": "Lo rechazaste. No se envió nada.",
+  },
+  withdrawn: {
+    en: "The request for this message was changed or stopped, so this card is closed. Nothing was sent on it. The draft may still be in the app.",
+    "es-ES":
+      "La solicitud de este mensaje se cambió o se detuvo, así que esta tarjeta está cerrada. No se envió nada con ella. El borrador puede seguir en la aplicación.",
+  },
+  replaced: {
+    en: "A newer card for this message took its place. Nothing was sent on this one.",
+    "es-ES": "Una tarjeta más reciente de este mensaje la sustituye. No se envió nada con esta.",
+  },
+  sent: {
+    en: "This message already went out another way, so this card is closed.",
+    "es-ES": "Este mensaje ya salió por otra vía, así que esta tarjeta está cerrada.",
+  },
+  changed: {
+    en: "What would have gone out was not what you approved, so nothing was sent. The earlier draft may still be in the app.",
+    "es-ES":
+      "Lo que habría salido no era lo que aprobaste, así que no se envió nada. El borrador anterior puede seguir en la aplicación.",
+  },
+  account: {
+    en: "The app's sign-in or settings are no longer the ones you approved this with, so nothing was sent. The draft may still be in the app.",
+    "es-ES":
+      "La cuenta o los ajustes de la aplicación ya no son los de cuando lo aprobaste, así que no se envió nada. El borrador puede seguir en la aplicación.",
+  },
+  unrepeatable: {
+    en: "This card could not be kept open. Nothing was sent, and the message has to be prepared again. The draft may still be in the app.",
+    "es-ES":
+      "Esta tarjeta no se pudo mantener abierta. No se envió nada, y hay que preparar el mensaje otra vez. El borrador puede seguir en la aplicación.",
+  },
+  file: {
+    en: "You approved this, but a file that goes with it is not there any more or cannot be opened, so nothing was sent. The message has to be prepared again.",
+    "es-ES":
+      "Lo aprobaste, pero un archivo que va con el mensaje ya no está o no se puede abrir, así que no se envió nada. Hay que preparar el mensaje otra vez.",
+  },
+  unused: {
+    en: "You approved this, but it was not sent. The message has to be prepared again. The draft may still be in the app.",
+    "es-ES":
+      "Lo aprobaste, pero no se envió. Hay que preparar el mensaje otra vez. El borrador puede seguir en la aplicación.",
+  },
+};

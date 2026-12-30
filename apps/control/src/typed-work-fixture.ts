@@ -13,6 +13,7 @@ import {
   OperatorUnavailableError,
 } from "@overseer/operator-contract";
 import type { CodingAnswers, CodingWorkerHost, CodingWorkerState } from "@overseer/t3-operator";
+import { type VoiceSettings, withBrainChoice } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -55,6 +56,21 @@ export type Step =
 export type Card = { approvalId: string; state: string; taskId: string; reason?: string };
 
 export const CARDS = { actionApprovalCards: 1, pluginApprovalCards: 1, messageApprovalCards: 1 };
+
+type NotedCall = { tool: string; arguments: object };
+const callAgain = ({ tool, arguments: given }: NotedCall) => ({
+  code: `return await tools.${tool}(${JSON.stringify(given)});`,
+});
+/** What a worker on the real loop does once a message whose card had stayed open is approved. */
+export const repeatsApproved = (): Step[] => [
+  ["read_approved_call", {}],
+  (request) => {
+    const messages = JSON.parse(request) as { role: string; content: unknown }[];
+    const read = String(messages.findLast(({ role }) => role === "tool")!.content);
+    const noted = JSON.parse(read.slice(read.indexOf("{"), read.lastIndexOf("}") + 1));
+    return ["codemode", callAgain(noted as NotedCall)];
+  },
+];
 
 /** The client name of an enrolled phone or tablet, which its connections share. */
 export const phoneClient = (deviceId: string) => `android:${deviceId}`;
@@ -129,6 +145,12 @@ export async function startTypedWork(
   const brain = makeFakeBrainFactory(async (agentId, given, _turn, tools, signal) => {
     workers.at(-1)!.task = given;
     await mayStart;
+    const own = tools as OperatorToolBinding;
+    if (own.tools.some(({ name }) => name === "read_approved_call")) {
+      const noted = await own.invoke("read_approved_call", {}, { toolCallId: "read" });
+      const code = callAgain((noted as unknown as { data: NotedCall }).data);
+      return JSON.stringify(await own.invoke("codemode", code, { toolCallId: "again" }));
+    }
     if (helper) return helper(tools as OperatorToolBinding, given, signal!);
     if (given === "Break off") throw new Error("The worker's model broke off");
     if (given.startsWith("Write ")) {
@@ -240,6 +262,13 @@ export async function startTypedWork(
       onChanged: (id) => runtime?.workerResultsChanged(id),
       allowResults: (id) => runtime!.canHoldWorkerResults(id),
       isOwnerIn: (id) => runtime!.isOwnerIn(id),
+      openCards: {
+        of: (id) => runtime!.openCardsOf(id),
+        withdraw: (id) => runtime!.withdrawCardsOf(id),
+        outliveCall: (id) => runtime!.hasCardToKeep(id),
+      },
+      waitsWithCards: (...wait) => runtime!.waitsWithCards(...wait),
+      cardWaitEnded: (...wait) => runtime!.cardWaitEnded(...wait),
       readUpload: (id, upload) => runtime!.readUpload(id, upload),
       ...(extra.phoneFiles && { readPhoneFile: extra.phoneFiles.handOver }),
     });
@@ -514,6 +543,7 @@ export async function startTypedWork(
     holdShown: messenger.holdShown,
     loseAnswers: messenger.loseAnswers,
     installBrowser: messenger.installBrowser,
+    changeKey: messenger.changeKey,
     workers,
     /** The threads of the workers that were cleared away. */
     discarded: brain.discarded,
@@ -602,6 +632,24 @@ export async function startTypedWork(
       await startDaemon();
     },
   };
+}
+
+/** Saves the model in Settings, as an app does. */
+export async function pick(
+  { runtime }: Pick<Awaited<ReturnType<typeof startTypedWork>>, "runtime">,
+  model: string,
+) {
+  const url = `http://127.0.0.1:${runtime.port}/v1/settings/defaults`;
+  const { revision, settings } = (await (await fetch(url)).json()) as {
+    revision: number;
+    settings: VoiceSettings;
+  };
+  const operator = withBrainChoice(settings.operator, model, undefined);
+  const saved = await fetch(url, {
+    method: "PATCH",
+    body: JSON.stringify({ expectedRevision: revision, settings: { ...settings, operator } }),
+  });
+  expect(saved.status).toBe(200);
 }
 
 /** Deletes the part of the conversation that a device holds, or all of them, as its app does. */

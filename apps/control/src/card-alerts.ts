@@ -30,6 +30,9 @@ const FIRST_WAIT_MS = 20_000;
 const START_WAIT_MS = 10_000;
 /** A device that the owner touched this lately is the one they are at. */
 const IN_USE_MS = 60_000;
+const DAY_MS = 24 * 60 * 60_000;
+/** How often the inbox entries of cards that stay open are looked after. Each lasts for days. */
+const RENEW_MS = 60 * 60_000;
 /** An app that asks for its alerts does so every few seconds while it runs. */
 const RUNS_MS = 15_000;
 
@@ -52,6 +55,8 @@ type Alert = {
   isForAnyone: boolean;
   /** She can ask it on a call that is up. */
   isOnCall?: boolean;
+  /** Its entry in the inbox was kept for longer than others. */
+  isKept?: boolean;
   /** Brings it to the next device. Several can wait for the same one, so it is never cleared. */
   timer?: ReturnType<typeof setTimeout>;
 };
@@ -95,6 +100,7 @@ export class CardAlerts {
   readonly #shown = new Map<object, readonly string[]>();
   /** The last event of each session that an app reported as read. */
   readonly #read = new Map<string, number>();
+  #renewal?: ReturnType<typeof setInterval>;
   #closed = false;
 
   constructor(
@@ -163,10 +169,28 @@ export class CardAlerts {
         alert.card = card;
         if (alert.on.size && this.#isOnOlderApp(card)) this.#takeDown(alert, "read");
         if (!alert.told.size || alert.isOnCall) this.#arm([alert]);
+        const until = staysUntil(card);
+        if (until) this.#keep(alert, until);
       }
     } catch (error) {
       this.options.onError?.(error);
     }
+  }
+
+  /**
+   * A card that stays open keeps its entry, also once that was read. The date is far off from the
+   * start, as a phone forgets an entry at the date that it was first given.
+   */
+  #keep(alert: Alert, until: number) {
+    this.#renewal ??= setInterval(() => {
+      const kept = [...this.#alerts.values()].filter(({ isKept }) => isKept);
+      for (const at of new Set(kept.map(({ sessionId }) => sessionId))) this.changed(at);
+    }, RENEW_MS);
+    this.#renewal.unref?.();
+    alert.isKept = true;
+    const item = this.#item(alert);
+    if (item && Date.parse(item.expiresAt) < until)
+      this.options.ledger.phoneErrands.keepInboxItem(item.itemId, until);
   }
 
   /**
@@ -328,6 +352,7 @@ export class CardAlerts {
 
   close(): void {
     this.#closed = true;
+    clearInterval(this.#renewal);
     for (const { timer } of this.#alerts.values()) clearTimeout(timer);
   }
 
@@ -567,11 +592,12 @@ export class CardAlerts {
       ]
         .filter(Boolean)
         .join("\n\n"),
+      expiresAt: staysUntil(card),
     });
   }
 
   #takeDown(alert: Alert, state: "read" | "acted") {
-    if (!alert.told.size && !alert.isForAnyone) return;
+    if (!alert.told.size && !alert.isForAnyone && !alert.isKept) return;
     alert.on.clear();
     alert.isForAnyone = false;
     const item = this.#item(alert);
@@ -591,6 +617,12 @@ export class CardAlerts {
     return this.options.ledger.phoneErrands.listInboxItems({ kind: "job_result", limit: 200 });
   }
 }
+
+/** The date of a card without an end of its own. It lies days ahead and moves on with each day. */
+const staysUntil = ({ kind, card }: ConversationCard): number | undefined =>
+  kind === "action" && card.state === "pending" && card.expiresAt > Date.now() + 3 * DAY_MS
+    ? card.expiresAt
+    : undefined;
 
 /** The operator asks these in words, so she can also ask them on a call. */
 const isAskedInWords = ({ kind }: ConversationCard) => kind === "question" || kind === "approval";

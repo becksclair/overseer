@@ -11,11 +11,13 @@ import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import { inOneTransaction, lendLegReads } from "./leg-reads.ts";
 import { linkWork } from "./main-conversation.ts";
+import { type CardClosed, openCardStates } from "./open-cards.ts";
 import type { PluginApprovalOutcome } from "./plugin-approvals.ts";
 import type { AllowedCallOutcome } from "./portable-mcp-pool.ts";
 import { HELPER_AT_WORK } from "./request-work.ts";
 import { noteWork } from "./requests.ts";
 import { helperSource, helperWorkSources, recordSources } from "./source-labels.ts";
+import type { NamedFile } from "./worker-files.ts";
 
 /** Largest scratchpad kept for one subagent, measured as serialized UTF-8 JSON. */
 export const MAX_SUBAGENT_SCRATCHPAD_BYTES = 256 * 1024;
@@ -101,12 +103,26 @@ export type WorkerCard = {
    * keeps the words that were stored as told: with others its result would count as news.
    */
   saysWhatSentMeans?: true;
+  /** Why it closed, if it had stayed open after its call. */
+  closed?: CardClosed;
+  /** The same turn put up a new card for the message. */
+  isAskedAnew?: true;
 };
 
 /** A card that has no answer yet: it is up, or first waits for the answer to another one. */
 export type UnansweredCard = Omit<WorkerCard, "state"> & { state: "waiting" | "queued" };
 export const isUnanswered = (card: WorkerCard | UnansweredCard): card is UnansweredCard =>
   card.state === "waiting" || card.state === "queued";
+
+const NOTED_CALL = "noted_call";
+/** A call that waits for the owner's yes, by the name that the helper calls the tool. */
+export type NotedCall = {
+  approvalId: string;
+  tool: string;
+  arguments: unknown;
+  /** The files that its arguments name, which the helper does not have any more after a restart. */
+  files?: NamedFile[];
+};
 
 export type BrainSubagentTranscriptTurn = {
   sequence: number;
@@ -580,7 +596,7 @@ export class BrainSubagentStore {
    * becomes `interrupted` (with an event saying so) and can be resumed by `send_input`. Idle and
    * completed subagents keep their state and survive the restart. A call that was under way, with the
    * owner's approval or without a card, then has an unknown outcome. One whose card had no answer was
-   * never made.
+   * never made, unless that card stays open.
    */
   abandonUnsettled(now = new Date().toISOString()): number {
     const database = this.#ready();
@@ -597,10 +613,16 @@ export class BrainSubagentStore {
         )
         .all();
       const cutOff = { approved: "unknown", waiting: "withdrawn", queued: "over" } as const;
+      const kept = openCardStates(database);
       for (const { agent_id, voice_session_id, detail_json } of open) {
         const card = JSON.parse(detail_json) as Omit<WorkerCard, "state"> & {
           state: keyof typeof cutOff;
         };
+        // The owner can still answer it, or has and its message is yet to go out.
+        const standing = kept.get(card.id);
+        if (standing && standing !== "used") continue;
+        // The daemon ended between the call and this record of it.
+        if (standing === "used") card.state = "approved";
         this.noteOwnerCard(agent_id, voice_session_id, { ...card, state: cutOff[card.state] });
       }
       const begun = database
@@ -723,6 +745,28 @@ export class BrainSubagentStore {
        VALUES (?, ?, ?, ?, ?)`,
       [agentId, voiceSessionId, eventType, JSON.stringify(detail), now],
     );
+  }
+
+  /**
+   * Keeps a call as it was made, in the transcript of the helper that made it and nowhere else: its
+   * arguments can hold the key to a draft. No model is given this record with the transcript, and
+   * nothing that reads messages finds it.
+   */
+  noteCall(agentId: string, call: NotedCall): void {
+    this.transcripts.commit(`subagent:${agentId}`, {
+      kind: NOTED_CALL,
+      payload: JSON.stringify(call),
+    });
+  }
+
+  notedCall(agentId: string, approvalId: string): NotedCall | undefined {
+    const row = this.#ready()
+      .query<{ payload: string }, [string, string, string]>(
+        `SELECT payload FROM brain_subagent_entries
+         WHERE agent_id = ? AND kind = ? AND payload ->> 'approvalId' = ?`,
+      )
+      .get(agentId, NOTED_CALL, approvalId);
+    return row ? (JSON.parse(row.payload) as NotedCall) : undefined;
   }
 
   /** Noted again as its state changes. The last one counts. */

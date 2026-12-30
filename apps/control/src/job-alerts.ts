@@ -1123,7 +1123,7 @@ export class JobAlerts {
     const endedAt = last?.at ?? terminal.createdAt;
     const about = this.#request(row);
     const stillOpen = workers.onCard
-      ? "Another part of it waits for the owner to answer a card."
+      ? "Something in it still waits for the owner to answer a card. That card exists already."
       : workers.running
         ? "A worker is still checking, and tells what it finds by itself."
         : undefined;

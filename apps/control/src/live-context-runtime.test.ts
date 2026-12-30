@@ -9,6 +9,7 @@ import { OpenAiLiveGateway } from "@overseer/provider-openai";
 import { onOwnClock, stoppedClock } from "@overseer/test-support/clock";
 import { AnalysisContextLedger } from "./analysis-context-ledger.ts";
 import { renderPointerIndex } from "./context-pointers.ts";
+import { errandTexts } from "./errand-texts.ts";
 import { Ledger } from "./ledger.ts";
 import { startSession } from "./main-conversation-fixture.ts";
 import { OwnerClock } from "./owner-clock.ts";
@@ -1416,7 +1417,15 @@ test("tells of a call that waits by the clock of the owner, not that of the phon
   }
 });
 
-test("speaks a confirmed price once to the originating owner after hanging up", async () => {
+const { codesToCheck } = errandTexts("en").outcome;
+test.each([
+  ["as it was said", undefined, `${codesToCheck}: K7. 22 euros por persona, €44 for 2.`],
+  [
+    "with what is in doubt beside its summary",
+    "Paella for two costs 44 euros.",
+    `Paella for two costs 44 euros.\n${codesToCheck}: K7.`,
+  ],
+])("speaks a confirmed price once to the originating owner, %s", async (_, summary, news) => {
   const ledger = new Ledger(":memory:");
   const phoneLineControl = new PhoneLineControlBridge();
   const calls: string[] = [];
@@ -1433,8 +1442,15 @@ test("speaks a confirmed price once to the originating owner after hanging up", 
     judgeErrand: async ({ prices, partySize }) => {
       expect(partySize).toBe(2);
       expect(prices).toMatchObject([{ turn: 0, value: "22 euros por persona" }]);
-      return { verdict: "answered", evidence: 0, price: prices?.[0], priceBasis: "each" };
+      return {
+        verdict: "answered",
+        evidence: 0,
+        price: prices?.[0],
+        priceBasis: "each",
+        codes: [{ code: "K7", sure: false }],
+      };
     },
+    summarizeCall: async () => summary,
     openAiRealtime: {
       async createCall({ voiceSessionId }) {
         return { answerSdp: "v=0\r\nanswer", providerSessionId: "live_" + voiceSessionId };
@@ -1508,7 +1524,7 @@ test("speaks a confirmed price once to the originating owner after hanging up", 
       events: [
         eventEnvelopeSchema.parse({
           type: "UserTurnFinal",
-          payload: { turnId: "voice:dani", text: "Veintidós euros por persona." },
+          payload: { turnId: "voice:dani", text: "Veintidós euros por persona. Código K7." },
           sequence: 1,
           protocolVersion: 1,
           sessionId: phoneSessionId,
@@ -1527,7 +1543,7 @@ test("speaks a confirmed price once to the originating owner after hanging up", 
       {
         voiceSessionId: "origin",
         providerSessionId: "live_origin",
-        content: "La Barraca — 22 euros por persona, €44 for 2.",
+        content: `La Barraca — ${news}`,
       },
     ]);
     // Later calls and typed requests list it with what the owner was told.
@@ -1535,7 +1551,7 @@ test("speaks a confirmed price once to the originating owner after hanging up", 
       const pointers = ledger.contextPointers.listPointers("origin");
       const { text } = renderPointerIndex(pointers, { surface, viewerSessionId: "origin" });
       expect(text).toContain("Phone errand: La Barraca");
-      expect(text).toContain("22 euros por persona, €44 for 2.");
+      expect(text).toContain(news.replace("\n", " "));
     }
   } finally {
     for (const socket of owners) socket.close();

@@ -1,0 +1,757 @@
+import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
+import type { PluginMcpApproval } from "@overseer/protocol";
+import { FIREWORKS_GLM_MODEL } from "@overseer/operator-contract";
+import { until } from "@overseer/test-support";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { onCleanup, reset, useBrainDaemon } from "./brain-driver-daemon.ts";
+import { task } from "./brain-driver-fixture.ts";
+import { cardScreen } from "./card-screen-fixture.ts";
+import { NotNow, Refused } from "./closed-places.ts";
+import { addDiagnosticSink } from "./diagnostic-note.ts";
+import { noteBrain } from "./diagnostic-sources.ts";
+import type { PhoneFiles } from "./phone-files.ts";
+import {
+  type Call,
+  type Card,
+  CARDS,
+  deleteHistory,
+  pick,
+  repeatsApproved,
+  startTypedWork,
+  type Step,
+} from "./typed-work-fixture.ts";
+import { WorkerResultStore, workerResultText } from "./worker-results.ts";
+
+useBrainDaemon();
+afterEach(() => void setSystemTime());
+
+const HOUR = 60 * 60 * 1000;
+const CAN = { ...CARDS, chatApprovalCards: 1, conversationCards: 1 };
+const EIGHT = "send_message See you at eight";
+const script = (text: string, proof = "k-81c2"): Call => [
+  "codemode",
+  { code: `return await tools.messenger.send_message(${JSON.stringify({ text, proof })});` },
+];
+const PLAIN = script("See you at eight");
+/** Saves a draft and sends it in one script, so that no model ever reads its key. */
+const KEYED: Call = [
+  "codemode",
+  {
+    code: `const saved = await tools.messenger.save_draft({ text: "Keyed see you at eight" });
+const { text, proof } = saved.structuredContent ?? saved.data ?? saved;
+return await tools.messenger.confirm_draft({ text, proof, decision: "send" });`,
+  },
+];
+const spawnsFor = (name: string, files?: string[]): Step => [
+  "spawn_agent",
+  { task_name: name, message: "Tell Nora about it", plugins: ["messenger"], files },
+];
+
+/** Phones of which only what is handed over matters. */
+const sharing = (handOver: PhoneFiles["handOver"]) =>
+  ({
+    handOver,
+    isThere: () => false,
+    bind: () => ({ tools: [], invoke: async () => ({ kind: "denied", reason: "None." }) }),
+  }) as unknown as PhoneFiles;
+
+type TypedWork = Awaited<ReturnType<typeof startTypedWork>>;
+
+/** A helper has put up the card for a message to Nora, and the request for it is over. */
+async function waiting(
+  call = PLAIN,
+  before?: (work: TypedWork) => void,
+  { files, handOver }: { files?: string[]; handOver?: PhoneFiles["handOver"] } = {},
+) {
+  const work = await startTypedWork(
+    // What a restart leaves to be told is told at once.
+    {
+      jobAlertTiming: { startDelayMs: 0 },
+      ...(handOver && { phoneFiles: sharing(handOver) }),
+    },
+    undefined,
+    false,
+    true,
+  );
+  before?.(work);
+  const desk = await work.owner("mac", undefined, CAN);
+  const asks = async (id: string, steps: Step[], after?: Card, by: Step[] = [call]) => {
+    work.followInWorkers(by);
+    work.follow([...steps, { says: "It waits for you." }]);
+    desk.socket.send({ ...task("mac", desk.socket.epoch, id, `About ${id}`), source: "desktop" });
+    const card = await desk.card(after);
+    await until(() => work.state(id) === "completed");
+    return card;
+  };
+  const card = await asks("nora", [spawnsFor("nora", files)]);
+  const [helper] = work.ledger.subagents.listForSession("mac");
+  const { agentId } = helper!;
+  const sent = () => work.notes.filter((note) => /^send(_message|_photo)? /.test(note));
+  const status = () => work.ledger.subagents.get(agentId)?.status;
+  const stands = ({ approvalId } = card) =>
+    work.ledger.database
+      .query<{ state: string; closed: string | null; text: string | null }, [string]>(
+        "SELECT state, closed, text FROM open_cards WHERE approval_id = ?",
+      )
+      .get(approvalId);
+  const approved = () =>
+    work.ledger.database
+      .query<{ state: string }, [string]>("SELECT state FROM approved_cards WHERE approval_id = ?")
+      .get(card.approvalId)?.state;
+  return { work, desk, card, agentId, asks, sent, status, stands, approved };
+}
+type Waiting = Awaited<ReturnType<typeof waiting>>;
+type Desk = Waiting["desk"];
+const argsOf = (card: object) => (card as PluginMcpApproval).args;
+
+/** The same, once the call is over that put it up. */
+async function aside(call = PLAIN) {
+  const its = await waiting(call);
+  await ENDS["its hour is over"](its);
+  expect(its.stands()?.state).toBe("aside");
+  return its;
+}
+
+const helperOf = ({ agentId }: Waiting) => ({ target: agentId });
+
+/** What takes the call away from its card. */
+const ENDS = {
+  "its hour is over": async ({ desk, status }: Waiting) => {
+    setSystemTime(new Date(Date.now() + 1.1 * HOUR));
+    await until(() => status() === "completed");
+    return desk;
+  },
+  "a restart": async ({ work }: Waiting) => {
+    await work.restart();
+    return work.owner("mac", undefined, CAN);
+  },
+  "a kill": async ({ work }: Waiting) => {
+    await work.kill();
+    return work.owner("mac", undefined, CAN);
+  },
+};
+const ways = Object.entries(ENDS);
+
+/** What came back for an answer that was too late. */
+const lateReply = async ({ socket }: Desk, card: Card) => {
+  const found = () =>
+    [...socket.errors, ...socket.messages.filter(({ type }) => type === "conversation.decided")]
+      .map((message) => JSON.stringify(message))
+      .find((message) => message.includes("card") || message.includes(card.approvalId));
+  await until(() => found() !== undefined, "a reply to a late answer");
+  return found()!;
+};
+
+describe("the card of a helper's message stays open", () => {
+  test.each(ways)("after %s, and a yes sends it once", async (_, end) => {
+    const its = await waiting();
+    const desk = await end(its);
+    const card = await desk.card();
+    expect(card.approvalId).toBe(its.card.approvalId);
+    expect(argsOf(card)).toEqual(argsOf(its.card));
+    expect(card.reason).toContain("Written on");
+    expect(its.sent()).toEqual([]);
+
+    its.work.followInWorkers(repeatsApproved());
+    desk.approve(card);
+    await until(() => its.approved() === "done");
+    expect(its.sent()).toEqual([EIGHT]);
+    expect(its.stands()?.text).toBeNull();
+  });
+
+  test.each(ways)("with a key that no model has read, after %s", async (_, end) => {
+    const its = await waiting(KEYED);
+    const desk = await end(its);
+    its.work.followInWorkers(repeatsApproved());
+    desk.approve(await desk.card());
+    await until(() => its.approved() === "done");
+    expect(its.sent()).toEqual(["send Keyed see you at eight"]);
+  });
+});
+
+test("a picture can be seen until a restart, and goes out after it as well", async () => {
+  const its = await aside(script("Pictured the lamp"));
+  const sees = { ...CAN, approvalFilePreviews: 1 };
+  const before = await its.work.owner("mac", undefined, sees);
+  const lamp = { name: "lamp.png", size: 4 };
+  expect(argsOf(await before.card()).message!.attachments).toEqual([{ ...lamp, preview: "image" }]);
+  await its.work.kill();
+  const desk = await its.work.owner("mac", undefined, sees);
+  const card = await desk.card();
+  expect(argsOf(card).message!.attachments).toEqual([lamp]);
+  its.work.followInWorkers(repeatsApproved());
+  desk.approve(card);
+  await until(() => its.approved() === "done");
+  expect(its.sent()).toEqual(["send_message Pictured the lamp"]);
+});
+
+describe("a yes is used once", () => {
+  test("two taps on one device", async () => {
+    const its = await aside();
+    its.work.followInWorkers(repeatsApproved());
+    its.desk.approve(its.card);
+    its.desk.approve(its.card);
+    await until(() => its.approved() === "done");
+    its.desk.approve(its.card);
+    await until(() => its.status() === "completed");
+    expect(its.sent()).toEqual([EIGHT]);
+  });
+
+  test("a tap on two devices at once", async () => {
+    const its = await waiting();
+    const { socket } = await its.work.owner("table", undefined, CAN);
+    const table = cardScreen(socket, "table", "desktop");
+    await ENDS["its hour is over"](its);
+    const answer = table.approval(await table.sees(its.card.approvalId));
+    its.work.followInWorkers(repeatsApproved());
+    its.desk.approve(its.card);
+    table.elsewhere(answer);
+    await table.reply(answer);
+    await until(() => its.approved() === "done");
+    await table.noneOpen();
+    expect(its.sent()).toEqual([EIGHT]);
+  });
+
+  test("a kill after the yes and before the helper has made the call", async () => {
+    const its = await aside();
+    // Its model cannot be reached for now.
+    its.work.followInWorkers(["fails"]);
+    its.desk.approve(its.card);
+    await until(() => its.status() === "failed");
+    expect([its.stands()?.state, its.sent()]).toEqual(["approved", []]);
+    await its.work.kill(undefined, () => its.work.followInWorkers(repeatsApproved()));
+    await until(() => its.approved() === "done");
+    expect(its.sent()).toEqual([EIGHT]);
+  });
+
+  test("a model that cannot be reached is tried again", async () => {
+    const its = await aside();
+    its.work.followInWorkers(["fails", ...repeatsApproved()]);
+    its.desk.approve(its.card);
+    await until(() => its.approved() === "done");
+    expect(its.sent()).toEqual([EIGHT]);
+  });
+
+  test("a kill during the call leaves its outcome unknown, and it is not made again", async () => {
+    const its = await aside();
+    const release = its.work.holdAnswers();
+    its.work.followInWorkers(repeatsApproved());
+    its.desk.approve(its.card);
+    await until(() => its.sent().length === 1);
+    const copy = its.work.ledger.database.serialize();
+    release();
+    await its.work.kill(copy, () => its.work.followInWorkers(repeatsApproved()));
+    const desk = await its.work.owner("mac", undefined, CAN);
+    expect(its.approved()).toBe("unknown");
+    expect(its.stands()).toBeNull();
+    const told = () =>
+      its.work.ledger.phoneErrands
+        .listInboxItems({ kind: "job_result" })
+        .filter(({ summary }) => summary.includes("Nobody knows whether the message to Nora"));
+    await until(() => told().length > 0, "the owner to be told of it");
+    expect(told()).toHaveLength(1);
+    // Whatever is asked next is over, so nothing is left to be sent.
+    await desk.say("later", "What time is it?", [], [{ says: "Noon." }]);
+    expect(its.sent()).toEqual([EIGHT]);
+  });
+
+  test("a kill after the call does nothing again", async () => {
+    const its = await aside();
+    its.work.followInWorkers(repeatsApproved());
+    its.desk.approve(its.card);
+    await until(() => its.approved() === "done" && its.status() === "completed");
+    await its.work.kill(undefined, () => its.work.followInWorkers(repeatsApproved()));
+    const desk = await its.work.owner("mac", undefined, CAN);
+    await desk.say("later", "What time is it?", [], [{ says: "Noon." }]);
+    expect([its.approved(), its.sent()]).toEqual(["done", [EIGHT]]);
+  });
+});
+
+const ASKED_ANEW = "A new card that says so was put up for them at once";
+/** What the record of the helper tells of it. */
+const recordOf = ({ ledger }: Pick<TypedWork, "ledger">) =>
+  workerResultText(new WorkerResultStore(ledger.database).list("mac", 1)[0]!);
+const noRoom = ({ ledger }: Pick<TypedWork, "ledger">) =>
+  ledger.database.run(`
+    CREATE TRIGGER no_room BEFORE INSERT ON brain_subagent_entries
+    WHEN NEW.kind = 'noted_call' BEGIN SELECT RAISE(ABORT, 'no room'); END
+  `);
+
+describe("a yes counts only for what the card showed", () => {
+  test.each([
+    ["other words", script("See you at nine"), "What is different: the words."],
+    ["another draft", script("See you at eight", "k-other"), "but it is another draft"],
+  ] as const)("%s: nothing is sent, and the new card says why", async (_, step, why) => {
+    const its = await aside();
+    its.work.followInWorkers([step]);
+    its.desk.approve(its.card);
+    await until(() => its.stands()?.state === "closed");
+    await until(() => its.status() === "completed");
+    expect(its.stands()?.closed).toBe("changed");
+    expect(its.approved()).toBe("not_run");
+    expect((await its.desk.card(its.card)).reason).toContain(why);
+    expect(its.sent()).toEqual([]);
+    await its.desk.say("later", "Did it go out?", [], [{ says: "Not yet." }]);
+    // The helper hears it on the call, and its record tells work that has only the record.
+    expect(
+      its.work.requests.some(({ text }) =>
+        text.includes(`${ASKED_ANEW}. The owner has not answered yet`),
+      ),
+    ).toBe(true);
+    for (const told of [its.work.requests.at(-1)!.text, recordOf(its.work)]) {
+      expect(told).toContain("was not what they had approved");
+      expect(told).toContain(ASKED_ANEW);
+      expect(told).not.toContain("It takes a new card");
+    }
+  });
+
+  test("and nobody is told of a new card that could not be put up", async () => {
+    const its = await aside();
+    noRoom(its.work);
+    its.work.followInWorkers([script("See you at nine"), "answers"]);
+    its.desk.approve(its.card);
+    await until(() => its.stands()?.state === "closed");
+    await until(() => its.status() === "completed");
+    expect(its.sent()).toEqual([]);
+    const refused =
+      "was not what they had approved, so nothing was sent on that approval. It takes a new card. The owner was not asked";
+    expect(its.work.requests.some(({ text }) => text.includes(refused))).toBe(true);
+    await its.desk.say("later", "Did it go out?", [], [{ says: "Not yet." }]);
+    for (const told of [its.work.requests.at(-1)!.text, recordOf(its.work)]) {
+      expect(told).toContain("It takes a new card");
+      expect(told).not.toContain(ASKED_ANEW);
+    }
+  });
+
+  test.each([
+    ["does nothing with it", { says: "Done." }],
+    // It saves nothing either, so no second draft is left behind.
+    ["runs its script once more", KEYED],
+  ] as [string, Step][])("a helper that %s leaves it unused", async (_, step) => {
+    const its = await aside(KEYED);
+    const before = [...its.work.notes];
+    its.work.followInWorkers([step]);
+    its.desk.approve(its.card);
+    await until(() => its.stands()?.state === "closed");
+    expect([its.stands()?.closed, its.approved()]).toEqual(["unused", "not_run"]);
+    expect(its.work.notes).toEqual(before);
+    expect(recordOf(its.work)).toContain("It takes a new card");
+  });
+});
+
+test("a yes sends it where the plugin has full access since, without a second card", async () => {
+  const its = await aside();
+  its.work.ledger.plugins.upsertInstallation({
+    plugin: "messenger",
+    enabled: true,
+    permissionTier: "full_access",
+  });
+  its.work.followInWorkers([...repeatsApproved(), "answers"]);
+  its.desk.approve(its.card);
+  await until(() => its.stands()?.state === "closed" || its.approved() === "done");
+  await until(() => its.status() === "completed");
+  expect(its.sent()).toEqual([EIGHT]);
+  const { database } = its.work.ledger;
+  expect(database.query("SELECT approval_id FROM open_cards").all()).toHaveLength(1);
+});
+
+test("a yes is still good once the conversation went on with another model", async () => {
+  const its = await waiting();
+  const desk = await ENDS["a restart"](its);
+  // Its model cannot be reached until then.
+  its.work.followInWorkers(Array<Step>(9).fill("fails"));
+  desk.approve(await desk.card());
+  await until(() => its.status() === "failed");
+  await pick(its.work, FIREWORKS_GLM_MODEL);
+  await desk.say("time", "What time is it?", [], [{ says: "Noon." }]);
+  expect(its.work.ledger.operatorBinding("mac")?.threadGeneration).toBe(2);
+  its.work.followInWorkers([...repeatsApproved(), "answers"]);
+  await until(() => its.approved() === "done");
+  expect(its.sent()).toEqual([EIGHT]);
+});
+
+const inBase64 = (text: string) => Buffer.from(text).toString("base64");
+
+/** A file on this computer. */
+function lampFile() {
+  const folder = mkdtempSync(join(tmpdir(), "overseer-lamp-"));
+  onCleanup(() => rmSync(folder, { recursive: true, force: true }));
+  const path = join(folder, "lamp.bin");
+  writeFileSync(path, "a lamp");
+  return path;
+}
+const approves = async (its: Waiting, desk: Desk) => {
+  its.work.followInWorkers([...repeatsApproved(), "answers"]);
+  desk.approve(await desk.card());
+};
+
+describe("a picture that the call names", () => {
+  const PHOTO: Call = [
+    "codemode",
+    {
+      code: `return await tools.messenger.send_photo({ text: "The lamp", proof: "k-1", photo: "overseer-file:1" });`,
+    },
+  ];
+  const SENT = "send_photo The lamp";
+  test.each(ways)("goes out after %s", async (way, end) => {
+    const path = lampFile();
+    const its = await waiting(PHOTO, undefined, { files: [path] });
+    const desk = await end(its);
+    // Without a restart the helper has what the owner saw, whatever became of the file.
+    if (way === "its hour is over") rmSync(path);
+    await approves(its, desk);
+    await until(() => its.approved() === "done");
+    expect([its.sent(), its.work.received]).toEqual([[SENT], [inBase64("a lamp")]]);
+  });
+
+  test("is another one by now: nothing is sent, and a new card shows it", async () => {
+    const path = lampFile();
+    const its = await waiting(PHOTO, undefined, { files: [path] });
+    const desk = await ENDS["a restart"](its);
+    writeFileSync(path, "a chair");
+    await approves(its, desk);
+    const again = await desk.card(its.card);
+    expect(again.reason).toContain("not what you approved");
+    expect(its.stands()?.closed).toBe("changed");
+    expect(its.sent()).toEqual([]);
+    await until(() => its.status() === "completed");
+    its.work.followInWorkers([...repeatsApproved(), "answers"]);
+    desk.approve(again);
+    await until(() => its.sent().length > 0);
+    expect(its.work.received).toEqual([inBase64("a chair")]);
+  });
+
+  test("is gone: nothing is sent, and they are told why", async () => {
+    const path = lampFile();
+    const its = await waiting(PHOTO, undefined, { files: [path] });
+    const desk = await ENDS["a restart"](its);
+    rmSync(path);
+    await approves(its, desk);
+    await until(() => its.stands()?.state === "closed");
+    expect([its.stands()?.closed, its.approved()]).toEqual(["file", "not_run"]);
+    expect(its.sent()).toEqual([]);
+    await desk.say("later", "Did it go out?", [], [{ says: "Not yet." }]);
+    expect(its.work.requests.at(-1)!.text).toContain("A file that goes with it was not there");
+  });
+
+  test("is on a phone that is off: it goes out once the phone is on again", async () => {
+    let phone: "on" | "off" | "wiped" = "on";
+    let asked = 0;
+    const handOver = async (from: string) => {
+      asked++;
+      if (phone === "off") throw new NotNow("The phone did not answer.");
+      if (phone === "wiped") throw new Refused("It is not on the phone any more.");
+      const bytes = Buffer.from("a lamp");
+      return { name: "lamp.bin", location: `${from} on Pixel`, mime: "image/x-raw", bytes };
+    };
+    const its = await waiting(PHOTO, undefined, { files: ["phone-file:1"], handOver });
+    const desk = await ENDS["a restart"](its);
+    phone = "off";
+    const before = asked;
+    await approves(its, desk);
+    await until(() => asked > before);
+    expect([its.stands()?.state, its.sent()]).toEqual(["approved", []]);
+    phone = "on";
+    await until(() => its.approved() === "done");
+    expect([its.sent(), its.work.received]).toEqual([[SENT], [inBase64("a lamp")]]);
+  });
+});
+
+test("with another key in the plugin's settings nothing is sent, and they are asked again", async () => {
+  const its = await aside();
+  await its.work.changeKey();
+  await its.work.kill();
+  const desk = await its.work.owner("mac", undefined, CAN);
+  its.work.followInWorkers([...repeatsApproved(), "answers"]);
+  desk.approve(await desk.card());
+  const again = await desk.card(its.card);
+  expect(its.stands()?.closed).toBe("account");
+  expect(again.reason).toContain("sign-in or settings");
+  expect(argsOf(again)).toEqual(argsOf(its.card));
+  expect(its.sent()).toEqual([]);
+});
+
+/** The transcript of the helper has no room for its call. */
+const unsaved = () => waiting(PLAIN, noRoom);
+
+describe("a card whose call could not be saved", () => {
+  test("sends the message while its call waits", async () => {
+    const its = await unsaved();
+    expect((its.card as PluginMcpApproval & { state: "pending" }).expiresAt).toBeLessThan(
+      Date.now() + 1.1 * HOUR,
+    );
+    its.desk.approve(its.card);
+    await until(() => its.approved() === "done");
+    expect(its.sent()).toEqual([EIGHT]);
+  });
+
+  test("ends with a restart, and a tap after that says so", async () => {
+    const its = await unsaved();
+    await its.work.kill();
+    const desk = await its.work.owner("mac", undefined, CAN);
+    desk.approve(its.card);
+    expect(await lateReply(desk, its.card)).toContain("could not be kept open");
+    expect(its.stands()).toMatchObject({ closed: "unrepeatable", text: null });
+    expect(its.sent()).toEqual([]);
+  });
+});
+
+describe("what the owner does about it meanwhile closes it", () => {
+  test.each([
+    ["No", async ({ desk, card }) => desk.approve(card, "deny"), "declined"],
+    [
+      "a change of the message",
+      async (its) =>
+        void (await its.asks(
+          "nine",
+          [["send_input", { ...helperOf(its), message: "Make it nine", interrupt: true }]],
+          its.card,
+          [script("See you at nine")],
+        )),
+      "withdrawn",
+    ],
+    [
+      "calling it off",
+      async (its) =>
+        void (await its.desk.say(
+          "off",
+          "Leave it",
+          [],
+          [["close_agent", { ...helperOf(its), withdraw_card: true }], { says: "Left." }],
+        )),
+      "withdrawn",
+    ],
+  ] as [string, (its: Waiting) => Promise<void>, string][])("%s", async (_, act, closed) => {
+    const its = await aside();
+    await act(its);
+    await until(() => its.stands()?.state === "closed");
+    expect(its.stands()).toMatchObject({ closed, text: null });
+    its.desk.approve({ ...its.card, taskId: its.card.taskId });
+    const reply = await lateReply(its.desk, its.card);
+    expect(reply).toContain(closed === "declined" ? closed : "Nothing was sent");
+    expect(its.sent()).toEqual([]);
+  });
+
+  test("and says so in the language of the persona", async () => {
+    const its = await aside();
+    its.work.ledger.database.run(
+      "UPDATE session_persona_snapshots SET snapshot_json = json_set(snapshot_json, '$.language', 'es-ES')",
+    );
+    await its.asks("again", [spawnsFor("again")], its.card);
+    its.desk.approve(its.card);
+    expect(await lateReply(its.desk, its.card)).toContain("Una tarjeta más reciente");
+  });
+
+  test.each(["a Reset", "a deleted history"])("%s, with all that it showed", async (how) => {
+    const its = await aside();
+    const { work, desk, card } = its;
+    if (how === "a Reset") {
+      desk.socket.send(reset("mac", desk.socket.epoch, "reset", 1));
+      await until(() => work.ledger.commandResult(reset("mac", desk.socket.epoch, "reset", 1)));
+    } else await deleteHistory(work, { sessionId: "mac", socket: desk.socket });
+    expect(its.stands()).toBeNull();
+    desk.approve(card);
+    if (how === "a Reset") expect(await lateReply(desk, card)).toContain('"closed"');
+    else await until(() => desk.socket.errors.length > 0);
+    expect(its.sent()).toEqual([]);
+  });
+});
+
+/** The helper makes the call again, which waits for what comes of the other message. */
+async function tapAndRepeat({ work, desk, card }: Waiting) {
+  const before = work.requests.length;
+  work.followInWorkers([...repeatsApproved(), "answers"]);
+  desk.approve(card);
+  await until(() => work.requests.slice(before).some(({ got }) => got.startsWith("codemode")));
+}
+
+/** A new list each time, since the model uses up the one it is given. */
+const byWorker = (): Step[] => [PLAIN, "answers"];
+
+describe("the owner's own words, which need no card,", () => {
+  const WORDS = "Text Nora, +12025550101: See you at eight";
+  const stated: Step = [
+    "spawn_agent",
+    {
+      task_name: "Text Nora",
+      message: "Text her",
+      plugins: ["messenger"],
+      owner_asked: { messages: [{ to: "+12025550101", text: "See you at eight" }] },
+    },
+  ];
+
+  /** On another device, in a part of the conversation that has read nothing but their words. */
+  async function said(its: Waiting) {
+    const table = await its.work.owner("table", undefined, CAN);
+    its.work.follow([stated, { says: "Asked." }]);
+    const input = task("table", table.socket.epoch, "words", WORDS);
+    table.socket.send({ ...input, source: "desktop" });
+    return table;
+  }
+
+  test("send the message once, and close the card that still asks", async () => {
+    const its = await aside();
+    its.work.followInWorkers(byWorker());
+    await said(its);
+    await until(() => its.stands()?.state === "closed");
+    expect(its.stands()?.closed).toBe("sent");
+    its.desk.approve(its.card);
+    expect(await lateReply(its.desk, its.card)).toContain("already went out another way");
+    expect(its.sent()).toEqual([EIGHT]);
+  });
+
+  test("and a tap while their message is on its way send it once", async () => {
+    const its = await aside();
+    const release = its.work.holdAnswers();
+    its.work.followInWorkers(byWorker());
+    await said(its);
+    await until(() => its.sent().length === 1);
+    await tapAndRepeat(its);
+    release();
+    await until(() => its.stands()?.state === "closed" && its.status() === "completed");
+    expect(its.stands()?.closed).toBe("sent");
+    expect(its.sent()).toEqual([EIGHT]);
+    expect(
+      its.desk.socket.messages.findLast(({ type }) => type === "action.approval"),
+    ).toMatchObject({ approval: null });
+  });
+
+  test("and a tap while nobody knows whether their message went out ask once more", async () => {
+    const its = await aside();
+    const release = its.work.holdAnswers();
+    its.work.loseAnswers();
+    its.work.followInWorkers(byWorker());
+    await said(its);
+    await until(() => its.sent().length === 1);
+    await tapAndRepeat(its);
+    release();
+    expect((await its.desk.card(its.card)).reason).toContain("it may have worked");
+    expect(its.stands()?.closed).toBe("replaced");
+    expect(its.sent()).toEqual([EIGHT]);
+  });
+
+  test("say so on the card that still waits, once nobody knows whether they went out", async () => {
+    const its = await aside();
+    its.work.loseAnswers();
+    its.work.followInWorkers(byWorker());
+    await said(its);
+    const shown = () =>
+      its.desk.socket.messages.flatMap((message) => {
+        const { approval } = message as { approval?: Card | null };
+        return approval?.approvalId === its.card.approvalId ? approval.reason : [];
+      });
+    const words = () =>
+      its.work.ledger.database
+        .query<{ state: string }, []>("SELECT state FROM approved_cards WHERE is_asked = 1")
+        .get()?.state;
+    await until(() => words() === "unknown");
+    await until(() => shown().at(-1)?.includes("may already have been sent") === true);
+    const { ledger } = its.work;
+    await until(() => its.work.state("words") === "completed");
+    await until(() => ledger.subagents.atWork("table", 1).length === 0);
+    its.work.loseAnswers("");
+    expect(its.sent()).toEqual([EIGHT]);
+    // They read it and want it all the same.
+    setSystemTime(new Date(Date.now() + 10));
+    its.work.followInWorkers([...repeatsApproved(), "answers"]);
+    its.desk.approve(its.card);
+    await until(() => its.approved() === "done");
+    expect(its.sent()).toEqual([EIGHT, EIGHT]);
+  });
+
+  test("ask once more just after a tap", async () => {
+    const its = await aside();
+    const release = its.work.holdAnswers();
+    its.work.followInWorkers(repeatsApproved());
+    its.desk.approve(its.card);
+    await until(() => its.sent().length === 1);
+    its.work.followInWorkers(byWorker());
+    const table = await said(its);
+    expect((await table.card()).reason).toContain("may already have been sent");
+    release();
+    await until(() => its.approved() === "done");
+    expect(its.sent()).toEqual([EIGHT]);
+  });
+});
+
+test("the same message asked for again leaves one card, which sends once", async () => {
+  const its = await aside();
+  const again = await its.asks("again", [spawnsFor("again")], its.card);
+  expect(its.stands()?.closed).toBe("replaced");
+  its.desk.approve(its.card);
+  await lateReply(its.desk, its.card);
+  its.desk.approve(again);
+  await until(() => its.sent().length > 0);
+  expect(its.sent()).toEqual([EIGHT]);
+});
+
+test("it holds up neither another card nor an update, and each is answered for itself", async () => {
+  const its = await aside();
+  const { work, desk, card } = its;
+  const url = `http://127.0.0.1:${work.runtime.port}/v1/android/devices/activity`;
+  const other = await its.asks("tide", [spawnsFor("tide")], card, [script("High water at nine")]);
+  desk.approve(other);
+  await until(() => its.sent().length === 1);
+  await until(() => work.ledger.subagents.atWork("mac", 1).length === 0);
+  expect(its.stands()?.state).toBe("aside");
+  const { losesWork } = (await (await fetch(url)).json()) as { losesWork: boolean };
+  expect(losesWork).toBe(false);
+  work.followInWorkers(repeatsApproved());
+  desk.approve(card);
+  await until(() => its.sent().length === 2);
+  expect(its.sent()).toEqual(["send_message High water at nine", EIGHT]);
+});
+
+test("the key of a draft is in the transcript of its helper and nowhere else", async () => {
+  const noted: string[] = [];
+  const remove = addDiagnosticSink({
+    record: (...given) => void noted.push(JSON.stringify(given)),
+    protect: () => {},
+  });
+  const its = await waiting(KEYED);
+  // Nothing that is left has seen the key.
+  const desk = await ENDS["a kill"](its);
+  const key = /key-[0-9a-f-]{36}/g;
+  /** The tables that have it, and for those of helpers in which records. */
+  const places = () => {
+    const { database } = its.work.ledger;
+    const tables = database
+      .query<{ name: string }, []>("SELECT name FROM sqlite_schema WHERE type = 'table'")
+      .all();
+    return tables.flatMap(({ name }) => {
+      const rows = database.query<{ kind?: string }, []>(`SELECT * FROM "${name}"`).all();
+      return rows.flatMap((row) =>
+        JSON.stringify(row).match(key) ? [row.kind ? `${name}: ${row.kind}` : name] : [],
+      );
+    });
+  };
+  expect(places()).toEqual(["brain_subagent_entries: noted_call"]);
+
+  const [reads, again] = repeatsApproved() as [Step, (request: string) => Call];
+  let hasProposed = false;
+  its.work.followInWorkers([
+    reads,
+    (request) => {
+      const call = again(request);
+      // As the brain notes what a worker proposes.
+      const toolCalls = [{ id: "again", name: call[0], arguments: call[1] }];
+      expect(JSON.stringify(toolCalls)).toMatch(key);
+      noteBrain({ type: "model.finish", threadId: `subagent:${its.agentId}`, toolCalls });
+      hasProposed = true;
+      return call;
+    },
+  ]);
+  desk.approve(its.card);
+  await until(() => its.approved() === "done" && its.status() === "completed");
+  expect(new Set(places().map((place) => place.split(":")[0]))).toEqual(
+    new Set(["brain_subagent_entries"]),
+  );
+  const { subagents } = its.work.ledger;
+  expect(JSON.stringify(subagents.readTranscriptTurns(its.agentId, 100))).not.toMatch(key);
+  expect(hasProposed).toBe(true);
+  expect(noted.join("\n")).not.toMatch(key);
+  expect(JSON.stringify(desk.socket.messages)).not.toMatch(key);
+  remove();
+});

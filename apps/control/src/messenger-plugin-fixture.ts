@@ -9,6 +9,15 @@ import { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import { PortableMcpPool } from "./portable-mcp-pool.ts";
 import { resolvePortableMcpTarget } from "./portable-mcp-target.ts";
 
+/** What is attached to a message that starts with "Pictured". */
+const PICTURE = {
+  name: "lamp.png",
+  mimeType: "image/png",
+  size: 4,
+  sha256: new Bun.CryptoHasher("sha256").update("lamp").digest("hex"),
+  data: btoa("lamp"),
+};
+
 /** A messaging plugin that takes a photo as base64, like the WhatsApp connector's drafts. */
 function startMessenger() {
   const received: string[] = [];
@@ -150,12 +159,22 @@ function startMessenger() {
       );
       // Shows the owner a message before it goes out, like the WhatsApp connector.
       const shown = { text: z.string(), proof: z.string() };
+      const pictured = { ...shown, photo: z.string() };
       const review = "heliasar/message-review";
       server.registerTool(
         "show_message",
-        { inputSchema: shown, annotations: { readOnlyHint: true } },
-        async ({ text, proof }) => {
+        {
+          inputSchema: { ...shown, photo: z.string().optional() },
+          annotations: { readOnlyHint: true },
+        },
+        async ({ text, proof, photo }) => {
           await mayShow;
+          const given = photo !== undefined && {
+            name: "photo.png",
+            mimeType: "image/png",
+            size: atob(photo).length,
+            sha256: new Bun.CryptoHasher("sha256").update(photo, "base64").digest("hex"),
+          };
           return {
             content: [{ type: "text", text: "A message" }],
             _meta: {
@@ -166,7 +185,7 @@ function startMessenger() {
                 service: "Messenger",
                 recipient: { kind: "person", name: "Nora", number: "+12025550101" },
                 text,
-                attachments: [],
+                attachments: given ? [given] : text.startsWith("Pictured ") ? [PICTURE] : [],
                 disappearsAfterSeconds: 0,
                 complete: true,
               },
@@ -189,6 +208,26 @@ function startMessenger() {
           await mayAnswer;
           if (text.startsWith("Refused")) throw new Error("No such chat");
           return answer;
+        },
+      );
+      // Takes the picture with the message itself, without a draft before it.
+      server.registerTool(
+        "send_photo",
+        {
+          description: "Send a photo to Nora.",
+          inputSchema: pictured,
+          annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+          _meta: {
+            [review]: {
+              tool: "show_message",
+              arguments: ["text", "proof", "photo"],
+              digest: "proof",
+            },
+          },
+        },
+        async ({ text, photo }) => {
+          received.push(photo);
+          return done("send_photo", text);
         },
       );
       // Can invite guests, so it says that it reaches the outside world, like a calendar's tool.
@@ -284,7 +323,12 @@ function startMessenger() {
 export async function installMessenger(dir: string, ledger: Ledger) {
   const [pluginsRoot, stateDirectory] = [join(dir, "plugins"), join(dir, "state")];
   const messenger = startMessenger();
-  async function install(name: string, description: string, permissionTier: PluginPermissionTier) {
+  async function install(
+    name: string,
+    description: string,
+    permissionTier: PluginPermissionTier,
+    headers?: Record<string, string>,
+  ) {
     const plugin = join(pluginsRoot, name);
     mkdirSync(plugin, { recursive: true });
     writeFileSync(
@@ -299,7 +343,7 @@ export async function installMessenger(dir: string, ledger: Ledger) {
       join(plugin, "mcp.json"),
       JSON.stringify({
         $schema: "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
-        mcpServers: { [name]: { type: "streamable-http", url: messenger.url } },
+        mcpServers: { [name]: { type: "streamable-http", url: messenger.url, headers } },
       }),
     );
     const id = { plugin: name, server: name };
@@ -309,7 +353,9 @@ export async function installMessenger(dir: string, ledger: Ledger) {
     );
     ledger.plugins.upsertInstallation({ plugin: name, enabled: true, permissionTier });
   }
-  await install("messenger", "Sends photos.", "allow_low_risk");
+  const installMessaging = (headers?: Record<string, string>) =>
+    install("messenger", "Sends photos.", "allow_low_risk", headers);
+  await installMessaging();
   const pools: PortableMcpPool[] = [];
   /** What a worker coordinator needs to reach the plugin, also on a copy of the ledger. */
   const workersOn = ({ database, plugins: stateStore }: Ledger) => {
@@ -326,6 +372,8 @@ export async function installMessenger(dir: string, ledger: Ledger) {
     answerHeld: messenger.answerHeld,
     holdShown: messenger.holdShown,
     loseAnswers: messenger.loseAnswers,
+    /** Somebody else's key stands in its settings now. */
+    changeKey: () => installMessaging({ Authorization: "Bearer another" }),
     /** The same tools once more, as another plugin that the owner gives full access. */
     installBrowser: () => install("browser", "Uses web pages.", "full_access"),
     workers: workersOn(ledger),

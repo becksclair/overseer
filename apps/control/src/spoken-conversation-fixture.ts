@@ -34,6 +34,7 @@ export async function conversation({
   classify = async () => "unsure",
   camera,
   mayUseComputer = false,
+  othersHaveScreen = false,
   goesOn,
   onSpoke,
   isBriefed = true,
@@ -53,6 +54,11 @@ export async function conversation({
   camera?: { on: boolean };
   /** With the computer in use, words are recorded only once they are judged. */
   mayUseComputer?: boolean;
+  /**
+   * Somebody else on the phone can also be asking about a screen, so their words can wait for a judge.
+   * The daemon never allows it, and this shows what would become of such words.
+   */
+  othersHaveScreen?: boolean;
   /** Called where the daemon starts to save what was said. */
   onSpoke?: () => void;
   /** Whether a call starts with recaps of earlier ones, beside the history. */
@@ -87,20 +93,22 @@ export async function conversation({
     if (!isCoding) operator.target.projectId = BRAIN_PROJECT_ID;
   }
   let receive!: (data: string) => void;
+  const isOwners = (session: string) => runtime.sessionTrustTier(session) === "owner";
+  const hasScreen = (session: string) => othersHaveScreen || isOwners(session);
   const gateway: OpenAiLiveGateway = new OpenAiLiveGateway({
     apiKey: "fixture",
     onFunctionCall: (request) => judgePromise && runtime.handleOpenAiFunctionCall(request),
     onVisualQuestion() {},
-    isExternalPhoneSession: (session) => runtime.sessionTrustTier(session) !== "owner",
+    isExternalPhoneSession: (session) => !isOwners(session),
     activeTask: (session) => runtime.activeTaskInstruction(session),
     activeWork: (session, callId) => runtime.activeWork(session, callId),
     openWork: (session) => runtime.openWork(session),
     doneWork: (session, leg) => runtime.doneWork(session, leg),
     finishedWork: (session, leg) => runtime.finishedWork(session, leg),
     waitingTask: (session) => runtime.waitingTask(session),
-    canInspectScreen: () => !camera,
+    canInspectScreen: (session) => !camera && hasScreen(session),
     cameraOn: () => camera?.on ?? false,
-    desktopMode: () => (mayUseComputer ? "read" : undefined),
+    desktopMode: (session) => (mayUseComputer && hasScreen(session) ? "read" : undefined),
     classify,
     judgeScreen,
     judgePromise: judgePromise ?? (async () => false),
