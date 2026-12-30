@@ -2998,6 +2998,8 @@ type InboundCallbackSessionState = CalendarSaves & {
   callerNumberNormalized?: string;
   matchMode: Exclude<CallbackMatchMode, "none">;
   candidateErrandIds: string[];
+  /** What she was told on this call that she may agree to, for each matter. */
+  told: Map<string, { language: OutboundTargetLanguage; terms: string }>;
   /** The last reading of who rings, by what the caller had `said`. What it finds late counts for nobody. */
   reading?: { said: string; found: Promise<FoundCallBack>; stop: AbortController };
   /** What the caller was last matched to on the line. A check that came to nothing leaves it. */
@@ -3209,6 +3211,7 @@ export class OutboundErrandOrchestrator {
           return;
         }
         if (current.state === "awaiting_venue_callback") {
+          this.#updateCallBacks(id);
           // A callback that is already being reviewed can still confirm a reservation.
           if (this.#callbackQueues.has(id) || this.#endedCallsBeingRead.size) return;
           const callback = [...this.#inboundCallbacksBySessionId.values()].find(
@@ -3239,16 +3242,7 @@ export class OutboundErrandOrchestrator {
       () => {
         const session = this.#store.getErrand(id)?.activePhoneSessionId;
         if (session) this.refreshGoalCall(session);
-        const now = goals.onCallBack(id, errand.brief?.targetLanguage ?? "en");
-        if (!now) return;
-        for (const callback of this.#inboundCallbacksBySessionId.values())
-          if (this.#callbackGoal(callback) === id)
-            this.#options.injectLiveCallContext?.({
-              phoneSessionId: callback.phoneSessionId,
-              brief: now.terms.join("\n"),
-              trust: "daemon",
-              withdraws: true,
-            });
+        this.#updateCallBacks(id);
       },
     );
     if (goals.live(id)) this.#withdrawals.set(id, stop);
@@ -3260,6 +3254,8 @@ export class OutboundErrandOrchestrator {
 
   /** A change can arrive while ringing, while the voice connects or during the conversation. */
   refreshGoalCall(phoneSessionId: string) {
+    const callback = this.#inboundCallbacksBySessionId.get(phoneSessionId);
+    for (const id of callback?.told.keys() ?? []) this.#updateCallBack(callback!, id);
     const active = this.#activeByPhoneSessionId.get(phoneSessionId);
     if (!active) return;
     const brief = this.goalCallCorrection(active.errandId)?.brief;
@@ -3270,6 +3266,28 @@ export class OutboundErrandOrchestrator {
         trust: "daemon",
         withdraws: true,
       });
+  }
+
+  #updateCallBacks(id: string) {
+    for (const callback of this.#inboundCallbacksBySessionId.values())
+      this.#updateCallBack(callback, id);
+  }
+
+  /** Several matters can wait for one number, so what changed comes with the matter it is about. */
+  #updateCallBack({ phoneSessionId, told }: InboundCallbackSessionState, id: string) {
+    const earlier = told.get(id);
+    const errand = earlier && this.#store.getErrand(id);
+    if (!errand) return;
+    const terms = this.#allowedOnCallBack(errand, earlier.language).terms.join("\n");
+    if (terms === earlier.terms) return;
+    // Her prompt is out of date from here on, also if the voice has to connect again.
+    earlier.terms = "";
+    this.#options.injectLiveCallContext?.({
+      phoneSessionId,
+      brief: `${errand.goal}\n${terms}`,
+      trust: "daemon",
+      withdraws: true,
+    });
   }
 
   #callbackGoal(callback: InboundCallbackSessionState) {
@@ -3859,6 +3877,7 @@ export class OutboundErrandOrchestrator {
         ...(callerNumber && { callerNumberNormalized: callerNumber }),
         matchMode: "single_exact",
         candidateErrandIds: [],
+        told: new Map(),
         startedAt: record.startedAt,
       },
       ofCall: { asks: new Set() },
@@ -4451,20 +4470,22 @@ export class OutboundErrandOrchestrator {
       numberMatched.length ? numberMatched : candidates.allOpenCallbackErrands
     ).map((e) => e.errandId);
 
-    this.#inboundCallbacksBySessionId.set(input.phoneSessionId, {
+    const state: InboundCallbackSessionState = {
       phoneSessionId: input.phoneSessionId,
       ...(normalizedCaller ? { callerNumberNormalized: normalizedCaller } : {}),
       matchMode: candidates.matchMode,
       candidateErrandIds: candidateIds,
+      told: new Map(),
       startedAt: nowIso,
-    });
+    };
+    this.#inboundCallbacksBySessionId.set(input.phoneSessionId, state);
 
     return {
       phoneSessionId: input.phoneSessionId,
       matchMode: candidates.matchMode,
       promptHint: async () =>
         callbackHint(
-          await Promise.all(numberMatched.map((errand) => this.#errandOnCallBack(errand))),
+          await Promise.all(numberMatched.map((errand) => this.#errandOnCallBack(errand, state))),
           input.locale,
         ),
       candidateErrandIds: candidateIds,
@@ -4539,7 +4560,7 @@ export class OutboundErrandOrchestrator {
             "What the caller said so far does not show that they ring about an open callback. Treat as an ordinary inbound call and do not reveal any private context. Check again if they say more about why they are calling.",
           );
 
-        const theErrand = await this.#errandOnCallBack(matched);
+        const theErrand = await this.#errandOnCallBack(matched, state);
         if (!current() || this.#inboundCallbacksBySessionId.get(input.sessionId) !== state)
           return stale;
         // Nothing of any other errand goes along, and nothing at all without a match.
@@ -4558,8 +4579,30 @@ export class OutboundErrandOrchestrator {
     };
   }
 
+  /** What she may agree to on a call back, for a goal by the owner's terms as they stand. */
+  #allowedOnCallBack(
+    { errandId, brief, policy }: PhoneErrandRecord,
+    language: OutboundTargetLanguage,
+  ) {
+    const asked = callbackMandate(brief);
+    const goalNow = this.#options.goalCalls?.onCallBack(errandId, language);
+    // Without a word of the owner's that still holds, a goal's call agrees to nothing.
+    const mandate =
+      asked && isGoalCall(errandId)
+        ? { ...asked, action: goalNow?.action ?? ("information" as const) }
+        : asked;
+    const hasLimits = goalNow?.hasLimits ?? hasPolicyLimits(policy);
+    return {
+      mandate,
+      terms: [allowedOnCallBack(mandate?.action, hasLimits), ...(goalNow?.terms ?? [])],
+    };
+  }
+
   /** An errand as she knows it on a call that she places herself, in the same words. */
-  #errandOnCallBack(errand: PhoneErrandRecord): Promise<string> {
+  #errandOnCallBack(
+    errand: PhoneErrandRecord,
+    callback: InboundCallbackSessionState,
+  ): Promise<string> {
     const { errandId, brief, normalizedPhone: phoneNumber, venueName, goal, createdAt } = errand;
     const { checkStatusFirst } = brief ?? {};
     const { extraSecrets, extraScrubber, asyncScrubber } = this.#options;
@@ -4571,13 +4614,9 @@ export class OutboundErrandOrchestrator {
       phoneLineSettings: this.#options.getPhoneLineSettings(),
     });
     const { details, ...told } = forLaterCall(errand, target.targetLanguage, { checkStatusFirst });
-    const asked = callbackMandate(brief);
-    const goalNow = this.#options.goalCalls?.onCallBack(errandId, target.targetLanguage);
-    // Without a word of the owner's that still holds, a goal's call agrees to nothing.
-    const mandate =
-      asked && isGoalCall(errandId)
-        ? { ...asked, action: goalNow?.action ?? ("information" as const) }
-        : asked;
+    const language = target.targetLanguage;
+    const { mandate, terms } = this.#allowedOnCallBack(errand, language);
+    callback.told.set(errandId, { language, terms: terms.join("\n") });
     return scrubStrict(
       renderOutboundBriefPrompt(
         {
@@ -4586,14 +4625,7 @@ export class OutboundErrandOrchestrator {
           goal: told.goal,
           orderOrDetails: details,
           ...briefOnRecord(errand, target, checkStatusFirst),
-          fallbackConstraints: [
-            allowedOnCallBack(
-              mandate?.action,
-              goalNow?.hasLimits ?? hasPolicyLimits(errand.policy),
-            ),
-            ...(goalNow?.terms ?? []),
-            keepLimitsPrivate(target.targetLanguage),
-          ],
+          fallbackConstraints: [...terms, keepLimitsPrivate(target.targetLanguage)],
           sourcesConsulted: [],
           evidenceSummary: [],
         },

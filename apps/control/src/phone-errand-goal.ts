@@ -171,6 +171,9 @@ const GOAL_CALL_BACK: CallLanguageCatalog<string> = {
   "it-IT": "Ecco la commissione com'è adesso. Se la richiesta dice altro, vale questa.",
 };
 
+/** All that the owner said of a permission. What it allows and with whom is checked before a call. */
+const toldOnCall = ({ actions: _actions, contacts: _contacts, ...told }: ObjectiveGrant) => told;
+
 export function goalCallPrompt(
   terms: ObjectiveGrant,
   language: CallLanguage,
@@ -182,13 +185,7 @@ export function goalCallPrompt(
     GOAL_TERMS[language],
     canBook ? GOAL_BOOKING[language] : GOAL_READ_ONLY[language],
     ...(action === "information" ? [] : [CONTACT_RULE[language]]),
-    JSON.stringify({
-      what: terms.what,
-      sharing: terms.sharing,
-      spend: terms.spend,
-      expires: terms.expires,
-      ...(canBook && { purchase }),
-    }),
+    JSON.stringify({ ...toldOnCall(terms), ...(canBook && { purchase }) }),
   ];
 }
 
@@ -389,11 +386,10 @@ export class GoalCalls {
     const standing = this.#standing(id);
     if (!standing) return;
     const { goal, live, limits, action } = standing;
-    const { what, sharing, spend, expires } = live.terms;
-    const now = { what, sharing, spend, expires, goal: goal.goal, limits, until: goal.until };
+    const now = { ...toldOnCall(live.terms), goal: goal.goal, limits, until: goal.until };
     return {
       action,
-      hasLimits: !!spend,
+      hasLimits: !!live.terms.spend,
       terms: [GOAL_TERMS[language], `${GOAL_CALL_BACK[language]} ${JSON.stringify(now)}`],
     };
   }
