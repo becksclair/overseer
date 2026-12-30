@@ -440,6 +440,8 @@ export class RehearsalLine {
   callerMuted = false;
   /** The caller has only the lines of `readOut`, and thinks of none. */
   callerReads = false;
+  /** The phone has the call on hold, so that neither side hears the other. */
+  onHold = false;
   private silenced = false;
   /** Rejects when a side can no longer answer. The rest of the call would only be silence. */
   readonly failure: Promise<never>;
@@ -592,7 +594,7 @@ export class RehearsalLine {
   async callerSays(text: string) {
     const listener = this.current("assistant");
     if (!listener) throw new Error("Nobody is on the rehearsal line");
-    const turn = this.floor.then(() => this.words(text, undefined, listener));
+    const turn = this.floor.then(async () => void (await this.words(text, undefined, listener)));
     this.floor = turn.catch(() => undefined);
     await turn;
     listener.heard(text);
@@ -622,20 +624,23 @@ export class RehearsalLine {
       this.page.evaluate(`window.hum(${JSON.stringify(speaker.id)}, ${on})`);
     speaker.history.push({ role: "assistant", content: text });
     await hum(true);
+    let cameThrough = "";
     try {
-      await this.words(text, speaker, listener);
+      cameThrough = await this.words(text, speaker, listener);
     } finally {
       await hum(false).catch(() => undefined);
     }
-    listener?.heard(heardWords(text));
+    if (cameThrough) listener?.heard(heardWords(cameThrough).trim());
   }
 
+  /** Returns what came through to the listener. */
   private async words(text: string, speaker: Session | undefined, listener: Session | undefined) {
+    let cameThrough = "";
     for (const word of text.match(/\S+\s*/gu) ?? []) {
       const at = Date.now();
       const span = (session: Session) =>
         [at - session.startedAt, at - session.startedAt + 200] as const;
-      if (speaker?.closed) return;
+      if (speaker?.closed) break;
       if (speaker) {
         const [start_ms, end_ms] = span(speaker);
         speaker.emit({
@@ -646,9 +651,13 @@ export class RehearsalLine {
         });
       }
       const heard = heardWords(word);
-      if (listener && heard) listener.hear(heard, ...span(listener));
+      if (!this.onHold) {
+        if (listener && heard) listener.hear(heard, ...span(listener));
+        cameThrough += word;
+      }
       await Bun.sleep(1_000 / WORDS_PER_SECOND);
     }
+    return cameThrough;
   }
 
   /** Ends every session and takes no new one, so that no more words are asked of a model. */

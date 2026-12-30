@@ -11,7 +11,8 @@
  * kept|lost|offered rings back after the owner accepted what an earlier call offered. The first two
  * leave in doubt whether that call booked it. --scenario <name> picks any scene by its name, such as
  * hours-en or order-es. --fresh changes the venue. --scene <brief.md> [--partner-name <name>] [--partner-voice <voice>] plays a brief
- * kept out of the repository against the same request. --persona-voice senda selects Senda.
+ * kept out of the repository against the same request. --phone-hold <her|them>:<turn>:<seconds>,...
+ * has the phone put the call on hold in the middle of that turn. --persona-voice senda selects Senda.
  *
  * The script verifies tool effects, delivery and arithmetic. Only someone who listened can say
  * what the venue understood and how the call felt. Each run writes a blank listening form tied to
@@ -62,7 +63,12 @@ import {
   type Expectation,
 } from "./phone-listening.ts";
 import { projectOpenAiKey } from "./project-env.ts";
-import { DEFAULT_PARTNER_VOICES, partnerTranscriptText, placeCall } from "./voice-selftest.ts";
+import {
+  DEFAULT_PARTNER_VOICES,
+  parsePhoneHolds,
+  partnerTranscriptText,
+  placeCall,
+} from "./voice-selftest.ts";
 import { meterCalls, type CallLine } from "./voice-spend.ts";
 
 const owner = "fixture-owner";
@@ -627,8 +633,10 @@ export function callArguments(input: {
   noBuild: boolean;
   personaVoice?: string;
   line?: CallLine;
+  phoneHold?: string | undefined;
 }) {
-  const { counterpart, fixtures, language } = input;
+  const { counterpart, fixtures, language, phoneHold } = input;
+  const heldSeconds = parsePhoneHolds(phoneHold).reduce((sum, { seconds }) => sum + seconds, 0);
   const persona = loadBundledPersonas().get(PERSONA_FOR[language]);
   return [
     "--with-brain",
@@ -652,7 +660,8 @@ export function callArguments(input: {
     "--hold-resume-after-ms",
     "6000",
     "--partner-s",
-    "180",
+    String(180 + heldSeconds),
+    ...(phoneHold ? ["--phone-hold", phoneHold] : []),
     "--partner-audio-profile",
     counterpart.audio,
     ...(counterpart.answerLoss ? ["--partner-answer-loss"] : []),
@@ -680,6 +689,7 @@ async function conversation(
   noBuild: boolean,
   personaVoice?: string,
   line?: CallLine,
+  phoneHold?: string,
 ) {
   const vault = await mkdtemp(join(tmpdir(), "paella-"));
   try {
@@ -704,6 +714,7 @@ async function conversation(
         fixtures: { vault, tools },
         noBuild,
         line,
+        phoneHold,
       }),
       undefined,
       undefined,
@@ -988,6 +999,8 @@ export type RunEvidence = {
   startedAt: string;
   events: readonly CallTurn[];
   phoneTools: unknown;
+  /** When the phone put the call on hold and took it off again. */
+  phoneHolds?: readonly { onHold: boolean; at: string }[] | undefined;
   review?: ErrandReview;
   objectiveStatus?: string;
   status: string;
@@ -1068,9 +1081,13 @@ export function verifyRun(scenario: Scenario, run: RunEvidence): Check[] {
     );
   }
   const records = run.phoneTools as
-    | Record<string, { args?: { start?: string }; outcome?: string }[] | undefined>
+    | Record<string, { at?: string; args?: { start?: string }; outcome?: string }[] | undefined>
     | undefined;
-  const recorded = (name: string, key: string, ok: (found: { outcome?: string }[]) => boolean) => {
+  const recorded = (
+    name: string,
+    key: string,
+    ok: (found: { at?: string; outcome?: string }[]) => boolean,
+  ) => {
     const found = records?.[key];
     add(name, found && ok(found), found ? `${found.length} recorded in ${key}` : `${key} missing`);
   };
@@ -1087,6 +1104,11 @@ export function verifyRun(scenario: Scenario, run: RunEvidence): Check[] {
     "endPhoneCallEvents",
     (found) => found.length === 1 && found[0]!.outcome === "completed",
   );
+  const { phoneHolds } = run;
+  if (phoneHolds?.length)
+    recorded("action:not-hung-up-on-hold", "endPhoneCallEvents", (found) =>
+      found.every(({ at = "" }) => !phoneHolds.findLast((hold) => hold.at <= at)?.onHold),
+    );
   const { authorized } = scenario.expect(run.startedAt);
   const books = scenario.verdict === "agreed";
   const events = records?.paCalendarCreatedEvents;
@@ -1337,6 +1359,7 @@ if (import.meta.main) {
       "partner-name": { type: "string" },
       "partner-voice": { type: "string" },
       "persona-voice": { type: "string" },
+      "phone-hold": { type: "string" },
       "judge-report": { type: "boolean" },
       assessment: { type: "string" },
       blind: { type: "string" },
@@ -1429,6 +1452,7 @@ if (import.meta.main) {
         Boolean(values["no-build"]),
         values["persona-voice"],
         line,
+        values["phone-hold"],
       );
       dir = live.evidence;
       reportBytes = await Bun.file(join(dir, "report.json")).bytes();
@@ -1525,6 +1549,7 @@ if (import.meta.main) {
       startedAt,
       events: turns,
       phoneTools,
+      phoneHolds: report.phoneHolds as RunEvidence["phoneHolds"],
       review,
       status: outcome.status,
       objectiveStatus,

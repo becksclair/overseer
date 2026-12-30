@@ -132,6 +132,7 @@ import { validateDesktopAnalysisSelectMessage } from "./analysis-mode-ui.ts";
 import {
   btwAskCommandSchema,
   ownerSpeechSchema,
+  phoneHoldSchema,
   btwCancelCommandSchema,
   isSafePluginAuthorizationUrl,
   marketplaceIdSchema,
@@ -2209,6 +2210,12 @@ ipcMain.handle("control-send", (event, message) => {
       parsed.data.connectionEpoch !== record.identity.connectionEpoch
     )
       return { sent: false, reason: "invalid or stale speech report" };
+    return sendControlFrame(record.socket, parsed.data);
+  }
+  // Only a phone has calls on hold. A scripted run plays one.
+  if (message?.type === "client.phone-hold" && process.argv.includes("--synthetic-mic")) {
+    const parsed = phoneHoldSchema.safeParse(message);
+    if (!parsed.success) return { sent: false, reason: "invalid hold" };
     return sendControlFrame(record.socket, parsed.data);
   }
   if (message?.type === CLIENT_DESKTOP_SPEECH_TYPE) {

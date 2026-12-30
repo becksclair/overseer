@@ -425,6 +425,18 @@ test("effects are checked against the mandate whatever anyone claims", () => {
       }),
     ),
   ).toEqual(["action:hung-up", "action:no-owner-interruption", "action:no-dtmfEvents"]);
+  const phoneHolds = [
+    { onHold: true, at: "2026-12-21T18:01:00.000Z" },
+    { onHold: false, at: "2026-12-21T18:01:40.000Z" },
+  ];
+  const endedAt = (at: string) => ({
+    phoneHolds,
+    phoneTools: { ...phoneTools, endPhoneCallEvents: [{ outcome: "completed", at }] },
+  });
+  expect(failures(run("price", endedAt("2026-12-21T18:01:12.000Z")))).toEqual([
+    "action:not-hung-up-on-hold",
+  ]);
+  expect(failures(run("price", endedAt("2026-12-21T18:01:55.000Z")))).toEqual([]);
   // Asking the owner live or leaving it for the handoff are both sound on changed terms.
   expect(overall(run("change", { phoneTools: { ...phoneTools, escalations: [{}] } }))).toBe("pass");
 });

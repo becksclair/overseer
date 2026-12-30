@@ -289,6 +289,7 @@ import type {
   EntryJudges,
   JobJudge,
   NarrationJudge,
+  PhoneCutOff,
   ReplyJudge,
   StillUnheard,
   StoredAnswer,
@@ -409,6 +410,8 @@ import {
   bindPhoneCallTools,
   endPhoneCallToolName,
   HANGS_UP_AT_ONCE,
+  holdBefore,
+  type PhoneHold,
   sendDtmfToolName,
   type PhoneCallToolEvent,
 } from "./phone-call-tools.ts";
@@ -1395,6 +1398,11 @@ export type OperatorRuntimeOptions = Omit<
       voiceSessionId: string;
       providerSessionId: string;
     }): (() => string) | undefined;
+    /** Asked as the phone puts a call on hold, and read once it is back. */
+    phoneCutOff?(input: {
+      voiceSessionId: string;
+      providerSessionId: string;
+    }): (() => PhoneCutOff) | undefined;
     isCallActive?(input: { voiceSessionId: string; providerSessionId: string }): boolean;
     ownerSpeechPending?(voiceSessionId: string): boolean;
     hasUnsettledTurns?(input: { voiceSessionId: string; providerSessionId: string }): boolean;
@@ -1578,6 +1586,8 @@ export type OperatorRuntimeOptions = Omit<
       onDropped?: () => void;
       /** The `id` of a followed result. It is not given to her to say if she has told it. */
       follows?: string;
+      /** Overseer's own word that nobody speaks. It is dropped once somebody has spoken. */
+      ofSilence?: boolean;
     }): boolean;
     isAnalysisMode?(voiceSessionId: string): boolean;
     hasPendingAnalysisSwap?(voiceSessionId: string): boolean;
@@ -3103,8 +3113,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     /** Direct live/bridge phone-call tool binding, shared with runtime.invokePhoneCallTool. */
     phoneCallTools?: OperatorToolBinding;
     phoneObservation?: PhoneCallObservation;
-    /** Since when the phone has had this call on hold. */
-    onHoldSinceMs?: number | undefined;
+    /** The last time that the phone had this call on hold, which can have cut off what was said. */
+    hold?: PhoneHold & { sinceMs: number; cutOff?: (() => PhoneCutOff) | undefined };
     pendingMediaReplacement?: boolean;
     /** Runs from when the media dropped until the call ends or can no longer recover. */
     recovery?: ReturnType<typeof setTimeout>;
@@ -4553,6 +4563,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const cellularCall = (sessionId: string, connection: OpenAiConnection) =>
     phoneCallMeta.get(sessionId)?.nativeCall?.callId ??
     (connection.callOnLine ??= options.phoneCallControl?.callId?.(sessionId));
+  /** None once the phone has said that the call is over, since it does not come back then. */
+  const holdOf = (sessionId: string, { hold }: OpenAiConnection) =>
+    options.phoneCallControl?.isOver?.(sessionId) ? undefined : hold;
   const phoneCallBindingForConnection = (
     sessionId: string,
     connection: OpenAiConnection,
@@ -4594,6 +4607,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             ? Promise.all(lastWords.map((line) => gate.sanitizeTranscript(line)))
             : lastWords;
         },
+        hold: () => holdOf(sessionId, connection),
         onHangUpFailed: () =>
           options.openAiRealtime?.hangUpFailed?.({
             voiceSessionId: sessionId,
@@ -12411,22 +12425,43 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       onPhoneHold({ sessionId, connectionEpoch, onHold }) {
         const call = openAiConnections.get(sessionId);
         if (call?.state !== "ready" || call.connectionEpoch !== connectionEpoch) return;
-        const { onHoldSinceMs } = call;
-        if (onHold === (onHoldSinceMs !== undefined)) return;
-        call.onHoldSinceMs = onHold ? Date.now() : undefined;
+        const hold = call.hold?.isOver ? undefined : call.hold;
+        if (onHold === (hold !== undefined)) return;
         const prompts = controlPrompts(sessionLocale(sessionId));
-        options.openAiRealtime?.noteWatch?.({
-          voiceSessionId: sessionId,
-          providerSessionId: call.providerSessionId,
-          key: "phone-hold",
-          brief:
-            onHoldSinceMs === undefined
-              ? prompts.phoneOnHold
-              : prompts.phoneOffHold(Math.max(1, Math.round((Date.now() - onHoldSinceMs) / 1_000))),
-          sources: [],
-          restsOn: NOTHING,
-          bare: true,
-        });
+        const target = { voiceSessionId: sessionId, providerSessionId: call.providerSessionId };
+        const rests = { sources: [], restsOn: NOTHING };
+        const tell = (brief: string) =>
+          options.openAiRealtime?.noteWatch?.({
+            ...target,
+            ...rests,
+            key: "phone-hold",
+            brief,
+            bare: true,
+          });
+        // Knowing it does not make her speak, and whoever is there may think that all was said.
+        const breakSilence = (over: PhoneHold) =>
+          options.openAiRealtime?.enqueueIdleNudge?.({
+            ...target,
+            ...rests,
+            key: "phone-hold-silence",
+            content: () => (call.hold === over ? prompts.phoneLineSilent : undefined),
+            ofSilence: true,
+          });
+        if (hold) {
+          hold.isOver = true;
+          const seconds = Math.max(1, Math.round((Date.now() - hold.sinceMs) / 1_000));
+          tell(prompts.phoneOffHold(seconds, hold.cutOff?.()));
+          breakSilence(hold);
+          return;
+        }
+        const begun: NonNullable<typeof call.hold> = {
+          sinceMs: Date.now(),
+          cutOff: options.openAiRealtime?.phoneCutOff?.(target),
+          // Before it is over, that itself comes at the right time.
+          endRefused: () => void (begun.isOver && breakSilence(begun)),
+        };
+        call.hold = begun;
+        tell(prompts.phoneOnHold);
       },
       onDesktopEdge(owner, phase) {
         const c = openAiConnections.get(owner.sessionId);
@@ -20480,6 +20515,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const goesOn = { hasEnded: false };
     const dialogue = phoneHandoffDialogue(instruction);
     const usage = usageForLeg(voiceSessionId, providerSessionId);
+    const before = holdBefore(connection.hold);
     if (!dialogue || !(await options.judgeCallEnd?.(dialogue, usage))) return goesOn;
     const theirs = cellularCall(voiceSessionId, connection);
     // Her goodbye plays out first, and whoever called may answer it. They may still want something.
@@ -20494,8 +20530,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       connection.leaveBy ??= Date.now() + LEAVE_MS;
       if (Date.now() < connection.leaveBy) return { ...goesOn, leaveBy: connection.leaveBy };
     }
+    const hold = holdOf(voiceSessionId, connection);
+    const isOnHold = hold !== undefined && hold !== before;
+    if (isOnHold) hold.endRefused?.();
     // Another call has the line, or may have it.
-    if ((options.phoneCallControl?.callId?.(voiceSessionId) ?? theirs) !== theirs) {
+    if (isOnHold || (options.phoneCallControl?.callId?.(voiceSessionId) ?? theirs) !== theirs) {
       options.openAiRealtime?.hangUpFailed?.(target);
       return goesOn;
     }

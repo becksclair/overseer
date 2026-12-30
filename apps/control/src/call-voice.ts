@@ -52,6 +52,7 @@ type Other =
   | "ownerSpeech"
   | "ownerSpeechPending"
   | "ownerUnlocked"
+  | "phoneCutOff"
   | "phoneRequest"
   | "pressingKeys"
   | "reachOf"

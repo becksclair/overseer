@@ -83,6 +83,8 @@ export type PhoneCallDtmfSent = { sentAs?: PhoneLineDtmfSentAs };
 export interface PhoneCallControlAdapter {
   /** The call that the line of a session has now, if that is known. */
   callId?(sessionId: string): string | undefined;
+  /** The phone has said that the call is over. Its sound can take a moment longer to close. */
+  isOver?(sessionId: string): boolean;
   endCall(input: PhoneCallEndInput): void | Promise<void>;
   sendDtmf(input: PhoneCallDtmfInput): PhoneCallDtmfSent | void | Promise<PhoneCallDtmfSent | void>;
 }
@@ -105,6 +107,18 @@ export type PhoneCallToolEvent = {
   detail?: string;
 };
 
+export type PhoneHold = {
+  isOver?: boolean;
+  /** The call was to be ended and was not because of this hold, so somebody still has to do it. */
+  endRefused?: () => void;
+};
+
+/**
+ * A hold that was over before somebody began to end the call. Any other one can have kept her
+ * goodbye from them, also if it is over by the time that the call would be hung up.
+ */
+export const holdBefore = (hold: PhoneHold | undefined) => (hold?.isOver ? hold : undefined);
+
 export type BindPhoneCallToolsOptions = {
   sessionId: string;
   isPhoneCallSession: PhoneCallPredicate;
@@ -120,6 +134,8 @@ export type BindPhoneCallToolsOptions = {
   /** The line stays open although speech has ended, because it could not be closed. */
   onHangUpFailed?: () => void;
   onEvent?: (event: PhoneCallToolEvent) => void;
+  /** The last time that the phone had the call on hold, when nobody on it hears anything. */
+  hold?: () => PhoneHold | undefined;
   /** What an answer that is written once the line is closed is for. Read before that. */
   afterCall?: () => string | undefined;
   /** Whoever else presses the keys of a phone menu on this call. */
@@ -204,17 +220,37 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
         return denied("Invalid end_phone_call arguments.");
       }
       const { reason, evenIfWaiting } = parsed.data;
-      const callId = options.callId && (options.callId() ?? null);
       const isOpen = () => !ended && !ending && readPredicate(options.isCallActive);
+      const before = holdBefore(options.hold?.());
+      const heldUp = () => {
+        const hold = options.hold?.();
+        if (evenIfWaiting || !hold || hold === before || !isOpen()) return;
+        hold.endRefused?.();
+        options.onHangUpFailed?.();
+        emit({ name: endPhoneCallToolName, outcome: "held", reason });
+        return {
+          ok: false as const,
+          ended: false as const,
+          onHold: !hold.isOver,
+          note: hold.isOver
+            ? "The phone had this call on hold for a moment just now, so they may not have heard a goodbye that was just said, and nothing was hung up. The voice on the call knows that it is back. She finishes with them now and hands over to you again. evenIfWaiting would cut them off without that."
+            : "The phone has this call on hold, so nobody on it hears anything, not even a goodbye that was just said, and nothing was hung up. You have nothing left to do until the call is back. The voice on it is told then, finishes with them and hands over to you again. evenIfWaiting would cut them off without that.",
+        };
+      };
+      const callId = options.callId && (options.callId() ?? null);
       // Wait outside the shared hangup promise so a manual hangup can preempt speech.
       if (!call.toolCallId.startsWith(HANGS_UP_AT_ONCE) && isOpen()) {
         let lastWords: readonly string[] | undefined;
         do {
           // Whoever a key leads to can be there once it is out. One can also start while she finishes.
           if (pressing.size) await Promise.allSettled(pressing);
+          const held = heldUp();
+          if (held) return held;
           const pending = options.finishSpeech?.(evenIfWaiting);
           lastWords = pending && (await pending);
         } while (pressing.size && isOpen());
+        const heldSince = heldUp();
+        if (heldSince) return heldSince;
         if (lastWords?.length && !evenIfWaiting && isOpen()) {
           emit({ name: endPhoneCallToolName, outcome: "held", reason });
           return {

@@ -287,8 +287,21 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
     withQuotedNames(["", nameOfDone(done)], (_, name) => `Hecho: ${doneInWords(done, name)}.`),
   phoneOnHold:
     "Esta llamada está en espera en el teléfono que la lleva, como ocurre mientras allí se atiende otra llamada. Hasta que vuelva, nadie en ella te oye y nada de lo que digan te llega. El silencio no significa que la llamada haya terminado. Cuando vuelva, se te dirá aquí.",
-  phoneOffHold: (seconds) =>
-    `Esta llamada ha vuelto. Ha estado en espera en el teléfono durante ${spelledDuration("es-ES", seconds)}. En ese tiempo nadie en ella te ha oído. Lo que hayan dicho entonces no te ha llegado y no consta en ningún sitio, así que no sabes si han dicho algo.`,
+  phoneOffHold: (seconds, cutOff) =>
+    [
+      `Esta llamada ha vuelto. Ha estado en espera en el teléfono durante ${spelledDuration("es-ES", seconds)}.`,
+      cutOff?.theirs &&
+        `Lo último que te llegó, justo antes de que se cortara la línea, es «${cutOff.theirs}». Puede que estuvieran a media frase, así que una hora o un número al final puede ser solo la mitad de lo que dijeron.`,
+      cutOff?.theirs === "" &&
+        "Parece que estaban hablando cuando se cortó la línea, así que puede que no te haya llegado lo que decían.",
+      cutOff?.hers &&
+        "Estabas hablando cuando se cortó la línea o cuando volvió, o acababas de terminar, así que puede que solo hayan oído una parte.",
+      "En ese tiempo nadie en ella te ha oído. Lo que hayan dicho entonces no te ha llegado y no consta en ningún sitio, así que no sabes si han dicho algo.",
+    ]
+      .filter(Boolean)
+      .join(" "),
+  phoneLineSilent:
+    "Ahora mismo la línea está abierta y en silencio, y quien está en ella puede oírte. Hace un momento estaba en espera, así que puede que no les llegara una despedida de entonces, y nada ha terminado la llamada.",
   doneNoLongerHolds:
     "Una de las cosas que en esta llamada te han dado por hechas se ha cambiado o quitado después. Lo que ha sido de ella forma parte de algo privado, así que no se te dice cuál es ni cómo está. Antes de decir cómo está cualquiera de ellas, haz que se compruebe o di que puede haber cambiado.",
   cardStillWaits: (change) => {

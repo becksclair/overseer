@@ -1496,6 +1496,10 @@ type OpenTurn = {
   timer?: Timer;
   /** When the last transcribed words arrived. */
   heardAt?: number;
+  /** When the audio of the last transcribed words of a caller ended, in wall-clock time. */
+  wordsEndAt?: number;
+  /** When the audio clock was at zero, by the transcript that came with the least delay. */
+  clockFrom?: number;
   /** When `timer` ends the turn. */
   endsAt?: number;
   delegationId?: string;
@@ -1528,6 +1532,15 @@ type OpenTurn = {
 /** What anybody may read of a turn that is not finished. */
 const wordsSoFar = (turn: OpenTurn | undefined): string =>
   turn?.whileLocked ? "" : (turn?.text.trim() ?? "");
+/**
+ * What the line may have cut off. Theirs is the last that came through right before the cut, or empty
+ * if they were speaking and no words of it are known. Hers was played as it was cut or as it came back.
+ */
+export type PhoneCutOff = { theirs?: string; hers?: true };
+/** Enough to know which sentence it was. */
+const CUT_OFF_WORDS = 12;
+/** Words are hardly ever this far apart within a sentence, and the phone tells of a cut a little late. */
+const CUT_OFF_MS = 1_000;
 /** Something that is given to her once more if Live refuses it. */
 type GivenAgain = {
   /** Gives it as it stands by then, or not at all if it no longer holds. */
@@ -1769,9 +1782,15 @@ type ActiveCall = {
   /** A refusal can arrive on the socket before attach returns to createCall. */
   startupRefusal?: LiveCreditsExhausted;
   inputClockOrigin?: number;
+  /** The turn that the last words of the caller are in, also once it is finished. */
+  lastWordsIn?: OpenTurn;
   outputPlayoutUntil?: number;
   lastAssistantTranscriptAt?: number;
   lastPhoneWords?: { role: "assistant" | "user"; at: number; playoutUntil: number };
+  /** When the latest of their words was spoken, or the turn of hers began that has her latest. */
+  spokenSince?: number;
+  /** The earliest that the audio clock can have begun: nothing is heard before it is spoken. */
+  audioSince?: number;
   phoneMenu?: PhoneMenuReader;
   /** When the clock began that Live times what it hears on this call with. */
   liveSince?: number;
@@ -1932,6 +1951,8 @@ type ActiveCall = {
   /** Work that a newer request took the place of, by its call id, until its last result is told. */
   earlierWork?: Map<string, NonNullable<ActiveCall["work"]>>;
   workEndedAt?: number;
+  /** When there last was word that nobody spoke, which her next step can rest on. */
+  silenceToldAt?: number;
   appends: number;
   /** The id of the last one. */
   lastAppend?: string;
@@ -2009,6 +2030,8 @@ type ActiveCall = {
   /** Unsolicited watch nudges queued until the call is quiet and idle. */
   idleNudges: Array<{
     key?: string;
+    /** It is word of a silence, which cannot have begun before this. */
+    silentFrom?: number | undefined;
     words: () => string;
     sources: Sources;
     onSent?: () => void;
@@ -5088,6 +5111,18 @@ export class OpenAiLiveGateway {
           at: call.lastTranscriptAt,
           playoutUntil: call.outputPlayoutUntil ?? 0,
         };
+        // Transcripts lag, so words from before a moment can come in after it. The least delayed
+        // of theirs tells the audio clock best: Live says only later that it has begun.
+        if (role === "user" && Number.isFinite(said.endMs))
+          call.audioSince = Math.min(
+            call.audioSince ?? call.liveSince ?? Infinity,
+            call.lastTranscriptAt - said.endMs,
+          );
+        const audioSince = call.audioSince ?? call.liveSince ?? NaN;
+        const spokenAt = audioSince + said.startMs || call.lastTranscriptAt;
+        // A turn of hers that began before that moment can have been heard only in part.
+        const begunAt = (role === "assistant" && call.open.assistant?.startedAt) || Infinity;
+        call.spokenSince = Math.max(call.spokenSince ?? 0, Math.min(spokenAt, begunAt));
       }
       if (role === "assistant") {
         call.lastAssistantTranscriptAt = call.lastTranscriptAt;
@@ -5357,8 +5392,13 @@ export class OpenAiLiveGateway {
         until: call.outputPlayoutUntil ?? 0,
       });
     // Kept from here on, since every later transcript moves the clock of the call.
-    if (role === "user" && event.delta.trim())
+    if (role === "user" && event.delta.trim()) {
       turn.beganAt ??= this.wallClock(call, Number(event.start_ms) || turn.startMs);
+      const endMs = Number(event.end_ms);
+      turn.clockFrom = Math.min(turn.clockFrom ?? Infinity, Date.now() - endMs);
+      turn.wordsEndAt = turn.clockFrom + endMs;
+      call.lastWordsIn = turn;
+    }
     turn.text += event.delta;
     turn.heardAt = Date.now();
     turn.endMs = Number(event.end_ms) || turn.endMs;
@@ -7305,8 +7345,10 @@ export class OpenAiLiveGateway {
         ? heldAgain.request
         : undefined;
     // A voicemail says nothing more, so on a phone call what was said since the last work is news
-    // enough. Decided on arrival: a repeat of work still running must not start it again later.
-    const news = !call.work && (call.lastPhoneWords?.at ?? 0) > (call.workEndedAt ?? 0);
+    // enough, and so is what she was told. Decided on arrival: a repeat of work still running must
+    // not start it again later.
+    const newsAt = Math.max(call.lastPhoneWords?.at ?? 0, call.silenceToldAt ?? 0);
+    const news = !call.work && newsAt > (call.workEndedAt ?? 0);
     const request = call.lateRequest;
     // Its words can lag behind the handoff. Where the service does not say that she is speaking,
     // held words that are still her last wait only that long for others.
@@ -13302,21 +13344,33 @@ export class OpenAiLiveGateway {
      * given it to say in another way, she is not given it once more.
      */
     follows?: string;
+    /**
+     * It is Overseer's own word that nobody speaks. So it goes as it is, and not at all if somebody
+     * has spoken by then.
+     */
+    ofSilence?: boolean;
   }): boolean {
     const call = this.calls.get(input.voiceSessionId);
     if (!call || call.closed) return false;
     if (input.providerSessionId && call.providerSessionId !== input.providerSessionId) return false;
-    const { content, onSent, onDropped, follows } = input;
-    const words = () => trimmed(typeof content === "string" ? content : content());
+    const { content, onSent, onDropped, follows, ofSilence } = input;
+    const queuedAt = Date.now();
+    const words = () => {
+      const { spokenSince = 0 } = this.calls.get(input.voiceSessionId) ?? call;
+      if (ofSilence && spokenSince >= queuedAt) return "";
+      return trimmed(typeof content === "string" ? content : content());
+    };
     if (!words()) return false;
     const key = trimmed(input.key).slice(0, MAX_WATCH_KEY_CHARS) || undefined;
     if (key) this.supersedeWatch(call, key);
     // Standby, analysis mode and a goodbye suppress proactive nudges, while still superseding older
     // updates.
     if (call.standby || call.analysis || this.isOver(call)) return false;
+    if (ofSilence) call.silenceToldAt = queuedAt;
     call.idleNudges.push({
       key,
       words,
+      silentFrom: ofSilence ? queuedAt : undefined,
       sources: input.sources ?? "unknown",
       onSent,
       onDropped,
@@ -13374,6 +13428,11 @@ export class OpenAiLiveGateway {
     );
   }
 
+  /** When it has been quiet for long enough, unless somebody speaks until then. */
+  private quietDue({ lastTranscriptAt, idleNudges: [next] }: ActiveCall): number {
+    return Math.max(lastTranscriptAt, next?.silentFrom ?? 0) + this.timing.idleNudgeQuietMs;
+  }
+
   private scheduleIdleNudge(call: ActiveCall, minDelayMs = 0): void {
     if (call.idleNudgeTimer) clearTimeout(call.idleNudgeTimer);
     call.idleNudgeTimer = undefined;
@@ -13385,10 +13444,7 @@ export class OpenAiLiveGateway {
       call.idleNudges.length === 0
     )
       return;
-    const quietRemaining = Math.max(
-      0,
-      this.timing.idleNudgeQuietMs - (Date.now() - call.lastTranscriptAt),
-    );
+    const quietRemaining = Math.max(0, this.quietDue(call) - Date.now());
     const busy = this.isIdleNudgeBlocked(call);
     const delay = Math.max(
       minDelayMs,
@@ -13402,7 +13458,7 @@ export class OpenAiLiveGateway {
 
   private flushIdleNudge(call: ActiveCall): void {
     if (call.closed || call.analysis || call.privateExit || call.idleNudges.length === 0) return;
-    const quietEnough = Date.now() - call.lastTranscriptAt >= this.timing.idleNudgeQuietMs;
+    const quietEnough = Date.now() >= this.quietDue(call);
     if (quietEnough && this.isOver(call)) this.leaveNudges(call);
     if (this.isIdleNudgeBlocked(call) || !quietEnough) {
       this.scheduleIdleNudge(call);
@@ -13423,7 +13479,7 @@ export class OpenAiLiveGateway {
       this.scheduleIdleNudge(call);
       return;
     }
-    const appends = nudgeAppends(words, openAiPrompts(call.locale));
+    const appends = nudge.silentFrom ? [words] : nudgeAppends(words, openAiPrompts(call.locale));
     // After a failure it goes on from there. What reads otherwise by then begins again.
     const { begun } = nudge;
     let sent = begun?.on === call && begun.words === words ? begun.sent : 0;
@@ -13442,8 +13498,9 @@ export class OpenAiLiveGateway {
       this.scheduleIdleNudge(call, this.timing.idleNudgeQuietMs);
       return;
     }
-    const { onSent } = call.idleNudges.shift()!;
+    const { onSent, silentFrom } = call.idleNudges.shift()!;
     call.lastTranscriptAt = Date.now();
+    if (silentFrom) call.silenceToldAt = call.lastTranscriptAt;
     call.unheard.gaveNewer();
     onSent?.();
     if (call.idleNudges.length > 0) this.scheduleIdleNudge(call);
@@ -14786,6 +14843,37 @@ export class OpenAiLiveGateway {
       for (let next; (next = this.dialogueAfterReset.get(part)); part = next)
         lines.push(...phoneLinesOf(part));
       return phoneHandoff([...lines, ...this.phoneLines(call, wordsSoFar(call.open.user))]);
+    };
+  }
+
+  /**
+   * What a cut of the line right now may break off. Read it once the line is back: the last words
+   * before the cut are still being transcribed. No recorded Live call has speech edges, so the audio
+   * times of the words tell whether they reach up to the cut. An open turn does not, since it only
+   * waits for more.
+   */
+  phoneCutOff(target: {
+    voiceSessionId: string;
+    providerSessionId: string;
+  }): (() => PhoneCutOff) | undefined {
+    const call = this.calls.get(target.voiceSessionId);
+    if (!call || call.providerSessionId !== target.providerSessionId) return;
+    const cutAt = Date.now();
+    const { userSpeechStopped } = call;
+    const isPlaying = () =>
+      (call.outputPlayoutUntil ?? 0) + this.timing.callEndPlayoutBufferMs > Date.now();
+    const wasPlaying = isPlaying();
+    return () => {
+      const turn = call.lastWordsIn;
+      const reachesCut = cutAt - (turn?.wordsEndAt ?? -Infinity) <= CUT_OFF_MS;
+      const words = reachesCut ? wordsSoFar(turn).split(/\s+/u) : [];
+      const last = words.slice(-CUT_OFF_WORDS).join(" ");
+      return {
+        ...((userSpeechStopped === undefined ? last : !userSpeechStopped) && {
+          theirs: words.length > CUT_OFF_WORDS ? `… ${last}` : last,
+        }),
+        ...((wasPlaying || isPlaying()) && { hers: true as const }),
+      };
     };
   }
 

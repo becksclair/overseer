@@ -1,4 +1,4 @@
-import { describe, expect, jest, test } from "bun:test";
+import { afterEach, describe, expect, jest, setSystemTime, test } from "bun:test";
 import { until } from "@overseer/test-support";
 import { ownClock } from "@overseer/test-support/clock";
 import {
@@ -302,6 +302,22 @@ const earlierSnapshot: ContextSnapshot = {
 
 /** Long enough for a turn that has gone quiet to count as finished. */
 const pastTurnGap = () => Bun.sleep(TIMING.userTurnGapMs * 3);
+
+/** A phone call whose audio began at zero. `at` is the time on that clock. */
+async function timedPhoneCall() {
+  const zero = Date.now();
+  const at = (ms: number) => setSystemTime(new Date(zero + ms));
+  const live = harness({
+    sessionChannel: "phone_call",
+    timing: { userTurnGapMs: 60_000, assistantTurnGapMs: 60_000 },
+  });
+  const { providerSessionId } = await live.start();
+  const target = { voiceSessionId: "voice-1", providerSessionId };
+  await live.gateway.waitUntilConnected(target);
+  const words = (who: "input" | "output", delta: string, end_ms: number, start_ms = 0) =>
+    live.push({ type: `session.${who}_transcript.delta`, delta, start_ms, end_ms });
+  return { live, target, at, words, cut: () => live.gateway.phoneCutOff(target)! };
+}
 
 function dialogueHarness(options: Parameters<typeof harness>[0] = {}) {
   const live = harness({ intent: "none", ...options });
@@ -6274,6 +6290,85 @@ describe("Decisions judges", () => {
     live.gateway.closeCall(target.voiceSessionId);
   });
 
+  describe("a line that is cut", () => {
+    afterEach(() => setSystemTime());
+
+    test("tells the last words before it, also those transcribed after it", async () => {
+      const { live, target, at, words, cut } = await timedPhoneCall();
+      expect(live.gateway.phoneCutOff({ ...target, providerSessionId: "stale" })).toBeUndefined();
+      at(1_100);
+      words("input", "Mañana abrimos de", 1_000);
+      at(1_300);
+      const cutOff = cut();
+      at(1_500);
+      words("input", " nueve", 1_250);
+      at(30_000);
+      expect(cutOff()).toEqual({ theirs: "Mañana abrimos de nueve" });
+      words("input", " a una y por la tarde estamos cerrados por el inventario de fin", 29_900);
+      expect(cut()().theirs).toBe("… una y por la tarde estamos cerrados por el inventario de fin");
+      live.gateway.closeCall(target.voiceSessionId);
+    });
+
+    test("tells words of which none had arrived yet", async () => {
+      const { live, target, at, words, cut } = await timedPhoneCall();
+      at(2_000);
+      const cutOff = cut();
+      expect(cutOff()).toEqual({});
+      at(2_300);
+      words("input", "Desde las cuatro", 1_900);
+      expect(cutOff()).toEqual({ theirs: "Desde las cuatro" });
+      live.gateway.closeCall(target.voiceSessionId);
+    });
+
+    test("does not take a finished answer for one that broke off", async () => {
+      const { live, target, at, words, cut } = await timedPhoneCall();
+      at(1_100);
+      words("input", "Hasta las siete.", 1_000);
+      // The turn is still open, and a blank only says that time goes by.
+      at(3_100);
+      words("input", " ", 3_000);
+      expect(cut()()).toEqual({});
+      live.gateway.closeCall(target.voiceSessionId);
+    });
+
+    test("goes by the speech edges where there are any", async () => {
+      const { live, target, at, words, cut } = await timedPhoneCall();
+      live.push({ type: "session.input_audio.speech_started" });
+      at(1_000);
+      const cutOff = cut();
+      // They were speaking, and no words of it are known.
+      expect(cutOff()).toEqual({ theirs: "" });
+      at(1_300);
+      words("input", "Desde las cuatro", 950);
+      // The silence of the hold ends the speech, which changes nothing about the cut.
+      live.push({ type: "session.input_audio.speech_stopped" });
+      expect(cutOff()).toEqual({ theirs: "Desde las cuatro" });
+      expect(cut()()).toEqual({});
+      live.gateway.closeCall(target.voiceSessionId);
+    });
+
+    test("tells whether her own words were still being played", async () => {
+      const { live, target, at, words, cut } = await timedPhoneCall();
+      at(1_000);
+      // Two seconds of speech are queued.
+      words("output", "Perfecto, entonces hasta mañana", 3_000, 1_000);
+      at(2_500);
+      expect(cut()()).toEqual({ hers: true });
+      // Her turn is still open, but they have heard all of it.
+      at(10_000);
+      const cutOff = cut();
+      expect(cutOff()).toEqual({});
+      // She begins while nobody hears her, and the line is back before she has finished.
+      at(15_000);
+      words("output", "¿Sigue ahí?", 17_000, 15_000);
+      at(16_000);
+      expect(cutOff()).toEqual({ hers: true });
+      at(20_000);
+      expect(cutOff()).toEqual({});
+      live.gateway.closeCall(target.voiceSessionId);
+    });
+  });
+
   test("a line that closes although they wait does not close on her answer to them", async () => {
     const live = harness({
       sessionChannel: "phone_call",
@@ -6606,6 +6701,129 @@ describe("Decisions judges", () => {
     } finally {
       live.gateway.closeAll();
     }
+  });
+
+  describe("word of a silence on a phone call", () => {
+    afterEach(() => setSystemTime());
+
+    const silent = "Hay silencio.";
+    /** Longer than any test takes, so that only `at` lets it pass. */
+    const QUIET = 60_000;
+    /** When the line comes back, after a hold that swallowed their goodbyes. */
+    const BACK = 2 * QUIET;
+
+    /** `begins` is what she says as the line comes back. */
+    const start = async (begins?: string) => {
+      const zero = Date.now();
+      const at = (ms: number) => setSystemTime(new Date(zero + ms));
+      const live = harness({
+        sessionChannel: "phone_call",
+        timing: { idleNudgeQuietMs: QUIET, userTurnGapMs: 20, assistantTurnGapMs: 20 },
+      });
+      const { providerSessionId } = await live.start();
+      const target = { voiceSessionId: "voice-1", providerSessionId };
+      await live.gateway.waitUntilConnected(target);
+      const words = (who: "input" | "output", delta: string, start_ms: number, end_ms: number) =>
+        live.push({ type: `session.${who}_transcript.delta`, delta, start_ms, end_ms });
+      const cues = () =>
+        live.sent.filter(
+          ({ type, content }) =>
+            type === "session.commentary.append" && JSON.stringify(content).includes(silent),
+        );
+      const finish = (providerCallId: string) =>
+        live.gateway.sendFunctionOutput({
+          ...target,
+          providerCallId,
+          output: { status: "completed", summary: "La llamada está en espera." },
+        });
+      at(1_000);
+      words("input", "Hasta mañana.", 200, 900);
+      live.delegate("first");
+      await until(() => live.calls.length === 1);
+      await finish("first");
+      at(BACK - 500);
+      if (begins) words("output", begins, BACK - 500, BACK - 100);
+      at(BACK);
+      live.gateway.enqueueIdleNudge({ ...target, content: silent, ofSilence: true });
+      let isNextGiven = false;
+      /** Something else that waits for a pause has the time looked at anew. It goes out after this. */
+      const next = () => {
+        const onSent = () => (isNextGiven = true);
+        const other = { voiceSessionId: "voice-1", key: "other", content: "Otra cosa.", onSent };
+        if (!isNextGiven) live.gateway.enqueueIdleNudge(other);
+        return isNextGiven;
+      };
+      return { live, at, words, cues, finish, next };
+    };
+
+    test("reaches her as it is, and what she hands over then is work again", async () => {
+      const { live, at, cues, finish, next } = await start();
+      try {
+        // Handed over before it was told, though nobody has said anything since the last work.
+        live.delegate("early");
+        await until(() => live.calls.length === 2);
+        at(BACK + 1_000);
+        await finish("early");
+        at(BACK + 1_000 + 2 * QUIET);
+        await until(() => (next(), cues().length === 1));
+        expect(cues()[0].content).toBe(silent);
+        // That work left the line open, so the word itself is news once more.
+        live.delegate("hangup");
+        await until(() => live.calls.length === 3);
+        expect(live.calls[2]).toMatchObject({
+          name: "delegate_to_operator",
+          providerCallId: "hangup",
+        });
+      } finally {
+        live.gateway.closeAll();
+      }
+    });
+
+    test.each([
+      ["their goodbye from before it, that is transcribed only now", "input", -700, -100, true],
+      ["her goodbye from before it, that is transcribed only now", "output", -700, -100, true],
+      ["what they say after it", "input", 200, 600, false],
+      ["what she says after it", "output", 200, 600, false],
+    ] as const)("after %s", async (_, who, from, to, isTold) => {
+      const { live, at, words, cues, next } = await start();
+      try {
+        at(BACK + Math.max(to, 0) + 200);
+        words(who, "Adiós.", BACK + from, BACK + to);
+        at(BACK + 1_000 + QUIET);
+        await until(() => next() || cues().length > 0);
+        expect(cues()).toHaveLength(isTold ? 1 : 0);
+      } finally {
+        live.gateway.closeAll();
+      }
+    });
+
+    test("reaches her if only the end of her goodbye was heard", async () => {
+      const { live, at, words, cues, next } = await start("Buenas");
+      try {
+        at(BACK + 300);
+        words("output", " noches.", BACK, BACK + 400);
+        at(BACK + 1_000 + QUIET);
+        await until(() => next() || cues().length > 0);
+        expect(cues()).toHaveLength(1);
+      } finally {
+        live.gateway.closeAll();
+      }
+    });
+
+    test("waits for a silence of its own, whatever was quiet before", async () => {
+      const { live, at, cues, next } = await start();
+      try {
+        for (let look = 0; look < 5; look++) {
+          next();
+          await Bun.sleep(1);
+        }
+        expect(cues()).toEqual([]);
+        at(BACK + QUIET);
+        await until(() => (next(), cues().length === 1));
+      } finally {
+        live.gateway.closeAll();
+      }
+    });
   });
 
   test.each(["while it runs", "before she says the result"])(

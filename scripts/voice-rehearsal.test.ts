@@ -175,6 +175,28 @@ test("both sides hear each other, and a muted caller is not heard", async () => 
   expect(caller.said()).toBe("[laughs] Hi.");
 });
 
+test("a hold cuts a sentence, and no more of it reaches the other side", async () => {
+  const toHer: string[] = [];
+  const { line, connect } = await openLine(async (instructions, history) => {
+    const last = history.at(-1)!;
+    if (instructions.startsWith("caller"))
+      return says(last.content === "Tomorrow?" ? "From nine thirty until one." : "");
+    if (last.role === "user") toHer.push(last.content);
+    return says(last.content.endsWith("Ask.") ? "Tomorrow?" : "");
+  });
+  // It is looked at once for each word: hers, and then two of theirs.
+  let words = 0;
+  Object.defineProperty(line, "onHold", { get: () => ++words > 3 });
+  const assistant = await connect("assistant");
+  const caller = await connect("caller", "caller");
+  caller.pickUp();
+  assistant.pickUp();
+  assistant.send({ type: "session.commentary.append", content: "Ask." });
+  await until(() => caller.said() === "From nine thirty until one.");
+  await until(() => toHer.length > 0);
+  expect(toHer).toEqual(["From nine"]);
+});
+
 test("a side that cannot answer ends the rehearsal instead of leaving a silence", async () => {
   const { line, connect } = await openLine(async () => {
     throw new Error("No credit");

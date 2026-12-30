@@ -42,7 +42,10 @@ import {
   PARTNER_AUDIO_PROFILES,
   modelBrainEffort,
   paidExtras,
+  parsePhoneHolds,
   parseVoiceSelftestOptions,
+  phoneTurn,
+  wordsThatCameThrough,
   copySignIns,
   readBrainEvidence,
   partnerDelegationAnswer,
@@ -1601,6 +1604,37 @@ test("a run's record says which models answered, with their tokens and why any f
     failures: ["You have hit your limit"],
   });
   expect(brainRecord(ledger, Date.parse(during) + 1)).toEqual({ models: [] });
+});
+
+test("a phone hold falls into the turn that was asked for", () => {
+  expect(parsePhoneHolds("her:2:12,them:3:60")).toEqual([
+    { side: "her", turn: 2, seconds: 12 },
+    { side: "them", turn: 3, seconds: 60 },
+  ]);
+  expect(parsePhoneHolds(undefined)).toEqual([]);
+  for (const bad of ["", "her:2", "it:1:5", "her:0:5", "her:1:0", "her:1:5,"])
+    expect(() => parsePhoneHolds(bad)).toThrow("--phone-hold takes");
+
+  const call = ["--partner", "scene.md", "--phone-hold", "her:1:5"];
+  expect(() => parseVoiceSelftestOptions(call)).toThrow("phone_call");
+  const onPhone = [...call, "--session-channel", "phone_call", "--call-direction", "outbound"];
+  expect(() => parseVoiceSelftestOptions(onPhone)).toThrow("--partner-audio-profile");
+  const noisy = [...onPhone, "--partner-audio-profile", "workshop"];
+  expect(parseVoiceSelftestOptions(noisy).phoneHolds).toHaveLength(1);
+
+  const her = { at: 0, type: "session.output_transcript.delta", transcript: "Hi" };
+  const them = { at: 0, type: "partner.session.output_transcript.delta", transcript: "Yes" };
+  // What the assistant hears of the partner is not another turn of theirs.
+  const echo = { at: 0, type: "session.input_transcript.delta", transcript: "Yes" };
+  const onHold = { at: 0, type: "phone_line.on_hold" };
+  const offHold = { at: 0, type: "phone_line.off_hold" };
+  const heard = [her, onHold, offHold, her];
+  expect(wordsThatCameThrough([her, onHold, them, offHold, her])).toEqual(heard);
+  expect(phoneTurn([])).toEqual({ side: undefined, turns: { her: 0, them: 0 } });
+  expect(phoneTurn([her, her, them, echo, them, her])).toEqual({
+    side: "her",
+    turns: { her: 2, them: 1 },
+  });
 });
 
 test("parseVoiceSelftestOptions parses and validates live partner harness hooks", () => {
