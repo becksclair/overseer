@@ -606,7 +606,15 @@ describe("a second click while the request still runs, before any look", () => {
     );
     const first = await at.desk.card();
     at.desk.approve(first);
-    at.desk.approve(await at.desk.card(first));
+    const next = await at.desk.card(first);
+    // What they let the job go on with holds for this request, which therefore waits for them.
+    await until(
+      () =>
+        at.work.ledger.database.query<{ state: string }, []>("SELECT state FROM card_waits").get()
+          ?.state === "waiting",
+      "the request to wait for the answer",
+    );
+    at.desk.approve(next);
     await said;
     expect(at.shop.orders).toBe(4);
   });

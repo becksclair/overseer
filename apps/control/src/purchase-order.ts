@@ -1,3 +1,8 @@
+import { PURCHASE_CARD_TOOL } from "@overseer/protocol";
+
+/** How an order is made after a yes that came once the call which asked was over. */
+export const ORDER_AGAIN = `Much can have changed since then, so open it in the shop again, and fill the cart again if it is gone. Right before the click call ${PURCHASE_CARD_TOOL}. If the page still shows all of it as approved, give the same arguments word for word, and you have their approval without another card. If anything is different, give what the page shows now and say in \`changed\` what that is, and they get a new card.`;
+
 /** Where a job puts the ID of an approval to hand its one click over. */
 export const HAND_OVER_FIELD = "purchase_approval";
 
@@ -30,7 +35,7 @@ const sitesOf = (shop: string) =>
     .join(" ");
 
 /** By their sites if both name one, and otherwise by the names alone. */
-function isSameShop(one: string, other: string) {
+export function isSameShop(one: string, other: string) {
   const [site, otherSite] = [sitesOf(one), sitesOf(other)];
   if (site && otherSite) return site === otherSite;
   return plain(one.replace(SITE, " ")) === plain(other.replace(SITE, " "));

@@ -119,6 +119,8 @@ export type AskedAs = {
   fromDraft?: true;
   /** What a request passed to a tool of Overseer's own, to do that after a late yes. Gone after it. */
   args?: Record<string, unknown>;
+  /** It said what was different in an order, so its yes ends what they had approved before it. */
+  isChanged?: true;
   /** The request has heard how its card ended. */
   isTold?: true;
 };

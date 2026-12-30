@@ -456,7 +456,12 @@ export type OwnerAnswer = {
 };
 
 /** A card that has no answer yet: its ID, and whom a message on it is for. */
-export type CardToAnswer = { approvalId: string; to?: string };
+export type CardToAnswer = {
+  approvalId: string;
+  to?: string;
+  /** What follows the answer is covered by the request alone, as after the click of a purchase. */
+  needsRequest?: boolean;
+};
 
 /** A helper that wrote a message, and what it drew on: what it was told and had read by then. */
 export type MessageAuthor = { agentId: string; sources: Sources };
