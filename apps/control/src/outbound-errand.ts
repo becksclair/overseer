@@ -73,6 +73,7 @@ import {
 import {
   applyAsyncScrubber,
   hasCardDetails,
+  numbersGiven,
   REDACTED_PLACEHOLDER,
   scrubPersonalData,
   writtenCode,
@@ -3757,15 +3758,12 @@ export class OutboundErrandOrchestrator {
 
   /**
    * The codes that the calls for this errand can need. What the owner answers is meant for them, so
-   * its short figures are among them without being named.
+   * its numbers are among them without being named.
    */
   #matterCodes(errandId: string | null | undefined, answer = ""): string[] {
     const brief = errandId ? this.#store.getErrand(errandId)?.brief : undefined;
     const answers = [...(brief?.ownerInstructions ?? []), answer];
-    return [
-      ...(brief?.mandate?.codes ?? []),
-      ...answers.flatMap((text) => text.match(/(?<!\d[ -]?)\d(?:[ -]?\d){2,7}(?![ -]?\d)/gu) ?? []),
-    ];
+    return [...(brief?.mandate?.codes ?? []), ...answers.flatMap(numbersGiven)];
   }
 
   /**

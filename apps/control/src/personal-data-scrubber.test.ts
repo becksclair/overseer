@@ -627,7 +627,11 @@ test.each([
   ["Wifi password: harbour7 and we open at nine", "harbour7", " and we open at nine"],
   ["**Password:** harbour7, 17:00 on Thursday", "harbour7", ", 17:00 on Thursday"],
   ["Password: Tr0ub4dor &3 on Thursday", "Tr0ub4dor &3", " on Thursday"],
-  ["Password: ab12 cdef gh34, on Thursday", "ab12 cdef gh34", ", on Thursday"],
+  [
+    "Password: harbour7 on Thursday for parcel EP-552",
+    "harbour7",
+    " on Thursday for parcel EP-552",
+  ],
   ["Password: correct horse, battery. Thursday", "correct horse, battery", ". Thursday"],
   ["Password: 7 3 9 1 on Thursday", "7 3 9 1", " on Thursday"],
   ['The secret: "red door 7" until Thursday', '"red door 7"', " until Thursday"],

@@ -431,7 +431,7 @@ function findValidIsoIbanPrefixEnd(candidate: string): number {
 
 /** What can belong to the word before it, if that is a password or a code. */
 const isCodeLike = (word: string) =>
-  (/\d/.test(word) && !ORDINARY_FIGURE_RE.test(word)) || /^[A-Z\d]{3,}(?:-[A-Z\d]+)*$/.test(word);
+  (/\d/.test(word) && !ORDINARY_FIGURE_RE.test(word)) || /^[A-Z\d]{3,}(?:-[A-Z\d]+)+$/.test(word);
 
 const withoutEndSigns = (word: string) => {
   let end = word.length;
@@ -440,9 +440,8 @@ const withoutEndSigns = (word: string) => {
 };
 
 /**
- * How much of `line` is the secret that it begins with. One with a figure ends with the last word
- * before the next comma or stop that can still belong to it. Words alone go on to the end of the
- * sentence, since a password can be made of them.
+ * How much of `line` is the secret that it begins with. One with a figure ends where ordinary words
+ * begin. Words alone go on to the end of the sentence, since a password can be made of them.
  */
 function secretLength(line: string): number {
   const quote = /^["'`]/.exec(line)?.[0];
@@ -455,8 +454,11 @@ function secretLength(line: string): number {
   let end = 0;
   for (const { 0: whole, index } of line.matchAll(/\S+/g)) {
     const word = withoutEndSigns(whole);
-    if (!end && !(/\d/.test(word) && (word.length > 3 || word.startsWith("\uE000")))) break;
-    if (!end || isCodeLike(word)) end = index + word.length;
+    const isSecret = end
+      ? isCodeLike(word)
+      : /\d/.test(word) && (word.length > 3 || word.startsWith("\uE000"));
+    if (!isSecret) break;
+    end = index + word.length;
     if (word.length < whole.length) {
       // "480216, 593027"
       const next = /^\S+/.exec(line.slice(index + whole.length).trimStart())?.[0] ?? "";
@@ -512,14 +514,40 @@ const CARD_DETAILS = [
   /\b(?:cvv|cvc)2?\b|\bcard[ \t]+(?:pin|verification|security)\b/i,
 ];
 
+const blank = (match: string) => " ".repeat(match.length);
+
+const replaceIbans = (text: string, replacement: (iban: string) => string) =>
+  text.replace(GENERAL_IBAN_CANDIDATE_RE, (match) => {
+    const end = Math.max(findValidIsoIbanPrefixEnd(match), 0);
+    return (end ? replacement(match.slice(0, end)) : "") + match.slice(end);
+  });
+
 /** Whether `text` has details of a payment card. A date alone is none, since an offer expires too. */
-export const hasCardDetails = (text: string) =>
-  CARD_DETAILS.some((detail) => text.search(detail) >= 0) ||
-  !!text.match(CARD_CANDIDATE_RE)?.some(isCardNumber);
+export function hasCardDetails(text: string): boolean {
+  // Some groups of an account number look like a card.
+  const searched = replaceIbans(text, blank);
+  return (
+    CARD_DETAILS.some((detail) => searched.search(detail) >= 0) ||
+    !!searched.match(CARD_CANDIDATE_RE)?.some(isCardNumber)
+  );
+}
+
+/** The codes, account numbers and identity numbers that `answer` has, which it gives on purpose. */
+export function numbersGiven(answer: string): string[] {
+  const figures = /(?<!\d[ -]?)\d(?:[ -]?\d){2,7}(?![ -]?\d)/gu;
+  const numbers = [figures, SPANISH_DNI_RE, SPANISH_NIE_RE].flatMap<string>(
+    (kind) => answer.match(kind) ?? [],
+  );
+  replaceIbans(answer, (iban) => `${numbers.push(iban)}`);
+  for (const [, , number] of answer.matchAll(LABELED_GOV_ID_RE)) numbers.push(number!);
+  return numbers.filter((number) => /\d/.test(number));
+}
 
 /** `code`, however it is grouped on its line. A brief keeps the groups together with a word joiner. */
 const grouped = (code: string) =>
   [...code.replaceAll(/[\s-]/gu, "")].map(escapeRegExp).join("[ \\t\\u2060-]{0,2}");
+
+const compact = (number: string) => number.replaceAll(/[^A-Za-z\d]/g, "").toUpperCase();
 
 const isCode = (code: string) => /[\p{L}\p{N}]/u.test(code);
 
@@ -538,25 +566,23 @@ const CODE_ENDS = `(?=[${MARKUP}.,;:!?…]*(?:\\s|$))`;
 /** One group of figures, with one gap at most. Beside a card, its own code can stand before a gap. */
 const ONE_CODE = "\\d{4,8}|\\d{2,4}(?: \\u2060?|-)\\d{2,4}";
 const ONE_CODE_NEAR_CARD = "\\d{5,8}";
-/** With no other code after it. */
+/** With no other code right after it, on its line or the next. */
 const loneOneTimeCode = (code: string) =>
-  `(?<=\\b(?:${ONE_TIME_LABEL})[*_\`"' \\t:=#-]{0,12})(?:${code})(?=[${MARKUP}]{0,3}(?:$|[.;:!?][${MARKUP}]{0,3}(?:$|\\s)(?!\\s*\\S*\\d{3})|,?\\s+["'(]?\\p{L}+(?![\\p{L}\\p{N}-])(?!\\s+\\S*\\d{4})))`;
-
-const blank = (match: string) => " ".repeat(match.length);
+  `(?<=\\b(?:${ONE_TIME_LABEL})[*_\`"' \\t:=#-]{0,12})(?:${code})(?=[${MARKUP}]{0,3}(?:[ \\t]*$|(?:[ \\t]*\\r?\\n|(?:[.;:!?]|[ \\t]+[—–-])[${MARKUP}]{0,3}(?:$|\\s))(?!\\s*\\S*\\d{3})|,?\\s+["'(]?\\p{L}+(?![\\p{L}\\p{N}-])))`;
 
 /** Puts the codes of the matter out of sight, so that no rule redacts them, and lists them. */
 function hideCodes(input: string, codes: readonly string[], isNearCard?: boolean) {
-  const text = input.replaceAll("\uE000", "");
   const hidden: string[] = [];
+  const hide = (value: string) => `\uE000${hidden.push(value) - 1}\uE000`;
+  const accounts = new Set(codes.map(compact));
+  const text = replaceIbans(input.replaceAll("\uE000", ""), (iban) =>
+    accounts.has(compact(iban)) ? hide(iban) : iban,
+  );
   const hasCard = isNearCard ?? hasCardDetails(text);
   // A group of a longer number is no code either.
-  const searched = text
+  const searched = replaceIbans(text, blank)
     .replace(LABELED_CARD_RE, blank)
-    .replace(CARD_CANDIDATE_RE, (match) => (isCardNumber(match) ? blank(match) : match))
-    .replace(GENERAL_IBAN_CANDIDATE_RE, (match) => {
-      const end = Math.max(findValidIsoIbanPrefixEnd(match), 0);
-      return blank(match.slice(0, end)) + match.slice(end);
-    });
+    .replace(CARD_CANDIDATE_RE, (match) => (isCardNumber(match) ? blank(match) : match));
 
   const named = codes
     .filter(isCode)
@@ -569,7 +595,7 @@ function hideCodes(input: string, codes: readonly string[], isNearCard?: boolean
   for (const { 0: code, index } of searched.matchAll(new RegExp(wanted.join("|"), "giu"))) {
     // As short as a card's own codes.
     if (hasCard && /^(?:\d[^\p{L}\d]*){3,4}$/u.test(code)) continue;
-    kept += `${text.slice(from, index)}\uE000${hidden.push(code) - 1}\uE000`;
+    kept += text.slice(from, index) + hide(code);
     from = index + code.length;
   }
   return { text: kept + text.slice(from), hidden };
