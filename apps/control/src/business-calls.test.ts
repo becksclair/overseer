@@ -105,8 +105,14 @@ async function boot(directory = mkdtempSync(join(tmpdir(), "overseer-business-ca
   const calls = new BusinessCallModels(ledger.database, profiles, async () => state.unavailable);
   const placed: string[] = [];
   const realtime = new FakePhoneRealtime();
+  /** The errands that were read as single points, in turn. */
+  const pointsRead: string[] = [];
   const runtime = await createOperatorRuntime({
     ledger,
+    readErrandPoints: async (brief) => {
+      pointsRead.push(brief);
+      return ["The price of a brake part"];
+    },
     operators,
     openAiRealtime: realtime,
     businessCalls: calls,
@@ -210,6 +216,7 @@ async function boot(directory = mkdtempSync(join(tmpdir(), "overseer-business-ca
     realtime,
     calls,
     placed,
+    pointsRead,
     codex,
     fireworks,
     save,
@@ -318,6 +325,23 @@ test("a call on a Fireworks model keeps the speed it was placed with", async () 
     },
     reported: { models: [expect.stringContaining("deepseek-v4p1-flash")] },
   });
+});
+
+test("what a call has to learn is known before the other end can talk", async () => {
+  const t = await boot();
+  t.ledger.startSessionConnection(OWNER, "openai", "desktop");
+  const { errandId } = (await t.dial()) as { errandId: string };
+  expect(t.pointsRead).toEqual([expect.stringContaining(errand.goal)]);
+
+  // Nobody answers, and it is dialed again. Nothing was kept of the first time.
+  const { outboundErrands } = t.runtime;
+  const [pending] = outboundErrands.pendingCalls();
+  await outboundErrands.handlePhoneCallEnded({ errandId, connected: false });
+  outboundErrands.registerPendingOutboundCall(pending!);
+  expect(t.pointsRead).toHaveLength(2);
+  await t.connect("phone-1", t.outbound);
+  expect(t.realtime.created.at(-1)?.errandPoints?.()).toEqual(["The price of a brake part"]);
+  expect(t.pointsRead).toHaveLength(2);
 });
 
 test("a call whose model cannot run is refused before anything is dialed", async () => {

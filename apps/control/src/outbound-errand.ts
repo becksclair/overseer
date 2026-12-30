@@ -711,6 +711,7 @@ export type OutboundErrandOrchestratorOptions = {
     errandId: string;
     phoneNumber: string;
     callModel: OperatorModelSelection;
+    brief: string;
   }) => void;
   /** That dial failed, was cancelled or its call has ended, so nothing may connect on it. */
   onBusinessCallDialOver?: (errandId: string) => void;
@@ -5547,7 +5548,8 @@ export class OutboundErrandOrchestrator {
       expiresAtMs: nowDate.getTime() + ttlMs,
     };
     const { errandId, phoneNumber, callModel } = record;
-    if (callModel) this.#options.onBusinessCallDial?.({ errandId, phoneNumber, callModel });
+    const brief = record.brief.renderedPrompt;
+    if (callModel) this.#options.onBusinessCallDial?.({ errandId, phoneNumber, callModel, brief });
     this.#pendingByErrandId.set(record.errandId, record);
     if (record.kind === "errand") {
       this.#ensureErrandPersisted(record, "dialing");

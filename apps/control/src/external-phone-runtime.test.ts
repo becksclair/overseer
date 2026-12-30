@@ -1,6 +1,6 @@
 import { PluginApprovals } from "./plugin-approvals.ts";
 import { DeferredToolRegistry } from "./brain-tool-search.ts";
-import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1910,7 +1910,9 @@ describe("external phone runtime integration", () => {
         timestamp: new Date().toISOString(),
       });
       let device = "";
+      const readErrandPoints = mock(async (_errand: string) => ["El precio de la paella"]);
       const fixture = await createRuntimeFixture({
+        readErrandPoints,
         phoneLineControl: bridge,
         authenticate: () => (device ? { kind: "device", deviceId: device } : { kind: "admin" }),
       });
@@ -2001,6 +2003,10 @@ describe("external phone runtime integration", () => {
         );
         // The keys of a phone menu go by it.
         expect(realtime.created.at(-1)?.errand?.()).toContain("paella de marisco");
+        // Nobody asked for them yet, and a menu may talk at once.
+        expect(readErrandPoints).toHaveBeenCalledTimes(1);
+        expect(readErrandPoints.mock.calls[0]?.[0]).toContain("paella de marisco");
+        expect(realtime.created.at(-1)?.errandPoints?.()).toEqual(["El precio de la paella"]);
         expect(realtime.created.at(-1)?.recordCalls).toBe(false);
         device = "full-line";
         async function incoming(sessionId: string, nativePhoneCallId: string) {
@@ -2026,6 +2032,8 @@ describe("external phone runtime integration", () => {
         expect(runtime.sessionTrustTier("venue")).toBe("external_phone");
         expect(realtime.created.at(-1)?.persona.effectiveLiveInstructions).toContain("Eres Dani");
         expect(realtime.created.at(-1)?.errand).toBeUndefined();
+        expect(realtime.created.at(-1)?.errandPoints).toBeUndefined();
+        expect(readErrandPoints).toHaveBeenCalledTimes(1);
         const venuePrompt = realtime.created.at(-1)!.persona.effectiveLiveInstructions;
         expect(runtime.externalPhoneOperatorContext("venue")?.operatorPromptOverride).toBe(
           venuePrompt,

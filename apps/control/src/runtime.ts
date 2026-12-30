@@ -641,6 +641,7 @@ import {
 import type { PreviousTask } from "./learning/brain-learning-tools.ts";
 import { canCorrect, reviewBrainTask, type NativeReviewPaths } from "./learning/native-review.ts";
 import { endedSince, STOPPED_BY_ITSELF } from "./ended-work.ts";
+import { ErrandPoints } from "./errand-points.ts";
 import { errandTexts } from "./errand-texts.ts";
 import { goalTexts } from "./goal-texts.ts";
 import { newestOwnerSession, ownerSessions } from "./owner-sessions.ts";
@@ -1330,6 +1331,8 @@ export type OperatorRuntimeOptions = Omit<
       callDirection?: PhoneCallDirection;
       /** What she rings somebody else for, so that the keys of a phone menu are pressed in time. */
       errand?: () => string | undefined;
+      /** The same as single points to learn or settle, once they are known. */
+      errandPoints?: () => readonly string[] | undefined;
       /** Startup-only GPT-Live reply pacing from the session's realtime settings. */
       speechEagerness?: OpenAiSpeechEagerness;
       /** Phone recording is fixed at the first media offer. */
@@ -1655,6 +1658,7 @@ export type OperatorRuntimeOptions = Omit<
   judgeErrand?: import("@overseer/provider-openai").ErrandJudge;
   /** Whether a request on a phone call is only to end that call. */
   judgeCallEnd?: import("@overseer/provider-openai").CallEndJudge;
+  readErrandPoints?: import("@overseer/provider-openai").PhonePointsReader;
   readBooking?: import("./booking-reader.ts").BookingReader;
   readCallBack?: import("./callback-reader.ts").CallBackReader;
   readAppointment?: import("./booking-reader.ts").AppointmentReader;
@@ -5195,6 +5199,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       phoneTurnQueues.delete(sessionId);
     }
     phoneCallMeta.delete(sessionId);
+    errandPoints.forget(sessionId);
   };
   const readLiveExternalPhoneContext =
     (sessionId: string): ExternalPhoneBindOptions["currentContext"] =>
@@ -11397,6 +11402,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     });
   };
   let outboundErrands: OutboundErrandOrchestrator | undefined;
+  const errandPoints = new ErrandPoints(options.readErrandPoints, (error) =>
+    console.warn("The keys of a phone menu go by the errand as a whole:", error),
+  );
   function currentPhoneBrief(meta?: PhoneCallBootstrapMeta, original = meta?.outboundBrief) {
     const update =
       meta?.errandId &&
@@ -13517,6 +13525,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 };
               };
               recordOffer();
+              // The owner can change it while she is on the line.
+              const phoneErrand = () =>
+                currentPhoneBrief(phoneCallMeta.get(sessionId), outboundBrief);
+              const phoneErrandPoints = () =>
+                errandPoints.of(phoneCallMeta.get(sessionId)?.errandId ?? sessionId, phoneErrand());
+              const isErrandCall =
+                !isOwnerSession &&
+                effectiveCallDirection === "outbound" &&
+                currentAuthState === "external_public" &&
+                currentPhoneMeta?.rehearsal !== "venue";
+              // One that was dialed has them already.
+              if (isErrandCall) phoneErrandPoints();
               const call = await gateway.createCall({
                 forkFrom,
                 ...(forkRevision &&
@@ -13539,13 +13559,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 ...(resolvedSessionChannel === "phone_call"
                   ? { callDirection: effectiveCallDirection }
                   : {}),
-                ...(!isOwnerSession &&
-                  effectiveCallDirection === "outbound" &&
-                  currentAuthState === "external_public" &&
-                  currentPhoneMeta?.rehearsal !== "venue" && {
-                    // The owner can change it while she is on the line.
-                    errand: () => currentPhoneBrief(phoneCallMeta.get(sessionId), outboundBrief),
-                  }),
+                ...(isErrandCall && { errand: phoneErrand, errandPoints: phoneErrandPoints }),
                 recordCalls:
                   resolvedSessionChannel === "phone_call"
                     ? currentPhoneMeta?.recordCalls === true
@@ -14603,9 +14617,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       judgeErrand: options.judgeErrand,
       ...(options.businessCalls && {
         businessCallModel: () => options.businessCalls!.resolve(),
-        onBusinessCallDial: ({ errandId, phoneNumber, callModel }) =>
-          options.businessCalls!.dialing(errandId, phoneNumber, callModel),
-        onBusinessCallDialOver: (errandId) => options.businessCalls!.dialOver(errandId),
+        onBusinessCallDial: ({ errandId, phoneNumber, callModel, brief }) => {
+          options.businessCalls!.dialing(errandId, phoneNumber, callModel);
+          errandPoints.of(errandId, currentPhoneBrief({ errandId }, brief));
+        },
+        onBusinessCallDialOver: (errandId) => {
+          options.businessCalls!.dialOver(errandId);
+          errandPoints.forget(errandId);
+        },
       }),
       store: ledger.phoneErrands,
       getPhoneLineSettings: () => ledger.phoneLineSettings(),
@@ -21991,6 +22010,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     unregisterPhoneTrustGate(sessionId: string) {
       phoneTrustSessions.delete(sessionId);
       phoneCallMeta.delete(sessionId);
+      errandPoints.forget(sessionId);
       phoneTurnQueues.delete(sessionId);
       goOnAfterCall(sessionId);
     },

@@ -6,7 +6,7 @@
  * the other end says as it is transcribed, with her errand and the keys that were pressed. Where it
  * is not sure, the menu is left to the work, as it is without this.
  */
-import type { MenuKey, PhoneMenuJudge, PhoneMenuVerdict } from "./intent.ts";
+import type { MenuKey, PhoneMenuJudge, PhoneMenuVerdict, PointKey } from "./intent.ts";
 
 /**
  * From here on a person or a machine is taken for one. A person is read less often. Not never, since
@@ -35,6 +35,14 @@ type Line = {
   machineAt?: Machine | undefined;
 };
 
+type Points = {
+  all: readonly string[];
+  open: readonly string[];
+  leads: readonly PointKey[];
+  way?: string | undefined;
+  taken: readonly PointKey[];
+  spent: readonly PointKey[];
+};
 type Moment = { presses: number; turns: number };
 /** As in the handover of a phone call. */
 const HANDED_OVER_AS = { "other end": "Caller", assistant: "Assistant", note: "Keypad" } as const;
@@ -98,6 +106,12 @@ export class PhoneMenuReader {
   private untold: Line[] = [];
   /** The keys that a handover names, until it is known whether it began any work. */
   private readonly named = new Map<string, readonly Line[]>();
+  /**
+   * What she has to learn or settle, and which of it nobody has answered by the last reading.
+   * `leads` has the keys for that by then, `taken` those of the menu before, and `spent` the ones
+   * that led to nothing for a point. The judge does not keep track of that in a long call.
+   */
+  private points: Points | undefined;
   private paused = false;
   private closed = false;
   private readonly end = Promise.withResolvers<void>();
@@ -106,6 +120,8 @@ export class PhoneMenuReader {
     private readonly options: {
       /** What she rings for, as it stands now. Without it nothing is pressed. */
       errand: () => string | undefined;
+      /** The same as single points, once they are known. Until then the errand is read as a whole. */
+      points?: (() => readonly string[] | undefined) | undefined;
       /** The language she speaks on this call. */
       language: string;
       judge: PhoneMenuJudge;
@@ -241,6 +257,7 @@ export class PhoneMenuReader {
         : "The assistant entered something on the keypad.",
     };
     this.presses += 1;
+    if (menuKeys) this.takeKey(menuKeys);
     // It can lead to a person, who is not heard at once.
     this.machineAt = undefined;
     this.expect(undefined);
@@ -251,6 +268,24 @@ export class PhoneMenuReader {
     this.open.clear();
     if (isOwn) this.untold.push(line);
     return undefined;
+  }
+
+  /**
+   * After a key that only leads back or on, what the key before it led to had nothing for the points
+   * that are still open.
+   */
+  private takeKey(pressed: string): void {
+    if (!this.points) return;
+    const { all, open, leads, way, taken, spent } = this.points;
+    const found = leads.filter(({ key }) => key === pressed);
+    const isWayOn = !found.length && way === pressed;
+    this.points = {
+      all,
+      open,
+      leads: [],
+      taken: isWayOn ? open.map((point) => ({ point, key: pressed })) : found,
+      spent: isWayOn ? [...spent, ...taken.filter(({ point }) => open.includes(point))] : spent,
+    };
   }
 
   /** The phone could not press them. */
@@ -372,13 +407,17 @@ export class PhoneMenuReader {
   }
 
   private async ask(): Promise<void> {
-    const { errand, language, judge, onVerdict } = this.options;
+    const { errand, points, language, judge, onVerdict } = this.options;
     const { presses, turns, heardThem, saidAt, machineAt } = this;
     const last = this.lines.findLast(({ press }) => press);
     const startedAt = Date.now();
     this.readAt = startedAt;
     const wanted = errand();
     if (!wanted) return;
+    const all = points?.();
+    // They are others once the owner has changed what she rings for.
+    if (all !== this.points?.all)
+      this.points = all && { all, open: all, leads: [], taken: [], spent: [] };
     // Only this reading can hold to it. If it comes to nothing, the key is not likely any more.
     const { likely } = this;
     this.expect(undefined);
@@ -390,12 +429,17 @@ export class PhoneMenuReader {
       .map(({ who, text }) => `${who}: ${text.trim()}`);
     const verdict = await judge({
       errand: wanted,
+      points: this.points,
       language,
       before: said.slice(0, lastKey),
       now: said.slice(lastKey),
       pressed: last?.isOwn ? last.press?.menuKeys : undefined,
     });
     if (!verdict || !this.isStill({ presses, turns })) return;
+    if (this.points) {
+      const { open = this.points.open, leads = [], way } = verdict;
+      this.points = { ...this.points, open, leads, way };
+    }
 
     const line = verdict.lineConfidence >= LINE_CONFIDENCE ? verdict.line : "unknown";
     this.isPerson = line === "person";
@@ -411,7 +455,7 @@ export class PhoneMenuReader {
     else if (this.isPerson && this.toldOf) this.tell("person");
     if (!this.canPress({ presses, turns })) return;
     const isRefused = verdict.isRefused === true;
-    if (likely && likely.key === verdict.holds)
+    if (likely && verdict.holds?.includes(likely.key))
       this.decide({ key: likely.key, isRefused: likely.isRefused || isRefused });
     else if (verdict.press) {
       const found = { key: verdict.press, isRefused };

@@ -235,7 +235,9 @@ export {
   type WatchDelivery,
   type WatchTriage,
   createPhoneMenuJudge,
+  createPhonePointsReader,
   type PhoneMenuJudge,
+  type PhonePointsReader,
 } from "./intent.ts";
 import { LiveContextMeter } from "./client.ts";
 import {
@@ -3196,6 +3198,8 @@ export class OpenAiLiveGateway {
     callDirection?: "inbound" | "outbound";
     /** What she rings somebody else for, if she does. Then the keys of a phone menu are pressed in time. */
     errand?: () => string | undefined;
+    /** The same as single points to learn or settle, once they are known. */
+    errandPoints?: () => readonly string[] | undefined;
     /** Startup-only GPT-Live reply pacing; defaults to `low` for phone calls and model default otherwise. */
     speechEagerness?: OpenAiSpeechEagerness;
     /** Opt in on phone calls, or opt out on standard calls. */
@@ -3710,7 +3714,7 @@ export class OpenAiLiveGateway {
         codeChecks: 0,
       };
       if (input.errand && effectiveSessionChannel === "phone_call")
-        this.readPhoneMenus(call, input.errand);
+        this.readPhoneMenus(call, input.errand, input.errandPoints);
       if (recall) call.privateExit = "recall";
       if (input.startup || effectiveTasks?.length || dialogue.length > 0)
         call.sources.add(input.startup?.sources ?? "unknown");
@@ -11153,7 +11157,11 @@ export class OpenAiLiveGateway {
   }
 
   /** Presses the keys of a phone menu while it talks, since her own handover of it mostly comes late. */
-  private readPhoneMenus(call: ActiveCall, errand: () => string | undefined): void {
+  private readPhoneMenus(
+    call: ActiveCall,
+    errand: () => string | undefined,
+    points: (() => readonly string[] | undefined) | undefined,
+  ): void {
     const { judgePhoneMenu } = this.opts;
     if (!judgePhoneMenu) return;
     const { voiceSessionId, providerSessionId } = call;
@@ -11162,6 +11170,7 @@ export class OpenAiLiveGateway {
     this.opts.onKeysNotTaken?.({ voiceSessionId, tries: 0 });
     call.phoneMenu = new PhoneMenuReader({
       errand,
+      points,
       language: call.language,
       judge: (heard) => judgePhoneMenu({ ...heard, owner: { voiceSessionId, providerSessionId } }),
       press: async (key, providerCallId, isTone) =>

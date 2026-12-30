@@ -30,7 +30,7 @@ const verdict = (
   next?: string,
 ): Verdict => ({
   press,
-  holds: press,
+  holds: press && [press],
   isRefused: next === "refused",
   next,
   key: press ?? "none",
@@ -44,6 +44,7 @@ async function ring(
   judge: PhoneMenuJudge,
   {
     errand = "Ask for the opening hours.",
+    points = undefined as (() => readonly string[] | undefined) | undefined,
     isExternal = true,
     failsToPress = false,
     /** Until the phone has said that it pressed a key. */
@@ -149,7 +150,7 @@ async function ring(
       sdp: "v=0\r\n",
       sessionChannel: "phone_call",
       callDirection: "outbound",
-      ...(errand && { errand: () => errand }),
+      ...(errand && { errand: () => errand, errandPoints: points }),
       persona: { effectiveLiveInstructions: "Be concise.", voice: "marin", language: "it-IT" },
     });
     await gateway.waitUntilConnected(line);
@@ -700,7 +701,7 @@ test("a key waits for the word that can make its option another one", async () =
   expect(call.sent).toEqual(["3"]);
 
   using sure = await ring(async ({ now }) =>
-    now.at(-1)!.endsWith("tre.") ? verdict("3") : { ...verdict(), holds: "3" },
+    now.at(-1)!.endsWith("tre.") ? verdict("3") : { ...verdict(), holds: ["3"] },
   );
   sure.say("Per i prezzi, prema tre.");
   await until(() => sure.asked.length === 1);
@@ -712,9 +713,101 @@ test("a key waits for the word that can make its option another one", async () =
   expect(Date.now() - from).toBeLessThan(NO_MORE_WORDS_MS / 2);
 });
 
+test("the errand is read as points once they are there, and as other points once it changes", async () => {
+  let points: readonly string[] | undefined;
+  using call = await ring(async () => ({ ...verdict(), open: ["The price"] }), {
+    points: () => points,
+  });
+  const read = async (words: string) => {
+    const { length } = call.answered;
+    call.say(words);
+    await until(() => call.answered.length > length);
+    return call.asked.at(-1)!.points;
+  };
+  expect(await read("Benvenuti.")).toBeUndefined();
+
+  points = ["The hours", "The price"];
+  expect(await read(" Per i biglietti, uno.")).toMatchObject({ all: points, open: points });
+  // What the last reading found to be answered is not looked for any more.
+  expect(await read(" Per gli orari, due.")).toMatchObject({ all: points, open: ["The price"] });
+
+  points = ["The address"];
+  expect(await read(" Per i gruppi, tre.")).toMatchObject({ all: points, open: points });
+});
+
+test("a key that led to nothing for a point is known for it once she has to go back", async () => {
+  const points = ["The hours", "The price"];
+  const [hours, price] = points as [string, string];
+  /** The menu has a key for both, and only the way back comes after what it tells. */
+  using call = await ring(
+    async ({ now }) =>
+      now.at(-1)!.endsWith("zero.")
+        ? { ...verdict(), open: [price], way: "0" }
+        : {
+            ...verdict(),
+            open: points,
+            leads: [
+              { point: hours, key: "2" },
+              { point: price, key: "2" },
+            ],
+          },
+    { points: () => points },
+  );
+  const read = async (words: string) => {
+    const { length } = call.answered;
+    call.say(words);
+    await until(() => call.answered.length > length);
+    return call.asked.at(-1)!.points;
+  };
+  await read("Per orari e prezzi, due.");
+  call.press("2");
+  expect(await read(" Siamo aperti dalle nove. Per tornare, zero.")).toMatchObject({
+    taken: [
+      { point: hours, key: "2" },
+      { point: price, key: "2" },
+    ],
+    spent: [],
+  });
+
+  call.press("0");
+  // It told the hours, so only the price is still to be found under another key.
+  expect(await read(" Per orari e prezzi, due.")).toMatchObject({
+    open: [price],
+    taken: [{ point: price, key: "0" }],
+    spent: [{ point: price, key: "2" }],
+  });
+});
+
+test("a likely key holds beside a surer one for another point", async () => {
+  using call = await ring(async ({ now }) =>
+    now.at(-1)!.endsWith("due.") ? verdict("2") : { ...verdict(), holds: ["3", "2"] },
+  );
+  call.say("Per i prezzi, due.");
+  await until(() => call.answered.length === 1);
+  const from = Date.now();
+  call.say(" Per gli orari, tre");
+  await until(() => call.sent.length > 0);
+  expect(call.sent).toEqual(["2"]);
+  expect(Date.now() - from).toBeLessThan(NO_MORE_WORDS_MS / 2);
+});
+
+test("a key that nobody has read the menu of is not taken for a way back", async () => {
+  const points = ["The hours"];
+  using call = await ring(async () => ({ ...verdict(), open: points }), { points: () => points });
+  for (const key of ["1", "2"]) {
+    call.say("Prema un tasto.");
+    await until(() => call.asked.length > 0);
+    call.press(key);
+  }
+  const { length } = call.asked;
+  call.say("Prema un tasto.");
+  await until(() => call.asked.length > length);
+  expect(call.asked.at(-1)!.points).toMatchObject({ taken: [], spent: [] });
+});
+
 test("a key that was only likely does not outlast one that went out meanwhile", async () => {
   using call = await ring(async ({ before }) =>
-    before.length ? { ...verdict(), holds: "2" } : verdict("2"),
+    before.length ? { ...verdict(), holds: ["2"] } : verdict("2"),
   );
   call.say("Per gli orari, due.");
   await until(() => call.asked.length === 1);
@@ -727,7 +820,7 @@ test("a key that was only likely does not outlast one that went out meanwhile", 
 
 test("a key that was only likely does not outlast its menu, or a reading that says nothing", async () => {
   // As if the whole call still counted for the judge.
-  const holds: Verdict = { ...verdict(), holds: "2" };
+  const holds: Verdict = { ...verdict(), holds: ["2"] };
   using next = await ring(async ({ now }) => {
     if (now.length > 1) return holds;
     // The turn ends while the key still waits for more words.
@@ -780,7 +873,7 @@ test("a refusal counts for the key that it was read with, though the next readin
     using call = await ring(async ({ before, now }) => {
       if (!before.length) return verdict();
       const isFirst = now.at(-1)!.endsWith("Riprovi.");
-      return isFirst ? verdict(key, "machine", "refused") : { ...verdict(), holds: key };
+      return isFirst ? verdict(key, "machine", "refused") : { ...verdict(), holds: [key] };
     });
     call.say("Per gli orari, due. Per i prezzi, tre.");
     await until(() => call.asked.length === 1);
@@ -956,7 +1049,7 @@ test("a key for a menu that somebody has followed meanwhile does not go out", as
 test("a menu that only went on talking meanwhile gets its key", async () => {
   const answer = Promise.withResolvers<Verdict>();
   // Only the first two readings are ever answered.
-  const answers = [answer.promise, Promise.resolve({ ...verdict(), holds: "2" as const })];
+  const answers = [answer.promise, Promise.resolve({ ...verdict(), holds: ["2"] as const })];
   using call = await ring(() => answers.shift() ?? new Promise<undefined>(() => {}));
   call.say("Per gli orari, due.");
   call.say(" Per il");

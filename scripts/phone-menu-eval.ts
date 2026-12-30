@@ -5,10 +5,15 @@
  *
  *   OVERSEER_VOICE_PURPOSE="phone menus" bun scripts/phone-menu-eval.ts --group tuning
  *
+ * `--points` has the errand read as single points first, as when a call is dialed.
+ *
  * Work on the wording with `tuning`, and count on `held` once it is final.
  */
 import { parseArgs } from "node:util";
-import { createPhoneMenuJudge } from "../packages/provider-openai/src/intent.ts";
+import {
+  createPhoneMenuJudge,
+  createPhonePointsReader,
+} from "../packages/provider-openai/src/intent.ts";
 import { NO_MORE_WORDS_MS, PhoneMenuReader } from "../packages/provider-openai/src/phone-keypad.ts";
 import { projectOpenAiKey } from "./project-env.ts";
 import {
@@ -25,6 +30,7 @@ const { values } = parseArgs({
   options: {
     group: { type: "string", default: "tuning" },
     times: { type: "string", default: "1" },
+    points: { type: "boolean", default: false },
   },
 });
 const group = values.group as keyof typeof MOMENTS;
@@ -34,6 +40,15 @@ if (!moments || !apiKey) throw new Error("Give --group tuning or held, and an Op
 const extras = paidExtras();
 const note = noteCall({ line: "text", usd: 0.05 });
 const ask = createPhoneMenuJudge({ apiKey, onUsage: extras.add });
+
+const readPoints = createPhonePointsReader({ apiKey, onUsage: extras.add });
+const pointsRead = new Map<string, Promise<readonly string[]>>();
+const pointsOf = async (errand: string) => {
+  if (!values.points) return;
+  if (!pointsRead.has(errand)) pointsRead.set(errand, readPoints(errand));
+  return pointsRead.get(errand);
+};
+
 /** Up to the last key, and since then, as the reader of a call has it. */
 const heardOn = (call: readonly string[]) => {
   const lastKey = call.findLastIndex((line) => line.startsWith("note: The assistant pressed")) + 1;
@@ -43,10 +58,16 @@ const heardOn = (call: readonly string[]) => {
 const took: number[] = [];
 let [wrong, late, asked] = [0, 0, 0];
 for (const { name, language, errand, call, right } of moments) {
+  const all = await pointsOf(errand);
   const verdicts = await Promise.all(
     Array.from({ length: Number(values.times) }, async () => {
       const from = performance.now();
-      const verdict = await ask({ errand, language, ...heardOn(call) });
+      const verdict = await ask({
+        errand,
+        language,
+        points: all && { all, open: all },
+        ...heardOn(call),
+      });
       took.push(performance.now() - from);
       return verdict;
     }),
@@ -67,6 +88,7 @@ for (const { name, language, errand, call, right } of moments) {
 /** Reads one menu word by word, as a call does, and tells the first key that goes out for it. */
 async function firstKey({ language, errand, before = [], says }: WholeMenu) {
   const words = says.match(/\S+\s*/gu)!;
+  const points = await pointsOf(errand);
   let isUnderWay = false;
   let answered: Promise<unknown> = Promise.resolve();
   let word = 0;
@@ -75,10 +97,16 @@ async function firstKey({ language, errand, before = [], says }: WholeMenu) {
     reader.pressing({ toolCallId, digits: key, menuKeys: key });
   const reader = new PhoneMenuReader({
     errand: () => errand,
+    points: () => points,
     language,
     judge: async (heard) => {
-      if (!isUnderWay) return;
-      const answer = ask(heard);
+      // Of a menu that had its key only what that key was for is still to be known.
+      if (!isUnderWay && !points) return;
+      const answer = isUnderWay
+        ? ask(heard)
+        : ask(heard).then(
+            (verdict) => verdict && { ...verdict, press: undefined, holds: undefined },
+          );
       answered = answer.catch(() => undefined);
       return answer;
     },
@@ -96,8 +124,11 @@ async function firstKey({ language, errand, before = [], says }: WholeMenu) {
   for (const line of before) {
     const [who, text] = line.split(/: (.*)/su) as ["other end" | "assistant" | "note", string];
     const key = who === "note" && /pressed (.)\.$/u.exec(text)?.[1];
-    if (key) press(key, "before");
-    else if (who !== "note") {
+    if (key) {
+      await answered;
+      await Bun.sleep(0);
+      press(key, "before");
+    } else if (who !== "note") {
       reader.heard(who, text);
       reader.finished(who);
     }
