@@ -40,27 +40,62 @@ public class PhoneLineHangUpTest {
     @Test
     public void theExactCallIsHungUpWheneverTelecomHandedItOver() {
         for (boolean mayEndAnyCall : new boolean[] { true, false })
-            for (boolean isOnlyOwnCallOpen : new boolean[] { true, false })
-                assertEquals(
-                    PhoneLineCallController.HangUpWay.EXACT_CALL,
-                    PhoneLineCallController.planHangUp(true, mayEndAnyCall, isOnlyOwnCallOpen)
-                );
+            for (boolean isRadioInSight : new boolean[] { true, false })
+                for (boolean isOnlyOwnCallOpen : new boolean[] { true, false })
+                    assertEquals(
+                        PhoneLineCallController.HangUpWay.EXACT_CALL,
+                        PhoneLineCallController.planHangUp(
+                            true, mayEndAnyCall, isRadioInSight, isOnlyOwnCallOpen
+                        )
+                    );
     }
 
     @Test
     public void withoutItOnlyTheOwnersHandEndsACallThatMayNotBeHers() {
         assertEquals(
             PhoneLineCallController.HangUpWay.OPEN_CALL,
-            PhoneLineCallController.planHangUp(false, true, false)
+            PhoneLineCallController.planHangUp(false, true, false, false)
         );
         assertEquals(
             PhoneLineCallController.HangUpWay.OPEN_CALL,
-            PhoneLineCallController.planHangUp(false, false, true)
+            PhoneLineCallController.planHangUp(false, false, true, true)
         );
         assertEquals(
             PhoneLineCallController.HangUpWay.NONE,
-            PhoneLineCallController.planHangUp(false, false, false)
+            PhoneLineCallController.planHangUp(false, false, true, false)
         );
+    }
+
+    @Test
+    public void whileTheRadioIsOutOfSightNoCallIsTakenForHers() {
+        dial();
+        radio(PRECISE_IDLE, PRECISE_ALERTING, PRECISE_IDLE);
+        assertTrue(guard.isOnlyOwnCallOpen(1_000L));
+        // The service that watches the radio has died, and this phone has not heard of that yet.
+        assertEquals(
+            PhoneLineCallController.HangUpWay.NONE,
+            PhoneLineCallController.planHangUp(false, false, false, guard.isOnlyOwnCallOpen(1_000L))
+        );
+
+        // It is back, and the call that it shows now can be one that the owner began meanwhile.
+        guard.noteRadioOutOfSight();
+        radio(PRECISE_IDLE, PRECISE_ACTIVE, PRECISE_IDLE);
+        assertEquals(
+            PhoneLineCallController.HangUpWay.NONE,
+            PhoneLineCallController.planHangUp(false, false, true, guard.isOnlyOwnCallOpen(1_000L))
+        );
+    }
+
+    @Test
+    public void theNextCallIsHersAloneAgainAfterTheRadioWasOutOfSight() {
+        guard.noteRadioOutOfSight();
+        dial();
+        assertTrue(guard.isOnlyOwnCallOpen(0));
+        guard.noteRadioOutOfSight();
+        radio(PRECISE_IDLE, PRECISE_ALERTING, PRECISE_IDLE);
+        radio(PRECISE_IDLE, PRECISE_IDLE, PRECISE_IDLE);
+        assertTrue(guard.armOutboundCall("companion-2", NUMBER, 0));
+        assertTrue(guard.isOnlyOwnCallOpen(0));
     }
 
     @Test

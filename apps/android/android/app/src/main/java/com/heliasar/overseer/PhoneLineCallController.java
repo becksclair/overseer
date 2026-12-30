@@ -47,6 +47,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import org.json.JSONObject;
 import rikka.shizuku.Shizuku;
 
@@ -474,7 +475,7 @@ final class PhoneLineCallController {
         t.setDaemon(true);
         return t;
     });
-    // A phone can take seconds to refuse the access, and a call has to end meanwhile.
+    // Reaching Shizuku can take seconds, and a call has to end or change hands meanwhile.
     private final ExecutorService companionAccessExecutor = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "overseer-phone-line-access");
         t.setDaemon(true);
@@ -2258,27 +2259,36 @@ final class PhoneLineCallController {
 
     /**
      * Android can hang up either exactly one call that Telecom handed over, or whatever call rings
-     * or is in front. Only the owner's own hand may do the second without knowing whose that is.
+     * or is in front. Only the owner's own hand may do the second without knowing whose that is, and
+     * nobody knows it while the radio is out of sight.
      */
-    static HangUpWay planHangUp(boolean holdsExactCall, boolean mayEndAnyCall, boolean isOnlyOwnCallOpen) {
+    static HangUpWay planHangUp(
+        boolean holdsExactCall, boolean mayEndAnyCall, boolean isRadioInSight, boolean isOnlyOwnCallOpen
+    ) {
         if (holdsExactCall) return HangUpWay.EXACT_CALL;
-        return mayEndAnyCall || isOnlyOwnCallOpen ? HangUpWay.OPEN_CALL : HangUpWay.NONE;
+        return mayEndAnyCall || (isRadioInSight && isOnlyOwnCallOpen) ? HangUpWay.OPEN_CALL : HangUpWay.NONE;
     }
 
     private CommandOutcome hangUp(
         String callId, boolean mayEndAnyCall, boolean manual, String pairing
     ) {
         PhoneLineCompanionInCallService service = companionKeys;
-        BooleanSupplier mayEndOpenCall = () -> mayEndAnyCall
-            || companionGuard.isOnlyOwnCallOpen(System.currentTimeMillis());
         boolean isHeld = service != null && callId != null && service.holds(callId);
-        return switch (planHangUp(isHeld, mayEndAnyCall, mayEndOpenCall.getAsBoolean())) {
+        Supplier<HangUpWay> way = () -> planHangUp(
+            isHeld,
+            mayEndAnyCall,
+            isCompanionObserverRegistered(),
+            companionGuard.isOnlyOwnCallOpen(System.currentTimeMillis())
+        );
+        return switch (way.get()) {
             case EXACT_CALL -> service.disconnect(callId) || isCompanionCallOver(callId)
                 ? CommandOutcome.success(callId)
                 : CommandOutcome.failure("Telecom has just taken this call back");
             case OPEN_CALL -> {
                 CommandOutcome outcome = endViaTelecomFallback();
-                yield outcome.ok() ? outcome : endCallViaShizuku(manual, pairing, mayEndOpenCall);
+                yield outcome.ok()
+                    ? outcome
+                    : endCallViaShizuku(manual, pairing, () -> way.get() == HangUpWay.OPEN_CALL);
             }
             case NONE -> CommandOutcome.failure(ANOTHER_CALL_MAY_BE_OPEN);
         };
@@ -2781,17 +2791,27 @@ final class PhoneLineCallController {
      * somebody picks up, and she could not speak to them.
      */
     private void keepWatchingCompanionCallAsync() {
+        if (!isCompanionObserverRegistered()) companionGuard.noteRadioOutOfSight();
         String pairing = SecureCredentialPlugin.pairing(appContext);
-        controlExecutor.execute(() -> {
-            if (!daemonTransport.current(pairing) || !companionGuard.hasActiveOrTakenOverCall()) return;
-            boolean isWatched = ensureCompanionPreciseCallObserver(pairing) == null;
-            if (isWatched || !companionGuard.isUnanswered()) return;
-            endUnheardCompanionCall(
-                companionGuard.activeCallId(),
-                companionGuard.activePhoneNumber(),
-                PhoneLineDuplexMonitor.REASON_SHIZUKU_DIED,
-                null
-            );
+        companionAccessExecutor.execute(() -> {
+            String callId = companionGuard.openCallId();
+            if (callId == null || !daemonTransport.current(pairing)) return;
+            if (ensureCompanionPreciseCallObserver(pairing) == null) return;
+            controlExecutor.execute(() -> {
+                // Everything can have changed in the seconds that this took.
+                if (!daemonTransport.current(pairing)
+                        || isCompanionObserverRegistered()
+                        || !callId.equals(companionGuard.activeCallId())
+                        || !companionGuard.isUnanswered()) {
+                    return;
+                }
+                endUnheardCompanionCall(
+                    callId,
+                    companionGuard.activePhoneNumber(),
+                    PhoneLineDuplexMonitor.REASON_SHIZUKU_DIED,
+                    null
+                );
+            });
         });
     }
 
@@ -2806,7 +2826,7 @@ final class PhoneLineCallController {
 
     private void ensureCompanionObserverAsync() {
         String pairing = SecureCredentialPlugin.pairing(appContext);
-        controlExecutor.execute(() -> {
+        companionAccessExecutor.execute(() -> {
             if (daemonTransport.current(pairing) && isOutboundCompanionActive()) {
                 ensureCompanionPreciseCallObserver(pairing);
                 allowCompanionKeysAsync(pairing);

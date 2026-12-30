@@ -95,7 +95,8 @@ record PhoneLineCallEnd(Boolean rang, String cause, String hungUpBy) {
 
         /** The call did not take the hang-up and goes on. */
         synchronized void notHungUp(String callId) {
-            of(callId).hungUpBy = null;
+            Known call = calls.get(callId);
+            if (call != null) call.hungUpBy = null;
         }
 
         /**
@@ -103,11 +104,12 @@ record PhoneLineCallEnd(Boolean rang, String cause, String hungUpBy) {
          * LOCAL whoever hung up on this side, so without a request of ours it was the owner.
          */
         synchronized PhoneLineCallEnd ended(String callId, Integer cause) {
-            Known call = of(callId);
-            String by = canBeFromHere(cause) ? call.hungUpBy : null;
+            Known call = calls.get(callId);
+            Boolean rang = call != null ? call.rang : null;
+            String by = call != null && canBeFromHere(cause) ? call.hungUpBy : null;
             if (by == null && cause != null && cause == CAUSE_LOCAL) by = BY_OWNER;
-            if (call.rang == null && cause == null && by == null) return null;
-            return new PhoneLineCallEnd(call.rang, cause != null ? causeName(cause) : null, by);
+            if (rang == null && cause == null && by == null) return null;
+            return new PhoneLineCallEnd(rang, cause != null ? causeName(cause) : null, by);
         }
 
         /** Once its end has been told. */

@@ -113,6 +113,16 @@ public class PhoneLineCallEndTest {
     }
 
     @Test
+    public void aCallNobodyFollowedStillHasTheCauseThatTelecomGives() {
+        recorder.notHungUp(CALL);
+        assertNull(recorder.ended(CALL, null));
+        assertEquals(
+            new PhoneLineCallEnd(null, "local", PhoneLineCallEnd.BY_OWNER),
+            recorder.ended(CALL, PhoneLineCallEnd.CAUSE_LOCAL)
+        );
+    }
+
+    @Test
     public void theEndGoesOutWithTheEndedAndTheIdleStateOnly() throws Exception {
         PhoneLineCallState.Tracker tracker = new PhoneLineCallState.Tracker(0L);
         assertFalse(state(tracker, PhoneLineCallState.STATE_DIALING).has("callEnd"));

@@ -74,7 +74,7 @@ final class PhoneLineCompanionGuard {
     private int lastRinging = PRECISE_IDLE;
     private int lastForeground = PRECISE_IDLE;
     private int lastBackground = PRECISE_IDLE;
-    /** Since then the radio's states can be those of a call of the owner. */
+    /** From then on the radio's states can be those of a call of the owner. */
     private boolean otherCallSeen;
 
     PhoneLineCompanionGuard() {
@@ -148,6 +148,11 @@ final class PhoneLineCompanionGuard {
         if (phase != Phase.IDLE && (isRinging || !isIdleOrDisconnected(backgroundState))) {
             otherCallSeen = true;
         }
+    }
+
+    /** Nobody sees the radio for a while, and the owner can begin or take a call meanwhile. */
+    synchronized void noteRadioOutOfSight() {
+        if (phase != Phase.IDLE) otherCallSeen = true;
     }
 
     /**
