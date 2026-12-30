@@ -1894,7 +1894,7 @@ describe("missing-info escalation before and during calls", () => {
     while (!recorded) {
       recorded = orchestrator.recordOwnerChatReply(
         "owner-chat-urgent",
-        `Yes, pay it. ${PASSPHRASE}`,
+        `Yes, pay it. OTP: 480216. ${PASSPHRASE}`,
         {
           decisionCardId:
             orchestrator.store.getPendingDecisionCardForErrand("errand-phone-active")!.cardId,
@@ -1910,7 +1910,7 @@ describe("missing-info escalation before and during calls", () => {
       channel: "overseer_owner_chat",
       isPending: false,
     });
-    expect(delivery.note).toContain("Owner replied in Overseer chat: Yes, pay it.");
+    expect(delivery.note).toContain("Owner replied in Overseer chat: Yes, pay it. OTP: 480216.");
     expect(delivery.note).not.toContain(PASSPHRASE);
     expect(control.placeCalls).toEqual([]);
   });

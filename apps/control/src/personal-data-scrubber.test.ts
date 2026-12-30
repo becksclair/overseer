@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { growth } from "@overseer/test-support";
 import {
   DEFAULT_FORBIDDEN_MARKDOWN_SECTIONS,
+  cardsIn,
   REDACTED_PLACEHOLDER,
   scrubPersonalData,
   scrubPersonalDataDetailed,
@@ -620,4 +621,63 @@ test("records canonical section names only, redacts NBSP/Unicode-space IBANs and
     polluted: true,
   });
   expect(scrubbed.note).toBe("[REDACTED]");
+});
+
+/** What the owner reads of a call on which only this was said. */
+const reported = (text: string) => scrubPersonalData(text, { reportOf: cardsIn(text) });
+
+test.each([
+  ["Password: harbour7. Available Thursday.", "harbour7", ". Available Thursday."],
+  ["Wifi password: harbour7 and we open at nine", "harbour7", " and we open at nine"],
+  ["**Password:** harbour7, 17:00 on Thursday", "harbour7", ", 17:00 on Thursday"],
+  ["Password: Tr0ub4dor &3 on Thursday", "Tr0ub4dor &3", " on Thursday"],
+  ["Password: ab12 cdef gh34, on Thursday", "ab12 cdef gh34", ", on Thursday"],
+  ["Password: correct horse, battery. Thursday", "correct horse, battery", ". Thursday"],
+  ['The secret: "red door 7" until Thursday', '"red door 7"', " until Thursday"],
+  ["Contraseña: puerto7. Disponible el jueves", "puerto7", ". Disponible el jueves"],
+  ["wifi pass: harbour7; Thursday", "harbour7", "; Thursday"],
+  ["Recovery codes: 1. abcd1234 2. efgh5678", "1. abcd1234 2. efgh5678", ""],
+  ["Seed phrase: apple. river, stone", "apple. river, stone", ""],
+])("a secret takes no more than itself: %s", (text, secret, rest) => {
+  const kept = text.slice(0, text.indexOf(secret)) + REDACTED_PLACEHOLDER + rest;
+  expect(reported(text)).toBe(kept);
+  expect(scrubPersonalData(text, { matterCodes: [] })).toBe(kept);
+  // With the line breaks gone, it is scrubbed once more.
+  expect(reported(kept)).toBe(kept);
+});
+
+test("what else a call can go on about reaches the owner as it was said", () => {
+  for (const said of [
+    "Security code: 447 for the gate.",
+    "The offer expires 12/06.",
+    "Clave: 4471, 5582. El jueves.",
+    "You can pay by card. PIN: 4471 for the gate.",
+    "# Documents\nBring the lease.",
+  ])
+    expect(reported(said)).toBe(said);
+});
+
+test("a card's own numbers stay out of a report, however they are labeled", () => {
+  for (const [said, secret] of [
+    ["Card verification code: 739", "739"],
+    ["The card, security code: 739", "739"],
+    ["The card expires 12/27", "12/27"],
+    ["Card PIN: 4802", "4802"],
+    ["CVV: 739, PIN: 4802", "4802"],
+    ["4111 1111 1111 1111, verification code: 739", "739"],
+  ] as const)
+    expect(reported(said)).not.toContain(secret);
+});
+
+test("redacting secrets takes no longer for each one there is", async () => {
+  for (const part of [
+    "password: ",
+    'password: "a1 ',
+    "password: harbour7, ",
+    "wifi pass ",
+    "4471, ",
+  ])
+    expect(
+      await growth(8_000, (size) => `password: ${part.repeat(size / part.length)}`, reported),
+    ).toBeLessThan(8);
 });

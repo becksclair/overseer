@@ -177,7 +177,6 @@ export class IncomingCallReports {
       read?: IncomingCallReader | undefined;
       /** The language that the owner has their conversation in. */
       localeOf: (sessionId: string) => VoiceLocale | undefined;
-      scrub: (text: string) => string;
       timeZone?: string | undefined;
       publish: (event: EventEnvelope) => void;
       onError?: ((error: unknown) => void) | undefined;
@@ -254,9 +253,7 @@ export class IncomingCallReports {
     const { callId, sessionId, voiceCall, number, assistant, isLocked, startedAt, after } = call;
 
     const spoken = saidOnCall(ledger, sessionId, voiceCall, after);
-    const transcript = isLocked
-      ? []
-      : buildScrubbedTranscriptEntries(spoken, this.options.scrub, startedAt);
+    const transcript = isLocked ? [] : buildScrubbedTranscriptEntries(spoken, {}, startedAt);
     // Only one call has the line at a time, so what was saved since this one began was saved on it.
     const saved = ledger.phoneErrands.openWithEventSince(startedAt);
     const isHeard = transcript.some(({ role }) => role === "caller");

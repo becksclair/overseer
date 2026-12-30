@@ -77,6 +77,18 @@ describe("what the work behind the call reads after a question", () => {
   });
 });
 
+test("the owner is asked with all that the place said, codes too", async () => {
+  const summary = "Their verification code: 4471. It holds until Thursday.";
+  const term = "PIN: 4802, for the gate on Thursday";
+  const { received } = await escalate({
+    summary,
+    proposal: { ...proposal, otherTerms: [term, "Password: harbour7, at the door"] },
+  });
+  expect(received).toMatchObject([
+    { summary, proposal: { otherTerms: [term, "Password: [REDACTED], at the door"] } },
+  ]);
+});
+
 describe("owner escalation proposals", () => {
   test("carries every proposal term and scrubs its text", async () => {
     const { received } = await escalate({ proposal });

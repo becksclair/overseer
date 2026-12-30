@@ -198,6 +198,16 @@ test("the owner gets what a caller wanted, with the conversation below it, and h
   expect(line.told()).toHaveLength(1);
 });
 
+test("the owner reads the code that a caller gave, with the rest of the line", async () => {
+  const said = "PIN = 4471. OTP = 480216, valido fino a giovedì.";
+  const line = await phoneLine(readsAs(REPORT));
+  const call = await line.ring();
+  await call.say(`caller: ${said}`);
+  await call.hangUp();
+  await isReported(line);
+  expect(line.items()[0]!.scrubbedTranscript?.map(({ text }) => text)).toEqual([said]);
+});
+
 test.each([
   ["has nothing to say", async () => undefined],
   [

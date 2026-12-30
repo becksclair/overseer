@@ -2182,6 +2182,55 @@ for (const way of ["placed", "made back to her"])
     expect(summed[1]!.foundOnCall).toEqual(summed[0]!.foundOnCall);
   });
 
+for (const way of ["placed", "made back to her"])
+  test.each([
+    ["en", "Your verification code: 4471. Bring it on Thursday at five."],
+    ["es-ES", "Código de seguridad: 447. Tráelo el jueves, que caducidad 12/06."],
+    ["es-ES", "La clave: 4471, y el código de verificación: KMTVQR. El jueves a las cinco."],
+    ["it-IT", "PIN: 4471. OTP: 480216, valido fino a giovedì."],
+  ] as const)(
+    `the owner reads all that the place said on a call ${way} in %s: %s`,
+    async (language, said) => {
+      const isBack = way === "made back to her";
+      const options = { summarizeCall: async () => said };
+      const line = isBack
+        ? await callsOff(options)
+        : { ...(await setup(options)), back: undefined };
+      if (!isBack) await line.places(language, { mandate: { action: "information" } });
+      const call = line.back ?? (await line.rings("outbound"));
+      call.says("user", said, 2_000);
+      await call.hangUp();
+
+      const reports = isBack ? line.ofBacks : line.reports;
+      await until(() => reports().length > 0);
+      expect(reports()).toEqual([expect.stringContaining(said)]);
+      const items = line.work.ledger.phoneErrands.listInboxItems({ limit: 50 });
+      const spoken = items.flatMap(({ scrubbedTranscript = [] }) => scrubbedTranscript);
+      expect(spoken.map(({ text }) => text)).toContain(said);
+    },
+  );
+
+test("card details and passwords of a call stay out of its report, and take nothing else with them", async () => {
+  const card = "It is 4111 1111 1111 1111, expires 12/27.";
+  const summary = "They gave the wifi password: harbour7, and they open on Thursday at nine.";
+  const line = await setup({ summarizeCall: async () => summary });
+  await line.places("en", { mandate: { action: "information" } });
+  const call = await line.rings("outbound");
+  call.says("user", card, 1_000);
+  // Which of them it is shows only in what was said before.
+  call.says("user", "Verification code: 739. PIN: 4802. We open on Thursday.", 2_000);
+  await call.hangUp();
+  await until(() => line.reports().length > 0);
+
+  expect(line.reports()).toEqual([
+    expect.stringContaining("wifi password: [REDACTED], and they open on Thursday at nine."),
+  ]);
+  const stored = JSON.stringify(line.work.ledger.phoneErrands.listInboxItems({ limit: 50 }));
+  expect(stored).toContain("We open on Thursday.");
+  for (const secret of ["4111", "12/27", "739", "4802", "harbour7"])
+    expect(stored).not.toContain(secret);
+});
+
 test("work that failed stays out of a report if nothing says which call it was for", async () => {
   const summed: SummarizedCall[] = [];
   const line = await setup({

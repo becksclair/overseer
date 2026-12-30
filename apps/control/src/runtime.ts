@@ -240,7 +240,6 @@ import {
   IncomingCallReports,
   saidOnCall,
 } from "./incoming-call-reports.ts";
-import { scrubPersonalData } from "./personal-data-scrubber.ts";
 import { desktopTelemetry } from "./desktop-telemetry.ts";
 import { note } from "./diagnostic-note.ts";
 import { withToolDiagnostics } from "./diagnostic-tools.ts";
@@ -4339,7 +4338,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     ledger,
     read: options.readIncomingCall,
     localeOf: (sessionId) => sessionLocale(sessionId),
-    scrub: (text) => scrubPersonalData(text, { stripForbiddenSections: true }),
     timeZone: options.phoneTimeZone,
     publish: (event) => service.publish(event),
     onError: options.onError,

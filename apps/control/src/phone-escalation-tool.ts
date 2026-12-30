@@ -5,6 +5,7 @@ import { z } from "zod";
 import { OUTBOUND_OWNER_ESCALATION_TOOL_NAME } from "./external-phone-policy.ts";
 import {
   applyAsyncScrubber,
+  cardsIn,
   scrubPersonalData,
   type AsyncPersonalDataScrubber,
   type PersonalDataScrubOptions,
@@ -173,9 +174,11 @@ const unavailable = {
 
 async function cleanField(
   raw: string,
+  reportOf: PersonalDataScrubOptions["reportOf"],
   options: Pick<BindOwnerEscalationToolOptions, "extraSecrets" | "extraScrubber" | "asyncScrubber">,
 ): Promise<string> {
   const syncScrubbed = scrubPersonalData(raw, {
+    reportOf,
     extraSecrets: options.extraSecrets,
     extraScrubber: options.extraScrubber,
   });
@@ -238,11 +241,12 @@ export function bindOwnerEscalationTool(
       const parsed = escalateToOwnerArgsSchema.safeParse(rawArgs);
       if (!parsed.success) return invalid;
 
-      const summary = await cleanField(parsed.data.summary, options);
-      const question = await cleanField(parsed.data.question, options);
-      const proposal =
-        parsed.data.proposal &&
-        (await cleanProposal(parsed.data.proposal, (raw) => cleanField(raw, options)));
+      // The owner reads all that the place said, codes too.
+      const cards = cardsIn(JSON.stringify(parsed.data));
+      const clean = (raw: string) => cleanField(raw, cards, options);
+      const summary = await clean(parsed.data.summary);
+      const question = await clean(parsed.data.question);
+      const proposal = parsed.data.proposal && (await cleanProposal(parsed.data.proposal, clean));
       if (!current()) return stale;
       if (!summary || !question) return invalid;
 
