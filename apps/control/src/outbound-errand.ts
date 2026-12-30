@@ -1704,6 +1704,13 @@ function standingAfterCall(
   return standing ?? earlier;
 }
 
+/** What the next call still has to change, because nothing was agreed on this one. */
+const stillToPutRight = (
+  { brief }: PhoneErrandRecord,
+  { agreement }: PhoneOutcomeExtraction,
+  calendarAttempted: boolean,
+) => (agreement === "none" && !calendarAttempted ? brief?.toPutRight : undefined);
+
 /** In place of the session of a chat message, for an outcome that she writes about herself. */
 const OWN_POST = "own-post";
 
@@ -3810,16 +3817,20 @@ export class OutboundErrandOrchestrator {
 
     // The owner's Yes to a question from a call keeps its authority, unless that call clearly
     // settled something. While that is in doubt, the caller asks the venue before booking.
-    const earlier = errand.brief?.earlierCommitment;
+    const { earlierCommitment: earlier, toPutRight, checkStatusFirst } = errand.brief ?? {};
+    // What stands there is known then, and changing it is what the owner is asked about.
+    const isStillToChange =
+      toPutRight && !checkStatusFirst && (answersCallQuestion || errand.state !== "uncertain");
     const keepsAuthority =
-      answersCallQuestion && !statusOnly && (earlier === "none" || earlier === "possible");
+      !statusOnly &&
+      (isStillToChange || (answersCallQuestion && (earlier === "none" || earlier === "possible")));
     const mustCheckStatusFirst =
       !keepsAuthority &&
       (statusOnly ||
         errand.state === "awaiting_venue_callback" ||
         errand.state === "uncertain" ||
         errand.commitmentLocked ||
-        errand.brief?.checkStatusFirst === true);
+        checkStatusFirst === true);
     const updatedErrand = this.#persistOwnerAnswerOnErrand(errandId, cleanAnswer, {
       checkStatusFirst: mustCheckStatusFirst,
       // Errands from before this was recorded say nothing about their earlier calls.
@@ -6187,13 +6198,16 @@ export class OutboundErrandOrchestrator {
         active.checkStatusFirst ? undefined : review,
         !!active.savesFor?.size,
       );
+      const toPutRight = wasHeard
+        ? stillToPutRight(existingErrand, extraction, !!active.savesFor?.size)
+        : existingErrand.brief?.toPutRight;
       const nextBriefSnapshot = existingErrand.brief
         ? {
             ...existingErrand.brief,
             pendingDialReason: undefined,
-            ...(wasHeard && { toPutRight: undefined }),
+            toPutRight,
             earlierCommitment,
-            ...(extraction.classification === "uncertain" && shouldLockCommitment
+            ...(extraction.classification === "uncertain" && shouldLockCommitment && !toPutRight
               ? { checkStatusFirst: true }
               : {}),
           }
@@ -6702,11 +6716,19 @@ export class OutboundErrandOrchestrator {
     }
     if (call.isDecided)
       return notRung("The report of this call is written already, so nobody rings by itself now.");
-    if (state === "uncertain" || brief.earlierCommitment === "possible" || brief.checkStatusFirst)
+    const isUnclear =
+      state === "uncertain" || brief.earlierCommitment === "possible" || brief.checkStatusFirst;
+    const isAgreed = state === "confirmed" || state === "partial";
+    if ((isUnclear || !isAgreed) && this.#store.getPendingDecisionCardForErrand(errandId))
+      return {
+        refused:
+          "The owner has the question that was asked on that call, and their answer decides whether the venue is rung again. Nobody rings before that.",
+      };
+    if (isUnclear)
       return notRung(
         "That call was only to ask how things stand, or it is unclear what came of it, so nobody rings to change it.",
       );
-    if (state !== "confirmed" && state !== "partial")
+    if (!isAgreed)
       return notRung(
         "This errand waits for something else, or nothing was agreed, so nobody rings now.",
       );
@@ -7221,7 +7243,11 @@ export class OutboundErrandOrchestrator {
           ...(matchedErrand.brief && {
             brief: {
               ...matchedErrand.brief,
-              toPutRight: undefined,
+              toPutRight: stillToPutRight(
+                matchedErrand,
+                extraction,
+                !!inboundState?.savesFor?.size,
+              ),
               earlierCommitment: standingAfterCall(
                 matchedErrand,
                 extraction,

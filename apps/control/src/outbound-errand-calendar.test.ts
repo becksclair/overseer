@@ -103,6 +103,7 @@ async function bookingCall(
   let at = now;
   let isAsked: boolean | undefined;
   let review = "review" in options ? options.review : confirmed;
+  let backReview = confirmed;
   const calendar = paCalendarCreateEvent(
     { paCalendarId: "bookings@group.calendar.google.com" },
     {
@@ -143,7 +144,7 @@ async function bookingCall(
       calendarSaveWaitMs: options.calendarSaveWaitMs,
       getPhoneLineSettings: () => ledger.phoneLineSettings(),
       judgeErrand: async () => review && { ...review, ...(plans && { objectiveResolved: true }) },
-      judgeCallback: async () => confirmed,
+      judgeCallback: async () => backReview,
       readCallBack: ringsAbout(),
       lookAgain: options.look,
       summarizeCall: async (call) => {
@@ -215,11 +216,13 @@ async function bookingCall(
     dialedNumber: phoneNumber,
     callDirection: "outbound",
   });
-  const binding = errands.wrapPhoneCalendarBinding(
-    phoneSessionId,
-    calendar.bind(() => live),
-    { isCurrent: () => live, pendingTurns: () => undefined },
-  );
+  const bind = () =>
+    errands.wrapPhoneCalendarBinding(
+      phoneSessionId,
+      calendar.bind(() => live),
+      { isCurrent: () => live, pendingTurns: () => undefined },
+    );
+  let binding = bind();
   const { errandId } = placed;
   return {
     /** The scheduled work runs at that time. Returns what the call it places knows, if there is one. */
@@ -228,16 +231,22 @@ async function bookingCall(
       await errands.processScheduledWork();
       return errands.pendingCalls().at(-1)?.brief.renderedPrompt;
     },
+    /** The venue answers that call. */
+    join() {
+      phoneSessionId = `phone-${at}`;
+      errands.claimPendingOutboundCall({
+        phoneSessionId,
+        dialedNumber: phoneNumber,
+        callDirection: "outbound",
+      });
+      live = true;
+      binding = bind();
+      messages.length = 0;
+    },
     /** That call ends, answered or not. */
     async nextEnds(lines: string[]) {
-      phoneSessionId = `phone-${at}`;
       const isAnswered = lines.length > 0;
-      if (isAnswered)
-        errands.claimPendingOutboundCall({
-          phoneSessionId,
-          dialedNumber: phoneNumber,
-          callDirection: "outbound",
-        });
+      if (isAnswered) this.join();
       messages.length = 0;
       options.lines = lines;
       if (isAnswered) return this.hangUp();
@@ -263,6 +272,8 @@ async function bookingCall(
       }),
     /** What the review of the next calls says. */
     judge: (next: ErrandReview) => void (review = next),
+    /** The same for what the venue says when it rings back. */
+    judgeBack: (next: ErrandReview) => void (backReview = next),
     resume: (decision: "resume" | "cancel" | "status") =>
       errands.resumeErrandWithOwnerAnswer(errandId, "Solo pregunta cómo está.", {
         source: "owner_chat",
@@ -304,11 +315,15 @@ async function bookingCall(
     /** The same, and the owner presses "No, cancel". */
     async refuse() {
       await this.ask();
+      await this.answer("no");
+    },
+    /** The owner presses that on the card of the question. */
+    async answer(selectedOptionId: "yes" | "no") {
       const card = ledger.phoneErrands.getPendingDecisionCardForErrand(errandId)!;
       const answer = await errands.answerDecisionCard({
         cardId: card.cardId,
         revision: card.revision,
-        selectedOptionId: "no",
+        selectedOptionId,
         clientRequestId: "answer",
       });
       expect(answer.status).toBe("accepted");
@@ -583,6 +598,86 @@ describe("when what was booked does not suit the owner after all", () => {
     expect(await call.nextCall("2026-12-24T12:00:00.000Z")).toContain(WRONG);
   });
 
+  const OPEN: ErrandReview = { verdict: "answered", commitment: "none", evidence: 0 };
+  const UNCLEAR: ErrandReview = { verdict: "unverified", commitment: "possible" };
+
+  const AGAIN = "2026-12-23T18:02:00.000Z";
+  /** The call that was to change it ends with nothing agreed, and with a question if it asked one. */
+  const changesNothing = async ({
+    asks = true,
+    review = OPEN,
+    saves = false,
+  }: { asks?: boolean; review?: ErrandReview; saves?: boolean } = {}) => {
+    const call = await ringsAgain();
+    await call.hangUp();
+    await call.nextCall(LATER);
+    call.join();
+    if (asks) await call.ask();
+    if (saves) expect(await call.save()).toMatchObject({ kind: "untrusted" });
+    call.judge(review);
+    await call.hangUp();
+    return call;
+  };
+  /** The call goes out to change what stands there, and not to ask about it or add to it. */
+  const expectToChange = (prompt: string | undefined) => {
+    expect(prompt).toContain(`no para añadir otra reserva ni otro pedido: ${WRONG}`);
+    expect(prompt).not.toContain("Comprueba solo la petición");
+  };
+
+  test("the owner's yes to what they offered instead has it changed", async () => {
+    const call = await changesNothing();
+    // They have the question already, so she is not told to ask them once more.
+    expect(call.answers.at(-1)).toEqual({
+      refused: expect.stringMatching(/their answer decides.*Nobody rings before that\.$/su),
+    });
+    expect(await call.nextCall(AGAIN)).toBeUndefined();
+
+    await call.answer("yes");
+    const prompt = await call.nextCall(AGAIN);
+    expectToChange(prompt);
+    expect(prompt).toContain("¿La cojo?");
+  });
+
+  test("what they write in the chat once nothing came of that call has it changed too", async () => {
+    const call = await changesNothing({
+      asks: false,
+      review: { verdict: "changed", commitment: "none", evidence: 0 },
+    });
+    expect(await call.resume("resume")).toMatchObject({ action: "dialing" });
+    expectToChange(await call.nextCall(AGAIN));
+  });
+
+  test.each([
+    ["was agreed on that call", { review: UNCLEAR }],
+    ["she saved on it", { saves: true }],
+  ])("their yes has the venue asked first when it is unclear what %s", async (_what, ended) => {
+    const call = await changesNothing(ended);
+    await call.answer("yes");
+    expect(await call.nextCall(AGAIN)).toContain("Comprueba solo la petición");
+  });
+
+  test("their yes has the venue asked first after a restart in the middle of that call", async () => {
+    const call = await ringsAgain();
+    await call.hangUp();
+    await call.nextCall(LATER);
+    call.join();
+    await call.ask();
+    call.ledger.phoneErrands.recoverOnStartup(LATER);
+    call.restart();
+    await call.answer("yes");
+    expect(call.errand().brief).toMatchObject({ checkStatusFirst: true, toPutRight: WRONG });
+  });
+
+  test("a call back that settles nothing leaves it to be changed as well", async () => {
+    const call = await ringsAgain();
+    await call.hangUp();
+    await call.nextCall(LATER);
+    await call.nextEnds([]);
+    call.judgeBack(OPEN);
+    await call.ringsBack(async () => true);
+    expect(call.errand().brief?.toPutRight).toBe(WRONG);
+  });
+
   test("it is over once they have changed it", async () => {
     let isWrong = true;
     const call = await bookingCall({
@@ -732,8 +827,6 @@ describe("when what was booked does not suit the owner after all", () => {
     expect(call.messages).toEqual([expect.stringContaining(RINGS)]);
     expect(call.dials).toEqual([now, LATER]);
   });
-
-  const UNCLEAR: ErrandReview = { verdict: "unverified", commitment: "possible" };
 
   test("nobody rings to change what may not have been agreed, or what was only asked about", async () => {
     const call = await ringsAgain({ review: UNCLEAR });
