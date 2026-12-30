@@ -11,10 +11,12 @@ const plain = (code: string) =>
 test.each([
   ["desktop", "./desktop-app.ts", "renderQuestion();"],
   ["Android", "../../android/src/main.ts", "notePrompt();"],
-])("the inbox of the %s app hears of all that waits behind it", async (_, path, notes) => {
+])("the inbox of the %s app hears of all that waits behind it", async (platform, path, notes) => {
   const source = await Bun.file(new URL(path, import.meta.url)).text();
   for (const line of [
-    "createOwnCards(() => { phoneInbox.questionsChanged(); attention.check(); });",
+    platform === "Android"
+      ? "createOwnCards(() => { syncControlWork(); phoneInbox.questionsChanged(); attention.check(); });"
+      : "createOwnCards(() => { phoneInbox.questionsChanged(); attention.check(); });",
     "const waitingCards = () => [...ownCards.waiting(), ...ownerCards.shown().cards];",
     "waitingCards, showCard: showWaitingCard, onUntold: showError,",
     "onDecidedElsewhere: ownCards.remove,",

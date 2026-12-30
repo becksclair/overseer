@@ -9,6 +9,7 @@ public class ControlResumeTest {
     @Test public void speechNeedsAnAcknowledgementOnEachConnection() throws Exception {
         var request = call.bootstrap("start", "phone", null);
         assertEquals(1, request.getInt("ownerSpeech"));
+        assertEquals(1, request.getInt("phoneCallAlerts"));
         assertTrue(call.session(request.put("connectionEpoch", 1), null));
         assertTrue(call.ownerSpeech);
         call.beginAttempt();

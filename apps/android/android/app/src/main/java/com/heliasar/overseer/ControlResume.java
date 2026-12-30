@@ -53,6 +53,7 @@ final class ControlResume {
             .put("phoneActions", 1).put("intentActions", 1).put("callLocality", 1);
         message.put("ownerSpeech", 1);
         if (visit) message.put("visit", true);
+        else message.put("phoneCallAlerts", 1);
         // The phone can join for text and actions while the same call still uses wrist audio.
         if (voiceCallId == null && wrist != null && wrist.session().equals(sessionId))
             return message.put("voiceCallId", wrist.call());

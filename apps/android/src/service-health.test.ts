@@ -6,7 +6,7 @@ import { watchServiceHealth } from "./service-health.ts";
 const origin = "https://service.invalid";
 const ok = { status: 200, data: { ok: true }, headers: {}, url: origin + "/health" };
 
-test("each interval with control traffic saves one probe, silence and disconnects restore it", async () => {
+test("a ready, quiet control connection needs no further probes until it disconnects", async () => {
   using clock = stoppedClock();
   let ready = true;
   let requests = 0;
@@ -20,17 +20,11 @@ test("each interval with control traffic saves one probe, silence and disconnect
       return ok;
     },
   );
-  for (let i = 0; i < 30; i++) {
-    watch.heardFromService();
-    await clock.pass(2000);
-  }
+  await clock.pass(60_000);
   expect(requests).toBe(1);
-  await clock.pass(2000);
-  expect(requests).toBe(2);
-
-  watch.heardFromService();
   ready = false;
-  await clock.pass(2000);
+  watch.controlChanged();
+  await clock.pass(4001);
   expect(requests).toBe(3);
   await watch.stop();
   await clock.pass(4000);
@@ -49,7 +43,6 @@ test("a failed HTTP probe still gets a recovery edge, even while control works",
       return ok;
     },
   );
-  watch.heardFromService();
   await clock.pass(2001);
   expect(results).toEqual([false, true]);
   await watch.stop();
@@ -106,7 +99,6 @@ test("a queued message wakes on HTTP recovery even with uninterrupted control re
       return ok;
     },
   );
-  const traffic = setInterval(() => watch.heardFromService(), 1000);
   await clock.pass(1001);
   http = false;
   let sent = 0;
@@ -117,6 +109,5 @@ test("a queued message wakes on HTTP recovery even with uninterrupted control re
   await clock.pass(2000);
   expect(sent).toBe(1);
   await pending;
-  clearInterval(traffic);
   await watch.stop();
 });
