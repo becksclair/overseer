@@ -1,5 +1,15 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { accessSync, constants, existsSync, readFileSync, statSync } from "node:fs";
+import {
+  accessSync,
+  constants,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { OperatorToolBinding, Sources } from "@overseer/operator-contract";
@@ -11,6 +21,9 @@ import { scriptClock } from "./script-clock.ts";
 import {
   accessOf,
   callsLeft,
+  type Restored,
+  restoreScript,
+  saveScript,
   type ScriptAccess,
   scriptWith,
   SESSION_KEPT,
@@ -40,7 +53,7 @@ const guidance = (keeps: string) =>
 
 /** What she is told of her session where she talks with somebody herself. */
 export const OWN_NODE_REPL_GUIDANCE = guidance(
-  "What you define stays for later calls, in the owner's own conversation however long the break. What was defined on a phone call ends with it. After `js_reset`, a call that was stopped or ran out of time or a restart of Overseer the session begins empty.",
+  "What you define stays for later calls, in the owner's own conversation however long the break. What was defined on a phone call ends with it. A restart of Overseer, or a call that was stopped or ran out of time, sets it back to how it was after your last finished script. Data comes back, but nothing that only lives in the process, such as functions, imported modules and open connections. Your next result names what is gone. After `js_reset` the session begins empty.",
 );
 /** What workers and the runs that she starts by herself are told of theirs. */
 export const NODE_REPL_GUIDANCE = guidance(
@@ -205,6 +218,10 @@ export type NodeReplWorkerPoolOptions = {
   idleTtlMs?: number;
   /** Asked once a session was idle for that long, and again each time that it stays. */
   staysOpen?: (sessionId: string) => boolean;
+  /** Where the variables of each session that stays open are saved, for when its process is gone. */
+  savedIn?: string;
+  /** Changes with each Reset. What was saved before it never comes back, even if this ran elsewhere. */
+  resetAt?: (sessionId: string) => number;
   cwd?: string;
   env?: NodeJS.ProcessEnv;
   getSecrets?: () => Iterable<string>;
@@ -250,6 +267,10 @@ const DEFAULT_IDLE_TTL_MS = 10 * 60_000;
 const NO_LIMIT_MS = 2 ** 31 - 1;
 const HOST_TIMEOUT_GRACE_MS = 5_000;
 const SHUTDOWN_GRACE_MS = 1_000;
+/** How long a shutdown waits for variables that are being saved. */
+const SAVE_GRACE_MS = 5_000;
+/** Far more than any save takes. After that something in the session never ends. */
+const STUCK_MS = 5 * 60_000;
 const MAX_STDERR_CHARS = 2_048;
 
 const STRIPPED_CHILD_ENV_NAME =
@@ -604,6 +625,11 @@ class SessionKernel {
   }
 }
 
+/** What is saved with the variables of a session. */
+type SavedAbout = { sources: Sources; moduleDirs: string[] };
+/** The last good file, while the next one is written. */
+const before = (file: string) => `${file}.before`;
+
 export class NodeReplWorkerPool {
   readonly binaryPath: string | null;
 
@@ -612,6 +638,15 @@ export class NodeReplWorkerPool {
   private readonly endTurnTimeoutMs: number;
   private readonly idleTtlMs: number;
   private readonly staysOpen: (sessionId: string) => boolean;
+  private readonly savedIn?: string;
+  private readonly resetAt: (sessionId: string) => number;
+  private readonly saving = new Set<Promise<void>>();
+  /** Files that a session is writing right now. */
+  private readonly writing = new Set<string>();
+  /** What she has yet to be told of a session, with its next result. */
+  private readonly notices = new Map<string, string>();
+  /** The module folders that were added to a process. It keeps them when its session is emptied. */
+  private readonly moduleDirs = new WeakMap<SessionKernel, Set<string>>();
   private readonly cwd?: string;
   private readonly env?: NodeJS.ProcessEnv;
   private readonly getSecrets?: () => Iterable<string>;
@@ -645,6 +680,8 @@ export class NodeReplWorkerPool {
     this.idleTtlMs =
       options.idleTtlMs === undefined ? DEFAULT_IDLE_TTL_MS : Math.max(0, options.idleTtlMs);
     this.staysOpen = options.staysOpen ?? (() => false);
+    this.savedIn = options.savedIn;
+    this.resetAt = options.resetAt ?? (() => 0);
     this.cwd = options.cwd;
     this.env = options.env;
     this.getSecrets = options.getSecrets;
@@ -765,13 +802,17 @@ export class NodeReplWorkerPool {
     return wrapped;
   }
 
-  /** Nothing of it is left in the session. */
   /** A script of the host, and what it writes. */
-  private async runOwn(kernel: SessionKernel, code: string, signal?: AbortSignal): Promise<string> {
+  private async runOwn(
+    kernel: SessionKernel,
+    code: string,
+    signal?: AbortSignal,
+    timeoutMs = this.initTimeoutMs,
+  ): Promise<string> {
     const raw = await kernel.sendRequest(
       "tools/call",
-      { name: NODE_REPL_JS_TOOL_NAME, arguments: { code } },
-      { timeoutMs: this.initTimeoutMs, signal },
+      { name: NODE_REPL_JS_TOOL_NAME, arguments: { code, timeout_ms: NO_LIMIT_MS } },
+      { timeoutMs, signal },
     );
     const { content, isError } = raw as McpToolCallResult;
     const text = (content ?? []).map((one) => (one.type === "text" ? one.text : "")).join("");
@@ -779,10 +820,155 @@ export class NodeReplWorkerPool {
     return text;
   }
 
-  private async giveTools(kernel: SessionKernel, signal?: AbortSignal): Promise<void> {
-    const isKept = (await this.runOwn(kernel, SESSION_TOOLS_SETUP, signal)) === SESSION_KEPT;
-    if (!isKept) this.read.delete(kernel);
+  private async giveTools(
+    sessionId: string,
+    kernel: SessionKernel,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    try {
+      const isKept = (await this.runOwn(kernel, SESSION_TOOLS_SETUP, signal)) === SESSION_KEPT;
+      if (!isKept) {
+        this.read.delete(kernel);
+        await this.restore(sessionId, kernel, signal);
+      }
+    } catch (error) {
+      // Nobody knows how far it came, and all of it is in the file.
+      if (this.placeOf(sessionId)) await this.evictWedgedKernel(sessionId, kernel);
+      throw error;
+    }
     this.withTools.add(kernel);
+  }
+
+  private savedAt(sessionId: string): string | undefined {
+    const name = `${encodeURIComponent(sessionId)}@${this.resetAt(sessionId)}`;
+    return this.savedIn && join(this.savedIn, name);
+  }
+
+  /** Where the variables of a session are saved, if the owner can go on with it. */
+  private placeOf(sessionId: string): string | undefined {
+    return this.staysOpen(sessionId) ? this.savedAt(sessionId) : undefined;
+  }
+
+  /** Every saved file, with the session that it is of. */
+  private allSaved(): { file: string; sessionId: string }[] {
+    if (!this.savedIn || !existsSync(this.savedIn)) return [];
+    return readdirSync(this.savedIn).flatMap((name) => {
+      try {
+        const sessionId = decodeURIComponent(name.split("@")[0]!);
+        return [{ file: join(this.savedIn!, name), sessionId }];
+      } catch {
+        // It is none of these.
+        return [];
+      }
+    });
+  }
+
+  private deleteSaved(sessionId: string): void {
+    this.notices.delete(sessionId);
+    for (const saved of this.allSaved())
+      if (saved.sessionId === sessionId) rmSync(saved.file, { force: true });
+  }
+
+  /** Deletes what is saved of sessions that the owner cannot go on with, and from before a Reset. */
+  deleteUnused(): void {
+    for (const { file, sessionId } of this.allSaved()) {
+      const place = this.placeOf(sessionId);
+      const isUsed = place && (file === place || file === before(place));
+      if (!isUsed && !this.writing.has(file)) rmSync(file, { force: true });
+    }
+  }
+
+  /**
+   * Saves the variables after a script or a new module folder. The last file stays beside it until the
+   * new one is whole, so that she is never given older values without a word.
+   */
+  private async save(sessionId: string, kernel: SessionKernel, epoch: number): Promise<void> {
+    const file = this.placeOf(sessionId);
+    if (!file) return;
+    const part = `${file}.part`;
+    const isCurrent = () => (this.closeEpochs.get(sessionId) ?? 0) === epoch;
+    this.writing.add(part);
+    try {
+      mkdirSync(this.savedIn!, { recursive: true, mode: 0o700 });
+      if (existsSync(file)) renameSync(file, before(file));
+      const about = {
+        sources: this.read.get(kernel)?.current ?? [],
+        moduleDirs: [...(this.moduleDirs.get(kernel) ?? [])],
+      } satisfies SavedAbout;
+      await this.runOwn(kernel, saveScript(file, about), undefined, STUCK_MS);
+      rmSync(before(file), { force: true });
+    } catch (error) {
+      if (!kernel.isAlive || !isCurrent()) return;
+      if (error instanceof Error && error.name === "TimeoutError")
+        return await this.evictWedgedKernel(sessionId, kernel);
+      this.notices.set(
+        sessionId,
+        `Your variables could not be saved, so a restart would take you back to those before: ${String(error)}`,
+      );
+    } finally {
+      this.writing.delete(part);
+      // It was closed or reset in the meantime.
+      if (!this.closed && (!isCurrent() || this.placeOf(sessionId) !== file))
+        for (const one of [file, part, before(file)]) rmSync(one, { force: true });
+    }
+  }
+
+  private async saveInTurn(sessionId: string, kernel: SessionKernel, epoch: number) {
+    const saved = this.save(sessionId, kernel, epoch).catch(() => undefined);
+    this.saving.add(saved);
+    await saved;
+    this.saving.delete(saved);
+  }
+
+  /** Brings back what was saved of a session into its new process, and notes what is missing. */
+  private async restore(
+    sessionId: string,
+    kernel: SessionKernel,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const place = this.placeOf(sessionId);
+    if (!place) return;
+    const isWhole = existsSync(place);
+    const file = isWhole ? place : before(place);
+    if (!existsSync(file)) return;
+    const missing: string[] = [];
+    try {
+      const { lost, about } = JSON.parse(
+        await this.runOwn(kernel, restoreScript(file), signal, STUCK_MS),
+      ) as Restored;
+      const { sources, moduleDirs } = about as SavedAbout;
+      const read = new ContextSources();
+      read.add(sources);
+      this.read.set(kernel, read);
+      missing.push(...lost.map(({ name, why }) => `\`${name}\` (${why})`));
+      for (const path of moduleDirs)
+        if (!existsSync(path) || !(await this.addModuleDir(kernel, path, signal)).isAdded)
+          missing.push(`the module folder ${path}`);
+    } catch (error) {
+      const isUnread = error instanceof Error && error.name === "TimeoutError";
+      if (!kernel.isAlive || signal?.aborted || isUnread) throw error;
+      this.deleteSaved(sessionId);
+      missing.push(`all of your variables (${String(error)})`);
+    }
+    if (isWhole && !missing.length) return;
+    const gone = missing.length
+      ? ` What was only in the old one is gone: ${missing.join(", ")}.`
+      : "";
+    const rest = isWhole
+      ? "Your other variables are as after your last finished script."
+      : "What your last script changed could not be saved, so your other variables are as before it.";
+    this.notices.set(sessionId, `Your JavaScript session runs in a new process.${gone} ${rest}`);
+  }
+
+  private async addModuleDir(kernel: SessionKernel, path: string, signal?: AbortSignal) {
+    const raw = await kernel.sendRequest(
+      "tools/call",
+      { name: NODE_REPL_ADD_MODULE_DIR_TOOL_NAME, arguments: { path } },
+      { timeoutMs: this.defaultTimeoutMs, signal },
+    );
+    const isAdded = (raw as McpToolCallResult).isError !== true;
+    if (isAdded) this.moduleDirs.set(kernel, (this.moduleDirs.get(kernel) ?? new Set()).add(path));
+    return { raw, isAdded };
   }
 
   private clearIdleTimer(sessionId: string): void {
@@ -806,6 +992,7 @@ export class NodeReplWorkerPool {
       if (live !== kernel) return;
       if (this.staysOpen(sessionId)) return this.touchIdleTimer(sessionId);
       this.kernels.delete(sessionId);
+      this.deleteSaved(sessionId);
       void live.close().finally(() => {
         if (!this.kernels.has(sessionId) && this.statuses.has(sessionId)) {
           this.updateStatus(sessionId, {
@@ -987,7 +1174,8 @@ export class NodeReplWorkerPool {
       access?: ScriptAccess;
     } = {},
   ): Promise<NodeReplCallData> {
-    return this.enqueue(sessionId, options.signal, async (epoch) => {
+    const ended = Promise.withResolvers<NodeReplCallData>();
+    const turn = this.enqueue(sessionId, options.signal, async (epoch) => {
       const kernel = await this.ensureKernel(sessionId, epoch);
       const timeoutMs = input.timeout_ms ?? this.defaultTimeoutMs;
       const callTitle = input.title ?? "js";
@@ -1002,7 +1190,7 @@ export class NodeReplWorkerPool {
       let clock: ReturnType<typeof scriptClock> | undefined;
       try {
         if (access) {
-          if (!this.withTools.has(kernel)) await this.giveTools(kernel, options.signal);
+          if (!this.withTools.has(kernel)) await this.giveTools(sessionId, kernel, options.signal);
           access.reads.add(asCarried(this.read.get(kernel)?.current ?? []));
           this.read.set(kernel, access.reads);
           const own = (clock = scriptClock(timeoutMs));
@@ -1042,7 +1230,14 @@ export class NodeReplWorkerPool {
           turnCount: prevTurns + 1,
           lastError: formatted.isError ? formatted.text || "js execution failed" : null,
         });
-        return formatted;
+        const notice = this.notices.get(sessionId);
+        this.notices.delete(sessionId);
+        const told = notice && this.scrubText(notice, options.getSecrets);
+        const result = told ? { ...formatted, text: `[${told}]\n${formatted.text}` } : formatted;
+        // She has it at once, and only her next script waits until this one is saved.
+        ended.resolve(result);
+        if (access) await this.saveInTurn(sessionId, kernel, epoch);
+        return result;
       } catch (cause) {
         // A script that was stopped takes everything in the session with it, unless it never began.
         this.withTools.delete(kernel);
@@ -1064,6 +1259,7 @@ export class NodeReplWorkerPool {
         clock?.stop();
       }
     });
+    return Promise.race([ended.promise, turn]);
   }
 
   async resetSession(
@@ -1071,6 +1267,7 @@ export class NodeReplWorkerPool {
     options: { signal?: AbortSignal; getSecrets?: () => Iterable<string> } = {},
   ): Promise<NodeReplCallData> {
     return this.enqueue(sessionId, options.signal, async () => {
+      this.deleteSaved(sessionId);
       const existing = this.kernels.get(sessionId);
       if (!existing || !existing.isAlive) {
         return {
@@ -1131,11 +1328,11 @@ export class NodeReplWorkerPool {
       });
 
       try {
-        const raw = await kernel.sendRequest(
-          "tools/call",
-          { name: NODE_REPL_ADD_MODULE_DIR_TOOL_NAME, arguments: { path } },
-          { timeoutMs: this.defaultTimeoutMs, signal: options.signal },
-        );
+        const isSaved = this.placeOf(sessionId) !== undefined;
+        if (isSaved && !this.withTools.has(kernel))
+          await this.giveTools(sessionId, kernel, options.signal);
+        const { raw, isAdded } = await this.addModuleDir(kernel, path, options.signal);
+        if (isSaved && isAdded) await this.saveInTurn(sessionId, kernel, epoch);
         const formatted = await this.formatMcpResult(raw, options.getSecrets);
         this.updateStatus(sessionId, {
           activeCallTitle: null,
@@ -1204,10 +1401,14 @@ export class NodeReplWorkerPool {
   async closeSession(sessionId: string): Promise<void> {
     this.closeEpochs.set(sessionId, (this.closeEpochs.get(sessionId) ?? 0) + 1);
     this.clearIdleTimer(sessionId);
+    // Now, as a new session can begin before the old process has ended.
+    if (!this.closed) this.deleteSaved(sessionId);
     const kernel = this.kernels.get(sessionId);
     if (kernel) {
       this.kernels.delete(sessionId);
       await kernel.close();
+      // It may have finished a file until then.
+      if (!this.closed) this.deleteUnused();
     }
     const existing = this.statuses.get(sessionId);
     if (existing) {
@@ -1223,6 +1424,7 @@ export class NodeReplWorkerPool {
   }
 
   async close(): Promise<void> {
+    await Promise.race([Promise.all(this.saving), Bun.sleep(SAVE_GRACE_MS)]);
     this.closed = true;
     for (const timer of this.idleTimers.values()) clearTimeout(timer);
     this.idleTimers.clear();
