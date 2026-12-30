@@ -22,6 +22,17 @@ Coordinate one publisher from version selection through stable verification. Che
 
 For interactive macOS desktop QA, run `mise run desktop:qa`. Use the worktree’s sky-box lease for manual checks and recording, then release it after the batch. The fixture uses a temporary session ledger and profile.
 
+## Fix what really happens
+
+Spend building, testing and review on everyday use. A fix, a guard, a test or a review "no" is warranted when one of these holds:
+
+- It would happen to the owner in ordinary use.
+- It would do real harm even once: spend money, message someone, lose data, or leave a call running unseen.
+
+Give every other finding one line in the report and move on. Once a review's blocking faults are fixed, check that small diff and merge.
+
+Put this test in every build and review brief, and describe the ordinary case there instead of listing edge cases to look for.
+
 ## Preserve intelligence by design
 
 Overseer is an intelligent assistant. Give it objectives, context, memory, capabilities and clearly defined authority. Trust it to reason, adapt and choose how to accomplish its goals.

@@ -154,7 +154,9 @@ function setup(terms = grant, paid = false, bridge?: PhoneLineControlBridge) {
       goalCalls: goals,
       ownerSession: () => sessionId,
       stopGoalCall: (s) => closed.push(s),
-      injectLiveCallContext: ({ brief }) => sim.isConnected && !!updates.push(brief),
+      // An update that takes nothing back would leave the earlier terms standing.
+      injectLiveCallContext: ({ brief, withdraws }) =>
+        !!withdraws && sim.isConnected && !!updates.push(brief),
       schedulerIntervalMs: 0,
       phoneLineControl: bridge ?? line,
       now: () => sim.now,
@@ -1756,6 +1758,10 @@ test("the venue's updated brief leaves kept-out news behind", async () => {
   expect(f.updates[0]).toContain(PART_NOT_SHOWN);
 });
 
+const otherVenue: ObjectiveGrant["contacts"][number] = {
+  name: "Other venue",
+  destination: { kind: "phone", number: "+12025550174" },
+};
 function replaceGrant(f: ReturnType<typeof setup>, terms: ObjectiveGrant) {
   const goal = f.read();
   const turn = { sessionId: "owner", id: exchange(f.ledger, "owner", terms.what, "Understood.") };
@@ -1817,7 +1823,7 @@ test("the owner can keep a call open for information while taking back permissio
   replaceGrant(f, {
     ...grant,
     what: "Only call the other venue.",
-    contacts: [{ name: "Other venue", destination: { kind: "phone", number: "+12025550174" } }],
+    contacts: [otherVenue],
   });
   await Promise.resolve();
   expect(f.hungUp).toEqual(["line-1"]);
@@ -1877,8 +1883,8 @@ test.each(["booked", "declined", "explained"])(
   },
 );
 
-test("the runtime refreshes the call on connect and drops obsolete partial and final replies", async () => {
-  const f = setup();
+/** The daemon with a voice on this call and somebody who works behind it. */
+async function withVoice(f: ReturnType<typeof setup>) {
   f.ledger.operatorDriver = "brain";
   const operator = new FakeOperator();
   operator.target.projectId = BRAIN_PROJECT_ID;
@@ -1893,6 +1899,44 @@ test("the runtime refreshes the call on connect and drops obsolete partial and f
     phoneCallControl: { endCall: async () => {}, sendDtmf: async () => {} },
   });
   const socket = await ControlSocket.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+  let session: string;
+  return {
+    operator,
+    voice,
+    runtime,
+    async connect(
+      sessionId: string,
+      callDirection: "inbound" | "outbound",
+      outboundBrief?: string,
+    ) {
+      session = sessionId;
+      const line = { sessionChannel: "phone_call", callerNumber: number, callDirection } as const;
+      const epoch = await socket.start(sessionId, line);
+      await openCall(runtime, sessionId, epoch, { ...line, outboundBrief });
+    },
+    async delegate(providerCallId: string) {
+      const before = operator.actions.length;
+      await runtime.handleOpenAiFunctionCall({
+        voiceSessionId: session,
+        providerSessionId: "rtc_" + session,
+        providerCallId,
+        name: "delegate_to_operator",
+        instruction: "Check the price for two.",
+      });
+      expect(voice.outputs.some((result) => result.providerCallId === providerCallId)).toBe(false);
+      await until(() => operator.actions.length > before, "operator to take the offer");
+    },
+    results: () => voice.outputs.map(({ output }) => output),
+    async close() {
+      socket.close();
+      await runtime.close();
+    },
+  };
+}
+
+test("the runtime refreshes the call on connect and drops obsolete partial and final replies", async () => {
+  const f = setup();
+  const { operator, voice, delegate, results, ...line } = await withVoice(f);
   try {
     await f.dial();
     const update = (text: string) =>
@@ -1906,31 +1950,13 @@ test("the runtime refreshes the call on connect and drops obsolete partial and f
     update("Only the terrace.");
     await Promise.resolve();
     expect(f.updates).toEqual([]);
-    const line = {
-      sessionChannel: "phone_call",
-      callerNumber: number,
-      callDirection: "outbound",
-    } as const;
-    const epoch = await socket.start(phoneSessionId, line);
-    await openCall(runtime, phoneSessionId, epoch, line);
+    await line.connect(phoneSessionId, "outbound");
     expect(voice.created.at(-1)?.persona.effectiveLiveInstructions).toContain("Only the terrace.");
     expect(f.updates).toEqual([expect.stringContaining("Only the terrace.")]);
 
-    const delegate = async (providerCallId: string) => {
-      const before = operator.actions.length;
-      await runtime.handleOpenAiFunctionCall({
-        voiceSessionId: phoneSessionId,
-        providerSessionId: "rtc_" + phoneSessionId,
-        providerCallId,
-        name: "delegate_to_operator",
-        instruction: "Check the price for two.",
-      });
-      expect(voice.outputs.some((result) => result.providerCallId === providerCallId)).toBe(false);
-      await until(() => operator.actions.length > before, "operator to take the offer");
-    };
-    const results = () => voice.outputs.map(({ output }) => output);
-    await delegate("first");
+    const asked = delegate("first");
     update("Forty euros at most.");
+    await asked;
     {
       using clock = stoppedClock();
       operatorReply(operator, "old-part", "Accept the 54 euro offer.");
@@ -1964,8 +1990,45 @@ test("the runtime refreshes the call on connect and drops obsolete partial and f
     update("Only after nine.");
     expect(queued()).toEqual([false, false]);
   } finally {
-    socket.close();
-    await runtime.close();
+    await line.close();
+  }
+});
+
+test.each([
+  ["forty as a new permission", '"max":40', "Fifty-four is over the forty."],
+  ["eighty as a new permission", '"max":80', "Seventy is within the eighty."],
+  ["forty as an edit", "Forty euros at most.", "Fifty-four is over the forty."],
+])("the work behind a call back goes by %s", async (_, change, answer) => {
+  const f = setup();
+  await f.dial();
+  f.connect();
+  await callBack(f);
+  const { operator, runtime, voice, delegate, results, ...line } = await withVoice(f);
+  const known = () => runtime.externalPhoneOperatorContext("return")!;
+  try {
+    await line.connect("return", "inbound");
+    expect(known()).toContain('"max":60');
+    await delegate("first");
+    const max = /\d+/.exec(change);
+    if (max) replaceGrant(f, { ...grant, spend: { currency: "EUR", max: Number(max[0]) } });
+    else await add(f, change);
+    await until(() => f.updates.length > 0, "the voice to hear the change");
+    expect(f.updates).toEqual([expect.stringContaining(change)]);
+    expect(known().split("replaces every earlier version")[1]).toContain(change);
+    operatorReply(operator, "old", "Fifty-four is within the sixty. Accept it.");
+    operatorFinish(operator, "first:completed");
+    await until(() => voice.outputs.length > 0, "outdated result");
+    expect(results()).toEqual([{ status: "cancelled" }]);
+    await delegate("second");
+    operatorReply(operator, "new", answer);
+    operatorFinish(operator, "second:completed");
+    await until(() => voice.outputs.length > 1, "revised result");
+    expect(results()[1]).toMatchObject({ status: "completed", summary: answer });
+    voice.endLine("return");
+    await line.connect("return", "outbound", "Order a cake.");
+    expect(known()).toContain("Order a cake.");
+  } finally {
+    await line.close();
   }
 });
 
@@ -1994,25 +2057,16 @@ test("an unanswered call after a grant change frees the goal immediately without
   expect(f.dials).toHaveLength(2);
 });
 
-test.each(["queued", "waiting for callback"])(
-  "a replacement while %s does not extend an earlier call",
-  async (phase) => {
-    const f = setup();
-    if (phase === "queued") await f.dial(closed);
-    else {
-      await f.dial();
-      f.connect();
-      f.sim.review = { verdict: "callback", evidence: 0 };
-      await f.end("I will call back in 30 minutes.");
-    }
-    const id = f.goals.waiting()[0]!;
-    replaceGrant(f, { ...grant, what: "A later dinner." });
-    await Promise.resolve();
-    expect(f.calls.getErrand(id)?.state).toBe("cancelled");
-    expect(f.goals.live(id)).toBeUndefined();
-    await until(() => !f.goals.waiting().length, "cancellation receipt");
-  },
-);
+test("a replacement does not extend a call that is still queued", async () => {
+  const f = setup();
+  await f.dial(closed);
+  const id = f.goals.waiting()[0]!;
+  replaceGrant(f, { ...grant, what: "A later dinner." });
+  await Promise.resolve();
+  expect(f.calls.getErrand(id)?.state).toBe("cancelled");
+  expect(f.goals.live(id)).toBeUndefined();
+  await until(() => !f.goals.waiting().length, "cancellation receipt");
+});
 
 test("a replacement survives a restart solely to receive the promised callback", async () => {
   const f = setup();
@@ -2417,6 +2471,26 @@ describe.each(["its number", "another number"] as const)("a call back from %s", 
     expect(told).not.toContain("may be agreed");
   });
 
+  test("goes on when the permission is replaced before and during it, while it covers the venue", async () => {
+    const f = setup();
+    await f.dial();
+    f.connect();
+    await callBack(f);
+    replaceGrant(f, { ...grant, spend: { currency: "EUR", max: 80 } });
+    await Promise.resolve();
+    const told = await toldOnCallBack(f, from);
+    expect(told).toContain('"max":80');
+    expect(told).toContain('"limits":[]');
+    expect(told).toContain("may be agreed on this call");
+    replaceGrant(f, { ...grant, spend: { currency: "EUR", max: 90 } });
+    await Bun.sleep(0);
+    expect(f.updates).toEqual([expect.stringContaining('"max":90')]);
+    expect(f.closed).toEqual([]);
+    replaceGrant(f, { ...grant, contacts: [otherVenue] });
+    await Promise.resolve();
+    expect(f.closed).toEqual(["return"]);
+  });
+
   test("goes by what the owner added while it was waited for, and hears what they add on it", async () => {
     const f = setup();
     await f.dial();
@@ -2424,11 +2498,14 @@ describe.each(["its number", "another number"] as const)("a call back from %s", 
     await callBack(f);
     await add(f, "Only the terrace.");
     expect(f.updates).toEqual([]);
-    expect(await toldOnCallBack(f, from)).toContain("Only the terrace.");
+    const told = await toldOnCallBack(f, from);
+    expect(told).toContain("Only the terrace.");
+    expect(told).not.toContain("weighed the condition");
     const first = Promise.withResolvers<void>();
     f.sim.beforeDial = () => first.promise;
     await add(f, "Not next to the kitchen.");
     f.sim.beforeDial = () => {};
+    expect(await toldOnCallBack(f, from)).toContain("Not next to the kitchen.");
     await add(f, "Leave my card 4111 1111 1111 1111 out of it.");
     first.resolve();
     await Bun.sleep(0);
@@ -2524,7 +2601,7 @@ test("a call back about a goal that was stopped meanwhile agrees to nothing", as
   expect(told).not.toContain("may be agreed");
 });
 
-test("a stored replacement must match the current grant for a promised callback", async () => {
+test("a promised callback goes on under each new permission that still covers the venue", async () => {
   const f = setup();
   await f.dial();
   const id = f.connect()!.errandId;
@@ -2534,6 +2611,10 @@ test("a stored replacement must match the current grant for a promised callback"
   expect(f.goals.live(id)).toBeDefined();
   replaceGrant(f, { ...grant, what: "Another dinner." });
   expect(f.goals.live(id)).toBeUndefined();
+  await Promise.resolve();
+  expect(f.goals.live(id)?.terms.what).toBe("Another dinner.");
+  expect(f.goals.waiting()).toEqual([id]);
+  replaceGrant(f, { ...grant, contacts: [otherVenue] });
   await until(() => !f.goals.waiting().length, "callback cancelled");
 });
 

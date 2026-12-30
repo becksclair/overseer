@@ -1,4 +1,5 @@
 import { expect, onTestFinished, test } from "bun:test";
+import { personaContracts } from "@overseer/personas";
 import { REDACTED_PASSPHRASE_MARKER } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
 import { captured, connect, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
@@ -68,6 +69,11 @@ test.each([
       expect(started!.persona!.voice).toBe("voice_6b3305bc96b48191b9e3161f76fea45b");
     }
     for (const own of [raw.live, RULE, "Choir rehearsal"]) expect(told).toContain(own);
+    // Told that she always speaks her own language, she translated for nobody.
+    expect(told).toContain(personaContracts(language).languages);
+    expect(told).not.toMatch(
+      /\b(?:always|only|siempre|solo|sempre)(?: \S+){0,2} (?:english|español|castellano|italiano)\b/iu,
+    );
     // The day goes by the zone of the owner, and not by the one of this computer.
     expect(told).toContain("Kiritimati");
     expect(told).not.toContain("owner_locked");

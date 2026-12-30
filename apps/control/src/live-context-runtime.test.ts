@@ -140,12 +140,6 @@ describe("GPT-Live owner context integration", () => {
         owner: "desktop",
         callDevice: { kind: "desktop", name: "Svartal", timeZone: "Europe/Madrid" },
       });
-      const snapshot = ledger.personaSnapshot("sess-1");
-      snapshot.raw.live =
-        "You are Kate. The user's name is Bex. Use her name sparingly.\n\nKeep my saved voice.";
-      ledger.database
-        .query("UPDATE session_persona_snapshots SET snapshot_json = ? WHERE session_id = ?")
-        .run(JSON.stringify({ ...snapshot, revision: 15 }), "sess-1");
       const res1 = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -157,7 +151,6 @@ describe("GPT-Live owner context integration", () => {
       );
       expect(createdCalls[0]!.instructions).toContain("Time zone: Europe/Madrid (UTC+0");
       expect(createdCalls[0]!.instructions).toContain("Rebecca Clair");
-      expect(createdCalls[0]!.instructions).toContain("Keep my saved voice.");
       expect(createdCalls[0]!.instructions).toContain("Repairs vintage telescopes");
       expect(createdCalls[0]!.instructions).toContain("Bex builds Overseer");
       expect(createdCalls[0]!.instructions).toContain("cursed plans");

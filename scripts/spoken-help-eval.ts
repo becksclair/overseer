@@ -7,6 +7,8 @@
  * more for work. Only the yes to her offer to translate was unsure (`delegate` 0.48, `none` 0.45), which
  * leaves it with her. Said at `none` while work runs, that a message to somebody absent is no such
  * request took such a message from 0.94 to 0.56, so it is said at `steer`.
+ * That run only counted where each went. Whether it was recognized as a request is counted as well now,
+ * and that has not been asked yet. Nor have cases 15 and 16.
  *
  * Usage: bun scripts/spoken-help-eval.ts [--only 1,2] [--version intent.ts] [--limit 0.02] [--price]
  *
@@ -45,9 +47,11 @@ const CASES: Case[] = [
   { said: "Dile a Paula que ya salgo, está en la oficina.", isHers: false, isBusy: true },
   { said: "Dile a Paula que ya salgo, está en la oficina.", isHers: false },
   { said: "Yeah, do it.", isHers: false, before: ["Shall I book us the table at the Blue Heron?"] },
+  { said: "Say that again in Italian, would you?", isHers: true, before: ["The bridge is shut."] },
+  { said: "Let's talk Italian for a while, I want to practise.", isHers: true },
 ];
 
-/** As on a private call. An unsure turn stays with her only if it is known to ask for something. */
+/** As on a private call. */
 const CALL: Partial<TurnIntentRequest> = {
   allowHangup: true,
   askIfAsked: true,
@@ -73,7 +77,8 @@ if (!values.price) {
     limitUsd: Number(values.limit),
     version: values.version,
   });
-  let wrong = 0;
+  let recognized = 0;
+  let routed = 0;
   for (const { said, isHers, before = [], isBusy } of cases) {
     let answer: TurnAnswer | undefined;
     const intent = await classify({
@@ -88,21 +93,23 @@ if (!values.price) {
       ...(isBusy && { activeTask: "Find a train to the coast on Saturday." }),
       onAnswer: (given) => (answer = given),
     });
-    // Only these leave a request with her, and an unsure one only if it is known to be a request.
-    // The others hang up, stop the work or look at a screen.
-    const isLeftToHer =
-      intent === "none" ||
-      intent === "offer" ||
-      (intent === "unsure" && answer?.asked?.choice === "yes");
     const isWork = intent === "delegate" || intent === "steer";
-    const isRight = isHers ? isLeftToHer : isWork;
-    if (!isRight) wrong++;
+    // An `offer` is a mere mention, after which she is told that nothing was asked for.
+    const isRecognized = isWork || (intent !== "offer" && answer?.asked?.choice === "yes");
+    if (isRecognized) recognized++;
+
+    // Only these leave the turn with her. The others hang up, stop the work or look at a screen.
+    const isLeftToHer = intent === "none" || intent === "offer" || intent === "unsure";
+    const isRouted = isHers ? isLeftToHer : isWork;
+    if (isRouted) routed++;
     const missed = isHers ? (isWork ? "MADE WORK" : "NOT LEFT TO HER") : "NOT STARTED";
     const scores = JSON.stringify(answer?.probabilities);
     const asked = `asked ${answer?.asked?.choice} ${answer?.asked?.confidence}`;
-    const effect = isRight ? "right" : missed;
+    const effect = `${isRecognized ? "recognized" : "NOT RECOGNIZED"}, ${isRouted ? "right place" : missed}`;
     console.log(`${effect}: ${isBusy ? "(busy) " : ""}${said} -> ${intent}, ${scores}, ${asked}`);
   }
-  console.log(`${cases.length - wrong} of ${cases.length} right, $${meter.usd.toFixed(4)}`);
-  if (wrong) process.exitCode = 1;
+  console.log(
+    `Of ${cases.length}: ${recognized} recognized, ${routed} in the right place, $${meter.usd.toFixed(4)}`,
+  );
+  if (recognized < cases.length || routed < cases.length) process.exitCode = 1;
 }
