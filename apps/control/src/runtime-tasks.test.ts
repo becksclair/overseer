@@ -566,6 +566,11 @@ const known = (...since: string[]) =>
     ...since.map((text) => ({ role: "assistant", text })),
   ])}`;
 
+const countsFiles = (thread: FakeOperator) => {
+  operatorReply(thread, "first", "Two hundred files");
+  operatorFinish(thread, "run-1:completed");
+};
+
 describe("sending work back to the operator", () => {
   test("a Brain retry cannot overtake the addition already resolving when the first run fails", async () => {
     const operator = new FakeOperator();
@@ -5266,11 +5271,7 @@ describe("sending work back to the operator", () => {
       onError: (error) => errors.push(error),
       judgeNarration: () => verdict.promise,
     });
-    const finishes = (thread: FakeOperator) => {
-      operatorReply(thread, "first", "Two hundred files");
-      operatorFinish(thread, "run-1:completed");
-    };
-    finishes(operator);
+    countsFiles(operator);
     operator.emit({
       kind: "progress",
       eventId: "read",
@@ -5288,7 +5289,7 @@ describe("sending work back to the operator", () => {
 
     // The thread still has all of it.
     const thread = new FakeOperator();
-    finishes(thread);
+    countsFiles(thread);
     const next = await createT3OperatorRuntime({ ledgerPath, operators: managerFor(thread) });
     const told = () =>
       next.ledger
