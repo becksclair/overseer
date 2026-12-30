@@ -1164,7 +1164,7 @@ export function verifyRun(scenario: Scenario, run: RunEvidence): Check[] {
   );
   add(
     "authorization:review-evidence",
-    checked && turns[checked.evidence]?.type === "UserTurnFinal",
+    checked && checked.evidence !== undefined && turns[checked.evidence]?.type === "UserTurnFinal",
     "the review must rest on something the venue said",
   );
   add(

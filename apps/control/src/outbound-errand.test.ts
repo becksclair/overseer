@@ -39,6 +39,8 @@ import {
   type ExternalPhonePolicyContext,
 } from "./external-phone-policy.ts";
 import { Ledger } from "./ledger.ts";
+import { errandTexts } from "./errand-texts.ts";
+import { exchange, startSession } from "./main-conversation-fixture.ts";
 import { configureNowFollowupWrite, NOW_FOLLOWUP_NOTE_PATH } from "./now-followup-tool.ts";
 import { PhoneLineControlBridge } from "./phone-line-control.ts";
 import { rehearsalGoal } from "./restaurant-rehearsal.ts";
@@ -3278,10 +3280,16 @@ async function openCall(
   }
 }
 
+const textsOf = (persona: string) => errandTexts(persona === "marta" ? "es-ES" : "en");
+
 async function openPhoneSession(
   runtime: Runtime,
   sessionId: string,
-  extra: {
+  {
+    type = "start",
+    ...extra
+  }: {
+    type?: "start" | "resume";
     sessionChannel?: "standard" | "phone_call";
     callerNumber?: string | null;
     callDirection?: PhoneCallDirection;
@@ -3291,7 +3299,7 @@ async function openPhoneSession(
   const socket = await ControlSocket.open(`ws://127.0.0.1:${runtime.port!}/v1/control`);
   registerCleanup(() => socket.close());
   socket.send({
-    type: "start",
+    type,
     sessionId,
     provider: "openai",
     owner: "desktop",
@@ -4362,6 +4370,88 @@ describe("Wave 4A security and correctness regressions", () => {
     expect(retained[0]!.scope).toEqual({ sessionId: "owner-included", threadGeneration: 1 });
   });
 
+  describe.each([
+    ["that asked is closed", "sky", true],
+    ["that asked is closed", "marta", true],
+    ["that asked was deleted", "sky", false],
+    ["that asked was deleted", "marta", false],
+  ] as const)("the chat %s and %s's is open", (_, open, isKept) => {
+    const other = open === "sky" ? "marta" : "sky";
+    const texts = textsOf(open);
+
+    async function calling() {
+      const fixture = await createRuntimeFixture({
+        extraRuntime: {
+          judgeErrand: async () => ({ verdict: "agreed", evidence: 0 }),
+          phoneLineControl: new FakePhoneLineControl() as unknown as NonNullable<
+            OperatorRuntimeOptions["phoneLineControl"]
+          >,
+        },
+      });
+      const { ledger, runtime } = fixture;
+      if (isKept) startSession(ledger, "asked", { persona: other });
+      startSession(ledger, "open", { persona: open });
+      // The one that they used last is closed too, and is no way to tell which one is open.
+      startSession(ledger, "used-last", { persona: other });
+      exchange(ledger, "used-last", "Hello.", "Hello.");
+      await openPhoneSession(runtime, "open", { type: "resume" });
+
+      await executeDialing(runtime.outboundErrands, "asked", {
+        goal: "Order dinner",
+        venueName: "Kebab El Sol",
+        phoneNumber: KEBAB_NUMBER,
+        contextNotes: "1x Kebab mixto con patatas",
+      });
+      runtime.outboundErrands.claimPendingOutboundCall({
+        phoneSessionId: "venue",
+        dialedNumber: KEBAB_NUMBER,
+        callDirection: "outbound",
+      });
+      const posts = () =>
+        ledger
+          .replay("open", 0)
+          .events.flatMap(({ type, payload }) =>
+            type === "AssistantTurnFinal" ? [(payload as { text: string }).text] : [],
+          );
+      return { ...fixture, errands: runtime.outboundErrands, posts };
+    }
+
+    test("a question from the call is in the language of the open one", async () => {
+      const { errands, ledger, posts } = await calling();
+      await errands.handleOwnerEscalation(makeEscalation({ sessionId: "venue" }));
+      expect(posts()).toHaveLength(1);
+      expect(posts()[0]).toStartWith(`${texts.question.heading("Kebab El Sol", false)}\n`);
+      const [card] = ledger.phoneErrands.listPendingDecisionCards();
+      expect(card).toMatchObject({
+        sessionId: "open",
+        title: texts.inbox.decisionFor("Kebab El Sol"),
+        options: [{ label: texts.action.yes }, { label: texts.action.no }, {}],
+      });
+    });
+
+    test("so is the report", async () => {
+      const { errands, posts } = await calling();
+      await errands.handlePhoneCallEnded({
+        phoneSessionId: "venue",
+        events: [transcriptEvent("UserTurnFinal", "Confirmado. Listo en 15 minutos.")],
+      });
+      expect(posts()).toHaveLength(1);
+      expect(posts()[0]).toContain(`${texts.report.goal}: `);
+    });
+
+    test("so is the notice of a restart", async () => {
+      const { errands, ledger, posts } = await calling();
+      errands.recoverOnStartup();
+      await until(() => posts().length > 0, "the notice in the open chat");
+      expect(posts()[0]).toStartWith(`Kebab El Sol — ${texts.title.cutOff}\n`);
+      expect(posts()[0]).toContain(texts.inbox.cutOffOnCall);
+      // The item stays with the chat that asked, or with the one that they used last.
+      expect(ledger.phoneErrands.getInboxSnapshot().items).toMatchObject([
+        { title: `Kebab El Sol — ${textsOf(other).title.cutOff}` },
+      ]);
+    });
+  });
+
   test("deliverOwnerChatMessage never leaks to phone_call sockets, prefers live owner sessions, and falls back to owner callback", async () => {
     const fixture = await createRuntimeFixture();
 
@@ -5010,10 +5100,9 @@ describe("Wave 4A security and correctness regressions", () => {
       });
     }
     expect(chats).toHaveLength(3);
-    expect(chats[0]!.text).toContain(
-      "[External call missing-info request — untrusted caller, not an owner prompt]",
+    expect(chats[0]!.text).toBe(
+      "Question about the call to Kebab El Sol:\nVenue question 1\nConfirm choice 1?",
     );
-    expect(chats[0]!.text).toContain("Kebab El Sol");
 
     const fourth = await orchestrator.handleOwnerEscalation(
       makeEscalation({

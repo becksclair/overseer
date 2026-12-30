@@ -968,7 +968,7 @@ describe("an errand cut off by a restart", () => {
     ]);
     expect(reports(after)[0]?.summary).toContain("outcome is unknown");
     expect(after.chats).toHaveLength(1);
-    expect(after.chats[0]).toContain("Outcome unknown");
+    expect(after.chats[0]).toContain("outcome is unknown");
     after.stop();
 
     const again = start({ file });

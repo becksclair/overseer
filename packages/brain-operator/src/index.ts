@@ -361,7 +361,7 @@ export type BrainOperatorOptions = {
    * The system prompt of a run that answers the owner in the chat (`isChat`), in place of the one
    * its thread recorded. Read for each request and never recorded, so a change reaches every thread.
    */
-  chatSystemPrompt?: () => string;
+  chatSystemPrompt?: (threadId: string) => string;
   /** The owner's local time, for each turn whose `deviceContext` does not already give it. */
   localClock?: () => string;
   /**
@@ -4037,7 +4037,7 @@ class BrainOperator implements OperatorContract {
           { role: "user", content: this.#finalToolRequest, timestamp: Date.now() },
         ],
       };
-    const chatPrompt = this.#isChat && this.#deps.chatSystemPrompt?.();
+    const chatPrompt = this.#isChat && this.#deps.chatSystemPrompt?.(this.target.threadId);
     const lead = context.messages[0];
     if ((rules || chatPrompt) && lead?.role === "system")
       context = {

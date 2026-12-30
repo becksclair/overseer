@@ -1083,10 +1083,12 @@ export function extractSpeakerAttributedOutcome(
     }
     return !review?.conditions && choices.length === 1 && !conflictingOffer ? choices : [];
   });
-  const evidence = review?.verdict === "unverified" ? undefined : review && turns[review.evidence];
+  const evidence = review?.evidence === undefined ? undefined : turns[review.evidence];
   const commitment = review?.commitment;
   const authorized = transactional || !context.mandate;
   const verdict = (() => {
+    if (review?.verdict === "performed" || review?.verdict === "not_performed")
+      return connected && commitment === "none" ? review.verdict : "unverified";
     if (
       !review ||
       review.verdict === "unverified" ||
@@ -1133,8 +1135,14 @@ export function extractSpeakerAttributedOutcome(
   const unanswered = errandTexts(context.ownerLocale).noPickup[context.noPickup ?? "unknown"];
   // Somebody was there and heard nothing of her, on a voice that worked or on none.
   const isUnheard = verdict === "unheard";
+  const phoneTask = verdict === "performed" || verdict === "not_performed";
   const statesNothing =
-    verdict === "unverified" || verdict === "open" || isVoicemail || isMenu || isUnheard;
+    phoneTask ||
+    verdict === "unverified" ||
+    verdict === "open" ||
+    isVoicemail ||
+    isMenu ||
+    isUnheard;
   const latestCallbackText = verdict === "callback" && evidence ? evidence.text : undefined;
   const latestDeclineText = verdict === "declined" && evidence ? evidence.text : undefined;
   // On its own, a turn of an Italian call can hold a price that was corrected later.
@@ -1403,6 +1411,8 @@ export function extractSpeakerAttributedOutcome(
   // Rule 3: Rich classification.
   const classification: PhoneErrandOutcomeClassification =
     ((): PhoneErrandOutcomeClassification => {
+      if (verdict === "performed") return missing.length ? "partial" : "confirmed";
+      if (verdict === "not_performed") return "failed";
       if (turns.length === 0) return connected ? "failed" : "unanswered";
       if (concern) return "uncertain";
       if (verdict === "unverified")
@@ -1613,7 +1623,11 @@ export function extractSpeakerAttributedOutcome(
     const quotes = (material.length ? material : venue.slice(-1)).map(wordsOf);
     return quotes.length ? `${label}: ${text.quotes(quotes)}` : undefined;
   };
-  if (isQuotedWhole) {
+  if (phoneTask) {
+    notesParts.push(verdict === "performed" ? text.performed : text.notPerformed);
+    const quote = venueQuotes();
+    if (quote) notesParts.push(quote);
+  } else if (isQuotedWhole) {
     if (verdict === "agreed") notesParts.push(wentAhead);
     notesParts.push(exchange(turns, text));
     if (verdict === "answered" && classification !== "uncertain") notesParts.push(text.onlyAsked);

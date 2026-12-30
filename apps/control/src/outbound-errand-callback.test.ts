@@ -2867,6 +2867,7 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
       language: keyof typeof calls,
       answers: Answers = {},
       reading: BookingReading = settled,
+      options: Partial<OutboundErrandOrchestratorOptions> = {},
     ) {
       const { phone, goal, turns } = calls[language];
       const chats: OwnerChatDeliveryInput[] = [];
@@ -2907,6 +2908,7 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
           return deliveredChat();
         },
         schedulerIntervalMs: 0,
+        ...options,
       });
       cleanups.push(() => orch.close());
       orch.store.createErrand({
@@ -2933,7 +2935,8 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
       const call = { phoneSessionId: "eyes-back", callerNumber: phone, assistant: "Renata" };
       orch.matchInboundCallbackContext({ ...call, locale: language });
       const result = await orch.handleInboundCallEnded(call);
-      return { outcome: result?.outcome, state: orch.getErrand("eyes")?.state, chats };
+      const items = orch.store.listInboxItems({ nowIso: "2026-12-30T13:22:00.000Z" });
+      return { outcome: result?.outcome, state: orch.getErrand("eyes")?.state, chats, items };
     }
     const languages = Object.keys(calls) as (keyof typeof calls)[];
 
@@ -2960,6 +2963,31 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
       });
       expect(state).toBe("partial");
     });
+
+    test.each([
+      ["it-IT", "en", 1],
+      ["es-ES", "es-ES", 0],
+      ["en", "es-ES", 0],
+    ] as const)(
+      "one left open in %s is in %s, as its Spanish chat is closed and an English one open",
+      async (language, readIn, posted) => {
+        const { chats, items } = await ring(
+          language,
+          {},
+          { appointment: "unclear" },
+          {
+            ownerLocale: () => "es-ES",
+            chatLocale: () => "en",
+            ownPosts: { mayTell: () => true, tell: () => {} },
+          },
+        );
+        const { report, title } = errandTexts(readIn);
+        // Only the Italian one is posted, so only that one is read in the open chat.
+        expect(chats).toHaveLength(posted);
+        for (const { text } of chats) expect(text).toContain(`${report.goal}: `);
+        expect(items).toMatchObject([{ title: title.calledBack("Example Opticians") }]);
+      },
+    );
 
     test.each<[string, Answers]>([
       ["it is sure that nothing was booked", { commitment: ["none", 0.9] }],

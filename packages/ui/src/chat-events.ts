@@ -70,12 +70,22 @@ export function createHeldTasks() {
 
 const CALL_QUESTION_ID = ownerMessageEventId(callQuestionTurnId(""));
 
+/** How the daemon headed these questions while the heading was also a mark for the models. */
+const OLD_CALL_QUESTION = /^(\[URGENT\] )?(\[External call|Phone errand question)/;
+
 /** What the daemon wrote about a call. The assistant did not say it. */
 function callReport(eventId: string, text: string) {
   const end = text.indexOf("\n");
   if (end < 0 || !eventId.startsWith(CALL_QUESTION_ID))
     return { speaker: "Call report", text, verbatim: true as const };
-  // Of the heading for the models, only the urgency and who the call is with are left: "… (Name):".
+  const heading = text.slice(0, end);
+  if (!OLD_CALL_QUESTION.test(heading))
+    return {
+      speaker: heading.replace(/:$/, ""),
+      text: text.slice(end + 1),
+      verbatim: true as const,
+    };
+  // Of the older heading for the models, only the urgency and the name are left: "… (Name):".
   const name = text.indexOf(" (");
   const question = text.startsWith("[URGENT] ") ? "Urgent question" : "Question";
   return {
