@@ -425,6 +425,7 @@ import {
   HEARD,
   HEARD_IN_PUBLIC,
   HEARD_LASTING,
+  CALL_OVER,
   HEARD_TOO,
   STOPPED_MAC,
   ABOUT_REQUEST,
@@ -783,6 +784,8 @@ type ActiveTask = TaskDispatch & {
   awaitsApproval?: boolean;
   /** The operator's reply so far. */
   replyText?: string;
+  /** It answered with `NOTHING_TO_ADD` alone, so without other words nobody hears of its end. */
+  hasNothingToTell?: boolean;
   /** Media already published for this task, including rows replayed after a restart. */
   displayedAssetIds?: Set<string>;
   publishedDisplayEvents?: Set<string>;
@@ -2729,6 +2732,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    */
   const endedTasks = new Map<string, ActiveTask>();
   const terminalOutputForVoice = (event: EventEnvelope, scenes?: VoiceScenes) => {
+    // Without the mark she would be given to say that it is done.
+    if (event.type === "TaskCompleted" && event.payload.isSilent)
+      return { status: "completed", isSilent: true };
     const lead = controlPrompts(sessionLocale(event.sessionId)).leftToVoice;
     const task = event.taskId ? endedTasks.get(event.taskId) : undefined;
     if (scenes && event.type === "TaskCompleted" && !task?.stoppedPart) {
@@ -5664,6 +5670,19 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
 
   const callIdOfLeg = (sessionId: string, leg: string) =>
     ledger.usage.logicalCallForLeg(sessionId, leg) ?? leg;
+  /**
+   * Whether the owner's call with this leg has ended or is ending, so that a wish to hang up is met.
+   * One that lost its media can still go on, unless what it left to do is being done already.
+   */
+  const isCallOver = (sessionId: string, leg: string) => {
+    const going = unendedCallId(sessionId);
+    return (
+      going === undefined ||
+      going !== callIdOfLeg(sessionId, leg) ||
+      hungUpCalls.get(leg)?.goesOn === false ||
+      openAiConnections.get(sessionId)?.endingReason !== undefined
+    );
+  };
   /** What cannot be kept leaves an answer open, so that the owner is told once too often. */
   const keepUnheard = (sessionId: string, leg: string, change: UnheardChange) => {
     if (hasClosed) return;
@@ -6094,6 +6113,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const delegation = ledger.delegationForTask(event.sessionId, event.taskId);
     const binding = ledger.operatorGeneration(event.sessionId);
     if (!delegation?.terminalEventSequence || !binding) return;
+    if (event.type === "TaskCompleted" && event.payload.isSilent) {
+      const { delegationId, sessionId, providerSessionId, providerCallId } = delegation;
+      const callback = [delegationId, sessionId, providerSessionId, providerCallId] as const;
+      if (ledger.claimDelegationCallback(...callback))
+        ledger.completeDelegationCallback(...callback);
+      return;
+    }
     const closedCall = closedOpenAiCalls.get(delegation.providerSessionId);
     ledger.createLateOutcomeCandidate(
       {
@@ -9502,6 +9528,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       facts?.text,
                       theirHours && `${prompts.visitHours(theirHours)} ${prompts.hoursOnTheLine}`,
                       heard,
+                      delegated &&
+                        !isOutsideCaller &&
+                        isCallOver(claimed.sessionId, delegated.providerSessionId) &&
+                        CALL_OVER,
                       stoppedMac && STOPPED_MAC,
                       // Once they have hung up, nobody speaks with them any more.
                       afterCall?.note ??
@@ -10384,6 +10414,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             ? [
                 isTypedAddition(claimed) ? TYPED_TOO : HEARD_TOO,
                 ...passedOnNotes(claimed),
+                steerOwner &&
+                  !isTypedAddition(claimed) &&
+                  isCallOver(claimed.sessionId, claimed.providerSessionId) &&
+                  CALL_OVER,
                 isLasting && HEARD_LASTING,
                 stoppedMac && STOPPED_MAC,
                 claimed.afterHiddenQuestion && transcriptTail && AFTER_HIDDEN_QUESTION,
@@ -12080,6 +12114,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       },
       onPhoneCallToolEvent: emitPhoneCallToolEvent,
       isVoiceCallActive,
+      whetherCallOver: (sessionId) => {
+        const callId = unendedCallId(sessionId);
+        return () => unendedCallId(sessionId) !== callId;
+      },
       requestVoiceCallEnd,
       callsUp: () => callSessions().filter(isCallUp),
       isAskedElsewhere: (card) =>
@@ -14946,7 +14984,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // Parts already spoken are not spoken again: the voice gets only the rest.
     if (task.stoppedPart || task.replies?.some(isSpoken)) endedTasks.set(task.taskId, task);
     // Empty when the whole reply was for the voice.
-    const payload = task.replyText ? { summary: task.replyText } : {};
+    const isSilent = task.hasNothingToTell && !notesOwed(task);
+    const payload = task.replyText
+      ? { summary: task.replyText }
+      : { ...(isSilent && { isSilent }) };
     append(task, { ...base, type: "TaskCompleted", payload }, "completed");
     const slot = slotOf(task);
     slot.endTask(task, settle);
@@ -15926,6 +15967,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         if (isDone) {
           reply.text = "";
           task.replyText ??= postedReplies(task);
+          task.hasNothingToTell = true;
         } else if (task.askedForRest) reply.text = withoutMark(reply.text);
         if (!isDone || reply.forVoice) {
           replyEvents.set(reply, base.eventId);
@@ -18602,6 +18644,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ledger.eventAt(sessionId, latest.terminalEventSequence) ?? {};
       return {
         isCompleted: type === "TaskCompleted",
+        isSilent: type === "TaskCompleted" && (payload as { isSilent?: true }).isSilent,
         // Work that stopped by itself says why.
         isCalledOff: type === "TaskCancelled" && !(payload as { reason?: string }).reason,
         commandId: latest.commandId,
@@ -18634,7 +18677,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       const asked = workers.results.requestOf(result.handle);
       const end = asked === undefined ? undefined : endOf(asked);
       const toldAt = workers.results.toldAt(result);
-      const isAnswered = end?.isCompleted && end.at && toldAt && toldAt <= end.at;
+      const isAnswered = end?.isCompleted && !end.isSilent && end.at && toldAt && toldAt <= end.at;
       const wasInterim = ambient.results?.some(
         ({ key, isInterim }) => key === result.handle && isInterim,
       );

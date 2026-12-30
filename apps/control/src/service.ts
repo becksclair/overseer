@@ -896,6 +896,8 @@ export type ControlServiceOptions = {
   onPhoneCallToolEvent?: (event: PhoneCallToolEvent) => void;
   /** Whether a standard Overseer voice call is active for this session. */
   isVoiceCallActive?: (sessionId: string) => boolean;
+  /** Tells from now on whether the voice call that is up in this session has ended. */
+  whetherCallOver?: (sessionId: string) => () => boolean;
   /** Schedules a graceful end for an active standard Overseer voice call. */
   requestVoiceCallEnd?: (
     input: VoiceCallEndRequest,
@@ -9420,12 +9422,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
         (trigger === "user" || allowVoicePlugins) &&
         options.isVoiceCallActive?.(sessionId) === true &&
         options.requestVoiceCallEnd !== undefined;
+      const isCallOver = voiceCallAllowed ? options.whetherCallOver?.(sessionId) : undefined;
       const voiceCallBinding = voiceCallAllowed
         ? bindVoiceCallTools({
             sessionId,
             isVoiceCallActive: () => options.isVoiceCallActive?.(sessionId) === true,
+            isCallOver,
             requestEnd: options.requestVoiceCallEnd!,
-            waitForResult: allowVoicePlugins,
+            isFromCall: allowVoicePlugins,
             onEvent: options.onVoiceCallToolEvent,
           })
         : undefined;
@@ -9807,13 +9811,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const callReminders = isSpoken ? daemonTools.bindReminderRead() : undefined;
       const maySearch = () => ownerRun() || jobContinues();
       const hasFullTools = () => ownerRun() || lineJobAfterHangUp();
-      /** Only what acts on the call itself ends with it. The job keeps everything else. */
+      /**
+       * Only what acts on the call itself ends with it. The job keeps everything else, and learns
+       * that the call is over if it still wants to end it.
+       */
       const outlivesCall = (name: string) =>
         jobContinues() &&
         name !== sceneHostTool.name &&
-        ![phoneCallBinding, voiceCallBinding].some((group) =>
-          group?.tools.some((tool) => tool.name === name),
-        );
+        !phoneCallBinding?.tools.some((tool) => tool.name === name) &&
+        (!voiceCallBinding?.tools.some((tool) => tool.name === name) || isCallOver?.() === true);
       /** How each tool call under way ends, for the card it may show first. */
       const outcomes = new WeakMap<object, Promise<OwnCallOutcome>>();
       const registry: OperatorToolBinding = {
@@ -10166,7 +10172,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return call.signal?.aborted || !stillBound() ? denied : result;
           }
           if (voiceCallBinding?.tools.some((tool) => tool.name === name)) {
-            if (!isCurrent()) return denied;
+            if (!isCurrent() && !outlivesCall(name)) return denied;
             const result = await voiceCallBinding.invoke(name, args, call);
             if (call.signal?.aborted || !sameOwner()) return denied;
             if (

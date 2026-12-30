@@ -774,6 +774,8 @@ export async function openLab(options: {
   phoneLinePersonaId?: string;
   /** Hears of each push to a phone, which goes nowhere else. Without it none can be sent. */
   pushes?: { url: string; port: number } | undefined;
+  /** Another file of `scripts` that her daemon loads before it starts. */
+  preload?: string | undefined;
 }) {
   const { root, evidence, personaId, zone, day, rehearsal, speechEagerness, programTool } = options;
   const {
@@ -913,6 +915,7 @@ export async function openLab(options: {
       // After the gate, which what this one answers does not reach.
       ...(refusedKey ? ["--preload", join(import.meta.dir, "lab-refused-claude.ts")] : []),
       ...(pushes ? ["--preload", join(import.meta.dir, "lab-phone-push.ts")] : []),
+      ...(options.preload ? ["--preload", join(import.meta.dir, options.preload)] : []),
       "apps/control/src/main.ts",
     ];
     options.before?.(database);
