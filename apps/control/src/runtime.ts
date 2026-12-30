@@ -13235,9 +13235,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     }
                     mergePhoneCallMeta(sessionId, {
                       skyphoneSkills,
-                      ...(inboundCallbackMatch
-                        ? { inboundCallbackHint: inboundCallbackMatch.promptHint }
-                        : {}),
+                      ...(inboundCallbackMatch && {
+                        inboundCallbackHint: await inboundCallbackMatch.promptHint(),
+                      }),
                     });
                   }
                 } else if (!hadActivePhoneConn) {

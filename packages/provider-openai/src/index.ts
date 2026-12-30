@@ -14789,11 +14789,33 @@ export class OpenAiLiveGateway {
       isSheDone = !isHerTurn;
       return call.phoneMenu?.isMachine(heardByThen) === true;
     };
+    // They want nothing else and had the last word, so only her own goodbye is still to come.
+    let isFarewell = false;
+    // Once she has answered what they said, nobody is due. Whether they are is then for the judge.
+    let hadTheLastWord = false;
+    const isAnswered = () => {
+      const role = call.lastPhoneWords?.role;
+      hadTheLastWord ||= role === "user";
+      return hadTheLastWord && role === "assistant";
+    };
+    let judgedAt: ActiveCall["lastPhoneWords"];
     for (;;) {
-      await this.drainPhoneSpeech(call, deadline, limitAt, isMachine, target.evenIfWaiting);
-      if (call.closed || target.evenIfWaiting || !this.opts.judgeHangup) return;
+      const { evenIfWaiting = false } = target;
+      const isLast = evenIfWaiting || isFarewell;
+      await this.drainPhoneSpeech(call, {
+        deadline,
+        limitAt,
+        isMachine,
+        isAnswered,
+        evenIfWaiting,
+        herReplyMs: isLast ? this.timing.callEndNoSpeechMs : this.timing.callEndPlayoutBufferMs,
+      });
+      if (call.closed || evenIfWaiting || !this.opts.judgeHangup) return;
       if (isMachine()) return;
-      const judgedAt = call.lastPhoneWords;
+      // What they have begun to say since has no words yet, and may not be a goodbye.
+      const isSilent = call.userSpeechStopped !== false && call.lastPhoneWords === judgedAt;
+      if (isFarewell && isSilent) return;
+      judgedAt = call.lastPhoneWords;
       // Words still being transcribed are often the ones that matter: "one second", "sure".
       const unfinished = (["user", "assistant"] as const)
         .flatMap((role) => {
@@ -14813,7 +14835,8 @@ export class OpenAiLiveGateway {
       // Somebody spoke while it was being judged, so there is more to hear.
       const isSpeaking = !call.closed && call.userSpeechStopped === false;
       const spoke = call.lastPhoneWords !== judgedAt || isSpeaking;
-      if (spoke && !call.closed && Date.now() < deadline) continue;
+      isFarewell = !waiting && judgedAt?.role === "user";
+      if ((spoke || isFarewell) && !call.closed && Date.now() < deadline) continue;
       if (!waiting && !(target.isIncoming && isSpeaking)) return;
       return last
         .slice(-3)
@@ -14879,15 +14902,26 @@ export class OpenAiLiveGateway {
 
   private async drainPhoneSpeech(
     call: ActiveCall,
-    deadline: number,
-    limitAt: number,
-    isMachine: () => boolean,
-    evenIfWaiting = false,
+    {
+      deadline,
+      limitAt,
+      isMachine,
+      isAnswered,
+      evenIfWaiting,
+      herReplyMs,
+    }: {
+      deadline: number;
+      limitAt: number;
+      isMachine: () => boolean;
+      isAnswered: () => boolean;
+      evenIfWaiting: boolean;
+      /**
+       * How long she has to begin after their last word. That is longer where the line closes after
+       * this wait than where it is judged first whether they still wait for her.
+       */
+      herReplyMs: number;
+    },
   ): Promise<void> {
-    // Nobody judges here whether they still wait for her, so what she answers them has time to begin.
-    const herReplyMs = evenIfWaiting
-      ? this.timing.callEndNoSpeechMs
-      : this.timing.callEndPlayoutBufferMs;
     // And they get no more than that, or each of their sentences would hold the line anew.
     const theirLimit = evenIfWaiting ? Date.now() + herReplyMs : Infinity;
     // Allow a return farewell even when the hangup tool arrives after playout.
@@ -14897,6 +14931,11 @@ export class OpenAiLiveGateway {
       // must not postpone hangup. Once the other side replies, drain that reply.
       const last = call.lastPhoneWords;
       const heardAt = (last?.playoutUntil ?? 0) + this.timing.callEndPlayoutBufferMs;
+      // Where no reply is due, she can still pause between two sentences of her own.
+      const afterHersMs =
+        !isAnswered() || evenIfWaiting
+          ? this.timing.phoneReplyWindowMs
+          : this.timing.callEndNoSpeechMs;
       const theirsUntil = () =>
         Math.min(
           theirLimit,
@@ -14904,7 +14943,7 @@ export class OpenAiLiveGateway {
             last?.role === "user"
               ? last.at + herReplyMs
               : last
-                ? Math.max(last.playoutUntil, last.at) + this.timing.phoneReplyWindowMs
+                ? Math.max(last.playoutUntil, last.at) + afterHersMs
                 : 0,
             call.userSpeechStopped === false ? Date.now() + 100 : 0,
           ),

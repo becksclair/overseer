@@ -184,7 +184,6 @@ test.each(Object.values(ITALIAN_CALLBACK_HINTS))(
       allowOwnerEscalation: false,
       now: new Date("2026-12-29T09:00:00Z"),
     });
-    expect(inboundCallbackHint).toContain("match_pending_callback");
     expect(instructions).toContain(inboundCallbackHint);
     expect(instructions).not.toContain("do not create another note");
     expect(instructions).not.toContain("prendi il messaggio e riferisci");

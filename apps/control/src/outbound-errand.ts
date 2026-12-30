@@ -62,7 +62,7 @@ import {
 import type { ActionDetails } from "./action-review.ts";
 import { errandCard } from "./errand-card.ts";
 import type { FastmailReadBinding } from "./fastmail-read.ts";
-import { ITALIAN_CALLBACK_HINTS, italianConstraints } from "./italian-calls.ts";
+import { type CallbackHints, ITALIAN_CALLBACK_HINTS, italianConstraints } from "./italian-calls.ts";
 import type { HindsightIntegration } from "./hindsight-capture.ts";
 import type { HindsightRecallBackend, HindsightRecallHitRaw } from "./hindsight-phone-recall.ts";
 import {
@@ -657,7 +657,8 @@ export type OutboundCallOutcome = Readonly<{
 export type InboundCallbackContext = Readonly<{
   phoneSessionId: string;
   matchMode: CallbackMatchMode;
-  promptHint: string;
+  /** What she knows of it when she picks up, with the errands that wait for a call from this number. */
+  promptHint: () => Promise<string>;
   candidateErrandIds: readonly string[];
 }>;
 
@@ -2468,50 +2469,44 @@ export function buildScrubbedTranscriptEntries(
   return entries;
 }
 
-function buildNonDisclosingCallbackHint(
-  matchMode: Exclude<CallbackMatchMode, "none">,
-  locale: OutboundTargetLanguage,
-): string {
-  if (locale === "it-IT") return ITALIAN_CALLBACK_HINTS[matchMode];
-  const isSpanish = locale === "es-ES";
-  if (matchMode === "single_exact") {
-    return isSpanish
-      ? [
-          "- Nota interna (PROHIBIDO REVELAR AL INTERLOCUTOR): El identificador de llamada coincide con una gestión abierta que espera devolución de llamada, pero el identificador puede falsificarse y NUNCA autentica a quien llama.",
-          "- NO reveles el nombre de la clienta, ningún pedido, dirección, presupuesto ni digas que esperabas su llamada hasta que la persona se identifique y explique para qué llama.",
-          "- En cuanto se identifique y diga el motivo, usa `match_pending_callback` con el nombre del local, referencia o tema que haya mencionado para corroborar la gestión exacta.",
-          "- Aclara lo que quede en duda. El resumen es privado. Usa `end_phone_call` al terminar.",
-        ].join("\n")
-      : [
-          "- Internal hint (DO NOT DISCLOSE TO CALLER): Caller ID matches one open callback-pending errand, but caller ID can be spoofed and NEVER authenticates a caller.",
-          "- DO NOT mention the client's name, order details, address, budget, or that you were expecting a callback until the caller identifies themselves and states why they are calling.",
-          "- Once they identify themselves and state the matter, call `match_pending_callback` with the caller-provided venue name, reference, or topic to corroborate the exact errand.",
-          "- Clear up material uncertainty. Keep the report private. Use `end_phone_call` when done.",
-        ].join("\n");
-  }
-  if (matchMode === "ambiguous_multiple") {
-    return isSpanish
-      ? [
-          "- Nota interna (PROHIBIDO REVELAR AL INTERLOCUTOR): Hay VARIAS gestiones abiertas pendientes de devolución de llamada asociadas a este mismo número o centralita.",
-          "- NUNCA menciones ninguna gestión, pedido, local ni referencia por adelantado y NUNCA mezcles ni filtres detalles de otra gestión.",
-          "- Pregunta siempre primero qué gestión, pedido, referencia o ticket llaman a comentar; luego llama a `match_pending_callback` con esos datos para identificar la gestión exacta.",
-        ].join("\n")
-      : [
-          "- Internal hint (DO NOT DISCLOSE TO CALLER): MULTIPLE open callbacks share this phone number or switchboard.",
-          "- NEVER mention any open errand, order, venue, or reference upfront and NEVER leak details of another open errand.",
-          "- Ask which specific matter, order, ticket, or reference they are calling about, then call `match_pending_callback` with what they provide to match the exact errand.",
-        ].join("\n");
-  }
-  return isSpanish
-    ? [
-        "- Nota interna (PROHIBIDO REVELAR AL INTERLOCUTOR): Existen gestiones abiertas pendientes de devolución de llamada (el interlocutor podría llamar desde otra línea o transferencia).",
-        "- NO adelantes ningún dato ni menciones gestiones abiertas a desconocidos. Si quien llama indica que devuelve una llamada o da seguimiento a un encargo, pide el nombre del negocio y el motivo o referencia, y usa `match_pending_callback` para verificar si corresponde a una gestión abierta.",
-      ].join("\n")
-    : [
-        "- Internal hint (DO NOT DISCLOSE TO CALLER): Open callback-pending errands exist on file (the caller may be calling back from a transfer or alternate outbound line).",
-        "- NEVER volunteer any open errand details to an unverified caller. If the caller says they are returning a call or following up, ask for their business name and topic/reference and call `match_pending_callback` to verify whether it matches an open errand.",
-      ].join("\n");
+/** What she is told when someone may be calling back. `matters`: what waits for a call from that number. */
+function callbackHint(matters: readonly string[], locale: OutboundTargetLanguage): string {
+  const hints = CALLBACK_HINTS[locale];
+  if (!matters.length) return hints.unknownNumber;
+  return [
+    matters.length > 1 ? hints.severalMatters : hints.oneMatter,
+    ...matters,
+    hints.anotherMatter,
+  ].join("\n");
 }
+
+const CALLBACK_HINTS: CallLanguageCatalog<CallbackHints> = {
+  en: {
+    oneMatter:
+      "- Private note: the number that rings belongs to a place that was going to call back about one open matter, which follows. That suggests who it is and what they want. Their words settle it.",
+    severalMatters:
+      "- Private note: the number that rings belongs to a place that was going to call back about several open matters, which follow. Their words settle which one it is.",
+    anotherMatter:
+      "- If they ring about something else, `match_pending_callback` finds out from what they said whether that is waited for too.",
+    unknownNumber: [
+      "- Private note: open matters wait for a call back, and the caller may ring from another number. This one belongs to none of them.",
+      "- If they say that they are returning a call or following up, get the name of the business and the reason or reference, and delegate `match_pending_callback` with only what they supplied. It shows whether that belongs to an open matter. A memory search is no substitute.",
+    ].join("\n"),
+  },
+  "es-ES": {
+    oneMatter:
+      "- Nota privada: el número que llama es de un sitio que iba a devolver la llamada por una gestión abierta, que va a continuación. Eso hace pensar quién es y qué quiere. Lo que diga lo aclara.",
+    severalMatters:
+      "- Nota privada: el número que llama es de un sitio que iba a devolver la llamada por varias gestiones abiertas, que van a continuación. Lo que diga aclara de cuál se trata.",
+    anotherMatter:
+      "- Si llama por otra cosa, `match_pending_callback` averigua con lo que ha dicho si también se estaba esperando.",
+    unknownNumber: [
+      "- Nota privada: hay gestiones abiertas a la espera de que devuelvan la llamada, y puede que llamen desde otro número. Este no es de ninguna.",
+      "- Si dicen que devuelven una llamada o que es por algo ya empezado, pide el nombre del negocio y el motivo o la referencia, y delega `match_pending_callback` solo con lo que te hayan dicho. Así se ve si corresponde a una gestión abierta. Una búsqueda en los recuerdos no lo sustituye.",
+    ].join("\n"),
+  },
+  "it-IT": ITALIAN_CALLBACK_HINTS,
+};
 
 function callbackAnswers(
   matchedErrand: PhoneErrandRecord,
@@ -3020,7 +3015,7 @@ type InboundCallbackSessionState = CalendarSaves & {
  *    Glovo / Just Eat] -> WhatsApp -> Places/Web) with ZERO approval cards blocking dialing.
  * 3. Durable scrubbed SQLite persistence (`phone_errands`, `phone_errand_attempts`, atomic
  *    `phone_errand_effects`, `phone_inbox_items`, `phone_decision_cards`) with startup crash recovery.
- * 4. Speaker-attributed outcome extraction & safe non-disclosing inbound callback matching.
+ * 4. Speaker-attributed outcome extraction & inbound callback matching.
  * 5. Standing policy guardrails (budgets, fees, substitutions, business hours, bounded retries,
  *    alternate venues with single-commitment lock, and uncertain-order check-status-first rule).
  */
@@ -4420,10 +4415,9 @@ export class OutboundErrandOrchestrator {
   }
 
   /**
-   * Builds a strictly non-disclosing callback matching hint when an inbound `external_public` call
-   * starts while open `awaiting_venue_callback` errands exist.
-   * Caller ID is strictly a hint, NEVER authentication, and NO private brief/address/owner nickname
-   * is ever included in the initial prompt.
+   * What she knows of an inbound `external_public` call when she picks up, if any errand waits for a
+   * call back. A number can be faked, so it only suggests who rings: what becomes of an errand is
+   * read from the caller's words, here and after the call.
    */
   matchInboundCallbackContext(input: {
     callerNumber?: string | null;
@@ -4438,10 +4432,10 @@ export class OutboundErrandOrchestrator {
     }
 
     const normalizedCaller = normalizeE164PhoneNumber(input.callerNumber);
-    const candidateIds =
-      candidates.matchMode === "single_exact" || candidates.matchMode === "ambiguous_multiple"
-        ? candidates.numberMatched.map((e) => e.errandId)
-        : candidates.allOpenCallbackErrands.map((e) => e.errandId);
+    const { numberMatched } = candidates;
+    const candidateIds = (
+      numberMatched.length ? numberMatched : candidates.allOpenCallbackErrands
+    ).map((e) => e.errandId);
 
     this.#inboundCallbacksBySessionId.set(input.phoneSessionId, {
       phoneSessionId: input.phoneSessionId,
@@ -4454,7 +4448,11 @@ export class OutboundErrandOrchestrator {
     return {
       phoneSessionId: input.phoneSessionId,
       matchMode: candidates.matchMode,
-      promptHint: buildNonDisclosingCallbackHint(candidates.matchMode, input.locale),
+      promptHint: async () =>
+        callbackHint(
+          await Promise.all(numberMatched.map((errand) => this.#errandOnCallBack(errand))),
+          input.locale,
+        ),
       candidateErrandIds: candidateIds,
     };
   }

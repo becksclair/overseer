@@ -6602,7 +6602,7 @@ describe("Decisions judges", () => {
   ])("a call can be hung up if the judge %s", async (_, answer, takes) => {
     const live = harness({
       sessionChannel: "phone_call",
-      timing: { callEndPlayoutBufferMs: 10, callEndMaxWaitMs: 12_000 },
+      timing: { callEndPlayoutBufferMs: 10, callEndNoSpeechMs: 10, callEndMaxWaitMs: 12_000 },
       judgeHangup: createHangupJudge({
         apiKey: "fixture",
         fetch: (async (_url, init) => answer(init!.signal!)) as typeof fetch,
@@ -6667,6 +6667,121 @@ describe("Decisions judges", () => {
       "Caller: Espera, una cosa más.",
     );
     expect(heard).toEqual(["Hasta luego.", "Espera, una cosa más."]);
+    live.gateway.closeCall(target.voiceSessionId);
+  });
+
+  test.each([
+    // `waits` is what the judge finds, `closesAt` counts from the caller's goodbye.
+    { she: "says nothing", next: [], waits: [false], closesAt: 2_500 },
+    {
+      she: "answers it at once",
+      next: [{ at: 400, role: "output", text: "Ciao." }],
+      waits: [false],
+      closesAt: 400 + 1_000 + 2_500,
+    },
+    {
+      she: "answers it while it is judged",
+      next: [{ at: 800, role: "output", text: "Grazie, arrivederci." }],
+      waits: [false, false],
+      closesAt: 800 + 1_000 + 2_500,
+    },
+    {
+      she: "answers it as late as she may",
+      // Shorter than her turn stays open, which is not to hold the line.
+      next: [{ at: 2_400, role: "output", text: "Ciao.", lasts: 100 }],
+      waits: [false, false],
+      closesAt: 2_400 + 100 + 2_500,
+    },
+    {
+      she: "answers it in two sentences with a long pause between them",
+      next: [
+        { at: 400, role: "output", text: "Grazie mille." },
+        { at: 400 + 1_000 + 2_100, role: "output", text: "Buona giornata, arrivederci." },
+      ],
+      waits: [false],
+      closesAt: 3_500 + 1_000 + 2_500,
+    },
+    {
+      she: "answers it, and they speak again",
+      next: [
+        { at: 400, role: "output", text: "Ciao." },
+        { at: 3_300, role: "input", text: "Oh, bring the old key." },
+      ],
+      waits: [true],
+      closesAt: undefined,
+    },
+    {
+      she: "asks something else",
+      next: [{ at: 1_500, role: "output", text: "Is there parking?" }],
+      waits: [false, true],
+      closesAt: undefined,
+    },
+    {
+      she: "hears something else from them",
+      next: [{ at: 1_500, role: "input", text: "Oh, bring the old key." }],
+      waits: [false, true],
+      closesAt: undefined,
+    },
+  ])("after the caller's goodbye she has time for hers: she $she", async (scene) => {
+    const heard: string[] = [];
+    const live = harness({
+      sessionChannel: "phone_call",
+      // As it is on a real call. Her turn stays open long after her words are out.
+      timing: { assistantTurnGapMs: 1_500, userTurnGapMs: 700 },
+      judgeHangup: async (dialogue) => {
+        heard.push(dialogue.at(-1)!.text);
+        await Bun.sleep(300);
+        return scene.waits[heard.length - 1]!;
+      },
+    });
+    const { providerSessionId } = await live.start();
+    const target = { voiceSessionId: "voice-1", providerSessionId };
+    await live.gateway.waitUntilConnected(target);
+    const words = (role: string, delta: string, start_ms: number, lasts = 1_000) =>
+      live.push({
+        type: `session.${role}_transcript.delta`,
+        delta,
+        start_ms,
+        end_ms: start_ms + lasts,
+      });
+    words("input", "Arrivederci.", 0);
+    const saidAt = Date.now();
+    for (const said of scene.next) {
+      const lasts = "lasts" in said ? said.lasts : undefined;
+      setTimeout(() => words(said.role, said.text, 1_000 + said.at, lasts), said.at);
+    }
+
+    const lastWords = await live.gateway.finishPhoneSpeech(target);
+    // What she says before it is judged is judged with it.
+    const all = ["Arrivederci.", ...scene.next.map(({ text }) => text)];
+    expect(heard).toEqual(all.slice(-scene.waits.length));
+    if (scene.closesAt === undefined) {
+      expect(lastWords?.at(-1)).toEndWith(scene.next.at(-1)!.text);
+    } else {
+      expect(lastWords).toBeUndefined();
+      // The second verdict takes its time as well.
+      const judging = 300;
+      expect(Date.now() - saidAt).toBeWithin(scene.closesAt, scene.closesAt + judging + 150);
+    }
+    live.gateway.closeCall(target.voiceSessionId);
+  });
+
+  test("a caller who speaks again while she has time for her goodbye is not cut off", async () => {
+    let judged = 0;
+    const live = harness({
+      sessionChannel: "phone_call",
+      judgeHangup: async () => ((judged += 1), false),
+    });
+    const { providerSessionId } = await live.start();
+    const target = { voiceSessionId: "voice-1", providerSessionId, isIncoming: true };
+    await live.gateway.waitUntilConnected(target);
+    live.say("Goodbye then.");
+    // They are heard to speak, and no words of it have come yet when the longest wait is over.
+    setTimeout(() => {
+      expect(judged).toBe(1);
+      live.push({ type: "session.input_audio.speech_started" });
+    }, 1_500);
+    expect(await live.gateway.finishPhoneSpeech(target)).toEqual(["Caller: Goodbye then."]);
     live.gateway.closeCall(target.voiceSessionId);
   });
 

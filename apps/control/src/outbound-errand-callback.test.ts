@@ -197,7 +197,7 @@ const tie: CallBackReader = async () => "several";
 const noCallBack: CallBackReader = async () => null;
 
 describe("First Acceptance Slice E2E: Repair shop outbound -> callback across simulated daemon restart", () => {
-  test("persists awaiting_venue_callback across SQLite restart, gives Marta non-disclosing hint, closes exact Now.md bullet, and notifies Bex once even on replay", async () => {
+  test("persists awaiting_venue_callback across SQLite restart, tells Marta at pick-up which errand it is, closes exact Now.md bullet, and notifies Bex once even on replay", async () => {
     const dbDir = makeTempDir("overseer-cb-e2e-db-");
     const dbPath = join(dbDir, "ledger.sqlite");
     const vault = await createIsolatedVault(
@@ -342,11 +342,12 @@ describe("First Acceptance Slice E2E: Repair shop outbound -> callback across si
     expect(inboundHint!.matchMode).toBe("single_exact");
     expect(inboundHint!.candidateErrandIds).toEqual([dialed.errandId]);
 
-    // STRICT NON-DISCLOSURE CHECK: initial prompt MUST NOT leak brief, address, venue name, or "Bex"!
-    expect(inboundHint!.promptHint).not.toContain("Calle Privada 99");
-    expect(inboundHint!.promptHint).not.toContain("Taller Ciclos Norte");
-    expect(inboundHint!.promptHint).not.toMatch(/\bBex\b/iu);
-    expect(inboundHint!.promptHint).toContain("match_pending_callback");
+    // She knows the matter before anybody has said a word, in the terms that she may use there.
+    const promptHint = await inboundHint!.promptHint();
+    expect(promptHint).toContain("Taller Ciclos Norte");
+    expect(promptHint).toContain(persisted!.goal);
+    expect(promptHint).toContain("Lo que diga lo aclara");
+    expect(promptHint).not.toMatch(/\bBex\b/iu);
 
     // Shop identifies itself -> Marta corroborates via match_pending_callback tool.
     const matchTool = orch2.bindPendingCallbackTool({
@@ -528,8 +529,10 @@ describe("Inbound callback edge cases: ambiguous switchboard, unrelated caller, 
       locale: "es-ES",
     });
     expect(hint?.matchMode).toBe("ambiguous_multiple");
-    expect(hint?.promptHint).not.toContain("Dental");
-    expect(hint?.promptHint).not.toContain("Fisio");
+    const promptHint = await hint!.promptHint();
+    expect(promptHint).toContain("Dental");
+    expect(promptHint).toContain("Fisio");
+    expect(promptHint).toContain("aclara de cuál se trata");
 
     const tool = orch.bindPendingCallbackTool({
       sessionId: "phone-ambig-1",
@@ -839,6 +842,10 @@ describe("Inbound callback edge cases: ambiguous switchboard, unrelated caller, 
       locale: "es-ES",
     });
     expect(hint?.matchMode).toBe("no_number_match");
+    // From here only the caller's words can tell, and she gets nothing of it before.
+    const promptHint = await hint!.promptHint();
+    expect(promptHint).toContain("match_pending_callback");
+    expect(promptHint).not.toContain("Taller Ciclos Norte");
 
     const res = await orch.handleInboundCallEnded({
       phoneSessionId: "phone-transfer-1",
@@ -2083,7 +2090,7 @@ describe("Autonomous guardrails: business hours, retry cap, alternate venues + s
     expect(pending.brief.renderedPrompt).toContain("NO HAGAS UN PEDIDO DUPLICADO");
   });
 
-  test("runtime wires inbound non-disclosing callback hint and match_pending_callback strictly to external_public inbound calls", async () => {
+  test("runtime wires the inbound callback hint and match_pending_callback strictly to external_public inbound calls", async () => {
     const dir = makeTempDir("overseer-rt-cb-");
     const ledger = new Ledger(join(dir, "ledger.sqlite"), {
       ...DEFAULT_VOICE_SETTINGS,
@@ -2190,13 +2197,11 @@ describe("Autonomous guardrails: business hours, retry cap, alternate venues + s
 
     expect(createdCalls).toHaveLength(1);
     const fullInstructions = createdCalls[0]!.instructions;
-    expect(fullInstructions).toContain("Pending Callback Handling (Non-Disclosing)");
     expect(fullInstructions).toContain("match_pending_callback");
-    // Must NEVER disclose private address, venue name, or errand goal in initial prompt!
-    expect(fullInstructions).not.toContain("Calle Secreta 42");
-    expect(fullInstructions).not.toContain("Taller Ciclos Norte");
+    expect(fullInstructions).toContain("Check bike repair for Rebecca");
+    expect(fullInstructions).toContain("Taller Ciclos Norte");
     const hintSection = fullInstructions.slice(
-      fullInstructions.indexOf("### Pending Callback Handling (Non-Disclosing)"),
+      fullInstructions.indexOf("### Pending Callback Handling"),
       fullInstructions.indexOf("## SkyPhone Call Playbooks"),
     );
     expect(hintSection).not.toMatch(/\bBex\b/iu);
@@ -2405,7 +2410,7 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
       const waiting = orch.getErrand("civetta");
       const call = { phoneSessionId: "civetta-back", callerNumber };
       const context = orch.matchInboundCallbackContext({ ...call, locale: "it-IT" });
-      expect(context?.promptHint).toContain("match_pending_callback");
+      expect(await context!.promptHint()).toContain("match_pending_callback");
 
       const calendar = orch.wrapPhoneCalendarBinding(call.phoneSessionId, {
         tools: [],
