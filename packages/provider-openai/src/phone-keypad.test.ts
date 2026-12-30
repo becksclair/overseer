@@ -131,18 +131,24 @@ async function ring(
       persona: { effectiveLiveInstructions: "Be concise.", voice: "marin", language: "it-IT" },
     });
     await gateway.waitUntilConnected(line);
+    socket.emit({ type: "session.started", event_id: `started-${++events}` });
+    began = Date.now();
   };
+  let events = 0;
+  /** When the clock of the call began. */
+  let began = 0;
   await connect();
 
-  let events = 0;
-  const say = (delta: string, who: "input" | "output" = "input") =>
+  const say = (delta: string, who: "input" | "output" = "input", agoMs = 0) => {
+    const at = Date.now() - began - agoMs;
     socket.emit({
       type: `session.${who}_transcript.delta`,
       event_id: `event-${++events}`,
-      start_ms: Date.now(),
-      end_ms: Date.now() + 200,
+      start_ms: at,
+      end_ms: at + 200,
       delta,
     });
+  };
   const turns = () => log.filter(({ type }) => type === "turn");
   return {
     gateway,
@@ -161,7 +167,7 @@ async function ring(
       socket.emit({
         type: "session.input_audio.speech_started",
         event_id: `event-${++events}`,
-        audio_start_ms: Date.now(),
+        audio_start_ms: Date.now() - began,
       }),
     /** As before the line closes. Returns how long that took. */
     finishSpeech: async () => {
@@ -183,7 +189,7 @@ async function ring(
       socket.emit({
         type: "session.input_audio.speech_stopped",
         event_id: `event-${++events}`,
-        audio_end_ms: Date.now(),
+        audio_end_ms: Date.now() - began,
       });
       await until(() => turns().length > length);
     },
@@ -201,7 +207,11 @@ async function ring(
     answers: async (providerCallId: string, output: unknown) => {
       await gateway.sendFunctionOutput({ ...line, providerCallId, output });
       const { event_id: client_event_id } = socket.sent.at(-1)!;
-      socket.emit({ type: "session.commentary.appended", client_event_id, start_ms: Date.now() });
+      socket.emit({
+        type: "session.commentary.appended",
+        client_event_id,
+        start_ms: Date.now() - began,
+      });
     },
     /** Live holds the line awake for a handover until then. */
     isReleased: (id: string) =>
@@ -945,27 +955,55 @@ test("a line to a machine closes once her own words are out, however long it goe
 test("who may be a person by now is heard out and judged before the line closes", async () => {
   type Call = Awaited<ReturnType<typeof ring>>;
   const machine = verdict();
-  const cases: Array<{ reads?: Verdict; happens?: (call: Call) => void; isJudged: boolean }> = [
+  const cases: Array<{
+    reads?: Verdict;
+    happens?: (call: Call) => unknown;
+    /** What is said then is read in time. */
+    isRead?: true;
+    isJudged: boolean;
+  }> = [
     { isJudged: false },
     { reads: verdict(undefined, "person"), isJudged: true },
     { reads: verdict(undefined, "unknown"), isJudged: true },
     { reads: { ...machine, lineConfidence: 0.7 }, isJudged: true },
     // Somebody speaks, and nobody has read it yet.
     { happens: (call) => call.begins(), isJudged: true },
+    // The last words of the recording come only after that, and somebody else is speaking by now.
+    {
+      happens: async (call) => {
+        await Bun.sleep(2_000);
+        call.begins();
+        call.say(" un operatore le risponderà.", "input", 1_400);
+        await until(() => call.answered.length === 2);
+      },
+      isRead: true,
+      isJudged: true,
+    },
+    // It goes on itself, and that has been read.
+    {
+      happens: async (call) => {
+        call.begins();
+        await Bun.sleep(1_400);
+        call.say(" Per i biglietti, tre.", "input", 1_300);
+        await until(() => call.answered.length === 2);
+      },
+      isRead: true,
+      isJudged: false,
+    },
     { happens: (call) => call.say(" Buongiorno, sono Tullio."), isJudged: true },
     // It can lead to a person.
     { happens: (call) => void call.press("4"), isJudged: true },
   ];
-  for (const { reads = machine, happens, isJudged } of cases) {
+  for (const { reads = machine, happens, isRead, isJudged } of cases) {
     let judged = 0;
     const isLate = Promise.withResolvers<Verdict>();
     using call = await ring(
-      () => (call.asked.length > 1 ? isLate.promise : Promise.resolve(reads)),
+      () => (call.asked.length > (isRead ? 2 : 1) ? isLate.promise : Promise.resolve(reads)),
       { judgeHangup: async () => ((judged += 1), true) },
     );
     call.say("Per gli orari, due.");
     await until(() => call.answered.length === 1);
-    happens?.(call);
+    await happens?.(call);
     const took = await call.finishSpeech();
     expect(judged > 0).toBe(isJudged);
     if (isJudged) expect(took).toBeGreaterThan(500);
@@ -1139,6 +1177,24 @@ test("what a machine had no use for is with her when a person comes on after it"
   await until(() => call.handedOver.length === 2);
   await call.answers(second, { status: "completed", summary: "La visita costa sei euro." });
   expect(call.given("commentary").at(-1)).toBe("La visita costa sei euro.");
+});
+
+test("a result that Live refused to give her silently comes once more", async () => {
+  for (const summary of ["Il museo apre alle dieci.", "Apre alle 10. ".repeat(40)]) {
+    using call = await ring(async () => verdict());
+    call.say("Per gli orari, due.");
+    await until(() => call.answered.length === 1);
+    const id = call.handOver();
+    await until(() => call.handedOver.length === 1);
+    const { length } = call.given("thinking");
+    await call.answers(id, { status: "completed", summary });
+    const given = call.given("thinking").slice(length);
+    const refused = given.at(-1)!;
+    call.takesAllBut(refused);
+    await until(() => call.log.some(({ type }) => type === "append.refused"));
+    await Bun.sleep(5_000);
+    expect(call.given("thinking").filter((text) => text === refused)).toHaveLength(2);
+  }
 });
 
 test("a long one for her to know still fits, and says so with its last part", async () => {

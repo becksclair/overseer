@@ -1739,6 +1739,8 @@ type ActiveCall = {
   lastAssistantTranscriptAt?: number;
   lastPhoneWords?: { role: "assistant" | "user"; at: number; playoutUntil: number };
   phoneMenu?: PhoneMenuReader;
+  /** When the clock began that Live times what it hears on this call with. */
+  liveSince?: number;
   pendingEnd?: {
     reason?: string;
     waitingForResult: boolean;
@@ -2090,6 +2092,11 @@ const pickGreeting = (styles: readonly string[], random = Math.random) =>
 const REGISTER_CONFIDENCE = 0.75;
 /** Below this, a verdict neither switches nor counts towards two agreeing in a row. */
 const REGISTER_AGREE_CONFIDENCE = 0.6;
+/** Wall-clock time of a moment on the clock of Live, once that has begun. */
+const onWallClock = ({ liveSince }: ActiveCall, atMs: unknown) =>
+  liveSince !== undefined && typeof atMs === "number" && Number.isFinite(atMs)
+    ? liveSince + atMs
+    : undefined;
 const codeHold = (call: ActiveCall) => (call.codeChecks ? Infinity : (call.codeHoldUntil ?? 0));
 /** Long enough for a sentence with a long code in it. */
 const SPOKEN_AUDIO_MS = 30_000;
@@ -4230,7 +4237,7 @@ export class OpenAiLiveGateway {
       });
       call.userSpeechStopped = false;
       call.userSpeechAt = Date.now();
-      call.phoneMenu?.began();
+      call.phoneMenu?.began(onWallClock(call, event.audio_start_ms) ?? Date.now());
       if (call.analysis && call.activeSpokenAnalysisReadout) {
         const spoken = call.activeSpokenAnalysisReadout;
         call.activeSpokenAnalysisReadout = undefined;
@@ -4352,6 +4359,7 @@ export class OpenAiLiveGateway {
       }
       this.appendTaken(call, event.client_event_id, event.start_ms);
     } else if (event.type === "session.started") {
+      call.liveSince ??= Date.now();
       if (typeof event.session?.speech_eagerness === "string")
         this.diagnose(call, "session.started", {
           speech_eagerness: event.session.speech_eagerness,
@@ -5013,7 +5021,11 @@ export class OpenAiLiveGateway {
     if (role === "assistant" && this.codeEarAllowed(call)) this.listenBack(call, event);
     if (call.idleNudges.length > 0) this.scheduleIdleNudge(call);
     if (this.isExternalPhone(call))
-      call.phoneMenu?.heard(role === "user" ? "other end" : "assistant", event.delta);
+      call.phoneMenu?.heard(
+        role === "user" ? "other end" : "assistant",
+        event.delta,
+        onWallClock(call, said.startMs),
+      );
     // The transcript may still be a prefix. Don't publish a backchannel or
     // diagnose its interrupted text until the caller's full request settles.
     if (role === "assistant" && call.open.user?.recallEligible && !call.analysis) {
@@ -13974,18 +13986,23 @@ export class OpenAiLiveGateway {
       const isNamed = ofAll && byteLength(ofAll) <= most;
       const final = isNamed ? ofAll : parts.pop()!;
       const unread = new Set<string>();
+      /** Nobody hears of what is hers to know, so nothing else shows that Live refused it. */
+      const againIfRefused = (text: string) => {
+        if (isKnowledge)
+          this.ifRefused(call, () => this.append(call, "thinking", undefined, text, sources));
+      };
       for (const part of parts) {
         send("thinking", undefined, part, sources);
+        againIfRefused(part);
         unread.add(appendId("thinking", call.appends));
       }
       // What is given as commentary gets said, whatever it says about itself.
       const kind = isKnowledge ? "thinking" : "commentary";
-      send(
-        kind,
-        id,
-        framed(isNamed || !parts.length ? final : outputPrompts.lastPart(parts.length + 1, final)),
-        sources,
+      const text = framed(
+        isNamed || !parts.length ? final : outputPrompts.lastPart(parts.length + 1, final),
       );
+      send(kind, id, text, sources);
+      againIfRefused(text);
       const last = appendId(kind, call.appends);
       answer = {
         ...reply,
