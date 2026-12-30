@@ -9,7 +9,7 @@ import { Ledger } from "./ledger.ts";
 import { AndroidHandoffs } from "./android-handoffs.ts";
 import { shadowingPlugin, toolService } from "./control-service-fixture.ts";
 import { ownerReads } from "./owner-reads.ts";
-import { PhoneReadings, type PhoneRefresh } from "./phone-readings.ts";
+import { eventOn, PhoneReadings, type PhoneRefresh } from "./phone-readings.ts";
 
 const then = "2026-03-01T10:00:00Z";
 const calendar = {
@@ -522,7 +522,8 @@ test("a day of a copy that is still new is asked of the phone too, which knows w
   await f.put(calendar);
   const asked = [{ from: "2026-03-02" }, { toolCallId: "day" }] as const;
   const owners = await f.phoneReadings.bind(true).invoke("read_phone_calendar", ...asked);
-  expect(owners).toMatchObject({ data: { readings: [{ events: [saved] }] } });
+  const event = eventOn(f.id, details.event);
+  expect(owners).toMatchObject({ data: { readings: [{ events: [{ ...saved, event }] }] } });
   expect(JSON.stringify(owners)).not.toContain("cannotChange");
   // Somebody else can be on the line of any other work.
   const others = (await f.read({ from: "2026-03-02" })) as { data: { readings: Asked[] } };
@@ -540,6 +541,15 @@ test("she hears that an app from before cannot change what she reads", async () 
   });
 });
 
+test("she hears that a phone which does not answer cannot change what its copy has", async () => {
+  await using f = sleeper((_, { clock }) => clock.patience.abort());
+  await f.put(calendar);
+  const asked = [{ from: "2026-03-01" }, { toolCallId: "day" }] as const;
+  expect(await f.phoneReadings.bind(true).invoke("read_phone_calendar", ...asked)).toMatchObject({
+    data: { readings: [{ cannotChange: expect.stringContaining("did not answer") }] },
+  });
+});
+
 test("many days come without the notes rather than not at all", async () => {
   const days = Array.from({ length: 28 }, (_, index) => ({
     ...lunch(new Date(Date.parse("2026-05-01") + index * 86_400_000).toISOString().slice(0, 10)),
@@ -554,11 +564,12 @@ test("many days come without the notes rather than not at all", async () => {
     f.phoneReadings
       .bind(true)
       .invoke("read_phone_calendar", { from: "2026-05-01", to }, { toolCallId: "days" });
-  const { notes: _, ...first } = days[0]!;
+  const known = { ...days[0]!, event: eventOn(f.id, days[0]!.event) };
+  const { notes: _, ...first } = known;
   const month = (await read("2026-05-28")) as any;
   expect(month.data.readings[0].events).toHaveLength(28);
   expect(month.data.readings[0].events[0]).toEqual({ ...first, hasNotes: true });
-  expect(await read("2026-05-01")).toMatchObject({ data: { readings: [{ events: [days[0]] }] } });
+  expect(await read("2026-05-01")).toMatchObject({ data: { readings: [{ events: [known] }] } });
 });
 
 test("an older app that is asked for near days sends a new copy, which holds them", async () => {

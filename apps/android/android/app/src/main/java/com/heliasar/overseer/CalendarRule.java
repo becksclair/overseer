@@ -2,11 +2,16 @@ package com.heliasar.overseer;
 
 import java.time.DayOfWeek;
 import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.function.IntSupplier;
+import java.util.stream.Collectors;
 
 /** How an event repeats, as an RFC 5545 rule. */
 final class CalendarRule {
@@ -38,12 +43,41 @@ final class CalendarRule {
         return days == null || days.isBlank() ? out : days + (days.contains(";") ? "\n" : ",") + out;
     }
 
-    /** How many days before this one the series leaves out. */
-    static int skipped(String days, CalendarTime day) {
-        int skipped = 0;
-        for (String one : (days == null ? "" : days).split("[,;\n]"))
-            if (one.matches("\\d{8}.*") && one.substring(0, 8).compareTo(date(day)) < 0) skipped++;
-        return skipped;
+    /** The days that this series leaves out. */
+    static List<LocalDate> leftOut(String days, CalendarTime series) {
+        List<LocalDate> out = new ArrayList<>();
+        for (String line : (days == null ? "" : days).split("\n")) {
+            int zone = line.indexOf(';');
+            for (String one : line.substring(zone + 1).split(","))
+                if (!one.isBlank())
+                    out.add(local(one.trim(), zone < 0 ? series.zone() : ZoneId.of(line.substring(0, zone)), series).toLocalDate());
+        }
+        return out;
+    }
+
+    /** These days, for a series at this time of the day to leave out. */
+    static String leavingOut(Collection<LocalDate> days, CalendarTime series) {
+        return days.isEmpty() ? null : days.stream().distinct().sorted().map(day -> series.allDay()
+            ? day.format(DateTimeFormatter.BASIC_ISO_DATE)
+            : SECOND.format(Instant.ofEpochMilli(series.on(day).begin()))).collect(Collectors.joining(","));
+    }
+
+    /** A time in a rule, on the clock of the series. */
+    private static LocalDateTime local(String at, ZoneId zone, CalendarTime series) {
+        if (!at.contains("T")) return LocalDate.parse(at, DateTimeFormatter.BASIC_ISO_DATE).atStartOfDay();
+        LocalDateTime time = LocalDateTime.parse(at.replace("Z", ""), DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss"));
+        return time.atZone(at.endsWith("Z") ? ZoneOffset.UTC : zone).withZoneSameInstant(series.zone()).toLocalDateTime();
+    }
+
+    /** The rule with its end moved along, so that the series has as many days at its new time. */
+    static String ending(String rule, CalendarTime before, CalendarTime after) {
+        String until = part(rule, "UNTIL");
+        if (until == null) return rule;
+        LocalDateTime end = local(until, before.zone(), before);
+        boolean isShort = until.contains("T") && end.toLocalTime().isBefore(before.start().toLocalTime());
+        LocalDate last = end.toLocalDate().plusDays(before.daysTo(after) - (isShort ? 1 : 0));
+        return with(rule, "UNTIL", after.allDay() ? last.format(DateTimeFormatter.BASIC_ISO_DATE)
+            : SECOND.format(last.atTime(23, 59, 59).atZone(after.zone())));
     }
 
     /** It ends before this day of it. */

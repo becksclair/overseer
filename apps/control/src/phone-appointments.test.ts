@@ -3,7 +3,7 @@ import { AndroidHandoffs } from "./android-handoffs.ts";
 import { DeferredToolRegistry } from "./brain-tool-search.ts";
 import { PhoneAppointments, removeAppointment, saveAppointment } from "./phone-appointments.ts";
 import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
-import { PhoneReadings } from "./phone-readings.ts";
+import { eventOn, PhoneReadings } from "./phone-readings.ts";
 import { toolService } from "./control-service-fixture.ts";
 
 type Ask = {
@@ -104,7 +104,8 @@ test("the phone saves an appointment for the chat, and nothing of it stays here"
   await f.control.connect("private", "android");
   const chat = f.control.offered("private");
   const answer = await chat.invoke(saveAppointment.name, optician, { toolCallId: "save" });
-  expect(answer).toEqual({ saved: true, now: inCalendar });
+  const there = { ...inCalendar, event: eventOn(f.device, inCalendar.event) };
+  expect(answer).toEqual({ saved: true, now: there });
   expect(f.phone.asked).toMatchObject([{ revision: 1, appointment: optician }]);
   expect(
     JSON.stringify(f.ledger.database.query("SELECT * FROM phone_appointments").all()),
@@ -123,15 +124,17 @@ test("any event is changed and removed by the ID that the calendar gives it", as
   await f.control.connect("private", "android");
   const chat = f.control.offered("private");
   const start = "2026-03-20T09:00:00Z";
-  const change = { event: was.event, which: "this", start };
+  // She gets and gives it with the phone that it is on, which the phone itself does not need.
+  const event = eventOn(f.device, was.event);
+  const change = { event, which: "this", start };
   expect(await chat.invoke(saveAppointment.name, change, { toolCallId: "move" })).toMatchObject({
     kind: "untrusted",
-    data: { saved: true, now, was },
+    data: { saved: true, now: { ...now, event }, was: { ...was, event } },
   });
-  const removal = { event: was.event, which: "all" };
+  const removal = { event, which: "all" };
   expect(await chat.invoke(removeAppointment.name, removal, { toolCallId: "out" })).toMatchObject({
     kind: "untrusted",
-    data: { removed: true, was },
+    data: { removed: true, was: { ...was, event } },
   });
   const id = expect.stringMatching(/^[a-f0-9]{32}$/u);
   expect(f.phone.asked).toEqual([
@@ -151,7 +154,10 @@ test("the same new event is asked for under one ID", async () => {
 
 test.each([
   [{ title: "Optician" }, "needs a title and a start"],
-  [{ event: "12@0", which: "this" as const, repeat: "FREQ=DAILY" }, "One day cannot repeat"],
+  [
+    { event: "12@0@0123abcd", which: "this" as const, repeat: "FREQ=DAILY" },
+    "One day cannot repeat",
+  ],
   [{ ...optician, end: "2026-03-19T16:00:00Z" }, "end before it starts"],
   [{ ...optician, end: "2026-03-20" }, "end before it starts"],
 ])("what cannot be is not asked of the phone: %j", async (input, why) => {
@@ -165,7 +171,8 @@ test("she hears that somebody else's event can be put back", async () => {
   const now = { ...inCalendar, organizer: "luis@example.com" };
   await using f = fixture(() => ({ ...saved, now, was: now }));
   await f.upload();
-  expect(await f.appointments.save({ event: now.event, title: "Lunch" })).toMatchObject({
+  const event = eventOn(f.device, now.event);
+  expect(await f.appointments.save({ event, title: "Lunch" })).toMatchObject({
     data: { saved: true, caution: expect.stringContaining("luis@example.com") },
   });
 });
@@ -290,9 +297,11 @@ test("a change of an event that is there waits too, is added to, and is told onc
   f.phone.isOn = false;
   const start = "2026-03-20T09:00:00Z";
   const known = "12@1773936000000";
-  const { event } = (await f.appointments.save({ event: known, start })) as { event: string };
+  const on = (event: string) => eventOn(f.device, event);
+  const kept = await f.appointments.save({ event: on(known), start });
+  const { event } = kept as { event: string };
   expect(await f.appointments.save({ event, location: "Hall" })).toMatchObject({ isKept: true });
-  await f.appointments.remove({ event: "13@1773936000000", which: "later" });
+  await f.appointments.remove({ event: on("13@1773936000000"), which: "later" });
   await f.upload();
   expect(f.phone.asked).toMatchObject([
     { id: event, event: known, appointment: { start, location: "Hall" } },
@@ -307,6 +316,79 @@ test("a change of an event that is there waits too, is added to, and is told onc
     "«Choir» ya no está en tu calendario.",
     "«Choir» non è più nel tuo calendario.",
   ]);
+});
+
+/** A second phone of the owner, which was heard from after the first. */
+function pairSecond(f: ReturnType<typeof fixture>) {
+  const { payload } = f.ledger.createAndroidEnrollmentTicket({
+    origin: "https://fixture.invalid",
+    displayName: "Second",
+  });
+  const deviceId = crypto.randomUUID();
+  const { ticket } = JSON.parse(payload);
+  f.ledger.enrollAndroidDevice({
+    ticket,
+    deviceId,
+    credential: "b".repeat(43),
+    displayName: "Second",
+  });
+  return deviceId;
+}
+
+test("an event is changed on the phone that it was read from, and on no other", async () => {
+  await using f = fixture();
+  const other = pairSecond(f);
+  let shared = [other, f.device];
+  const appointments = new PhoneAppointments(f.ledger.database, () =>
+    shared.map((id) => ({ id, token: null, displayName: id })),
+  );
+  const event = eventOn(f.device, "12@1773936000000");
+  await appointments.remove({ event });
+  expect(appointments.open(other)).toEqual([]);
+  expect(appointments.open(f.device)).toMatchObject([{ event: "12@1773936000000" }]);
+  shared = [other];
+  for (const asked of [appointments.remove({ event }), appointments.save({ event, title: "Tea" })])
+    expect(await asked).toMatchObject({ reason: expect.stringContaining("not there any more") });
+  expect(appointments.open(other)).toEqual([]);
+});
+
+test("what waits for one day of a series is not put on all of it", async () => {
+  await using f = fixture();
+  await f.upload();
+  f.phone.isOn = false;
+  const event = eventOn(f.device, "12@1773936000000");
+  const day = { event, which: "this" as const, location: "Hall" };
+  const kept = (await f.appointments.save(day)) as { event: string };
+  await f.appointments.save({ event: kept.event, which: "all", title: "Big choir" });
+  await f.appointments.save({ event: kept.event, notes: "Bring the key" });
+  expect(f.appointments.open(f.device)).toMatchObject([
+    { which: "this", appointment: { location: "Hall", notes: "Bring the key" } },
+    { event: "12@1773936000000", which: "all", appointment: { title: "Big choir" } },
+  ]);
+  expect(f.appointments.open(f.device)[1]!.appointment).toEqual({ title: "Big choir" });
+});
+
+test("the same trip in two calendars is two entries", async () => {
+  await using f = fixture();
+  await f.upload();
+  f.phone.isOn = false;
+  await f.appointments.save({ ...optician, calendar: "Ana" });
+  await f.appointments.save({ ...optician, calendar: "Club" });
+  await f.appointments.save({ ...optician, calendar: "club" });
+  expect(f.appointments.open(f.device).map(({ appointment }) => appointment?.calendar)).toEqual([
+    "Ana",
+    "club",
+  ]);
+});
+
+test("one day of a series that still waits does not take the series along", async () => {
+  await using f = fixture();
+  await f.upload();
+  f.phone.isOn = false;
+  const series = { ...optician, repeat: "FREQ=WEEKLY" };
+  const { event } = (await f.appointments.save(series)) as { event: string };
+  expect(await f.appointments.remove({ event, which: "this" })).toMatchObject({ kind: "denied" });
+  expect(f.appointments.open(f.device)).toMatchObject([{ appointment: series }]);
 });
 
 test("a change that is stopped leaves what was kept before", async () => {

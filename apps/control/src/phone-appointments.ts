@@ -4,7 +4,7 @@ import type { Database } from "bun:sqlite";
 import { z } from "zod";
 import { fingerprint } from "./portable-mcp-target.ts";
 import { untilAborted } from "./live-context-briefing.ts";
-import { OLDER_APP } from "./phone-readings.ts";
+import { eventOn, OLDER_APP } from "./phone-readings.ts";
 import {
   cleanEvent,
   createEventInputSchema,
@@ -14,10 +14,10 @@ import {
 } from "./phone-calendar-tools.ts";
 
 const entryId = z.string().regex(/^[a-f0-9]{32}$/u);
-/** One of the calendar, with the day that is meant, or one that a phone still has to do. */
+/** One of the calendar of a phone, with the day that is meant, or one that a phone still has to do. */
 const event = z
   .string()
-  .regex(/^(?:[a-f0-9]{32}|\d+@-?\d+)$/u)
+  .regex(/^(?:[a-f0-9]{32}|\d+@-?\d+@[a-f0-9]{8})$/u)
   .describe("Its event from read_phone_calendar with dates, or from an earlier answer.");
 const which = z
   .enum(["this", "later", "all"])
@@ -135,7 +135,7 @@ const KEPT = {
   noAnswer: "The phone did not answer. It may be off or without a connection.",
   olderApp: OLDER_APP,
   notAllowed:
-    "Android has not allowed Overseer to change the calendar yet. The owner has to open Overseer on the phone and tap Allow if Android asks. If it does not ask and this is still not done, they tap Settings, During calls, Calendar permission, then Permissions, Calendar, Allow, and go back to Overseer.",
+    "Android has not allowed Overseer to change the calendar yet. The owner has to open Overseer on the phone and tap Allow if it asks. If that does not do it, they allow it under Settings, During calls, Calendar permission.",
 };
 type Kept = keyof typeof KEPT;
 
@@ -273,9 +273,12 @@ export class PhoneAppointments {
     this.database
       .query("UPDATE phone_appointments SET state = 'sent' WHERE device_id = ?")
       .run(device);
-    return this.#open(device).map(({ id, revision, change }) =>
-      Object.assign({ id, revision }, JSON.parse(change) as Change),
-    );
+    return this.#open(device).map(({ id, revision, change }) => {
+      const { event: known, ...rest } = JSON.parse(change) as Change;
+      // The phone knows it without the part that says which phone it is on.
+      const onPhone = known && { event: known.replace(PHONE, "") };
+      return Object.assign({ id, revision }, rest, onPhone);
+    });
   }
 
   #open(device: string) {
@@ -304,7 +307,8 @@ export class PhoneAppointments {
   }
 
   answer(device: string, { id, revision, outcome }: z.infer<typeof appointmentAnswer>) {
-    if (outcome.kind !== "notAllowed") return this.#settle(device, id, revision, outcome);
+    if (outcome.kind !== "notAllowed")
+      return this.#settle(device, id, revision, foundOn(device, outcome));
     // It has not done it, so it is as if it had not heard of it yet.
     this.database
       .query(
@@ -360,9 +364,15 @@ export class PhoneAppointments {
   /** Has the phone add this, change what is there to it, or take it out if there is no appointment. */
   async #ask(id: string, change: Change, signal?: AbortSignal): Promise<Outcome | Kept> {
     const phones = this.phones();
+    if (!phones.length) return { kind: "off" };
     const before = this.#row(id);
-    const phone = phones.find((one) => one.id === before?.device) ?? phones[0];
-    if (!phone) return { kind: "off" };
+    const wanted = upon(before?.change, change);
+    const known = wanted.event?.replace(PHONE, "");
+    // An event is only on the phone that it was read from.
+    const phone = known
+      ? phones.find((one) => eventOn(one.id, known) === wanted.event)
+      : (phones.find((one) => one.id === before?.device) ?? phones[0]);
+    if (!phone) return { kind: "gone" };
     const revision = (before?.revision ?? 0) + 1;
     this.database
       .query(`
@@ -371,7 +381,7 @@ export class PhoneAppointments {
         ON CONFLICT(id) DO UPDATE SET device_id = excluded.device_id,
           revision = excluded.revision, change = excluded.change, state = excluded.state
       `)
-      .run(id, phone.id, revision, JSON.stringify(upon(before?.change, change)));
+      .run(id, phone.id, revision, JSON.stringify(wanted));
     if (!this.push || !phone.token) return "noPush";
 
     const { promise, resolve } = Promise.withResolvers<Outcome | Kept>();
@@ -449,8 +459,9 @@ export class PhoneAppointments {
       return denied("Not done. One day cannot repeat by itself. Use which with later or all.");
     if (start && end && !isAfter(start, end))
       return denied("Not done. It would end before it starts.");
-    const { id, change } = known ? about(known, days) : { id: idOf(wanted), change: {} };
-    return this.#change(id, { ...change, appointment: wanted }, signal, (outcome) => {
+    const about = known ? this.#about(known, days) : { id: idOf(wanted), change: {} };
+    if (!about) return NOT_THERE_YET;
+    return this.#change(about.id, { ...about.change, appointment: wanted }, signal, (outcome) => {
       const { now, was } = outcome as Extract<Outcome, { kind: "saved" }>;
       if (!was) return { saved: true, now };
       return ofCalendar({
@@ -468,10 +479,32 @@ export class PhoneAppointments {
     { event: known, which: days }: z.infer<typeof removeAppointment.inputSchema>,
     signal?: AbortSignal,
   ) {
-    const { id, change } = about(known, days);
-    return this.#change(id, change, signal, ({ was }) =>
+    const about = this.#about(known, days);
+    if (!about) return NOT_THERE_YET;
+    return this.#change(about.id, about.change, signal, ({ was }) =>
       was ? ofCalendar({ removed: true, was }) : { removed: true },
     );
+  }
+
+  /**
+   * Under which ID a change of this event is kept, and what the phone needs to find it. Nothing for
+   * some days of a series that is still to be added.
+   */
+  #about(known: string, days: Change["which"]): { id: string; change: Change } | undefined {
+    if (!entryId.safeParse(known).success)
+      return {
+        id: fingerprint(["calendar event", known, days ?? null]).slice(0, 32),
+        change: { event: known, ...(days && { which: days }) },
+      };
+    const {
+      event: of,
+      which: waits,
+      appointment: open,
+    } = JSON.parse(this.#row(known)?.change ?? "{}") as Change;
+    // What waits for other days of the series stays as it is.
+    if (of && days && days !== waits) return this.#about(of, days);
+    if (open && !of && days && days !== "all") return;
+    return { id: known, change: { isKnown: true, ...(days && { which: days }) } };
   }
 
   /**
@@ -569,14 +602,16 @@ const isDate = (at: string) => !at.includes("T");
 const isAfter = (start: string, end: string) =>
   isDate(start) === isDate(end) && (isDate(start) ? start <= end : isStrictlyAfter(start, end));
 
-/** Under which ID a change of this event is kept, and what the phone needs to find it. */
-function about(known: string, days: Change["which"]): { id: string; change: Change } {
-  return entryId.safeParse(known).success
-    ? { id: known, change: { isKnown: true, ...(days && { which: days }) } }
-    : {
-        id: fingerprint(["calendar event", known, days ?? null]).slice(0, 32),
-        change: { event: known, ...(days && { which: days }) },
-      };
+/** What an event has after its ID on a phone, which says on which phone that is. */
+const PHONE = /@[a-f0-9]{8}$/u;
+/** The events of an answer, with the phone that they are on. */
+function foundOn<T extends Answered>(phone: string, outcome: T): T {
+  const on = (one: z.infer<typeof stored>) => ({ ...one, event: eventOn(phone, one.event) });
+  return {
+    ...outcome,
+    ...("now" in outcome && { now: on(outcome.now) }),
+    ...("was" in outcome && outcome.was && { was: on(outcome.was) }),
+  };
 }
 
 /** Others can have written what an event says, as in an invitation. */
@@ -588,11 +623,15 @@ const ofCalendar = <T>(data: T) =>
     data,
   }) as const;
 const denied = (reason: string) => ({ kind: "denied", reason }) as const;
-/** The same for one appointment however often it is asked for. */
-const idOf = ({ title, start, end }: Wanted) =>
+const NOT_THERE_YET = denied(
+  "Not done. This one is still to be added, so none of its days can be changed by itself. Change all of it, or ask again once it is in the calendar.",
+);
+/** The same for one appointment however often it is asked for, in each calendar. */
+const idOf = ({ title, start, end, calendar }: Wanted) =>
   fingerprint([
     "phone appointment",
     title!.toLowerCase(),
     Date.parse(start!),
     end ? Date.parse(end) : null,
+    ...(calendar ? [calendar.toLowerCase()] : []),
   ]).slice(0, 32);

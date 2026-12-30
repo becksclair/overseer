@@ -4,6 +4,7 @@ import { z } from "zod";
 import { untilAborted } from "./live-context-briefing.ts";
 import { dayIn, daysOf, deviceCalendar } from "./device-calendar.ts";
 import { fitting } from "./phone-records.ts";
+import { fingerprint } from "./portable-mcp-target.ts";
 
 const common = {
   revision: z.int().positive(),
@@ -60,7 +61,7 @@ const days = z.strictObject({ from: z.iso.date().optional(), to: z.iso.date().op
 export const phoneTools = {
   calendar: tool(
     "calendar",
-    "Read the owner's shared phone calendars, including responses and availability. For any date, past or to come, pass from and to: the first and the last day, in the phone's time zone. One of them alone means that day. The phone itself is asked, which can take some seconds. Without them it answers from the copy that the phone keeps here, from two days before observedAt to three days after. A day that no reading covers is unknown, not free. If leftOutFrom is there, events that start on that day or later are left out, so ask again from it.",
+    "Read the owner's shared phone calendars, including responses and availability. For any date, past or to come, pass from and to: the first and the last day, in the phone's time zone. One of them alone means that day. To find an event whose day you do not know, pass a wide range, such as the coming months. The phone itself is asked, which can take some seconds. Without them it answers from the copy that the phone keeps here, from two days before observedAt to three days after. A day that no reading covers is unknown, not free. If leftOutFrom is there, events that start on that day or later are left out, so ask again from it.",
     days,
   ),
   location: tool(
@@ -86,6 +87,9 @@ export function covered({
 }
 
 type Event = Calendar["events"][number];
+/** The ID of an event on this phone. Another one has other events under the same numbers. */
+export const eventOn = (phone: string, event: string) =>
+  `${event}@${fingerprint(["phone", phone]).slice(0, 8)}`;
 /** Of what an event says, only the owner's own requests get more. */
 const withoutDetails = ({
   title,
@@ -104,8 +108,8 @@ const withoutDetails = ({
 });
 const withoutNotes = ({ notes, ...rest }: Event) => ({ ...rest, ...(notes && { hasNotes: true }) });
 
-/** Its events of these days, in whole days and as many as fit in one answer. */
-function eventsOf({ events, timeZone }: Calendar, { from, to }: Days, isForOwner: boolean) {
+/** Its events of these days, in whole days and as many as fit in one answer. `phone` is for the owner. */
+function eventsOf({ events, timeZone }: Calendar, { from, to }: Days, phone?: string) {
   const date = dayIn(timeZone);
   const byDay = new Map<string, Calendar["events"]>();
   for (const event of events) {
@@ -125,13 +129,14 @@ function eventsOf({ events, timeZone }: Calendar, { from, to }: Days, isForOwner
       ...(shown.length < whole.length && { leftOutFrom: whole[shown.length]![0] }),
     };
   };
-  if (!isForOwner) return fit(withoutDetails);
-  const whole = fit((event) => event);
-  return {
-    // More days are worth more than their notes.
-    ...("leftOutFrom" in whole ? fit(withoutNotes) : whole),
-    ...(events.length > 0 && !events.some(({ event }) => event) && { cannotChange: OLDER_APP }),
-  };
+  if (!phone) return fit(withoutDetails);
+  const found = (one: Event) => ({
+    ...one,
+    ...(one.event && { event: eventOn(phone, one.event) }),
+  });
+  const whole = fit(found);
+  // More days are worth more than their notes.
+  return "leftOutFrom" in whole ? fit((one) => withoutNotes(found(one))) : whole;
 }
 
 const UNANSWERED = {
@@ -267,7 +272,7 @@ export class PhoneReadings {
   }
 
   /** The copy that a phone keeps here, if it holds any of these days. */
-  #copy(phone: Device, wanted: Days) {
+  #copy(phone: Pick<Device, "reading">, wanted: Days) {
     if (!phone.reading) return;
     const reading = JSON.parse(phone.reading) as Calendar;
     const covers = covered(reading);
@@ -291,17 +296,23 @@ export class PhoneReadings {
       ),
     );
     // What a phone answers now is new, also if its clock is ahead.
-    const told = (reading: Calendar, age: object = { lastKnown: false }) => ({
-      observedAt: reading.observedAt,
-      ...age,
-      timeZone: reading.timeZone,
-      ...eventsOf(reading, wanted, isForOwner),
-    });
-    const known = (phone: Device, answer: Answer) => {
-      if (typeof answer === "object") return told(answer);
+    const known = ({ id, ...phone }: Device, answer: Answer) => {
+      const told = (reading: Calendar, age: object = { lastKnown: false }) => ({
+        observedAt: reading.observedAt,
+        ...age,
+        timeZone: reading.timeZone,
+        ...eventsOf(reading, wanted, isForOwner ? id : undefined),
+      });
+      if (typeof answer === "object") {
+        const isOlder = answer.events.length > 0 && !answer.events.some(({ event }) => event);
+        return { ...told(answer), ...(isForOwner && isOlder && { cannotChange: OLDER_APP }) };
+      }
       const copy = this.#copy(phone, wanted);
       // An older app, or a phone that could not read the days, may still have sent a new copy.
-      if (copy?.isEnough) return told(copy.reading);
+      if (copy?.isEnough) {
+        const why = answer === "olderApp" ? OLDER_APP : UNANSWERED[answer];
+        return { ...told(copy.reading), ...(isForOwner && { cannotChange: why }) };
+      }
       const unknown = UNANSWERED[answer];
       if (!copy) return { unknown };
       const { reading, covers } = copy;

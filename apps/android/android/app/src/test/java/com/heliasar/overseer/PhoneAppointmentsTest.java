@@ -83,8 +83,29 @@ public class PhoneAppointmentsTest {
         CalendarTime next = day.on(day.start().toLocalDate().plusDays(1));
         String without = CalendarRule.without(CalendarRule.without(null, day), next);
         assertEquals("20270708T160000Z,20270709T160000Z", without);
-        assertEquals(1, CalendarRule.skipped(without, next));
+        assertEquals(List.of(day.start().toLocalDate(), next.start().toLocalDate()), CalendarRule.leftOut(without, day));
         assertEquals("Europe/Madrid;20270701T180000\n20270708T160000Z",
             CalendarRule.without("Europe/Madrid;20270701T180000", day));
+    }
+
+    private static CalendarTime madrid(String json) throws Exception {
+        return time(new JSONObject(json).put("timeZone", "Europe/Madrid").toString(), null);
+    }
+
+    @Test public void theEndOfASeriesAndTheDaysItLeavesOutMoveWithIt() throws Exception {
+        CalendarTime monday = madrid("{\"start\":\"2027-07-05T18:00:00+02:00\"}");
+        CalendarTime tuesday = madrid("{\"start\":\"2027-07-06T20:00:00+02:00\"}");
+        // The last one is on Monday the 26th, however the end is written.
+        for (String until : List.of("20270726T160000Z", "20270726T215959Z", "20270727T155959Z", "20270726"))
+            assertEquals("FREQ=WEEKLY;UNTIL=20270727T215959Z",
+                CalendarRule.ending("FREQ=WEEKLY;UNTIL=" + until, monday, tuesday));
+        assertEquals("FREQ=WEEKLY;UNTIL=20270727", CalendarRule.ending("FREQ=WEEKLY;UNTIL=20270726T160000Z", monday,
+            time("{\"start\":\"2027-07-06\"}", null)));
+        assertEquals("FREQ=WEEKLY;COUNT=4", CalendarRule.ending("FREQ=WEEKLY;COUNT=4", monday, tuesday));
+
+        var out = CalendarRule.leftOut("Europe/Madrid;20270712T180000\n20270719T160000Z", monday);
+        assertEquals("[2027-07-12, 2027-07-19]", out.toString());
+        assertEquals("20270712T180000Z,20270719T180000Z", CalendarRule.leavingOut(out, tuesday));
+        assertNull(CalendarRule.leavingOut(List.of(), tuesday));
     }
 }
