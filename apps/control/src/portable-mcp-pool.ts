@@ -1936,7 +1936,7 @@ export class PortableMcpPool {
       if (!read || (now.saved && now.saved !== newest)) return;
       if (now.saved) this.#drafts.set(key, { ...now, saved: { ...newest, message: read } });
       options.onDraft({ ...newest.draft, message: read }, "read", true);
-      if (!now.saved) options.onDraft(saved, "gone", true);
+      if (!now.saved) options.onDraft(saved, now.wasSent ? "sent" : "gone", true);
     };
     cameTo = "unknown";
     const owner = isAsked ? "The owner asked for this message" : "The owner approved this message";
