@@ -34,6 +34,42 @@ const EN = {
     mayExist:
       "A reservation may have gone through before the conversation was deleted. Check for confirmation before trying again.",
   },
+  /** What a page or the venue said is quoted as it was noted. */
+  booking: {
+    booked: (evidence: string) => `booked: ${evidence}`,
+    absent: (evidence: string) => `absent: ${evidence}`,
+    cancelled: (evidence: string) => `cancelled: ${evidence}`,
+    onPage: (site: string, offer?: string | null) =>
+      `The booking on ${site} may have gone through. ${offer ? offer + " " : ""}Check the existing page or a confirmation before trying again.`,
+    requested: (recipient: string) =>
+      `I stopped. My reservation request to ${recipient} went out. I haven't verified the outcome. Check their reply before making other plans.`,
+    perhapsRequested: (recipient: string) =>
+      `I stopped. My reservation request to ${recipient} may have gone out. Check the conversation before trying again.`,
+    requestedLate: (recipient: string) =>
+      `A reservation request previously thought absent reached ${recipient}. Check this request and any replacement with the venue.`,
+    notWithdrawn: (recipient: string) =>
+      `The withdrawal did not reach ${recipient}. Check the original reservation request and any replacement with the venue.`,
+  },
+  /** The recipient and the words can have been removed since. */
+  message: {
+    sent: (recipient: string, body: string) =>
+      `Message to ${recipient || "the contact"} (sent): ${body || "(removed)"}`,
+    failed: (recipient: string, body: string) =>
+      `Message to ${recipient || "the contact"} (failed): ${body || "(removed)"}`,
+    checking: (recipient: string, body: string) =>
+      `Message to ${recipient || "the contact"} (checking): ${body || "(removed)"}`,
+    undelivered: (recipient: string) =>
+      `WhatsApp could not deliver the message${recipient && ` to ${recipient}`}.`,
+  },
+  /** The same after the owner stopped the goal. */
+  stoppedMessage: {
+    sent: (recipient: string, body: string) =>
+      `I stopped. This message to ${recipient || "the contact"} had already gone out: “${body || "(removed)"}” That alone confirms no booking. I won’t send anything else for this goal.`,
+    failed: (recipient: string, _body: string) =>
+      `I stopped before the message to ${recipient || "the contact"} went out. I won’t send it.`,
+    checking: (recipient: string, body: string) =>
+      `I stopped while sending this to ${recipient || "the contact"}: “${body || "(removed)"}” I couldn’t verify whether it went out. I won’t send it again.`,
+  },
   payment: {
     bankPrompt: (amount: string) =>
       `Check for a bank prompt now. I haven't verified the ${amount} payment or guarantee yet.`,
@@ -94,6 +130,39 @@ const ES: GoalTexts = {
     cancelled: "Se canceló una reserva. Mira los detalles en la confirmación.",
     mayExist:
       "Puede que una reserva saliera adelante antes de que se borrara la conversación. Busca la confirmación antes de volver a intentarlo.",
+  },
+  booking: {
+    booked: (evidence) => `Reserva confirmada: ${evidence}`,
+    absent: (evidence) => `Sin reserva: ${evidence}`,
+    cancelled: (evidence) => `Reserva cancelada: ${evidence}`,
+    onPage: (site, offer) =>
+      `Puede que la reserva en ${site} saliera adelante. ${offer ? offer + " " : ""}Mira la página abierta o busca una confirmación antes de volver a intentarlo.`,
+    requested: (recipient) =>
+      `Lo he parado. Mi petición de reserva a ${recipient} salió. No he podido comprobar en qué quedó. Mira su respuesta antes de hacer otros planes.`,
+    perhapsRequested: (recipient) =>
+      `Lo he parado. Puede que mi petición de reserva a ${recipient} saliera. Mira la conversación antes de volver a intentarlo.`,
+    requestedLate: (recipient) =>
+      `Una petición de reserva que parecía no haber salido llegó a ${recipient}. Comprueba con el local esa petición y cualquier otra que la sustituyera.`,
+    notWithdrawn: (recipient) =>
+      `El mensaje para retirar la petición no llegó a ${recipient}. Comprueba con el local la petición original y cualquier otra que la sustituyera.`,
+  },
+  message: {
+    sent: (recipient, body) =>
+      `Mensaje a ${recipient || "el contacto"} (enviado): ${body || "(eliminado)"}`,
+    failed: (recipient, body) =>
+      `Mensaje a ${recipient || "el contacto"} (no enviado): ${body || "(eliminado)"}`,
+    checking: (recipient, body) =>
+      `Mensaje a ${recipient || "el contacto"} (sin confirmar): ${body || "(eliminado)"}`,
+    undelivered: (recipient) =>
+      `WhatsApp no pudo entregar el mensaje${recipient && ` a ${recipient}`}.`,
+  },
+  stoppedMessage: {
+    sent: (recipient, body) =>
+      `Lo he parado. Este mensaje a ${recipient || "el contacto"} ya había salido: «${body || "(eliminado)"}» Eso solo no confirma ninguna reserva. No enviaré nada más para este objetivo.`,
+    failed: (recipient) =>
+      `Lo he parado antes de que saliera el mensaje a ${recipient || "el contacto"}. No lo enviaré.`,
+    checking: (recipient, body) =>
+      `Lo he parado mientras enviaba esto a ${recipient || "el contacto"}: «${body || "(eliminado)"}» No he podido comprobar si salió. No lo volveré a enviar.`,
   },
   payment: {
     bankPrompt: (amount) =>

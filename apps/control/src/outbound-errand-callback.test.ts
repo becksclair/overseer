@@ -956,6 +956,124 @@ describe("Inbound callback edge cases: ambiguous switchboard, unrelated caller, 
   });
 });
 
+test.each([
+  {
+    language: "en",
+    scheduled: "scheduled for business hours (Tue, 22 Dec 2026, 09:00 (UTC))",
+    overdue: "Óptica Sur: No confirmed answer by the deadline — goal: Lens order status",
+    retried: "Clínica Este: Retry limit reached — goal: Book a visit",
+    cancelled: "Cancelled by owner",
+    declined: "Declined on callback (",
+  },
+  {
+    language: "es-ES",
+    scheduled:
+      "llamada programada para el horario de apertura (martes, 22 de diciembre de 2026, 9:00 (UTC))",
+    overdue:
+      "Óptica Sur: Sin respuesta confirmada en el plazo esperado — objetivo: Lens order status",
+    retried: "Clínica Este: No quedan más reintentos — objetivo: Book a visit",
+    cancelled: "Cancelado como pediste",
+    declined: "Dijeron que no cuando llamaron (",
+  },
+] as const)("Now.md is kept in $language for its owner", async ({ language, ...told }) => {
+  const vault = await createIsolatedVault("# Now\n\n## Needs review\n\n## Waiting\n");
+  const now = new Date("2026-12-21T20:00:00.000Z");
+  const orch = new OutboundErrandOrchestrator({
+    getPhoneLineSettings: () => makeSettings(),
+    phoneLineControl: new FakePhoneLineControl(),
+    schedulerIntervalMs: 0,
+    nowFollowup: () => vault.writer,
+    ownerLocale: () => language,
+    ownerTimeZone: () => "UTC",
+    judgeCallback: async () => ({ verdict: "declined", evidence: 0 }),
+    now: () => now,
+  });
+  cleanups.push(() => orch.close());
+
+  const planned = await orch.executeOutboundErrand("owner-1", {
+    goal: "Order bike tube",
+    venueName: "Taller Norte",
+    phoneNumber: REPAIR_SHOP_NUMBER,
+    policy: { businessHoursWindow: OFFICE_HOURS },
+  });
+  expect(vault.readNow()).toContain(`Taller Norte · Order bike tube · ${told.scheduled}`);
+
+  const earlier = {
+    originatingSessionId: "owner-1",
+    retryCount: 1,
+    policy: { maxRetryAttempts: 1 },
+    createdAt: "2026-12-21T10:00:00.000Z",
+  };
+  orch.store.createErrand({
+    ...earlier,
+    errandId: "overdue",
+    venueName: "Óptica Sur",
+    normalizedPhone: ALT_VENUE_NUMBER,
+    goal: "Lens order status",
+    state: "awaiting_venue_callback",
+    callbackExpectedUntil: "2026-12-21T12:00:00.000Z",
+  });
+  orch.store.createErrand({
+    ...earlier,
+    errandId: "retried",
+    venueName: "Clínica Este",
+    normalizedPhone: ALT_VENUE_NUMBER,
+    goal: "Book a visit",
+    state: "scheduled_retry",
+    nextRetryAt: "2026-12-21T12:00:00.000Z",
+  });
+  await orch.processScheduledWork(now);
+  expect(vault.readNow()).toContain(told.overdue);
+  expect(vault.readNow()).toContain(told.retried);
+
+  const card = orch.store.createDecisionCard({
+    errandId: planned.errandId,
+    sessionId: "owner-1",
+    title: "Order",
+    question: "Proceed?",
+    lockScreenPrompt: "Review",
+    urgency: "normal",
+    options: [{ id: "no", label: "No", kind: "no" }],
+    allowFreeText: false,
+    createdAt: now.toISOString(),
+  });
+  await orch.answerDecisionCard({
+    cardId: card.cardId,
+    revision: card.revision,
+    singleUseNonce: card.singleUseNonce,
+    selectedOptionId: "no",
+    clientRequestId: "cancel",
+  });
+  expect(vault.readNow()).toContain(told.cancelled);
+
+  orch.store.createErrand({
+    ...earlier,
+    errandId: "declined",
+    venueName: "Taller Ciclos Norte",
+    normalizedPhone: REPAIR_SHOP_ALT_LINE,
+    goal: "Bike brake repair quote",
+    state: "awaiting_venue_callback",
+    callbackExpectedUntil: "2026-12-22T12:00:00.000Z",
+    nowFollowupId: "declined",
+  });
+  await vault.writer.upsertFollowup({
+    section: "Waiting",
+    entry: "Taller Ciclos Norte",
+    trackingId: "declined",
+  });
+  await orch.handleInboundCallEnded({
+    phoneSessionId: "calls-back",
+    callerNumber: REPAIR_SHOP_ALT_LINE,
+    events: [
+      makeTurnEvent(
+        "UserTurnFinal",
+        "Hola, soy de Taller Ciclos Norte, por los frenos de la bicicleta. No podemos repararlos.",
+      ),
+    ],
+  });
+  expect(vault.readNow()).toContain(told.declined);
+});
+
 describe("Owner mid-call & post-disconnect resume (chat, decision card, owner phone callback)", () => {
   test("a pending card cannot cancel or restart a completed errand", async () => {
     const control = new FakePhoneLineControl();

@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { isObjectiveOpen, type Objective, type ObjectiveDestination } from "@overseer/protocol";
 import { z } from "zod";
+import { siteOf } from "./goal-receipts.ts";
 import { goalTexts, type GoalTexts } from "./goal-texts.ts";
 import { inOneTransaction } from "./leg-reads.ts";
 import type { ObjectiveStore } from "./objective-store.ts";
@@ -74,7 +75,7 @@ export function deletedBookingReport(
 }
 
 function pageWarning(destination: string, offer?: string | null) {
-  return `The booking on ${JSON.parse(destination).origin} may have gone through. ${offer ? offer + " " : ""}Check the existing page or a confirmation before trying again.`;
+  return goalTexts().booking.onPage(siteOf(destination), offer);
 }
 
 /** Keep the attempt and any warning, but neither copy of the owner's words. */
@@ -155,8 +156,8 @@ export class ObjectiveBookings {
         receiptId,
         text:
           row.state === "sent"
-            ? `I stopped. My reservation request to ${row.recipient} went out. I haven't verified the outcome. Check their reply before making other plans.`
-            : `I stopped. My reservation request to ${row.recipient} may have gone out. Check the conversation before trying again.`,
+            ? goalTexts().booking.requested(row.recipient)
+            : goalTexts().booking.perhapsRequested(row.recipient),
         sources: [{ kind: "whatsapp", ref: row.chatId }],
         explain: true,
       });
@@ -379,7 +380,7 @@ export class ObjectiveBookings {
         // A message_booking_receipt has a durable purchase report of its own.
         observed: state === "absent" || purchaseReceipt,
         explain: true,
-        text: `${state}: ${evidence}`,
+        text: goalTexts().booking[state](evidence),
         sources: [{ kind: "outside" }],
       });
       return true;

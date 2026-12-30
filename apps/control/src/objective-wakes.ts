@@ -1,5 +1,6 @@
 import { goalCodingJobs } from "./coding-starts.ts";
 import type { Database } from "bun:sqlite";
+import { receiptFor } from "./goal-receipts.ts";
 import { goalTexts, type GoalTexts } from "./goal-texts.ts";
 import { callNotice, callReceipt } from "./phone-errand-goal.ts";
 import { deletedBookingReport } from "./objective-bookings.ts";
@@ -626,6 +627,7 @@ export class ObjectiveWakes {
           if (!fact || chatId) return;
           this.#store.bookings.delivered(id, receipt.receiptId, payment);
           const { bookings } = this.#store;
+          const own = receiptFor(this.#database, receipt.receiptId, original!.text, words);
           const message =
             (ready ? report.message : undefined) ??
             (explain
@@ -636,7 +638,7 @@ export class ObjectiveWakes {
                   words.call,
                   this.#written,
                 )) ??
-            (pending ? `${original!.text}\n${paid(words)}` : paid(words));
+            (pending ? `${own}\n${paid(words)}` : (paid(words) ?? own));
           return receiptPost(deliver, current, `receipt-${evidenceId}`, fact, message);
         })
         .immediate();

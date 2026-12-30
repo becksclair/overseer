@@ -1,5 +1,6 @@
 import type { Objective } from "@overseer/protocol";
 import { z } from "zod";
+import { goalTexts } from "./goal-texts.ts";
 import { another } from "./objective-bookings.ts";
 import { ObjectiveReplies } from "./objective-replies.ts";
 import type { Ledger } from "./ledger.ts";
@@ -204,8 +205,6 @@ export class ObjectiveMessages {
         .get(state, attempt.attempt);
       if (!row || objectives.readable(row.id)?.isUnconfirmed) return;
       const moved = id !== row.id;
-      const recipient = row.recipient || "the contact";
-      const text = row.body || "(removed)";
       id = row.id;
       if (state === "failed") {
         if (attempt.payment) objectives.purchases.settle(id, attempt.payment, "failed");
@@ -222,7 +221,7 @@ export class ObjectiveMessages {
         )
           objectives.recordReceipt(id, {
             receiptId: "message-late:" + attempt.attempt,
-            text: `A reservation request previously thought absent reached ${attempt.recipient}. Check this request and any replacement with the venue.`,
+            text: goalTexts().booking.requestedLate(attempt.recipient),
             sources: [{ kind: "whatsapp", ref: attempt.chatId }],
             explain: true,
           });
@@ -242,19 +241,13 @@ export class ObjectiveMessages {
       if (moved && objectives.grants.current(id)) {
         objectives.recordReceipt(id, {
           receiptId: "message-" + attempt.attempt + state,
-          text: `Message to ${recipient} (${state}): ${text}`,
+          text: goalTexts().message[state](row.recipient, row.body),
           sources: [{ kind: "whatsapp", ref: attempt.chatId }],
         });
       } else if (!objectives.grants.current(id)) {
-        const outcome =
-          state === "sent"
-            ? `I stopped. This message to ${recipient} had already gone out: “${text}” That alone confirms no booking. I won’t send anything else for this goal.`
-            : state === "failed"
-              ? `I stopped before the message to ${recipient} went out. I won’t send it.`
-              : `I stopped while sending this to ${recipient}: “${text}” I couldn’t verify whether it went out. I won’t send it again.`;
         objectives.recordReceipt(id, {
           receiptId: "message-" + attempt.attempt + state,
-          text: outcome,
+          text: goalTexts().stoppedMessage[state](row.recipient, row.body),
           explain: true,
           sources: [{ kind: "whatsapp", ref: attempt.chatId }],
         });
@@ -298,10 +291,8 @@ export class ObjectiveMessages {
         objectives.recordReceipt(row.id, {
           receiptId: "send-failed-" + proposal,
           text: reopened
-            ? `The withdrawal did not reach ${row.recipient}. Check the original reservation request and any replacement with the venue.`
-            : row.recipient
-              ? `WhatsApp could not deliver the message to ${row.recipient}.`
-              : "WhatsApp could not deliver the message.",
+            ? goalTexts().booking.notWithdrawn(row.recipient)
+            : goalTexts().message.undelivered(row.recipient),
           sources: [{ kind: "whatsapp", ref: row.chatId }],
           explain: true,
         });

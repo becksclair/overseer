@@ -1416,6 +1416,74 @@ describe.each([
   },
 );
 
+describe.each([
+  {
+    ownerLocale: "en",
+    open: "Taller Norte · Check bike brake replacement quote and ready time · awaiting venue callback · still needed: price and pickup time",
+    declined:
+      "Taller Norte: Venue declined — goal: Check bike brake replacement quote and ready time",
+    unconfirmed:
+      "Taller Norte: Call could not be confirmed — goal: Check bike brake replacement quote and ready time",
+    unanswered:
+      "Taller Norte: Call went unanswered — goal: Check bike brake replacement quote and ready time",
+    partial:
+      "Taller Norte: Partially confirmed (total 45 €) — goal: Check bike brake replacement quote and ready time",
+    confirmed:
+      "Taller Norte · Check bike brake replacement quote and ready time · ref TK-402 · ETA/time: listo a las 18:00 · price: 45 €",
+  },
+  {
+    ownerLocale: "es-ES",
+    open: "Taller Norte · Check bike brake replacement quote and ready time · a la espera de que el local llame · falta saber el precio y la hora de recogida",
+    declined:
+      "Taller Norte: El local dijo que no — objetivo: Check bike brake replacement quote and ready time",
+    unconfirmed:
+      "Taller Norte: No se pudo confirmar la llamada — objetivo: Check bike brake replacement quote and ready time",
+    unanswered:
+      "Taller Norte: Nadie contestó — objetivo: Check bike brake replacement quote and ready time",
+    partial:
+      "Taller Norte: Confirmado en parte (total 45 €) — objetivo: Check bike brake replacement quote and ready time",
+    confirmed:
+      "Taller Norte · Check bike brake replacement quote and ready time · ref. TK-402 · hora: listo a las 18:00 · precio: 45 €",
+  },
+] as const)(
+  "the entry in Now.md of an owner who reads $ownerLocale",
+  ({ ownerLocale, ...told }) => {
+    const entry = (
+      said: string,
+      review: PhoneOutcomeExtractionContext["review"],
+      connected = true,
+    ) =>
+      extractSpeakerAttributedOutcome(connected ? [turn("UserTurnFinal", said)] : [], connected, {
+        ...baseContext,
+        ownerLocale,
+        review,
+      });
+    const price = { turn: 0, value: "45 €" };
+
+    test.each([
+      ["open", "Waiting", "Luego les llamo.", { verdict: "callback", evidence: 0 }],
+      ["declined", "Needs review", "No podemos.", { verdict: "declined", evidence: 0 }],
+      ["unconfirmed", "Needs review", "Un momento.", { verdict: "unverified" }],
+      ["partial", "Needs review", "Son 45 €.", { verdict: "partial", evidence: 0, price }],
+      [
+        "confirmed",
+        "Waiting",
+        "Son 45 €, listo a las 18:00. Referencia TK-402.",
+        { verdict: "answered", evidence: 0, price },
+      ],
+    ] as const)("says in it how the call ended (%s)", (outcome, section, said, review) => {
+      expect(entry(said, review)).toMatchObject({
+        followupSection: section,
+        followupEntry: told[outcome],
+      });
+    });
+
+    test("says in it that nobody answered", () => {
+      expect(entry("", undefined, false).followupEntry).toBe(told.unanswered);
+    });
+  },
+);
+
 test("the corrected offer retains its next sentence about notice", () => {
   const lines = [
     "Mira, la tengo a veintidós euros por persona",

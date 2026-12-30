@@ -14,6 +14,7 @@ import {
   type ObjectiveAuthor,
 } from "./objective-changes.ts";
 import { ThreadObjectives } from "./objective-access.ts";
+import { ObjectiveMessages } from "./objective-messages.ts";
 import { ObjectiveStore } from "./objective-store.ts";
 import {
   ObjectiveWakes,
@@ -2644,6 +2645,21 @@ describe.each([
     deleted: /^The EUR 88 payment at .+ may have gone through\. Checks have stopped/u,
     prompt: "Check for a bank prompt now. I haven't verified the EUR 20 payment or guarantee yet.",
     paid: "Your booking and the EUR 20 payment are confirmed.",
+    page: "The booking on https://plum.example may have gone through. Table for two at Plum on Friday at 19:00 Check the existing page or a confirmation before trying again.",
+    unverified: "The EUR 20 payment is confirmed. The reservation is still unverified.",
+    booked: "booked: Plum has LIME.",
+    cancelled: "cancelled: Plum has LIME.",
+    sent: "I stopped. This message to Ana had already gone out: “Thursday?” That alone confirms no booking. I won’t send anything else for this goal.",
+    checking:
+      "I stopped while sending this to Ana: “Thursday?” I couldn’t verify whether it went out. I won’t send it again.",
+    undelivered: "WhatsApp could not deliver the message to Ana.",
+    requested:
+      "I stopped. My reservation request to Ana went out. I haven't verified the outcome. Check their reply before making other plans.",
+    perhapsRequested:
+      "I stopped. My reservation request to Ana may have gone out. Check the conversation before trying again.",
+    late: "A reservation request previously thought absent reached Ana. Check this request and any replacement with the venue.",
+    notWithdrawn:
+      "The withdrawal did not reach Ana. Check the original reservation request and any replacement with the venue.",
     unpaid:
       "No EUR 20 charge was made. The reservation was confirmed, but it may depend on the deposit.",
   },
@@ -2656,6 +2672,21 @@ describe.each([
     prompt:
       "Mira ahora si tu banco te pide confirmación. Aún no he podido comprobar el pago o la garantía de EUR 20.",
     paid: "Tu reserva y el pago de EUR 20 están confirmados.",
+    page: "Puede que la reserva en https://plum.example saliera adelante. Table for two at Plum on Friday at 19:00 Mira la página abierta o busca una confirmación antes de volver a intentarlo.",
+    unverified: "El pago de EUR 20 está confirmado. La reserva sigue sin comprobar.",
+    booked: "Reserva confirmada: Plum has LIME.",
+    cancelled: "Reserva cancelada: Plum has LIME.",
+    sent: "Lo he parado. Este mensaje a Ana ya había salido: «Thursday?» Eso solo no confirma ninguna reserva. No enviaré nada más para este objetivo.",
+    checking:
+      "Lo he parado mientras enviaba esto a Ana: «Thursday?» No he podido comprobar si salió. No lo volveré a enviar.",
+    undelivered: "WhatsApp no pudo entregar el mensaje a Ana.",
+    requested:
+      "Lo he parado. Mi petición de reserva a Ana salió. No he podido comprobar en qué quedó. Mira su respuesta antes de hacer otros planes.",
+    perhapsRequested:
+      "Lo he parado. Puede que mi petición de reserva a Ana saliera. Mira la conversación antes de volver a intentarlo.",
+    late: "Una petición de reserva que parecía no haber salido llegó a Ana. Comprueba con el local esa petición y cualquier otra que la sustituyera.",
+    notWithdrawn:
+      "El mensaje para retirar la petición no llegó a Ana. Comprueba con el local la petición original y cualquier otra que la sustituyera.",
     unpaid:
       "No se hizo ningún cargo de EUR 20. La reserva se confirmó, pero puede que dependa de la señal.",
   },
@@ -2732,6 +2763,118 @@ describe.each([
       expect(w.errors).toEqual([]);
     },
   );
+
+  test.each([false, true])(
+    "is told in it that a page may have made a booking (with a deposit: %p)",
+    async (isPaid) => {
+      const { w, id, run, messages, attempt } = await submittedTable(isPaid, undefined, language);
+      if (isPaid) {
+        const { payment } = w.store.bookings.get(attempt)!;
+        expect(w.store.purchases.settle(id, payment!, "bought")).toBe(true);
+      }
+      w.store.pause(id, { expectedRevision: w.read(id).revision }, owner);
+      await settle();
+      await run.finish(failed("Stopped"));
+      await w.restart(2);
+      expect(messages).toEqual([isPaid ? `${told.page}\n${told.unverified}` : told.page]);
+      // Models go on reading it as it was.
+      expect(w.read(id).evidence.at(-1)?.text).toStartWith("The booking on https://plum.example");
+      expect(w.errors).toEqual([]);
+    },
+  );
+
+  test.each(["booked", "cancelled"] as const)(
+    "is told in it what the venue said of a reservation (%s)",
+    async (state) => {
+      const { w, id, run, messages, attempt } = await submittedTable(false, undefined, language);
+      const { bookings } = w.store;
+      const settleAs = (as: typeof state) =>
+        expect(bookings.settle(bookings.get(attempt)!, as, "Plum has LIME.")).toBe(true);
+      settleAs("booked");
+      if (state === "cancelled") settleAs("cancelled");
+      w.store.pause(id, { expectedRevision: w.read(id).revision }, owner);
+      await settle();
+      await run.finish(failed("Stopped"));
+      await w.restart(2);
+      expect(messages).toEqual([told[state]]);
+    },
+  );
+
+  test.each([
+    "sent",
+    "checking",
+    "undelivered",
+    "requested",
+    "perhapsRequested",
+    "late",
+    "notWithdrawn",
+  ] as const)("is told in it what became of a message of a stopped goal (%s)", async (outcome) => {
+    const messages: string[] = [];
+    const w = world({
+      language,
+      deliver:
+        ({ message }) =>
+        () =>
+          void messages.push(message!),
+    });
+    const id = await w.create({ next: { kind: "waiting", for: "person", text: "Ana" } });
+    const { database } = w.ledger;
+    const message = (attempt: string, state: string) =>
+      database
+        .query(
+          "INSERT INTO objective_messages VALUES (?1,'draft-'||?1,'request-'||?1,?2,1,'ana','Ana','Thursday?',NULL,NULL,?3)",
+        )
+        .run(attempt, id, state);
+    const request = (attempt: string, state: string) =>
+      database
+        .query(
+          'INSERT INTO objective_bookings(attempt,objective,grant_id,contact,destination,booking,state) VALUES (?,?,\'g\',0,\'{"kind":"whatsapp","chatId":"ana"}\',1,?)',
+        )
+        .run(attempt, id, state);
+    const accepted = {
+      id: "m1",
+      chat_id: "ana",
+      from_me: true,
+      origin: "connector",
+      text: "Thursday?",
+      send_outcome: "accepted",
+      time: iso(0),
+      kind: "text",
+    };
+    const chat = { id: "ana", kind: "direct", name: "Ana" };
+    const sent = new ObjectiveMessages(
+      w.ledger,
+      async () => ({
+        chats: [chat],
+        messages: outcome === "sent" || outcome === "late" ? [accepted] : [],
+      }),
+      async () => {
+        throw new Error("Nothing is sent here");
+      },
+      () => true,
+    );
+    if (outcome === "requested" || outcome === "perhapsRequested") {
+      message("one", outcome === "requested" ? "sent" : "checking");
+      request("one", "checking");
+    } else if (outcome === "notWithdrawn") {
+      message("one", "sent");
+      request("one", "absent");
+      message("two", "sent");
+      database.query("INSERT INTO objective_booking_withdrawals VALUES ('two','one')").run();
+    } else {
+      message("one", outcome === "undelivered" ? "sent" : "checking");
+      if (outcome === "late") request("one", "absent");
+    }
+    w.store.pause(id, { expectedRevision: w.read(id).revision }, owner);
+    if (outcome === "undelivered") expect(sent.failed("draft-one")).toBe(true);
+    else if (outcome === "notWithdrawn") expect(sent.failed("draft-two")).toBe(true);
+    else if (outcome !== "requested" && outcome !== "perhapsRequested")
+      await sent.recoverStopped(new AbortController().signal);
+    await settle();
+    expect(messages).toContain(told[outcome]);
+    if (language === "es-ES") expect(messages.join("\n")).not.toMatch(/\b(?:message|stopped)\b/iu);
+    expect(w.errors).toEqual([]);
+  });
 });
 
 test.each(["pause", "end", "delete"] as const)(
