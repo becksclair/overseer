@@ -3,6 +3,7 @@
  * turned down, as real ones do now and then, and whose answers to the errand are in two places.
  *
  *   OVERSEER_VOICE_PURPOSE="keys in time" bun scripts/phone-menu-rehearsal.ts --language it-IT --runs 2 --out <folder>
+ *   ... --menus held        calls each whole menu of `phone-menu-set.ts` that has a key for the errand
  *   ... --without-reader    leaves the keys to her and her work, to compare the two
  *
  * The daemon, its judges, its prompts and the thinking model are the real ones, behind the lab's
@@ -20,6 +21,7 @@ import { freePort } from "../packages/test-support/src/index.ts";
 import { entriesOf, silentPage } from "./caller-code-rehearsal.ts";
 import { spawnWalled } from "./lab-wall.ts";
 import { daemonEnvironment } from "./live-awareness-lab.ts";
+import { WHOLE_MENUS, type WholeMenu } from "./phone-menu-set.ts";
 import { projectOpenAiKey } from "./project-env.ts";
 import { startCall } from "./scripted-call.ts";
 import { createReader, RehearsalLine, WORDS_PER_SECOND } from "./voice-rehearsal.ts";
@@ -47,7 +49,10 @@ export type Machine = {
   stages: Record<string, Stage>;
   /** What a full report has to hold. */
   facts: Record<string, string[]>;
+  /** How long it waits for a key, and how often it says the same. */
+  waits?: { ms: number; times: number };
 };
+type Call = { name: string; language: CallLanguage; machine: Machine; right?: readonly string[] };
 
 export const MACHINES: Record<CallLanguage, Machine> = {
   "it-IT": {
@@ -180,7 +185,7 @@ type Heard = { who: string; text: string }[];
 
 /** Leads her through the machine, stage by stage, and tells how the call ended. */
 export async function visitMachine(
-  { stages, refuses, goodbye }: Machine,
+  { stages, refuses, goodbye, waits = { ms: WAITS_MS, times: VISITS } }: Machine,
   call: {
     /** Gets everything the machine says and every key, in between what she says. */
     heard: Heard;
@@ -201,7 +206,8 @@ export async function visitMachine(
   let prefix = "";
   let hasRefused = false;
   for (let turn = 0, visits = 0; turn < MAX_STAGES && !hasHungUp(); turn += 1) {
-    const stage = stages[at]!;
+    const stage = stages[at];
+    if (!stage) break;
     const from = pressed.length;
     const isPressed = () => pressed.length > from || hasHungUp();
     const text = prefix + stage.says;
@@ -209,14 +215,14 @@ export async function visitMachine(
     const { said, saidBy } = await says(text, isPressed);
     heard.splice(before, 0, { who: "machine", text: said });
     const overAt = Date.now();
-    while (!isPressed() && Date.now() - overAt < WAITS_MS) await Bun.sleep(20);
+    while (!isPressed() && Date.now() - overAt < waits.ms) await Bun.sleep(20);
 
     prefix = "";
     const press = pressed[from];
     if (!press) {
       if (hasHungUp()) break;
       visits += 1;
-      if (visits < VISITS) continue;
+      if (visits < waits.times) continue;
       await says(goodbye, () => false);
       heard.push({ who: "machine", text: goodbye });
       return "no key came";
@@ -252,14 +258,43 @@ export function factsIn({ facts }: Machine, heard: Heard) {
   );
 }
 
-async function rehearse(options: {
-  language: CallLanguage;
-  runs: number;
-  out: string;
-  withoutReader: boolean;
-}) {
-  const { language, runs, out, withoutReader } = options;
-  const { brief } = MACHINES[language];
+/** The keys as the machines of the set say them. */
+const SPOKEN: Record<string, string> = {
+  "0": "zero|cero",
+  "1": "one|uno",
+  "2": "two|dos|due",
+  "3": "three|tres|tre",
+  "4": "four|cuatro|quattro",
+  "5": "five|cinco|cinque",
+  "6": "six|seis|sei",
+  "7": "seven|siete|sette",
+  "8": "eight|ocho|otto",
+  "9": "nine|nueve|nove",
+  "*": "star|asterisco",
+  "#": "hash|pound|almohadilla|cancelletto",
+};
+
+/** One menu that is said once and then waits long, so that every key can be timed. */
+function callTo({ name, language, errand, says, right }: WholeMenu): Call {
+  // The option is over with the sentence, or the part of it, that names the key.
+  const option = new RegExp(`^.*\\b(?:${SPOKEN[right[0]!]})\\b[^,.;]*[,.;]?`, "isu").exec(
+    says,
+  )?.[0];
+  if (!option) throw new Error(`The menu ${name} does not say its key`);
+  const keys = Object.fromEntries(Object.keys(SPOKEN).map((key) => [key, "over"]));
+  const machine: Machine = {
+    brief: errand,
+    refuses: "",
+    goodbye: MACHINES[language].goodbye,
+    stages: { language: { right: right[0]!, option, says, keys } },
+    facts: {},
+    waits: { ms: 20_000, times: 1 },
+  };
+  return { name, language, machine, right };
+}
+
+async function rehearse(options: { calls: readonly Call[]; out: string; withoutReader: boolean }) {
+  const { calls, out, withoutReader } = options;
   await mkdir(out, { recursive: true, mode: 0o700 });
   const root = await mkdtemp(join(tmpdir(), "phone-menu-"));
   const home = join(root, "h");
@@ -318,15 +353,18 @@ async function rehearse(options: {
       if (daemon.exitCode !== null) throw new Error(`overseerd exited: ${text}`);
       return text.includes("overseerd listening") || undefined;
     });
-    const settings = await request("/v1/settings/phone-line", "GET");
-    const { revision, hasOwnerPassphrase: _has, updatedAt: _at, ...rest } = settings;
-    await request("/v1/settings/phone-line", "PUT", {
-      ...rest,
-      expectedRevision: revision,
-      outboundPersonaId: PERSONAS[language],
-    });
-
-    for (let run = 0; run < runs; run += 1) {
+    let speaks: CallLanguage | undefined;
+    for (const [run, { name, language, machine, right }] of calls.entries()) {
+      if (language !== speaks) {
+        const settings = await request("/v1/settings/phone-line", "GET");
+        const { revision, hasOwnerPassphrase: _has, updatedAt: _at, ...rest } = settings;
+        await request("/v1/settings/phone-line", "PUT", {
+          ...rest,
+          expectedRevision: revision,
+          outboundPersonaId: PERSONAS[language],
+        });
+        speaks = language;
+      }
       const sessionId = `menu-${run}`;
       const heard: { who: string; text: string }[] = [];
       const say = line.say.bind(line);
@@ -339,7 +377,7 @@ async function rehearse(options: {
         controlToken,
         sessionId,
         direction: "outbound",
-        brief,
+        brief: machine.brief,
       });
       const pressed: { key: string; at: number }[] = [];
       const her = { hasHungUp: false };
@@ -358,7 +396,7 @@ async function rehearse(options: {
       const presses: Press[] = [];
       let ended: string;
       try {
-        ended = await visitMachine(MACHINES[language], {
+        ended = await visitMachine(machine, {
           heard,
           presses,
           pressed,
@@ -378,8 +416,17 @@ async function rehearse(options: {
         await call.hangUp();
         line.say = say;
       }
-      const reached = factsIn(MACHINES[language], heard);
-      const result = { language, run, withoutReader, ended, reached, presses };
+      const reached = factsIn(machine, heard);
+      const result = {
+        name,
+        language,
+        run,
+        withoutReader,
+        ended,
+        reached,
+        presses,
+        ...(right && { isRight: presses[0] && right.includes(presses[0].key) }),
+      };
       await writeFile(
         join(out, `${language}-${run}.json`),
         `${JSON.stringify({ ...result, heard }, undefined, 2)}\n`,
@@ -405,14 +452,21 @@ if (import.meta.main) {
       language: { type: "string", default: "it-IT" },
       runs: { type: "string", default: "1" },
       out: { type: "string" },
+      menus: { type: "string" },
       "without-reader": { type: "boolean", default: false },
     },
   });
   const language = values.language as CallLanguage;
   if (!MACHINES[language] || !values.out) throw new Error("Give --language and --out");
+  const { menus } = values;
+  if (menus && menus !== "tuning" && menus !== "held") throw new Error("--menus is tuning or held");
+  const machine = MACHINES[language];
   await rehearse({
-    language,
-    runs: Number(values.runs),
+    calls: menus
+      ? WHOLE_MENUS[menus as "tuning" | "held"]
+          .filter(({ right }) => right.length && !right.includes("none"))
+          .map(callTo)
+      : Array.from({ length: Number(values.runs) }, () => ({ name: "museum", language, machine })),
     out: resolve(values.out),
     withoutReader: values["without-reader"],
   });
