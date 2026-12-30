@@ -915,6 +915,32 @@ const pageIn = ({ coordinator }: Pick<ReturnType<typeof workers>, "coordinator">
 };
 
 describe("the workers of one job", () => {
+  test.each(["refused", "not_run"] as const)(
+    "a successful retry filed after a %s action is not reported as a failure",
+    async (first) => {
+      using clock = stoppedClock();
+      const work = reused();
+      const { data } = await hand(work, "calendar", "Add the appointment");
+      await until(() => work.turns.length === 1);
+      for (const state of [first, "done"] as const) {
+        work.ledger.subagents.noteOwnerCard(data.agentId, SESSION, {
+          id: state,
+          plugin: "calendar",
+          tool: "create_event",
+          sendsMessage: false,
+          state,
+          at: new Date().toISOString(),
+        });
+        await clock.pass(1);
+      }
+      const decision = "The appointment is in the calendar";
+      await work.turns[0]!({ ...answered, decision });
+      expect(work.job("calendar")).toMatchObject([
+        { text: decision, failed: false, outcome: "answered" },
+      ]);
+    },
+  );
+
   test("are kept apart from those of another job on the same call", async () => {
     const made = background();
     await hand(made, "hotels", "Compare hotels");

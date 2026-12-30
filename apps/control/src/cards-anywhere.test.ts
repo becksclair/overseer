@@ -1296,7 +1296,8 @@ describe("a card alerts the owner", () => {
     const desk = await mac();
     const pocket = await phone();
     expect(await onMac(work, 1)).toEqual([]);
-    const { approvalId } = await ask(work, pocket);
+    // Wait for the answer so a separate alert for the finished request cannot arrive here.
+    const { approvalId } = await ask(work, pocket, "answer");
     await desk.sees(approvalId);
     await until(async () => (await onMac(work, 1)).length === 1);
     // The older app on another Mac could not open it.
