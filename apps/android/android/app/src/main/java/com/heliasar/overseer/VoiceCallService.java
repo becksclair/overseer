@@ -71,7 +71,7 @@ public final class VoiceCallService extends Service {
             IntentFilter filter = new IntentFilter(Intent.ACTION_SCREEN_OFF);
             filter.addAction(Intent.ACTION_SCREEN_ON);
             filter.addAction(Intent.ACTION_USER_PRESENT);
-            registerReceiver(screen, filter, Context.RECEIVER_NOT_EXPORTED);
+            registerReceiver(screen, filter, Context.RECEIVER_EXPORTED);
             watchingScreen = true;
         }
         CallWindow.refresh();

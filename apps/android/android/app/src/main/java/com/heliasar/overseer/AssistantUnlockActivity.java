@@ -46,7 +46,7 @@ public final class AssistantUnlockActivity extends Activity {
         request = getIntent().getStringExtra(REQUEST);
         IntentFilter filter = new IntentFilter(Intent.ACTION_SCREEN_OFF);
         filter.addAction(Intent.ACTION_USER_PRESENT);
-        registerReceiver(screen, filter, RECEIVER_NOT_EXPORTED);
+        registerReceiver(screen, filter, RECEIVER_EXPORTED);
         if (saved != null || !state.open(request, CallWindow.now())) {
             cancel();
         }
