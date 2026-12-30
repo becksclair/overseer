@@ -162,6 +162,35 @@ test("nothing is left behind if she finds that they know it", async () => {
   expect(at.items()).toEqual([]);
 });
 
+test("hours that she finds not worth a message are in the inbox, and alert nobody", async () => {
+  const at = await told();
+  at.work.follow([
+    (request) => [
+      "write_to_owner",
+      { not_worth_a_message: [...lastBlock(request).matchAll(/visit:[\w-]+/gu)].map(([id]) => id) },
+    ],
+  ]);
+  await at.hang();
+  await at.finds(CLOSED);
+  await until(() => at.items().length > 0);
+  expect(at.items()).toMatchObject([{ summary: CLOSED, state: "unread", priority: "normal" }]);
+  expect(at.posts()).toEqual([]);
+});
+
+test.each([
+  ["in the app", true],
+  ["on the phone line", false],
+])("she writes with the plan as it was in the end of a call %s", async (_where, onApp) => {
+  const moved = "Actually, I will go to Fernhollow at eleven.";
+  const at = await told({ onApp });
+  await at.finds(CLOSED);
+  await at.say(moved);
+  at.work.follow([writes(NEWS)]);
+  await at.hang();
+  await until(() => at.turns().length > 0);
+  expect(at.turns()[0]!.text).toContain(moved);
+});
+
 test("after a call on the phone line it goes to the owner's own chat", async () => {
   const at = await told({ onApp: false });
   at.work.follow([writes(NEWS)]);
@@ -170,3 +199,18 @@ test("after a call on the phone line it goes to the owner's own chat", async () 
   await until(() => at.posts("chat").length > 0);
   expect([at.posts("chat"), at.posts(lineSession)]).toEqual([[NEWS], []]);
 });
+
+test.each(["writes", "cannot write"])(
+  "a conversation that is withheld keeps it to itself if she %s",
+  async (how) => {
+    const at = await told();
+    at.ledger.conversation.withhold(at.sessionId);
+    if (how === "writes") at.work.follow([writes(NEWS)]);
+    await at.hang();
+    await at.finds(CLOSED);
+    await until(() => at.items().length > 0);
+    expect(at.posts()).toEqual(how === "writes" ? [NEWS] : []);
+    expect(at.posts("chat")).toEqual([]);
+    expect(at.items().map(({ sessionId }) => sessionId)).toEqual([at.sessionId]);
+  },
+);

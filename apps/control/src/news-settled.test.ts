@@ -252,7 +252,8 @@ const SITES: { what: string; pattern: RegExp; within?: RegExp; sites: Site[] }[]
         7,
         "read",
         "itself and `heardSince`; ended work for `OwnPosts`, work whose question they answered on " +
-          "another call, updates of T3 and of other watches, opening hours for a plan of theirs",
+          "another call, updates of T3 and of other watches, opening hours for a plan of theirs, whose " +
+          "rows are in `visit-after-call.test.ts`",
       ),
     ],
   },

@@ -19289,8 +19289,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       await allSaved(sessionId);
       const news = { request: said, result: found };
       if (wasGiven && (await readHeardOn(sessionId, at, news)).standing === "heard") return;
-      const own = ownPartOf(sessionId);
-      const chat = own && ownerSession(own);
+      // An app keeps what was said on it, also if it is withheld from the others.
+      const chat = ownPartOf(sessionId);
       if (closing || !chat) return;
       const id = `visit:${crypto.randomUUID()}`;
       let isOpen = true;
@@ -19305,13 +19305,22 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         sources,
         endedAt: at,
         ...(wasGiven && { heardBefore: GIVEN_ON_CALL }),
+        // The plan may have moved since.
+        saidSince: () => jobAlerts.saidSince(sessionId, since),
         isUntold: () =>
           isOpen &&
           [sessionId, chat].every((part) => readCleared(ledger.database, part).at < since),
-        settle(as) {
+        settle(as, isKnown) {
           isOpen = false;
-          if (as !== "alert") return;
-          saveJobItem(ledger, { sessionId: chat, dedupeKey: id, title: said, text: found });
+          if (as === "told" || (as === "inbox" && isKnown)) return;
+          const priority = as === "alert" ? "high" : "normal";
+          saveJobItem(ledger, {
+            sessionId: chat,
+            dedupeKey: id,
+            title: said,
+            text: found,
+            priority,
+          });
           queueMicrotask(() => service.resultSaved(chat, id));
         },
       });

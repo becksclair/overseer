@@ -3123,6 +3123,11 @@ export class OpenAiLiveGateway {
       | "quiet"
     >
   >();
+  /**
+   * By session, the connections of the call on which a visit is looked into, from the one that it was
+   * told on. A call that goes on to a new one adds it. Another call of the same session does not.
+   */
+  private readonly visitLegs = new Map<string, ActiveCall[]>();
   /** Last words of calls the provider ended. An app closes its media before it reports the hang-up. */
   private readonly lastWords = new Map<string, LastWords>();
   /** What the owner's hang-ups left to do, until it is handed over. */
@@ -3881,7 +3886,8 @@ export class OpenAiLiveGateway {
       if (input.isMediaReconnect) {
         this.carryOver(call, input.stillUnheard);
         this.bindRequests(call);
-      }
+        this.visitLegs.get(input.voiceSessionId)?.push(call);
+      } else this.visitLegs.delete(input.voiceSessionId);
       if (this.resets.get(input.voiceSessionId) === resets)
         void this.findUnsavedWishes(call, input.untouchedRequests ?? []);
       this.leftOver.delete(input.voiceSessionId);
@@ -10166,9 +10172,9 @@ export class OpenAiLiveGateway {
     if (last?.turn === turn ? last.text === text : last && isAfter(dialogue, last.turn, turn))
       return true;
     const { startedAt: toldAt = Infinity } = turn;
+    const legs = [call];
     const conversation = () => {
-      // The call can have gone on to another connection meanwhile.
-      const now = this.saidByNow(this.calls.get(voiceSessionId) ?? call);
+      const now = legs.flatMap((leg) => this.saidByNow(leg));
       const since = now.filter(({ startedAt = 0 }) => startedAt > toldAt);
       return [recentWords([...context, turn]), asLines(since)].filter(Boolean).join("\n");
     };
@@ -10180,7 +10186,12 @@ export class OpenAiLiveGateway {
     });
     if (!look) return false;
     call.visit = { turn, text };
-    look.catch((error) => this.opts.onError?.(error));
+    this.visitLegs.set(voiceSessionId, legs);
+    look
+      .catch((error) => this.opts.onError?.(error))
+      .finally(() => {
+        if (this.visitLegs.get(voiceSessionId) === legs) this.visitLegs.delete(voiceSessionId);
+      });
     return true;
   }
 

@@ -44,6 +44,8 @@ export type EndedWork = {
   };
   /** Set if they asked for nothing, so that her message is titled as hers and not as a job. */
   isRemark?: true;
+  /** What was said since, if it matters. The thread that writes need not have the words of a call. */
+  saidSince?: () => { turns: readonly { role: string; text: string }[]; sources: Sources };
   /** What of it has not ended. */
   stillOpen?: string;
   /** The session that it ended in, if she tells it in another one. */
@@ -70,9 +72,10 @@ export type EndedWork = {
   alertsAnyway?: () => boolean;
   /**
    * The owner was told, or it is theirs to read as it is: in their inbox, with an alert or without.
-   * Part of the transaction that posts, if there is one.
+   * Part of the transaction that posts, if there is one. `isKnown` if she found that they know it, so
+   * that nothing has to be saved for them.
    */
-  settle: (as: "told" | "inbox" | "alert") => void;
+  settle: (as: "told" | "inbox" | "alert", isKnown?: boolean) => void;
 };
 
 /** A message of hers that waits in the inbox to be read. */
@@ -595,6 +598,8 @@ export class OwnPosts {
           ? this.options.answersSince(turn.sessionId, interruption.after)
           : undefined;
       if (answers) allSources.push(answers.sources);
+      const since = work.saidSince?.();
+      if (since) allSources.push(since.sources);
       return JSON.stringify({
         id,
         about,
@@ -615,6 +620,7 @@ export class OwnPosts {
           ]
             .filter(Boolean)
             .join(" ") || undefined,
+        saidSince: since?.turns.length ? since.turns : undefined,
         ownAnswer: work.ownAnswer,
         answersSince: answers?.texts.length ? answers.texts : undefined,
       });
@@ -750,7 +756,7 @@ export class OwnPosts {
       if (replaces.length) this.options.replace?.(turn.sessionId, replaces);
       for (const id of covers) open.get(id)!.settle("told");
       for (const id of [...known, ...quiet])
-        open.get(id)!.settle(alerted.includes(id) ? "alert" : "inbox");
+        open.get(id)!.settle(alerted.includes(id) ? "alert" : "inbox", known.includes(id));
     });
     if (refusal) return { written: false, ...refusal, open: openIn(turn) };
     for (const id of named) this.#drop(turn, open.get(id)!);
