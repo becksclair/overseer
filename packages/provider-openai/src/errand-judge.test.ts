@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { createErrandJudge } from "./intent.ts";
+import { createErrandJudge, type ErrandJudge } from "./intent.ts";
 
 test("one request selects an outcome and a real source turn, without tool access", async () => {
   const input = {
@@ -788,6 +788,8 @@ test("the wait for a call back is chosen by the review, and only where it is ask
   expect(result?.codes).toEqual([{ code: "4702", sure: true }]);
 });
 
+type Turns = Parameters<ErrandJudge>[0]["turns"];
+
 test("the reviewer learns of the keys, and may find that nobody was there or that nobody was answered", async () => {
   const menu = { speaker: "venue" as const, text: "For bookings press one. Please hold." };
   const person = { speaker: "venue" as const, text: "Good morning. Hello? Anybody there?" };
@@ -820,9 +822,46 @@ test("the reviewer learns of the keys, and may find that nobody was there or tha
     evidence: 1,
   });
 
+  expect(await judge("voicemail")({ goal, turns: [menu] })).toMatchObject({
+    verdict: "voicemail",
+    evidence: 0,
+  });
+
   // Whoever was spoken to was not left without an answer.
   await judge("open")({ goal, turns: [person, her] });
   expect(asked?.choices).toContain("menu");
   expect(asked?.choices).not.toContain("unheard");
   expect(asked?.assistantOnTheCall).toBeUndefined();
+});
+
+/** Reviews a call that was likely only a menu. */
+const reviewLikelyMenu = (commitment: { choice: string; confidence: number }, turns: Turns) =>
+  createErrandJudge({
+    apiKey: "fixture",
+    fetch: (async (_, opts) => {
+      const { questions } = JSON.parse(String(opts?.body)) as { questions: { name: string }[] };
+      const answers: Record<string, { choice: string; confidence: number }> = {
+        outcome: { choice: "menu", confidence: 0.6 },
+        commitment,
+      };
+      return Response.json({
+        answers: questions.map(({ name }) => answers[name] ?? { choice: "none", confidence: 1 }),
+      });
+    }) as typeof fetch,
+  })({ goal: "Ask when they close", turns });
+
+test("where she never spoke, a likely reading is enough if surely nothing was agreed", async () => {
+  const recording = { speaker: "venue" as const, text: "We are closed. Please call again." };
+  const her = { speaker: "assistant" as const, text: "Hello?" };
+  const none = { choice: "none", confidence: 0.9 };
+
+  expect((await reviewLikelyMenu(none, [recording]))?.verdict).toBe("menu");
+  // Keys alone can order something.
+  expect((await reviewLikelyMenu({ choice: "made", confidence: 0.9 }, [recording]))?.verdict).toBe(
+    "unverified",
+  );
+  expect((await reviewLikelyMenu({ ...none, confidence: 0.6 }, [recording]))?.verdict).toBe(
+    "unverified",
+  );
+  expect((await reviewLikelyMenu(none, [recording, her]))?.verdict).toBe("unverified");
 });

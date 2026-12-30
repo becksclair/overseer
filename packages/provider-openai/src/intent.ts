@@ -5907,14 +5907,14 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
             {
               value: "menu",
               description:
-                "A phone menu, a queue or another recording, and nobody ever came on the line. Not if the recording itself answered the question or settled the matter.",
+                "Only a phone menu, an announcement to hold or another recording that did not give what was asked for, and nobody ever came on the line. If a recording did give it, the question is answered.",
             },
             ...(saidNothing
               ? [
                   {
                     value: "unheard",
                     description:
-                      "A person came on the line, also after a menu, and the assistant said nothing to them, so nothing was settled.",
+                      "A live person came on the line, also after a menu or only to say hello, and the assistant never spoke to them.",
                   },
                 ]
               : []),
@@ -6224,8 +6224,9 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
         evidence =
           own && own.choice !== "none" && own.confidence >= 0.5 ? Number(own.choice.slice(5)) : -1;
       }
-      // Neither rests on one sentence, so the last thing that was heard stands for it.
-      if (verdict.choice === "menu" || verdict.choice === "unheard")
+      // None of them rests on one sentence, so the last thing that was heard stands for it.
+      const reachedNobody = ["voicemail", "menu", "unheard"].includes(verdict.choice);
+      if (reachedNobody)
         evidence = turns[chosen]?.speaker === "venue" ? chosen : (venueTurns.at(-1) ?? -1);
       const certain = standing && standing.confidence >= 0.75;
       const beyond: ErrandBeyond[] = [
@@ -6260,9 +6261,11 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
         !beyond.length &&
         (!booked || verdict.choice !== "agreed" || (!certain && verdict.confidence < 0.75));
       // A refusal or an offer that awaits the owner leaves nothing standing. A sure "none" bears it out.
-      // An offer needs less, because a wrong one only asks the owner a question.
+      // An offer needs less, because a wrong one only asks the owner a question. Where the assistant
+      // never spoke, a wrong one only misnames who or what came on the line.
       const nothingStands =
         ((verdict.choice === "declined" && verdict.confidence >= 0.5) ||
+          (saidNothing && reachedNobody && verdict.confidence >= 0.5) ||
           (verdict.choice === "changed" && verdict.confidence >= 0.4)) &&
         certain &&
         standing.choice === "none";

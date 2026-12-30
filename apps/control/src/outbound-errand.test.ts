@@ -51,6 +51,7 @@ import {
   inferLanguageFromPhoneNumber,
   OUTBOUND_RESEARCH_SOURCE_PRIORITY,
   OutboundErrandOrchestrator,
+  phonesForCallsToolName,
   placeOutboundPhoneErrandToolName,
   resolveOutboundTargetPersona,
   sanitizeMemoryForHindsightRetention,
@@ -3103,6 +3104,10 @@ describe("strict owner-only security invariant", () => {
       expect((result as { reason: string }).reason).toContain(
         "restricted strictly to owner sessions",
       );
+      // Which phones the owner has is theirs to know as well.
+      expect(
+        await binding.invoke(phonesForCallsToolName, {}, { toolCallId: "direct-look" }),
+      ).toEqual(result);
     }
     expect(control.placeCalls).toEqual([]);
 
@@ -3139,6 +3144,7 @@ describe("strict owner-only security invariant", () => {
     });
     const ownerBinding = inspectBinding(fixture.runtime, "owner-standard", ownerSession);
     expect(toolNames(ownerBinding)).toContain(placeOutboundPhoneErrandToolName);
+    expect(toolNames(ownerBinding)).toContain(phonesForCallsToolName);
 
     const publicSession = await openPhoneSession(fixture.runtime, "external-public", {
       sessionChannel: "phone_call",
@@ -3158,6 +3164,15 @@ describe("strict owner-only security invariant", () => {
         { toolCallId: `public-${allowOwnerEscalation}` },
       );
       expect(denied).toMatchObject({ kind: "denied" });
+      // Nobody on the line learns which phones the owner has.
+      expect(toolNames(publicBinding)).not.toContain(phonesForCallsToolName);
+      expect(
+        await publicBinding.invoke(
+          phonesForCallsToolName,
+          {},
+          { toolCallId: `public-look-${allowOwnerEscalation}` },
+        ),
+      ).toMatchObject({ kind: "denied" });
     }
 
     const lockedSession = await openPhoneSession(fixture.runtime, "owner-locked", {
@@ -3176,6 +3191,10 @@ describe("strict owner-only security invariant", () => {
         { goal: "Call", phoneNumber: KEBAB_NUMBER },
         { toolCallId: "locked-blocked" },
       ),
+    ).toMatchObject({ kind: "denied" });
+    expect(toolNames(lockedBinding)).not.toContain(phonesForCallsToolName);
+    expect(
+      await lockedBinding.invoke(phonesForCallsToolName, {}, { toolCallId: "locked-look" }),
     ).toMatchObject({ kind: "denied" });
   });
 });
