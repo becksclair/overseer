@@ -95,7 +95,9 @@ androidComponents {
         variant.buildConfigFields.put(
             "OVERSEER_RELEASE_SOURCE_COMMIT",
             releaseIdentity.map {
-                new BuildConfigField("String", "\"${it.sourceCommit}\"", "Immutable source commit")
+                // DEX sorts its strings. A bare hash moves thousands of references between
+                // releases, making otherwise identical APK blocks impossible to reuse.
+                new BuildConfigField("String", "\"git:${it.sourceCommit}\"", "Immutable source commit")
             }
         )
         variant.buildConfigFields.put(
