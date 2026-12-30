@@ -156,6 +156,7 @@ async function mount({
   self = ownPhone,
   usual = "outbound_companion",
   canCall = true,
+  askOwnerPassphrase,
   tap = async () => {
     self = { ...self, health: health() };
   },
@@ -164,6 +165,7 @@ async function mount({
   self?: ThisPhone;
   usual?: PhonesForCalls["usual"];
   canCall?: boolean;
+  askOwnerPassphrase?: boolean | undefined;
   tap?: (next: NextTap) => Promise<unknown>;
 } = {}) {
   let known: PhonesForCalls = { revision: 1, usual, canCall, phones };
@@ -173,6 +175,8 @@ async function mount({
   const puts: PhoneLineSettingsUpdate[] = [];
   const settings = {
     ...DEFAULT_PHONE_LINE_SETTINGS,
+    // The service sends this switch only while it is on.
+    askOwnerPassphrase,
     ownerPhoneNumbers: ["+15550100001", "+15550100002"],
     revision: 1,
     hasOwnerPassphrase: false,
@@ -252,6 +256,19 @@ test("choosing a phone keeps the current settings draft and saves against the ne
     answerRingDelay: 4,
     outboundCompanionDeviceId,
   });
+});
+
+test.each([
+  ["on", undefined, true],
+  ["off", true, undefined],
+])("the passphrase switched %s elsewhere is kept with the draft", async (_way, before, after) => {
+  const form = await mount({ askOwnerPassphrase: before });
+  form.field("Answer ring delay (rings)").value = "4";
+  form.updateRouting?.({ ...form.settings, revision: 3, askOwnerPassphrase: after });
+  await form.submit();
+  expect(form.puts).toEqual([
+    expect.objectContaining({ answerRingDelay: 4, askOwnerPassphrase: !!after }),
+  ]);
 });
 
 test("the passphrase is asked for on calls from the owner's number only if they switch it on", async () => {

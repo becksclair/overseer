@@ -555,10 +555,13 @@ export async function renderAndroidPhoneLineSettings(options: {
         payload = buildAndroidPhoneLineUpdate(current.revision, readDraft(), { clearPassphrase });
         // A phone choice can skip revisions. Preserve edits made elsewhere to untouched fields.
         if (initial !== current) {
+          // The service leaves this switch out while it is off.
+          const opened = { ...initial, askOwnerPassphrase: !!initial.askOwnerPassphrase };
+          const latest = { ...current, askOwnerPassphrase: !!current.askOwnerPassphrase };
           for (const key of Object.keys(payload) as (keyof PhoneLineSettingsUpdate)[]) {
             if (key === "expectedRevision" || key === "ownerPassphrase") continue;
-            const before = JSON.stringify(initial[key]);
-            const saved = JSON.stringify(current[key]);
+            const before = JSON.stringify(opened[key]);
+            const saved = JSON.stringify(latest[key]);
             const draft = JSON.stringify(payload[key]);
             if (before === saved || draft === saved) continue;
             if (draft !== before) {
@@ -568,7 +571,7 @@ export async function renderAndroidPhoneLineSettings(options: {
               );
               return;
             }
-            Object.assign(payload, { [key]: current[key] });
+            Object.assign(payload, { [key]: latest[key] });
           }
         }
       } catch (error) {
