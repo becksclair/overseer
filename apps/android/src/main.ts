@@ -344,6 +344,7 @@ type NativeBridge = {
     mime?: string;
   }): Promise<void>;
   sendScreenControl(options: ScreenControl): Promise<{ sent: boolean }>;
+  controlBusy(options: { sessionId: string; connectionEpoch: number; busy: boolean }): Promise<void>;
   sendControl(options: { message: string }): Promise<{ sent: boolean }>;
   disconnectControl(options?: { afterVoice: boolean }): Promise<{ closed: boolean }>;
   /** iPad only. */
@@ -514,6 +515,7 @@ let workPending = false;
 const workStatus = mountWorkStatus($("#work-status"), (_text, busy) => {
   if (workPending === busy) return;
   workPending = busy;
+  syncControlWork();
   syncVoiceOrb();
 });
 const voiceToggle = $("#voice-toggle") as HTMLButtonElement;
@@ -1270,6 +1272,7 @@ function setResult(message: string) {
 }
 $("#dismiss-result").addEventListener("click", () => setResult(""));
 function updateComposer() {
+  syncControlWork();
   const instruction = taskInput.value.trim();
   taskInput.disabled = !enrolled;
   const { running } = ownWork;
@@ -2013,6 +2016,7 @@ const approvalFiles = createApprovalFiles({
 });
 /** What this device's own leg shows, and so what of it waits for the owner. */
 const ownCards = createOwnCards(() => {
+  syncControlWork();
   phoneInbox?.questionsChanged();
   attention.check();
 });
@@ -2112,6 +2116,27 @@ function receiveDraftCard(raw: unknown) {
 /** All that waits for the owner on this screen. */
 const waitingCards = () => [...ownCards.waiting(), ...ownerCards.shown().cards];
 /** The cards of the owner's other devices, and what they decided there about one of this one. */
+// A quiet task can still be about to ask a question. Tell native only when that changes.
+let reportedWork: { session: OwningClientSession; busy: boolean } | undefined;
+function syncControlWork() {
+  const session = thread.identity;
+  if (!thread.ready || !session || !isAndroid) return;
+  const busy = !!(
+    workPending ||
+    ownWork.running ||
+    ownWork.waiting().length ||
+    pendingApproval ||
+    pendingQuestion ||
+    waitingCards().length ||
+    outbox.waiting().length
+  );
+  if (reportedWork?.session === session && reportedWork.busy === busy) return;
+  const update = (reportedWork = { session, busy });
+  const { sessionId, connectionEpoch } = session;
+  void Native.controlBusy({ sessionId, connectionEpoch, busy }).catch(() => {
+    if (reportedWork === update) reportedWork = undefined;
+  });
+}
 const ownerCards = mountOwnerCards($("#owner-cards-root"), {
   objectives,
   source: "android",
@@ -2123,6 +2148,7 @@ const ownerCards = mountOwnerCards($("#owner-cards-root"), {
   onUntold: showError,
   onChange() {
     chat.cards(ownerCards.shown());
+    syncControlWork();
     phoneInbox?.questionsChanged();
     attention.check();
   },
@@ -2774,6 +2800,7 @@ function connectedVoiceLabel() {
 
 /** The connection is ready, whoever made it. */
 function onConnected(session: OwningClientSession) {
+  syncControlWork();
   healthPolling?.controlChanged();
   sceneActivity.update();
   // An answer names its own part, so any connection will do.

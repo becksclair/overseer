@@ -56,6 +56,23 @@ public class ControlHeartbeatTest {
         assertFalse(disconnected);
     }
 
+    @Test public void waitingForWorkOrAnApprovalKeepsTheFastCadenceBetweenCommands() {
+        var control = start(true);
+        control.busy(true);
+        for (int i = 1; i <= 12; i++) {
+            pass(5000);
+            assertEquals(i, sent.size());
+            control.received("control.alive", "");
+        }
+        control.busy(false);
+        pass(5000);
+        control.received("control.alive", "");
+        pass(19_999);
+        assertEquals(13, sent.size());
+        pass(1);
+        assertEquals(14, sent.size());
+    }
+
     @Test public void aDeadIdleSocketGetsFiveSecondsToAnswer() {
         start(true);
         pass(24_999);

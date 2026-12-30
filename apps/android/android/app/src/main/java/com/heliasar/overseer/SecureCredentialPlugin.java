@@ -1477,7 +1477,7 @@ public class SecureCredentialPlugin extends Plugin {
         synchronized (plugin) {
             ControlResume target = plugin.resume;
             if (plugin.controlSocket != null && target != null && target.ready)
-                plugin.controlSocket.send(CallLocality.sharingFrame(target.sessionId, target.epoch, enabled).toString());
+                plugin.sendOnControl(plugin.controlSocket, CallLocality.sharingFrame(target.sessionId, target.epoch, enabled).toString());
         }
     }
 
@@ -2529,7 +2529,7 @@ public class SecureCredentialPlugin extends Plugin {
         java.util.function.Consumer<JSObject> reply = result -> {
             synchronized (this) {
                 if (!currentPhoneAction(socket, generation, target, epoch)) return;
-                socket.send(new JSObject().put("type", "phone.result").put("requestId", id)
+                sendOnControl(socket, new JSObject().put("type", "phone.result").put("requestId", id)
                     .put("sessionId", target.sessionId).put("connectionEpoch", epoch).put("result", result).toString());
             }
         };
@@ -2829,6 +2829,21 @@ public class SecureCredentialPlugin extends Plugin {
         call.resolve(new JSObject().put("sent", sent));
     }
 
+    private boolean sendOnControl(WebSocket socket, String message) {
+        boolean sent = socket.send(message);
+        if (sent && heartbeat != null) heartbeat.activity();
+        return sent;
+    }
+
+    @PluginMethod
+    public synchronized void controlBusy(PluginCall call) {
+        if (heartbeat != null && resume != null && resume.ready
+                && resume.sessionId.equals(call.getString("sessionId"))
+                && Integer.valueOf(resume.epoch).equals(call.getInt("connectionEpoch")))
+            heartbeat.busy(Boolean.TRUE.equals(call.getBoolean("busy")));
+        call.resolve();
+    }
+
     @PluginMethod
     public synchronized void sendControl(PluginCall call) {
         String message = call.getString("message");
@@ -2850,8 +2865,7 @@ public class SecureCredentialPlugin extends Plugin {
                     return;
                 }
             }
-            boolean sent = socket.send(message);
-            if (sent && heartbeat != null) heartbeat.activity();
+            boolean sent = sendOnControl(socket, message);
             if (sent && "ClientAck".equals(type)) {
                 JSONObject payload = value.optJSONObject("payload");
                 if (payload != null)

@@ -18,6 +18,7 @@ final class ControlHeartbeat {
     private final LongSupplier now;
     private long nextCheck;
     private boolean checking;
+    private boolean busy;
 
     ControlHeartbeat(boolean negotiated, LongSupplier now, BiFunction<Runnable, Long, Runnable> schedule, Predicate<String> send,
                      Runnable disconnect) {
@@ -31,7 +32,7 @@ final class ControlHeartbeat {
 
     private void idle() {
         checking = false;
-        nextCheck = now.getAsLong() + (negotiated ? 20_000 : 5_000);
+        nextCheck = now.getAsLong() + (negotiated && !busy ? 20_000 : 5_000);
         scheduleCheck();
     }
 
@@ -47,6 +48,11 @@ final class ControlHeartbeat {
             }
         };
         cancel = schedule.apply(pending, delay);
+    }
+
+    void busy(boolean value) {
+        busy = value;
+        if (busy) activity();
     }
 
     void activity() {
