@@ -1,3 +1,4 @@
+import type { CallActions } from "@overseer/provider-openai";
 import type { VoiceLocale } from "@overseer/protocol";
 import type { BookingCall } from "./booking-reader.ts";
 import { LANGUAGE_NAMES } from "./card-language.ts";
@@ -40,11 +41,13 @@ export const dialogueOf = (turns: BookingCall["turns"]): string =>
  */
 export const calendarTurn = ({
   turns,
+  actions,
   leftOpen,
   locale,
   ringAgain,
 }: {
   turns: BookingCall["turns"];
+  actions?: CallActions | undefined;
   /** What the report leaves for the owner to check or decide. */
   leftOpen?: string | undefined;
   locale: VoiceLocale;
@@ -54,6 +57,8 @@ export const calendarTurn = ({
   instruction: [
     "The call is over. All that was said on it:",
     dialogueOf(turns),
+    actions &&
+      `What the phone recorded (sending does not show acceptance): ${JSON.stringify(actions)}`,
     leftOpen && `Left open in the report: ${leftOpen}`,
   ]
     .filter(Boolean)

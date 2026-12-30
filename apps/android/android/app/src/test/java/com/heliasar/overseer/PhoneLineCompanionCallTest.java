@@ -15,13 +15,12 @@ public class PhoneLineCompanionCallTest {
     private static final int HOLDING = 3;
     private static final int ACTIVE = 4;
     private static final int DISCONNECTED = 7;
-    private static final long WINDOW = PhoneLineCompanionGuard.DEFAULT_ARM_WINDOW_MS;
 
     private final PhoneLineCompanionCall call = new PhoneLineCompanionCall();
 
     @Test
     public void onlyTheCallWithTheTokenIsOursAndOnlyOnce() {
-        String token = call.arm("companion-1", 0);
+        String token = call.arm("companion-1");
         assertNull(call.claim(null, DIALING, null));
         assertNull(call.claim("another", DIALING, null));
         assertNull(call.status());
@@ -32,42 +31,23 @@ public class PhoneLineCompanionCallTest {
     }
 
     @Test
-    public void telecomIsLetInOnlyForACallOfOurs() {
-        assertFalse(call.isExpectedOrLive(0));
-        String token = call.arm("companion-1", 0);
-        assertTrue(call.isExpectedOrLive(WINDOW));
-
-        call.claim(token, DIALING, null);
-        assertTrue(call.isExpectedOrLive(WINDOW * 100));
-        call.update("companion-1", ACTIVE, null);
-        assertTrue(call.isExpectedOrLive(WINDOW * 100));
-        call.update("companion-1", DISCONNECTED, null);
-        assertFalse(call.isExpectedOrLive(WINDOW * 100));
-        assertTrue(call.status().ended());
-    }
-
-    @Test
-    public void aDialRequestThatNeverBecameACallLetsNoLaterCallIn() {
-        String unused = call.arm("companion-1", 0);
-        assertFalse(call.isExpectedOrLive(WINDOW + 1));
-
-        String next = call.arm("companion-2", WINDOW * 2);
+    public void theTokenOfAnEarlierDialRequestLetsNoLaterCallIn() {
+        String unused = call.arm("companion-1");
+        String next = call.arm("companion-2");
         assertNotEquals(unused, next);
         assertNull(call.claim(unused, DIALING, null));
 
         call.disarm();
-        assertFalse(call.isExpectedOrLive(WINDOW * 2));
         assertNull(call.claim(next, DIALING, null));
     }
 
     @Test
     public void whatWasSaidLastStaysReadableAfterTelecomLetsGo() {
-        call.claim(call.arm("companion-1", 0), ACTIVE, null);
+        call.claim(call.arm("companion-1"), ACTIVE, null);
         call.release();
-        assertFalse(call.isExpectedOrLive(0));
         assertEquals(ACTIVE, call.status().telecomState());
 
-        String next = call.arm("companion-2", 0);
+        String next = call.arm("companion-2");
         assertNull(call.status());
         call.claim(next, DIALING, null);
         assertNull(call.update("companion-1", DISCONNECTED, null));
@@ -77,16 +57,15 @@ public class PhoneLineCompanionCallTest {
     @Test
     public void aCallThatEndedBeforeItWasHandedOverKeepsItsCause() {
         DisconnectCause cause = new DisconnectCause(DisconnectCause.ERROR);
-        assertEquals("companion-1", call.claim(call.arm("companion-1", 0), DISCONNECTED, cause));
+        assertEquals("companion-1", call.claim(call.arm("companion-1"), DISCONNECTED, cause));
         assertTrue(call.status().ended());
         assertSame(cause, call.status().disconnectCause());
-        assertFalse(call.isExpectedOrLive(0));
     }
 
     @Test
     public void whatTelecomSaysNowIsKnownOnlyWhileItSaysSomething() {
         assertNull(call.stateOf("companion-1"));
-        call.claim(call.arm("companion-1", 0), DIALING, null);
+        call.claim(call.arm("companion-1"), DIALING, null);
         call.update("companion-1", HOLDING, null);
         assertEquals(Integer.valueOf(HOLDING), call.stateOf("companion-1"));
         assertNull(call.stateOf("companion-2"));
@@ -94,7 +73,7 @@ public class PhoneLineCompanionCallTest {
         call.release();
         assertNull(call.stateOf("companion-1"));
 
-        call.claim(call.arm("companion-2", 0), ACTIVE, null);
+        call.claim(call.arm("companion-2"), ACTIVE, null);
         call.update("companion-2", DISCONNECTED, null);
         call.release();
         assertEquals(Integer.valueOf(DISCONNECTED), call.stateOf("companion-2"));
@@ -105,12 +84,12 @@ public class PhoneLineCompanionCallTest {
         call.setInConference("companion-1", true);
         assertFalse(call.isInConference("companion-1"));
 
-        call.claim(call.arm("companion-1", 0), ACTIVE, null);
+        call.claim(call.arm("companion-1"), ACTIVE, null);
         call.setInConference("companion-1", true);
         assertTrue(call.isInConference("companion-1"));
         assertFalse(call.isInConference("companion-2"));
 
-        call.arm("companion-2", 0);
+        call.arm("companion-2");
         assertFalse(call.isInConference("companion-1"));
     }
 }

@@ -4449,6 +4449,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (id) incomingCalls.settled(id, "owner");
   };
   const emitPhoneCallToolEvent = (event: PhoneCallToolEvent) => {
+    outboundErrands?.recordCallAction(event);
     if (event.name === endPhoneCallToolName && event.outcome === "completed") {
       // Ending the phone call immediately retires phone-call mode for this session. The existing
       // per-connection binding still answers a repeated end_phone_call idempotently.
@@ -4484,8 +4485,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         wrapUpCallback(event.sessionId);
       }
     }
-    if (event.name === sendDtmfToolName && event.outcome === "completed")
-      outboundErrands?.keysPressed(event.sessionId, event.digits ?? "");
     try {
       options.onPhoneCallToolEvent?.(event);
     } catch (error) {
