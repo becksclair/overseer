@@ -536,6 +536,7 @@ import {
   brokenOff,
   NEEDS_OWNERS_WORDS,
   ownOutcome,
+  OWN_CARD_LABELS,
   refusedOnCard,
   SILENT_OWNER_RULES,
   silentOwnerRule,
@@ -7483,6 +7484,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 ...(data.phoneCallAlerts && { phoneCallAlerts: 1 }),
                 ...(value.ownerSpeech === 1 && { ownerSpeech: 1 }),
                 ...(value.phoneHold === 1 && { phoneHold: 1 }),
+                ...(value.approvalCardLanguage === 1 && {
+                  cardLanguage: cardLanguage(ledger, init.sessionId),
+                }),
                 ...(data.reminderWatch && { reminderWatch: data.reminderWatch.id }),
                 ...(data.objectiveWatch && { objectiveWatch: data.objectiveWatch.id }),
                 ...(data.callCalendar && {
@@ -10119,7 +10123,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               refusedOnCard: (details, signal) =>
                 refusedOnCard(approve, {
                   tool: placeOutboundPhoneErrandToolName,
-                  args: { details },
+                  args: { details: details("en") },
                   given: errandArgs.getStore(),
                   details: { details, covers: ["details"] },
                   signal,
@@ -10153,19 +10157,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
           case deleteReminderTool.name: {
             const { reminders: scheduled, pausedReminders } = reminders.list();
             const all = [...scheduled, ...pausedReminders];
-            return aboutCall(["reminderId", "revision"], {
-              Reminder: all.find((one) => one.id === reminderId)?.title,
-            });
+            const reminder = all.find((one) => one.id === reminderId)?.title;
+            return aboutCall(["reminderId", "revision"], { reminder }, OWN_CARD_LABELS);
           }
           case "update_standing_instruction":
           case "delete_standing_instruction": {
             const now = ledger.standingInstructions.list().find((one) => one.id === id)?.text;
             return tool === "update_standing_instruction"
-              ? aboutCall(["id", "revision", "text"], {
-                  "The instruction now": now,
-                  "Would become": text,
-                })
-              : aboutCall(["id", "revision"], { "Standing instruction": now });
+              ? aboutCall(["id", "revision", "text"], { now, next: text }, OWN_CARD_LABELS)
+              : aboutCall(["id", "revision"], { instruction: now }, OWN_CARD_LABELS);
           }
         }
       };
@@ -11045,7 +11045,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
           items.push({
             approvalId: plugin.approvalId,
             title:
-              ownCardTitle(plugin.args) ?? `Approve ${plugin.args.plugin}/${plugin.args.mcpTool}`,
+              ownCardTitle(plugin.args, cardLanguage(ledger, sessionId)) ??
+              `Approve ${plugin.args.plugin}/${plugin.args.mcpTool}`,
             waitingReason: pluginApprovals.exactReason(plugin),
             taskId: plugin.taskId,
             updatedAt: new Date(plugin.expiresAt).toISOString(),

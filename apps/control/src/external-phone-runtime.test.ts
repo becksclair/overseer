@@ -2310,6 +2310,13 @@ test.each(["inbound", "outbound"] as const)(
       const connectionEpoch = await socket.start(id, phone);
       await openCall(runtime, id, connectionEpoch, phone);
       expect(realtime.created.at(-1)?.recordCalls).toBe(true);
+      runtime.recordVoiceTurn({
+        voiceSessionId: id,
+        providerSessionId: `rtc_${id}`,
+        role: "user",
+        text: "One moment.",
+        startMs: 1_000,
+      });
       change(false);
       const end = await fetch(`http://127.0.0.1:${runtime.port!}/v1/openai/calls`, {
         method: "DELETE",
@@ -2324,6 +2331,9 @@ test.each(["inbound", "outbound"] as const)(
       expect(end.ok).toBe(true);
       await openCall(runtime, id, connectionEpoch, phone);
       expect(realtime.created.at(-1)?.recordCalls).toBe(true);
+      // Given what was said before, she would welcome the owner back, who is not on this line.
+      expect(realtime.created.at(-1)).toMatchObject({ isMediaReconnect: true });
+      expect(realtime.created.at(-1)).not.toHaveProperty("contextSnapshot");
       const second = await ControlSocket.open(`ws://127.0.0.1:${runtime.port!}/v1/control`);
       try {
         const next = { ...phone, desktopAttemptId: crypto.randomUUID() };

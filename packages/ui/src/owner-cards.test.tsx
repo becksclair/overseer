@@ -4,9 +4,11 @@ import {
   type CardDecision,
   type ConversationAnswer,
   type ConversationCard,
+  SUPPORTED_VOICE_LOCALES,
   type WithheldCard,
 } from "@overseer/protocol";
 import { afterEach, beforeEach, expect, jest, test } from "bun:test";
+import { cardTexts } from "./card-texts.ts";
 import { elementTree, mountComponent, recordRoots, settle } from "./component-fixture.ts";
 
 const roots = recordRoots();
@@ -199,36 +201,83 @@ test("a purchase that the Mac asked for shows all of it here, and the answer nam
   expect(html()).toContain('<p role="status">Approved.</p>');
 });
 
-function chooseBrass({ look, press }: ReturnType<typeof app>) {
+function chooseBrass({ look, press }: ReturnType<typeof app>, sendAnswer = "Send answer") {
   const option = [...elementTree(look().tree())].find(({ props }) => props.type === "radio");
   look().fire(option!, "onChange", { target: { checked: true } });
-  press("Send answer");
+  press(sendAnswer);
 }
-test("every kind of card can be answered here", async () => {
-  const answers = [
-    [purchase, "Deny", "ApprovalRespond"],
-    [draft, "Send", "DraftRespond"],
-    [others[0]!, "Allow once", "ApprovalRespond"],
-    [others[1]!, "Allow once", "ApprovalRespond"],
-  ] as const;
-  for (const [card, label, type] of answers) {
-    const { snapshot, press, sent } = app();
-    snapshot([card]);
-    press(label);
-    await settle();
-    expect(sent.map(({ command }) => command.type)).toEqual([type]);
-  }
+/** A card of Overseer's own for a purchase, and one for a message. */
+const ownPurchase = {
+  ...purchase,
+  card: {
+    ...purchase.card,
+    args: { ...purchase.card.args, plugin: "Overseer", server: "overseer", mcpTool: "ask_to_buy" },
+  },
+} as ConversationCard;
+const message = {
+  ...purchase,
+  card: {
+    ...purchase.card,
+    args: {
+      ...purchase.card.args,
+      message: {
+        kind: "chat",
+        service: "Chat",
+        recipient: { kind: "person", name: "Mina Sol" },
+        text: "Lunch at noon?",
+        attachments: [],
+        hiddenCharacters: false,
+      },
+    },
+  } as typeof purchase.card,
+} satisfies ConversationCard;
 
-  const it = app();
-  const { snapshot, sent } = it;
-  snapshot([question]);
-  chooseBrass(it);
-  await settle();
-  expect(sent[0]!.command).toMatchObject({
-    type: "QuestionRespond",
-    payload: { questionId: "which-lamp", answers: [["Brass"]] },
-  });
-});
+test.each(SUPPORTED_VOICE_LOCALES)(
+  "each button of a card in %s does what it says",
+  async (language) => {
+    const { buttons, buying, sending, draft: draftTexts, sendAnswer } = cardTexts(language);
+    // A no to these is the word for yes with a not before it, so the two cannot have changed places.
+    for (const { deny, approve } of [buying, sending])
+      expect(deny.toLowerCase()).toMatch(new RegExp(`^\\S+ ${approve.toLowerCase()}`));
+    expect(buttons.approve).toMatch(/ (once|una vez|una volta)$/);
+    expect(draftTexts.send).toBe(sending.approve);
+
+    for (const [card, labels] of [
+      [purchase, buttons],
+      [ownPurchase, buying],
+      [message, sending],
+      [others[0]!, buttons],
+      [others[1]!, buttons],
+    ] as const)
+      for (const decided of ["deny", "approve"] as const) {
+        const { snapshot, press, sent } = app();
+        snapshot([{ ...card, language }]);
+        press(labels[decided]);
+        await settle();
+        expect(sent.map(({ command }) => [command.type, command.payload])).toEqual([
+          ["ApprovalRespond", { approvalId: card.cardId, decision: decided }],
+        ]);
+      }
+    for (const action of ["cancel", "send"] as const) {
+      const { snapshot, press, sent } = app();
+      snapshot([{ ...draft, language }]);
+      press(draftTexts[action]);
+      await settle();
+      expect(sent.map(({ command }) => command)).toMatchObject([
+        { type: "DraftRespond", payload: { action } },
+      ]);
+    }
+
+    const it = app();
+    it.snapshot([{ ...question, language }]);
+    chooseBrass(it, sendAnswer);
+    await settle();
+    expect(it.sent[0]!.command).toMatchObject({
+      type: "QuestionRespond",
+      payload: { questionId: "which-lamp", answers: [["Brass"]] },
+    });
+  },
+);
 
 test("a card that is answered on another device says there what was decided and has no buttons", () => {
   const { snapshot, html, button, press, host, cards } = app();
@@ -245,6 +294,16 @@ test("a card that is answered on another device says there what was decided and 
   // The daemon tells it again with the next change of any card.
   snapshot([], [decision(purchase, "declined", mac)]);
   expect(host.hidden).toBe(true);
+});
+
+test("where a card was asked for and what was decided are told in the language of the card", () => {
+  const { snapshot, html, button } = app();
+  const card: ConversationCard = { ...purchase, language: "it-IT" };
+  snapshot([card]);
+  expect(html()).toContain("Chiesto su Studio Mac");
+  snapshot([], [decision(card, "declined", mac)]);
+  expect(html()).toContain("Rifiutato su Studio Mac.");
+  expect(button("Chiudi")).toBeDefined();
 });
 
 test("a decision about a card that was never on this screen says nothing", () => {

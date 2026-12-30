@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import type { VoiceLocale } from "@overseer/protocol";
 import { ownClock } from "@overseer/test-support/clock";
 import {
   AcknowledgementFailed,
@@ -63,7 +64,7 @@ type TestCallOptions = {
   activeTask?: GatewayOptions["activeTask"];
   waitingTask?: GatewayOptions["waitingTask"];
   activeWork?: GatewayOptions["activeWork"];
-  locale?: "en" | "es-ES";
+  locale?: VoiceLocale;
   classify?: GatewayOptions["classify"];
   judgeRegister?: GatewayOptions["judgeRegister"];
   judgeBackground?: GatewayOptions["judgeBackground"];
@@ -1092,6 +1093,10 @@ describe("direct phone-call function events", () => {
     ["es-ES", false, true],
     ["es-ES", true, false],
     ["es-ES", true, true],
+    ["it-IT", false, false],
+    ["it-IT", false, true],
+    ["it-IT", true, false],
+    ["it-IT", true, true],
   ] as const)(
     "says whole in the part that makes her speak that it is private (%s, busy %p, reason %p)",
     (locale, isBusy, hasReason) => {
@@ -1116,7 +1121,7 @@ describe("direct phone-call function events", () => {
       });
       // What comes of it can still answer the handoff.
       expect(told()).toEqual([]);
-      for (const locale of ["en", "es-ES"] as const) {
+      for (const locale of ["en", "es-ES", "it-IT"] as const) {
         const { callWorkWaits } = openAiPrompts(locale);
         expect(new TextEncoder().encode(callWorkWaits).length).toBeLessThanOrEqual(APPEND_TOKENS);
       }
@@ -1125,7 +1130,7 @@ describe("direct phone-call function events", () => {
     }
   });
 
-  test.each(["en", "es-ES"] as const)(
+  test.each(["en", "es-ES", "it-IT"] as const)(
     "says that it has started only once it has, and since when (%s)",
     async (locale) => {
       let active: ActiveWork | undefined;
@@ -1154,7 +1159,7 @@ describe("direct phone-call function events", () => {
         expect(waits.length).toBeGreaterThan(1);
         for (const cue of waits) {
           expect(cue).toStartWith(opening({ isQueued: true }));
-          expect(cue).not.toMatch(/was started|empezó/u);
+          expect(cue).not.toMatch(/was started|empezó|è partito/u);
         }
         active = { startedAt: Date.now() - 40_000, sources: [] };
         const before = cues().length;

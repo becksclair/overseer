@@ -5,9 +5,11 @@ import {
   type OutgoingMessage,
   ownCardTitle,
   PURCHASE_CARD_TOOL,
+  type VoiceLocale,
 } from "@overseer/protocol";
 import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { type CardTexts, cardTexts, lasts } from "./card-texts.ts";
 import type { ApprovalFiles } from "./approval-files.ts";
 import type { OwnCards, StillUp } from "./own-cards";
 import { Button } from "./button";
@@ -28,10 +30,11 @@ const outcomeText: Record<Extract<ActionApproval, { state: "resolved" }>["outcom
   indeterminate: "Removal outcome unknown. Check the watch rules before trying again.",
 };
 
-function fileSize(bytes: number): string {
+function fileSize(bytes: number, language: VoiceLocale): string {
   const units = ["B", "KB", "MB", "GB"];
   const step = Math.min(units.length - 1, Math.floor(Math.log10(Math.max(1, bytes)) / 3));
-  return `${Number((bytes / 1000 ** step).toFixed(1))} ${units[step]}`;
+  const size = (bytes / 1000 ** step).toLocaleString(language, { maximumFractionDigits: 1 });
+  return `${size} ${units[step]}`;
 }
 
 function People({ label, people }: { label: string; people: OutgoingEmail["to"] }) {
@@ -53,7 +56,9 @@ function People({ label, people }: { label: string; people: OutgoingEmail["to"] 
   );
 }
 
-function PicturePreview({ name, load }: { name: string; load: () => ReturnType<LoadFile> }) {
+type PreviewProps = { name: string; load: () => ReturnType<LoadFile>; texts: CardTexts };
+
+function PicturePreview({ name, load, texts }: PreviewProps) {
   const [attempt, setAttempt] = useState(0);
   const [source, setSource] = useState<string>();
   const [failed, setFailed] = useState(false);
@@ -82,20 +87,24 @@ function PicturePreview({ name, load }: { name: string; load: () => ReturnType<L
   if (failed)
     return (
       <span className="action-approval-card__preview-problem" role="alert">
-        Couldn’t show the picture.{" "}
+        {texts.noPicture}{" "}
         <Button type="button" variant="outline" size="sm" onClick={() => setAttempt(attempt + 1)}>
-          Try again
+          {texts.tryAgain}
         </Button>
       </span>
     );
   return (
     <span className="action-approval-card__picture" aria-busy={!source}>
-      {source && <img src={source} alt={`Preview of ${name}`} onError={() => setFailed(true)} />}
+      {source && <img src={source} alt={texts.previewOf(name)} onError={() => setFailed(true)} />}
     </span>
   );
 }
 
-function VoicePreview({ name, load }: { name: string; load: () => ReturnType<LoadFile> }) {
+function VoicePreview({
+  name,
+  load,
+  language,
+}: Omit<PreviewProps, "texts"> & { language: VoiceLocale }) {
   const clip = useRef<Promise<AudioClip>>(undefined);
 
   useEffect(
@@ -118,12 +127,12 @@ function VoicePreview({ name, load }: { name: string; load: () => ReturnType<Loa
 
   return (
     <div className="whatsapp-audio">
-      <AudioPlayer label={name} onLoad={loadClip} />
+      <AudioPlayer label={name} onLoad={loadClip} language={language} />
     </div>
   );
 }
 
-function VideoPreview({ name, load }: { name: string; load: () => ReturnType<LoadFile> }) {
+function VideoPreview({ name, load, texts }: PreviewProps) {
   const [state, setState] = useState<"idle" | "loading" | "unloaded" | "unplayable">("idle");
   const [source, setSource] = useState<string>();
   const gone = useRef(false);
@@ -152,14 +161,14 @@ function VideoPreview({ name, load }: { name: string; load: () => ReturnType<Loa
   if (state === "unplayable")
     return (
       <span className="action-approval-card__preview-problem" role="alert">
-        This device can’t play the video.
+        {texts.unplayable}
       </span>
     );
   if (source)
     return (
       <video
         className="action-approval-card__video"
-        aria-label={`Preview of ${name}`}
+        aria-label={texts.previewOf(name)}
         src={source}
         controls
         autoPlay
@@ -172,16 +181,20 @@ function VideoPreview({ name, load }: { name: string; load: () => ReturnType<Loa
       className="action-approval-card__preview-problem"
       role={state === "unloaded" ? "alert" : undefined}
     >
-      {state === "unloaded" && "Couldn’t load the video. "}
+      {state === "unloaded" && `${texts.noVideo} `}
       <Button
         type="button"
         variant="outline"
         size="sm"
-        aria-label={`Play ${name}`}
+        aria-label={texts.play(name)}
         disabled={state === "loading"}
         onClick={() => void open()}
       >
-        {state === "loading" ? "Loading…" : state === "unloaded" ? "Try again" : "Play video"}
+        {state === "loading"
+          ? texts.loading
+          : state === "unloaded"
+            ? texts.tryAgain
+            : texts.playVideo}
       </Button>
     </span>
   );
@@ -190,28 +203,31 @@ function VideoPreview({ name, load }: { name: string; load: () => ReturnType<Loa
 function Attachments({
   files,
   loadFile,
+  language,
 }: {
   files: OutgoingMessage["attachments"];
   loadFile: LoadFile | undefined;
+  language: VoiceLocale;
 }) {
   if (files.length === 0) return null;
+  const texts = cardTexts(language);
   return (
     <>
-      <dt>Attached</dt>
+      <dt>{texts.attached}</dt>
       {files.map(({ name, size, preview }, index) => (
         <dd key={index}>
           <bdi>{name}</bdi>
           {size !== undefined && (
-            <span className="action-approval-card__meta"> ({fileSize(size)})</span>
+            <span className="action-approval-card__meta"> ({fileSize(size, language)})</span>
           )}
           {loadFile && preview === "image" && (
-            <PicturePreview name={name} load={() => loadFile(index)} />
+            <PicturePreview name={name} load={() => loadFile(index)} texts={texts} />
           )}
           {loadFile && preview === "audio" && (
-            <VoicePreview name={name} load={() => loadFile(index)} />
+            <VoicePreview name={name} load={() => loadFile(index)} language={language} />
           )}
           {loadFile && preview === "video" && (
-            <VideoPreview name={name} load={() => loadFile(index)} />
+            <VideoPreview name={name} load={() => loadFile(index)} texts={texts} />
           )}
         </dd>
       ))}
@@ -228,9 +244,9 @@ function MessageText({ label, text }: { label: string; text: string }) {
 }
 
 /** All of what is approved. Each line hangs, so a long one cannot pass for the next detail. */
-function CallDetails({ summary }: { summary: string }) {
+function CallDetails({ summary, label }: { summary: string; label: string }) {
   return (
-    <div className="action-approval-card__details" role="group" aria-label="Details" dir="auto">
+    <div className="action-approval-card__details" role="group" aria-label={label} dir="auto">
       {summary.split("\n").map((line, index) => (
         <p key={index}>{line}</p>
       ))}
@@ -238,59 +254,46 @@ function CallDetails({ summary }: { summary: string }) {
   );
 }
 
-function MayArriveTwice({ check }: { check: string }) {
-  return (
-    <p className="action-approval-card__scope">
-      An earlier try to send this may have worked. Check {check} first, or it could arrive twice.
-    </p>
-  );
-}
+const Warning = ({ text }: { text: string }) => (
+  <p className="action-approval-card__scope">{text}</p>
+);
 
-function HiddenCharacters({ kind }: { kind: string }) {
-  return (
-    <p className="action-approval-card__scope">
-      This {kind} contains invisible characters that can't be shown here.
-    </p>
-  );
-}
+type MessageProps<Message> = { message: Message; loadFile?: LoadFile; language: VoiceLocale };
 
 /** Shows the whole message as plain text, so what is approved is what the reader has seen. */
-function EmailDetails({ message, loadFile }: { message: OutgoingEmail; loadFile?: LoadFile }) {
+function EmailDetails({ message, loadFile, language }: MessageProps<OutgoingEmail>) {
+  const texts = cardTexts(language);
   return (
     <>
-      {message.mayAlreadyBeSent && <MayArriveTwice check="Sent" />}
-      {message.hiddenCharacters && <HiddenCharacters kind="email" />}
+      {message.mayAlreadyBeSent && <Warning text={texts.emailMayArriveTwice} />}
+      {message.hiddenCharacters && <Warning text={texts.hiddenInEmail} />}
       <dl>
-        <People label="From" people={message.from} />
-        <People label="To" people={message.to} />
-        <People label="Cc" people={message.cc} />
-        <People label="Bcc" people={message.bcc} />
-        <People label="Replies go to" people={message.replyTo} />
-        <dt>Subject</dt>
+        <People label={texts.from} people={message.from} />
+        <People label={texts.to} people={message.to} />
+        <People label={texts.cc} people={message.cc} />
+        <People label={texts.bcc} people={message.bcc} />
+        <People label={texts.repliesTo} people={message.replyTo} />
+        <dt>{texts.subject}</dt>
         <dd>
-          <bdi>{message.subject || "(none)"}</bdi>
+          <bdi>{message.subject || texts.noSubject}</bdi>
         </dd>
-        <Attachments files={message.attachments} loadFile={loadFile} />
+        <Attachments files={message.attachments} loadFile={loadFile} language={language} />
       </dl>
-      <MessageText label="Email text" text={message.text || "(no text)"} />
+      <MessageText label={texts.emailText} text={message.text || texts.noText} />
       {message.plainText !== undefined && (
         <>
-          <p>Mail apps that show plain text will show this version instead:</p>
-          <MessageText label="Plain text version" text={message.plainText} />
+          <p>{texts.plainTextNote}</p>
+          <MessageText label={texts.plainText} text={message.plainText} />
         </>
       )}
     </>
   );
 }
 
-function duration(seconds: number): string {
-  const [size, unit] =
-    seconds % 86_400 === 0
-      ? [seconds / 86_400, "day"]
-      : seconds % 3_600 === 0
-        ? [seconds / 3_600, "hour"]
-        : [seconds, "second"];
-  return `${size} ${unit}${size === 1 ? "" : "s"}`;
+function duration(seconds: number, language: VoiceLocale): string {
+  if (seconds % 86_400 === 0) return lasts(seconds / 86_400, "day", language);
+  if (seconds % 3_600 === 0) return lasts(seconds / 3_600, "hour", language);
+  return lasts(seconds, "second", language);
 }
 
 function QuotedMessage({
@@ -311,14 +314,15 @@ function QuotedMessage({
   );
 }
 
-function ChatDetails({ message, loadFile }: { message: OutgoingChat; loadFile?: LoadFile }) {
+function ChatDetails({ message, loadFile, language }: MessageProps<OutgoingChat>) {
   const { kind, name, number } = message.recipient;
+  const texts = cardTexts(language);
   return (
     <>
-      {message.mayAlreadyBeSent && <MayArriveTwice check="the chat" />}
-      {message.hiddenCharacters && <HiddenCharacters kind="message" />}
+      {message.mayAlreadyBeSent && <Warning text={texts.chatMayArriveTwice} />}
+      {message.hiddenCharacters && <Warning text={texts.hiddenInMessage} />}
       <dl>
-        <dt>{kind === "group" ? "Group" : "To"}</dt>
+        <dt>{kind === "group" ? texts.group : texts.to}</dt>
         {name && (
           <dd>
             <bdi>{name}</bdi>
@@ -329,43 +333,45 @@ function ChatDetails({ message, loadFile }: { message: OutgoingChat; loadFile?: 
             <bdi>{number}</bdi>
           </dd>
         )}
-        <QuotedMessage label="Reply to" message={message.replyTo} />
-        <QuotedMessage label="Reacts to" message={message.reactionTo} />
-        <Attachments files={message.attachments} loadFile={loadFile} />
+        <QuotedMessage label={texts.replyTo} message={message.replyTo} />
+        <QuotedMessage label={texts.reactsTo} message={message.reactionTo} />
+        <Attachments files={message.attachments} loadFile={loadFile} language={language} />
         {message.disappearsAfterSeconds !== undefined && (
           <>
-            <dt>Disappears</dt>
-            <dd>after {duration(message.disappearsAfterSeconds)}</dd>
+            <dt>{texts.disappears}</dt>
+            <dd>{texts.after(duration(message.disappearsAfterSeconds, language))}</dd>
           </>
         )}
       </dl>
       <MessageText
-        label={message.reactionTo ? "Reaction" : "Message text"}
-        text={message.text || "(no text)"}
+        label={message.reactionTo ? texts.reaction : texts.messageText}
+        text={message.text || texts.noText}
       />
     </>
   );
 }
 
-function messageHeading(message: OutgoingMessage): string {
-  if (!("kind" in message)) return "Send this email?";
-  return `Send this ${message.service} ${message.reactionTo ? "reaction" : "message"}?`;
+function messageHeading(message: OutgoingMessage, texts: CardTexts): string {
+  if (!("kind" in message)) return texts.sendEmail;
+  return (message.reactionTo ? texts.sendReaction : texts.sendMessage)(message.service);
 }
 
 function ApprovalActions({
   state,
   onDecide,
-  labels = { deny: "Deny", approve: "Allow once" },
+  texts,
+  labels = texts.buttons,
 }: {
   state: ApprovalDecisionState;
   onDecide: (decision: ApprovalDecision) => void;
+  texts: CardTexts;
   labels?: Record<ApprovalDecision, string>;
 }) {
   return (
     <>
       {state.error && <p role="alert">{state.error}</p>}
       {state.expired && !state.busy ? (
-        <p role="status">Approval expired.</p>
+        <p role="status">{texts.expired}</p>
       ) : (
         <div className="action-approval-card__actions">
           <Button
@@ -390,18 +396,24 @@ function ApprovalActions({
   );
 }
 
-export function ActionApprovalCard({
-  approval,
-  respond,
-  files,
-  decided,
-}: {
+type CardProps = {
   approval: ActionApproval;
   respond: (approval: PendingApproval, decision: ApprovalDecision) => Promise<void>;
   files?: Pick<ApprovalFiles, "load">;
   /** What was decided elsewhere. It takes the place of the buttons. */
   decided?: string;
-}) {
+  /** Of the persona that asks. An older service does not name it. */
+  language?: VoiceLocale | undefined;
+};
+
+export function ActionApprovalCard({
+  approval,
+  respond,
+  files,
+  decided,
+  language = "en",
+}: CardProps) {
+  const texts = cardTexts(language);
   const expiresAt = approval.state === "pending" ? approval.expiresAt : undefined;
   const [expired, setExpired] = useState(() => expiresAt !== undefined && expiresAt <= Date.now());
   const [busy, setBusy] = useState(false);
@@ -426,7 +438,7 @@ export function ActionApprovalCard({
     } catch (failure) {
       submitting.current = false;
       setBusy(false);
-      setError(failure instanceof Error ? failure.message : "The decision could not be confirmed.");
+      setError(failure instanceof Error ? failure.message : texts.unconfirmed);
     }
   }
 
@@ -434,7 +446,12 @@ export function ActionApprovalCard({
     decided ? (
       <p role="status">{decided}</p>
     ) : (
-      <ApprovalActions state={{ busy, expired, error }} onDecide={decide} labels={labels} />
+      <ApprovalActions
+        state={{ busy, expired, error }}
+        onDecide={decide}
+        texts={texts}
+        labels={labels}
+      />
     );
   const actions = actionsWith();
 
@@ -472,7 +489,7 @@ export function ActionApprovalCard({
 
   if (approval.args.message) {
     const { message } = approval.args;
-    const heading = messageHeading(message);
+    const heading = messageHeading(message, texts);
     const loadFile = files && ((index: number) => files.load(approval.approvalId, index));
     return (
       <section
@@ -482,53 +499,49 @@ export function ActionApprovalCard({
         <h2 aria-live="polite">{heading}</h2>
         <p aria-live="polite">{approval.reason}</p>
         {"kind" in message ? (
-          <ChatDetails message={message} loadFile={loadFile} />
+          <ChatDetails message={message} loadFile={loadFile} language={language} />
         ) : (
-          <EmailDetails message={message} loadFile={loadFile} />
+          <EmailDetails message={message} loadFile={loadFile} language={language} />
         )}
-        {actionsWith({ deny: "Don't send", approve: "Send" })}
+        {actionsWith(texts.sending)}
       </section>
     );
   }
 
-  const ownTitle = ownCardTitle(approval.args);
+  const ownTitle = ownCardTitle(approval.args, language);
   if (ownTitle)
     return (
       <section className="action-approval-card action-approval-card--whole" aria-label={ownTitle}>
         <h2 aria-live="polite">{ownTitle}</h2>
-        <CallDetails summary={approval.args.summary} />
+        <CallDetails summary={approval.args.summary} label={texts.details} />
         <div className="action-approval-card__decision">
           <p className="action-approval-card__reason" tabIndex={0}>
             {approval.reason}
           </p>
-          {approval.args.mcpTool === PURCHASE_CARD_TOOL
-            ? actionsWith({ deny: "Don't buy", approve: "Buy" })
-            : actions}
+          {approval.args.mcpTool === PURCHASE_CARD_TOOL ? actionsWith(texts.buying) : actions}
         </div>
       </section>
     );
-  const heading = approval.args.destructive
-    ? "Confirm destructive plugin action"
-    : "Confirm plugin action";
+  const heading = approval.args.destructive ? texts.destructiveAction : texts.pluginAction;
   return (
     <section className="action-approval-card action-approval-card--whole" aria-label={heading}>
       <h2 aria-live="polite">{heading}</h2>
       <dl>
-        <dt>Plugin</dt>
+        <dt>{texts.plugin}</dt>
         <dd>
           <code>{approval.args.plugin}</code>
         </dd>
-        <dt>Server</dt>
+        <dt>{texts.server}</dt>
         <dd>
           <code>{approval.args.server}</code>
         </dd>
-        <dt>Action</dt>
+        <dt>{texts.action}</dt>
         <dd>
           <code>{approval.args.mcpTool}</code>
         </dd>
       </dl>
       <p>{approval.reason}</p>
-      <CallDetails summary={approval.args.summary} />
+      <CallDetails summary={approval.args.summary} label={texts.details} />
       {actions}
     </section>
   );
@@ -558,6 +571,7 @@ export function mountActionApprovalCard(
           approval={next}
           respond={(asked, decision) => respond(asked, decision, stillUp)}
           files={files}
+          language={ownCards.language()}
         />
       ) : null,
     );

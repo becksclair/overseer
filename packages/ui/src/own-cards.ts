@@ -1,3 +1,5 @@
+import type { VoiceLocale } from "@overseer/protocol";
+
 /** Whether the card that was answered is still up, and so shows by itself what went wrong. */
 export type StillUp = () => boolean;
 export type OwnCards = ReturnType<typeof createOwnCards>;
@@ -8,7 +10,14 @@ export type OwnCards = ReturnType<typeof createOwnCards>;
  */
 export function createOwnCards(onChange: () => void) {
   const places: { cardId?: string | undefined; isWaiting: boolean; clear(): void }[] = [];
+  let language: VoiceLocale | undefined;
   return {
+    /** What the cards of this leg are shown in, which is the language of its persona. */
+    language: () => language,
+    /** There is a connection to this leg. An older service does not name the language. */
+    connected(session: { cardLanguage?: VoiceLocale | undefined }) {
+      language = session.cardLanguage;
+    },
     /** A place for one card at a time. `clear` empties it. */
     place(clear: () => void) {
       const place: (typeof places)[number] = { isWaiting: false, clear };

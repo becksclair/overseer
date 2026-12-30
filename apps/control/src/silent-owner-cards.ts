@@ -7,7 +7,7 @@
  * binding it reports an error, which fails the tests that bind it.
  */
 import { currentModelToolName, NothingDoneError } from "@overseer/operator-contract";
-import { PURCHASE_CARD_TOOL } from "@overseer/protocol";
+import { defineLocaleCatalog, PURCHASE_CARD_TOOL } from "@overseer/protocol";
 import type { ActionDetails } from "./action-review.ts";
 import {
   CLOSE_AGENT_TOOL_NAME,
@@ -249,6 +249,30 @@ export class UnjudgedToolError extends Error {
 
 export const NEEDS_OWNERS_WORDS =
   "Nothing was done. Only the owner's own words can ask for this, and they have said nothing since the last reply.";
+
+/** What the cards of these tools call what they are about. */
+export const OWN_CARD_LABELS = defineLocaleCatalog<
+  Record<"reminder" | "now" | "next" | "instruction", string>
+>({
+  en: {
+    reminder: "Reminder",
+    now: "The instruction now",
+    next: "Would become",
+    instruction: "Standing instruction",
+  },
+  "es-ES": {
+    reminder: "Recordatorio",
+    now: "Instrucción actual",
+    next: "Nueva instrucción",
+    instruction: "Instrucción permanente",
+  },
+  "it-IT": {
+    reminder: "Promemoria",
+    now: "Istruzione attuale",
+    next: "Nuova istruzione",
+    instruction: "Istruzione permanente",
+  },
+});
 
 /** Shows the owner a card for a tool of Overseer's own. Returns why it must not run, if so. */
 export async function refusedOnCard(

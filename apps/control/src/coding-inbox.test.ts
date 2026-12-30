@@ -362,8 +362,9 @@ describe("an answer", () => {
     expect(at.answers()).toMatchObject([{ key: shown.dedupeKey, isConfirmed: true }]);
   });
 
-  test("can be in their own words, and the item says it in their language", async () => {
+  test("can be in their own words, and the item and its card say it in their language", async () => {
     const at = await askedBy("marta", [FINISH]);
+    expect(at.card().card.language).toBe("es-ES");
     at.t3.isUp = false;
     expect(await at.say(at.command([["Cobre"]], "down"))).toStartWith(
       "Tu respuesta no se ha enviado",

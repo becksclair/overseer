@@ -10072,7 +10072,10 @@ export class OutboundErrandOrchestrator {
               most: errand.policy?.maxRetryAttempts ?? DEFAULT_MAX_RETRY_ATTEMPTS,
               minutesApart: DEFAULT_IN_HOURS_RETRY_DELAY_MS / 60_000,
             };
-            return input.refusedOnCard(errandCard(brief, retries, errand.policy), signal);
+            return input.refusedOnCard(
+              (language) => errandCard(brief, retries, errand.policy ?? {}, language),
+              signal,
+            );
           },
           claim({ errandId, phoneNumber }) {
             const repeat = isRepeat(phoneNumber);

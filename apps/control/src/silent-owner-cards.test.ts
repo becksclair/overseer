@@ -4,6 +4,7 @@
  */
 import { expect, test } from "bun:test";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
+import { loadBundledPersonas } from "@overseer/personas";
 import { until } from "@overseer/test-support";
 import { inBothLanes } from "./test-support.ts";
 import { z } from "zod";
@@ -16,7 +17,7 @@ import type { OutboundErrandToolBindingFactory } from "./outbound-errand.ts";
 import { createPublicWebVerifyBinding } from "./public-web-verify.ts";
 import type { RequestProgress } from "./request-progress.ts";
 import type { ControlServiceOptions } from "./service.ts";
-import { ownOutcome } from "./silent-owner-cards.ts";
+import { OWN_CARD_LABELS, ownOutcome } from "./silent-owner-cards.ts";
 
 const CARDS = { actionApprovalCards: 1, pluginApprovalCards: 1, longApprovalCards: 1 };
 const PHONE = { ...CARDS, phoneActions: 1, intentActions: 1 };
@@ -89,7 +90,7 @@ async function owner(
           ...(untrustedSources && { untrustedSources }),
         }),
       ),
-    askOnCard: () => askOnCard!(errand),
+    askOnCard: () => askOnCard!(() => errand),
     /** A standing instruction that holds already. */
     rule(text: string) {
       fixture.ledger.standingInstructions.change({ action: "add", text }, "assistant");
@@ -488,8 +489,35 @@ test("a card for a tool of Overseer's own shows long data, and says what it hide
     'Also: {"options":{"ticket":"[redacted]"}}',
     "options.ticket: hidden, because its name looks like that of a password or sign-in code",
   ]);
+  const english = await desk.summary();
   desk.answer(await desk.card(), "deny");
   await call;
+
+  // What she was given stays as it is, and all around it is in the language of the persona.
+  for (const [persona, language] of [
+    ["marta", "es-ES"],
+    ["renata", "it-IT"],
+  ] as const) {
+    await using at = await owner("desktop");
+    at.ledger.database.run("UPDATE session_persona_snapshots SET snapshot_json = ?", [
+      JSON.stringify(loadBundledPersonas().get(persona)),
+    ]);
+    const rule = at.rule("Greet me in Spanish");
+    const again = at.invoke("update_standing_instruction", {
+      id: rule.id,
+      revision: rule.revision,
+      text,
+      options: { ticket: "OPS-12" },
+    });
+    const { now, next } = OWN_CARD_LABELS[language];
+    const shown = await at.summary();
+    expect(shown.slice(0, 2)).toEqual([`${now}: Greet me in Spanish`, `${next}: ${text}`]);
+    expect(shown[2]).toEndWith(': {"options":{"ticket":"[redacted]"}}');
+    expect(shown[3]).toStartWith("options.ticket: ");
+    expect(shown.filter((line) => english.includes(line))).toEqual([]);
+    at.answer(await at.card(), "deny");
+    await again;
+  }
 });
 
 test.each([

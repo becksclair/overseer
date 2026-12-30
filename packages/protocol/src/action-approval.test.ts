@@ -4,6 +4,8 @@ import {
   isDaemonApprovalId,
   codingInstructionSchema,
   ownCardTitle,
+  SUPPORTED_VOICE_LOCALES,
+  type VoiceLocale,
 } from "./index.ts";
 
 const APPROVAL_UUID = "00000000-0000-4000-8000-000000000001";
@@ -68,7 +70,36 @@ test("instruction and follow-up must contain visible text, up to 8,000 character
 });
 
 test("only Overseer's own tools get its plain titles", () => {
-  expect(ownCardTitle({ plugin: "Overseer", mcpTool: "ask_to_buy" })).toBe("Buy this?");
-  expect(ownCardTitle({ plugin: "overseer", mcpTool: "ask_to_buy" })).toBeUndefined();
-  expect(ownCardTitle({ plugin: "shop-connector", mcpTool: "ask_to_buy" })).toBeUndefined();
+  expect(ownCardTitle({ plugin: "overseer", mcpTool: "ask_to_buy" }, "en")).toBeUndefined();
+  expect(ownCardTitle({ plugin: "shop-connector", mcpTool: "ask_to_buy" }, "en")).toBeUndefined();
+});
+
+/** Words of the heading that no other action has, in each language. */
+const HEADINGS: Record<string, Record<VoiceLocale, string>> = {
+  ask_to_buy: { en: "Buy", "es-ES": "Comprar", "it-IT": "acquisto" },
+  place_outbound_phone_errand: { en: "phone call", "es-ES": "llamada", "it-IT": "telefonata" },
+  js: { en: "Run", "es-ES": "Ejecutar", "it-IT": "Eseguo" },
+  delete_reminder: { en: "reminder", "es-ES": "recordatorio", "it-IT": "promemoria" },
+  update_standing_instruction: { en: "Change", "es-ES": "Cambiar", "it-IT": "Modifico" },
+  delete_standing_instruction: {
+    en: "Delete this standing",
+    "es-ES": "Eliminar esta instrucción",
+    "it-IT": "Elimino questa istruzione",
+  },
+  something_new: { en: "Allow", "es-ES": "Permitir", "it-IT": "permesso" },
+};
+
+test("the heading of Overseer's own card is about what it asks, in each language", () => {
+  for (const mcpTool of [...Object.keys(HEADINGS), "toString"])
+    for (const language of SUPPORTED_VOICE_LOCALES) {
+      const heading = ownCardTitle({ plugin: "Overseer", mcpTool }, language)!;
+      const about = Object.keys(HEADINGS).filter((tool) =>
+        heading.includes(HEADINGS[tool]![language]),
+      );
+      expect({ mcpTool, language, about }).toEqual({
+        mcpTool,
+        language,
+        about: [Object.hasOwn(HEADINGS, mcpTool) ? mcpTool : "something_new"],
+      });
+    }
 });
