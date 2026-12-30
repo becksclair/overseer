@@ -131,6 +131,15 @@ async function setup({
             return outcomes(work.ledger, "line").some(({ taskId }) => taskId === own?.taskId);
           });
         },
+        /** Hands over more while she is at work for the call. */
+        adds: (instruction: string) =>
+          runtime.handleOpenAiFunctionCall({
+            voiceSessionId: "line",
+            providerSessionId,
+            providerCallId: instruction,
+            name: "steer_operator",
+            instruction,
+          }),
         says(role: "user" | "assistant", text: string, startMs: number) {
           runtime.recordVoiceTurn({
             voiceSessionId: "line",
@@ -941,6 +950,8 @@ test("a hang-up counts as done when the phone lets go of the line before it conf
   await places();
   const call = await rings("outbound");
   hangsUp = async () => {
+    // Somebody is still speaking, and that reaches the work as it hangs up.
+    void call.adds("They say it is a pleasure.");
     await call.hangUp();
     await call.leaves();
   };
@@ -949,6 +960,7 @@ test("a hang-up counts as done when the phone lets go of the line before it conf
   const read = work.exchange().join("\n");
   expect(read).toContain(AFTER_CALL_WITH_OTHERS);
   expect(read).not.toContain("no longer active");
+  expect(read).toContain("a pleasure");
 });
 
 test("the report of a call does not wait for good, and what it lacks is told after it", async () => {

@@ -139,13 +139,13 @@ async function ring(
   let began = 0;
   await connect();
 
-  const say = (delta: string, who: "input" | "output" = "input", agoMs = 0) => {
+  const say = (delta: string, who: "input" | "output" = "input", agoMs = 0, lastsMs = 200) => {
     const at = Date.now() - began - agoMs;
     socket.emit({
       type: `session.${who}_transcript.delta`,
       event_id: `event-${++events}`,
       start_ms: at,
-      end_ms: at + 200,
+      end_ms: at + lastsMs,
       delta,
     });
   };
@@ -170,9 +170,9 @@ async function ring(
         audio_start_ms: Date.now() - began,
       }),
     /** As before the line closes. Returns how long that took. */
-    finishSpeech: async () => {
+    finishSpeech: async (evenIfWaiting = false) => {
       const from = Date.now();
-      await gateway.finishPhoneSpeech(line);
+      await gateway.finishPhoneSpeech({ ...line, evenIfWaiting });
       return Date.now() - from;
     },
     log,
@@ -950,6 +950,33 @@ test("a line to a machine closes once her own words are out, however long it goe
   } finally {
     clearInterval(talk);
   }
+});
+
+test("a line that closes even if they wait is not held by all that they still say", async () => {
+  using call = await ring(async () => verdict(undefined, "person"), {
+    judgeHangup: async () => false,
+  });
+  /** A sentence every two seconds, for longer than any line waits. */
+  const goOn = async (sentences = 10) => {
+    for (let said = 0; said < sentences; said += 1) {
+      call.say(" E poi un'altra cosa.");
+      await Bun.sleep(2_000);
+    }
+  };
+  let going = goOn();
+  const took = await call.finishSpeech(true);
+  expect(took).toBeWithin(2_400, 2_800);
+  await going;
+
+  // What she answers within that time is still heard in full.
+  going = goOn();
+  const closes = call.finishSpeech(true);
+  await Bun.sleep(2_000);
+  const from = Date.now();
+  call.say(" Grazie, arrivederci.", "output", 0, 4_000);
+  await closes;
+  expect(Date.now() - from).toBeWithin(4_600, 5_000);
+  await going;
 });
 
 test("who may be a person by now is heard out and judged before the line closes", async () => {

@@ -14495,6 +14495,8 @@ export class OpenAiLiveGateway {
     const herReplyMs = evenIfWaiting
       ? this.timing.callEndNoSpeechMs
       : this.timing.callEndPlayoutBufferMs;
+    // And they get no more than that, or each of their sentences would hold the line anew.
+    const theirLimit = evenIfWaiting ? Date.now() + herReplyMs : Infinity;
     // Allow a return farewell even when the hangup tool arrives after playout.
     // The remote voice can start before its first transcript delta arrives.
     while (!call.closed && this.calls.get(call.voiceSessionId) === call) {
@@ -14503,13 +14505,16 @@ export class OpenAiLiveGateway {
       const last = call.lastPhoneWords;
       const heardAt = (last?.playoutUntil ?? 0) + this.timing.callEndPlayoutBufferMs;
       const theirsUntil = () =>
-        Math.max(
-          last?.role === "user"
-            ? last.at + herReplyMs
-            : last
-              ? Math.max(last.playoutUntil, last.at) + this.timing.phoneReplyWindowMs
-              : 0,
-          call.userSpeechStopped === false ? Date.now() + 100 : 0,
+        Math.min(
+          theirLimit,
+          Math.max(
+            last?.role === "user"
+              ? last.at + herReplyMs
+              : last
+                ? Math.max(last.playoutUntil, last.at) + this.timing.phoneReplyWindowMs
+                : 0,
+            call.userSpeechStopped === false ? Date.now() + 100 : 0,
+          ),
         );
       const queuedUntil = Math.max(
         heardAt,

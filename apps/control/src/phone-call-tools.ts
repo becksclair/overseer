@@ -201,24 +201,17 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
       }
       const { reason, evenIfWaiting } = parsed.data;
       const callId = options.callId && (options.callId() ?? null);
+      const isOpen = () => !ended && !ending && readPredicate(options.isCallActive);
       // Wait outside the shared hangup promise so a manual hangup can preempt speech.
-      if (
-        !ended &&
-        !ending &&
-        !call.toolCallId.startsWith(HANGS_UP_AT_ONCE) &&
-        readPredicate(options.isCallActive)
-      ) {
-        // Whoever a key leads to can be there once it is out.
-        if (pressing.size) await Promise.allSettled(pressing);
-        const pending = options.finishSpeech?.(evenIfWaiting);
-        const lastWords = pending && (await pending);
-        if (
-          lastWords?.length &&
-          !evenIfWaiting &&
-          !ended &&
-          !ending &&
-          readPredicate(options.isCallActive)
-        ) {
+      if (!call.toolCallId.startsWith(HANGS_UP_AT_ONCE) && isOpen()) {
+        let lastWords: readonly string[] | undefined;
+        do {
+          // Whoever a key leads to can be there once it is out. One can also start while she finishes.
+          if (pressing.size) await Promise.allSettled(pressing);
+          const pending = options.finishSpeech?.(evenIfWaiting);
+          lastWords = pending && (await pending);
+        } while (pressing.size && isOpen());
+        if (lastWords?.length && !evenIfWaiting && isOpen()) {
           emit({ name: endPhoneCallToolName, outcome: "held", reason });
           return {
             kind: "untrusted" as const,

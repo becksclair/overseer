@@ -475,3 +475,29 @@ test("the line closes only once a key on its way is out, unless the owner hangs 
       expect(calls.map(({ kind }) => kind)).toEqual(fail ? ["endCall"] : ["sendDtmf", "endCall"]);
   }
 });
+
+test("a key that starts while she still speaks holds the line too, and who it leads to is heard", async () => {
+  const keysOut = Promise.withResolvers<void>();
+  const spoken = Promise.withResolvers<void>();
+  let asked = 0;
+  const { binding, calls } = fixture({
+    keysOut: keysOut.promise,
+    finishSpeech: async () => {
+      asked += 1;
+      if (asked === 1) await spoken.promise;
+      return asked === 1 ? undefined : ["Caller: Hello, how can I help?"];
+    },
+  });
+  const end = binding.invoke(endPhoneCallToolName, { reason: "done" }, { toolCallId: "assistant" });
+  await Bun.sleep(0);
+  const key = binding.invoke(sendDtmfToolName, { digits: "4" }, { toolCallId: "key" });
+  await Bun.sleep(0);
+  spoken.resolve();
+  await Bun.sleep(0);
+  expect(calls).toEqual([]);
+
+  keysOut.resolve();
+  await key;
+  expect(await end).toMatchObject({ data: { ended: false } });
+  expect(calls.map(({ kind }) => kind)).toEqual(["sendDtmf"]);
+});
