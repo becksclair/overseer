@@ -5252,6 +5252,11 @@ test.each([
       told,
     );
     expect(new Set(others).size).toBe(others.length);
+    // A new card has what came of it since, which this must not contradict.
+    const anew = { ...card, sendsMessage: true, to: "Nora", isAskedAnew: true } as const;
+    expect(cardOutcome({ ...anew, state: "not_run" }, locale)).toMatch(
+      /Nora.*(earlier approval|aprobación anterior).*(new card|tarjeta nueva)/u,
+    );
     // It went without a card, so they had not approved it.
     const asked = { ...card, sendsMessage: true, isAsked: true, state: "refused" } as const;
     expect(cardOutcome(asked, locale)).toContain(askedFor);

@@ -1764,6 +1764,7 @@ const forOwner = {
         declined: `The ${what} was not ${done}, because you declined it.`,
         refused: `The ${what} came back with an error, although you had ${allowed} it.`,
         unreached: `The ${what} was not ${done}, although you had ${allowed} it.`,
+        askedAnew: `The ${what} was not ${done} on an earlier approval, because that no longer covered it. A new card was put up for it.`,
         unknown: `Nobody knows whether the ${what} was ${done}.`,
         unapproved: `The ${what} was not ${done}, because you had not approved it yet.`,
       };
@@ -1807,6 +1808,7 @@ const forOwner = {
         declined: `${The} ${what} no se ha ${done}, porque ${it} rechazaste.`,
         refused: `${The} ${what} ha dado un error, aunque ${it} habías ${allowed}.`,
         unreached: `${The} ${what} no se ha ${done}, aunque ${it} habías ${allowed}.`,
+        askedAnew: `${The} ${what} no salió con una aprobación anterior, porque ya no valía para lo que iba a salir. Se puso una tarjeta nueva.`,
         unknown: `No se sabe si ${the} ${what} se ha ${done}.`,
         unapproved: `${The} ${what} no se ha ${done}, porque todavía no ${it} habías aprobado.`,
       };
@@ -1826,7 +1828,7 @@ export function cardOutcome(card: WorkerCard | UnansweredCard, locale: VoiceLoca
     case "refused":
       return w.refused;
     case "not_run":
-      return w.unreached;
+      return card.isAskedAnew ? w.askedAnew : w.unreached;
     // Whoever made the call was gone before it had an answer.
     case "approved":
     case "unknown":

@@ -165,6 +165,7 @@ const REASONS: [Reason, string][] = [
     "Overseer needs a record of this before it is done, and could not write one just now.",
   ],
   [DOUBTS.conversationGone, "That conversation is gone."],
+  [DOUBTS.wantedToSee, "You wanted to see this message first."],
   [DOUBTS.sentOrRefused, "This request has already sent it, tried to, or had your no."],
   [DOUBTS.triedToWrite, "This request already tried to send them a message."],
   [DOUBTS.earlierUnclear, "It is not certain that an earlier message to them came through."],
