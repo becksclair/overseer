@@ -64,6 +64,36 @@ public final class NativeOpenAiMediaPlugin extends Plugin {
         return VIDEO_SINK;
     }
 
+    /** What the page is to the media of a call that it runs. */
+    private OpenAiMediaPeer.Host hostOf(String callId) {
+        return new OpenAiMediaPeer.Host() {
+            @Override public void emit(String event, JSObject data) { notifyListeners(event, data); }
+            @Override public void failed(OpenAiMediaPeer peer, String reason) { end(peer.id, reason); }
+            @Override public boolean interrupted() { return callId == null || CallAudioPlugin.isInterrupted(callId); }
+            @Override public CallAudioDevices audioDevices() { return CallAudioPlugin.audioDevices(callId); }
+            @Override public void heard(OwnerSpeech event) { SecureCredentialPlugin.reportOwnerSpeech(callId, event); }
+        };
+    }
+
+    /** Takes the media of a call that already runs. */
+    static void receive(OpenAiMediaPeer peer) {
+        current.active = peer;
+        activeVideoPeer = peer;
+        peer.handTo(current.hostOf(peer.callId));
+    }
+
+    /** The media of the call that the page runs. */
+    static OpenAiMediaPeer running() { return current == null ? null : current.active; }
+
+    /** Gives the media of a running call away, so that it outlives the page. */
+    static OpenAiMediaPeer release(String callId) {
+        OpenAiMediaPeer peer = current == null ? null : current.active;
+        if (peer == null || !peer.sessionStarted() || !callId.equals(peer.callId)) return null;
+        current.active = null;
+        activeVideoPeer = null;
+        return peer;
+    }
+
     static boolean isCameraAttached() {
         return activeCameraToken != null;
     }
@@ -104,7 +134,7 @@ public final class NativeOpenAiMediaPlugin extends Plugin {
             }
             try {
                 OpenAiRtcPeer.initialize(getContext());
-                OpenAiMediaPeer peer = new OpenAiMediaPeer(id, callId, this, main, dcid != null, startedAt);
+                OpenAiMediaPeer peer = new OpenAiMediaPeer(id, callId, hostOf(callId), main, dcid != null, startedAt);
                 active = peer;
                 activeVideoPeer = peer;
                 peer.offer(getContext(), call, call.getBoolean("sendOnly", false));
@@ -114,6 +144,11 @@ public final class NativeOpenAiMediaPlugin extends Plugin {
                 else call.reject("Unable to start native OpenAI media");
             }
         });
+    }
+
+    /** The page follows the media that `CallAudio.takeOver` brought. */
+    @PluginMethod public void adopt(PluginCall call) {
+        withPeer(call, peer -> call.resolve());
     }
 
     @PluginMethod public void answer(PluginCall call) { withPeer(call, peer -> peer.answer(call)); }
@@ -163,8 +198,6 @@ public final class NativeOpenAiMediaPlugin extends Plugin {
             call.resolve();
         });
     }
-
-    void emit(String event, JSObject data) { notifyListeners(event, data); }
 
     static void focusChanged(String id) {
         if (current != null && current.active != null && id != null && id.equals(current.active.callId))

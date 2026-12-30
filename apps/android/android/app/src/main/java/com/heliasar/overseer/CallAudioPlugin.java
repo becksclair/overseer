@@ -1,7 +1,6 @@
 package com.heliasar.overseer;
 
 import android.Manifest;
-import android.app.Service;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.media.AudioManager;
@@ -30,6 +29,9 @@ public final class CallAudioPlugin extends Plugin {
     private volatile VoiceCallService service;
     private CallAudioDevices devices;
     private boolean interrupted;
+    /** It came from the assistant button, so it goes on without this page. */
+    private boolean fromAssistant;
+    private AssistantVoice.Successor takingOver;
 
     private final OnBackPressedCallback outputMenuBack = new OnBackPressedCallback(false) {
         @Override public void handleOnBackPressed() {
@@ -92,6 +94,76 @@ public final class CallAudioPlugin extends Plugin {
         if (svc != null) svc.setCameraActive(false);
     }
 
+    /** The page runs the call that the assistant button started, as soon as that call is up. */
+    @PluginMethod public void takeOver(PluginCall call) {
+        main.post(() -> {
+            String id = call.getString("id");
+            AssistantVoice.Successor next = new AssistantVoice.Successor() {
+                @Override public void take(AssistantVoice.Running running) {
+                    takingOver = null;
+                    receive(running);
+                    call.resolve(state().put("mediaId", running.peer().id)
+                        .put("inputEnabled", running.peer().inputEnabled)
+                        .put("connectedForMs", Math.max(0, System.currentTimeMillis() - VoiceCallService.connectedAt())));
+                }
+                @Override public void ended(String reason) {
+                    takingOver = null;
+                    call.reject(reason, AssistantVoice.ENDED.equals(reason) ? "CALL_ENDED" : "CALL_FAILED");
+                }
+            };
+            if (callId != null || awaitingRendererStop != null) {
+                call.reject("Another call is active", "CALL_FAILED");
+                return;
+            }
+            takingOver = next;
+            if (!AssistantVoice.handOver(id, next)) {
+                takingOver = null;
+                call.reject(AssistantVoice.ENDED, "CALL_ENDED");
+            }
+        });
+    }
+
+    private void receive(AssistantVoice.Running running) {
+        callId = running.binding().callId();
+        fromAssistant = true;
+        service = running.service();
+        devices = running.devices();
+        interrupted = !running.focused();
+        listen(devices, callId);
+        SecureCredentialPlugin.receiveCall(running.binding());
+        NativeOpenAiMediaPlugin.receive(running.peer());
+    }
+
+    private void listen(CallAudioDevices target, String id) {
+        target.listen(change -> { if (id.equals(callId)) focusChanged(change); }, this::emitState);
+    }
+
+    /** True if the call that this page ran came from the assistant button and goes on without the page. */
+    static boolean giveBack() {
+        CallAudioPlugin owner = current;
+        if (owner == null || owner.service == null || !owner.fromAssistant) return false;
+        OpenAiMediaPeer peer = NativeOpenAiMediaPlugin.release(owner.callId);
+        if (peer == null) return false;
+        AssistantVoice.Binding binding = SecureCredentialPlugin.releaseCall(owner.callId);
+        if (binding == null) {
+            peer.close("The call has no session");
+            return false;
+        }
+        int sequence = SecureCredentialPlugin.sequenceOf(binding);
+        LiveCameraPlugin.stopFromSystem("page_gone");
+        var running = new AssistantVoice.Running(binding, sequence, owner.service, owner.devices, peer, !owner.interrupted);
+        owner.callId = null;
+        owner.service = null;
+        owner.devices = null;
+        owner.interrupted = owner.fromAssistant = false;
+        owner.outputMenuBack.setEnabled(false);
+        if (AssistantVoice.takeBack(owner.getContext(), running)) return true;
+        peer.close("Enrollment changed");
+        running.devices().close();
+        running.service().end();
+        return true;
+    }
+
     @PluginMethod public void start(PluginCall call) {
         main.post(() -> {
             if (!BuildConfig.DEBUG && ReleaseUpdates.installInProgress(getContext())) {
@@ -140,9 +212,8 @@ public final class CallAudioPlugin extends Plugin {
         try {
             service.promote(id);
             owner.service = service;
-            owner.devices = new CallAudioDevices(service, change -> {
-                if (id.equals(owner.callId)) owner.focusChanged(change);
-            }, owner::emitState);
+            owner.devices = new CallAudioDevices(service, change -> {}, () -> {});
+            owner.listen(owner.devices, id);
             owner.devices.start();
             JSObject initial = owner.state();
             PluginCall started = owner.pendingStart;
@@ -180,6 +251,7 @@ public final class CallAudioPlugin extends Plugin {
             boolean play = actions.hasPlayback(id) && (rendererAcknowledged ||
                 (id.equals(callId) && Boolean.TRUE.equals(call.getBoolean("playAfterCall"))));
             if (id != null && id.equals(callId)) release("Call ended while starting audio", play);
+            else if (id != null && AssistantVoice.isCall(id)) AssistantVoice.end();
             call.resolve(new JSObject().put("pendingPlayback", play));
         });
     }
@@ -287,19 +359,22 @@ public final class CallAudioPlugin extends Plugin {
         if (service != null) {
             VoiceCallService ending = service;
             service = null;
-            ending.stopForeground(Service.STOP_FOREGROUND_REMOVE);
-            ending.stopSelf();
+            ending.end();
             SecureCredentialPlugin.callServiceReleased(endedId);
         }
         if (pendingStart != null) {
             pendingStart.reject(reason);
             pendingStart = null;
         }
+        fromAssistant = false;
         AssistantVoice.warmEnded(endedId);
+        CallWindow.refresh();
     }
 
     @Override protected void handleOnDestroy() {
         awaitingRendererStop = null;
+        if (takingOver != null) AssistantVoice.keep(takingOver);
+        giveBack();
         release("Activity destroyed");
         if (current == this) current = null;
     }

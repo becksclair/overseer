@@ -15,6 +15,8 @@ import android.service.voice.VoiceInteractionSession;
 
 final class OverseerVoiceInteractionSession extends VoiceInteractionSession {
     private static final long CALLBACK_TIMEOUT_MS = 3_000;
+    /** Long enough to read why there is no call. */
+    private static final long LAST_WORDS_MS = 5_000;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Runnable expire = () -> waiting = false;
     private AssistantPanel content;
@@ -22,62 +24,121 @@ final class OverseerVoiceInteractionSession extends VoiceInteractionSession {
     private boolean showing;
     private String ticket;
     private boolean waiting;
+    private int shows;
+    private long shownAt;
 
     OverseerVoiceInteractionSession(Context context) { super(context); }
 
     @Override public View onCreateContentView() {
-        content = new AssistantPanel(getContext(), this::finish, () -> {
+        content = new AssistantPanel(getContext(), () -> {
+            // A call never goes on without something to see. Hiding makes the window small.
+            if (!CallWindow.isCallRunning()) finish();
+            else setSmall(true);
+        }, () -> {
             AssistantVoice.end();
             finish();
         });
+        content.setOnOpen(() -> setSmall(false));
+        renderPersona();
         return content;
+    }
+
+    private void setSmall(boolean small) {
+        CallWindow.setSmall(small);
+        content.setSmall(small);
+    }
+
+    void renderPersona() {
+        if (content != null) content.persona(CallPersona.load(getContext()), VoiceCallService.connectedAt(),
+            AssistantVoice.isMuted());
+    }
+
+    /** Whether the owner can see the window, as far as Android says. */
+    boolean isSeen() {
+        return showing && content != null && content.isDrawn() && content.getWindowVisibility() == View.VISIBLE;
     }
 
     @Override public void onComputeInsets(Insets insets) {
         insets.touchableInsets = Insets.TOUCHABLE_INSETS_REGION;
         insets.contentInsets.setEmpty();
         insets.touchableRegion.setEmpty();
-        if (content == null || !content.panel.isShown()) return;
+        View painted = content == null ? null : content.painted();
+        if (painted == null || !painted.isShown()) return;
         int[] xy = new int[2];
-        content.panel.getLocationInWindow(xy);
-        insets.touchableRegion.set(xy[0], xy[1], xy[0] + content.panel.getWidth(), xy[1] + content.panel.getHeight());
+        painted.getLocationInWindow(xy);
+        insets.touchableRegion.set(xy[0], xy[1], xy[0] + painted.getWidth(), xy[1] + painted.getHeight());
     }
 
     @Override public void onShow(Bundle args, int flags) {
-        // AssistState has no show ID. Never associate callbacks on a re-shown session
-        // with the new gesture. finish() gives the next gesture a fresh session object.
-        boolean capture = ticket == null && (flags & SHOW_WITH_ASSIST) != 0
-            && (Build.VERSION.SDK_INT < 37 || (flags & SHOW_WITH_ASSIST_STRUCTURE_SCREEN_CONTENT) != 0)
+        boolean returns = args != null && args.getBoolean(CallWindow.RETURNS);
+        // AssistState has no show ID. Never associate callbacks on a re-shown session with the new
+        // gesture. A second press gets a session object of its own.
+        if (!returns && ticket != null && CallWindow.renew(this)) return;
+        boolean pressed = args != null && args.getBoolean(CallWindow.PRESSED);
+        showing = true;
+        shows++;
+        shownAt = CallWindow.now();
+        dressWindow();
+        CallWindow.shown(this);
+        main.removeCallbacksAndMessages(null);
+        content.watchDrawing();
+        content.clearControls();
+        // Whoever presses the button wants to see the call.
+        if (!returns) CallWindow.setSmall(false);
+        content.setSmall(CallWindow.isSmall());
+        renderPersona();
+        if (returns) {
+            follow();
+            return;
+        }
+
+        boolean capture = ticket == null && ((flags & SHOW_WITH_ASSIST) != 0 || pressed)
+            && (Build.VERSION.SDK_INT < 37 || pressed || (flags & SHOW_WITH_ASSIST_STRUCTURE_SCREEN_CONTENT) != 0)
             && (getUserDisabledShowContext() & SHOW_WITH_ASSIST) == 0
             && AssistantScreenPlugin.mayCapture(getContext());
         ticket = AssistantScreenPlugin.begin(capture);
         waiting = capture;
-        showing = true;
-        if (getWindow() != null && getWindow().getWindow() != null) {
-            var window = getWindow().getWindow();
-            window.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
-            window.addFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL | WindowManager.LayoutParams.FLAG_SECURE);
-        }
-        main.removeCallbacks(expire);
         main.postDelayed(expire, CALLBACK_TIMEOUT_MS);
         String invocation = ticket;
-        if (content != null) content.clearControls();
         if (capture) main.postDelayed(() -> {
             if (invocation.equals(ticket) && content != null) content.clearControls();
         }, AssistantScreenState.TTL_MS);
-        AssistantVoice.start(getContext(), ticket, message -> {
-            if (!showing || !invocation.equals(ticket) || content == null) return;
+        AssistantVoice.start(getContext(), ticket, status());
+    }
+
+    /** Shows the call that runs. */
+    void follow() {
+        if (showing) AssistantVoice.watch(getContext(), status());
+    }
+
+    private void dressWindow() {
+        if (getWindow() == null || getWindow().getWindow() == null) return;
+        var window = getWindow().getWindow();
+        window.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+        // The app below keeps Back, the keyboard and its own system bars while the call goes on.
+        window.addFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL | WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
+    }
+
+    private java.util.function.Consumer<String> status() {
+        int show = shows;
+        return message -> {
+            if (!showing || show != shows || content == null) return;
             content.label.setText(message);
+            boolean running = CallWindow.isCallRunning();
             AssistantVoice.Binding call = AssistantVoice.binding();
-            content.end.setVisibility(call != null || AssistantVoice.hasCall() ? View.VISIBLE : View.GONE);
-            if (AssistantVoice.LISTENING.equals(message) && call != null && scenes == null)
-                scenes = AssistantScenes.open(this, content, call, invocation);
-            else if (call == null && !AssistantVoice.hasCall()) {
+            content.end.setVisibility(running ? View.VISIBLE : View.GONE);
+            renderPersona();
+            if (AssistantVoice.LISTENING.equals(message) && call != null) {
+                if (scenes == null || !scenes.isOf(call))
+                    scenes = AssistantScenes.open(this, content, call, ticket == null ? "" : ticket);
+            } else if (!running) {
                 if (scenes != null) scenes.hidden();
                 scenes = null;
                 content.items.removeAllViews();
+                content.setSmall(false);
+                main.postDelayed(this::finish, LAST_WORDS_MS);
             }
-        });
+        };
     }
 
     @Override public void onHandleAssist(AssistState data) {
@@ -127,11 +188,13 @@ final class OverseerVoiceInteractionSession extends VoiceInteractionSession {
             content.items.removeAllViews();
         }
         super.onHide();
+        CallWindow.hidden(this, CallWindow.now() - shownAt);
     }
 
     @Override public void onDestroy() {
         if (showing) onHide();
         content = null;
         super.onDestroy();
+        CallWindow.destroyed(this);
     }
 }

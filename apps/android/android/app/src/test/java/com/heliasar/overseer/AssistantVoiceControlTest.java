@@ -35,7 +35,7 @@ public final class AssistantVoiceControlTest {
     }
 
     @Test public void coldStartUsesItsOwnPhoneVoiceFenceAndOnlyAdvertisesSupportedActions() throws Exception {
-        JSONObject start = AssistantVoiceControl.bootstrap("thread", "call", "Pixel");
+        JSONObject start = AssistantVoiceControl.bootstrap(new ControlResume("thread", "openai", "call", 0), "Pixel");
         assertEquals("start", start.getString("type"));
         assertEquals("thread", start.getString("sessionId"));
         assertEquals("call", start.getString("voiceCallId"));
@@ -46,6 +46,18 @@ public final class AssistantVoiceControlTest {
         assertEquals(1, start.getInt("callLocality"));
         assertFalse(start.has("phoneActions"));
         assertFalse(start.has("intentActions"));
+    }
+
+    @Test public void aCallGivenBackByThePageResumesWhereThePageStopped() throws Exception {
+        var given = new ControlResume("thread", "openai", "call", 42);
+        given.established = true;
+        given.epoch = 2;
+        JSONObject resume = AssistantVoiceControl.bootstrap(given, "Pixel");
+        assertEquals("resume", resume.getString("type"));
+        assertEquals("call", resume.getString("voiceCallId"));
+        assertEquals(42, resume.getInt("afterSequence"));
+        assertFalse(given.session("thread", "android", "openai", 2));
+        assertTrue(given.session("thread", "android", "openai", 3));
     }
 
     @Test public void bootstrapRequiresPairedRecipientAndNegotiatedMediaChannel() throws Exception {

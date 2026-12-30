@@ -337,6 +337,12 @@ public class MainActivity extends BridgeActivity {
     }
 
     @Override
+    public void onStart() {
+        super.onStart();
+        CallWindow.appShown(true);
+    }
+
+    @Override
     public void onResume() {
         super.onResume();
         phoneActions.resumed = true;
@@ -381,6 +387,7 @@ public class MainActivity extends BridgeActivity {
             deferredBackground = false;
             SecureCredentialPlugin.foregroundChanged(false);
         }
+        CallWindow.appShown(false);
         super.onStop();
     }
 
@@ -394,6 +401,8 @@ public class MainActivity extends BridgeActivity {
             removeLaunchFadeCover(launchFadeCover);
         }
         phoneActions.destroy();
+        // Before the bridge takes the media and the connection down with it.
+        CallAudioPlugin.giveBack();
         super.onDestroy();
     }
 }

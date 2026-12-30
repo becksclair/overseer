@@ -2,7 +2,6 @@ package com.heliasar.overseer;
 
 import android.Manifest;
 import android.app.KeyguardManager;
-import android.app.Service;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
@@ -13,6 +12,9 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.os.SystemClock;
+import android.os.VibrationAttributes;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
 import android.service.voice.VoiceInteractionService;
 import android.util.Log;
 import android.widget.Toast;
@@ -38,15 +40,27 @@ final class AssistantVoice {
     // Let a fenced DELETE cancel an in-flight offer on the daemon.
     private static final ScheduledExecutorService SIGNALING = Executors.newScheduledThreadPool(2);
     private static final long START_TIMEOUT_MS = 35_000;
-    private static final String CONNECTING = "Connecting voice…";
+    static final String CONNECTING = "Calling…";
     static final String LISTENING = "Listening";
+    static final String ENDED = "Voice call ended.";
+
+    /** A call that goes on while its owner changes. */
+    record Running(Binding binding, int sequence, VoiceCallService service, CallAudioDevices devices,
+                   OpenAiMediaPeer peer, boolean focused) {}
+
+    /** The page, once it wants to run this call. */
+    interface Successor {
+        void take(Running call);
+        void ended(String reason);
+    }
 
     private static volatile AssistantVoice current;
     private static volatile ReusedCall reused;
 
     private final Context app;
     private final SecureCredentialPlugin.DeviceConfig device;
-    private final String callId = UUID.randomUUID().toString();
+    private final String callId;
+    private final String sessionId;
     private final AssistantVoiceControl control;
     private final CallLocality locality;
     private final Runnable deadline = () -> finish("Voice connection timed out.");
@@ -54,7 +68,8 @@ final class AssistantVoice {
     private Binding controlBinding;
     private VoiceCallService service;
     private CallAudioDevices devices;
-    private AssistantVoicePeer peer;
+    private OpenAiMediaPeer peer;
+    private Successor successor;
     private Consumer<String> status;
     private String captureId;
     private boolean offered;
@@ -62,11 +77,28 @@ final class AssistantVoice {
     private PhoneLocationFix placeFix;
     private CallCalendarWatch calendar;
 
-    private AssistantVoice(Context app, SecureCredentialPlugin.DeviceConfig device, Consumer<String> status) {
+    private final OpenAiMediaPeer.Host media = new OpenAiMediaPeer.Host() {
+        @Override public void emit(String event, JSObject data) {
+            if (current != AssistantVoice.this) return;
+            if ("event".equals(event)) heardFromVoice(data.optString("message"));
+            else if ("state".equals(event) && ("closed".equals(data.optString("state")) || "failed".equals(data.optString("state"))))
+                finish("Voice connection ended.");
+        }
+        @Override public void failed(OpenAiMediaPeer peer, String reason) { finish(reason); }
+        @Override public boolean interrupted() { return live == null || !focused; }
+        @Override public CallAudioDevices audioDevices() { return devices; }
+        @Override public void heard(OwnerSpeech event) { reportSpeech(event); }
+        @Override public void recordingFailed() { finish("Android could not record assistant call audio."); }
+    };
+
+    private AssistantVoice(Context app, SecureCredentialPlugin.DeviceConfig device, Consumer<String> status,
+                           ControlResume session) {
         this.app = app;
         this.device = device;
         this.status = status;
-        control = new AssistantVoiceControl(this, device, MAIN, UUID.randomUUID().toString(), callId);
+        callId = session.voiceCallId;
+        sessionId = session.sessionId;
+        control = new AssistantVoiceControl(this, device, MAIN, session);
         locality = new CallLocality(app, MAIN);
     }
 
@@ -106,8 +138,7 @@ final class AssistantVoice {
         }
         Binding warm = SecureCredentialPlugin.assistantBinding();
         if (warm != null) {
-            if (reused != null) reused.location().release();
-            reused = new ReusedCall(app, device, new AssistantCallLocation(warm), status);
+            follow(app, warm, status);
             if (acceptsCapture(app, ticket)) SecureCredentialPlugin.assistantCapture(ticket);
             status.accept(LISTENING);
             return;
@@ -120,7 +151,8 @@ final class AssistantVoice {
             reject(ticket, status, "A phone call is already starting or active.");
             return;
         }
-        AssistantVoice opening = new AssistantVoice(app, device, status);
+        AssistantVoice opening = new AssistantVoice(app, device, status,
+            new ControlResume(UUID.randomUUID().toString(), "openai", UUID.randomUUID().toString(), 0));
         AssistantHangup.callStarted();
         current = opening;
         // The watch saves its pending binding before checking CallAudioPlugin.callInProgress().
@@ -136,12 +168,127 @@ final class AssistantVoice {
             app.startForegroundService(new Intent(app, VoiceCallService.class)
                 .setAction(VoiceCallService.ASSISTANT_START).putExtra("callId", opening.callId));
             status.accept(CONNECTING);
+            buzz(app);
+            SecureCredentialPlugin.assistantCallRuns();
         } catch (RuntimeException unavailable) {
             opening.finish("Android could not start assistant call audio.");
         }
     }
 
-    private static boolean unlocked(Context context) {
+    /** The owner feels that the button did something, also when they look elsewhere. */
+    private static void buzz(Context app) {
+        Vibrator vibrator = app.getSystemService(Vibrator.class);
+        if (vibrator != null) vibrator.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_DOUBLE_CLICK),
+            VibrationAttributes.createForUsage(VibrationAttributes.USAGE_COMMUNICATION_REQUEST));
+    }
+
+    /** Tells a window about the call that runs, without being asked for a new one. */
+    static void watch(Context context, Consumer<String> status) {
+        AssistantVoice running = current;
+        if (running != null) {
+            running.status = status;
+            status.accept(running.live == null ? CONNECTING : LISTENING);
+        } else if (CallAudioPlugin.protectsVoice()) {
+            Binding warm = SecureCredentialPlugin.assistantBinding();
+            if (warm != null) follow(context.getApplicationContext(), warm, status);
+            // The connection is on its way back. The window comes again once it is there.
+            status.accept(LISTENING);
+        } else status.accept(ENDED);
+    }
+
+    private static void follow(Context app, Binding warm, Consumer<String> status) {
+        if (reused != null) reused.location().release();
+        try {
+            reused = new ReusedCall(app, SecureCredentialPlugin.config(app), new AssistantCallLocation(warm), status);
+        } catch (Exception unavailable) {
+            reused = null;
+        }
+    }
+
+    /** The call that the app does not run itself: its call and session. */
+    static JSObject describe() {
+        AssistantVoice owner = current;
+        return owner == null ? null : new JSObject().put("id", owner.callId).put("sessionId", owner.sessionId);
+    }
+
+    /** Lets the page run this call as soon as it is up. False if there is no such call. */
+    static boolean handOver(String id, Successor next) {
+        AssistantVoice owner = current;
+        if (owner == null || !owner.callId.equals(id) || owner.successor != null) return false;
+        owner.successor = next;
+        owner.handOver();
+        return true;
+    }
+
+    static void keep(Successor next) {
+        AssistantVoice owner = current;
+        if (owner != null && owner.successor == next) owner.successor = null;
+    }
+
+    static void pageReturned() {
+        onMain(() -> { if (current != null) current.handOver(); });
+    }
+
+    private void handOver() {
+        // A page in the background may not open the connection that it needs.
+        if (successor == null || live == null || !SecureCredentialPlugin.inForeground()) return;
+        Successor next = successor;
+        Consumer<String> window = status;
+        successor = null;
+        current = null;
+        clearScreenOffer();
+        stopLocalWork();
+        control.close();
+        next.take(new Running(live, control.sequence(), service, devices, peer, focused));
+        if (window != null) window.accept(LISTENING);
+        CallWindow.refresh();
+    }
+
+    /** Takes a call back whose page goes away. The page must not run it any more. */
+    static boolean takeBack(Context context, Running call) {
+        SecureCredentialPlugin.DeviceConfig device;
+        try {
+            device = SecureCredentialPlugin.config(context);
+        } catch (Exception unavailable) {
+            return false;
+        }
+        Binding binding = call.binding();
+        ControlResume session = new ControlResume(binding.sessionId(), "openai", binding.callId(), call.sequence());
+        session.established = true;
+        session.epoch = binding.epoch();
+        AssistantVoice owner = new AssistantVoice(context.getApplicationContext(), device, null, session);
+        owner.live = owner.controlBinding = binding;
+        owner.service = call.service();
+        owner.devices = call.devices();
+        owner.focused = call.focused();
+        owner.peer = call.peer();
+        if (reused != null) {
+            owner.status = reused.status();
+            reused.location().release();
+            reused = null;
+        }
+        current = owner;
+        owner.devices.listen(owner::focusChanged, () -> {});
+        owner.peer.handTo(owner.media);
+        owner.control.open();
+        CallWindow.refresh();
+        return true;
+    }
+
+    boolean isLive() { return live != null; }
+
+    void named(JSONObject session) { CallPersona.save(app, session); }
+
+    private void heardFromVoice(String message) {
+        try {
+            JSONObject event = new JSONObject(message);
+            if ("session.started".equals(event.optString("type"))) mediaReady();
+            String reason = AssistantVoiceControl.mediaEndReason(event);
+            if (reason != null) finish(reason);
+        } catch (JSONException ignored) {}
+    }
+
+    static boolean unlocked(Context context) {
         KeyguardManager keyguard = context.getSystemService(KeyguardManager.class);
         PowerManager power = context.getSystemService(PowerManager.class);
         return keyguard != null && !keyguard.isKeyguardLocked() && !keyguard.isDeviceLocked()
@@ -172,6 +319,18 @@ final class AssistantVoice {
 
     static boolean hasCall() { return current != null; }
 
+    /** Whether the owner turned the microphone off in the app, whoever runs the call now. */
+    static boolean isMuted() {
+        AssistantVoice owner = current;
+        OpenAiMediaPeer peer = owner != null ? owner.peer : NativeOpenAiMediaPlugin.running();
+        return peer != null && !peer.inputEnabled;
+    }
+
+    static boolean isCall(String id) {
+        AssistantVoice owner = current;
+        return owner != null && owner.callId.equals(id);
+    }
+
     static Binding binding() {
         AssistantVoice owner = current;
         if (owner != null) return unlocked(owner.app) ? owner.live : null;
@@ -185,7 +344,7 @@ final class AssistantVoice {
         onMain(() -> {
             AssistantVoice owner = current;
             if (owner != null) {
-                owner.finish("Voice call ended.");
+                owner.finish(ENDED);
             } else if (reused != null) {
                 String id = reused.id();
                 CallAudioPlugin.endFromAssistant(id);
@@ -199,7 +358,7 @@ final class AssistantVoice {
         if (ended == null || !ended.id().equals(id)) return;
         reused = null;
         ended.location().release();
-        ended.status().accept("Voice call ended.");
+        ended.status().accept(ENDED);
     }
 
     static boolean owns(VoiceCallService candidate) {
@@ -224,7 +383,7 @@ final class AssistantVoice {
 
     static boolean endFromSystem(VoiceCallService service, String id) {
         if (!owns(service)) return false;
-        if (current.callId.equals(id)) current.finish("Voice call ended.");
+        if (current.callId.equals(id)) current.finish(ENDED);
         return true;
     }
 
@@ -282,18 +441,31 @@ final class AssistantVoice {
 
     void controlReady(Binding binding, boolean calendarRequested, boolean calendarAnswers) {
         controlBinding = binding;
+        if (live != null) {
+            // The same call over another connection. A window that shows it needs the new one.
+            live = binding;
+            watchCalendar(binding, calendarRequested, calendarAnswers);
+            control.send(CallLocality.sharingFrame(binding.sessionId(), binding.epoch(), CallLocality.enabled(app)));
+            if (status != null) status.accept(LISTENING);
+            return;
+        }
         if (!mayContinueStartup()) return;
-        peer = new AssistantVoicePeer(this, MAIN);
         try {
-            peer.start(app, this::signal);
-            if (calendarRequested) {
-                // While the phone is locked only a withdrawal may leave it. Unlocking sends the rest.
-                calendar = CallCalendar.watch(app, binding.sessionId(), binding.epoch(), calendarAnswers, (frame, shared) ->
-                    current == this && (!shared || unlocked(app)) && control.send(frame));
-            }
+            OpenAiMediaPeer.initialize(app);
+            peer = new OpenAiMediaPeer(callId, callId, media, MAIN, true, SystemClock.elapsedRealtime());
+            // The page can turn the camera on later in the same call.
+            peer.offer(app, false, true, false, this::signal);
+            watchCalendar(binding, calendarRequested, calendarAnswers);
         } catch (RuntimeException | LinkageError unavailable) {
             finish("Unable to start native voice audio.");
         }
+    }
+
+    private void watchCalendar(Binding binding, boolean requested, boolean answers) {
+        if (calendar != null) calendar.stop();
+        // While the phone is locked only a withdrawal may leave it. Unlocking sends the rest.
+        calendar = !requested ? null : CallCalendar.watch(app, binding.sessionId(), binding.epoch(), answers,
+            (frame, shared) -> current == this && (!shared || unlocked(app)) && control.send(frame));
     }
 
     private void signal(String offer) {
@@ -310,7 +482,7 @@ final class AssistantVoice {
                 MAIN.post(() -> {
                     if (!mayContinueStartup()) return;
                     try {
-                        peer.answer(answer);
+                        peer.answer(answer, () -> {});
                     } catch (RuntimeException | LinkageError invalid) {
                         finish("Unable to apply the voice answer.");
                     }
@@ -323,11 +495,13 @@ final class AssistantVoice {
 
     void mediaReady() {
         if (live != null || !mayContinueStartup()) return;
-        if (!applyAudioFocus()) return;
         live = controlBinding;
+        applyAudioFocus();
+        if (current != this) return;
         MAIN.removeCallbacks(deadline);
-        status.accept(LISTENING);
+        if (status != null) status.accept(LISTENING);
         updateScreenOffer();
+        handOver();
     }
 
     private void focusChanged(int change) {
@@ -346,13 +520,11 @@ final class AssistantVoice {
             control.send(OwnerSpeechCapture.frame(controlBinding.sessionId(), controlBinding.epoch(), event));
     }
 
-    private boolean applyAudioFocus() {
+    private void applyAudioFocus() {
         try {
-            peer.focus(focused, devices);
-            return true;
+            peer.applyAudio();
         } catch (RuntimeException | LinkageError unavailable) {
             finish("Android could not enable assistant call audio.");
-            return false;
         }
     }
 
@@ -537,13 +709,10 @@ final class AssistantVoice {
         current = null;
         boolean connected = live != null;
         live = null;
-        MAIN.removeCallbacks(deadline);
         clearScreenOffer();
-        locality.clear();
-        if (calendar != null) calendar.stop();
-        if (placeFix != null) placeFix.cancel();
+        stopLocalWork();
         if (peer != null) {
-            try { peer.dispose(); }
+            try { peer.close(reason); }
             catch (RuntimeException | LinkageError failure) { Log.w("AssistantVoice", "Could not release voice media"); }
             peer = null;
         }
@@ -554,10 +723,7 @@ final class AssistantVoice {
         }
         VoiceCallService ending = service;
         service = null;
-        if (ending != null) {
-            ending.stopForeground(Service.STOP_FOREGROUND_REMOVE);
-            ending.stopSelf();
-        }
+        if (ending != null) ending.end();
         control.close();
         if (controlBinding != null) {
             Binding target = controlBinding;
@@ -567,8 +733,21 @@ final class AssistantVoice {
             SIGNALING.execute(() -> hangup(endingCall, 0));
         }
         Consumer<String> listener = status;
+        Successor waiting = successor;
         status = null;
-        listener.accept(reason);
+        successor = null;
+        if (listener != null) listener.accept(reason);
+        if (waiting != null) waiting.ended(reason);
+        CallWindow.refresh();
+    }
+
+    private void stopLocalWork() {
+        MAIN.removeCallbacks(deadline);
+        locality.clear();
+        if (calendar != null) calendar.stop();
+        calendar = null;
+        if (placeFix != null) placeFix.cancel();
+        placeFix = null;
     }
 
     private static void hangup(AssistantHangup call, int attempt) {

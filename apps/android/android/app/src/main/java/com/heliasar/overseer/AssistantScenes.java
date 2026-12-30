@@ -83,6 +83,8 @@ final class AssistantScenes {
         });
     }
 
+    boolean isOf(AssistantVoice.Binding other) { return call.equals(other); }
+
     private boolean active() {
         return !stopped && call.equals(AssistantVoice.binding()) &&
             app.getSystemService(PowerManager.class).isInteractive() &&
