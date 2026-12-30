@@ -628,6 +628,15 @@ function differences(approved: OutgoingMessage, now: OutgoingMessage): Reason[] 
       ];
 }
 
+/** The same for whoever tells the owner of it, who does not see the card. */
+export function whatDiffers(approved: OutgoingMessage, now: OutgoingMessage): Words {
+  const parts = differences(approved, now);
+  return {
+    en: comma.format(parts.map(({ exact }) => exact)),
+    "es-ES": comma.format(parts.map((part) => part["es-ES"])),
+  };
+}
+
 /** After a restart nobody knows any more what the approved card said. */
 export function notAsApproved(approved: OutgoingMessage | undefined, now: OutgoingMessage): Reason {
   const [exact, en, es] = [

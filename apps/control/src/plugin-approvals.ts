@@ -44,6 +44,7 @@ import {
   statedRepeat,
   together,
   type Words,
+  whatDiffers,
   whenWritten,
 } from "./card-reasons.ts";
 import { note } from "./diagnostic-note.ts";
@@ -264,6 +265,8 @@ export type OwnerCard = Omit<
   isUntracked?: true;
   /** Nothing was sent on the owner's yes, and a new card is up for the message. */
   isAskedAnew?: true;
+  /** In what the message was not the approved one any more, as the new card says it. */
+  differs?: Words;
 };
 
 /** What has moved on about the cards that were open when a text was written. */
@@ -1200,7 +1203,7 @@ export class PluginApprovals {
     state: WorkerCard["state"],
     closed?: CardClosed,
   ) {
-    const { approvalId: id, sessionId, plugin, tool, to, isAskedAnew } = shown;
+    const { approvalId: id, sessionId, plugin, tool, to, isAskedAnew, differs } = shown;
     const at = new Date().toISOString();
     this.ledger.subagents.noteOwnerCard(agentId, sessionId, {
       id,
@@ -1213,6 +1216,7 @@ export class PluginApprovals {
       ...(to && { to }),
       ...(closed && { closed }),
       ...(isAskedAnew && { isAskedAnew }),
+      ...(differs && { differs }),
     });
   }
 
@@ -2279,6 +2283,8 @@ export class PluginApprovals {
         // Whatever else needs their tap is not what they said yes to.
         if (message) {
           instead = isAccount ? notAsApproved(repeated.approved, message) : otherAccount;
+          if (isAccount && repeated.approved)
+            shown.differs = whatDiffers(repeated.approved, message);
           this.#closeOpen(repeated, isAccount ? "changed" : "account");
         }
       }

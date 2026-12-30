@@ -302,6 +302,7 @@ describe("a yes counts only for what the card showed", () => {
     ).toBe(true);
     for (const told of [its.work.requests.at(-1)!.text, recordOf(its.work)]) {
       expect(told).toContain("was not what they had approved");
+      expect(told).toContain(why);
       expect(told).toContain(ASKED_ANEW);
       expect(told).not.toContain("It takes a new card");
     }
@@ -351,7 +352,7 @@ describe("a yes counts only for what the card showed", () => {
     await until(() => its.status() === "completed");
     expect(its.sent()).toEqual([]);
     const refused =
-      "was not what they had approved, so nothing was sent on that approval. It takes a new card. The owner was not asked";
+      "was not what they had approved, so nothing was sent on that approval. What is different: the words. It takes a new card. The owner was not asked";
     expect(its.work.requests.some(({ text }) => text.includes(refused))).toBe(true);
     await its.desk.say("later", "Did it go out?", [], [{ says: "Not yet." }]);
     for (const told of [its.work.requests.at(-1)!.text, recordOf(its.work)]) {

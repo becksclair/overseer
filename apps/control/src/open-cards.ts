@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import type { OutgoingMessage, PluginMcpApproval, VoiceLocale } from "@overseer/protocol";
+import type { Words } from "./card-reasons.ts";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import { tableExists } from "./main-conversation.ts";
 import type { Recipient } from "./owner-asked.ts";
@@ -47,13 +48,20 @@ const NOT_SENT: Record<VoiceLocale, Partial<Record<CardClosed, string>>> = {
 /** Why nothing was sent although the owner had approved the card, and what it takes, for a model. */
 export function notSent(
   locale: VoiceLocale,
-  { closed, isAskedAnew }: { closed?: CardClosed | undefined; isAskedAnew?: true },
+  {
+    closed,
+    isAskedAnew,
+    differs,
+  }: { closed?: CardClosed | undefined; isAskedAnew?: true; differs?: Words },
 ): string | undefined {
   const why = closed && NOT_SENT[locale][closed];
   if (!why) return undefined;
+  const changes = differs
+    ? ` ${locale === "en" ? "What is different" : "Lo que ha cambiado"}: ${differs[locale]}.`
+    : "";
   return locale === "en"
-    ? `${why}, so nothing was sent on that approval. ${isAskedAnew ? "A new card that says so was put up for them at once" : "It takes a new card"}`
-    : `${why}, así que no se envió nada con esa aprobación. ${isAskedAnew ? "Enseguida le salió una tarjeta nueva que lo dice" : "Hace falta una tarjeta nueva"}`;
+    ? `${why}, so nothing was sent on that approval.${changes} ${isAskedAnew ? "A new card that says so was put up for them at once" : "It takes a new card"}`
+    : `${why}, así que no se envió nada con esa aprobación.${changes} ${isAskedAnew ? "Enseguida le salió una tarjeta nueva que lo dice" : "Hace falta una tarjeta nueva"}`;
 }
 
 /**

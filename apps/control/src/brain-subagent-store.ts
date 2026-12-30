@@ -12,6 +12,7 @@ import { brainThreadId } from "./brain-transcript-store.ts";
 import { inOneTransaction, lendLegReads } from "./leg-reads.ts";
 import { linkWork } from "./main-conversation.ts";
 import { type CardClosed, openCardStates } from "./open-cards.ts";
+import type { Words } from "./card-reasons.ts";
 import type { PluginApprovalOutcome } from "./plugin-approvals.ts";
 import type { AllowedCallOutcome } from "./portable-mcp-pool.ts";
 import { HELPER_AT_WORK } from "./request-work.ts";
@@ -107,6 +108,8 @@ export type WorkerCard = {
   closed?: CardClosed;
   /** The same turn put up a new card for the message. */
   isAskedAnew?: true;
+  /** In what the message was not the approved one any more, as the new card says it. */
+  differs?: Words;
 };
 
 /** A card that has no answer yet: it is up, or first waits for the answer to another one. */
