@@ -6540,13 +6540,13 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
        * A venue that names a price twice is asked about both, for the words around them differ. The
        * model can then not say which one it is, though it is sure of the price.
        */
-      const confidenceInPrice = ({ price, basis }: NonNullable<typeof quoteOptions>[number]) => {
-        const same = quoteOptions!.filter(
-          (other) => other.price.value === price.value && other.basis === basis,
-        );
+      const confidenceInPrice = (quoted: NonNullable<typeof quoteOptions>[number]) => {
+        const amountOf = ({ price, basis }: typeof quoted) => JSON.stringify([price.value, basis]);
+        const same = quoteOptions!.filter((option) => amountOf(option) === amountOf(quoted));
         if (same.length === 1) return selected!.confidence;
-        // As the model counts its own: nothing for a guess among the choices, and one if it is sure.
-        const guess = 1 / (quoteOptions!.length + 2 - same.length);
+        // As the model counts its own: nothing for a guess among the answers, and one if it is sure.
+        // However often an amount was named, it is one answer, and "none" is one.
+        const guess = 1 / (new Set(quoteOptions!.map(amountOf)).size + 1);
         const chance = same.reduce(
           (sum, { value }) => sum + (selected!.probabilities[value] ?? 0),
           0,
