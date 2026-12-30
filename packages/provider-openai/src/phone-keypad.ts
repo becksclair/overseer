@@ -284,10 +284,18 @@ export class PhoneMenuReader {
     return notes.map((line) => this.told(line));
   }
 
-  /** On a recording, nobody has said a word and no key has gone out since the last handover. */
+  /**
+   * On a recording, nobody has said a word and no key has gone out since the last handover. Nor has
+   * somebody begun to speak whose words are still to come.
+   */
   isSameStep(): boolean {
-    const { handedOver, presses, words } = this;
-    return this.isKnownMachine() && handedOver?.presses === presses && handedOver.words === words;
+    const { handedOver, presses, words, begunAt, saidAt } = this;
+    return (
+      this.isKnownMachine() &&
+      handedOver?.presses === presses &&
+      handedOver.words === words &&
+      saidAt >= begunAt
+    );
   }
 
   /**

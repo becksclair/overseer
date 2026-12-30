@@ -1507,7 +1507,15 @@ test("no note on the line takes the acknowledgement from a person who has just c
 });
 
 test("a step that she hands over twice is not taken for the next menu", async () => {
-  const since = ["nothing", "a key", "words", "her words", "its result", "a person"] as const;
+  const since = [
+    "nothing",
+    "a key",
+    "words",
+    "her words",
+    "a voice",
+    "its result",
+    "a person",
+  ] as const;
   for (const what of since) {
     using call = await ring(async ({ now }) =>
       verdict(undefined, now.join().includes("Tullio") ? "person" : "machine"),
@@ -1524,6 +1532,7 @@ test("a step that she hands over twice is not taken for the next menu", async ()
     if (what === "a key") call.press("#");
     if (what === "words") call.say("Per i biglietti,");
     if (what === "her words") call.say("Vediamo.", "output");
+    if (what === "a voice") call.begins();
     const result = { status: "completed", summary: "Il museo apre alle dieci." };
     if (what === "its result") await call.answers(first, result);
     await Bun.sleep(700);
