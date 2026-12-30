@@ -165,6 +165,14 @@ export function resumeCardWait(database: Database, commandId: string): string | 
   return prompt;
 }
 
+/** The question decides when to come back. Its answer must carry any cards of the request too. */
+export function waitWithQuestion(database: Database, commandId: string): void {
+  const wait = cardWaitOf(database, commandId);
+  if (wait?.state === "waiting" && wait.agentIds.includes(ownWorker(commandId)))
+    database.query("UPDATE own_card_waits SET prompt = NULL WHERE command_id = ?").run(commandId);
+  else forgetCardWait(database, commandId);
+}
+
 /** The request is over, or goes on with something else. */
 export function forgetCardWait(database: Database, commandId: string): void {
   const wait = cardWaitOf(database, commandId);

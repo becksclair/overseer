@@ -256,6 +256,7 @@ import {
   purgeCardWaits,
   resumeCardWait,
   tasksOnCards,
+  waitWithQuestion,
 } from "./card-waits.ts";
 import { listMissing, migrateRequests, noteWork, RequestStore } from "./requests.ts";
 import { clearUnheard, purgeCallRecords } from "./call-records.ts";
@@ -5986,8 +5987,7 @@ export class Ledger {
       const appended = this.appendTaskEvent(commandId, question);
       this.queueAgainInside(commandId, "active");
       if (onCard) parkCardWait(this.database, commandId);
-      // What it asks now is what it goes on with.
-      else forgetCardWait(this.database, commandId);
+      else waitWithQuestion(this.database, commandId);
       return appended;
     });
     publish(event);

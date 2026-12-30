@@ -1176,12 +1176,11 @@ export class PluginApprovals {
    * The owner has added something to a request, so what it had asked them before that is closed. What
    * they have approved still stands.
    */
-  withdrawOwn(agentId: string): boolean {
+  withdrawOwn(agentId: string): void {
     const asides = [...this.#open.values()].filter(
       (card) => card.agentId === agentId && card.state === "aside",
     );
     for (const card of asides) this.#closeOpen(card, "withdrawn");
-    return asides.length > 0;
   }
 
   /** Keep the link to a call made elsewhere while this prompt was in flight. Its closed

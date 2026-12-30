@@ -9204,7 +9204,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           const isTold =
             driverOf(operator.target) === "brain" && currentTrustTier === "owner" && !lookup;
           const delay = isTold ? waitOf(claimed) : undefined;
+          const returning =
+            wait && (resumed || answer) && baseAction.kind === "prompt"
+              ? textOnReturn(claimed, wait.agentIds, hasAdded)
+              : undefined;
           const hostNote = [
+            answer && returning?.text,
             asked && answerNote(asked.prompt, claimed.instruction, asked.leavesRest),
             settledWith(claimed),
             pluginDeltaCue,
@@ -9212,19 +9217,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           ]
             .filter(Boolean)
             .join("\n\n");
-          const returning =
-            resumed && baseAction.kind === "prompt"
-              ? textOnReturn(claimed, wait!.agentIds, hasAdded)
-              : undefined;
           const cued =
             baseAction.kind === "prompt"
               ? {
                   ...baseAction,
                   ...(hostNote && { hostNote }),
-                  ...(returning && {
-                    text: returning.text,
-                    isHostText: true as const,
-                  }),
+                  ...(resumed &&
+                    returning && {
+                      text: returning.text,
+                      isHostText: true as const,
+                    }),
                 }
               : baseAction;
           // Outside `background`, whose presence also decides how the task is prepared above.
@@ -14852,11 +14854,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const textOnReturn = (task: ActiveTask, agentIds: readonly string[], hasAdded: boolean) => {
     const own = ownWorker(task.commandId);
     const helpers = agentIds.filter((id) => id !== own && id !== UNASKED);
+    // A previous turn may have left an approved call for this one.
+    if (agentIds.includes(own)) service.tellOwnAgain(own);
     const cards = service.ownCards(own);
     if (helpers.length && !cards.approved.length && !cards.closed.length)
       return { text: resumedPrompt(task.instruction, helpers, isSettled(helpers)) };
     const open = agentIds.filter(isUnsettled);
     if (open.length) waitOnCards(task, open);
+    else endCardWait(ledger.database, task.commandId);
+    if (!cards.approved.length && !cards.closed.length && !hasAdded)
+      return {
+        text: "The card of this request is still open. You are called back once it is answered.",
+      };
     // A requeue or restart before acceptance needs the same answers on the next prompt.
     return {
       cards,
@@ -15864,9 +15873,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // A restart cut it off before a call that the owner has approved. A second attempt would have no
     // tools, so it goes back to the queue instead and comes from there with all that it needs.
     if (
-      event.kind === "failed" &&
-      !event.isFinal &&
       !task.start &&
+      !task.cancelledBy &&
+      ((event.kind === "failed" && !event.isFinal) ||
+        (event.kind === "cancelled" &&
+          !event.reason &&
+          !ledger.taskCancelRequested(task.sessionId, task.taskId))) &&
       service.tellOwnAgain(ownWorker(task.commandId))
     )
       ownRequestOf(task)?.begins();
