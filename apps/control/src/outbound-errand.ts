@@ -117,7 +117,6 @@ import {
   conditionCandidates,
   extractTranscriptTurns,
   mergeAcceptedTerms,
-  openAnswers,
   statedFields,
   type PhoneOutcomeExtraction,
   type PhoneOutcomeExtractionContext,
@@ -4274,15 +4273,6 @@ export class OutboundErrandOrchestrator {
             "What the caller said so far does not show that they ring about an open callback. Treat as an ordinary inbound call and do not reveal any private context. Check again if they say more about why they are calling.",
           );
 
-        // She has heard what they said, so she can tell what of this is still missing.
-        const asked = openAnswers(
-          callbackMandate(matched.brief)?.requested ?? [],
-          matched.acceptedTerms,
-        );
-        const cue = asked.length
-          ? `The owner wants to know the ${asked.join(" and the ")}. Ask only for what the caller has not said yet, and confirm their answer.`
-          : "Ask the caller for their update.";
-
         const theErrand = await this.#errandOnCallBack(matched);
         if (!current() || this.#inboundCallbacksBySessionId.get(input.sessionId) !== state)
           return stale;
@@ -4294,7 +4284,7 @@ export class OutboundErrandOrchestrator {
             matched: true,
             matchStatus: "corroborated",
             safeMatterTopic: "Pending venue callback update",
-            safePendingQuestion: cue,
+            note: "theErrand has what the owner wants first, and what will do only if that is not possible. Whoever speaks on this call has seen none of it. They know of the errand only what you write to them.",
             theErrand,
           },
         } as const;
