@@ -193,7 +193,7 @@ import {
   type VoiceOrbActivity,
 } from "@overseer/ui";
 import { createAndroidVoiceOrb } from "./voice-orb.ts";
-import { createAndroidPhoneCallLiveClient } from "./phone-call-live-client.ts";
+import { createAndroidPhoneCallLiveClient, watchPhoneCalls } from "./phone-call-live-client.ts";
 import { createAndroidPhoneInboxClient } from "./phone-inbox-client.ts";
 import {
   createAndroidPhoneInboxHost,
@@ -545,6 +545,7 @@ enhanceNativeSelects(document);
 const thread = new AndroidThreadConnection({
   onReady: onConnected,
   onLost() {
+    syncPhoneCalls(undefined);
     sceneActivity.update();
     isCaughtUp = false;
     chat.lost();
@@ -589,15 +590,13 @@ const phoneCallLiveClient = createAndroidPhoneCallLiveClient({
     : {}),
 });
 const phoneCallPanel = mountPhoneCallPanel($("#phone-call-panel-root"), phoneCallLiveClient);
-let phoneCallLivePollBusy = false;
-window.setInterval(() => {
-  if (phoneCallLivePollBusy || !enrolled || suspended || document.hidden || !thread.identity)
-    return;
-  phoneCallLivePollBusy = true;
-  void phoneCallPanel.refresh().finally(() => {
-    phoneCallLivePollBusy = false;
-  });
-}, 2_000);
+const syncPhoneCalls = watchPhoneCalls(phoneCallLiveClient, phoneCallPanel.setSnapshot);
+function refreshPhoneCalls() {
+  syncPhoneCalls(
+    enrolled && !suspended && !document.hidden && !visiting ? thread.identity : undefined,
+  );
+}
+document.addEventListener("visibilitychange", refreshPhoneCalls);
 let androidDeviceId: string | undefined;
 /** Since this connection the chat has everything, so it shows whether a message arrived. */
 let isCaughtUp = false;
@@ -1570,6 +1569,7 @@ const signOut = createSignOut({
     // From here on nothing connects and nothing more can be typed.
     () => {
       enrolled = false;
+      syncPhoneCalls(undefined);
       serviceOrigin = undefined;
       const pending = stopHealthPolling?.();
       stopHealthPolling = undefined;
@@ -2116,6 +2116,10 @@ async function onControlMessage(raw: string) {
     return;
   }
   if (phoneCallLiveClient.handleMessage(message)) return;
+  if (message.type === "phone_line.active_call.started") {
+    refreshPhoneCalls();
+    return;
+  }
   if (message.type === "phone_inbox.changed") {
     if (!suspended) void phoneInboxHost?.sync();
     return;
@@ -2158,7 +2162,7 @@ async function onControlMessage(raw: string) {
     void readWorkStatus().catch(showError);
     deactivatePhoneInbox("Control connection changed.");
     if (thread.ready) void phoneInboxHost?.sync().then(phoneInboxOpener.run);
-    void phoneCallPanel.refresh();
+    refreshPhoneCalls();
     return;
   }
   if (message.type === "action.approval") {
@@ -3647,6 +3651,7 @@ async function displayApp(status: EnrollmentStatus | { pending: true }, paired =
   renderAndroidAppVersion(status.appVersion);
   androidDeviceId = status.deviceId;
   enrolled = status.enrolled;
+  refreshPhoneCalls();
   if (!status.enrolled) {
     liveCamera.invalidateOwnerProfile();
     // The app can have been closed before all of it was deleted.
@@ -4253,6 +4258,7 @@ void Native.addListener("foregroundLost", () => {
   foregroundEpoch.abort();
   foregroundEpoch = new AbortController();
   suspended = true;
+  refreshPhoneCalls();
   chat.away();
   legConnection.wake();
   syncHealthPolling();
@@ -4271,6 +4277,7 @@ void Native.addListener("foregroundReady", (event) => {
   foregroundEpoch = new AbortController();
   const signal = foregroundEpoch.signal;
   suspended = false;
+  refreshPhoneCalls();
   chat.back();
   reminderStrip.refresh();
   deactivatePhoneInbox("Device resumed.");

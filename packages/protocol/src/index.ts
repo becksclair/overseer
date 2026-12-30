@@ -3180,6 +3180,7 @@ export const owningClientSessionSchema = z
     callCalendarAnswers: z.literal(1).optional(),
     ownerSpeech: z.literal(1).optional(),
     phoneHold: z.literal(1).optional(),
+    phoneCallAlerts: z.literal(1).optional(),
   })
   .strict();
 

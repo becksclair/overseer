@@ -13817,6 +13817,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     startedAt,
                     whispers: existingRecord?.whispers ?? [],
                   });
+                  service.phoneCallStarted();
                 } else {
                   phoneCallSessions.delete(sessionId);
                   activePhoneCalls.delete(sessionId);

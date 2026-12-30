@@ -576,6 +576,7 @@ type PhoneUnlockOffer = {
   approve: () => Promise<boolean>;
 };
 type SocketData = {
+  phoneCallAlerts?: boolean;
   phoneUnlock?: PhoneUnlockOffer;
   callDevice?: CallDevice;
   useOpenAiNegotiatedChannel: boolean;
@@ -7084,6 +7085,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
               else holders.delete(init.sessionId);
             }
             data.owner = init.owner;
+            data.phoneCallAlerts =
+              value.phoneCallAlerts === 1 &&
+              !!options.phoneLineLive &&
+              !phoneCall &&
+              init.owner === "android" &&
+              data.principal.kind === "device" &&
+              !init.visit;
             data.callDevice = readCallDevice(
               value.callDevice,
               init.owner,
@@ -7205,6 +7213,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 sessionId: init.sessionId,
                 connectionEpoch: epoch,
                 // Older clients strictly validate this frame. Only acknowledge advertised capabilities.
+                ...(data.phoneCallAlerts && { phoneCallAlerts: 1 }),
                 ...(value.ownerSpeech === 1 && { ownerSpeech: 1 }),
                 ...(value.phoneHold === 1 && { phoneHold: 1 }),
                 ...(data.callCalendar && {
@@ -8347,6 +8356,36 @@ export function createControlService(options: ControlServiceOptions = {}) {
       connection?.owner === "desktop" &&
       connection.connectionEpoch === data.epoch;
     return isDesktopApp || !!inboxAccess(data);
+  }
+
+  function alertPhone(socket: ServerWebSocket<SocketData>, data: SocketData) {
+    if (
+      closed ||
+      data.isReleased ||
+      !data.sessionId ||
+      data.principal.kind !== "device" ||
+      socket.readyState !== 1
+    )
+      return;
+    try {
+      const { deviceId } = data.principal;
+      if (
+        !ledger
+          .androidDevices()
+          .some((device) => device.deviceId === deviceId && device.status === "active")
+      )
+        return;
+      ledger.assertSessionAuthorized(data.sessionId, deviceId);
+      if (ledger.currentSessionConnection(data.sessionId)?.connectionEpoch !== data.epoch) return;
+      if (socket.send(JSON.stringify({ type: "phone_line.active_call.started" })) !== 0) return;
+    } catch (error) {
+      if (!busy(error)) {
+        options.onError?.(error);
+        return;
+      }
+    }
+    // A dropped hint or busy ledger would otherwise leave the panel idle until reconnect.
+    setTimeout(() => alertPhone(socket, data), 1000);
   }
 
   const stopInboxChanges = ledger.phoneErrands.onInboxChange(() => {
@@ -10991,6 +11030,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
     },
     phoneLineControl,
     callPhones,
+    phoneCallStarted() {
+      for (const [socket, data] of clients) if (data.phoneCallAlerts) alertPhone(socket, data);
+    },
     /** Whether results and reminders can alert the owner's phone after a call. */
     reachesPhone: () => inboxDelivery.reachesPhone,
     async close() {
