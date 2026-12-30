@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import type { EventEnvelope, PhoneErrandState, VoiceLocale } from "@overseer/protocol";
 import type { ErrandReview } from "@overseer/provider-openai";
 import { toolService } from "./control-service-fixture.ts";
+import { errandTexts } from "./errand-texts.ts";
 import { Ledger } from "./ledger.ts";
 import { startSession } from "./main-conversation-fixture.ts";
 import { openWork } from "./open-work.ts";
@@ -686,6 +687,60 @@ describe("decide_phone_errand across every errand state and exit", () => {
       status: "cancelled",
       standing: "possible",
       note: expect.stringContaining("Sigue sin saberse cómo quedó en el local."),
+    });
+  });
+
+  describe.each([
+    ["en", "es-ES"],
+    ["es-ES", "en"],
+  ] as const)("an errand of a chat in %s that is decided in one in %s", (own, chat) => {
+    const [inOwn, inChat] = [errandTexts(own), errandTexts(chat)];
+    const setup = (nowIso?: string) => {
+      const h = createHarness({ nowIso, locales: { owner: own, other: chat } });
+      const inbox = () => h.ledger.phoneErrands.listInboxItems({ nowIso: nowIso ?? NOW });
+      return { ...h, inbox };
+    };
+
+    test("is cancelled in the words of each", async () => {
+      const h = setup();
+      h.seedErrand("e", "uncertain", { commitmentLocked: true });
+      const args = { errandId: "e", decision: "cancel", answer: "No" } as const;
+      const { data } = await h.decide(args, "other");
+      const cancelled = ({ inbox, decision }: typeof inOwn) =>
+        `${inbox.cancelled("No")} ${decision.stillUnclear}`;
+      expect(data?.note).toBe(cancelled(inChat));
+      expect(h.inbox()).toMatchObject([
+        {
+          title: `${VENUE_NAME} — ${inOwn.title.cancelled}`,
+          summary: cancelled(inOwn),
+          lockScreenSummary: inOwn.lockScreen.cancelled,
+        },
+      ]);
+    });
+
+    test("says in each that the answer comes too late", async () => {
+      const h = setup("2026-12-23T18:30:00.000Z");
+      h.seedErrand("e", "awaiting_owner_input");
+      h.seedCard("e", "Table at 18:00?", "2026-12-23T17:00:00.000Z");
+      const args = { errandId: "e", decision: "resume", answer: "Yes" } as const;
+      const { data } = await h.decide(args, "other");
+      const start = ({ late }: typeof inOwn) => late.passed(VENUE_NAME, "@").split("@")[0]!;
+      expect(data?.note).toStartWith(start(inChat));
+      expect(h.inbox()).toMatchObject([{ summary: expect.stringContaining(start(inOwn)) }]);
+      expect(start(inOwn)).not.toBe(start(inChat));
+    });
+
+    test("says in each when the venue is called", async () => {
+      const h = setup("2026-12-23T22:00:00.000Z");
+      const hours = { timezone: "Europe/Madrid", openMinuteOfDay: 600, closeMinuteOfDay: 1080 };
+      h.seedErrand("e", "awaiting_owner_input", { policy: { businessHoursWindow: hours } });
+      const args = { errandId: "e", decision: "resume", answer: "Yes" } as const;
+      const { data } = await h.decide(args, "other");
+      const start = ({ answered }: typeof inOwn) =>
+        answered.callsAt(VENUE_NAME, "@").split("@")[0]!;
+      expect(data?.note).toStartWith(start(inChat));
+      expect(h.inbox()).toMatchObject([{ summary: expect.stringContaining(start(inOwn)) }]);
+      expect(start(inOwn)).not.toBe(start(inChat));
     });
   });
 
