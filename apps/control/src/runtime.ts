@@ -733,6 +733,8 @@ type ActiveTask = TaskDispatch & {
   promisedAt?: number;
   /** The owner's turns on a call that it was given, by their events. One not known has none. */
   said?: TurnRef[];
+  /** When the operator took it on. */
+  begunAt?: number;
   /** How many of its tool calls are under way. */
   openToolCalls?: number;
   /** How many of them have been under way for so long that no answer is about to come. */
@@ -8792,6 +8794,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // A Cancel that could not be saved as its end still means that it is never sent.
     claimed.cancelledBy = ledger.cancelRequestOf(claimed.sessionId, claimed.taskId);
     claimed.start = { foregroundTools, callCalendar };
+    claimed.begunAt = Date.now();
     // One that had asked the owner something goes on in its thread with the answer.
     const asked = ledger.askedOwner(claimed);
     const answer = asked?.answer;
@@ -20005,8 +20008,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       service.isWithheldTask(holder.sessionId, holder.taskId);
     if (holder && !isHeld) throw new HeldByApproval(holder.taskId, isCardElsewhere);
     // Once the line is gone, a free operator would answer nobody, and without the tools of the call.
+    // A daemon that stops would not get to it, and has to save the message before it does.
     const isPassedOn =
-      goodbye?.hasEnded || (isCaller && (!line.slot.free || (goodbye && !isCurrentCall())));
+      goodbye?.hasEnded ||
+      (isCaller && (closing || !line.slot.free || (goodbye && !isCurrentCall())));
     // The operator helps them now, so a later goodbye gives them its own time.
     if (isCaller && !isPassedOn) connection.leaveBy = undefined;
     const commit = (publish: (event: EventEnvelope) => void) =>
@@ -20056,7 +20061,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const heard = goodbye?.leaveBy
       ? stillOnLine(goodbye.leaveBy - Date.now(), isHelped)
       : passedOn(became, isHelped);
-    const why = workSlot.free ? "The caller has hung up" : "Other work holds the operator";
+    const why = closing
+      ? "The daemon stops"
+      : workSlot.free
+        ? "The caller has hung up"
+        : "Other work holds the operator";
     if (isPassedOn && endPassedOn(pending, why, became, heard)) return;
     // The background goes only to the operator: the task stays her words, which the turn and
     // reply judges and the task title read.
@@ -20583,6 +20592,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     );
     const sources = recordedSources(ledger.database, sessionId, task.taskId);
     return {
+      startedAt: task.begunAt,
       ...(step && { step: { text: step.text, at: step.at } }),
       ...(waitsFor && { waitsFor }),
       ...(helpers && helpers.running.length + helpers.unnamed > 0 && { helpers }),

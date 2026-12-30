@@ -4,6 +4,7 @@ import { phoneHandoff } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { connect, onCleanup, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
+import { AttachmentStore } from "./attachments.ts";
 import {
   type CallFindings,
   type CallWorkWriter,
@@ -1616,6 +1617,53 @@ test("a daemon that stops passes on what waits for the look", async () => {
   await line.work.restart(line.release);
   expect(ofRequest(line)).toHaveLength(1);
   expect(line.work.exchange().join("\n")).not.toContain(TIDE);
+});
+
+test("a daemon that stops as the look ends passes the request on as well", async () => {
+  const line = await looks({}, [{ says: SAVED }, { says: "High at noon." }]);
+  line.calls.phoneRequest = () => () => phoneHandoff([TIDE]);
+  const caller = await strangerOn(line);
+  caller.asks();
+  await hasHeard(caller, 1);
+  const { promise, resolve } = Promise.withResolvers<void>();
+  using scrub = spyOn(PhoneLinePassphraseStore.prototype, "scrubPassphrase");
+  scrub.mockImplementation(async (text) => (await promise, text));
+  // What the operator gets is still being prepared when the daemon has stopped.
+  using prepares = spyOn(AttachmentStore.prototype, "resolve");
+  prepares.mockImplementation(() => new Promise(() => {}));
+  line.release();
+  // The operator is free, and the request is nearly ready for it.
+  await until(() => scrub.mock.calls.length > 0);
+  const stops = line.work.runtime.close();
+  resolve();
+  await stops;
+  expect(ofRequest(line)).toHaveLength(1);
+  expect(outcomes(line.work.ledger, "line").at(-1)?.payload).toEqual({
+    summary: PASSED_ON.summary,
+  });
+});
+
+test("when a request has begun is known once it no longer waits", async () => {
+  const line = await looks({}, [{ says: SAVED }]);
+  const caller = await strangerOn(line);
+  caller.asks();
+  await hasHeard(caller, 1);
+  expect(line.work.runtime.activeWork("line", TIDE)).toBeUndefined();
+  const before = Date.now();
+  let free: (() => void) | undefined;
+  line.work.follow([
+    { says: SAVED },
+    () => {
+      free = line.work.keepBusy();
+      return ["list_reminders"];
+    },
+    { says: "High at noon." },
+  ]);
+  line.release();
+  await until(() => free !== undefined);
+  expect(line.work.runtime.activeWork("line", TIDE)?.startedAt).toBeGreaterThanOrEqual(before);
+  free!();
+  await hasHeard(caller);
 });
 
 test("what waits for its turn does not come before the caller", async () => {
