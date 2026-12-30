@@ -21,11 +21,11 @@ export const IT_OPENAI_LIVE_PROMPTS: OpenAiLivePrompts = {
     prefix,
     bareSessionInstructions: (name) =>
       `Sei ${name?.trim() || "Renata"}, in modalità analisi. ${timbre}\n\n${listen}`,
-    bareSessionEnterGreeting: `Di solo «Modalità analisi attiva.» e aspetta in silenzio. ${timbre}`,
+    bareSessionEnterGreeting: `Di' solo «Modalità analisi attiva.» e aspetta in silenzio. ${timbre}`,
     silentResumeNote:
       "La chiamata continua. Resta in silenzio. Quando riprende a parlare, prosegui senza accennare all’interruzione né salutarla di nuovo.",
     recordingRefusal:
-      "Di esattamente queste parole: La modalità analisi è disattivata. Per avviare un’analisi privata, disattiva la registrazione della chiamata.",
+      "Di' esattamente queste parole: La modalità analisi è disattivata. Per avviare un’analisi privata, disattiva la registrazione della chiamata.",
     recallAvailable:
       "Se ti chiede esplicitamente di rileggere i risultati fissati o quelli dell’ultima diagnosi, delega in silenzio e aspetta. Non provare a ricordarli da sola e non dire che ti mancano. Per il resto rispondi normalmente.",
     recallInstructions:
@@ -33,7 +33,7 @@ export const IT_OPENAI_LIVE_PROMPTS: OpenAiLivePrompts = {
     exitTakeawayNote: (summary) =>
       `La linea è aperta. Parla subito. Leggi solo le voci e i dati, o solo le risposte se non hanno un titolo. Niente saluti.\n<<<takeaway\n${summary.trim().replace(/[<>]{3,}/gu, " ")}\ntakeaway>>>`,
     enterInstruction: `${prefix} MODALITÀ ANALISI ATTIVA. È una sessione indipendente. Ignora domande, argomenti e risposte delle sessioni di analisi precedenti, anche di questa stessa chiamata. ${timbre} ${listen}`,
-    enterCommentary: `Di solo «Modalità analisi attiva. Per la tua privacy, quando esci la chiamata si chiude.» e aspetta in silenzio. ${timbre}`,
+    enterCommentary: `Di' solo «Modalità analisi attiva. Per la tua privacy, quando esci la chiamata si chiude.» e aspetta in silenzio. ${timbre}`,
     exitInstruction: `${prefix} MODALITÀ ANALISI TERMINATA. ${leave}`,
     forgetExitInstruction: `${prefix} MODALITÀ ANALISI TERMINATA CON CANCELLAZIONE DEL CONTESTO. Ignora tutto lo scambio avvenuto in modalità analisi come se non fosse mai successo. ${leave}`,
     exitCommentary:
