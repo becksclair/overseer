@@ -181,6 +181,10 @@ public class PhoneLineCompanionKeysTest {
     public void theAssistantsCallIsHandedOverWhenTheOwnersCameFirst() throws Exception {
         PhoneLineCallController line = companionPhone();
         shell("appops set " + context.getPackageName() + " MANAGE_ONGOING_CALLS allow");
+        // Otherwise the binding or the dial request of another test could stand in for this one.
+        line.companionCall.disarm();
+        until(() -> !isServiceBound());
+
         telecom.placeCall(Uri.fromParts("tel", OWNERS_NUMBER, null), new Bundle());
         // Telecom refuses a second call while this one is still dialling.
         until(() -> shell("dumpsys telecom").contains("state=ACTIVE"));
@@ -248,6 +252,11 @@ public class PhoneLineCompanionKeysTest {
         return context.getSystemService(AppOpsManager.class).unsafeCheckOpNoThrow(
             "android:manage_ongoing_calls", Process.myUid(), context.getPackageName()
         ) == AppOpsManager.MODE_ALLOWED;
+    }
+
+    private boolean isServiceBound() {
+        String service = context.getPackageName() + "/" + PhoneLineCompanionInCallService.class.getName();
+        return shell("dumpsys activity services " + service).contains("ServiceRecord{");
     }
 
     private static boolean stateIs(PhoneLineCallController line, int state) {
