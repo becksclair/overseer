@@ -249,17 +249,20 @@ describe("a yes is used once", () => {
 
 describe("a yes counts only for what the card showed", () => {
   test.each([
-    ["other words", [script("See you at nine")]],
-    ["another draft", [script("See you at eight", "k-other")]],
-  ] as [string, Step[]][])("%s: nothing is sent, and the card says why", async (_, steps) => {
+    ["other words", script("See you at nine"), "What is different: the words."],
+    ["another draft", script("See you at eight", "k-other"), "but it is another draft"],
+  ] as const)("%s: nothing is sent, and the new card says why", async (_, step, why) => {
     const its = await aside();
-    its.work.followInWorkers(steps);
+    its.work.followInWorkers([step]);
     its.desk.approve(its.card);
     await until(() => its.stands()?.state === "closed");
     await until(() => its.status() === "completed");
     expect(its.stands()?.closed).toBe("changed");
     expect(its.approved()).toBe("not_run");
+    expect((await its.desk.card(its.card)).reason).toContain(why);
     expect(its.sent()).toEqual([]);
+    await its.desk.say("later", "Did it go out?", [], [{ says: "Not yet." }]);
+    expect(its.work.requests.at(-1)!.text).toContain("was not what they had approved");
   });
 
   test.each([

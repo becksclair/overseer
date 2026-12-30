@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import type { PluginMcpApproval } from "@overseer/protocol";
+import type { OutgoingMessage, PluginMcpApproval } from "@overseer/protocol";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import { tableExists } from "./main-conversation.ts";
 import type { Recipient } from "./owner-asked.ts";
@@ -60,6 +60,8 @@ export type OpenCard = {
   server: string;
   shown: OwnerCard;
   text: OpenCardText | undefined;
+  /** What they said yes to, to say what is different if something is. It is never saved. */
+  approved?: OutgoingMessage | undefined;
   /** Salted for this card alone. */
   salt: string;
   account: string;

@@ -565,11 +565,80 @@ export const whenWritten = (at: number, timeZone: string | undefined): Words => 
   return { en: `Written on ${on("en")}.`, "es-ES": `Escrito el ${on("es-ES")}.` };
 };
 
-export const notAsApproved = reason(
-  "What would be sent now is not what you approved, so nothing was sent on that approval. This is the message as it stands now.",
-  "What would go out now is not what you approved, so nothing was sent. This is the message as it is now.",
-  "Lo que saldría ahora no es lo que aprobaste, así que no se envió nada. Este es el mensaje tal como está ahora.",
-);
+const comma = new Intl.ListFormat("en", { type: "unit" });
+
+/** Whom a message goes to, as its card shows them. */
+const recipients = (message: OutgoingMessage) =>
+  "recipient" in message
+    ? [message.recipient.name, message.recipient.number].filter((part) => part !== undefined)
+    : [...message.to, ...message.cc, ...message.bcc].map(({ email }) => email);
+
+function partsOf(message: OutgoingMessage) {
+  const {
+    attachments,
+    text,
+    hiddenCharacters: _hidden,
+    mayAlreadyBeSent: _sent,
+    ...rest
+  } = message;
+  const { subject, plainText, recipient, to, cc, bcc, ...others }: Record<string, unknown> = rest;
+  return {
+    to: [recipient, to, cc, bcc],
+    words: [text, subject, plainText],
+    files: attachments.map(({ name, size }) => [name, size]),
+    others,
+  };
+}
+
+/** In what the message that would go out now differs from the one that the owner approved. */
+function differences(approved: OutgoingMessage, now: OutgoingMessage): Reason[] {
+  const [before, after] = [partsOf(approved), partsOf(now)];
+  const isOther = (part: keyof typeof before) => !Bun.deepEquals(before[part], after[part]);
+  const earlier = comma.format(recipients(approved));
+  const found = [
+    isOther("to") &&
+      reason(
+        `the recipient, which was ${quotedLabel(earlier)}`,
+        `who it goes to (before: ${earlier})`,
+        `a quién va (antes: ${earlier})`,
+      ),
+    isOther("words") && reason("the words", "the words", "el texto"),
+    isOther("files") && reason("the attachments", "the attachments", "los archivos adjuntos"),
+    isOther("others") &&
+      reason(
+        "how it is sent or what it answers",
+        "how it is sent or what it answers",
+        "cómo sale o a qué responde",
+      ),
+  ].filter((part) => part !== false);
+  // Such as another draft with the same words, or another file with the same name.
+  return found.length
+    ? found
+    : [
+        reason(
+          "nothing that a card shows, but it is another draft or file",
+          "nothing you can see, but it is another draft or file",
+          "nada que se vea, pero es otro borrador u otro archivo",
+        ),
+      ];
+}
+
+/** After a restart nobody knows any more what the approved card said. */
+export function notAsApproved(approved: OutgoingMessage | undefined, now: OutgoingMessage): Reason {
+  const [exact, en, es] = [
+    "What would be sent now is not what you approved, so nothing was sent on that approval.",
+    "What would go out now is not what you approved, so nothing was sent.",
+    "Lo que saldría ahora no es lo que aprobaste, así que no se envió nada.",
+  ];
+  const parts = approved && differences(approved, now);
+  const list = (label: string, part: keyof Reason) =>
+    parts ? `${label}: ${comma.format(parts.map((one) => one[part]))}. ` : "";
+  return reason(
+    `${exact} ${list("What is different", "exact")}This is the message as it stands now.`,
+    `${en} ${list("What is different", "en")}This is the message as it is now.`,
+    `${es} ${list("Lo que ha cambiado", "es-ES")}Este es el mensaje tal como está ahora.`,
+  );
+}
 export const otherAccount = reason(
   "The plugin's sign-in or settings are not those that you approved the message with, so nothing was sent on that approval.",
   "The app's sign-in or settings are not the ones you approved this with, so nothing was sent. Please check it once more.",

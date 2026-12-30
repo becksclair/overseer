@@ -350,6 +350,16 @@ const BECAME: Record<Acted["state"] | PhoneActionOpen, string> = {
     "It was not done then. The phone answered that it is due after the call, and it does not report whether it has happened.",
 };
 
+/** Why nothing was sent on a card that had stayed open until the owner approved it. */
+const NOT_SENT: Partial<Record<CardClosed, string>> = {
+  changed:
+    "What would have gone out by then was not what they had approved, so nothing was sent on that approval. It takes a new card, which says what is different.",
+  account:
+    "The plugin's sign-in or settings were not those that they had approved it with, so nothing was sent on that approval. It takes a new card.",
+  unused:
+    "The worker did not make the approved call, so nothing was sent on that approval. It takes a new card.",
+};
+
 /** After the run was cut off, nobody reports what the plugin answered. */
 const ANSWERED = "The plugin answered it without an error.";
 const UNTRACKED = "Overseer has no record of how it ended.";
@@ -484,7 +494,7 @@ export const callAsks = (
   });
 
 /** For the operator, which cannot see the cards and hears of a tap only from the owner. */
-export function ownerCardBrief(card: OwnerCard, clock: Clock): string {
+export function ownerCardBrief(card: OwnerCard, clock: Clock, closed?: CardClosed): string {
   const { at, state, isAsked, cutOff } = card;
   const what = askedOn(card);
   const time = clock.full(new Date(at).toISOString());
@@ -501,6 +511,8 @@ export function ownerCardBrief(card: OwnerCard, clock: Clock): string {
     const went = state === "not_run" ? "needed no card" : "was sent off without a card";
     return `On ${time} ${what} ${went}, as the owner had asked for exactly it. ${became}${cameToNothing(state) ? " They have not been shown that." : ""}`;
   }
+  const kept = closed && state === "not_run" && NOT_SENT[closed];
+  if (kept) return `On ${time} the owner approved ${what}. ${kept}`;
   const unseen = cameToNothing(state)
     ? " The card closed and did not show them that. If they say that they tapped it, it may be this same tap and not another try."
     : "";
@@ -1268,7 +1280,12 @@ export class PluginApprovals {
       .immediate();
     this.#upAt.set(shown, shown.at);
     Object.assign(shown, yes);
-    Object.assign(card, { state: "approved", since: now, text: undefined });
+    Object.assign(card, {
+      state: "approved",
+      since: now,
+      text: undefined,
+      approved: text?.card.args.message,
+    });
     this.#report({ ...reported(shown), state: "approved" });
     this.#reviewWaiting();
     this.asides.onChanged?.(shown.sessionId);
@@ -1520,7 +1537,8 @@ export class PluginApprovals {
           if (card.state !== "waiting" && toldBeside?.has(card.approvalId))
             return onCall && `About ${askedOn(card)}, which is told beside this:${onCall}`;
           const attempt = updates.get(card);
-          const brief = ownerCardBrief(card, clock);
+          const { closed } = this.#openStore.get(card.approvalId) ?? {};
+          const brief = ownerCardBrief(card, clock, closed);
           if (!attempt) return brief + onCall;
           if (attempt === "earlier") return `This was an earlier attempt. ${brief}${onCall}`;
           const later = card.cutOff
@@ -2175,7 +2193,7 @@ export class PluginApprovals {
         return approved;
       };
       /** What the owner approved and this run is to send, or why it is not that. */
-      let instead: Extract<CardClosed, "changed" | "account"> | undefined;
+      let instead: Reason | undefined;
       if (options.repeats && message) {
         await this.#settleTwins(options.repeats, signal);
         if (!valid()) return settle("over");
@@ -2199,8 +2217,8 @@ export class PluginApprovals {
         }
         // Whatever else needs their tap is not what they said yes to.
         if (message) {
-          instead = isAccount ? "changed" : "account";
-          this.#closeOpen(repeated, instead);
+          instead = isAccount ? notAsApproved(repeated.approved, message) : otherAccount;
+          this.#closeOpen(repeated, isAccount ? "changed" : "account");
         }
       }
       if (options.repeats && decision === "require_approval" && !message)
@@ -2459,7 +2477,7 @@ export class PluginApprovals {
       };
       const language = cardLanguage(this.ledger, session);
       const reasons: Reason[] = [];
-      if (instead) reasons.push(instead === "changed" ? notAsApproved : otherAccount);
+      if (instead) reasons.push(instead);
       else if (message && doubt) reasons.push(doubt);
       else {
         const bought = purchases.filter(({ what }) => what.state === "approved");
