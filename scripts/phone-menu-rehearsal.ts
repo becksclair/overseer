@@ -24,7 +24,7 @@ import { daemonEnvironment } from "./live-awareness-lab.ts";
 import { WHOLE_MENUS, type WholeMenu } from "./phone-menu-set.ts";
 import { projectOpenAiKey } from "./project-env.ts";
 import { startCall } from "./scripted-call.ts";
-import { createReader, RehearsalLine, WORDS_PER_SECOND } from "./voice-rehearsal.ts";
+import { createReader, menuSpeechMs, RehearsalLine } from "./voice-rehearsal.ts";
 import { WITHOUT_MENU_READER } from "./voice-rehearsal-preload.ts";
 import { loadSelftestBrainEnv, until } from "./voice-selftest.ts";
 
@@ -408,9 +408,7 @@ async function rehearse(options: { calls: readonly Call[]; out: string; withoutR
           async says(text, isStopped) {
             const from = Date.now();
             const said = await line.machineSays(text, isStopped);
-            const saidBy = (part: string) =>
-              from + (part.split(" ").length * 1_000) / WORDS_PER_SECOND;
-            return { said, saidBy };
+            return { said, saidBy: (part) => from + menuSpeechMs(part) };
           },
         });
       } catch (error) {

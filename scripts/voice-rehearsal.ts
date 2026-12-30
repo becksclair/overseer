@@ -18,6 +18,17 @@ import type { Purse } from "./voice-spend.ts";
 
 export const REHEARSAL_MODEL = "gpt-6-luna";
 export const WORDS_PER_SECOND = 3;
+/** How a phone menu speaks, and how long after a word its transcript came, both as on a live call. */
+const MENU_WORDS_PER_SECOND = 2.3;
+const MENU_PAUSE_MS = 350;
+const MENU_LAG_MS = 1_400;
+
+/** How long a phone menu takes to say this. It pauses between two sentences. */
+export function menuSpeechMs(text: string): number {
+  const words = text.trim().split(/\s+/u);
+  const pauses = words.slice(0, -1).filter((word) => word.endsWith(".")).length;
+  return (words.length * 1_000) / MENU_WORDS_PER_SECOND + pauses * MENU_PAUSE_MS;
+}
 /** The breath before an answer. */
 const ANSWER_AFTER_MS = 600;
 /** Two models can say goodbye forever. */
@@ -355,11 +366,18 @@ class Session {
     (this.meanwhile ?? this.history).push({ role: "developer", content });
   }
 
-  /** Words of the other side, as they are spoken. */
-  hear(delta: string, startMs: number, endMs: number) {
+  /** Words of the other side, as they are spoken. Their transcript can take a while. */
+  hear(delta: string, startMs: number, endMs: number, lagMs = 0) {
     this.wake();
     this.meanwhile ??= [];
-    this.emit({ type: "session.input_transcript.delta", delta, start_ms: startMs, end_ms: endMs });
+    const event = {
+      type: "session.input_transcript.delta",
+      delta,
+      start_ms: startMs,
+      end_ms: endMs,
+    };
+    if (lagMs) setTimeout(() => this.emit(event), lagMs);
+    else this.emit(event);
   }
 
   heard(text: string) {
@@ -600,16 +618,19 @@ export class RehearsalLine {
 
   /**
    * A machine at the other end, which talks over her and stops at a key. She takes it for one turn,
-   * as GPT-Live does. Returns what it got to say.
+   * as GPT-Live does, and its words are transcribed as late as there. Returns what it got to say.
    */
   async machineSays(text: string, isStopped: () => boolean): Promise<string> {
     const listener = this.current("assistant");
     if (!listener) throw new Error("Nobody is on the rehearsal line");
+    const from = Date.now();
     let said = "";
     for (const word of text.match(/\S+\s*/gu) ?? []) {
       if (isStopped() || listener.closed) break;
-      await this.words(word, undefined, listener);
+      const at = Date.now() - listener.startedAt;
       said += word;
+      listener.hear(word, at, at + 200, MENU_LAG_MS);
+      await Bun.sleep(Math.max(0, from + menuSpeechMs(said) - Date.now()));
     }
     if (said) listener.heard(said.trim());
     return said.trim();
