@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { applyPublicPersonaSurname, loadBundledPersonas } from "@overseer/personas";
 import { settingsCapabilitiesSchema } from "@overseer/protocol";
-import { ITALIAN_CALLBACK_HINT, italianConstraints } from "./italian-calls.ts";
+import { ITALIAN_CALLBACK_HINTS, italianConstraints } from "./italian-calls.ts";
 import {
   extractVenuePhoneNumber,
   inferLanguageFromPhoneNumber,
@@ -167,19 +167,24 @@ test.each(["it-IT", "es-ES", "en"] as const)(
   },
 );
 
-test("she leaves an Italian call back as a follow-up, and is told nothing against it", () => {
-  const { instructions } = buildExternalPublicPhoneInstructions({
-    persona: personas.get("renata-public"),
-    phoneLine: { martaSurname: "Serrano", kateSurname: "Vance" },
-    callDirection: "inbound",
-    inboundCallbackHint: ITALIAN_CALLBACK_HINT,
-    skyphoneSkills: [],
-    allowOwnerEscalation: false,
-    now: new Date("2026-12-29T09:00:00Z"),
-  });
-  expect(instructions).toContain(ITALIAN_CALLBACK_HINT);
-  expect(instructions).not.toContain("do not create another note");
-});
+test.each(Object.values(ITALIAN_CALLBACK_HINTS))(
+  "she finds out which errand an Italian venue rings back about, and is told nothing against it: %#",
+  (inboundCallbackHint) => {
+    const { instructions } = buildExternalPublicPhoneInstructions({
+      persona: personas.get("renata-public"),
+      phoneLine: { martaSurname: "Serrano", kateSurname: "Vance" },
+      callDirection: "inbound",
+      inboundCallbackHint,
+      skyphoneSkills: [],
+      allowOwnerEscalation: false,
+      now: new Date("2026-12-29T09:00:00Z"),
+    });
+    expect(inboundCallbackHint).toContain("match_pending_callback");
+    expect(instructions).toContain(inboundCallbackHint);
+    expect(instructions).not.toContain("do not create another note");
+    expect(instructions).not.toContain("prendi il messaggio e riferisci");
+  },
+);
 
 describe("what an Italian venue said", () => {
   const context: PhoneOutcomeExtractionContext = {

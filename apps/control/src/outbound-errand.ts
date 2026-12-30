@@ -59,7 +59,7 @@ import {
 import type { ActionDetails } from "./action-review.ts";
 import { errandCard } from "./errand-card.ts";
 import type { FastmailReadBinding } from "./fastmail-read.ts";
-import { ITALIAN_CALLBACK_HINT, italianConstraints } from "./italian-calls.ts";
+import { ITALIAN_CALLBACK_HINTS, italianConstraints } from "./italian-calls.ts";
 import type { HindsightIntegration } from "./hindsight-capture.ts";
 import type { HindsightRecallBackend, HindsightRecallHitRaw } from "./hindsight-phone-recall.ts";
 import {
@@ -1864,7 +1864,7 @@ function buildNonDisclosingCallbackHint(
   matchMode: Exclude<CallbackMatchMode, "none">,
   locale: OutboundTargetLanguage,
 ): string {
-  if (locale === "it-IT") return ITALIAN_CALLBACK_HINT;
+  if (locale === "it-IT") return ITALIAN_CALLBACK_HINTS[matchMode];
   const isSpanish = locale === "es-ES";
   if (matchMode === "single_exact") {
     return isSpanish
