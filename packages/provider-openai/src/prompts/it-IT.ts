@@ -94,9 +94,9 @@ export const IT_OPENAI_LIVE_PROMPTS: OpenAiLivePrompts = {
   codeSlip: ({ said, code, heard }) =>
     `Un codice o un numero che hai appena detto ti è uscito sbagliato, anche se in testa ce l’avevi giusto. Volevi dire: «${said}» Hanno sentito: «${heard}» Quello da correggere: «${code}» Magari si stanno segnando quello sbagliato, quindi correggilo adesso a modo tuo, come quando ti si imbroglia la lingua. Se ce l’hanno già giusto, lascia stare.`,
   menuKeyPressed: (key) =>
-    `È appena stato premuto per te il tasto ${key}, quello che il menu dall’altra parte propone per la cosa che ti serve. Il menu lo sente da sé.`,
+    `È appena stato premuto per te il tasto ${key}, quello che il menu propone per la cosa che ti serve. Il menu lo sente da sé.`,
   folded:
-    "Con quello che hai passato adesso non è partito niente di nuovo. Se su queste parole sapevi già qualcosa, vale ancora l’ultima cosa che hai saputo. Non serve una risposta a parte.",
+    "Con quello che hai passato adesso non è partito niente di nuovo. Se ne sapevi già qualcosa, vale ancora l’ultima cosa che hai saputo. Non serve una risposta a parte.",
   foldedInto: {
     completed:
       "Questo è stato fatto insieme alla richiesta di prima, e quel lavoro è finito. Quello che ne è venuto fuori arriva subito dopo. Non serve una risposta a parte.",
@@ -669,7 +669,7 @@ export const IT_OPENAI_LIVE_PROMPTS: OpenAiLivePrompts = {
   delegateFailed: (isBusy) =>
     `Questa è stata presa per una richiesta nuova, e non è partito niente${isBusy ? ", perché c’era ancora un altro lavoro in corso" : ". Il motivo non è indicato"}. Non è stata messa da parte e non ci sarà un altro tentativo.`,
   callWorkWaits:
-    "Quello che hai passato è al sicuro, ma non è ancora partito. Va avanti da solo e saprai com’è andata, quindi non ripassarlo. Fino ad allora non c’è niente di fatto, e non l’ha ancora ricevuto nemmeno Bex. È solo per te: se chi è in linea aspetta, chiedi un momento. Non dare motivi e non parlare di altri lavori o di altre telefonate.",
+    "Quello che hai passato è al sicuro, ma non è ancora partito. Va avanti da solo e saprai com’è andata, quindi non ripassarlo. Fino ad allora non c’è niente di fatto, e nemmeno Bex l’ha ricevuto. È solo per te: se chi è in linea aspetta, chiedi un momento, senza dare motivi e senza parlare di altri lavori o telefonate.",
   callWorkFailed: ({ outcome, reason }) =>
     `${
       {

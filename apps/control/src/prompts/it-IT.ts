@@ -331,7 +331,7 @@ export const IT_CONTROL_PROMPTS: ControlPrompts = {
   doneFact: (done) =>
     withQuotedNames(["", nameOfDone(done)], (_, name) => `Fatto: ${doneInWords(done, name)}.`),
   phoneOnHold:
-    "Questa telefonata è in attesa sul telefono che la tiene, come quando lì si risponde a un’altra chiamata. Finché non torna, chi è in linea non ti sente, e quello che dice non ti arriva. Il silenzio non vuol dire che la telefonata sia finita. Quando torna, lo saprai qui.",
+    "La telefonata è in attesa sul telefono che la tiene, come quando lì si risponde a un’altra chiamata. Finché non torna, tu e chi è in linea non vi sentite. Il silenzio non vuol dire che sia finita. Quando torna, lo saprai qui.",
   phoneOffHold: (seconds, cutOff) =>
     [
       `La telefonata è tornata. Sul telefono è rimasta in attesa per ${spelledDuration("it-IT", seconds)}.`,
@@ -341,7 +341,7 @@ export const IT_CONTROL_PROMPTS: ControlPrompts = {
         "Sembra che stessero parlando quando la linea si è interrotta, quindi può darsi che quello che dicevano non ti sia arrivato.",
       cutOff?.hers &&
         "Stavi parlando quando la linea si è interrotta o quando è tornata, o avevi appena finito, quindi può darsi che ne abbiano sentito solo una parte.",
-      "In quel tempo in linea non ti ha sentito nessuno. Quello che hanno detto allora non ti è arrivato e non è scritto da nessuna parte, quindi non sai se hanno detto qualcosa.",
+      "In quel tempo in linea non ti ha sentito nessuno. Se loro hanno detto qualcosa, non ti è arrivato e non è scritto da nessuna parte.",
     ]
       .filter(Boolean)
       .join(" "),
