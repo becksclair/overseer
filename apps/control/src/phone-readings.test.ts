@@ -41,7 +41,12 @@ const call = { toolCallId: "lookup" };
 
 function fixture(push?: PhoneRefresh) {
   let phoneReadings!: PhoneReadings;
-  const clock = { now: Date.parse(then), timeout: new AbortController(), line: false };
+  const clock = {
+    now: Date.parse(then),
+    timeout: new AbortController(),
+    patience: new AbortController(),
+    line: false,
+  };
   const control = toolService((ledger) => {
     phoneReadings = new PhoneReadings(
       ledger.database,
@@ -49,6 +54,7 @@ function fixture(push?: PhoneRefresh) {
       push,
       () => clock.now,
       () => clock.timeout.signal,
+      () => (clock.patience = new AbortController()).signal,
     );
     return { phoneReadings };
   }, "Look up my day");
@@ -56,15 +62,14 @@ function fixture(push?: PhoneRefresh) {
   const id = ledger.androidDevices()[0]!.deviceId;
   const tokens = new AndroidHandoffs(ledger.database);
   if (push) tokens.register(id, "fixture");
+  const send = (method: string, path: string, body: unknown, admin = false) =>
+    fetch(`http://127.0.0.1:${service.port}/v1/android/devices/self/${path}`, {
+      method,
+      headers: admin ? {} : { "x-fixture-device": "1" },
+      body: JSON.stringify(body),
+    });
   const put = async (body: unknown, admin = false) => {
-    const response = await fetch(
-      `http://127.0.0.1:${service.port}/v1/android/devices/self/reading`,
-      {
-        method: "PUT",
-        headers: admin ? {} : { "x-fixture-device": "1" },
-        body: JSON.stringify(body),
-      },
-    );
+    const response = await send("PUT", "reading", body, admin);
     await response.body?.cancel();
     return response.status;
   };
@@ -77,6 +82,7 @@ function fixture(push?: PhoneRefresh) {
     control,
     clock,
     put,
+    send,
     bind,
     id,
     [Symbol.asyncDispose]: () => control[Symbol.asyncDispose](),
@@ -357,3 +363,229 @@ test.each(["read_phone_calendar", "read_phone_location"])(
     expect(plugin.invocations()).toBe(0);
   },
 );
+
+type Asked = { id: string; from: string; to: string };
+const lunch = (day: string, title = `Lunch on ${day}`) => ({
+  title,
+  start: `${day}T12:00:00Z`,
+  endExclusive: `${day}T13:00:00Z`,
+  allDay: false as const,
+});
+
+/** A phone that is asleep: it uploads and learns what is asked for only once it was pushed. */
+function sleeper(on: (asked: Asked[], f: ReturnType<typeof fixture>) => unknown, days = "?days=1") {
+  const pushes: string[] = [];
+  let revision = 1;
+  const f: ReturnType<typeof fixture> = fixture(async (_, kind, urgent) => {
+    pushes.push(`${kind}${urgent ? " urgent" : ""}`);
+    const reading = { ...calendar.reading, observedAt: new Date(f.clock.now).toISOString() };
+    const upload = { ...calendar, reading, revision: ++revision };
+    const response = await f.send("PUT", `reading${days}`, upload);
+    await on(response.status === 200 ? (await response.json()).asked : [], f);
+  });
+  const answer = (id: string, events?: object[]) =>
+    f.send("POST", "calendar-days", {
+      id,
+      ...(events && {
+        reading: { observedAt: new Date(f.clock.now).toISOString(), timeZone: "Etc/UTC", events },
+      }),
+    });
+  const read = (args: object, signal?: AbortSignal) =>
+    f.bind().invoke("read_phone_calendar", args, { ...call, ...(signal && { signal }) });
+  return Object.assign(f, { pushes, answer, read });
+}
+
+test("a phone that is asleep answers for a day two weeks ahead", async () => {
+  const days: object[] = [];
+  await using f = sleeper(async (asked) => {
+    for (const { id, ...range } of asked) {
+      days.push(range);
+      expect((await f.answer(id, [lunch("2026-03-15")])).status).toBe(204);
+    }
+  });
+  await f.put(calendar);
+  expect(await f.read({ from: "2026-03-15" })).toMatchObject({
+    kind: "untrusted",
+    sourceLabels: [{ kind: "calendar" }],
+    data: {
+      readings: [
+        {
+          from: "2026-03-15",
+          to: "2026-03-15",
+          lastKnown: false,
+          events: [lunch("2026-03-15")],
+        },
+      ],
+    },
+  });
+  expect(days).toEqual([{ from: "2026-03-15", to: "2026-03-15" }]);
+  expect(f.pushes).toEqual(["calendar urgent"]);
+});
+
+test("an answer is new also when the clock of the phone is ahead", async () => {
+  await using f = sleeper(async (asked) => {
+    f.clock.now -= 5_000;
+    for (const { id } of asked)
+      await f.send("POST", "calendar-days", {
+        id,
+        reading: { observedAt: then, timeZone: "Etc/UTC", events: [] },
+      });
+  });
+  await f.put(calendar);
+  const [reading] = ((await f.read({ from: "2026-03-15" })) as any).data.readings;
+  expect(reading).toMatchObject({ lastKnown: false, events: [] });
+});
+
+test("a call and the chat that ask for different days at once each get their own", async () => {
+  const both = Promise.withResolvers<Asked[]>();
+  await using f = sleeper((asked) => {
+    if (asked.length === 2) both.resolve(asked);
+  });
+  await f.put(calendar);
+  const reads = ["2026-03-15", "2026-04-20"].map((from) => f.read({ from }));
+  for (const { id, from } of (await both.promise).toReversed()) await f.answer(id, [lunch(from)]);
+  const [first, second] = await Promise.all(reads);
+  expect(first).toMatchObject({ data: { readings: [{ events: [lunch("2026-03-15")] }] } });
+  expect(second).toMatchObject({ data: { readings: [{ events: [lunch("2026-04-20")] }] } });
+});
+
+test.each([
+  [
+    "it does not answer",
+    "?days=1",
+    "did not answer",
+    (_: Asked[], f: any) => f.clock.patience.abort(),
+  ],
+  ["its app is older", "", "from before", () => {}],
+  [
+    "its calendar does not answer",
+    "?days=1",
+    "could not read",
+    ([asked]: Asked[], f: any) => f.send("POST", "calendar-days", { id: asked!.id }),
+  ],
+  [
+    "it cannot be pushed",
+    "?days=1",
+    "could not wake",
+    () => {
+      throw new Error("offline");
+    },
+  ],
+] as const)("days that nobody could read are unknown, not free: %s", async (_, days, why, on) => {
+  await using f = sleeper(on, days);
+  await f.put(calendar);
+  const far = await f.read({ from: "2026-03-15" });
+  expect(far).toMatchObject({ kind: "unavailable" });
+  expect(JSON.stringify(far)).toContain(why);
+  expect(JSON.stringify(far)).toContain("not free");
+
+  // The copy that it keeps here holds the days until the 4th, and only those.
+  f.clock.now += 120_000;
+  const partly = await f.read({ from: "2026-03-01", to: "2026-03-15" });
+  expect(partly).toMatchObject({
+    kind: "untrusted",
+    data: {
+      readings: [
+        {
+          unknown: expect.stringContaining(why),
+          copy: {
+            covers: { from: "2026-02-27", to: "2026-03-04" },
+            lastKnown: expect.any(Boolean),
+            events: calendar.reading.events,
+          },
+        },
+      ],
+    },
+  });
+});
+
+test("days that a new copy holds need no answer of their own, so an older app has them too", async () => {
+  await using f = sleeper(() => {}, "");
+  await f.put(calendar);
+  const near = { from: "2026-03-01", to: "2026-03-04" };
+  const found = { data: { readings: [{ ...near, events: calendar.reading.events }] } };
+  expect(await f.read(near)).toMatchObject(found);
+  expect(f.pushes).toEqual([]);
+  f.clock.now += 120_000;
+  const later = await f.read(near);
+  expect(later).toMatchObject(found);
+  expect(JSON.stringify(later)).not.toContain("unknown");
+  expect(f.pushes).toEqual(["calendar urgent"]);
+});
+
+test("what does not fit is left out in whole days, and can be read from there", async () => {
+  const busy = Array.from({ length: 28 }, (_, index) =>
+    new Date(Date.parse("2026-05-01") + index * 86_400_000).toISOString().slice(0, 10),
+  ).flatMap((day) => [lunch(day, "a".repeat(600)), lunch(day, "b".repeat(600))]);
+  await using f = sleeper(async (asked) => {
+    for (const { id } of asked) await f.answer(id, busy);
+  });
+  await f.put(calendar);
+  const all: object[] = [];
+  let from: string | undefined = "2026-05-01";
+  let reads = 0;
+  while (from) {
+    const result = (await f.read({ from, to: "2026-05-28" })) as any;
+    const [reading] = result.data.readings;
+    all.push(...reading.events);
+    from = reading.leftOutFrom;
+    reads++;
+  }
+  expect(reads).toBeGreaterThan(1);
+  expect(all).toEqual(busy);
+});
+
+test("an event of several days is told for each of them, in the time zone of the phone", async () => {
+  const trip = { title: "Trip", start: "2026-03-13", endExclusive: "2026-03-17", allDay: true };
+  const late = {
+    title: "Night train",
+    start: "2026-03-15T23:30:00Z",
+    endExclusive: "2026-03-16T05:00:00Z",
+    allDay: false,
+  };
+  await using f = sleeper(async (asked) => {
+    for (const { id } of asked)
+      await f.send("POST", "calendar-days", {
+        id,
+        reading: { observedAt: then, timeZone: "Asia/Tokyo", events: [trip, late] },
+      });
+  });
+  await f.put(calendar);
+  const titles = async (from: string) =>
+    ((await f.read({ from })) as any).data.readings[0].events.map((one: any) => one.title);
+  expect(await titles("2026-03-14")).toEqual(["Trip"]);
+  expect(await titles("2026-03-16")).toEqual(["Trip", "Night train"]);
+  expect(await titles("2026-03-17")).toEqual([]);
+});
+
+test("only the phone that is asked can answer, and one that stops sharing meanwhile is left out", async () => {
+  const asked = Promise.withResolvers<Asked>();
+  await using f = sleeper((all) => asked.resolve(all[0]!));
+  await f.put(calendar);
+  const pending = f.read({ to: "2026-03-15" });
+  const { id } = await asked.promise;
+  const reading = { observedAt: then, timeZone: "Etc/UTC", events: [] };
+  expect((await f.send("POST", "calendar-days", { id, reading }, true)).status).toBe(403);
+  expect((await f.send("POST", "calendar-days", { id, reading: {} })).status).toBe(400);
+  expect((await f.answer(crypto.randomUUID(), [])).status).toBe(204);
+  await f.send("PUT", "reading?days=1", { ...calendar, reading: null, revision: 9 });
+  expect(await pending).toMatchObject({ kind: "unavailable" });
+});
+
+test("whoever asked can leave, and days in the wrong order are refused", async () => {
+  const asked = Promise.withResolvers<void>();
+  await using f = sleeper(() => asked.resolve());
+  await f.put(calendar);
+  const leaving = new AbortController();
+  const pending = f.read({ from: "2026-03-15" }, leaving.signal);
+  await asked.promise;
+  leaving.abort();
+  expect(await pending).toMatchObject({ kind: "denied" });
+  for (const args of [
+    { from: "2026-03-15", to: "2026-03-14" },
+    { from: "next week" },
+    { date: "2026-03-15" },
+  ])
+    expect(await f.read(args)).toMatchObject({ kind: "denied" });
+  f.clock.patience.abort();
+});

@@ -8,6 +8,7 @@ import android.location.LocationManager;
 import android.os.Handler;
 import android.os.Looper;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import org.json.JSONException;
@@ -94,16 +95,34 @@ final class PhoneReading {
             .put("canRefresh", shared && refresh).put("reading", shared ? reading : JSONObject.NULL);
     }
 
+    private static JSONObject observed(CallCalendar.Query<JSONObject> calendar) throws JSONException {
+        Instant at = Instant.now();
+        JSONObject reading = calendar.run();
+        reading.remove("scope");
+        return reading.put("observedAt", at.toString());
+    }
+
+    /** What the computer asked for in answer to an upload. Null once the calendar is no longer shared. */
+    static JSONObject days(Context context, JSONObject asked) throws JSONException {
+        if (!CallCalendar.enabled(context)) return null;
+        JSONObject answer = new JSONObject().put("id", asked.getString("id"));
+        LocalDate first = LocalDate.parse(asked.getString("from"));
+        LocalDate last = LocalDate.parse(asked.getString("to"));
+        try {
+            return answer.put("reading", observed(() -> CallCalendar.read(context, first, last)));
+        } catch (RuntimeException | JSONException unavailable) {
+            // Without a reading it says that the calendar did not answer. That is not an empty day.
+            return CallCalendar.enabled(context) ? answer : null;
+        }
+    }
+
     static JSONObject read(Context context, String pairing, String operation, boolean first) throws Exception {
         if (CALENDAR.equals(operation)) {
             long revision = revision(context);
             JSONObject reading = null;
             if (CallCalendar.enabled(context)) {
-                Instant observed = Instant.now();
                 try {
-                    reading = CallCalendar.read(context, true);
-                    reading.remove("scope");
-                    reading.put("observedAt", observed.toString());
+                    reading = observed(() -> CallCalendar.read(context, true));
                 } catch (RuntimeException | JSONException unavailable) {
                     // A permission change is a withdrawal. A busy provider is not an empty calendar.
                 }

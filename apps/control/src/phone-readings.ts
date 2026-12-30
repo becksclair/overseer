@@ -2,7 +2,8 @@ import type { OperatorToolBinding } from "@overseer/operator-contract";
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
 import { untilAborted } from "./live-context-briefing.ts";
-import { deviceCalendar } from "./device-calendar.ts";
+import { dayIn, daysOf, deviceCalendar } from "./device-calendar.ts";
+import { fitting } from "./phone-records.ts";
 
 const common = {
   revision: z.int().positive(),
@@ -30,9 +31,15 @@ export const phoneUpdate = z.discriminatedUnion("kind", [
     requested: z.boolean().optional(),
   }),
 ]);
+/** The events of the days that a phone was asked for. Without a reading, it could not read them. */
+export const calendarDays = z.strictObject({ id: z.uuid(), reading: calendar.optional() });
 type Update = z.infer<typeof phoneUpdate>;
 type Kind = Update["kind"];
-export type PhoneRefresh = (token: string, kind: Kind) => Promise<void>;
+type Calendar = z.infer<typeof calendar>;
+/** The first and the last day, in the time zone of the phone. */
+type Days = { from: string; to: string };
+/** An `urgent` one also wakes a phone that is asleep. */
+export type PhoneRefresh = (token: string, kind: Kind, urgent?: boolean) => Promise<void>;
 type Device = {
   id: string;
   token: string | null;
@@ -43,38 +50,85 @@ type Device = {
 
 const freshness =
   "If lastKnown, say how old it is (if the phone clock is ahead, age is unknown). A later change may be missing.";
-const tool = (kind: Kind, description: string) => ({
+const tool = <T extends z.ZodType>(kind: Kind, description: string, inputSchema: T) => ({
   name: `read_phone_${kind}`,
   description: description + " " + freshness,
-  inputSchema: z.strictObject({}),
+  inputSchema,
   validateRawArguments: true as const,
 });
+const days = z.strictObject({ from: z.iso.date().optional(), to: z.iso.date().optional() });
 export const phoneTools = {
   calendar: tool(
     "calendar",
-    "Read the owner's shared phone calendars, including responses and availability, from two days before observedAt to three days after in the phone's time zone. It says nothing about any other date, so never take one as free from it. For another date read the owner's connected calendar app, if there is one.",
+    "Read the owner's shared phone calendars, including responses and availability. For any date, past or to come, pass from and to: the first and the last day, in the phone's time zone. One of them alone means that day. The phone itself is asked, which can take some seconds. Without them it answers from the copy that the phone keeps here, from two days before observedAt to three days after. A day that no reading covers is unknown, not free. If leftOutFrom is there, events that start on that day or later are left out, so ask again from it.",
+    days,
   ),
   location: tool(
     "location",
     "Get the owner's phone location, including observation time and accuracy when known. Use its coordinates as the center for nearby places.",
+    z.strictObject({}),
   ),
 };
 export const phoneReadNames = new Set(Object.values(phoneTools).map((entry) => entry.name));
 const key = (id: string, kind: Kind) => `${kind}:${id}`;
 const recent = (age: number) => age >= 0 && age < 60_000;
 
+const DAY_MS = 86_400_000;
+const moved = (day: string, by: number) =>
+  new Date(Date.parse(day) + by * DAY_MS).toISOString().slice(0, 10);
+/** The days that the copy a phone keeps here holds, as `CallCalendar.Window.around` reads them. */
+function covered({ observedAt: at, timeZone }: Calendar): Days {
+  const day = dayIn(timeZone).format(Date.parse(at));
+  return { from: moved(day, -2), to: moved(day, 3) };
+}
+
+/** Its events of these days, in whole days and as many as fit in one answer. */
+function eventsOf({ events, timeZone }: Calendar, { from, to }: Days) {
+  const date = dayIn(timeZone);
+  const byDay = new Map<string, Calendar["events"]>();
+  for (const event of events) {
+    const { first, last } = daysOf(event, date);
+    if (last < from || first > to) continue;
+    const day = first < from ? from : first;
+    const ofDay = byDay.get(day);
+    if (ofDay) ofDay.push(event);
+    else byDay.set(day, [event]);
+  }
+  const all = [...byDay].toSorted(([a], [b]) => (a < b ? -1 : 1));
+  const shown = [...fitting(all)];
+  return {
+    events: shown.flatMap(([, ofDay]) => ofDay),
+    ...(shown.length < all.length && { leftOutFrom: all[shown.length]![0] }),
+  };
+}
+
+const UNANSWERED = {
+  noPush: "Overseer could not wake this phone, so it was not asked for these days.",
+  noAnswer:
+    "The phone did not answer in time. It may be off or without a connection, or need longer for this many days.",
+  olderApp:
+    "The Overseer app on this phone is from before it could read other days. An update helps.",
+  unread: "The phone answered that it could not read its calendar just now.",
+};
+type Answer = Calendar | keyof typeof UNANSWERED;
+type Asked = { device: string; days: Days; answer: (answer: Answer) => void };
+
 /** One copy per source per paired device. Only the authenticated device route can update it. */
 export class PhoneReadings {
   readonly #pending = new Map<string, ReturnType<typeof Promise.withResolvers<void>>>();
+  readonly #asked = new Map<string, Asked>();
   constructor(
     private readonly database: Database,
     private readonly isOwnerPhone: (id: string) => boolean,
     private readonly push?: PhoneRefresh,
     private readonly now = Date.now,
     private readonly deadline = () => AbortSignal.timeout(5_000),
+    /** How long a phone may take to wake up and read the days it is asked for. */
+    private readonly patience = () => AbortSignal.timeout(15_000),
   ) {}
 
-  accept(id: string, update: Update) {
+  /** `answersDays` says that the app looks at what `asked` returns. */
+  accept(id: string, update: Update, answersDays = false) {
     const { kind, revision, reading, canRefresh } = update;
     // A device moved to the phone line can still withdraw its own old copy.
     if (reading !== null && !this.isOwnerPhone(id)) return false;
@@ -105,7 +159,22 @@ export class PhoneReadings {
         (reading && recent(this.now() - Date.parse(reading.observedAt))))
     )
       this.#pending.get(key(id, kind))?.resolve();
+    // Neither one that stopped sharing nor an older app will answer.
+    if (updated.changes && kind === "calendar" && (reading === null || !answersDays))
+      for (const asked of this.#asked.values()) if (asked.device === id) asked.answer("olderApp");
     return true;
+  }
+
+  /** What this phone is being asked for. */
+  asked(device: string) {
+    return [...this.#asked].flatMap(([id, asked]) =>
+      asked.device === device ? [{ id, ...asked.days }] : [],
+    );
+  }
+
+  answer(device: string, { id, reading }: z.infer<typeof calendarDays>) {
+    const asked = this.#asked.get(id);
+    if (asked?.device === device) asked.answer(reading ?? "unread");
   }
 
   #phones(kind: Kind) {
@@ -140,6 +209,83 @@ export class PhoneReadings {
     return answer.promise.finally(() => this.#pending.delete(name));
   }
 
+  /** Wakes the phone and waits for its events of these days, or for why there are none. */
+  async #ask(phone: Device, wanted: Days): Promise<Answer> {
+    const copy = this.#copy(phone, wanted);
+    if (copy?.isEnough) return copy.reading;
+    if (!this.push || !phone.token) return "noPush";
+    const id = crypto.randomUUID();
+    const { promise, resolve } = Promise.withResolvers<Answer>();
+    this.#asked.set(id, { device: phone.id, days: wanted, answer: resolve });
+    this.patience().addEventListener("abort", () => resolve("noAnswer"), { once: true });
+    try {
+      void this.push(phone.token, "calendar", true).catch(() => resolve("noPush"));
+      return await promise;
+    } finally {
+      this.#asked.delete(id);
+    }
+  }
+
+  /** The copy that a phone keeps here, if it holds any of these days. */
+  #copy(phone: Device, wanted: Days) {
+    if (!phone.reading) return;
+    const reading = JSON.parse(phone.reading) as Calendar;
+    const covers = covered(reading);
+    if (covers.to < wanted.from || covers.from > wanted.to) return;
+    const hasAll = covers.from <= wanted.from && covers.to >= wanted.to;
+    return { reading, covers, isEnough: hasAll && this.#ageOf(reading).lastKnown === false };
+  }
+
+  #ageOf({ observedAt: at }: { observedAt: string }) {
+    const age = this.now() - Date.parse(at);
+    return { ageSeconds: age < 0 ? null : Math.floor(age / 1000), lastKnown: !recent(age) };
+  }
+
+  /** What each phone has on these days, or why that is unknown. */
+  async #days(wanted: Days) {
+    const answers = new Map(
+      await Promise.all(
+        this.#phones("calendar").map(
+          async (phone) => [phone.id, await this.#ask(phone, wanted)] as const,
+        ),
+      ),
+    );
+    // What a phone answers now is new, also if its clock is ahead.
+    const told = (reading: Calendar, age: object = { lastKnown: false }) => ({
+      observedAt: reading.observedAt,
+      ...age,
+      timeZone: reading.timeZone,
+      ...eventsOf(reading, wanted),
+    });
+    const known = (phone: Device, answer: Answer) => {
+      if (typeof answer === "object") return told(answer);
+      const copy = this.#copy(phone, wanted);
+      // An older app, or a phone that could not read the days, may still have sent a new copy.
+      if (copy?.isEnough) return told(copy.reading);
+      const unknown = UNANSWERED[answer];
+      if (!copy) return { unknown };
+      const { reading, covers } = copy;
+      return { unknown, copy: { covers, ...told(reading, this.#ageOf(reading)) } };
+    };
+    // A revocation or a change of phone-line role during the wait takes effect here too.
+    return this.#phones("calendar").flatMap((phone) => {
+      const answer = answers.get(phone.id);
+      if (!answer) return [];
+      return [Object.assign({ device: phone.displayName }, wanted, known(phone, answer))];
+    });
+  }
+
+  /** What each phone last sent, once those that can have been asked for something newer. */
+  async #latest(kind: Kind) {
+    await Promise.all(this.#phones(kind).map((phone) => this.#refresh(kind, phone)));
+    // A revocation or a change of phone-line role during the wait takes effect here too.
+    return this.#phones(kind).flatMap(({ reading, displayName }) => {
+      if (!reading) return [];
+      const value = JSON.parse(reading);
+      return [{ ...value, device: displayName, ...this.#ageOf(value) }];
+    });
+  }
+
   /** Refresh the same paired phones as a location read. A stale fix cannot answer "near me". */
   async currentLocation() {
     await Promise.all(this.#phones("location").map((phone) => this.#refresh("location", phone)));
@@ -169,29 +315,25 @@ export class PhoneReadings {
         const kind = kinds.find((source) => phoneTools[source].name === name);
         if (!kind || !phoneTools[kind].inputSchema.safeParse(args).success || signal?.aborted)
           return { kind: "denied", reason: "Invalid phone read." };
-        const refresh = Promise.all(this.#phones(kind).map((phone) => this.#refresh(kind, phone)));
-        if (signal) {
-          try {
-            await untilAborted(refresh, signal);
-          } catch (error) {
-            if (!signal.aborted) throw error;
-            return { kind: "denied", reason: "The phone read ended." };
-          }
-        } else await refresh;
-        // A revocation or a change of phone-line role during the wait takes effect here too.
-        const readings = this.#phones(kind).flatMap(({ reading, displayName }) => {
-          if (!reading) return [];
-          const value = JSON.parse(reading);
-          const age = this.now() - Date.parse(value.observedAt);
-          return [
-            {
-              ...value,
-              device: displayName,
-              ageSeconds: age < 0 ? null : Math.floor(age / 1000),
-              lastKnown: !recent(age),
-            },
-          ];
-        });
+        const { from, to } = days.parse(args);
+        const wanted = { from: from ?? to, to: to ?? from } as Days;
+        if (wanted.from > wanted.to)
+          return { kind: "denied", reason: "Invalid phone read. from is later than to." };
+        const read = from || to ? this.#days(wanted) : this.#latest(kind);
+        let readings;
+        try {
+          readings = await (signal ? untilAborted(read, signal) : read);
+        } catch (error) {
+          if (!signal?.aborted) throw error;
+          return { kind: "denied", reason: "The phone read ended." };
+        }
+        if (readings.length && readings.every((one) => "unknown" in one && !one.copy))
+          return {
+            kind: "unavailable",
+            reason: `Nothing is known of these days. They are not free, they are unknown. ${readings
+              .map((one) => `${one.device}: ${one.unknown}`)
+              .join(" ")}`,
+          };
         if (!readings.length)
           return {
             kind: "unavailable",

@@ -34,6 +34,7 @@ import okhttp3.OkHttpClient;
 import okhttp3.RequestBody;
 import okhttp3.Response;
 import org.json.JSONArray;
+import org.json.JSONException;
 import org.json.JSONObject;
 
 public final class HandoffWorker extends Worker {
@@ -46,6 +47,8 @@ public final class HandoffWorker extends Worker {
     private static final String INBOX_NOTIFICATIONS = DEVICE + "/inbox-notifications";
     /** This app shows the cards of the whole conversation, so a tap leads to any of them. */
     private static final String SHOWS_CARDS = "?cards=1";
+    /** This app can read the calendar for the days that the computer asks for. */
+    private static final String ANSWERS_DAYS = "?days=1";
     /** With exponential backoff from 30 seconds, about four hours of a network that cannot reach Overseer. */
     private static final int INBOX_ATTEMPTS = 10;
     /** Room for as many entries as the inbox can hold, with the full title of every due reminder. */
@@ -161,7 +164,7 @@ public final class HandoffWorker extends Worker {
                     || PhoneReading.LAST.equals(operation)) {
                 JSONObject update = PhoneReading.read(context, pairing, operation, getRunAttemptCount() == 0);
                 if (!isStopped() && pairing.equals(SecureCredentialPlugin.pairing(context)))
-                    return share(Network.HTTP, device, update);
+                    return share(Network.HTTP, device, update, asked -> PhoneReading.days(context, asked));
                 return Result.success();
             }
             if (INBOX.equals(operation)) {
@@ -225,10 +228,19 @@ public final class HandoffWorker extends Worker {
             .put("walkingDirections", token != null && walkingDirections));
     }
 
-    static Result share(OkHttpClient client, SecureCredentialPlugin.DeviceConfig device, JSONObject reading)
-            throws Exception {
+    interface CalendarDays { JSONObject read(JSONObject asked) throws JSONException; }
+
+    /** The computer answers an upload of the calendar with the days that somebody waits for. */
+    static Result share(OkHttpClient client, SecureCredentialPlugin.DeviceConfig device, JSONObject reading,
+            CalendarDays days) throws Exception {
+        boolean isCalendar = "calendar".equals(reading.getString("kind"));
         try {
-            request(client, device, DEVICE + "/reading", "PUT", reading);
+            JSONArray asked = request(client, device, DEVICE + "/reading" + (isCalendar ? ANSWERS_DAYS : ""), "PUT",
+                reading).optJSONArray("asked");
+            for (int i = 0; asked != null && i < asked.length(); i++) {
+                JSONObject answer = days.read(asked.getJSONObject(i));
+                if (answer != null) request(client, device, DEVICE + "/calendar-days", "POST", answer);
+            }
             return Result.success();
         } catch (IOException | ExecutionException | TimeoutException failure) {
             // WorkManager persists this network-constrained job, with backoff, across process
