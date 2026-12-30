@@ -265,10 +265,13 @@ describe("Callback recovery through the control runtime", () => {
       outboundRoot ?? realpathSync(mkdtempSync(join(tmpdir(), "overseer-prod-restart-")));
     if (!outboundRoot) {
       cleanups.push(() => rmSync(rootDir, { recursive: true, force: true }));
-      const outbound = Bun.spawnSync([process.execPath, "test", import.meta.path], {
-        env: { ...process.env, OVERSEER_TEST_OUTBOUND_ROOT: rootDir },
-        timeout: GIVE_UP_MS,
-      });
+      const outbound = Bun.spawnSync(
+        [process.execPath, "test", `--timeout=${GIVE_UP_MS}`, import.meta.path],
+        {
+          env: { ...process.env, OVERSEER_TEST_OUTBOUND_ROOT: rootDir },
+          timeout: GIVE_UP_MS,
+        },
+      );
       if (!outbound.success) throw new Error(outbound.stderr.toString());
     } else {
       jest.setSystemTime(Date.now() - 2 * 60 * 60 * 1000);
@@ -597,22 +600,18 @@ describe("Callback recovery through the control runtime", () => {
       openRealtimeCall: true,
     });
 
-    // Verify initial GPT-Live instructions include non-disclosing hint and ZERO private data!
+    // She knows the matter when she picks up, without the limits that are private.
     const createdInbound = stack2.realtime.created.find(
       (call) => call.voiceSessionId === "phone-prod-in-cb-1",
     )!;
     expect(createdInbound).toBeDefined();
     const liveInstructions = createdInbound.persona.effectiveLiveInstructions;
-    expect(liveInstructions).toContain("Pending Callback Handling (Non-Disclosing)");
-    expect(liveInstructions).toContain("match_pending_callback");
-    for (const leaked of [
-      "Calle Privada 99",
-      "Taller Ciclos Norte",
-      "organic ceramic pads",
-      "BK-7741",
-    ]) {
-      expect(liveInstructions).not.toContain(leaked);
-    }
+    const matter = liveInstructions.slice(
+      liveInstructions.indexOf("### Pending Callback Handling"),
+    );
+    expect(matter).toContain("Taller Ciclos Norte");
+    expect(matter).toContain("Queda por saber: price, etaOrTime");
+    expect(matter).not.toMatch(/Bex|85/u);
 
     // Exercise REAL bound operator tools (`match_pending_callback` + wrapped `pa_calendar_create_event`)!
     const boundTools = await operatorTools("phone-prod-in-cb-1", inCall.providerSessionId);

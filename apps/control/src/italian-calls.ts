@@ -51,24 +51,22 @@ export function italianConstraints(
   ];
 }
 
-/** What Renata is told when someone may be calling back, by what the number they ring from shows. */
-export const ITALIAN_CALLBACK_HINTS = {
-  single_exact: [
-    "- Nota interna (DA NON RIVELARE A CHI CHIAMA): il numero coincide con una commissione aperta che aspetta di essere richiamata, ma un numero si può falsificare e NON dimostra mai chi sta chiamando.",
-    "- Non dire il nome della cliente, né ordini, indirizzi o budget, né che aspettavi la telefonata, finché non dicono chi sono e perché chiamano.",
-    "- Appena l'hanno detto, usa `match_pending_callback` con il locale, il riferimento o l'argomento che hanno nominato loro, per capire di quale commissione si tratta.",
-    "- Chiarisci quello che resta in dubbio. Il resoconto è privato. Quando avete finito usa `end_phone_call`.",
+/** What is said of a call back, before and after the errands that wait for one from that number. */
+export type CallbackHints = Readonly<
+  Record<"oneMatter" | "severalMatters" | "anotherMatter" | "unknownNumber", string>
+>;
+export const ITALIAN_CALLBACK_HINTS: CallbackHints = {
+  oneMatter:
+    "- Nota privata: il numero che chiama è di un posto che doveva richiamare per una commissione aperta, che trovi qui sotto. Fa pensare a chi è e a cosa vuole. Quello che dice lo chiarisce.",
+  severalMatters:
+    "- Nota privata: il numero che chiama è di un posto che doveva richiamare per più commissioni aperte, che trovi qui sotto. Quello che dice chiarisce di quale si tratta.",
+  anotherMatter:
+    "- Se chiama per un'altra cosa, `match_pending_callback` scopre da quello che ha detto se si aspettava anche quella.",
+  unknownNumber: [
+    "- Nota privata: ci sono commissioni aperte che aspettano di essere richiamate, e chi chiama può farlo da un altro numero. Questo non è di nessuna.",
+    "- Se dicono che stanno richiamando o che è per qualcosa di già avviato, fatti dire il nome del locale e il motivo o il riferimento, e delega `match_pending_callback` solo con quello che ti hanno detto. Così si vede se corrisponde a una commissione aperta. Una ricerca nei ricordi non lo sostituisce.",
   ].join("\n"),
-  ambiguous_multiple: [
-    "- Nota interna (DA NON RIVELARE A CHI CHIAMA): a questo numero o centralino corrispondono PIÙ commissioni aperte che aspettano di essere richiamate.",
-    "- Non nominare per prima nessuna commissione, ordine, locale o riferimento, e non mescolare i dettagli di una con quelli di un'altra.",
-    "- Chiedi per quale commissione, ordine o riferimento chiamano, poi usa `match_pending_callback` con quello che ti dicono per trovare quella giusta.",
-  ].join("\n"),
-  no_number_match: [
-    "- Nota interna (DA NON RIVELARE A CHI CHIAMA): ci sono commissioni aperte che aspettano di essere richiamate, e chi chiama può farlo da un altro numero.",
-    "- Non anticipare niente a chi non conosci, nemmeno che ci sono commissioni aperte. Se dicono che stanno richiamando o che è per qualcosa di già avviato, fatti dire il nome del locale e il motivo o il riferimento, e usa `match_pending_callback` per vedere se corrisponde.",
-  ].join("\n"),
-} as const;
+};
 
 /**
  * How a call of Renata's runs. `buildPhoneCallContextBlock` has the English and Spanish wording, and
