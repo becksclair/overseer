@@ -69,6 +69,13 @@ export function stopGoalCoding(database: Database, goalId: string) {
   if (changes) queueMicrotask(() => wakeForStop.get(database)?.());
 }
 
+/** The keys of the questions that a job still waits with. Undefined before there was any job. */
+export const openCodingQuestions = (database: Database): string | undefined =>
+  tableExists(database, "coding_questions")
+    ? `SELECT dedupe_key FROM coding_questions JOIN coding_worker_jobs USING (job_id)
+       WHERE content <> '' AND request_id <> '' AND state = 'open'`
+    : undefined;
+
 export const codingQuestion = (database: Database, key: string) =>
   key.startsWith("coding:")
     ? database

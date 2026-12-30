@@ -5,6 +5,7 @@ import type {
   PhoneErrandMandate,
   PhoneErrandPolicy,
 } from "@overseer/protocol";
+import { z } from "zod";
 import type { PhoneErrandProposal } from "./phone-escalation-tool.ts";
 
 /** For calls about a booking or an order. A call that only asks something gives no contact details. */
@@ -91,8 +92,8 @@ export function isWithinBusinessHours(
   const parts = zonedClockParts(date, window.timezone);
   const allowedDays = window.daysOfWeek ?? [0, 1, 2, 3, 4, 5, 6];
   if (!allowedDays.includes(parts.weekday)) return false;
-  const minuteOfDay = parts.hour * 60 + parts.minute;
-  return minuteOfDay >= window.openMinuteOfDay && minuteOfDay < window.closeMinuteOfDay;
+  const minute = minuteOfDay(parts);
+  return minute >= window.openMinuteOfDay && minute < window.closeMinuteOfDay;
 }
 
 /** The moment a local day reaches this minute. */
@@ -157,6 +158,47 @@ export function nextBusinessHoursOpenIso(
 
   // Fallback: 24 hours later if misconfigured.
   return new Date(date.getTime() + 24 * 60 * 60 * 1000).toISOString();
+}
+
+const minuteOfDay = ({ hour, minute }: { hour: number; minute: number }) => hour * 60 + minute;
+
+/** By day, for a venue whose hours nobody knows. */
+export const DAYTIME = { openMinuteOfDay: 10 * 60, closeMinuteOfDay: 21 * 60 };
+
+/**
+ * When a venue can be called if that is not now. If its hours are not known, that is by day, or
+ * around the hour at which it was last on the phone.
+ */
+export function callableFrom(
+  now: Date,
+  hours: PhoneErrandBusinessHoursWindow | null | undefined,
+  spokeAt: Date | undefined,
+  timeZone: string,
+): string | undefined {
+  const window = hours ?? { ...DAYTIME, timezone: timeZone };
+  if (isWithinBusinessHours(now, window)) return undefined;
+  if (!hours && spokeAt) {
+    const minutes = [now, spokeAt].map((at) => minuteOfDay(zonedClockParts(at, timeZone)));
+    const apart = Math.abs(minutes[0]! - minutes[1]!);
+    if (Math.min(apart, 24 * 60 - apart) <= 60) return undefined;
+  }
+  return nextBusinessHoursOpenIso(now, window);
+}
+
+/**
+ * The moment of a time as a model writes it, on the clock of `timeZone` unless it has an offset.
+ * A day without a time lasts until its end.
+ */
+export function momentOf(written: string | undefined, timeZone: string): string | undefined {
+  const day = z.iso.date().safeParse(written?.trim()).data;
+  const time =
+    day !== undefined
+      ? `${day}T23:59`
+      : z.iso.datetime({ local: true, offset: true }).safeParse(written?.trim()).data;
+  if (!time) return undefined;
+  if (z.iso.datetime({ offset: true }).safeParse(time).success) return new Date(time).toISOString();
+  const clock = zonedClockParts(new Date(`${time}Z`));
+  return new Date(zonedMinuteMs(clock, minuteOfDay(clock), timeZone)).toISOString();
 }
 
 const toCents = (amountEur: number) => Math.round(amountEur * 100);

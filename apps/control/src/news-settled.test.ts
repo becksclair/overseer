@@ -73,11 +73,12 @@ const SITES: { what: string; pattern: RegExp; within?: RegExp; sites: Site[] }[]
     sites: [
       site(
         "phone-errand-store",
-        10,
+        12,
         ["store", "over", "kept"],
         "a migration, Reset, saving and its update, a device that is well again, removing, " +
           "marking as read, what was sent on WhatsApp, expiry, and that what came of one request " +
-          "expires together",
+          "expires together; more time for a question that still waits; a question of an errand " +
+          "once it was answered or replaced, or the errand ended, which has an entry of its own",
       ),
       site(
         "worker-jobs",
