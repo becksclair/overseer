@@ -525,6 +525,7 @@ async function startDay(
         voiceSessionId: sessionId,
         providerSessionId: leg().id,
         conversation: () => conversation,
+        said: conversation,
       }),
     /** The voice model has a quiet look taken at what the conversation is about. */
     async wonder(instruction: string) {

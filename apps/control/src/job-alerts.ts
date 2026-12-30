@@ -39,6 +39,7 @@ import {
 import { type Aside, type JobStatus, saveJobItem, saveJobPages } from "./job-items.ts";
 import {
   callOf,
+  eventSources,
   isHiddenReply,
   isHiddenTask,
   lentSources,
@@ -2132,6 +2133,19 @@ export class JobAlerts {
       onError: this.options.onError,
     });
     return { standing: standings[0]!, asksThem };
+  }
+
+  /** What either of them said since then, oldest first, for a reader who was no part of it. */
+  saidSince(sessionId: string, at: string) {
+    const cleared = readCleared(this.#database, sessionId);
+    const [hers, theirs] = (["AssistantTurnFinal", "UserTurnFinal"] as const).map((turn) =>
+      this.#saidSince(sessionId, at, turn, cleared),
+    );
+    const turns = this.#inOrder(sessionId, hers!, theirs!);
+    return {
+      turns: turns.map(({ role, text }) => ({ role, text })),
+      sources: eventSources(this.#database, sessionId, turns),
+    };
   }
 
   /** An errand or a coding job is over, which the inbox has all of. */
