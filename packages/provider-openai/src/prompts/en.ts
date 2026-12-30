@@ -330,6 +330,8 @@ export type OpenAiLivePrompts = {
   /** Goes with that if she did not hand the words over. */
   readonly handOverRest: string;
   readonly notAsked: string;
+  /** For a plan to go somewhere, whose opening hours are looked up meanwhile. */
+  readonly visitToldOf: string;
   readonly noRequestCameThrough: string;
   readonly clipMore: string;
   readonly cutShort: string;
@@ -894,6 +896,8 @@ const EN_PROMPTS: OpenAiLivePrompts = {
     "You did not hand these words over. If she also asked there for something that has to be looked up or done, hand them over now, and they will not be held back. Never say that you will see to it without doing that.",
   notAsked:
     "This was not taken for a request, so nothing was started for it. React to it as a friend would, and if it fits, offer to help in a line, in your own voice. If she says yes, that is a request.",
+  visitToldOf:
+    "This was not taken for a request but for a plan she told you of. Whether the place is open then is already being looked up quietly, and you will hear if that changes the plan. React to it as a friend would, in your own voice.",
   noRequestCameThrough: "No request came through. Ask her to repeat it.",
   clipMore: "(The full result is in the chat.)",
   cutShort: "(cut short)",
