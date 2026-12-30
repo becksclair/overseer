@@ -1,21 +1,24 @@
 import type { Database } from "bun:sqlite";
 import type { OutgoingMessage, PluginMcpApproval, VoiceLocale } from "@overseer/protocol";
+import type { ActionDetails } from "./action-review.ts";
+import type { Words } from "./card-reasons.ts";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import { tableExists } from "./main-conversation.ts";
 import type { Recipient } from "./owner-asked.ts";
 import type { OwnerCard } from "./plugin-approvals.ts";
 import { fingerprint } from "./portable-mcp-target.ts";
+import type { PurchaseOrder } from "./purchase-order.ts";
 
-/** Why a card closed without its message going out on it. */
+/** Why a card closed without its message going out or its action being done on it. */
 export type CardClosed =
   | "declined"
   /** The work it belonged to was changed, stopped or closed. */
   | "withdrawn"
   /** A newer card asks about the same message, or about what it says by now. */
   | "replaced"
-  /** The same message went out another way meanwhile. */
+  /** The same went out or was done another way meanwhile. */
   | "sent"
-  /** The helper would have sent something else than what the owner approved. */
+  /** The helper would have sent or done something else than what the owner approved. */
   | "changed"
   /** The sign-in or the settings of the plugin are not those the card was made with. */
   | "account"
@@ -51,16 +54,54 @@ const NOT_SENT: Record<VoiceLocale, Partial<Record<CardClosed, string>>> = {
   },
 };
 
-/** Why nothing was sent although the owner had approved the card, and what it takes, for a model. */
+const NOT_DONE: typeof NOT_SENT = {
+  en: {
+    ...NOT_SENT.en,
+    replaced: "Nobody knew by then whether the same had been done another way",
+    changed: "What would have been done by then was not what they had approved",
+    file: "A file that it needs was not there any more or could not be opened",
+  },
+  "es-ES": {
+    ...NOT_SENT["es-ES"],
+    replaced: "Para entonces no se sabía si lo mismo se había hecho por otra vía",
+    changed: "Lo que se habría hecho para entonces no era lo que había aprobado",
+    file: "Un archivo que hace falta ya no estaba o no se podía abrir",
+  },
+  "it-IT": {
+    ...NOT_SENT["it-IT"],
+    replaced: "Non si sapeva ancora se l’azione fosse già stata eseguita in un altro modo",
+    changed: "L’azione era diversa da quella approvata",
+    file: "Un file necessario mancava o non si apriva più",
+  },
+};
+
+/** Why nothing was sent or done although the owner had approved the card, and what it takes, for a model. */
 export function notSent(
   locale: VoiceLocale,
-  { closed, isAskedAnew }: { closed?: CardClosed | undefined; isAskedAnew?: true },
+  {
+    closed,
+    sendsMessage,
+    isAskedAnew,
+    differs,
+  }: {
+    closed?: CardClosed | undefined;
+    sendsMessage: boolean;
+    isAskedAnew?: true;
+    differs?: Words;
+  },
 ): string | undefined {
-  const why = closed && NOT_SENT[locale][closed];
+  const why = closed && (sendsMessage ? NOT_SENT : NOT_DONE)[locale][closed];
   if (!why) return undefined;
+  if (locale === "it-IT") {
+    const changes = differs?.[locale] ? ` Cosa è cambiato: ${differs[locale]}.` : "";
+    return `${why}, quindi con quel consenso non è stato ${sendsMessage ? "inviato" : "fatto"} nulla.${changes} ${isAskedAnew ? "È comparsa subito una nuova scheda che lo spiega" : "Serve una nuova scheda"}`;
+  }
+  const changes = differs
+    ? ` ${locale === "en" ? "What is different" : "Lo que ha cambiado"}: ${differs[locale]}.`
+    : "";
   return locale === "en"
-    ? `${why}, so nothing was sent on that approval. ${isAskedAnew ? "A new card that says so was put up for them at once" : "It takes a new card"}`
-    : `${why}, así que no se envió nada con esa aprobación. ${isAskedAnew ? "Enseguida le salió una tarjeta nueva que lo dice" : "Hace falta una tarjeta nueva"}`;
+    ? `${why}, so nothing was ${sendsMessage ? "sent" : "done"} on that approval.${changes} ${isAskedAnew ? "A new card that says so was put up for them at once" : "It takes a new card"}`
+    : `${why}, así que no se ${sendsMessage ? "envió" : "hizo"} nada con esa aprobación.${changes} ${isAskedAnew ? "Enseguida le salió una tarjeta nueva que lo dice" : "Hace falta una tarjeta nueva"}`;
 }
 
 /**
@@ -91,7 +132,34 @@ export type OpenCardText = {
 };
 
 /** How the message was asked for, which a send claims for the request. */
-export type AskedAs = { key?: string; fromDraft?: true };
+export type AskedAs = {
+  key?: string;
+  fromDraft?: true;
+  /** What a request passed to a tool of Overseer's own, to do that after a late yes. Gone after it. */
+  args?: Record<string, unknown>;
+  /** It said what was different in an order, so its yes ends what they had approved before it. */
+  isChanged?: true;
+  /** Only for a purchase. The card says the rest of it. */
+  order?: Pick<PurchaseOrder, "shop" | "price">;
+  /**
+   * How the turn that had the click of a purchase ended: with a result that settles whether it was
+   * made, or without one. Neither, for as long as that goes on.
+   */
+  click?: "settled" | "unclear";
+  /** The helper whose click that is, if it is not the operator's. */
+  clickOf?: string;
+  /** The owner has added something to the request since they answered. */
+  isBeforeAddition?: true;
+  /** By server, the salted sign-ins of the plugins that the helper had open as it asked for a purchase. */
+  signIns?: Record<string, string>;
+  /** The request has heard how its card ended. */
+  isTold?: true;
+};
+
+/** Whose a card is that a request put up itself, with a tool of Overseer's own and no helper. */
+export const ownWorker = (dispatchId: string) => `request:${dispatchId}`;
+export const isOwnCard = ({ agentId, scope }: Pick<OpenCard, "agentId" | "scope">) =>
+  agentId === ownWorker(scope.dispatchId);
 
 export type OpenCard = {
   scope: DaemonToolScope;
@@ -100,7 +168,7 @@ export type OpenCard = {
   shown: OwnerCard;
   text: OpenCardText | undefined;
   /** What they said yes to, to say what is different if something is. It is never saved. */
-  approved?: OutgoingMessage | undefined;
+  approved?: OutgoingMessage | string | undefined;
   /** Salted for this card alone. */
   salt: string;
   account: string;
@@ -140,13 +208,20 @@ export const cardCall = (
     arguments: Record<string, unknown>;
     /** What was in each file that the arguments name. */
     files: readonly string[];
+    /** What the plugin said that it is about. */
+    details?: ActionDetails["details"];
   },
 ) => fingerprint({ salt, call });
 
+// Older releases treat every open_cards row as a helper with a foreign key in its event log.
+const tables = ["open_cards", "own_open_cards"] as const;
+const tableOf = (card: OpenCard) => (isOwnCard(card) ? "own_open_cards" : "open_cards");
+
 /** Forgets the open cards of a session at a Reset. Safe before the table exists. */
 export function purgeOpenCards(database: Database, sessionId: string): void {
-  if (tableExists(database, "open_cards"))
-    database.query("DELETE FROM open_cards WHERE voice_session_id = ?").run(sessionId);
+  for (const table of tables)
+    if (tableExists(database, table))
+      database.query(`DELETE FROM ${table} WHERE voice_session_id = ?`).run(sessionId);
 }
 
 /** Whether a helper's work for these tasks still waits for an answer to a card, or for its message. */
@@ -166,6 +241,15 @@ export function openCardOf(
   return states.some(({ state }) => state === "approved") ? "approved" : "waiting";
 }
 
+/**
+ * Adds the helpers with such a card to work that is selected by its kind and ID. Since a restart they
+ * are at work no more, but go on once the owner has answered.
+ */
+export const helpersOnCards = (database: Database): string =>
+  tableExists(database, "open_cards")
+    ? "UNION ALL SELECT 'helper', agent_id FROM open_cards WHERE state IN ('aside', 'approved')"
+    : "";
+
 /** How each card that can outlive the call that asked stands, for the records of its helper. */
 export function openCardStates(database: Database): ReadonlyMap<string, OpenCardState> {
   if (!tableExists(database, "open_cards")) return new Map();
@@ -180,44 +264,45 @@ export function openCardStates(database: Database): ReadonlyMap<string, OpenCard
 }
 
 /**
- * The cards of helpers' messages that wait for the owner, so that neither time nor a restart takes
- * them away. The exact call is not here: the helper's own transcript has it. The table is created
- * here, without a new ledger schema version, so an earlier build can still open the ledger and
- * leaves the rows alone, and it goes with its session.
+ * Cards that outlive their calls. A helper keeps the call in its transcript. A request
+ * that asked itself keeps its arguments with the card. Both tables go with the session.
  */
 export class OpenCardStore {
   constructor(private readonly database: Database) {
-    database.exec(`
-      CREATE TABLE IF NOT EXISTS open_cards (
-        approval_id TEXT PRIMARY KEY,
-        voice_session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
-        scope TEXT NOT NULL,
-        agent_id TEXT NOT NULL,
-        server TEXT NOT NULL,
-        shown TEXT NOT NULL,
-        text TEXT,
-        salt TEXT NOT NULL,
-        account TEXT NOT NULL,
-        call TEXT,
-        asked TEXT NOT NULL,
-        state TEXT NOT NULL,
-        closed TEXT,
-        since INTEGER NOT NULL
-      ) STRICT;
-      CREATE INDEX IF NOT EXISTS open_cards_session ON open_cards (voice_session_id);
-    `);
+    for (const table of tables)
+      database.exec(`
+        CREATE TABLE IF NOT EXISTS ${table} (
+          approval_id TEXT PRIMARY KEY,
+          voice_session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+          scope TEXT NOT NULL,
+          agent_id TEXT NOT NULL,
+          server TEXT NOT NULL,
+          shown TEXT NOT NULL,
+          text TEXT,
+          salt TEXT NOT NULL,
+          account TEXT NOT NULL,
+          call TEXT,
+          asked TEXT NOT NULL,
+          state TEXT NOT NULL,
+          closed TEXT,
+          since INTEGER NOT NULL
+        ) STRICT;
+        CREATE INDEX IF NOT EXISTS ${table}_session ON ${table} (voice_session_id);
+      `);
   }
 
   all(): OpenCard[] {
     return this.database
-      .query<Row, []>("SELECT * FROM open_cards ORDER BY rowid")
+      .query<Row, []>(`SELECT *, rowid FROM open_cards UNION ALL SELECT *, rowid FROM own_open_cards
+        ORDER BY rowid`)
       .all()
       .map(toCard);
   }
 
   get(approvalId: string): OpenCard | undefined {
     const row = this.database
-      .query<Row, [string]>("SELECT * FROM open_cards WHERE approval_id = ?")
+      .query<Row, [string]>(`SELECT * FROM open_cards WHERE approval_id = ?1
+          UNION ALL SELECT * FROM own_open_cards WHERE approval_id = ?1`)
       .get(approvalId);
     return row ? toCard(row) : undefined;
   }
@@ -225,7 +310,7 @@ export class OpenCardStore {
   add(card: OpenCard): void {
     this.database
       .query(`
-        INSERT INTO open_cards (approval_id, voice_session_id, scope, agent_id, server, shown, text,
+        INSERT INTO ${tableOf(card)} (approval_id, voice_session_id, scope, agent_id, server, shown, text,
           salt, account, call, asked, state, since)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
@@ -246,15 +331,74 @@ export class OpenCardStore {
       );
   }
 
-  forget(approvalId: string): void {
-    this.database.query("DELETE FROM open_cards WHERE approval_id = ?").run(approvalId);
+  forget(card: OpenCard): void {
+    this.database
+      .query(`DELETE FROM ${tableOf(card)} WHERE approval_id = ?`)
+      .run(card.shown.approvalId);
   }
 
   /** Keeps what the operator was told of a card, or that its conversation went on in another thread. */
   note(card: OpenCard): void {
     this.database
-      .query("UPDATE open_cards SET shown = ?, scope = ? WHERE approval_id = ?")
+      .query(`UPDATE ${tableOf(card)} SET shown = ?, scope = ? WHERE approval_id = ?`)
       .run(shownJson(card), JSON.stringify(card.scope), card.shown.approvalId);
+  }
+
+  /** The purchases that a request asked about, in the order in which each came to stand as it does. */
+  orders(dispatchId: string): OpenCard[] {
+    const of = "WHERE shown ->> 'isPurchase' AND scope ->> 'dispatchId' = ?1";
+    return this.database
+      .query<Row, [string]>(`SELECT *, rowid FROM open_cards ${of}
+        UNION ALL SELECT *, rowid FROM own_open_cards ${of} ORDER BY since, rowid`)
+      .all(dispatchId)
+      .map(toCard);
+  }
+
+  /** The owner has added something to a request, which its answered purchases came before. */
+  noteAddition(dispatchId: string): void {
+    for (const card of this.orders(dispatchId))
+      if (card.state === "used" || card.state === "closed")
+        this.noteAsked(card, { isBeforeAddition: true });
+  }
+
+  /** Keeps what else is known by now of how a card was asked for and what came of it. */
+  noteAsked(card: OpenCard, more: Partial<AskedAs>): void {
+    Object.assign(card.asked, more);
+    this.database
+      .query(`UPDATE ${tableOf(card)} SET asked = json_patch(asked, ?) WHERE approval_id = ?`)
+      .run(
+        JSON.stringify(more, (_, value: unknown) => value ?? null),
+        card.shown.approvalId,
+      );
+  }
+
+  /** The cards of one request's own that it has yet to act on or to hear of. */
+  untold(agentId: string): OpenCard[] {
+    return this.database
+      .query<Row, [string]>(
+        `SELECT * FROM own_open_cards WHERE agent_id = ? AND state IN ('approved', 'closed')
+           AND asked ->> 'isTold' IS NULL ORDER BY rowid`,
+      )
+      .all(agentId)
+      .map(toCard);
+  }
+
+  /** The request knows by now how this one ended. */
+  noteTold(approvalId: string): void {
+    this.database
+      .query(
+        "UPDATE own_open_cards SET asked = json_set(asked, '$.isTold', json('true')) WHERE approval_id = ?",
+      )
+      .run(approvalId);
+  }
+
+  /** The request comes back for the calls that the owner approved, as it was cut off before them. */
+  tellAgain(agentId: string): void {
+    this.database
+      .query(
+        "UPDATE own_open_cards SET asked = json_remove(asked, '$.isTold') WHERE agent_id = ? AND state = 'approved'",
+      )
+      .run(agentId);
   }
 
   /**
@@ -264,8 +408,9 @@ export class OpenCardStore {
   move(card: OpenCard, state: OpenCardState, closed?: CardClosed): boolean {
     const { changes } = this.database
       .query(`
-        UPDATE open_cards SET state = ?1, closed = ?2, since = ?3, shown = ?4,
-          text = CASE WHEN ?1 IN ('up', 'aside') THEN text END
+        UPDATE ${tableOf(card)} SET state = ?1, closed = ?2, since = ?3, shown = ?4,
+          text = CASE WHEN ?1 IN ('up', 'aside') THEN text END,
+          asked = CASE WHEN ?1 IN ('used', 'closed') THEN json_remove(asked, '$.args') ELSE asked END
         WHERE approval_id = ?5 AND state = ?6
       `)
       .run(state, closed ?? null, Date.now(), shownJson(card), card.shown.approvalId, card.state);

@@ -150,8 +150,9 @@ async function request(permissionTier: (typeof TIERS)[number]) {
     /** The same from a request in another conversation. */
     asksElsewhere() {
       const epoch = ledger.startSessionConnection("phone", "openai", "desktop");
+      const elsewhere = { sessionId: "phone", taskId: "task-2", dispatchId: "ask-2" };
       return asksToBuy(undefined, {
-        from: bind({ ...scope, sessionId: "phone", connectionEpoch: epoch, taskId: "task-2" }),
+        from: bind({ ...scope, ...elsewhere, connectionEpoch: epoch }),
       });
     },
     /** The same request as a new daemon on the same ledger has it. */

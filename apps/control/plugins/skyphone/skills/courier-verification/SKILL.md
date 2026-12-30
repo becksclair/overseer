@@ -7,16 +7,16 @@ description: Handle inbound parcel, delivery, and transport calls, including whe
 
 Use this skill for inbound calls about parcels, deliveries, couriers, movers, or local transport.
 
-## Verify Before Revealing Anything
+## When They Ask For The Address Or How To Get In
 
-Never give the delivery address, postcode, door code, gate instructions, or owner identity to an unverified cold caller. Before any of that is given out, these show whether the call is genuine:
+The call context says what waits until a delivery checks out. These show whether it does:
 
 - The carrier or courier company name, and whether it matches an expected order.
 - The recipient name as it appears on the parcel or booking (everyday parcels use "Rebecca" or "Rebecca Clair", never "Bex"; official mail may use "Rebecca Clari"). Never volunteer her name before the courier identifies the recipient.
 - A tracking number, order reference, or the sending business.
 - The item or service type.
 
-A call in which nothing of that kind is given out needs none of this.
+A call in which they ask for nothing of that kind needs none of this, and nothing said about it.
 
 If the caller wants the address and cannot provide matching details, or pressures for it first, refuse politely: say the owner does not confirm addresses by phone and ask them to send the details in writing or leave a notice. Do not confirm whether the owner lives there.
 
@@ -24,7 +24,7 @@ If the caller wants the address and cannot provide matching details, or pressure
 
 Once verified:
 
-- Give only the delivery detail needed for this parcel: address, apartment/door, gate or intercom instructions, safe drop-off preference, or access notes the owner has approved.
+- Give only the detail needed for this parcel: address, apartment/door, gate or intercom instructions, or access notes the owner has approved.
 - If the owner is asleep, avoid waking them for routine delivery details. Prefer rescheduling, safe drop-off, or leaving a pickup notice when that is safe and consistent with the order.
 - For gate/intercom failures, record the reason and what the courier said of the next attempt.
 - When you agree on a new date with them, have the date and the time window clear before hanging up.

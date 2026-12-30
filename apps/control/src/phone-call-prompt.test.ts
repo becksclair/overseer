@@ -29,13 +29,28 @@ test.each(["en", "es-ES", "it-IT"] as const)(
 test.each([
   {
     locale: "en",
-    told: ["you can say who you are and that you can help", "you look after the matter for her"],
+    told: [
+      "or takes you for her, does not know whom they have reached until you tell them",
+      "you can say who you are, that you answer for her and that you can help",
+      "you look after the matter for her",
+    ],
   },
   {
     locale: "es-ES",
-    told: ["le puedes decir quién eres y que puedes ayudar", "te ocupas del asunto por ella"],
+    told: [
+      "o te toma por ella, no sabe con quién habla hasta que se lo dices",
+      "le puedes decir quién eres, que atiendes por ella y que puedes ayudar",
+      "te ocupas del asunto por ella",
+    ],
   },
-  { locale: "it-IT", told: ["puoi dire chi sei e che puoi aiutare tu", "te ne occupi per lei"] },
+  {
+    locale: "it-IT",
+    told: [
+      "o ti prende per lei, non sa con chi sta parlando finché non glielo dici",
+      "puoi dire chi sei, che rispondi per lei e che puoi aiutare tu",
+      "te ne occupi per lei",
+    ],
+  },
 ] as const)("only on a call that came in she says for whom she answers ($locale)", (one) => {
   const { locale, told } = one;
   const context = (callDirection: "inbound" | "outbound", goalCall = false) =>
@@ -155,5 +170,50 @@ test.each([
     expect(given("inbound")).toContain(parcels);
     // Told that she can offer a porter's lodge, she did, though nobody had said that there is one.
     expect(given("inbound")).not.toMatch(/porter[ií]a|portineria|porter's lodge|concierge/iu);
+  },
+);
+
+test.each([
+  {
+    locale: "en",
+    persona: "kate-public",
+    tells: "such as where a parcel may be left or when Rebecca is in",
+    home: "when she is available or at home: that you can say",
+    waits: "Only the address and what opens the door wait until",
+    asked: "that comes up only if they ask for it",
+  },
+  {
+    locale: "es-ES",
+    persona: "marta-public",
+    tells: "como dónde se puede dejar un paquete o cuándo está Rebecca en casa",
+    home: "es cuándo puede o cuándo está en casa, y eso sí lo puedes decir",
+    waits: "Solo la dirección y lo que abre la puerta esperan a que",
+    asked: "eso sale solo si lo pide",
+  },
+  {
+    locale: "it-IT",
+    persona: "renata-public",
+    tells: "come dove si può lasciare un pacco o quando Rebecca è in casa",
+    home: "quando può o quando è in casa, e questo puoi dirlo",
+    waits: "Solo l'indirizzo e quello che apre il portone aspettano che",
+    asked: "se ne parla solo se lo chiede",
+  },
+] as const)(
+  "a courier is told what the delivery needs, and hears of a limit only when it is reached ($locale)",
+  async ({ persona, tells, home, waits, asked }) => {
+    const skyphoneSkills = await loadSkyphoneSkills();
+    for (const courierCheckAvailable of [false, true]) {
+      const { instructions } = buildExternalPublicPhoneInstructions({
+        persona: loadBundledPersonas().get(persona),
+        phoneLine: { martaSurname: "", kateSurname: "" },
+        callDirection: "inbound",
+        skyphoneSkills,
+        allowOwnerEscalation: false,
+        courierCheckAvailable,
+      });
+      // Her persona may not forbid what the rules of the call allow.
+      for (const words of [tells, home, waits, asked])
+        expect(instructions.split(words)).toHaveLength(2);
+    }
   },
 );

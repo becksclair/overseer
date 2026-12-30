@@ -80,7 +80,7 @@ import {
 } from "./portable-plugins.ts";
 import { CLICK_HANDED } from "./purchase.ts";
 import { AlsoToCheck, LOOK_BROKE_OFF, LOOK_FILED, LOOK_STOPPED } from "./purchase-look.ts";
-import { HAND_OVER_FIELD, LOOK_FIELD } from "./purchase-order.ts";
+import { HAND_OVER_FIELD, LOOK_FIELD, ORDER_AGAIN } from "./purchase-order.ts";
 import {
   isPhoneCallSession,
   type SessionChannel,
@@ -119,6 +119,7 @@ import {
   draftLeft,
   draftText,
   forLaterReader,
+  isForOwner,
   isMadeUpFor,
   settlesJob,
   STOPPED,
@@ -211,12 +212,12 @@ function pluginEnabled(
 }
 
 const MAX_ACTIVE_AGENTS_PER_SESSION = 6;
-/** What a worker's message card means for the request that waits for the worker. */
-const MESSAGE_CARD_STAYS =
-  "The card stays up after your answer, other requests can go on from then, and the owner is told by itself whether the message went out. But your answer ends this request: you are not called back for it when they tap, and nothing of it is done later. With wait_agent on this worker you are still at the request when they answer the card, however long they take, and learn how it went. What the owner wants done once the message has gone out can be done then, without their asking again. If nothing of this request comes after the message, there is nothing to wait for.";
+/** What a worker's card means for the request that waits for the worker. */
+const CARD_STAYS =
+  "The card stays up after your answer, other requests can go on from then, and the owner is told by itself what came of it. But your answer ends this request: you are not called back for it when they tap, and nothing of it is done later. With wait_agent on this worker you are still at the request when they answer the card, however long they take, and learn how it went. What the owner wants done once that has gone out or is done can follow then, without their asking again. If nothing of this request comes after it, there is nothing to wait for.";
 /** The same for a card that has outlived the work of its worker. */
 const COMES_BACK =
-  "What the owner wants done once it has gone out can still be done for this request: call wait_agent on this worker, and the request stays open until they have answered.";
+  "What the owner wants done once that has gone out or is done can still be done for this request: call wait_agent on this worker, and the request stays open until they have answered.";
 const REQUEST_STAYS =
   "This request stays open until the owner has answered the card, however long they take. Do what can be done now and end your turn. You are called back here with what came of the card, and finish the rest then. They have the card on their screen, so there is nothing that you need to say about it meanwhile.";
 const LOOKUP_CALL_ONLY = "The source can now be read only during a phone call.";
@@ -234,7 +235,11 @@ const REHYDRATABLE_STATUSES: ReadonlySet<BrainSubagentStatus> = new Set([
 
 const READ_APPROVED_CALL = "read_approved_call";
 /** For the turn after a yes that came once the call was over. */
-const REPEAT_APPROVED = `The owner has now approved the message on the card that you had put up. Their yes is for that one call, exactly as you had made it, and it has not been made since. Read it with ${READ_APPROVED_CALL}, then make that same call once through codemode, with the same tool and exactly the same arguments, and nothing else in that script. Do not save or change a draft for it, and do not run your earlier script again. Anything else that you send needs a new card. Then report what came of it.`;
+const REPEAT_APPROVED = {
+  message: `The owner has now approved the message on the card that you had put up. Their yes is for that one call, exactly as you had made it, and it has not been made since. Read it with ${READ_APPROVED_CALL}, then make that same call once through codemode, with the same tool and exactly the same arguments, and nothing else in that script. Do not save or change a draft for it, and do not run your earlier script again. Anything else that you send needs a new card. Then report what came of it.`,
+  action: `The owner has now approved the action on the card that you had put up. Their yes is for that one call, exactly as you had made it, and it has not been made since. Read it with ${READ_APPROVED_CALL}. If what the call does depends on something that can have changed since, such as the page that is open or what is selected, look first, and leave it out if it would not do now what the card said. Otherwise make that same call once through codemode, with the same tool and exactly the same arguments, and nothing else in that script. Then report what came of it, or what has changed.`,
+  purchase: `The owner has now approved the purchase on the card that you had put up. Their yes is for exactly that order and one click, and the click has not been made. Read the order with ${READ_APPROVED_CALL}. ${ORDER_AGAIN} Then report what came of it.`,
+};
 /** How long it waits at most before it tries again to have an approved call made. */
 const REPEAT_AT_MOST_MS = 10 * 60_000;
 /** Whether the yes on a card is yet to be used, and how to end it if nothing comes of it. */
@@ -539,7 +544,7 @@ export type BrainSubagentCoordinatorOptions = {
   placeSearch?: NamedPlaceSearch;
   /** What the main Brain has not heard about the cards on the owner's screen. */
   ownerCardNews?: (voiceSessionId: string, threadGeneration: number) => OwnerCardNews | undefined;
-  /** The cards of a worker that wait on after its call, with those whose message is yet to go out. */
+  /** The cards of a worker that wait on after its call, with those whose call is yet to be made again. */
   openCards?: {
     of: (agentId: string) => readonly OwnerCard[];
     /** Takes them away, because the work that they belong to was changed or called off. */
@@ -855,10 +860,17 @@ const callsOnCards = ({ awaitingApproval, awaitingTurn }: LiveSubagent) => [
   ...awaitingTurn,
 ];
 
-/** Whether all that a worker asks the owner is about messages. Any other card holds its request. */
-const asksOnlyForMessages = (live: LiveSubagent) => {
+/**
+ * Those whose request has to wait for the owner too, and goes on after a restart. A purchase takes
+ * more than its card, and so does a click that could pay again: what the owner lets a worker go on
+ * with there holds only until their request is done.
+ */
+const needRequest = new WeakSet<AwaitedCall>();
+
+/** Whether a request can end while the cards of a worker stay up. */
+const cardsStay = (live: LiveSubagent) => {
   const calls = callsOnCards(live);
-  return calls.length > 0 && calls.every(({ message }) => message !== undefined);
+  return calls.length > 0 && !calls.some((call) => needRequest.has(call));
 };
 
 /** What a worker's unanswered cards ask, for the model that would take them away. */
@@ -951,10 +963,12 @@ function authorizeWorker(
     if (!worker || invocation.decision === "allow") return delegate(invocation);
     const onQueued: typeof invocation.onQueued = (card) => {
       invocation.onQueued?.(card);
+      if (card.needsRequest) needRequest.add(invocation);
       worker.awaitingTurn.add(invocation);
     };
     const onCard: typeof invocation.onCard = (card) => {
       invocation.onCard?.(card);
+      if (card.needsRequest) needRequest.add(invocation);
       worker.awaitingTurn.delete(invocation);
       worker.awaitingApproval.add(invocation);
       onWaiting();
@@ -971,6 +985,8 @@ function authorizeWorker(
   return Object.assign(authorize, {
     followUpLimit: (call: Parameters<NonNullable<typeof authorize.followUpLimit>>[0]) =>
       (live()?.currentAuthorize ?? spawnedWith)?.followUpLimit?.(call),
+    showsNext: (call: Parameters<NonNullable<typeof authorize.showsNext>>[0]) =>
+      (live()?.currentAuthorize ?? spawnedWith)?.showsNext?.(call),
     askedByOwner: () => (live()?.currentAuthorize ?? spawnedWith)?.askedByOwner?.(),
   });
 }
@@ -1016,6 +1032,8 @@ export class BrainSubagentCoordinator {
   #pluginInventoryInflight?: { epoch: number; promise: Promise<CachedPluginInventory> };
   #pluginInventoryEpoch = 0;
   #closed = false;
+  /** For each wait: notes it if only cards are left, and one of them needs the request. */
+  readonly #requestWaits = new Set<() => void>();
   readonly results: WorkerResultStore;
   readonly profiles: WorkerProfileSettingsStore;
   readonly #feed: WorkerResultFeed;
@@ -1146,7 +1164,7 @@ export class BrainSubagentCoordinator {
   readonly #repeating = new Map<string, { done: Promise<void>; abort: AbortController }>();
 
   /**
-   * The owner approved a message whose call was over. The worker that made it makes it again, in a
+   * The owner approved a call that was over by then. The worker that made it makes it again, in a
    * turn of its own. `card` says whether the yes is still unused, and ends it if nothing comes of it.
    */
   repeatApproved(
@@ -1195,7 +1213,7 @@ export class BrainSubagentCoordinator {
   }
 
   async #repeatOnce(
-    { approvalId, agentId, sessionId, taskId }: ApprovedAside,
+    { approvalId, agentId, sessionId, taskId, kind }: ApprovedAside,
     authorize: PortableMcpCallAuthorization,
     card: ApprovedCard,
     signal: AbortSignal,
@@ -1242,7 +1260,8 @@ export class BrainSubagentCoordinator {
     const lent = files.filter((file) => !holdsFiles(live.handed, [file]));
     const previousLock = live.turnLock;
     const release = Promise.withResolvers<void>();
-    live.turnLock = previousLock.then(() => release.promise);
+    const ownLock = previousLock.then(() => release.promise);
+    live.turnLock = ownLock;
     await previousLock;
     let run: Promise<void> | undefined;
     try {
@@ -1250,7 +1269,10 @@ export class BrainSubagentCoordinator {
       live.handed.push(...lent);
       if (card.isOpen() && holdsFiles(live.handed, named)) {
         live.currentAuthorize = authorize;
-        run = this.#startTurn(live, REPEAT_APPROVED, { taskId, repeats: approvalId });
+        run = this.#startTurn(live, REPEAT_APPROVED[kind], {
+          taskId,
+          repeats: approvalId,
+        });
       }
     } finally {
       release.resolve();
@@ -1260,8 +1282,8 @@ export class BrainSubagentCoordinator {
       await run;
     } finally {
       for (const file of lent) live.handed.splice(live.handed.indexOf(file), 1);
-      // Nobody else has it open. It is there again for the next instruction.
-      if (!running) await this.#closeLive(live, true);
+      // Nobody else has it open, unless an instruction has ended this turn and goes on with it.
+      if (!running && live.turnLock === ownLock) await this.#closeLive(live, true);
     }
     return store.get(agentId)?.status === "completed" ? "over" : "later";
   }
@@ -1932,7 +1954,7 @@ export class BrainSubagentCoordinator {
           const taken = shown.filter(({ replacedBy }) => replacedBy);
           // Of another action it tells by itself, unless it was given something else to go on with.
           const cards = shown.filter(
-            ({ replacedBy, sendsMessage }) => !replacedBy && (sendsMessage || taken.length > 0),
+            (card) => !card.replacedBy && (isForOwner(card) || taken.length > 0),
           );
           const received = turn ? turn.receivedAt : this.results.toldAt(result);
           // The worker goes on with the card for whoever changed it, and that request tells the rest.
@@ -2080,7 +2102,7 @@ export class BrainSubagentCoordinator {
       ({ state }) => state === "waiting",
     );
     if (!unheard && !isOthers) for (const call of awaited) this.#toldOfCard.add(call);
-    const outlives = live && asksOnlyForMessages(live) ? ` ${MESSAGE_CARD_STAYS}` : "";
+    const outlives = live && cardsStay(live) ? ` ${CARD_STAYS}` : "";
     return {
       ...summarizeAgent(record, result),
       ...(this.results.pendingLookups(record.agentId).length > 0 && {
@@ -2096,7 +2118,7 @@ export class BrainSubagentCoordinator {
             : live?.checking
               ? "This worker has no card waiting for the owner."
               : waiting.length
-                ? `The card for ${waiting.map(askedOn).join(" and ")} that this worker put up stays open until the owner answers it, on every device of theirs. The worker does not wait for it. Once they approve it, it sends the message by itself. ${COMES_BACK} If they have called it off, close the worker with withdraw_card: true.`
+                ? `The card for ${waiting.map(askedOn).join(" and ")} that this worker put up stays open until the owner answers it, on every device of theirs. The worker does not wait for it. Once they approve it, it makes that call by itself. ${COMES_BACK} If they have called it off, close the worker with withdraw_card: true.`
                 : null,
         ...(drafts?.length && { messageDrafts: drafts.map(draftText) }),
       }),
@@ -2164,10 +2186,7 @@ export class BrainSubagentCoordinator {
     const onCards = agentIds.filter((id) => {
       const live = this.#live.get(id);
       if (live?.activeRun)
-        return (
-          asksOnlyForMessages(live) &&
-          callsOnCards(live).every((call) => this.#toldOfCard.has(call))
-        );
+        return cardsStay(live) && callsOnCards(live).every((call) => this.#toldOfCard.has(call));
       const cards = this.#openCardsFor(id, taskId);
       return cards.length > 0 && cards.every((card) => this.#toldOfOpenCard.has(card));
     });
@@ -2916,7 +2935,7 @@ export class BrainSubagentCoordinator {
       {
         name: WAIT_AGENT_TOOL_NAME,
         description:
-          "Wait for one or more running subagents (by agentId) to complete and return their summaries and statuses. approvalCard says whether a worker has a card on the owner's screen, whatever the summary says. While one is there, the action on it has not happened, and only the owner's answer there lets it. A card that shows a message to send stays up after your reply. While you wait here for its worker, you learn what came of it as soon as the owner has answered. Once you have replied, that reaches you only with the owner's next message. Any other card closes when your turn ends.",
+          "Wait for one or more running subagents (by agentId) to complete and return their summaries and statuses. approvalCard says whether a worker has a card on the owner's screen, whatever the summary says. While one is there, the action on it has not happened, and only the owner's answer there lets it. It stays up after your reply. While you wait here for its worker, you learn what came of it as soon as the owner has answered. Once you have replied, that reaches you only with the owner's next message. The card of a purchase closes when your turn ends.",
         inputSchema: waitAgentArgsSchema,
         validateRawArguments: true as const,
       },
@@ -3553,7 +3572,7 @@ export class BrainSubagentCoordinator {
           authorize: authorizeWorker(
             () => liveRef,
             authorizeCalls,
-            () => this.#notifyChanged(sessionId),
+            () => this.#cardsMoved(sessionId),
           ),
           draftsChanged: (key) => this.#noteDraftNews(sessionId, key),
           noteUse: this.#notePluginUse(() => liveRef),
@@ -3656,7 +3675,7 @@ export class BrainSubagentCoordinator {
 
       this.#waitsFor(taskId, [agentId]);
       const timeoutMs = input.timeout_ms ?? DEFAULT_WAIT_TIMEOUT_MS;
-      await this.#awaitRunWithSignal(live, runPromise, timeoutMs, parentSignal, ownerAdded);
+      await this.#awaitRunWithSignal(live, runPromise, timeoutMs, parentSignal, taskId, ownerAdded);
       this.#waited(taskId, [agentId]);
       const record = this.#options.store.get(agentId);
       if (!record)
@@ -3906,7 +3925,7 @@ export class BrainSubagentCoordinator {
 
     this.#waitsFor(taskId, [live.agentId]);
     const timeoutMs = input.timeout_ms ?? DEFAULT_WAIT_TIMEOUT_MS;
-    await this.#awaitRunWithSignal(live, runPromise, timeoutMs, parentSignal, ownerAdded);
+    await this.#awaitRunWithSignal(live, runPromise, timeoutMs, parentSignal, taskId, ownerAdded);
     this.#waited(taskId, [live.agentId]);
     const record = this.#options.store.get(live.agentId);
     if (!record)
@@ -4059,7 +4078,7 @@ export class BrainSubagentCoordinator {
           authorize: authorizeWorker(
             () => liveRef,
             authorizePluginCall,
-            () => this.#notifyChanged(sessionId),
+            () => this.#cardsMoved(sessionId),
           ),
           draftsChanged: (key) => this.#noteDraftNews(sessionId, key),
           noteUse: this.#notePluginUse(() => liveRef),
@@ -4191,7 +4210,7 @@ export class BrainSubagentCoordinator {
         const result = record && this.results.get(record);
         return !!result && !this.results.toldAt(result);
       });
-      const deadline = this.#waitLimit(running, timeoutMs, ownerAdded, hasUntold);
+      const deadline = this.#waitLimit(running, timeoutMs, taskId, ownerAdded, hasUntold);
       const aborted = new Promise<void>((resolve) => {
         if (!parentSignal) return;
         if (parentSignal.aborted) return resolve();
@@ -4204,7 +4223,7 @@ export class BrainSubagentCoordinator {
           aborted,
         ]);
       } finally {
-        deadline.clear();
+        deadline.clear(parentSignal?.aborted);
       }
       if (parentSignal?.aborted) {
         for (const entry of running) {
@@ -4520,7 +4539,7 @@ export class BrainSubagentCoordinator {
         if (live.activeAbort === abort) live.activeAbort = undefined;
         // It cannot be resumed, so it gives up its place. Its row and its finding stay as they are.
         if (live.look) void this.#closeLive(live, true).catch(() => undefined);
-        this.#notifyChanged(live.voiceSessionId);
+        this.#cardsMoved(live.voiceSessionId);
       }
     })();
 
@@ -4528,20 +4547,29 @@ export class BrainSubagentCoordinator {
     return run;
   }
 
+  /** A worker has a card up, or one less, or is done, which can leave nothing but cards to wait for. */
+  #cardsMoved(sessionId: string) {
+    for (const keep of this.#requestWaits) keep();
+    this.#notifyChanged(sessionId);
+  }
+
   /**
    * How long to wait for workers. The time the owner takes over an approval card does not count,
    * nor does the time that a worker waits behind a card of another request.
-   * The card of a message outlasts the request. So once nothing but such cards is left to wait for,
-   * the wait ends if that is news to who waits: they can then answer with what is known, and other
-   * requests can start. Whoever waits again, because a further step depends on the owner's answer,
+   * A card outlasts its request, unless what follows it needs that, as with a purchase. So once
+   * nothing but such cards is left to wait for, the wait ends if that is news to who waits: they can
+   * then answer with what is known, and other requests can start. Whoever waits again, because a further step depends on the owner's answer,
    * waits until that is there. `hasUntold`: another worker they wait for is done, and they have not
    * been told its result.
    * If the owner adds to the request meanwhile, the wait ends so the Brain can read it: it may call
    * the work off. The workers carry on, and a card stays up, since it may not concern them.
+   * If only cards are left to wait for, and one of them needs the request, `taskId` is noted as a
+   * request that goes on after the answer, which a restart then leaves open.
    */
   #waitLimit(
     live: readonly LiveSubagent[],
     timeoutMs: number,
+    taskId: string | undefined,
     ownerAdded = () => false,
     hasUntold = false,
   ) {
@@ -4555,7 +4583,22 @@ export class BrainSubagentCoordinator {
       live.filter(isDone).length > wereDone ||
       live.some((entry) => callsOnCards(entry).some((call) => !this.#toldOfCard.has(call)));
     const onlyCardsLeft = () =>
-      live.every((entry) => isDone(entry) || asksOnlyForMessages(entry)) && isNews();
+      live.every((entry) => isDone(entry) || cardsStay(entry)) && isNews();
+    let isKept = false;
+    const keep = () => {
+      if (isKept || !taskId) return;
+      const atWork = live.filter((entry) => !isDone(entry));
+      const calls = atWork.map(callsOnCards);
+      if (
+        calls.some(({ length }) => !length) ||
+        !calls.flat().some((call) => needRequest.has(call))
+      )
+        return;
+      const agentIds = atWork.map(({ agentId }) => agentId);
+      isKept = this.#options.waitsWithCards?.(live[0]!.voiceSessionId, taskId, agentIds) === true;
+    };
+    this.#requestWaits.add(keep);
+    keep();
     const timer = setInterval(
       () => {
         const now = performance.now();
@@ -4566,7 +4609,14 @@ export class BrainSubagentCoordinator {
       Math.min(200, timeoutMs),
     );
     timer.unref?.();
-    return { reached: promise, clear: () => clearInterval(timer) };
+    const clear = (isCutOff: boolean | undefined) => {
+      clearInterval(timer);
+      this.#requestWaits.delete(keep);
+      // A run or a daemon that stops cuts the wait off, and then only its record says that more follows.
+      if (isKept && !isCutOff && !this.#closed)
+        this.#options.cardWaitEnded?.(live[0]!.voiceSessionId, taskId!);
+    };
+    return { reached: promise, clear };
   }
 
   /**
@@ -4593,9 +4643,10 @@ export class BrainSubagentCoordinator {
     runPromise: Promise<void>,
     timeoutMs: number,
     parentSignal: AbortSignal | undefined,
+    taskId: string | undefined,
     ownerAdded?: () => boolean,
   ): Promise<void> {
-    const deadline = this.#waitLimit([live], timeoutMs, ownerAdded);
+    const deadline = this.#waitLimit([live], timeoutMs, taskId, ownerAdded);
     const onParentAbort = () => {
       // Request operator abort without prematurely terminating the event reader so SQLite settles cleanly.
       void this.#abortTurn(live);
@@ -4607,7 +4658,7 @@ export class BrainSubagentCoordinator {
     try {
       await Promise.race([runPromise, deadline.reached]);
     } finally {
-      deadline.clear();
+      deadline.clear(parentSignal?.aborted);
       parentSignal?.removeEventListener("abort", onParentAbort);
     }
   }

@@ -30,6 +30,7 @@ export const CONTROL_MESSAGES = [
   "conversation.seen",
   "conversation.answer",
   "conversation.attention",
+  "scene.here",
   "client.delivery.read",
   "client.delivery.ack",
   "client.late_outcome.retrieve",

@@ -355,6 +355,32 @@ test("the startup sweep leaves no approved call under way, whatever became of it
   }
 });
 
+test("only cards that were taken away unanswered make it certain that nothing went out on them", () => {
+  using ctx = withSession();
+  const store = ctx.ledger.subagents;
+  store.create({
+    agentId: "ag_cards",
+    voiceSessionId: ctx.sessionId,
+    threadGeneration: 1,
+    agentType: "plugin",
+    taskName: "Write to Nora",
+    plugins: ["messenger"],
+    model: MODEL,
+  });
+  const about = { plugin: "messenger", tool: "send_message", sendsMessage: true };
+  const at = "2030-01-01T10:00:00.000Z";
+  for (const [id, state] of [
+    ["taken", "withdrawn"],
+    ["sent", "done"],
+  ] as const)
+    store.noteOwnerCard("ag_cards", ctx.sessionId, { ...about, id, at, state });
+  const isCertain = (ids: string[]) =>
+    store.noteReplaced("ag_cards", ctx.sessionId, ids, "task-next");
+  expect(isCertain(["taken"])).toBe(true);
+  expect(isCertain(["taken", "sent"])).toBe(false);
+  expect(isCertain([])).toBe(false);
+});
+
 test("a scratchpad persists, refuses oversize writes whole, and never keeps a secret", () => {
   using ctx = withSession();
   const store = ctx.ledger.subagents;

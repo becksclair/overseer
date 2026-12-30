@@ -13,7 +13,7 @@ import {
   OperatorUnavailableError,
 } from "@overseer/operator-contract";
 import type { CodingAnswers, CodingWorkerHost, CodingWorkerState } from "@overseer/t3-operator";
-import { type VoiceSettings, withBrainChoice } from "@overseer/protocol";
+import { PURCHASE_CARD_TOOL, type VoiceSettings, withBrainChoice } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -149,7 +149,10 @@ export async function startTypedWork(
     const own = tools as OperatorToolBinding;
     if (own.tools.some(({ name }) => name === "read_approved_call")) {
       const noted = await own.invoke("read_approved_call", {}, { toolCallId: "read" });
-      const code = callAgain((noted as unknown as { data: NotedCall }).data);
+      const { data } = noted as unknown as { data: NotedCall };
+      // The order has to be opened again first, so no script makes that call as it stands.
+      if (data.tool === PURCHASE_CARD_TOOL) return helper!(own, given, signal!);
+      const code = callAgain(data);
       return JSON.stringify(await own.invoke("codemode", code, { toolCallId: "again" }));
     }
     if (helper) return helper(tools as OperatorToolBinding, given, signal!);
@@ -218,6 +221,7 @@ export async function startTypedWork(
   /** Conversations whose provider is out of reach. */
   const outages = new Set<string>();
   /** What a request waits for before its thread gets it. */
+  let beforeDispatch: (() => Promise<void>) | undefined;
   let mayStartRequest: Promise<void> | undefined;
   /** The tools that the last request got, as the daemon bound them. */
   let bound: OperatorToolBinding | undefined;
@@ -310,7 +314,8 @@ export async function startTypedWork(
     /** Marks what the thread of the chat asks, also once its model has changed. */
     const marked = (operator: OperatorContract) => {
       const dispatch = operator.dispatch.bind(operator);
-      operator.dispatch = (action, context) => {
+      operator.dispatch = async (action, context) => {
+        if (beforeDispatch) await beforeDispatch();
         const isOfChat = ledger.taskDispatchForCommand(action.commandId)?.lane === "chat";
         return dispatch(action, isOfChat ? markedAsChat(context) : context);
       };
@@ -545,6 +550,7 @@ export async function startTypedWork(
     holdAnswers: messenger.holdAnswers,
     holdShown: messenger.holdShown,
     loseAnswers: messenger.loseAnswers,
+    changeEntry: messenger.changeEntry,
     installBrowser: messenger.installBrowser,
     changeKey: messenger.changeKey,
     workers,
@@ -570,6 +576,11 @@ export async function startTypedWork(
       script = steps;
       isForWords = false;
     },
+    /** The same for words that she is about to get, whatever she writes on her own until then. */
+    followForWords(steps: Step[]) {
+      script = steps;
+      isForWords = true;
+    },
     /** The same for the thread of the chat alone, whatever another thread asks the model meanwhile. */
     followInChat: (steps: Step[]) => void (chatScript = steps),
     /** The same for the workers alone. */
@@ -589,6 +600,17 @@ export async function startTypedWork(
       });
     },
     loseReceipts: () => void (losesReceipts = true),
+    /** Pauses just the next prompt between preparation and its receipt, leaving other lanes free. */
+    holdNextDispatch() {
+      const paused = Promise.withResolvers<() => void>();
+      beforeDispatch = () => {
+        beforeDispatch = undefined;
+        const release = Promise.withResolvers<void>();
+        paused.resolve(release.resolve);
+        return release.promise;
+      };
+      return paused.promise;
+    },
     /** Keeps requests from reaching their threads until the returned function runs. */
     holdRequests() {
       const { promise, resolve } = Promise.withResolvers<void>();

@@ -33,6 +33,63 @@ export function purgeApprovedCards(database: Database, sessionId: string): void 
     database.query("DELETE FROM approved_cards WHERE voice_session_id = ?").run(sessionId);
 }
 
+/** What says which helper is still at work on what the owner approved. */
+const WORK_TABLES = ["brain_subagents", "brain_worker_runs"];
+
+/**
+ * Notes that a message of the owner has come in, in the transaction that takes it, and marks what
+ * they had approved and was settled by then: what came of it is known, and the helper's turn for
+ * that request is over. Whatever a message leads to rests on how things stood when it came, however
+ * late it is passed on.
+ *
+ * It counts from an earlier message if it sends that again, or if the ones before it in this thread
+ * did not come to an end, since what it leads to can rest on those as well.
+ */
+export function noteOwnerWords(
+  database: Database,
+  words: { sessionId: string; taskId: string; lane: string; repeats?: string | undefined },
+): void {
+  if (!tableExists(database, "owner_words")) return;
+  const { sessionId, taskId, lane, repeats = null } = words;
+  const noted = database
+    .query<{ seq: number }, [string, string]>(`
+      INSERT INTO owner_words (task_id, voice_session_id) VALUES (?, ?)
+      ON CONFLICT DO NOTHING RETURNING seq
+    `)
+    .get(taskId, sessionId);
+  if (!noted) return;
+  database
+    .query(`
+      WITH before AS NOT MATERIALIZED (
+        SELECT words.seq, words.counts_from, asked.state FROM owner_words words
+          JOIN task_dispatches asked
+            ON asked.task_id = words.task_id AND asked.session_id = words.voice_session_id
+        WHERE words.voice_session_id = ?2 AND asked.lane = ?3 AND words.seq < ?1
+      )
+      UPDATE owner_words SET counts_from = MIN(?1,
+        COALESCE((SELECT MIN(counts_from) FROM before
+          WHERE seq > COALESCE((SELECT seq FROM before WHERE state = 'completed' ORDER BY seq DESC LIMIT 1), 0)), ?1),
+        COALESCE((SELECT counts_from FROM owner_words WHERE task_id = ?4), ?1))
+      WHERE seq = ?1
+    `)
+    .run(noted.seq, sessionId, lane, repeats);
+  if (!WORK_TABLES.every((table) => tableExists(database, table))) return;
+  database
+    .query(`
+      UPDATE approved_cards SET settled_by = ?
+      WHERE settled_by IS NULL AND state IN ('done', 'refused', 'not_run') AND NOT EXISTS (
+        SELECT 1 FROM brain_subagents helper
+          JOIN brain_subagent_events noted USING (agent_id)
+          LEFT JOIN brain_worker_runs run
+            ON run.agent_id = helper.agent_id AND run.state = 'running'
+        WHERE helper.status = 'running' AND noted.event_type = 'owner_card'
+          AND noted.detail_json ->> 'id' = approved_cards.approval_id
+          AND (run.task_id IS NULL OR run.task_id = approved_cards.task_id)
+      )
+    `)
+    .run(noted.seq);
+}
+
 /** What the owner approved in a task for a tool of Overseer's own, oldest first. */
 export function ownCardsOf(database: Database, sessionId: string, taskId: string): OwnerCard[] {
   if (!tableExists(database, "approved_cards")) return [];
@@ -78,14 +135,26 @@ export class ApprovedCardStore {
         is_asked INTEGER NOT NULL DEFAULT 0,
         cut_off TEXT,
         told TEXT,
-        told_on_call TEXT
+        told_on_call TEXT,
+        -- The first message of the owner that came once this was settled.
+        settled_by INTEGER
       ) STRICT;
       CREATE INDEX IF NOT EXISTS approved_cards_session ON approved_cards (voice_session_id);
+      CREATE TABLE IF NOT EXISTS owner_words (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_id TEXT NOT NULL UNIQUE,
+        voice_session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+        -- The earliest message that what comes of this one can rest on.
+        counts_from INTEGER
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS owner_words_session ON owner_words (voice_session_id, seq);
     `);
     const has = database.query("SELECT 1 FROM pragma_table_info('approved_cards') WHERE name = ?");
     if (!has.get("addresses")) database.run("ALTER TABLE approved_cards ADD COLUMN addresses TEXT");
     if (!has.get("is_asked"))
       database.run("ALTER TABLE approved_cards ADD COLUMN is_asked INTEGER NOT NULL DEFAULT 0");
+    if (!has.get("settled_by"))
+      database.run("ALTER TABLE approved_cards ADD COLUMN settled_by INTEGER");
   }
 
   /**
@@ -149,6 +218,50 @@ export class ApprovedCardStore {
         );
       noteWork(this.database, { kind: "card", id: card.approvalId });
     });
+  }
+
+  /**
+   * Whether a call of this helper can be one that the owner approved, going out again, and they had
+   * wanted, at any time, to see what it sends first. That is any call of the same tool of the same
+   * plugin, whatever it says, as it can be the approved one in other words. An approval that was
+   * settled before the message came that the call rests on is of no account any more. Without a
+   * note of that message, every one counts.
+   */
+  showsNext({
+    by,
+    plugin,
+    tool,
+    taskId,
+  }: {
+    by: string;
+    plugin: string;
+    tool: string;
+    taskId: string;
+  }): boolean {
+    return (
+      this.database
+        .query(`
+          SELECT 1 FROM brain_subagent_events
+          WHERE agent_id = ?1 AND event_type IN ('spawn', 'input') AND detail_json ->> 'seesFirst'
+            AND (
+              EXISTS (
+                SELECT 1 FROM open_cards
+                WHERE agent_id = ?1 AND state = 'approved'
+                  AND shown ->> 'plugin' = ?2 AND shown ->> 'tool' = ?3
+              )
+              OR EXISTS (
+                SELECT 1 FROM brain_subagent_events noted
+                  JOIN approved_cards card ON card.approval_id = noted.detail_json ->> 'id'
+                WHERE noted.agent_id = ?1 AND noted.event_type = 'owner_card' AND NOT card.is_asked
+                  AND card.plugin = ?2 AND card.tool = ?3
+                  AND NOT COALESCE(card.settled_by <=
+                    (SELECT counts_from FROM owner_words WHERE task_id = ?4), 0)
+              )
+            )
+          LIMIT 1
+        `)
+        .get(by, plugin, tool, taskId) !== null
+    );
   }
 
   /** Does nothing for a card that a Reset or a deletion has taken since. */
