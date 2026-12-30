@@ -1,7 +1,6 @@
 package com.heliasar.overseer;
 
 import android.content.Intent;
-import android.os.IBinder;
 import android.telecom.Call;
 import android.telecom.InCallService;
 import android.util.Log;
@@ -12,8 +11,9 @@ import java.util.function.BooleanSupplier;
  * the phone app. Telecom binds it next to that app's service, without any screen of ours, because
  * the app holds the {@code MANAGE_ONGOING_CALLS} app-op.
  *
- * It turns Telecom away unless a call of the assistant is expected or live, and ignores every call
- * that does not carry the token of {@link PhoneLineCompanionCall}.
+ * It ignores every call that does not carry the token of {@link PhoneLineCompanionCall}, but never
+ * turns Telecom away: Telecom binds for the first call and does not ask again until about 2 s after
+ * the last one, so a refusal at the owner's call would also lose the assistant's call after it.
  */
 public final class PhoneLineCompanionInCallService extends InCallService {
     private static final String TAG = "PhoneLineCompanionKeys";
@@ -21,14 +21,6 @@ public final class PhoneLineCompanionInCallService extends InCallService {
     private record OwnCall(String callId, Call call, Call.Callback callback) {}
 
     private volatile OwnCall ownCall;
-
-    @Override
-    public IBinder onBind(Intent intent) {
-        // Without a running controller there is no call of ours, so the owner's calls never start one.
-        PhoneLineCallController controller = PhoneLineCallController.existingInstance();
-        if (controller == null || !controller.isCompanionCallExpectedOrLive()) return null;
-        return super.onBind(intent);
-    }
 
     @Override
     public void onCallAdded(Call call) {
