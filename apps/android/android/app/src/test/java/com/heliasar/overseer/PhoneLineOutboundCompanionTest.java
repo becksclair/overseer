@@ -4,14 +4,17 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.json.JSONObject;
 import org.junit.Test;
 
 public final class PhoneLineOutboundCompanionTest {
@@ -37,9 +40,10 @@ public final class PhoneLineOutboundCompanionTest {
     }
 
     @Test
-    public void dtmfSynthesizerProducesExactQ23FrequenciesTwistAndHeadroomForAllDigits() {
+    public void dtmfSynthesizerProducesExactQ23FrequenciesBalanceAndHeadroomForAllDigits() {
         int sampleRate = PhoneLineInBandDtmfSynthesizer.DEFAULT_SAMPLE_RATE;
-        int durationMs = PhoneLineInBandDtmfSynthesizer.DEFAULT_TONE_DURATION_MS;
+        // Long enough for this analysis to tell neighbouring frequencies apart.
+        int durationMs = 200;
         char[] digits = { '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '*', '#' };
 
         for (char digit : digits) {
@@ -56,7 +60,7 @@ public final class PhoneLineOutboundCompanionTest {
                 int abs = Math.abs((int) s);
                 if (abs > peak) peak = abs;
             }
-            assertTrue("Peak amplitude too low for " + digit + ": " + peak, peak > 18_000);
+            assertTrue("Peak amplitude too low for " + digit + ": " + peak, peak > 16_000);
             assertTrue("Peak amplitude exceeded headroom / clipped for " + digit + ": " + peak, peak < 26_000);
 
             // Verify click-free raised-cosine endpoints start and end near zero.
@@ -90,9 +94,8 @@ public final class PhoneLineOutboundCompanionTest {
             assertEquals("Low-group frequency mismatch for " + digit, expected.lowHz(), bestLowHz, 0.01);
             assertEquals("High-group frequency mismatch for " + digit, expected.highHz(), bestHighHz, 0.01);
 
-            // Verify ~+2.0 dB positive high-group twist (within +/- 0.25 dB).
             double twistDb = 20.0 * Math.log10(bestHighMag / bestLowMag);
-            assertEquals("Twist dB mismatch for " + digit, 2.0, twistDb, 0.25);
+            assertEquals("Twist dB mismatch for " + digit, 0.0, twistDb, 0.25);
 
             // Verify out-of-band frequencies are strongly suppressed (>25 dB below primary).
             for (double f : LOW_FREQS) {
@@ -111,10 +114,10 @@ public final class PhoneLineOutboundCompanionTest {
     @Test
     public void dtmfSynthesizerHandlesPausesInterDigitGapsAndImmediateCancellation() {
         int sampleRate = 48_000;
-        // "1,2" -> 140ms tone + 1000ms wait (',') + 140ms tone = 1280ms -> 128 frames of 10ms.
+        // "1,2" -> 100ms silence + 140ms tone + 1000ms wait (',') + 140ms tone + 60ms silence, in 10ms frames.
         List<byte[]> framesWithWait =
             PhoneLineInBandDtmfSynthesizer.synthesizeSequenceFrames("1,2", sampleRate, 140, 100);
-        assertEquals(128, framesWithWait.size());
+        assertEquals(144, framesWithWait.size());
         assertEquals(960, framesWithWait.get(0).length);
 
         // Middle of the ',' wait (frame 50 = 500ms) must be pure digital silence.
@@ -123,10 +126,16 @@ public final class PhoneLineOutboundCompanionTest {
             assertEquals(0, b);
         }
 
-        // "12" with custom 120ms inter-digit pause -> 140ms + 120ms + 140ms = 400ms -> 40 frames.
+        // "12" with custom 120ms inter-digit pause -> 100ms + 140ms + 120ms + 140ms + 60ms.
         List<byte[]> framesTwoDigits =
             PhoneLineInBandDtmfSynthesizer.synthesizeSequenceFrames("12", sampleRate, 140, 120);
-        assertEquals(40, framesTwoDigits.size());
+        assertEquals(56, framesTwoDigits.size());
+
+        // Speech never touches a tone.
+        for (int i = 0; i < 56; i++) {
+            boolean silence = i < 10 || (i >= 24 && i < 36) || i >= 50;
+            assertEquals("Frame " + i, silence, Arrays.equals(new byte[960], framesTwoDigits.get(i)));
+        }
 
         // Mid-sequence cancellation stops cleanly after 5 frames and returns failure result.
         AtomicInteger emitted = new AtomicInteger(0);
@@ -436,6 +445,124 @@ public final class PhoneLineOutboundCompanionTest {
                 PhoneLineCallState.STATE_DIALING
             )
         );
+    }
+
+    private static long waitAfterMs(long writtenMs, long elapsedNs) {
+        int rate = PhoneLineInBandDtmfSynthesizer.DEFAULT_SAMPLE_RATE;
+        return PhoneLineInBandDtmfSynthesizer.waitNs(writtenMs * rate / 1000 * 2, rate, elapsedNs);
+    }
+
+    @Test
+    public void tonesStayAheadOfThePlayerWithoutRunningAway() {
+        // The first silence goes out at once, so a late frame inside a key still finds sound to play.
+        assertEquals(0L, waitAfterMs(10, 0L));
+        assertEquals(0L, waitAfterMs(100, 0L));
+        assertEquals(10_000_000L, waitAfterMs(110, 0L));
+        assertEquals(4_000_000L, waitAfterMs(200, 96_000_000L));
+        // After a stall it catches up instead of waiting.
+        assertEquals(0L, waitAfterMs(200, 150_000_000L));
+        // A pause of 51 ms ends in a frame of 1 ms, which counts as no more than that.
+        assertEquals(1_000_000L, waitAfterMs(101, 0L));
+    }
+
+    @Test
+    public void keysTakeTheWayThatTheCallHas() {
+        // The phone app presses keys itself.
+        assertKeyPath("DIALER", "call-1", false, true, null, false, false);
+        assertKeyPath("DIALER", "call-1", false, true, "call-1", true, false);
+        // Next to another phone app, Telecom presses them if it handed the call over.
+        assertKeyPath("COMPANION", "call-1", false, false, "call-1", true, true);
+        assertKeyPath("TONE", "call-1", false, false, "call-1", true, false);
+        // A command that names no call means the one there is.
+        assertKeyPath("COMPANION", null, false, false, "call-1", true, true);
+
+        assertKeyPath("WRONG_CALL", "call-2", false, false, "call-1", true, true);
+        assertKeyPath("NONE", "call-1", false, false, null, false, false);
+    }
+
+    @Test
+    public void aWishForTonesHoldsOnlyWhereTheyCanBeSent() {
+        assertKeyPath("TONE", "call-1", true, true, "call-1", true, false);
+        assertKeyPath("TONE", "call-1", true, false, "call-1", true, true);
+        // The audio is only being prepared, or it is that of another call, or there is none.
+        assertKeyPath("DIALER", "call-1", true, true, "call-1", false, false);
+        assertKeyPath("DIALER", "call-2", true, true, "call-1", true, false);
+        assertKeyPath("DIALER", "call-1", true, true, null, false, false);
+        assertKeyPath("COMPANION", "call-1", true, false, "call-1", false, true);
+    }
+
+    private static void assertKeyPath(
+        String expected,
+        String callId,
+        boolean asTone,
+        boolean isDialerBound,
+        String nativeCallId,
+        boolean canSendTones,
+        boolean companionHoldsCall
+    ) {
+        assertEquals(expected, PhoneLineCallController.planKeyPath(
+            callId, asTone, isDialerBound, nativeCallId, canSendTones, companionHoldsCall
+        ).name());
+    }
+
+    @Test
+    public void anOlderServiceStillLearnsThatTheKeysWentOut() throws Exception {
+        JSONObject ack = PhoneLineDaemonTransport.buildDtmfAck(
+            "cmd-1", PhoneLineDtmfPlayer.Result.success("2").via(PhoneLineDtmfPlayer.SENT_AS_NETWORK_KEY)
+        );
+        List<JSONObject> posted = new ArrayList<>();
+        PhoneLineDaemonTransport.postAck(ack, body -> {
+            posted.add(body);
+            if (body.has("dtmfSentAs")) throw new SecureCredentialPlugin.HttpStatusException(400);
+            return new JSONObject();
+        });
+        assertEquals(2, posted.size());
+        assertEquals("cmd-1", posted.get(1).getString("commandId"));
+        assertEquals("2", posted.get(1).getString("dtmfDigitsSent"));
+        assertTrue(ack.has("dtmfSentAs"));
+    }
+
+    @Test
+    public void anAnswerIsRepeatedOnlyWhenTheFieldCanBeTheReason() {
+        JSONObject plain = PhoneLineDaemonTransport.buildDtmfAck(
+            "cmd-1", PhoneLineDtmfPlayer.Result.failure("", "no call")
+        );
+        JSONObject withWay = PhoneLineDaemonTransport.buildDtmfAck(
+            "cmd-2", PhoneLineDtmfPlayer.Result.success("2").via(PhoneLineDtmfPlayer.SENT_AS_AUDIO_TONE)
+        );
+        assertEquals(1, postsUntilGivingUp(plain, 400));
+        assertEquals(1, postsUntilGivingUp(withWay, 503));
+        assertEquals(2, postsUntilGivingUp(withWay, 400));
+    }
+
+    private static int postsUntilGivingUp(JSONObject ack, int status) {
+        AtomicInteger posts = new AtomicInteger();
+        assertThrows(SecureCredentialPlugin.HttpStatusException.class, () ->
+            PhoneLineDaemonTransport.postAck(ack, body -> {
+                posts.incrementAndGet();
+                throw new SecureCredentialPlugin.HttpStatusException(status);
+            })
+        );
+        return posts.get();
+    }
+
+    @Test
+    public void theAnswerToAKeyPressSaysWhichWayItWent() throws Exception {
+        JSONObject network = PhoneLineDaemonTransport.buildDtmfAck(
+            "cmd-1", PhoneLineDtmfPlayer.Result.success("2").via(PhoneLineDtmfPlayer.SENT_AS_NETWORK_KEY)
+        );
+        assertEquals("network_key", network.getString("dtmfSentAs"));
+
+        JSONObject cutShort = PhoneLineDaemonTransport.buildDtmfAck(
+            "cmd-2", PhoneLineDtmfPlayer.Result.failure("1", "cut").via(PhoneLineDtmfPlayer.SENT_AS_AUDIO_TONE)
+        );
+        assertFalse(cutShort.getBoolean("ok"));
+        assertEquals("audio_tone", cutShort.getString("dtmfSentAs"));
+
+        JSONObject nothingSent = PhoneLineDaemonTransport.buildDtmfAck(
+            "cmd-3", PhoneLineDtmfPlayer.Result.failure("", "no call").via(PhoneLineDtmfPlayer.SENT_AS_AUDIO_TONE)
+        );
+        assertFalse(nothingSent.has("dtmfSentAs"));
     }
 
     @Test

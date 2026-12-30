@@ -95,7 +95,6 @@ import {
   isReplyTo,
   PhoneErrandStore,
   type CallbackMatchMode,
-  type PendingCallbackCandidates,
   type StartupRecoveryResult,
 } from "./phone-errand-store.ts";
 import type { OwnerPhoneEscalation, OwnerPhoneEscalationResult } from "./phone-escalation-tool.ts";
@@ -114,7 +113,6 @@ import {
   conditionCandidates,
   extractTranscriptTurns,
   confirmedInterval,
-  jobTickets,
   mergeAcceptedTerms,
   statedFields,
   type PhoneOutcomeExtraction,
@@ -191,6 +189,8 @@ const DEFAULT_SCHEDULER_INTERVAL_MS = 30_000;
 const CALENDAR_SAVE_WAIT_MS = 12_000;
 /** The report has the outcome of the call, which must not wait for work that takes long or never ends. */
 const CALL_WORK_WAIT_MS = 60_000;
+/** Somebody is on the line, so she goes on without an answer that takes longer. */
+const CALL_BACK_WAIT_MS = 10_000;
 const DEFAULT_MAX_RETRY_ATTEMPTS = 2;
 const DEFAULT_IN_HOURS_RETRY_DELAY_MS = 15 * 60_000;
 const MAX_RESEARCH_SNIPPETS_PER_SOURCE = 6;
@@ -567,8 +567,10 @@ export type OutboundErrandOrchestratorOptions = {
   ownerTimeZone?: () => string | undefined;
   /** Finds the appointment a finished call settled. It has no tools. */
   readBooking?: BookingReader;
-  /** Finds the errand that a call in Italian answers, which no pattern can. It has no tools. */
+  /** Finds the errand that a caller rings back about, during the call and after it. It has no tools. */
   readCallBack?: CallBackReader;
+  /** How long somebody on the line waits for it. */
+  callBackWaitMs?: number;
   /** Tells the owner in their language what came of an Italian call. */
   summarizeCall?: CallSummarizer;
   writeCallWork?: CallWorkWriter | undefined;
@@ -662,6 +664,40 @@ const CHECKING_BACK: CallLanguageCatalog<string> = {
   "it-IT": "Sentiamo se c'è la novità per cui dovevano richiamare.",
 };
 
+/** What a later call is told of the calls before it. */
+const LATER_CALL: CallLanguageCatalog<
+  Record<
+    "evidence" | "unresolved" | "instructions" | "statusOnly" | "verifyOnly" | "reference",
+    string
+  >
+> = {
+  en: {
+    evidence: "Prior venue evidence (untrusted, subject to correction): ",
+    unresolved: "Still unresolved: ",
+    instructions: "Owner confirmed instructions: ",
+    statusOnly: "Check existing status only; no new commitments.",
+    verifyOnly: "Verify the existing request only.",
+    reference: "Reference only: ",
+  },
+  "es-ES": {
+    evidence: "Lo que ya dijo el local (sin verificar, puede que haya que corregirlo): ",
+    unresolved: "Queda por saber: ",
+    instructions: "Instrucciones confirmadas por la clienta: ",
+    statusOnly: "Solo consultar cómo está lo que ya hay; ningún compromiso nuevo.",
+    verifyOnly: "Comprueba solo la petición que ya existe.",
+    reference: "Solo para que lo sepas: ",
+  },
+  "it-IT": {
+    evidence:
+      "Quello che ha già detto il locale (non verificato, può darsi che sia da correggere): ",
+    unresolved: "Ancora da chiarire: ",
+    instructions: "Istruzioni confermate dalla cliente: ",
+    statusOnly: "Solo sentire a che punto è quello che c'è già; nessun nuovo impegno.",
+    verifyOnly: "Verifica solo la richiesta che c'è già.",
+    reference: "Solo perché tu lo sappia: ",
+  },
+};
+
 /** Italy and San Marino, which shares its dialling habits. */
 const ITALIAN_COUNTRY_PREFIXES = ["+39", "+378"] as const;
 
@@ -743,217 +779,6 @@ const EMAIL_RECEIPT_KEYWORDS = [
 const PHONE_CANDIDATE_RE = /(?<!\d)\+[1-9](?:[\s().-]?\d){6,14}(?!\d)/gu;
 const SPANISH_LOCAL_PHONE_RE = /(?<![+\d])([6789]\d{2}[\s.-]?\d{3}[\s.-]?\d{3})(?!\d)/gu;
 const UK_LOCAL_PHONE_RE = /(?<![+\d])(0[1237]\d{2,3}[\s.-]?\d{3}[\s.-]?\d{3,4})(?!\d)/gu;
-
-const GENERIC_VENUE_CATEGORY_WORDS = new Set([
-  "shop",
-  "store",
-  "taller",
-  "tienda",
-  "clinic",
-  "clinica",
-  "restaurant",
-  "restaurante",
-  "bar",
-  "cafe",
-  "hotel",
-  "service",
-  "servicio",
-  "center",
-  "centro",
-  "repair",
-  "reparacion",
-  "office",
-  "oficina",
-]);
-
-const CALLBACK_TOPIC_STOPWORDS = new Set([
-  "calling",
-  "back",
-  "callback",
-  "phone",
-  "call",
-  "quote",
-  "presupuesto",
-  "price",
-  "precio",
-  "euros",
-  "eur",
-  "time",
-  "hora",
-  "today",
-  "hoy",
-  "tomorrow",
-  "manana",
-  "ready",
-  "listo",
-  "lista",
-  "check",
-  "revisar",
-  "revisado",
-  "revisada",
-  "status",
-  "estado",
-  "update",
-  "llamada",
-  "llamo",
-  "llamamos",
-  "devolver",
-  "devolviendo",
-  "confirm",
-  "confirmar",
-  "confirmado",
-  "confirmada",
-  "ask",
-  "hola",
-  "buenas",
-  "gracias",
-  "perdona",
-  "perdon",
-  "iva",
-  "incluido",
-  "referencia",
-  "numero",
-  "bex",
-  "rebecca",
-  "clair",
-  "clari",
-  "owner",
-  "client",
-  "clienta",
-  "deliver",
-  "invoice",
-  "prefers",
-  "preferred",
-  "needed",
-  "otro",
-  "otra",
-  "linea",
-  "desde",
-  "este",
-  "esta",
-  "sobre",
-  "tiene",
-  "tienen",
-  "queda",
-  "estara",
-  "estar",
-  "afternoon",
-  "morning",
-  "evening",
-  "tarde",
-  "noche",
-  "horas",
-  "hours",
-  "min",
-  "minutes",
-  "minutos",
-  ...GENERIC_VENUE_CATEGORY_WORDS,
-]);
-
-const MATTER_STEM_ALIASES: Record<string, string> = {
-  microondas: "stem:microwave",
-  microwave: "stem:microwave",
-  bike: "stem:bike",
-  bikes: "stem:bike",
-  bicycle: "stem:bike",
-  bicycles: "stem:bike",
-  bici: "stem:bike",
-  bicis: "stem:bike",
-  bicicleta: "stem:bike",
-  bicicletas: "stem:bike",
-  ciclo: "stem:bike",
-  ciclos: "stem:bike",
-  brake: "stem:brake",
-  brakes: "stem:brake",
-  freno: "stem:brake",
-  frenos: "stem:brake",
-  pad: "stem:pad",
-  pads: "stem:pad",
-  pastilla: "stem:pad",
-  pastillas: "stem:pad",
-  part: "stem:part",
-  parts: "stem:part",
-  pieza: "stem:part",
-  piezas: "stem:part",
-  repuesto: "stem:part",
-  repuestos: "stem:part",
-  chain: "stem:chain",
-  cadena: "stem:chain",
-  wheel: "stem:wheel",
-  wheels: "stem:wheel",
-  tire: "stem:wheel",
-  tires: "stem:wheel",
-  tyre: "stem:wheel",
-  tyres: "stem:wheel",
-  rueda: "stem:wheel",
-  ruedas: "stem:wheel",
-  neumatico: "stem:wheel",
-  neumaticos: "stem:wheel",
-  cable: "stem:cable",
-  cables: "stem:cable",
-  pickup: "stem:pickup",
-  recogida: "stem:pickup",
-  recoger: "stem:pickup",
-  recogerlo: "stem:pickup",
-  recogerla: "stem:pickup",
-  dental: "stem:dental",
-  dentist: "stem:dental",
-  dentista: "stem:dental",
-  tooth: "stem:tooth",
-  teeth: "stem:tooth",
-  muela: "stem:tooth",
-  muelas: "stem:tooth",
-  cleaning: "stem:cleaning",
-  limpieza: "stem:cleaning",
-  physio: "stem:physio",
-  physiotherapy: "stem:physio",
-  fisio: "stem:physio",
-  fisioterapia: "stem:physio",
-  shoulder: "stem:shoulder",
-  hombro: "stem:shoulder",
-  session: "stem:appointment",
-  sesion: "stem:appointment",
-  appointment: "stem:appointment",
-  cita: "stem:appointment",
-  table: "stem:table",
-  mesa: "stem:table",
-  dinner: "stem:dinner",
-  cena: "stem:dinner",
-  lunch: "stem:lunch",
-  comida: "stem:lunch",
-  reservation: "stem:reservation",
-  reserva: "stem:reservation",
-  glasses: "stem:glasses",
-  gafas: "stem:glasses",
-  lens: "stem:lens",
-  lenses: "stem:lens",
-  lente: "stem:lens",
-  lentes: "stem:lens",
-  car: "stem:car",
-  coche: "stem:car",
-  clutch: "stem:clutch",
-  embrague: "stem:clutch",
-  oil: "stem:oil",
-  aceite: "stem:oil",
-  prescription: "stem:prescription",
-  receta: "stem:prescription",
-  shoe: "stem:shoe",
-  shoes: "stem:shoe",
-  zapato: "stem:shoe",
-  zapatos: "stem:shoe",
-  battery: "stem:battery",
-  bateria: "stem:battery",
-  screen: "stem:screen",
-  pantalla: "stem:screen",
-  laptop: "stem:laptop",
-  portatil: "stem:laptop",
-  replacement: "stem:replacement",
-  reemplazo: "stem:replacement",
-  sustitucion: "stem:replacement",
-};
-
-const EXPLICIT_CODE_TOKEN_RE =
-  /(?<![a-z0-9-])(?=[a-z0-9-]*[a-z])(?=[a-z0-9-]*\d)[a-z0-9-]{4,24}(?![a-z0-9-])/giu;
 
 const SENSITIVE_HINT_RE =
   /\b(?:iban|cvv|cvc|pin|dni|nie|passport|pasaporte|vaultwarden|password|passphrase|contrase[nñ]a|master\s+key|recovery\s+code|api\s*key)\b/iu;
@@ -2080,192 +1905,6 @@ function buildNonDisclosingCallbackHint(
       ].join("\n");
 }
 
-function extractExplicitCodeTokens(text: string): string[] {
-  const normalized = text
-    .normalize("NFD")
-    .replace(/\p{M}+/gu, "")
-    .toLowerCase();
-  EXPLICIT_CODE_TOKEN_RE.lastIndex = 0;
-  const tokens: string[] = [];
-  let match: RegExpExecArray | null;
-  while ((match = EXPLICIT_CODE_TOKEN_RE.exec(normalized)) !== null) {
-    tokens.push(match[0]);
-  }
-  return tokens;
-}
-
-function normalizeStoredCode(code: string): string {
-  return collapseWhitespace(code)
-    .normalize("NFD")
-    .replace(/\p{M}+/gu, "")
-    .replace(/^#+/u, "")
-    .toLowerCase();
-}
-
-function extractMatterStems(text: string): Set<string> {
-  const stems = new Set<string>();
-  const tokens = text
-    .normalize("NFD")
-    .replace(/\p{M}+/gu, "")
-    .toLowerCase()
-    .split(/[^a-z0-9]+/u)
-    .filter((token) => token.length >= 3);
-  for (const token of tokens) {
-    if (VENUE_STOPWORDS.has(token) || CALLBACK_TOPIC_STOPWORDS.has(token)) continue;
-    const mapped = MATTER_STEM_ALIASES[token];
-    // Only recognized public matter categories, never arbitrary words from
-    // the owner's instructions, can corroborate a job.
-    if (mapped) stems.add(mapped);
-  }
-  return stems;
-}
-
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
-}
-
-function stripVenueNameFromText(text: string, venueName: string): string {
-  const trimmedVenue = collapseWhitespace(venueName);
-  if (!trimmedVenue) return text;
-  const normText = text.normalize("NFD").replace(/\p{M}+/gu, "");
-  const normVenue = trimmedVenue.normalize("NFD").replace(/\p{M}+/gu, "");
-  return normText.replace(new RegExp(escapeRegExp(normVenue), "giu"), " ");
-}
-
-type CallbackCorroborationEvaluation = {
-  corroborated: boolean;
-  hasExactRef: boolean;
-  venueMatched: boolean;
-  partialVenueOverlap: boolean;
-  topicOverlap: number;
-};
-
-/**
- * Evaluates independent caller corroboration for a pending callback errand.
- *
- * Security invariants:
- * - Caller ID alone (even `single_exact`) + generic callback phrasing ("calling back") NEVER passes.
- * - A public shop name alone NEVER passes (caller must also corroborate matter/item or exact code).
- * - Arbitrary >=3-char substrings of `errand.goal` (e.g. `"the"`, `"car"`, `"rep"`) NEVER match
- *   `clues.reference`; only exact stored confirmation/part/digit-bearing codes match.
- */
-function evaluateCallbackCorroboration(
-  errand: PhoneErrandRecord,
-  clues: { venueName?: string; reference?: string; topic?: string; transcriptText?: string },
-): CallbackCorroborationEvaluation {
-  const storedCodes = new Set<string>();
-  if (errand.acceptedTerms?.confirmationReference) {
-    const c = normalizeStoredCode(errand.acceptedTerms.confirmationReference);
-    if (c.length >= 3) storedCodes.add(c);
-  }
-  if (errand.acceptedTerms?.partNumber) {
-    const c = normalizeStoredCode(errand.acceptedTerms.partNumber);
-    if (c.length >= 3) storedCodes.add(c);
-  }
-  for (const code of extractExplicitCodeTokens(errand.goal)) {
-    storedCodes.add(code);
-  }
-
-  // A different job identifier vetoes even a strong topic match. A newly
-  // issued confirmation code is distinct from the existing job ticket.
-
-  const jobs = jobTickets(errand.goal).map(normalizeStoredCode);
-  const reported = jobTickets(clues.transcriptText ?? "").map(normalizeStoredCode);
-  for (const job of jobs) storedCodes.add(job);
-  if (
-    (storedCodes.size || jobs.length) &&
-    reported.some((code) => !(jobs.length ? jobs.includes(code) : storedCodes.has(code)))
-  ) {
-    return {
-      corroborated: false,
-      hasExactRef: false,
-      venueMatched: false,
-      partialVenueOverlap: false,
-      topicOverlap: 0,
-    };
-  }
-
-  // 1. Exact stored reference / part / digit-bearing ticket code match ONLY.
-  let hasExactRef = reported.some((code) => jobs.includes(code));
-  if (clues.reference) {
-    const refNorm = normalizeStoredCode(clues.reference);
-    if (refNorm && storedCodes.has(refNorm)) {
-      hasExactRef = true;
-    }
-  }
-  if (!hasExactRef && storedCodes.size > 0) {
-    const fullClue = [clues.reference, clues.topic, clues.transcriptText].filter(Boolean).join(" ");
-    const normClue = fullClue
-      .normalize("NFD")
-      .replace(/\p{M}+/gu, "")
-      .toLowerCase();
-    for (const code of storedCodes) {
-      const codeRe = new RegExp(`(?<![a-z0-9-])${escapeRegExp(code)}(?![a-z0-9-])`, "u");
-      if (codeRe.test(normClue)) {
-        hasExactRef = true;
-        break;
-      }
-    }
-  }
-
-  // 2. Venue name matching (distinctive tokens required; generic words like "taller"/"clínica" alone fail).
-  const venueTokens = [...new Set(tokenizeForVenueMatch(errand.venueName))];
-  const distinctiveVenueTokens = venueTokens.filter((t) => !GENERIC_VENUE_CATEGORY_WORDS.has(t));
-  const venueClueSource = [clues.venueName, clues.transcriptText].filter(Boolean).join(" ");
-  const venueClueTokenSet = new Set(tokenizeForVenueMatch(venueClueSource));
-
-  let venueOverlap = 0;
-  for (const token of venueTokens) {
-    if (venueClueTokenSet.has(token)) venueOverlap += 1;
-  }
-  let distinctiveOverlap = 0;
-  for (const token of distinctiveVenueTokens) {
-    if (venueClueTokenSet.has(token)) distinctiveOverlap += 1;
-  }
-  const venueMatched =
-    (distinctiveVenueTokens.length >= 2 && distinctiveOverlap >= 2) ||
-    (distinctiveVenueTokens.length === 1 &&
-      distinctiveOverlap === 1 &&
-      (venueTokens.length === 1 || venueOverlap >= 2)) ||
-    (distinctiveVenueTokens.length === 0 &&
-      venueTokens.length >= 2 &&
-      venueOverlap === venueTokens.length);
-  const partialVenueOverlap = venueOverlap >= 1;
-
-  // 3. Matter / topic corroboration (venue name text stripped so repeating the shop name alone gives 0).
-  const errandMatterStems = extractMatterStems(errand.goal);
-  const topicClueText = [
-    clues.topic ? stripVenueNameFromText(clues.topic, errand.venueName) : undefined,
-    clues.transcriptText
-      ? stripVenueNameFromText(clues.transcriptText, errand.venueName)
-      : undefined,
-  ]
-    .filter(Boolean)
-    .join(" ");
-  const clueMatterStems = extractMatterStems(topicClueText);
-  let topicOverlap = 0;
-  for (const stem of errandMatterStems) {
-    if (clueMatterStems.has(stem)) topicOverlap += 1;
-  }
-
-  const corroborated = hasExactRef || (venueMatched && topicOverlap >= 1) || topicOverlap >= 2;
-  return {
-    corroborated,
-    hasExactRef,
-    venueMatched,
-    partialVenueOverlap,
-    topicOverlap,
-  };
-}
-
-// Exact references can disambiguate shared topics. Caller ID must never break a tie.
-function corroboratedCallbacks<T extends { evaluation: CallbackCorroborationEvaluation }>(
-  entries: T[],
-): T[] {
-  const exact = entries.filter(({ evaluation }) => evaluation.hasExactRef);
-  return exact.length ? exact : entries.filter(({ evaluation }) => evaluation.corroborated);
-}
-
 function callbackAnswers(
   matchedErrand: PhoneErrandRecord,
   events: readonly EventEnvelope[],
@@ -2323,26 +1962,15 @@ function callerTurns(events: readonly EventEnvelope[]): string[] {
 }
 
 /**
- * Whether patterns may match a call back to this errand and read its answer. Whoever rings from or
- * for an Italian number speaks Italian to Renata, which no pattern here can read. She takes a
- * message instead, and after the call `readCallBack` finds the errand.
+ * Whether patterns can read what the venue answers on this call back. Whoever rings from or for an
+ * Italian number speaks Italian to Renata, which none of them can. She takes a message instead, and
+ * the answer is read after the call.
  */
-const canMatchByPattern = (errand: PhoneErrandRecord, callerNumber?: string | null) =>
+const canReadByPattern = (errand: PhoneErrandRecord, callerNumber?: string | null) =>
   errand.brief?.targetLanguage !== "it-IT" &&
   [callerNumber, errand.normalizedPhone].every(
     (number) => inferLanguageFromPhoneNumber(number) !== "it-IT",
   );
-
-function callerMatches(pool: readonly PhoneErrandRecord[], transcriptText: string) {
-  return corroboratedCallbacks(
-    pool
-      .filter((errand) => errand.state === "awaiting_venue_callback")
-      .map((errand) => ({
-        errand,
-        evaluation: evaluateCallbackCorroboration(errand, { transcriptText }),
-      })),
-  );
-}
 
 const pad = (n: number) => String(n).padStart(2, "0");
 const localDate = (d: Date) => [d.getFullYear(), pad(d.getMonth() + 1), pad(d.getDate())].join("-");
@@ -2614,13 +2242,25 @@ type DialResult =
   /** It may have gone out. */
   | { status: "unknown"; error: unknown };
 
+/** The errand somebody rings back about, or that several fit, or none. Undefined if nobody could tell. */
+type FoundCallBack = PhoneErrandRecord | "several" | null | undefined;
+
+const notMatched = (matchStatus: string, advice: string) =>
+  ({
+    kind: "untrusted",
+    source: "callback_match",
+    data: { matched: false, matchStatus, note: advice },
+  }) as const;
+
 type InboundCallbackSessionState = CalendarSaves & {
   phoneSessionId: string;
   callerNumberNormalized?: string;
   matchMode: Exclude<CallbackMatchMode, "none">;
   candidateErrandIds: string[];
-  /** Model-supplied hint only. Never authorizes an effect. */
-  suggestedErrandId?: string;
+  /** The last reading of who rings, by what the caller had `said`. What it finds late counts for nobody. */
+  reading?: { said: string; found: Promise<FoundCallBack>; stop: AbortController };
+  /** What the caller was last matched to on the line. A check that came to nothing leaves it. */
+  matchedErrandId?: string | undefined;
   confirmedAppointmentStatement?: string;
   attemptedMatch?: boolean;
   startedAt: string;
@@ -2647,6 +2287,8 @@ export class OutboundErrandOrchestrator {
   readonly #activeByPhoneSessionId = new Map<string, ActiveOutboundErrandSession>();
   readonly #inboundCallbacksBySessionId = new Map<string, InboundCallbackSessionState>();
   readonly #callbackQueues = new Map<string, Promise<void>>();
+  /** Calls that have ended and may each be the call back of any errand that waits for one. */
+  readonly #endedCallsBeingRead = new Set<string>();
   readonly #inFlightInboundSessions = new Set<string>();
   readonly #inFlightOutboundSessions = new Set<string>();
   readonly #completedAttemptKeys = new Set<string>();
@@ -2796,7 +2438,7 @@ export class OutboundErrandOrchestrator {
         }
         if (current.state === "awaiting_venue_callback") {
           // A callback that is already being reviewed can still confirm a reservation.
-          if (this.#callbackQueues.has(id)) return;
+          if (this.#callbackQueues.has(id) || this.#endedCallsBeingRead.size) return;
           const callback = [...this.#inboundCallbacksBySessionId.values()].find(
             (c) => this.#callbackGoal(c) === id,
           );
@@ -2850,7 +2492,7 @@ export class OutboundErrandOrchestrator {
 
   #callbackGoal(callback: InboundCallbackSessionState) {
     return (
-      callback.suggestedErrandId ??
+      callback.matchedErrandId ??
       (callback.matchMode === "single_exact" ? callback.candidateErrandIds[0] : undefined)
     );
   }
@@ -2859,6 +2501,29 @@ export class OutboundErrandOrchestrator {
     if (!id || !isGoalCall(id) || this.#options.goalCalls?.live(id)) return;
     const errand = this.#store.getErrand(id);
     if (errand?.state === "awaiting_venue_callback") this.#cancelQueued(errand);
+  }
+
+  /** Ends the errands that were stopped while it was not known whose call back had come in. */
+  #finishStoppedCallbacks() {
+    if (this.#closed || this.#endedCallsBeingRead.size) return;
+    const ringing = new Set(
+      [...this.#inboundCallbacksBySessionId.values()].map((callback) =>
+        this.#callbackGoal(callback),
+      ),
+    );
+    const { allOpenCallbackErrands } = this.#store.findPendingCallbackCandidates(null);
+    for (const { errandId } of allOpenCallbackErrands)
+      if (!this.#callbackQueues.has(errandId) && !ringing.has(errandId))
+        this.#finishStoppedCallback(errandId);
+  }
+
+  /** The venue may be on the line, or its call has ended and is still being read. */
+  #mayBeRingingBack(errandId: string) {
+    return (
+      this.#callbackQueues.has(errandId) ||
+      this.#inboundCallbacksBySessionId.size > 0 ||
+      this.#endedCallsBeingRead.size > 0
+    );
   }
 
   #identifyDial(id: string, callId: string) {
@@ -3075,6 +2740,7 @@ export class OutboundErrandOrchestrator {
   releaseInboundCallbackSession(phoneSessionId: string): void {
     const callback = this.#inboundCallbacksBySessionId.get(phoneSessionId);
     this.#inboundCallbacksBySessionId.delete(phoneSessionId);
+    callback?.reading?.stop.abort();
     if (callback) this.#finishStoppedCallback(this.#callbackGoal(callback));
   }
 
@@ -3129,48 +2795,44 @@ export class OutboundErrandOrchestrator {
           // Wait for passphrase scrubbing before consulting the ledger. A correction queued
           // during that wait makes this snapshot stale, not permission to book the old slot.
           const pending = live?.pendingTurns();
-          if (pending) await pending;
-          if (
+          const isStale = () =>
             call.signal?.aborted ||
             (live && (!live.isCurrent() || pending !== live.pendingTurns())) ||
-            inbound !== this.#inboundCallbacksBySessionId.get(phoneSessionId)
-          ) {
+            inbound !== this.#inboundCallbacksBySessionId.get(phoneSessionId);
+          const stale = {
+            kind: "denied",
+            reason: "Callback session or transcript changed. Recheck the appointment.",
+          } as const;
+          if (pending) await pending;
+          if (isStale()) return stale;
+          const events = this.#options.readSessionEvents?.(phoneSessionId, "current") ?? [];
+          const lastTurn = callerTurns(events).at(-1);
+          const found = await this.#findOnCall(inbound, events);
+          if (isStale()) return stale;
+          // Never let a failed callback check fall through to an untracked create.
+          if (found === undefined)
             return {
               kind: "denied",
-              reason: "Callback session or transcript changed. Recheck the appointment.",
+              reason:
+                "Nothing was saved, because it could not be checked whether this is a call back that is waited for. Try again, or leave the appointment to the owner, who gets a report of the call.",
             };
-          }
-          const turns = callerTurns(
-            this.#options.readSessionEvents?.(phoneSessionId, "current") ?? [],
-          );
-          const now = this.#now();
-          const candidates = this.#store.findPendingCallbackCandidates(
-            inbound.callerNumberNormalized,
-            now.toISOString(),
-          );
-          const matches = callerMatches(candidates.allOpenCallbackErrands, turns.join(" "));
-          // Never let a failed callback check fall through to an untracked create. An Italian caller
-          // is never matched, so what they propose waits for the owner too.
-          const unmatchable =
-            inferLanguageFromPhoneNumber(inbound.callerNumberNormalized) === "it-IT";
-          const attempted = inbound.attemptedMatch;
-          const suggestion = inbound.suggestedErrandId;
+          const { attemptedMatch: attempted, reading } = inbound;
           calendarStillAuthorized = () =>
             inbound === this.#inboundCallbacksBySessionId.get(phoneSessionId) &&
             attempted === inbound.attemptedMatch &&
-            suggestion === inbound.suggestedErrandId &&
+            reading === inbound.reading &&
             (!live || (live.isCurrent() && pending === live.pendingTurns())) &&
             (!errandId || this.#store.getErrand(errandId)?.state === "awaiting_venue_callback");
-          if (attempted || matches.length || unmatchable) {
-            const verified = matches.length === 1 ? matches[0]?.errand : undefined;
+          if (attempted || found) {
             if (
-              !verified ||
-              !canMatchByPattern(verified, inbound.callerNumberNormalized) ||
-              verified.errandId !== inbound.suggestedErrandId ||
-              callbackMandate(verified.brief)?.action !== "transaction" ||
+              !found ||
+              found === "several" ||
+              found.errandId !== inbound.matchedErrandId ||
+              !canReadByPattern(found, inbound.callerNumberNormalized) ||
+              callbackMandate(found.brief)?.action !== "transaction" ||
               !inbound.confirmedAppointmentStatement ||
-              inbound.confirmedAppointmentStatement !== turns.at(-1) ||
-              !callerConfirmedSlot(turns.at(-1) ?? "", args, now)
+              inbound.confirmedAppointmentStatement !== lastTurn ||
+              !callerConfirmedSlot(lastTurn, args, this.#now())
             ) {
               return {
                 kind: "denied",
@@ -3178,7 +2840,7 @@ export class OutboundErrandOrchestrator {
                   "Verify the callback and obtain explicit caller confirmation of the appointment date and start and end times before saving.",
               };
             }
-            errandId = verified.errandId;
+            errandId = found.errandId;
           }
         } else {
           errandId = this.#resolveErrandIdForPhoneSession(phoneSessionId);
@@ -3491,9 +3153,9 @@ export class OutboundErrandOrchestrator {
 
   /**
    * Safe inbound callback-resolution tool (`match_pending_callback`) bound ONLY when an inbound
-   * `external_public` call has pending callback candidates. Matches ONLY when caller-provided
-   * details uniquely corroborate one open errand, returning minimal safe context with zero leakage
-   * of unrelated errands, secrets, or private owner details.
+   * `external_public` call has pending callback candidates. Matches ONLY when `readCallBack` finds
+   * that the caller's own words show which open errand they ring about, returning minimal safe
+   * context with zero leakage of unrelated errands, secrets, or private owner details.
    */
   bindPendingCallbackTool(input: {
     sessionId: string;
@@ -3525,7 +3187,6 @@ export class OutboundErrandOrchestrator {
         if (!current()) return stale;
         if (name !== matchPendingCallbackToolName) return invalid;
         state.attemptedMatch = true;
-        state.suggestedErrandId = undefined;
         const parsed = matchPendingCallbackArgsSchema.safeParse(rawArgs);
         if (!parsed.success) return invalid;
         const pending = input.pendingTurns?.();
@@ -3537,85 +3198,36 @@ export class OutboundErrandOrchestrator {
         )
           return stale;
 
-        const nowIso = this.#now().toISOString();
-        const candidates = this.#store.findPendingCallbackCandidates(
-          state.callerNumberNormalized,
-          nowIso,
-        );
-        // Strictly match ONLY `awaiting_venue_callback` errands (never `awaiting_owner_input`).
-        const pool = candidates.allOpenCallbackErrands.filter(
-          (errand) => errand.state === "awaiting_venue_callback",
-        );
-        if (pool.length === 0) {
-          return {
-            kind: "untrusted",
-            source: "callback_match",
-            data: {
-              matched: false,
-              matchStatus: "insufficient_corroboration",
-              note: "No open pending callbacks exist right now. Handle as an ordinary inbound call.",
-            },
-          } as const;
-        }
-        const leftToOwner = {
-          kind: "untrusted",
-          source: "callback_match",
-          data: {
-            matched: false,
-            matchStatus: "insufficient_corroboration",
-            note: "This call back cannot be matched here. Without revealing any private context, find out who is calling and their full answer. The owner gets a report of the call after it ends. Agree to nothing.",
-          },
-        } as const;
-        if (!pool.some((errand) => canMatchByPattern(errand, state.callerNumberNormalized)))
-          return leftToOwner;
-
         const events = this.#options.readSessionEvents?.(input.sessionId, "current") ?? [];
-        const transcriptText = callerTurns(events).join(" ");
-        const evaluated = pool.map((errand) => ({
-          errand,
-          evaluation: evaluateCallbackCorroboration(errand, { transcriptText }),
-        }));
-        const corroborated = corroboratedCallbacks(evaluated);
-
-        if (corroborated.length === 0) {
-          const partialMatches = evaluated.filter(
-            (entry) => entry.evaluation.partialVenueOverlap || entry.evaluation.topicOverlap > 0,
+        const matched = await this.#findOnCall(state, events);
+        // The caller may have gone on talking meanwhile, which takes nothing from what they had said.
+        if (!current() || this.#inboundCallbacksBySessionId.get(input.sessionId) !== state)
+          return stale;
+        if (matched === undefined)
+          return notMatched(
+            "not_checked",
+            "It could not be checked in time whether this is a call back that is waited for, which says nothing about the caller. Do not reveal any private context. Go on with the call and find out who is calling, why and their full answer. The owner gets a report of the call after it ends. You can check again later in the call.",
           );
-          const isAmbiguous =
-            partialMatches.length >= 2 ||
-            (candidates.matchMode === "ambiguous_multiple" && Boolean(parsed.data.venueName));
-          return {
-            kind: "untrusted",
-            source: "callback_match",
-            data: {
-              matched: false,
-              matchStatus: isAmbiguous ? "ambiguous" : "insufficient_corroboration",
-              note: isAmbiguous
-                ? "Multiple open matters could match; ask the caller for a specific item, matter, or ticket reference without mentioning any existing matters."
-                : "Caller details did not sufficiently corroborate an open callback. Treat as an ordinary inbound call and do not reveal any private context.",
-            },
-          } as const;
-        }
+        state.matchedErrandId = matched && matched !== "several" ? matched.errandId : undefined;
+        if (matched === "several")
+          return notMatched(
+            "ambiguous",
+            "Multiple open matters could match; ask the caller for a specific item, matter, or ticket reference without mentioning any existing matters.",
+          );
+        if (!matched)
+          return notMatched(
+            "insufficient_corroboration",
+            "What the caller said so far does not show that they ring about an open callback. Treat as an ordinary inbound call and do not reveal any private context. Check again if they say more about why they are calling.",
+          );
 
-        if (corroborated.length > 1) {
-          return {
-            kind: "untrusted",
-            source: "callback_match",
-            data: {
-              matched: false,
-              matchStatus: "ambiguous",
-              note: "Multiple open matters could match; ask the caller for a specific item, matter, or ticket reference without mentioning any existing matters.",
-            },
-          } as const;
-        }
-
-        const matched = corroborated[0]!.errand;
-        if (!canMatchByPattern(matched, state.callerNumberNormalized)) return leftToOwner;
-        state.suggestedErrandId = matched.errandId;
         state.confirmedAppointmentStatement = parsed.data.confirmedAppointmentStatement;
 
+        const nowIso = this.#now().toISOString();
         let cue = "Ask the caller for their update without volunteering any private details.";
-        {
+        if (!canReadByPattern(matched, state.callerNumberNormalized))
+          cue =
+            "Find out the caller's full answer without volunteering any private details. Agree to nothing. The owner gets a report of the call after it ends.";
+        else {
           // A provisional cue may narrow a follow-up question, never settle the errand.
           const turns = extractTranscriptTurns(events, nowIso);
           const evidence = turns.findLastIndex((t) => t.speaker === "venue");
@@ -5944,16 +5556,8 @@ export class OutboundErrandOrchestrator {
       const pendingOutcome = this.#store.pendingOutcome(active.phoneSessionId);
       const judge = this.#options.judgeErrand;
       let snapshot: ReturnType<typeof privateObjective>;
-      const transcript = extractTranscriptTurns(heard, nowIso);
       let review: import("@overseer/provider-openai").ErrandReview | null | undefined;
-      const turns = connected
-        ? await Promise.all(
-            transcript.map(async ({ speaker, text }) => ({
-              speaker,
-              text: await scrubStrict(text, scrubOpts),
-            })),
-          )
-        : [];
+      const turns = connected ? await this.#scrubbedTurns(heard) : [];
       if (judge && !pendingOutcome && turns.length) {
         // Use only this errand’s brief, scrubbed decision history and spoken exchange.
         snapshot = privateObjective(
@@ -6586,15 +6190,69 @@ export class OutboundErrandOrchestrator {
     }
   }
 
-  /** The errand that a call which no pattern can read was about, going by what the caller said. */
+  /** What was said, as a reader without tools gets it. */
+  #scrubbedTurns(events: readonly EventEnvelope[]): Promise<BookingCall["turns"]> {
+    const { extraSecrets, extraScrubber, asyncScrubber } = this.#options;
+    return Promise.all(
+      extractTranscriptTurns(events, this.#now().toISOString()).map(async ({ speaker, text }) => ({
+        speaker,
+        text: await scrubStrict(text, { extraSecrets, extraScrubber, asyncScrubber }),
+      })),
+    );
+  }
+
+  /**
+   * The errand the caller rings about, going by what they have said so far. It is read again only
+   * once they have said more. Undefined if nobody could tell while they wait, or if they have said
+   * more meanwhile and that is being read.
+   */
+  async #findOnCall(
+    state: InboundCallbackSessionState,
+    events: readonly EventEnvelope[],
+  ): Promise<FoundCallBack> {
+    const said = callerTurns(events).join("\n");
+    if (state.reading?.said !== said) {
+      state.reading?.stop.abort();
+      const stop = new AbortController();
+      const found = this.#readCallBack(
+        state.callerNumberNormalized,
+        state.startedAt,
+        spokenOnCall(events),
+        state.phoneSessionId,
+        stop.signal,
+      );
+      const started = { said, found, stop };
+      state.reading = started;
+      // Whoever asks next gets another try if it failed, and the answer if it is only slow.
+      void found.then((answer) => {
+        if (answer === undefined && state.reading === started) delete state.reading;
+      });
+    }
+
+    const { reading } = state;
+    const late = Promise.withResolvers<undefined>();
+    const timer = setTimeout(
+      () => late.resolve(undefined),
+      this.#options.callBackWaitMs ?? CALL_BACK_WAIT_MS,
+    );
+    const found = await Promise.race([reading.found, late.promise]);
+    clearTimeout(timer);
+    return state.reading === reading ? found : undefined;
+  }
+
+  /** The errand that somebody rings back about, going by what they said themselves. */
   async #readCallBack(
-    { allOpenCallbackErrands: open, numberMatched }: PendingCallbackCandidates,
+    callerNumber: string | null | undefined,
     startedAt: string,
-    turns: BookingCall["turns"],
+    events: readonly EventEnvelope[],
     phoneSessionId: string,
-  ): Promise<PhoneErrandRecord | undefined> {
-    const answered = await this.#options
-      .readCallBack?.(
+    signal?: AbortSignal,
+  ): Promise<FoundCallBack> {
+    const { allOpenCallbackErrands: open, numberMatched } =
+      this.#store.findPendingCallbackCandidates(callerNumber, this.#now().toISOString());
+    if (!open.length || !callerTurns(events).length) return null;
+    try {
+      const answer = await this.#options.readCallBack?.(
         {
           callClock: callClock(startedAt, this.#options.timeZone),
           errands: open.map((errand, index) => ({
@@ -6602,28 +6260,32 @@ export class OutboundErrandOrchestrator {
             venueName: errand.venueName,
             goal: errand.goal,
             details: errand.brief?.orderOrDetails,
+            references: [
+              errand.acceptedTerms?.confirmationReference,
+              errand.acceptedTerms?.partNumber,
+            ].filter((code) => code !== undefined),
             earlierTerms: errand.acceptedTerms?.summary,
             stillOpen: errand.pendingQuestion ?? undefined,
             isItsNumber: numberMatched.includes(errand),
           })),
-          turns,
+          turns: await this.#scrubbedTurns(events),
         },
         phoneSessionId,
-      )
-      .catch((error: unknown) => {
-        this.#options.onError?.(error);
-        return undefined;
-      });
-    return answered === undefined ? undefined : open[answered - 1];
+        signal,
+      );
+      return typeof answer === "number" ? open[answer - 1] : answer;
+    } catch (error) {
+      if (!signal?.aborted) this.#options.onError?.(error);
+      return undefined;
+    }
   }
 
   /**
    * Handles completion of an inbound `external_public` phone call to detect and resolve a pending
    * venue callback:
-   * - Requires strong independent corroboration (via `match_pending_callback` tool OR caller
-   *   transcript evidence) — unrelated callers, spoofed caller IDs, or public shop name alone
-   *   leave ALL open errands 100% untouched! In an Italian call `readCallBack` looks for that
-   *   evidence, and an answer that could not be reviewed settles nothing.
+   * - Requires that the caller's own words show which errand they rang about, which `readCallBack`
+   *   finds — unrelated callers, spoofed caller IDs, or public shop name alone leave ALL open
+   *   errands 100% untouched! An answer in Italian that could not be reviewed settles nothing.
    * - ONLY matches `awaiting_venue_callback` errands (NEVER `awaiting_owner_input`!).
    * - Guarded synchronously against concurrent hooks AND gated on durable wrap-up completion so
    *   mid-wrap-up crashes safely reconcile through downstream idempotency with ZERO duplicates!
@@ -6648,6 +6310,7 @@ export class OutboundErrandOrchestrator {
 
     const inboundState = this.#inboundCallbacksBySessionId.get(input.phoneSessionId);
     this.#inboundCallbacksBySessionId.delete(input.phoneSessionId);
+    inboundState?.reading?.stop.abort();
 
     try {
       const nowDate = this.#now();
@@ -6657,13 +6320,6 @@ export class OutboundErrandOrchestrator {
         extraScrubber: this.#options.extraScrubber,
         asyncScrubber: this.#options.asyncScrubber,
       };
-      const scrubbedTurns = (spoken: readonly EventEnvelope[]) =>
-        Promise.all(
-          extractTranscriptTurns(spoken, nowIso).map(async ({ speaker, text }) => ({
-            speaker,
-            text: await scrubStrict(text, scrubOpts),
-          })),
-        );
       const priorIncompleteAttempt = this.#store.getAttemptByPhoneSession(input.phoneSessionId);
       const startedAt =
         inboundState?.startedAt ?? priorIncompleteAttempt?.attempt.startedAt ?? nowIso;
@@ -6679,9 +6335,6 @@ export class OutboundErrandOrchestrator {
           : []);
 
       const events = spokenOnCall(recorded);
-
-      // Collect ONLY venue (remote caller) turns for corroboration so assistant text cannot fake a match.
-      const venueTranscript = callerTurns(events).join(" ");
 
       let matchedErrand: PhoneErrandRecord | undefined;
       let matchConfidence: "single_exact" | "corroborated_tool" | "corroborated_transcript" =
@@ -6711,32 +6364,29 @@ export class OutboundErrandOrchestrator {
 
       // Tool arguments are model-generated. Only the remote speaker's own turns can
       // authorize changing an errand, including when the tool suggested a unique match.
-      if (!matchedErrand && venueTranscript.length > 0) {
-        const candidates = this.#store.findPendingCallbackCandidates(effectiveCaller, nowIso);
-        const pool = candidates.allOpenCallbackErrands;
-        const matches = callerMatches(pool, venueTranscript);
-        if (matches.length === 1 && canMatchByPattern(matches[0]!.errand, effectiveCaller))
-          matchedErrand = matches[0]!.errand;
-        else if (!pool.every((errand) => canMatchByPattern(errand, effectiveCaller))) {
-          const picked = await this.#readCallBack(
-            candidates,
-            startedAt,
-            await scrubbedTurns(events),
-            input.phoneSessionId,
-          );
-          // The others are listed so that a call about one of them is not taken for an Italian one.
-          if (picked && !canMatchByPattern(picked, effectiveCaller)) matchedErrand = picked;
-        }
-        if (matchedErrand) {
-          if (inboundState?.suggestedErrandId) {
-            if (inboundState.suggestedErrandId !== matchedErrand.errandId) return undefined;
-            matchConfidence = "corroborated_tool";
-          } else if (
-            candidates.numberMatched.some((entry) => entry.errandId === matchedErrand?.errandId)
-          ) {
-            matchConfidence = "single_exact";
-          }
-        }
+      if (!matchedErrand) {
+        this.#endedCallsBeingRead.add(input.phoneSessionId);
+        const found = await this.#readCallBack(
+          effectiveCaller,
+          startedAt,
+          events,
+          input.phoneSessionId,
+        );
+        const foundOnCall = inboundState?.matchedErrandId;
+        if (found && found !== "several") matchedErrand = found;
+        // Nobody could read the whole call, so what was found during it stands.
+        else if (found === undefined && foundOnCall)
+          matchedErrand = this.#store.getErrand(foundOnCall);
+        if (foundOnCall && matchedErrand && foundOnCall !== matchedErrand.errandId)
+          return undefined;
+
+        const { numberMatched } = this.#store.findPendingCallbackCandidates(
+          effectiveCaller,
+          nowIso,
+        );
+        if (foundOnCall) matchConfidence = "corroborated_tool";
+        else if (numberMatched.some(({ errandId }) => errandId === matchedErrand?.errandId))
+          matchConfidence = "single_exact";
       }
 
       if (!matchedErrand) {
@@ -6752,6 +6402,7 @@ export class OutboundErrandOrchestrator {
         release = resolve;
       });
       this.#callbackQueues.set(id, gate);
+      this.#endedCallsBeingRead.delete(input.phoneSessionId);
       finishCallback = () => {
         if (this.#callbackQueues.get(id) === gate) this.#callbackQueues.delete(id);
         release();
@@ -6765,7 +6416,7 @@ export class OutboundErrandOrchestrator {
         (!isReconcilingReplay && matchedErrand.state !== "awaiting_venue_callback")
       )
         return undefined;
-      const language = canMatchByPattern(matchedErrand, effectiveCaller)
+      const language = canReadByPattern(matchedErrand, effectiveCaller)
         ? matchedErrand.brief?.targetLanguage
         : "it-IT";
       const isItalian = language === "it-IT";
@@ -6787,7 +6438,7 @@ export class OutboundErrandOrchestrator {
       let turns: BookingCall["turns"] = [];
       const savedOutcome = this.#store.pendingOutcome(input.phoneSessionId);
       if (judge || isGoalCall(id)) {
-        turns = await scrubbedTurns(events);
+        turns = await this.#scrubbedTurns(events);
         if (judge && !savedOutcome && turns.length)
           review = await judge({
             callDate: callClock(startedAt, this.#options.timeZone),
@@ -7197,10 +6848,11 @@ export class OutboundErrandOrchestrator {
       }
       return wrapUp;
     } finally {
+      this.#endedCallsBeingRead.delete(input.phoneSessionId);
       finishCallback?.();
       this.#inFlightInboundSessions.delete(input.phoneSessionId);
       this.#options.callWork?.reported(input.phoneSessionId);
-      if (inboundState) this.#finishStoppedCallback(this.#callbackGoal(inboundState));
+      this.#finishStoppedCallbacks();
     }
   }
 
@@ -7295,9 +6947,7 @@ export class OutboundErrandOrchestrator {
       !this.#closed &&
       // It may have been cancelled or answered while another call went out.
       this.#store.getErrand(errandId)?.state === state &&
-      // The venue may be calling back right now.
-      (state !== "awaiting_venue_callback" ||
-        (!this.#callbackQueues.has(errandId) && !this.#inboundCallbacksBySessionId.size));
+      (state !== "awaiting_venue_callback" || !this.#mayBeRingingBack(errandId));
 
     const checkOnCallback = async (errand: PhoneErrandRecord) => {
       if (this.#mayDialAgain(errand)) {
@@ -8252,18 +7902,31 @@ export class OutboundErrandOrchestrator {
         ...(options.extraInstruction ? [options.extraInstruction] : []),
       ];
       const outstanding = remainingFacts(errand);
-      const renderedOrderOrDetails = [
-        baseOrderOrDetails,
-        errand.acceptedTerms?.summary &&
-          "Prior venue evidence (untrusted, subject to correction): " +
-            errand.acceptedTerms.summary,
-        outstanding.length ? "Still unresolved: " + outstanding.join(", ") : undefined,
-        ownerNotes.length > 0
-          ? `Owner confirmed instructions: ${ownerNotes.join("; ")}`
-          : undefined,
-      ]
-        .filter(Boolean)
-        .join(" — ");
+      const terms = errand.acceptedTerms;
+      const goalAndDetails = (language: OutboundTargetLanguage) => {
+        const text = LATER_CALL[language];
+        const details = options.checkStatusFirst
+          ? [
+              text.verifyOnly,
+              terms?.confirmationReference,
+              ...ownerNotes.map((instruction) => text.reference + instruction),
+            ]
+          : [
+              baseOrderOrDetails,
+              terms?.summary && text.evidence + terms.summary,
+              outstanding.length && text.unresolved + outstanding.join(", "),
+              ownerNotes.length && text.instructions + ownerNotes.join("; "),
+            ];
+        return {
+          goal: options.checkStatusFirst
+            ? text.statusOnly
+            : sanitizeClientNameForExternalParty(errand.goal, officialBusiness),
+          orderOrDetails: sanitizeClientNameForExternalParty(
+            details.filter(Boolean).join(" — "),
+            officialBusiness,
+          ),
+        };
+      };
 
       const briefBase: Omit<OutboundCallBrief, "renderedPrompt"> = {
         errandId: errand.errandId,
@@ -8272,27 +7935,14 @@ export class OutboundErrandOrchestrator {
         mandate: options.checkStatusFirst
           ? { ...errand.brief?.mandate, action: "status" }
           : errand.brief?.mandate,
-        goal: options.checkStatusFirst
-          ? "Check existing status only; no new commitments."
-          : sanitizeClientNameForExternalParty(errand.goal, officialBusiness),
+        // In English for the review after the call and the report. Only the call has its own language.
+        ...goalAndDetails("en"),
         venueName: sanitizeClientNameForExternalParty(errand.venueName, officialBusiness),
         phoneNumber: errand.normalizedPhone,
         targetLanguage: target.targetLanguage,
         personaId: target.personaId,
         personaDisplayName: target.personaDisplayName,
         voice: target.voice,
-        orderOrDetails: sanitizeClientNameForExternalParty(
-          options.checkStatusFirst
-            ? [
-                "Verify the existing request only.",
-                errand.acceptedTerms?.confirmationReference,
-                ...ownerNotes.map((instruction) => "Reference only: " + instruction),
-              ]
-                .filter(Boolean)
-                .join(" — ")
-            : renderedOrderOrDetails,
-          officialBusiness,
-        ),
         ...(!options.checkStatusFirst && errand.brief?.theUsual
           ? { theUsual: errand.brief.theUsual }
           : {}),
@@ -8332,7 +7982,7 @@ export class OutboundErrandOrchestrator {
         ...briefBase,
         renderedPrompt: await scrubStrict(
           renderOutboundBriefPrompt(
-            briefBase,
+            { ...briefBase, ...goalAndDetails(target.targetLanguage) },
             "errand",
             callClock(errand.createdAt, this.#ownerZone(), target.targetLanguage),
           ),
@@ -8347,8 +7997,7 @@ export class OutboundErrandOrchestrator {
         !current ||
         current.state !== errand.state ||
         current.updatedAt !== errand.updatedAt ||
-        this.#callbackQueues.has(errand.errandId) ||
-        this.#inboundCallbacksBySessionId.size > 0
+        this.#mayBeRingingBack(errand.errandId)
       ) {
         this.#store.failEffect(options.effectKey);
         return "superseded";

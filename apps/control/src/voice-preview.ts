@@ -1,17 +1,20 @@
 import { Mp3Encoder } from "@breezystack/lamejs";
-import type { PersonaCatalogItem } from "@overseer/personas";
+import { personaCallLanguage, personaReadingStyle, type PersonaSnapshot } from "@overseer/personas";
 import {
   dbToLinearGain,
   loudnessLevels,
-  resolveVoiceLocale,
   voicePreviewSchema,
-  type VoiceLocale,
+  type CallLanguage,
   type VoicePreview,
   type VoicePreviewRequest,
 } from "@overseer/protocol";
 
 type Audio = Pick<VoicePreview, "audioBase64" | "seconds" | "levels">;
-export type GenerateVoicePreview = (voice: string, language: VoiceLocale) => Promise<Uint8Array>;
+export type GenerateVoicePreview = (
+  voice: string,
+  language: CallLanguage,
+  style: string,
+) => Promise<Uint8Array>;
 
 const RATE = 24_000;
 const ENCODE_CHUNK = 10 * 1152;
@@ -49,17 +52,17 @@ async function encode(bytes: Uint8Array, gainDb: number): Promise<Audio> {
 
 export function createVoicePreviewer(generate: GenerateVoicePreview) {
   const samples = new Map<string, Promise<Audio>>();
-  return (input: VoicePreviewRequest, personas: readonly PersonaCatalogItem[]) => {
-    const persona = personas.find((p) => p.id === input.personaId);
-    const option = persona?.voices?.find((v) => v.id === input.voice);
-    if (!persona || !option) return;
+  return (input: VoicePreviewRequest, persona: PersonaSnapshot) => {
+    const option = persona.voiceOptions?.openai?.find((v) => v.id === input.voice);
+    if (!option) return;
 
-    const language = resolveVoiceLocale(persona.language);
+    const language = personaCallLanguage(persona);
+    const style = personaReadingStyle(persona, input.voice);
     const gain = option.outputGainDb ?? 0;
-    const key = JSON.stringify([input.provider, language, input.voice, gain]);
+    const key = JSON.stringify([input.provider, language, input.voice, gain, style]);
     let sample = samples.get(key);
     if (!sample) {
-      sample = generate(input.voice, language).then((pcm) => encode(pcm, gain));
+      sample = generate(input.voice, language, style).then((pcm) => encode(pcm, gain));
       samples.set(key, sample);
       sample.catch(() => samples.delete(key));
     }

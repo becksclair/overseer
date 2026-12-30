@@ -1,3 +1,4 @@
+import type { CallBackReader } from "./callback-reader.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { DEFAULT_PHONE_LINE_SETTINGS } from "@overseer/protocol";
 import type { PhoneLineControlBridge } from "./phone-line-control.ts";
@@ -73,3 +74,15 @@ const line: Partial<PhoneLineControlBridge> = {
 };
 /** A line that takes every call she places, for a daemon whose calls are opened by hand. */
 export const phoneLine = line as PhoneLineControlBridge;
+
+/**
+ * Stands in for the model that tells which errand a caller rings back about. It is the one whose
+ * venue or goal holds `what`, as soon as the caller has said `said`.
+ */
+export const ringsAbout =
+  (what = "", said = ""): CallBackReader =>
+  async ({ errands, turns }) =>
+    turns.some(({ speaker, text }) => speaker === "venue" && text.includes(said))
+      ? (errands.find(({ venueName, goal }) => `${venueName}\n${goal}`.includes(what))?.errand ??
+        null)
+      : null;

@@ -41,3 +41,24 @@ test.each([
       expect(context("outbound", goalCall)).not.toContain(words);
   }
 });
+
+test.each([
+  ["en", "to hang up cleanly", "Do not substitute a memory search"],
+  ["es-ES", "para colgar bien", "Una búsqueda en los recuerdos no lo sustituye"],
+  // What she does on an Italian call back stands in its hint.
+  ["it-IT", "per chiudere bene", undefined],
+] as const)(
+  "the controls of a call and what to do when somebody rings back are in its language (%s)",
+  (locale, controls, callback) => {
+    const context = buildPhoneCallContextBlock({
+      callDirection: "inbound",
+      locale,
+      allowOwnerEscalation: false,
+      inboundCallbackHint: "The hint",
+    });
+    expect(context).toContain(controls);
+    expect(context.includes("For a return call")).toBe(locale === "en");
+    expect(context.includes("Phone call controls available")).toBe(locale === "en");
+    if (callback) expect(context).toContain(callback);
+  },
+);

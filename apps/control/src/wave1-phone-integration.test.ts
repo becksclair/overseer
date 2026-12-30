@@ -1171,6 +1171,9 @@ describe("Wave 1 phone end-to-end integration", () => {
         for (const told of [voice, operator]) {
           expect(told).toContain(nowhere);
           expect(told).toContain(look);
+          // It once kept Spanish calls from looking while the place was glad to hold.
+          expect(told).not.toContain("esperar una respuesta");
+          expect(told.includes("Outbound errand escalation")).toBe(language === "en");
         }
       } finally {
         session.socket.close();
