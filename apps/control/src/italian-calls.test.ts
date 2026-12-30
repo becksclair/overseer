@@ -160,6 +160,9 @@ test.each(["it-IT", "es-ES", "en"] as const)(
             allowOwnerEscalation: false,
           });
           expect(rules).toContain(reads);
+          // Whichever of them there is has any date, and one that is not named is not tried.
+          expect(rules).toContain("`read_phone_calendar`");
+          expect(rules).toContain("`phone_calendar_list`");
           expect(rules.includes("PA Calendar")).toBe(canSaveToCalendar && !goalCall);
           expect(rules.includes(bySubagent)).toBe(!canSaveToCalendar && !goalCall);
           expect(rules.includes(codes)).toBe(callDirection === "inbound");

@@ -1153,6 +1153,13 @@ test("a push holds an opaque ID only, and only one that alerts the owner is urge
       android: { priority: "NORMAL", ttl: "15s", collapse_key: key },
     });
   }
+  // Somebody waits for days that only the phone has, so this one wakes it.
+  await refresh("test-token", "calendar", true);
+  expect(JSON.parse(String(transport.mock.calls.at(-1)![1]?.body)).message).toEqual({
+    token: "test-token",
+    data: { phoneCalendar: expect.stringMatching(/^[a-f0-9-]{36}$/) },
+    android: { priority: "HIGH", ttl: "15s" },
+  });
   await fcmPhoneTexts("test-project")("test-token");
   expect(JSON.parse(String(transport.mock.calls.at(-1)![1]?.body)).message).toEqual({
     token: "test-token",
