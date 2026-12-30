@@ -542,6 +542,7 @@ export async function startTypedWork(
     holdAnswers: messenger.holdAnswers,
     holdShown: messenger.holdShown,
     loseAnswers: messenger.loseAnswers,
+    changeEntry: messenger.changeEntry,
     installBrowser: messenger.installBrowser,
     changeKey: messenger.changeKey,
     workers,

@@ -1065,7 +1065,7 @@ test("a card that waited its turn says that the same message went out meanwhile"
   expect(third.reason).toContain("This message has already been sent to this person.");
 });
 
-test("a request holds if the worker has another action to ask for besides the message", async () => {
+test("a request goes on as well if the worker asks for another action besides", async () => {
   const c = await cardIsUp();
   c.work.helpWith(async (tools) => {
     const message = JSON.stringify({ text: "The tulips bloom", proof: "v1" });
@@ -1077,10 +1077,11 @@ test("a request holds if the worker has another action to ask for besides the me
   });
   c.type("tulips", "Send Ana the menu, and tell Nora about the tulips", [
     write("The tulips bloom"),
+    { says: "Both wait for you." },
   ]);
   await until(() => c.queued() === 2);
-  await Bun.sleep(700);
-  expect(c.work.state("tulips")).toBe("active");
+  await c.isOver("tulips");
+  expect(c.sent()).toEqual([]);
 });
 
 /** The worker that a request names last. */
@@ -1255,7 +1256,7 @@ test("what she can say of a message that failed does not point to a request that
 });
 
 // Coding work and a draft of her own: "work whose card waits" in cards-anywhere.test.ts.
-test.each(["a file", "a purchase"])("the card of %s still holds its request", async (what) => {
+test("the card of a purchase still holds its request", async () => {
   const c = await at();
   const order = {
     shop: "Paper & Twine",
@@ -1265,10 +1266,9 @@ test.each(["a file", "a purchase"])("the card of %s still holds its request", as
     delivery: "By post on Tuesday",
     pay_with: "the saved card",
   };
-  if (what === "a purchase")
-    c.work.helpWith(async (tools) =>
-      JSON.stringify(await tools.invoke(PURCHASE_CARD_TOOL, order, { toolCallId: "buy" })),
-    );
+  c.work.helpWith(async (tools) =>
+    JSON.stringify(await tools.invoke(PURCHASE_CARD_TOOL, order, { toolCallId: "buy" })),
+  );
   const file = await c.desk.upload("menu.txt", "Menu");
   c.work.follow([send("Ana", `overseer-file:${file}`)]);
   const input = task(MAC, c.desk.socket.epoch, "first", "Do it");

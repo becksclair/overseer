@@ -608,6 +608,97 @@ describe("what the owner does about it meanwhile closes it", () => {
   });
 });
 
+/** A call of the plugin that is no message. */
+const calls = (tool: string, args: object): Call => [
+  "codemode",
+  { code: `return await tools.messenger.${tool}(${JSON.stringify(args)});` },
+];
+const REMOVES = calls("remove_entry", { id: "e-7" });
+const ENTERS = calls("add_entry", { text: "Water the ferns" });
+
+describe("the card of another action of a helper stays open as well", () => {
+  test.each(ways)("after %s, and a yes does it once", async (_, end) => {
+    const its = await waiting(REMOVES);
+    const desk = await end(its);
+    const card = await desk.card();
+    expect(argsOf(card)).toEqual(argsOf(its.card));
+    expect(argsOf(card).summary).toBe("Entry: Dentist on Friday");
+    expect(card.reason).toContain("Written on");
+    expect(its.work.notes).toEqual([]);
+
+    its.work.followInWorkers([...repeatsApproved(), "answers"]);
+    desk.approve(card);
+    await until(() => its.approved() === "done");
+    expect(its.work.notes).toEqual(["remove_entry e-7"]);
+    expect(its.stands()?.text).toBeNull();
+    await until(() => its.status() === "completed");
+    expect(recordOf(its.work)).toContain('"remove_entry" and approved it there');
+  });
+
+  test("a yes is not good for what the same ID stands for by now", async () => {
+    const its = await aside(REMOVES);
+    its.work.changeEntry("Dentist on Monday");
+    its.work.followInWorkers([...repeatsApproved(), "answers"]);
+    its.desk.approve(its.card);
+    const card = await its.desk.card(its.card);
+    expect(argsOf(card).summary).toBe("Entry: Dentist on Monday");
+    expect(card.reason).toContain("the details (before: Entry: Dentist on Friday)");
+    expect(its.work.notes).toEqual([]);
+    expect(its.stands()?.closed).toBe("changed");
+    await until(() => its.status() === "completed");
+    const told = recordOf(its.work);
+    expect(told).toContain("What would have been done by then was not what they had approved");
+    expect(told).toContain('the details, which were "Entry: Dentist on Friday"');
+    expect(told).toContain(ASKED_ANEW);
+
+    its.work.followInWorkers([...repeatsApproved(), "answers"]);
+    its.desk.approve(card);
+    await until(() => its.work.notes.length > 0);
+    expect(its.work.notes).toEqual(["remove_entry e-7"]);
+  });
+
+  test("nothing else is done on it", async () => {
+    const its = await aside(ENTERS);
+    its.work.followInWorkers([REMOVES, script("See you at nine"), "answers"]);
+    its.desk.approve(its.card);
+    await until(() => its.stands()?.state === "closed");
+    await until(() => its.status() === "completed");
+    expect(its.stands()?.closed).toBe("unused");
+    expect(its.work.notes).toEqual([]);
+    expect(
+      its.work.requests.some(({ text }) =>
+        text.includes("only for the one call that they approved"),
+      ),
+    ).toBe(true);
+  });
+
+  test("another action on the same entry has a card of its own", async () => {
+    const its = await aside(REMOVES);
+    const hides = calls("hide_entry", { id: "e-7" });
+    const other = await its.asks("again", [spawnsFor("again")], its.card, [hides, "answers"]);
+    expect(its.stands()?.state).toBe("aside");
+    its.desk.approve(other);
+    await until(() => its.work.notes.length === 1);
+    expect(its.work.notes).toEqual(["hide_entry e-7"]);
+    expect(its.stands()?.state).toBe("aside");
+    its.work.followInWorkers([...repeatsApproved(), "answers"]);
+    its.desk.approve(its.card);
+    await until(() => its.work.notes.length === 2);
+    expect(its.work.notes).toEqual(["hide_entry e-7", "remove_entry e-7"]);
+  });
+
+  test("the same action asked for again leaves one card, which does it once", async () => {
+    const its = await aside(ENTERS);
+    const again = await its.asks("again", [spawnsFor("again")], its.card, [ENTERS, "answers"]);
+    expect(its.stands()?.closed).toBe("replaced");
+    its.desk.approve(its.card);
+    expect(await lateReply(its.desk, its.card)).toContain("A newer card for the same");
+    its.desk.approve(again);
+    await until(() => its.work.notes.length > 0);
+    expect(its.work.notes).toEqual(["add_entry Water the ferns"]);
+  });
+});
+
 /** The helper makes the call again, which waits for what comes of the other message. */
 async function tapAndRepeat({ work, desk, card }: Waiting) {
   const before = work.requests.length;

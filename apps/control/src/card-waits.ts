@@ -2,8 +2,8 @@ import type { Database } from "bun:sqlite";
 import { tableExists } from "./main-conversation.ts";
 
 /*
- * A request that waits with `wait_agent` for the owner's answer to the card of a message has more to
- * do once that is there. The answer can take longer than its run, which a restart ends as well. So
+ * A request that waits with `wait_agent` for the owner's answer to a helper's card has more to do
+ * once that is there. The answer can take longer than its run, which a restart ends as well. So
  * the wait is kept here, and the request goes on in its thread when the card is settled.
  */
 

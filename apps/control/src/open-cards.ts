@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import type { OutgoingMessage, PluginMcpApproval, VoiceLocale } from "@overseer/protocol";
+import type { ActionDetails } from "./action-review.ts";
 import type { Words } from "./card-reasons.ts";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import { tableExists } from "./main-conversation.ts";
@@ -7,16 +8,16 @@ import type { Recipient } from "./owner-asked.ts";
 import type { OwnerCard } from "./plugin-approvals.ts";
 import { fingerprint } from "./portable-mcp-target.ts";
 
-/** Why a card closed without its message going out on it. */
+/** Why a card closed without its message going out or its action being done on it. */
 export type CardClosed =
   | "declined"
   /** The work it belonged to was changed, stopped or closed. */
   | "withdrawn"
   /** A newer card asks about the same message, or about what it says by now. */
   | "replaced"
-  /** The same message went out another way meanwhile. */
+  /** The same went out or was done another way meanwhile. */
   | "sent"
-  /** The helper would have sent something else than what the owner approved. */
+  /** The helper would have sent or done something else than what the owner approved. */
   | "changed"
   /** The sign-in or the settings of the plugin are not those the card was made with. */
   | "account"
@@ -45,23 +46,44 @@ const NOT_SENT: Record<VoiceLocale, Partial<Record<CardClosed, string>>> = {
   },
 };
 
-/** Why nothing was sent although the owner had approved the card, and what it takes, for a model. */
+const NOT_DONE: typeof NOT_SENT = {
+  en: {
+    ...NOT_SENT.en,
+    replaced: "Nobody knew by then whether the same had been done another way",
+    changed: "What would have been done by then was not what they had approved",
+    file: "A file that it needs was not there any more or could not be opened",
+  },
+  "es-ES": {
+    ...NOT_SENT["es-ES"],
+    replaced: "Para entonces no se sabía si lo mismo se había hecho por otra vía",
+    changed: "Lo que se habría hecho para entonces no era lo que había aprobado",
+    file: "Un archivo que hace falta ya no estaba o no se podía abrir",
+  },
+};
+
+/** Why nothing was sent or done although the owner had approved the card, and what it takes, for a model. */
 export function notSent(
   locale: VoiceLocale,
   {
     closed,
+    sendsMessage,
     isAskedAnew,
     differs,
-  }: { closed?: CardClosed | undefined; isAskedAnew?: true; differs?: Words },
+  }: {
+    closed?: CardClosed | undefined;
+    sendsMessage: boolean;
+    isAskedAnew?: true;
+    differs?: Words;
+  },
 ): string | undefined {
-  const why = closed && NOT_SENT[locale][closed];
+  const why = closed && (sendsMessage ? NOT_SENT : NOT_DONE)[locale][closed];
   if (!why) return undefined;
   const changes = differs
     ? ` ${locale === "en" ? "What is different" : "Lo que ha cambiado"}: ${differs[locale]}.`
     : "";
   return locale === "en"
-    ? `${why}, so nothing was sent on that approval.${changes} ${isAskedAnew ? "A new card that says so was put up for them at once" : "It takes a new card"}`
-    : `${why}, así que no se envió nada con esa aprobación.${changes} ${isAskedAnew ? "Enseguida le salió una tarjeta nueva que lo dice" : "Hace falta una tarjeta nueva"}`;
+    ? `${why}, so nothing was ${sendsMessage ? "sent" : "done"} on that approval.${changes} ${isAskedAnew ? "A new card that says so was put up for them at once" : "It takes a new card"}`
+    : `${why}, así que no se ${sendsMessage ? "envió" : "hizo"} nada con esa aprobación.${changes} ${isAskedAnew ? "Enseguida le salió una tarjeta nueva que lo dice" : "Hace falta una tarjeta nueva"}`;
 }
 
 /**
@@ -101,7 +123,7 @@ export type OpenCard = {
   shown: OwnerCard;
   text: OpenCardText | undefined;
   /** What they said yes to, to say what is different if something is. It is never saved. */
-  approved?: OutgoingMessage | undefined;
+  approved?: OutgoingMessage | string | undefined;
   /** Salted for this card alone. */
   salt: string;
   account: string;
@@ -141,6 +163,8 @@ export const cardCall = (
     arguments: Record<string, unknown>;
     /** What was in each file that the arguments name. */
     files: readonly string[];
+    /** What the plugin said that it is about. */
+    details?: ActionDetails["details"];
   },
 ) => fingerprint({ salt, call });
 
@@ -181,7 +205,7 @@ export function openCardStates(database: Database): ReadonlyMap<string, OpenCard
 }
 
 /**
- * The cards of helpers' messages that wait for the owner, so that neither time nor a restart takes
+ * The cards of helpers that wait for the owner, so that neither time nor a restart takes
  * them away. The exact call is not here: the helper's own transcript has it. The table is created
  * here, without a new ledger schema version, so an earlier build can still open the ledger and
  * leaves the rows alone, and it goes with its session.
