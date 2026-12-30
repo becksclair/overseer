@@ -75,6 +75,7 @@ const TEXTS = defineLocaleCatalog({
  */
 export class VoiceWatch {
   #ringing: string | undefined;
+  #hasAsked = false;
   readonly #stops: ReadonlyArray<() => void>;
 
   constructor(
@@ -86,6 +87,7 @@ export class VoiceWatch {
     // It can have changed while the daemon was starting, or just before an earlier run ended.
     if (checks.trouble !== checks.told) this.#tell(checks.trouble);
     this.#stops = [
+      bridge.onReachChange(() => this.#lookAtLine()),
       checks.onChange((trouble) => {
         bridge.setPicksUp(!trouble);
         this.#tell(trouble);
@@ -101,12 +103,28 @@ export class VoiceWatch {
         }
       }),
     ];
-    // Otherwise the first caller could be the one to find out. The daemon goes on starting meanwhile.
-    void checks.ask();
+    if (checks.trouble) this.#askOnce();
+    else this.#lookAtLine();
   }
 
   close(): void {
     for (const stop of this.#stops) stop();
+  }
+
+  /**
+   * The first caller should not be the one to find out that there is no voice. Without a line that
+   * picks up there is no such caller, and a daemon that nobody uses for that contacts nobody.
+   */
+  #lookAtLine() {
+    if (this.bridge.fullLineDeviceId() && this.ledger.phoneLineSettings().answerRingDelay > 0)
+      this.#askOnce();
+  }
+
+  /** Whatever waits for the answer goes on meanwhile. */
+  #askOnce() {
+    if (this.#hasAsked) return;
+    this.#hasAsked = true;
+    void this.checks.ask();
   }
 
   #tell(trouble: VoiceTrouble | undefined) {

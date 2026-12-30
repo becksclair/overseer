@@ -1,8 +1,11 @@
 import { expect, onTestFinished, setSystemTime, test } from "bun:test";
 import type { VoiceTrouble } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
+import { Ledger } from "./ledger.ts";
 import { OpenAiChecks, OUTAGE_AFTER_MS } from "./openai-checks.ts";
+import { PhoneLineControlBridge } from "./phone-line-control.ts";
 import { NUMBER, type Refusal, REFUSALS, voiceLine } from "./voice-line-fixture.ts";
+import { VoiceWatch } from "./voice-watch.ts";
 
 /** What the phone line does while no voice can start, and what the owner hears of it. */
 
@@ -86,6 +89,56 @@ test.each(["credit", "key"] as const)(
     expect(notices(line)).toMatchObject([{ title: "Your assistant cannot speak" }]);
   },
 );
+
+/** A daemon's watch without the rest of it. `line` picks up after so many rings. */
+function watch({ line, rings, known }: { line?: string; rings: number; known?: VoiceTrouble }) {
+  const ledger = new Ledger(":memory:");
+  const bridge = new PhoneLineControlBridge({ authorizedDeviceId: line });
+  bridge.setLiveSettingsProvider(() => ledger.phoneLineSettings());
+  const set = (settings: { line?: string; rings: number }) => {
+    ledger.database
+      .query("UPDATE phone_line_settings SET full_line_device_id = ?, answer_ring_delay = ?")
+      .run(settings.line ?? null, settings.rings);
+    bridge.notifySettingsUpdated(ledger.phoneLineSettings());
+  };
+  set({ line, rings });
+  let asked = 0;
+  const checks = new OpenAiChecks({
+    log: () => {},
+    database: ledger.database,
+    ask: async () => void asked++,
+  });
+  if (known) checks.failed(known);
+  const voice = new VoiceWatch(ledger, bridge, checks);
+  onTestFinished(() => {
+    voice.close();
+    bridge.close();
+    ledger.close();
+  });
+  return { set, checks, asked: () => asked };
+}
+
+test.each([
+  ["no line", { rings: RINGS }, 0],
+  ["a line that is switched off", { line: "line", rings: 0 }, 0],
+  ["a line", { line: "line", rings: RINGS }, 1],
+  ["no line, but a known trouble", { rings: RINGS, known: "credit" }, 1],
+] as const)("a daemon with %s asks as often as it has to", (_, setup, times) => {
+  expect(watch(setup).asked()).toBe(times);
+});
+
+test("a line that is paired or switched on later has the daemon ask once", () => {
+  const { set, checks, asked } = watch({ rings: RINGS });
+  set({ line: "line", rings: 0 });
+  expect(asked()).toBe(0);
+  set({ line: "line", rings: RINGS });
+  expect(asked()).toBe(1);
+  set({ line: "line", rings: RINGS + 1 });
+  set({ line: "other", rings: RINGS });
+  checks.failed("credit");
+  checks.recovered();
+  expect(asked()).toBe(1);
+});
 
 test("one failure of OpenAI at the start is not an outage", async () => {
   const line = await voiceLine({ refusal: "outage" });
