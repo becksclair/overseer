@@ -321,6 +321,8 @@ const MAX_WATCH_FACTS = 16;
  * header and work line, so each is clipped. Updates go in one of their own.
  */
 const MAX_RESULTS_KEPT = 2;
+/** How soon a reading that could not be sent is tried again. */
+const READING_RETRY_MS = 500;
 /** What a result may take of it, and what it keeps before the rest has to give way. */
 const MAX_KEPT_RESULT_CHARS = 1_200;
 const KEPT_RESULT_CHARS = 300;
@@ -1542,6 +1544,8 @@ type GivenAgain = {
   send: () => void;
   /** Live refused it although nothing was ahead of it. If it does so twice, that is no wait. */
   isRefusedAlone?: true;
+  /** It is also given once more if the connection is lost before Live has taken it. */
+  outlastsLine?: true;
 };
 /** One append of what goes to Live in several, written as it is sent. */
 type InstructionPart = {
@@ -1994,8 +1998,13 @@ type ActiveCall = {
   ackDelayMs?: number;
   /** What somebody else on the line had said last as she handed something over, by its ID. */
   saidBefore?: Map<string, string>;
-  /** Her work has read something that she was given without a word that it is in. */
-  hasSilentReading?: true | undefined;
+  /** What her work has read and she was not given yet. */
+  readings?: { content: string; sources: Sources }[];
+  readingTimer?: ReturnType<typeof setTimeout> | undefined;
+  /** The work that has read something which she was given without a word that it is in. */
+  silentReadingOf?: Set<string>;
+  /** How often she was told that a result is in. */
+  resultCues?: number;
   /** One that a recording would get, if it was a recording that she had heard up to `since`. */
   ackForNobody?: { delegationId: string; since: number; until: number } | undefined;
   /** The latest watch update per watched thing, and those not yet given to the voice model. */
@@ -4043,6 +4052,7 @@ export class OpenAiLiveGateway {
           this.flushCapabilities(call);
           this.timeAcknowledgements(call);
           this.giveNext(call);
+          this.flushReadings(call);
           this.giveOwed(call);
           this.flushPendingAnalysisInstructions(call);
           this.flushPendingVisualAnswers(call);
@@ -4071,7 +4081,11 @@ export class OpenAiLiveGateway {
             // Their answers are lost with the connection. Twice is better than not at all.
             for (const { part } of call.unansweredAppends.values())
               if (part && !this.isOutdated(call, part)) this.queueParts(call, part);
+            const lost = [...call.unansweredAppends.values()].flatMap(({ again }) =>
+              again?.outlastsLine ? again : [],
+            );
             call.unansweredAppends.clear();
+            for (const again of lost.toReversed()) again.send();
             if (call.desktopSpeech || call.desktopWork || call.desktopRequest)
               this.clearDesktop(call, "disconnect");
           }
@@ -10947,19 +10961,37 @@ export class OpenAiLiveGateway {
       return false;
     const inFrame = JUST_READ[call.language];
     const { sources } = input;
-    for (const part of splitText(reading, APPEND_TOKENS - byteLength(inFrame("")))) {
-      const content = inFrame(part);
-      const give = () => {
-        if (call.closed) return;
-        if (this.append(call, "thinking", undefined, content, sources)) this.ifRefused(call, give);
-        else call.background.push({ content, sources, volatile: true, redactDiagnostic: true });
-      };
-      this.afterAcknowledgement(call, give);
-    }
-    call.hasSilentReading = true;
+    for (const part of splitText(reading, APPEND_TOKENS - byteLength(inFrame(""))))
+      (call.readings ??= []).push({ content: inFrame(part), sources });
+    this.afterAcknowledgement(call, () => this.flushReadings(call));
+    if (call.work) (call.silentReadingOf ??= new Set()).add(call.work.callId);
     call.results.push({ text: reading, isPartial: true });
     if (call.results.length > MAX_RESULTS_KEPT) call.results.shift();
     return true;
+  }
+
+  /**
+   * Gives her the readings that still wait, and keeps each until it is on its way and once more if
+   * Live refuses it. Returns whether none of them waits any more.
+   */
+  private flushReadings(call: ActiveCall): boolean {
+    clearTimeout(call.readingTimer);
+    const waiting = call.readings ?? [];
+    if (call.closed) return true;
+    const give = (one: (typeof waiting)[number]) =>
+      call.connected && this.append(call, "thinking", undefined, one.content, one.sources);
+    while (waiting.length && give(waiting[0]!)) {
+      const one = waiting.shift()!;
+      const send = () => {
+        waiting.unshift(one);
+        this.flushReadings(call);
+      };
+      this.ifRefused(call, send, true);
+    }
+    if (!waiting.length) return true;
+    call.readingTimer = setTimeout(() => this.flushReadings(call), READING_RETRY_MS);
+    call.readingTimer.unref?.();
+    return false;
   }
 
   /**
@@ -11198,11 +11230,13 @@ export class OpenAiLiveGateway {
    * the ones before it were made, as far as that is known.
    */
   private handedOverAfter(call: ActiveCall, id: string): string | undefined {
-    const all = [...call.delegations];
-    const at = all.findIndex(([one]) => one === id);
-    const later = all.findIndex(([, state], index) => index > at && state === "open");
+    // One that did not come from Live itself is only among those that went to the work.
+    const known = call.delegations.has(id) ? call.delegations : call.saidBefore;
+    const all = [...(known?.keys() ?? [])];
+    const at = all.indexOf(id);
+    const later = all.findIndex((one, index) => index > at && call.delegations.get(one) === "open");
     if (at < 0 || later < 0) return;
-    return all.slice(at, later).reduce((words, [one]) => call.saidBefore?.get(one) ?? words, "");
+    return all.slice(at, later).reduce((words, one) => call.saidBefore?.get(one) || words, "");
   }
 
   /** A phone-call handoff for the sandboxed Brain operator, with everything said on the call. */
@@ -11393,8 +11427,11 @@ export class OpenAiLiveGateway {
       source && handsOver && this.isExternalPhone(call)
         ? this.buildPhoneCallDelegationInstruction(call, delegationId, spoken)
         : spoken;
-    const theirWords = handsOver && lastWordsOfCaller(instruction ?? "");
-    if (theirWords) (call.saidBefore ??= new Map()).set(providerCallId, theirWords);
+    if (handsOver && this.isExternalPhone(call))
+      (call.saidBefore ??= new Map()).set(
+        providerCallId,
+        lastWordsOfCaller(instruction ?? "") ?? "",
+      );
     const words = source ?? providerCallId;
     if (source) {
       source.isHersToAnswer = false;
@@ -13729,9 +13766,9 @@ export class OpenAiLiveGateway {
   }
 
   /** What she was just sent goes to her once more if Live refuses it. */
-  private ifRefused(call: ActiveCall, send: () => void): void {
+  private ifRefused(call: ActiveCall, send: () => void, outlastsLine = false): void {
     const sent = call.unansweredAppends.get(call.lastAppend ?? "");
-    if (sent) sent.again = { send };
+    if (sent) sent.again = { send, ...(outlastsLine && { outlastsLine }) };
   }
 
   /** She was just sent this, perhaps on a later connection than the one it was meant for. */
@@ -14234,14 +14271,22 @@ export class OpenAiLiveGateway {
         : output.isSilent
           ? outputPrompts.completedSilently
           : outputPrompts.completedAlreadyGiven;
+    /** What the work has read comes before what it says of it, also while that would still wait. */
+    const giveReadings = () => {
+      if (!this.flushReadings(call))
+        throw Object.assign(new Error("sideband send failed"), { code: "send-failed" });
+      appendsBefore = call.appends;
+    };
     const sayItIsIn = () => {
-      call.hasSilentReading = undefined;
       const cue = RESULT_IS_IN[call.language];
       deliver("commentary", cue);
-      // If somebody has spoken since, they are talking again without it.
+      call.silentReadingOf?.delete(id);
+      const nth = (call.resultCues = (call.resultCues ?? 0) + 1);
+      // If somebody has spoken since, they are talking again without it. A later one stands for it.
       const { lastPhoneWords } = call;
       this.ifRefused(call, () => {
-        if (call.lastPhoneWords === lastPhoneWords && !call.isToEnd && !isMachineThere())
+        const isLatest = call.lastPhoneWords === lastPhoneWords && call.resultCues === nth;
+        if (isLatest && !call.isToEnd && !isMachineThere())
           this.append(call, "commentary", id, cue, []);
       });
     };
@@ -14251,6 +14296,7 @@ export class OpenAiLiveGateway {
      * make her speak, so with a person there she is told that it is in. `instruction` is on a failure.
      */
     const deliverForHer = (summary: string, instruction?: string) => {
+      giveReadings();
       const known: UnheardAnswer = {
         ...reply,
         about: about || summary,
@@ -14521,8 +14567,10 @@ export class OpenAiLiveGateway {
         told(summary);
       }
       // The work had nothing to add to what she was given to read, and a person may wait for that.
-      else if (call.hasSilentReading && !isMachineThere()) sayItIsIn();
-      else deliver("conclude", allGiven());
+      else if (call.silentReadingOf?.has(id) && !isMachineThere()) {
+        giveReadings();
+        sayItIsIn();
+      } else deliver("conclude", allGiven());
     } else if (output.status === "completed") {
       endWork("completed");
       if (summary && !isKeptBack) {

@@ -1255,7 +1255,7 @@ test("the answer of a run that is over does not wait for the next one, and says 
   const scope = { upTo: "Is Saturday at three fine?", isOpen: true };
   const isTold = RESULT_WITH_A_PERSON.en("Saturday is free.", scope);
   await until(() => voice.notes().includes(isTold));
-  expect(work.requests.at(-1)!.text).toContain("has all that you have written for this call");
+  expect(work.requests.at(-1)!.text).toContain("is passed on to the voice assistant by itself");
   release!();
   await asked;
   await until(() => voice.notes().includes(RESULT_WITH_A_PERSON.en("A hundred at most.")));

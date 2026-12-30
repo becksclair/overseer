@@ -40,7 +40,9 @@ const connectedCalendars = z.object({
     }),
   ),
 });
-type Read = z.infer<typeof read>;
+type Read = Omit<z.infer<typeof read>, "events"> & {
+  events: readonly (z.infer<typeof events>[number] & { status?: string })[];
+};
 
 type Words = {
   head: (days: string, zone: string) => string;
@@ -59,8 +61,8 @@ const WORDS: Record<VoiceLocale, Words> = {
   en: {
     head: (days: string, zone: string) => `The calendar for ${days}, times in ${zone}.`,
     device: (name: string) => `From “${name}”:`,
-    nothing: "Nothing is in it on these days.",
-    noMore: "Nothing else is in it on these days.",
+    nothing: "Nothing is in it for that time.",
+    noMore: "Nothing else is in it for that time.",
     allDay: "all day",
     untitled: "Untitled",
     asOf: (at: string) => `This is as of ${at}. A later change may be missing.`,
@@ -72,8 +74,8 @@ const WORDS: Record<VoiceLocale, Words> = {
   "es-ES": {
     head: (days, zone) => `La agenda para ${days}, horas de ${zone}.`,
     device: (name) => `De «${name}»:`,
-    nothing: "No hay nada esos días.",
-    noMore: "No hay nada más esos días.",
+    nothing: "No hay nada en ese tiempo.",
+    noMore: "No hay nada más en ese tiempo.",
     allDay: "todo el día",
     untitled: "Sin título",
     asOf: (at) => `Así estaba el ${at}. Puede faltar un cambio posterior.`,
@@ -85,8 +87,8 @@ const WORDS: Record<VoiceLocale, Words> = {
   "it-IT": {
     head: (days, zone) => `L'agenda per ${days}, orari di ${zone}.`,
     device: (name) => `Da «${name}»:`,
-    nothing: "In questi giorni non c'è niente.",
-    noMore: "In questi giorni non c'è altro.",
+    nothing: "In quel periodo non c'è niente.",
+    noMore: "In quel periodo non c'è altro.",
     allDay: "tutto il giorno",
     untitled: "Senza titolo",
     asOf: (at) => `Risale a ${at}. Potrebbe mancare una modifica successiva.`,
@@ -129,7 +131,18 @@ function wording(locale: VoiceLocale) {
       ...(lastKnown ? [words.asOf(at(observedAt))] : []),
     ];
   };
-  return { words, days, list };
+  /** From one moment to another, with the times unless these are whole days. */
+  const span = (from: string, to: string, timeZone: string) => {
+    const date = dayIn(timeZone);
+    const clock = clockIn(timeZone);
+    const time = (at: number) => clock.format(at);
+    const [start, end] = [Date.parse(from), Date.parse(to)];
+    const [first, last] = [date.format(start), date.format(end)];
+    if ([start, end].every((at) => date.format(at - 1) !== date.format(at)))
+      return days({ from: first, to: date.format(end - 1) });
+    return `${day(first)}, ${time(start)} – ${first === last ? "" : `${day(last)}, `}${time(end)}`;
+  };
+  return { words, days, span, list };
 }
 
 /**
@@ -141,7 +154,7 @@ export function calendarOnCall(
   data: unknown,
   locale: VoiceLocale,
 ): string | undefined {
-  const { words, days, list } = wording(locale);
+  const { words, days, span, list } = wording(locale);
 
   if (tool === phoneCalendarListToolName) {
     const found = connectedCalendars.safeParse(data);
@@ -157,14 +170,12 @@ export function calendarOnCall(
       })),
     );
     if (!its.success) return;
-    const date = dayIn(timeZone);
-    const asked = {
-      from: date.format(Date.parse(timeMin)),
-      to: date.format(Date.parse(timeMax) - 1),
-    };
-    const lines = list({ observedAt, timeZone, events: its.data });
+    const marked = its.data.map((event, at) =>
+      Object.assign(event, { status: found.data.events[at]!.status }),
+    );
+    const lines = list({ observedAt, timeZone, events: marked });
     return [
-      words.head(days(asked), timeZone),
+      words.head(span(timeMin, timeMax, timeZone), timeZone),
       ...(truncated ? [...lines.slice(0, -1), words.cut] : lines),
     ].join("\n");
   }
@@ -179,7 +190,13 @@ export function calendarOnCall(
     const asked = from && to ? { from, to } : undefined;
     const unread = "events" in reading || !asked ? [] : [words.unknown(days(asked))];
     if (!its) return unread.length ? [[words.device(device), ...unread].join("\n")] : [];
-    const shown = "covers" in its && its.covers ? its.covers : (asked ?? covered(its));
+    // A copy can cover more days than were asked for, and it has only the events of those.
+    const has = "covers" in its && its.covers ? its.covers : (asked ?? covered(its));
+    const shown = {
+      from: asked && asked.from > has.from ? asked.from : has.from,
+      to: asked && asked.to < has.to ? asked.to : has.to,
+    };
+    if (shown.from > shown.to) return [[words.device(device), ...unread].join("\n")];
     return [
       [
         ...(readings.length > 1 ? [words.device(device)] : []),

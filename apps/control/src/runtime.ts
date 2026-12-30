@@ -698,10 +698,10 @@ import {
   type CallCalendarRead,
 } from "./call-calendars.ts";
 import {
+  ANSWERS_ARE_PASSED_ON,
   addsNothing,
   NOTHING_TO_ADD,
   REPLY_IS_FOR_VOICE,
-  VOICE_HAS_YOUR_ANSWERS,
   VOICE_SPEAKS_WITH_THEM,
   replyForVoice,
   splitVoiceNote,
@@ -825,6 +825,8 @@ type ActiveTask = TaskDispatch & {
   partialTimer?: ReturnType<typeof setTimeout>;
   /** A part was due as the work seemed over, so it was left to the end. */
   isPartOwed?: boolean;
+  /** The last that came of the operator was the end of an answer, so no more of it is on its way. */
+  hasFinishedAnswer?: boolean;
   /** Replies still being judged, in order, and narration set aside in case nothing else comes. */
   replyChecks?: Promise<void>;
   pendingReplyChecks?: number;
@@ -10528,7 +10530,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 isTypedAddition(claimed) ? TYPED_TOO : HEARD_TOO,
                 taskTrustTier(task) === "external_phone" &&
                   !isCallOver(claimed.sessionId, claimed.providerSessionId) &&
-                  VOICE_HAS_YOUR_ANSWERS,
+                  ANSWERS_ARE_PASSED_ON,
                 ...passedOnNotes(claimed),
                 steerOwner &&
                   !isTypedAddition(claimed) &&
@@ -10647,7 +10649,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // The operator is answering more now, so a finished round's replies are parts again.
     if (isActive(task)) {
       task.finishing = false;
-      tellOwedPart(task);
+      if (task.hasFinishedAnswer) tellAnswer(task);
+      else tellOwedPart(task);
     }
     await notify("steered");
     return "steered";
@@ -16164,6 +16167,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           repliedAt.set(reply, Date.now());
           if (event.lastPromptId !== undefined) answersUntil.set(reply, event.lastPromptId);
           takeReply(task, reply);
+          task.hasFinishedAnswer = event.isAnswer === true;
           const latest = task.acceptedFollowups?.at(-1);
           if (event.isAnswer && latest !== undefined && event.lastPromptId !== latest)
             tellAnswer(task);
@@ -16181,6 +16185,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         replayDeferredCoordinatorCompletion();
         break;
       case "completed":
+        task.hasFinishedAnswer = true;
         // The result is not known until every reply has been judged.
         if (task.pendingReplyChecks) {
           // The operator is done, so nothing judged meanwhile is a partial result.

@@ -33,15 +33,16 @@ export const REPLY_IS_FOR_VOICE =
  * The same on a call with somebody else. Without it the work took itself for the one who speaks: it
  * wrote "One moment, I'm checking" beside its first look and a goodbye beside hanging up, and the
  * voice was given both as results to tell. Told only that the voice says goodbye, it left the call
- * open, because nothing else hangs up.
+ * open, because nothing else hangs up. Told what must not reach strangers, it kept the title and the
+ * hours of an entry in the calendar from the voice too.
  */
-export const VOICE_SPEAKS_WITH_THEM = `On this call the voice assistant does all of the speaking, thanks and goodbyes too, and you do the rest. It cannot look anything up, press a key or hang up. When the talk is over, the line stays open on this side until you end the call. All that you write reaches the voice assistant as the result of your work, also what stands beside a tool call. It hears the whole call itself and knows what it has said there, so what helps it is what it does not have yet: what you found, and what follows from that. If there is nothing new for it since your last answer, answer with only ${NOTHING_TO_ADD}.`;
+export const VOICE_SPEAKS_WITH_THEM = `On this call the voice assistant does all of the speaking, thanks and goodbyes too, and you do the rest. It cannot look anything up, press a key or hang up. When the talk is over, the line stays open on this side until you end the call. All that you write reaches the voice assistant as the result of your work, also what stands beside a tool call. It hears the whole call itself and knows what it has said there, so what helps it is what it does not have yet: what you found, and what follows from that. It works for the owner like you and is nobody on the line, so tell it what you found as it stands, titles in the calendar too. What the person on the line hears of it is up to the voice. If there is nothing new for it since your last answer, answer with only ${NOTHING_TO_ADD}.`;
 
 /**
- * Goes with what is added while that work runs. Its last answer reaches the voice at once, which the
+ * Goes with what is added while that work runs. Its last answer is passed on by itself, which the
  * work cannot see: it wrote the same once more for each thing that was said meanwhile.
  */
-export const VOICE_HAS_YOUR_ANSWERS = `The voice assistant has all that you have written for this call until now, so write only what is new since then. If nothing is, answer with only ${NOTHING_TO_ADD}.`;
+export const ANSWERS_ARE_PASSED_ON = `Each answer that you have finished on this call is passed on to the voice assistant by itself, also if it is still on its way, so it needs none of them twice. What you wrote beside a tool call may not have got there. Write what is new since your last answer. If nothing is, answer with only ${NOTHING_TO_ADD}.`;
 
 const VOICE_HAS_IT = `The voice assistant on the call was given all of this as you read it. Write only what it adds for the call and cannot be seen from it. If that is nothing, answer with only ${NOTHING_TO_ADD}.`;
 const readData = z.object({ kind: z.literal("untrusted"), data: z.looseObject({}) });

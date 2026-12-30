@@ -26,13 +26,13 @@ test("the day is told with its titles, in the time zone of the phone", () => {
   expect(lines({ readings: [saturday] })).toEqual([
     "The calendar for Saturday, 9 January 2027, times in Europe/Madrid.",
     `- ${SATURDAY}, 15:30–16:15: Dentist`,
-    "Nothing else is in it on these days.",
+    "Nothing else is in it for that time.",
   ]);
 });
 
 test.each([
-  ["it-IT", "sabato 9 gennaio 2027", "In questi giorni non c'è altro."],
-  ["es-ES", "sábado, 9 de enero de 2027", "No hay nada más esos días."],
+  ["it-IT", "sabato 9 gennaio 2027", "In quel periodo non c'è altro."],
+  ["es-ES", "sábado, 9 de enero de 2027", "No hay nada más en ese tiempo."],
 ] as const)("it is told in the language of the call (%s)", (locale, day, end) => {
   const [head, entry, last] = lines({ readings: [saturday] }, phone, locale)!;
   expect(head).toContain(day);
@@ -73,8 +73,32 @@ test("days that nobody could read are unknown, and what a copy has is told besid
     isUnknown,
     "The calendar for Saturday, 9 January 2027, times in Europe/Madrid.",
     `- ${SATURDAY}, 15:30–16:15: Dentist`,
-    "Nothing else is in it on these days.",
+    "Nothing else is in it for that time.",
     "This is as of Thursday, 7 January 2027, 10:00. A later change may be missing.",
+  ]);
+});
+
+test("a copy speaks only for the days that were asked for, however many it covers", () => {
+  const { device, from, to, ...copied } = saturday;
+  const told = (covers: { from: string; to: string }) =>
+    lines({
+      readings: [
+        {
+          device,
+          from,
+          to,
+          unknown: "It did not answer.",
+          copy: { ...copied, events: [], covers },
+        },
+      ],
+    })!;
+  expect(told({ from: "2027-01-07", to: "2027-01-12" }).slice(1)).toEqual([
+    "The calendar for Saturday, 9 January 2027, times in Europe/Madrid.",
+    "Nothing is in it for that time.",
+  ]);
+  expect(told({ from: "2027-01-01", to: "2027-01-05" })).toEqual([
+    "From “Pocket”:",
+    expect.stringContaining("are unknown and not free"),
   ]);
 });
 
@@ -90,37 +114,73 @@ test("two phones are told apart", () => {
   expect(all.slice(all.indexOf("From “Desk”:"))).toEqual([
     "From “Desk”:",
     "The calendar for Saturday, 9 January 2027, times in Europe/Madrid.",
-    "Nothing is in it on these days.",
+    "Nothing is in it for that time.",
   ]);
 });
 
+const connected = {
+  kind: "ok",
+  observedAt: "2027-01-07T09:00:00.000Z",
+  timeMin: "2027-01-08T23:00:00Z",
+  timeMax: "2027-01-09T23:00:00Z",
+  timeZone: "Europe/Madrid",
+  truncated: false,
+  events: [
+    {
+      title: "Dentist",
+      status: "confirmed",
+      allDay: false,
+      start: "2027-01-09T15:30:00+01:00",
+      end: "2027-01-09T16:15:00+01:00",
+    },
+  ],
+};
 test.each([
-  [false, "Nothing else is in it on these days."],
+  [false, "Nothing else is in it for that time."],
   [true, "There is more in it than this list has."],
 ])("the connected calendar is told the same way, also if it was cut: %s", (truncated, last) => {
-  const data = {
-    kind: "ok",
-    observedAt: "2027-01-07T09:00:00.000Z",
-    timeMin: "2027-01-08T23:00:00Z",
-    timeMax: "2027-01-09T23:00:00Z",
-    timeZone: "Europe/Madrid",
-    truncated,
-    events: [
-      {
-        title: "Dentist",
-        status: "confirmed",
-        allDay: false,
-        start: "2027-01-09T15:30:00+01:00",
-        end: "2027-01-09T16:15:00+01:00",
-        location: null,
-      },
-    ],
-  };
-  expect(lines(data, phoneCalendarListToolName)).toEqual([
+  expect(lines({ ...connected, truncated }, phoneCalendarListToolName)).toEqual([
     "The calendar for Saturday, 9 January 2027, times in Europe/Madrid.",
     `- ${SATURDAY}, 15:30–16:15: Dentist`,
     last,
   ]);
+});
+
+test.each([
+  ["en", "Saturday, 9 January 2027, 14:00 – 15:00,", "Nothing is in it for that time."],
+  ["es-ES", "sábado, 9 de enero de 2027, 14:00 – 15:00,", "No hay nada en ese tiempo."],
+  ["it-IT", "sabato 9 gennaio 2027, 14:00 – 15:00,", "In quel periodo non c'è niente."],
+] as const)("a look at one hour says nothing of the rest of the day (%s)", (locale, hour, none) => {
+  const hourOnly = {
+    ...connected,
+    timeMin: "2027-01-09T13:00:00Z",
+    timeMax: "2027-01-09T14:00:00Z",
+    events: [],
+  };
+  const [head, ...rest] = lines(hourOnly, phoneCalendarListToolName, locale)!;
+  expect(head).toContain(hour);
+  expect(rest).toEqual([none]);
+});
+
+test("a look from now on names the moment that it begins and the one that it ends", () => {
+  const fromNow = {
+    ...connected,
+    timeMin: "2027-01-09T13:07:00Z",
+    timeMax: "2027-01-23T13:07:00Z",
+  };
+  expect(lines(fromNow, phoneCalendarListToolName)![0]).toBe(
+    "The calendar for Saturday, 9 January 2027, 14:07 – Saturday, 23 January 2027, 14:07, times in Europe/Madrid.",
+  );
+});
+
+test.each([
+  ["en", "tentative"],
+  ["es-ES", "tentativo"],
+  ["it-IT", "provvisorio"],
+] as const)("an entry that is not settled says so (%s)", (locale, mark) => {
+  const events = [{ ...connected.events[0]!, status: "tentative" }];
+  const told = lines({ ...connected, events }, phoneCalendarListToolName, locale)!;
+  expect(told[1]).toEndWith(`: Dentist (${mark})`);
 });
 
 test("what is no reading of a calendar is nothing to give", () => {

@@ -268,6 +268,48 @@ test.each(["its check finds more to do", "they add something"])(
   },
 );
 
+test.each(["the narration", "the whole reply"])(
+  "a finished answer is told at once if they add something while %s is still judged",
+  async (what) => {
+    const judging = Promise.withResolvers<void>();
+    const verdict = Promise.withResolvers<void>();
+    const judged = async () => {
+      judging.resolve();
+      await verdict.promise;
+    };
+    const live = await call({
+      partialReplyDelayMs: 2 ** 30,
+      ...(what === "the narration"
+        ? { judgeNarration: () => judged().then(() => false) }
+        : { judgeReply: () => judged().then(() => "complete" as const) }),
+    });
+    try {
+      operatorReply(live.operator, "one", "It opens at nine.");
+      // As the operator says it: the run took up the first request and nothing that came later.
+      const { commandId: lastPromptId } = live.operator.actions[0]!;
+      const { threadId } = live.operator.target;
+      live.operator.emit({ kind: "completed", eventId: "run-1:completed", threadId, lastPromptId });
+      await judging.promise;
+      await live.runtime.handleOpenAiFunctionCall({
+        ...live.voiceCall,
+        providerCallId: "more",
+        name: "steer_operator",
+        instruction: "And when does it close?",
+      });
+      // Only the narration has to be known first.
+      if (what === "the narration") verdict.resolve();
+      const parts = () =>
+        live.outputs.filter(({ output }) => (output as { status: string }).status === "partial");
+      await until(() => parts().length > 0);
+      expect(parts()).toMatchObject([{ output: { summary: "It opens at nine." } }]);
+      expect(live.types()).not.toContain("TaskCompleted");
+    } finally {
+      verdict.resolve();
+      await live.stop();
+    }
+  },
+);
+
 test("a result given in parts is one answer, once all of it was given", async () => {
   const live = await call({ partialReplyDelayMs: 30, judgeNarration: async () => false });
   try {

@@ -67,6 +67,7 @@ async function ring(
   const wanted: string[] = [];
   const sent: string[] = [];
   const handedOver: string[] = [];
+  const handedOverIds: string[] = [];
   const asked: Heard[] = [];
   const answered: Heard[] = [];
   const errors: unknown[] = [];
@@ -131,6 +132,7 @@ async function ring(
       }
       if (failsToBegin) throw new Error("It could not begin.");
       handedOver.push(phoneHandoffDialogue(call.instruction!)!);
+      handedOverIds.push(call.providerCallId);
     },
     onDiagnostic: (event) => log.push(event),
     onOwnerBack: async () => {
@@ -181,6 +183,7 @@ async function ring(
     wanted,
     sent,
     handedOver,
+    handedOverIds,
     asked,
     answered,
     errors,
@@ -269,6 +272,8 @@ async function ring(
         type === `session.${kind}.append` ? [String(content)] : [],
       ),
     told: () => JSON.stringify(socket.sent),
+    /** All that she was given, in the order it went out. */
+    sentTexts: () => socket.sent.flatMap(({ content }) => (content ? [String(content)] : [])),
     /** Live takes all that she was given silently, but for what says this. */
     takesAllBut: (refused: string) => {
       for (const { type, event_id, content } of socket.sent.slice())
@@ -1824,6 +1829,58 @@ test("a reading that Live refused is given once more, and one after the call to 
   expect(times()).toBe(2);
 });
 
+test("what the work read is with her before the word that it is in, however soon that is", async () => {
+  using call = await withPerson();
+  const before = call.sentTexts().length;
+  // Live may still ask her to acknowledge the hand-over, and a silent note would call that off.
+  call.reads(AGENDA);
+  await call.answers(call.id, { status: "completed", summary: "", isSilent: true });
+  expect(call.sentTexts().slice(before)).toEqual([
+    JUST_READ["it-IT"](AGENDA),
+    RESULT_IS_IN["it-IT"],
+  ]);
+});
+
+test.each(["was down as it came", "was lost before Live had taken it"])(
+  "a reading is the first thing on a connection that %s, and Live may refuse it once",
+  async (when) => {
+    using call = await withPerson();
+    const framed = JUST_READ["it-IT"](AGENDA);
+    const times = () => call.given("thinking").filter((text) => text === framed).length;
+    if (when === "was down as it came") {
+      call.drops();
+      expect(call.reads(AGENDA)).toBe(true);
+    } else {
+      call.reads(AGENDA);
+      await until(() => times() === 1);
+      call.drops();
+    }
+    const { length } = call.sentTexts();
+    await call.isBack();
+    await until(() => call.sentTexts().slice(length).includes(framed));
+    expect(call.sentTexts()[length]).toBe(framed);
+
+    const given = times();
+    call.takesAllBut(framed);
+    await until(() => times() > given);
+    await call.answers(call.id, { status: "completed", summary: "", isSilent: true });
+    expect(call.sentTexts().at(-1)).toBe(RESULT_IS_IN["it-IT"]);
+  },
+);
+
+test("a reading is told of when the work ends that made it, and not when another one does", async () => {
+  using call = await withPerson();
+  call.reads(AGENDA);
+  call.say(" E quanto costa?");
+  const second = call.handOver();
+  await until(() => call.handedOver.length === 2);
+  const cues = () => call.given("commentary").filter((text) => text === RESULT_IS_IN["it-IT"]);
+  await call.answers(second, { status: "completed", summary: "", isSilent: true });
+  expect(cues()).toHaveLength(0);
+  await call.answers(call.id, { status: "completed", summary: "", isSilent: true });
+  expect(cues()).toHaveLength(1);
+});
+
 test("a long reading comes in notes that fit, each of which says what it is", async () => {
   using call = await withPerson();
   const lines = Array.from({ length: 40 }, (_line, at) => `- 15:30–16:15: Dentista ${at}`);
@@ -1880,6 +1937,20 @@ test("a part of a result says what it answers in the language of the call alone"
     RESULT_WITH_A_PERSON["it-IT"]("Sabato è libero.", { upTo: "Sabato?", isOpen: true }),
     RESULT_WITH_A_PERSON["it-IT"]("Domenica no."),
   ]);
+});
+
+test("an answer to a turn that she did not hand over herself knows of a later hand-over too", async () => {
+  using call = await ring(async () => verdict(undefined, "person"), { intent: "delegate" });
+  call.say("Sabato va bene?");
+  await call.finishes();
+  await until(() => call.handedOver.length === 1);
+  call.say(" E quanto costa?");
+  call.handOver();
+  await until(() => call.handedOver.length === 2);
+  await call.answers(call.handedOverIds[0]!, { status: "completed", summary: "Sabato è libero." });
+  expect(call.given("thinking")).toContain(
+    RESULT_WITH_A_PERSON["it-IT"]("Sabato è libero.", { upTo: "Sabato va bene?", isOpen: true }),
+  );
 });
 
 test("a turn that she did not hand over herself goes to the work with the whole call", async () => {
