@@ -127,13 +127,19 @@ const requestJson = async (origin: string, path: string, body: unknown, bearer =
 /** How what is given to the writer of the work for a call begins. */
 const CALL_WORK = '{"isPlaced":';
 
+/** What came of the work for a call that came in, as the reader of that call is given it. */
+const afterCall = (text: string): Pick<CallFindings, "findings"> | undefined =>
+  text.startsWith('{"callClock":') ? JSON.parse(text).afterCall : undefined;
+
 async function startDaemon() {
   const home = await mkdtemp(join(tmpdir(), "overseer-call-reads-"));
   const model = startCodexSseFixture();
   // Whoever writes of the work for a call repeats in the report what it was given.
-  model.answer((text) =>
-    text.startsWith(CALL_WORK) ? JSON.stringify({ report: text }) : undefined,
-  );
+  model.answer((text) => {
+    if (text.startsWith(CALL_WORK)) return JSON.stringify({ report: text });
+    const work = afterCall(text);
+    return work && JSON.stringify({ isSpam: false, report: JSON.stringify(work) });
+  });
   const line = startLine();
   const internet = startInternet();
   const calendar = { saved: [] as unknown[], reads: 0 };
@@ -512,9 +518,13 @@ async function ownersApp(origin: string) {
   };
 }
 
-/** What the message about the work for a call was written from, which this model repeats. */
-const workIn = (text: string): CallFindings | undefined =>
-  text.startsWith(CALL_WORK) ? JSON.parse(text) : undefined;
+/** What the message about a call has of the work for it, which this model repeats. */
+const workIn = (text: string): Pick<CallFindings, "findings"> | undefined => {
+  const work = text
+    .split("\n")
+    .find((line) => line.startsWith(CALL_WORK) || line.startsWith('{"findings":'));
+  return work && JSON.parse(work);
+};
 
 test.each(["outbound", "inbound"] as const)(
   "her subagents work for an %s call, during it and after it",
@@ -542,11 +552,10 @@ test.each(["outbound", "inbound"] as const)(
       // They hang up while it is being saved. The owner still learns that it was.
       await call.hangUp();
       release();
-      const isTold = (text: string) =>
-        direction === "outbound"
-          ? workIn(text) !== undefined
-          : text.includes("The work on it is finished, but the call was over");
-      await until(() => app.chat.some(isTold), "the message to the owner");
+      await until(
+        () => app.chat.some((text) => workIn(text)?.findings.length),
+        "the message to the owner",
+      );
 
       // One that she does not wait for ends after her answer, and nobody on the call hears of it.
       release = daemon.holdCalendar();
