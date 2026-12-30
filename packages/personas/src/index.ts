@@ -32,7 +32,7 @@ export {
   personaContracts,
   type PersonaContracts,
 };
-export { kateOnCallPrompt, kateTextPrompt } from "./text.ts";
+export { kateOnCallPrompt, kateTextPrompt, renataPrompt } from "./text.ts";
 
 export const PERSONA_SCHEMA_VERSION = 1 as const;
 export const MAX_PERSONA_PROMPT_BYTES = 32 * 1024;
