@@ -1478,7 +1478,7 @@ const due = (ledger: Ledger, errandId: string, nextRetryAt: string) =>
   });
 
 /** The owner says yes to a question of the first call, so the next call goes out right away. */
-async function answered(options: Parameters<typeof start>[0] = {}) {
+async function saidYes(options: Parameters<typeof start>[0] = {}) {
   const { looks, look } = lookups();
   const line = start({ look, review: noCommitment, ...options });
   const errandId = await line.place();
@@ -1492,7 +1492,7 @@ async function answered(options: Parameters<typeof start>[0] = {}) {
 
 describe("while the notes of a call are looked up", () => {
   test("the owner hears that it goes out, and it goes out once", async () => {
-    const { looks, errands, dialed, errandId, reply, followUp } = await answered();
+    const { looks, errands, dialed, errandId, reply, followUp } = await saidYes();
     expect(reply).toMatchObject({
       status: "accepted",
       resumed: true,
@@ -1514,7 +1514,7 @@ describe("while the notes of a call are looked up", () => {
   });
 
   test("the owner can call it off, even if the line is busy by then", async () => {
-    const { looks, errands, dialed, errandId, phone, clock } = await answered();
+    const { looks, errands, dialed, errandId, phone, clock } = await saidYes();
     await errands.resumeErrandWithOwnerAnswer(errandId, "Déjalo", {
       source: "owner_chat",
       decision: "cancel",
@@ -1532,7 +1532,7 @@ describe("while the notes of a call are looked up", () => {
 
   test("a restart keeps the call that the owner's answer asked for", async () => {
     const file = savedLedger();
-    const { looks, errandId, dialed, stop } = await answered({ file });
+    const { looks, errandId, dialed, stop } = await saidYes({ file });
     expect(looks).toHaveLength(1);
     stop();
     expect(looks[0]!.signal.aborted).toBe(true);
