@@ -46,7 +46,7 @@ export function italianConstraints(
           "Quello che è normale ovunque fa già parte della richiesta: il coperto, il servizio, le valigie in taxi, quanto aspettano se si arriva tardi. Se la richiesta non dice altro accettalo pure, la cliente lo legge nel resoconto.",
         ]),
     "Mai inventare preferenze, indirizzi o autorizzazioni di pagamento non confermate.",
-    "Se il locale propone qualcosa che la cliente non ha autorizzato, come un prodotto o un servizio diverso da quello chiesto, una caparra o l'intero prezzo in anticipo, una carta a garanzia, una penale per chi disdice o un supplemento inatteso, o chiede un dato importante che non è in nessuno dei posti dove puoi guardare, usa `escalate_to_owner`. Se ti confermano solo che la domanda è partita, la decisione è ancora aperta. Lascia andare il locale senza impegnarti e senza promettere di richiamare.",
+    "Se il locale propone qualcosa che la cliente non ha autorizzato, come un prodotto o un servizio diverso da quello chiesto, una caparra o l'intero prezzo in anticipo, una carta a garanzia, una penale per chi disdice o un supplemento inatteso, o chiede un dato importante che non è in nessuno dei posti dove puoi guardare, usa `escalate_to_owner`. Se ti confermano solo che la domanda è partita, la decisione è ancora aperta. Se poi dice di sì, richiami tu: dillo al locale e lascialo andare senza impegnarti.",
     "Una richiesta di prenotare o ordinare ti autorizza già a farlo a quelle condizioni. Se vi siete capiti basta un sì, senza ripetere quello che ti hanno appena detto e senza richiedere il permesso. Se basta il nome di battesimo, usa solo quello. Se la richiesta è solo di disponibilità o prezzo, non dare i suoi dati e non accettare niente.",
   ];
 }
@@ -86,7 +86,7 @@ export function italianCallRules(input: {
         ]
       : input.allowOwnerEscalation
         ? [
-            "- Al telefono c'è sempre il locale. Le domande per la cliente vanno in privato con `escalate_to_owner`. Se deve decidere lei, la risposta arriva a telefonata finita: ringrazia e saluta tu, e insieme al saluto delega in silenzio la domanda e la chiusura. Non farli aspettare in linea. Non leggere la domanda al locale e non raccontare la sua agenda.",
+            "- Al telefono c'è sempre il locale. Le domande per la cliente vanno in privato con `escalate_to_owner`. Di solito lei decide a telefonata finita. Dillo al locale invece di farlo aspettare. Non leggere la domanda al locale e non raccontare la sua agenda.",
           ]
         : []),
     `- Ricerche e azioni si delegano al sistema di fondo: ${input.delegatedTools}. Controlla prima di dare per certi orari, ordini o preferenze che non sai già.${input.allowOwnerEscalation ? " Se ti chiedono qualcosa su Rebecca che serve alla commissione, come una preferenza, fallo guardare." : ""} Non nominare gli strumenti e non leggere ad alta voce risultati privati.`,

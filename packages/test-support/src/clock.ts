@@ -148,6 +148,13 @@ export function stoppedClock() {
       );
       return work;
     },
+    /** Lets hours go by a quarter of a minute at a time, where hardly anything is set off. */
+    async skip(ms: number): Promise<void> {
+      for (let left = ms; left > 0; left -= 15_000) {
+        jest.advanceTimersByTime(Math.min(left, 15_000));
+        await settle();
+      }
+    },
     [Symbol.dispose]: start,
   };
 }

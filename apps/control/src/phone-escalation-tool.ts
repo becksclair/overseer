@@ -109,6 +109,13 @@ export const escalateToOwnerArgsSchema = z.strictObject({
   question: boundedText(500),
   proposal: phoneErrandProposalSchema.optional(),
   urgency: escalateToOwnerUrgencySchema.optional(),
+  usefulUntil: z
+    .string()
+    .max(40)
+    .optional()
+    .describe(
+      "Bex may answer days later. The last moment a yes could still be used, as local time of the venue (YYYY-MM-DDTHH:mm): the start of the table or appointment, of the latest one if several are offered, or the end of the day if there is no hour. Omit if the question is not about a date.",
+    ),
 });
 
 export type OwnerPhoneEscalation = Readonly<{
@@ -118,6 +125,8 @@ export type OwnerPhoneEscalation = Readonly<{
   question: string;
   proposal?: PhoneErrandProposal;
   urgency: EscalateToOwnerUrgency;
+  /** As the model wrote it. */
+  usefulUntil?: string | undefined;
   createdAt: string;
 }>;
 
@@ -126,6 +135,8 @@ export type OwnerPhoneEscalationResult = {
   channel?: string;
   status?: "delivered" | "queued" | "recorded";
   note?: string;
+  /** The owner has the question and has not answered it yet. */
+  isPending?: boolean;
 };
 
 export type OwnerPhoneEscalationHandler = (
@@ -141,6 +152,11 @@ export type BindOwnerEscalationToolOptions = {
   asyncScrubber?: AsyncPersonalDataScrubber;
   now?: () => Date;
 };
+
+const WAITS_FOR_OWNER =
+  "The question now waits for the owner, who mostly decides after the call. Until then the offer stays unaccepted: delivery is not approval. ";
+const ON_THE_LINE =
+  "The venue still waits on the line and has heard none of this. Your answer is what the voice there tells them from. If you end the call now, they are cut off without a word. Never read the private question or calendar to them.";
 
 const stale = {
   kind: "denied",
@@ -238,6 +254,7 @@ export function bindOwnerEscalationTool(
         question,
         ...(proposal ? { proposal } : {}),
         urgency,
+        usefulUntil: parsed.data.usefulUntil,
         createdAt: now().toISOString(),
       };
 
@@ -260,13 +277,8 @@ export function bindOwnerEscalationTool(
             delivered,
             ...(delivery?.channel ? { channel: delivery.channel } : {}),
             status,
-            ...(delivery?.channel !== "standing_policy"
-              ? {
-                  decision: "pending",
-                  guidance:
-                    "The venue is on the line. Delivery is not approval. Never read the private question or calendar to them. Leave the offer unaccepted and end the call if there is no immediate owner decision.",
-                }
-              : {}),
+            ...(delivery?.isPending ? { decision: "pending" } : {}),
+            guidance: `${delivery?.isPending ? WAITS_FOR_OWNER : ""}${ON_THE_LINE}`,
             ...(note ? { note } : {}),
           },
         } as const;

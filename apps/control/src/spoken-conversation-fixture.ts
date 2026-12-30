@@ -5,6 +5,7 @@ import {
   type JobJudge,
   OpenAiLiveGateway,
   type LiveGatewayOptions,
+  type PromiseJudge,
 } from "@overseer/provider-openai";
 import type { T3ReadOnlyInspector } from "@overseer/t3-operator";
 import type { HindsightIntegration } from "./hindsight-capture.ts";
@@ -46,6 +47,7 @@ export async function conversation({
   phoneLinePassphrase,
   judgeJob,
   judgeHeard,
+  judgePromise,
 }: {
   judgeScreen: NonNullable<LiveGatewayOptions["judgeScreen"]>;
   classify?: LiveGatewayOptions["classify"];
@@ -79,6 +81,8 @@ export async function conversation({
   judgeJob?: JobJudge;
   /** Reads on a call what she has told them. Without it nothing is followed there. */
   judgeHeard?: HeardJudge;
+  /** Whether she promised to see to it. With this the daemon gets what the call hands over. */
+  judgePromise?: PromiseJudge;
 }) {
   const ledger = goesOn?.ledger ?? new Ledger(":memory:");
   const created = goesOn?.created ?? [];
@@ -93,7 +97,7 @@ export async function conversation({
   const hasScreen = (session: string) => othersHaveScreen || isOwners(session);
   const gateway: OpenAiLiveGateway = new OpenAiLiveGateway({
     apiKey: "fixture",
-    onFunctionCall() {},
+    onFunctionCall: (request) => judgePromise && runtime.handleOpenAiFunctionCall(request),
     onVisualQuestion() {},
     isExternalPhoneSession: (session) => !isOwners(session),
     activeTask: (session) => runtime.activeTaskInstruction(session),
@@ -107,9 +111,10 @@ export async function conversation({
     desktopMode: (session) => (mayUseComputer && hasScreen(session) ? "read" : undefined),
     classify,
     judgeScreen,
-    judgePromise: async () => false,
+    judgePromise: judgePromise ?? (async () => false),
     ...(judgeHeard && { judgeHeard }),
     onTurn: (turn) => runtime.recordVoiceTurn(turn),
+    ...(onError && { onError }),
     fetch: async (_url, init) => {
       created.push(String(init?.body));
       await answer?.();

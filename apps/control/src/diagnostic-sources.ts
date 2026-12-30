@@ -8,6 +8,17 @@ export function noteLive({ type, voiceSessionId, ...detail }: LiveDiagnostic): v
   note(type, { session: voiceSessionId, ...detail });
 }
 
+/** How the scripts that a plugin worker proposes read in the log, by its thread. */
+export const scriptsInLog = new Map<string, (script: string) => string>();
+
+function asLogged(threadId: string, name: string, args: unknown) {
+  const { code } = (args ?? {}) as { code?: unknown };
+  const shown = name === "codemode" ? scriptsInLog.get(threadId) : undefined;
+  return shown && typeof code === "string"
+    ? { ...(args as object), code: shown(code) }
+    : withoutTypedText(name, args);
+}
+
 /**
  * What a brain run reports. A proposed input is kept with the length of its text only: where the
  * text would land is not known until the Mac has answered, and the tool's own event records it then.
@@ -43,7 +54,7 @@ export function noteBrain({ type, threadId, commandId, ...detail }: BrainDiagnos
     ...(toolCalls && {
       // Analysis arguments can contain entire RAM-only findings.
       toolCalls: toolCalls.map(({ id, name, arguments: args }) =>
-        isAnalysisThread ? { id, name } : { id, name, arguments: withoutTypedText(name, args) },
+        isAnalysisThread ? { id, name } : { id, name, arguments: asLogged(threadId, name, args) },
       ),
     }),
   });

@@ -2,6 +2,7 @@ import { expect, spyOn, test } from "bun:test";
 import { CONTROL_CALL_ELSEWHERE, CONTROL_TAKEN_OVER } from "@overseer/protocol";
 import { HeldByWork } from "@overseer/provider-openai";
 import { arrival, roundTrip, until } from "@overseer/test-support";
+import { stoppedClock } from "@overseer/test-support/clock";
 import type {
   OperatorAction,
   OperatorDispatchContext,
@@ -388,6 +389,19 @@ test("what she asked for as she hung up reaches her phone if it cannot start", a
   expect(job.alerts()).toMatchObject([
     { title: "Look up the museum's hours", job: { status: "failed" }, state: "unread" },
   ]);
+});
+
+test("what she asked for as she hung up does not look for its call once the daemon has stopped", async () => {
+  await using job = await delegatedJob();
+  await job.hangUp();
+  using clock = stoppedClock();
+  // The job is still at work, so this waits for it.
+  const asked = job.lastWords("Look up the museum's hours");
+  await clock.through(job.runtime.close());
+  const read = spyOn(job.ledger.database, "query");
+  await clock.through(asked);
+  expect(read).not.toHaveBeenCalled();
+  read.mockRestore();
 });
 
 test("what she asked for just before hanging up starts afterwards, for the same owner only", async () => {

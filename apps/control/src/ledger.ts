@@ -167,6 +167,7 @@ import {
   EVENT_TASK,
   hasMainConversation,
   HISTORY_EVENT_TYPES,
+  IS_TYPED,
   isSharedEvent,
   readableConversation,
   KEEPS_TASK_OUT_OF_RECAPS,
@@ -254,6 +255,7 @@ import {
 } from "./context-pointers.ts";
 import {
   PhoneErrandStore,
+  addQuestionColumns,
   migrateSkyPhoneErrands,
   rebuildPhoneInbox,
 } from "./phone-errand-store.ts";
@@ -1233,10 +1235,6 @@ export const endedBeforeSend = (commandId: string): EventDraft => ({
 /** What a late delivery carries, and the candidate that it was made from if it says. */
 export type LateResult = { candidateId?: string | undefined; information: string };
 
-/** Whether an event `e` is a request that the owner typed. */
-const IS_TYPED = `(e.event_type = 'TaskAccepted'
-  AND e.envelope_json ->> '$.payload.submission' IS NOT NULL)`;
-
 export class Ledger {
   readonly database: Database;
   readonly #initialSettings: VoiceSettings;
@@ -1308,6 +1306,7 @@ export class Ledger {
     createCodingStarts(this.database);
     createT3Watches(this.database);
     this.addSteerColumn();
+    addQuestionColumns(this.database);
     migrateOwnWriting(this.database);
     markOutsideRecaps(this.database);
     this.conversation = new MainConversation(this.database);
@@ -9284,11 +9283,11 @@ export class Ledger {
           SELECT max(e.created_at) FROM session_events e JOIN others USING (session_id)
           WHERE e.created_at BETWEEN ?4 AND (SELECT created_at FROM session_events
               WHERE session_id = ?1 AND sequence = ?3)
-            AND (e.event_type = 'UserTurnFinal' OR ${IS_TYPED}))) AS at,
+            AND (e.event_type = 'UserTurnFinal' OR ${IS_TYPED("e")}))) AS at,
           (SELECT coalesce(max(e.sequence), 0) FROM session_events e
           WHERE e.session_id = ?1 AND e.sequence > ?5 AND e.sequence < ?3
             AND (e.event_type = 'UserTurnFinal'
-              OR (${IS_TYPED} AND NOT ${IS_IN_LANE("e", lane)}))) AS sequence
+              OR (${IS_TYPED("e")} AND NOT ${IS_IN_LANE("e", lane)}))) AS sequence
       `)
       .get(sessionId, conversation, before, message.createdAt, event.sequence)!;
   }

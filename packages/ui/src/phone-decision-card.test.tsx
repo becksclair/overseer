@@ -105,6 +105,13 @@ describe("PhoneDecisionCard rendering", () => {
     expect(html).not.toContain("href=");
   });
 
+  test("says when it was asked, because it can wait for days", () => {
+    const asked = new Date();
+    asked.setDate(asked.getDate() - 1);
+    const markup = renderCard({ ...baseCard, createdAt: asked.toISOString() });
+    expect(markup).toContain(`Asked <time dateTime="${asked.toISOString()}">yesterday, `);
+  });
+
   test("escapes the question and title as text", () => {
     const html = renderCard({
       ...baseCard,
