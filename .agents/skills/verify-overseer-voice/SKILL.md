@@ -480,6 +480,10 @@ Use `bun scripts/phone-price-eval.ts` with the relevant scene or a withheld
 counterpart brief, and `--line live` once the rehearsal holds. Keep the original request and limits fixed when changing
 the venue. Do not spend or dial a real number on the strength of this procedure.
 
+`--phone-hold her:2:5,them:3:40` has the phone hold the call in the middle of her second turn for 5
+seconds and of the other side's third for 40. Nothing gets through either way, and she is told as on
+a real phone. `report.phoneHolds` has the times. Tell the listener that the phone held the call then.
+
 Save a separate receipt. In T3 locate the native child with `t3_thread_list`
 (includeSubagents), read its actual selection with `t3_thread_configure` and
 the two verdicts with `t3_thread_read`. Confirm full typed audio delivery and

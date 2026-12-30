@@ -46,6 +46,10 @@
  *                          assistant turns (POST /v1/phone-line/active-call/take-over), emit
  *                          `owner_takeover` telemetry and stop the assistant cleanly
  *   --dtmf-partner-bridge  forward `dtmf_sent` telemetry digits to the partner as system cues
+ *   --phone-hold <side:turn:seconds,...> the phone that carries the call puts it on hold in the
+ *                          middle of that turn, as while the owner takes another call there. "her"
+ *                          is the assistant and "them" the partner, as in her:2:12,them:3:60. No
+ *                          sound gets through meanwhile. Needs a processed audio profile
  *   --hold-resume-after-ms <ms> wake the partner once it has said nothing for this long
  *   --persona <id>         persona to select on the disposable daemon before calling (e.g. marta)
  *                          (kate-public and marta-public need --session-channel phone_call)
@@ -326,6 +330,8 @@ export type VoiceSelftestOptions = {
   takeoverAfterAssistantTurns: number | undefined;
   /** Forward phone-tools `dtmf_sent` records to the partner as system cues. */
   dtmfPartnerBridge: boolean;
+  /** When the phone that carries the call puts it on hold, and for how long. */
+  phoneHolds: PhoneHoldAt[];
   /** Wake the partner once it has said nothing for this long, e.g. after putting a call on hold. */
   holdResumeAfterMs: number | undefined;
 };
@@ -417,6 +423,7 @@ export function parseVoiceSelftestOptions(
       "--takeover-after-assistant-turns",
       "--dtmf-partner-bridge",
       "--hold-resume-after-ms",
+      "--phone-hold",
     ];
     if (
       values.get("--session-channel") === "phone_call" ||
@@ -564,6 +571,13 @@ export function parseVoiceSelftestOptions(
     }
     holdResumeAfterMs = parsed;
   }
+  const phoneHolds = parsePhoneHolds(values.get("--phone-hold"));
+  if (phoneHolds.length) {
+    if (!partner || sessionChannel !== "phone_call")
+      throw new Error("--phone-hold needs a --partner on a phone_call");
+    if (audio.profile === "clean")
+      throw new Error("--phone-hold needs a processed --partner-audio-profile");
+  }
   if (values.get("--seed-plugins-from") && !seedPlugins.some((name) => name.trim()))
     throw new Error(
       "--seed-plugins-from copies real sign-ins into the call's home: name each plugin it may copy with --seed-plugin",
@@ -634,10 +648,38 @@ export function parseVoiceSelftestOptions(
     takeoverAfterAssistantTurns,
     dtmfPartnerBridge: flags.has("--dtmf-partner-bridge"),
     holdResumeAfterMs,
+    phoneHolds,
   };
 }
 
+export type PhoneHoldAt = { side: "her" | "them"; turn: number; seconds: number };
+
+export const parsePhoneHolds = (value: string | undefined): PhoneHoldAt[] =>
+  (value?.split(",") ?? []).map((one) => {
+    const [, side, turn, seconds] = /^(her|them):([1-9]\d?):([1-9]\d{0,2})$/u.exec(one) ?? [];
+    if (!side)
+      throw new Error("--phone-hold takes <her|them>:<turn>:<seconds>, separated by commas");
+    return { side: side as PhoneHoldAt["side"], turn: Number(turn), seconds: Number(seconds) };
+  });
+
 export type PartnerTraceEvent = { at: number; type: string; transcript?: string };
+
+/** Whose turn it is and how many each side has had. A turn lasts until the other side speaks. */
+export function phoneTurn(trace: readonly PartnerTraceEvent[]) {
+  const turns = { her: 0, them: 0 };
+  let side: PhoneHoldAt["side"] | undefined;
+  for (const { type, transcript } of trace) {
+    if (!transcript?.trim()) continue;
+    const speaker =
+      type === "session.output_transcript.delta"
+        ? "her"
+        : type === "partner.session.output_transcript.delta"
+          ? "them"
+          : undefined;
+    if (speaker && speaker !== side) turns[(side = speaker)] += 1;
+  }
+  return { side, turns };
+}
 
 export const ASSISTANT_TURN_COMPLETE_GAP_MS = 900;
 const ASSISTANT_TURN_DONE_EVENT_TYPES = new Set([
@@ -727,6 +769,15 @@ export function dtmfPartnerBridgeCue(digits: string, language: CallLanguage = "e
   return language === "es-ES"
     ? `[Aviso del sistema telefónico] La asistente acaba de pulsar los dígitos ${digits} en el teclado. Actúa en consecuencia según tu personaje (si eres el menú automático, avanza al siguiente paso; si eres el técnico humano, atiende la llamada).`
     : `[Phone system notice] The assistant just pressed the digits ${digits} on the keypad. React accordingly in character (if you are the automated menu, advance to the next step; if you are the human technician, answer the call).`;
+}
+
+/** What somebody whose call is on hold notices of it. */
+export function deadLineCue(language: CallLanguage): string {
+  if (language === "it-IT")
+    return "[Avviso della linea] In linea adesso c'è silenzio e non si sente più nessuno. Reagisci restando nel personaggio.";
+  return language === "es-ES"
+    ? "[Aviso del sistema telefónico] La línea se ha quedado en silencio y ya no se oye a nadie. Reacciona según tu personaje."
+    : "[System notice] The line has gone silent and nobody can be heard any more. React in character.";
 }
 
 export function holdResumeCue(language: CallLanguage, waitedMs: number): string {
@@ -1728,6 +1779,8 @@ export function buildPartnerOfferExpression(audioConfig?: PartnerAudioConfig): s
   send.createMediaStreamSource(mic.heard).connect(sender);
   sender.connect(outgoing);
   for (const track of outgoing.stream.getAudioTracks()) peer.addTrack(track, outgoing.stream);
+  // Both ways of the line, for a phone that puts the call on hold.
+  const line = (window.__phoneLine = outgoing.stream.getAudioTracks());
   peer.addEventListener("connectionstatechange", () => {
     if (peer.connectionState === "closed" || peer.connectionState === "failed") void send.close();
   });
@@ -2280,6 +2333,7 @@ export function buildPartnerOfferExpression(audioConfig?: PartnerAudioConfig): s
       if (window.__partnerAudioCleanup === cleanup) window.__partnerAudioCleanup = undefined;
     };
     window.__partnerAudioCleanup = cleanup;
+    line.push(...dest.stream.getAudioTracks());
     mic.join(dest.stream);
   });
   const channel = (window.__partnerEvents = peer.createDataChannel("oai-events"));
@@ -3258,7 +3312,7 @@ export async function placeCall(
         });
       })()`);
     }
-    if (guide)
+    if (guide || selected.phoneHolds.length)
       await page.evaluate(`window.overseer.control.onMessage(raw => {
         const message = JSON.parse(raw);
         if (message.type === "session")
@@ -3504,12 +3558,51 @@ export async function placeCall(
           selected.holdResumeAfterMs,
         );
         let talking = false;
+        const holds = [...selected.phoneHolds];
+        let hold: { until: number; noticeMs: number; isNoticed: boolean } | undefined;
+        const setHold = async (onHold: boolean) => {
+          if (rehearsal) rehearsal.onHold = onHold;
+          const sent = await page!.evaluate<{ sent?: boolean }>(`(() => {
+            for (const track of window.__phoneLine) track.enabled = ${!onHold};
+            window.overseerSyntheticMic.record({ type: "phone_line.${onHold ? "on_hold" : "off_hold"}" });
+            const { sessionId, epoch } = window.__guidedVoiceConnection;
+            return window.overseer.control.send({
+              type: "client.phone-hold", sessionId, connectionEpoch: epoch, onHold: ${onHold},
+            });
+          })()`);
+          if (!sent?.sent) throw new Error("The daemon was not told of the hold");
+          ((report.phoneHolds ??= []) as unknown[]).push({ onHold, at: new Date().toISOString() });
+        };
         while (Date.now() < deadline) {
           const { farewellEnded, working } = await snapshot();
           if (farewellEnded) break;
           const trace = await page!
             .evaluate<PartnerTraceEvent[]>("window.overseerSyntheticMic?.trace ?? []")
             .catch(() => [] as PartnerTraceEvent[]);
+          if (hold) {
+            if (Date.now() >= hold.until) {
+              await setHold(false);
+              hold = undefined;
+            } else if (!hold.isNoticed && hold.until - Date.now() < hold.noticeMs) {
+              hold.isNoticed = true;
+              await sendPartnerInstruction(
+                deadLineCue(partnerLanguage),
+                `partner_dead_line_${harnessEventSeq++}`,
+              );
+            }
+            await Bun.sleep(100);
+            continue;
+          }
+          const [next] = holds;
+          const { side, turns } = phoneTurn(trace);
+          if (next && side === next.side && turns[side] >= next.turn) {
+            holds.shift();
+            await setHold(true);
+            const ms = next.seconds * 1_000;
+            // Somebody waits a while before they wonder. A short hold is over by then.
+            hold = { until: Date.now() + ms, noticeMs: ms - 8_000, isNoticed: false };
+            continue;
+          }
           const state = await follow(trace, Date.now(), working);
           if (state.both && !talking) {
             talking = true;
