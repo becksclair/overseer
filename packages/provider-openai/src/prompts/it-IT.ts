@@ -493,7 +493,7 @@ export const IT_OPENAI_LIVE_PROMPTS: OpenAiLivePrompts = {
     older: (seconds) =>
       `Questo ti è arrivato ${ago("it-IT", seconds)}. Se una cosa arrivata dopo dice diversamente, vale quella.`,
     unanswered: (asked) =>
-      `Ti ha detto questo e, da quello che risulta in questa telefonata, non ha avuto risposta, o non a tutto: «${asked}»`,
+      `Ti ha detto questo e, da quello che risulta in questa telefonata, non hai ancora risposto o non l’hai ancora fatto, o non del tutto: «${asked}»`,
     overtaken: (change) =>
       `Il risultato che segue è stato scritto prima di questo: ${change} Se dice diversamente, vale questo.`,
     severalOpen:
