@@ -4,6 +4,7 @@ import { until } from "@overseer/test-support";
 import { FakeSocket } from "./gateway-fixture.ts";
 import {
   type FunctionCall,
+  type HangupJudge,
   type LiveDiagnostic,
   OpenAiLiveGateway,
   type PhoneMenuJudge,
@@ -44,6 +45,8 @@ async function ring(
     activeTask = undefined as string | undefined,
     /** The runtime takes no new work. */
     failsToBegin = false,
+    /** Whether somebody at the other end still waits for something, as the line is to close. */
+    judgeHangup = undefined as HangupJudge | undefined,
   } = {},
 ) {
   const line = { voiceSessionId: "line", providerSessionId: "leg" };
@@ -84,6 +87,7 @@ async function ring(
     classify: async () => "none",
     onKeysNotTaken: ({ tries }) => notTaken.push(tries),
     activeTask: () => activeTask,
+    ...(judgeHangup && { judgeHangup }),
     judgePhoneMenu: (heard) => {
       asked.push(heard);
       const answer = judge(heard);
@@ -151,6 +155,19 @@ async function ring(
     /** The voice of the call begins once more. */
     connect,
     hangUp: () => gateway.closeCall("line"),
+    /** Voice of the other end, with no words of it yet. */
+    begins: () =>
+      socket.emit({
+        type: "session.input_audio.speech_started",
+        event_id: `event-${++events}`,
+        audio_start_ms: Date.now(),
+      }),
+    /** As before the line closes. Returns how long that took. */
+    finishSpeech: async () => {
+      const from = Date.now();
+      await gateway.finishPhoneSpeech(line);
+      return Date.now() - from;
+    },
     log,
     press,
     /** As the tool does it, which waits for a key that is just being pressed. */
@@ -860,4 +877,67 @@ test("the end of the call asks nothing more", async () => {
   call.gateway.closeCall("line");
   await Bun.sleep(3_000);
   expect(call.asked).toHaveLength(1);
+});
+
+test("a line to a machine closes once her own words are out, however long it goes on", async () => {
+  let judged = 0;
+  using call = await ring(async () => verdict(), {
+    judgeHangup: async () => ((judged += 1), true),
+  });
+  /** It says something every 300 ms, as a recording that repeats itself. */
+  const talk = setInterval(() => {
+    call.begins();
+    call.say(" Per gli orari, due.");
+  }, 300);
+  try {
+    await until(() => call.answered.length > 3);
+    expect(await call.finishSpeech()).toBeLessThan(500);
+
+    // `say` puts the end of the words 200 ms after now, and her turn stays open for a while.
+    call.say("Grazie, arrivederci.", "output");
+    const took = await call.finishSpeech();
+    expect(took).toBeGreaterThan(200);
+    expect(took).toBeLessThan(3_000);
+
+    // A goodbye can have a pause in it.
+    call.say("Grazie.", "output");
+    await Bun.sleep(1_000);
+    const isOver = call.finishSpeech();
+    await Bun.sleep(300);
+    call.say(" Buona giornata.", "output");
+    expect(await isOver).toBeGreaterThan(500);
+    expect(judged).toBe(0);
+  } finally {
+    clearInterval(talk);
+  }
+});
+
+test("who may be a person by now is heard out and judged before the line closes", async () => {
+  type Call = Awaited<ReturnType<typeof ring>>;
+  const machine = verdict();
+  const cases: Array<{ reads?: Verdict; happens?: (call: Call) => void; isJudged: boolean }> = [
+    { isJudged: false },
+    { reads: verdict(undefined, "person"), isJudged: true },
+    { reads: verdict(undefined, "unknown"), isJudged: true },
+    { reads: { ...machine, lineConfidence: 0.7 }, isJudged: true },
+    // Somebody speaks, and nobody has read it yet.
+    { happens: (call) => call.begins(), isJudged: true },
+    { happens: (call) => call.say(" Buongiorno, sono Tullio."), isJudged: true },
+    // It can lead to a person.
+    { happens: (call) => void call.press("4"), isJudged: true },
+  ];
+  for (const { reads = machine, happens, isJudged } of cases) {
+    let judged = 0;
+    const isLate = Promise.withResolvers<Verdict>();
+    using call = await ring(
+      () => (call.asked.length > 1 ? isLate.promise : Promise.resolve(reads)),
+      { judgeHangup: async () => ((judged += 1), true) },
+    );
+    call.say("Per gli orari, due.");
+    await until(() => call.answered.length === 1);
+    happens?.(call);
+    const took = await call.finishSpeech();
+    expect(judged > 0).toBe(isJudged);
+    if (isJudged) expect(took).toBeGreaterThan(500);
+  }
 });

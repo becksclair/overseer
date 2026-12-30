@@ -152,6 +152,8 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
   const now = options.now ?? (() => new Date());
   let ended = false;
   let ending: Promise<unknown> | undefined;
+  /** Keys on their way to the phone, which has not confirmed them yet. */
+  const pressing = new Set<Promise<unknown>>();
   /** Kept for whoever asks again: once the line is closed, nobody can tell any more whose call it was. */
   let afterCall: string | undefined;
   const hungUp = (reason: string) => ({
@@ -206,6 +208,8 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
         !call.toolCallId.startsWith(HANGS_UP_AT_ONCE) &&
         readPredicate(options.isCallActive)
       ) {
+        // Whoever a key leads to can be there once it is out.
+        if (pressing.size) await Promise.allSettled(pressing);
         const pending = options.finishSpeech?.(evenIfWaiting);
         const lastWords = pending && (await pending);
         if (
@@ -356,13 +360,11 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
           "Phone menus are also read while they talk, and what stands here was pressed after this call was handed to you, so your digits were not sent. If they are still needed after that, ask again and they are.",
         );
       let sent: PhoneCallDtmfSent | void;
+      const sending = (async () =>
+        adapter.sendDtmf({ sessionId, digits, pauseMs, ...(sendAs ? { sendAs } : {}) }))();
+      pressing.add(sending);
       try {
-        sent = await adapter.sendDtmf({
-          sessionId,
-          digits,
-          pauseMs,
-          ...(sendAs ? { sendAs } : {}),
-        });
+        sent = await sending;
       } catch {
         options.keypad?.failed(press);
         emit({
@@ -378,6 +380,8 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
           ...denied("Could not send DTMF digits."),
           ...(recoveryProcedure ? { recoveryProcedure } : {}),
         };
+      } finally {
+        pressing.delete(sending);
       }
       emit({
         name: sendDtmfToolName,

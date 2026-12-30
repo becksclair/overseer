@@ -4229,6 +4229,7 @@ export class OpenAiLiveGateway {
       });
       call.userSpeechStopped = false;
       call.userSpeechAt = Date.now();
+      call.phoneMenu?.began();
       if (call.analysis && call.activeSpokenAnalysisReadout) {
         const spoken = call.activeSpokenAnalysisReadout;
         call.activeSpokenAnalysisReadout = undefined;
@@ -14372,7 +14373,8 @@ export class OpenAiLiveGateway {
 
   /**
    * Let queued speech reach the handset. The bridge still owns the actual hangup. Returns the last
-   * words of a conversation in which the other party is still waiting for something.
+   * words of a conversation in which the other party is still waiting for something. A recording
+   * waits for nothing and can go on for ever, so with one only her own words are waited for.
    */
   async finishPhoneSpeech(target: {
     voiceSessionId: string;
@@ -14395,6 +14397,7 @@ export class OpenAiLiveGateway {
     for (;;) {
       await this.drainPhoneSpeech(call, deadline, limitAt, target.evenIfWaiting);
       if (call.closed || target.evenIfWaiting || !this.opts.judgeHangup) return;
+      if (call.phoneMenu?.isMachine()) return;
       const judgedAt = call.lastPhoneWords;
       // Words still being transcribed are often the ones that matter: "one second", "sure".
       const unfinished = (["user", "assistant"] as const)
@@ -14465,14 +14468,18 @@ export class OpenAiLiveGateway {
       // must not postpone hangup. Once the other side replies, drain that reply.
       const last = call.lastPhoneWords;
       const heardAt = (last?.playoutUntil ?? 0) + this.timing.callEndPlayoutBufferMs;
+      const theirsUntil = () =>
+        Math.max(
+          last?.role === "user"
+            ? last.at + herReplyMs
+            : last
+              ? Math.max(last.playoutUntil, last.at) + this.timing.phoneReplyWindowMs
+              : 0,
+          call.userSpeechStopped === false ? Date.now() + 100 : 0,
+        );
       const queuedUntil = Math.max(
         heardAt,
-        last?.role === "user"
-          ? last.at + herReplyMs
-          : last
-            ? Math.max(last.playoutUntil, last.at) + this.timing.phoneReplyWindowMs
-            : 0,
-        call.userSpeechStopped === false ? Date.now() + 100 : 0,
+        call.phoneMenu?.isMachine() ? (call.open.assistant ? Date.now() + 100 : 0) : theirsUntil(),
         codeHold(call),
       );
       // After the deadline the line stays open only for what she is saying, and that has a limit too.

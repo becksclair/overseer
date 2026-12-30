@@ -9,10 +9,10 @@
 import type { MenuKey, PhoneMenuJudge, PhoneMenuVerdict } from "./intent.ts";
 
 /**
- * From here on a person is taken for one, and is read less often. Not never, since a recording that
- * greets like one can go straight on to its menu.
+ * From here on a person or a machine is taken for one. A person is read less often. Not never, since
+ * a recording that greets like one can go straight on to its menu.
  */
-const PERSON_CONFIDENCE = 0.8;
+const LINE_CONFIDENCE = 0.8;
 const READ_PERSON_EVERY_MS = 2_000;
 /** Words of a sentence come at most this far apart, on calls of the lab. */
 export const NO_MORE_WORDS_MS = 1_000;
@@ -51,6 +51,9 @@ export class PhoneMenuReader {
   /** Something came in while the judge was asked. */
   private isBehind = false;
   private isPerson = false;
+  /** How often the other end was heard, and how often it had been when a machine was read last. */
+  private heardThem = 0;
+  private machineAt: number | undefined;
   private readAt = 0;
   /**
    * How many keys went out, and how many turns the other end has begun. What was decided before the
@@ -100,6 +103,7 @@ export class PhoneMenuReader {
   heard(who: Side, delta: string): void {
     if (this.closed) return;
     const isTheirs = who === "other end" && delta.trim() !== "";
+    if (isTheirs) this.heardThem += 1;
     if (isTheirs && !this.isTheirTurn) {
       this.isTheirTurn = true;
       this.turns += 1;
@@ -114,6 +118,16 @@ export class PhoneMenuReader {
     }
     const isDue = !this.isPerson || Date.now() - this.readAt >= READ_PERSON_EVERY_MS;
     if (isTheirs && isDue) void this.read();
+  }
+
+  /** The other end makes itself heard, and what it says is not transcribed yet. */
+  began(): void {
+    this.heardThem += 1;
+  }
+
+  /** A machine is at the other end, going by all that was heard of it until now. */
+  isMachine(): boolean {
+    return this.machineAt === this.heardThem;
   }
 
   /** A side has finished what it said. A person at the other end may have given way to a menu. */
@@ -172,6 +186,8 @@ export class PhoneMenuReader {
         : "The assistant entered something on the keypad.",
     };
     this.presses += 1;
+    // It can lead to a person, who is not heard at once.
+    this.machineAt = undefined;
     this.expect(undefined);
     this.tried.push(press);
     this.reportNotTaken();
@@ -292,7 +308,7 @@ export class PhoneMenuReader {
 
   private async ask(): Promise<void> {
     const { errand, language, judge, onVerdict } = this.options;
-    const { presses, turns } = this;
+    const { presses, turns, heardThem } = this;
     const startedAt = Date.now();
     this.readAt = startedAt;
     const wanted = errand();
@@ -314,7 +330,9 @@ export class PhoneMenuReader {
     });
     if (!verdict || !this.isStill({ presses, turns })) return;
 
-    this.isPerson = verdict.line === "person" && verdict.lineConfidence >= PERSON_CONFIDENCE;
+    const line = verdict.lineConfidence >= LINE_CONFIDENCE ? verdict.line : "unknown";
+    this.isPerson = line === "person";
+    this.machineAt = line === "machine" ? heardThem : undefined;
     // Also of a call that is over by now, as a menu can turn a key down and hang up.
     this.noteNext(verdict);
     if (this.closed) return;
