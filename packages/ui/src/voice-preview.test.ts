@@ -44,6 +44,17 @@ test("looking for saved samples never generates one, and overlapping plays share
   expect(await reopened.restore({ ...request, personaId: "another" })).toBeUndefined();
 });
 
+test("recordings saved before persona delivery and Italian previews are regenerated", async () => {
+  const db = store();
+  const input = { ...request, personaId: "renata-public", voice: "marin" };
+  await db.write(JSON.stringify([1, input.provider, input.personaId, input.voice]), sample(input));
+  const generate = mock(async () => sample(input));
+  const previews = new VoicePreviews(generate, db);
+  expect(await previews.restore(input)).toBeUndefined();
+  await previews.load(input);
+  expect(generate).toHaveBeenCalledTimes(1);
+});
+
 test("bad or mismatched results can be retried and are never saved", async () => {
   const db = store();
   let result: unknown;
