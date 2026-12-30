@@ -1406,14 +1406,10 @@ describe("external phone runtime integration", () => {
           });
           providerSessionId = "rtc_" + sessionId;
           await openCall(runtime, sessionId, epoch, { sessionChannel: "phone_call" });
-          const prompts = [
-            created.mock.calls.at(-1)![0].persona.effectiveLiveInstructions,
-            runtime.externalPhoneOperatorContext(sessionId)!.extraGuidance,
-            runtime.operatorPersonaSnapshot(sessionId).effective.operator,
-          ];
-          for (const prompt of prompts) {
+          const voice = created.mock.calls.at(-1)![0].persona.effectiveLiveInstructions;
+          expect(voice.includes("verify_expected_delivery")).toBe(direction === "inbound");
+          for (const prompt of [voice, runtime.externalPhoneOperatorContext(sessionId)!]) {
             expect(prompt.includes(lesson)).toBe(approved);
-            expect(prompt.includes("verify_expected_delivery")).toBe(direction === "inbound");
             expect(prompt).not.toContain(privateDecision);
             expect(prompt).not.toContain(card.singleUseNonce);
             expect(prompt).not.toContain(injected);
@@ -2027,10 +2023,7 @@ describe("external phone runtime integration", () => {
         expect(realtime.created.at(-1)?.persona.effectiveLiveInstructions).toContain("Eres Dani");
         expect(realtime.created.at(-1)?.errand).toBeUndefined();
         const venuePrompt = realtime.created.at(-1)!.persona.effectiveLiveInstructions;
-        expect(runtime.externalPhoneOperatorContext("venue")?.operatorPromptOverride).toBe(
-          venuePrompt,
-        );
-        expect(runtime.operatorPersonaSnapshot("venue").effective.operator).toBe(venuePrompt);
+        expect(runtime.externalPhoneOperatorContext("venue")).toEndWith(venuePrompt);
         expect(realtime.created.at(-1)?.recordCalls).toBe(false);
         await runtime.phoneTrustGate("venue")!.handleCallerUtterance(PASSPHRASE);
         expect(runtime.sessionAuthState("venue")).toBe("external_public");

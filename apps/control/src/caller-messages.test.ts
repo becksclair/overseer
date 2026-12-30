@@ -543,6 +543,22 @@ async function phoneLine(options: Partial<OperatorRuntimeOptions> = {}) {
 
 const CALLER = ["Assistant: Hello, who is this?", `Caller: ${MESSAGE}`];
 
+test("what the caller answers reaches the work that lacked it, with what it had said", async () => {
+  const { ring, follow, requests } = await phoneLine();
+  const caller = await ring("caller");
+  follow([{ says: "Two growers fit. It takes the name of theirs." }, { says: "It is Marlow." }]);
+  await caller.ask(...CALLER);
+  await caller.ended();
+  await caller.ask("Assistant: Which grower are you with?", "Caller: Marlow Nurseries.");
+  await caller.ended(2);
+  expect(requests).toHaveLength(2);
+  const [lacks, answer] = ["It takes the name of theirs.", "Caller: Marlow Nurseries."].map(
+    (text) => requests[1]!.text.indexOf(text),
+  );
+  expect(lacks).toBeGreaterThan(-1);
+  expect(answer).toBeGreaterThan(lacks!);
+});
+
 test.each([
   ["cannot be reached", "untouched"],
   ["fails twice", "unfinished"],

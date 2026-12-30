@@ -384,6 +384,7 @@ import {
   driverOf,
   type OperatorDriver,
   BRAIN_PROJECT_ID,
+  BRAIN_SYSTEM_PROMPT,
 } from "./operator-drivers.ts";
 import type { ContinueRecords } from "./continued-thread.ts";
 import {
@@ -687,8 +688,7 @@ import {
   buildOwnerLockoutPrompt,
   buildOwnerLinePrompt,
   buildOwnerUnlockedHotSwapPrompt,
-  buildPhoneCallContextBlock,
-  formatSkyphoneSkillsPrompt,
+  buildPhoneWorkInstructions,
   loadSkyphoneSkills,
   type LoadedSkyphoneSkill,
 } from "./phone-call-prompt.ts";
@@ -4790,7 +4790,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     voiceOverride?: string;
     errandId?: string;
     goalRevisions?: Map<string, number>;
-    skyphoneSkills?: LoadedSkyphoneSkill[];
   };
   const phoneTrustSessions = new Map<string, RegisteredPhoneTrustSession>();
   const hasCourierCheck = (sessionId: string, direction: PhoneCallDirection | undefined) =>
@@ -4846,7 +4845,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         : {}),
       ...(meta?.voiceOverride !== undefined ? { voiceOverride: meta.voiceOverride } : {}),
       ...(meta?.errandId !== undefined ? { errandId: meta.errandId } : {}),
-      ...(meta?.skyphoneSkills !== undefined ? { skyphoneSkills: meta.skyphoneSkills } : {}),
     };
     phoneCallMeta.set(sessionId, merged);
     return merged;
@@ -5506,50 +5504,29 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
   const effectivePhonePersona = (sessionId: string, base: ReturnType<Ledger["personaSnapshot"]>) =>
     resolvePersonaOverride(linePersonaId(sessionId), base);
-  /**
-   * Supplies the surname-adjusted operator projection and SkyPhone call playbooks/context for
-   * `brainForegroundPrompt` on `external_phone` threads (which omit private owner rules).
-   */
+  /** What the work of a call with somebody else goes by, instead of the persona. */
   function externalPhoneOperatorContext(sessionId: string) {
     if (!isPhoneCallSessionId(sessionId) || sessionAuthState(sessionId) !== "external_public") {
       return undefined;
     }
     const meta = phoneCallMeta.get(sessionId);
-    if (meta?.rehearsal === "venue")
-      return { operatorPromptOverride: restaurantInstructions, extraGuidance: "" };
-    const snapshot = resolvePersonaOverride(
-      meta?.personaIdOverride,
-      ledger.personaSnapshot(sessionId),
+    if (meta?.rehearsal === "venue") return `${BRAIN_SYSTEM_PROMPT}\n\n${restaurantInstructions}`;
+    const locale = personaCallLanguage(
+      resolvePersonaOverride(meta?.personaIdOverride, ledger.personaSnapshot(sessionId)),
     );
-    const phoneLine = ledger.phoneLineSettings();
-    const resolved = applyPhonePersonaSurname(snapshot, phoneLine);
-    const entry = phoneTrustSessions.get(sessionId);
     const callDirection: PhoneCallDirection = meta?.callDirection ?? "inbound";
-    const allowOwnerEscalation = Boolean(
-      meta?.allowOwnerEscalation !== undefined
-        ? meta.allowOwnerEscalation
-        : entry?.allowOwnerEscalation || callDirection === "outbound",
-    );
-    const locale = personaCallLanguage(snapshot);
-    const contextBlock = buildPhoneCallContextBlock({
+    const instructions = buildPhoneWorkInstructions({
       callDirection,
-      courierCheckAvailable: hasCourierCheck(sessionId, callDirection),
       canSaveToCalendar: canSaveToCalendar(sessionId),
       outboundBrief: currentPhoneBrief(meta),
       goalCall: isGoalCall(meta?.errandId ?? ""),
       isWithheld: canHoldPassphrase(sessionId),
-      ...(meta?.inboundCallbackHint ? { inboundCallbackHint: meta.inboundCallbackHint } : {}),
+      inboundCallbackHint: meta?.inboundCallbackHint,
       locale,
-      allowOwnerEscalation,
+      allowOwnerEscalation: meta?.allowOwnerEscalation ?? callDirection === "outbound",
       timeZone: options.phoneTimeZone,
     });
-    const skillsBlock = formatSkyphoneSkillsPrompt(meta?.skyphoneSkills ?? []);
-    return {
-      operatorPromptOverride: resolved.operatorPrompt,
-      extraGuidance: [contextBlock, skillsBlock, phoneOperatorLessons(callDirection, locale)]
-        .filter(Boolean)
-        .join("\n\n"),
-    };
+    return [instructions, phoneOperatorLessons(callDirection, locale)].filter(Boolean).join("\n\n");
   }
   const sessionLocale = (sessionId: string): VoiceLocale | undefined => {
     try {
@@ -13269,13 +13246,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                         : undefined;
                     if (inboundCallbackMatch) {
                       registeredInboundCallback = true;
-                    }
-                    mergePhoneCallMeta(sessionId, {
-                      skyphoneSkills,
-                      ...(inboundCallbackMatch && {
+                      mergePhoneCallMeta(sessionId, {
                         inboundCallbackHint: await inboundCallbackMatch.promptHint(),
-                      }),
-                    });
+                      });
+                    }
                   }
                 } else if (!hadActivePhoneConn) {
                   phoneCallSessions.delete(sessionId);
@@ -22239,88 +22213,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     sessionAuthState,
     phoneTrustGate(sessionId: string): PhoneTrustGate | undefined {
       return phoneTrustSessions.get(sessionId)?.gate;
-    },
-    /**
-     * Resolves the effective operator persona snapshot for a session:
-     * - For `owner_unlocked` phone calls, returns the unlocked regular Owner persona in the language of the line.
-     * - For `external_public` phone calls, applies the configured Phone Line surname (recomputing
-     *   `hashes.operator` if `operator.md` changed) and appends bundled `skyphone` call playbooks +
-     *   call direction/outbound brief to `effective.operator`.
-     * - For ordinary sessions, returns `ledger.personaSnapshot(sessionId)` untouched.
-     */
-    operatorPersonaSnapshot(sessionId: string) {
-      const entry = phoneTrustSessions.get(sessionId);
-      if (entry?.unlockedPersonaId && entry.gate.authState === "owner_unlocked") {
-        try {
-          return ledger.personaPackage(entry.unlockedPersonaId);
-        } catch {
-          // Fall through to the session snapshot if unavailable.
-        }
-      }
-      const baseSnapshot = ledger.personaSnapshot(sessionId);
-      if (!isPhoneCallSessionId(sessionId) || sessionAuthState(sessionId) !== "external_public") {
-        return baseSnapshot;
-      }
-      const meta = phoneCallMeta.get(sessionId);
-      if (meta?.rehearsal === "venue") {
-        return {
-          ...baseSnapshot,
-          displayName: "Dani",
-          raw: { ...baseSnapshot.raw, operator: restaurantInstructions },
-          effective: { ...baseSnapshot.effective, operator: restaurantInstructions },
-          hashes: {
-            ...baseSnapshot.hashes,
-            operator: createHash("sha256").update(restaurantInstructions).digest("hex"),
-          },
-        };
-      }
-      const snapshot = resolvePersonaOverride(meta?.personaIdOverride, baseSnapshot);
-      const phoneLine = ledger.phoneLineSettings();
-      const resolved = applyPhonePersonaSurname(snapshot, phoneLine);
-      const callDirection: PhoneCallDirection = meta?.callDirection ?? "inbound";
-      const allowOwnerEscalation = Boolean(
-        meta?.allowOwnerEscalation !== undefined
-          ? meta.allowOwnerEscalation
-          : entry?.allowOwnerEscalation || callDirection === "outbound",
-      );
-      const locale = personaCallLanguage(snapshot);
-      const contextBlock = buildPhoneCallContextBlock({
-        callDirection,
-        courierCheckAvailable: hasCourierCheck(sessionId, callDirection),
-        canSaveToCalendar: canSaveToCalendar(sessionId),
-        outboundBrief: currentPhoneBrief(meta),
-        goalCall: isGoalCall(meta?.errandId ?? ""),
-        isWithheld: canHoldPassphrase(sessionId),
-        ...(meta?.inboundCallbackHint ? { inboundCallbackHint: meta.inboundCallbackHint } : {}),
-        locale,
-        allowOwnerEscalation,
-        timeZone: options.phoneTimeZone,
-      });
-      const skillsBlock = formatSkyphoneSkillsPrompt(meta?.skyphoneSkills ?? []);
-      const effectiveOperator = [
-        snapshot.effective.operator.replace(snapshot.raw.operator, resolved.operatorPrompt),
-        contextBlock,
-        skillsBlock,
-        phoneOperatorLessons(callDirection, locale),
-      ]
-        .filter(Boolean)
-        .join("\n\n");
-      return {
-        ...snapshot,
-        displayName: resolved.displayName,
-        raw: {
-          live: resolved.livePrompt,
-          operator: resolved.operatorPrompt,
-        },
-        effective: {
-          ...snapshot.effective,
-          operator: effectiveOperator,
-        },
-        hashes: {
-          ...snapshot.hashes,
-          operator: createHash("sha256").update(resolved.operatorPrompt, "utf8").digest("hex"),
-        },
-      };
     },
     externalPhoneOperatorContext,
     /** Async phone-turn transcript recording that scrubs any passphrase material before persistence/publish. */

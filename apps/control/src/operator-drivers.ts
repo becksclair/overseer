@@ -58,6 +58,7 @@ import {
   isPrivatePersona,
   kateOnCallPrompt,
   kateTextPrompt,
+  personaCallLanguage,
   personaLanguage,
   type PersonaSnapshot,
 } from "@overseer/personas";
@@ -65,6 +66,7 @@ import { parseThreadId } from "./brain-transcript-store.ts";
 import type { OwnerClock } from "./owner-clock.ts";
 import { PROCEDURE_DISCOVERY_PROMPT } from "./learning/discovery.ts";
 import { loadNodeReplSkillGuidance, OWN_NODE_REPL_GUIDANCE } from "./node-repl-worker.ts";
+import { PHONE_WORK } from "./phone-call-rules.ts";
 
 /** The driver a generation was created on, recorded as its binding's `agent`. */
 export type OperatorDriver = "t3" | "brain";
@@ -82,7 +84,7 @@ export const DEFAULT_CHAT_EFFORT = "medium";
 /** Project id that marks brain targets. T3 project ids never contain a colon. */
 export const BRAIN_PROJECT_ID = "overseer:brain";
 
-const BRAIN_SYSTEM_PROMPT = [
+export const BRAIN_SYSTEM_PROMPT = [
   "You are Overseer's operator brain. You receive tasks relayed from a voice conversation.",
   "Answer plainly and concisely; your reply is read back to the user.",
 ].join(" ");
@@ -140,11 +142,12 @@ function nodeReplPromptBlock(): string {
 
 /**
  * A session generation's system prompt. On the owner's calls with Kate, in either of her voices, it
- * is Kate herself who works, so that nothing is lost between her and her voice. For Base, and on
- * calls with other people, it is the brain's own, the operator projection frozen with the session,
- * and the brain's contract. Never the effective operator prompt, which ends in another operator's
- * contract. A snapshot whose projection is missing or does not match its recorded hash is refused;
- * the hash sits in the same row, so this catches damage, not deliberate rewrites.
+ * is Kate herself who works, so that nothing is lost between her and her voice. On calls with other
+ * people it is what that call asks of the work, and for Base the brain's own and the operator
+ * projection frozen with the session, each with the brain's contract. Never the effective operator
+ * prompt, which ends in another operator's contract. A snapshot whose projection is missing or does
+ * not match its recorded hash is refused; the hash sits in the same row, so this catches damage, not
+ * deliberate rewrites.
  */
 export function brainForegroundPrompt(
   persona: PersonaSnapshot,
@@ -167,22 +170,14 @@ export function brainForegroundPrompt(
     createHash("sha256").update(operator, "utf8").digest("hex") !== persona?.hashes?.operator
   )
     throw new Error("The session's persona snapshot has no valid operator projection");
-  if (options?.trustTier === "external_phone") {
-    // How the owner's own Kate works for her is nothing for a caller.
-    const effectiveOperator =
-      options.externalPhoneContext?.operatorPromptOverride?.trim() ||
-      (isPrivatePersona(persona.id) ? undefined : operator);
-    const extraGuidance = options.externalPhoneContext?.extraGuidance?.trim();
-    // Never include private owner rules (`OVERSEER_BRAIN_RULE`), procedure discovery or
-    // general plugin discovery in `external_phone` threads.
+  // Never private owner rules, procedure discovery or general plugin discovery on such a call. How the
+  // owner's own Kate works for her is nothing for a caller either.
+  if (options?.trustTier === "external_phone")
     return [
-      BRAIN_SYSTEM_PROMPT,
-      ...(effectiveOperator ? [effectiveOperator] : []),
-      ...(extraGuidance ? [extraGuidance] : []),
+      options.externalPhoneContext ?? PHONE_WORK.role(personaCallLanguage(persona)),
       ...(offersNodeRepl ? [nodeReplPromptBlock()] : []),
       BRAIN_OPERATOR_CONTRACT,
     ].join("\n\n");
-  }
   const guidance = [
     rule,
     offersProcedures,

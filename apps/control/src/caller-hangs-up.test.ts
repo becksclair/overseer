@@ -4,6 +4,7 @@ import type { ReplyJudge } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { connect, onCleanup, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { brainSubagentToolNames } from "./brain-subagents.ts";
+import { PHONE_WORK } from "./phone-call-rules.ts";
 import { FakePhoneLines, openCall } from "./phone-runtime-fixture.ts";
 import { PhoneTrustGate } from "./phone-trust-gate.ts";
 import { AFTER_HIDDEN_QUESTION } from "./source-facts.ts";
@@ -219,13 +220,13 @@ test.each([false, true])(
       return requests.at(-1)!.text;
     };
     const first = await speak("outbound", "start", "They want the code that they sent.");
-    expect(first).toContain("Call direction: outbound");
+    expect(first).toContain(PHONE_WORK.placed);
     expect(first).toContain("They want the code");
     if (isRestarted) await work.restart();
 
     const second = await speak("inbound", "resume", "They ask whether she is at home.");
-    expect(second).toContain("Call direction: inbound");
-    expect(second).not.toContain("Call direction: outbound");
+    expect(second).toContain(PHONE_WORK.incoming);
+    expect(second).not.toContain(PHONE_WORK.placed);
     expect(second).toContain("whether she is at home");
     expect(second).not.toContain("They want the code");
   },
@@ -315,7 +316,7 @@ test.each([
     expect(ended(2, LATER)).toBe("TaskCompleted");
     const { text, tools } = requests.at(-1)!;
     expect(text).toContain("a time on Thursday");
-    expect(text).toContain(`Call direction: ${callDirection}`);
+    expect(text).toContain(callDirection === "inbound" ? PHONE_WORK.incoming : PHONE_WORK.placed);
     expect(text).not.toContain("They want the code");
     expect(text).not.toContain("The code is found");
     expect(tools).toContain("list_reminders");
