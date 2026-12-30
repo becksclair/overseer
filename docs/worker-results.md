@@ -885,8 +885,7 @@ What a worker brought after the answer was written is read as newer than it. Wha
 before the job went on to something else is read as older, so "no draft was saved" goes where the answer
 says that it is saved. If a job was to do two things and only one was done, the other stays. That holds
 also if the job knew of it and its answer does not say so: something `undone` is always read beside the
-answer. If the answer in the chat had it at hand and does say so, the owner is not told a second time.
-What stays of it begins with "Earlier in this work".
+answer. What stays of it begins with "Earlier in this work".
 
 A courtesy goes if nothing else is left beside it. The records hold the reminders that were set since
 the job began as well, because work that came later can have moved one.

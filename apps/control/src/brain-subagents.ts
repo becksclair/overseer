@@ -1939,16 +1939,18 @@ export class BrainSubagentCoordinator {
           );
           const received = turn ? turn.receivedAt : this.results.toldAt(result);
           // The worker goes on with the card for whoever changed it, and that request tells the rest.
-          const lostCardAlone =
-            taken.length > 0 &&
-            !cards.length &&
-            !result.cutOff &&
-            (result.doneBefore ?? []).every(({ savedDraft }) => savedDraft) &&
-            !purchases;
           const leftNothing =
             result.error === STOPPED ||
             (result.outcome === "unfiled" && (!summary || summary === NO_WORDS));
-          if (lostCardAlone && leftNothing) return [];
+          if (
+            taken.length &&
+            leftNothing &&
+            !cards.length &&
+            !result.cutOff &&
+            (result.doneBefore ?? []).every(({ savedDraft }) => savedDraft) &&
+            !purchases
+          )
+            return [];
           // The card's own record tells it. What the worker filed before does not have it, and one
           // that broke off files nothing any more.
           const messages = cards.filter(
@@ -1963,7 +1965,7 @@ export class BrainSubagentCoordinator {
           // What came of a card since is not in what the job was told of that turn, nor is what the
           // worker did after it had filed that and before it was stopped.
           const later = messages.map(({ settledAt }) => settledAt);
-          if (result.stoppedAt && !result.isHidden && !lostCardAlone) later.push(result.stoppedAt);
+          if (result.stoppedAt && !result.isHidden) later.push(result.stoppedAt);
           const hasNews = turn && later.some((at) => at > (toldAt ?? ""));
           const text = [
             ...(result.drafts ?? []).map((draft) => draftLeft(draft, locale)),

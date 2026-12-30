@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import type { PluginMcpApproval } from "@overseer/protocol";
 import { FIREWORKS_GLM_MODEL } from "@overseer/operator-contract";
-import type { EntryJudges, JobJudge } from "@overseer/provider-openai";
+import type { EntryJudges } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -85,14 +85,12 @@ async function waiting(
     first = [],
     says = "It waits for you.",
     timing,
-    judgeJob,
   }: {
     files?: string[];
     handOver?: PhoneFiles["handOver"];
     first?: Step[];
     says?: string;
     timing?: { seenWaitMs: number };
-    judgeJob?: JobJudge;
   } = {},
 ) {
   const work = await startTypedWork(
@@ -100,7 +98,6 @@ async function waiting(
     {
       jobAlertTiming: { startDelayMs: 0, ...timing },
       judgeEntry: READS_CARDS,
-      ...(judgeJob && { judgeJob }),
       ...(handOver && { phoneFiles: sharing(handOver) }),
     },
     undefined,
@@ -905,32 +902,11 @@ const tellsInPlace =
     return ["write_to_owner", { message, covers: given(request), replaces: ids }];
   };
 
-/** Reads as a model would what her answers leave out. */
-const judge = (undone: string) => {
-  const read: { result: string; said: readonly string[] }[] = [];
-  const judgeJob: JobJudge = async ({ result, said }) => {
-    read.push({ result, said: said.map(String) });
-    const isTold = said.length > 0 && !result.includes(undone);
-    return { told: isTold, stands: "done", open: isTold ? [] : [0] };
-  };
-  return { read, judgeJob };
-};
-const leaves = (undone: string): Call => [
-  "report_result",
-  { outcome: "unknown", decision: "It is for Nora", uncertain: "Whether it suits", undone },
-];
 /** Then nothing has to go out any more. */
 const KNOWS: Call = [
   "report_result",
   { outcome: "answered", reference: "What Nora wrote", decision: "Nora knows already" },
 ];
-const writing = ({ work }: Waiting) =>
-  work.requests.filter(({ tools }) => tools.includes("write_to_owner"));
-const isToldAll = ({ work }: Waiting) =>
-  work.ledger.database
-    .query<{ told_at: string | null }, []>("SELECT told_at FROM job_alerts")
-    .all()
-    .every(({ told_at }) => told_at !== null);
 
 describe("a request goes on with a change, which took its card away", () => {
   test.each([
@@ -1042,72 +1018,6 @@ describe("a request goes on with a change, which took its card away", () => {
     await until(() => unread(its).includes(left), "what is left of the first request");
     const told = work.requests.find(({ tools }) => tools.includes("write_to_owner"));
     expect(told!.text).toContain(left);
-  });
-
-  describe("and her answer to that has said that the new card waits", () => {
-    test("so nothing more is told until they have answered it", async () => {
-      const { read, judgeJob } = judge("Book the museum");
-      const its = await waiting(PLAIN, undefined, {
-        first: [leaves("Her yes on the card")],
-        judgeJob,
-        timing: { seenWaitMs: 0 },
-      });
-      const { work, desk } = its;
-      work.followInWorkers([
-        leaves("Her yes on the new card"),
-        script("See you at nine"),
-        "answers",
-      ]);
-      const says = "It is on a new card, which waits for you.";
-      const steps: Step[] = [passesOn(), ["wait_agent", { targets: [its.agentId] }], { says }];
-      await desk.say("nine", "Make it nine", [], steps);
-      const again = await desk.card(its.card);
-      await until(() => read.some(({ said }) => said.includes(says)), "the reading of her answer");
-      await until(() => isToldAll(its), "nothing to be told for now");
-      expect(writing(its)).toEqual([]);
-      expect(unread(its)).toContain(says);
-      expect(unread(its).join()).not.toContain("Still to do");
-
-      work.follow([tellsInPlace("Nora has it.")]);
-      desk.approve(again);
-      await until(() => unread(its).includes("Nora has it."), "her message to the owner");
-      expect(unread(its)).toEqual(["Nora has it."]);
-      expect(writing(its)[0]!.text).not.toContain("Her yes on the card");
-    });
-
-    test("but what an answer from before said tells nothing of what came after it", async () => {
-      const { read, judgeJob } = judge("Book the museum");
-      const before = "The museum was closed. Still to do: book the museum.";
-      const its = await waiting(PLAIN, undefined, {
-        says: before,
-        judgeJob,
-        timing: { seenWaitMs: 0 },
-      });
-      const { work, desk } = its;
-      work.followInWorkers([leaves("Book the museum"), script("See you at nine"), "answers"]);
-      const says = "It is on a new card.";
-      const steps: Step[] = [passesOn(), ["wait_agent", { targets: [its.agentId] }], { says }];
-      await desk.say(
-        "nine",
-        "Try it again, and make it nine",
-        [],
-        [...steps, tellsInPlace("Book the museum")],
-      );
-      await until(() => unread(its).includes("Book the museum"), "what is still to be done");
-      const ofUndone = read.filter(({ result }) => result.includes("Book the museum"));
-      expect(ofUndone.some(({ said }) => said.includes(says))).toBe(true);
-      expect(ofUndone.flatMap(({ said }) => said)).not.toContain(before);
-    });
-
-    test("but not what else is still to be done", async () => {
-      const { judgeJob } = judge("Book the museum");
-      const its = await waiting(PLAIN, undefined, { first: [leaves("Book the museum")], judgeJob });
-      const { work, desk } = its;
-      work.followInWorkers([script("See you at nine"), "answers"]);
-      const steps = [passesOn(), { says: "It is on a new card." }, tellsInPlace("Book the museum")];
-      await desk.say("nine", "Make it nine", [], steps);
-      await until(() => unread(its).includes("Book the museum"), "what is left of the first one");
-    });
   });
 
   test("and leaves out only what it said of its card, if she leaves the rest to the inbox", async () => {

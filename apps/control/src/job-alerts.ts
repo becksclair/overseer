@@ -495,8 +495,6 @@ export class JobAlerts {
    * `answerId` of the other. It is kept like those times.
    */
   readonly #arrivals = new Map<string, Arrival>();
-  /** For each open job, whether her answers leave out what a worker left undone, by the words of both. */
-  readonly #leftOut = new Map<string, ReadonlyMap<string, boolean>>();
   /** When an app was last closed or lost its connection. */
   #leftAt = Number.NEGATIVE_INFINITY;
   #start: ReturnType<typeof setTimeout> | undefined;
@@ -896,10 +894,7 @@ export class JobAlerts {
     const terminal = this.#event(sessionId, terminalSequence);
     const task = ledger.taskDispatchForCommand(commandId);
     const isFromCall = task !== null && ledger.isFromCall(task);
-    const drop = () => {
-      this.#leftOut.delete(key);
-      this.#database.run("DELETE FROM job_alerts WHERE task_id = ?", [key]);
-    };
+    const drop = () => this.#database.run("DELETE FROM job_alerts WHERE task_id = ?", [key]);
     if (!terminal) return void drop();
     // What the owner cancelled is no news to them. Work that stopped by itself says why.
     const stopped = terminal.type === "TaskCancelled" && terminal.payload.reason;
@@ -1044,47 +1039,21 @@ export class JobAlerts {
     };
 
     // The answer can only cover what the job had received by then, and a silent end covers nothing.
-    // A message that was passed on to this job has an answer of its own, for what it was given.
-    const answersWith = ({ message, toldAt }: JobWorkers["finished"][number]) =>
-      [terminal, message && this.#answerOf(sessionId, message)].flatMap((end) =>
-        end &&
-        !(end.type === "TaskCompleted" && end.payload.isSilent) &&
-        toldAt !== undefined &&
-        toldAt <= end.createdAt
-          ? [end]
-          : [],
+    // That something was not done is read beside it all the same: the answer can be about what was
+    // done, and leave this out. A message that was passed on to this job has an answer of its own,
+    // for what it was given.
+    const wasAtHand = ({ toldAt, message }: JobWorkers["finished"][number]) =>
+      toldAt !== undefined &&
+      [terminal, message ? this.#answerOf(sessionId, message) : undefined].some(
+        (end) =>
+          end && !(end.type === "TaskCompleted" && end.payload.isSilent) && toldAt <= end.createdAt,
       );
-    const wasAtHand = (result: JobWorkers["finished"][number]) => answersWith(result).length > 0;
-    /**
-     * That something was not done is news beside the answer that had it at hand: that can be about
-     * what was done, and leave this out. In the chat, a model reads whether it does.
-     */
-    const isLeftOut = async (result: JobWorkers["finished"][number]) => {
-      const answers = answersWith(result).flatMap((end) =>
-        end.type === "TaskCompleted" && end.payload.summary ? [end.payload.summary] : [],
-      );
-      const isReadable = () =>
-        isTaskReadable() &&
-        joinSources([result.sources, ...sourcesOfMessages([result])]) !== "kept-out";
-      if (isFromCall || !this.options.judge || !answers.length || !isReadable()) return true;
-      const words = JSON.stringify([result.text, answers]);
-      const known = this.#leftOut.get(key)?.get(words);
-      if (known !== undefined) return known;
-      const { request } = this.#requested(row);
-      const input = { request, result: result.text, said: answers, asked: [], callPlaced: false };
-      const ask = () => this.options.judge?.(input, commandId);
-      const read = await askWhile(isReadable, ask, this.options.onError);
-      // Others can have been read meanwhile.
-      if (read) this.#leftOut.set(key, new Map(this.#leftOut.get(key)).set(words, !read.told));
-      return !read?.told;
-    };
-    const unsettled = workers.finished.filter(
-      (result) => (!isCalledOff || result.isOwed) && (!toldThrough || result.at >= toldThrough),
+    const received = workers.finished.filter(
+      (result) =>
+        (!isCalledOff || result.isOwed) &&
+        (result.isUndone || !wasAtHand(result)) &&
+        (!toldThrough || result.at >= toldThrough),
     );
-    const isReceived = await Promise.all(
-      unsettled.map((result) => !wasAtHand(result) || (result.isUndone && isLeftOut(result))),
-    );
-    const received = unsettled.filter((_, index) => isReceived[index]);
     // The chat shows nothing of what a worker found, so what the call found told is looked at again.
     const ofFound = await readEach(
       received.filter(isHeardOnCall),
@@ -1097,10 +1066,8 @@ export class JobAlerts {
       const news = this.options.savedNews?.(sessionId, saved);
       return news ? [{ ...news, saved }] : [];
     });
-    if (isAnswerTold && !later.length && !savedParts.length) {
-      if (hasMore()) return this.#check(key);
+    if (isAnswerTold && !later.length && !savedParts.length)
       return workers.running ? undefined : settle();
-    }
     const hasFailed = !isAnswerTold && (!!stopped || terminal.type === "TaskFailed");
     const answer = isAnswerTold
       ? undefined
