@@ -182,6 +182,9 @@ function sessionContextOf(input: {
 const callOnlyAmong = (packages: readonly DiscoveredPortablePluginPackage[]) =>
   new Set(packages.filter((pkg) => pkg.sessionScope === "phone-call-only").map((pkg) => pkg.name));
 
+const descriptionOf = (pkg: DiscoveredPortablePluginPackage) =>
+  pkg.interface?.shortDescription ?? pkg.description;
+
 function pluginEnabled(
   pkg: DiscoveredPortablePluginPackage,
   install: { enabled: boolean } | undefined,
@@ -508,14 +511,16 @@ type CachedPluginInventory = {
 
 const DEFAULT_PLUGIN_INVENTORY_CACHE_TTL_MS = 5_000;
 
-type AvailablePlugin = { name: string; hasServers: boolean; isSignedIn: boolean };
-type ConnectedApps = { open: string[]; signedOut: string[] };
+/** `description` is what it says of itself, as its name need not show what it holds. */
+type ConnectedApp = { name: string; description?: string };
+type AvailablePlugin = ConnectedApp & { hasServers: boolean; isSignedIn: boolean };
+export type ConnectedApps = { open: ConnectedApp[]; signedOut: ConnectedApp[] };
 const appsOf = (plugins: readonly AvailablePlugin[]): ConnectedApps => {
-  const names = (isSignedIn: boolean) =>
+  const apps = (isSignedIn: boolean) =>
     plugins
       .filter((plugin) => plugin.hasServers && plugin.isSignedIn === isSignedIn)
-      .map(({ name }) => name);
-  return { open: names(true), signedOut: names(false) };
+      .map(({ name, description }) => ({ name, description }));
+  return { open: apps(true), signedOut: apps(false) };
 };
 
 async function statPathToken(path: string): Promise<string> {
@@ -2324,6 +2329,7 @@ export class BrainSubagentCoordinator {
       )
       .map(({ pkg, mcpServers, oauthStatus, signInEndsAtMs }) => ({
         name: pkg.name,
+        description: descriptionOf(pkg),
         hasServers: mcpServers.length > 0,
         isSignedIn: oauthStatus !== "disconnected" && signInEndsAtMs > now,
       }));
@@ -2360,7 +2366,7 @@ export class BrainSubagentCoordinator {
       results.push({
         name: entry.pkg.name,
         displayName: entry.pkg.interface?.displayName ?? entry.pkg.name,
-        description: entry.pkg.interface?.shortDescription ?? entry.pkg.description,
+        description: descriptionOf(entry.pkg),
         ...(entry.pkg.interface?.category && { category: entry.pkg.interface.category }),
         enabled: entry.enabled,
         permissionTier: entry.permissionTier,

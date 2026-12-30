@@ -381,6 +381,9 @@ test("it is known of every tool whether it searches something of the owner's", (
   );
 });
 
+/** How the call line knows a plugin that `installPlugin` has put there. */
+const connected = (name: string) => ({ name, description: "Fixture connector" });
+
 describe("what a turn knows about the sources it has", () => {
   // One place left out made the ones it was told of look like all there are.
   describe.each([
@@ -579,14 +582,14 @@ describe("what a turn knows about the sources it has", () => {
       // What the owner turned off is off at once.
       ledger.plugins.setEnabled("gmail", false);
       expect(coordinator.usablePlugins()).toEqual(["fastmail"]);
-      expect(coordinator.connectedApps()).toEqual({ open: ["fastmail"], signedOut: [] });
+      expect(coordinator.connectedApps()).toEqual({ open: [connected("fastmail")], signedOut: [] });
     });
 
     test("are found by a look that is waited for while none has ended yet", async () => {
       const { ledger, coordinator } = await inventory("connected");
       void coordinator.invalidatePluginInventory();
       expect(coordinator.connectedApps()).toEqual({ open: [], signedOut: [] });
-      expect(await coordinator.lookAtApps()).toEqual({ open: ["gmail"], signedOut: [] });
+      expect(await coordinator.lookAtApps()).toEqual({ open: [connected("gmail")], signedOut: [] });
       ledger.plugins.stateFingerprint = () => {
         throw new Error("Not now");
       };
@@ -597,7 +600,7 @@ describe("what a turn knows about the sources it has", () => {
       const { clock, coordinator } = await inventory({ expires_in: 3_600 });
       clock.ahead = 3_600_000;
       expect(coordinator.usablePlugins()).toEqual([]);
-      expect(coordinator.connectedApps()).toEqual({ open: [], signedOut: ["gmail"] });
+      expect(coordinator.connectedApps()).toEqual({ open: [], signedOut: [connected("gmail")] });
     });
 
     test.each(["fails", "finds things still changing"])(

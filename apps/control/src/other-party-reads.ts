@@ -1,6 +1,6 @@
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { joinSources, type Sources } from "@overseer/protocol";
-import { LIST_PLUGINS_TOOL_NAME } from "./brain-subagents.ts";
+import { type ConnectedApps, LIST_PLUGINS_TOOL_NAME } from "./brain-subagents.ts";
 import { LIST_CONNECTED_READS } from "./connected-reads.ts";
 import { combineOperatorToolBindings } from "./external-phone-policy.ts";
 import { applyAsyncScrubber, type AsyncPersonalDataScrubber } from "./personal-data-scrubber.ts";
@@ -29,14 +29,19 @@ const whyClosed = (name: unknown) => {
   if (name === "sky-cua") return SCREEN;
   return typeof name === "string" && pluginSources(name) === "kept-out" ? SECRETS : undefined;
 };
-const openNames = (plugins: readonly string[]) =>
-  plugins.filter((name) => !whyClosed(name)).join(", ");
-/** Names the apps that such a call can read, so that its first step need not be to ask for them. */
-export const appsOnCall = (apps: {
-  open: readonly string[];
-  signedOut: readonly string[];
-}): string => {
-  const [open, signedOut] = [openNames(apps.open), openNames(apps.signedOut)];
+const described = (apps: ConnectedApps["open"]) =>
+  apps
+    .filter(({ name }) => !whyClosed(name))
+    .map(({ name, description }) =>
+      description?.trim() ? `${name} (${description.trim().replace(/\s+/gu, " ")})` : name,
+    )
+    .join(", ");
+/**
+ * Names the apps that such a call can read and what each says of itself, so that its first step need
+ * not be to ask for them, and none is passed over because its name does not show what it holds.
+ */
+export const appsOnCall = (apps: ConnectedApps): string => {
+  const [open, signedOut] = [described(apps.open), described(apps.signedOut)];
   return [
     open &&
       `The connected apps are ${open}. ${LIST_CONNECTED_READS} with one of these names shows what can be read there.`,
