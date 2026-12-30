@@ -387,6 +387,8 @@ function threadParts(thread: string): [string, number] {
 
 /** From when to when a turn went. It is open if its worker was given nothing else since. */
 type Span = { from: string; until: string | null };
+/** With the time since when it is known. */
+type SettledCard = WorkerCard & { settledAt: string };
 /**
  * The last turn that a worker took for a task, if it had others beside it. What it brought for those
  * is not told with this one.
@@ -1268,7 +1270,12 @@ export class WorkerResultStore {
    * that is known. A card that an earlier instruction had left behind is not among them. With `turn`
    * they are those that came up in it, also if the worker is at something else since.
    */
-  messagesOfTurn(agentId: string, turn?: Span): (WorkerCard & { settledAt: string })[] {
+  messagesOfTurn(agentId: string, turn?: Span): SettledCard[] {
+    return this.cardsOfTurn(agentId, turn).filter(({ sendsMessage }) => sendsMessage);
+  }
+
+  /** The same for every card, also those of other actions. */
+  cardsOfTurn(agentId: string, turn?: Span): SettledCard[] {
     const cards = new Map<string, (WorkerCard | UnansweredCard) & { settledAt: string }>();
     const rows = this.#db()
       .query<{ detail_json: string; created_at: string }, [string, string | null, string | null]>(
@@ -1288,7 +1295,7 @@ export class WorkerResultStore {
       cards.set(card.id, { ...card, settledAt: created_at });
     }
     return [...cards.values()].flatMap((card) =>
-      !card.sendsMessage || isUnanswered(card) || card.state === "approved" ? [] : [card],
+      isUnanswered(card) || card.state === "approved" ? [] : [card],
     );
   }
 

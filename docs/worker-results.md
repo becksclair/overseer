@@ -109,9 +109,11 @@ the same answers under `ownerApprovals` in the result of its run.
 When the owner changes a request, the operator can tell the worker to go on with the change, which takes
 away a card that they had not answered. The event of that card then names in `replacedBy` the task that
 the change came with, and the worker is told that nothing was sent or done by the stopped call. The
-earlier request has no news of such a card or of what was still to do for it, and its answer counts as
-read in the inbox: the later request tells how it went. Anything else that the worker did for the
-earlier request is still told, as is a card that the owner answered just before. A call that only saved
+earlier request has no news of such a card or of what was still to do for it: the later request tells
+how it went. The answer to the earlier request is told no further. It can say more than what was on the
+card, so it stays unread in the inbox until the owner reads it or a message of Kate's names it in
+`replaces`. Anything else that the worker did for the earlier request is still told, as is a card that
+the owner answered just before, whether for a message or another action. A call that only saved
 a draft (`savedDraft` on its `mcp_call`) is not told as such work, because the draft is on record with
 the request. If the change was passed on to the request and Kate's answer to it was given after the
 worker's result had reached her, that answer has told it.

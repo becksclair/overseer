@@ -11,7 +11,7 @@ import { cardLanguage } from "./card-language.ts";
 import { beginningOf, isAside, isPageAmong, LOCK_SCREEN } from "./job-items.ts";
 import type { Ledger } from "./ledger.ts";
 import { asItIsNow, cameOfCard, settledCards } from "./made-now.ts";
-import { recipients } from "./plugin-approvals.ts";
+import { addressesOf } from "./owner-asked.ts";
 import { controlPrompts } from "./prompts/index.ts";
 import type { AppNames, MadeNow } from "./requests.ts";
 import type { RequestState } from "./request-work.ts";
@@ -19,11 +19,14 @@ import { spokenTime } from "./spoken-clock.ts";
 import { codingQuestionOf } from "./worker-jobs.ts";
 import { draftLeft } from "./worker-results.ts";
 
-/** Leaves out a draft that gave way to a later one for the same person, which says how it is now. */
+/**
+ * Leaves out a draft that gave way to a later one to the same address, which says how it is now.
+ * The same name can be another person's.
+ */
 const isNotReplaced = (one: MadeNow, index: number, made: readonly MadeNow[]) => {
   if (one.kind !== "draft" || one.stands || one.wasSent) return true;
-  const to = one.message && recipients(one.message);
-  if (to === undefined) return true;
+  const to = one.message ? addressesOf(one.message) : [];
+  if (!to.length) return true;
   return !made
     .slice(index + 1)
     .some(
@@ -32,7 +35,7 @@ const isNotReplaced = (one: MadeNow, index: number, made: readonly MadeNow[]) =>
         later.plugin === one.plugin &&
         (later.stands || later.wasSent) &&
         later.message &&
-        recipients(later.message) === to,
+        Bun.deepEquals(addressesOf(later.message), to),
     );
 };
 

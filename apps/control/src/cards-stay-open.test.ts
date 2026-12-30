@@ -70,12 +70,20 @@ async function waiting(
     files,
     handOver,
     first = [],
-  }: { files?: string[]; handOver?: PhoneFiles["handOver"]; first?: Step[] } = {},
+    says = "It waits for you.",
+    timing,
+  }: {
+    files?: string[];
+    handOver?: PhoneFiles["handOver"];
+    first?: Step[];
+    says?: string;
+    timing?: { seenWaitMs: number };
+  } = {},
 ) {
   const work = await startTypedWork(
     // What a restart leaves to be told is told at once.
     {
-      jobAlertTiming: { startDelayMs: 0 },
+      jobAlertTiming: { startDelayMs: 0, ...timing },
       ...(handOver && { phoneFiles: sharing(handOver) }),
     },
     undefined,
@@ -86,7 +94,7 @@ async function waiting(
   const desk = await work.owner("mac", undefined, CAN);
   const asks = async (id: string, steps: Step[], after?: Card, by: Step[] = [call]) => {
     work.followInWorkers(by);
-    work.follow([...steps, { says: "It waits for you." }]);
+    work.follow([...steps, { says }]);
     desk.socket.send({ ...task("mac", desk.socket.epoch, id, `About ${id}`), source: "desktop" });
     const card = await desk.card(after);
     await until(() => work.state(id) === "completed");
@@ -895,6 +903,22 @@ describe("a request goes on with a change, which took its card away", () => {
     expect(unread(its)).toEqual(["Nora has it."]);
   });
 
+  test("and leaves what else the first answer said unread", async () => {
+    const says = "The museum is closed that day. The message to Nora is on a card.";
+    const its = await waiting(PLAIN, undefined, { says, timing: { seenWaitMs: 0 } });
+    const { work, desk } = its;
+    await until(() => unread(its).includes(says), "the first answer in the inbox");
+    work.followInWorkers([script("See you at nine"), "answers"]);
+    work.follow([tells(its), { says: "It is on a new card." }]);
+    desk.socket.send({
+      ...task("mac", desk.socket.epoch, "nine", "Make it nine"),
+      source: "desktop",
+    });
+    await desk.card(its.card);
+    await until(() => unread(its).includes("It is on a new card."), "the second one");
+    expect(unread(its).join()).toContain(says);
+  });
+
   test("and leaves it to the answer to the change if that was given what came of it", async () => {
     const its = await waiting(PLAIN, undefined, { first: [FILES] });
     const { work, desk } = its;
@@ -918,6 +942,8 @@ describe("a request goes on with a change, which took its card away", () => {
     expect(its.sent()).toEqual([]);
     expect(work.requests.filter(({ tools }) => tools.includes("write_to_owner"))).toEqual([]);
     const { items } = work.ledger.phoneErrands.getInboxSnapshot();
-    expect(items.filter(({ dedupeKey }) => dedupeKey.startsWith("job:task-nora:"))).toEqual([]);
+    const first = items.filter(({ dedupeKey }) => dedupeKey.startsWith("job:task-nora:"));
+    // They have not read the first answer, and it is told no further than that.
+    expect(first.map(({ summary }) => summary)).toEqual(["It waits for you."]);
   });
 });

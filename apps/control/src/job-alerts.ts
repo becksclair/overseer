@@ -658,10 +658,21 @@ export class JobAlerts {
     return () => this.changed(sessionId, key);
   }
 
-  /** A later request goes on with what this one had left on a card, so its answer is out of date. */
+  /**
+   * A later request goes on with what this one had left on a card. Its answer is told no further, as
+   * it speaks of that card. It can say more than that, so it waits in the inbox until they read it or
+   * a message of hers replaces it.
+   */
   takenOver(sessionId: string, taskId: string): void {
-    const answer = this.#answerOf(sessionId, taskId);
-    if (answer) this.#settleAnswers(sessionId, [answer.sequence]);
+    const row = this.#rowsOf(sessionId).find(({ task_id: key }) => key === taskId);
+    const { sequence, payload, createdAt } = this.#answerOf(sessionId, taskId) ?? {};
+    if (row && payload && sequence && row.told_at === null && row.seen_sequence < sequence) {
+      const { summary, forVoice } = payload;
+      const text = joined([summary, forVoice && this.options.leftForCall(sessionId, forVoice)]);
+      const about = { as: "normal", eventSequence: sequence, happenedAt: createdAt } as const;
+      if (text) this.#save(this.#subject(row), "finished", text, about);
+      this.#answerIsKnown(taskId, sequence);
+    }
     this.changed(sessionId, taskId);
   }
 
@@ -740,13 +751,17 @@ export class JobAlerts {
         this.options.ledger.phoneErrands.markInboxItemReviewed(item.itemId, "read");
     for (const { task_id: key } of this.#rowsOf(sessionId)) {
       const { sequence } = this.#answerOf(sessionId, key) ?? {};
-      if (sequence && sequences.includes(sequence))
-        this.#database.run(
-          "UPDATE job_alerts SET seen_sequence = MAX(seen_sequence, ?) WHERE task_id = ?",
-          [sequence, key],
-        );
+      if (sequence && sequences.includes(sequence)) this.#answerIsKnown(key, sequence);
     }
     this.#wake();
+  }
+
+  /** The answer of a job needs no more word to them. */
+  #answerIsKnown(key: string, sequence: number) {
+    this.#database.run(
+      "UPDATE job_alerts SET seen_sequence = MAX(seen_sequence, ?) WHERE task_id = ?",
+      [sequence, key],
+    );
   }
 
   #endOf(sessionId: string, taskId: string) {
@@ -755,7 +770,7 @@ export class JobAlerts {
   }
 
   /** The answer that a request of theirs ended with. */
-  #answerOf(sessionId: string, taskId: string): EventEnvelope | undefined {
+  #answerOf(sessionId: string, taskId: string) {
     const sequence = this.#endOf(sessionId, taskId)?.terminalEventSequence;
     const event = sequence ? this.#event(sessionId, sequence) : undefined;
     return event?.type === "TaskCompleted" ? event : undefined;

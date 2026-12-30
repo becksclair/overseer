@@ -1911,12 +1911,16 @@ export class BrainSubagentCoordinator {
           const filedAt = turn
             ? (turn.filedAt ?? turn.until ?? record.updatedAt)
             : (this.results.finishedAt(agentId) ?? record.updatedAt);
-          const shown = result.isHidden ? [] : this.results.messagesOfTurn(agentId, turn);
-          const cards = shown.filter(({ replacedBy }) => !replacedBy);
+          const shown = result.isHidden ? [] : this.results.cardsOfTurn(agentId, turn);
+          const isTakenOver = shown.some(({ replacedBy }) => replacedBy);
+          // Of another action it tells by itself, unless it was given something else to go on with.
+          const cards = shown.filter(
+            ({ replacedBy, sendsMessage }) => !replacedBy && (sendsMessage || isTakenOver),
+          );
           const received = turn ? turn.receivedAt : this.results.toldAt(result);
           // The worker goes on with this for whoever changed it, so that request tells the rest.
           if (
-            shown.length > cards.length &&
+            isTakenOver &&
             !cards.length &&
             !result.cutOff &&
             (result.doneBefore ?? []).every(({ savedDraft }) => savedDraft) &&

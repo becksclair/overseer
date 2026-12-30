@@ -609,7 +609,12 @@ export type SavedDraft = PluginDraft & { withdrawal?: DraftWithdrawal };
  * One that no call from here has ended, with what it says, as a card would show it, once that was
  * read. `mayBeGone`: a call to send or cancel it had no clear answer.
  */
-export type StandingDraft = SavedDraft & { message?: OutgoingMessage; mayBeGone?: true };
+export type StandingDraft = SavedDraft & {
+  message?: OutgoingMessage;
+  mayBeGone?: true;
+  /** For one that has "ended": the app took it for sending. */
+  wasSent?: true;
+};
 /**
  * What came of a draft. "requested": a call that sends or cancels it took it up. "sent": the app took
  * it for sending. "gone": it is no longer there for another reason. "ended": this call
@@ -644,6 +649,8 @@ type DraftRecord = {
   /** When it was last sent or cancelled for certain, and when that was last unclear. */
   goneAt: number;
   doubtedAt: number;
+  /** Whether its end was that the app took it for sending. */
+  wasSent?: true;
 };
 
 function draftOf({ plugin, server }: PortableMcpServerId, subject: string[]): PluginDraft {
@@ -1595,7 +1602,11 @@ export class PortableMcpPool {
       if (!ownDraft) return;
       const isToldOf = this.standingDraft(ownDraft.key) !== undefined;
       if (state !== "requested")
-        this.#drafts.set(ownDraft.key, { goneAt: ++this.#draftSteps, doubtedAt: 0 });
+        this.#drafts.set(ownDraft.key, {
+          goneAt: ++this.#draftSteps,
+          doubtedAt: 0,
+          ...(state === "sent" && { wasSent: true }),
+        });
       options.onDraft?.(ownDraft, state, isToldOf);
     };
     /** Until it is clear what came of a call that sends or cancels a draft, nobody knows if it stands. */
@@ -1909,7 +1920,10 @@ export class PortableMcpPool {
       const known = this.#draftRecord(key);
       const own = { draft: { ...saved, ...(withdrawal && { withdrawal }) }, fields, began };
       const newest = known.saved && known.saved.began > began ? known.saved : own;
-      if (known.goneAt > newest.began) return options.onDraft(saved, "ended", false);
+      if (known.goneAt > newest.began) {
+        const { wasSent } = known;
+        return options.onDraft({ ...saved, ...(wasSent && { wasSent }) }, "ended", false);
+      }
       this.#drafts.set(key, { ...known, saved: newest });
       options.onDraft(this.standingDraft(key)!, "saved", true);
 

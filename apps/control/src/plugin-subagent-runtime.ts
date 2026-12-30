@@ -941,7 +941,7 @@ export async function createPluginSubagentRuntime(
               }
               if (state === "changed") noteDraft?.(noted(draft), state);
               if (state === "sent" || state === "gone" || state === "ended") {
-                noteDraft?.(noted(draft), state === "sent" ? state : "gone");
+                noteDraft?.(noted(draft), state === "sent" || draft.wasSent ? "sent" : "gone");
                 drafts.delete(key);
                 return;
               }

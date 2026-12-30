@@ -952,20 +952,22 @@ describe("the workers of one job", () => {
   });
 
   test.each([
-    ["nothing if that was all there was", false],
-    ["what they answered before that", true],
-  ])("tell of cards that another request took away: %s", async (_, hasAnswered) => {
+    ["nothing if that was all there was", undefined, true],
+    ["a message that they declined before that", "The message to Tom was not sent, because", true],
+    ["another action that they declined before that", '"remove_entry"', false],
+  ])("tell of cards that another request took away: %s", async (_, declined, sendsMessage) => {
     const { does, receives, job, ledger, worker } = reused();
     const { subagents } = ledger;
     await does("nora", "Her card is up", { ...answered, undone: "Her yes" });
     await receives("nora");
     const cards = ["Nora", "Tom"].map((to) => {
+      const isMessage = to === "Nora" || sendsMessage;
       const at = new Date().toISOString();
       const asks = {
         id: to,
         plugin: "messenger",
-        tool: "send_message",
-        sendsMessage: true,
+        tool: isMessage ? "send_message" : "remove_entry",
+        sendsMessage: isMessage,
         to,
         at,
       };
@@ -977,12 +979,12 @@ describe("the workers of one job", () => {
     const ids = subagents.unansweredCards(worker());
     expect(ids).toEqual(["Nora", "Tom"]);
     cards[0]!("withdrawn");
-    cards[1]!(hasAnswered ? "declined" : "withdrawn");
-    expect(subagents.noteReplaced(worker(), SESSION, ids, "nine")).toBe(!hasAnswered);
+    cards[1]!(declined ? "declined" : "withdrawn");
+    expect(subagents.noteReplaced(worker(), SESSION, ids, "nine")).toBe(!declined);
     await does("nine", "It is on a new card");
     const told = job("nora").map(({ text }) => text);
-    if (!hasAnswered) return expect(told).toEqual([]);
-    expect(told.join()).toContain("The message to Tom was not sent, because you declined it.");
+    if (!declined) return expect(told).toEqual([]);
+    expect(told.join()).toContain(declined);
     expect(told.join()).not.toContain("Nora");
   });
 
