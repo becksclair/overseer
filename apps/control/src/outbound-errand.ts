@@ -430,6 +430,8 @@ export type ActiveOutboundErrandSession = Omit<
     keysPressed?: number;
     /** They ended it from the live view of the call. */
     isEndedByOwner?: boolean;
+    /** They went on with the venue themselves. */
+    isTakenOver?: boolean;
     escalated: boolean;
     escalationCount: number;
     lastEscalation?: OwnerPhoneEscalation;
@@ -1278,7 +1280,8 @@ const BRIEF_LABELS: CallLanguageCatalog<
 /**
  * `askedAt` is when the errand was asked for, on a call that goes out later than that. `toPutRight`
  * is what this call is to change, and `ownerSaid` what the owner has said since. Both come in full
- * and cost the rest no room.
+ * and cost the rest no room, and neither do the notes that were `lookedUp` for this call, with which
+ * the details begin.
  */
 function renderOutboundBriefPrompt(
   brief: Omit<OutboundCallBrief, "renderedPrompt">,
@@ -1287,10 +1290,12 @@ function renderOutboundBriefPrompt(
     askedAt,
     toPutRight,
     ownerSaid,
+    lookedUp = "",
   }: {
     askedAt?: string | undefined;
     toPutRight?: string | undefined;
     ownerSaid?: string | undefined;
+    lookedUp?: string | undefined;
   } = {},
 ): string {
   const say = (lines: CallLanguageCatalog<string>) => lines[brief.targetLanguage];
@@ -1389,10 +1394,12 @@ function renderOutboundBriefPrompt(
   const request = requestLines.join("\n");
   const research = researchLines.join("\n");
   const cut = `\n- ${labels.cut}`;
-  const room = Math.max(
-    120,
-    MAX_BRIEF_RENDER_CHARS - headerText.length - footerText.length - request.length - 3,
-  );
+  const room =
+    fence(lookedUp).length +
+    Math.max(
+      120,
+      MAX_BRIEF_RENDER_CHARS - headerText.length - footerText.length - request.length - 3,
+    );
   const boundedResearch =
     research.length <= room ? research : truncateChars(research, room - cut.length) + cut;
   const boundedResearchBody = [
@@ -1704,12 +1711,22 @@ function standingAfterCall(
   return standing ?? earlier;
 }
 
-/** What the next call still has to change, because nothing was agreed on this one. */
+/**
+ * What the next call still has to change, because nothing was agreed on this one. The owner can have
+ * settled it with the venue after they took the call over, and nobody here heard that.
+ */
 const stillToPutRight = (
   { brief }: PhoneErrandRecord,
   { agreement }: PhoneOutcomeExtraction,
-  calendarAttempted: boolean,
-) => (agreement === "none" && !calendarAttempted ? brief?.toPutRight : undefined);
+  call: Pick<ActiveOutboundErrandSession, "savesFor" | "isTakenOver"> | undefined,
+) =>
+  agreement === "none" && !call?.savesFor?.size && !call?.isTakenOver
+    ? brief?.toPutRight
+    : undefined;
+
+/** The venue may have been on the phone unseen, so it is asked how things stand before a change. */
+const inDoubt = (brief: PhoneErrandRecord["brief"]) =>
+  brief?.toPutRight ? { ...brief, checkStatusFirst: true } : brief;
 
 /** In place of the session of a chat message, for an outcome that she writes about herself. */
 const OWN_POST = "own-post";
@@ -2461,6 +2478,8 @@ const notMatched = (matchStatus: string, advice: string) =>
   }) as const;
 
 type InboundCallbackSessionState = CalendarSaves & {
+  /** The owner went on with the venue themselves. */
+  isTakenOver?: boolean;
   phoneSessionId: string;
   callerNumberNormalized?: string;
   matchMode: Exclude<CallbackMatchMode, "none">;
@@ -2905,6 +2924,14 @@ export class OutboundErrandOrchestrator {
   markCallEnding(phoneSessionId: string): void {
     const active = this.#activeByPhoneSessionId.get(phoneSessionId);
     if (active) active.ending = true;
+  }
+
+  /** The owner goes on with the venue from here, and nobody hears what they settle. */
+  markTakenOver(phoneSessionId: string): void {
+    const call =
+      this.#activeByPhoneSessionId.get(phoneSessionId) ??
+      this.#inboundCallbacksBySessionId.get(phoneSessionId);
+    if (call) call.isTakenOver = true;
   }
 
   /** Whether a call for an errand is still to be reported to the owner, with what came of its work. */
@@ -3818,9 +3845,8 @@ export class OutboundErrandOrchestrator {
     // The owner's Yes to a question from a call keeps its authority, unless that call clearly
     // settled something. While that is in doubt, the caller asks the venue before booking.
     const { earlierCommitment: earlier, toPutRight, checkStatusFirst } = errand.brief ?? {};
-    // What stands there is known then, and changing it is what the owner is asked about.
-    const isStillToChange =
-      toPutRight && !checkStatusFirst && (answersCallQuestion || errand.state !== "uncertain");
+    // What stands there is known while it is to be changed, and that is what the owner decides on.
+    const isStillToChange = toPutRight && !checkStatusFirst;
     const keepsAuthority =
       !statusOnly &&
       (isStillToChange || (answersCallQuestion && (earlier === "none" || earlier === "possible")));
@@ -4254,7 +4280,7 @@ export class OutboundErrandOrchestrator {
     };
     this.#activeByPhoneSessionId.set(input.phoneSessionId, active);
     if (active.kind === "errand") {
-      this.#ensureErrandPersisted(active, "active");
+      const { brief } = this.#ensureErrandPersisted(active, "active");
       if (active.dialEffectKey)
         this.#store.completeEffect(active.dialEffectKey, input.phoneSessionId, connectedAt);
       this.#store.updateErrand(active.errandId, {
@@ -4262,6 +4288,8 @@ export class OutboundErrandOrchestrator {
         outcomeClassification: null,
         completedAt: null,
         activePhoneSessionId: input.phoneSessionId,
+        // It was not known whether this call went out, and here it is.
+        brief: brief && { ...brief, checkStatusFirst: active.checkStatusFirst || undefined },
         updatedAt: connectedAt,
       });
     }
@@ -6198,9 +6226,10 @@ export class OutboundErrandOrchestrator {
         active.checkStatusFirst ? undefined : review,
         !!active.savesFor?.size,
       );
-      const toPutRight = wasHeard
-        ? stillToPutRight(existingErrand, extraction, !!active.savesFor?.size)
-        : existingErrand.brief?.toPutRight;
+      const toPutRight =
+        wasHeard || active.savesFor?.size || active.isTakenOver
+          ? stillToPutRight(existingErrand, extraction, active)
+          : existingErrand.brief?.toPutRight;
       const nextBriefSnapshot = existingErrand.brief
         ? {
             ...existingErrand.brief,
@@ -6771,7 +6800,7 @@ export class OutboundErrandOrchestrator {
   #unchanged(errand: PhoneErrandRecord): string | undefined {
     const terms = errand.acceptedTerms?.summary;
     // A call that may have gone out can have changed it.
-    if (!errand.brief?.toPutRight || !terms || errand.state === "uncertain") return undefined;
+    if (!errand.brief?.toPutRight || !terms || errand.brief.checkStatusFirst) return undefined;
     return this.#texts(errand).outcome.stillStands(terms);
   }
 
@@ -7243,11 +7272,7 @@ export class OutboundErrandOrchestrator {
           ...(matchedErrand.brief && {
             brief: {
               ...matchedErrand.brief,
-              toPutRight: stillToPutRight(
-                matchedErrand,
-                extraction,
-                !!inboundState?.savesFor?.size,
-              ),
+              toPutRight: stillToPutRight(matchedErrand, extraction, inboundState),
               earlierCommitment: standingAfterCall(
                 matchedErrand,
                 extraction,
@@ -7618,6 +7643,7 @@ export class OutboundErrandOrchestrator {
       const escalated = this.#store.updateErrand(errand.errandId, {
         state: "uncertain",
         outcomeClassification: "uncertain",
+        brief: inDoubt(errand.brief),
         pendingQuestion: `No answer from ${errand.venueName} could be confirmed before the expected deadline.`,
         callbackExpectedUntil: null,
         updatedAt: nowIso,
@@ -8754,6 +8780,7 @@ export class OutboundErrandOrchestrator {
               askedAt: callClock(errand.createdAt, this.#ownerZone(), target.targetLanguage),
               toPutRight: onTheCall.toPutRight,
               ownerSaid: onTheCall.ownerSaid,
+              lookedUp: freshNotes,
             },
           ),
           scrubOpts,
@@ -9448,6 +9475,7 @@ export class OutboundErrandOrchestrator {
       outcomeClassification: "uncertain",
       commitmentLocked: true,
       nextRetryAt: null,
+      brief: inDoubt(errand.brief),
       pendingQuestion: "Dial acknowledgement lost; check call status before retrying.",
       updatedAt,
     });

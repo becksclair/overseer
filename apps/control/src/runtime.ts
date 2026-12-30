@@ -12499,6 +12499,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           }
           finishPhoneObservation(conn, "transferred");
           isOwnersCall(sessionId);
+          outboundErrands?.markTakenOver(sessionId);
           // Drop Marta's Realtime session while keeping the cellular call alive on the phone.
           closeOpenAiConnection(sessionId, conn, false);
           activePhoneCalls.delete(sessionId);
