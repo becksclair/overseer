@@ -1,0 +1,108 @@
+package com.heliasar.overseer;
+
+import static org.junit.Assert.*;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.TreeMap;
+import org.junit.Test;
+
+public class ControlHeartbeatTest {
+    private long now;
+    private final TreeMap<Long, List<Runnable>> timers = new TreeMap<>();
+    private final List<String> sent = new ArrayList<>();
+    private boolean disconnected;
+
+    private Runnable later(Runnable task, long delay) {
+        List<Runnable> tasks = timers.computeIfAbsent(now + delay, ignored -> new ArrayList<>());
+        tasks.add(task);
+        return () -> tasks.remove(task);
+    }
+
+    private void pass(long ms) {
+        long end = now + ms;
+        while (!timers.isEmpty() && timers.firstKey() <= end) {
+            now = timers.firstKey();
+            for (Runnable action : List.copyOf(timers.pollFirstEntry().getValue())) action.run();
+        }
+        now = end;
+    }
+
+    private ControlHeartbeat start(boolean negotiated) {
+        return new ControlHeartbeat(negotiated, () -> now, this::later, sent::add, () -> disconnected = true);
+    }
+
+    @Test public void threeChecksPerIdleMinuteAndNoneAfterSuspend() {
+        var control = start(true);
+        for (int i = 1; i <= 3; i++) {
+            pass(20_000);
+            assertEquals(i, sent.size());
+            assertEquals(ControlHeartbeat.CHECK, sent.get(i - 1));
+            assertTrue(control.received("control.alive", ""));
+        }
+        control.stop();
+        pass(60_000);
+        assertEquals(3, sent.size());
+        assertFalse(disconnected);
+    }
+
+    @Test public void streamingAcknowledgementsCannotCreateAPingLoop() {
+        var control = start(true);
+        for (int i = 1; i <= 600; i++) {
+            control.activity();
+            pass(100);
+            if (i % 50 == 1) control.received("control.alive", "");
+        }
+        assertEquals(12, sent.size());
+        assertFalse(disconnected);
+    }
+
+    @Test public void aDeadIdleSocketGetsFiveSecondsToAnswer() {
+        start(true);
+        pass(24_999);
+        assertFalse(disconnected);
+        pass(1);
+        assertTrue(disconnected);
+    }
+
+    @Test public void aSendOrNetworkChangeRestoresTheTenSecondBoundEvenDuringAStream() {
+        var control = start(true);
+        for (int i = 0; i < 10; i++) {
+            control.activity();
+            assertFalse(control.received("event", ""));
+            assertFalse(disconnected);
+            pass(1000);
+        }
+        assertEquals(1, sent.size());
+        assertTrue(disconnected);
+    }
+
+    @Test public void activityDoesNotPostponeAnImminentCheckOrTrustAnEarlierReply() {
+        var control = start(true);
+        pass(19_999);
+        control.activity();
+        pass(1);
+        assertEquals(1, sent.size());
+        control.activity();
+        pass(4999);
+        control.received("control.alive", "");
+        pass(1);
+        assertEquals(2, sent.size());
+        pass(5000);
+        assertTrue(disconnected);
+    }
+
+    @Test public void legacyPanelReadsAreAlreadyProofAndTheNativeFallbackNeverReachesThePanel() {
+        var control = start(false);
+        for (int i = 0; i < 30; i++) {
+            pass(2000);
+            assertFalse(control.received("phone_line.active_call.response", "page"));
+        }
+        assertTrue(sent.isEmpty());
+        pass(5000);
+        assertEquals(List.of(ControlHeartbeat.LEGACY), sent);
+        assertTrue(control.received("phone_line.active_call.response", "native-heartbeat"));
+        control.stop();
+        pass(60_000);
+        assertFalse(disconnected);
+    }
+}

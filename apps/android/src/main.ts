@@ -552,6 +552,7 @@ enhanceNativeSelects(document);
 const thread = new AndroidThreadConnection({
   onReady: onConnected,
   onLost() {
+    healthPolling?.controlChanged();
     syncPhoneCalls(undefined);
     sceneActivity.update();
     isCaughtUp = false;
@@ -1483,6 +1484,7 @@ const chat = createConversation({
   onMissed: applyToOwnWork,
   onReach(reach) {
     chatReach = reach;
+    healthPolling?.controlChanged();
     renderConnectionBadge();
   },
 });
@@ -2128,7 +2130,6 @@ const ownerCards = mountOwnerCards($("#owner-cards-root"), {
 
 async function onControlMessage(raw: string) {
   const message = JSON.parse(raw) as Record<string, unknown>;
-  if (thread.ready) healthPolling?.heardFromService();
   if (
     message.type === "client.delivery" ||
     message.type === "client.delivery.batch" ||
@@ -2773,6 +2774,7 @@ function connectedVoiceLabel() {
 
 /** The connection is ready, whoever made it. */
 function onConnected(session: OwningClientSession) {
+  healthPolling?.controlChanged();
   sceneActivity.update();
   // An answer names its own part, so any connection will do.
   objectives.connected();

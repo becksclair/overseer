@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import type { ActivePhoneCallSnapshot } from "@overseer/protocol";
 import { stoppedClock } from "@overseer/test-support/clock";
+import { watchServiceHealth } from "./service-health.ts";
 import { watchPhoneCalls } from "./phone-call-live-client.ts";
 
 const idle: ActivePhoneCallSnapshot = {
@@ -80,4 +81,35 @@ test("a stale idle reply cannot hide a new call or stop a resumed connection", a
   await clock.pass(1);
   expect(reads).toBe(4);
   sync(undefined);
+});
+
+test("an idle minute costs only the initial snapshot and health probe together", async () => {
+  using clock = stoppedClock();
+  let requests = 0;
+  let online = false;
+  const watch = watchServiceHealth(
+    "https://service.invalid",
+    (up) => (online = up),
+    () => online,
+    async ({ url }) => {
+      requests++;
+      return { status: 200, data: { ok: true }, headers: {}, url };
+    },
+  );
+  const sync = watchPhoneCalls(
+    {
+      async getActiveCall() {
+        requests++;
+        return idle;
+      },
+    },
+    () => {},
+  );
+  sync(negotiated);
+  await clock.pass(60_000);
+  expect(requests).toBe(2);
+  sync(undefined);
+  await watch.stop();
+  await clock.pass(60_000);
+  expect(requests).toBe(2);
 });

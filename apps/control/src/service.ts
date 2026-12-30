@@ -578,6 +578,7 @@ type PhoneUnlockOffer = {
 };
 type SocketData = {
   phoneCallAlerts?: boolean;
+  pendingCallAlert?: () => boolean;
   phoneUnlock?: PhoneUnlockOffer;
   callDevice?: CallDevice;
   useOpenAiNegotiatedChannel: boolean;
@@ -7949,6 +7950,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
             }
             return;
           }
+          if (data.phoneCallAlerts && value.type === "control.check") {
+            socket.send(JSON.stringify({ type: "control.alive" }));
+            return;
+          }
           if (isPhoneLineLiveWsMessage(value)) {
             await handlePhoneLineLiveWsMessage({
               endpoint: options.phoneLineLive,
@@ -7975,6 +7980,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 if (!current || current.connectionEpoch !== data.epoch) {
                   throw new Error("Control session is stale");
                 }
+                // A panel read on this very socket acknowledges the start hint.
+                if (value.type === "phone_line.active_call.get") delete data.pendingCallAlert;
               },
               send: (event) => {
                 if (closed || !clients.has(socket)) return false;
@@ -8371,7 +8378,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
     return isDesktopApp || !!inboxAccess(data);
   }
 
-  function alertPhone(socket: ServerWebSocket<SocketData>, data: SocketData) {
+  function alertPhone(socket: ServerWebSocket<SocketData>, data: SocketData, delay = 1000) {
+    const pending = data.pendingCallAlert;
+    if (!pending || !pending()) return;
     if (
       closed ||
       data.isReleased ||
@@ -8390,15 +8399,17 @@ export function createControlService(options: ControlServiceOptions = {}) {
         return;
       ledger.assertSessionAuthorized(data.sessionId, deviceId);
       if (ledger.currentSessionConnection(data.sessionId)?.connectionEpoch !== data.epoch) return;
-      if (socket.send(JSON.stringify({ type: "phone_line.active_call.started" })) !== 0) return;
+      socket.send(JSON.stringify({ type: "phone_line.active_call.started" }));
     } catch (error) {
       if (!busy(error)) {
         options.onError?.(error);
         return;
       }
     }
-    // A dropped hint or busy ledger would otherwise leave the panel idle until reconnect.
-    setTimeout(() => alertPhone(socket, data), 1000);
+    // Even a successful send can be lost at the native bridge. Back off for a hidden page.
+    setTimeout(() => {
+      if (data.pendingCallAlert === pending) alertPhone(socket, data, Math.min(20_000, delay * 2));
+    }, delay).unref();
   }
 
   const stopInboxChanges = ledger.phoneErrands.onInboxChange(() => {
@@ -11057,8 +11068,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
     },
     phoneLineControl,
     callPhones,
-    phoneCallStarted() {
-      for (const [socket, data] of clients) if (data.phoneCallAlerts) alertPhone(socket, data);
+    phoneCallStarted(stillActive: () => boolean) {
+      for (const [socket, data] of clients) {
+        if (!data.phoneCallAlerts) continue;
+        data.pendingCallAlert = stillActive;
+        alertPhone(socket, data);
+      }
     },
     /** Whether results and reminders can alert the owner's phone after a call. */
     reachesPhone: () => inboxDelivery.reachesPhone,

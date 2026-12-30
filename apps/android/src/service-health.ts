@@ -34,26 +34,33 @@ export function watchServiceHealth(
     }
   }
 
-  let heard = false;
+  let timer: ReturnType<typeof setInterval> | undefined;
   let needsProbe = false;
+  // The native socket watches its own liveness, even when the conversation is silent.
+  function controlChanged() {
+    if (!active || (!needsProbe && healthyControl())) {
+      clearInterval(timer);
+      timer = undefined;
+    } else {
+      timer ??= setInterval(poll, intervalMs);
+    }
+  }
   function poll() {
-    const skip = heard && !needsProbe && healthyControl();
-    heard = false;
-    if (!active || pending || skip) return;
+    if (!active || pending) return;
     needsProbe = false;
     pending = check().finally(() => {
       pending = undefined;
+      controlChanged();
     });
   }
-  poll();
-  const timer = setInterval(poll, intervalMs);
+  controlChanged();
+  if (timer !== undefined) poll();
   return {
-    heardFromService() {
-      heard = true;
-    },
+    controlChanged,
     conversationReadFailed() {
       // New HTTP connections can fail while an established socket keeps delivering replies.
       needsProbe = true;
+      controlChanged();
     },
     stop() {
       active = false;
