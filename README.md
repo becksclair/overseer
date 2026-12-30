@@ -1221,6 +1221,8 @@ directory with `rmdir`.
 
 The Android phone chosen as the full line, with Overseer as its default phone app, stays connected while the app is closed. It shows a quiet **Phone line on** notification for this and comes back by itself after a restart, an app update or a lost network. Phones from some makers also need **Autostart** on and no battery restriction for Overseer. Any other phone, also one that only places calls, holds no such connection and is woken by a push when a call is due. A call waits up to 20 seconds for a phone that is away.
 
+If the assistant has no sound when somebody picks up, or if Shizuku stops while the call is still ringing, a phone that only places calls hangs up, and the report says that they heard nothing or may have. If you hang up a call yourself, the assistant does not ring again unless you ask for it.
+
 While the connected phone is quiet, Overseer asks it every 40 seconds whether it is still there, and counts it as away after about two minutes without a word. If the line stays away for five minutes, for longer than an app update or a change of network takes, a **Phone line down** message appears in your inbox and alerts your devices. Another one follows when the line is back.
 
 ### Book by phone for a goal
