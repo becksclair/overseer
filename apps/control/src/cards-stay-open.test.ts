@@ -15,6 +15,7 @@ import {
   startTypedWork,
   type Step,
 } from "./typed-work-fixture.ts";
+import { WorkerResultStore, workerResultText } from "./worker-results.ts";
 
 useBrainDaemon();
 afterEach(() => void setSystemTime());
@@ -263,6 +264,9 @@ describe("a yes counts only for what the card showed", () => {
     expect(its.sent()).toEqual([]);
     await its.desk.say("later", "Did it go out?", [], [{ says: "Not yet." }]);
     expect(its.work.requests.at(-1)!.text).toContain("was not what they had approved");
+    // The record of the helper gives the same reason to work that tells of it without the card.
+    const [helper] = new WorkerResultStore(its.work.ledger.database).list("mac", 1);
+    expect(workerResultText(helper!)).toContain("was not what they had approved");
   });
 
   test.each([

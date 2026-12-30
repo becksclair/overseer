@@ -11,7 +11,7 @@ import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import { inOneTransaction, lendLegReads } from "./leg-reads.ts";
 import { linkWork } from "./main-conversation.ts";
-import { openCardStates } from "./open-cards.ts";
+import { type CardClosed, openCardStates } from "./open-cards.ts";
 import type { PluginApprovalOutcome } from "./plugin-approvals.ts";
 import type { AllowedCallOutcome } from "./portable-mcp-pool.ts";
 import { HELPER_AT_WORK } from "./request-work.ts";
@@ -102,6 +102,8 @@ export type WorkerCard = {
    * keeps the words that were stored as told: with others its result would count as news.
    */
   saysWhatSentMeans?: true;
+  /** Why it closed, if it had stayed open after its call. */
+  closed?: CardClosed;
 };
 
 /** A card that has no answer yet: it is up, or first waits for the answer to another one. */

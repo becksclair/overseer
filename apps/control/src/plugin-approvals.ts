@@ -82,6 +82,7 @@ import {
   cardCall,
   type CardClosed,
   type CardVersions,
+  NOT_SENT,
   type OpenCard,
   OpenCardStore,
   RESTARTING,
@@ -350,16 +351,6 @@ const BECAME: Record<Acted["state"] | PhoneActionOpen, string> = {
     "It was not done then. The phone answered that it is due after the call, and it does not report whether it has happened.",
 };
 
-/** Why nothing was sent on a card that had stayed open until the owner approved it. */
-const NOT_SENT: Partial<Record<CardClosed, string>> = {
-  changed:
-    "What would have gone out by then was not what they had approved, so nothing was sent on that approval. It takes a new card, which says what is different.",
-  account:
-    "The plugin's sign-in or settings were not those that they had approved it with, so nothing was sent on that approval. It takes a new card.",
-  unused:
-    "The worker did not make the approved call, so nothing was sent on that approval. It takes a new card.",
-};
-
 /** After the run was cut off, nobody reports what the plugin answered. */
 const ANSWERED = "The plugin answered it without an error.";
 const UNTRACKED = "Overseer has no record of how it ended.";
@@ -511,8 +502,8 @@ export function ownerCardBrief(card: OwnerCard, clock: Clock, closed?: CardClose
     const went = state === "not_run" ? "needed no card" : "was sent off without a card";
     return `On ${time} ${what} ${went}, as the owner had asked for exactly it. ${became}${cameToNothing(state) ? " They have not been shown that." : ""}`;
   }
-  const kept = closed && state === "not_run" && NOT_SENT[closed];
-  if (kept) return `On ${time} the owner approved ${what}. ${kept}`;
+  const kept = closed && state === "not_run" && NOT_SENT.en[closed];
+  if (kept) return `On ${time} the owner approved ${what}. ${kept}.`;
   const unseen = cameToNothing(state)
     ? " The card closed and did not show them that. If they say that they tapped it, it may be this same tap and not another try."
     : "";
@@ -1102,7 +1093,7 @@ export class PluginApprovals {
       const closed: ClosedCard = { threadGeneration, state, since, upAt };
       this.#closed.set(sessionId, [...(this.#closed.get(sessionId) ?? []), closed]);
     }
-    this.#noteForHelper(agentId, shown, state);
+    this.#noteForHelper(agentId, shown, state, because);
     this.#reviewWaiting();
     this.#report({ ...reported(shown), state });
     this.asides.onChanged?.(sessionId);
@@ -1191,7 +1182,12 @@ export class PluginApprovals {
     return undefined;
   }
 
-  #noteForHelper(agentId: string, shown: OwnerCard, state: WorkerCard["state"]) {
+  #noteForHelper(
+    agentId: string,
+    shown: OwnerCard,
+    state: WorkerCard["state"],
+    closed?: CardClosed,
+  ) {
     const { approvalId: id, sessionId, plugin, tool, to } = shown;
     const at = new Date().toISOString();
     this.ledger.subagents.noteOwnerCard(agentId, sessionId, {
@@ -1203,6 +1199,7 @@ export class PluginApprovals {
       sendsMessage: true,
       saysWhatSentMeans: true,
       ...(to && { to }),
+      ...(closed && { closed }),
     });
   }
 
@@ -1509,6 +1506,10 @@ export class PluginApprovals {
     this.#reviewWaiting();
   }
 
+  #brief(card: OwnerCard, clock: Clock) {
+    return ownerCardBrief(card, clock, this.#openStore.get(card.approvalId)?.closed);
+  }
+
   /**
    * What the operator has not heard about these cards. One that was done is left to the worker's
    * result unless the work was cut off or a previous attempt failed or is in doubt. What became
@@ -1537,8 +1538,7 @@ export class PluginApprovals {
           if (card.state !== "waiting" && toldBeside?.has(card.approvalId))
             return onCall && `About ${askedOn(card)}, which is told beside this:${onCall}`;
           const attempt = updates.get(card);
-          const { closed } = this.#openStore.get(card.approvalId) ?? {};
-          const brief = ownerCardBrief(card, clock, closed);
+          const brief = this.#brief(card, clock);
           if (!attempt) return brief + onCall;
           if (attempt === "earlier") return `This was an earlier attempt. ${brief}${onCall}`;
           const later = card.cutOff
@@ -1653,7 +1653,7 @@ export class PluginApprovals {
         ? [
             {
               ...card,
-              text: ownerCardBrief(card, clock),
+              text: this.#brief(card, clock),
               isKnown: isKnown(card),
             },
           ]

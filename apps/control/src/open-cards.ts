@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import type { OutgoingMessage, PluginMcpApproval } from "@overseer/protocol";
+import type { OutgoingMessage, PluginMcpApproval, VoiceLocale } from "@overseer/protocol";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import { tableExists } from "./main-conversation.ts";
 import type { Recipient } from "./owner-asked.ts";
@@ -23,6 +23,26 @@ export type CardClosed =
   | "unrepeatable"
   /** The owner said yes, and the helper did not repeat the call. */
   | "unused";
+
+/** Why nothing was sent although the owner had approved the card, for a model. */
+export const NOT_SENT: Record<VoiceLocale, Partial<Record<CardClosed, string>>> = {
+  en: {
+    changed:
+      "What would have gone out by then was not what they had approved, so nothing was sent on that approval. It takes a new card, which says what is different",
+    account:
+      "The plugin's sign-in or settings were not those that they had approved it with, so nothing was sent on that approval. It takes a new card",
+    unused:
+      "The worker did not make the approved call, so nothing was sent on that approval. It takes a new card",
+  },
+  "es-ES": {
+    changed:
+      "Lo que habría salido entonces no era lo que había aprobado, así que no se envió nada con esa aprobación. Hace falta una tarjeta nueva, que dice qué ha cambiado",
+    account:
+      "La sesión o los ajustes del plugin no eran los que tenía al aprobarlo, así que no se envió nada con esa aprobación. Hace falta una tarjeta nueva",
+    unused:
+      "El trabajo no hizo la llamada aprobada, así que no se envió nada con esa aprobación. Hace falta una tarjeta nueva",
+  },
+};
 
 /**
  * `up`: the call that asks still waits. `aside`: that call is over, and the card stays. `approved`:
