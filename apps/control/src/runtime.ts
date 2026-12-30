@@ -8396,21 +8396,32 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       };
     },
     unread(sessionId) {
-      const posts = jobAlerts.unreadMessages(sessionId);
+      const { inChat, saved } = jobAlerts.unreadMessages(sessionId);
       const { full } = clockIn(options.ownerClock?.timeZone, true);
       const shown = readSharedTurns(ledger.database, sessionId, {
-        sequences: posts.keys(),
+        sequences: inChat.keys(),
       }).turns.filter(({ message }) => !message.isHidden);
+      const messages = [
+        ...shown.map(({ event, message }) => ({
+          ...inChat.get(event.sequence)!,
+          text: message.text,
+        })),
+        ...saved,
+      ].toSorted((one, other) => one.createdAt.localeCompare(other.createdAt));
       return {
-        messages: shown.map(({ event, message }) => {
-          const { id, createdAt } = posts.get(event.sequence)!;
-          return { id, writtenAt: full(createdAt), text: message.text };
-        }),
-        sources: eventSources(
-          ledger.database,
-          sessionId,
-          shown.map(({ event }) => event),
-        ),
+        messages: messages.map(({ id, createdAt, text }) => ({
+          id,
+          writtenAt: full(createdAt),
+          text,
+        })),
+        sources: joinSources([
+          eventSources(
+            ledger.database,
+            sessionId,
+            shown.map(({ event }) => event),
+          ),
+          ...saved.map(({ sources }) => sources),
+        ]),
       };
     },
     replace: (sessionId, ids) => jobAlerts.replaceMessages(sessionId, ids),

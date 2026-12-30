@@ -1301,7 +1301,11 @@ export class WorkerResultStore {
   #actions(agentId: string, isCancelled: boolean, turn?: Span) {
     const actions = this.#db()
       .query<
-        WorkerAction & { isUnsettled: number; at: string },
+        Omit<WorkerAction, "savedDraft"> & {
+          isUnsettled: number;
+          savedDraft: number;
+          at: string;
+        },
         [string, boolean, string | null, string | null]
       >(
         `WITH filing AS (SELECT finished_at AS at, (SELECT max(seq) FROM brain_subagent_events
@@ -1309,7 +1313,7 @@ export class WorkerResultStore {
            FROM brain_worker_runs run
            WHERE agent_id = ?1 AND ${FILED} AND (?4 IS NULL OR started_at < ?4)
            ORDER BY seq DESC LIMIT 1),
-         turn AS (SELECT event_type, detail_json, created_at FROM brain_subagent_events event
+         turn AS (SELECT seq, event_type, detail_json, created_at FROM brain_subagent_events event
            WHERE agent_id = ?1 AND CASE WHEN ?4 IS NULL
              THEN detail_json ->> 'isOfEarlierTurn' IS NULL
                AND seq > coalesce((SELECT max(seq) FROM brain_subagent_events
@@ -1317,8 +1321,9 @@ export class WorkerResultStore {
              ELSE created_at >= ?3 AND created_at < ?4 END
              AND NOT EXISTS (SELECT 1 FROM filing WHERE CASE WHEN place IS NULL
                THEN event.created_at <= filing.at ELSE event.seq <= place END))
-         SELECT DISTINCT detail_json ->> 'plugin' AS plugin, detail_json ->> 'tool' AS tool,
+         SELECT detail_json ->> 'plugin' AS plugin, detail_json ->> 'tool' AS tool,
            detail_json ->> 'isUnsettled' IS NOT NULL AS isUnsettled,
+           min(detail_json ->> 'savedDraft' IS NOT NULL) AS savedDraft,
            (SELECT max(created_at) FROM turn WHERE detail_json ->> 'isUnsettled'
              OR event_type IN ('cancelled', 'interrupted')) AS at
          FROM turn WHERE event_type = 'mcp_call' AND CASE
@@ -1326,12 +1331,15 @@ export class WorkerResultStore {
              ?2 OR EXISTS (SELECT 1 FROM turn WHERE event_type IN ('cancelled', 'interrupted'))
            ELSE NOT detail_json ->> 'isError'
              AND detail_json ->> 'isBegun'
-             AND EXISTS (SELECT 1 FROM turn WHERE event_type = 'interrupted') END`,
+             AND EXISTS (SELECT 1 FROM turn WHERE event_type = 'interrupted') END
+         GROUP BY 1, 2, 3 ORDER BY min(seq)`,
       )
       .all(agentId, isCancelled, turn?.from ?? null, turn?.until ?? null);
     const those = (isOpen: boolean) =>
-      actions.flatMap(({ plugin, tool, isUnsettled }) =>
-        Boolean(isUnsettled) === isOpen ? { plugin, tool } : [],
+      actions.flatMap(({ plugin, tool, isUnsettled, savedDraft }): WorkerAction[] =>
+        Boolean(isUnsettled) === isOpen
+          ? [{ plugin, tool, ...(savedDraft && { savedDraft: true as const }) }]
+          : [],
       );
     return { cutOff: those(true), doneBefore: those(false), stoppedAt: actions[0]?.at };
   }

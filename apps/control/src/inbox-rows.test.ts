@@ -439,6 +439,16 @@ describe("the inbox", () => {
       expect(parts().slice(0, 2)).toEqual([NOW, "The message to Alex was accepted for sending."]);
     });
 
+    test("and says nothing of one that gave way to another for the same person", () => {
+      const { parts, task, database } = left("Done.");
+      noteGone(database, draft);
+      noteMade(database, task, { ...draft, id: "2", message: written("See you on Sunday.") });
+      expect(parts()).toEqual([LEFT_NOW[0]!, LEFT_NOW[1]!, "> See you on Sunday.", NOON, "Done."]);
+      noteGone(database, { ...draft, id: "2" }, true);
+      expect(parts()[1]).toBe("The message to Alex was accepted for sending.");
+      expect(parts().join()).not.toContain("no longer there");
+    });
+
     test("also below a later answer, and where an answer says nothing else", () => {
       const { parts, task, save, all } = left(LEFT);
       expect(parts()).toEqual(LEFT_NOW);

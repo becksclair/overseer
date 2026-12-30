@@ -1885,13 +1885,13 @@ export class BrainSubagentCoordinator {
             : (this.results.finishedAt(agentId) ?? record.updatedAt);
           const shown = result.isHidden ? [] : this.results.messagesOfTurn(agentId, turn);
           const cards = shown.filter(({ replacedBy }) => !replacedBy);
-          const actions = result.isHidden ? [] : begunActions(result, locale);
           const received = turn ? turn.receivedAt : this.results.toldAt(result);
           // The worker goes on with this for whoever changed it, so that request tells the rest.
           if (
             shown.length > cards.length &&
             !cards.length &&
-            !actions.length &&
+            !result.cutOff &&
+            (result.doneBefore ?? []).every(({ savedDraft }) => savedDraft) &&
             !purchases &&
             (received || ["unfiled", "failed"].includes(result.outcome))
           )
@@ -1919,7 +1919,7 @@ export class BrainSubagentCoordinator {
             result.uncertain,
             purchases ? result.error : result.outcome === "failed" && partFailed(result, locale),
             ...recorded.map((card) => cardOutcome(card, locale)),
-            ...actions,
+            ...(result.isHidden ? [] : begunActions(result, locale)),
           ];
           const report = workerResultItem(result);
           // When it filed nothing, the worker's own last words are all we have besides its status.

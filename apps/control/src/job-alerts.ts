@@ -175,6 +175,8 @@ const POST = "post:";
 /** The event in the conversation that an item shows. */
 const sequenceOf = (item: PhoneInboxItem) =>
   item.job?.eventSequence ?? assistantMessageSequence(item);
+/** Whether an item has what the workers of a job found, which no one event shows. */
+const isWithWorkers = (key: string) => /^job:.+:workers(?::|$)/s.test(key);
 /** An outcome that waits in the inbox, by its key there, until she has written to them about it. */
 const ITEM = "item:";
 export const itemAlert = (dedupeKey: string) => `${ITEM}${dedupeKey}`;
@@ -584,9 +586,14 @@ export class JobAlerts {
   changed(sessionId: string, taskId?: string): void {
     if (this.#closed) return;
     for (const { task_id: key } of this.#rowsOf(sessionId))
-      if ((!taskId || key === taskId) && !this.#held.has(key)) void this.#run(key);
+      if ((!taskId || this.#isOf(sessionId, key, taskId)) && !this.#held.has(key))
+        void this.#run(key);
     this.#reportWaits.get(sessionId)?.();
   }
+
+  /** Whether this task is the job, or a message that was passed on to it. */
+  #isOf = (sessionId: string, key: string, taskId: string) =>
+    key === taskId || this.options.ledger.requests.jobOf(sessionId, key).tasks.includes(taskId);
 
   #rowsOf(sessionId: string): JobRow[] {
     return this.#database
@@ -636,24 +643,37 @@ export class JobAlerts {
 
   /**
    * What she wrote here that they have not read, by the event that shows it in the chat. An answer
-   * that they can still be reading is among them before the inbox has it.
+   * that they can still be reading is among them before the inbox has it. `saved` is what only the
+   * inbox shows whole: an answer together with what its workers found.
    */
-  unreadMessages(sessionId: string): Map<number, { id: string; createdAt: string }> {
-    return new Map(
-      this.#unreadHere(sessionId).map(({ sequence, ...message }) => [
-        this.#shownAs(sessionId, sequence),
-        message,
-      ]),
-    );
+  unreadMessages(sessionId: string): {
+    inChat: Map<number, { id: string; createdAt: string }>;
+    saved: { id: string; createdAt: string; text: string; sources: Sources }[];
+  } {
+    const cleared = readCleared(this.#database, sessionId);
+    return {
+      inChat: new Map(
+        this.#unreadHere(sessionId).map(({ sequence, ...message }) => [
+          this.#shownAs(sessionId, sequence),
+          message,
+        ]),
+      ),
+      saved: this.#unread(sessionId).flatMap(({ itemId: id, dedupeKey, createdAt, summary }) => {
+        if (!isWithWorkers(dedupeKey) || createdAt <= cleared.at) return [];
+        const sources = recordedSources(this.#database, sessionId, dedupeKey);
+        return Array.isArray(sources) ? [{ id, createdAt, text: summary, sources }] : [];
+      }),
+    };
   }
 
-  /** A later message of hers says what still holds of these. They stay in the chat. */
+  /** A later message of hers says what still holds of these. They stay in the chat or the inbox. */
   replaceMessages(sessionId: string, ids: readonly string[]): void {
     this.#settleAnswers(
       sessionId,
       this.#unreadHere(sessionId).flatMap(({ id, sequence }) =>
         ids.includes(id) ? [sequence] : [],
       ),
+      ids,
     );
   }
 
@@ -687,9 +707,12 @@ export class JobAlerts {
   }
 
   /** The owner need not read these any more. What else came of the same work is still told. */
-  #settleAnswers(sessionId: string, sequences: readonly number[]) {
+  #settleAnswers(sessionId: string, sequences: readonly number[], itemIds: readonly string[] = []) {
     for (const item of this.#unread(sessionId))
-      if (sequences.some((sequence) => sequence === sequenceOf(item)))
+      if (
+        itemIds.includes(item.itemId) ||
+        sequences.some((sequence) => sequence === sequenceOf(item))
+      )
         this.options.ledger.phoneErrands.markInboxItemReviewed(item.itemId, "read");
     for (const { task_id: key } of this.#rowsOf(sessionId)) {
       const { sequence } = this.#answerOf(sessionId, key) ?? {};
@@ -702,12 +725,14 @@ export class JobAlerts {
     this.#wake();
   }
 
+  #endOf(sessionId: string, taskId: string) {
+    const { ledger } = this.options;
+    return ledger.delegationForTask(sessionId, taskId) ?? ledger.taskOutcome(sessionId, taskId);
+  }
+
   /** The answer that a request of theirs ended with. */
   #answerOf(sessionId: string, taskId: string): EventEnvelope | undefined {
-    const { ledger } = this.options;
-    const sequence = (
-      ledger.delegationForTask(sessionId, taskId) ?? ledger.taskOutcome(sessionId, taskId)
-    )?.terminalEventSequence;
+    const sequence = this.#endOf(sessionId, taskId)?.terminalEventSequence;
     const event = sequence ? this.#event(sessionId, sequence) : undefined;
     return event?.type === "TaskCompleted" ? event : undefined;
   }
@@ -812,7 +837,7 @@ export class JobAlerts {
     if (key.startsWith(ITEM)) return this.#checkItem(row);
     const { session_id: sessionId, created_at: since, told_at: toldThrough } = row;
 
-    const job = ledger.delegationForTask(sessionId, key) ?? ledger.taskOutcome(sessionId, key);
+    const job = this.#endOf(sessionId, key);
     if (!job) return;
     const { terminalEventSequence: terminalSequence, commandId } = job;
     if (ledger.isAskedByCaller(commandId)) return this.#checkCall(row);
@@ -831,6 +856,12 @@ export class JobAlerts {
     const workers = readWorkers();
     // The answer is not complete while they work, and their end brings this back here.
     if (workers.running && (isCalledOff || (!workers.onCard && !workers.onlyLooks))) return;
+    // So does the end of a message to this job that has what a worker found, and may tell it itself.
+    const answered = (message: string) => this.#answerOf(sessionId, message)?.createdAt;
+    const isAtWork = (message: string) =>
+      this.#endOf(sessionId, message)?.terminalEventSequence === null;
+    if (workers.finished.some(({ message, toldAt }) => message && toldAt && isAtWork(message)))
+      return;
     // What finished in this very millisecond could not be told from what follows it.
     if (workers.running && workers.finished.some(({ at }) => at === checkedAt)) {
       await Bun.sleep(1);
@@ -960,8 +991,10 @@ export class JobAlerts {
 
     // The answer can only cover what the job had received by then. That something was not done is
     // read beside it all the same: the answer can be about what was done, and leave this out.
-    const wasAtHand = ({ toldAt }: JobWorkers["finished"][number]) =>
-      toldAt !== undefined && toldAt <= terminal.createdAt;
+    // A message that was passed on to this job has an answer of its own, for what it was given.
+    const wasAtHand = ({ toldAt, message }: JobWorkers["finished"][number]) =>
+      toldAt !== undefined &&
+      [terminal.createdAt, message && answered(message)].some((at) => at && toldAt <= at);
     const received = workers.finished.filter(
       (result) =>
         (!isCalledOff || result.isOwed) &&

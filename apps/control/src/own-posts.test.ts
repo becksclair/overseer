@@ -172,6 +172,26 @@ async function bothReady() {
 const unreadIn = (request: string) =>
   [...lastBlock(request).matchAll(/\\"messageId\\":\\"([^\\]+)\\"/gu)].map(([, id]) => id!);
 
+/** She did this with what had ended, they did not read it, and something else has ended since. */
+async function hadBefore(first: Step, ...steps: Step[]) {
+  const { work, finish, leaves, ...rest } = await asked();
+  await leaves();
+  work.follow([first]);
+  finish();
+  await until(() => rest.items().length > 0 && rest.open().length === 0);
+  const goOn = work.holdWorkers();
+  const desk = await work.owner("mac", undefined, CARDS);
+  await desk.say("again", "Look again", [], [looksUp("Note it once more"), { says: "Yes." }]);
+  desk.socket.close();
+  await until(() => !work.runtime.appConnected("mac"));
+  work.follow(steps);
+  goOn();
+  await until(() => rest.open().length === 0);
+  const states = () =>
+    Object.fromEntries(rest.items().map(({ summary, state }) => [summary, state]));
+  return { ...rest, states };
+}
+
 describe("a worker that finishes while the owner is away", () => {
   test("reaches the chat once in her own words, with an alert", async () => {
     const { work, finish, leaves, posts, items, open, turns } = await asked();
@@ -213,25 +233,7 @@ describe("a worker that finishes while the owner is away", () => {
   describe("while an earlier message of hers is unread", () => {
     const EARLIER = "I cannot tell yet when the bakery opens. It is in Rose Street.";
     const NEWS = "The bakery in Rose Street opens at nine.";
-    /** She wrote to them, they did not read it, and something else has ended since. */
-    async function wroteBefore(...steps: Step[]) {
-      const { work, finish, leaves, ...rest } = await asked();
-      await leaves();
-      work.follow([writes(EARLIER)]);
-      finish();
-      await until(() => rest.posts().length > 0 && rest.open().length === 0);
-      const goOn = work.holdWorkers();
-      const desk = await work.owner("mac", undefined, CARDS);
-      await desk.say("again", "Look again", [], [looksUp("Note it once more"), { says: "Yes." }]);
-      desk.socket.close();
-      await until(() => !work.runtime.appConnected("mac"));
-      work.follow(steps);
-      goOn();
-      await until(() => rest.open().length === 0);
-      const states = () =>
-        Object.fromEntries(rest.items().map(({ summary, state }) => [summary, state]));
-      return { ...rest, states };
-    }
+    const wroteBefore = (...steps: Step[]) => hadBefore(writes(EARLIER), ...steps);
     const replacing =
       (ids: (request: string) => string[]): Step =>
       (request) =>
@@ -242,6 +244,16 @@ describe("a worker that finishes while the owner is away", () => {
       expect(lastBlock(turns().at(-1)!.text)).toContain(EARLIER);
       expect(states()).toEqual({ [NEWS]: "unread", [EARLIER]: "read" });
       expect(posts()).toEqual([EARLIER, NEWS]);
+    });
+
+    test("so is an entry with what her workers found, which only the inbox shows", async () => {
+      const { turns, states } = await hadBefore(
+        (request) => ["write_to_owner", { not_worth_a_message: given(request) }],
+        replacing(unreadIn),
+      );
+      expect(lastBlock(turns().at(-1)!.text)).toContain("YOUR UNREAD MESSAGES");
+      expect(states()[NEWS]).toBe("unread");
+      expect(Object.values(states()).toSorted()).toEqual(["read", "unread"]);
     });
 
     test("one that she does not name stays unread", async () => {

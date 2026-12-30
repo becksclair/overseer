@@ -111,7 +111,10 @@ away a card that they had not answered. The event of that card then names in `re
 the change came with, and the worker is told that nothing was sent or done by the stopped call. The
 earlier request has no news of such a card or of what was still to do for it, and its answer counts as
 read in the inbox: the later request tells how it went. Anything else that the worker did for the
-earlier request is still told, as is a card that the owner answered just before.
+earlier request is still told, as is a card that the owner answered just before. A call that only saved
+a draft (`savedDraft` on its `mcp_call`) is not told as such work, because the draft is on record with
+the request. If the change was passed on to the request and Kate's answer to it was given after the
+worker's result had reached her, that answer has told it.
 
 A call that can do more than read and needs no card is noted before it goes out (`mcp_begun`), and its
 end by the `mcp_call` with the same ID. If the daemon is killed in between, the next start finds a
@@ -949,9 +952,10 @@ does, and so does an errand or a coding job that ended. Kate writes those to the
   What they have probably heard does not come to her, unless it is longer than an inbox item can be:
   then she gets it to tell.
   She is also given those of her own messages in this conversation that the owner has not read yet,
-  her answers to requests among them. If her new one makes one of them out of date, she names it in
-  `replaces`, and its inbox item counts as read from then on. It stays in the chat. What she does not
-  name stays unread.
+  her answers to requests among them, and also an entry that has such an answer together with what
+  workers found. If her new one makes one of them out of date, she names it in `replaces`, and its
+  inbox item counts as read from then on. It stays in the chat or the inbox. What she does not name
+  stays unread.
   What she writes outside the tool is not shown.
   The other tools of the conversation are withdrawn for this turn. The next request brings them back
   by name (`tools-again.ts`), so a report does not add all of their definitions to the conversation

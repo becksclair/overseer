@@ -954,6 +954,8 @@ export async function createPluginSubagentRuntime(
               else news.add(key);
             };
             const noteDraft = options.noteDraft?.();
+            /** The request has the draft on record, so this call says nothing more of it. */
+            let savedDraft: true | undefined;
             const noted = ({ id, message }: StandingDraft): NotedDraft => ({
               plugin: pkg.name,
               id,
@@ -963,8 +965,10 @@ export async function createPluginSubagentRuntime(
               const { key } = draft;
               // Another job can be the one that tells of it.
               if (isToldOf) draftHasNews(key);
-              if (state === "saved" || state === "read" || state === "ended")
+              if (state === "saved" || state === "read" || state === "ended") {
                 noteDraft?.(noted(draft), "saved");
+                savedDraft = true;
+              }
               if (state === "changed") noteDraft?.(noted(draft), state);
               if (state === "sent" || state === "gone" || state === "ended") {
                 noteDraft?.(noted(draft), state === "sent" ? state : "gone");
@@ -1228,6 +1232,7 @@ export async function createPluginSubagentRuntime(
               tool: matched.name,
               ...mayChange,
               ...(isBegun && { isBegun }),
+              ...(savedDraft && { savedDraft }),
               argKeys:
                 args && typeof args === "object" && !Array.isArray(args)
                   ? Object.keys(args as Record<string, unknown>)

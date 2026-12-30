@@ -55,8 +55,11 @@ export type BrainSubagentEventType =
   | "interrupted"
   | "rehydrated";
 
-/** An action of a worker, by the plugin and the tool it called. */
-export type WorkerAction = { plugin: string; tool: string };
+/**
+ * An action of a worker, by the plugin and the tool it called.
+ * `savedDraft`: it only saved a draft, which is on record with the request.
+ */
+export type WorkerAction = { plugin: string; tool: string; savedDraft?: true };
 /** `isOff`: it was not made after all, so what is noted under its ID from then on is another try. */
 type BegunAction = WorkerAction & { id: string; isOff?: true };
 

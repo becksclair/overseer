@@ -821,6 +821,12 @@ const FILES: Call = [
     undone: "Her yes on the card",
   },
 ];
+const SAVES: Call = [
+  "codemode",
+  {
+    code: 'return await tools.messenger.save_draft({ text: "See you at eight", proof: "k-81c2" });',
+  },
+];
 const tells = (its: Waiting): Step => [
   "send_input",
   { ...helperOf(its), message: "Make it nine", interrupt: true },
@@ -849,12 +855,14 @@ const tellsInPlace =
 
 describe("a request goes on with a change, which took its card away", () => {
   test.each([
-    ["the helper", "its call", tells],
-    ["the helper", "a restart", tells],
-    ["the request", "its call", passesOn],
-  ] as const)("told to %s after %s, and tells nothing of it", async (_, since, change) => {
-    const its = await waiting(PLAIN, undefined, { first: [FILES] });
-    const desk = since === "a restart" ? await ENDS[since](its) : its.desk;
+    ["the helper", "its call", tells, FILES],
+    ["the helper", "a restart", tells, FILES],
+    // It had filed nothing by then, and all that it had done was to save the draft.
+    ["the helper", "a kill", tells, SAVES],
+    ["the request", "its call", passesOn, FILES],
+  ] as const)("told to %s after %s, and tells nothing of it", async (_, since, change, first) => {
+    const its = await waiting(PLAIN, undefined, { first: [first] });
+    const desk = since === "its call" ? its.desk : await ENDS[since](its);
     its.work.followInWorkers([script("See you at nine"), "answers"]);
     its.work.follow([change(its), { says: "It is on a new card." }]);
     desk.socket.send({
@@ -881,7 +889,35 @@ describe("a request goes on with a change, which took its card away", () => {
     expect(news.map(({ text }) => lastBlock(text)).join()).not.toMatch(
       /had not approved|went away|Her yes on the card|See you at eight/u,
     );
+    const told = its.work.ledger.phoneErrands.listInboxItems({ kind: "job_result" });
+    expect(told.map(({ summary }) => summary).join()).not.toMatch(/save_draft|before finishing/u);
     // What the first answer and the second one said of their cards is over with them.
     expect(unread(its)).toEqual(["Nora has it."]);
+  });
+
+  test("and leaves it to the answer to the change if that was given what came of it", async () => {
+    const its = await waiting(PLAIN, undefined, { first: [FILES] });
+    const { work, desk } = its;
+    work.followInWorkers([
+      ["report_result", { outcome: "answered", decision: "Nora knows already" }],
+      "answers",
+    ]);
+    work.follow([
+      passesOn(),
+      ["wait_agent", { targets: [its.agentId] }],
+      { says: "Nora knows already, so nothing goes out." },
+    ]);
+    desk.socket.send({
+      ...task("mac", desk.socket.epoch, "nine", "Leave it if she knows"),
+      source: "desktop",
+    });
+    await until(() => work.state("nine") === "completed");
+    const isOpen = (id: string) =>
+      work.ledger.database.query("SELECT 1 FROM job_alerts WHERE task_id = ?").get(id) !== null;
+    await until(() => !isOpen("task-nora"), "nothing to be told of the first request");
+    expect(its.sent()).toEqual([]);
+    expect(work.requests.filter(({ tools }) => tools.includes("write_to_owner"))).toEqual([]);
+    const { items } = work.ledger.phoneErrands.getInboxSnapshot();
+    expect(items.filter(({ dedupeKey }) => dedupeKey.startsWith("job:task-nora:"))).toEqual([]);
   });
 });
