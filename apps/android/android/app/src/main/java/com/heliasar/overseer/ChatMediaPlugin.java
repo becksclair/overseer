@@ -73,7 +73,7 @@ public final class ChatMediaPlugin extends Plugin {
                     if (Boolean.TRUE.equals(call.getBoolean("cancel"))) {
                         discard(id);
                     } else {
-                        complete = appendRecording(id, call.getLong("offset"), Base64.decode(call.getString("data"), Base64.DEFAULT),
+                        complete = appendRecording(id, call.getData().getLong("offset"), Base64.decode(call.getString("data"), Base64.DEFAULT),
                                 Boolean.TRUE.equals(call.getBoolean("last")));
                     }
                 }
