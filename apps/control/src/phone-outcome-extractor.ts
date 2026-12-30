@@ -86,6 +86,8 @@ export type PhoneOutcomeExtraction = Readonly<{
   openQuestion?: string;
   /** What the owner should know of a result that stands. */
   remark?: string;
+  /** Codes of this call that they cannot rely on. The notes name them too. */
+  unsureCodes?: string;
   notes: string;
   followupNeeded: boolean;
   followupSection?: NowFollowupSection;
@@ -1595,12 +1597,14 @@ export function extractSpeakerAttributedOutcome(
     notesParts.push(text.finished);
   }
 
-  const codeNotes = [
-    codes.length && `${text.codes}: ${codes.join(" · ")}.`,
+  const unsureCodes = [
     doubtful.length && `${text.codesToCheck}: ${doubtful.join(" · ")}.`,
     takenBack.length && `${text.codesTakenBack}: ${takenBack.join(" · ")}.`,
-  ];
-  notesParts.unshift(...codeNotes.filter((note) => typeof note === "string"));
+  ]
+    .filter(Boolean)
+    .join(" ");
+  if (unsureCodes) notesParts.unshift(unsureCodes);
+  if (codes.length) notesParts.unshift(`${text.codes}: ${codes.join(" · ")}.`);
 
   // Rule 5: Safe memory gate — ONLY when confirmed with genuine venue evidence!
   let learnedMemory: string | undefined;
@@ -1695,6 +1699,7 @@ export function extractSpeakerAttributedOutcome(
     ...(acceptedTermsSummary ? { acceptedTermsSummary } : {}),
     ...(openQuestion ? { openQuestion } : {}),
     ...(differs && !isDoubted ? { remark: differs } : {}),
+    ...(unsureCodes ? { unsureCodes } : {}),
     notes: notesParts.join(" "),
     followupNeeded,
     ...(followupSection ? { followupSection } : {}),

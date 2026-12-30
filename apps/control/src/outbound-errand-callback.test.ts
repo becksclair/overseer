@@ -2637,6 +2637,23 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
       expect(orch.getErrand("civetta")?.state).toBe("cancelled");
       expect(chats).toMatchObject([{ text: expect.stringContaining("The table is yours.") }]);
     });
+
+    test("is left to the next daemon if this one closes while it is summed up", async () => {
+      const [asked, answer] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+      const { orch, chats, ring } = civetta({
+        summarizeCall: async () => {
+          asked.resolve();
+          await answer.promise;
+          return "The table is yours.";
+        },
+      });
+      const over = ring();
+      await asked.promise;
+      orch.close();
+      answer.resolve();
+      expect(await over).toBeUndefined();
+      expect(chats).toEqual([]);
+    });
   });
 
   test("an Italian errand still makes a call back ambiguous", async () => {

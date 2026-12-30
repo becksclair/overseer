@@ -121,6 +121,7 @@ function setup(terms = grant, paid = false, bridge?: PhoneLineControlBridge) {
     cannotHangUp: false,
     retained: 0,
     calendar: 0,
+    summed: 0,
     now: new Date("2027-01-08T10:00:00Z"),
   };
   const line: NonNullable<OutboundErrandOrchestratorOptions["phoneLineControl"]> = {
@@ -162,6 +163,10 @@ function setup(terms = grant, paid = false, bridge?: PhoneLineControlBridge) {
       readBooking: async () => {
         sim.calendar++;
         return undefined;
+      },
+      summarizeCall: async () => {
+        sim.summed++;
+        return "You have a table.";
       },
       asyncScrubber: async (value) => {
         sim.beforeDial();
@@ -321,6 +326,8 @@ test("a role binds the chosen number, the venue offers another time and the call
   expect(f.notices).toEqual([]);
   expect(f.calls.store.listInboxItems()).toEqual([]);
   expect(f.sim.calendar).toBe(0);
+  // The goal has the words themselves, and nobody reads a report.
+  expect(f.sim.summed).toBe(0);
   f.restart();
   await f.dial();
   expect(f.read().evidence).toHaveLength(1);
@@ -832,6 +839,7 @@ test.each(["active", "reviewing"] as const)(
     expect(evidence).not.toContain("An unheard alternative");
     expect(f.sim.retained).toBe(0);
     expect(f.sim.calendar).toBe(0);
+    expect(f.sim.summed).toBe(0);
   },
 );
 
