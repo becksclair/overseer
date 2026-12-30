@@ -225,8 +225,8 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
           ended: false as const,
           onHold: !hold.isOver,
           note: hold.isOver
-            ? "The phone had this call on hold for a moment just now, so they may not have heard a goodbye that was just said, and nothing was hung up. The voice on the call knows that it is back and can finish now. Ask again after that, or with evenIfWaiting to hang up regardless."
-            : "The phone has this call on hold, so nobody on it hears anything, not even a goodbye that was just said, and nothing was hung up. The voice on the call is told when it is back and can finish then. Ask again after that, or with evenIfWaiting to hang up regardless.",
+            ? "The phone had this call on hold for a moment just now, so they may not have heard a goodbye that was just said, and nothing was hung up. The voice on the call knows that it is back. She finishes with them now and hands over to you again. evenIfWaiting would cut them off without that."
+            : "The phone has this call on hold, so nobody on it hears anything, not even a goodbye that was just said, and nothing was hung up. You have nothing left to do until the call is back. The voice on it is told then, finishes with them and hands over to you again. evenIfWaiting would cut them off without that.",
         };
       };
       const callId = options.callId && (options.callId() ?? null);
