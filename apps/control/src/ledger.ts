@@ -131,6 +131,7 @@ import {
   attachmentMimeSchema,
   isParkedQuestionId,
   resolveVoiceLocale,
+  personaLanguageField,
   type EnrolledAndroidDevice,
   type OwnWriting,
 } from "@overseer/protocol";
@@ -2355,7 +2356,7 @@ export class Ledger {
 
   #defaultIdentity() {
     const { id, revision, displayName, language } = this.defaultPersona();
-    return { id, revision, displayName, ...(language && { language }) };
+    return { id, revision, displayName, ...personaLanguageField(language) };
   }
 
   defaultPersona() {
@@ -4371,9 +4372,9 @@ export class Ledger {
               id: row.persona_id,
               revision: row.persona_revision,
               displayName: row.persona_display_name,
-              ...(row.persona_language
-                ? { language: resolveVoiceLocale(row.persona_language) }
-                : {}),
+              ...personaLanguageField(
+                row.persona_language ? resolveVoiceLocale(row.persona_language) : undefined,
+              ),
             },
         ...(deletion
           ? {

@@ -403,6 +403,11 @@ async function bookingCall(
   };
 }
 
+test("Renata reports the calendar date in Italian after a booking", async () => {
+  const call = await bookingCall({ ownerLocale: "it-IT" });
+  expect(await call.hangUp()).toContain("giovedì 24 dicembre 2026, 20:00–21:30");
+});
+
 test("a booking is saved once when the call ends before the save", async () => {
   const call = await bookingCall();
   expect(await call.hangUp()).toContain(saved);

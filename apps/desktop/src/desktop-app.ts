@@ -79,6 +79,7 @@ import {
   voiceCallEndedControlMessageSchema,
   OPENAI_OUT_OF_CREDITS,
   voiceTroubleText,
+  personaSummaryLanguage,
   sessionCallControlMessageSchema,
   waitingTasksControlMessageSchema,
 } from "@overseer/protocol";
@@ -3557,7 +3558,10 @@ function handleRealtime(raw: string) {
 function interruptSpeech() {
   if (!eventChannel || eventChannel.channel.readyState !== "open" || activity === "standby") return;
   eventChannel.send(
-    liveAppendEvent("instructions", liveInterruptInstruction(identity?.persona.language)),
+    liveAppendEvent(
+      "instructions",
+      liveInterruptInstruction(personaSummaryLanguage(identity?.persona)),
+    ),
   );
   setActivity("listening");
 }
@@ -4422,7 +4426,7 @@ function showError(error: unknown) {
 
 function endForCredits() {
   if (!running || callLifetime.signal.aborted) return;
-  entry("error", voiceTroubleText("credit", identity?.persona.language));
+  entry("error", voiceTroubleText("credit", personaSummaryLanguage(identity?.persona)));
   void queueSessionStop();
 }
 

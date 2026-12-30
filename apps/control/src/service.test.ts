@@ -14,6 +14,7 @@ import { PhoneLineControlBridge } from "./phone-line-control.ts";
 import { resetBoundSession, startBoundSession, t3Ledger } from "./test-support.ts";
 import {
   DEFAULT_VOICE_SETTINGS,
+  personaSummaryLanguage,
   settingsCapabilitiesSchema,
   withBrainChoice,
 } from "@overseer/protocol";
@@ -166,6 +167,39 @@ function enrollTestDevice(
 }
 
 describe("control service", () => {
+  test("installed apps can open Renata sessions and read their history", async () => {
+    const ledger = t3Ledger();
+    startBoundSession(ledger, "in-italiano", "openai", "desktop", sessionBinding("in-italiano"), {
+      ...DEFAULT_VOICE_SETTINGS,
+      persona_id: "renata",
+    });
+    const service = createControlService({ ledger, authenticate: () => ({ kind: "admin" }) });
+    const client = await SocketInbox.open(`ws://127.0.0.1:${service.port}/v1/control`);
+    try {
+      client.socket.send(
+        JSON.stringify({
+          type: "resume",
+          afterSequence: 0,
+          sessionId: "in-italiano",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      const session = await client.next("session");
+      const history = ledger.sessionCatalogPage(undefined, {}).sessions;
+      expect(history).toHaveLength(1);
+      expect(session.persona).toEqual(history[0]!.persona);
+      expect(session.persona.id).toBe("renata");
+      expect(session.persona).not.toHaveProperty("language");
+      expect(personaSummaryLanguage(session.persona)).toBe("it-IT");
+      expect(session.livePersona.voice).toBe("voice_6b3305bc96b48191b9e3161f76fea45b");
+    } finally {
+      client.socket.close();
+      await service.close();
+      ledger.close();
+    }
+  });
+
   test("refuses a voice provider it does not know", async () => {
     const service = createControlService({ authenticate: () => ({ kind: "admin" }) });
     const client = await SocketInbox.open(`ws://127.0.0.1:${service.port}/v1/control`);

@@ -1822,6 +1822,19 @@ export const personaSummarySchema = z
   .strict();
 export type PersonaSummary = z.infer<typeof personaSummarySchema>;
 
+/** Installed apps reject a whole settings catalog, history page or session over an
+ * unknown optional language tag. The persona ID is enough to recover Italian. */
+export function personaLanguageField(language?: PersonaSummary["language"]) {
+  return language && language !== "it-IT" ? { language } : {};
+}
+
+export function personaSummaryLanguage(persona?: PersonaSummary) {
+  return (
+    persona?.language ??
+    (persona?.id === "renata" || persona?.id === "renata-public" ? "it-IT" : undefined)
+  );
+}
+
 /** What each voice provider needs to start a call as the session's persona. */
 export const livePersonaConfigurationSchema = z.discriminatedUnion("provider", [
   z.object({ provider: z.literal("openai"), voice: z.string().min(1).max(64) }).strict(),

@@ -64,6 +64,7 @@ import {
   type VoiceLocale,
   VOICE_TROUBLE_STATUS,
   voiceTroubleText,
+  personaLanguageField,
 } from "@overseer/protocol";
 import {
   LiveCreditsExhausted,
@@ -7213,7 +7214,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   id: persona.id,
                   revision: persona.revision,
                   displayName: persona.displayName,
-                  ...(persona.language ? { language: persona.language } : {}),
+                  ...personaLanguageField(persona.language),
                 },
                 ...(init.provider === "openai" && data.useOpenAiNegotiatedChannel
                   ? { openaiDataChannelId: OPENAI_WEBRTC_DATA_CHANNEL_ID }

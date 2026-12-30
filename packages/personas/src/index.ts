@@ -7,6 +7,7 @@ import {
   MAX_PERSONA_VOICE_OUTPUT_GAIN_DB,
   VOICE_PROVIDERS,
   isVoiceProvider,
+  personaLanguageField,
   resolveCallLanguage,
   resolveVoiceLocale,
   resolveVoiceOptionOutputGainDb,
@@ -477,10 +478,13 @@ export class PersonaRegistry {
   catalog(): PersonaCatalogItem[] {
     return [...this.#byId.values()].map(
       ({ id, revision, displayName, description, language, audience, voiceOptions }) => {
-        const item: PersonaCatalogItem = { id, revision, displayName, description };
-        // This optional label predates Italian. Installed apps reject the entire catalog
-        // over an unknown label. Calls and chat take their language from the snapshot.
-        if (language !== undefined && language !== "it-IT") item.language = language;
+        const item: PersonaCatalogItem = {
+          id,
+          revision,
+          displayName,
+          description,
+        };
+        Object.assign(item, personaLanguageField(language));
         if (audience !== undefined) item.audience = audience;
         if (voiceOptions?.openai)
           item.voices = voiceOptions.openai.map(({ id: voice, label, outputGainDb }) => ({

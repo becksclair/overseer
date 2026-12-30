@@ -35,6 +35,7 @@ import {
   voiceCallEndedControlMessageSchema,
   OPENAI_OUT_OF_CREDITS,
   voiceTroubleText,
+  personaSummaryLanguage,
   alertedCard,
   assistantMessageSequence,
   type CallConnectLatencySample,
@@ -2480,10 +2481,10 @@ async function startOpenAiMedia(
                   .catch(showError);
               },
               isCurrent,
-              thread.identity?.persona.language,
+              personaSummaryLanguage(thread.identity?.persona),
             )
           : post().catch((error: unknown) => {
-              throw voiceRefusal(error, thread.identity?.persona.language) ?? error;
+              throw voiceRefusal(error, personaSummaryLanguage(thread.identity?.persona)) ?? error;
             });
       },
     },
@@ -2882,7 +2883,7 @@ async function endCall() {
 
 function endForCredits() {
   if (voiceCall.phase !== "active" && voiceCall.phase !== "connecting") return;
-  const reason = voiceTroubleText("credit", thread.identity?.persona.language);
+  const reason = voiceTroubleText("credit", personaSummaryLanguage(thread.identity?.persona));
   void stopVoice()
     .finally(() => setResult(reason))
     .catch(showError);
@@ -3818,7 +3819,7 @@ taskInput.addEventListener("focus", () => chatDrawerController.open());
 interruptButton.addEventListener("click", () => {
   void sendOpenAiAppend(
     "instructions",
-    liveInterruptInstruction(thread.identity?.persona.language),
+    liveInterruptInstruction(personaSummaryLanguage(thread.identity?.persona)),
   ).catch(showError);
 });
 cancelButton.addEventListener("click", () => {

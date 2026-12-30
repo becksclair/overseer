@@ -1778,7 +1778,7 @@ function calendarParts(value: string | undefined, locale: VoiceLocale | undefine
   const at = new Date(local ? `${value.slice(0, 16)}Z` : (value ?? ""));
   if (Number.isNaN(at.getTime())) return undefined;
   const format = (options: Intl.DateTimeFormatOptions) =>
-    new Intl.DateTimeFormat(locale === "es-ES" ? locale : "en-GB", {
+    new Intl.DateTimeFormat(!locale || locale === "en" ? "en-GB" : locale, {
       ...options,
       ...(local && { timeZone: "UTC" }),
     }).format(at);
