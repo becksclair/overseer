@@ -170,11 +170,22 @@ const GOAL_CALL_BACK: CallLanguageCatalog<string> = {
   en: "These are the owner's terms as they stand now. Where the request says something else, they replace it.",
   "it-IT": "Ecco la commissione com'è adesso. Se la richiesta dice altro, vale questa.",
 };
+const GOAL_CONDITION: CallLanguageCatalog<string> = {
+  "es-ES":
+    "El objetivo ya valoró la condición antes de llamar. Solo queda abierto lo que pueda mostrar la propia llamada.",
+  en: "The goal weighed the condition before it called. Only what the call itself can show is still open.",
+  "it-IT":
+    "L'obiettivo ha già valutato la condizione prima di chiamare. Resta aperto solo quello che può mostrare la telefonata stessa.",
+};
 
 /** All that the owner said of a permission. What it allows and with whom is checked before a call. */
 const toldOnCall = ({ actions: _actions, contacts: _contacts, ...told }: ObjectiveGrant) => told;
 
-export function goalCallPrompt(
+/** For the terms that a call was placed under. Nobody has weighed what replaces them during it. */
+const weighed = ({ condition }: ObjectiveGrant, language: CallLanguage) =>
+  condition ? [GOAL_CONDITION[language]] : [];
+
+function callTerms(
   terms: ObjectiveGrant,
   language: CallLanguage,
   action: PhoneErrandMandate["action"] = "information",
@@ -187,6 +198,15 @@ export function goalCallPrompt(
     ...(action === "information" ? [] : [CONTACT_RULE[language]]),
     JSON.stringify({ ...toldOnCall(terms), ...(canBook && { purchase }) }),
   ];
+}
+
+export function goalCallPrompt(
+  terms: ObjectiveGrant,
+  language: CallLanguage,
+  action?: PhoneErrandMandate["action"],
+  purchase?: PurchaseTerms,
+) {
+  return [...callTerms(terms, language, action, purchase), ...weighed(terms, language)];
 }
 
 export class GoalCalls {
@@ -385,12 +405,15 @@ export class GoalCalls {
   onCallBack(id: string, language: CallLanguage) {
     const standing = this.#standing(id);
     if (!standing) return;
-    const { goal, live, limits, action } = standing;
+    const { row, goal, live, limits, action } = standing;
     const now = { ...toldOnCall(live.terms), goal: goal.goal, limits, until: goal.until };
     return {
       action,
-      hasLimits: !!live.terms.spend,
-      terms: [GOAL_TERMS[language], `${GOAL_CALL_BACK[language]} ${JSON.stringify(now)}`],
+      terms: [
+        GOAL_TERMS[language],
+        `${GOAL_CALL_BACK[language]} ${JSON.stringify(now)}`,
+        ...(live.id === row.grant_id ? weighed(live.terms, language) : []),
+      ],
     };
   }
 
@@ -404,9 +427,7 @@ export class GoalCalls {
     const brief =
       (live.id === row.grant_id
         ? GOAL_UPDATE[language]
-        : [GOAL_REPLACEMENT[language], ...goalCallPrompt(live.terms, language, action)].join(
-            "\n",
-          )) +
+        : [GOAL_REPLACEMENT[language], ...callTerms(live.terms, language, action)].join("\n")) +
       "\n" +
       JSON.stringify({
         revision,

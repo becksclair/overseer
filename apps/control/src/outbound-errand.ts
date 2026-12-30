@@ -2999,7 +2999,7 @@ type InboundCallbackSessionState = CalendarSaves & {
   matchMode: Exclude<CallbackMatchMode, "none">;
   candidateErrandIds: string[];
   /** What her prompt says that she may agree to, for each matter, and the last `change` to that. */
-  told: Map<string, { language: OutboundTargetLanguage; terms: string; change?: string }>;
+  told: Map<string, { language: OutboundTargetLanguage; terms: string; change?: { to: string } }>;
   /** The last reading of who rings, by what the caller had `said`. What it finds late counts for nobody. */
   reading?: { said: string; found: Promise<FoundCallBack>; stop: AbortController };
   /** What the caller was last matched to on the line. A check that came to nothing leaves it. */
@@ -3278,10 +3278,10 @@ export class OutboundErrandOrchestrator {
     const about = told.get(id);
     const errand = about && this.#store.getErrand(id);
     if (!errand) return;
-    const change = this.#allowedOnCallBack(errand, about.language).terms.join("\n");
-    if (change === about.terms && !about.change) return;
+    const change = { to: this.#allowedOnCallBack(errand, about.language).terms.join("\n") };
+    if (change.to === about.terms && !about.change) return;
     about.change = change;
-    void scrubStrict(`${errand.goal}\n${change}`, this.#options).then((brief) => {
+    void scrubStrict(`${errand.goal}\n${change.to}`, this.#options).then((brief) => {
       if (about.change === change)
         this.#options.injectLiveCallContext?.({
           phoneSessionId,
@@ -4593,7 +4593,8 @@ export class OutboundErrandOrchestrator {
       asked && isGoalCall(errandId)
         ? { ...asked, action: goalNow?.action ?? ("information" as const) }
         : asked;
-    const hasLimits = goalNow?.hasLimits ?? hasPolicyLimits(policy);
+    // What a goal's limits leave to the owner is in its own terms.
+    const hasLimits = !goalNow && hasPolicyLimits(policy);
     return {
       mandate,
       terms: [allowedOnCallBack(mandate?.action, hasLimits), ...(goalNow?.terms ?? [])],
