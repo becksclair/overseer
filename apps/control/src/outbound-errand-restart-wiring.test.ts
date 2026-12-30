@@ -711,13 +711,11 @@ describe("Callback recovery through the control runtime", () => {
       {
         venueName: "Taller Ciclos Norte",
         topic: "bicicleta frenos",
-        updateStatement:
-          "Hola, llamo de Taller Ciclos Norte por la bicicleta y los frenos. Estará lista mañana a las 18:00. Referencia TK-402.",
       },
       { toolCallId: "missing-after-pickup" },
     );
     expect(remaining).toMatchObject({
-      data: { safePendingQuestion: expect.stringContaining("only for the price") },
+      data: { safePendingQuestion: expect.stringContaining("only for what the caller has not") },
     });
     expect(JSON.stringify(remaining)).not.toContain("18:00");
     stack2.runtime.recordVoiceTurn({
