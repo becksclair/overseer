@@ -105,6 +105,7 @@ import {
   formatAnswer,
   inferLanguageFromPhoneNumber,
   OutboundErrandOrchestrator,
+  spokenOnCall,
   type OutboundErrandOrchestratorOptions,
   type OutboundResearchSources,
 } from "./outbound-errand.ts";
@@ -233,7 +234,12 @@ import {
   tellOwnerOfCallWork,
   toldSources,
 } from "./caller-messages.ts";
-import { createIncomingCalls, IncomingCallReports, saidOnCall } from "./incoming-call-reports.ts";
+import {
+  createIncomingCalls,
+  eventsOfCall,
+  IncomingCallReports,
+  saidOnCall,
+} from "./incoming-call-reports.ts";
 import { scrubPersonalData } from "./personal-data-scrubber.ts";
 import { desktopTelemetry } from "./desktop-telemetry.ts";
 import { note } from "./diagnostic-note.ts";
@@ -4318,7 +4324,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           callerNumber,
           assistant,
           askAfter: connection && askAfterCall(phoneSessionId, connection),
-          ...(callId && { events: saidOnCall(ledger, phoneSessionId, callId) }),
+          ...(callId && { events: eventsOfCall(ledger, phoneSessionId, callId) }),
         });
       })
       .then((settled) => {
@@ -4402,7 +4408,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               connected: true,
               isEndedByHer: true,
               ...(over && {
-                events: saidOnCall(ledger, event.sessionId, callIdForUsage(over)),
+                events: eventsOfCall(ledger, event.sessionId, callIdForUsage(over)),
                 askAfter: askAfterCall(event.sessionId, over),
               }),
             }),
@@ -8569,7 +8575,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             connected: true,
             voiceLostAtMs,
             voiceTrouble: connection.voiceTrouble,
-            events: saidOnCall(ledger, endedPhoneErrandSession, callIdForUsage(connection)),
+            events: eventsOfCall(ledger, endedPhoneErrandSession, callIdForUsage(connection)),
             askAfter: askAfterCall(endedPhoneErrandSession, connection),
           }),
         )
@@ -14352,8 +14358,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           }
           const callId = ledger.phoneErrands.errandCall(phoneSessionId)?.callId;
           return callId
-            ? saidOnCall(ledger, phoneSessionId, callId)
-            : ledger.replay(phoneSessionId, 0).events;
+            ? eventsOfCall(ledger, phoneSessionId, callId)
+            : // Whose work it was is not known then.
+              spokenOnCall(ledger.replay(phoneSessionId, 0).events);
         } catch {
           return [];
         }

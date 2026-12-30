@@ -2543,9 +2543,10 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
         stillOpen: "Is there a table?",
         isItsNumber: callerNumber === italianPhone,
       });
-      expect(judged).toMatchObject([{ onlyQuoted: true, onlyTookMessage: true }]);
+      const foundOnCall = [{ text: "Rebecca voleva le otto e mezza." }];
+      expect(judged).toMatchObject([{ onlyQuoted: true, onlyTookMessage: true, foundOnCall }]);
       expect(summed).toMatchObject([
-        [{ isCallBack: true, caller: "Marta" }, "es-ES", "civetta-back"],
+        [{ isCallBack: true, caller: "Marta", foundOnCall }, "es-ES", "civetta-back"],
       ]);
     });
 

@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ErrandJudge, ErrandReview } from "@overseer/provider-openai";
-import type { EventEnvelope, PhoneErrandPolicy } from "@overseer/protocol";
+import type { EventEnvelope, PhoneErrandMandate, PhoneErrandPolicy } from "@overseer/protocol";
 import type { LaterCall } from "./fresh-call-notes.ts";
 import { Ledger } from "./ledger.ts";
 import {
@@ -117,12 +117,12 @@ function start(
   };
   cleanups.push(stop);
 
-  const place = async (policy?: object) => {
+  const place = async (policy?: object, requested?: PhoneErrandMandate["requested"]) => {
     const placed = await errands.executeOutboundErrand("owner", {
       goal: "Reserva una mesa para dos mañana a las ocho.",
       venueName: "Taberna del Mar",
       phoneNumber,
-      mandate: { action: "transaction", partySize: 2 },
+      mandate: { action: "transaction", partySize: 2, requested },
       targetLanguage: "es-ES",
       ...(policy && { policy }),
     });
@@ -745,6 +745,29 @@ describe("a Yes to the question a call left behind", () => {
     });
     // The status check heard a new offer, which says nothing about the earlier table.
     expect(line.followUp().brief.renderedPrompt).toContain(askEarlierFirst);
+  });
+
+  test("a call that only asked how a booking stands lacks none of its terms", async () => {
+    let review: ErrandReview = { verdict: "callback", evidence: 0, commitment: "possible" };
+    const line = start({ review: () => review });
+    const errandId = await line.place(undefined, ["date", "etaOrTime", "price"]);
+    line.answerCall("first");
+    await line.hangUp("first", "V Lo miro y ahora os llamo.", "A Vale.");
+    line.clock.now = line.errands.getErrand(errandId)!.callbackExpectedUntil!;
+    await line.errands.processScheduledWork();
+
+    review = { verdict: "answered", evidence: 0, commitment: "none" };
+    line.answerCall("second");
+    await line.hangUp("second", "V Lo tiene que confirmar el dueño, lo hará mañana.", "A Gracias.");
+    expect(line.errands.getErrand(errandId)).toMatchObject({
+      outcomeClassification: "confirmed",
+      brief: { mandate: { action: "transaction", requested: ["date", "etaOrTime", "price"] } },
+    });
+    expect(line.inbox()[0]).toMatchObject({
+      title: "Taberna del Mar — information received",
+      summary: expect.not.stringContaining("Still missing"),
+      lockScreenSummary: "Phone errand update ready",
+    });
   });
 
   test("a callback after the owner asked only for the status cannot book", async () => {

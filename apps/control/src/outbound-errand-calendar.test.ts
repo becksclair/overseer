@@ -9,7 +9,7 @@ import {
 } from "@overseer/protocol";
 import type { AfterCallTurn, AskAfterCall } from "./after-call-turn.ts";
 import type { BookingCall, BookingReading } from "./booking-reader.ts";
-import type { SummarizedCall } from "./call-summary.ts";
+import type { CallFindings, SummarizedCall } from "./call-summary.ts";
 import { errandTexts } from "./errand-texts.ts";
 import { Ledger } from "./ledger.ts";
 import { OutboundErrandOrchestrator } from "./outbound-errand.ts";
@@ -67,6 +67,7 @@ async function bookingCall(
   const sent: { id: string; start: { dateTime: string } }[] = [];
   const read: BookingCall[] = [];
   const summed: SummarizedCall[] = [];
+  const written: CallFindings[] = [];
   const messages: string[] = [];
   let phoneSessionId = "phone-booking";
   let live = true;
@@ -104,6 +105,10 @@ async function bookingCall(
     summarizeCall: async (call) => {
       summed.push(call);
       return options.summary;
+    },
+    writeCallWork: async (work) => {
+      written.push(work);
+      return undefined;
     },
     readBooking: async (call) => {
       read.push(call);
@@ -165,14 +170,15 @@ async function bookingCall(
     sent,
     read,
     summed,
+    written,
     ledger,
     errandId,
     /** The operator saves the event while the call is up. */
     save: () => binding.invoke(paCalendarCreateEventToolName, slot, { toolCallId: "save" }),
     cancel: () =>
       ledger.phoneErrands.updateErrand(errandId, { state: "cancelled", updatedAt: now }),
-    /** She asks the owner about an offer, and the owner presses "No, cancel". */
-    async refuse() {
+    /** She asks the owner about an offer. */
+    async ask() {
       await errands.handleOwnerEscalation({
         sessionId: phoneSessionId,
         escalationId: "offer",
@@ -181,6 +187,11 @@ async function bookingCall(
         question: "Solo queda mesa a las diez. ¿La cojo?",
         createdAt: now,
       });
+      messages.length = 0;
+    },
+    /** The same, and the owner presses "No, cancel". */
+    async refuse() {
+      await this.ask();
       const card = ledger.phoneErrands.getPendingDecisionCardForErrand(errandId)!;
       const answer = await errands.answerDecisionCard({
         cardId: card.cardId,
@@ -619,6 +630,20 @@ test.each(["The eye test is on Thursday at 17:00.", undefined])(
     expect(item!.summary).toStartWith(`${summary ?? settledAs} Please check: ${doubts.cost}.`);
   },
 );
+
+test("whoever writes of a call knows that the owner was asked, and whose yes has the venue rung again", async () => {
+  for (const isAsked of [undefined, true]) {
+    const call = await bookingCall({
+      lastTurn: () => true,
+      said: "They want a deposit.",
+      review: { verdict: "changed", commitment: "none", evidence: 0 },
+    });
+    if (isAsked) await call.ask();
+    await call.hangUp();
+    expect(call.summed.map((sum) => sum.isAsked)).toEqual([isAsked]);
+    expect(call.written.map((work) => work.isAsked)).toEqual([isAsked]);
+  }
+});
 
 test("whoever sums a call up has what the review, the calendar and an earlier call came to", async () => {
   const { language, lines } = calls[0];
