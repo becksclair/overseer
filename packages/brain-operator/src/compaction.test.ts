@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import { getCurrentSystemMessage } from "@earendil-works/pi-ai";
+import { getCurrentTools } from "@earendil-works/pi-ai";
 import {
   CLAUDE_COMPACTION_CONFIG,
   COMPACTION_SUMMARY_PREFIX,
@@ -17,6 +17,7 @@ import {
   isContextOverflowError,
   noteReplaced,
   selectCut,
+  withToolsInFront,
 } from "./compaction.ts";
 import {
   COMPACTION_SYSTEM_PROMPT,
@@ -243,22 +244,107 @@ describe("a tool that comes back as it was declared", () => {
 
   const turn = [{ role: "user", content: "A request" }, ...report, system([lookup])];
 
-  test("leaves its room to what was said", () => {
+  test("takes no room from what was said", () => {
     const messages = [system([lookup]), ...turn, ...turn, ...turn];
-    const kept = selectCut(messages, 1_000)?.toKeep ?? messages;
-    expect(kept.length).toBeGreaterThan(messages.length - 3);
+    const said = messages.filter(({ role }) => role === "user");
+    const budget = estimateMessagesTokens(said.slice(1));
+    expect(selectCut(messages, budget)!.toKeep).toEqual(messages.slice(2));
+  });
+});
+
+const tool = (name: string, description = "First") => ({ name, description });
+const said = (content: string, timestamp: number) => ({ role: "user", content, timestamp });
+const answer = (timestamp: number) => ({ role: "assistant", content: [], timestamp });
+const front = (messages: readonly object[], now?: number) => withToolsInFront(messages, 10, now);
+const toolsOf = (messages: readonly object[]) =>
+  new Map(getCurrentTools(messages as AgentMessage[]).map((each) => [each.name, each]));
+
+describe("the list of tools in front", () => {
+  const [mail, search] = [tool("mail"), tool("search")];
+  const newer = tool("search", "Second");
+  const day = [
+    { ...system([mail, search]), content: "The prompt" },
+    said("one", 0),
+    answer(0),
+    system([newer], [search]),
+    said("two", 1),
+    answer(1),
+  ];
+  const evening = [system([], [mail]), said("three", 100)];
+
+  test("stays as it is while the provider still has the conversation", () => {
+    expect(front(day)).toBe(day);
+    expect(front([...day, ...evening], 10)).toEqual([...day, ...evening]);
   });
 
-  test("is part of what is kept if the cut takes its definition away", () => {
-    const answer = { role: "user", content: "Words. ".repeat(100) };
-    const messages = [system([lookup]), answer, ...turn, answer, ...turn, answer] as AgentMessage[];
-    for (let budget = 200; budget < 3_000; budget++) {
-      const cut = selectCut(messages, budget);
-      if (!cut) continue;
-      // What leads the conversation after this cut, as the operator puts it there.
-      const lead = getCurrentSystemMessage(messages.slice(0, cut.cutIndex))!;
-      const kept = estimateMessagesTokens([lead, ...cut.toKeep]) - estimateMessagesTokens([lead]);
-      expect(kept).toBeLessThanOrEqual(budget);
+  test("is that of the first request after it has forgotten it", () => {
+    const sent = front([...day, ...evening], 100);
+    expect(sent[0]).toMatchObject({ content: "The prompt", toolsAdded: [mail, newer] });
+    // The request before had it, so one that returns need not be defined again.
+    const gone = { role: "system", content: "", toolsRemoved: [{ name: "mail" }] };
+    expect(sent.slice(1)).toEqual([
+      ...day.filter(({ role }, index) => index && role !== "system"),
+      gone,
+      evening[1]!,
+    ]);
+    const night = [...day, ...evening, answer(100), said("four", 200)];
+    expect(front(night, 200)[0]).toMatchObject({ toolsAdded: [newer] });
+  });
+
+  test("is that of the first request behind a summary", () => {
+    const summary = said(`${COMPACTION_SUMMARY_PREFIX}Much was said.`, 5);
+    const sent = withToolsInFront([day[0]!, summary, ...day.slice(3), said("three", 5)], 10, 5);
+    expect(sent[0]).toMatchObject({ toolsAdded: [mail, newer] });
+    expect(sent.slice(1)).toEqual([summary, day[4]!, day[5]!, said("three", 5)]);
+  });
+
+  test("keeps one tool that is gone for Claude alone when there are no others", () => {
+    const summary = said(`${COMPACTION_SUMMARY_PREFIX}Much was said.`, 5);
+    const without = [day[0]!, summary, system([], [mail, search]), said("three", 5)];
+    const sent = withToolsInFront(without, 10, 5);
+    expect(sent[0]).toMatchObject({ toolsAdded: [mail] });
+    expect(sent[2]).toMatchObject({ toolsRemoved: [{ name: "mail" }] });
+    expect(withToolsInFront(without, undefined, 5)).toEqual([
+      { ...day[0]!, toolsAdded: [] },
+      summary,
+      said("three", 5),
+    ]);
+  });
+
+  test("keeps what else a message with tools says", () => {
+    const note = { ...system([newer], [search]), content: "A note", sections: { rule: "Kept" } };
+    expect(front([day[0]!, said("one", 0), answer(0), note, said("two", 100)], 100)[3]).toEqual({
+      role: "system",
+      content: "A note",
+      sections: { rule: "Kept" },
+    });
+  });
+
+  test("changes neither the tools of a request nor what was sent before it", () => {
+    let seed = 7;
+    const next = (max: number) => (seed = (seed * 48271) % 2147483647) % max;
+    const names = ["a", "b", "c", "d"];
+    for (let chat = 0; chat < 200; chat++) {
+      const messages: object[] = [{ role: "system", content: "The prompt" }];
+      let [now, sentAt] = [0, -Infinity];
+      let before: readonly object[] = [];
+      for (let request = 0; request < 12; request++) {
+        now += next(3) ? next(10) : 10 + next(50);
+        const has = toolsOf(messages);
+        const wanted = names
+          .filter(() => next(3))
+          .map((name) => tool(name, next(4) ? (has.get(name)?.description ?? "0") : `${request}`));
+        const added = wanted.filter((each) => !Bun.deepEquals(has.get(each.name), each));
+        const removed = [...has.values()].filter((each) => !wanted.includes(each as never));
+        const isGone = ({ name }: { name: string }) =>
+          !wanted.some((each) => each.name === name) || added.some((each) => each.name === name);
+        messages.push(system(added, removed.filter(isGone)), said(`${request}`, now));
+        const sent = front(messages, now);
+        expect(toolsOf(sent)).toEqual(new Map(wanted.map((each) => [each.name, each])) as never);
+        if (now - sentAt < 10) expect(sent.slice(0, before.length)).toEqual(before as object[]);
+        [before, sentAt] = [sent, now];
+        messages.push(answer(now));
+      }
     }
   });
 });

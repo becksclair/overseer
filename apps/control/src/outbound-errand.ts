@@ -80,15 +80,19 @@ import {
 } from "./personal-lookup-subagent.ts";
 import {
   authorizeProposalByStandingPolicy,
+  callableFrom,
+  DAYTIME,
   CONTACT_RULE,
   formatPolicyPromptConstraints,
   hasPolicyLimits,
   isWithinBusinessHours,
+  momentOf,
   zonedClockParts,
   nextBusinessHoursOpenIso,
   openingEnds,
 } from "./phone-errand-policy.ts";
 import {
+  isReplyTo,
   PhoneErrandStore,
   type CallbackMatchMode,
   type PendingCallbackCandidates,
@@ -1532,7 +1536,7 @@ export function buildFallbackConstraints(
       CONTACT_RULE[targetLanguage],
       ...policyRules,
       "Nunca inventes preferencias, direcciones ni autorizaciones de pago no confirmadas.",
-      "Si el local propone algo que la clienta no ha autorizado, como otro producto o servicio en vez del pedido, una señal o el pago completo por adelantado, una tarjeta como garantía, un cargo por cancelar o un recargo inesperado, o pide un dato crítico que no está en ningún sitio donde puedas mirar, usa `escalate_to_owner`. Si solo te confirman el envío de la consulta, queda pendiente. Deja libre al local sin comprometerte ni prometer otra llamada.",
+      "Si el local propone algo que la clienta no ha autorizado, como otro producto o servicio en vez del pedido, una señal o el pago completo por adelantado, una tarjeta como garantía, un cargo por cancelar o un recargo inesperado, o pide un dato crítico que no está en ningún sitio donde puedas mirar, usa `escalate_to_owner`. Si solo te confirman el envío de la consulta, queda pendiente. Si luego dice que sí, vuelves a llamar tú: díselo al local y déjalo libre sin comprometerte.",
       "Una petición de reservar o encargar ya te autoriza a hacerlo en esas condiciones. Si os entendéis, basta con dar el sí, sin repetir lo que acaba de decirte ni pedirle permiso otra vez a la clienta. Usa solo el nombre de pila cuando baste. Si solo pregunta por disponibilidad o precio, no des sus datos ni aceptes nada.",
     ];
   }
@@ -1543,7 +1547,7 @@ export function buildFallbackConstraints(
     CONTACT_RULE[targetLanguage],
     ...policyRules,
     "Never invent unconfirmed preferences, addresses, or payment authorizations.",
-    "If the venue asks for something that is not approved, such as a substitution, a deposit or the full price in advance, a card guarantee, a cancellation charge or an unexpected fee, or for a critical detail that is in none of the places you can look, call `escalate_to_owner`. If all you have is a delivery receipt, the decision is pending. Let the venue go without committing or promising a callback.",
+    "If the venue asks for something that is not approved, such as a substitution, a deposit or the full price in advance, a card guarantee, a cancellation charge or an unexpected fee, or for a critical detail that is in none of the places you can look, call `escalate_to_owner`. If all you have is a delivery receipt, the decision is pending. If the answer is yes later, you ring the venue again: tell them that and let them go without committing.",
     "A request to book or order already authorizes that action on those terms. When terms are clear, a simple yes is enough. No need to recite them or ask the owner again. Use just the first name when sufficient. A request for availability or price alone authorizes no personal details or commitment.",
   ];
 }
@@ -3459,7 +3463,8 @@ export class OutboundErrandOrchestrator {
   matchInboundCallbackContext(input: {
     callerNumber?: string | null;
     phoneSessionId: string;
-    locale?: OutboundTargetLanguage;
+    /** The language of the voice that answers, which need not be that of the caller's number. */
+    locale: OutboundTargetLanguage;
   }): InboundCallbackContext | undefined {
     const nowIso = this.#now().toISOString();
     const candidates = this.#store.findPendingCallbackCandidates(input.callerNumber, nowIso);
@@ -3481,16 +3486,10 @@ export class OutboundErrandOrchestrator {
       startedAt: nowIso,
     });
 
-    const settings = this.#options.getPhoneLineSettings();
-    const locale: OutboundTargetLanguage =
-      input.locale ??
-      inferLanguageFromPhoneNumber(normalizedCaller) ??
-      (settings.inboundPersonaId === "kate-public" ? "en" : "es-ES");
-
     return {
       phoneSessionId: input.phoneSessionId,
       matchMode: candidates.matchMode,
-      promptHint: buildNonDisclosingCallbackHint(candidates.matchMode, locale),
+      promptHint: buildNonDisclosingCallbackHint(candidates.matchMode, input.locale),
       candidateErrandIds: candidateIds,
     };
   }
@@ -3756,7 +3755,7 @@ export class OutboundErrandOrchestrator {
     if (pending?.state === "pending" && pending.errandId) {
       const errand = this.#store.getErrand(pending.errandId);
       if (!errand || ["confirmed", "declined", "cancelled", "failed"].includes(errand.state))
-        return { ok: true, status: "stale" };
+        return this.#withLateNote({ ok: true, status: "stale", card: pending });
       const live = Array.from(this.#activeByPhoneSessionId.values()).some(
         (active) =>
           !active.ending && active.errandId === pending.errandId && active.kind === "errand",
@@ -3792,9 +3791,18 @@ export class OutboundErrandOrchestrator {
           status: "invalid",
           note: "Use Yes to authorize a follow-up call or No to cancel. No call was placed.",
         };
+      const tooLate =
+        !live && disposition === "resume" && isReplyTo(pending, request)
+          ? this.#tooLate(errand, this.#store.decisionUsefulUntil(pending.cardId))
+          : undefined;
+      if (tooLate) {
+        const card = this.#store.expireDecisionCard(pending, nowIso);
+        await this.#cancelErrand(errand, card.cardId, tooLate, tooLate);
+        return { ok: true, status: "expired", card, errandId: errand.errandId, note: tooLate };
+      }
     }
     const response = this.#store.answerDecisionCard(sanitizedRequest, nowIso);
-    if (response.status !== "accepted" || !response.card) return response;
+    if (response.status !== "accepted" || !response.card) return this.#withLateNote(response);
     const card = response.card;
 
     if (!card.errandId || !answerText) {
@@ -3836,6 +3844,83 @@ export class OutboundErrandOrchestrator {
       resumed: resumeResult.resumed,
       ...(resumeResult.note ? { note: resumeResult.note } : {}),
     };
+  }
+
+  /** Tells the owner who answers after a question closed what became of it. */
+  #withLateNote(response: PhoneDecisionReplyResponse): PhoneDecisionReplyResponse {
+    const { card, status } = response;
+    const errand = card?.errandId ? this.#store.getErrand(card.errandId) : undefined;
+    if (!card || !errand || status === "invalid") return response;
+    const { late } = this.#texts(errand);
+    const until = this.#store.decisionUsefulUntil(card.cardId);
+    const answer = [
+      card.options.find(({ id }) => id === card.selectedOptionId)?.label,
+      card.freeTextReply,
+    ].filter(Boolean);
+    const over: Partial<Record<PhoneErrandState, string>> = late.over;
+    const became =
+      card.state === "answered"
+        ? late.answered(answer.join(" — "))
+        : card.state === "expired" && until && until <= this.#now().toISOString()
+          ? late.passed(errand.venueName, this.#when(errand, until))
+          : (over[errand.state] ??
+            (this.#store.getPendingDecisionCardForErrand(errand.errandId)
+              ? late.newer
+              : late.closed));
+    return { ...response, errandId: errand.errandId, note: truncateChars(became, 500) };
+  }
+
+  /**
+   * When the venue can be called, unless that is now. An answer to its question can come at any hour,
+   * so without known hours it goes by the time the venue was last on the phone.
+   */
+  #venueCallableFrom(errand: PhoneErrandRecord, answersCallQuestion: boolean, now = this.#now()) {
+    const hours = errand.policy?.businessHoursWindow;
+    if (!hours && !answersCallQuestion) return undefined;
+    // The errand also has the calls to the owner about it.
+    const spoke = this.#store
+      .listAttempts(errand.errandId)
+      .findLast(
+        ({ connected, direction, callerNumberNormalized }) =>
+          connected &&
+          (direction === "inbound" || callerNumberNormalized === errand.normalizedPhone),
+      );
+    return callableFrom(now, hours, spoke && new Date(spoke.startedAt), this.#timeZone());
+  }
+
+  /** Why a call would come too late for what the question was about, if it would. */
+  #tooLate(errand: PhoneErrandRecord, until: string | undefined, now = this.#now()) {
+    const nowIso = now.toISOString();
+    const opens = this.#venueCallableFrom(errand, true, now);
+    if (!until || until > (opens ?? nowIso)) return undefined;
+    const { late } = this.#texts(errand);
+    const at = this.#when(errand, until);
+    return opens && until > nowIso
+      ? late.passesFirst(errand.venueName, at, this.#when(errand, opens))
+      : late.passed(errand.venueName, at);
+  }
+
+  /** Tells the owner when the call after their answer goes out, if that is not now. */
+  async #tellPlanned(errand: PhoneErrandRecord, callsAt: string): Promise<void> {
+    const { errandId, venueName, goal } = errand;
+    const { answered } = this.#texts(errand);
+    const at = this.#when(errand, callsAt);
+    const key = `planned:${errandId}:${callsAt}`;
+    await this.#upsertNowFollowupIdempotent(
+      errand,
+      key,
+      "Waiting",
+      [venueName, goal, answered.followup(at)].join(" · "),
+    );
+    await this.#upsertInboxItemIdempotent(errand, key, {
+      kind: "errand_update",
+      priority: "normal",
+      title: `${venueName} — ${answered.title}`,
+      summary: answered.callsAt(venueName, at),
+      lockScreenSummary: answered.lockScreen,
+      agreements: [],
+      openItems: [],
+    });
   }
 
   /** Direct targeted owner instruction without a pending card. */
@@ -3883,29 +3968,11 @@ export class OutboundErrandOrchestrator {
     const nowDate = this.#now();
     const nowIso = nowDate.toISOString();
     const errand = this.#store.getErrand(errandId)!;
+    const { answered, followup, inbox } = this.#texts(errand);
     if (cancel) {
-      this.#store.updateErrand(errandId, {
-        state: "cancelled",
-        pendingQuestion: null,
-        completedAt: nowIso,
-        updatedAt: nowIso,
-      });
-      const text = this.#texts(errand);
-      await this.#closeNowFollowupIdempotent(
-        errand,
-        `owner-cancel:${decisionKey}`,
-        text.followup.cancelled,
-      );
-      await this.#upsertInboxItemIdempotent(errand, `owner-cancel:${errandId}`, {
-        kind: "errand_update",
-        priority: "normal",
-        title: `${errand.venueName} — ${text.title.cancelled}`,
-        summary: text.inbox.cancelled(shownAnswer),
-        lockScreenSummary: text.lockScreen.cancelled,
-        agreements: [],
-        openItems: [],
-      });
-      return { resumed: true, action: "cancelled", note: "Errand cancelled per owner answer." };
+      const cancelled = inbox.cancelled(shownAnswer);
+      await this.#cancelErrand(errand, decisionKey, cancelled, followup.cancelled);
+      return { resumed: true, action: "cancelled", note: cancelled };
     }
 
     // The owner's Yes to a question from a call keeps its authority, unless that call clearly
@@ -3926,20 +3993,15 @@ export class OutboundErrandOrchestrator {
       earlierCommitment: earlier ?? "possible",
     });
     if (!updatedErrand) return { resumed: false, action: "ignored" };
+    this.#store.setAnswerToTake(errandId, answersCallQuestion ? decisionKey : null);
 
     // Respect business-hours window before redialing.
-    if (
-      updatedErrand.policy?.businessHoursWindow &&
-      !isWithinBusinessHours(nowDate, updatedErrand.policy.businessHoursWindow)
-    ) {
-      const nextRetryAt = nextBusinessHoursOpenIso(
-        nowDate,
-        updatedErrand.policy.businessHoursWindow,
-      );
+    const opens = this.#venueCallableFrom(updatedErrand, answersCallQuestion);
+    if (opens) {
       // Saved before asking the provider, so a restart meanwhile cannot lose the owner's answer.
       const scheduled = this.#store.updateErrand(errandId, {
         state: "scheduled_retry",
-        nextRetryAt,
+        nextRetryAt: opens,
         pendingQuestion: null,
         completedAt: null,
         outcomeClassification: null,
@@ -3950,11 +4012,12 @@ export class OutboundErrandOrchestrator {
       });
       const withheld = scheduled && (await this.#withholdFollowup(scheduled));
       if (withheld) return withheld;
+      await this.#tellPlanned(updatedErrand, opens);
       return {
         resumed: true,
         action: "scheduled_retry",
-        nextRetryAt,
-        note: `Owner decision saved; venue is outside business hours so follow-up is scheduled for ${nextRetryAt}.`,
+        nextRetryAt: opens,
+        note: answered.callsAt(errand.venueName, this.#when(errand, opens)),
       };
     }
 
@@ -3969,27 +4032,29 @@ export class OutboundErrandOrchestrator {
       return {
         resumed: true,
         action: "dialing",
-        note: "Follow-up call placed with owner's decision.",
+        note: answered.calling(errand.venueName),
       };
     }
 
-    if (dialStatus === "closed") {
-      const nextRetryAt = this.#store.getErrand(errandId)?.nextRetryAt ?? undefined;
+    const reached = this.#store.getErrand(errandId);
+    if (reached?.state === "scheduled_retry" && dialStatus === "closed") {
+      const nextRetryAt = reached.nextRetryAt!;
       return {
         resumed: true,
         action: "scheduled_retry",
         nextRetryAt,
-        note: `Owner decision saved; venue is outside business hours so follow-up is scheduled for ${nextRetryAt}.`,
+        note: answered.callsAt(errand.venueName, this.#when(errand, nextRetryAt)),
       };
     }
 
     if (dialStatus !== "busy") {
-      const now = this.#store.getErrand(errandId);
-      const waiting = now?.state === "awaiting_owner_input" ? now.pendingQuestion : null;
+      const waiting = reached?.state === "awaiting_owner_input" ? reached.pendingQuestion : null;
+      const until = this.#store.answerToTake(errandId)?.usefulUntil;
+      const tooLate = reached?.state === "cancelled" && this.#tooLate(errand, until);
       return {
         resumed: false,
         action: "ignored",
-        note: waiting ?? "Check call status before retrying.",
+        note: waiting || tooLate || answered.unclear,
       };
     }
     // Phone line currently busy or disconnected -> schedule retry so next idle/scheduler tick picks it up cleanly.
@@ -4011,8 +4076,36 @@ export class OutboundErrandOrchestrator {
       resumed: true,
       action: "scheduled_retry",
       nextRetryAt,
-      note: "Owner decision saved; queued follow-up call once phone line is available.",
+      note: answered.callsWhenFree(errand.venueName),
     };
+  }
+
+  /** Ends an errand that nobody wants any more, and says why. */
+  async #cancelErrand(
+    errand: PhoneErrandRecord,
+    decisionKey: string,
+    summary: string,
+    followup: string,
+  ): Promise<void> {
+    const { errandId, venueName } = errand;
+    const nowIso = this.#now().toISOString();
+    this.#store.updateErrand(errandId, {
+      state: "cancelled",
+      pendingQuestion: null,
+      completedAt: nowIso,
+      updatedAt: nowIso,
+    });
+    const text = this.#texts(errand);
+    await this.#closeNowFollowupIdempotent(errand, `owner-cancel:${decisionKey}`, followup);
+    await this.#upsertInboxItemIdempotent(errand, `owner-cancel:${errandId}`, {
+      kind: "errand_update",
+      priority: "normal",
+      title: `${venueName} — ${text.title.cancelled}`,
+      summary,
+      lockScreenSummary: text.lockScreen.cancelled,
+      agreements: [],
+      openItems: [],
+    });
   }
 
   /** What the owner agreed to since the request, with any condition they added. */
@@ -4115,16 +4208,17 @@ export class OutboundErrandOrchestrator {
     >,
     {
       isAllowed = () => true,
+      isOpen = () => isWithinBusinessHours(this.#now(), dial.policy?.businessHoursWindow),
       before,
-    }: { isAllowed?: () => boolean; before?: PhoneErrandRecord } = {},
+    }: { isAllowed?: () => boolean; isOpen?: () => boolean; before?: PhoneErrandRecord } = {},
   ): Promise<DialResult> {
-    const { errandId, phoneNumber, policy, escalationId } = dial;
+    const { errandId, phoneNumber, escalationId } = dial;
     const isWanted = () => this.#isDialWanted(dial) && isAllowed();
     const turn = escalationId ?? errandId;
     this.#triedInVain.delete(turn);
     let isClosed = false;
     const mayGo = () => {
-      isClosed = !isWithinBusinessHours(this.#now(), policy?.businessHoursWindow);
+      isClosed = !isOpen();
       return !isClosed && isWanted();
     };
     this.#unsentDials.set(errandId, () => this.#takeBackDial(dial, before));
@@ -5420,7 +5514,7 @@ export class OutboundErrandOrchestrator {
         delivered: false,
         status: "recorded",
         channel: "none",
-        note: `Escalation limit (${MAX_ESCALATIONS_PER_ERRAND}) reached for this outbound errand; recorded without notifying or calling Bex. Do not tell the caller that Bex has been notified.`,
+        note: `Escalation limit (${MAX_ESCALATIONS_PER_ERRAND}) reached for this outbound errand; recorded without notifying or calling Bex. Leave the offer unaccepted and do not tell the caller that Bex has been notified.`,
       };
     }
 
@@ -5465,6 +5559,10 @@ export class OutboundErrandOrchestrator {
 
     const nowIso = this.#now().toISOString();
     const { action, inbox, lockScreen, title } = this.#texts(activeErrand);
+    const usefulUntil = momentOf(
+      escalation.usefulUntil,
+      effectivePolicy?.businessHoursWindow?.timezone ?? this.#timeZone(),
+    );
     const card = this.#store.createDecisionCard({
       errandId: activeErrand.errandId,
       sessionId: activeErrand.originatingSessionId,
@@ -5482,6 +5580,8 @@ export class OutboundErrandOrchestrator {
       ],
       allowFreeText: true,
       createdAt: nowIso,
+      // One that is over as she asks was written down wrong.
+      usefulUntil: usefulUntil && usefulUntil > nowIso ? usefulUntil : undefined,
     });
     this.#store.updateErrand(activeErrand.errandId, {
       lastEscalationId: cleanEscalation.escalationId,
@@ -5503,7 +5603,7 @@ export class OutboundErrandOrchestrator {
       ],
     });
 
-    return this.#deliverOwnerEscalation(cleanEscalation, {
+    const delivery = await this.#deliverOwnerEscalation(cleanEscalation, {
       originatingSessionId: activeErrand.originatingSessionId,
       venueName: activeErrand.brief.venueName,
       errandId: activeErrand.errandId,
@@ -5512,6 +5612,8 @@ export class OutboundErrandOrchestrator {
       activeErrand,
       decisionCardId: card.cardId,
     });
+    const isPending = !this.#closed && this.#isPendingDecision(card.cardId);
+    return { isPending, ...delivery };
   }
 
   async #deliverOwnerEscalation(
@@ -5603,6 +5705,7 @@ export class OutboundErrandOrchestrator {
             delivered: true,
             status: "delivered",
             channel: "overseer_owner_chat",
+            isPending: false,
             note: `Owner replied in Overseer chat: ${truncateChars(collapseWhitespace(await scrubStrict(reply, scrubOpts)), 300)}`,
           };
         }
@@ -7401,7 +7504,8 @@ export class OutboundErrandOrchestrator {
   /**
    * Returns a due errand once its call may go out. While the venue is closed it waits for the next
    * opening. When the opening it was planned for passed without the call, whoever wants it is told,
-   * and a goal decides first whether the call still makes sense.
+   * and a goal decides first whether the call still makes sense. One that takes an answer back goes by
+   * day if nobody knows the hours, and not at all once what was asked about has passed.
    */
   async #untilOpening(errand: PhoneErrandRecord, now: Date) {
     const { errandId, state, policy } = errand;
@@ -7409,14 +7513,25 @@ export class OutboundErrandOrchestrator {
     const mayDial = this.#mayDialAgain(errand);
     if (isCheckingBack && !mayDial) return errand;
 
-    const hours = policy?.businessHoursWindow;
+    const answer =
+      errand.brief?.pendingDialReason === "owner_resume"
+        ? this.#store.answerToTake(errandId)
+        : undefined;
+    const tooLate = answer && this.#tooLate(errand, answer.usefulUntil, now);
+    if (tooLate) {
+      await this.#cancelErrand(errand, `too-late:${errandId}`, tooLate, tooLate);
+      return;
+    }
+    const opens = this.#venueCallableFrom(errand, !!answer, now);
+    const timeZone = this.#timeZone();
+    const hours = policy?.businessHoursWindow ?? (answer && { ...DAYTIME, timezone: timeZone });
     const plannedAt = (isCheckingBack ? errand.callbackExpectedUntil : errand.nextRetryAt)!;
-    const isMissed = mayDial && now >= openingEnds(new Date(plannedAt), hours, this.#timeZone());
-    const isOpen = isWithinBusinessHours(now, hours);
+    const isMissed = mayDial && now >= openingEnds(new Date(plannedAt), hours, timeZone);
     if (isMissed) await this.#reportStillWaiting(errand, plannedAt);
-    if (isMissed || !isOpen)
+    else if (answer && opens) await this.#tellPlanned(errand, opens);
+    if (isMissed || opens)
       errand = this.#store.updateErrand(errandId, {
-        nextRetryAt: isOpen || !hours ? now.toISOString() : nextBusinessHoursOpenIso(now, hours),
+        nextRetryAt: opens ?? now.toISOString(),
         updatedAt: now.toISOString(),
         ...(isCheckingBack && {
           state: "scheduled_retry",
@@ -7425,7 +7540,7 @@ export class OutboundErrandOrchestrator {
             : null,
         }),
       })!;
-    if (isOpen && !this.#options.goalCalls?.isReconsidering(errandId)) return errand;
+    if (!opens && !this.#options.goalCalls?.isReconsidering(errandId)) return errand;
   }
 
   async #reportStillWaiting(errand: PhoneErrandRecord, plannedAt: string) {
@@ -8369,15 +8484,27 @@ export class OutboundErrandOrchestrator {
         return "superseded";
       }
       const isWaiting = ["scheduled_retry", "awaiting_venue_callback"].includes(errand.state);
+      const answer =
+        options.dialReason === "owner_resume" && this.#store.answerToTake(errand.errandId);
+      let tooLate: string | undefined;
       const result = await this.#sendDial(
         dial,
         { targetDeviceRole: settings.defaultOutboundDeviceRole },
         {
-          isAllowed: () => !isGoalCall(errand.errandId) || !!this.#options.goalCalls?.retry(errand),
+          isAllowed: () => {
+            if (answer) tooLate = this.#tooLate(errand, answer.usefulUntil);
+            return (
+              !tooLate && (!isGoalCall(errand.errandId) || !!this.#options.goalCalls?.retry(errand))
+            );
+          },
+          isOpen: () => !this.#venueCallableFrom(errand, !!answer),
           before: isWaiting ? errand : { ...errand, ...dueAt(nowIso) },
         },
       );
-      if (result.status === "stopped") return "superseded";
+      if (result.status === "stopped") {
+        if (tooLate) await this.#cancelErrand(errand, options.effectKey, tooLate, tooLate);
+        return "superseded";
+      }
       if (result.status === "unsent") {
         if (!result.isClosed) return "busy";
         await this.#untilOpening(this.#store.getErrand(errand.errandId)!, this.#now());
@@ -8805,8 +8932,7 @@ export class OutboundErrandOrchestrator {
   }
 
   #isPendingDecision(cardId: string): boolean {
-    const card = this.#store.getDecisionCard(cardId);
-    return card?.state === "pending" && Date.parse(card.expiresAt) > this.#now().getTime();
+    return this.#store.getDecisionCard(cardId)?.state === "pending";
   }
 
   #wakeDecisionWaiter(cardId: string, answer: string): void {

@@ -171,6 +171,33 @@ const EN = {
     cutOffOnDial:
       "Overseer restarted while placing this call, so it is unknown whether the venue was reached. Check with them before repeating the errand.",
   },
+  /** What the owner reads who has answered the question of a venue. */
+  answered: {
+    calling: (venue: string) => `I have your answer and am calling ${venue} now.`,
+    callsAt: (venue: string, at: string) => `I have your answer and will call ${venue} at ${at}.`,
+    callsWhenFree: (venue: string) =>
+      `I have your answer and will call ${venue} as soon as the phone is free.`,
+    unclear: "I have your answer, but it is not certain that the call went out.",
+    title: "Call planned",
+    lockScreen: "A call for your phone errand is planned",
+    followup: (at: string) => `call planned (${at})`,
+  },
+  /** What the owner reads who answers a question after it closed. */
+  late: {
+    answered: (answer: string) => `You had already answered this: ${answer}.`,
+    newer: "There is a newer question about this errand, so this answer was not used.",
+    closed: "This question no longer waits for an answer, so yours was not used.",
+    over: {
+      confirmed: "This errand is already confirmed, so your answer was not used.",
+      declined: "The venue has turned this errand down since then, so your answer was not used.",
+      cancelled: "This errand was cancelled, so your answer was not used.",
+      failed: "This errand has failed since then, so your answer was not used.",
+    },
+    passed: (venue: string, at: string) =>
+      `This was about ${at}, which has passed. I did not call ${venue}, and the errand is closed.`,
+    passesFirst: (venue: string, at: string, opens: string) =>
+      `This was about ${at}, but ${venue} can only be called from ${opens}. I did not call, and the errand is closed.`,
+  },
   outcome: {
     and: (items: readonly string[]) => items.join(" and "),
     missing: {
@@ -424,6 +451,32 @@ const ES: ErrandTexts = {
       "Overseer se reinició durante esta llamada, así que no se sabe cómo acabó. Puede que el local ya haya hecho algo. Pregúntales antes de repetir el encargo.",
     cutOffOnDial:
       "Overseer se reinició mientras hacía esta llamada, así que no se sabe si llegó a contactar con el local. Pregúntales antes de repetir el encargo.",
+  },
+  answered: {
+    calling: (venue) => `Tengo tu respuesta y estoy llamando a ${venue}.`,
+    callsAt: (venue, at) => `Tengo tu respuesta y llamaré a ${venue} el ${at}.`,
+    callsWhenFree: (venue) =>
+      `Tengo tu respuesta y llamaré a ${venue} en cuanto el teléfono esté libre.`,
+    unclear: "Tengo tu respuesta, pero no es seguro que la llamada haya salido.",
+    title: "Llamada programada",
+    lockScreen: "Hay una llamada programada para tu encargo telefónico",
+    followup: (at) => `llamada programada (${at})`,
+  },
+  late: {
+    answered: (answer) => `Ya habías respondido a esto: ${answer}.`,
+    newer:
+      "Hay una pregunta más reciente sobre este encargo, así que esta respuesta no ha contado.",
+    closed: "Esta pregunta ya no espera respuesta, así que la tuya no ha contado.",
+    over: {
+      confirmed: "Este encargo ya está confirmado, así que tu respuesta no ha contado.",
+      declined: "El local ya ha rechazado este encargo, así que tu respuesta no ha contado.",
+      cancelled: "Este encargo se canceló, así que tu respuesta no ha contado.",
+      failed: "Este encargo ya no salió adelante, así que tu respuesta no ha contado.",
+    },
+    passed: (venue, at) =>
+      `Esto era para el ${at}, y ya ha pasado. No he llamado a ${venue} y el encargo queda cerrado.`,
+    passesFirst: (venue, at, opens) =>
+      `Esto era para el ${at}, pero a ${venue} no se le puede llamar hasta el ${opens}. No he llamado y el encargo queda cerrado.`,
   },
   outcome: {
     and: (items) =>

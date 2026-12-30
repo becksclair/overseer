@@ -2,9 +2,9 @@ import { isGoalCall } from "./phone-errand-goal.ts";
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import {
-  PHONE_DECISION_CARD_DEFAULT_TTL_MS,
   PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS,
   PHONE_INBOX_POST_REVIEW_TTL_MS,
+  PHONE_QUESTION_RENEWED_FOR_MS,
   phoneDecisionCardSchema,
   phoneDecisionReplyRequestSchema,
   phoneErrandAcceptedTermsSchema,
@@ -39,6 +39,7 @@ import {
   type VoiceLocale,
 } from "@overseer/protocol";
 import { z } from "zod";
+import { openCodingQuestions } from "./coding-starts.ts";
 import { errandTexts } from "./errand-texts.ts";
 import { ledgerHint } from "./ledger-hint.ts";
 import type { OutboundCallOutcome } from "./outbound-errand.ts";
@@ -201,6 +202,7 @@ type PhoneDecisionCardRow = {
   created_at: string;
   expires_at: string;
   answered_at: string | null;
+  useful_until: string | null;
 };
 
 const phoneInboxSchema = `
@@ -413,6 +415,32 @@ export function migrateSkyPhoneErrands(database: Database): void {
       "ALTER TABLE phone_errand_attempts ADD COLUMN wrapup_completed INTEGER NOT NULL DEFAULT 0 CHECK (wrapup_completed IN (0, 1));",
     );
   }
+}
+
+/**
+ * When what a card asks about has passed, and the card whose answer the next call of an errand takes
+ * to the venue. Neither is in the saved JSON, because an earlier release refuses that with a field it
+ * does not know, and then the whole inbox.
+ */
+const QUESTION_COLUMNS = [
+  ["phone_decision_cards", "useful_until"],
+  ["phone_errands", "answered_card_id"],
+] as const;
+
+export function addQuestionColumns(database: Database): void {
+  const missing = () =>
+    QUESTION_COLUMNS.filter(
+      ([table, column]) =>
+        !database.query("SELECT 1 FROM pragma_table_info(?) WHERE name = ?").get(table, column),
+    );
+  if (!missing().length) return;
+  // Another process that starts on this ledger may add them first.
+  database
+    .transaction(() => {
+      for (const [table, column] of missing())
+        database.run(`ALTER TABLE ${table} ADD COLUMN ${column} TEXT`);
+    })
+    .immediate();
 }
 
 /**
@@ -634,9 +662,35 @@ export type CreateDecisionCardInput = {
   options: readonly PhoneDecisionOption[];
   allowFreeText: boolean;
   createdAt?: string;
-  expiresAt?: string;
+  /** When what it is about has passed, so that a yes no longer helps. Unknown if left out. */
+  usefulUntil?: string | undefined;
   supersedePreviousForErrand?: boolean;
 };
+
+/** Renewed with a week to spare, however rarely an app looks. */
+const QUESTION_RENEWED_BEFORE_MS = PHONE_QUESTION_RENEWED_FOR_MS / 3;
+
+/**
+ * Of a row from before questions were renewed that ran out by the clock. Those had three days at
+ * most. A question that ran out since then did so while the daemon was off, and still waits.
+ */
+const ranOutBefore = (since: "created_at" | "updated_at") =>
+  `(expires_at <= ? AND julianday(expires_at) - julianday(${since}) < 7)`;
+
+/** Whether the reply is to the card as it is now. */
+export const isReplyTo = (card: PhoneDecisionCard, request: PhoneDecisionReplyRequest) =>
+  request.revision === card.revision &&
+  (!request.singleUseNonce || request.singleUseNonce === card.singleUseNonce);
+
+const DECISION_ITEM_KEY = "'phone-inbox:decision:' || card_id";
+/** The keys of the items whose question somebody still waits for. */
+const openQuestions = (database: Database) =>
+  [
+    `SELECT ${DECISION_ITEM_KEY} FROM phone_decision_cards WHERE state = 'pending'`,
+    openCodingQuestions(database),
+  ]
+    .filter(Boolean)
+    .join(" UNION ALL ");
 
 /** What a locked screen shows of a device that only its owner can put right. */
 const DEVICE_NEEDS_THEM: Record<VoiceLocale, string> = {
@@ -714,7 +768,11 @@ export class PhoneErrandStore {
     });
   }
   readonly #database: Database;
-  readonly #schedule: () => { expiry: string | null; work: string | null };
+  readonly #schedule: () => {
+    expiry: string | null;
+    question: string | null;
+    work: string | null;
+  };
 
   /** The request that an item is about. All that the inbox has of one is a single row there. */
   requestOf?: (item: PhoneInboxItem) => string | undefined;
@@ -723,13 +781,17 @@ export class PhoneErrandStore {
     this.#database = database;
     this.#schedule = ledgerHint(database, () =>
       database
-        .query<{ expiry: string | null; work: string | null }, []>(`
+        .query<{ expiry: string | null; question: string | null; work: string | null }, []>(`
           SELECT
             (SELECT min(due) FROM (
               SELECT min(expires_at) AS due FROM phone_inbox_items
               UNION ALL SELECT '' WHERE EXISTS (SELECT 1 FROM phone_inbox_items WHERE state = 'expired')
-              UNION ALL SELECT min(expires_at) FROM phone_decision_cards WHERE state = 'pending'
             )) AS expiry,
+            (SELECT min(due) FROM (
+              SELECT min(expires_at) AS due FROM phone_decision_cards WHERE state = 'pending'
+              UNION ALL SELECT min(expires_at) FROM phone_inbox_items
+                WHERE dedupe_key IN (${openQuestions(database)})
+            )) AS question,
             (SELECT min(due) FROM (
               SELECT min(callback_expected_until) AS due FROM phone_errands WHERE state = 'awaiting_venue_callback'
               UNION ALL SELECT min(next_retry_at) FROM phone_errands WHERE state = 'scheduled_retry'
@@ -743,13 +805,18 @@ export class PhoneErrandStore {
     );
     if (options?.ensureSchema) {
       migrateSkyPhoneErrands(database);
+      addQuestionColumns(database);
     }
   }
 
   /** Empty timestamps mean immediate work. Compare the canonical UTC deadlines on every wake. */
   scheduledWorkDue(nowIso: string) {
-    const { expiry, work } = this.#schedule();
-    return { purge: expiry !== null && expiry <= nowIso, process: work !== null && work <= nowIso };
+    const { expiry, question, work } = this.#schedule();
+    const renewal = new Date(Date.parse(nowIso) + QUESTION_RENEWED_BEFORE_MS).toISOString();
+    return {
+      purge: (expiry !== null && expiry <= nowIso) || (question !== null && question <= renewal),
+      process: work !== null && work <= nowIso,
+    };
   }
 
   /** Creates an isolated in-memory store with schema v68 migrated (for unit tests). */
@@ -757,6 +824,7 @@ export class PhoneErrandStore {
     const database = new Database(":memory:", { create: true, strict: true });
     database.exec("PRAGMA foreign_keys = ON");
     migrateSkyPhoneErrands(database);
+    addQuestionColumns(database);
     const store = new PhoneErrandStore(database);
     return {
       store,
@@ -1054,7 +1122,10 @@ export class PhoneErrandStore {
           )
           .run(errandId).changes;
       // A phone that shows the question takes it down.
-      if (retired) this.#inboxChanged();
+      if (retired) {
+        this.#closeQuestionItems(errandId, updatedAt);
+        this.#inboxChanged();
+      }
       this.#errandChanged(merged.originatingSessionId, merged.errandId);
       return merged;
     });
@@ -1531,14 +1602,9 @@ export class PhoneErrandStore {
   createDecisionCard(input: CreateDecisionCardInput): PhoneDecisionCard {
     return this.#runTx(() => {
       const createdAt = toCanonicalUtcIso(input.createdAt ?? new Date().toISOString());
-      const createdMs = Date.parse(createdAt);
-      const expiresAt = toCanonicalUtcIso(
-        input.expiresAt ??
-          new Date(
-            (Number.isFinite(createdMs) ? createdMs : Date.now()) +
-              PHONE_DECISION_CARD_DEFAULT_TTL_MS,
-          ).toISOString(),
-      );
+      const expiresAt = new Date(
+        Date.parse(createdAt) + PHONE_QUESTION_RENEWED_FOR_MS,
+      ).toISOString();
 
       let nextRevision = 1;
       if (input.errandId) {
@@ -1556,6 +1622,7 @@ export class PhoneErrandStore {
               "UPDATE phone_decision_cards SET state = 'superseded' WHERE errand_id = ? AND state = 'pending'",
             )
             .run(input.errandId);
+          this.#closeQuestionItems(input.errandId, createdAt);
         }
       }
 
@@ -1581,8 +1648,9 @@ export class PhoneErrandStore {
           `
           INSERT INTO phone_decision_cards (
             card_id, errand_id, session_id, revision, state, single_use_nonce,
-            payload_json, answer_json, idempotency_key, created_at, expires_at, answered_at
-          ) VALUES (?, ?, ?, ?, 'pending', ?, ?, NULL, NULL, ?, ?, NULL)
+            payload_json, answer_json, idempotency_key, created_at, expires_at, answered_at,
+            useful_until
+          ) VALUES (?, ?, ?, ?, 'pending', ?, ?, NULL, NULL, ?, ?, NULL, ?)
         `,
         )
         .run(
@@ -1601,6 +1669,7 @@ export class PhoneErrandStore {
           }),
           card.createdAt,
           card.expiresAt,
+          toOptionalCanonicalUtcIso(input.usefulUntil) ?? null,
         );
 
       this.#inboxChanged();
@@ -1613,6 +1682,31 @@ export class PhoneErrandStore {
       .query<PhoneDecisionCardRow, [string]>("SELECT * FROM phone_decision_cards WHERE card_id = ?")
       .get(cardId);
     return row ? rowToDecisionCard(row) : undefined;
+  }
+
+  /** When what the card asks about has passed, if she could tell as she asked. */
+  decisionUsefulUntil(cardId: string): string | undefined {
+    return (
+      this.#database
+        .query<{ until: string | null }, [string]>(
+          "SELECT useful_until AS until FROM phone_decision_cards WHERE card_id = ?",
+        )
+        .get(cardId)?.until ?? undefined
+    );
+  }
+
+  /** What the card asks about has passed, so nobody waits for the answer any more. */
+  expireDecisionCard({ cardId, errandId }: PhoneDecisionCard, nowIso: string): PhoneDecisionCard {
+    return this.#runTx(() => {
+      this.#database
+        .query(
+          "UPDATE phone_decision_cards SET state = 'expired' WHERE card_id = ? AND state = 'pending'",
+        )
+        .run(cardId);
+      if (errandId) this.#closeQuestionItems(errandId, nowIso);
+      this.#inboxChanged();
+      return this.getDecisionCard(cardId)!;
+    });
   }
 
   getPendingDecisionCardForErrand(errandId: string): PhoneDecisionCard | undefined {
@@ -1632,6 +1726,28 @@ export class PhoneErrandStore {
     return card && answer?.kind === "yes"
       ? { question: card.question, askedAt: card.createdAt, condition: card.freeTextReply }
       : undefined;
+  }
+
+  /** What the next call is for: the answer on this card, or an order of the owner without one. */
+  setAnswerToTake(errandId: string, cardId: string | null): void {
+    this.#database.run("UPDATE phone_errands SET answered_card_id = ? WHERE errand_id = ?", [
+      cardId,
+      errandId,
+    ]);
+  }
+
+  /** The answer that the next call takes to the venue, and until when a yes helps. */
+  answerToTake(errandId: string): { usefulUntil?: string | undefined } | undefined {
+    const row = this.#database
+      .query<PhoneDecisionCardRow, [string]>(
+        `SELECT * FROM phone_decision_cards
+         WHERE card_id = (SELECT answered_card_id FROM phone_errands WHERE errand_id = ?)`,
+      )
+      .get(errandId);
+    if (!row) return undefined;
+    const { options, selectedOptionId } = rowToDecisionCard(row);
+    const isYes = options.some(({ id, kind }) => id === selectedOptionId && kind === "yes");
+    return { usefulUntil: (isYes && row.useful_until) || undefined };
   }
 
   /** Whether the owner's last word since then was no. An older no was about another call. */
@@ -1658,25 +1774,24 @@ export class PhoneErrandStore {
       .run(sessionId, cardId);
   }
 
-  listPendingDecisionCards(nowIso = new Date().toISOString()): PhoneDecisionCard[] {
-    const canonicalNow = toCanonicalUtcIso(nowIso);
+  listPendingDecisionCards(): PhoneDecisionCard[] {
     const rows = this.#database
-      .query<PhoneDecisionCardRow, [string]>(
+      .query<PhoneDecisionCardRow, []>(
         `
         SELECT * FROM phone_decision_cards
-        WHERE state = 'pending' AND expires_at > ?
+        WHERE state = 'pending'
         ORDER BY created_at DESC
         LIMIT 50
       `,
       )
-      .all(canonicalNow);
+      .all();
     return rows.map(rowToDecisionCard);
   }
 
   /**
    * Answers a durable `PhoneDecisionCard` atomically and idempotently by
-   * `cardId + revision + clientRequestId`. Duplicate, stale, or expired replies return harmless
-   * non-mutating statuses (`already_answered`, `stale`, `expired`).
+   * `cardId + revision + clientRequestId`, however long ago it was asked. Duplicate, stale, or
+   * expired replies return harmless non-mutating statuses (`already_answered`, `stale`, `expired`).
    */
   answerDecisionCard(
     rawRequest: PhoneDecisionReplyRequest,
@@ -1733,29 +1848,17 @@ export class PhoneErrandStore {
         };
       }
 
-      if (card.state === "expired" || toCanonicalUtcIso(card.expiresAt) <= canonicalNow) {
-        if (card.state === "pending") {
-          this.#database
-            .query("UPDATE phone_decision_cards SET state = 'expired' WHERE card_id = ?")
-            .run(card.cardId);
-        }
-        const expiredCard = this.getDecisionCard(card.cardId) ?? {
-          ...card,
-          state: "expired" as const,
-        };
+      if (card.state === "expired") {
         return {
           ok: true,
           status: "expired" as const,
-          card: expiredCard,
-          ...(expiredCard.errandId ? { errandId: expiredCard.errandId } : {}),
+          card,
+          ...(card.errandId ? { errandId: card.errandId } : {}),
           note: "Decision card has expired.",
         };
       }
 
-      if (
-        request.revision !== card.revision ||
-        (request.singleUseNonce && request.singleUseNonce !== card.singleUseNonce)
-      ) {
+      if (!isReplyTo(card, request)) {
         return {
           ok: true,
           status: "stale" as const,
@@ -1813,6 +1916,7 @@ export class PhoneErrandStore {
           card.revision,
         );
 
+      if (card.errandId) this.#closeQuestionItems(card.errandId, canonicalNow);
       this.#inboxChanged();
       const updated = this.getDecisionCard(card.cardId)!;
       return {
@@ -1956,9 +2060,55 @@ export class PhoneErrandStore {
 
       onSave?.(effectiveItem);
       this.#expireTogether(effectiveItem);
+      this.#renewQuestions(effectiveItem.updatedAt);
       this.#inboxChanged();
       return effectiveItem;
     });
+  }
+
+  /** Keeps every question that somebody still waits for. It is not announced again. */
+  #renewQuestions(nowIso: string): number {
+    const after = (ms: number) => new Date(Date.parse(nowIso) + ms).toISOString();
+    const until = after(PHONE_QUESTION_RENEWED_FOR_MS);
+    const renewal = after(QUESTION_RENEWED_BEFORE_MS);
+    // First, so that its item is not taken for one of an open question.
+    const lapsed = this.#database
+      .query(
+        `UPDATE phone_decision_cards SET state = 'expired'
+         WHERE state = 'pending' AND ${ranOutBefore("created_at")}`,
+      )
+      .run(nowIso).changes;
+    return (
+      lapsed +
+      this.#database
+        .query(
+          "UPDATE phone_decision_cards SET expires_at = ? WHERE state = 'pending' AND expires_at <= ?",
+        )
+        .run(until, renewal).changes +
+      this.#database
+        .query(
+          `UPDATE phone_inbox_items SET expires_at = ?
+           WHERE expires_at <= ? AND NOT ${ranOutBefore("updated_at")}
+             AND dedupe_key IN (${openQuestions(this.#database)})`,
+        )
+        .run(until, renewal, nowIso).changes
+    );
+  }
+
+  /** Nobody waits for these answers any more, so their items stay no longer than any that was read. */
+  #closeQuestionItems(errandId: string, nowIso: string): void {
+    const until = new Date(Date.parse(nowIso) + PHONE_INBOX_POST_REVIEW_TTL_MS).toISOString();
+    this.#database
+      .query(
+        `UPDATE phone_inbox_items
+         SET state = 'acted', reviewed_at = COALESCE(reviewed_at, ?), updated_at = ?,
+             expires_at = min(expires_at, ?)
+         WHERE state IN ('unread', 'read') AND dedupe_key IN (
+           SELECT ${DECISION_ITEM_KEY} FROM phone_decision_cards
+           WHERE errand_id = ? AND state <> 'pending'
+         )`,
+      )
+      .run(nowIso, nowIso, until, errandId);
   }
 
   /** Puts what a device needs from the owner in the inbox once, or takes it out again. */
@@ -2045,6 +2195,7 @@ export class PhoneErrandStore {
         )
         .run(nextState, canonicalNow, canonicalNow, nextExpiryIso, itemId);
       this.#expireTogether(rowToInboxItem(row));
+      this.#renewQuestions(canonicalNow);
       this.#inboxChanged();
 
       const updated = this.#database
@@ -2099,14 +2250,15 @@ export class PhoneErrandStore {
     }
     const nowIso = toCanonicalUtcIso(options?.nowIso ?? new Date().toISOString());
     // A busy chat must not push past the limit the unread result of an errand or a job, the report of
-    // a call, or what only the owner can fix on a device.
+    // a call, what only the owner can fix on a device, or a question that somebody waits with.
     const rows = this.#database
       .query<PhoneInboxItemRow, [string, string | null, string | null, number]>(
         `
         SELECT * FROM (
           SELECT * FROM phone_inbox_items
           WHERE state <> 'expired' AND expires_at > ? AND (? IS NULL OR kind=?)
-          ORDER BY (errand_id IS NOT NULL OR kind IN ('call_summary', 'job_result', 'device_health'))
+          ORDER BY dedupe_key IN (${openQuestions(this.#database)}) DESC,
+            (errand_id IS NOT NULL OR kind IN ('call_summary', 'job_result', 'device_health'))
             AND state = 'unread' DESC,
             (priority = 'critical' AND state = 'unread') DESC, updated_at DESC
           LIMIT ?
@@ -2194,7 +2346,7 @@ export class PhoneErrandStore {
   getInboxSnapshot(nowIso = new Date().toISOString(), kind?: "whatsapp"): PhoneInboxSnapshot {
     const canonicalNow = toCanonicalUtcIso(nowIso);
     const items = this.listInboxItems({ nowIso: canonicalNow, limit: 200, kind });
-    const pendingDecisions = kind ? [] : this.listPendingDecisionCards(canonicalNow);
+    const pendingDecisions = kind ? [] : this.listPendingDecisionCards();
     const unreadCount = items.filter((item) => item.state === "unread").length;
     return phoneInboxSnapshotSchema.parse({
       items,
@@ -2205,25 +2357,16 @@ export class PhoneErrandStore {
     });
   }
 
-  /** Purges expired inbox items (review-then-delete) and expires overdue pending decision cards. */
-  purgeExpiredInboxItems(nowIso = new Date().toISOString()): {
-    purgedInboxCount: number;
-    expiredCardCount: number;
-  } {
+  /** Purges expired inbox items (review-then-delete), but no question that is still open. */
+  purgeExpiredInboxItems(nowIso = new Date().toISOString()): { purgedInboxCount: number } {
     const canonicalNow = toCanonicalUtcIso(nowIso);
     return this.#runTx(() => {
+      // The apps go by the time that they were given last.
+      if (this.#renewQuestions(canonicalNow)) this.#inboxChanged();
       const inboxDeleted = this.#database
         .query("DELETE FROM phone_inbox_items WHERE expires_at <= ? OR state = 'expired'")
         .run(canonicalNow);
-      const cardsExpired = this.#database
-        .query(
-          "UPDATE phone_decision_cards SET state = 'expired' WHERE state = 'pending' AND expires_at <= ?",
-        )
-        .run(canonicalNow);
-      return {
-        purgedInboxCount: inboxDeleted.changes,
-        expiredCardCount: cardsExpired.changes,
-      };
+      return { purgedInboxCount: inboxDeleted.changes };
     });
   }
 

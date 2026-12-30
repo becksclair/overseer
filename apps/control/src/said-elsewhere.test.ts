@@ -25,6 +25,7 @@ import { clockIn } from "./owner-clock.ts";
 import {
   describeRemovals,
   describeCovered,
+  describePromise,
   joinLate,
   listApprovals,
   MESSAGE_BYTES,
@@ -53,6 +54,18 @@ beforeEach(() => {
 afterEach(() => {
   ledger.close();
   setSystemTime();
+});
+
+test("a promise is told with the day once that is over", () => {
+  const promised = [{ at: Date.now() }];
+  const told = () =>
+    describePromise(ledger.database, MAC, promised, { mayTell: true, timeZone: "Europe/Madrid" });
+  setSystemTime(new Date("2026-11-20T22:30:00.000Z"));
+  expect(told()).toContain("That was at 15:00. It is 23:30 now.");
+  setSystemTime(new Date("2026-11-20T23:30:00.000Z"));
+  expect(told()).toContain(
+    "That was at Fri, 20 Nov 2026, 15:00. It is Sat, 21 Nov 2026, 00:30 now.",
+  );
 });
 
 /** What stands beside a summary in the thread of the computer that covers all until now. */

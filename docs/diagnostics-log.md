@@ -67,6 +67,10 @@ call, and do not attach one to a public issue.
   A spoken question about the camera and its answer stay, like any other words.
 - API keys, bearer tokens, cookies and other recognizable credentials, which
   are replaced with `[redacted]`.
+- The key of a saved draft, in the notes on the scripts of the plugin worker whose app it belongs to.
+  The plugin's message review names it, and it reads `[draft key]` there. This keeps the notes free of
+  it. It is no protection: without the owner's yes on the card the key sends nothing, the worker's own
+  record has it, and after a restart a key that the daemon has not met yet can be in a note.
 - File handles of the desktop tools, replaced with a short stand-in that is the
   same wherever the handle recurs.
 - Text for a protected field. When the Mac listed the target as a password

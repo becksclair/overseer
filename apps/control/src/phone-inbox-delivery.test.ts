@@ -312,6 +312,28 @@ describe("phone inbox delivery to a closed app", () => {
     expect(pushes).toHaveLength(2);
   });
 
+  test("a question that waits for weeks is told once and stays on the phone", async () => {
+    const ledger = openLedger();
+    const pushes: string[] = [];
+    const mine = phone(ledger, "Phone");
+    const { inbox } = delivery(ledger, async (token) => void pushes.push(token), mine);
+    const card = decision(ledger);
+    const key = `card:${card.cardId}:${card.revision}`;
+    inbox.wake();
+    inbox.acknowledge(mine, [key]);
+    for (let day = 1; day <= 60; day += 1) {
+      const now = inHours(24 * day);
+      if (!ledger.phoneErrands.scheduledWorkDue(now).purge) continue;
+      ledger.phoneErrands.purgeExpiredInboxItems(now);
+      inbox.wake();
+      expect(inbox.pending(mine)).toMatchObject({ pendingDecisions: [], current: [key] });
+    }
+    expect(pushes).toEqual(["token-1"]);
+    expect(ledger.phoneErrands.getInboxSnapshot().pendingDecisions).toMatchObject([
+      { cardId: card.cardId, createdAt: card.createdAt },
+    ]);
+  });
+
   test("retries a failed push until one is accepted", async () => {
     jest.useFakeTimers();
     cleanups.push(() => jest.useRealTimers());

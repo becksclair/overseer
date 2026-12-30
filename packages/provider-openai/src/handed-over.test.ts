@@ -181,6 +181,8 @@ async function call(
     /** The line drops. The app comes back for the same call with `reconnects`. */
     drops: (code?: "out_of_credits") => gateway.closeCall("session", { ...(code && { code }) }),
     reconnects: () => connect(true),
+    /** Overseer itself stops. */
+    stops: () => gateway.closeAll(),
     /** Goes to Analysis Mode and back, each time on another connection. */
     async visitsAnalysis() {
       gateway.setAnalysisMode("session", true);
@@ -1607,6 +1609,87 @@ describe("what she promises to words that were taken for talk", () => {
       }),
     ]);
     expect(c.questions).toHaveLength(asked);
+  });
+
+  test.each([
+    ["after the line dropped", true],
+    ["during the call", false],
+  ])(
+    "is handed over before Overseer stops %s, and nothing happens after that",
+    async (_, isLost) => {
+      const calls: FunctionCall[] = [];
+      let reads = 0;
+      const c = await promised({
+        openWork: () => (reads++, []),
+        judgePromise: async () => true,
+        onFunctionCall: async (request) => {
+          await Bun.sleep(1_000);
+          calls.push(request);
+        },
+      });
+      await Bun.sleep(1_000);
+      c.says("Good, thanks.");
+      await Bun.sleep(8_000);
+      if (isLost) c.drops();
+      await c.stops();
+      const read = reads;
+      expect(calls).toMatchObject([
+        { name: "delegate_to_operator", promised: [{ reply: PROMISE }], afterHangUp: true },
+      ]);
+      await Bun.sleep(130_000);
+      expect(calls).toHaveLength(1);
+      expect(reads).toBe(read);
+    },
+  );
+
+  test.each([
+    ["a promise, and the owner has just hung up", TALK, PROMISE, "hangs up"],
+    ["a request that the hang-up overtook", verdict("delegate", 0.9), "Mm-hm.", "hangs up"],
+    ["a promise, and nobody came back in time", TALK, PROMISE, "gives up"],
+  ] as const)("is waited for at a stop: %s", async (_, intent, reply, end) => {
+    const calls: FunctionCall[] = [];
+    const c = await call(intent, {
+      judgePromise: async () => {
+        await Bun.sleep(500);
+        return true;
+      },
+      onFunctionCall: async (request) => {
+        await Bun.sleep(1_000);
+        calls.push(request);
+      },
+    });
+    c.says(CORRECTION);
+    c.sheSays(reply);
+    if (end === "hangs up") c.hangsUp();
+    else {
+      c.drops();
+      await Bun.sleep(60_001);
+    }
+    expect(calls).toEqual([]);
+    await c.stops();
+    expect(calls).toMatchObject([{ instruction: CORRECTION, afterHangUp: true }]);
+  });
+
+  test("does not hold up a stop once a Reset has cleared it", async () => {
+    const c = await call(TALK, promises());
+    c.says(CORRECTION);
+    c.sheSays(PROMISE);
+    c.drops();
+    await Bun.sleep(1_000);
+    c.resets();
+    expect(c.stops()).toBeUndefined();
+  });
+
+  test("that was none leaves nothing to a stop", async () => {
+    let reads = 0;
+    const c = await promised({ openWork: () => (reads++, []), judgePromise: async () => false });
+    await Bun.sleep(1_000);
+    c.drops();
+    await c.stops();
+    const read = reads;
+    await Bun.sleep(130_000);
+    expect(c.calls).toEqual([]);
+    expect(reads).toBe(read);
   });
 
   /** As before, nobody starts what was only said when the line dropped. */

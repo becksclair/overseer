@@ -1,8 +1,13 @@
-import { describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PHONE_INBOX_POST_REVIEW_TTL_MS, type PhoneInboxItem } from "@overseer/protocol";
+import {
+  phoneDecisionCardSchema,
+  PHONE_INBOX_POST_REVIEW_TTL_MS,
+  type PhoneInboxItem,
+} from "@overseer/protocol";
 import { Ledger, SCHEMA_VERSION } from "./ledger.ts";
 import {
   ownerPhoneThrottleScope,
@@ -10,7 +15,11 @@ import {
   SqlitePhoneAuthThrottleStore,
   type PhoneAuthSecurityAlert,
 } from "./phone-auth-throttle.ts";
-import { PhoneErrandStore, purgePhoneErrandsForSession } from "./phone-errand-store.ts";
+import {
+  addQuestionColumns,
+  PhoneErrandStore,
+  purgePhoneErrandsForSession,
+} from "./phone-errand-store.ts";
 
 const T0 = "2026-12-19T10:00:00.000Z";
 const T1 = "2026-12-19T12:00:00.000Z";
@@ -39,6 +48,49 @@ function makeInboxItem(overrides: Partial<PhoneInboxItem> = {}): PhoneInboxItem 
     ...overrides,
   };
 }
+
+const askOwner = (store: PhoneErrandStore, question = "Is 95 € fine?", createdAt = T0) => {
+  const card = store.createDecisionCard({
+    errandId: "errand_1",
+    sessionId: "owner-1",
+    title: "Decision needed",
+    question,
+    lockScreenPrompt: "Decision needed",
+    urgency: "normal",
+    options: [
+      { id: "yes", label: "Yes", kind: "yes" },
+      { id: "no", label: "No", kind: "no" },
+    ],
+    allowFreeText: true,
+    createdAt,
+  });
+  store.upsertInboxItem(
+    makeInboxItem({
+      itemId: `item-${card.cardId}`,
+      kind: "owner_decision",
+      decisionCardId: card.cardId,
+      dedupeKey: `phone-inbox:decision:${card.cardId}`,
+      createdAt,
+      updatedAt: createdAt,
+      expiresAt: new Date(Date.parse(createdAt) + 72 * 60 * 60 * 1000).toISOString(),
+    }),
+  );
+  return card;
+};
+
+const asked = () => {
+  const ctx = PhoneErrandStore.inMemory();
+  ctx.store.createErrand({
+    errandId: "errand_1",
+    originatingSessionId: "owner-1",
+    venueName: "Taller Norte",
+    normalizedPhone: "+34900111222",
+    goal: "Brake repair",
+    state: "awaiting_owner_input",
+    createdAt: T0,
+  });
+  return { ...ctx, card: askOwner(ctx.store) };
+};
 
 describe("PhoneErrandStore durable operations and v68 schema", () => {
   test("creates, updates, persists across SQLite reopen, and locks commitments monotonically", () => {
@@ -238,7 +290,6 @@ describe("PhoneErrandStore durable operations and v68 schema", () => {
         ],
         allowFreeText: true,
         createdAt: T0,
-        expiresAt: T1,
       });
 
       // Creating a second card for the same errand supersedes card1 and increments revision.
@@ -255,7 +306,6 @@ describe("PhoneErrandStore durable operations and v68 schema", () => {
         ],
         allowFreeText: true,
         createdAt: T0,
-        expiresAt: T1,
       });
       expect(card2.revision).toBe(2);
 
@@ -313,32 +363,251 @@ describe("PhoneErrandStore durable operations and v68 schema", () => {
       );
       expect(dup).toMatchObject({ ok: true, status: "already_answered" });
       expect(dup.card?.selectedOptionId).toBe("yes");
+    } finally {
+      ctx.close();
+    }
+  });
 
-      // Expired card returns harmless expired.
-      const card3 = ctx.store.createDecisionCard({
+  describe("a question to the owner", () => {
+    const DAY = 24 * 60 * 60 * 1000;
+    const after = (days: number) => new Date(Date.parse(T0) + days * DAY).toISOString();
+    /** What the daemon does on its rounds, once a day. */
+    const live = (store: PhoneErrandStore, from: number, to: number) => {
+      let renewals = 0;
+      for (let day = from; day <= to; day += 1) {
+        if (!store.scheduledWorkDue(after(day)).purge) continue;
+        store.purgeExpiredInboxItems(after(day));
+        renewals += 1;
+      }
+      return renewals;
+    };
+
+    test("stays, read or not, for as long as the errand waits for the answer", () => {
+      const { store, card, close } = asked();
+      try {
+        store.markInboxItemReviewed(`item-${card.cardId}`, "read", after(1));
+        // A few times in ten weeks, not on each round.
+        expect(live(store, 1, 70)).toBeLessThan(12);
+
+        const { items, pendingDecisions } = store.getInboxSnapshot(after(70));
+        expect(items).toMatchObject([{ decisionCardId: card.cardId, state: "read" }]);
+        expect(pendingDecisions).toMatchObject([
+          { cardId: card.cardId, revision: 1, state: "pending", createdAt: T0 },
+        ]);
+        // The apps close what is past its time, and a browser's timer holds no more than 24 days.
+        for (const { expiresAt } of [...items, ...pendingDecisions]) {
+          expect(expiresAt > after(76)).toBe(true);
+          expect(expiresAt <= after(94)).toBe(true);
+        }
+
+        const reply = {
+          cardId: card.cardId,
+          revision: 1,
+          clientRequestId: "late",
+          selectedOptionId: "yes",
+        };
+        expect(store.answerDecisionCard(reply, after(70)).status).toBe("accepted");
+        expect(store.getInboxSnapshot(after(70))).toMatchObject({
+          items: [{ state: "acted" }],
+          pendingDecisions: [],
+        });
+        live(store, 70, 72);
+        expect(store.listInboxItems({ includeExpired: true })).toEqual([]);
+      } finally {
+        close();
+      }
+    });
+
+    test("stays although the daemon was off for a month", () => {
+      const { store, card, close } = asked();
+      try {
+        live(store, 30, 30);
+        const { items, pendingDecisions } = store.getInboxSnapshot(after(30));
+        expect(items).toMatchObject([{ decisionCardId: card.cardId }]);
+        expect(pendingDecisions).toMatchObject([{ cardId: card.cardId, state: "pending" }]);
+        expect(pendingDecisions[0]!.expiresAt > after(36)).toBe(true);
+      } finally {
+        close();
+      }
+    });
+
+    test("does not come back if it had run out before questions stayed", () => {
+      const { store, database, card, close } = asked();
+      try {
+        // Asked by an earlier release, which gave the card a day and its item three.
+        database.run("UPDATE phone_decision_cards SET expires_at = ?", [after(1)]);
+        database.run("UPDATE phone_inbox_items SET expires_at = ?", [after(3)]);
+        live(store, 4, 4);
+        expect(store.getInboxSnapshot(after(4))).toMatchObject({ items: [], pendingDecisions: [] });
+        expect(store.getDecisionCard(card.cardId)?.state).toBe("expired");
+      } finally {
+        close();
+      }
+    });
+
+    test("leaves no item that stays if it had run out, whatever arrives before the first round", () => {
+      const { store, database, card, close } = asked();
+      try {
+        database.run("UPDATE phone_decision_cards SET expires_at = ?", [after(1)]);
+        database.run("UPDATE phone_inbox_items SET expires_at = ?", [after(3)]);
+        const other = { itemId: "other", dedupeKey: "other", updatedAt: after(2) };
+        store.upsertInboxItem(makeInboxItem(other));
+        expect(store.getDecisionCard(card.cardId)?.state).toBe("expired");
+        live(store, 2, 4);
+        const { items, pendingDecisions } = store.getInboxSnapshot(after(4));
+        expect(items.map(({ decisionCardId }) => decisionCardId)).not.toContain(card.cardId);
+        expect(pendingDecisions).toEqual([]);
+      } finally {
+        close();
+      }
+    });
+
+    test("can be kept by a store that makes its own tables", () => {
+      const database = new Database(":memory:", { strict: true });
+      const store = new PhoneErrandStore(database, { ensureSchema: true });
+      const { cardId } = store.createDecisionCard({
         sessionId: "owner-1",
-        title: "Expiring card",
-        question: "Proceed?",
+        title: "Decision needed",
+        question: "Is Friday fine?",
         lockScreenPrompt: "Decision needed",
         urgency: "normal",
         options: [{ id: "yes", label: "Yes", kind: "yes" }],
         allowFreeText: false,
-        createdAt: T0,
-        expiresAt: T1,
+        usefulUntil: after(9),
       });
-      const expired = ctx.store.answerDecisionCard(
-        {
-          cardId: card3.cardId,
-          revision: 1,
-          clientRequestId: "req-late",
-          selectedOptionId: "yes",
-        },
-        T2,
-      );
-      expect(expired).toMatchObject({ ok: true, status: "expired" });
-    } finally {
-      ctx.close();
-    }
+      expect(store.decisionUsefulUntil(cardId)).toBe(after(9));
+      database.close();
+    });
+
+    test("can still be read by the release before, whatever date it is about", () => {
+      const { store, database, close } = asked();
+      try {
+        const { cardId } = store.createDecisionCard({
+          ...askOwner(store),
+          cardId: "dated",
+          options: [{ id: "yes", label: "Yes", kind: "yes" }],
+          usefulUntil: after(9),
+        });
+        expect(store.decisionUsefulUntil(cardId)).toBe(after(9));
+        // How v19.16.2 reads a row. It refuses fields that it does not know.
+        const row = database
+          .query<Record<string, string>, [string]>(
+            "SELECT * FROM phone_decision_cards WHERE card_id = ?",
+          )
+          .get(cardId)!;
+        const read = phoneDecisionCardSchema.safeParse({
+          ...JSON.parse(row.payload_json!),
+          cardId: row.card_id,
+          errandId: row.errand_id,
+          sessionId: row.session_id,
+          revision: row.revision,
+          state: row.state,
+          singleUseNonce: row.single_use_nonce,
+          createdAt: row.created_at,
+          expiresAt: row.expires_at,
+        });
+        expect(read.error).toBeUndefined();
+      } finally {
+        close();
+      }
+    });
+
+    test("can have a date also in a ledger from the release before", () => {
+      const dir = mkdtempSync(join(tmpdir(), "overseer-errand-store-"));
+      try {
+        const file = join(dir, "ledger.sqlite");
+        const before = new Ledger(file);
+        for (const [table, column] of [
+          ["phone_decision_cards", "useful_until"],
+          ["phone_errands", "answered_card_id"],
+        ])
+          before.database.run(`ALTER TABLE ${table} DROP COLUMN ${column}`);
+        before.close();
+
+        // Two that start at once. The other one tries as the first is about to add the column.
+        const first = new Database(file, { strict: true });
+        const other = new Database(file, { strict: true });
+        const alter = first.run.bind(first);
+        spyOn(first, "run").mockImplementation((...args: Parameters<typeof alter>) => {
+          expect(() => addQuestionColumns(other)).toThrow("database is locked");
+          return alter(...args);
+        });
+        addQuestionColumns(first);
+        addQuestionColumns(other);
+        first.close();
+        other.close();
+
+        const ledger = new Ledger(file);
+        const { cardId } = ledger.phoneErrands.createDecisionCard({
+          sessionId: "owner-1",
+          title: "Decision needed",
+          question: "Is Friday fine?",
+          lockScreenPrompt: "Decision needed",
+          urgency: "normal",
+          options: [{ id: "yes", label: "Yes", kind: "yes" }],
+          allowFreeText: false,
+          usefulUntil: after(9),
+        });
+        expect(ledger.phoneErrands.decisionUsefulUntil(cardId)).toBe(after(9));
+        ledger.close();
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    test.each(["confirmed", "declined", "cancelled", "failed"] as const)(
+      "goes once the errand is %s",
+      (state) => {
+        const { store, close } = asked();
+        try {
+          store.updateErrand("errand_1", { state, updatedAt: after(5) });
+          expect(store.getInboxSnapshot(after(5))).toMatchObject({
+            items: [{ state: "acted", expiresAt: after(6) }],
+            pendingDecisions: [],
+            unreadCount: 0,
+          });
+        } finally {
+          close();
+        }
+      },
+    );
+
+    test("goes when a newer one takes its place, which stays", () => {
+      const { store, card, close } = asked();
+      try {
+        const newer = askOwner(store, "And 90 €?", after(10));
+        const { items, pendingDecisions } = store.getInboxSnapshot(after(10));
+        expect(items.find(({ decisionCardId }) => decisionCardId === card.cardId)?.state).toBe(
+          "acted",
+        );
+        expect(pendingDecisions.map(({ cardId }) => cardId)).toEqual([newer.cardId]);
+        live(store, 10, 40);
+        expect(store.listInboxItems({ includeExpired: true })).toMatchObject([
+          { decisionCardId: newer.cardId, state: "unread" },
+        ]);
+      } finally {
+        close();
+      }
+    });
+
+    test("is not pushed out of the list by newer results, also once it was read", () => {
+      const { store, card, close } = asked();
+      try {
+        store.markInboxItemReviewed(`item-${card.cardId}`, "read", after(1));
+        for (let count = 0; count < 5; count += 1)
+          store.upsertInboxItem(
+            makeInboxItem({
+              itemId: `result-${count}`,
+              dedupeKey: `result-${count}`,
+              updatedAt: after(2),
+            }),
+          );
+        const kept = store.listInboxItems({ nowIso: after(2), limit: 5 });
+        expect(kept.some(({ decisionCardId }) => decisionCardId === card.cardId)).toBe(true);
+      } finally {
+        close();
+      }
+    });
   });
 
   test("WhatsApp updates need neither a phone errand nor a call session", () => {
@@ -616,10 +885,9 @@ describe("PhoneErrandStore durable operations and v68 schema", () => {
           options: [{ id: "yes", label: "Yes", kind: "yes" }],
           allowFreeText: false,
           createdAt: T0,
-          expiresAt: T2,
         });
       }
-      const pending = ctx.store.listPendingDecisionCards(T1);
+      const pending = ctx.store.listPendingDecisionCards();
       expect(pending).toHaveLength(50);
       const snapshot = ctx.store.getInboxSnapshot(T1);
       expect(snapshot.pendingDecisions).toHaveLength(50);
