@@ -3451,7 +3451,8 @@ export class OutboundErrandOrchestrator {
   matchInboundCallbackContext(input: {
     callerNumber?: string | null;
     phoneSessionId: string;
-    locale?: OutboundTargetLanguage;
+    /** The language of the voice that answers, which need not be that of the caller's number. */
+    locale: OutboundTargetLanguage;
   }): InboundCallbackContext | undefined {
     const nowIso = this.#now().toISOString();
     const candidates = this.#store.findPendingCallbackCandidates(input.callerNumber, nowIso);
@@ -3473,16 +3474,10 @@ export class OutboundErrandOrchestrator {
       startedAt: nowIso,
     });
 
-    const settings = this.#options.getPhoneLineSettings();
-    const locale: OutboundTargetLanguage =
-      input.locale ??
-      inferLanguageFromPhoneNumber(normalizedCaller) ??
-      (settings.inboundPersonaId === "kate-public" ? "en" : "es-ES");
-
     return {
       phoneSessionId: input.phoneSessionId,
       matchMode: candidates.matchMode,
-      promptHint: buildNonDisclosingCallbackHint(candidates.matchMode, locale),
+      promptHint: buildNonDisclosingCallbackHint(candidates.matchMode, input.locale),
       candidateErrandIds: candidateIds,
     };
   }
