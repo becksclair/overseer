@@ -495,6 +495,8 @@ export class JobAlerts {
    * `answerId` of the other. It is kept like those times.
    */
   readonly #arrivals = new Map<string, Arrival>();
+  /** For each open job, whether her answers leave out what a worker left undone, by the words of both. */
+  readonly #leftOut = new Map<string, ReadonlyMap<string, boolean>>();
   /** When an app was last closed or lost its connection. */
   #leftAt = Number.NEGATIVE_INFINITY;
   #start: ReturnType<typeof setTimeout> | undefined;
@@ -894,7 +896,10 @@ export class JobAlerts {
     const terminal = this.#event(sessionId, terminalSequence);
     const task = ledger.taskDispatchForCommand(commandId);
     const isFromCall = task !== null && ledger.isFromCall(task);
-    const drop = () => this.#database.run("DELETE FROM job_alerts WHERE task_id = ?", [key]);
+    const drop = () => {
+      this.#leftOut.delete(key);
+      this.#database.run("DELETE FROM job_alerts WHERE task_id = ?", [key]);
+    };
     if (!terminal) return void drop();
     // What the owner cancelled is no news to them. Work that stopped by itself says why.
     const stopped = terminal.type === "TaskCancelled" && terminal.payload.reason;
@@ -905,11 +910,10 @@ export class JobAlerts {
     const workers = readWorkers();
     // The answer is not complete while they work, and their end brings this back here.
     if (workers.running && (isCalledOff || (!workers.onCard && !workers.onlyLooks))) return;
-    // So does the end of a message to this job that has what a worker found, and may tell it itself.
+    // So does the end of a message to this job that a worker found something for. It may tell it itself.
     const isAtWork = (message: string) =>
       this.#endOf(sessionId, message)?.terminalEventSequence === null;
-    if (workers.finished.some(({ message, toldAt }) => message && toldAt && isAtWork(message)))
-      return;
+    if (workers.finished.some(({ message }) => message && isAtWork(message))) return;
     // What finished in this very millisecond could not be told from what follows it.
     if (workers.running && workers.finished.some(({ at }) => at === checkedAt)) {
       await Bun.sleep(1);
@@ -1040,21 +1044,42 @@ export class JobAlerts {
     };
 
     // The answer can only cover what the job had received by then, and a silent end covers nothing.
-    // That something was not done is read beside it all the same: the answer can be about what was
-    // done, and leave this out. A message that was passed on to this job has an answer of its own,
-    // for what it was given.
-    const wasAtHand = ({ toldAt, message }: JobWorkers["finished"][number]) =>
-      toldAt !== undefined &&
-      [terminal, message ? this.#answerOf(sessionId, message) : undefined].some(
-        (end) =>
-          end && !(end.type === "TaskCompleted" && end.payload.isSilent) && toldAt <= end.createdAt,
+    // A message that was passed on to this job has an answer of its own, for what it was given.
+    const answersOf = ({ message }: JobWorkers["finished"][number]) =>
+      [terminal, message && this.#answerOf(sessionId, message)].flatMap((end) =>
+        end && !(end.type === "TaskCompleted" && end.payload.isSilent) ? [end] : [],
       );
-    const received = workers.finished.filter(
-      (result) =>
-        (!isCalledOff || result.isOwed) &&
-        (result.isUndone || !wasAtHand(result)) &&
-        (!toldThrough || result.at >= toldThrough),
+    const wasAtHand = (result: JobWorkers["finished"][number]) => {
+      const { toldAt } = result;
+      return toldAt !== undefined && answersOf(result).some((end) => toldAt <= end.createdAt);
+    };
+    /**
+     * That something was not done is news beside the answer that had it at hand: that can be about
+     * what was done, and leave this out. In the chat, a model reads whether it does.
+     */
+    const isLeftOut = async (result: JobWorkers["finished"][number]) => {
+      const answers = answersOf(result).flatMap((end) =>
+        end.type === "TaskCompleted" && end.payload.summary ? [end.payload.summary] : [],
+      );
+      const isReadable = () => isTaskReadable() && result.sources !== "kept-out";
+      if (isFromCall || !this.options.judge || !answers.length || !isReadable()) return true;
+      const words = JSON.stringify([result.text, answers]);
+      const known = this.#leftOut.get(key);
+      if (known?.has(words)) return known.get(words)!;
+      const { request } = this.#requested(row);
+      const input = { request, result: result.text, said: answers, asked: [], callPlaced: false };
+      const ask = () => this.options.judge?.(input, commandId);
+      const read = await askWhile(isReadable, ask, this.options.onError);
+      if (read) this.#leftOut.set(key, new Map(known).set(words, !read.told));
+      return !read?.told;
+    };
+    const unsettled = workers.finished.filter(
+      (result) => (!isCalledOff || result.isOwed) && (!toldThrough || result.at >= toldThrough),
     );
+    const isReceived = await Promise.all(
+      unsettled.map((result) => !wasAtHand(result) || (result.isUndone && isLeftOut(result))),
+    );
+    const received = unsettled.filter((_, index) => isReceived[index]);
     // The chat shows nothing of what a worker found, so what the call found told is looked at again.
     const ofFound = await readEach(
       received.filter(isHeardOnCall),
@@ -1191,7 +1216,7 @@ export class JobAlerts {
     if (isTooEarly()) return;
     const afterMessage = ({ words }: Message) => this.options.afterMessage(sessionId, words);
     // The chat does not show these, so they stay in the inbox, among what was read.
-    const setAside = open.filter((part) => part.of && standing?.get(part) === "");
+    const setAside = open.filter((part) => part.of && standing?.has(part));
     open = open.filter((part) => standing?.get(part) !== "");
     const wordsOf = (part: Part) => standing?.get(part) ?? part.text;
 
@@ -1892,16 +1917,14 @@ export class JobAlerts {
       if (!own.length) continue;
       const holding = own.filter((index) => !gone.includes(index));
       const kept = holding.every((index) => polite.includes(index)) ? [] : holding;
-      if (part.of) {
-        if (!kept.length) left.set(part, "");
-        continue;
-      }
+      // What a worker found stays whole, but for what it says of a card that another request has now.
+      if (part.of && kept.length && !part.of.takenOver) continue;
       const text = kept
         .map((index) => lines[index]!.text)
         .join("")
         .trim();
       // The job is over, so what she was still at when she wrote it comes to nothing by itself.
-      const isStuck = !isRunning && kept.some((index) => unfinished.includes(index));
+      const isStuck = !part.of && !isRunning && kept.some((index) => unfinished.includes(index));
       if (isStuck) left.set(part, `${text} ${this.options.nothingMoreComes(row.session_id)}`);
       else if (kept.length < own.length) left.set(part, text);
     }

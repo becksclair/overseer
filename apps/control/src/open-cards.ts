@@ -166,6 +166,15 @@ export function openCardOf(
   return states.some(({ state }) => state === "approved") ? "approved" : "waiting";
 }
 
+/**
+ * Adds the helpers with such a card to work that is selected by its kind and ID. Since a restart they
+ * are at work no more, but go on once the owner has answered.
+ */
+export const helpersOnCards = (database: Database): string =>
+  tableExists(database, "open_cards")
+    ? "UNION ALL SELECT 'helper', agent_id FROM open_cards WHERE state IN ('aside', 'approved')"
+    : "";
+
 /** How each card that can outlive the call that asked stands, for the records of its helper. */
 export function openCardStates(database: Database): ReadonlyMap<string, OpenCardState> {
   if (!tableExists(database, "open_cards")) return new Map();

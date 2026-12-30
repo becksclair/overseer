@@ -2054,10 +2054,12 @@ async function afterCall({
   const to = { kind: "task", id: taskId, sessionId: "voice-1" } as const;
   const [request] = ledger.requests.of(to);
   const messages = written.map((instruction, index) => {
-    const { id } = on(ledger, "voice-1").ask({ id: `message-${index}`, instruction });
+    const { ask, finish } = on(ledger, "voice-1");
+    const message = ask({ id: `message-${index}`, instruction });
+    finish(message, "Noted.");
     const turn = `accepted:message-${index}`;
     noteReceipt(ledger.database, request!.id, "change", { to: { kind: "helper", id: "h" }, turn });
-    return id;
+    return message.id;
   });
   if (isPrivate) recordSources(ledger.database, "voice-1", messages[0]!, "kept-out");
   const finished = found.map(({ cameAfter = 0, wasAtHand, for: place, ...one }) => ({

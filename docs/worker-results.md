@@ -114,9 +114,10 @@ say more than what was on the card, so it stays unread in the inbox until the ow
 message of Kate's names it in `replaces`. Whatever else the worker left for the earlier request is
 still told: what it found, what is not done yet, why it had failed, a card that the owner answered just
 before. What it filed can also say that it waits for the card. So the model that reads what still
-holds of a result is told that a later request goes on with that card (`takenOver`), and only a result
-that says nothing else is saved as read. A worker that was stopped before it filed anything has nothing
-to tell, and a draft that it saved (`savedDraft` on its `mcp_call`) is on record with the request.
+holds of a result is told that a later request goes on with that card (`takenOver`). What the result
+says of that card is left out, and the whole of it is saved as read. A worker that was stopped before
+it filed anything has nothing to tell, and a draft that it saved (`savedDraft` on its `mcp_call`) is
+on record with the request.
 
 A call that can do more than read and needs no card is noted before it goes out (`mcp_begun`), and its
 end by the `mcp_call` with the same ID. If the daemon is killed in between, the next start finds a
@@ -884,7 +885,8 @@ What a worker brought after the answer was written is read as newer than it. Wha
 before the job went on to something else is read as older, so "no draft was saved" goes where the answer
 says that it is saved. If a job was to do two things and only one was done, the other stays. That holds
 also if the job knew of it and its answer does not say so: something `undone` is always read beside the
-answer. What stays of it begins with "Earlier in this work".
+answer. If the answer in the chat had it at hand and does say so, the owner is not told a second time.
+What stays of it begins with "Earlier in this work".
 
 A courtesy goes if nothing else is left beside it. The records hold the reminders that were set since
 the job began as well, because work that came later can have moved one.

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import type { PluginMcpApproval } from "@overseer/protocol";
 import { FIREWORKS_GLM_MODEL } from "@overseer/operator-contract";
-import type { EntryJudges } from "@overseer/provider-openai";
+import type { EntryJudges, JobJudge } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -85,12 +85,14 @@ async function waiting(
     first = [],
     says = "It waits for you.",
     timing,
+    judgeJob,
   }: {
     files?: string[];
     handOver?: PhoneFiles["handOver"];
     first?: Step[];
     says?: string;
     timing?: { seenWaitMs: number };
+    judgeJob?: JobJudge;
   } = {},
 ) {
   const work = await startTypedWork(
@@ -98,6 +100,7 @@ async function waiting(
     {
       jobAlertTiming: { startDelayMs: 0, ...timing },
       judgeEntry: READS_CARDS,
+      ...(judgeJob && { judgeJob }),
       ...(handOver && { phoneFiles: sharing(handOver) }),
     },
     undefined,
@@ -214,6 +217,33 @@ test("a picture can be seen until a restart, and goes out after it as well", asy
   desk.approve(card);
   await until(() => its.approved() === "done");
   expect(its.sent()).toEqual(["send_message Pictured the lamp"]);
+});
+
+describe("what they asked for is still open while its card waits", () => {
+  test.each(ways)("after %s, until they say yes", async (_, end) => {
+    const its = await waiting();
+    const open = () => its.work.ledger.requests.open().map(({ id, state }) => ({ id, state }));
+    const asked = open();
+    expect(asked).toMatchObject([{ state: "waiting" }]);
+    const desk = await end(its);
+    await desk.card();
+    expect(open()).toEqual(asked);
+
+    its.work.followInWorkers(repeatsApproved());
+    desk.approve(its.card);
+    await until(() => open().length === 0, "the end of the request");
+    expect(its.sent()).toEqual([EIGHT]);
+  });
+
+  test("after a restart, until they say no", async () => {
+    const its = await waiting();
+    const desk = await ENDS["a restart"](its);
+    await desk.card();
+    expect(its.work.ledger.requests.open()).toHaveLength(1);
+    desk.approve(its.card, "deny");
+    await until(() => its.work.ledger.requests.open().length === 0, "the end of the request");
+    expect(its.sent()).toEqual([]);
+  });
 });
 
 describe("a yes is used once", () => {
@@ -875,6 +905,33 @@ const tellsInPlace =
     return ["write_to_owner", { message, covers: given(request), replaces: ids }];
   };
 
+/** Reads as a model would what her answers leave out. */
+const judge = (undone: string) => {
+  const read: { result: string; said: readonly string[] }[] = [];
+  const judgeJob: JobJudge = async ({ result, said }) => {
+    read.push({ result, said: said.map(String) });
+    const isTold = said.length > 0 && !result.includes(undone);
+    return { told: isTold, stands: "done", open: isTold ? [] : [0] };
+  };
+  return { read, judgeJob };
+};
+const leaves = (undone: string): Call => [
+  "report_result",
+  { outcome: "unknown", decision: "It is for Nora", uncertain: "Whether it suits", undone },
+];
+/** Then nothing has to go out any more. */
+const KNOWS: Call = [
+  "report_result",
+  { outcome: "answered", reference: "What Nora wrote", decision: "Nora knows already" },
+];
+const writing = ({ work }: Waiting) =>
+  work.requests.filter(({ tools }) => tools.includes("write_to_owner"));
+const isToldAll = ({ work }: Waiting) =>
+  work.ledger.database
+    .query<{ told_at: string | null }, []>("SELECT told_at FROM job_alerts")
+    .all()
+    .every(({ told_at }) => told_at !== null);
+
 describe("a request goes on with a change, which took its card away", () => {
   test.each([
     ["the helper", "its call", tells, FILES],
@@ -882,6 +939,7 @@ describe("a request goes on with a change, which took its card away", () => {
     // It had filed nothing by then, and all that it had done was to save the draft.
     ["the helper", "a kill", tells, SAVES],
     ["the request", "its call", passesOn, FILES],
+    ["the request", "a restart", passesOn, FILES],
   ] as const)("told to %s after %s, and tells nothing of it", async (_, since, change, first) => {
     const its = await waiting(PLAIN, undefined, { first: [first] });
     const desk = since === "its call" ? its.desk : await ENDS[since](its);
@@ -940,27 +998,45 @@ describe("a request goes on with a change, which took its card away", () => {
     expect(unread(its).join()).toContain(says);
   });
 
-  test.each<[string, Record<string, string>, string | undefined, string]>([
+  const FOUND = { decision: "The museum is closed" };
+  const UNDONE = { decision: "It is written", undone: "Book the museum" };
+  test.each<[string, Record<string, string>, string | undefined, string, Step]>([
     [
       "what was found, if the first answer said nothing",
-      { decision: "The museum is closed" },
+      FOUND,
       NOTHING_TO_ADD,
       "The museum is closed",
+      script("See you at nine"),
     ],
     [
       "what is not done, if the first answer left that out",
-      { decision: "It is written", undone: "Book the museum" },
+      UNDONE,
       undefined,
       "Book the museum",
+      script("See you at nine"),
     ],
-  ])("and still tells %s", async (_, found, says, left) => {
+    [
+      "what was found, if the change brings an answer too",
+      FOUND,
+      NOTHING_TO_ADD,
+      "The museum is closed",
+      KNOWS,
+    ],
+    [
+      "what is not done, if the change brings an answer too",
+      UNDONE,
+      undefined,
+      "Book the museum",
+      KNOWS,
+    ],
+  ])("and still tells %s", async (_, found, says, left, goesOn) => {
     const files: Step = [
       "report_result",
       { outcome: "answered", reference: "The page of the museum", ...found },
     ];
     const its = await waiting(PLAIN, undefined, { first: [files], ...(says && { says }) });
     const { work, desk } = its;
-    work.followInWorkers([script("See you at nine"), "answers"]);
+    work.followInWorkers([goesOn, "answers"]);
     const steps = [passesOn(), { says: "It is on a new card." }, tellsInPlace(left)];
     await desk.say("nine", "Make it nine", [], steps);
     await until(() => unread(its).includes(left), "what is left of the first request");
@@ -968,13 +1044,72 @@ describe("a request goes on with a change, which took its card away", () => {
     expect(told!.text).toContain(left);
   });
 
+  describe("and her answer to that has said that the new card waits", () => {
+    test("so nothing more is told until they have answered it", async () => {
+      const { read, judgeJob } = judge("Book the museum");
+      const its = await waiting(PLAIN, undefined, {
+        first: [leaves("Her yes on the card")],
+        judgeJob,
+        timing: { seenWaitMs: 0 },
+      });
+      const { work, desk } = its;
+      work.followInWorkers([
+        leaves("Her yes on the new card"),
+        script("See you at nine"),
+        "answers",
+      ]);
+      const says = "It is on a new card, which waits for you.";
+      const steps: Step[] = [passesOn(), ["wait_agent", { targets: [its.agentId] }], { says }];
+      await desk.say("nine", "Make it nine", [], steps);
+      const again = await desk.card(its.card);
+      await until(() => read.some(({ said }) => said.includes(says)), "the reading of her answer");
+      await until(() => isToldAll(its), "nothing to be told for now");
+      expect(writing(its)).toEqual([]);
+      expect(unread(its)).toContain(says);
+      expect(unread(its).join()).not.toContain("Still to do");
+
+      work.follow([tellsInPlace("Nora has it.")]);
+      desk.approve(again);
+      await until(() => unread(its).includes("Nora has it."), "her message to the owner");
+      expect(unread(its)).toEqual(["Nora has it."]);
+      expect(writing(its)[0]!.text).not.toContain("Her yes on the card");
+    });
+
+    test("but not what else is still to be done", async () => {
+      const { judgeJob } = judge("Book the museum");
+      const its = await waiting(PLAIN, undefined, { first: [leaves("Book the museum")], judgeJob });
+      const { work, desk } = its;
+      work.followInWorkers([script("See you at nine"), "answers"]);
+      const steps = [passesOn(), { says: "It is on a new card." }, tellsInPlace("Book the museum")];
+      await desk.say("nine", "Make it nine", [], steps);
+      await until(() => unread(its).includes("Book the museum"), "what is left of the first one");
+    });
+  });
+
+  test("and leaves out only what it said of its card, if she leaves the rest to the inbox", async () => {
+    const decision = "The museum is closed. The old card waits for your yes.";
+    const first: Step = [
+      "report_result",
+      { outcome: "answered", reference: "The page of the museum", decision },
+    ];
+    const its = await waiting(PLAIN, undefined, { first: [first], says: NOTHING_TO_ADD });
+    const { work, desk } = its;
+    work.followInWorkers([script("See you at nine"), "answers"]);
+    const steps: Step[] = [passesOn(), { says: "It is on a new card." }, { says: NOTHING_TO_ADD }];
+    await desk.say("nine", "Make it nine", [], steps);
+    const found = () => unread(its).filter((text) => text.includes("The museum is closed."));
+    await until(() => found().length > 0, "what was found in the inbox");
+    expect(found().join()).not.toContain("The old card");
+    // The rest of what the helper wrote is there to look up.
+    const { items } = work.ledger.phoneErrands.getInboxSnapshot();
+    const read = items.filter(({ state }) => state === "read");
+    expect(read.map(({ summary }) => summary).join()).toContain(decision);
+  });
+
   test("and leaves it to the answer to the change if that was given what came of it", async () => {
     const its = await waiting(PLAIN, undefined, { first: [FILES] });
     const { work, desk } = its;
-    work.followInWorkers([
-      ["report_result", { outcome: "answered", decision: "Nora knows already" }],
-      "answers",
-    ]);
+    work.followInWorkers([KNOWS, "answers"]);
     const steps: Step[] = [passesOn(), ["wait_agent", { targets: [its.agentId] }]];
     const says = "Nora knows already, so nothing goes out.";
     await desk.say("nine", "Leave it if she knows", [], [...steps, { says }]);

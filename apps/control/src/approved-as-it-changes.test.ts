@@ -65,15 +65,16 @@ const ORDERS = [
 
 /** What the helper sends after the change, and how the change reaches it. */
 type Change = { text: string; says: (agentId: string) => (request: string) => Call };
-const tells: Change["says"] = (target) => () => [
-  "send_input",
-  { target, message: "About second", interrupt: true, owner_asked: { see_first: false } },
-];
-/** One that waits for a card since a restart is not listed, and then she tells the helper herself. */
-const passesOn: Change["says"] = (target) => (request) => {
+const tellsIt =
+  (owner_asked: object): Change["says"] =>
+  (target) =>
+  () => ["send_input", { target, message: "About second", interrupt: true, owner_asked }];
+const tells = tellsIt({ see_first: false });
+/** They have given the new words themselves. */
+const messages = [{ to: "+12025550101", text: NINE }];
+const passesOn: Change["says"] = () => (request) => {
   const [open] = openRequestsIn(request.replaceAll('\\"', '"'));
-  if (!open) return tells(target)(request);
-  return ["change_request", { request_id: open.request_id, see_first: false }];
+  return ["change_request", { request_id: open!.request_id, see_first: false }];
 };
 
 /** `isAside`: the call that had put up the card is over, so the helper makes it again on their yes. */
@@ -99,7 +100,7 @@ async function inThisOrder(
       ),
     );
   const asks = (id: string, steps: Step[]) => {
-    work.follow([...steps, { says: "Done." }]);
+    work.followForWords([...steps, { says: "Done." }]);
     const input = task("mac", desk.socket.epoch, id, `About ${id}`);
     desk.socket.send({ ...input, source: "desktop" });
   };
@@ -180,7 +181,7 @@ async function inThisOrder(
   const came = { isApproved, unseen: sent(), cards: shown().size, sent: 0 };
   if (came.cards > 1) {
     const next = await desk.card();
-    expect(next.reason).toContain("You approved an earlier card of this work");
+    expect(next.reason).toMatch(/^You (approved an earlier card of this work|may already have)/u);
     desk.approve(next);
     await until(() => sent() > came.unseen, "what they approved");
   }
@@ -199,6 +200,15 @@ describe.each([
   ["at once", "and the answer is lost", AT_ONCE, NINE, passesOn, { isLost: true }],
   ["at once", "and the same words are sent again", AT_ONCE, EIGHT, passesOn, { isLost: true }],
   ["at once", "and she tells the helper herself", AT_ONCE, NINE, tells, {}],
+  ["at once", "and she tells it their exact words", AT_ONCE, NINE, tellsIt({ messages }), {}],
+  [
+    "at once",
+    "and she tells it their exact words, to go out unseen",
+    AT_ONCE,
+    NINE,
+    tellsIt({ messages, see_first: false }),
+    {},
+  ],
   ["by its helper", "and the answer arrives", ORDERS, NINE, passesOn, { isAside: true }],
   [
     "by its helper",
