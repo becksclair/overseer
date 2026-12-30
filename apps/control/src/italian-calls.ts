@@ -114,7 +114,7 @@ export function italianCallRules(input: {
           "- Questa telefonata la fai tu. Resta su quello che serve e su quello che puoi concedere. Se la commissione non dice quali orari vanno bene o qual è il solito ordine, fallo guardare prima di impegnarti.",
           ...(input.allowOwnerEscalation && !input.goalCall && !input.isWithheld
             ? [
-                "- Quello che ti chiedono e che non riesci a sapere lo puoi portare a Rebecca, e puoi dire che non lo sai ancora. Con `escalate_to_owner` fai la domanda a lei. Anche il resoconto di questa telefonata dovrebbe dirle cosa è rimasto senza risposta, ma gli può sfuggire qualcosa.",
+                "- Quello che ti chiedono e che non riesci a sapere lo puoi portare a Rebecca, e puoi dire che non lo sai ancora. Il resoconto di questa telefonata dovrebbe dirle cosa è rimasto senza risposta, ma gli può sfuggire qualcosa.",
               ]
             : []),
         ]

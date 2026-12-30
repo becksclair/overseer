@@ -246,8 +246,8 @@ export function buildPhoneCallContextBlock(input: {
     if (input.allowOwnerEscalation && !input.isWithheld)
       lines.push(
         isSpanish
-          ? "- Lo que te pregunten y no logres averiguar se lo puedes llevar a Rebecca, y puedes decir que todavía no lo sabes. Con `escalate_to_owner` le haces la pregunta a ella. El informe de esta llamada también debería decirle qué ha quedado sin respuesta, pero se le puede escapar algo."
-          : "- What they ask you and you cannot find out, you can take to Rebecca, and you can say that you do not know it yet. `escalate_to_owner` puts the question to her. The report of this call should also tell her what stayed unanswered, but it can miss something.",
+          ? "- Lo que te pregunten y no logres averiguar se lo puedes llevar a Rebecca, y puedes decir que todavía no lo sabes. El informe de esta llamada debería decirle qué ha quedado sin respuesta, pero se le puede escapar algo."
+          : "- What they ask you and you cannot find out, you can take to Rebecca, and you can say that you do not know it yet. The report of this call should tell her what stayed unanswered, but it can miss something.",
       );
   } else if (input.callDirection === "inbound") {
     lines.push(

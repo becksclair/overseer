@@ -51,7 +51,7 @@ test.each([
   [
     "en",
     /also where the (errand|brief) does not mention it/,
-    "should also tell her what stayed unanswered",
+    "should tell her what stayed unanswered",
   ],
   ["es-ES", /también si el encargo no lo nombra/, "debería decirle qué ha quedado sin respuesta"],
   [
