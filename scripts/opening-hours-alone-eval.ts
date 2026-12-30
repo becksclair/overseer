@@ -394,7 +394,10 @@ await Promise.all(
       const calls: Called[] = [];
       const began = performance.now();
       const reply = await play[on](said, worldOf(calls))
-        .catch((error: unknown) => `FAILED ${String(error)}`)
+        .catch((error: unknown) => {
+          meter.lost();
+          return `FAILED ${String(error)}`;
+        })
         .finally(release);
       const seconds = (performance.now() - began) / 1_000;
       const found = hoursOf.filter((id) =>

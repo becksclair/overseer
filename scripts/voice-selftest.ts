@@ -3711,7 +3711,9 @@ export async function placeCall(
   }
   const seconds = dialedAt ? (Date.now() - dialedAt) / 1_000 : 0;
   const usd = reader ? reader.spent.usd : liveUsd(legs, seconds);
-  note?.settle({ usd, seconds });
+  // Her daemon still runs and spends. A run that broke off before it was started is over.
+  if (children.length) note?.soFar({ usd, seconds });
+  else note?.settle({ usd, seconds });
   report.voices = {
     line: selected.line,
     sessions: legs,

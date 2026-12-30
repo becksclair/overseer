@@ -171,7 +171,9 @@ await Promise.all(
         problems.push(String(meter.refusal(MOST_FOR_ONE)));
         return;
       }
-      const turn = await tell(work, chat, at++).finally(release);
+      const turn = await tell(work, chat, at++);
+      if (turn.end !== "completed") meter.lost();
+      release();
       const { text } = turn;
       const language = text ? (writtenIn(text) ?? "unclear") : "nothing";
       told.push({ of, language, ...turn });

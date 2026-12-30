@@ -444,7 +444,9 @@ if (import.meta.main) {
       problems.push(String(meter.refusal(MOST_FOR_ONE)));
       return;
     }
-    const answer = await ask(one, at).finally(release);
+    const answer = await ask(one, at);
+    if (answer.end !== "completed") meter.lost();
+    release();
     if (answer.end !== "completed") problems.push(`"${one.said}" ended as ${answer.end}`);
     if (problems.length) return;
     // Every search for a place, also one that found none, and every page of Google Maps.

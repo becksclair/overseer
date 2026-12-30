@@ -203,7 +203,9 @@ if (import.meta.main) {
       problems.push(String(meter.refusal(MOST_FOR_ONE)));
       break;
     }
-    const answer = await ask(one, at).finally(release);
+    const answer = await ask(one, at);
+    if (answer.end !== "completed") meter.lost();
+    release();
     // Without an answer nothing can be said about the wording, and the next would fare no better.
     if (answer.end !== "completed") problems.push(`"${one.said}" ended as ${answer.end}`);
     if (problems.length) break;

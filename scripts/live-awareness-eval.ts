@@ -2016,7 +2016,7 @@ export async function run(
       ? undefined
       : spendDesk({
           // What the run itself still holds is there for its own calls.
-          left: () => meter.left() + note.left(),
+          left: () => meter.left(note.left()),
           changed: () => book(),
           refused: (why) => cutOff(why),
           alone: (look) => noticingWaits(() => meter.alone(look)),

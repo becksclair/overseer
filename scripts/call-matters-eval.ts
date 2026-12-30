@@ -33,7 +33,7 @@ import { openLab } from "./live-awareness-lab.ts";
 import { projectOpenAiKey } from "./project-env.ts";
 import { syntheticConnector } from "./synthetic-connector.ts";
 import { createReader, RehearsalLine } from "./voice-rehearsal.ts";
-import { DEFAULT_PARTNER_VOICES } from "./voice-selftest.ts";
+import { DEFAULT_PARTNER_VOICES, paidExtras } from "./voice-selftest.ts";
 import { liveUsd, noteCall } from "./voice-spend.ts";
 
 type Language = "en" | "es-ES" | "it-IT";
@@ -817,6 +817,8 @@ async function play(options: {
   let startedAt = 0;
   let result: Record<string, unknown>;
   let closeLab: (() => Promise<unknown>) | undefined;
+  // Her own model's calls, which the voices do not cover.
+  const extras = paidExtras();
   try {
     const lab = await openLab({
       root: out,
@@ -857,7 +859,16 @@ async function play(options: {
         ledger.close();
       },
     });
-    closeLab = lab.close;
+    closeLab = async () => {
+      try {
+        // Stopped first, so that what she asks for while it ends counts too.
+        await lab.stopWorkers();
+        using ledger = labDatabase(join(lab.home, "ledger.sqlite"));
+        extras.addLedger(ledger);
+      } finally {
+        await lab.close();
+      }
+    };
     await phone?.share(lab.phone);
     if (rehearsal) rehearsal.callerReads = scene.lines !== undefined;
     const call = await lab.call({
@@ -1020,7 +1031,11 @@ async function play(options: {
     await phone?.close();
     await rehearsal?.close();
     await reader?.idle();
-    spend.settle({ usd: reader ? reader.spent.usd : liveUsd(2, seconds), seconds });
+    spend.settle({
+      usd: reader ? reader.spent.usd : liveUsd(2, seconds),
+      seconds,
+      ...extras.spent,
+    });
   }
   if (recording)
     await listenerPacket(join(folder, "listener"), new Uint8Array(await readFile(recording)), {

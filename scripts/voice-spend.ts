@@ -397,7 +397,7 @@ export function meterCalls({
   if (limitUsd !== undefined && !(limitUsd >= 0)) throw new Error("A limit is a sum in dollars");
   const spent = { openaiUsd: 0, otherUsd: 0 };
   // What the calls under way may still cost.
-  const holds = new Set<{ usd: number }>();
+  const holds = new Set<{ usd: number; isLost?: boolean }>();
   const held = () => [...holds].reduce((sum, { usd }) => sum + usd, 0);
   let released = Promise.withResolvers<void>();
   /** Its line in the record. */
@@ -445,9 +445,16 @@ export function meterCalls({
   };
   const meter = {
     limitUsd,
-    /** A call got no answer. What it cost is not known, so the run never gives back what it holds. */
+    /**
+     * A call got no answer, so what it cost is not known. The run never gives back what it holds. Which
+     * of the calls under way it was is not known either, so the dearest is never given back.
+     */
     lost() {
       isWhole = false;
+      const [largest] = [...holds]
+        .filter(({ isLost }) => !isLost)
+        .toSorted((one, other) => other.usd - one.usd);
+      if (largest) largest.isLost = true;
     },
     /** The run is over, and has cost what it noted. What is still under way counts in full. */
     end() {
@@ -483,7 +490,7 @@ export function meterCalls({
     async hold(usd: number, most = 0) {
       const refused = () => meter.refusal(most, Math.max(usd, most));
       while (holds.size && refused()) await released.promise;
-      const own = { usd };
+      const own: { usd: number; isLost?: boolean } = { usd };
       const room = meter.alone(() => {
         if (refused()) return false;
         holds.add(own);
@@ -493,13 +500,18 @@ export function meterCalls({
       if (!room) return;
       return () => {
         if (!holds.delete(own)) return;
+        if (own.isLost) spent.otherUsd += usd;
         write();
         released.resolve();
         released = Promise.withResolvers();
       };
     },
-    /** What may still be spent under the limits. */
-    left: () => Math.min(...limits().map((limit) => ("why" in limit ? 0 : limit.usd - limit.gone))),
+    /** What may still be spent under the limits, beside `kept`, which the run still holds for it. */
+    left: (kept = 0) =>
+      Math.min(
+        // Without a limit for all runs that is no leave to spend it either.
+        ...limits().map((limit) => ("why" in limit ? 0 : limit.usd - limit.gone + kept)),
+      ),
     /** What is spent against a limit, once that leaves no more than `margin`. */
     reached(margin = 0) {
       for (const limit of limits()) {

@@ -48,6 +48,9 @@ export async function countedClassifier(options: {
         answers.set(asked, { ...answer, usage: { input_tokens: 0, output_tokens: 0 } });
       }
       return response;
+    } catch (error) {
+      meter.lost();
+      throw error;
     } finally {
       release();
     }
@@ -59,7 +62,6 @@ export async function countedClassifier(options: {
     fetch: ask as typeof fetch,
     onUsage: meter.observe,
     onError: (error) => {
-      meter.lost();
       throw error;
     },
   });

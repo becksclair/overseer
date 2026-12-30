@@ -306,6 +306,7 @@ await Promise.all(
           ].join("\n  "),
         );
       } catch (error) {
+        meter.lost();
         refused.push(String(error));
       } finally {
         release();
