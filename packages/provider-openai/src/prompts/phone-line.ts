@@ -60,13 +60,6 @@ export const RESULT_IS_IN: CallLanguageCatalog<string> = {
     "È arrivato quello che è venuto fuori dal tuo lavoro, e adesso lo sai. Se chi è in linea lo aspetta, riprendi il discorso e di' quello che gli serve. Se vi siete già salutati, non serve altro.",
 };
 
-/** Closes a handoff once a hang-up was asked for. */
-export const LINE_IS_CLOSING: CallLanguageCatalog<string> = {
-  en: "The line is about to close. No separate reply.",
-  "es-ES": "La línea está a punto de cerrarse. No hace falta una respuesta aparte.",
-  "it-IT": "La linea sta per chiudersi. Non serve una risposta a parte.",
-};
-
 /** Closes the handoff after that. The errand can go on, so it does not say that all is done. */
 export const STEP_DONE: CallLanguageCatalog<string> = {
   en: "The call goes on. No separate reply.",

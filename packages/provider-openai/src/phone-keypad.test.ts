@@ -12,7 +12,6 @@ import {
 } from "./index.ts";
 import { NO_MORE_WORDS_MS } from "./phone-keypad.ts";
 import {
-  LINE_IS_CLOSING,
   ON_THE_LINE_NOW,
   RESULT_FOR_HER,
   RESULT_IS_IN,
@@ -91,6 +90,14 @@ async function ring(
     sent.push(isTone ? `${keys} as a tone` : keys);
   };
 
+  /** What was held back is still owed, and is given as the runtime does it. */
+  const owed: { providerCallId: string; output: unknown }[] = [];
+  const give = async (result: (typeof owed)[number]) => {
+    const kept = await gateway.sendFunctionOutput({ ...line, ...result });
+    if (kept === "held_back") owed.push(result);
+    return kept;
+  };
+
   const gateway: OpenAiLiveGateway = new OpenAiLiveGateway({
     apiKey: "test-key",
     isExternalPhoneSession: () => isExternal,
@@ -122,6 +129,12 @@ async function ring(
       handedOver.push(phoneHandoffDialogue(call.instruction!)!);
     },
     onDiagnostic: (event) => log.push(event),
+    onOwnerBack: async () => {
+      for (const result of owed.splice(0)) {
+        await gateway.waitUntilConnected(line);
+        await give(result);
+      }
+    },
     onError: (error) => errors.push(error),
     fetch: async () =>
       Response.json({ session: { id: "leg" }, transport: { sdp: "v=0\r\nanswer" } }),
@@ -171,6 +184,14 @@ async function ring(
     /** The voice of the call begins once more. */
     connect,
     hangUp: () => gateway.closeCall("line"),
+    /** The connection to the voice is lost, and comes back. The line stays. */
+    drops: () => socket.close(),
+    isBack: () => {
+      socket.readyState = 1;
+      return gateway.waitUntilConnected(line);
+    },
+    /** The phone could not close the line. */
+    staysOpen: () => gateway.hangUpFailed(line),
     /** Voice of the other end, with no words of it yet. */
     begins: () =>
       socket.emit({
@@ -216,8 +237,8 @@ async function ring(
       return id;
     },
     /** What came of the work that a handover began. Live may not get to read any of it. */
-    gives: (providerCallId: string, output: unknown) =>
-      gateway.sendFunctionOutput({ ...line, providerCallId, output }),
+    gives: (providerCallId: string, output: unknown) => give({ providerCallId, output }),
+    owed,
     /** The same, and Live has read it. */
     answers: async (providerCallId: string, output: unknown) => {
       await gateway.sendFunctionOutput({ ...line, providerCallId, output });
@@ -248,6 +269,20 @@ async function ring(
               : { type: "session.thinking.appended", client_event_id: event_id },
           );
     },
+    /** Live refuses the last word that a result is in. */
+    refusesCue: () => {
+      const { event_id: client_event_id } = socket.sent.findLast(
+        ({ type }) => type === "session.commentary.append",
+      )!;
+      socket.emit({ type: "error", error: { client_event_id, code: "refused" } });
+    },
+    /** How much of what Live can keep in mind is used. */
+    fills: (usage_ratio: number) =>
+      socket.emit({
+        type: "session.usage.updated",
+        usage: { seconds: 60 },
+        context_window: { usage_ratio },
+      }),
     [Symbol.dispose]: () => gateway.closeAll(),
   };
 }
@@ -1505,57 +1540,114 @@ test("a long one for her to know still fits, and each part of it says so", async
   }
 });
 
+/** A call on which work is under way as the line is to close. */
+async function toEnd() {
+  const judging = Promise.withResolvers<boolean>();
+  const judged = Promise.withResolvers<void>();
+  const call = await ring(async () => verdict(undefined, "person"), {
+    judgeHangup: () => (judged.resolve(), judging.promise),
+  });
+  call.say("Buona giornata, ciao!");
+  await until(() => call.answered.length === 1);
+  const id = call.handOver();
+  await until(() => call.handedOver.length === 1);
+  const hangsUp = call.finishSpeech();
+  await judged.promise;
+  return {
+    call,
+    id,
+    judge: async (isWaiting: boolean) => {
+      judging.resolve(isWaiting);
+      await hangsUp;
+    },
+    [Symbol.dispose]: () => call[Symbol.dispose](),
+  };
+}
+
 test("once a hang-up was asked for, a result reaches her only if the call goes on", async () => {
   const summary = "Domenica apre alle nove, sette euro.";
-  for (const goesOn of ["they speak again", "it is refused"])
+  for (const why of ["they speak", "they speak as it is judged", "it is refused", "it fails"])
     for (const output of [
       { status: "completed", summary },
       { status: "partial", summary },
       { status: "completed", summary, earlierPartsTold: true },
       { status: "failed", finishedParts: summary },
     ]) {
-      const judging = Promise.withResolvers<boolean>();
-      const judged = Promise.withResolvers<void>();
-      using call = await ring(async () => verdict(undefined, "person"), {
-        judgeHangup: () => (judged.resolve(), judging.promise),
-      });
-      call.say("Buona giornata, ciao!");
-      await until(() => call.answered.length === 1);
-      const id = call.handOver();
-      await until(() => call.handedOver.length === 1);
-      const { length } = call.given("thinking");
-      const isRefused = goesOn === "it is refused";
-      const hangsUp = call.finishSpeech();
-      await judged.promise;
-      if (!isRefused) {
-        judging.resolve(false);
-        await hangsUp;
-      }
-      await call.gives(id, output);
-      expect(call.told()).not.toContain("sette euro");
-      expect(call.given("thinking")).toHaveLength(length);
-      // The handoff is closed, and all that it says is that the line closes.
-      const isOver = output.status !== "partial";
-      expect(call.isReleased(id)).toBe(isOver);
-      expect(call.given("commentary")).toEqual(isOver ? [LINE_IS_CLOSING["it-IT"]] : []);
+      using line = await toEnd();
+      const { call, id } = line;
+      const before = call.told();
+      if (why === "they speak" || why === "it fails") await line.judge(false);
+      expect(await call.gives(id, output)).toBe("held_back");
+      expect(call.told()).toBe(before);
 
-      if (isRefused) {
-        judging.resolve(true);
-        await hangsUp;
-      } else call.say(" Ah, un'altra cosa,");
+      if (why === "it is refused") await line.judge(true);
+      else if (why === "it fails") call.staysOpen();
+      else call.say(" Ah, un'altra cosa,");
+      await until(() => call.given("commentary").length > 0);
       expect(call.given("thinking").join("\n")).toContain("sette euro");
       expect(call.given("commentary").join("\n")).not.toContain("sette euro");
-      // It is with her once.
-      const { length: after } = call.given("thinking");
-      call.say(" il parcheggio.");
-      expect(call.given("thinking")).toHaveLength(after);
+      expect(call.isReleased(id)).toBe(output.status !== "partial");
+      // Knowing it does not make her speak to somebody who only waits.
+      if (output.status !== "failed")
+        expect(call.given("commentary")).toEqual([RESULT_IS_IN["it-IT"]]);
 
-      // The hang-up is off, so the next one is hers at once.
-      const next = call.handOver();
-      await until(() => call.handedOver.length === 2);
-      await call.answers(next, { status: "completed", summary: "Il parcheggio è gratis." });
-      expect(call.given("commentary").at(-1)).toBe(RESULT_IS_IN["it-IT"]);
+      // The hang-up is off, also while it is still judged, so the next one is hers at once.
+      const next = { status: "completed", summary: "Il parcheggio è gratis." };
+      expect(await call.gives("another", next)).toBeUndefined();
+      expect(call.owed).toEqual([]);
     }
+});
+
+test("what was held back outlasts a gap in the connection", async () => {
+  using line = await toEnd();
+  const { call, id } = line;
+  await call.gives(id, { status: "completed", summary: "Domenica apre alle nove." });
+  call.drops();
+  await line.judge(true);
+  expect(call.told()).not.toContain("alle nove");
+  await call.isBack();
+  await until(() => call.given("commentary").length > 0);
+  expect(call.given("thinking").at(-1)).toBe(
+    RESULT_WITH_A_PERSON["it-IT"]("Domenica apre alle nove."),
+  );
+  expect(call.given("commentary")).toEqual([RESULT_IS_IN["it-IT"]]);
+});
+
+test("what is held back in the same moment as the call goes on is not forgotten", async () => {
+  using line = await toEnd();
+  const { call, id } = line;
+  await line.judge(false);
+  const held = call.gives(id, { status: "completed", summary: "Domenica apre alle nove." });
+  call.staysOpen();
+  expect(await held).toBe("held_back");
+  await until(() => call.told().includes("alle nove"));
+});
+
+test("what is held back does not count as told when the notes of a long call are written", async () => {
+  using line = await toEnd();
+  const { call, id } = line;
+  await line.judge(false);
+  await call.gives(id, { status: "completed", summary: "Domenica apre alle nove." });
+  for (const ratio of [0.92, 0.31]) call.fills(ratio);
+  await Bun.sleep(5_000);
+  expect(call.told()).not.toContain("alle nove");
+});
+
+test("whoever waits is not left waiting because Live refused the word that it is in", async () => {
+  for (const since of ["nothing", "their words"]) {
+    using call = await ring(async () => verdict(undefined, "person"));
+    call.say("Quando apre?");
+    await until(() => call.answered.length === 1);
+    const id = call.handOver();
+    await until(() => call.handedOver.length === 1);
+    await call.gives(id, { status: "completed", summary: "Domenica apre alle nove." });
+    if (since === "their words") call.say(" Pronto?");
+    call.takesAllBut("nothing");
+    call.refusesCue();
+    await Bun.sleep(5_000);
+    const cues = call.given("commentary").filter((text) => text === RESULT_IS_IN["it-IT"]);
+    expect(cues).toHaveLength(since === "nothing" ? 2 : 1);
+  }
 });
 
 test("nobody is judged to be waiting before a result is hers", async () => {

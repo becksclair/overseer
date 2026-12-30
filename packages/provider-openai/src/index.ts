@@ -129,7 +129,6 @@ import {
   type ReconnectUpdate,
 } from "./prompts/index.ts";
 import {
-  LINE_IS_CLOSING,
   ON_THE_LINE_NOW,
   RESULT_FOR_HER,
   RESULT_IS_IN,
@@ -1964,9 +1963,9 @@ type ActiveCall = {
   /** With their last words they took their leave, or since then the end of the call is due. */
   hasTakenLeave?: boolean;
   /** The end of a call with somebody else was asked for, and the line may already be closing. */
-  hangUp?: { isHeardOut: boolean } | undefined;
-  /** What came in since then. It is with her if the call goes on. */
-  ifItGoesOn?: (() => void)[];
+  isToEnd?: boolean;
+  /** Something was held back because of that. */
+  isOwed?: boolean;
   /** Their last words are being read for whether they take their leave. */
   leaveRead?: object | undefined;
   /** Unsolicited watch nudges queued until the call is quiet and idle. */
@@ -3973,6 +3972,7 @@ export class OpenAiLiveGateway {
           if (!call.standby) this.flushPendingCameraSync(call);
           this.flushCapabilities(call);
           this.giveNext(call);
+          this.giveOwed(call);
           this.flushPendingAnalysisInstructions(call);
           this.flushPendingVisualAnswers(call);
           for (const { delegationId, note, kind, analysis, scene, isNews } of call.untold.splice(0))
@@ -13956,15 +13956,10 @@ export class OpenAiLiveGateway {
     let answer: UnheardAnswer | undefined;
     let appendsBefore = call.appends;
     const isWithOthers = this.isExternalPhone(call);
-    const isEnding = () => isWithOthers && call.hangUp !== undefined;
     const isMachineThere = () => call.phoneMenu?.isKnownMachine() === true;
     /** Closes a handoff whose result she has. */
     const allGiven = () =>
-      isEnding()
-        ? LINE_IS_CLOSING[call.language]
-        : isMachineThere()
-          ? STEP_DONE[call.language]
-          : outputPrompts.completedAlreadyGiven;
+      isMachineThere() ? STEP_DONE[call.language] : outputPrompts.completedAlreadyGiven;
     /**
      * With somebody else on the line, what came of her work is hers to know. It goes to her silently,
      * because she says what she is given to say, and it is worded for the owner. That alone does not
@@ -13998,26 +13993,22 @@ export class OpenAiLiveGateway {
             byteLength(frame[call.language]("")),
           ),
         );
-      const give = () => {
-        const isGiven = splitText(summary, room).every(giveAll);
-        if (!isGiven) return false;
-        call.unheard.sent(appendId("thinking", call.appends), known);
-        this.onceGiven(call, known.onGiven);
-        return true;
-      };
       answer = known;
-      const isOver = output.status !== "partial";
-      if (isEnding()) {
-        (call.ifItGoesOn ??= []).push(
-          () => void (give() && instruction && this.giveNote(call, instruction)),
-        );
-        if (isOver) deliver("conclude", allGiven());
-        return;
-      }
-      if (!give()) throw Object.assign(new Error("sideband send failed"), { code: "send-failed" });
+      if (!splitText(summary, room).every(giveAll))
+        throw Object.assign(new Error("sideband send failed"), { code: "send-failed" });
+      call.unheard.sent(appendId("thinking", call.appends), known);
+      this.onceGiven(call, known.onGiven);
       if (instruction) deliver("commentary", instruction);
-      else if (!isMachineThere()) deliver("commentary", RESULT_IS_IN[call.language]);
-      else if (isOver) deliver("conclude", STEP_DONE[call.language]);
+      else if (!isMachineThere()) {
+        const cue = RESULT_IS_IN[call.language];
+        deliver("commentary", cue);
+        // If somebody has spoken since, they are talking again without it.
+        const { lastPhoneWords } = call;
+        this.ifRefused(call, () => {
+          if (call.lastPhoneWords === lastPhoneWords && !call.isToEnd && !isMachineThere())
+            this.append(call, "commentary", id, cue, []);
+        });
+      } else if (output.status !== "partial") deliver("conclude", STEP_DONE[call.language]);
     };
     /** `ending` is what she must be given to say, also if there is much before it. */
     const deliverResult = (summary: string, ending?: string) => {
@@ -14187,6 +14178,13 @@ export class OpenAiLiveGateway {
     // They have said goodbye, so it waits for them. If they go on, she reads it before she answers.
     // A question holds up the work, so that is still put to them.
     const isKeptBack = output.status !== "question" && this.isLeaving(call);
+    // The line is about to close. It is still owed, so it comes again if the call goes on, and is in
+    // the report of the call if not.
+    if (isWithOthers && call.isToEnd && mayWait && !isParked) {
+      if (work && isEnd) work.isDone = true;
+      call.isOwed = true;
+      return "held_back";
+    }
     this.settleAddition(call, id, output.status);
     // How the work gets on is of no use to a call that hears of its result.
     if (isWithOthers && OF_THE_WORK.has(output.status)) return;
@@ -14201,7 +14199,7 @@ export class OpenAiLiveGateway {
     const noteWhenItCame = () => {
       const { readyAt } = input;
       const seconds = readyAt === undefined ? 0 : secondsSince(readyAt);
-      if (seconds > 0 && !isKeptBack && !isEnding() && this.hasSpokenSince(call, readyAt!))
+      if (seconds > 0 && !isKeptBack && this.hasSpokenSince(call, readyAt!))
         deliver("thinking", named(outputPrompts.cameInBefore(seconds)));
     };
     if (asked && answered) {
@@ -14469,11 +14467,25 @@ export class OpenAiLiveGateway {
     else this.closeCall(call.voiceSessionId);
   }
 
-  /** The call goes on after all, so what came in while it was to end can be of use to her. */
-  private goesOn(call: ActiveCall, isRefused = call.hangUp?.isHeardOut): void {
-    if (isRefused) call.hangUp = undefined;
-    if (!call.connected) return;
-    for (const give of call.ifItGoesOn?.splice(0) ?? []) give();
+  /** The call goes on after all, so what was held back as it was to end is hers. */
+  private goesOn(call: ActiveCall): void {
+    if (!call.isToEnd) return;
+    call.isToEnd = false;
+    this.giveOwed(call);
+  }
+
+  /** The call may also have lost its connection meanwhile. Then it comes with the next one. */
+  private giveOwed(call: ActiveCall): void {
+    if (!call.isOwed || call.isToEnd || !call.connected) return;
+    call.isOwed = false;
+    // Whoever has just been told that something is held back has to have noted that first.
+    setImmediate(() => void this.giveHeld(call));
+  }
+
+  /** The line could not be closed, though all was said. */
+  hangUpFailed(of: { voiceSessionId: string; providerSessionId: string }): void {
+    const call = this.calls.get(of.voiceSessionId);
+    if (call?.providerSessionId === of.providerSessionId) this.goesOn(call);
   }
 
   /**
@@ -14496,15 +14508,10 @@ export class OpenAiLiveGateway {
       call.providerSessionId !== target.providerSessionId
     )
       return;
-    const hangUp: ActiveCall["hangUp"] = { isHeardOut: false };
-    call.hangUp = hangUp;
-    try {
-      const waitingFor = await this.hearOut(call, target);
-      if (waitingFor) this.goesOn(call, true);
-      return waitingFor;
-    } finally {
-      hangUp.isHeardOut = true;
-    }
+    call.isToEnd = true;
+    const waitingFor = await this.hearOut(call, target);
+    if (waitingFor) this.goesOn(call);
+    return waitingFor;
   }
 
   private async hearOut(
