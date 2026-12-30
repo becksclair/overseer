@@ -1,3 +1,4 @@
+import type { CallActions } from "@overseer/provider-openai";
 import type { PhoneLineCallEnd } from "@overseer/protocol";
 
 /** What became of a dial that nobody picked up, as far as the phone can tell. */
@@ -86,6 +87,8 @@ export type CallEnding = {
   /** Turns that she finished speaking. */
   spokenTurns: number;
   keysPressed: number;
+  keypad?: CallActions["keypad"];
+  hangup?: CallActions["hangup"];
   /** From the pickup until the phone first played her voice into the call. Null if it never did. */
   firstSoundMs?: number | null | undefined;
   /** How long the line stayed up after the voice service had closed the voice. */

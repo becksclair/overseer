@@ -44,9 +44,9 @@ export const sendDtmfArgsSchema = z.strictObject({
 
 export const DEFAULT_DTMF_PAUSE_MS = 250;
 
-/** Whoever reads the report of a call has only what was said on it. */
+/** Findings that never reached the line can still matter to the owner. */
 export const AFTER_CALL_WITH_OTHERS =
-  "The line is closed, so nobody on it hears your answer. It goes to the owner, who otherwise learns only what was said on the call. What you found and did not say there, such as something that they have to prepare for what was agreed, reaches them only through this answer.";
+  "The line is closed, so nobody on it hears your answer. It goes to the owner. What you found and did not say there, such as something that they have to prepare for what was agreed, reaches them only through this answer.";
 
 /** The same where nobody writes up the call for the owner, so what was left open on it has no other place. */
 export const AFTER_CALL_WITHOUT_SUMMARY = `${AFTER_CALL_WITH_OTHERS} So does what the other party asked about the owner and nobody could answer.`;
@@ -96,6 +96,8 @@ export type PhoneCallToolEvent = {
   reason?: string;
   /** Present for a valid `send_dtmf` call. */
   digits?: string;
+  purpose?: "menu" | "number" | undefined;
+  sentAs?: PhoneLineDtmfSentAs | undefined;
   /** The digits again, readable in the log. Only if they were stated to be the choice from a menu. */
   menuKeys?: string;
   pauseMs?: number;
@@ -317,7 +319,7 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
                 ? "There is no active phone call for DTMF."
                 : undefined;
         if (!detail) return;
-        emit({ name: sendDtmfToolName, outcome: "denied", digits, pauseMs, detail });
+        emit({ name: sendDtmfToolName, outcome: "denied", digits, purpose, pauseMs, detail });
         return denied(detail);
       };
       const held = (
@@ -328,6 +330,7 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
           name: sendDtmfToolName,
           outcome: "held",
           digits,
+          purpose,
           ...(menuKeys && { menuKeys }),
           pauseMs,
         });
@@ -369,6 +372,7 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
           name: sendDtmfToolName,
           outcome: "denied",
           digits,
+          purpose,
           ...(menuKeys && { menuKeys }),
           pauseMs,
           detail: "Could not send DTMF digits.",
@@ -383,6 +387,8 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
         name: sendDtmfToolName,
         outcome: "completed",
         digits,
+        purpose,
+        sentAs: sent?.sentAs,
         ...(menuKeys && { menuKeys }),
         pauseMs,
       });

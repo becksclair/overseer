@@ -60,7 +60,13 @@ test("a call that only met a phone menu was picked up, and the owner reads how f
   expect(report.summary).toContain("nobody came on the line. I pressed 2 keys.");
   expect(report.summary).toContain("Please hold.");
   expect(report.summary).toContain("They hung up.");
-  expect(read[0]).toMatchObject({ keysPressed: 2 });
+  expect(read[0]).toMatchObject({
+    keysPressed: 2,
+    actions: {
+      endedBy: "other_side",
+      keypad: Array.from({ length: 2 }, () => ({ count: 1, result: "sent", sentAs: "unknown" })),
+    },
+  });
   expect(attempt(line, errand.errandId)).toMatchObject({
     connected: true,
     outcomeClassification: "unanswered",
@@ -71,6 +77,23 @@ test("a call that only met a phone menu was picked up, and the owner reads how f
     spokenTurns: 0,
     keysPressed: 2,
   });
+});
+
+test("a completed hangup request does not override the phone when the other side got there first", async () => {
+  const { judge, read } = reviewer("menu");
+  const line = await voiceLine({ judge });
+  const { errand, voice } = await pickedUp(line);
+  voice.said("they", "Please stay on the line.");
+  const answer = await line.runtime.invokePhoneCallTool({
+    sessionId: voice.sessionId,
+    name: "end_phone_call",
+    arguments: { reason: "Stop waiting." },
+  });
+  expect(answer).toMatchObject({ ok: true });
+  await line.cellular("ended", "outbound", { callEnd: { cause: "remote", hungUpBy: "service" } });
+  await reported(line);
+  expect(read[0]?.actions).toMatchObject({ endedBy: "other_side", hangup: "completed" });
+  expect(ending(line, errand.errandId)?.by).toBe("other_side");
 });
 
 test("a person who came on after the menu and heard nothing is not reported as a menu", async () => {
