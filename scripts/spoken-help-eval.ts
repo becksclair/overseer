@@ -58,9 +58,9 @@ const { values } = parseArgs({
 });
 const only = values.only?.split(",").map(Number);
 const cases = CASES.filter((_, index) => !only || only.includes(index + 1));
-console.log(
-  `${cases.length} requests, at most $${(cases.length * MOST_PER_REQUEST_USD).toFixed(3)}`,
-);
+// A reply to what she said is asked about by itself as well.
+const requests = cases.length + cases.filter(({ before }) => before).length;
+console.log(`${requests} requests, at most $${(requests * MOST_PER_REQUEST_USD).toFixed(3)}`);
 
 if (!values.price) {
   const { classify, meter } = await countedClassifier({
