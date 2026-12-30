@@ -11,9 +11,9 @@ import {
 } from "@overseer/protocol";
 import { createRoot } from "react-dom/client";
 import { ActionApprovalCard } from "./action-approval-card.tsx";
+import { type CardTexts, cardTexts } from "./action-approval-texts.ts";
 import type { ApprovalFiles } from "./approval-files.ts";
 import { Button } from "./button.tsx";
-import { placeOf } from "./chat/conversation.ts";
 import { DraftCard } from "./draft-card.tsx";
 import type { ObjectiveLinksSource } from "./objectives-api.ts";
 import { ObjectiveLinks } from "./objectives.tsx";
@@ -37,8 +37,7 @@ export type OwnCard = { cardId: string } & (ConversationCard extends infer C
     : never
   : never);
 
-const AWAY = "Not connected right now. You can answer as soon as the connection is back.";
-const GONE = "This is not open any more.";
+const AWAY = cardTexts().away;
 const NOT_ARRIVED = "Your answer did not arrive. Please answer again.";
 const UNCERTAIN =
   "Overseer has not confirmed your answer. You can answer again. Only the first answer counts.";
@@ -54,30 +53,17 @@ const staysOpen = ({ kind, card }: ConversationCard) =>
 /** A draft that was changed back has the text and the hash from before, but not the number. */
 const revisionOf = (card: ConversationCard) => (card.kind === "draft" ? card.card.revision : 0);
 
+/** The language of the persona that asks, as far as the card names it. */
+const textsOf = ({ card }: ConversationCard) =>
+  cardTexts("language" in card ? card.language : undefined);
+
 /** What the owner decided and, if it was not here, where. */
-function decisionText({ outcome, device, reason }: CardDecision, isHere: boolean): string {
-  if (reason) return reason;
-  const at = isHere ? "" : ` ${placeOf(device)}`;
-  switch (outcome) {
-    case "approved":
-      return `Approved${at}.`;
-    case "declined":
-      return `Declined${at}.`;
-    case "answered":
-      return `Answered${at}.`;
-    case "sending":
-      return `Approved${at}. It is being sent.`;
-    case "sent":
-      return `Approved${at} and sent.`;
-    case "cancelled":
-      return `Cancelled${at}. Nothing was sent.`;
-    case "failed":
-      return `Approved${at}, but it did not work.`;
-    case "uncertain":
-      return `Approved${at}. Nobody knows whether it worked, so check before you ask again.`;
-    case "closed":
-      return "This ended without your answer. Nothing was done.";
-  }
+function decisionText(
+  { outcome, device, reason }: CardDecision,
+  isHere: boolean,
+  { place, decided }: CardTexts,
+): string {
+  return reason || decided(isHere ? "" : ` ${place(device)}`)[outcome];
 }
 
 function CardBody({
@@ -316,30 +302,30 @@ export function mountOwnerCards(
   function render() {
     // What still waits comes first.
     const shown = [
-      ...open.map((card) => ({ card, decided: undefined, isClosed: false })),
-      ...Array.from(closed.values(), ({ card, decision }) => ({
-        card,
-        decided: decision ? decisionText(decision, isHere(decision)) : GONE,
-        isClosed: true,
-      })),
+      ...open.map((card) => ({ card, texts: textsOf(card), decided: undefined, isClosed: false })),
+      ...Array.from(closed.values(), ({ card, decision }) => {
+        const texts = textsOf(card);
+        const decided = decision ? decisionText(decision, isHere(decision), texts) : texts.gone;
+        return { card, texts, decided, isClosed: true };
+      }),
     ].toSorted((a, b) => Number(b.card.cardId === focused) - Number(a.card.cardId === focused));
     host.hidden = !shown.length && !withheld.length;
     // What is decided asks for nothing. The call and its analysis look at this.
     host.dataset.visible = String(open.length + withheld.length > 0);
     root.render(
       <>
-        {shown.map(({ card, decided, isClosed }) => (
+        {shown.map(({ card, texts, decided, isClosed }) => (
           <div
             // A draft can have text of the owner in it, so it stays and frees its buttons itself.
             key={card.kind === "draft" ? card.cardId : `${card.cardId} ${openingOf(card.cardId)}`}
             className="owner-card"
           >
             {card.sessionId !== own && (
-              <p className="owner-card__place">Asked {placeOf(card.device)}</p>
+              <p className="owner-card__place">{texts.asked(texts.place(card.device))}</p>
             )}
             {isAway && !isClosed && (
               <p className="owner-card__place" role="status">
-                {AWAY}
+                {texts.away}
               </p>
             )}
             <CardBody
@@ -361,17 +347,17 @@ export function mountOwnerCards(
                 className="owner-card__close"
                 onClick={() => dismiss(card.cardId)}
               >
-                Close
+                {texts.close}
               </Button>
             )}
           </div>
         ))}
         {withheld.map(({ cardId, device, isConnected }) => (
           <section key={cardId} className="action-approval-card" aria-label="Waits elsewhere">
-            <h2>Waiting for your answer {placeOf(device)}</h2>
+            <h2>Waiting for your answer {cardTexts().place(device)}</h2>
             <p>
               You opened something secret there, and this can repeat it. That is why you can read
-              and answer it only {placeOf(device)}.
+              and answer it only {cardTexts().place(device)}.
             </p>
             {!isConnected && <p role="status">Overseer is not open there now.</p>}
           </section>
@@ -442,8 +428,8 @@ export function mountOwnerCards(
     notice: () => (isAway ? AWAY : undefined),
     /** What was decided about a card that was on the screen, and where. */
     decisionOf(cardId: string): string | undefined {
-      const decision = closed.get(cardId)?.decision;
-      return decision && decisionText(decision, isHere(decision));
+      const { card, decision } = closed.get(cardId) ?? {};
+      return card && decision && decisionText(decision, isHere(decision), textsOf(card));
     },
     /** Puts a card first, also once it comes. Returns whether it is on the screen. */
     focus(cardId: string): boolean {

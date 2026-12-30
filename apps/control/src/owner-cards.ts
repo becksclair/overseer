@@ -8,6 +8,7 @@ import type {
   WithheldCard,
 } from "@overseer/protocol";
 import { SHORT_APPROVAL_SUMMARY } from "@overseer/protocol";
+import { cardLanguage } from "./card-language.ts";
 import type { ConversationReader, Reader } from "./conversation-reader.ts";
 import type { CommandOutcome, Ledger } from "./ledger.ts";
 import { readableConversation } from "./main-conversation.ts";
@@ -21,6 +22,8 @@ export type CardListener = Reader & {
   showsLongCards: boolean;
   /** It shows that a chat message may have been sent before. */
   showsRepeats: boolean;
+  /** It shows a card in the language that it names. */
+  showsLanguage: boolean;
   /** Whether it may read the inbox now. */
   readsInbox: () => boolean;
   send: (message: string) => void;
@@ -42,6 +45,17 @@ const isLong = ({ kind, card }: ConversationCard) =>
   kind === "action" &&
   card.tool === "plugin_mcp_call" &&
   card.args.summary.length > SHORT_APPROVAL_SUMMARY;
+
+/** Names the language of the persona that asks, unless the app is older and would refuse the card. */
+export const inItsLanguage = (
+  card: PluginMcpApproval,
+  {
+    ledger,
+    sessionId,
+    showsLanguage,
+  }: { ledger: Ledger; sessionId: string; showsLanguage: boolean },
+): PluginMcpApproval =>
+  showsLanguage ? { ...card, language: cardLanguage(ledger, sessionId) } : card;
 
 /** Leaves out that a chat message may have been sent before, or an older app refuses the card. */
 export function withoutRepeats(card: PluginMcpApproval): PluginMcpApproval {
@@ -240,8 +254,15 @@ export class OwnerCards {
     const isWhole = isPublic && (reader.showsLongCards || !isLong(card));
     const device = this.#device(sessionId);
     if (isWhole) {
-      const shown =
-        reader.showsRepeats || !isPluginCall(card.card) ? card.card : withoutRepeats(card.card);
+      const { showsLanguage, showsRepeats } = reader;
+      const { ledger } = this.options;
+      const shown = isPluginCall(card.card)
+        ? inItsLanguage(showsRepeats ? card.card : withoutRepeats(card.card), {
+            ledger,
+            sessionId,
+            showsLanguage,
+          })
+        : card.card;
       return {
         state: "open",
         card: { ...card, card: shown, ...(device && { device }) } as ConversationCard,

@@ -13,6 +13,7 @@ import {
   CONVERSATION_PAGE_MAX_LIMIT,
   voiceTurnLeg,
 } from "@overseer/protocol";
+import { cardTexts } from "../action-approval-texts.ts";
 import { createChatProjection } from "../chat-events.ts";
 import type { WorkElsewhere } from "./model.ts";
 import type { mountChatTimeline } from "./timeline.tsx";
@@ -81,14 +82,7 @@ const BREAK_MS = 4_000;
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 const retryAfter = (failures: number) => Math.min(1_000 * 2 ** (failures - 1), 30_000);
 
-const KINDS: Record<NonNullable<ConversationDevice["kind"]>, string> = {
-  desktop: "on your computer",
-  phone: "on your phone",
-  ipad: "on your iPad",
-  watch: "on your watch",
-};
-export const placeOf = (device: Omit<ConversationDevice, "sessionId"> | undefined) =>
-  device?.name ? `on ${device.name}` : device?.kind ? KINDS[device.kind] : "on another device";
+const placeOf = cardTexts().place;
 
 type OpenTask = Omit<WorkElsewhere, "place"> & { sessionId: string; request?: string };
 

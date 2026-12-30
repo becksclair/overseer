@@ -499,7 +499,13 @@ import { DOUBTS } from "./card-reasons.ts";
 import { createConversationFeed } from "./conversation-feed.ts";
 import { answersCodingJob } from "./coding-answers.ts";
 import { AnswerNotTaken, CodingInbox } from "./coding-inbox.ts";
-import { answeredCard, type CardListener, OwnerCards, withoutRepeats } from "./owner-cards.ts";
+import {
+  answeredCard,
+  type CardListener,
+  inItsLanguage,
+  OwnerCards,
+  withoutRepeats,
+} from "./owner-cards.ts";
 import type { ConversationReader, Reader } from "./conversation-reader.ts";
 import { handleConversationRoute, matchConversationRoute } from "./conversation-routes.ts";
 import { isPhoneLineSession } from "./conversation-move.ts";
@@ -617,6 +623,8 @@ type SocketData = {
   /** It shows a summary of any length. Others refuse a card whose summary is not short. */
   longApprovalCards?: boolean;
   chatRepeatWarnings?: boolean;
+  /** It shows a card in the language that it names. Others refuse one that names any. */
+  approvalCardLanguage?: boolean;
   messageApprovalReasons?: boolean;
   /** 1 shows pictures and plays audio, 2 also plays video. */
   approvalFilePreviews?: number;
@@ -2841,8 +2849,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
   }
   /** The connection of a device that shows them, while it is the current one of its session. */
   function cardListener(socket: ServerWebSocket<SocketData>): CardListener | undefined {
-    const { sessionId, epoch, conversationCards, longApprovalCards, chatRepeatWarnings } =
-      socket.data;
+    const {
+      sessionId,
+      epoch,
+      conversationCards,
+      longApprovalCards,
+      chatRepeatWarnings,
+      approvalCardLanguage,
+    } = socket.data;
     if (
       !conversationCards ||
       !sessionId ||
@@ -2857,6 +2871,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       connection: socket,
       showsLongCards: longApprovalCards === true,
       showsRepeats: chatRepeatWarnings === true,
+      showsLanguage: approvalCardLanguage === true,
       readsInbox: () => readsInbox(socket.data),
       send: (message) => void socket.send(message),
     };
@@ -3264,7 +3279,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
           type: "action.approval",
           sessionId,
           connectionEpoch: epoch,
-          approval: plugin && showsCall(socket.data, plugin.args) ? plugin : null,
+          approval:
+            plugin && showsCall(socket.data, plugin.args)
+              ? inItsLanguage(plugin, {
+                  ledger,
+                  sessionId,
+                  showsLanguage: socket.data.approvalCardLanguage === true,
+                })
+              : null,
         };
         socket.send(JSON.stringify(message));
       }
@@ -7371,6 +7393,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               data.pluginApprovalCards && value.messageApprovalCards === 1;
             data.chatApprovalCards = data.pluginApprovalCards && value.chatApprovalCards === 1;
             data.chatRepeatWarnings = value.chatRepeatWarnings === 1;
+            data.approvalCardLanguage = value.approvalCardLanguage === 1;
             data.messageApprovalReasons = value.messageApprovalReasons === 1;
             data.longApprovalCards = data.pluginApprovalCards && value.longApprovalCards === 1;
             data.approvalFilePreviews = [1, 2].find(
@@ -11045,7 +11068,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           items.push({
             approvalId: plugin.approvalId,
             title:
-              ownCardTitle(plugin.args, "en") ??
+              ownCardTitle(plugin.args, cardLanguage(ledger, sessionId)) ??
               `Approve ${plugin.args.plugin}/${plugin.args.mcpTool}`,
             waitingReason: pluginApprovals.exactReason(plugin),
             taskId: plugin.taskId,

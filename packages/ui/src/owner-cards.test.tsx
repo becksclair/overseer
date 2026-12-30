@@ -247,6 +247,16 @@ test("a card that is answered on another device says there what was decided and 
   expect(host.hidden).toBe(true);
 });
 
+test("where a card was asked for and what was decided are told in the language of the card", () => {
+  const { snapshot, html, button } = app();
+  const card = { ...purchase, card: { ...purchase.card, language: "it-IT" } } as ConversationCard;
+  snapshot([card]);
+  expect(html()).toContain("Chiesto su Studio Mac");
+  snapshot([], [decision(card, "declined", mac)]);
+  expect(html()).toContain("Rifiutato su Studio Mac.");
+  expect(button("Chiudi")).toBeDefined();
+});
+
 test("a decision about a card that was never on this screen says nothing", () => {
   const { snapshot, host } = app();
   snapshot([], [decision(purchase, "approved", mac)]);

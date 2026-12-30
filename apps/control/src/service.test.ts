@@ -4428,6 +4428,7 @@ test("an attached file reaches the app that shows its card, in parts, and no oth
   const current = await open("current", "session-1", {
     approvalFilePreviews: 2,
     chatRepeatWarnings: 1,
+    approvalCardLanguage: 1,
   });
   const older = await open("older", "session-2");
   const noVideo = await open("no-video", "session-3", { approvalFilePreviews: 1 });
@@ -4438,8 +4439,11 @@ test("an attached file reaches the app that shows its card, in parts, and no oth
       { ...clip, preview: "video" },
     ]);
     expect(card.args.message.mayAlreadyBeSent).toBe(true);
+    expect(card.language).toBe("en");
     // An older app refuses a card with a field or a value that it does not know.
-    const known = (await older.show()).args.message;
+    const olderCard = await older.show();
+    expect(olderCard).not.toHaveProperty("language");
+    const known = olderCard.args.message;
     expect(known.attachments).toEqual([file, clip]);
     expect(known).not.toHaveProperty("mayAlreadyBeSent");
     expect((await noVideo.show()).args.message.attachments).toEqual([
