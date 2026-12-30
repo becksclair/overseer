@@ -2966,6 +2966,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     callers?: CallerNews | undefined;
     /** What an answer after the call is for, as it was when that ended. */
     afterCall?: { note: string | undefined };
+    /** The line of a call with somebody else that has ended, to check their last words with. */
+    endedLine?: RegisteredPhoneTrustSession | undefined;
     /** What its work goes by, if it was one with somebody else. Kept as it ends. */
     externalPhone?: AskedBy["externalPhone"];
     /** The provider ended this phone call, and the line has not hung up yet. */
@@ -4248,10 +4250,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (callbackWrapUps.has(key)) return;
     const callerNumber = phoneCallMeta.get(phoneSessionId)?.callerNumber;
     // Looked up while the call is still known. That can fail, but the hang-up must go on.
-    const lastWords = phoneTurnQueues.get(phoneSessionId);
     const done = Promise.try(phoneAssistant, phoneSessionId)
       .then(async (assistant) => {
-        await lastWords?.catch(() => undefined);
+        await allSaved(phoneSessionId).catch(() => undefined);
         return outboundErrands?.handleInboundCallEnded({
           phoneSessionId,
           callerNumber,
@@ -8298,20 +8299,21 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (!recovering) keepCallContext(sessionId, connection);
     const endedPhoneErrandSession =
       !recovering && outboundErrands?.activeCallForSession(sessionId) ? sessionId : undefined;
-    const pendingTurns = endedPhoneErrandSession ? phoneTurnQueues.get(sessionId) : undefined;
-    // Before the number and the queue of its words are forgotten below.
+    // Before the number is forgotten below.
     if (!recovering) phoneCallOver(sessionId, connection);
     if (!recovering) {
       if (connection.isPhoneCall) connection.afterCall = { note: afterCallNote(sessionId) };
       phoneCallSessions.delete(sessionId);
       (options.phoneLineControl ?? service?.phoneLineControl)?.unbindSessionDevice(sessionId);
+      if (sessionAuthState(sessionId) === "external_public")
+        connection.endedLine = phoneTrustSessions.get(sessionId);
       clearAutoPhoneTrustGate(sessionId);
       // What its owner typed could not run during the call.
       drainSoon();
     }
     if (endedPhoneErrandSession) {
       outboundErrands?.markCallEnding(endedPhoneErrandSession);
-      void Promise.resolve(pendingTurns)
+      void allSaved(endedPhoneErrandSession)
         .catch(() => undefined)
         .then(() =>
           outboundErrands?.handlePhoneCallEnded({
@@ -20154,9 +20156,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (turn.analysis) return Promise.resolve();
     // Snapshot the gate and locked state synchronously at enqueue time so unregister or unlock
     // races before the async callback runs can NEVER leak raw passphrases or mark them eligible.
+    const saidOn = openAiConnections.get(turn.voiceSessionId);
     const capturedEntry =
       phoneTrustSessions.get(turn.voiceSessionId) ??
-      lastLine(turn.voiceSessionId, turn.providerSessionId);
+      lastLine(turn.voiceSessionId, turn.providerSessionId) ??
+      (saidOn?.providerSessionIds?.has(turn.providerSessionId) ? saidOn.endedLine : undefined);
     const isLineLocked = sessionAuthState(turn.voiceSessionId) === "owner_locked";
     // A turn can begin on the locked line and end once it is open.
     const lockedAtEnqueue = isLineLocked || turn.whileLocked === true;

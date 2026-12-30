@@ -828,6 +828,53 @@ for (const [language, locale, part, late, title, heading] of [
     expect(given[1]!.toldAlready).toContain(part);
   });
 
+for (const [who, direction] of [
+  ["the other person on a call she placed", "outbound"],
+  ["somebody who called", "inbound"],
+  ["a place that called back", "back"],
+] as const)
+  test.each([false, true])(
+    `the last words of ${who} are read for the owner, also if they are saved after it (a hang-up waits: %s)`,
+    async (isWaiting) => {
+      const LAST = "The key hangs in the harbour office.";
+      const read: string[] = [];
+      const judge = async ({ turns }: { turns: readonly { text: string }[] }) => {
+        read.push(turns.map(({ text }) => text).join("\n"));
+        return { verdict: "declined", commitment: "none", evidence: 0 } as const;
+      };
+      const back = direction === "back" ? await callsOff({ judgeCallback: judge }) : undefined;
+      const line = back ?? (await setup());
+      if (direction === "outbound") await line.places();
+      const call = back?.back ?? (await line.rings(direction as Direction));
+      call.says("user", "It is about the boat.", 1_000);
+      // The gateway settles them only once the line has ended.
+      const settled = Promise.withResolvers<void>();
+      line.calls.closeCall = async () => {
+        await settled.promise;
+        call.says("user", LAST, 2_000);
+      };
+      const wait = Promise.withResolvers<undefined>();
+      let isAsked = false;
+      line.calls.finishPhoneSpeech = () => ((isAsked = true), wait.promise);
+      const ended =
+        isWaiting &&
+        line.work.runtime.invokePhoneCallTool({
+          sessionId: "line",
+          name: "end_phone_call",
+          arguments: { reason: "Done" },
+        });
+      expect(isAsked).toBe(isWaiting);
+      await call.hangUp();
+      wait.resolve(undefined);
+      if (ended) expect(await ended).toMatchObject({ kind: "denied" });
+      settled.resolve();
+      const messages = () => [...line.reports(), ...line.ofBacks(), ...line.ofCallers()];
+      await until(() => messages().length > 0);
+      expect(messages()).toHaveLength(1);
+      expect(direction === "back" ? read : messages()).toEqual([expect.stringContaining(LAST)]);
+    },
+  );
+
 test("the report of a call without an errand is written from what was said on it", async () => {
   const report = "The Harbour yard lifts the boat at nine.";
   const { given, writeCallWork } = writer(async () => report);

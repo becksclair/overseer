@@ -394,6 +394,24 @@ test.each(["she hangs up", "the line hangs up"])(
   },
 );
 
+test.each(["inbound", "outbound"] as const)(
+  "what the other person said as the line of an %s call dropped is saved as they said it",
+  async (callDirection) => {
+    using timers = stoppedClock();
+    const talk = await conversation({ judgeScreen: async () => "ordinary" });
+    const { call, say, close } = talk;
+    try {
+      expect((await timers.through(call("POST", { ...inbound, callDirection }))).ok).toBe(true);
+      say("input", "The code is on the blue card.", 100);
+      expect((await timers.through(call("DELETE"))).ok).toBe(true);
+      await timers.until(() => saidIn(talk).length > 0);
+      expect(saidIn(talk)).toEqual([["The code is on the blue card.", "exclude"]]);
+    } finally {
+      await close();
+    }
+  },
+);
+
 test("an app call that waits for last words goes on once they are judged, checked and saved", async () => {
   using timers = stoppedClock();
   const check = holdCheck();
