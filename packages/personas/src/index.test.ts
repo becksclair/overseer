@@ -161,7 +161,7 @@ describe("persona packages", () => {
       // The place, the way to write for it, and the language.
       expect(ofTheCall).toHaveLength(3);
       expect(text).not.toMatch(/\{\{|Markdown included|hum a few notes/u);
-      expect(text.includes("write in Spanish")).toBe(language === "es-ES");
+      expect(text).toContain(`write in ${language === "es-ES" ? "Spanish" : "English"}, except`);
     }
   });
 

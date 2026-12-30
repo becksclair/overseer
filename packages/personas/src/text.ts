@@ -56,5 +56,5 @@ export const kateOnCallPrompt = (language: VoiceLocale): string =>
     ],
     language === "es-ES"
       ? `${ALSO_MARTA} This is one of them, so write in Spanish, except for code, identifiers and quotes. ${EN_ESPANOL}`
-      : `Write in the language she speaks. ${ALSO_MARTA}`,
+      : `This call is in English, so write in English, except for code, identifiers and quotes. ${ALSO_MARTA}`,
   );
