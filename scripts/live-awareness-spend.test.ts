@@ -1,7 +1,7 @@
 /** What a sitting of the awareness eval pays, and where it is noted. No model is called. */
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, expect, jest, spyOn, test } from "bun:test";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { freshTestDirectory } from "../packages/brain-operator/src/testing/test-directory.ts";
@@ -861,6 +861,34 @@ test("a rehearsal under way keeps what it holds, and gives the rest back once it
   expect(during).toBeCloseTo(2);
   expect(atTheEnd).toBeCloseTo(2);
   expect(started.spent().voices!.usd).toBeCloseTo(1.35);
+});
+
+test("a run whose daemon does not stop, or whose ledger is gone, keeps what it held and booked", async () => {
+  for (const [more, total, end] of [
+    // Her daemon spent less than the run holds, and then more.
+    [0.1, 2, () => Promise.reject(new Error("Still up"))],
+    [0.1, 2, (home: string) => unlink(join(home, "ledger.sqlite"))],
+    [1.2, 2.45, (home: string) => unlink(join(home, "ledger.sqlite"))],
+  ] as const) {
+    judges = [greeted, judged({ claims: [], remarks: [] })];
+    let books = 0;
+    const read = Promise.withResolvers<void>();
+    const started = await sitting("rehearsal", {
+      // No limit of its own, so no desk knows what she asked for.
+      earlierUsd: 1,
+      onBooked: () => void (++books === 3 && read.resolve()),
+      send: async () => {
+        spend(started.home, more);
+        books = 0;
+        await read.promise;
+        return { askedAt: Date.now(), outcome: "TaskCompleted", declined: [] };
+      },
+      labbed: { stopWorkers: () => end(started.home) },
+    });
+    await started.ran;
+
+    expect(started.spent().voices!.usd).toBeCloseTo(total);
+  }
 });
 
 test("the voices count towards the limit, and words under way at the cut are booked", async () => {

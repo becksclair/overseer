@@ -2032,13 +2032,18 @@ export async function run(
       otherUsd: Math.max(otherUsd, desk?.spent.otherUsd ?? 0) + (held?.otherUsd ?? 0),
     };
   };
-  const settle = (usd = cost(seconds)) => note.settle({ usd, seconds, ...hers(extras.spent) });
+  let lastRead = extras;
+  // Set once her daemon has stopped and its ledger is read. Without that nobody knows what she cost.
+  let isWhole = false;
+  /** Notes what the run cost. One whose books are not whole keeps the rest of what it held. */
+  const settle = (usd = cost(seconds)) =>
+    note[isWhole ? "settle" : "soFar"]({ usd, seconds, ...hers(lastRead.spent) });
   /** Adds what her own model's calls have cost, as the lab's ledger has them by now. */
   const addExtras = () => {
     using ledger = labDatabase(join(labHome!, "ledger.sqlite"));
     extras.addLedger(ledger);
+    lastRead = extras;
   };
-  let lastRead = extras;
   let lookedAt = 0;
   let unreadSince: number | undefined;
   /** What her ledger says by now, or said last while she writes it. */
@@ -2063,7 +2068,7 @@ export async function run(
   };
   /** Books what the run has cost by now. A live call keeps its estimate until it is over. */
   const book = () => {
-    const { spent } = labHome && !closed ? readLedger() : extras;
+    const { spent } = labHome && !closed ? readLedger() : lastRead;
     noticingWaits(() =>
       note.soFar({ usd: reader ? cost(seconds) : reserved, seconds, ...hers(spent) }),
     );
@@ -2107,8 +2112,8 @@ export async function run(
   } catch (error) {
     desk?.close();
     await rehearsal?.close();
-    // What her daemon asked for while the lab was opening is paid for.
-    note.settle({ usd: 0, seconds: 0, ...hers(extras.spent) });
+    // What her daemon asked for while the lab was opening is paid for, and its ledger is gone.
+    settle(0);
     if (!cut.why) throw error;
     console.error("  The lab did not open after the cut:", error);
     return [2];
@@ -2128,8 +2133,8 @@ export async function run(
   const closeLab = async () => {
     try {
       // Stopped first, so that what she asks for while it ends is booked too.
-      await lab.stopWorkers();
-      addExtras();
+      await lab.stopWorkers().finally(addExtras);
+      isWhole = true;
     } catch (error) {
       console.error("  Her own model's calls may be missing from the spend:", error);
     } finally {

@@ -819,6 +819,8 @@ async function play(options: {
   let closeLab: (() => Promise<unknown>) | undefined;
   // Her own model's calls, which the voices do not cover.
   const extras = paidExtras();
+  // Set once they are read. Without that the run keeps what it holds.
+  let isWhole = false;
   try {
     const lab = await openLab({
       root: out,
@@ -865,6 +867,7 @@ async function play(options: {
         await lab.stopWorkers();
         using ledger = labDatabase(join(lab.home, "ledger.sqlite"));
         extras.addLedger(ledger);
+        isWhole = true;
       } finally {
         await lab.close();
       }
@@ -1031,7 +1034,7 @@ async function play(options: {
     await phone?.close();
     await rehearsal?.close();
     await reader?.idle();
-    spend.settle({
+    spend[isWhole ? "settle" : "soFar"]({
       usd: reader ? reader.spent.usd : liveUsd(2, seconds),
       seconds,
       ...extras.spent,
