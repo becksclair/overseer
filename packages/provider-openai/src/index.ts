@@ -11728,8 +11728,9 @@ export class OpenAiLiveGateway {
     kind: "thinking" | "commentary",
     alsoOpen: readonly UnheardAnswer[] = [],
   ): void {
-    // A recording does not wait for word of it. The next one goes to whoever is on the line by then.
-    if (call.phoneMenu?.isKnownMachine()) return;
+    // A recording does not wait for word of it. In doubt it is a person, who does. The next one goes
+    // to whoever is on the line by then.
+    if (call.phoneMenu?.isMachine()) return;
     const { stillWorking, cutShort } = openAiPrompts(call.locale);
     const quietSince = Math.max(
       call.lastWordsAt ?? call.lastTranscriptAt,

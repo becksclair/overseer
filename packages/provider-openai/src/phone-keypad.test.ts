@@ -1401,7 +1401,12 @@ test("she is told that a machine is on the line, and that a person comes on afte
 
 test("how her work stands is for a person who waits, and told in the language of the call", async () => {
   using call = await ring(
-    async ({ now }) => verdict(undefined, now.at(-1)?.includes("Tullio") ? "person" : "machine"),
+    async ({ now }) => {
+      const words = now.at(-1);
+      if (words?.includes("un attimo"))
+        return { ...verdict(undefined, "person"), lineConfidence: 0.4 };
+      return verdict(undefined, words?.includes("Tullio") ? "person" : "machine");
+    },
     { intent: "delegate" },
   );
   const { stillWorking } = openAiPrompts("it-IT");
@@ -1428,6 +1433,12 @@ test("how her work stands is for a person who waits, and told in the language of
   await says("Sono di nuovo Tullio.");
   expect(cues()).toHaveLength(before);
   await until(() => cues().length === before + 1);
+
+  // A recording again, and then somebody of whom it is not clear that it is a person.
+  await says("Per gli orari, due.");
+  const inDoubt = cues().length;
+  await says("Sì, un attimo.");
+  await until(() => cues().length === inDoubt + 1);
 });
 
 test("only with a person does Live ask her to say that she sees to it", async () => {
