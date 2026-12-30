@@ -13987,9 +13987,12 @@ export class OpenAiLiveGateway {
       const final = isNamed ? ofAll : parts.pop()!;
       const unread = new Set<string>();
       /** Nobody hears of what is hers to know, so nothing else shows that Live refused it. */
-      const againIfRefused = (text: string) => {
-        if (isKnowledge)
-          this.ifRefused(call, () => this.append(call, "thinking", undefined, text, sources));
+      const againIfRefused = (text: string, frame = (part: string) => part) => {
+        if (!isKnowledge) return;
+        // Somebody can have come on after the recording by then.
+        this.ifRefused(call, () =>
+          this.append(call, "thinking", undefined, isMachineThere() ? frame(text) : text, sources),
+        );
       };
       for (const part of parts) {
         send("thinking", undefined, part, sources);
@@ -13998,11 +14001,10 @@ export class OpenAiLiveGateway {
       }
       // What is given as commentary gets said, whatever it says about itself.
       const kind = isKnowledge ? "thinking" : "commentary";
-      const text = framed(
-        isNamed || !parts.length ? final : outputPrompts.lastPart(parts.length + 1, final),
-      );
-      send(kind, id, text, sources);
-      againIfRefused(text);
+      const text =
+        isNamed || !parts.length ? final : outputPrompts.lastPart(parts.length + 1, final);
+      send(kind, id, framed(text), sources);
+      againIfRefused(text, framed);
       const last = appendId(kind, call.appends);
       answer = {
         ...reply,

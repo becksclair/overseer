@@ -18,7 +18,14 @@ const READ_PERSON_EVERY_MS = 2_000;
 export const NO_MORE_WORDS_MS = 1_000;
 
 type Side = "other end" | "assistant";
-type Line = { who: Side | "note"; text: string; press?: KeyPress };
+type Machine = { heardThem: number; saidAt: number };
+/** `machineAt` is what was known before a key, which counts again if the phone cannot press it. */
+type Line = {
+  who: Side | "note";
+  text: string;
+  press?: KeyPress;
+  machineAt?: Machine | undefined;
+};
 
 type Moment = { presses: number; turns: number };
 /** As in the handover of a phone call. */
@@ -51,9 +58,9 @@ export class PhoneMenuReader {
   /** Something came in while the judge was asked. */
   private isBehind = false;
   private isPerson = false;
-  /** How often the other end was heard, and how often it had been when a machine was read last. */
+  /** How often the other end was heard, and how often it had been when a machine was found last. */
   private heardThem = 0;
-  private machineAt: { heardThem: number; saidAt: number } | undefined;
+  private machineAt: Machine | undefined;
   /** When the other end last began to speak, and up to when what is transcribed was said. */
   private begunAt = -Infinity;
   private saidAt = -Infinity;
@@ -136,8 +143,8 @@ export class PhoneMenuReader {
   }
 
   /**
-   * A machine is at the other end, going by all that was heard of it until now. The transcript is
-   * late, so the last words of a recording can come once somebody else has begun to speak.
+   * A machine is at the other end, going by a reading that nothing was heard since. The transcript
+   * is late, so the last words of a recording can come once somebody else has begun to speak.
    */
   isMachine(): boolean {
     const { machineAt, heardThem, begunAt } = this;
@@ -200,6 +207,7 @@ export class PhoneMenuReader {
     const line: Line = {
       who: "note",
       press,
+      machineAt: this.machineAt,
       text: menuKeys
         ? `The assistant pressed ${menuKeys}${isTone ? ", as a tone in the call" : ""}.`
         : "The assistant entered something on the keypad.",
@@ -224,6 +232,7 @@ export class PhoneMenuReader {
     // The menu never got that one, so what was known before it still holds.
     this.tried = this.tried.filter((one) => one !== line.press);
     this.reportNotTaken();
+    if (line === this.lines.findLast(({ press }) => press)) this.machineAt ??= line.machineAt;
     line.text = `The phone could not press ${menuKeys ?? "the keys"}.`;
     this.untold = this.untold.filter((one) => one !== line);
   }
@@ -327,7 +336,7 @@ export class PhoneMenuReader {
 
   private async ask(): Promise<void> {
     const { errand, language, judge, onVerdict } = this.options;
-    const { presses, turns, heardThem, saidAt } = this;
+    const { presses, turns, saidAt } = this;
     const startedAt = Date.now();
     this.readAt = startedAt;
     const wanted = errand();
@@ -351,7 +360,9 @@ export class PhoneMenuReader {
 
     const line = verdict.lineConfidence >= LINE_CONFIDENCE ? verdict.line : "unknown";
     this.isPerson = line === "person";
-    this.machineAt = line === "machine" ? { heardThem, saidAt } : undefined;
+    // Some recordings never pause, so nearly every reading of them is overtaken by a few words. Those
+    // are of the same turn, and are read right after this.
+    this.machineAt = line === "machine" ? { heardThem: this.heardThem, saidAt } : undefined;
     // Also of a call that is over by now, as a menu can turn a key down and hang up.
     this.noteNext(verdict);
     if (this.closed) return;

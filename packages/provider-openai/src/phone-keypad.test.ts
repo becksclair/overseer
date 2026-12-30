@@ -981,6 +981,46 @@ test("a line that closes even if they wait is not held by all that they still sa
   await going;
 });
 
+test("a recording that never pauses does not hold the line, though it goes on while it is read", async () => {
+  let judged = 0;
+  using call = await ring(async () => (await Bun.sleep(300), verdict()), {
+    judgeHangup: async () => ((judged += 1), true),
+  });
+  const going = (async () => {
+    for (let said = 0; said < 60; said += 1) {
+      call.say(" parola");
+      await Bun.sleep(250);
+    }
+  })();
+  await until(() => call.answered.length === 2);
+  const took = await call.finishSpeech();
+  await going;
+  expect({ judged, isSoon: took < 1_000 }).toEqual({ judged: 0, isSoon: true });
+});
+
+test("a key that the phone could not press leaves the line to the same machine", async () => {
+  for (const { isPressedSince, isJudged } of [
+    { isPressedSince: false, isJudged: false },
+    { isPressedSince: true, isJudged: true },
+  ]) {
+    let judged = 0;
+    const keysOut = Promise.withResolvers<void>();
+    using call = await ring(async ({ before }) => verdict(before.length ? undefined : "2"), {
+      failsToPress: true,
+      taken: keysOut.promise,
+      judgeHangup: async () => ((judged += 1), false),
+    });
+    call.say("Per gli orari, due.");
+    await until(() => call.sent.length === 1);
+    // Another one that went out can lead to a person.
+    if (isPressedSince) call.press("4711", "work", true);
+    keysOut.resolve();
+    await until(() => call.errors.length === 1);
+    await call.finishSpeech();
+    expect(judged > 0).toBe(isJudged);
+  }
+});
+
 test("who may be a person by now is heard out and judged before the line closes", async () => {
   type Call = Awaited<ReturnType<typeof ring>>;
   const machine = verdict();
@@ -1224,6 +1264,26 @@ test("a result that Live refused to give her silently comes once more", async ()
     await Bun.sleep(5_000);
     expect(call.given("thinking").filter((text) => text === refused)).toHaveLength(2);
   }
+});
+
+test("a refused result does not say that a recording is there once a person is", async () => {
+  const summary = "Il museo apre alle dieci.";
+  using call = await ring(async ({ now }) =>
+    verdict(undefined, now.join().includes("Tullio") ? "person" : "machine"),
+  );
+  call.say("Attenda in linea.");
+  await until(() => call.answered.length === 1);
+  const id = call.handOver();
+  await until(() => call.handedOver.length === 1);
+  await call.answers(id, { status: "completed", summary });
+  call.say(" Buongiorno, sono Tullio.");
+  await until(() => call.told().includes(ON_THE_LINE_NOW["it-IT"].person));
+  const framed = RESULT_FOR_HER["it-IT"](summary);
+  call.takesAllBut(framed);
+  await until(() => call.log.some(({ type }) => type === "append.refused"));
+  await Bun.sleep(5_000);
+  const about = call.given("thinking").filter((text) => text.includes(summary));
+  expect(about).toEqual([framed, summary]);
 });
 
 test("a long one for her to know still fits, and says so with its last part", async () => {
