@@ -48,6 +48,8 @@ async function ring(
     failsToBegin = false,
     /** Whether somebody at the other end still waits for something, as the line is to close. */
     judgeHangup = undefined as HangupJudge | undefined,
+    /** Live says when its clock began. */
+    isTimed = true,
   } = {},
 ) {
   const line = { voiceSessionId: "line", providerSessionId: "leg" };
@@ -131,7 +133,7 @@ async function ring(
       persona: { effectiveLiveInstructions: "Be concise.", voice: "marin", language: "it-IT" },
     });
     await gateway.waitUntilConnected(line);
-    socket.emit({ type: "session.started", event_id: `started-${++events}` });
+    if (isTimed) socket.emit({ type: "session.started", event_id: `started-${++events}` });
     began = Date.now();
   };
   let events = 0;
@@ -391,7 +393,9 @@ test("a key that a menu turns down goes out as a tone, and then her work decides
   call.handOver();
   await until(() => call.handedOver.length > 0);
   expect(call.sent).toHaveLength(2);
-  expect(call.handedOver[0]).toContain("Keypad: The assistant pressed 2. It was right after");
+  expect(call.handedOver[0]).toContain(
+    "Keypad: The assistant pressed 2. The menu turned it down, so it had no effect. It was right after",
+  );
   expect(call.handedOver[0]).toContain("Keypad: The assistant pressed 2, as a tone in the call.");
   expect(call.press("4")).toBeUndefined();
   // Not taken once, then twice in a row. What the next key does is not known yet.
@@ -511,6 +515,83 @@ test("a key of her work counts as a try though it was not stated to be a menu's"
     await Bun.sleep(100);
     expect(call.sent).toEqual(sent);
     expect(JSON.stringify([call.asked, call.log])).not.toContain("4711");
+  }
+});
+
+test("words that nobody can time count as said when they come, and as no machine's after a voice", async () => {
+  let judged = 0;
+  using call = await ring(async () => verdict(), {
+    isTimed: false,
+    judgeHangup: async () => ((judged += 1), false),
+  });
+  call.say("Per gli orari, due.");
+  await until(() => call.answered.length === 1);
+  call.press("2");
+  call.begins();
+  call.say(" Il museo apre alle dieci.");
+  await until(() => call.answered.length === 2);
+  expect(call.asked.at(-1)!.now.join()).toContain("Il museo apre alle dieci.");
+  await call.finishSpeech();
+  expect(judged).toBe(1);
+});
+
+test("the judge learns which key the reader chose, and her work that a key was turned down", async () => {
+  for (const { by, keys, pressed, isTold } of [
+    { by: "reader", keys: "2", pressed: "2", isTold: true },
+    // Nobody has judged whether this one commits her to something, so it gets no easier second try.
+    { by: "work", keys: "2", pressed: undefined, isTold: true },
+    { by: "work", keys: "4711", pressed: undefined, isTold: false },
+  ]) {
+    using call = await ring(async ({ before }) =>
+      before.length
+        ? verdict(undefined, "machine", "refused")
+        : verdict(by === "reader" ? "2" : undefined),
+    );
+    call.say("Per gli orari, due.");
+    await until(() => call.answered.length === 1);
+    if (by === "work") call.press(keys, "work", false, false, keys === "2");
+    await until(() => call.sent.length === 1);
+    call.say(" Scelta non corretta.");
+    await until(() => call.answered.length === 2);
+    expect(call.sent).toEqual([keys]);
+    expect(call.asked.map((heard) => heard.pressed)).toEqual([undefined, pressed]);
+
+    call.handOver();
+    await until(() => call.handedOver.length === 1);
+    expect(call.handedOver[0]!.includes("The menu turned it down, so it had no effect.")).toBe(
+      isTold,
+    );
+  }
+});
+
+test("only a key that was turned down is told as having had no effect", async () => {
+  for (const { next, isTold } of [
+    { next: ["refused"], isTold: true },
+    { next: ["repeat"], isTold: false },
+    { next: ["rest"], isTold: false },
+    { next: ["another"], isTold: false },
+    // More words can show that it was another menu after all.
+    { next: ["refused", "another"], isTold: false },
+    { next: ["refused", "repeat"], isTold: true },
+  ]) {
+    let read = 0;
+    using call = await ring(async ({ before }) =>
+      verdict(undefined, "machine", before.length ? next[read++] : undefined),
+    );
+    call.say("Per gli orari, due.");
+    await until(() => call.answered.length === 1);
+    call.press("2");
+    for (const [index] of next.entries()) {
+      await Bun.sleep(1_000);
+      call.say(` Ecco le opzioni ${index}.`);
+      await until(() => call.answered.length === index + 2);
+    }
+
+    call.handOver();
+    await until(() => call.handedOver.length === 1);
+    expect(call.handedOver[0]!.includes("The menu turned it down, so it had no effect.")).toBe(
+      isTold,
+    );
   }
 });
 
@@ -1386,4 +1467,47 @@ test("a long one for her to know still fits, and says so with its last part", as
     expect(given.filter((text) => text.endsWith(framed("").slice(1)))).toEqual([given.at(-1)!]);
     for (const text of given) expect(Buffer.byteLength(text)).toBeLessThanOrEqual(500);
   }
+});
+
+test("words that were said before a key belong before it, however late they come", async () => {
+  using call = await ring(async ({ now }) =>
+    verdict(now.some((line) => line.includes("orari")) ? "2" : undefined),
+  );
+  call.say("Per l'italiano, prema");
+  await until(() => call.answered.length === 1);
+  await Bun.sleep(500);
+  call.press("1");
+  // The end of what led to the key, a second late. Nothing is to be read in it any more.
+  call.say(" uno. For English,", "input", 1_000);
+  call.say(" two.", "input", 200);
+  await Bun.sleep(100);
+  expect(call.asked).toHaveLength(1);
+
+  await Bun.sleep(1_000);
+  call.say("Per gli orari, due.");
+  await until(() => call.asked.length === 2);
+  expect(call.asked.at(-1)).toMatchObject({
+    before: [
+      "other end: Per l'italiano, prema uno. For English, two.",
+      "note: The assistant pressed 1.",
+    ],
+    now: ["other end: Per gli orari, due."],
+  });
+
+  // Also where nothing had come of it yet.
+  await until(() => call.sent.length === 2);
+  await Bun.sleep(1_000);
+  // The work learns of the reader's key first, and then its own goes out.
+  expect(call.press("3")).toHaveLength(1);
+  expect(call.press("3")).toBeUndefined();
+  call.say("Un momento.", "input", 100);
+  await Bun.sleep(1_000);
+  call.say("Pronto.");
+  await until(() => callOf(call.asked.at(-1)!).at(-1) === "other end: Pronto.");
+  expect(callOf(call.asked.at(-1)!).slice(-4)).toEqual([
+    "note: The assistant pressed 2.",
+    "other end: Un momento.",
+    "note: The assistant pressed 3.",
+    "other end: Pronto.",
+  ]);
 });
