@@ -3,9 +3,21 @@ import { accessSync, constants, existsSync, readFileSync, statSync } from "node:
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { OperatorToolBinding, Sources } from "@overseer/operator-contract";
+import { asCarried, ContextSources } from "@overseer/protocol";
 import { z } from "zod";
 import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
 import { fitPicture } from "./image-fit.ts";
+import { scriptClock } from "./script-clock.ts";
+import {
+  accessOf,
+  type AtEnd,
+  type CallsLeft,
+  callsLeft,
+  IS_SET_UP,
+  type ScriptAccess,
+  scriptWith,
+  SESSION_TOOLS_SETUP,
+} from "./session-script.ts";
 
 export const NODE_REPL_JS_TOOL_NAME = "js";
 export const NODE_REPL_RESET_TOOL_NAME = "js_reset";
@@ -236,6 +248,8 @@ const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_INIT_TIMEOUT_MS = 10_000;
 const DEFAULT_END_TURN_TIMEOUT_MS = 5_000;
 const DEFAULT_IDLE_TTL_MS = 10 * 60_000;
+/** The longest that a timer can wait. The time limit is then kept here. */
+const NO_LIMIT_MS = 2 ** 31 - 1;
 const HOST_TIMEOUT_GRACE_MS = 5_000;
 const SHUTDOWN_GRACE_MS = 1_000;
 const MAX_STDERR_CHARS = 2_048;
@@ -316,7 +330,7 @@ function createAbortError(message = "Node REPL call aborted"): Error {
   return error;
 }
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
+export function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
@@ -607,6 +621,8 @@ export class NodeReplWorkerPool {
   private readonly now: () => Date;
   private readonly spawnProcess?: NodeReplWorkerPoolOptions["spawnProcess"];
 
+  /** What the variables of a session can hold something of. */
+  private readonly read = new WeakMap<SessionKernel, ContextSources>();
   private readonly kernels = new Map<string, SessionKernel>();
   /** Those whose process still runs, also while it is being closed. */
   private readonly running = new Set<SessionKernel>();
@@ -747,6 +763,39 @@ export class NodeReplWorkerPool {
     const wrapped = new Error(cleaned);
     if (error instanceof Error && error.name) wrapped.name = error.name;
     return wrapped;
+  }
+
+  /** Nothing of it is left in the session. */
+  /** A script of the host, and what it writes. */
+  private async runOwn(kernel: SessionKernel, code: string, signal?: AbortSignal): Promise<string> {
+    const raw = await kernel.sendRequest(
+      "tools/call",
+      { name: NODE_REPL_JS_TOOL_NAME, arguments: { code } },
+      { timeoutMs: this.initTimeoutMs, signal },
+    );
+    const { content, isError } = raw as McpToolCallResult;
+    const text = (content ?? []).map((one) => (one.type === "text" ? one.text : "")).join("");
+    if (isError) throw new Error(text);
+    return text;
+  }
+
+  /** As `runOwn`, or null if an error that nothing caught has just emptied the session. */
+  private async ask(kernel: SessionKernel, code: string, signal?: AbortSignal) {
+    try {
+      return await this.runOwn(kernel, code, signal);
+    } catch (error) {
+      const isStopped =
+        signal?.aborted || (error instanceof Error && error.name === "TimeoutError");
+      if (isStopped || !kernel.isAlive) throw error;
+      return null;
+    }
+  }
+
+  /** Only the session knows whether it is still the one that had them. */
+  private async giveTools(kernel: SessionKernel, signal?: AbortSignal): Promise<void> {
+    if ((await this.ask(kernel, IS_SET_UP, signal)) === "true") return;
+    this.read.delete(kernel);
+    await this.runOwn(kernel, SESSION_TOOLS_SETUP, signal);
   }
 
   private clearIdleTimer(sessionId: string): void {
@@ -948,6 +997,7 @@ export class NodeReplWorkerPool {
       turnId?: string;
       signal?: AbortSignal;
       getSecrets?: () => Iterable<string>;
+      access?: ScriptAccess;
     } = {},
   ): Promise<NodeReplCallData> {
     return this.enqueue(sessionId, options.signal, async (epoch) => {
@@ -961,20 +1011,50 @@ export class NodeReplWorkerPool {
         lastUsedAt: this.now().toISOString(),
       });
 
+      const { access } = options;
+      let clock: ReturnType<typeof scriptClock> | undefined;
       try {
-        const raw = await kernel.sendRequest(
+        if (access) {
+          await this.giveTools(kernel, options.signal);
+          access.session = kernel;
+          access.reads.add(asCarried(this.read.get(kernel)?.current ?? []));
+          this.read.set(kernel, access.reads);
+          const own = (clock = scriptClock(timeoutMs));
+          let release: (() => void) | undefined;
+          access.onBusy((busy) => {
+            release?.();
+            release = busy ? own.hold() : undefined;
+          });
+        }
+        const signals = [options.signal, clock?.signal].filter((one) => one !== undefined);
+        const signal = signals.length ? AbortSignal.any(signals) : undefined;
+        const raw = (await kernel.sendRequest(
           "tools/call",
           {
             name: NODE_REPL_JS_TOOL_NAME,
             arguments: {
-              code: input.code,
-              ...(input.timeout_ms !== undefined && { timeout_ms: input.timeout_ms }),
+              code: access ? scriptWith(access, input.code) : input.code,
+              ...(access
+                ? { timeout_ms: NO_LIMIT_MS }
+                : input.timeout_ms !== undefined && { timeout_ms: input.timeout_ms }),
               ...(input.title !== undefined && { title: input.title }),
             },
             _meta: { session_id: sessionId, turn_id: turnId },
           },
-          { timeoutMs: timeoutMs + HOST_TIMEOUT_GRACE_MS, signal: options.signal },
-        );
+          { timeoutMs: access ? 0 : timeoutMs + HOST_TIMEOUT_GRACE_MS, signal },
+        )) as McpToolCallResult;
+        const { atEnd, ...meta } = raw["_meta"] ?? {};
+        if (access) {
+          // What goes on after its last line is still the script, and takes its time.
+          await access.settled(
+            async () => {
+              const left = await this.ask(kernel, callsLeft(access), signal);
+              return JSON.parse(left ?? "null") as CallsLeft | null;
+            },
+            atEnd as AtEnd | undefined,
+          );
+          raw["_meta"] = Object.keys(meta).length ? meta : undefined;
+        }
         const formatted = await this.formatMcpResult(raw, options.getSecrets);
         const prevTurns = this.statuses.get(sessionId)?.turnCount ?? 0;
         this.updateStatus(sessionId, {
@@ -984,7 +1064,9 @@ export class NodeReplWorkerPool {
           lastError: formatted.isError ? formatted.text || "js execution failed" : null,
         });
         return formatted;
-      } catch (error) {
+      } catch (cause) {
+        const error =
+          clock?.signal.aborted && !options.signal?.aborted ? clock.signal.reason : cause;
         if (error instanceof Error && error.name === "TimeoutError") {
           await this.evictWedgedKernel(sessionId, kernel);
         }
@@ -997,6 +1079,8 @@ export class NodeReplWorkerPool {
           });
         }
         throw safeError;
+      } finally {
+        clock?.stop();
       }
     });
   }
@@ -1189,6 +1273,7 @@ export class NodeReplWorkerPool {
               turnId: options.turnId?.() ?? call.toolCallId,
               signal: call.signal,
               getSecrets: options.getSecrets,
+              access: accessOf.get(call),
             });
             return {
               kind: "untrusted",

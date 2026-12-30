@@ -284,6 +284,7 @@ import { brainThreadId } from "./brain-transcript-store.ts";
 import { onlyThere } from "./only-there.ts";
 import { TOOL_SEARCH_TOOL_NAME, type DeferredToolRegistry } from "./brain-tool-search.ts";
 import { nodeReplToolNames } from "./node-repl-worker.ts";
+import { SessionTools } from "./session-tools.ts";
 import { type NodeRepls, ScriptSessions } from "./script-sessions.ts";
 import type { WorkGraphApprovalInput, WorkGraphProjector } from "./work-graph.ts";
 import { PluginManagerError, type PluginManager } from "./plugin-manager.ts";
@@ -1882,6 +1883,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
   const ownsLedger = options.ledger === undefined;
   const ledger = options.ledger ?? new Ledger(options.ledgerPath ?? ":memory:");
   const scripts = new ScriptSessions(options.nodeRepl);
+  const sessionTools = new SessionTools();
   const previewVoice =
     options.generateVoicePreview && createVoicePreviewer(options.generateVoicePreview);
   const readings = options.generateReadAloud && createReadings(options.generateReadAloud);
@@ -8712,7 +8714,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             ? options.phoneCallbackMatchTool(sessionId, isCurrent)
             : undefined;
         if (!configuredCallbackMatch) {
-          return policyWrapped;
+          return sessionTools.wrap(policyWrapped);
         }
         const guardedCallbackMatch: OperatorToolBinding = {
           get tools() {
@@ -8734,7 +8736,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return !isCurrent() ? denied : result;
           },
         };
-        return combineOperatorToolBindings([policyWrapped, guardedCallbackMatch]);
+        return sessionTools.wrap(
+          combineOperatorToolBindings([policyWrapped, guardedCallbackMatch]),
+        );
       }
       const initialTrustTier: TrustTier = initialPhoneContext?.trustTier ?? "owner";
       const ownerTrusted = () => !readPhoneContext || !isSandboxedPhoneContext(readPhoneContext());
@@ -10188,11 +10192,35 @@ export function createControlService(options: ControlServiceOptions = {}) {
         if (heldByAsker(expected) || bindOptions.afterCall?.ownerHolds()) return "held";
         return sameOwner() ? "suspended" : "over";
       });
+      /** Notes what a tool gives before the next one can begin, also between two calls of a script. */
+      const noted =
+        (use: OperatorToolBinding["invoke"]): OperatorToolBinding["invoke"] =>
+        async (name, args, call) => {
+          const { untrustedSources = [] } = call;
+          for (const source of untrustedSources) readFrom.add(source);
+          hasReadBefore ??= untrustedSources.some((source) => !COMES_WITH_REQUEST.has(source));
+          if (hasReadPrivate()) webAddresses.wrote(args);
+          const result = await use(name, args, call);
+          if (isUntrustedToolResult(result)) {
+            noteRead(name);
+            readSources = joinSources([readSources, sourcesRead(result)]);
+          }
+          return result;
+        };
+      // Even when phoneTrust starts as owner, wrap with dynamic enforcement so a downgrade
+      // to external_phone / owner_locked immediately denies all owner tools.
+      const onThisLine = (tools: OperatorToolBinding) =>
+        readPhoneContext ? externalPhoneToolPolicy.wrapBinding(tools, readPhoneContext) : tools;
       // A selected lookup is personal, so nothing from its turn is evidence for a procedure.
-      const finalBinding =
+      const ownBinding =
         procedures && !lookup
           ? bindBrainEvidence(ledger.database, expected, registry, ownerBrainCurrent)
           : registry;
+      const inScript = onThisLine({ tools: ownBinding.tools, invoke: noted(ownBinding.invoke) });
+      const finalBinding = sessionTools.wrap(ownBinding, (name, args, call, kept) => {
+        readSources = joinSources([readSources, kept]);
+        return inScript.invoke(name, args, call);
+      });
       const wrappedBinding =
         options.deferredTools && !ephemeralReplay && !lookup && !bindOptions?.skipDeferredWrap
           ? options.deferredTools.wrap(finalBinding, {
@@ -10259,24 +10287,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
         ...(wrappedBinding.getSkillOverride
           ? { getSkillOverride: () => wrappedBinding.getSkillOverride?.() }
           : {}),
-        async invoke(name, args, call) {
-          const { untrustedSources = [] } = call;
-          for (const source of untrustedSources) readFrom.add(source);
-          hasReadBefore ??= untrustedSources.some((source) => !COMES_WITH_REQUEST.has(source));
-          if (hasReadPrivate()) webAddresses.wrote(args);
-          const result = await wrappedBinding.invoke(name, args, call);
-          if (isUntrustedToolResult(result)) {
-            noteRead(name);
-            readSources = joinSources([readSources, sourcesRead(result)]);
-          }
-          return result;
-        },
+        invoke: noted((name, args, call) => wrappedBinding.invoke(name, args, call)),
       };
-      // Even when phoneTrust starts as owner, wrap with dynamic enforcement so a downgrade
-      // to external_phone / owner_locked immediately denies all owner tools.
-      return readPhoneContext
-        ? externalPhoneToolPolicy.wrapBinding(taintTrackingBinding, readPhoneContext)
-        : taintTrackingBinding;
+      return onThisLine(taintTrackingBinding);
     },
     hasDesktopSnapshotCapability(sessionId: string): boolean {
       const current = ledger.currentSessionConnection(sessionId);
@@ -10987,6 +11000,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       bookmarks.clearAll();
       server.stop(true);
       await attachments.close();
+      await sessionTools.close();
       // What the voice cost still goes into the ledger.
       await lastReadings;
       if (ownsLedger) ledger.close();
