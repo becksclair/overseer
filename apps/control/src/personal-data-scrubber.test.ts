@@ -621,3 +621,32 @@ test("records canonical section names only, redacts NBSP/Unicode-space IBANs and
   });
   expect(scrubbed.note).toBe("[REDACTED]");
 });
+
+test.each([
+  ["Password: harbour7. Available Thursday.", "harbour7", ". Available Thursday."],
+  ["Wifi password: harbour7 and we open at nine", "harbour7", " and we open at nine"],
+  ["**Password:** harbour7, 17:00 on Thursday", "harbour7", ", 17:00 on Thursday"],
+  ["Password: Tr0ub4dor &3 on Thursday", "Tr0ub4dor &3", " on Thursday"],
+  ["Password: ab12 cdef gh34, on Thursday", "ab12 cdef gh34", ", on Thursday"],
+  ["Password: correct horse, battery. Thursday", "correct horse, battery", ". Thursday"],
+  ["Password: 7 3 9 1 on Thursday", "7 3 9 1", " on Thursday"],
+  ['The secret: "red door 7" until Thursday', '"red door 7"', " until Thursday"],
+  ["Contraseña: puerto7. Disponible el jueves", "puerto7", ". Disponible el jueves"],
+  ["wifi pass: harbour7; Thursday", "harbour7", "; Thursday"],
+  ["Recovery codes: 1. abcd1234 2. efgh5678", "1. abcd1234 2. efgh5678", ""],
+  ["Seed phrase: apple. river, stone", "apple. river, stone", ""],
+])("for a call, a secret takes no more than itself: %s", (text, secret, rest) => {
+  const kept = text.slice(0, text.indexOf(secret)) + REDACTED_PLACEHOLDER + rest;
+  expect(scrubPersonalData(text, { matterCodes: [] })).toBe(kept);
+  // With the line breaks gone, it is scrubbed once more.
+  expect(scrubPersonalData(kept, { matterCodes: [] })).toBe(kept);
+});
+
+const forCall = (text: string) => scrubPersonalData(text, { matterCodes: ["4802"] });
+
+test("scrubbing for a call takes no longer for each secret or code there is", async () => {
+  for (const part of ["password: ", 'password: "a1 ', "otp: 480216, ", "wifi pass ", "4802, "])
+    expect(
+      await growth(8_000, (size) => `password: ${part.repeat(size / part.length)}`, forCall),
+    ).toBeLessThan(8);
+});

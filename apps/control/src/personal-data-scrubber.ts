@@ -21,11 +21,13 @@ export type PersonalDataScrubOptions = {
   /** Extra literal secrets (for example an active phone passphrase) to redact everywhere. */
   extraSecrets?: readonly string[];
   /**
-   * For text that goes to a call the assistant places: the codes that the matter of the call needs.
-   * They stay, however they are labeled, and so does a one-time code that is not among them. Card
-   * details, passwords and the secrets below are redacted as ever.
+   * For text that goes to a call the assistant places: the codes that whoever asked for it named as
+   * those of its matter. They stay, whatever they are labeled, and so does a one-time code that
+   * stands alone. What is redacted takes only the secret, and not the rest of its line.
    */
   matterCodes?: readonly string[];
+  /** For the same: details of a card stand near this text, so a short code can be one of them. */
+  isNearCard?: boolean;
   /** Optional additional daemon-side scrubber callback (for example passphrase scrubbing). */
   extraScrubber?: (text: string) => string;
 };
@@ -224,25 +226,34 @@ const UNAMBIGUOUS_SECRET_LABEL =
 
 // Markdown table cells with lookahead trailing pipe so adjacent cells on one row are both redacted.
 const MARKDOWN_TABLE_SECRET_RE = new RegExp(
-  `(\\|[ \\t]*[*_\`"']{0,3}(?:${UNAMBIGUOUS_SECRET_LABEL}|pass|pin|cvv2?|cvc2?|iban|dni|nie|passport|pasaporte|nss|nif|ssn)[*_\`"']{0,3}[ \\t]*\\|[ \\t]*)[^|\\r\\n]+?(?=[ \\t]*\\|)`,
+  `(\\|[ \\t]*[*_\`"']{0,3}(?:${UNAMBIGUOUS_SECRET_LABEL}|pass|pin|cvv2?|cvc2?|iban|dni|nie|passport|pasaporte|nss|nif|ssn)[*_\`"']{0,3}[ \\t]*\\|[ \\t]*)(?![ \\t]*\uE000)[^|\\r\\n]+?(?=[ \\t]*\\|)`,
   "gi",
 );
 
 // JSON-style quoted key/value pairs: `"password": "hunter2"`, `"pin": 4321`, `"cvv": "123"`
 const JSON_QUOTED_SECRET_RE = new RegExp(
-  `(["'](?:${UNAMBIGUOUS_SECRET_LABEL}|pass|pin|cvv2?|cvc2?|iban|dni|nie|passport|pasaporte|nss|nif|ssn)["'][ \\t]*:[ \\t]*)(?:"[^"\\r\\n]*"|'[^'\\r\\n]*'|\\d{3,19})`,
+  `(["'](?:${UNAMBIGUOUS_SECRET_LABEL}|pass|pin|cvv2?|cvc2?|iban|dni|nie|passport|pasaporte|nss|nif|ssn)["'][ \\t]*:[ \\t]*)(?!["']\uE000)(?:"[^"\\r\\n]*"|'[^'\\r\\n]*'|\\d{3,19})`,
   "gi",
 );
 
-// What is redacted already is not redacted again: with the line breaks gone since, that would take
-// the lines after it too.
 const LABELED_SECRET_LINE_RE = new RegExp(
-  `\\b(${UNAMBIGUOUS_SECRET_LABEL})[*_\`"']{0,3}[ \\t]*[:=](?![*_\`"' \\t]*\\[REDACTED\\])[*_\`"']{0,3}[ \\t]*[^\\r\\n]+`,
+  `\\b(${UNAMBIGUOUS_SECRET_LABEL})[*_\`"']{0,3}[ \\t]*[:=][*_\`"']{0,3}[ \\t]*[^\\r\\n]+`,
   "gi",
 );
 
 const LABELED_PASS_LINE_RE =
   /((?:^|[\r\n([,;|])[ \t]*(?:[-*][ \t]+)?|\b(?:account|login|wifi|wi-fi|email|router|vault|admin)[ \t]+)[*_`"']{0,3}(pass)[*_`"']{0,3}[ \t]*[:=][*_`"']{0,3}[ \t]*[^\r\n]+/gi;
+
+/** The same labels, up to where the secret begins. */
+const SECRET_BEGINS_RE = new RegExp(
+  `\\b(?:${UNAMBIGUOUS_SECRET_LABEL}|pass(?<=(?:(?:^|[\\r\\n([,;|])[ \\t]{0,8}(?:[-*][ \\t]{1,8})?|\\b(?:account|login|wifi|wi-fi|email|router|vault|admin)[ \\t]{1,8})[*_\`"']{0,3}pass))[*_\`"']{0,3}[ \\t]*[:=](?![*_\`"' \\t]*\\[REDACTED\\])[*_]{0,3}[ \\t]*[*_]{0,3}(?=[^\\r\\n])`,
+  "gi",
+);
+/** A whole list of words or codes can stand after these. */
+const SECRET_LIST_RE = /^(?:recovery|backup|seed)|codes\W*$/i;
+/** "17", "17:00", "5pm", "3rd", "€20", "12/06/27": no part of a password that came before it. */
+const ORDINARY_FIGURE_RE =
+  /^[€$£]?\d{1,2}(?:[:.,h]\d{2})?(?:h|am|pm|st|nd|rd|th|[ºª€$£])?$|^\d{1,2}[/-]\d{1,2}(?:[/-]\d+)?$/iu;
 
 const MULTILINE_CODES_HEADER_RE =
   /^ {0,3}(?:#{1,6}[ \t]+|[-*][ \t]+)?[*_`]{0,3}(?:recovery|backup|mfa(?:[ \t]+backup)?|otp(?:[ \t]+backup)?|2fa(?:[ \t]+backup)?)[ \t]+codes?[*_`]{0,3}[ \t]*:?[ \t]*$/i;
@@ -415,6 +426,74 @@ function findValidIsoIbanPrefixEnd(candidate: string): number {
   return endIndex;
 }
 
+/** What can belong to the word before it, if that is a password or a code. */
+const isCodeLike = (word: string) =>
+  (/\d/.test(word) && !ORDINARY_FIGURE_RE.test(word)) || /^[A-Z\d]{3,}(?:-[A-Z\d]+)*$/.test(word);
+
+const withoutEndSigns = (word: string) => {
+  let end = word.length;
+  while (end > 0 && ".,;:)]".includes(word[end - 1]!)) end -= 1;
+  return word.slice(0, end);
+};
+
+/**
+ * How much of `line` is the secret that it begins with. One with a figure ends with the last word
+ * before the next comma or stop that can still belong to it. Words alone go on to the end of the
+ * sentence, since a password can be made of them.
+ */
+function secretLength(line: string): number {
+  const quote = /^["'`]/.exec(line)?.[0];
+  const closing = quote ? line.indexOf(quote, 1) : -1;
+  if (closing > 0) return closing + 1;
+  // "7 3 9"
+  const figures = /^\d(?:[ -]\d){2,}(?!\w)/.exec(line);
+  if (figures) return figures[0].length;
+
+  let end = 0;
+  for (const { 0: whole, index } of line.matchAll(/\S+/g)) {
+    const word = withoutEndSigns(whole);
+    if (!end && !(/\d/.test(word) && (word.length > 3 || word.startsWith("\uE000")))) break;
+    if (!end || isCodeLike(word)) end = index + word.length;
+    if (word.length < whole.length) {
+      // "480216, 593027"
+      const next = /^\S+/.exec(line.slice(index + whole.length).trimStart())?.[0] ?? "";
+      const isMore = /[,;]$/.test(whole)
+        ? next.length > 2 && isCodeLike(withoutEndSigns(next))
+        : /\d{4}/.test(next);
+      if (!isMore) break;
+    }
+  }
+  if (end) return end;
+  const stop = line.search(/[.;](?=\s)|\s[—–]\s/);
+  return stop < 0 ? withoutEndSigns(line).length : stop;
+}
+
+/** Redacts each password and key, and leaves what else its line says, and the hidden codes. */
+function redactSecrets(text: string): { text: string; count: number } {
+  let kept = "";
+  let count = 0;
+  let from = 0;
+  let lineEnd = -1;
+  SECRET_BEGINS_RE.lastIndex = 0;
+  for (let label; (label = SECRET_BEGINS_RE.exec(text));) {
+    const begin = SECRET_BEGINS_RE.lastIndex;
+    if (lineEnd < begin) lineEnd = begin + /^[^\r\n]*/.exec(text.slice(begin))![0].length;
+    const line = text.slice(begin, lineEnd);
+    const isList = SECRET_LIST_RE.test(label[0]);
+    const secret = line.slice(0, Math.max(isList ? line.length : secretLength(line), 1));
+    const parts = isList ? [secret] : secret.split(/(\s*\uE000\d+\uE000[.,;:]*\s*)/);
+    kept += text.slice(from, begin);
+    parts.forEach((part, index) => {
+      const isSecret = index % 2 === 0 && isCode(part);
+      if (isSecret) count += 1;
+      kept += isSecret ? REDACTED_PLACEHOLDER : part;
+    });
+    from = begin + secret.length;
+    SECRET_BEGINS_RE.lastIndex = from;
+  }
+  return { text: kept + text.slice(from), count };
+}
+
 function isCardNumber(match: string): boolean {
   const digits = match.replace(HSPACE_OR_DASH_GLOBAL_RE, "");
   // Skip `00`-prefixed international dialing sequences (e.g. `0034 912 345 674`).
@@ -424,34 +503,70 @@ function isCardNumber(match: string): boolean {
 
 const ONE_TIME_LABEL =
   "(?:otp|2fa|mfa|totp)(?:[ \\t_-]+code)?|verification[ \\t_-]+code|c[oó]digo[ \\t]+de[ \\t]+verificaci[oó]n";
-const ONE_TIME_FIGURES = "\\d{3,4}[ -]?\\d{0,4}(?![ -]\\d)";
-/** A card has these too, but three figures are always a card's. */
-const PIN_LABEL =
-  "(?<!\\b(?:card|atm|sim|bank|debit|credit|phone|account|login)[ \\t]+)\\b(?:pin(?:[ \\t]+code)?|clave|(?:security[ \\t]+code|c[oó]digo[ \\t]+de[ \\t]+seguridad)(?!\\D{0,12}\\d{3}\\b))";
 
-const CARD_DETAILS = [LABELED_CARD_RE, LABELED_EXPIRY_RE, /\b(?:cvv|cvc)2?\b/i];
+const CARD_DETAILS = [
+  LABELED_CARD_RE,
+  LABELED_EXPIRY_RE,
+  /\b(?:cvv|cvc)2?\b|\bcard[ \t]+(?:pin|verification|security)\b/i,
+];
 
-const labelBefore = (label: string, values: string[]) =>
-  `${label}(?=[*_\`"' \\t:=#-]{0,12}(?:${values.join("|")})(?!\\w))`;
+/** Whether `text` has details of a payment card. */
+export const hasCardDetails = (text: string) =>
+  CARD_DETAILS.some((detail) => text.search(detail) >= 0) ||
+  !!text.match(CARD_CANDIDATE_RE)?.some(isCardNumber);
 
-/** `code`, however it is grouped. A brief keeps the groups together with a word joiner. */
-export const codePattern = (code: string) =>
-  [...code.replaceAll(/[\s-]/gu, "")].map(escapeRegExp).join("[\\s\\u2060-]{0,2}");
+/** `code`, however it is grouped on its line. A brief keeps the groups together with a word joiner. */
+const grouped = (code: string) =>
+  [...code.replaceAll(/[\s-]/gu, "")].map(escapeRegExp).join("[ \\t\\u2060-]{0,2}");
 
-/** The labels that stand before a code of the matter, and not before a detail of a card. */
-function matterCodeLabels(text: string, matterCodes: readonly string[]): RegExp {
-  const codes = matterCodes.filter((code) => /[\p{L}\d]/u.test(code));
-  // Anything but figures after "clave" can be a password.
-  const pins = codes.filter((code) => /^[\d\s-]+$/u.test(code)).map(codePattern);
-  const hasCard =
-    CARD_DETAILS.some((detail) => text.search(detail) >= 0) ||
-    text.match(CARD_CANDIDATE_RE)?.some(isCardNumber);
-  // The card's own verification code has three or four figures.
-  const notOfCard = hasCard ? "(?!\\D{0,12}\\d{3,4}(?![\\s\\u2060-]{0,2}\\d))" : "";
-  const oneTime = `(?<!\\bcard[ \\t]+)\\b(?:${ONE_TIME_LABEL})${notOfCard}`;
-  const labels = [labelBefore(oneTime, [...codes.map(codePattern), ONE_TIME_FIGURES])];
-  if (pins.length && !hasCard) labels.push(labelBefore(PIN_LABEL, pins));
-  return new RegExp(labels.join("|"), "gi");
+const isCode = (code: string) => /[\p{L}\p{N}]/u.test(code);
+
+/** `code` as `text` writes it, which is "48-02" for "4802". It is not in "948027". */
+export const writtenCode = (code: string, text: string) =>
+  isCode(code)
+    ? new RegExp(`(?<!(?![ªº])[\\p{L}\\p{N}])${grouped(code)}(?![\\p{L}\\p{N}])`, "iu").exec(
+        text,
+      )?.[0]
+    : undefined;
+
+const MARKUP = "*_`\"'()\\[\\]{}«»|";
+// "4802" is no code of its own in "4802-5930" or in "4802!harbour".
+const CODE_BEGINS = `(?<=(?:^|[\\s:=])[${MARKUP}#]{0,3})`;
+const CODE_ENDS = `(?=[${MARKUP}.,;:!?…]*(?:\\s|$))`;
+/** One group of figures, with one gap at most, and no other code after it. */
+const LONE_ONE_TIME_CODE = `(?<=\\b(?:${ONE_TIME_LABEL})[*_\`"' \\t:=#-]{0,12})(?:\\d{4,8}|\\d{2,4}(?: \\u2060?|-)\\d{2,4})(?=[${MARKUP}]{0,3}(?:$|[.;:!?][${MARKUP}]{0,3}(?:$|\\s)(?!\\s*\\S*\\d{3})|,?\\s+["'(]?\\p{L}+(?![\\p{L}\\p{N}-])(?!\\s+\\S*\\d{4})))`;
+
+const blank = (match: string) => " ".repeat(match.length);
+
+/** Puts the codes of the matter out of sight, so that no rule redacts them, and lists them. */
+function hideCodes(input: string, codes: readonly string[], isNearCard = false) {
+  const text = input.replaceAll("\uE000", "");
+  const hidden: string[] = [];
+  const hasCard = isNearCard || hasCardDetails(text);
+  // A group of a longer number is no code either.
+  const searched = text
+    .replace(LABELED_CARD_RE, blank)
+    .replace(CARD_CANDIDATE_RE, (match) => (isCardNumber(match) ? blank(match) : match))
+    .replace(GENERAL_IBAN_CANDIDATE_RE, (match) => {
+      const end = Math.max(findValidIsoIbanPrefixEnd(match), 0);
+      return blank(match.slice(0, end)) + match.slice(end);
+    });
+
+  const named = codes
+    .filter(isCode)
+    .toSorted((a, b) => b.length - a.length)
+    .map(grouped);
+  const wanted = [LONE_ONE_TIME_CODE];
+  if (named.length) wanted.unshift(`${CODE_BEGINS}(?:${named.join("|")})${CODE_ENDS}`);
+  let kept = "";
+  let from = 0;
+  for (const { 0: code, index } of searched.matchAll(new RegExp(wanted.join("|"), "giu"))) {
+    // As short as a card's own codes.
+    if (hasCard && /^(?:\d[^\p{L}\d]*){3,4}$/u.test(code)) continue;
+    kept += `${text.slice(from, index)}\uE000${hidden.push(code) - 1}\uE000`;
+    from = index + code.length;
+  }
+  return { text: kept + text.slice(from), hidden };
 }
 
 function escapeRegExp(value: string): string {
@@ -710,28 +825,28 @@ export function scrubPersonalDataDetailed(
         : text.replace(pattern, (...args) => replacer(...(args as string[])));
   };
 
-  // The steps below go by a label, so one that is out of sight redacts nothing. What stands after it
-  // can still be a card number or one of the secrets.
-  const labels: string[] = [];
-  if (options.matterCodes)
-    text = text.replace(
-      matterCodeLabels(text, options.matterCodes),
-      (label) => `\uE000${labels.push(label) - 1}\uE000`,
-    );
-
   // 1. Multi-line private keys & recovery/backup code blocks
   replace(PEM_PRIVATE_KEY_RE, REDACTED_PLACEHOLDER);
   const codeList = redactMultilineCodeLists(text);
   text = codeList.text;
   redactionCount += codeList.count;
 
+  const forCall = options.matterCodes && hideCodes(text, options.matterCodes, options.isNearCard);
+  if (forCall) text = forCall.text;
+
   // 2. Structured Markdown tables and JSON-quoted secret fields
   replace(MARKDOWN_TABLE_SECRET_RE, `$1${REDACTED_PLACEHOLDER}`);
   replace(JSON_QUOTED_SECRET_RE, `$1"${REDACTED_PLACEHOLDER}"`);
 
   // 3. Labeled secrets, passwords, passphrases, API keys, OTP/2FA/recovery codes
-  replace(LABELED_SECRET_LINE_RE, `$1: ${REDACTED_PLACEHOLDER}`);
-  replace(LABELED_PASS_LINE_RE, `$1$2: ${REDACTED_PLACEHOLDER}`);
+  if (forCall) {
+    const secrets = redactSecrets(text);
+    text = secrets.text;
+    redactionCount += secrets.count;
+  } else {
+    replace(LABELED_SECRET_LINE_RE, `$1: ${REDACTED_PLACEHOLDER}`);
+    replace(LABELED_PASS_LINE_RE, `$1$2: ${REDACTED_PLACEHOLDER}`);
+  }
 
   // 4. Prefixed API tokens, 1Password references, Bearer tokens
   for (const pattern of TOKEN_PATTERNS) {
@@ -783,8 +898,8 @@ export function scrubPersonalDataDetailed(
   replace(SPANISH_DNI_RE, REDACTED_PLACEHOLDER);
   replace(SPANISH_NIE_RE, REDACTED_PLACEHOLDER);
 
-  if (labels.length)
-    text = text.replace(/\uE000(\d+)\uE000/gu, (hidden, index) => labels[Number(index)] ?? hidden);
+  if (forCall)
+    text = text.replace(/\uE000(\d+)\uE000/gu, (_, index) => forCall.hidden[Number(index)] ?? "");
 
   // 8. Extra explicit secrets (e.g., active phone passphrase)
   if (options.extraSecrets) {

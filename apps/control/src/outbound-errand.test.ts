@@ -1862,58 +1862,64 @@ describe("missing-info escalation before and during calls", () => {
     expect(orch.recordOwnerChatReply("owner-origin", "unrelated follow-up")).toBe(false);
   });
 
-  test("high-urgency escalation wakes immediately when recordOwnerChatReply receives an owner reply", async () => {
-    const control = new FakePhoneLineControl();
-    const chats: OwnerChatDeliveryInput[] = [];
-    const orchestrator = createOrchestrator({
-      getPhoneLineSettings: () => makeSettings(),
-      phoneLineControl: control,
-      researchSources: {},
-      asyncScrubber: passphraseScrubber,
-      // Only the reply can end the wait.
-      urgentEscalationChatWaitMs: 2 ** 31 - 1,
-      deliverOwnerChat: async (input) => {
-        chats.push(input);
-        return makeChatDelivery({ sessionId: "owner-chat-urgent" });
-      },
-    });
-
-    activateErrandForEscalation(orchestrator, "phone-active", {
-      originatingSessionId: "owner-chat-urgent",
-    });
-    const escalationPromise = orchestrator.handleOwnerEscalation(
-      makeEscalation({
-        sessionId: "phone-active",
-        summary: "Venue requests urgent deposit approval.",
-        question: "Should I pay the deposit?",
-        urgency: "high",
-      }),
-    );
-    await until(() => chats.length === 1, "urgent escalation chat delivery");
-    let recorded = false;
-    while (!recorded) {
-      recorded = orchestrator.recordOwnerChatReply(
-        "owner-chat-urgent",
-        `Yes, pay it. ${PASSPHRASE}`,
-        {
-          decisionCardId:
-            orchestrator.store.getPendingDecisionCardForErrand("errand-phone-active")!.cardId,
+  test.each([
+    ["Which code opens the gate?", "PIN: 4802."],
+    ["What is the card PIN?", "PIN: [REDACTED]."],
+  ])(
+    "high-urgency escalation wakes immediately on the owner's reply, with the code they give: %s",
+    async (asked, code) => {
+      const control = new FakePhoneLineControl();
+      const chats: OwnerChatDeliveryInput[] = [];
+      const orchestrator = createOrchestrator({
+        getPhoneLineSettings: () => makeSettings(),
+        phoneLineControl: control,
+        researchSources: {},
+        asyncScrubber: passphraseScrubber,
+        // Only the reply can end the wait.
+        urgentEscalationChatWaitMs: 2 ** 31 - 1,
+        deliverOwnerChat: async (input) => {
+          chats.push(input);
+          return makeChatDelivery({ sessionId: "owner-chat-urgent" });
         },
-      );
-      if (!recorded) await Bun.sleep(5);
-    }
-    const delivery = await escalationPromise;
+      });
 
-    expect(delivery).toMatchObject({
-      delivered: true,
-      status: "delivered",
-      channel: "overseer_owner_chat",
-      isPending: false,
-    });
-    expect(delivery.note).toContain("Owner replied in Overseer chat: Yes, pay it.");
-    expect(delivery.note).not.toContain(PASSPHRASE);
-    expect(control.placeCalls).toEqual([]);
-  });
+      activateErrandForEscalation(orchestrator, "phone-active", {
+        originatingSessionId: "owner-chat-urgent",
+      });
+      const escalationPromise = orchestrator.handleOwnerEscalation(
+        makeEscalation({
+          sessionId: "phone-active",
+          summary: "Venue requests urgent deposit approval.",
+          question: `Should I pay the deposit? ${asked}`,
+          urgency: "high",
+        }),
+      );
+      await until(() => chats.length === 1, "urgent escalation chat delivery");
+      let recorded = false;
+      while (!recorded) {
+        recorded = orchestrator.recordOwnerChatReply(
+          "owner-chat-urgent",
+          `Yes, pay it. PIN: 4802. ${PASSPHRASE}`,
+          {
+            decisionCardId:
+              orchestrator.store.getPendingDecisionCardForErrand("errand-phone-active")!.cardId,
+          },
+        );
+        if (!recorded) await Bun.sleep(5);
+      }
+      const delivery = await escalationPromise;
+
+      expect(delivery).toMatchObject({
+        delivered: true,
+        status: "delivered",
+        channel: "overseer_owner_chat",
+        isPending: false,
+      });
+      expect(delivery.note).toContain(`Owner replied in Overseer chat: Yes, pay it. ${code}`);
+      expect(delivery.note).not.toContain(PASSPHRASE);
+      expect(control.placeCalls).toEqual([]);
+    },
+  );
 
   test("high-urgency escalation falls back to owner phone callback when chat reply times out", async () => {
     const control = new FakePhoneLineControl();
@@ -6164,7 +6170,10 @@ const callWithNotes = async (
   targetLanguage: "en" | "es-ES" | "it-IT",
   contextNotes: string,
   codes: string[],
-  researchSources?: OutboundResearchSources,
+  {
+    goal = "Arrange the delivery of parcel EP-552",
+    ...researchSources
+  }: OutboundResearchSources & { goal?: string } = {},
 ) =>
   (
     await executeDialing(
@@ -6175,7 +6184,7 @@ const callWithNotes = async (
       }),
       "origin",
       {
-        goal: "Arrange the delivery of parcel EP-552",
+        goal,
         mandate: { action: "transaction", codes },
         contextNotes,
         venueName: "Example Parcels",
@@ -6193,7 +6202,10 @@ describe("a code for the matter of the call", () => {
     ["en", "PIN: 4802.", "4802", "Available Thursday."],
     ["es-ES", "Código de verificación: 480216.", "480216", "Disponible el jueves."],
     ["es-ES", "Código de seguridad: 4802.", "4802", "Disponible el jueves."],
+    ["es-ES", "Código de seguridad: 480 216.", "480 216", "Disponible el jueves."],
+    ["en", "Security code: 480-216.", "480-216", "Available Thursday."],
     ["es-ES", "Clave: 480 216.", "480 216", "Disponible el jueves."],
+    ["es-ES", "Clave: puerto7.", "puerto7", "Disponible el jueves."],
     ["es-ES", "Código de verificación: KMTVQR.", "KMTVQR", "Disponible el jueves."],
     ["it-IT", "OTP: 480216.", "480216", "Libera giovedì."],
     ["it-IT", "Codice PIN: 4802.", "4802", "Libera giovedì."],
@@ -6238,41 +6250,89 @@ describe("a code for the matter of the call", () => {
     expect(JSON.stringify(searched)).not.toContain("480216");
   });
 
-  test("lets no card detail or password through", async () => {
-    for (const [notes, secret] of [
-      ["CVV: 4802. Available Thursday.", "4802"],
-      ["Card 4111 1111 1111 1111, security code: 4802.", "4802"],
-      ["Security code: 739. Available Thursday.", "739"],
-      ["CVV 739, security code: 4802.", "4802"],
-      ["Card PIN: 4802. Available Thursday.", "4802"],
-      ["Card verification code: 739. Available Thursday.", "739"],
-      ["Card 4111 1111 1111 1111, verification code: 739", "739"],
-      ["CVV 739, verification code: 4802.", "4802"],
-      ["Verification code: 4111 1111 1111 1111.", "4111 1111 1111 1111"],
-      ["Password: harbour7. Available Thursday.", "harbour7"],
-      ["Clave: harbour7. Available Thursday.", "harbour7"],
-      ["OTP backup codes: 480216 593027", "480216"],
-    ] as const) {
-      const brief = await callWithNotes("en", notes, [secret]);
-      expect(JSON.stringify(brief)).not.toContain(secret);
-    }
+  test("is found in any letter case, and only where it stands by itself", async () => {
+    const booking = await callWithNotes("en", "Verification code: kmtvqr. Thursday.", ["KMTVQR"]);
+    expect(booking.mandate?.codes).toEqual(["kmtvqr"]);
+    expect(booking.renderedPrompt).toContain("Verification code: kmtvqr");
+
+    const spelled = await callWithNotes("en", "Security code: 48-02. Thursday.", ["4802"], {
+      goal: "Arrange the delivery of parcel 480299",
+    });
+    expect(spelled.mandate?.codes).toEqual(["48-02"]);
+    expect(spelled.renderedPrompt).toContain("Security code: 48-02 (say it as: ");
+
+    const secret = await callWithNotes("en", "Card PIN: 4802. Thursday.", ["4802"], {
+      goal: "Arrange the delivery of parcel 948027",
+    });
+    expect(secret.mandate?.codes).toEqual([]);
+    expect(secret.orderOrDetails).toBe("Card PIN: [REDACTED]. Thursday.");
   });
 
-  test("stays beside a card if it is too long for one of its numbers", async () => {
-    const code = "Verification code: 480 216.";
-    const brief = await callWithNotes("en", `Card 4111 1111 1111 1111. ${code}`, []);
-    expect(brief.renderedPrompt).not.toContain("4111");
-    expect(brief.renderedPrompt!.replaceAll("\u2060", "")).toContain(code);
-  });
+  test.each([
+    // A card has these, and only its number tells.
+    ["CVV: 4802. Thursday.", ["4802"], "CVV: [REDACTED]. Thursday."],
+    [
+      "Card 4111 1111 1111 1111, security code: 4802. Thursday.",
+      ["4802"],
+      "Card [REDACTED], security code: [REDACTED]. Thursday.",
+    ],
+    ["CVV 739, security code: 4802.", ["4802"], "CVV: [REDACTED], security code: [REDACTED]."],
+    ["Card verification code: 739.", ["739"], "Card verification code: [REDACTED]."],
+    [
+      "Card 4111 1111 1111 1111, verification code: 4802.",
+      [],
+      "Card [REDACTED], verification code: [REDACTED].",
+    ],
+    [
+      "Verification code: 4111 1111 1111 1111. Thursday.",
+      ["4111"],
+      "Verification code: [REDACTED]. Thursday.",
+    ],
+    // Nobody named these, and no label says that they are for this matter.
+    ["Password: harbour7. Thursday.", [], "Password: [REDACTED]. Thursday."],
+    ["Clave: 5571. Jueves.", ["4802"], "Clave: [REDACTED]. Jueves."],
+    ["Verification code: 739. Thursday.", [], "Verification code: [REDACTED]. Thursday."],
+    ["Clave: puerto7", ["-"], "Clave: [REDACTED]"],
+    // Backup codes and the key of an authenticator are no code for one time.
+    ["OTP: 480216, 593027, 731942", [], "OTP: [REDACTED]"],
+    ["OTP: 480216 and 593027 for Thursday", [], "OTP: [REDACTED] for Thursday"],
+    ["OTP: 480216. 593027. Thursday", [], "OTP: [REDACTED]. Thursday"],
+    ["2FA: 4802-ABCD 5930-EFGH", [], "2FA: [REDACTED]"],
+    ["TOTP: 4802-ABCD-EFGH-IJKL", [], "TOTP: [REDACTED]"],
+    ["OTP backup codes: 480216 593027", ["480216"], "OTP backup codes: [REDACTED]"],
+    // The code is only a part of these, or stands beside another.
+    ["OTP: 480216 593027", ["480216"], "OTP: 480216 [REDACTED]"],
+    ["Clave: 4802-5930-7319. Jueves.", ["4802"], "Clave: [REDACTED]. Jueves."],
+    ["Clave: 4802!mySecretPass. Jueves.", ["4802"], "Clave: [REDACTED]. Jueves."],
+    ["Clave: 948027. Jueves.", ["4802"], "Clave: [REDACTED]. Jueves."],
+  ])(
+    "lets no other secret through, and what else is said stays: %s",
+    async (notes, codes, kept) => {
+      const { errandId: _, ...brief } = await callWithNotes("en", notes, codes);
+      expect(brief.orderOrDetails?.replaceAll("\u2060", "")).toBe(kept);
+      const missing = notes
+        .match(/[\p{L}\d]*\d[\p{L}\d]*/gu)!
+        .filter((word) => !kept.includes(word));
+      for (const secret of missing) expect(JSON.stringify(brief)).not.toContain(secret);
+    },
+  );
 
-  test("lets nothing through for a mark that is no code", async () => {
-    const brief = await callWithNotes("en", "Clave: harbour7", ["-"]);
+  test("is no code if a card stands anywhere in what the call is for", async () => {
+    const { errandId: _, ...brief } = await callWithNotes(
+      "en",
+      "Security code: 4802. Verification code: 480 216. Available Thursday.",
+      ["4802"],
+      { goal: "Pay for the parcel with card 4111 1111 1111 1111" },
+    );
+    expect(JSON.stringify(brief)).not.toMatch(/4802|4111/);
     expect(brief.mandate?.codes).toEqual([]);
-    expect(brief.renderedPrompt).not.toContain("harbour7");
+    // This one is too long for a card's own numbers.
+    expect(brief.renderedPrompt.replaceAll("\u2060", "")).toContain("Verification code: 480 216.");
+    expect(brief.renderedPrompt).toContain("Available Thursday.");
   });
 
   test("a line that lost its secret keeps what stood on the next one", async () => {
-    const brief = await callWithNotes("en", "Password: harbour7\nAvailable Thursday.", []);
+    const brief = await callWithNotes("en", "Wifi pass: harbour7\nAvailable Thursday.", []);
     expect(brief.renderedPrompt).not.toContain("harbour7");
     expect(brief.renderedPrompt).toContain("Available Thursday.");
   });
