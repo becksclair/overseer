@@ -64,7 +64,7 @@ export class PhoneMenuReader {
    * makes it another one, so the key goes out only once the next reading holds to it, or if nothing
    * more is said.
    */
-  private likely: MenuKey | undefined;
+  private likely: { key: MenuKey; isRefused: boolean } | undefined;
   private waiting: ReturnType<typeof setTimeout> | undefined;
   /** What was pressed for the menu that is on, and what it made of that, in order. */
   private tried: (KeyPress | "refused" | "repeat")[] = [];
@@ -100,10 +100,10 @@ export class PhoneMenuReader {
   heard(who: Side, delta: string): void {
     if (this.closed) return;
     const isTheirs = who === "other end" && delta.trim() !== "";
-    if (isTheirs) clearTimeout(this.waiting);
     if (isTheirs && !this.isTheirTurn) {
       this.isTheirTurn = true;
       this.turns += 1;
+      this.expect(undefined);
     }
     const line = this.open.get(who);
     if (line) line.text += delta;
@@ -128,7 +128,8 @@ export class PhoneMenuReader {
   /** Nothing is pressed while the owner takes the call over. If that fails, it goes on. */
   pause(isPaused: boolean): void {
     this.paused = isPaused;
-    if (!isPaused && this.lines.at(-1)?.who !== "note") void this.read();
+    if (isPaused) this.expect(undefined);
+    else if (this.lines.at(-1)?.who !== "note") void this.read();
   }
 
   /**
@@ -296,6 +297,9 @@ export class PhoneMenuReader {
     this.readAt = startedAt;
     const wanted = errand();
     if (!wanted) return;
+    // Only this reading can hold to it. If it comes to nothing, the key is not likely any more.
+    const { likely } = this;
+    this.expect(undefined);
     const lastKey = this.lines.findLastIndex(({ who }) => who === "note") + 1;
     // What the other end is still saying comes last, or a menu that she talks over seems to be over.
     const speaking = this.open.get("other end");
@@ -315,29 +319,33 @@ export class PhoneMenuReader {
     this.noteNext(verdict);
     if (this.closed) return;
     onVerdict({ ...verdict, latencyMs: Date.now() - startedAt });
-    // It goes on listening while the phone presses a key, and presses the next one after that.
-    if (this.own) return;
+    if (!this.canPress({ presses, turns })) return;
     const isRefused = verdict.isRefused === true;
-    const { likely } = this;
-    this.expect(undefined);
-    if (likely && likely === verdict.holds) this.decide(likely, isRefused);
+    if (likely && likely.key === verdict.holds)
+      this.decide({ key: likely.key, isRefused: likely.isRefused || isRefused });
     else if (verdict.press) {
-      this.expect(verdict.press);
+      const found = { key: verdict.press, isRefused };
+      this.expect(found);
       // What was said meanwhile is read right after this.
       if (!this.isBehind)
         this.waiting = setTimeout(() => {
-          if (this.isStill({ presses, turns })) this.decide(verdict.press!, isRefused);
+          if (this.canPress({ presses, turns })) this.decide(found);
         }, NO_MORE_WORDS_MS);
     }
   }
 
-  private expect(key: MenuKey | undefined): void {
+  /** It goes on listening while the phone presses a key, and presses the next one after that. */
+  private canPress(decided: Moment): boolean {
+    return !this.closed && !this.paused && !this.own && this.isStill(decided);
+  }
+
+  private expect(likely: PhoneMenuReader["likely"]): void {
     clearTimeout(this.waiting);
-    this.likely = key;
+    this.likely = likely;
   }
 
   /** Presses the key, unless that is up to her work, which sees all that was pressed. */
-  private decide(key: MenuKey, isRefused: boolean): void {
+  private decide({ key, isRefused }: NonNullable<PhoneMenuReader["likely"]>): void {
     this.expect(undefined);
     const last = isRefused ? this.lines.findLast(({ press }) => press)?.press : undefined;
     const refused = last && menuKeyOf(last);

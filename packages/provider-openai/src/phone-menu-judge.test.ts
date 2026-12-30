@@ -79,19 +79,33 @@ test("a key is pressed only if it is the very one, and a machine waits for it", 
   expect(await press(["rest", sure])).toBeUndefined();
 });
 
-/** The key that holds, with all but itself at even odds. */
-const holds = async (key: Answer, fit: string, menu: string, line: string, effect = "leads") =>
-  (await judge(key, [fit, 0.5], [menu, 0.5], [line, 0.5], undefined, [effect, 0.5]))?.holds;
+test("a key that was clear a moment ago needs to be less sure to hold, but nothing else", async () => {
+  type Reading = Partial<Record<"key" | "fit" | "menu" | "line" | "effect" | "next", Answer>>;
+  const holds = async (of: Reading = {}) => {
+    const { key = ["2", 0.4], fit = ["exact", 0.5], menu = ["waits", 0.4] } = of;
+    const { line = ["machine", 0.6], effect = ["leads", 0.7], next } = of;
+    const verdict = await judge(key, fit, menu, line, next, effect);
+    expect(verdict?.press).toBeUndefined();
+    return verdict?.holds;
+  };
+  expect(await holds()).toBe("2");
+  expect(await holds({ menu: ["tells", 0.4] })).toBe("2");
+  for (const next of ["another", "refused"]) expect(await holds({ next: [next, 0.7] })).toBe("2");
 
-test("a key that was clear a moment ago needs less to hold, but nothing against it", async () => {
-  expect(await holds(["2", 0.4], "exact", "waits", "machine")).toBe("2");
-  expect(await holds(["2", 0.4], "exact", "tells", "machine")).toBe("2");
-
-  expect(await holds(["2", 0.3], "exact", "waits", "machine")).toBeUndefined();
-  expect(await holds(["2", 0.9], "general", "waits", "machine")).toBeUndefined();
-  expect(await holds(["2", 0.9], "exact", "number", "machine")).toBeUndefined();
-  expect(await holds(["2", 0.9], "exact", "waits", "person")).toBeUndefined();
-  expect(await holds(["2", 0.9], "exact", "waits", "machine", "commits")).toBeUndefined();
+  const against: Reading[] = [
+    { key: ["2", 0.3] },
+    { fit: ["general", 0.9] },
+    { menu: ["number", 0.9] },
+    { line: ["person", 0.9] },
+    { line: ["machine", 0.5] },
+    // The words after a key can be what it costs.
+    { effect: ["commits", 0.9] },
+    { effect: ["leads", 0.6] },
+    { next: ["repeat", 0.9] },
+    { next: ["rest", 0.9] },
+    { next: ["another", 0.6] },
+  ];
+  for (const one of against) expect(await holds(one)).toBeUndefined();
 });
 
 const nextOf = async (answer: Answer, line: Answer = ["machine", 0.9]) =>

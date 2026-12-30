@@ -3349,22 +3349,23 @@ export function createPhoneMenuJudge(options: DecisionsOptions): PhoneMenuJudge 
     const { another = 0, refused = 0 } = next?.probabilities ?? {};
     const best = MENU_KEYS.find((value) => value === key.choice);
     const isMachine = line.choice === "machine" && line.confidence >= MENU_CONFIDENCE.line;
-    const isHolding =
-      key.confidence >= MENU_CONFIDENCE.holds &&
-      fit.choice === "exact" &&
-      effect.choice === "leads" &&
-      (menu.choice === "waits" || menu.choice === "tells") &&
-      line.choice === "machine";
-    const isClear =
-      key.confidence >= MENU_CONFIDENCE.key &&
+    // Whatever this asks for holds of every reading that a key goes out on.
+    const canBePressed =
       fit.choice === "exact" &&
       (effect.probabilities.leads ?? 0) >= MENU_CONFIDENCE.effect &&
-      menu.choice === "waits" &&
-      menu.confidence >= MENU_CONFIDENCE.menu &&
       isMachine &&
       // The rest of a menu that had its key can hold the option for the next question. One that only
       // begins again may have taken the key just now, so that is left to her work.
       (!before.length || another + refused >= MENU_CONFIDENCE.next);
+    const isHolding =
+      canBePressed &&
+      key.confidence >= MENU_CONFIDENCE.holds &&
+      (menu.choice === "waits" || menu.choice === "tells");
+    const isClear =
+      canBePressed &&
+      key.confidence >= MENU_CONFIDENCE.key &&
+      menu.choice === "waits" &&
+      menu.confidence >= MENU_CONFIDENCE.menu;
     return {
       press: isClear ? best : undefined,
       holds: isHolding ? best : undefined,
