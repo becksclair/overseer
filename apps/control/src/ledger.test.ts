@@ -5519,7 +5519,6 @@ describe("SQLite ledger", () => {
       expect.objectContaining({
         id: "renata",
         revision: revisionOf("renata"),
-        language: "it-IT",
         voices: [
           { id: "voice_6b3305bc96b48191b9e3161f76fea45b", label: "Firenze Viva", outputGainDb: 4 },
         ],

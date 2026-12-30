@@ -478,9 +478,9 @@ export class PersonaRegistry {
     return [...this.#byId.values()].map(
       ({ id, revision, displayName, description, language, audience, voiceOptions }) => {
         const item: PersonaCatalogItem = { id, revision, displayName, description };
-        // Apps read a `VoiceLocale` here and refuse a catalog with any other language in it.
-        if (language !== undefined && language === resolveVoiceLocale(language))
-          item.language = language;
+        // This optional label predates Italian. Installed apps reject the entire catalog
+        // over an unknown label. Calls and chat take their language from the snapshot.
+        if (language !== undefined && language !== "it-IT") item.language = language;
         if (audience !== undefined) item.audience = audience;
         if (voiceOptions?.openai)
           item.voices = voiceOptions.openai.map(({ id: voice, label, outputGainDb }) => ({

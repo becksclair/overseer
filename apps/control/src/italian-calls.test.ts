@@ -105,6 +105,8 @@ test("an app from before Renata can still read the settings that list her", () =
   const renata = catalog.find(({ id }) => id === "renata-public")!;
   // Those apps take a persona without a language, but refuse the whole answer over an unknown one.
   expect(renata).not.toHaveProperty("language");
+  expect(catalog.find(({ id }) => id === "renata")).not.toHaveProperty("language");
+  expect(personas.get("renata").language).toBe("it-IT");
   const { personas: accepted } = settingsCapabilitiesSchema.shape;
   expect(accepted.safeParse(catalog).success).toBe(true);
 });

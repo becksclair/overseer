@@ -2915,6 +2915,46 @@ describe("brain driver", () => {
     }
   });
 
+  test("Kate, Renata, Marta and Kate again share one conversation in their own languages", async () => {
+    const { fixture, openLedger, start } = await daemonParts(() => ({ kind: "admin" }));
+    fixture.answer(() => "OK.");
+    const ledger = openLedger("brain");
+    const { runtime } = await start(ledger);
+    const fact = "I left my blue notebook at the pottery studio.";
+    try {
+      for (const [session, persona_id, locale] of [
+        ["first", "sky", "en"],
+        ["second", "renata", "it-IT"],
+        ["third", "marta", "es-ES"],
+        ["fourth", "sky", "en"],
+      ] as const) {
+        const { revision, settings } = ledger.defaultSettings();
+        ledger.updateDefaultSettings(revision, { ...settings, persona_id });
+        const owner = await connect(runtime.port!, session, { type: "start", owner: "desktop" });
+        try {
+          expect(ledger.conversation.has(session)).toBe(true);
+          owner.send(
+            task(
+              session,
+              owner.epoch,
+              session,
+              session === "first" ? fact : "Where did I leave it?",
+            ),
+          );
+          await until(() => outcomes(ledger, session).length > 0);
+          const request = fixture.requests.at(-1)!;
+          expect(request.instructions.join("\n")).toStartWith(kateTextPrompt(locale));
+          expect(JSON.stringify(request).includes(fact)).toBe(true);
+        } finally {
+          owner.close();
+        }
+      }
+    } finally {
+      await runtime.close();
+      ledger.close();
+    }
+  });
+
   test.each(["sky", "marta", "renata", "base"])(
     "she writes for the chat outside a call, and for her voice otherwise (%s)",
     async (persona_id) => {
