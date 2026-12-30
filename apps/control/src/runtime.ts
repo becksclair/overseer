@@ -15753,13 +15753,20 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const eventId = `t3:${event.eventId}:${event.kind}`;
     const alreadyRecorded = ledger.hasEvent(eventId);
     const terminal = isEnding(event);
-    if (terminal && !alreadyRecorded && !task.requestTools) task.foregroundToolsClosed = true;
     if (event.kind === "completed" && task.cancelledBy)
       (task.completionsDuringCancel ??= new Set()).add(eventId);
     // Pi may finish while checking a steer's credentials, or before consuming it. Which part ended
     // is known once every send has its answer. Only a stop of a part that another accepted one
     // followed is certain before: it is recorded at once, because the daemon may end first.
     const followups = task.acceptedFollowups ?? [];
+    // The tools of a part end with it, but one that was accepted after it has them now.
+    if (
+      terminal &&
+      !alreadyRecorded &&
+      !task.requestTools &&
+      (!event.lastPromptId || [undefined, event.lastPromptId].includes(followups.at(-1)))
+    )
+      task.foregroundToolsClosed = true;
     const isAnswered = slot.state !== "sending" && task.state !== "indeterminate";
     if (
       terminal &&

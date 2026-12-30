@@ -963,6 +963,44 @@ test("a hang-up counts as done when the phone lets go of the line before it conf
   expect(read).toContain("a pleasure");
 });
 
+for (const isLater of [false, true])
+  test(`a hang-up for what was added while her answer was looked at once more ${isLater ? "leaves a later call alone" : "ends the call"}`, async () => {
+    let addition: Promise<unknown> | undefined;
+    const ended: string[] = [];
+    const { work, places, rings } = await setup({
+      judgeReply: async () => (addition ? "complete" : "partial"),
+      phoneCallControl: {
+        endCall: ({ sessionId }) => void ended.push(sessionId),
+        async sendDtmf() {},
+      },
+    });
+    await places();
+    const call = await rings("outbound");
+    let release: (() => void) | undefined;
+    const asked = call.ask("They can lift it at nine.", [
+      { says: "They answered everything. Say goodbye." },
+      () => {
+        release = work.keepBusy();
+        addition = call.adds("They say goodbye.");
+        return undefined;
+      },
+      HANG_UP,
+      { says: FOUND },
+    ]);
+    await until(() => release !== undefined);
+    await addition;
+    if (isLater) {
+      await call.hangUp();
+      await rings("inbound");
+    }
+    release!();
+    await asked;
+    const read = work.exchange().join("\n");
+    expect(read).toContain("end_phone_call");
+    expect(read.includes("no longer active")).toBe(isLater);
+    expect(ended).toEqual(isLater ? [] : ["line"]);
+  });
+
 test("the report of a call does not wait for good, and what it lacks is told after it", async () => {
   const { work, places, rings, reports, told } = await setup({ callWorkWaitMs: 1 });
   await places();
