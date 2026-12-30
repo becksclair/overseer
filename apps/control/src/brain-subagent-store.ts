@@ -105,6 +105,8 @@ export type WorkerCard = {
   saysWhatSentMeans?: true;
   /** Why it closed, if it had stayed open after its call. */
   closed?: CardClosed;
+  /** The same turn put up a new card for the message. */
+  isAskedAnew?: true;
 };
 
 /** A card that has no answer yet: it is up, or first waits for the answer to another one. */

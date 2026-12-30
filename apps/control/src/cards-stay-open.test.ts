@@ -57,10 +57,12 @@ const sharing = (handOver: PhoneFiles["handOver"]) =>
     bind: () => ({ tools: [], invoke: async () => ({ kind: "denied", reason: "None." }) }),
   }) as unknown as PhoneFiles;
 
+type TypedWork = Awaited<ReturnType<typeof startTypedWork>>;
+
 /** A helper has put up the card for a message to Nora, and the request for it is over. */
 async function waiting(
   call = PLAIN,
-  before?: (work: Awaited<ReturnType<typeof startTypedWork>>) => void,
+  before?: (work: TypedWork) => void,
   { files, handOver }: { files?: string[]; handOver?: PhoneFiles["handOver"] } = {},
 ) {
   const work = await startTypedWork(
@@ -267,6 +269,16 @@ describe("a yes is used once", () => {
   });
 });
 
+const ASKED_ANEW = "A new card that says so was put up for them at once";
+/** What the record of the helper tells of it. */
+const recordOf = ({ ledger }: Pick<TypedWork, "ledger">) =>
+  workerResultText(new WorkerResultStore(ledger.database).list("mac", 1)[0]!);
+const noRoom = ({ ledger }: Pick<TypedWork, "ledger">) =>
+  ledger.database.run(`
+    CREATE TRIGGER no_room BEFORE INSERT ON brain_subagent_entries
+    WHEN NEW.kind = 'noted_call' BEGIN SELECT RAISE(ABORT, 'no room'); END
+  `);
+
 describe("a yes counts only for what the card showed", () => {
   test.each([
     ["other words", script("See you at nine"), "What is different: the words."],
@@ -282,10 +294,35 @@ describe("a yes counts only for what the card showed", () => {
     expect((await its.desk.card(its.card)).reason).toContain(why);
     expect(its.sent()).toEqual([]);
     await its.desk.say("later", "Did it go out?", [], [{ says: "Not yet." }]);
-    expect(its.work.requests.at(-1)!.text).toContain("was not what they had approved");
-    // The record of the helper gives the same reason to work that tells of it without the card.
-    const [helper] = new WorkerResultStore(its.work.ledger.database).list("mac", 1);
-    expect(workerResultText(helper!)).toContain("was not what they had approved");
+    // The helper hears it on the call, and its record tells work that has only the record.
+    expect(
+      its.work.requests.some(({ text }) =>
+        text.includes(`${ASKED_ANEW}. The owner has not answered yet`),
+      ),
+    ).toBe(true);
+    for (const told of [its.work.requests.at(-1)!.text, recordOf(its.work)]) {
+      expect(told).toContain("was not what they had approved");
+      expect(told).toContain(ASKED_ANEW);
+      expect(told).not.toContain("It takes a new card");
+    }
+  });
+
+  test("and nobody is told of a new card that could not be put up", async () => {
+    const its = await aside();
+    noRoom(its.work);
+    its.work.followInWorkers([script("See you at nine"), "answers"]);
+    its.desk.approve(its.card);
+    await until(() => its.stands()?.state === "closed");
+    await until(() => its.status() === "completed");
+    expect(its.sent()).toEqual([]);
+    const refused =
+      "was not what they had approved, so nothing was sent on that approval. It takes a new card. The owner was not asked";
+    expect(its.work.requests.some(({ text }) => text.includes(refused))).toBe(true);
+    await its.desk.say("later", "Did it go out?", [], [{ says: "Not yet." }]);
+    for (const told of [its.work.requests.at(-1)!.text, recordOf(its.work)]) {
+      expect(told).toContain("It takes a new card");
+      expect(told).not.toContain(ASKED_ANEW);
+    }
   });
 
   test.each([
@@ -300,6 +337,7 @@ describe("a yes counts only for what the card showed", () => {
     await until(() => its.stands()?.state === "closed");
     expect([its.stands()?.closed, its.approved()]).toEqual(["unused", "not_run"]);
     expect(its.work.notes).toEqual(before);
+    expect(recordOf(its.work)).toContain("It takes a new card");
   });
 });
 
@@ -395,7 +433,7 @@ describe("a picture that the call names", () => {
     expect([its.stands()?.closed, its.approved()]).toEqual(["file", "not_run"]);
     expect(its.sent()).toEqual([]);
     await desk.say("later", "Did it go out?", [], [{ says: "Not yet." }]);
-    expect(its.work.requests.at(-1)!.text).toContain("A file that goes with it is not there");
+    expect(its.work.requests.at(-1)!.text).toContain("A file that goes with it was not there");
   });
 
   test("is on a phone that is off: it goes out once the phone is on again", async () => {
@@ -436,13 +474,7 @@ test("with another key in the plugin's settings nothing is sent, and they are as
 });
 
 /** The transcript of the helper has no room for its call. */
-const unsaved = () =>
-  waiting(PLAIN, ({ ledger }) =>
-    ledger.database.run(`
-      CREATE TRIGGER no_room BEFORE INSERT ON brain_subagent_entries
-      WHEN NEW.kind = 'noted_call' BEGIN SELECT RAISE(ABORT, 'no room'); END
-    `),
-  );
+const unsaved = () => waiting(PLAIN, noRoom);
 
 describe("a card whose call could not be saved", () => {
   test("sends the message while its call waits", async () => {

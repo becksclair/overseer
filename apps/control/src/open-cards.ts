@@ -26,27 +26,35 @@ export type CardClosed =
   /** The owner said yes, and the helper did not repeat the call. */
   | "unused";
 
-/** Why nothing was sent although the owner had approved the card, for a model. */
-export const NOT_SENT: Record<VoiceLocale, Partial<Record<CardClosed, string>>> = {
+const NOT_SENT: Record<VoiceLocale, Partial<Record<CardClosed, string>>> = {
   en: {
-    changed:
-      "What would have gone out by then was not what they had approved, so nothing was sent on that approval. It takes a new card, which says what is different",
+    replaced: "Nobody knew by then whether the same message had gone out another way",
+    changed: "What would have gone out by then was not what they had approved",
     account:
-      "The plugin's sign-in or settings were not those that they had approved it with, so nothing was sent on that approval. It takes a new card",
-    file: "A file that goes with it is not there any more or cannot be opened, so nothing was sent on that approval. It takes the file and a new card",
-    unused:
-      "The worker did not make the approved call, so nothing was sent on that approval. It takes a new card",
+      "The plugin's sign-in or settings were not those that they had approved it with by then",
+    file: "A file that goes with it was not there any more or could not be opened",
+    unused: "The worker did not make the approved call",
   },
   "es-ES": {
-    changed:
-      "Lo que habría salido entonces no era lo que había aprobado, así que no se envió nada con esa aprobación. Hace falta una tarjeta nueva, que dice qué ha cambiado",
-    account:
-      "La sesión o los ajustes del plugin no eran los que tenía al aprobarlo, así que no se envió nada con esa aprobación. Hace falta una tarjeta nueva",
-    file: "Un archivo que va con el mensaje ya no está o no se puede abrir, así que no se envió nada con esa aprobación. Hacen falta el archivo y una tarjeta nueva",
-    unused:
-      "El trabajo no hizo la llamada aprobada, así que no se envió nada con esa aprobación. Hace falta una tarjeta nueva",
+    replaced: "Para entonces no se sabía si el mismo mensaje había salido por otra vía",
+    changed: "Lo que habría salido para entonces no era lo que había aprobado",
+    account: "La sesión o los ajustes del plugin ya no eran los que tenía al aprobarlo",
+    file: "Un archivo que va con el mensaje ya no estaba o no se podía abrir",
+    unused: "El trabajo no hizo la llamada aprobada",
   },
 };
+
+/** Why nothing was sent although the owner had approved the card, and what it takes, for a model. */
+export function notSent(
+  locale: VoiceLocale,
+  { closed, isAskedAnew }: { closed?: CardClosed | undefined; isAskedAnew?: true },
+): string | undefined {
+  const why = closed && NOT_SENT[locale][closed];
+  if (!why) return undefined;
+  return locale === "en"
+    ? `${why}, so nothing was sent on that approval. ${isAskedAnew ? "A new card that says so was put up for them at once" : "It takes a new card"}`
+    : `${why}, así que no se envió nada con esa aprobación. ${isAskedAnew ? "Enseguida le salió una tarjeta nueva que lo dice" : "Hace falta una tarjeta nueva"}`;
+}
 
 /**
  * `up`: the call that asks still waits. `aside`: that call is over, and the card stays. `approved`:

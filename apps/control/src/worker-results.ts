@@ -25,7 +25,7 @@ import {
 } from "./brain-subagent-store.ts";
 import { scrubOwnerPointerText } from "./context-pointers.ts";
 import { RUNS_NOW } from "./ended-work.ts";
-import { NOT_SENT } from "./open-cards.ts";
+import { notSent } from "./open-cards.ts";
 import { recipients } from "./plugin-approvals.ts";
 import { quotedLabel } from "./prompts/en.ts";
 import { HAND_OVER_FIELD } from "./purchase-order.ts";
@@ -1496,7 +1496,7 @@ const words = {
         approved: `${approved}. The call is under way`,
         done: `${approved}. ${saysWhatSentMeans ? MESSAGE_ANSWERED : "The plugin answered the call"}`,
         refused: `${approved}. The plugin answered the call with an error`,
-        not_run: `${approved}. ${(card.closed && NOT_SENT.en[card.closed]) ?? "The call then came to nothing before it reached the plugin"}`,
+        not_run: `${approved}. ${notSent("en", card) ?? "The call then came to nothing before it reached the plugin"}`,
         unreadable: `${approved}. The plugin answered, but Overseer could not read the answer, so nobody knows whether it went through`,
         unknown: `${approved}. No answer came back from the plugin, so nobody knows whether it went through`,
         declined: `${shown} and declined it`,
@@ -1588,7 +1588,7 @@ const words = {
         approved: `${approved}. La llamada está en marcha`,
         done: `${approved}. El plugin respondió a la llamada${saysWhatSentMeans ? ". Si dice que el mensaje se envió, eso significa que se aceptó para enviarlo. Esa respuesta no dice si llegó o se leyó" : ""}`,
         refused: `${approved}. El plugin respondió a la llamada con un error`,
-        not_run: `${approved}. ${(card.closed && NOT_SENT["es-ES"][card.closed]) ?? "La llamada se quedó en nada antes de llegar al plugin"}`,
+        not_run: `${approved}. ${notSent("es-ES", card) ?? "La llamada se quedó en nada antes de llegar al plugin"}`,
         unreadable: `${approved}. El plugin respondió, pero Overseer no pudo leer la respuesta, así que no se sabe si llegó a hacerse`,
         unknown: `${approved}. No llegó respuesta del plugin, así que no se sabe si llegó a hacerse`,
         declined: `${shown} y la rechazó`,

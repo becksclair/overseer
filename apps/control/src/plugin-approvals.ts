@@ -82,7 +82,7 @@ import {
   cardCall,
   type CardClosed,
   type CardVersions,
-  NOT_SENT,
+  notSent,
   type OpenCard,
   OpenCardStore,
   RESTARTING,
@@ -262,6 +262,8 @@ export type OwnerCard = Omit<
   isOwnTool?: true;
   /** Nothing says here how that ended. */
   isUntracked?: true;
+  /** Nothing was sent on the owner's yes, and a new card is up for the message. */
+  isAskedAnew?: true;
 };
 
 /** What has moved on about the cards that were open when a text was written. */
@@ -485,7 +487,11 @@ export const callAsks = (
   });
 
 /** For the operator, which cannot see the cards and hears of a tap only from the owner. */
-export function ownerCardBrief(card: OwnerCard, clock: Clock, closed?: CardClosed): string {
+export function ownerCardBrief(
+  card: OwnerCard,
+  clock: Clock,
+  open?: Pick<OpenCard, "closed" | "shown">,
+): string {
   const { at, state, isAsked, cutOff } = card;
   const what = askedOn(card);
   const time = clock.full(new Date(at).toISOString());
@@ -502,7 +508,7 @@ export function ownerCardBrief(card: OwnerCard, clock: Clock, closed?: CardClose
     const went = state === "not_run" ? "needed no card" : "was sent off without a card";
     return `On ${time} ${what} ${went}, as the owner had asked for exactly it. ${became}${cameToNothing(state) ? " They have not been shown that." : ""}`;
   }
-  const kept = closed && state === "not_run" && NOT_SENT.en[closed];
+  const kept = state === "not_run" && notSent("en", { ...open?.shown, closed: open?.closed });
   if (kept) return `On ${time} the owner approved ${what}. ${kept}.`;
   const unseen = cameToNothing(state)
     ? " The card closed and did not show them that. If they say that they tapped it, it may be this same tap and not another try."
@@ -1194,7 +1200,7 @@ export class PluginApprovals {
     state: WorkerCard["state"],
     closed?: CardClosed,
   ) {
-    const { approvalId: id, sessionId, plugin, tool, to } = shown;
+    const { approvalId: id, sessionId, plugin, tool, to, isAskedAnew } = shown;
     const at = new Date().toISOString();
     this.ledger.subagents.noteOwnerCard(agentId, sessionId, {
       id,
@@ -1206,7 +1212,17 @@ export class PluginApprovals {
       saysWhatSentMeans: true,
       ...(to && { to }),
       ...(closed && { closed }),
+      ...(isAskedAnew && { isAskedAnew }),
     });
+  }
+
+  /** A new card has taken the place of one that was approved. Whoever is told of that hears it. */
+  #noteAskedAnew(approvalId: string): void {
+    const card = this.#openStore.get(approvalId);
+    if (card?.state !== "closed") return;
+    card.shown.isAskedAnew = true;
+    this.#openStore.note(card);
+    this.#noteForHelper(card.agentId, card.shown, "not_run", card.closed);
   }
 
   /** What an open card has to say by now of the tries before it. */
@@ -1521,7 +1537,7 @@ export class PluginApprovals {
   }
 
   #brief(card: OwnerCard, clock: Clock) {
-    return ownerCardBrief(card, clock, this.#openStore.get(card.approvalId)?.closed);
+    return ownerCardBrief(card, clock, this.#openStore.get(card.approvalId));
   }
 
   /**
@@ -2171,9 +2187,12 @@ export class PluginApprovals {
         outcome: PluginApprovalOutcome,
         card?: Pick<PluginMcpApproval, "approvalId">,
         isAsked?: true,
-        refusal = outcome === "approved" ? "" : whyNot(outcome),
+        why = outcome === "approved" ? "" : whyNot(outcome),
       ) => {
         const approved = outcome === "approved";
+        const before = options.repeats && this.#openStore.get(options.repeats);
+        const unsent = before && notSent("en", { ...before.shown, closed: before.closed });
+        const refusal = unsent ? `${unsent}. ${why}` : why;
         // An answer on a card was already recorded synchronously as the owner gave it.
         if (approved && (!card || isAsked)) record("approved");
         if (!approved) refuse?.(refusal);
@@ -2654,6 +2673,7 @@ export class PluginApprovals {
         onCard?.(toAnswer);
         refresh();
         report("waiting");
+        this.#noteAskedAnew(options.repeats!);
         return settle("aside", candidate);
       }
       const answer = Promise.withResolvers<PluginApprovalOutcome>();
