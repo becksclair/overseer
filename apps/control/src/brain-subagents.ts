@@ -3858,8 +3858,8 @@ export class BrainSubagentCoordinator {
       }
 
       const saw = this.#seesFirst(live.agentId);
-      // They said that they need not see it, and then approved the card of it that was still up. That
-      // message is out, and what they said was not about another one.
+      // They said that they need not see it, and approved the card of it as well, right before or after
+      // that. The message is out, and what they said was not about another one.
       stillSeesFirst =
         saw &&
         input.owner_asked?.see_first === false &&

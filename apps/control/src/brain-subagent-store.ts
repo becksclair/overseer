@@ -119,14 +119,8 @@ export type UnansweredCard = Omit<WorkerCard, "state"> & { state: "waiting" | "q
 export const isUnanswered = (card: WorkerCard | UnansweredCard): card is UnansweredCard =>
   card.state === "waiting" || card.state === "queued";
 
-/** Each of these cards as it was noted last. */
-const latest = (events: (WorkerCard | UnansweredCard)[]) => [
-  ...new Map(events.map((card) => [card.id, card])).values(),
-];
-
-/** How a card stands whose message went out, or can have. */
+/** How a card stands whose message went out, or can have, once its call is over. */
 const MAY_BE_SENT: ReadonlySet<(WorkerCard | UnansweredCard)["state"]> = new Set([
-  "approved",
   "done",
   "unknown",
   "unreadable",
@@ -794,40 +788,37 @@ export class BrainSubagentStore {
     this.appendEvent(agentId, voiceSessionId, "owner_card", card);
   }
 
-  /** All that was noted of the cards that this helper has put up, in that order. */
-  #cardEvents(agentId: string): (WorkerCard | UnansweredCard)[] {
-    return this.#ready()
-      .query<{ detail: string }, [string]>(
-        `SELECT detail_json AS detail FROM brain_subagent_events
+  /** Every card that this helper has put up, as it stands now, and since when that is on record. */
+  #ownerCards(agentId: string): { card: WorkerCard | UnansweredCard; since: string }[] {
+    const cards = new Map<string, { card: WorkerCard | UnansweredCard; since: string }>();
+    for (const { detail, since } of this.#ready()
+      .query<{ detail: string; since: string }, [string]>(
+        `SELECT detail_json AS detail, created_at AS since FROM brain_subagent_events
          WHERE agent_id = ? AND event_type = 'owner_card' ORDER BY seq`,
       )
-      .all(agentId)
-      .map(({ detail }) => JSON.parse(detail) as WorkerCard | UnansweredCard);
-  }
-
-  /** Every card that this helper has put up, as it stands now. */
-  #ownerCards(agentId: string): (WorkerCard | UnansweredCard)[] {
-    return latest(this.#cardEvents(agentId));
+      .all(agentId)) {
+      const card = JSON.parse(detail) as WorkerCard | UnansweredCard;
+      cards.set(card.id, { card, since });
+    }
+    return [...cards.values()];
   }
 
   /**
-   * Whether a message of this helper went out, or can have, on a card that the owner approved after
-   * that time.
+   * Whether a message of this helper went out, or can have, on a card that the owner approved, and
+   * nobody could know that yet at this time: they had not approved it, or it was still under way.
    */
   sentOnCardSince(agentId: string, time: string): boolean {
-    const events = this.#cardEvents(agentId);
-    // It is noted again with a later time once it is known what came of the message.
-    const approved = events.filter(({ state }) => MAY_BE_SENT.has(state)).toReversed();
-    const approvedAt = new Map(approved.map(({ id, at }) => [id, at]));
-    return latest(events).some(
-      ({ id, sendsMessage, isAsked, state }) =>
-        sendsMessage && !isAsked && MAY_BE_SENT.has(state) && approvedAt.get(id)! >= time,
+    return this.#ownerCards(agentId).some(
+      ({ card: { sendsMessage, isAsked, state }, since }) =>
+        sendsMessage &&
+        !isAsked &&
+        (state === "approved" || (MAY_BE_SENT.has(state) && since >= time)),
     );
   }
 
   /** The cards of this helper that wait for an answer. */
   unansweredCards(agentId: string): string[] {
-    return this.#ownerCards(agentId).flatMap((card) => (isUnanswered(card) ? [card.id] : []));
+    return this.#ownerCards(agentId).flatMap(({ card }) => (isUnanswered(card) ? [card.id] : []));
   }
 
   /**
@@ -840,7 +831,7 @@ export class BrainSubagentStore {
     ids: readonly string[],
     replacedBy: string,
   ): boolean {
-    const taken = this.#ownerCards(agentId).flatMap((card) =>
+    const taken = this.#ownerCards(agentId).flatMap(({ card }) =>
       !ids.includes(card.id) || isUnanswered(card) || !TAKEN_AWAY.has(card.state) ? [] : [card],
     );
     for (const card of taken) this.noteOwnerCard(agentId, voiceSessionId, { ...card, replacedBy });

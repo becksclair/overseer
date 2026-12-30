@@ -150,7 +150,7 @@ export const helperHasIt = (id: string, seeFirst?: boolean | "kept"): Done => ({
   status: "added",
   note: `Its helper ${id} has the message and goes on with it. ${
     seeFirst === "kept"
-      ? "But the owner approved the card that it had up after they had written this, so the message on that card went out or may have. Whatever else it sends comes up on a new card for them first."
+      ? "But the owner approved the card that it had up as well, so the message on that card went out or may have. Whatever else it sends comes up on a new card for them first."
       : "If it had a card up, that was taken away before the owner answered it."
   }${seeFirst === false ? " Without a card it can only send while you are at this request, so wait for it with wait_agent before you answer." : ""}`,
 });
