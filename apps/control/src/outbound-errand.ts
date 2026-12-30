@@ -7811,7 +7811,9 @@ export class OutboundErrandOrchestrator {
     try {
       const res = await writer.resolveFollowup({
         trackingId,
-        ...(resolutionNote ? { resolutionNote: truncateChars(resolutionNote, 320) } : {}),
+        ...(resolutionNote && {
+          resolutionNote: this.#texts(errand).followup.resolved(truncateChars(resolutionNote, 320)),
+        }),
         targetMode: "check_off",
       });
       if (res.ok) {

@@ -1452,7 +1452,7 @@ describe.each([
     declined:
       "Taller Norte: El local dijo que no — objetivo: Check bike brake replacement quote and ready time",
     unconfirmed:
-      "Taller Norte: No se pudo confirmar la llamada — objetivo: Check bike brake replacement quote and ready time",
+      "Taller Norte: No se pudo confirmar el resultado de la llamada — objetivo: Check bike brake replacement quote and ready time",
     unanswered:
       "Taller Norte: Nadie contestó — objetivo: Check bike brake replacement quote and ready time",
     partial:

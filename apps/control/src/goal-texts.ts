@@ -108,6 +108,8 @@ const ES_STATES: Record<PhoneErrandState, string> = {
   cancelled: "cancelado",
 };
 
+const toContact = (recipient: string) => (recipient ? `a ${recipient}` : "al contacto");
+
 const ES: GoalTexts = {
   call: {
     state: (state) => ES_STATES[state],
@@ -138,9 +140,9 @@ const ES: GoalTexts = {
     onPage: (site, offer) =>
       `Puede que la reserva en ${site} saliera adelante. ${offer ? offer + " " : ""}Mira la página abierta o busca una confirmación antes de volver a intentarlo.`,
     requested: (recipient) =>
-      `Lo he parado. Mi petición de reserva a ${recipient} salió. No he podido comprobar en qué quedó. Mira su respuesta antes de hacer otros planes.`,
+      `Lo he parado. La petición de reserva a ${recipient} ya salió. No he podido comprobar en qué quedó. Mira su respuesta antes de hacer otros planes.`,
     perhapsRequested: (recipient) =>
-      `Lo he parado. Puede que mi petición de reserva a ${recipient} saliera. Mira la conversación antes de volver a intentarlo.`,
+      `Lo he parado. Puede que la petición de reserva a ${recipient} se haya enviado. Mira la conversación antes de volver a intentarlo.`,
     requestedLate: (recipient) =>
       `Una petición de reserva que parecía no haber salido llegó a ${recipient}. Comprueba con el local esa petición y cualquier otra que la sustituyera.`,
     notWithdrawn: (recipient) =>
@@ -148,21 +150,21 @@ const ES: GoalTexts = {
   },
   message: {
     sent: (recipient, body) =>
-      `Mensaje a ${recipient || "el contacto"} (enviado): ${body || "(eliminado)"}`,
+      `Mensaje ${toContact(recipient)} (enviado): ${body || "(eliminado)"}`,
     failed: (recipient, body) =>
-      `Mensaje a ${recipient || "el contacto"} (no enviado): ${body || "(eliminado)"}`,
+      `Mensaje ${toContact(recipient)} (no enviado): ${body || "(eliminado)"}`,
     checking: (recipient, body) =>
-      `Mensaje a ${recipient || "el contacto"} (sin confirmar): ${body || "(eliminado)"}`,
+      `Mensaje ${toContact(recipient)} (sin confirmar): ${body || "(eliminado)"}`,
     undelivered: (recipient) =>
       `WhatsApp no pudo entregar el mensaje${recipient && ` a ${recipient}`}.`,
   },
   stoppedMessage: {
     sent: (recipient, body) =>
-      `Lo he parado. Este mensaje a ${recipient || "el contacto"} ya había salido: «${body || "(eliminado)"}» Eso solo no confirma ninguna reserva. No enviaré nada más para este objetivo.`,
+      `Lo he parado. Este mensaje ${toContact(recipient)} ya había salido: «${body || "(eliminado)"}». Eso por sí solo no confirma ninguna reserva. No enviaré nada más para este objetivo.`,
     failed: (recipient) =>
-      `Lo he parado antes de que saliera el mensaje a ${recipient || "el contacto"}. No lo enviaré.`,
+      `Lo he parado antes de que saliera el mensaje ${toContact(recipient)}. No lo enviaré.`,
     checking: (recipient, body) =>
-      `Lo he parado mientras enviaba esto a ${recipient || "el contacto"}: «${body || "(eliminado)"}» No he podido comprobar si salió. No lo volveré a enviar.`,
+      `Lo he parado mientras enviaba este mensaje ${toContact(recipient)}: «${body || "(eliminado)"}». No he podido comprobar si salió. No lo volveré a enviar.`,
   },
   payment: {
     bankPrompt: (amount) =>

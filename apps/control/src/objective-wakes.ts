@@ -134,6 +134,7 @@ export type ObjectiveRunner = {
     objective: Objective,
     origin: ObjectiveOrigin | null,
     receipt: string,
+    ownerLanguage: VoiceLocale,
     signal: AbortSignal,
   ) => Promise<string | undefined>;
   passReply?: (objective: Objective, receipt: NonNullable<PreparedObjectiveRun["receipt"]>) => void;
@@ -313,6 +314,7 @@ export class ObjectiveWakes {
   #ownWords({ isUnconfirmed, origin }: Objective) {
     const locale = this.#ownerLanguage(isUnconfirmed ? undefined : origin?.sessionId);
     return {
+      locale,
       words: goalTexts(locale),
       written: (at: string) => writtenTime(at, this.#ownerTimeZone?.(), locale),
     };
@@ -573,7 +575,7 @@ export class ObjectiveWakes {
       const current = this.#store.readable(id);
       if (!current || (isObjectiveOpen(current) && !isHeld(current))) return;
       const { evidenceId, chatId, explain } = receipt;
-      const { words, written } = this.#ownWords(current);
+      const { locale, words, written } = this.#ownWords(current);
       const deleted = (text: GoalTexts) =>
         current.isUnconfirmed
           ? deletedBookingReport(receipt.receiptId, text.deleted, warning)
@@ -616,6 +618,7 @@ export class ObjectiveWakes {
           seenByOthers(current),
           this.#store.origin(current),
           fact.text,
+          locale,
           controller.signal,
         )
           .catch(() => undefined)

@@ -2507,7 +2507,7 @@ test("a stop report interrupted by restart reaches the owner exactly once", asyn
       ({ message }) =>
       () =>
         void messages.push(message!),
-    explainStop: async (_goal, _origin, _receipt, signal) => {
+    explainStop: async (_goal, _origin, _receipt, _language, signal) => {
       if (!first) return "Your message went out.";
       first = false;
       started.resolve();
@@ -2685,14 +2685,14 @@ describe.each([
     unverified: "El pago de EUR 20 está confirmado. La reserva sigue sin comprobar.",
     booked: "Reserva confirmada: Plum has LIME.",
     cancelled: "Reserva cancelada: Plum has LIME.",
-    sent: "Lo he parado. Este mensaje a Ana ya había salido: «Thursday?» Eso solo no confirma ninguna reserva. No enviaré nada más para este objetivo.",
+    sent: "Lo he parado. Este mensaje a Ana ya había salido: «Thursday?». Eso por sí solo no confirma ninguna reserva. No enviaré nada más para este objetivo.",
     checking:
-      "Lo he parado mientras enviaba esto a Ana: «Thursday?» No he podido comprobar si salió. No lo volveré a enviar.",
+      "Lo he parado mientras enviaba este mensaje a Ana: «Thursday?». No he podido comprobar si salió. No lo volveré a enviar.",
     undelivered: "WhatsApp no pudo entregar el mensaje a Ana.",
     requested:
-      "Lo he parado. Mi petición de reserva a Ana salió. No he podido comprobar en qué quedó. Mira su respuesta antes de hacer otros planes.",
+      "Lo he parado. La petición de reserva a Ana ya salió. No he podido comprobar en qué quedó. Mira su respuesta antes de hacer otros planes.",
     perhapsRequested:
-      "Lo he parado. Puede que mi petición de reserva a Ana saliera. Mira la conversación antes de volver a intentarlo.",
+      "Lo he parado. Puede que la petición de reserva a Ana se haya enviado. Mira la conversación antes de volver a intentarlo.",
     late: "Una petición de reserva que parecía no haber salido llegó a Ana. Comprueba con el local esa petición y cualquier otra que la sustituyera.",
     notWithdrawn:
       "El mensaje para retirar la petición no llegó a Ana. Comprueba con el local la petición original y cualquier otra que la sustituyera.",
@@ -2887,8 +2887,8 @@ describe.each([
 
   test("is told in it of a booking after the conversation was deleted", async () => {
     const explained: string[] = [];
-    const writer = async (_goal: unknown, _origin: unknown, receipt: string) => {
-      explained.push(receipt);
+    const writer: ObjectiveRunner["explainStop"] = async (_goal, _origin, receipt, reads) => {
+      explained.push(`${reads}: ${receipt}`);
       return undefined;
     };
     const { w, run, messages, attempt } = await submittedTable(false, writer, language);
@@ -2901,7 +2901,7 @@ describe.each([
     await w.restart(2);
     expect(messages.at(-1)).toBe(told.booking);
     expect(explained.at(-1)).toBe(
-      "A booking was agreed. Check the confirmation before making other plans.",
+      `${language}: A booking was agreed. Check the confirmation before making other plans.`,
     );
     expect(w.errors).toEqual([]);
   });

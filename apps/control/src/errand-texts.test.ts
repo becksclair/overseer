@@ -50,6 +50,15 @@ test.each([
   },
 );
 
+test("a message to a contact who is no longer known still reads as Spanish", () => {
+  const { message, stoppedMessage } = goalTexts("es-ES");
+  for (const states of [message, stoppedMessage])
+    for (const state of ["sent", "failed", "checking"] as const) {
+      expect(states[state]("", "Hola")).toMatch(/ al contacto\b/u);
+      expect(states[state]("Ana", "Hola")).toMatch(/ a Ana\b/u);
+    }
+});
+
 test("names what is open one after the other", () => {
   const { and } = errandTexts("es-ES").outcome;
   expect(and([])).toBe("");

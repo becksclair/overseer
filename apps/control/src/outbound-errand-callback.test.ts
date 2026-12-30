@@ -962,8 +962,8 @@ test.each([
     scheduled: "scheduled for business hours (Tue, 22 Dec 2026, 09:00 (UTC))",
     overdue: "Óptica Sur: No confirmed answer by the deadline — goal: Lens order status",
     retried: "Clínica Este: Retry limit reached — goal: Book a visit",
-    cancelled: "Cancelled by owner",
-    declined: "Declined on callback (",
+    cancelled: "— Resolved: Cancelled by owner [id:",
+    declined: "— Resolved: Declined on callback (",
   },
   {
     language: "es-ES",
@@ -972,8 +972,8 @@ test.each([
     overdue:
       "Óptica Sur: Sin respuesta confirmada en el plazo esperado — objetivo: Lens order status",
     retried: "Clínica Este: No quedan más reintentos — objetivo: Book a visit",
-    cancelled: "Cancelado como pediste",
-    declined: "Dijeron que no cuando llamaron (",
+    cancelled: "— Cerrado: Cancelado como pediste [id:",
+    declined: "— Cerrado: Dijeron que no cuando llamaron (",
   },
 ] as const)("Now.md is kept in $language for its owner", async ({ language, ...told }) => {
   const vault = await createIsolatedVault("# Now\n\n## Needs review\n\n## Waiting\n");
