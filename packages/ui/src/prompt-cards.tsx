@@ -1,12 +1,15 @@
-import type { ConversationCard } from "@overseer/protocol";
+import type { ConversationCard, VoiceLocale } from "@overseer/protocol";
 import { useId, useRef, useState } from "react";
 import { Button } from "./button";
+import { cardTexts } from "./card-texts.ts";
 
 /** A question that can be answered wherever it is shown. */
 export type WaitingQuestion = {
   /** Changes when it is asked again, so that it can be answered again. */
   key: string;
   question: CardOf<"question">;
+  /** Of the persona that asks. */
+  language?: VoiceLocale | undefined;
   /** Why it cannot be answered right now. */
   notice?: string | undefined;
   answer: (answers: string[][]) => Promise<void>;
@@ -19,11 +22,8 @@ export type QuestionForm = {
   error: string;
 };
 export const EMPTY_FORM: QuestionForm = { picked: [], typed: [], isBusy: false, error: "" };
-/** The same question may be on the screen twice. */
-export const ON_ITS_WAY = "An answer to this is on its way already.";
-const NOT_SENT = "The answer could not be sent.";
-export const whyNotSent = (failure: unknown) =>
-  failure instanceof Error ? failure.message : NOT_SENT;
+export const whyNotSent = (failure: unknown, language?: VoiceLocale) =>
+  failure instanceof Error ? failure.message : cardTexts(language).notSent;
 
 type CardOf<K extends ConversationCard["kind"]> = Extract<ConversationCard, { kind: K }>["card"];
 
@@ -54,16 +54,20 @@ export function PromptApprovalCard({
   approval,
   respond,
   decided,
+  language,
 }: {
   approval: CardOf<"approval">;
   respond: (decision: "approve" | "deny") => Promise<void>;
   /** What was decided elsewhere. It takes the place of the buttons. */
   decided?: string;
+  /** Of the persona that asks. */
+  language?: VoiceLocale | undefined;
 }) {
-  const { busy, error, run } = useAnswer("The decision could not be confirmed.");
+  const texts = cardTexts(language);
+  const { busy, error, run } = useAnswer(texts.unconfirmed);
   return (
-    <section className="action-approval-card" aria-label="Approval" aria-live="polite">
-      <h2>Approval needed</h2>
+    <section className="action-approval-card" aria-label={texts.approval} aria-live="polite">
+      <h2>{texts.approvalNeeded}</h2>
       <p className="action-approval-card__verbatim" dir="auto">
         {approval.prompt}
       </p>
@@ -78,7 +82,7 @@ export function PromptApprovalCard({
             disabled={busy}
             onClick={() => void run(() => respond("deny"))}
           >
-            Deny
+            {texts.buttons.deny}
           </Button>
           <Button
             type="button"
@@ -86,7 +90,7 @@ export function PromptApprovalCard({
             disabled={busy}
             onClick={() => void run(() => respond("approve"))}
           >
-            Allow once
+            {texts.buttons.approve}
           </Button>
         </div>
       )}
@@ -100,7 +104,8 @@ export function QuestionCard({
   answer,
   decided,
   kept,
-}: Pick<WaitingQuestion, "question" | "answer"> & {
+  language,
+}: Pick<WaitingQuestion, "question" | "answer" | "language"> & {
   /**
    * It is a part of an inbox entry, which has a heading and a frame of its own. The inbox keeps the
    * form, as the entry can go away and come back.
@@ -110,7 +115,8 @@ export function QuestionCard({
   decided?: string | undefined;
 }) {
   const [ownForm, setOwnForm] = useState(EMPTY_FORM);
-  const own = useAnswer(NOT_SENT);
+  const texts = cardTexts(language);
+  const own = useAnswer(texts.notSent);
   const inEntry = kept !== undefined;
   const { picked, typed } = kept?.form ?? ownForm;
   const { isBusy: busy, error } = kept?.form ?? { isBusy: own.busy, error: own.error };
@@ -133,7 +139,7 @@ export function QuestionCard({
   return (
     <section
       className={inEntry ? "question-card" : "action-approval-card question-card"}
-      aria-label="Question"
+      aria-label={texts.question}
       aria-live="polite"
     >
       <Heading dir="auto">{prompt}</Heading>
@@ -154,7 +160,7 @@ export function QuestionCard({
               {header && header !== question && header !== prompt && (
                 <small dir="auto">{header}</small>
               )}
-              {multiple && atLeast > 1 && <small>Choose at least {atLeast}.</small>}
+              {multiple && atLeast > 1 && <small>{texts.chooseAtLeast(atLeast)}</small>}
               {options.map(({ label, description }) => (
                 <label key={label}>
                   <input
@@ -185,8 +191,8 @@ export function QuestionCard({
                   type="text"
                   dir="auto"
                   autoComplete="off"
-                  aria-label={options.length ? "Other answer" : "Your answer"}
-                  placeholder={options.length ? "Other answer" : "Your answer"}
+                  aria-label={options.length ? texts.otherAnswer : texts.yourAnswer}
+                  placeholder={options.length ? texts.otherAnswer : texts.yourAnswer}
                   value={typed[index] ?? ""}
                   onChange={({ target }) => {
                     change({
@@ -205,7 +211,7 @@ export function QuestionCard({
         ) : (
           <div className="action-approval-card__actions">
             <Button type="submit" disabled={busy || !isComplete}>
-              Send answer
+              {texts.sendAnswer}
             </Button>
           </div>
         )}

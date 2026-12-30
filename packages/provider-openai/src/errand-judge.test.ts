@@ -16,7 +16,7 @@ test("one request selects an outcome and a real source turn, without tool access
       fetch: (async (_url, opts) => {
         calls++;
         const body = JSON.parse(String(opts?.body));
-        expect(body.questions).toHaveLength(4);
+        expect(body.questions).toHaveLength(6);
         expect(body.tools).toBeUndefined();
         return Response.json({
           answers: [
@@ -61,6 +61,8 @@ test("one review chooses a specific offer within a venue turn", async () => {
         "evidence",
         "quote",
         "commitment",
+        "callback_within",
+        "venue_language",
       ]);
       return Response.json({
         answers: ["answered", "turn_0", "price_0"].map((choice) => ({ choice, confidence: 1 })),
@@ -154,6 +156,8 @@ test("one request selects the price and conditions independently of punctuation 
         "notice",
         "objective",
         "commitment",
+        "callback_within",
+        "venue_language",
       ]);
       return Response.json({
         answers: ["answered", "turn_0", "price_0", "term_0", "term_2", "continue"].map(
@@ -198,6 +202,8 @@ test("an advance order can be required without a usable duration", async () => {
         "evidence",
         "notice",
         "commitment",
+        "callback_within",
+        "venue_language",
       ]);
       return Response.json({
         answers: ["answered", "turn_0", "required"].map((choice) => ({ choice, confidence: 1 })),
@@ -263,6 +269,7 @@ test.each(["price_1_each", "price_1_total", "none", "price_1"])(
           "price_0_total",
           "price_1_each",
           "price_1_total",
+          "turn_0",
         ]);
         return Response.json({
           answers: ["answered", "turn_0", choice].map((answer) => ({
@@ -284,43 +291,45 @@ test.each(["price_1_each", "price_1_total", "none", "price_1"])(
   },
 );
 
-test.each([
-  ["shorten", 1, "con cuatro horas de aviso"],
-  ["shorten", 0.4, "con cuatro horas de aviso te la podemos preparar"],
-  ["keep", 1, "con cuatro horas de aviso te la podemos preparar"],
-] as const)(
-  "notice display choice %s at %s cannot invalidate a confirmed term",
-  async (choice, confidence, expected) => {
-    const value = "con cuatro horas de aviso te la podemos preparar";
-    const review = await createErrandJudge({
-      apiKey: "fixture",
-      fetch: (async (_, opts) => {
-        const { questions } = JSON.parse(String(opts?.body));
-        expect(questions.map((q: { name: string }) => q.name)).toEqual([
-          "outcome",
-          "evidence",
-          "notice",
-          "notice_excerpt_0",
-          "objective",
-          "commitment",
-        ]);
-        return Response.json({
-          answers: ["answered", "turn_0", "term_0", choice, "resolved"].map((item, i) => ({
-            choice: item,
-            confidence: i === 3 ? confidence : 1,
-          })),
-        });
-      }) as typeof fetch,
-    })({
-      goal: "How much notice?",
-      turns: [{ speaker: "venue", text: value }],
-      conditions: [{ turn: 0, kind: "notice", value, excerpt: "con cuatro horas de aviso" }],
-      privateObjective: { objective: "Get the lead time", evidence: [] },
-    });
-    expect(review?.conditions?.notice?.value).toBe(expected);
-    expect(review?.objectiveResolved).toBe(true);
-  },
-);
+test("the full notice and its shorter rendering are alternatives in the same question", async () => {
+  const value = "con cuatro horas de aviso te la podemos preparar";
+  const excerpt = "con cuatro horas de aviso";
+  const judge = createErrandJudge({
+    apiKey: "fixture",
+    fetch: (async (_, opts) => {
+      const { questions } = JSON.parse(String(opts?.body));
+      expect(questions.map((q: { name: string }) => q.name)).toEqual([
+        "outcome",
+        "evidence",
+        "notice",
+        "objective",
+        "commitment",
+        "callback_within",
+        "venue_language",
+      ]);
+      expect(questions[2].choices.map((c: { value: string }) => c.value)).toEqual([
+        "none",
+        "required",
+        "term_0",
+        "term_1",
+      ]);
+      return Response.json({
+        answers: ["answered", "turn_0", "term_1", "resolved"].map((choice) => ({
+          choice,
+          confidence: 1,
+        })),
+      });
+    }) as typeof fetch,
+  });
+  const result = await judge({
+    goal: "How much notice?",
+    turns: [{ speaker: "venue", text: value }],
+    conditions: [{ turn: 0, kind: "notice", value, excerpt }],
+    privateObjective: { objective: "Get the lead time", evidence: [] },
+  });
+  expect(result?.conditions?.notice?.value).toBe(excerpt);
+  expect(result?.objectiveResolved).toBe(true);
+});
 
 test("repeated notice in one venue turn gives one choice without conflating different sources", async () => {
   const turns = [
@@ -790,10 +799,7 @@ test("tells the codes the venue settled on from the ones it corrected or left in
   ]);
 });
 
-const reviewOfHerReadback = async (
-  own: { choice: string; confidence: number },
-  onlyQuoted = true,
-) => {
+const reviewOfHerReadback = async (own: { choice: string; confidence: number }) => {
   const asked: unknown[] = [];
   const answers = [
     [
@@ -812,7 +818,6 @@ const reviewOfHerReadback = async (
   });
   const review = await judge({
     goal: "Chiedi a che ora aprono",
-    onlyQuoted,
     turns: [
       { speaker: "assistant", text: "A che ora aprite domani?" },
       { speaker: "venue", text: "Dalle dieci alle due." },
@@ -832,11 +837,6 @@ test("an answer that only she said is not the venue's, whatever it said before",
     { choice: "turn_1", confidence: 0.3 },
   ])
     expect(await reviewOfHerReadback(own)).toMatchObject({ review: { verdict: "unverified" } });
-  // Where patterns read the venue's words, her readback leaves the answer unverified.
-  expect(await reviewOfHerReadback({ choice: "turn_1", confidence: 0.9 }, false)).toMatchObject({
-    requests: 1,
-    review: { verdict: "unverified" },
-  });
 });
 
 test("a requested fact is found in a venue turn", async () => {
@@ -905,7 +905,7 @@ test.each([
   expect(review?.stated).toEqual(stated);
 });
 
-const reviewOfCallback = async (onlyQuoted: boolean, choice = "two_hours", confidence = 0.8) => {
+const reviewOfCallback = async (choice = "two_hours", confidence = 0.8) => {
   let names: string[] = [];
   const result = await createErrandJudge({
     apiKey: "fixture",
@@ -923,36 +923,32 @@ const reviewOfCallback = async (onlyQuoted: boolean, choice = "two_hours", confi
     }) as typeof fetch,
   })({
     goal: "Chiedi se il pezzo è arrivato",
-    onlyQuoted,
     codes: ["4702"],
     turns: [{ speaker: "venue", text: "Il codice è 4702. La richiamo tra un'ora e venti." }],
   });
   return { asked: names.includes("callback_within"), result };
 };
 
-test("the wait for a call back is chosen by the review, and only where it is asked for", async () => {
-  expect(await reviewOfCallback(true)).toMatchObject({
+test("the same review finds the callback wait and verifies codes", async () => {
+  expect(await reviewOfCallback()).toMatchObject({
     asked: true,
     result: { callbackWithin: 120, codes: [{ code: "4702", sure: true }] },
   });
   for (const { result } of [
-    await reviewOfCallback(true, "none"),
-    await reviewOfCallback(true, "two_hours", 0.3),
+    await reviewOfCallback("none"),
+    await reviewOfCallback("two_hours", 0.3),
   ])
     expect(result).not.toHaveProperty("callbackWithin");
-  // From just after midnight to the last minute of the range.
   for (const [choice, hours] of [
+    ["half", 0.5],
+    ["eight_hours", 8],
     ["today", 24],
-    ["tomorrow", 48],
+    ["tomorrow", 24],
     ["week", 8 * 24],
     ["month", 32 * 24],
     ["later", 366 * 24],
   ] as const)
-    expect((await reviewOfCallback(true, choice)).result?.callbackWithin).toBe(hours * 60);
-  const { asked, result } = await reviewOfCallback(false);
-  expect(asked).toBe(false);
-  expect(result).not.toHaveProperty("callbackWithin");
-  expect(result?.codes).toEqual([{ code: "4702", sure: true }]);
+    expect((await reviewOfCallback(choice)).result?.callbackWithin).toBe(hours * 60);
 });
 
 test("what was looked up on the call is told apart from what was known before it", async () => {

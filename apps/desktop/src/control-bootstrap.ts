@@ -25,6 +25,7 @@ const SHOWS = {
   chatRepeatWarnings: 1,
   messageApprovalReasons: 1,
   longApprovalCards: 1,
+  approvalCardLanguage: 1,
   approvalFilePreviews: 2,
   draftCards: 1,
   reminderPauseCards: 1,

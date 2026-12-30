@@ -2056,6 +2056,7 @@ describe("production escalation decision cards after call disconnect", () => {
     const orchestrator = createOrchestrator({
       judgeErrand: async ({ turns }) => ({
         verdict: "callback",
+        callbackWithin: 120,
         evidence: turns.findLastIndex((t) => t.speaker === "venue"),
       }),
       getPhoneLineSettings: () => makeSettings({ ownerPhoneNumbers: [OWNER_NUMBER] }),
@@ -3022,7 +3023,7 @@ describe("strict owner-only security invariant", () => {
       researchSources: {},
     });
     const progress = { run: 1, additions: 0, isOwnerSilent: true };
-    const shown: object[] = [];
+    const shown: unknown[] = [];
     let answer: string | undefined = "The owner chose not to go ahead.";
     const bind = (isCardOffered = true) =>
       orchestrator.bindOwnerTool({
@@ -3031,8 +3032,8 @@ describe("strict owner-only security invariant", () => {
         getPolicyContext: () => ({ trustTier: "owner" }),
         progress: () => ({ ...progress }),
         ...(isCardOffered && {
-          refusedOnCard: async (call) => {
-            shown.push(call);
+          refusedOnCard: async (details) => {
+            shown.push(details("en"));
             return answer;
           },
         }),
@@ -5820,6 +5821,10 @@ test("restaurant rehearsal hands over the quote privately without callbacks, cal
   const chats: OwnerChatDeliveryInput[] = [];
   const orchestrator = createOrchestrator({
     judgeErrand: async ({ prices }) => ({
+      conditions: {
+        minimum: { turn: 1, value: "mínimo dos." },
+        notice: { turn: 3, value: "con una hora de antelación" },
+      },
       price: prices?.at(-1),
       verdict: "answered",
       evidence: 1,

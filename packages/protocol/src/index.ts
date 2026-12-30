@@ -3176,6 +3176,12 @@ export const parseClientDeliveryControlClientMessage = (input: unknown) =>
 export const parseClientDeliveryControlServerMessage = (input: unknown) =>
   clientDeliveryControlServerMessageSchema.parse(input);
 
+/**
+ * What a card is shown in, which is the language of the persona that asks. An app that does not know
+ * it yet shows the card in English.
+ */
+const cardLanguageSchema = voiceLocaleSchema.optional().catch(undefined);
+
 export const owningClientSessionSchema = z
   .object({
     type: z.literal("session"),
@@ -3196,6 +3202,8 @@ export const owningClientSessionSchema = z
     ownerSpeech: z.literal(1).optional(),
     phoneHold: z.literal(1).optional(),
     phoneCallAlerts: z.literal(1).optional(),
+    /** For the cards of this session, if the client has `approvalCardLanguage`. */
+    cardLanguage: cardLanguageSchema,
   })
   .strict();
 
@@ -3537,6 +3545,7 @@ const cardPlaceSchema = z.object({
   cardId: z.string().min(1),
   /** The device that holds the leg. */
   device: conversationDeviceSchema.optional(),
+  language: cardLanguageSchema,
 });
 export const conversationCardSchema = cardPlaceSchema
   .extend({

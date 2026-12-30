@@ -385,9 +385,15 @@ const SAID = {
     over: "ya no espera respuesta",
     mayWait: "Si la pregunta sigue esperando, se puede responder en T3 Code",
   },
+  "it-IT": {
+    given: "la risposta è arrivata a quel lavoro",
+    unconfirmed: "T3 Code non ha confermato che la risposta sia arrivata",
+    over: "non aspetta più una risposta",
+    mayWait: "Se la domanda aspetta ancora, si può rispondere in T3 Code",
+  },
 };
 test.each(
-  (["en", "es-ES"] as const).flatMap((locale) =>
+  (["en", "es-ES", "it-IT"] as const).flatMap((locale) =>
     (["gone", "handed off"] as const).flatMap((end) =>
       [true, false].map((isAnswered) => ({ locale, end, isAnswered })),
     ),
@@ -406,10 +412,10 @@ test.each(
     });
     const at = await asked(line);
     const pocket = await at.phone();
-    if (locale === "es-ES")
+    if (locale !== "en")
       at.work.ledger.database.run(
         "UPDATE session_persona_snapshots SET snapshot_json = ? WHERE session_id = 'pocket'",
-        [JSON.stringify(loadBundledPersonas().get("marta"))],
+        [JSON.stringify(loadBundledPersonas().get(locale === "es-ES" ? "marta" : "renata"))],
       );
     await openCall(at.work.runtime, "pocket", pocket.socket.epoch);
     await at.asks();

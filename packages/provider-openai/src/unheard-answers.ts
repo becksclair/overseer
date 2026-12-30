@@ -238,6 +238,8 @@ export type UnheardAnswer = {
   wanted?: "surely" | "perhaps" | undefined;
   /** On the last reading it only confirmed that something small that they asked for was done. */
   isDone?: boolean;
+  /** On the last reading it surely said nothing of its own, as a greeting does. */
+  isTrivial?: boolean;
   /** What she had told them that it proves wrong. */
   corrects?: Correction;
   /** She has read all of it in a note that says so. */

@@ -26,7 +26,7 @@ import {
 } from "./whatsapp-awareness.ts";
 import type { MessageOnCard } from "./message-on-card.ts";
 import { keptForOwner, savedOnCall } from "./kept-for-owner.ts";
-import { clockIn, localClock } from "./owner-clock.ts";
+import { clockIn, localClock, writtenTime } from "./owner-clock.ts";
 import { VoiceScenes } from "./voice-scenes.ts";
 import { describeWait, hiddenAfterRequest } from "./waited-message.ts";
 import { mediaMime } from "./display-assets.ts";
@@ -5012,6 +5012,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     unlockedLine(sessionId)
       ? (options.ownerClock?.timeZone ?? options.phoneTimeZone)
       : (device?.timeZone ?? options.ownerClock?.timeZone);
+  /** A moment as she reads it on this call: in its language, and in the zone where the owner is. */
+  const writtenOnCall = (
+    at: number,
+    { voiceSessionId, connection }: { voiceSessionId: string; connection: OpenAiConnection },
+    withSeconds = false,
+  ) =>
+    writtenTime(
+      new Date(at).toISOString(),
+      zoneOf(voiceSessionId, connection.callDevice),
+      sessionLocale(voiceSessionId),
+      withSeconds,
+    );
   const ownerRules = (
     sessionId: string,
     timeZone = zoneOf(sessionId),
@@ -8147,9 +8159,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             knownSince:
               knownSince === undefined
                 ? undefined
-                : clockIn(zoneOf(id, connection.callDevice), true).full(
-                    new Date(knownSince).toISOString(),
-                  ),
+                : writtenOnCall(knownSince, { voiceSessionId: id, connection }, true),
           }),
           sources,
           restsOn,
@@ -11875,9 +11885,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           ...told,
           ...(isWithheld && { keptTo: isSameDevice ? "this device" : "another device" }),
           ...(change.expiresAt && {
-            openUntil: clockIn(zoneOf(voiceSessionId, connection.callDevice)).full(
-              new Date(change.expiresAt).toISOString(),
-            ),
+            openUntil: writtenOnCall(change.expiresAt, call),
           }),
         }),
         sources: cardSources(change, voiceSessionId),

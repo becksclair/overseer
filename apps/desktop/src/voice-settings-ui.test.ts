@@ -77,7 +77,9 @@ describe("Voice settings UI", () => {
 
     expect(desktopSource).toContain("settingsPersonas = capabilities.personas");
     expect(desktopSource).toContain("setActiveAssistantName(");
-    expect(desktopSource).toContain("questionEyebrow.textContent = `${name} has a question`");
+    expect(desktopSource).toContain(
+      "questionEyebrow.textContent = cardTexts(ownCards.language()).asksYou(name)",
+    );
     expect(desktopSource).toContain(
       "liveInterruptInstruction(personaSummaryLanguage(identity?.persona))",
     );

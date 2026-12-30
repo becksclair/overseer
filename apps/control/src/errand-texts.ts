@@ -349,8 +349,6 @@ const EN = {
       "advance notice": "advance notice",
     } satisfies Record<MissingAnswer, string> as Record<MissingAnswer, string>,
     awaiting: (missing: string, venue: string) => `Awaiting ${missing} from ${venue}`,
-    awaitingWithin: (venue: string, window: string) =>
-      `Awaiting callback from ${venue} (${window})`,
     awaitingAbout: (venue: string, goal: string) =>
       `Awaiting callback from ${venue} regarding: ${goal}`,
     needsOwner: "Owner decision needed to complete errand",
@@ -422,7 +420,6 @@ const EN = {
   /** Its entry in the owner's Now.md. The headings there stay as they are. */
   followup: {
     awaiting: "awaiting venue callback",
-    awaitingWithin: (window: string) => `awaiting venue callback (${window})`,
     needed: (missing: string) => `still needed: ${missing}`,
     date: (date: string) => `date: ${date}`,
     time: (time: string) => `ETA/time: ${time}`,
@@ -767,7 +764,6 @@ const ES: ErrandTexts = {
       "advance notice": "la antelación",
     },
     awaiting: (missing, venue) => `A la espera de que ${venue} confirme ${missing}`,
-    awaitingWithin: (venue, window) => `A la espera de que ${venue} llame (${window})`,
     awaitingAbout: (venue, goal) => `A la espera de que ${venue} llame. Objetivo: ${goal}`,
     needsOwner: "Hace falta tu decisión para terminar el encargo",
     stillMissing: (missing) => `Falta confirmar ${missing}`,
@@ -838,7 +834,6 @@ const ES: ErrandTexts = {
   },
   followup: {
     awaiting: "a la espera de que el local llame",
-    awaitingWithin: (window) => `a la espera de que el local llame (${window})`,
     needed: (missing) => `falta saber ${missing}`,
     date: (date) => `fecha: ${date}`,
     time: (time) => `hora: ${time}`,
@@ -1187,7 +1182,6 @@ const IT: ErrandTexts = {
       "advance notice": "il preavviso",
     },
     awaiting: (missing, venue) => `In attesa che ${venue} confermi ${missing}`,
-    awaitingWithin: (venue, window) => `In attesa che ${venue} richiami (${window})`,
     awaitingAbout: (venue, goal) => `In attesa che ${venue} richiami. Obiettivo: ${goal}`,
     needsOwner: "Per finire l’incarico serve una tua decisione",
     stillMissing: (missing) => `Da confermare: ${missing}`,
@@ -1258,7 +1252,6 @@ const IT: ErrandTexts = {
   },
   followup: {
     awaiting: "in attesa che il locale richiami",
-    awaitingWithin: (window) => `in attesa che il locale richiami (${window})`,
     needed: (missing) => `manca un dato: ${missing}`,
     date: (date) => `data: ${date}`,
     time: (time) => `ora: ${time}`,

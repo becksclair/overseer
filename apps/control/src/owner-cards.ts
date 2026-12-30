@@ -8,6 +8,7 @@ import type {
   WithheldCard,
 } from "@overseer/protocol";
 import { SHORT_APPROVAL_SUMMARY } from "@overseer/protocol";
+import { cardLanguage } from "./card-language.ts";
 import type { ConversationReader, Reader } from "./conversation-reader.ts";
 import type { CommandOutcome, Ledger } from "./ledger.ts";
 import { readableConversation } from "./main-conversation.ts";
@@ -239,18 +240,22 @@ export class OwnerCards {
     if (isPublic === undefined) return;
     const isWhole = isPublic && (reader.showsLongCards || !isLong(card));
     const device = this.#device(sessionId);
+    const shared = {
+      language: cardLanguage(this.options.ledger, sessionId),
+      ...(device && { device }),
+    };
     if (isWhole) {
       const shown =
         reader.showsRepeats || !isPluginCall(card.card) ? card.card : withoutRepeats(card.card);
       return {
         state: "open",
-        card: { ...card, card: shown, ...(device && { device }) } as ConversationCard,
+        card: { ...card, card: shown, ...shared } as ConversationCard,
       };
     }
     const isConnected = this.options.isConnected(sessionId);
     return {
       state: "withheld",
-      card: { sessionId, cardId, isConnected, ...(device && { device }) },
+      card: { sessionId, cardId, isConnected, ...shared },
     };
   }
 

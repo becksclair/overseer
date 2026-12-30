@@ -48,6 +48,7 @@ public class ControlResumeTest {
         assertEquals(1, coPresence.getInt("chatRepeatWarnings"));
         assertEquals(1, coPresence.getInt("messageApprovalReasons"));
         assertEquals(1, coPresence.getInt("longApprovalCards"));
+        assertEquals(1, coPresence.getInt("approvalCardLanguage"));
         assertEquals(2, coPresence.getInt("approvalFilePreviews"));
         assertEquals(1, coPresence.getInt("draftCards"));
         assertEquals(1, coPresence.getInt("conversationCards"));

@@ -594,6 +594,9 @@ const priceCall = [
   voice("Son veintidós euros por persona. Hay que avisar con una hora de antelación."),
   voice("Estupendo, muchas gracias. ¡Hasta luego!", true),
 ];
+const priceConditions = {
+  notice: { turn: 2, value: "con una hora de antelación" },
+};
 const reportOf = (events: object[], tools: unknown = phoneTools) => ({
   startedAt,
   events: events.map((event, i) => ({ ...event, sequence: i + 1 })),
@@ -615,6 +618,7 @@ test("the errand carries its explicit mandate through one private handover", asy
       evidence: 2,
       price: prices?.[0],
       priceBasis: "each",
+      conditions: priceConditions,
     }),
     new Date(startedAt),
   );
@@ -757,7 +761,11 @@ async function savedCall(folder: string, name: ScenarioName, events: object[], t
     request,
     rehearsalReview(
       () => join(dir, "report.json"),
-      async ({ prices }) => ({ ...review, price: prices?.[0] }),
+      async ({ prices }) => ({
+        ...review,
+        price: prices?.[0],
+        ...(name === "price" && { conditions: priceConditions }),
+      }),
     ),
     new Date(startedAt),
   );
@@ -901,6 +909,7 @@ test("an identical price handoff cannot mask an unresolved linked objective", as
         evidence: 2,
         price: prices?.[0],
         priceBasis: "each",
+        conditions: priceConditions,
         objectiveResolved,
       }),
       new Date(startedAt),

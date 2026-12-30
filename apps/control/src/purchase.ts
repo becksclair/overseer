@@ -4,7 +4,7 @@
  * is the approval: it shows the owner what is bought, belongs to one request and is good for one
  * click.
  */
-import { PURCHASE_CARD_TOOL } from "@overseer/protocol";
+import { defineLocaleCatalog, PURCHASE_CARD_TOOL } from "@overseer/protocol";
 import { z } from "zod";
 import { aboutCall } from "./action-review.ts";
 import {
@@ -244,6 +244,38 @@ export function checkPurchase(args: unknown, forObjective = false) {
   return { changed, order };
 }
 
+const ORDER_LABELS = defineLocaleCatalog<
+  Record<"shop" | "items" | "total" | "delivery" | "pay_with" | "commits_to" | "changed", string>
+>({
+  en: {
+    shop: "Shop",
+    items: "Items",
+    total: "Total",
+    delivery: "Delivery",
+    pay_with: "Paid with",
+    commits_to: "Also commits you to",
+    changed: "Since the last question",
+  },
+  "es-ES": {
+    shop: "Tienda",
+    items: "Artículos",
+    total: "Total",
+    delivery: "Entrega",
+    pay_with: "Forma de pago",
+    commits_to: "También te compromete a",
+    changed: "Desde la última pregunta",
+  },
+  "it-IT": {
+    shop: "Negozio",
+    items: "Articoli",
+    total: "Totale",
+    delivery: "Consegna",
+    pay_with: "Metodo di pagamento",
+    commits_to: "Ti impegna anche a",
+    changed: "Dall’ultima domanda",
+  },
+});
+
 /**
  * Puts the question to the owner and says what their answer allows. `worker` is the helper that
  * asks, if it is not the operator.
@@ -260,18 +292,19 @@ export async function askToBuy(
   const { shop, items, total, currency, delivery, pay_with, commits_to } = order;
   const price = money(total, currency);
   const lines = {
-    Shop: shop,
-    Items: items.map(({ name, quantity }) => `${quantity} × ${name}`).join("\n"),
-    Total: price,
-    ...(delivery && { Delivery: delivery }),
-    ...(pay_with && { "Paid with": pay_with }),
-    ...(commits_to && { "Also commits you to": commits_to }),
-    ...(changed && { "Since the last question": changed }),
+    shop,
+    items: items.map(({ name, quantity }) => `${quantity} × ${name}`).join("\n"),
+    total: price,
+    ...(delivery && { delivery }),
+    ...(pay_with && { pay_with }),
+    ...(commits_to && { commits_to }),
+    ...(changed && { changed }),
   };
-  const details = aboutCall(Object.keys(order), lines);
+  const details = aboutCall(Object.keys(order), lines, ORDER_LABELS);
   // As the card has it, without what could be a sign-in code.
-  const onCard = (name: "Shop" | "Items") =>
-    details?.details.find(({ label }) => label === name)?.value ?? lines[name];
+  const onCard = (name: "shop" | "items") =>
+    details?.details("en").find(({ label }) => label === ORDER_LABELS.en[name])?.value ??
+    lines[name];
   const asked = { ...order, items: inOneOrder(items) };
   let answer: OwnerAnswer | undefined;
   let reason = "No approval card can be shown for it.";
@@ -288,8 +321,8 @@ export async function askToBuy(
     ownArgs: asked,
     isOwnTool: true,
     purchase: {
-      shop: onCard("Shop"),
-      items: onCard("Items").replaceAll("\n", ", "),
+      shop: onCard("shop"),
+      items: onCard("items").replaceAll("\n", ", "),
       price,
       isChanged: changed !== undefined,
       ...(worker && { worker }),

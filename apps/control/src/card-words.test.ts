@@ -899,7 +899,7 @@ test("what else the card says of a message is told, and only then", () => {
   );
 });
 
-test.each(["en", "es-ES"] as const)(
+test.each(["en", "es-ES", "it-IT"] as const)(
   "a message to very many people keeps to its room, and says what is left out (%s)",
   (locale) => {
     const to = Array.from({ length: 400 }, (_, index) => ({
@@ -911,7 +911,7 @@ test.each(["en", "es-ES"] as const)(
     expect(Buffer.byteLength(text)).toBeLessThan(MAX_MESSAGE_BYTES * 1.2);
     expect(text).toContain("Nora Lind 0 <nora.0@example.com>");
     expect(text).toContain("<nora.399@example.com>");
-    expect(text).toMatch(/\d{4} (?:characters|caracteres)/u);
+    expect(text).toMatch(/\d{4} (?:characters|caracteres|caratteri)/u);
     expect(text).toContain(JSON.stringify(EMAIL.text));
   },
 );
@@ -937,7 +937,7 @@ test("the longest parts of a message make room for the others, at whole characte
   expect(long!.cut!.end.length).toBeGreaterThan(900);
 });
 
-test.each(["en", "es-ES"] as const)(
+test.each(["en", "es-ES", "it-IT"] as const)(
   "each part of an email stays behind its label (%s)",
   (locale) => {
     const { approvalCardText, approvalCardUnseen } = controlPrompts(locale);
