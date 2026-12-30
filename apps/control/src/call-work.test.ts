@@ -1271,6 +1271,21 @@ test("a helper that still runs is worth waiting for only while there is a call",
   expect(seen()).toEqual([3, 1]);
 });
 
+test("nobody is worth waiting for once she has hung up, even before the line is closed", async () => {
+  const { work, call } = await books({
+    // The phone has yet to end the call.
+    phoneCallControl: { async endCall() {}, async sendDtmf() {} },
+  });
+  await call.ask("They said goodbye.", [
+    HANG_UP,
+    has("remember Lift on Friday"),
+    { says: "It is being saved." },
+  ]);
+  const exchange = work.exchange().join("\n").replaceAll("\\", "");
+  expect(exchange).toContain('"status":"running"');
+  expect(exchange).not.toContain("A worker here still runs");
+});
+
 test("whoever writes the report knows which finding is the last look at the calendar", async () => {
   const { given, writeCallWork } = writer(async () => "It is in your calendar.");
   const { work, call, reports } = await books({ writeCallWork });

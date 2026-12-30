@@ -8384,7 +8384,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ownerHolds(): boolean;
           /** The job itself is still running too. */
           jobRuns(): boolean;
-          /** Only the last turn of a call that she placed can have it made once more. */
+          /** Only the last turn of a call about an errand can have the venue rung once more. */
           ringAgain?: RingAgain | undefined;
         };
       },
@@ -8549,7 +8549,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 isPhoneCallSession: true,
                 sessionChannel: "phone_call",
                 briefedOnCall: true,
-                isOnCall: () => isCurrent() && options.isPhoneCallActive?.(sessionId) !== false,
+                isOnCall: () =>
+                  isCurrent() &&
+                  // She can have hung up while the line is still closing.
+                  options.isPhoneCallSession?.(sessionId) !== false &&
+                  options.isPhoneCallActive?.(sessionId) !== false,
                 authorizePluginCall: pluginApprovals.bind(
                   expected,
                   goesOn,
