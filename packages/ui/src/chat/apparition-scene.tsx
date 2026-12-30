@@ -72,6 +72,8 @@ export function ApparitionScene({
   const root = useRef<HTMLSpanElement>(null);
   const interaction = useRef<AbortController | null>(null);
   const nextRead = useRef(0);
+  const watched = useRef<{ revision: number; since: number } | undefined>(undefined);
+  const changed = useRef<((immediate: boolean) => void) | undefined>(undefined);
   useEffect(() => () => interaction.current?.abort(), []);
   const [closed, setClosed] = useState(false);
   const mobile = useSyncExternalStore(
@@ -174,8 +176,26 @@ export function ApparitionScene({
         retrying = true;
       }
       if (wakeAfterRead && !retrying) schedule();
-      else timer = setTimeout(schedule, delay);
+      else timer = setTimeout(poll, delay);
     }
+    function poll() {
+      // During a scroll, successive layouts replace their watches. Keep polling
+      // until one has covered an entire read interval.
+      if (
+        watched.current &&
+        watched.current.revision === revision &&
+        performance.now() - watched.current.since >= fastPoll &&
+        !retrying
+      )
+        timer = setTimeout(poll, delay);
+      else schedule();
+    }
+    changed.current = (immediate) => {
+      if (retrying || stopped) return;
+      if (immediate) nextRead.current = 0;
+      if (timer === undefined) wakeAfterRead = true;
+      else schedule();
+    };
     schedule();
     const unsubscribe = activity?.onConversationChange(() => {
       if (retrying) return;
@@ -184,6 +204,7 @@ export function ApparitionScene({
     });
     return () => {
       stopped = true;
+      changed.current = undefined;
       unsubscribe?.();
       clearTimeout(timer);
     };
@@ -196,7 +217,22 @@ export function ApparitionScene({
     if (!node || !visible || closed || !snapshot || !reportLayout) return;
     const { revision, scene } = snapshot;
     let stopped = false;
-    const report = (clear = false) => {
+    let sent = 0;
+    let awaitingReceipt = false;
+    let last: string | undefined;
+    let lease: { renew(): Promise<boolean>; stop(): void } | undefined;
+    function release() {
+      lease?.stop();
+      lease = undefined;
+      awaitingReceipt = false;
+      watched.current = undefined;
+    }
+    function lost(immediate = true) {
+      if (stopped || !lease) return;
+      release();
+      changed.current?.(immediate);
+    }
+    const report = (clear = false, heartbeat = false) => {
       const items = clear
         ? []
         : Array.from(node.querySelectorAll<HTMLElement>("[data-scene-item]")).flatMap((element) => {
@@ -217,33 +253,78 @@ export function ApparitionScene({
               return [];
             return [{ id: element.dataset.sceneItem!, bounds }];
           });
-      void request({ type: "layout", id, revision, selected: scene.selected, items }).catch(
+      // Measure again even for a stationary scene. A covered item or a scroll can
+      // change what the caller is pointing at without changing the scene revision.
+      const bounds = activity?.watchLayout ? JSON.stringify(items) : undefined;
+      // Scroll and resize can arrive before a receipt. Only the next heartbeat
+      // needs another observation if the measured layout is still identical.
+      if (!clear && lease && last === bounds && !heartbeat) return;
+      if (!clear && heartbeat && awaitingReceipt) lost(false);
+      if (!clear && lease && last === bounds) {
+        const active = lease;
+        awaitingReceipt = true;
+        void active
+          .renew()
+          .catch(() => false)
+          .then((ok) => {
+            if (!ok && lease === active) lost(false);
+          });
+        return;
+      }
+      release();
+      last = bounds;
+      const attempt = ++sent;
+      void request({ type: "layout", id, revision, selected: scene.selected, items }).then(
+        (result) => {
+          if (
+            stopped ||
+            attempt !== sent ||
+            !activity?.watchLayout ||
+            !items.length ||
+            !result ||
+            typeof result !== "object" ||
+            !("watch" in result) ||
+            typeof result.watch !== "string"
+          )
+            return;
+          lease = activity.watchLayout(result.watch, lost, () => {
+            awaitingReceipt = false;
+          });
+          watched.current = { revision, since: performance.now() };
+        },
         (error) => {
           if (!stopped) handleRefusal(error);
         },
       );
     };
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let heartbeatDue = false;
     const schedule = () => {
       timer ??= setTimeout(() => {
         timer = undefined;
-        report();
+        const due = heartbeatDue;
+        heartbeatDue = false;
+        report(false, due);
       }, 100);
     };
     const observer = new ResizeObserver(schedule);
     observer.observe(node);
     window.addEventListener("scroll", schedule, true);
-    const heartbeat = setInterval(schedule, 2000);
+    const heartbeat = setInterval(() => {
+      heartbeatDue = true;
+      schedule();
+    }, fastPoll);
     schedule();
     return () => {
       stopped = true;
+      release();
       clearInterval(heartbeat);
       clearTimeout(timer);
       observer.disconnect();
       window.removeEventListener("scroll", schedule, true);
       if (mayClearLayout(connection)) report(true);
     };
-  }, [snapshot, visible, closed, id, request, reportLayout, connection, handleRefusal]);
+  }, [snapshot, visible, closed, id, request, reportLayout, connection, handleRefusal, activity]);
 
   const disabled = offline || status !== "ready";
   async function interact(itemId: string, actionId?: string) {

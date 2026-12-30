@@ -112,6 +112,12 @@ export interface ChatTimelineOptions {
     read(): { connection?: object; covered: boolean; onCall: boolean };
     subscribe(notify: () => void): () => void;
     onConversationChange(notify: () => void): () => void;
+    /** A short reference to one observed in-call layout on the current socket. */
+    watchLayout?(
+      watch: string,
+      changed: () => void,
+      seen: () => void,
+    ): { renew(): Promise<boolean>; stop(): void };
     refused(error: unknown): boolean;
   };
   githubPreview?: (href: string) => Promise<GithubPreview | null>;

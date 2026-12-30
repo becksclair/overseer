@@ -80,6 +80,7 @@ import { clockIn, localClock, OwnerClock } from "./owner-clock.ts";
 import { controlPrompts } from "./prompts/index.ts";
 import type { DesktopAccess, DesktopOwner } from "./desktop-access.ts";
 import { note, protectText } from "./diagnostic-note.ts";
+import { InlineSceneWatches } from "./inline-scene-watches.ts";
 import { ledgerHint } from "./ledger-hint.ts";
 import { latestSessionOwner } from "./ledger-projections.ts";
 import {
@@ -600,6 +601,7 @@ type SocketData = {
   principal: AuthPrincipal;
   actionProvider?: VoiceProvider;
   callLocality?: boolean;
+  sceneWatches?: InlineSceneWatches;
   reminderWatch?: ListWatch;
   objectiveWatch?: ListWatch;
   callCalendar?: CallCalendarInbox;
@@ -4491,7 +4493,40 @@ export function createControlService(options: ControlServiceOptions = {}) {
           }
           if (args.type === "layout") {
             const { type: _type, ...layout } = args;
-            inlineHost()?.observe(layout);
+            const host = inlineHost();
+            host?.observe(layout);
+            const watches = socket.data.sceneWatches;
+            watches?.clear(layout.id);
+            if (
+              mobile &&
+              host &&
+              watches &&
+              layout.items.length &&
+              authenticated.kind === "device" &&
+              isOwnersDevice(authenticated.deviceId)
+            ) {
+              const { id, revision } = layout;
+              const watch = watches.open(
+                id,
+                () =>
+                  !closed &&
+                  isOwnersDevice(authenticated.deviceId) &&
+                  current() &&
+                  inlineHost() === host,
+                () => host.observe(layout),
+                async (signal) => {
+                  const result = await options.apparition!.callReadOnlyTool(
+                    target,
+                    "scene_state",
+                    { id, revision },
+                    { signal },
+                  );
+                  const state = apparitionStateSchema.safeParse(result.data);
+                  return !result.isError && state.success && "unchanged" in state.data;
+                },
+              );
+              return json({ ok: true, watch });
+            }
             return json({ ok: true });
           }
           if (
@@ -7124,6 +7159,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       },
       close(socket, code) {
         const closedData = socket.data;
+        socket.data.sceneWatches?.close();
         clients.delete(socket);
         if (closedData.principal.kind === "device" && code !== 4003) {
           const state = deviceHttp.get(closedData.principal.deviceId);
@@ -7278,6 +7314,19 @@ export function createControlService(options: ControlServiceOptions = {}) {
               else holders.delete(init.sessionId);
             }
             data.owner = init.owner;
+            if (
+              value.sceneWatch === 1 &&
+              init.owner === "android" &&
+              !phoneCall &&
+              !init.visit &&
+              data.principal.kind === "device" &&
+              isOwnersDevice(data.principal.deviceId)
+            ) {
+              data.sceneWatches = new InlineSceneWatches((watch) => {
+                if (!closed && socket.readyState === 1)
+                  socket.send(JSON.stringify({ type: "scene.changed", watch }));
+              });
+            }
             data.phoneCallAlerts =
               value.phoneCallAlerts === 1 &&
               !!options.phoneLineLive &&
@@ -7554,6 +7603,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const watch =
               value.type === "reminders.hidden" ? data.reminderWatch : data.objectiveWatch;
             if (watch && watch.id === value.watch && watch.read === value.read) delete watch.seen;
+            return;
+          }
+          if (value?.type === "scene.here") {
+            if (
+              typeof value.watch === "string" &&
+              value.watch.length === 22 &&
+              data.sceneWatches?.here(value.watch)
+            )
+              socket.send(JSON.stringify({ type: "scene.seen", watch: value.watch }));
             return;
           }
           if (value?.type === "client.desktop-speech") {
@@ -11323,6 +11381,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       options.t3Watcher?.stop();
       for (const data of clients.values()) {
         data.androidScreen?.finish();
+        data.sceneWatches?.close();
         data.callCalendar?.close();
       }
       snapshots.clearAll();

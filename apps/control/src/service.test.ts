@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { describe, expect, spyOn, test } from "bun:test";
 import { loadBundledPersonas } from "@overseer/personas";
 import { arrival, until } from "@overseer/test-support";
+import { stoppedClock } from "@overseer/test-support/clock";
 import { createControlService, type ControlServiceOptions } from "./service.ts";
 import { Ledger } from "./ledger.ts";
 import { PhoneLineControlBridge } from "./phone-line-control.ts";
@@ -3971,6 +3972,113 @@ async function readParts(ask: (offset: number) => Promise<{ data?: string; nextO
   }
   return Buffer.concat(parts);
 }
+
+test("only the holder can renew an inline layout and the phone re-reads on a change", async () => {
+  using clock = stoppedClock();
+  const ledger = new Ledger(":memory:");
+  enrollPhone(ledger, "phone");
+  const conversation = conversationReader(ledger);
+  const id = crypto.randomUUID();
+  const sessionId = "session-1";
+  const host = new VoiceScenes(
+    { callTool: unavailable, callReadOnlyTool: unavailable },
+    () => true,
+  );
+  const observed = spyOn(host, "observe");
+  const reads: unknown[] = [];
+  let same = true;
+  const service = createControlService({
+    ledger,
+    conversation,
+    authenticate: () => ({ kind: "device", deviceId: "phone" }),
+    prepareSession: async () => ({ commit() {}, rollback() {} }),
+    voiceScenes: () => host,
+    apparition: {
+      callTool: unavailable,
+      async callReadOnlyTool(_server, _name, args) {
+        reads.push(args);
+        return {
+          trust: "untrusted",
+          text: "",
+          durationMs: 1,
+          isError: false,
+          data: same
+            ? { unchanged: true }
+            : {
+                id,
+                revision: 2,
+                title: "Lunch",
+                body: "",
+                presented: false,
+                scene: {
+                  layout: "row",
+                  position: "center",
+                  motion: "none",
+                  items: [{ id: "one", title: "Garden" }],
+                },
+              },
+        };
+      },
+    },
+  });
+  const base = `127.0.0.1:${service.port}`;
+  const client = await SocketInbox.open(`ws://${base}/v1/control`);
+  try {
+    client.socket.send(
+      JSON.stringify({
+        type: "start",
+        sessionId,
+        owner: "android",
+        provider: "openai",
+        sceneWatch: 1,
+      }),
+    );
+    const { connectionEpoch } = await client.next("session");
+    const { eventId } = append(ledger, sessionId, {
+      type: "TaskDisplay",
+      payload: { text: `[[apparition:${id}]]`, assets: [] },
+      taskId: crypto.randomUUID(),
+    });
+    const layout = { id, revision: 1, items: [{ id: "one", bounds: [10, 20, 110, 220] }] };
+    const post = () =>
+      fetch(`http://${base}/v1/plugins/apparition/scene`, {
+        method: "POST",
+        body: JSON.stringify({
+          sessionId,
+          connectionEpoch,
+          source: { sessionId, eventId },
+          input: { type: "layout", ...layout },
+        }),
+      }).then((response) => response.json() as Promise<{ watch: string }>);
+    const { watch } = await post();
+    expect(watch).toBeString();
+    const renew = (token: string) =>
+      client.socket.send(JSON.stringify({ type: "scene.here", watch: token }));
+    renew(watch);
+    expect(await client.next("scene.seen")).toEqual({ type: "scene.seen", watch });
+    await clock.pass(2000, client.socket);
+    expect(observed).toHaveBeenCalledTimes(2);
+    expect(reads).toEqual([{ id, revision: 1 }]);
+    same = false;
+    await clock.pass(2000, client.socket);
+    expect(await client.next("scene.changed")).toEqual({ type: "scene.changed", watch });
+    renew(watch);
+    expect((await client.next("scene.changed")).watch).toBe(watch);
+    expect(observed).toHaveBeenCalledTimes(2);
+    const newer = await post();
+    expect(observed).toHaveBeenCalledTimes(3);
+    revokePhone(ledger, "phone");
+    renew(newer.watch);
+    await clock.pass(2000, client.socket);
+    expect(observed).toHaveBeenCalledTimes(3);
+    expect(reads).toHaveLength(2);
+  } finally {
+    client.socket.close();
+    await service.close();
+    conversation.close();
+    ledger.close();
+  }
+});
 
 test("a device opens and interacts only through a scene marker in its visible conversation", async () => {
   const ledger = new Ledger(":memory:");
