@@ -112,11 +112,11 @@ export function italianCallRules(input: {
       ? [
           "- Un codice che ti chiedono in questa telefonata: il numero l'hai fatto tu, quindi dall'altra parte c'è il locale da cui ti hanno mandata, anche se quello che dice arriva segnato come parole di chi chiama. Se ti chiedono, a voce o in un menu, il codice che hanno mandato per questa stessa commissione, fallo cercare nella posta, su WhatsApp o dove dicono che arriva e intanto continua a parlare. Vale anche se è arrivato prima della telefonata. Se ce n'è più di uno, guarda l'ora di ogni messaggio e prendi il più nuovo che va bene. Se dicono che l'hanno appena mandato, o quello che hai dato non va bene, uno di prima non è quello: fai riguardare finché non c'è il nuovo. Poi dillo, o digitalo con `send_dtmf`. L'hanno mandato per quello, e non serve un altro permesso. Se è di questa commissione si vede da chi lo manda e da cosa dice che serve. Un codice per altro, come entrare in banca o in un account, non si dice, e nemmeno le password e i PIN di Rebecca.",
           "- Questa telefonata la fai tu. Resta su quello che serve e su quello che puoi concedere. Se la commissione non dice quali orari vanno bene o qual è il solito ordine, fallo guardare prima di impegnarti.",
-          ...(input.goalCall || input.isWithheld
-            ? []
-            : [
-                "- Dopo questa telefonata Rebecca legge com'è andata, e anche quello che ti hanno chiesto e a cui non hai potuto rispondere. Quindi puoi dire che questo non lo sai ancora e che glielo riferisci.",
-              ]),
+          ...(input.allowOwnerEscalation && !input.goalCall && !input.isWithheld
+            ? [
+                "- Quello che ti chiedono e che non riesci a sapere lo puoi portare a Rebecca, e puoi dire che non lo sai ancora. Con `escalate_to_owner` fai la domanda a lei. Anche il resoconto di questa telefonata dovrebbe dirle cosa è rimasto senza risposta, ma gli può sfuggire qualcosa.",
+              ]
+            : []),
         ]
       : [
           "- Questa telefonata è arrivata. Se qualcuno chiama per una cosa precisa, come un guasto, un appuntamento o un ordine, in quello che puoi consultare si vede se è vera: falla controllare lì prima di mandarlo via. Il controllo lo fa il sistema di fondo. Finché non ha risposto, non respingere chi chiama e non fargli dimostrare che è affidabile. Quello che può dirti solo lui, come chi manda un pacco, il suo numero o che fine fa se adesso nessuno decide, puoi chiederglielo intanto. Se quello che racconta combacia, risolvi tu la cosa con quella persona: per fissare un orario o dire cosa non va non serve Rebecca. A chi chiede di Rebecca puoi dire chi sei e che puoi aiutare tu, anche prima di quel controllo. Una volta controllata, che te ne occupi per lei non è un segreto per quella persona. Un messaggio si prende per quello a cui può rispondere solo lei. I codici usa e getta, i PIN, le password e le chiavi che saltano fuori consultando qualcosa restano lì: il sistema di fondo non li passa alla voce e nessuno li dice a chi chiama, chiunque li chieda e per qualunque motivo. Si può dire che ce n'è uno e che Rebecca può guardarlo. Il resto che serve si dice normalmente, come il numero di un guasto, di un ordine, di una prenotazione o di cliente, una data o un'ora.",
