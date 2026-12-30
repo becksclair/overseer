@@ -50,10 +50,10 @@ function expectNothingWasted() {
       const names = request.definitions.map(({ name }) => name);
       expect(names).toEqual([...new Set(names)]);
     }
-    // Every tool of the request is there as it is now.
-    const newest = new Map(request.definitions.map(({ name, text }) => [name, text]));
+    // Claude can call the tools of the request as they are now, and no other.
+    expect([...request.available.keys()].toSorted()).toEqual(Object.keys(request.tools).toSorted());
     for (const [name, { version }] of Object.entries(request.tools))
-      expect(newest.get(name)).toContain(`"${version}. `);
+      expect(request.available.get(name)).toContain(`"${version}. `);
   }
 }
 
@@ -137,6 +137,20 @@ test("updates in the middle of a chat and while the owner is away cost no summar
 
   expect(chat.compactions).toHaveLength(1);
   expect(last().definitions).toHaveLength(Object.keys(NEWEST).length);
+  expectNothingWasted();
+});
+
+test("tools that return after two messages without any leave the cache as it was", async () => {
+  chat.use(NEWEST);
+  await chat.say("The gate code is 4417.");
+  chat.use({});
+  await chat.say("Only listen.");
+  await chat.away(12 * MINUTE);
+  await chat.say("Listen again.");
+  await chat.restart();
+  chat.use(NEWEST);
+  await chat.say("What is the gate code?");
+  await chat.say("Thank you.");
   expectNothingWasted();
 });
 

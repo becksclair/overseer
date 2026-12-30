@@ -1,18 +1,20 @@
 /**
  * Counts what each request to Claude would take, and what of it Anthropic would have cached, as it
  * bills it: the cache holds what came before a mark for five minutes, and each use begins those anew.
- * It looks for what it holds at most 20 blocks before a mark.
+ * It looks for what it holds at 20 places from a mark back, the mark being the first. Calls in a row
+ * are one place, and so are their results.
  */
 import { createHash } from "node:crypto";
 import { type Fields, isFields, listOf } from "../tools-again.ts";
 import type { MessagesRequest } from "./anthropic-fixture.ts";
 
 const KEPT_MS = 5 * 60_000;
-const LOOK_BACK = 20;
+const PLACES = 20;
+const IN_A_ROW = new Set<unknown>(["tool_use", "tool_result"]);
 /** From what Claude counted in a real chat with tools of these sizes. */
 const CHARS_PER_TOKEN = { tool: 2.55, words: 3.5 };
 
-type Block = { key: string; tokens: number; isMarked: boolean };
+type Block = { type: unknown; key: string; tokens: number; isMarked: boolean };
 
 export type Metered = {
   at: number;
@@ -24,12 +26,34 @@ export type Metered = {
   /** The tool definitions in it, wherever they stand. */
   definitions: readonly { name: string; text: string }[];
   definitionTokens: number;
+  /** The definition of each tool that Claude can call by the end of the request. */
+  available: ReadonlyMap<string, string>;
 };
 
 /** The definition that a block of a message brings, if any. A reference to a tool is none. */
 function definitionIn({ type, tool }: Fields): Fields[] {
   const definition = type === "tool_addition" && isFields(tool) && tool.definition;
   return isFields(definition) ? [definition] : [];
+}
+
+const textOfDefinition = (tool: Fields) => JSON.stringify({ ...tool, cache_control: undefined });
+
+/** What is left once every change in the messages has been made to the request's own list. */
+function availableIn({ tools, messages }: MessagesRequest): Map<string, string> {
+  const listed = new Map(
+    listOf(tools)
+      .filter(isSent)
+      .map((tool) => [String(tool.name), textOfDefinition(tool)]),
+  );
+  const available = new Map(listed);
+  for (const { type, tool } of messages.flatMap(({ content }) => listOf(content))) {
+    if (!isFields(tool) || (type !== "tool_addition" && type !== "tool_removal")) continue;
+    const definition = isFields(tool.definition) ? tool.definition : undefined;
+    const name = String(definition?.name ?? tool.name);
+    if (type === "tool_removal") available.delete(name);
+    else available.set(name, definition ? textOfDefinition(definition) : listed.get(name)!);
+  }
+  return available;
 }
 
 const isSent = (tool: Fields) => !tool.defer_loading;
@@ -42,6 +66,7 @@ function blockOf(where: string, content: Fields): Block {
   const isTool = where === "tool" || definitionIn(content).length > 0;
   const said = isTool ? JSON.stringify(rest) : Object.values(rest).map(textOf).join(" ");
   return {
+    type: content.type,
     key: `${where} ${JSON.stringify(rest)}`,
     tokens: Math.ceil(said.length / CHARS_PER_TOKEN[isTool ? "tool" : "words"]),
     isMarked: !!mark,
@@ -68,14 +93,18 @@ export function claudeMeter() {
     const blocks = blocksOf(request);
     const hash = createHash("sha256");
     let sum = 0;
-    const ends = blocks.map(({ key, tokens, isMarked }) => {
+    let place = 0;
+    const ends = blocks.map(({ type, key, tokens, isMarked }, index) => {
       hash.update(key).update("\0");
       sum += tokens;
-      return { upTo: sum, isMarked, prefix: hash.copy().digest("hex") };
+      if (!IN_A_ROW.has(type) || type !== blocks[index - 1]?.type) place++;
+      return { upTo: sum, place, isMarked, prefix: hash.copy().digest("hex") };
     });
     const marks = ends.flatMap(({ isMarked }, index) => (isMarked ? [index] : []));
     const found = marks
-      .flatMap((mark) => ends.slice(Math.max(0, mark - LOOK_BACK), mark + 1))
+      .flatMap((mark) =>
+        ends.slice(0, mark + 1).filter((end) => end.place > ends[mark]!.place - PLACES),
+      )
       .filter(({ prefix }) => (kept.get(prefix) ?? 0) > at)
       .toSorted((a, b) => b.upTo - a.upTo)[0];
     const read = found?.upTo ?? 0;
@@ -89,7 +118,7 @@ export function claudeMeter() {
     ];
     const definitions = tools.map((tool) => ({
       name: String(tool.name),
-      text: JSON.stringify({ ...tool, cache_control: undefined }),
+      text: textOfDefinition(tool),
     }));
     return {
       at,
@@ -98,6 +127,7 @@ export function claudeMeter() {
       input: sum - Math.max(read, marked),
       total: sum,
       definitions,
+      available: availableIn(request),
       definitionTokens: definitions.reduce(
         (all, { text }) => all + Math.ceil(text.length / CHARS_PER_TOKEN.tool),
         0,

@@ -305,6 +305,8 @@ function asSent(messages: readonly unknown[]): readonly unknown[] {
  * again there, so the changes to the tools up to that request need not be. In front are its own
  * tools and those of the request before, as either may return, and the last change says which are
  * gone. The times alone decide, so each later request begins as this one did, also after a restart.
+ * One tool stays in front when neither request had any: Claude would put the first to return there,
+ * ahead of all that it has cached by then.
  */
 export function withToolsInFront<T extends object>(
   messages: readonly T[],
@@ -345,6 +347,8 @@ export function withToolsInFront<T extends object>(
       current.add(tool?.name);
     }
   }
+  const [first] = defined.keys();
+  if (first && !current.size && !before.size) before.add(first);
   const toolsAdded = [...defined].flatMap(([name, tool]) =>
     current.has(name) || before.has(name) ? [tool] : [],
   );
