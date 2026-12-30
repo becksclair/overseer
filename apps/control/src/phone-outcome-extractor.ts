@@ -1033,7 +1033,7 @@ export function extractSpeakerAttributedOutcome(
     const unfinished = review.verdict === "partial" || review.verdict === "callback";
     if (unfinished && commitment === "made" && !authorized) return "outside";
     if (
-      ["answered", "declined", "open"].includes(review.verdict) ||
+      ["answered", "declined", "open", "voicemail", "menu", "unheard"].includes(review.verdict) ||
       (review.verdict === "partial" && !authorized)
     )
       return "possible";
@@ -1599,12 +1599,12 @@ export function extractSpeakerAttributedOutcome(
     );
     if (isUnheard) notesParts.push(venueQuotes()!);
   } else if (classification === "unanswered") {
-    if (isMenu)
+    if (isMenu || isVoicemail)
       notesParts.push(
-        text.menu(context.keysPressed ?? 0),
-        text.menuLast(truncateChars(evidence!.text, 300)),
+        isMenu ? text.menu(context.keysPressed ?? 0) : text.voicemail,
+        text.lastHeard(truncateChars(evidence!.text, 300)),
       );
-    else notesParts.push(isVoicemail ? text.voicemail : unanswered.notes);
+    else notesParts.push(unanswered.notes);
   } else if (classification === "escalated" || (classification === "uncertain" && evidence)) {
     notesParts.push(venueQuotes() ?? text.endedWaiting);
   } else if (classification === "pending_callback" && latestCallbackText) {
@@ -1663,7 +1663,7 @@ export function extractSpeakerAttributedOutcome(
   const standing = (() => {
     // Nobody there heard anything that they could act on.
     if (connected === "mute") return "none";
-    if (isMenu || isUnheard) return commitment && commitment !== "none" ? "possible" : "none";
+    if (isMenu || isUnheard) return "none";
     if (classification === "unanswered") return undefined;
     if (verdict === "agreed" || commitment === "made" || (concern && concern !== "possible"))
       return "made";

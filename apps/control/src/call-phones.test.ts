@@ -151,10 +151,20 @@ describe("what goes wrong on a phone", () => {
     phones.alerted(OWN, alert("duplex_manual_fallback", { callId: "call-2" }));
     expect(inbox()).toHaveLength(2);
     expect(lost).toEqual([
-      { deviceId: OWN, soundLost: "from_the_start" },
-      { deviceId: OWN, soundLost: "from_the_start" },
-      { deviceId: OWN, soundLost: "on_the_way" },
+      { deviceId: OWN, callId: "call-1", soundLost: "from_the_start" },
+      { deviceId: OWN, callId: "call-1", soundLost: "from_the_start" },
+      { deviceId: OWN, callId: "call-2", soundLost: "on_the_way" },
     ]);
+  });
+
+  test("reaches them however long the name of the call is", () => {
+    const { phones, inbox } = start();
+    for (const end of ["1", "2"])
+      phones.alerted(
+        "p".repeat(36),
+        alert("companion_native_audio_attach_failed", { callId: "c".repeat(127) + end }),
+      );
+    expect(inbox()).toHaveLength(2);
   });
 
   test("says why a call that came in was not taken", () => {

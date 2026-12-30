@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS,
   phoneLineCallLatencyMetricsSchema,
@@ -127,7 +128,7 @@ const MEANING = {
   not_known: "It has not said whether it is ready. It says so when a call is placed.",
 };
 
-export type CallNews = { deviceId: string } & (
+export type CallNews = { deviceId: string; callId?: string | null | undefined } & (
   | { soundLost: "from_the_start" | "on_the_way" }
   /** Null if nothing was ever played into the call. */
   | { firstSoundMs: number | null }
@@ -170,14 +171,20 @@ export class CallPhones {
     const alert = parsed(phoneLineReadinessAlertEventSchema.safeParse(raw));
     const isUnheard = alert.eventType === "companion_native_audio_attach_failed";
     if (isUnheard || alert.eventType === "duplex_manual_fallback")
-      this.#tell({ deviceId, soundLost: isUnheard ? "from_the_start" : "on_the_way" });
+      this.#tell({
+        deviceId,
+        callId: alert.callId,
+        soundLost: isUnheard ? "from_the_start" : "on_the_way",
+      });
 
     const locale = ownerLanguage(this.ledger);
     const notice = this.#noticeOf(deviceId, alert, locale);
     if (!notice) return;
     const expiresAt = new Date(Date.now() + PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS).toISOString();
     // The phone can say the same of one call more than once.
-    const key = `call-phone:${deviceId}:${alert.eventType}:${alert.callId ?? alert.timestamp}`;
+    const call = `${deviceId}:${alert.eventType}:${alert.callId ?? alert.timestamp}`;
+    // The ids alone can be longer than a key may be.
+    const key = `call-phone:${createHash("sha256").update(call).digest("hex")}`;
     this.ledger.phoneErrands.reportDeviceHealth({ key, alert: { ...notice, expiresAt } }, locale);
   }
 
@@ -186,7 +193,11 @@ export class CallPhones {
     const metrics = parsed(phoneLineCallLatencyMetricsSchema.safeParse(raw));
     note("phone_call.measured", { ...metrics });
     if (metrics.activeToFirstGreetingMs !== undefined)
-      this.#tell({ deviceId, firstSoundMs: metrics.activeToFirstGreetingMs });
+      this.#tell({
+        deviceId,
+        callId: metrics.callId,
+        firstSoundMs: metrics.activeToFirstGreetingMs,
+      });
   }
 
   /** Told what a phone says of the sound of its call. */

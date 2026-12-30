@@ -501,6 +501,7 @@ describe("extractSpeakerAttributedOutcome", () => {
     );
     expect(voicemail.classification).toBe("unanswered");
     expect(voicemail.isVoicemail).toBe(true);
+    expect(voicemail.notes).toContain("The last I heard: “Please leave a message after the tone.”");
 
     const noConnect = extractSpeakerAttributedOutcome([], false, baseContext);
     expect(noConnect.classification).toBe("unanswered");
@@ -1199,6 +1200,34 @@ test("only grounded model decisions classify a callback, decline and voicemail",
     expect(result.notes).not.toContain("cannot be ruled out");
   }
 });
+
+test.each(["voicemail", "menu", "unheard"] as const)(
+  "a booking on a call that is read as %s stays in view and is not made again",
+  (verdict) => {
+    const read = (commitment: "made" | "possible" | "none") =>
+      extractSpeakerAttributedOutcome(
+        [turn("UserTurnFinal", "Your table for two at eight is booked. Goodbye.")],
+        true,
+        {
+          ...baseContext,
+          mandate: { action: "transaction" },
+          goal: "Book a table for two",
+          review: { verdict, commitment, evidence: 0 },
+        },
+      );
+    for (const commitment of ["made", "possible"] as const) {
+      const booked = read(commitment);
+      expect(booked).toMatchObject({
+        classification: "uncertain",
+        commitmentEvidence: true,
+        standing: commitment,
+      });
+      expect(booked.notes).toContain("is booked");
+    }
+    expect(read("none")).toMatchObject({ commitmentEvidence: false });
+    expect(read("none").classification).not.toBe("uncertain");
+  },
+);
 
 test("answers do not book, and agreement cannot supply a missing requested price", () => {
   const result = extractSpeakerAttributedOutcome(

@@ -115,9 +115,7 @@ const EN = {
     this_phone: "It was hung up on the phone that it went out from.",
     voice: "My voice connection failed during the call. That was on our side, not theirs.",
     unknown: "The phone did not say who ended the call.",
-    voiceFirst:
-      "My voice connection closed first. The phone did not say whether they had hung up by then.",
-  } satisfies Record<EndedBy | "voiceFirst", string>,
+  } satisfies Record<EndedBy, string>,
   calendar: {
     failed: "The event could not be saved.",
     looking: "I am still looking whether this is in it, and will tell you.",
@@ -320,7 +318,7 @@ const EN = {
     voicemail: "Reached voicemail; no live confirmation.",
     menu: (keys: number) =>
       `I only reached a phone menu or a recording, and nobody came on the line.${keys ? ` I pressed ${keys === 1 ? "one key" : `${keys} keys`}.` : ""}`,
-    menuLast: (words: string) => `The last I heard: “${words}”`,
+    lastHeard: (words: string) => `The last I heard: “${words}”`,
     endedWaiting: "The call ended while waiting for your decision.",
     promisedCallback: (words: string) => `Venue promised callback: ${words}`,
     finished: "Call finished.",
@@ -460,8 +458,6 @@ const ES: ErrandTexts = {
     this_phone: "Se colgó en el teléfono desde el que salió.",
     voice: "Mi conexión de voz falló durante la llamada. Fue por nuestra parte, no por la suya.",
     unknown: "El teléfono no dijo quién terminó la llamada.",
-    voiceFirst:
-      "Mi conexión de voz se cerró primero. El teléfono no dijo si para entonces ya habían colgado.",
   },
   calendar: {
     failed: "No se pudo guardar el evento.",
@@ -662,7 +658,7 @@ const ES: ErrandTexts = {
     voicemail: "Saltó el buzón de voz. Nadie lo confirmó en persona.",
     menu: (keys) =>
       `Solo llegué a un menú telefónico o una grabación, y no se puso nadie.${keys ? ` Pulsé ${keys === 1 ? "una tecla" : `${keys} teclas`}.` : ""}`,
-    menuLast: (words) => `Lo último que oí: «${words}»`,
+    lastHeard: (words) => `Lo último que oí: «${words}»`,
     endedWaiting: "La llamada terminó mientras se esperaba tu decisión.",
     promisedCallback: (words) => `El local dijo que llamaría: ${words}`,
     finished: "La llamada terminó.",

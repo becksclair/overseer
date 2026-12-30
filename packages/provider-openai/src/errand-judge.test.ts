@@ -834,14 +834,18 @@ test("the reviewer learns of the keys, and may find that nobody was there or tha
   expect(asked?.assistantOnTheCall).toBeUndefined();
 });
 
-/** Reviews a call that was likely only a menu. */
-const reviewLikelyMenu = (commitment: { choice: string; confidence: number }, turns: Turns) =>
+/** Reviews a call on which likely nobody came on the line. */
+const reviewLikely = (
+  outcome: "menu" | "voicemail",
+  commitment: { choice: string; confidence: number },
+  turns: Turns,
+) =>
   createErrandJudge({
     apiKey: "fixture",
     fetch: (async (_, opts) => {
       const { questions } = JSON.parse(String(opts?.body)) as { questions: { name: string }[] };
       const answers: Record<string, { choice: string; confidence: number }> = {
-        outcome: { choice: "menu", confidence: 0.6 },
+        outcome: { choice: outcome, confidence: 0.6 },
         commitment,
       };
       return Response.json({
@@ -855,13 +859,15 @@ test("where she never spoke, a likely reading is enough if surely nothing was ag
   const her = { speaker: "assistant" as const, text: "Hello?" };
   const none = { choice: "none", confidence: 0.9 };
 
-  expect((await reviewLikelyMenu(none, [recording]))?.verdict).toBe("menu");
+  expect((await reviewLikely("menu", none, [recording]))?.verdict).toBe("menu");
   // Keys alone can order something.
-  expect((await reviewLikelyMenu({ choice: "made", confidence: 0.9 }, [recording]))?.verdict).toBe(
+  expect(
+    (await reviewLikely("menu", { choice: "made", confidence: 0.9 }, [recording]))?.verdict,
+  ).toBe("unverified");
+  expect((await reviewLikely("menu", { ...none, confidence: 0.6 }, [recording]))?.verdict).toBe(
     "unverified",
   );
-  expect((await reviewLikelyMenu({ ...none, confidence: 0.6 }, [recording]))?.verdict).toBe(
-    "unverified",
-  );
-  expect((await reviewLikelyMenu(none, [recording, her]))?.verdict).toBe("unverified");
+  expect((await reviewLikely("menu", none, [recording, her]))?.verdict).toBe("unverified");
+  // A person or an answer must not pass for a voicemail.
+  expect((await reviewLikely("voicemail", none, [recording]))?.verdict).toBe("unverified");
 });

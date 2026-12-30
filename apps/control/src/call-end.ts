@@ -21,6 +21,8 @@ const BUSY = 4;
 const LOCAL = new Set([3, 44]);
 const REMOTE = 2;
 const BAD_NUMBER = new Set([7, 8, 25]);
+/** Not valid, not disconnected, and ended normally for no given reason. */
+const UNSPECIFIED = new Set([-1, 0, 65]);
 /** From no service to a SIM that may not call. */
 const NOT_SENT = new Set([11, 17, 18, 19, 20, 21, 22, 23, 24, 38, 43, 74]);
 // What the network said (3GPP TS 24.008, 10.5.4.11).
@@ -74,6 +76,6 @@ export function endedBy(end: PhoneLineCallEnd | undefined): EndedBy {
   const { cause, disconnectCause } = end;
   if (cause === "remote" || disconnectCause === REMOTE) return "other_side";
   if (cause === "local" || cause === "canceled" || has(LOCAL, disconnectCause)) return "this_phone";
-  if (cause === "error" || disconnectCause !== undefined) return "network";
-  return "unknown";
+  if (cause === "error") return "network";
+  return disconnectCause === undefined || UNSPECIFIED.has(disconnectCause) ? "unknown" : "network";
 }

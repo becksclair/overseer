@@ -382,6 +382,8 @@ export type PendingOutboundCallContext = Readonly<{
   voiceTrouble?: VoiceTrouble | undefined;
   /** The phone that took the call. */
   deviceId?: string;
+  /** What that phone calls the call. */
+  callId?: string | undefined;
   /** That phone could not put her voice on the call. */
   soundLost?: "from_the_start" | "on_the_way" | undefined;
   /** What that phone said of the end of the call. */
@@ -408,7 +410,7 @@ type CalendarSaves = {
 
 export type ActiveOutboundErrandSession = Omit<
   PendingOutboundCallContext,
-  "soundLost" | "callEnd"
+  "soundLost" | "callEnd" | "callId"
 > &
   CalendarSaves & {
     phoneSessionId: string;
@@ -419,6 +421,7 @@ export type ActiveOutboundErrandSession = Omit<
     /** What the phone says of the call arrives while the voice is going or gone. */
     soundLost?: PendingOutboundCallContext["soundLost"];
     callEnd?: PendingOutboundCallContext["callEnd"];
+    callId?: PendingOutboundCallContext["callId"];
     firstSoundMs?: number | null;
     keysPressed?: number;
     escalated: boolean;
@@ -1834,7 +1837,9 @@ function inboxReport(
     calendar,
     !isWritten && notes,
     // Whether to try the other phone depends on it.
-    outcome.noPerson && calledFrom && `${errandTexts(locale).report.calledFrom}: ${calledFrom}.`,
+    ["failed", "unanswered"].includes(classification) &&
+      calledFrom &&
+      `${errandTexts(locale).report.calledFrom}: ${calledFrom}.`,
   ]
     .filter(Boolean)
     .join(" ");
@@ -1894,7 +1899,7 @@ function reportWithin(
 
 /** Who ended the call, where that can matter to the owner. */
 function endNote(
-  { by, voiceClosedBy }: CallEnding,
+  by: CallEnding["by"],
   classification: PhoneErrandOutcomeClassification,
   locale: VoiceLocale | undefined,
 ): string | undefined {
@@ -1902,7 +1907,6 @@ function endNote(
   if (by === "assistant" || classification === "confirmed" || classification === "declined")
     return undefined;
   if (by !== "unknown") return ended[by];
-  if (voiceClosedBy === "provider") return ended.voiceFirst;
   // Most calls end like this with an older app, and then it matters only where nothing came of them.
   return classification === "failed" || classification === "unanswered" ? ended.unknown : undefined;
 }
@@ -4303,7 +4307,12 @@ export class OutboundErrandOrchestrator {
           if (pending) this.#pendingByErrandId.set(errandId, { ...pending, deviceId });
         },
       });
-      if (ack.ok) return { status: "placed", ack, deviceId };
+      if (ack.ok) {
+        // Whichever phone it was, a later call of this errand comes from the same one.
+        const role = deviceId && this.#options.phoneLineControl?.deviceRole?.(deviceId);
+        if (role && role !== "disabled" && dial.kind === "errand") this.#keepPhone(errandId, role);
+        return { status: "placed", ack, deviceId };
+      }
       if (ack.code !== "line_busy") return { status: "refused", ack, deviceId };
       reason = ack.error ?? "The phone is busy.";
     } catch (error) {
@@ -4528,14 +4537,30 @@ export class OutboundErrandOrchestrator {
     if (isHungUp) this.#endUnclaimed(pending.errandId, true);
   }
 
-  /** What a phone says of the sound of its call. It carries one call at a time. */
-  #noteCallNews({ deviceId, ...news }: CallNews) {
-    for (const active of this.#endingOrActive())
-      if (active.deviceId === deviceId) Object.assign(active, news);
+  /** What a phone says of the sound of its call. That can arrive when it is on the next one. */
+  #noteCallNews({ deviceId, callId, ...news }: CallNews) {
+    const isAbout = (call: PendingOutboundCallContext | ActiveOutboundErrandSession) =>
+      call.deviceId === deviceId && (!callId || call.callId === callId);
+    for (const active of this.#endingOrActive()) if (isAbout(active)) Object.assign(active, news);
     if (!("soundLost" in news)) return;
     for (const pending of this.#pendingByErrandId.values())
-      if (pending.deviceId === deviceId)
+      if (isAbout(pending))
         this.#pendingByErrandId.set(pending.errandId, { ...pending, soundLost: news.soundLost });
+  }
+
+  /** Keeps what each phone calls the call that it has just placed. */
+  #nameCalls() {
+    const callIdOf = ({ deviceId }: PendingOutboundCallContext | ActiveOutboundErrandSession) => {
+      const call = deviceId && this.#options.phoneLineControl?.currentCallState?.(deviceId);
+      const isOutbound = call && (call.state === "dialing" || call.state === "active");
+      return (isOutbound && call.direction !== "inbound" && call.callId) || undefined;
+    };
+    for (const active of this.#activeByPhoneSessionId.values())
+      active.callId = callIdOf(active) ?? active.callId;
+    for (const pending of this.#pendingByErrandId.values()) {
+      const callId = callIdOf(pending);
+      if (callId) this.#pendingByErrandId.set(pending.errandId, { ...pending, callId });
+    }
   }
 
   #endingOrActive() {
@@ -4557,7 +4582,10 @@ export class OutboundErrandOrchestrator {
     const { deviceId, phoneNumber } = active;
     if (active.isHungUp || !deviceId || this.#closed) return;
     const call = this.#options.phoneLineControl?.currentCallState?.(deviceId);
-    if (!call || normalizeE164PhoneNumber(call.callerNumber) !== phoneNumber) return;
+    if (!call) return;
+    // Not every phone can name the number.
+    const number = normalizeE164PhoneNumber(call.callerNumber);
+    if (number && number !== phoneNumber) return;
     if (call.state === "ended" || call.state === "idle") {
       active.callEnd = call.callEnd;
       return;
@@ -5551,9 +5579,6 @@ export class OutboundErrandOrchestrator {
           phones: this.#options.callPhones?.list(),
         };
       }
-      // Whichever phone it was, a later call of this errand comes from the same one.
-      if (role && role !== "disabled" && targetDeviceRole === "auto")
-        this.#keepPhone(errandId, role);
       note("outbound_errand.dialing", {
         errandId,
         personaId: brief.personaId,
@@ -6217,7 +6242,10 @@ export class OutboundErrandOrchestrator {
         ? {
             by: input.isEndedByHer
               ? "assistant"
-              : active.soundLost || voiceTrouble || input.isVoiceMissing
+              : active.soundLost ||
+                  voiceTrouble ||
+                  input.isVoiceMissing ||
+                  input.voiceLostAtMs !== undefined
                 ? "voice"
                 : endedBy(active.callEnd),
             voiceClosedBy: input.isEndedByHer
@@ -6248,7 +6276,7 @@ export class OutboundErrandOrchestrator {
       const notes = [
         rawOutcome.notes,
         isMute && voiceTrouble && voiceReason(voiceTrouble, locale),
-        !isMute && ending && endNote(ending, extraction.classification, locale),
+        !isMute && ending && endNote(ending.by, extraction.classification, locale),
       ]
         .filter(Boolean)
         .join(" ");
@@ -9212,6 +9240,7 @@ export class OutboundErrandOrchestrator {
   ): void {
     if (this.#closed) return;
     if (event.state !== "idle" && event.state !== "ended") {
+      this.#nameCalls();
       if (event.direction === "outbound" && event.callId) {
         for (const entry of [
           ...this.#pendingByErrandId.values(),

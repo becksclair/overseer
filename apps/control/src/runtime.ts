@@ -3486,7 +3486,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (connection?.providerSessionId !== providerSessionId) return;
     clearAnalysis(sessionId);
     if (connection.isPhoneCall) {
-      if (connection.state !== "closed") connection.voiceLostAtMs ??= Date.now();
+      // At the end of a call the phone leaves first, and that closes the voice as well.
+      if (
+        connection.state !== "closed" &&
+        service.appConnected(sessionId) &&
+        !isCellularCallOver(sessionId)
+      )
+        connection.voiceLostAtMs ??= Date.now();
       connection.isLineDead = true;
       if (code === "out_of_credits") {
         connection.voiceTrouble = "credit";

@@ -6262,10 +6262,13 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
         (!booked || verdict.choice !== "agreed" || (!certain && verdict.confidence < 0.75));
       // A refusal or an offer that awaits the owner leaves nothing standing. A sure "none" bears it out.
       // An offer needs less, because a wrong one only asks the owner a question. Where the assistant
-      // never spoke, a wrong one only misnames who or what came on the line.
+      // never spoke, a wrong one only misnames who or what came on the line. A voicemail says that
+      // nobody was there, so a person or an answer must not pass for one.
       const nothingStands =
         ((verdict.choice === "declined" && verdict.confidence >= 0.5) ||
-          (saidNothing && reachedNobody && verdict.confidence >= 0.5) ||
+          (saidNothing &&
+            ["menu", "unheard"].includes(verdict.choice) &&
+            verdict.confidence >= 0.5) ||
           (verdict.choice === "changed" && verdict.confidence >= 0.4)) &&
         certain &&
         standing.choice === "none";

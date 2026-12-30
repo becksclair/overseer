@@ -16,17 +16,25 @@ const ending = (line: Line, errandId: string) =>
   line.ledger.phoneErrands.callEnding(attempt(line, errandId).phoneSessionId!);
 
 /** A reviewer with this verdict, which keeps what it was given to read. */
-function reviewer(verdict: "menu" | "unheard") {
+function reviewer(verdict: "menu" | "unheard" | "voicemail", commitment?: "made") {
   const read: Array<Parameters<ErrandJudge>[0]> = [];
   const judge: ErrandJudge = async (call) => {
     read.push(call);
-    return { verdict, evidence: call.turns.length - 1 };
+    return { verdict, commitment, evidence: call.turns.length - 1 };
   };
   return { judge, read };
 }
 
-async function pickedUp(line: Line) {
-  const errand = await line.placeErrand();
+type Voice = Awaited<ReturnType<Line["connectVoice"]>>;
+
+/** The voice service closes the voice. */
+async function dropVoice(line: Line, voice: Voice) {
+  line.service.sidebands.at(-1)!.emit({ type: "session.closed" });
+  await voice.settled();
+}
+
+async function pickedUp(line: Line, policy?: typeof RETRIES) {
+  const errand = await line.placeErrand(policy);
   expect(errand.status).toBe("dialing");
   await line.cellular("dialing");
   await line.cellular("active");
@@ -91,27 +99,105 @@ test("a voice service that drops the call is not taken for the other side", asyn
   const { errand, voice } = await pickedUp(line);
   voice.said("they", "For bookings press one.");
   await voice.press("1");
-  line.service.sidebands.at(-1)!.emit({ type: "session.closed" });
-  await voice.settled();
-  await line.cellular("ended");
+  await dropVoice(line, voice);
+  // They hear nothing more and hang up.
+  await line.cellular("ended", "outbound", { callEnd: { rang: true, cause: "remote" } });
 
-  expect((await reported(line)).summary).toContain("My voice connection closed first.");
-  expect(ending(line, errand.errandId)).toMatchObject({ by: "unknown", voiceClosedBy: "provider" });
+  const { summary } = await reported(line);
+  expect(summary).toContain("My voice connection failed during the call.");
+  expect(summary).not.toContain("They hung up.");
+  expect(ending(line, errand.errandId)).toMatchObject({ by: "voice", voiceClosedBy: "provider" });
+});
+
+test("a voice that closes because the call is over did not end it", async () => {
+  // An older app says that the call is over, but not why.
+  const { judge } = reviewer("menu");
+  const old = await voiceLine({ judge });
+  const first = await pickedUp(old);
+  first.voice.said("they", "For bookings press one.");
+  await old.cellular("ended");
+  await dropVoice(old, first.voice);
+  await first.voice.leave();
+  expect((await reported(old)).summary).toContain("The phone did not say who ended the call.");
+  expect(ending(old, first.errand.errandId)).toMatchObject({ by: "unknown" });
+
+  // The phone lets go of the voice before it says that the call is over.
+  const line = await voiceLine({ judge });
+  const { errand, voice } = await pickedUp(line);
+  voice.said("they", "For bookings press one.");
+  voice.socket.close();
+  await until(() => !line.runtime.appConnected(voice.sessionId), "the phone to leave");
+  line.service.sidebands.at(-1)!.emit({ type: "session.closed" });
+  await line.cellular("ended", "outbound", { callEnd: { rang: true, cause: "remote" } });
+  expect((await reported(line)).summary).toContain("They hung up.");
+  expect(ending(line, errand.errandId)).toMatchObject({ by: "other_side" });
+});
+
+test("a booking by recording is not taken for a voicemail and made again", async () => {
+  const { judge } = reviewer("voicemail", "made");
+  const line = await voiceLine({ judge });
+  const { errand, voice } = await pickedUp(line, RETRIES);
+  voice.said("they", "Your table for two is booked. Goodbye.");
+  await voice.leave();
+  await line.cellular("ended", "outbound", { callEnd: { rang: true, cause: "remote" } });
+
+  expect((await reported(line)).summary).toContain("Your table for two is booked.");
+  expect(errand.now()).toMatchObject({ state: "uncertain", commitmentLocked: true });
+});
+
+test("a voicemail says what it was and from which phone she called", async () => {
+  const { judge } = reviewer("voicemail");
+  const line = await voiceLine({ judge });
+  const { voice } = await pickedUp(line);
+  voice.said("they", "Bar Alba. We open at six. Leave a message.");
+  await voice.leave();
+  // This phone cannot name the number, and still says who hung up.
+  await line.cellular("ended", "outbound", {
+    callerNumber: null,
+    callEnd: { rang: true, cause: "remote" },
+  });
+
+  const { summary } = await reported(line);
+  expect(summary).toContain("We open at six.");
+  expect(summary).toContain("They hung up.");
+  expect(summary).toContain("Called from:");
+});
+
+const noSound = (line: Line, callId: string) =>
+  line.phones.alerted("line", {
+    eventType: "companion_native_audio_attach_failed",
+    deviceId: "line",
+    role: "outbound_companion",
+    callId,
+    failureReasons: ["native_audio_attach_failed"],
+    actionableAlerts: [],
+    timestamp: new Date().toISOString(),
+  });
+
+test("late news of an earlier call says nothing of this one", async () => {
+  const { judge } = reviewer("menu");
+  const line = await voiceLine({ judge });
+  await line.placeErrand();
+  noSound(line, "cell-0");
+  await line.cellular("dialing");
+  await line.cellular("active");
+  const voice = await line.connectVoice();
+  noSound(line, "cell-0");
+  voice.said("they", "For bookings press one.");
+  await voice.leave();
+  await line.cellular("ended");
+  const report = await until(
+    () => line.inbox().find(({ title }) => title.startsWith("Bar Alba")),
+    "the report of the errand",
+  );
+  expect(report.title).toBe("Bar Alba — only a phone menu");
 });
 
 test("a phone that has no sound on the call says so, whoever hangs up in the end", async () => {
   const line = await voiceLine();
   const { errand, voice } = await pickedUp(line);
   voice.said("she", "Hello, I would like to book a table.");
-  line.phones.alerted("line", {
-    eventType: "companion_native_audio_attach_failed",
-    deviceId: "line",
-    role: "outbound_companion",
-    callId: "cell-1",
-    failureReasons: ["native_audio_attach_failed"],
-    actionableAlerts: [],
-    timestamp: new Date().toISOString(),
-  });
+  noSound(line, "cell-1");
   await voice.leave();
   await line.cellular("ended", "outbound", { callEnd: { cause: "remote" } });
 
@@ -220,4 +306,26 @@ test("a later try goes out from the phone that the first one did", async () => {
   await line.errands.processScheduledWork();
   expect(dials()).toBe(2);
   expect(line.errands.getErrand(errand.errandId)).toMatchObject({ state: "dialing" });
+});
+
+test("a call that waited for opening hours keeps the phone that it went out from", async () => {
+  const line = await voiceLine();
+  const day = 24 * 60 * 60_000;
+  const errand = await line.placeErrand({
+    ...RETRIES,
+    businessHoursWindow: {
+      timezone: "UTC",
+      openMinuteOfDay: 0,
+      closeMinuteOfDay: 24 * 60,
+      daysOfWeek: [new Date(Date.now() + 2 * day).getUTCDay()],
+    },
+  });
+  expect(errand.now()).toMatchObject({ state: "scheduled_retry" });
+  const phone = () => line.ledger.phoneErrands.phoneOf(errand.errandId);
+  expect(phone()).toBeUndefined();
+
+  line.clock.ahead = Date.parse(errand.now()!.nextRetryAt!) + 60_000 - Date.now();
+  await line.errands.processScheduledWork();
+  expect(errand.now()).toMatchObject({ state: "dialing" });
+  expect(phone()).toBe("full_line");
 });

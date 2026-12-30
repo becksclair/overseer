@@ -38,6 +38,11 @@ test.each<[PhoneLineCallEnd | undefined, EndedBy]>([
   [{ disconnectCause: 2 }, "other_side"],
   [{ disconnectCause: 3 }, "this_phone"],
   [{ disconnectCause: 14 }, "network"],
+  [{ cause: "error", disconnectCause: 65 }, "network"],
+  // These name no reason.
+  [{ disconnectCause: -1 }, "unknown"],
+  [{ disconnectCause: 0 }, "unknown"],
+  [{ disconnectCause: 65 }, "unknown"],
 ])("a call that was picked up and ended with %p", (end, by) => {
   expect(endedBy(end)).toBe(by);
 });
