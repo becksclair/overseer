@@ -26,7 +26,7 @@ import type { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { openAiCall } from "./runtime-fixture.ts";
 import { recordedSources } from "./source-labels.ts";
-import { deleteHistory, send, startTypedWork } from "./typed-work-fixture.ts";
+import { deleteHistory, send, startTypedWork, waitsAgain } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
 
@@ -912,7 +912,7 @@ test.each(["another caller", "the owner", "the owner that waits for an approval"
     let free: () => unknown;
     if (holder.endsWith("approval")) {
       const file = await mac.upload("menu.txt", "Menu");
-      line.follow([send("Ana", `overseer-file:${file}`)]);
+      line.follow([send("Ana", `overseer-file:${file}`), waitsAgain]);
       own.payload.attachmentIds.push(file);
       mac.socket.send(own);
       const card = await mac.card();

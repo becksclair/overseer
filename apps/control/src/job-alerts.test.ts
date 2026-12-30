@@ -2525,6 +2525,35 @@ describe("what she told them right as they asked", () => {
   });
 });
 
+test("what came of a change is told, also if she gets it later and answers only the rest", async () => {
+  const { ledger, taskId, workers, alerts } = await typedOn();
+  workers.running = false;
+  alerts.changed("voice-1");
+  await until(() => open(ledger) === 0);
+  const goOn = alerts.goesOn("voice-1", taskId);
+  const { ask, finish } = on(ledger, "voice-1");
+  const message = ask({ id: "trip", instruction: "Is the train on time, and where is the hotel?" });
+  const at = new Date().toISOString();
+  const text = "The train was cancelled.";
+  const found = { text, said: "no", at, message: message.id, sources: [] } as const;
+  let isLookedAt = false;
+  Object.defineProperty(workers, "finished", {
+    configurable: true,
+    get: () => {
+      isLookedAt = true;
+      return [found];
+    },
+  });
+  goOn();
+  await until(() => isLookedAt);
+
+  Object.defineProperty(workers, "finished", { value: [{ ...found, toldAt: at }] });
+  finish(message, "The hotel is at 17 High Street.");
+  alerts.changed("voice-1");
+  await until(() => open(ledger) === 0);
+  expect(jobs(ledger).map(({ summary }) => summary)).toContainEqual(expect.stringContaining(text));
+});
+
 /** They told her on the call to leave it, and something came of it all the same. */
 describe("what came of a request that they dropped", () => {
   const FOUND = "The charger is in the red bag.";

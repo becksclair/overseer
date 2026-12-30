@@ -1191,7 +1191,7 @@ export class JobAlerts {
     if (isTooEarly()) return;
     const afterMessage = ({ words }: Message) => this.options.afterMessage(sessionId, words);
     // The chat does not show these, so they stay in the inbox, among what was read.
-    const setAside = open.filter((part) => part.of && standing?.get(part) === "");
+    const setAside = open.filter((part) => part.of && standing?.has(part));
     open = open.filter((part) => standing?.get(part) !== "");
     const wordsOf = (part: Part) => standing?.get(part) ?? part.text;
 
@@ -1892,16 +1892,14 @@ export class JobAlerts {
       if (!own.length) continue;
       const holding = own.filter((index) => !gone.includes(index));
       const kept = holding.every((index) => polite.includes(index)) ? [] : holding;
-      if (part.of) {
-        if (!kept.length) left.set(part, "");
-        continue;
-      }
+      // What a worker found stays whole, but for what it says of a card that another request has now.
+      if (part.of && kept.length && !part.of.takenOver) continue;
       const text = kept
         .map((index) => lines[index]!.text)
         .join("")
         .trim();
       // The job is over, so what she was still at when she wrote it comes to nothing by itself.
-      const isStuck = !isRunning && kept.some((index) => unfinished.includes(index));
+      const isStuck = !part.of && !isRunning && kept.some((index) => unfinished.includes(index));
       if (isStuck) left.set(part, `${text} ${this.options.nothingMoreComes(row.session_id)}`);
       else if (kept.length < own.length) left.set(part, text);
     }

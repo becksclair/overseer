@@ -32,9 +32,21 @@ export const changeRequestTool = {
     question_id: request_id
       .optional()
       .describe("If the message answers what the request asks: the question_id listed with it."),
+    see_first: z
+      .boolean()
+      .optional()
+      .describe(
+        "If the message settles whether the owner sees what a helper is to send before it goes out: false if they no longer want to, so it goes without a card where the app allows that, and true if they now do. A helper that was told either way keeps to it until then.",
+      ),
   }),
   validateRawArguments: true,
 } as const;
+
+/** Where nothing that is stated for the owner counts, a job takes no word on this either. */
+const changeWithoutLook = {
+  ...changeRequestTool,
+  inputSchema: changeRequestTool.inputSchema.omit({ see_first: true }),
+};
 
 export const stopRequestTool = {
   name: "stop_request",
@@ -56,7 +68,11 @@ export type UseTool = (
 ) => Promise<unknown>;
 /** What a message of the owner's can do with their other requests. */
 export type RequestChanges = {
-  change(requestId: string, use: UseTool, questionId?: string): Promise<RequestToolResult>;
+  change(
+    requestId: string,
+    use: UseTool,
+    says?: { questionId?: string | undefined; seeFirst?: boolean | undefined },
+  ): Promise<RequestToolResult>;
   stop(requestId: string, use: UseTool): Promise<RequestToolResult>;
 };
 type Denied = { kind: "denied"; reason: string };
@@ -125,9 +141,14 @@ export const IS_STOPPING: Done = {
   status: "stop_requested",
   note: "Nothing new begins in it. Something that the owner had approved can still be on its way.",
 };
-export const helperHasIt = (id: string): Done => ({
+/** `seeFirst` is false if it may send by itself now, which ends with the request that says so. */
+export const helperHasIt = (id: string, seeFirst?: boolean): Done => ({
   status: "added",
-  note: `Its helper ${id} has the message and goes on with it. If it had a card up, that was taken away before the owner answered it.`,
+  note: `Its helper ${id} has the message and goes on with it. If it had a card up that the owner had not answered, that was taken away.${
+    seeFirst === false
+      ? " If they had approved one of its cards and that was not settled when they wrote this, that message went out or may have, and the next one comes up on a new card. Without a card it can only send while you are at this request, so wait for it with wait_agent before you answer."
+      : ""
+  }`,
 });
 /** What a message to a coding job or its stop came to. Undefined if it had nothing to stop. */
 export const codingOutcome = (status: string | undefined): RequestToolResult => {
@@ -189,21 +210,26 @@ export function bindRequestTools(
   { change, stop }: RequestChanges,
   isCurrent: () => boolean,
   use: OperatorToolBinding["invoke"],
+  takesAsked: boolean,
 ): OperatorToolBinding {
+  const tools = [takesAsked ? changeRequestTool : changeWithoutLook, stopRequestTool];
   return {
-    tools: [...requestTools],
+    tools,
     async invoke(name, args, call) {
-      const tool = requestTools.find((each) => each.name === name);
+      const tool = tools.find((each) => each.name === name);
       const input = tool?.inputSchema.safeParse(args);
       if (!input?.success)
         return nothingDone(input ? z.prettifyError(input.error) : "There is no such tool.");
       if (!isCurrent()) return nothingDone("This request is over.");
-      const { request_id: id, question_id }: z.output<typeof changeRequestTool.inputSchema> =
-        input.data;
-      return (tool === changeRequestTool ? change : stop)(
+      const {
+        request_id: id,
+        question_id: questionId,
+        see_first: seeFirst,
+      }: z.output<typeof changeRequestTool.inputSchema> = input.data;
+      return (name === changeRequestTool.name ? change : stop)(
         id,
         async (other, given, passesOn) => use(other, given, { ...call, passesOn }),
-        question_id,
+        { questionId, seeFirst },
       );
     },
   };

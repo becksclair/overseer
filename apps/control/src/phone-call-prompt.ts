@@ -127,6 +127,8 @@ export function formatSkyphoneSkillsPrompt(skills: readonly LoadedSkyphoneSkill[
 }
 
 export function buildPhoneCallContextBlock(input: {
+  /** For her who speaks on the line, and not for the work in the background. */
+  isForVoice?: boolean;
   callDirection: PhoneCallDirection;
   outboundBrief?: string;
   inboundCallbackHint?: string;
@@ -273,6 +275,7 @@ export function buildPhoneCallContextBlock(input: {
 }
 
 function callbackAndBrief(input: {
+  isForVoice?: boolean;
   callDirection: PhoneCallDirection;
   outboundBrief?: string;
   inboundCallbackHint?: string;
@@ -283,9 +286,10 @@ function callbackAndBrief(input: {
   if (input.callDirection === "inbound" && trimmedCallbackHint) {
     lines.push(
       "",
-      "### Pending Callback Handling (Non-Disclosing)",
+      "### Pending Callback Handling",
       trimmedCallbackHint,
       ON_A_CALL_BACK[input.locale],
+      ...(input.isForVoice ? [READ_BACK[input.locale]] : []),
     );
   }
   const trimmedBrief = input.outboundBrief?.trim();
@@ -296,11 +300,20 @@ function callbackAndBrief(input: {
 }
 
 const ON_A_CALL_BACK: CallLanguageCatalog<string> = {
-  en: "- For a return call, delegate match_pending_callback using only what the caller supplied. Do not substitute a memory search. Once matched, collect every missing answer. Ask for an exact date including month, time and any requested code separately if unclear. Read the final details and job reference back naturally for correction before saying goodbye. The host updates the existing follow-up after hangup; do not create another note or booking just to record an update.",
+  en: "- On a return call, collect every missing answer. Ask for an exact date including month, time and any requested code separately if unclear. The host updates the existing follow-up after hangup; do not create another note or booking just to record an update.",
   "es-ES":
-    "- Si te devuelven una llamada, delega match_pending_callback solo con lo que te haya dicho quien llama. Una búsqueda en los recuerdos no lo sustituye. Una vez encontrada la gestión, reúne todas las respuestas que falten. Si algo no queda claro, pregunta por separado la fecha exacta con el mes, la hora y el código que se haya pedido. Repite con naturalidad los datos finales y la referencia del encargo, para que te corrijan si hace falta, antes de despedirte. Al colgar, el sistema actualiza el seguimiento que ya existe: no crees otra nota ni otra reserva solo para dejarlo anotado.",
+    "- Si te devuelven una llamada, reúne todas las respuestas que falten. Si algo no queda claro, pregunta por separado la fecha exacta con el mes, la hora y el código que se haya pedido. Al colgar, el sistema actualiza el seguimiento que ya existe: no crees otra nota ni otra reserva solo para dejarlo anotado.",
   "it-IT":
-    "- Se è un locale che richiama, delega match_pending_callback solo con quello che ti ha detto chi chiama. Una ricerca nei ricordi non lo sostituisce. Una volta trovata la commissione, fatti dare tutte le risposte che mancano. Se qualcosa non è chiaro, chiedi separatamente la data esatta con il mese, l'ora e il codice che serve. Prima di salutare ripeti con naturalezza i dati definitivi e il riferimento della commissione, così ti possono correggere. A telefonata finita il sistema aggiorna la commissione già aperta: non creare un altro appunto né un'altra prenotazione solo per tenerne traccia.",
+    "- Se è un locale che richiama, fatti dare tutte le risposte che mancano. Se qualcosa non è chiaro, chiedi separatamente la data esatta con il mese, l'ora e il codice che serve. A telefonata finita il sistema aggiorna la commissione già aperta: non creare un altro appunto né un'altra prenotazione solo per tenerne traccia.",
+};
+
+/** Only for the voice. Who works in the background does not hear whether it has been done. */
+const READ_BACK: CallLanguageCatalog<string> = {
+  en: "- Before the goodbye they have heard the final details and the job reference from you once, so that they can correct them. Once is enough.",
+  "es-ES":
+    "- Antes de la despedida te han oído una vez los datos finales y la referencia del encargo, para que te corrijan si hace falta. Con una vez basta.",
+  "it-IT":
+    "- Prima dei saluti hanno sentito da te una volta i dati definitivi e il riferimento della commissione, così ti possono correggere. Una volta basta.",
 };
 
 const CALL_CONTROLS: CallLanguageCatalog<string> = {
@@ -351,9 +364,11 @@ export function buildExternalPublicPhoneInstructions(input: {
     ON_THE_LINE[locale],
     callSpokenCodeRule(locale),
     buildPhoneCallContextBlock({
+      isForVoice: true,
       callDirection: input.callDirection,
       outboundBrief: input.outboundBrief && withSpokenCodes(input.outboundBrief, locale),
-      inboundCallbackHint: input.inboundCallbackHint,
+      inboundCallbackHint:
+        input.inboundCallbackHint && withSpokenCodes(input.inboundCallbackHint, locale),
       locale,
       allowOwnerEscalation: input.allowOwnerEscalation,
       goalCall: input.goalCall,

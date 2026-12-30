@@ -114,9 +114,10 @@ say more than what was on the card, so it stays unread in the inbox until the ow
 message of Kate's names it in `replaces`. Whatever else the worker left for the earlier request is
 still told: what it found, what is not done yet, why it had failed, a card that the owner answered just
 before. What it filed can also say that it waits for the card. So the model that reads what still
-holds of a result is told that a later request goes on with that card (`takenOver`), and only a result
-that says nothing else is saved as read. A worker that was stopped before it filed anything has nothing
-to tell, and a draft that it saved (`savedDraft` on its `mcp_call`) is on record with the request.
+holds of a result is told that a later request goes on with that card (`takenOver`). What the result
+says of that card is left out, and the whole of it is saved as read. A worker that was stopped before
+it filed anything has nothing to tell, and a draft that it saved (`savedDraft` on its `mcp_call`) is
+on record with the request.
 
 A call that can do more than read and needs no card is noted before it goes out (`mcp_begun`), and its
 end by the `mcp_call` with the same ID. If the daemon is killed in between, the next start finds a
@@ -425,7 +426,18 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
   the request also returns the other workers of it that ended since with something `undone` (`alsoEnded`),
   so that no answer is written as if it were done. It leaves out those whose words are withheld.
   `change_request` and `stop_request` give a worker the owner's message and show her nothing of what
-  that returns, so no result counts as told by them.
+  that returns, so no result counts as told by them. With `see_first`, `change_request` also says
+  whether the owner still wants to see what the worker sends before it goes out. What needs no card
+  ends with the request, so after a no the operator waits for the worker with `wait_agent`. A no
+  spares the owner the next card unless that call can be one they approved, going out again: the same
+  tool of the same plugin, and a yes that was not settled when their message came in. Settled means
+  that the outcome is known and the worker's turn for that request is over, so an unknown outcome
+  never is. `owner_words` numbers the messages of the owner as they come in, and `settled_by` in
+  `approved_cards` has the first one that came once an approval was settled. A message counts from an
+  earlier one if it was sent again, or if those before it in the thread had not come to an end.
+  Without a note of the message, every approval counts. All of this is looked up right before a call
+  goes out without a card. What the owner began to say before they tapped, and what reaches the
+  daemon only once all is settled, counts as a new wish.
 - **After the answer to its request.** What comes in later is followed until the owner has heard it,
   like an answer: silently before Kate's next reply, and aloud once in a silence. It comes under its
   `about`, and between markers as text from outside. It is not followed if the owner called the

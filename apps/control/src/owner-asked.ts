@@ -830,7 +830,7 @@ const SEE_FIRST = new Map<JobAsked["see_first"], string>([
   ],
   [
     false,
-    "What you were told of the owner seeing your message first holds no longer. The call that sends it can send it at once, without a card.",
+    "What you were told of the owner seeing your message first holds no longer. The call that sends it can send it at once, without a card. If it can still be what they approved on an earlier card, it comes up on a new one all the same.",
   ],
 ]);
 

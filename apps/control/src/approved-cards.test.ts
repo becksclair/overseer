@@ -2,6 +2,7 @@
 import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import { type PluginMcpApproval, PURCHASE_CARD_TOOL } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
+import { ApprovedCardStore, noteOwnerWords } from "./approved-cards.ts";
 import { command, task } from "./brain-driver-fixture.ts";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import { Ledger } from "./ledger.ts";
@@ -753,4 +754,72 @@ test("another device is told of an unknown send until a later one was done", asy
   await next.send(Promise.resolve("done"));
   await until(() => next.approvals.cards("pocket", 1)[0]?.state === "done");
   expect(told()).toEqual([]);
+});
+
+const opened = (database: Ledger["database"]) => new ApprovedCardStore(database);
+
+describe("a message of the owner counts from", () => {
+  type Before = { id: string; state: string; lane?: string };
+  const DONE: Before = { id: "done", state: "completed" };
+
+  test.each([
+    ["itself after one that came to its end", [DONE], undefined, "new"],
+    [
+      "the one before it that is still going on",
+      [DONE, { id: "a", state: "active" }],
+      undefined,
+      "a",
+    ],
+    [
+      "the first of those that a restart cut off",
+      [DONE, { id: "a", state: "cancelled" }, { id: "b", state: "failed" }],
+      undefined,
+      "a",
+    ],
+    ["itself beside other work", [{ id: "a", state: "active", lane: "work" }], undefined, "new"],
+    ["the one that it sends again", [{ id: "a", state: "failed" }, DONE], "a", "a"],
+  ] satisfies [string, Before[], string | undefined, string][])(
+    "%s",
+    (_, before, repeats, from) => {
+      const { ledger } = conversation();
+      const { database } = ledger;
+      opened(database);
+      database.run("PRAGMA foreign_keys = OFF");
+      const writes = ({ id, state, lane = "chat" }: Before, sendsAgain?: string) => {
+        database.run(
+          `INSERT INTO task_dispatches (command_id, session_id, task_id, connection_epoch,
+             instruction, state, lane, created_at, updated_at, queued_at)
+           VALUES (?1, ?2, ?1, 1, '', ?3, ?4, '', '', iif(?3 = 'queued', '', NULL))`,
+          [id, SESSION, state, lane],
+        );
+        noteOwnerWords(database, { sessionId: SESSION, taskId: id, lane, repeats: sendsAgain });
+      };
+      for (const one of before) writes(one);
+      writes({ id: "new", state: "queued" }, repeats);
+      expect(
+        database
+          .query(
+            `SELECT first.task_id AS id FROM owner_words words
+               JOIN owner_words first ON first.seq = words.counts_from
+             WHERE words.task_id = 'new'`,
+          )
+          .get(),
+      ).toEqual({ id: from });
+    },
+  );
+
+  test("a ledger of an earlier version, which gets what it needs for that", () => {
+    const { ledger } = conversation();
+    const { database } = ledger;
+    opened(database);
+    database.run("DROP TABLE owner_words");
+    database.run("ALTER TABLE approved_cards DROP COLUMN settled_by");
+    noteOwnerWords(database, { sessionId: SESSION, taskId: "early", lane: "chat" });
+    opened(database);
+    noteOwnerWords(database, { sessionId: SESSION, taskId: "new", lane: "chat" });
+    expect(database.query("SELECT task_id, counts_from FROM owner_words").all()).toEqual([
+      { task_id: "new", counts_from: 1 },
+    ]);
+    expect(database.query("SELECT settled_by FROM approved_cards").all()).toEqual([]);
+  });
 });

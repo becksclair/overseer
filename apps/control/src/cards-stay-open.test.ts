@@ -216,6 +216,33 @@ test("a picture can be seen until a restart, and goes out after it as well", asy
   expect(its.sent()).toEqual(["send_message Pictured the lamp"]);
 });
 
+describe("what they asked for is still open while its card waits", () => {
+  test.each(ways)("after %s, until they say yes", async (_, end) => {
+    const its = await waiting();
+    const open = () => its.work.ledger.requests.open().map(({ id, state }) => ({ id, state }));
+    const asked = open();
+    expect(asked).toMatchObject([{ state: "waiting" }]);
+    const desk = await end(its);
+    await desk.card();
+    expect(open()).toEqual(asked);
+
+    its.work.followInWorkers(repeatsApproved());
+    desk.approve(its.card);
+    await until(() => open().length === 0, "the end of the request");
+    expect(its.sent()).toEqual([EIGHT]);
+  });
+
+  test("after a restart, until they say no", async () => {
+    const its = await waiting();
+    const desk = await ENDS["a restart"](its);
+    await desk.card();
+    expect(its.work.ledger.requests.open()).toHaveLength(1);
+    desk.approve(its.card, "deny");
+    await until(() => its.work.ledger.requests.open().length === 0, "the end of the request");
+    expect(its.sent()).toEqual([]);
+  });
+});
+
 describe("a yes is used once", () => {
   test("two taps on one device", async () => {
     const its = await aside();
@@ -331,6 +358,7 @@ describe("a yes counts only for what the card showed", () => {
     ).toBe(true);
     for (const told of [its.work.requests.at(-1)!.text, recordOf(its.work)]) {
       expect(told).toContain("was not what they had approved");
+      expect(told).toContain(why);
       expect(told).toContain(ASKED_ANEW);
       expect(told).not.toContain("It takes a new card");
     }
@@ -380,7 +408,7 @@ describe("a yes counts only for what the card showed", () => {
     await until(() => its.status() === "completed");
     expect(its.sent()).toEqual([]);
     const refused =
-      "was not what they had approved, so nothing was sent on that approval. It takes a new card. The owner was not asked";
+      "was not what they had approved, so nothing was sent on that approval. What is different: the words. It takes a new card. The owner was not asked";
     expect(its.work.requests.some(({ text }) => text.includes(refused))).toBe(true);
     await its.desk.say("later", "Did it go out?", [], [{ says: "Not yet." }]);
     for (const told of [its.work.requests.at(-1)!.text, recordOf(its.work)]) {
@@ -636,6 +664,101 @@ describe("what the owner does about it meanwhile closes it", () => {
   });
 });
 
+/** A call of the plugin that is no message. */
+const calls = (tool: string, args: object): Call => [
+  "codemode",
+  { code: `return await tools.messenger.${tool}(${JSON.stringify(args)});` },
+];
+const REMOVES = calls("remove_entry", { id: "e-7" });
+const ENTERS = calls("add_entry", { text: "Water the ferns" });
+
+describe("the card of another action of a helper stays open as well", () => {
+  test.each(ways)("after %s, and a yes does it once", async (_, end) => {
+    const its = await waiting(REMOVES);
+    const desk = await end(its);
+    const card = await desk.card();
+    expect(argsOf(card)).toEqual(argsOf(its.card));
+    expect(argsOf(card).summary).toBe("Entry: Dentist on Friday");
+    expect(card.reason).toContain("Written on");
+    expect(its.work.notes).toEqual([]);
+
+    its.work.followInWorkers([...repeatsApproved(), "answers"]);
+    desk.approve(card);
+    await until(() => its.approved() === "done");
+    expect(its.work.notes).toEqual(["remove_entry e-7"]);
+    expect(its.stands()?.text).toBeNull();
+    await until(() => its.status() === "completed");
+    expect(recordOf(its.work)).toContain('"remove_entry" and approved it there');
+  });
+
+  test("a yes is not good for what the same ID stands for by now", async () => {
+    const its = await aside(REMOVES);
+    its.work.changeEntry("Dentist on Monday");
+    its.work.followInWorkers([...repeatsApproved(), "answers"]);
+    its.desk.approve(its.card);
+    const card = await its.desk.card(its.card);
+    expect(argsOf(card).summary).toBe("Entry: Dentist on Monday");
+    expect(card.reason).toContain("the details (before: Entry: Dentist on Friday)");
+    expect(its.work.notes).toEqual([]);
+    expect(its.stands()?.closed).toBe("changed");
+    await until(() => its.status() === "completed");
+    const told = recordOf(its.work);
+    expect(told).toContain("What would have been done by then was not what they had approved");
+    expect(told).toContain('the details, which were "Entry: Dentist on Friday"');
+    expect(told).toContain(ASKED_ANEW);
+
+    its.work.followInWorkers([...repeatsApproved(), "answers"]);
+    its.desk.approve(card);
+    await until(() => its.work.notes.length > 0);
+    expect(its.work.notes).toEqual(["remove_entry e-7"]);
+  });
+
+  test("nothing else is done on it", async () => {
+    const its = await aside(ENTERS);
+    its.work.followInWorkers([REMOVES, script("See you at nine"), "answers"]);
+    its.desk.approve(its.card);
+    await until(() => its.stands()?.state === "closed");
+    await until(() => its.status() === "completed");
+    expect(its.stands()?.closed).toBe("unused");
+    expect(its.work.notes).toEqual([]);
+    expect(
+      its.work.requests.some(({ text }) =>
+        text.includes("only for the one call that they approved"),
+      ),
+    ).toBe(true);
+  });
+
+  test("another action on the same entry has a card of its own", async () => {
+    const its = await aside(REMOVES);
+    const hides = calls("hide_entry", { id: "e-7" });
+    const other = await its.asks("again", [spawnsFor("again")], its.card, [hides, "answers"]);
+    expect(its.stands()?.state).toBe("aside");
+    its.desk.approve(other);
+    await until(() => its.work.notes.length === 1);
+    expect(its.work.notes).toEqual(["hide_entry e-7"]);
+    expect(its.stands()?.state).toBe("aside");
+    // The steps below are for the first helper alone.
+    await until(() =>
+      its.work.ledger.subagents.listForSession("mac").every(({ status }) => status === "completed"),
+    );
+    its.work.followInWorkers([...repeatsApproved(), "answers"]);
+    its.desk.approve(its.card);
+    await until(() => its.work.notes.length === 2);
+    expect(its.work.notes).toEqual(["hide_entry e-7", "remove_entry e-7"]);
+  });
+
+  test("the same action asked for again leaves one card, which does it once", async () => {
+    const its = await aside(ENTERS);
+    const again = await its.asks("again", [spawnsFor("again")], its.card, [ENTERS, "answers"]);
+    expect(its.stands()?.closed).toBe("replaced");
+    its.desk.approve(its.card);
+    expect(await lateReply(its.desk, its.card)).toContain("A newer card for the same");
+    its.desk.approve(again);
+    await until(() => its.work.notes.length > 0);
+    expect(its.work.notes).toEqual(["add_entry Water the ferns"]);
+  });
+});
+
 /** The helper makes the call again, which waits for what comes of the other message. */
 async function tapAndRepeat({ work, desk, card }: Waiting) {
   const before = work.requests.length;
@@ -875,6 +998,12 @@ const tellsInPlace =
     return ["write_to_owner", { message, covers: given(request), replaces: ids }];
   };
 
+/** Then nothing has to go out any more. */
+const KNOWS: Call = [
+  "report_result",
+  { outcome: "answered", reference: "What Nora wrote", decision: "Nora knows already" },
+];
+
 describe("a request goes on with a change, which took its card away", () => {
   test.each([
     ["the helper", "its call", tells, FILES],
@@ -882,6 +1011,7 @@ describe("a request goes on with a change, which took its card away", () => {
     // It had filed nothing by then, and all that it had done was to save the draft.
     ["the helper", "a kill", tells, SAVES],
     ["the request", "its call", passesOn, FILES],
+    ["the request", "a restart", passesOn, FILES],
   ] as const)("told to %s after %s, and tells nothing of it", async (_, since, change, first) => {
     const its = await waiting(PLAIN, undefined, { first: [first] });
     const desk = since === "its call" ? its.desk : await ENDS[since](its);
@@ -940,27 +1070,45 @@ describe("a request goes on with a change, which took its card away", () => {
     expect(unread(its).join()).toContain(says);
   });
 
-  test.each<[string, Record<string, string>, string | undefined, string]>([
+  const FOUND = { decision: "The museum is closed" };
+  const UNDONE = { decision: "It is written", undone: "Book the museum" };
+  test.each<[string, Record<string, string>, string | undefined, string, Step]>([
     [
       "what was found, if the first answer said nothing",
-      { decision: "The museum is closed" },
+      FOUND,
       NOTHING_TO_ADD,
       "The museum is closed",
+      script("See you at nine"),
     ],
     [
       "what is not done, if the first answer left that out",
-      { decision: "It is written", undone: "Book the museum" },
+      UNDONE,
       undefined,
       "Book the museum",
+      script("See you at nine"),
     ],
-  ])("and still tells %s", async (_, found, says, left) => {
+    [
+      "what was found, if the change brings an answer too",
+      FOUND,
+      NOTHING_TO_ADD,
+      "The museum is closed",
+      KNOWS,
+    ],
+    [
+      "what is not done, if the change brings an answer too",
+      UNDONE,
+      undefined,
+      "Book the museum",
+      KNOWS,
+    ],
+  ])("and still tells %s", async (_, found, says, left, goesOn) => {
     const files: Step = [
       "report_result",
       { outcome: "answered", reference: "The page of the museum", ...found },
     ];
     const its = await waiting(PLAIN, undefined, { first: [files], ...(says && { says }) });
     const { work, desk } = its;
-    work.followInWorkers([script("See you at nine"), "answers"]);
+    work.followInWorkers([goesOn, "answers"]);
     const steps = [passesOn(), { says: "It is on a new card." }, tellsInPlace(left)];
     await desk.say("nine", "Make it nine", [], steps);
     await until(() => unread(its).includes(left), "what is left of the first request");
@@ -968,13 +1116,30 @@ describe("a request goes on with a change, which took its card away", () => {
     expect(told!.text).toContain(left);
   });
 
+  test("and leaves out only what it said of its card, if she leaves the rest to the inbox", async () => {
+    const decision = "The museum is closed. The old card waits for your yes.";
+    const first: Step = [
+      "report_result",
+      { outcome: "answered", reference: "The page of the museum", decision },
+    ];
+    const its = await waiting(PLAIN, undefined, { first: [first], says: NOTHING_TO_ADD });
+    const { work, desk } = its;
+    work.followInWorkers([script("See you at nine"), "answers"]);
+    const steps: Step[] = [passesOn(), { says: "It is on a new card." }, { says: NOTHING_TO_ADD }];
+    await desk.say("nine", "Make it nine", [], steps);
+    const found = () => unread(its).filter((text) => text.includes("The museum is closed."));
+    await until(() => found().length > 0, "what was found in the inbox");
+    expect(found().join()).not.toContain("The old card");
+    // The rest of what the helper wrote is there to look up.
+    const { items } = work.ledger.phoneErrands.getInboxSnapshot();
+    const read = items.filter(({ state }) => state === "read");
+    expect(read.map(({ summary }) => summary).join()).toContain(decision);
+  });
+
   test("and leaves it to the answer to the change if that was given what came of it", async () => {
     const its = await waiting(PLAIN, undefined, { first: [FILES] });
     const { work, desk } = its;
-    work.followInWorkers([
-      ["report_result", { outcome: "answered", decision: "Nora knows already" }],
-      "answers",
-    ]);
+    work.followInWorkers([KNOWS, "answers"]);
     const steps: Step[] = [passesOn(), ["wait_agent", { targets: [its.agentId] }]];
     const says = "Nora knows already, so nothing goes out.";
     await desk.say("nine", "Leave it if she knows", [], [...steps, { says }]);

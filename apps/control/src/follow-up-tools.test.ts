@@ -243,8 +243,29 @@ describe.each(ENDS)("a first run that %s", (_, ending) => {
     const at = await conversation();
     await at.startCall();
     const [name, args] = send("Amparo", await at.menu());
-    await at.ask(ending, [[name, { ...args, wait: false }]], [waits], "spoken");
-    at.approveEach();
+    // The first wait can return the newly opened card. Let the follow-up see it before the
+    // owner answers, then wait for the worker's result on the same request.
+    const release = at.holdWorkers();
+    const waitingForResult = Promise.withResolvers<void>();
+    await at.ask(
+      ending,
+      [[name, { ...args, wait: false }]],
+      [
+        (request) => {
+          release();
+          return waits(request) as Call;
+        },
+        (request) => {
+          waitingForResult.resolve();
+          return waits(request) as Call;
+        },
+      ],
+      "spoken",
+    );
+    const card = await at.screen.sees();
+    await waitingForResult.promise;
+    expect(at.received).toEqual([]);
+    at.screen.elsewhere(at.screen.approval(card));
     const requests = await at.over();
     expect(requests.at(-1)!.text).toContain("Amparo");
     expect(requests.at(-1)!.text).toContain("completed");

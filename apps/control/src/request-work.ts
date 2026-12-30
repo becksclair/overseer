@@ -10,7 +10,7 @@ import { openTaskRequest } from "./ledger-projections.ts";
 import type { TaskDispatchState } from "./ledger.ts";
 import { ASKED_BY_CALLER, tableExists } from "./main-conversation.ts";
 import { waitsOnCard } from "./card-waits.ts";
-import { openCardOf } from "./open-cards.ts";
+import { helpersOnCards, openCardOf } from "./open-cards.ts";
 import { isTaskStopped } from "./stopped-tasks.ts";
 
 /** "asked": nothing has begun yet. "waiting": the owner has to answer something first. */
@@ -723,10 +723,11 @@ export function allWork(database: Database): Work[] {
 const isOneOf = (states: readonly string[]) => states.map((state) => `'${state}'`).join(", ");
 
 /** Selects the kind and ID of all work that can still be going on. */
-export const GOING_ON = `
+export const workGoingOn = (database: Database): string => `
   SELECT 'task' AS kind, task_id AS id FROM task_dispatches
     WHERE state NOT IN ('completed', 'failed', 'cancelled')
   UNION ALL SELECT 'helper', agent_id FROM brain_subagents WHERE ${HELPER_AT_WORK}
+  ${helpersOnCards(database)}
   UNION ALL SELECT 'coding', job_id FROM coding_worker_jobs WHERE state IN ('launching', 'open')
   -- One that was merged goes on in the other.
   UNION ALL SELECT 'objective', objective_id FROM objectives
