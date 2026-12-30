@@ -54,11 +54,13 @@ function start(
     line?: PhoneLineControlBridge;
     ownerTimeZone?: string;
     look?: NonNullable<OutboundErrandOrchestratorOptions["lookAgain"]>;
+    inject?: OutboundErrandOrchestratorOptions["injectLiveCallContext"];
   } = {},
 ) {
   const ledger = new Ledger(options.file ?? ":memory:");
   const clock = { now: "2026-12-23T18:00:00.000Z" };
   const chats: string[] = [];
+  const questions: string[] = [];
   const dialed: string[] = [];
   const reviewed: Parameters<ErrandJudge>[0][] = [];
   /** The one that places the calls. `wakes` is what happens until it is ready to dial. */
@@ -82,10 +84,19 @@ function start(
     },
     ownerTimeZone: () => options.ownerTimeZone,
     lookAgain: options.look,
+    injectLiveCallContext: options.inject,
+    // Only the reply can end the wait for it.
+    urgentEscalationChatWaitMs: 2 ** 31 - 1,
     ...(options.prepare && { businessCallModel: options.prepare }),
     deliverOwnerChat: async ({ text, turnId }) => {
-      if (!turnId?.startsWith("escalation:")) chats.push(text);
-      return { delivered: true, persisted: true, liveClients: 1, pushSent: false };
+      (turnId?.startsWith("escalation:") ? questions : chats).push(text);
+      return {
+        delivered: true,
+        persisted: true,
+        liveClients: 1,
+        pushSent: false,
+        sessionId: "owner",
+      };
     },
     phoneLineControl: options.line ?? {
       snapshot: () => ({
@@ -117,12 +128,19 @@ function start(
   };
   cleanups.push(stop);
 
-  const place = async (policy?: object, requested?: PhoneErrandMandate["requested"]) => {
+  const place = async (
+    policy?: object,
+    requested?: PhoneErrandMandate["requested"],
+    codes?: string[],
+    notes: { goal?: string; contextNotes?: string; confirmedOrderDetails?: string } = {},
+  ) => {
     const placed = await errands.executeOutboundErrand("owner", {
       goal: "Reserva una mesa para dos mañana a las ocho.",
       venueName: "Taberna del Mar",
       phoneNumber,
-      mandate: { action: "transaction", partySize: 2, requested },
+      mandate: { action: "transaction", partySize: 2, requested, codes },
+      ...(codes && { contextNotes: codes.join(", ") }),
+      ...notes,
       targetLanguage: "es-ES",
       ...(policy && { policy }),
     });
@@ -139,13 +157,14 @@ function start(
     phoneSessionId: string,
     question = "¿Aceptas la mesa de las 21:15?",
     usefulUntil?: string,
+    urgency: "normal" | "high" = "normal",
   ) =>
     errands.handleOwnerEscalation({
       escalationId: `ask-${phoneSessionId}`,
       sessionId: phoneSessionId,
       summary: question,
       question,
-      urgency: "normal",
+      urgency,
       usefulUntil,
       createdAt: clock.now,
     });
@@ -198,6 +217,7 @@ function start(
     errands,
     clock,
     chats,
+    questions,
     dialed,
     phone,
     reviewed,
@@ -286,6 +306,33 @@ const order = ({ errands, errandId }: Awaited<ReturnType<typeof questionLeft>>) 
     decision: "resume",
   });
 
+const callAgain = async (line: ReturnType<typeof start>, errandId: string, answer: string) => {
+  await line.hangUp("first", ...offer);
+  await line.errands.resumeErrandWithOwnerAnswer(errandId, answer, {
+    source: "owner_chat",
+    decision: "resume",
+  });
+  return line.followUp().brief.renderedPrompt;
+};
+
+/** What the call that is placed and the one after it are told. */
+const withNotes =
+  (field: "goal" | "contextNotes" | "confirmedOrderDetails") => async (said: string) => {
+    const line = start({ review: noCommitment });
+    const errandId = await line.place(undefined, undefined, undefined, { [field]: said });
+    const first = line.followUp().brief.renderedPrompt;
+    line.answerCall("first");
+    return [first, await callAgain(line, errandId, "Llama otra vez.")];
+  };
+
+const onFirstCall = async () => {
+  const live: string[] = [];
+  const line = start({ review: noCommitment, inject: ({ brief }) => live.push(brief) });
+  const errandId = await line.place();
+  line.answerCall("first");
+  return { line, errandId, live };
+};
+
 describe("a Yes to the question a call left behind", () => {
   const changed = { verdict: "changed", evidence: 0 } as const;
   test.each([
@@ -339,6 +386,124 @@ describe("a Yes to the question a call left behind", () => {
     expect(checkStatusFirst).toBe(expected === "status");
     expect(brief.mandate?.action).toBe(expected === "status" ? "status" : "transaction");
     expect(brief.renderedPrompt).toContain("¿Aceptas la mesa de las 21:15?");
+  });
+
+  test("takes a code from the owner's answer to the next call", async () => {
+    // Nobody named these before.
+    const answer =
+      "Código de verificación: 480216. PIN: 4802. Clave: 55 02 71. El jueves no puedo. Clave: puerto7.";
+    for (const isOnCard of [true, false]) {
+      const line = start({ review: noCommitment });
+      const errandId = await line.place();
+      line.answerCall("first");
+      if (isOnCard) {
+        await line.askOwner("first");
+        await line.answer(errandId, { selectedOptionId: "yes", freeTextReply: answer });
+      }
+      await line.hangUp("first", ...offer);
+      const later = await line.errands.resumeErrandWithOwnerAnswer(
+        errandId,
+        isOnCard ? "Llama otra vez." : answer,
+        { source: "owner_chat", decision: "resume" },
+      );
+      expect(later).toMatchObject({ resumed: true });
+      expect(line.dialed).toHaveLength(2);
+      const { renderedPrompt } = line.followUp().brief;
+      expect(renderedPrompt).toContain("Código de verificación: 480216.");
+      expect(renderedPrompt).toContain("PIN: 4802");
+      expect(renderedPrompt).toContain("Clave: 55 02 71. El jueves no puedo.");
+      expect(renderedPrompt).not.toContain("puerto7");
+    }
+  });
+
+  describe("takes to a call what is for it, by every way that leads there", () => {
+    const ways: Record<string, (said: string) => Promise<string[]>> = {
+      "in the goal": withNotes("goal"),
+      "in the notes": withNotes("contextNotes"),
+      "in the order": withNotes("confirmedOrderDetails"),
+      "as an answer in the chat during the call": async (said) => {
+        const { line, errandId } = await onFirstCall();
+        const asked = line.askOwner("first", undefined, undefined, "high");
+        await until(() => line.questions.length > 0, "the question in the chat");
+        const card = line.ledger.phoneErrands.getPendingDecisionCardForErrand(errandId)!;
+        line.errands.recordOwnerChatReply("owner", said, { decisionCardId: card.cardId });
+        return [(await asked).note!, await callAgain(line, errandId, "Llama otra vez.")];
+      },
+      "as an answer on the card during the call": async (said) => {
+        const { line, errandId, live } = await onFirstCall();
+        await line.askOwner("first");
+        await line.answer(errandId, { selectedOptionId: "yes", freeTextReply: said });
+        return [...live, await callAgain(line, errandId, "Llama otra vez.")];
+      },
+      "as an answer in the chat after the call": async (said) => {
+        const { line, errandId } = await onFirstCall();
+        return [await callAgain(line, errandId, said)];
+      },
+    };
+
+    const numbers =
+      "DNI: 12345678Z, NIE X1234567L, passport AB1234567, IBAN ES91 2100 0418 4502 0005 1332. Thursday";
+    test.each([
+      { said: "Verification code: 480216" },
+      { said: "Verification code: 480216 for DHL delivery" },
+      { said: "Código de verificación: 480216 SEUR, el jueves" },
+      { said: "Verification code: 480216 on Thursday for parcel EP-552" },
+      {
+        said: "Password: harbour7 for DHL on Thursday",
+        kept: "Password: [REDACTED] for DHL on Thursday",
+      },
+      {
+        said: "Card 4111 1111 1111 1111, CVV 739. Verification code: 480216. Thursday",
+        kept: "Card [REDACTED], CVV: [REDACTED]. Verification code: 480216. Thursday",
+      },
+      // The owner gives their own numbers to a call by answering with them, and only so.
+      {
+        said: numbers,
+        kept: "DNI: [REDACTED], NIE: [REDACTED], passport: [REDACTED], IBAN: [REDACTED]. Thursday",
+      },
+    ])("$said", async ({ said, kept = said }) => {
+      for (const [way, reach] of Object.entries(ways)) {
+        const told = await reach(said);
+        expect([way, told.length]).toEqual([way, way.endsWith("after the call") ? 1 : 2]);
+        const expected = way.startsWith("as an answer") && said === numbers ? said : kept;
+        for (const text of told)
+          expect([
+            way,
+            text.replaceAll("\u2060", "").replaceAll(/ \(dilo así: [^)]*\)/g, ""),
+          ]).toEqual([way, expect.stringContaining(expected)]);
+      }
+    });
+  });
+
+  test("takes nothing of a card from the owner's answer to the next call", async () => {
+    const line = start({ review: noCommitment });
+    const errandId = await line.place();
+    line.answerCall("first");
+    await line.hangUp("first", ...offer);
+    await line.errands.resumeErrandWithOwnerAnswer(
+      errandId,
+      "Tarjeta 4111 1111 1111 1111, PIN: 4802, código de seguridad: 739. El jueves no puedo.",
+      { source: "owner_chat", decision: "resume" },
+    );
+    const { renderedPrompt } = line.followUp().brief;
+    expect(renderedPrompt).toContain("El jueves no puedo.");
+    for (const secret of ["4111", "4802", "739"]) expect(renderedPrompt).not.toContain(secret);
+  });
+
+  test("takes the PIN they give to the next call though a card came up before", async () => {
+    const line = start({ review: noCommitment });
+    const errandId = await line.place();
+    line.answerCall("first");
+    await line.askOwner("first");
+    await line.answer(errandId, { selectedOptionId: "yes", freeTextReply: "CVV: 739. PIN: 5571." });
+    await line.hangUp("first", "V: Pagó con la 4111 1111 1111 1111.", ...offer);
+    await line.errands.resumeErrandWithOwnerAnswer(errandId, "PIN: 4802, para la verja.", {
+      source: "owner_chat",
+      decision: "resume",
+    });
+    const { renderedPrompt } = line.followUp().brief;
+    expect(renderedPrompt).toContain("PIN: 4802, para la verja.");
+    for (const secret of ["4111", "739", "5571"]) expect(renderedPrompt).not.toContain(secret);
   });
 
   describe("that comes days later", () => {
@@ -968,7 +1133,7 @@ describe("an errand cut off by a restart", () => {
     ]);
     expect(reports(after)[0]?.summary).toContain("outcome is unknown");
     expect(after.chats).toHaveLength(1);
-    expect(after.chats[0]).toContain("Outcome unknown");
+    expect(after.chats[0]).toContain("outcome is unknown");
     after.stop();
 
     const again = start({ file });

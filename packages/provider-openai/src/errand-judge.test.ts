@@ -385,6 +385,36 @@ test("a commitment is judged apart from an outcome that could not be verified", 
   expect((await reviewBooking(["declined", 0.99], ["unclear", 0.8]))?.commitment).toBe("possible");
 });
 
+const ifSettled = async (...input: Parameters<typeof reviewBooking>) => {
+  const review = await reviewBooking(...input);
+  expect(review?.verdict).toBe("unverified");
+  return review?.verdict === "unverified" ? review.ifSettled : undefined;
+};
+test("an unsure review tells what to go by if another reading finds the booking settled", async () => {
+  const swayed: [string, number] = ["changed", 0.24];
+  const doubtful: [string, number] = ["none", 0.63];
+  expect(await ifSettled(swayed, doubtful)).toEqual({
+    verdict: "agreed",
+    evidence: 1,
+    undecided: "changed",
+    supportingTurns: [1],
+  });
+  // Every point that it found on the owner's limits goes with it.
+  expect(
+    await ifSettled(swayed, doubtful, "turn_1", { time: ["ruled_out", 0.4], cost: ["yes", 0.4] }),
+  ).toMatchObject({ doubts: ["time", "cost"] });
+  expect(await ifSettled(["outside", 0.6], doubtful)).toMatchObject({ mayDiffer: true });
+  // It rests on the venue's words, also if the assistant's were chosen.
+  expect(await ifSettled(["agreed", 0.9], doubtful, "turn_2")).toMatchObject({ evidence: 1 });
+  for (const [outcome, commitment, authority] of [
+    [swayed, ["none", 0.9]],
+    [["changed", 0.5], doubtful],
+    [["callback", 0.7], doubtful],
+    [swayed, doubtful, "information"],
+  ] as [[string, number], [string, number], "information"?][])
+    expect(await ifSettled(outcome, commitment, "turn_1", {}, authority)).toBeUndefined();
+});
+
 test("a sure booking counts as agreed, whatever the doubt about what the owner allowed", async () => {
   const made = ["made", 0.99] as [string, number];
   for (const [outcome, commitment] of [
@@ -910,4 +940,48 @@ test("where she never spoke, a likely reading is enough if surely nothing was ag
   expect((await reviewLikely("menu", none, [recording, her]))?.verdict).toBe("unverified");
   // A person or an answer must not pass for a voicemail.
   expect((await reviewLikely("voicemail", none, [recording]))?.verdict).toBe("unverified");
+});
+
+test("the review can cite phone actions without making a venue agreement out of them", async () => {
+  const goal = "Try the keypad and hang up.";
+  const review = async (
+    result: string,
+    sent: boolean,
+    standing = "none",
+    task = "keypad",
+    navigation = "no",
+  ) => {
+    const actions = {
+      endedBy: "assistant",
+      hangup: "completed",
+      keypad: [
+        {
+          count: 3,
+          purpose: "number",
+          result: sent ? "sent" : "failed",
+          sentAs: sent ? "network_key" : undefined,
+        },
+      ],
+    } as const;
+    return createErrandJudge({
+      apiKey: "fixture",
+      fetch: (async (_, opts) => {
+        const body = JSON.parse(String(opts?.body));
+        expect(JSON.parse(body.input.at(-1).content[0].text).actions).toEqual(actions);
+        const choices = ["open", "none", standing, task, result, navigation];
+        return Response.json({ answers: choices.map((choice) => ({ choice, confidence: 1 })) });
+      }) as typeof fetch,
+    })({ goal, turns: [], actions, keysPressed: sent ? 3 : 0 });
+  };
+  expect(await review("no", true, "none", "navigate", "yes")).toMatchObject({
+    verdict: "not_performed",
+  });
+  expect(await review("yes", true, "none", "navigate")).toMatchObject({ verdict: "not_performed" });
+  expect(await review("yes", true)).toEqual({ verdict: "performed", commitment: "none" });
+  expect(await review("no", true)).toEqual({ verdict: "not_performed", commitment: "none" });
+  expect(await review("yes", false)).toMatchObject({ verdict: "unverified" });
+  expect(await review("yes", true, "made")).toMatchObject({
+    verdict: "unverified",
+    commitment: "made",
+  });
 });

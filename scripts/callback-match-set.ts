@@ -1,4 +1,5 @@
 import type { CallBack } from "../apps/control/src/callback-reader.ts";
+import { saidBy } from "./call-lines.ts";
 
 type Errand = CallBack["errands"][number];
 export type CallBackCase = {
@@ -25,9 +26,9 @@ const scene = (
   id,
   wanted,
   errands: errands.map((one, index) => ({ errand: index + 1, ...one })),
-  turns: lines.map((line) => ({
-    speaker: line.startsWith("A:") ? "assistant" : "venue",
-    text: line.slice(2).trim(),
+  turns: saidBy(lines).map(({ isCaller, text }) => ({
+    speaker: isCaller ? "venue" : "assistant",
+    text,
   })),
 });
 

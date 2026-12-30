@@ -31,6 +31,7 @@ export const PHONE_INBOX_RETENTION_POLICY = {
   unreviewedTtlMs: PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS,
   postReviewTtlMs: PHONE_INBOX_POST_REVIEW_TTL_MS,
   questionRenewedForMs: PHONE_QUESTION_RENEWED_FOR_MS,
+  // Inbox items never contain recordings. The owner archive survives inbox expiry.
   recordCalls: false,
 } as const;
 
@@ -358,7 +359,7 @@ export type PhoneDecisionReplyResponse = z.infer<typeof phoneDecisionReplyRespon
 /** The chat event that shows an owner message. The same turn is never added twice. */
 export const ownerMessageEventId = (turnId: string) =>
   `owner-msg:turn:${turnId.trim().slice(0, 200)}`;
-/** The owner message that asks what to do on a call. Its first line is a heading for the models. */
+/** The owner message that asks what to do on a call. Its first line is its heading. */
 export const callQuestionTurnId = (escalationId: string) => `escalation:${escalationId}`;
 /** The owner message with the outcome of a call with someone else. */
 export const callOutcomeTurnId = (
@@ -380,8 +381,40 @@ export const phoneInboxSnapshotSchema = z
 
 export const PhoneInboxSnapshotSchema = phoneInboxSnapshotSchema;
 
+const session = boundedSafeString(160);
+const offset = z.number().int().nonnegative();
+export const recordingRequestSchema = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.literal("list"), offset }),
+  z.strictObject({ kind: z.literal("read"), session, offset }),
+  z.strictObject({ kind: z.literal("delete"), session }),
+]);
+export type RecordingRequest = z.infer<typeof recordingRequestSchema>;
+export const recordingResultSchema = z.union([
+  z.strictObject({ status: z.enum(["absent", "pending", "failed"]) }),
+  z.strictObject({
+    status: z.literal("ready"),
+    data: z.base64(),
+    more: z.boolean(),
+    incomplete: z.literal(true).optional(),
+  }),
+  z.strictObject({
+    status: z.literal("list"),
+    calls: z.array(z.strictObject({ session, started: z.number() })),
+  }),
+]);
+export type RecordingResult = z.infer<typeof recordingResultSchema>;
+export type RecordingApi = {
+  request(command: RecordingRequest): Promise<RecordingResult>;
+  save?(blob: Blob): Promise<void>;
+};
+
 const inboxRequest = { type: z.literal("phone_inbox.request"), requestId: boundedSafeString(128) };
 export const phoneInboxWsRequestSchema = z.discriminatedUnion("action", [
+  z.strictObject({
+    ...inboxRequest,
+    action: z.literal("recording"),
+    request: recordingRequestSchema,
+  }),
   z.strictObject({ ...inboxRequest, action: z.literal("get") }),
   z.strictObject({
     ...inboxRequest,
@@ -412,6 +445,12 @@ const inboxResponse = {
   requestId: inboxRequest.requestId,
 };
 export const phoneInboxWsResponseSchema = z.union([
+  z.strictObject({
+    ...inboxResponse,
+    ok: z.literal(true),
+    action: z.literal("recording"),
+    result: recordingResultSchema,
+  }),
   z.strictObject({ ...inboxResponse, ok: z.literal(false), reason: boundedSafeString(160) }),
   z.strictObject({
     ...inboxResponse,

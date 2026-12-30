@@ -15,7 +15,7 @@ import org.json.JSONObject;
 /**
  * Pure-Java active duplex health watchdog and zero-audio call latency telemetry tracker.
  *
- * Strictly zero audio retention:
+ * This monitor has no part in the daemon’s optional recording:
  * - Tracks ONLY numeric frame counters, scalar RMS thresholds, error streaks, and timestamps.
  * - NEVER buffers, copies, or writes PCM audio samples to memory or disk (`recordCalls: false`).
  *
@@ -165,7 +165,7 @@ final class PhoneLineDuplexMonitor {
             if (duplexFailureReason != null && !duplexFailureReason.isBlank()) {
                 obj.put("duplexFailureReason", duplexFailureReason);
             }
-            // Structural zero-audio-retention invariant.
+            // Describes local telemetry only.
             obj.put("recordCalls", false);
             obj.put("recordedAt", Instant.ofEpochMilli(recordedAtMs).toString());
             return obj;

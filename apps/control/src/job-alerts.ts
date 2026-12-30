@@ -22,14 +22,8 @@ import {
 } from "@overseer/provider-openai";
 import { readCleared, type Cleared } from "./call-limits.ts";
 import type { CallFinding } from "./call-summary.ts";
-import {
-  isCallToOthers,
-  isInCallersReport,
-  isPassedOn,
-  ownerLanguage,
-  whyStopped,
-} from "./caller-messages.ts";
-import { cardLanguage } from "./card-language.ts";
+import { isCallToOthers, isInCallersReport, isPassedOn, whyStopped } from "./caller-messages.ts";
+import { cardLanguage, ownerLanguage } from "./card-language.ts";
 import { inSpokenOrder, startOf } from "./spoken-order.ts";
 import { readRepliesSince } from "./said-elsewhere.ts";
 import { idOf, type SavedThing } from "./done-so-far.ts";
@@ -896,7 +890,6 @@ export class JobAlerts {
     // The answer is not complete while they work, and their end brings this back here.
     if (workers.running && (isCalledOff || (!workers.onCard && !workers.onlyLooks))) return;
     // So does the end of a message to this job that has what a worker found, and may tell it itself.
-    const answered = (message: string) => this.#answerOf(sessionId, message)?.createdAt;
     const isAtWork = (message: string) =>
       this.#endOf(sessionId, message)?.terminalEventSequence === null;
     if (workers.finished.some(({ message, toldAt }) => message && toldAt && isAtWork(message)))
@@ -928,7 +921,9 @@ export class JobAlerts {
         ({ id, at }) => !workers.finished.some((known) => known.id === id && known.at === at),
       );
 
-    const isAnswerTold = isCalledOff || (toldThrough !== null && terminal.createdAt <= toldThrough);
+    const isSilent = terminal.type === "TaskCompleted" && terminal.payload.isSilent;
+    const isAnswerTold =
+      isCalledOff || isSilent || (toldThrough !== null && terminal.createdAt <= toldThrough);
     const cleared = readCleared(this.#database, sessionId);
     const knownAt = this.options.outcomeKnownAt(sessionId, key);
     const isOutcome = knownAt !== undefined;
@@ -1028,12 +1023,16 @@ export class JobAlerts {
       return { standings, judged, asksThem };
     };
 
-    // The answer can only cover what the job had received by then. That something was not done is
-    // read beside it all the same: the answer can be about what was done, and leave this out.
-    // A message that was passed on to this job has an answer of its own, for what it was given.
+    // The answer can only cover what the job had received by then, and a silent end covers nothing.
+    // That something was not done is read beside it all the same: the answer can be about what was
+    // done, and leave this out. A message that was passed on to this job has an answer of its own,
+    // for what it was given.
     const wasAtHand = ({ toldAt, message }: JobWorkers["finished"][number]) =>
       toldAt !== undefined &&
-      [terminal.createdAt, message && answered(message)].some((at) => at && toldAt <= at);
+      [terminal, message ? this.#answerOf(sessionId, message) : undefined].some(
+        (end) =>
+          end && !(end.type === "TaskCompleted" && end.payload.isSilent) && toldAt <= end.createdAt,
+      );
     const received = workers.finished.filter(
       (result) =>
         (!isCalledOff || result.isOwed) &&

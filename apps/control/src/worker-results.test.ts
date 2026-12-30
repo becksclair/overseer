@@ -68,6 +68,7 @@ import {
   type WorkerReport,
   type WorkerResult,
 } from "./worker-results.ts";
+import { NOTHING_TO_ADD } from "./voice-note.ts";
 import { workOnRecord } from "./work-on-record.ts";
 
 const SESSION = "voice-1";
@@ -4422,7 +4423,7 @@ describe("a result that the call is about to be given to say", () => {
       await until(() => places(SHED).length === 1 && places(NOTHING).length === 1);
     });
 
-    test.each(["is answered", "fails"])(
+    test.each(["is answered", "ends without a word", "fails"])(
       "is told once the request %s, also after a compaction",
       async (how) => {
         const { call, files, filed, use, answer, operator, places, line, followed } =
@@ -4432,6 +4433,7 @@ describe("a result that the call is about to be given to say", () => {
         // The Brain has both as it answers.
         await use("list_agents", {});
         if (how === "is answered") answer(`${SHED}.`);
+        else if (how === "ends without a word") answer(NOTHING_TO_ADD);
         else {
           // It is tried once more.
           operatorFail(operator, "end", "The provider went away");
@@ -4439,7 +4441,7 @@ describe("a result that the call is about to be given to say", () => {
           call.runtime.workerResultsChanged(SESSION);
           operatorFail(operator, "end again", "The provider went away");
         }
-        await until(() => line() >= 0);
+        if (how !== "ends without a word") await until(() => line() >= 0);
         // Both come after the line that ends the request, and again once she may have lost them.
         const notes = (words: string) => places(words).filter((at) => at !== line());
         const times = (count: number) =>

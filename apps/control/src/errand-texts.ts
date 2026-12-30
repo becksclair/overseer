@@ -145,6 +145,17 @@ const EN = {
     savedFor: (slot: string) => `Event saved for ${slot}.`,
     unconfirmed: "The booking itself is not confirmed, so check whether the event should stay.",
     checkTime: "Check that its time still matches.",
+    endEstimated: "Nobody said when it ends, so the end is an estimate.",
+    unchecked: "It was not checked against what was said on the call.",
+  },
+  /** An appointment that was asked for on a call that came in. */
+  appointment: {
+    saved: (at: string) => `The appointment on ${at} is in your calendar.`,
+    unconfirmed: (at: string) =>
+      `The appointment on ${at} was sent to your calendar, but the calendar has not confirmed it, so please check whether it is there.`,
+    failed: (at: string) => `The appointment on ${at} could not be saved to your calendar.`,
+    unsettled: (at: string) =>
+      `An appointment on ${at} was not saved to your calendar, because what was said on the call does not settle it.`,
   },
   title: {
     outcome: {
@@ -195,6 +206,38 @@ const EN = {
     correct: "Correct live instructions",
     callback: "Call back for status",
     cancel: "Cancel errand",
+  },
+  /** A question to the owner before a call or from one. The heading stands above it in the chat. */
+  question: {
+    heading: (venue: string | undefined, isUrgent: boolean) =>
+      `${isUrgent ? "Urgent question" : "Question"} about ${venue ? `the call to ${venue}` : "a call"}:`,
+    needsDecision: "This needs your decision.",
+    howToGoOn: "Please confirm how to proceed.",
+    venue: "the venue",
+    checkNumber: (venue: string) => `The number for ${venue} needs verification.`,
+    confirmNumber: (venue: string, numbers: string) =>
+      `Please confirm the number for ${venue} before I call. The available details are unverified, out of date or conflicting: ${numbers}.`,
+    foundNumber: (venue: string, goal: string, numbers: string) =>
+      `Before calling ${venue} (${goal}), I found ${numbers} only in email, WhatsApp or a single web page, and nothing confirms it.`,
+    dialNumber: (numbers: string) => `Should I dial ${numbers}?`,
+    dialAndUsual: (numbers: string) =>
+      `Should I dial ${numbers}, and what "the usual" order is there?`,
+    dialAndOrder: (numbers: string, order: string) =>
+      `Should I dial ${numbers} and order "${order}"?`,
+    checkOrder: (venue: string) => `Please confirm the order for ${venue}.`,
+    whatToOrder: (venue: string) =>
+      `What should I order at ${venue}? I could not verify your current usual order.`,
+    foundOrder: (venue: string, goal: string) =>
+      `Before calling ${venue} (${goal}), I found the order only in email or WhatsApp receipts, and nothing confirms it.`,
+    orderThat: (order: string) => `Should I order "${order}" and remember it as your usual?`,
+    missing: (venue: string, goal: string) =>
+      `Before calling ${venue} (${goal}), I could not find out everything I need.`,
+    numberOf: (venue: string) => `the phone number for ${venue}`,
+    whichNumber: (venue: string, numbers: string) =>
+      `which phone number to dial for ${venue} (found conflicting numbers: ${numbers})`,
+    usualAt: (venue: string) => `what "the usual" order is for ${venue}`,
+    confirm: (details: readonly string[]) =>
+      `Could you confirm ${details.join(" and ")} so I can place the call?`,
   },
   inbox: {
     cancelled: (answer: string) => `Errand cancelled per owner instruction: ${answer}`,
@@ -339,6 +382,8 @@ const EN = {
     lastHeard: (words: string) => `The last I heard: “${words}”`,
     endedWaiting: "The call ended while waiting for your decision.",
     promisedCallback: (words: string) => `Venue promised callback: ${words}`,
+    performed: "I did what you asked on the phone.",
+    notPerformed: "I couldn't complete the phone task as requested.",
     finished: "Call finished.",
     codes: "Codes they gave",
     codesToCheck: "Codes to check with them",
@@ -506,6 +551,16 @@ const ES: ErrandTexts = {
     savedFor: (slot) => `Evento guardado para el ${slot}.`,
     unconfirmed: "La reserva en sí no está confirmada, así que mira si el evento debe quedarse.",
     checkTime: "Comprueba que la hora sigue siendo la misma.",
+    endEstimated: "Nadie dijo cuándo termina, así que la hora de fin es una estimación.",
+    unchecked: "No se ha comprobado con lo que se dijo en la llamada.",
+  },
+  appointment: {
+    saved: (at) => `La cita del ${at} está en tu calendario.`,
+    unconfirmed: (at) =>
+      `La cita del ${at} se envió a tu calendario, pero el calendario no lo ha confirmado, así que comprueba si está.`,
+    failed: (at) => `La cita del ${at} no se ha podido guardar en tu calendario.`,
+    unsettled: (at) =>
+      `No se ha guardado en tu calendario una cita del ${at}, porque lo que se dijo en la llamada no la deja cerrada.`,
   },
   title: {
     outcome: {
@@ -552,6 +607,34 @@ const ES: ErrandTexts = {
     correct: "Corregir las instrucciones",
     callback: "Llamar para saber cómo va",
     cancel: "Cancelar el encargo",
+  },
+  question: {
+    heading: (venue, isUrgent) =>
+      `${isUrgent ? "Pregunta urgente" : "Pregunta"} sobre ${venue ? `la llamada a ${venue}` : "una llamada"}:`,
+    needsDecision: "Esto necesita tu decisión.",
+    howToGoOn: "Dime cómo sigo.",
+    venue: "ese local",
+    checkNumber: (venue) => `Hay que comprobar el número de ${venue}.`,
+    confirmNumber: (venue, numbers) =>
+      `Confírmame el número de ${venue} antes de que llame. Lo que hay está sin comprobar, anticuado o se contradice: ${numbers}.`,
+    foundNumber: (venue, goal, numbers) =>
+      `Antes de llamar a ${venue} (${goal}): solo he encontrado ${numbers} en correos, WhatsApp o una única página web, y nada lo confirma.`,
+    dialNumber: (numbers) => `¿Llamo al ${numbers}?`,
+    dialAndUsual: (numbers) => `¿Llamo al ${numbers}? ¿Y qué es «lo de siempre» allí?`,
+    dialAndOrder: (numbers, order) => `¿Llamo al ${numbers} y pido «${order}»?`,
+    checkOrder: (venue) => `Confírmame el pedido de ${venue}.`,
+    whatToOrder: (venue) =>
+      `¿Qué pido en ${venue}? No he podido comprobar qué es ahora lo de siempre.`,
+    foundOrder: (venue, goal) =>
+      `Antes de llamar a ${venue} (${goal}): el pedido solo aparece en recibos de correo o WhatsApp, y nada lo confirma.`,
+    orderThat: (order) => `¿Pido «${order}» y lo recuerdo como lo de siempre?`,
+    missing: (venue, goal) =>
+      `Antes de llamar a ${venue} (${goal}): no he podido averiguar todo lo que necesito.`,
+    numberOf: (venue) => `el teléfono de ${venue}`,
+    whichNumber: (venue, numbers) =>
+      `a qué número de ${venue} llamo (he encontrado varios que no coinciden: ${numbers})`,
+    usualAt: (venue) => `qué es «lo de siempre» en ${venue}`,
+    confirm: (details) => `¿Me confirmas ${details.join(" y ")} para que pueda llamar?`,
   },
   inbox: {
     cancelled: (answer) => `Encargo cancelado como pediste: ${answer}`,
@@ -697,6 +780,8 @@ const ES: ErrandTexts = {
     lastHeard: (words) => `Lo último que oí: «${words}»`,
     endedWaiting: "La llamada terminó mientras se esperaba tu decisión.",
     promisedCallback: (words) => `El local dijo que llamaría: ${words}`,
+    performed: "Hice lo que me pediste en la llamada.",
+    notPerformed: "No pude completar la gestión como me pediste.",
     finished: "La llamada terminó.",
     codes: "Códigos que dieron",
     codesToCheck: "Códigos por comprobar",

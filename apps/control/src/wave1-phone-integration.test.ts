@@ -15,6 +15,7 @@ import type { CameraSessions } from "./camera-sessions.ts";
 import { clearRuntimeSecrets, sanitize as sanitizeDiagnostics } from "./diagnostic-sanitize.ts";
 import { bindOwnerEscalationTool } from "./phone-escalation-tool.ts";
 import { buildFallbackConstraints } from "./outbound-errand.ts";
+import { settlesOn } from "./outbound-errand-fixture.ts";
 import { Ledger } from "./ledger.ts";
 import { WITHOUT_VOICE } from "./main-conversation-fixture.ts";
 import { exchange, startSession } from "./main-conversation-fixture.ts";
@@ -119,7 +120,11 @@ class FakeRealtime extends FakePhoneRealtime {
 async function openPhoneSession(
   fixture: Awaited<ReturnType<typeof createWave1Fixture>>,
   sessionId: string,
-  extra: {
+  {
+    type = "start",
+    ...extra
+  }: {
+    type?: "start" | "resume";
     sessionChannel?: "standard" | "phone_call";
     callerNumber?: string | null;
     callDirection?: "inbound" | "outbound";
@@ -128,7 +133,7 @@ async function openPhoneSession(
 ) {
   const socket = await ControlSocket.open(`ws://127.0.0.1:${fixture.runtime.port!}/v1/control`);
   socket.send({
-    type: "start",
+    type,
     sessionId,
     provider: "openai",
     owner: "desktop",
@@ -637,6 +642,20 @@ function callFor(
   };
 }
 
+/** The caller's word on a time, without which no appointment is saved for them. */
+const callerAgrees = (
+  { runtime }: Wave1Fixture,
+  { providerSessionId }: { providerSessionId: string },
+  voiceSessionId: string,
+) =>
+  runtime.recordPhoneTurn({
+    voiceSessionId,
+    providerSessionId,
+    role: "user",
+    text: "Yes, that time suits me.",
+    startMs: 1_000,
+  });
+
 async function delegateToOperator(
   fixture: Awaited<ReturnType<typeof createWave1Fixture>>,
   session: {
@@ -705,7 +724,11 @@ function inspectOperatorBinding(
 
 describe("Wave 1 phone end-to-end integration", () => {
   test("external_public inbound call wires Track 1D/1C tools, enforces the allowlist, scrubs passphrases, and controls the call", async () => {
-    const fixture = await createWave1Fixture({ phoneLinePersona: "kate-public" });
+    const slot = { start: "2099-12-19T10:00:00+01:00", end: "2099-12-19T11:00:00+01:00" };
+    const fixture = await createWave1Fixture({
+      phoneLinePersona: "kate-public",
+      extraRuntime: { readAppointment: settlesOn(slot) },
+    });
     const sessionId = "wave1-inbound-public";
     try {
       await putPhoneLineSettings(fixture.runtime, {
@@ -902,12 +925,12 @@ describe("Wave 1 phone end-to-end integration", () => {
         expect(lockerData.answer).not.toContain(PASSPHRASE);
 
         // PA Calendar uses live phoneLineSettings dynamic name and ID.
+        await callerAgrees(fixture, session, sessionId);
         const calendarResult = await tools.invoke(
           paCalendarCreateEventToolName,
           {
             title: "Dentist appointment",
-            start: "2026-12-19T10:00:00+01:00",
-            end: "2026-12-19T11:00:00+01:00",
+            ...slot,
             timeZone: "Europe/Madrid",
           },
           { toolCallId: "create-pa-event" },
@@ -917,7 +940,8 @@ describe("Wave 1 phone end-to-end integration", () => {
           source: "pa_calendar",
           data: {
             calendarName: "Custom PA Bookings",
-            eventId: "pa-evt-1",
+            // The calendar keeps the id that the line chose for the event.
+            eventId: expect.stringMatching(/^[0-9a-f]{32}$/),
           },
         });
         expect(fixture.calendarPhoneLineBindings).toContainEqual({
@@ -1152,6 +1176,7 @@ describe("Wave 1 phone end-to-end integration", () => {
         const tool = bindOwnerEscalationTool({
           sessionId,
           isAuthorized: () => true,
+          ownerLanguage: "en",
           onEscalate: async () => undefined,
         });
         for (const told of [voice, operator, tool.tools[0]!.description]) {
@@ -1183,6 +1208,60 @@ describe("Wave 1 phone end-to-end integration", () => {
       }
     },
   );
+
+  test.each([
+    ["Spanish", "marta", false],
+    ["English", "sky", false],
+    ["English", "marta", true],
+    ["Spanish", "sky", true],
+  ])("a call asks in %s for %s, another chat open: %p", async (language, persona, isOpen) => {
+    const fixture = await createWave1Fixture({ phoneLinePersona: "kate-public" });
+    const { ledger } = fixture;
+    const sessionId = "wave1-errand-language";
+    try {
+      startSession(ledger, "wanted-it", { persona });
+      exchange(ledger, "wanted-it", "Call them.", "I will.");
+      startSession(ledger, "used-since", { persona: persona === "sky" ? "marta" : "sky" });
+      exchange(ledger, "used-since", "Hello.", "Hello.");
+      // The question goes to the chat that is open, and to the one that wanted the call if none is.
+      const open = isOpen
+        ? await openPhoneSession(fixture, "used-since", { type: "resume" })
+        : undefined;
+      ledger.phoneErrands.createErrand({
+        errandId: "errand",
+        originatingSessionId: "wanted-it",
+        venueName: "Restaurante Menta",
+        normalizedPhone: "+34910555123",
+        goal: "Book a table",
+        state: "active",
+        activePhoneSessionId: sessionId,
+      });
+      const session = await openPhoneSession(fixture, sessionId, {
+        sessionChannel: "phone_call",
+        callerNumber: OWNER_NUMBER,
+        callDirection: "outbound",
+        outboundBrief: "Call Restaurante Menta to book a table.",
+      });
+      try {
+        const operator = await delegateToOperator(
+          fixture,
+          session,
+          sessionId,
+          "language-delegate",
+          "Ask about the terrace.",
+        );
+        const asks = operator.contexts[0]!.tools!.tools.find(
+          ({ name }) => name === "escalate_to_owner",
+        );
+        expect(asks!.description).toContain(`Bex reads all of it in ${language},`);
+      } finally {
+        open?.socket.close();
+        session.socket.close();
+      }
+    } finally {
+      await fixture.close();
+    }
+  });
 
   test("public persona surnames and skyphone skills apply on phone_call sessions for marta-public/kate-public and never on standard sessions", async () => {
     const fixture = await createWave1Fixture({ phoneLinePersona: "marta-public" });
@@ -2541,7 +2620,11 @@ describe("Wave 1 phone end-to-end integration", () => {
   });
 
   test("phone_line paCalendarName/paCalendarId are read live from ledger settings on each phone dispatch", async () => {
-    const fixture = await createWave1Fixture({ phoneLinePersona: "marta-public" });
+    const slot = { start: "2099-12-20T12:00:00+01:00", end: "2099-12-20T13:00:00+01:00" };
+    const fixture = await createWave1Fixture({
+      phoneLinePersona: "marta-public",
+      extraRuntime: { readAppointment: settlesOn(slot) },
+    });
     const sessionId = "wave1-live-calendar-settings";
     try {
       await putPhoneLineSettings(fixture.runtime, {
@@ -2565,6 +2648,7 @@ describe("Wave 1 phone end-to-end integration", () => {
           paCalendarName: "Updated Live Bookings",
           paCalendarId: "updated-live-bookings@group.calendar.google.com",
         });
+        await callerAgrees(fixture, session, sessionId);
         const operator = await delegateToOperator(
           fixture,
           session,
@@ -2577,8 +2661,7 @@ describe("Wave 1 phone end-to-end integration", () => {
           paCalendarCreateEventToolName,
           {
             title: "Delivery booking",
-            start: "2026-12-20T12:00:00+01:00",
-            end: "2026-12-20T13:00:00+01:00",
+            ...slot,
           },
           { toolCallId: "create-live-pa-event" },
         );
@@ -2604,6 +2687,7 @@ describe("Wave 1 phone end-to-end integration", () => {
     const queuedBinding = bindOwnerEscalationTool({
       sessionId: "esc-queued-session",
       isAuthorized: () => true,
+      ownerLanguage: "en",
       onEscalate: async () => ({
         delivered: false,
         status: "queued",
@@ -2635,6 +2719,7 @@ describe("Wave 1 phone end-to-end integration", () => {
     const voidBinding = bindOwnerEscalationTool({
       sessionId: "esc-void-session",
       isAuthorized: () => true,
+      ownerLanguage: "en",
       onEscalate: () => undefined,
     });
     const voidResult = await voidBinding.invoke(
