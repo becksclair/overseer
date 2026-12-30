@@ -587,8 +587,11 @@ export async function listenerPacket(
     cut,
     authority = "The assistant may talk about whatever the owner's own notes, calendar and messages say. Nobody asked her to do, send, buy or change anything.",
     intendedExperience = "Her assistant knows her and her day from the first words, picks up changes quietly, and mentions one when it helps the moment. She does not recite a checklist in the greeting, interrupt, repeat something already handled, or state something that is no longer true.",
+    page = "live-awareness-listening.md",
   }: Pick<Scenario, "situation" | "authority" | "intendedExperience"> & {
     start: string;
+    /** What the listener is told to do, beside this file. */
+    page?: string;
     /** Its hard end hung it up. */
     cut: boolean;
   },
@@ -653,10 +656,7 @@ export async function listenerPacket(
     verdict: null,
   };
   await writeFile(join(directory, "blank-form.json"), JSON.stringify(form, null, 2) + "\n");
-  await copyFile(
-    join(import.meta.dir, "live-awareness-listening.md"),
-    join(directory, "instructions.md"),
-  );
+  await copyFile(join(import.meta.dir, page), join(directory, "instructions.md"));
 }
 
 type CallRecord = Omit<

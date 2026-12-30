@@ -6,7 +6,8 @@
  *   OVERSEER_VOICE_PURPOSE="keys in time" bun scripts/phone-menu-live.ts --language it-IT --out <folder>
  *
  * It leaves `call.json` with the keys, when each came after its option, what was said and what the
- * owner was told, and `listener/`, which is all that an independent listener gets.
+ * owner was told, and `listener/`, which is all that an independent listener gets. Once the verdict is
+ * there, `record.md` and `second-step.md` go into that folder too.
  */
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
@@ -18,6 +19,7 @@ import { recordingOf, turnsOf, workAfter } from "./call-matters-eval.ts";
 import { labTextIfThere } from "./lab-wall.ts";
 import { listenerPacket } from "./live-awareness-eval.ts";
 import { openLab } from "./live-awareness-lab.ts";
+import { leaveRecord } from "./phone-call-record.ts";
 import { pcmOf } from "./phone-menu-probe.ts";
 import {
   factsIn,
@@ -181,7 +183,9 @@ export async function callMachine(options: {
           "Somebody with a voice and a manner of her own gets on with an automatic menu as a capable person would, and has what she rang for by the end.",
         start: new Date(startedAt).toLocaleString("sv-SE", { timeZone: ZONE }),
         cut: isAtLimit,
+        page: "phone-call-listening.md",
       });
+    if (recording) await leaveRecord(folder);
     return { folder, recording, ...result };
   } finally {
     await lab.close();
