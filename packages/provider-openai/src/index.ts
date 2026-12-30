@@ -11091,6 +11091,7 @@ export class OpenAiLiveGateway {
       // Retry the receipt only. Never dispatch the underlying work again.
       if (error instanceof AcknowledgementFailed) {
         this.settleAddition(call, providerCallId, error.status);
+        if (KEPT_FOR_LATER.has(error.status)) this.noteKept(call, providerCallId);
         const failed = failedAddition(error.status);
         if (failed && call.work)
           call.work.folded = call.work.folded.filter((id) => id !== providerCallId);
@@ -13164,12 +13165,20 @@ export class OpenAiLiveGateway {
     if (work && elsewhere.length) work.next = new Set([...(work.next ?? []), ...elsewhere]);
     if (request === undefined) this.endWork(call, callId, "dropped");
     else if (request === callId) {
+      // It takes its turn after the work that gets the answer.
+      this.noteKept(call, callId);
       if (work) work.folded = work.folded.filter((id) => id !== callId);
     } else if (work?.callId === callId) {
       work.callId = request;
       work.folded.push(callId);
     }
     return request === callId;
+  }
+
+  /** The request waits for its turn. Until the operator has it, no reminder says that it started. */
+  private noteKept(call: ActiveCall, callId: string): void {
+    const work = call.work?.callId === callId ? call.work : call.earlierWork?.get(callId);
+    if (work) work.isQueued = true;
   }
 
   private endWork(call: ActiveCall, callId: string, end: WorkEnd): void {
@@ -13905,7 +13914,7 @@ export class OpenAiLiveGateway {
     // A newer request can have taken its place before this one was told.
     const current = call.work?.callId === id ? call.work : undefined;
     const work = current ?? call.earlierWork?.get(id);
-    if (work && KEPT_FOR_LATER.has(output.status)) work.isQueued = true;
+    if (KEPT_FOR_LATER.has(output.status)) this.noteKept(call, id);
     const summary = trimmed(output.summary);
     const asked =
       summary && (output.status === "completed" || output.status === "partial")

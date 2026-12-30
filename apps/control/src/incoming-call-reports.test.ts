@@ -107,6 +107,7 @@ async function phoneLine(
           }
         },
         hangUp: () => end(),
+        loseMedia: () => end("media-recovery"),
         /** Its media is lost, and nothing replaces it. */
         async hangUpAfterReconnectFailed() {
           await end("media-recovery");
@@ -238,7 +239,7 @@ test("an unwanted call is there to read, but alerts nobody and is not brought up
   expect(next!.text).not.toContain("boat");
 });
 
-test.each(["during the call", "while it is summed up"])(
+test.each(["during the call", "once its media is lost", "while it is summed up"])(
   "a call is told once if the daemon stops %s",
   async (when) => {
     const [reading, release] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
@@ -253,6 +254,7 @@ test.each(["during the call", "while it is summed up"])(
     });
     const call = await line.ring();
     await call.say(...SAID);
+    if (when === "once its media is lost") await call.loseMedia();
     if (isFirst) {
       await call.hangUp();
       await reading.promise;

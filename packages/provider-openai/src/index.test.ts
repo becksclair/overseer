@@ -4420,6 +4420,39 @@ describe("OpenAiLiveGateway", () => {
     );
 
     test.each([
+      ["was asked for along with an answer", "answered"],
+      ["was asked for along with an answer that had come already", "answered_already"],
+      ["is kept, which the call is told late,", undefined],
+    ])("a request that %s has not started", async (_, status) => {
+      const call = await waitingCall();
+      if (!status) call.state.callError = new AcknowledgementFailed("queued_after_work");
+      try {
+        while (!call.calls.length) await Bun.sleep(10);
+        const { providerCallId } = call.calls[0]!;
+        if (status)
+          await call.gateway.sendFunctionOutput({
+            voiceSessionId: "voice-1",
+            providerSessionId: "live_1",
+            providerCallId,
+            sources: [],
+            output: { status },
+            goesOnAs: () => providerCallId,
+          });
+        const reminder = async () => {
+          for (;;) {
+            const cue = await call.cueSaid();
+            if (/seconds ago/u.test(cue)) return cue;
+          }
+        };
+        expect(await reminder()).toMatch(/^This was handed over \d+ seconds ago\..* not started/u);
+        call.state.activeWork = { startedAt: Date.now() - 40_000 };
+        expect(await reminder()).toMatch(/^This was started 4\d seconds ago/u);
+      } finally {
+        call.gateway.closeAll();
+      }
+    });
+
+    test.each([
       ["en", "Nothing newer is known since then."],
       ["es-ES", "Desde entonces no se sabe nada más."],
     ] as const)("that nothing is new since the last cue is said in %s", async (language, had) => {
