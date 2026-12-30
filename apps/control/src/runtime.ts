@@ -3105,6 +3105,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     heard?: readonly HeardState[];
   };
   let thingsDone = 0;
+  /** Tells the times that a part of a result was due from each other in the log. */
+  let partsDue = 0;
   /** What the requests that still go on have done so far, by thing, and when. */
   const doneSoFar = new Map<string, DoneSoFar>();
   /** The `nth` of what was last done to each thing. What came before is over, whatever it left. */
@@ -15111,16 +15113,24 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     clearTimeout(task.partialTimer);
     // What it wrote beside a question is told with that. A daemon that stops tells nothing more.
     if (task.asks || closing) return;
-    task.partialTimer = setTimeout(() => {
-      if (isActive(task) && !task.finishing) tellPart(task);
-    }, options.partialReplyDelayMs ?? 2_500);
+    task.partialTimer = setTimeout(
+      () => tellPart(task, !isActive(task) || task.finishing),
+      options.partialReplyDelayMs ?? 2_500,
+    );
     task.partialTimer.unref?.();
   }
 
-  /** Tells the call what came in and was not told yet, as a part of the result. */
-  function tellPart(task: ActiveTask) {
+  /**
+   * Tells the call what came in and was not told yet, as a part of the result. The log has one
+   * outcome for each time that it was due, also if there was nothing to tell.
+   */
+  function tellPart(task: ActiveTask, isOver = false) {
+    const part = { session: task.sessionId, task: task.commandId, part: ++partsDue };
+    const noteOutcome = (outcome: string) => note("part.outcome", { ...part, outcome });
+    note("part.due", part);
+    if (isOver) return noteOutcome("work_over");
     const fresh = task.replies?.filter(isUntold) ?? [];
-    if (!fresh.length || !task.replies) return;
+    if (!fresh.length || !task.replies) return noteOutcome("nothing_new");
     for (const reply of fresh) spokenReplies.add(reply);
     const count = task.replies.length;
     keepAsParts(task);
@@ -15131,6 +15141,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       () => !fresh.some((reply) => withdrawnReplies.has(reply)),
       fresh,
     ).then((outcome) => {
+      noteOutcome(outcome);
       const isRefused = outcome === "held_back" || outcome === "failed";
       if (!isRefused) return;
       // Not spoken after all, so the end still has to carry them, also if it came meanwhile.

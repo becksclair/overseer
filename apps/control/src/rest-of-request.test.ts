@@ -5,6 +5,7 @@ import { until } from "@overseer/test-support";
 import { outcomes, reset, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
 import { cardScreen } from "./card-screen-fixture.ts";
+import { addDiagnosticSink, type DiagnosticFields } from "./diagnostic-note.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import {
   type Call,
@@ -344,6 +345,31 @@ describe("a request from a call", () => {
     its.desk.approve(its.card);
     await until(() => results().length > 0);
     expect([its.sent(), results()]).toEqual([[EIGHT], [RESULT]]);
+  });
+
+  test("has what she wrote until then in the log as a part, as it begins to wait", async () => {
+    const parts: [string, DiagnosticFields][] = [];
+    const stopNoting = addDiagnosticSink({
+      record: (type, fields) => void (type.startsWith("part.") && parts.push([type, fields])),
+      protect() {},
+    });
+    try {
+      const voice = new FakePhoneRealtime();
+      const its = await waiting(voice);
+      ENDS["its hour is over"](its);
+      await until(() => parts.length === 2);
+      expect(its.waitRow()).toBe("parked");
+      expect(voice.outputs.map(({ output }) => output)).toMatchObject([
+        { status: "partial", summary: WAITS },
+      ]);
+      const part = { session: "mac", task: expect.any(String), part: 1 };
+      expect(parts).toEqual([
+        ["part.due", part],
+        ["part.outcome", { ...part, outcome: "told" }],
+      ]);
+    } finally {
+      stopNoting();
+    }
   });
 
   test("goes on with what the owner adds, and the card stays", async () => {
