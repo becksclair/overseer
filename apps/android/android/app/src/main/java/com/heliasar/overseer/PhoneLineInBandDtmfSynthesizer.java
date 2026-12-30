@@ -204,11 +204,12 @@ final class PhoneLineInBandDtmfSynthesizer {
     }
 
     /**
-     * How long to wait after writing {@code writtenMs} of a sequence, so that what was written stays
-     * the first silence ahead of what has been played.
+     * How long to wait after writing {@code writtenBytes} of a sequence, so that what was written
+     * stays the first silence ahead of what has been played. Frames differ in length.
      */
-    static long waitNs(long writtenMs, long elapsedNs) {
-        return Math.max(0L, TimeUnit.MILLISECONDS.toNanos(writtenMs - LEAD_SILENCE_MS) - elapsedNs);
+    static long waitNs(long writtenBytes, int sampleRate, long elapsedNs) {
+        long writtenNs = TimeUnit.SECONDS.toNanos(writtenBytes / 2) / sampleRate;
+        return Math.max(0L, writtenNs - TimeUnit.MILLISECONDS.toNanos(LEAD_SILENCE_MS) - elapsedNs);
     }
 
     /** Convenience helper collecting all 10 ms PCM16 LE frames for pure JVM tests. */

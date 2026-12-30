@@ -536,6 +536,7 @@ const PUBLIC = [
   "list_watch_rules",
   "open_link",
   "open_map",
+  "phones_for_calls", // Goes with the next one, and answers only the owner like it.
   "place_outbound_phone_errand",
   "public_web_fetch",
   "public_web_search",
