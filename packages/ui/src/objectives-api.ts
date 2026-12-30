@@ -26,7 +26,7 @@ export type ObjectivesPanelApi = {
 };
 
 export type ObjectiveRequest =
-  | { action: "list" }
+  | { action: "list"; watch?: string; read?: number }
   | { action: "read"; id: string }
   | { action: "update"; id: string; body: ObjectiveUpdate }
   | { action: "pause"; id: string; body: { expectedRevision: number } }
@@ -44,7 +44,8 @@ function readGoal(value: unknown, reply: object) {
 }
 
 /** A single owner list feeds both the conversation links and the panel. */
-export function createObjectivesFeed(send: ObjectiveBridge) {
+export function createObjectivesFeed(send: ObjectiveBridge, polling?: (needed: boolean) => void) {
+  let watch: string | undefined;
   let list: ObjectiveSummary[] = [];
   let generation = 0;
   let connected = false;
@@ -57,8 +58,26 @@ export function createObjectivesFeed(send: ObjectiveBridge) {
   async function refresh() {
     if (!connected) return list;
     const mine = ++generation;
-    const answer = await send({ action: "list" });
+    const request: ObjectiveRequest = watch
+      ? { action: "list", watch, read: mine }
+      : { action: "list" };
+    const answer = await send(request).catch((error) => {
+      if (watch && mine === generation) polling?.(true);
+      throw error;
+    });
     if (mine !== generation) return list;
+    if (watch) {
+      const confirmed =
+        answer &&
+        typeof answer === "object" &&
+        "watch" in answer &&
+        answer.watch === watch &&
+        "enabled" in answer &&
+        typeof answer.enabled === "boolean" &&
+        "objectives" in answer &&
+        Array.isArray(answer.objectives);
+      polling?.(!confirmed);
+    }
     // Daemons before the switch could return a full list even while the feature was off.
     const enabled =
       answer && typeof answer === "object" && "enabled" in answer && answer.enabled === true;
@@ -121,16 +140,28 @@ export function createObjectivesFeed(send: ObjectiveBridge) {
         listeners.delete(listener);
       };
     },
-    connect() {
+    returned() {
+      if (watch) void poll();
+    },
+    changed(id: string) {
+      if (id && id === watch) void poll();
+    },
+    connect(id?: string) {
       connected = true;
+      watch = id;
+      polling?.(true);
       return poll();
     },
     disconnect() {
       connected = false;
+      watch = undefined;
+      polling?.(false);
       generation++;
     },
     reset() {
       connected = false;
+      watch = undefined;
+      polling?.(false);
       generation++;
       publish([]);
     },
