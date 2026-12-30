@@ -20,7 +20,6 @@ import {
   otherDetail,
   otherServer,
   ownerSilent,
-  ownTitle,
   ownToolWaits,
   pluginWaits,
   reachedElsewhere,
@@ -211,18 +210,19 @@ test("no text for the owner has a term that only the makers of Overseer know", (
     en: /\b(address|checked|dispatch|operator|plugin|tier|worker|server|draft|destructive|MCP|T3)\b/iu,
     "es-ES":
       /\b(dirección|dirigid\w*|operador|plugin|nivel|servidor|borrador|destructiv\w*|MCP|T3)\b/iu,
+    "it-IT": /\b(operatore|plugin|livello|server|bozza|distruttiv\w*|MCP|T3)\b/iu,
   };
   const notes = [messageWaits("Ilse"), messageWaits(""), reminderWaits("Call Ilse")];
   for (const one of [...REASONS.map(([says]) => says), ...notes])
-    for (const language of ["en", "es-ES"] as const) {
+    for (const language of ["en", "es-ES", "it-IT"] as const) {
       expect(one[language]).not.toMatch(internal[language]);
-      expect(one.en).not.toBe(one["es-ES"]);
+      if (language !== "en") expect(one[language]).not.toBe(one.en);
     }
 });
 
 test("each doubt fits a phone, and is whole sentences", () => {
-  for (const { en, "es-ES": es } of Object.values({ ...DOUBTS, ...RISKS }))
-    for (const text of [en, es]) {
+  for (const { en, "es-ES": es, "it-IT": it } of Object.values({ ...DOUBTS, ...RISKS }))
+    for (const text of [en, es, it]) {
       expect(text.length).toBeLessThanOrEqual(130);
       expect(text).toMatch(/^\p{Lu}.*\.$/u);
     }
@@ -274,32 +274,19 @@ test("a plugin's call says why it asks, and says a danger once", () => {
     expect(saysOf({ destructive: true, doubt })).toBe(ready);
 });
 
-test("the note names each of Overseer's own cards in the owner's language", () => {
-  for (const mcpTool of [
-    "ask_to_buy",
-    "place_outbound_phone_errand",
-    "js",
-    "delete_reminder",
-    "update_standing_instruction",
-    "delete_standing_instruction",
-    "something_new",
-  ]) {
-    const args = { plugin: "Overseer", mcpTool };
-    expect(ownTitle(args, "en")).toEndWith("?");
-    expect(ownTitle(args, "es-ES")).toStartWith("¿");
-  }
-  expect(ownTitle({ plugin: "calendar", mcpTool: "js" }, "es-ES")).toBeUndefined();
-});
-
 test("a closed card speaks of a message only if it was one", () => {
   for (const closed of ["changed", "unused", "withdrawn", "replaced"] as const)
-    for (const language of ["en", "es-ES"] as const) {
-      const about = /message|draft|sent|mensaje|borrador|envi/;
+    for (const language of ["en", "es-ES", "it-IT"] as const) {
+      const about = /message|draft|sent|mensaje|borrador|envi|messaggio|bozza|invi/;
       expect(whyClosed(closed, true)[language]).toMatch(about);
       expect(whyClosed(closed, false)[language]).not.toMatch(about);
       if (closed === "withdrawn") continue;
       const asked = notSent(language, { closed, sendsMessage: false });
-      expect(asked).toContain(language === "en" ? "nothing was done" : "no se hizo nada");
+      expect(asked).toContain(
+        { en: "nothing was done", "es-ES": "no se hizo nada", "it-IT": "non è stato fatto nulla" }[
+          language
+        ],
+      );
       expect(asked).not.toMatch(about);
     }
 });

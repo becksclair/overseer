@@ -11045,7 +11045,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
           items.push({
             approvalId: plugin.approvalId,
             title:
-              ownCardTitle(plugin.args) ?? `Approve ${plugin.args.plugin}/${plugin.args.mcpTool}`,
+              ownCardTitle(plugin.args, "en") ??
+              `Approve ${plugin.args.plugin}/${plugin.args.mcpTool}`,
             waitingReason: pluginApprovals.exactReason(plugin),
             taskId: plugin.taskId,
             updatedAt: new Date(plugin.expiresAt).toISOString(),

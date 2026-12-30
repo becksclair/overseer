@@ -4,6 +4,7 @@ import {
   isDaemonApprovalId,
   codingInstructionSchema,
   ownCardTitle,
+  SUPPORTED_VOICE_LOCALES,
 } from "./index.ts";
 
 const APPROVAL_UUID = "00000000-0000-4000-8000-000000000001";
@@ -68,7 +69,26 @@ test("instruction and follow-up must contain visible text, up to 8,000 character
 });
 
 test("only Overseer's own tools get its plain titles", () => {
-  expect(ownCardTitle({ plugin: "Overseer", mcpTool: "ask_to_buy" })).toBe("Buy this?");
-  expect(ownCardTitle({ plugin: "overseer", mcpTool: "ask_to_buy" })).toBeUndefined();
-  expect(ownCardTitle({ plugin: "shop-connector", mcpTool: "ask_to_buy" })).toBeUndefined();
+  expect(ownCardTitle({ plugin: "Overseer", mcpTool: "ask_to_buy" }, "en")).toBe("Buy this?");
+  expect(ownCardTitle({ plugin: "overseer", mcpTool: "ask_to_buy" }, "en")).toBeUndefined();
+  expect(ownCardTitle({ plugin: "shop-connector", mcpTool: "ask_to_buy" }, "en")).toBeUndefined();
+});
+
+test("Overseer's own cards ask in the owner's language, whatever the tool", () => {
+  for (const mcpTool of [
+    "ask_to_buy",
+    "place_outbound_phone_errand",
+    "js",
+    "delete_reminder",
+    "update_standing_instruction",
+    "delete_standing_instruction",
+    "something_new",
+    "toString",
+  ]) {
+    const titles = SUPPORTED_VOICE_LOCALES.map((language) =>
+      ownCardTitle({ plugin: "Overseer", mcpTool }, language),
+    );
+    for (const title of titles) expect(title).toEndWith("?");
+    expect(new Set(titles).size).toBe(SUPPORTED_VOICE_LOCALES.length);
+  }
 });

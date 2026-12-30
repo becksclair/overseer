@@ -491,7 +491,7 @@ export function ActionApprovalCard({
     );
   }
 
-  const ownTitle = ownCardTitle(approval.args);
+  const ownTitle = ownCardTitle(approval.args, "en");
   if (ownTitle)
     return (
       <section className="action-approval-card action-approval-card--whole" aria-label={ownTitle}>
