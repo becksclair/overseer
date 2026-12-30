@@ -8,6 +8,7 @@ import com.getcapacitor.PluginCall;
 import com.heliasar.overseer.media.OpenAiRtcPeer;
 import java.util.HashSet;
 import java.util.Set;
+import java.util.function.Consumer;
 import livekit.org.webrtc.DataChannel;
 import livekit.org.webrtc.MediaSource;
 import livekit.org.webrtc.PeerConnection;
@@ -18,9 +19,19 @@ import org.json.JSONObject;
 
 /** Handset bridge for the native media connection and its diagnostic callbacks. */
 final class OpenAiMediaPeer extends OpenAiRtcPeer {
+    /** Who runs the call. It can change while the media goes on. */
+    interface Host {
+        void emit(String event, JSObject data);
+        void failed(OpenAiMediaPeer peer, String reason);
+        boolean interrupted();
+        CallAudioDevices audioDevices();
+        void heard(OwnerSpeech event);
+        default void recordingFailed() {}
+    }
+
     final String id;
     final String callId;
-    private final NativeOpenAiMediaPlugin plugin;
+    private Host host;
     private final OpenAiMediaStats metrics;
     private final OwnerSpeechCapture speech;
     private final long startedAt;
@@ -35,42 +46,64 @@ final class OpenAiMediaPeer extends OpenAiRtcPeer {
     private PluginCall pendingOffer;
     private PluginCall pendingAnswer;
 
-    OpenAiMediaPeer(String id, String callId, NativeOpenAiMediaPlugin plugin, Handler main,
+    OpenAiMediaPeer(String id, String callId, Host host, Handler main,
                     boolean negotiated, long startedAt) {
         super(main, negotiated);
         this.id = id;
         this.callId = callId;
-        this.plugin = plugin;
+        this.host = host;
         this.startedAt = startedAt;
         speech = new OwnerSpeechCapture(this::post, this::echoCancellation,
-            event -> SecureCredentialPlugin.reportOwnerSpeech(callId, event));
+            event -> this.host.heard(event));
         metrics = new OpenAiMediaStats(startedAt);
         metrics.mark("sdkReady");
     }
+
+    /** Whoever runs the call from now on. The media does not notice. */
+    void handTo(Host next) {
+        for (PluginCall call : pendingStats) call.reject("OpenAI media has another owner");
+        pendingStats.clear();
+        host = next;
+        applyAudio();
+    }
+
+    boolean sessionStarted() { return sessionStarted; }
 
     void offer(Context context, PluginCall call, boolean sendOnly) {
         pendingOffer = call;
         inputEnabled = call.getBoolean("inputEnabled", true);
         outputEnabled = call.getBoolean("outputEnabled", true);
-        boolean enableVideo = call.getBoolean("videoEnabled", false);
-        videoAllowed = enableVideo;
         Double outputGain = call.getDouble("outputGain");
         if (outputGain != null) setOutputGain(outputGain);
+        offer(context, sendOnly, call.getBoolean("videoEnabled", false),
+            BuildConfig.DEBUG && call.getBoolean("measurePlayback", false), sdp -> {
+                pendingOffer.resolve(new JSObject().put("sdp", sdp));
+                pendingOffer = null;
+            });
+    }
+
+    void offer(Context context, boolean sendOnly, boolean enableVideo, boolean measurePlayback, Consumer<String> offered) {
+        videoAllowed = enableVideo;
         JavaAudioDeviceModule.Builder audio = JavaAudioDeviceModule.builder(context);
+        audio.setAudioRecordErrorCallback(new JavaAudioDeviceModule.AudioRecordErrorCallback() {
+            private void failed() { post(() -> host.recordingFailed()); }
+            @Override public void onWebRtcAudioRecordInitError(String message) { failed(); }
+            @Override public void onWebRtcAudioRecordStartError(
+                JavaAudioDeviceModule.AudioRecordStartErrorCode code, String message) { failed(); }
+            @Override public void onWebRtcAudioRecordError(String message) { failed(); }
+        });
         audio.setAudioBufferCallback((buffer, format, channels, rate, bytes, timestamp) -> {
             if (!acceptInputFrame()) return timestamp;
             speech.timestamp(timestamp);
             return metrics.measureInput(buffer, format, channels, rate, bytes, timestamp);
         });
-        if (BuildConfig.DEBUG && call.getBoolean("measurePlayback", false))
-            audio.setPlaybackSamplesReadyCallback(metrics::measurePlayout);
+        if (measurePlayback) audio.setPlaybackSamplesReadyCallback(metrics::measurePlayout);
         if (!observeCapture(speech)) speech.unavailable();
-        boolean focus = callId != null && !CallAudioPlugin.isInterrupted(callId);
+        boolean focus = !host.interrupted();
         open(audio.createAudioDeviceModule(), sendOnly, focus && inputEnabled, focus && outputEnabled,
             enableVideo, sdp -> {
                 metrics.local = new OpenAiMediaStats.Description(sdp);
-                pendingOffer.resolve(new JSObject().put("sdp", sdp));
-                pendingOffer = null;
+                offered.accept(sdp);
             });
     }
 
@@ -81,19 +114,25 @@ final class OpenAiMediaPeer extends OpenAiRtcPeer {
             return;
         }
         pendingAnswer = call;
-        acceptAnswer(sdp, remote -> {
-            metrics.remote = new OpenAiMediaStats.Description(remote);
-            answerApplied = true;
-            applyAudio();
-            applyVideo(NativeOpenAiMediaPlugin.isCameraAttached());
+        answer(sdp, () -> {
             pendingAnswer.resolve();
             pendingAnswer = null;
         });
     }
 
+    void answer(String sdp, Runnable applied) {
+        acceptAnswer(sdp, remote -> {
+            metrics.remote = new OpenAiMediaStats.Description(remote);
+            answerApplied = true;
+            applyAudio();
+            applyVideo(NativeOpenAiMediaPlugin.isCameraAttached());
+            applied.run();
+        });
+    }
+
     void applyAudio() {
-        boolean focus = callId != null && !CallAudioPlugin.isInterrupted(callId);
-        speech.enabled(answerApplied && focus && inputEnabled, CallAudioPlugin.audioDevices(callId));
+        boolean focus = !host.interrupted();
+        speech.enabled(answerApplied && focus && inputEnabled, host.audioDevices());
         setAudio(focus && inputEnabled, focus && outputEnabled);
     }
 
@@ -113,22 +152,25 @@ final class OpenAiMediaPeer extends OpenAiRtcPeer {
     }
 
     @Override protected void mark(String stage) { metrics.mark(stage); }
-    @Override protected void onError(String reason) { plugin.end(id, reason); }
+    @Override protected void onError(String reason) { host.failed(this, reason); }
     @Override protected void onChannel(String state) {
-        plugin.emit("state", new JSObject().put("id", id).put("state", state));
+        host.emit("state", new JSObject().put("id", id).put("state", state));
     }
     @Override protected void onConnection(PeerConnection.PeerConnectionState state, long atMs) {
-        plugin.emit("connection", new JSObject().put("id", id)
+        host.emit("connection", new JSObject().put("id", id)
             .put("state", OpenAiMediaStats.name(state)).put("elapsedMs", atMs - startedAt));
     }
     @Override protected void onText(String message) {
         if (!sessionStarted) {
             try {
                 sessionStarted = "session.started".equals(new JSONObject(message).optString("type"));
-                if (sessionStarted) metrics.mark("sessionStarted");
+                if (sessionStarted) {
+                    metrics.mark("sessionStarted");
+                    VoiceCallService.connected(callId);
+                }
             } catch (JSONException ignored) {}
         }
-        plugin.emit("event", new JSObject().put("id", id).put("message", message));
+        host.emit("event", new JSObject().put("id", id).put("message", message));
     }
 
     void stats(PluginCall call) {

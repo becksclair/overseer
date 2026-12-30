@@ -6,8 +6,17 @@ export type CallAudioState = {
   routes: { id: string; label: string }[];
   selection: string;
 };
+/** A call that already runs when the app begins to show it. */
+export type RunningCallAudio = CallAudioState & {
+  mediaId: string;
+  inputEnabled: boolean;
+  connectionEpoch: number;
+  connectedForMs: number;
+};
 type NativeCallAudio = {
   start(options: { id: string }): Promise<CallAudioState>;
+  /** Waits until the call that the assistant button started is up. */
+  takeOver(options: { id: string }): Promise<RunningCallAudio>;
   selectRoute(options: { id: string; route: string }): Promise<CallAudioState>;
   stop(options: {
     id: string;
@@ -84,6 +93,35 @@ export function createCallAudioControls(
       if (result?.pendingPlayback) return () => native.playAfterCall({ id: ending });
     }
   }
+  async function begin<State extends CallAudioState>(
+    starting: string,
+    open: (options: { id: string }) => Promise<State>,
+    isOurs = true,
+  ): Promise<State> {
+    if (id) throw new Error("Call audio is already starting or active");
+    id = starting;
+    try {
+      listeners ??= Promise.all([
+        native.addListener("state", update),
+        native.addListener("ended", (event) => {
+          if (event.id === id) options.ended();
+        }),
+      ]);
+      await listeners;
+      if (starting !== id) throw new Error("Call ended while starting audio");
+      const state = await open({ id: starting });
+      if (starting !== id) throw new Error("Call ended while starting audio");
+      update(state);
+      return state;
+    } catch (error) {
+      if (starting === id) {
+        if (isOurs) await stop();
+        else id = undefined;
+      }
+      throw error;
+    }
+  }
+
   return {
     offerNotifications: () => native.offerNotifications(),
     get inputEnabled() {
@@ -106,25 +144,15 @@ export function createCallAudioControls(
       if (!skipNotificationOffer) void native.offerNotifications().catch(options.error);
     },
     async start(starting: string = crypto.randomUUID()) {
-      if (id) throw new Error("Call audio is already starting or active");
-      id = starting;
-      try {
-        listeners ??= Promise.all([
-          native.addListener("state", update),
-          native.addListener("ended", (event) => {
-            if (event.id === id) options.ended();
-          }),
-        ]);
-        await listeners;
-        if (starting !== id) throw new Error("Call ended while starting audio");
-        const state = await native.start({ id: starting });
-        if (starting !== id) throw new Error("Call ended while starting audio");
-        update(state);
-        applyMute();
-      } catch (error) {
-        if (starting === id) await stop();
-        throw error;
-      }
+      await begin(starting, native.start);
+      applyMute();
+    },
+    /** Goes on with a call that runs outside the app. If that fails, the call is none of ours. */
+    async takeOver(running: string) {
+      const state = await begin(running, native.takeOver, false);
+      muted = !state.inputEnabled;
+      applyMute();
+      return state;
     },
     stop,
   };

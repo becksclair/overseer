@@ -58,10 +58,49 @@ public final class NativeOpenAiMediaPlugin extends Plugin {
     private static final int MAX_CLOSED_PEERS = 128;
     private final Handler main = getMainHandler();
     private OpenAiMediaPeer active;
+    /** Media that came with a running call, until the page listens to it. */
+    private OpenAiMediaPeer unheard;
     private final Set<String> closedPeers = new HashSet<>();
 
     static LiveCameraSession.VideoFrameSink videoFrameSink() {
         return VIDEO_SINK;
+    }
+
+    /** What the page is to the media of a call that it runs. */
+    private OpenAiMediaPeer.Host hostOf(String callId) {
+        return new OpenAiMediaPeer.Host() {
+            @Override public void emit(String event, JSObject data) {
+                // The page would never hear that the call ended while it was getting ready for it.
+                if (unheard != null && AssistantVoiceControl.endsCall(event, data)) CallAudioPlugin.endFromAssistant(callId);
+                else notifyListeners(event, data);
+            }
+            @Override public void failed(OpenAiMediaPeer peer, String reason) { end(peer.id, reason); }
+            @Override public boolean interrupted() { return callId == null || CallAudioPlugin.isInterrupted(callId); }
+            @Override public CallAudioDevices audioDevices() { return CallAudioPlugin.audioDevices(callId); }
+            @Override public void heard(OwnerSpeech event) { SecureCredentialPlugin.reportOwnerSpeech(callId, event); }
+        };
+    }
+
+    /** Takes the media of a call that already runs. */
+    static void receive(OpenAiMediaPeer peer) {
+        current.active = current.unheard = peer;
+        activeVideoPeer = peer;
+        peer.handTo(current.hostOf(peer.callId));
+    }
+
+    /** Whether the page has a running call that it does not show yet. */
+    static boolean isPreparing() { return current != null && current.unheard != null; }
+
+    /** The media of the call that the page runs. */
+    static OpenAiMediaPeer running() { return current == null ? null : current.active; }
+
+    /** Gives the media of a running call away, so that it outlives the page. */
+    static OpenAiMediaPeer release(String callId) {
+        OpenAiMediaPeer peer = current == null ? null : current.active;
+        if (peer == null || !peer.sessionStarted() || !callId.equals(peer.callId)) return null;
+        current.active = current.unheard = null;
+        activeVideoPeer = null;
+        return peer;
     }
 
     static boolean isCameraAttached() {
@@ -104,7 +143,7 @@ public final class NativeOpenAiMediaPlugin extends Plugin {
             }
             try {
                 OpenAiRtcPeer.initialize(getContext());
-                OpenAiMediaPeer peer = new OpenAiMediaPeer(id, callId, this, main, dcid != null, startedAt);
+                OpenAiMediaPeer peer = new OpenAiMediaPeer(id, callId, hostOf(callId), main, dcid != null, startedAt);
                 active = peer;
                 activeVideoPeer = peer;
                 peer.offer(getContext(), call, call.getBoolean("sendOnly", false));
@@ -113,6 +152,15 @@ public final class NativeOpenAiMediaPlugin extends Plugin {
                 if (findPeer(id) != null) end(id, "Unable to start native OpenAI media");
                 else call.reject("Unable to start native OpenAI media");
             }
+        });
+    }
+
+    /** The page follows the media that `CallAudio.takeOver` brought. */
+    @PluginMethod public void adopt(PluginCall call) {
+        withPeer(call, peer -> {
+            unheard = null;
+            call.resolve();
+            CallWindow.refresh();
         });
     }
 
@@ -164,8 +212,6 @@ public final class NativeOpenAiMediaPlugin extends Plugin {
         });
     }
 
-    void emit(String event, JSObject data) { notifyListeners(event, data); }
-
     static void focusChanged(String id) {
         if (current != null && current.active != null && id != null && id.equals(current.active.callId))
             current.active.applyAudio();
@@ -181,7 +227,7 @@ public final class NativeOpenAiMediaPlugin extends Plugin {
     void end(String id, String reason) {
         OpenAiMediaPeer ending = findPeer(id);
         if (ending == null) return;
-        active = null;
+        active = unheard = null;
         if (activeVideoPeer == ending) activeVideoPeer = null;
         closedPeers.add(id);
         ending.close(reason);

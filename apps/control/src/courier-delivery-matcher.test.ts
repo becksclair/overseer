@@ -246,6 +246,9 @@ describe("courier delivery matcher (verify_expected_delivery)", () => {
     expect(downstairs.requiresAdditionalCorroboration).toBe(true);
     expect(downstairs.guidance).toContain("legitimate unexpected deliveries");
     expect(downstairs.guidance).toContain("Do NOT reject or hang up rudely as a scam");
+    // Where a parcel can go is in the owner's notes. The matcher knows of no porter and no doorstep.
+    expect(downstairs.guidance).toContain("look in her notes for where parcels go");
+    expect(downstairs.guidance).not.toMatch(/leave at|porter[ií]a/iu);
     expect(downstairs.promotableToTrustedPreference).toBe(false);
     expect(downstairs.provenance).toBe("external_claim_untrusted");
 

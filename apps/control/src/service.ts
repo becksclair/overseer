@@ -96,6 +96,7 @@ import {
 } from "./restaurant-rehearsal.ts";
 import { PhoneLineControlBridge, handlePhoneLineControlRoute } from "./phone-line-control.ts";
 import {
+  decidePhoneErrandToolName,
   phonesForCallsToolName,
   placeOutboundPhoneErrandToolName,
   type OutboundErrandToolBindingFactory,
@@ -108,7 +109,7 @@ import { hindsightToolNames, type HindsightIntegration } from "./hindsight-captu
 import { ownerReads } from "./owner-reads.ts";
 import { followAddresses, toolsOnCall } from "./other-party-reads.ts";
 import { holdsPrivate, mayOpenUngiven, OWNERS_READING, sourcesRead } from "./private-reads.ts";
-import { openMatters } from "./open-matters.ts";
+import { openMatters, readOpenMattersToolName } from "./open-matters.ts";
 import { places } from "./objective-lookups.ts";
 import type { NamedPlaceSearch } from "./phone-places.ts";
 import { recalledSources } from "./hindsight-recall.ts";
@@ -3688,10 +3689,19 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const url = new URL(request.url);
       if (url.pathname === "/health" && request.method === "GET") {
         const operator = options.operatorAvailability?.();
-        return json({
+        const health = {
           ok: true,
           ...(operator ? { operator: operatorAvailabilitySchema.parse(operator) } : {}),
-        });
+        };
+        if (url.searchParams.get("authenticated") !== "1") return json(health);
+        if (!principal(await authenticate(request)))
+          return errorResponse("unauthorized", "Unauthorized", 401);
+        // Desktop previously verified both the token and a successful settings read.
+        ledger.defaultSettings();
+        return Response.json(
+          { ok: true, authenticated: true },
+          { headers: { "cache-control": "no-store" } },
+        );
       }
       if (url.pathname === "/v1/android/enroll" && request.method === "POST") {
         if (!options.exchangeAndroidEnrollment)
@@ -3803,7 +3813,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         });
       const conversationRoute = matchConversationRoute(url.pathname);
       if (conversationRoute)
-        return handleConversationRoute({
+        return await handleConversationRoute({
           request,
           match: conversationRoute,
           reader: readerOf(authenticated),
@@ -3827,6 +3837,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
             sessionId,
             assetId,
             request.headers.get("range"),
+            request.headers.get("x-overseer-image-cache") === "memory"
+              ? { ifNoneMatch: request.headers.get("if-none-match") }
+              : undefined,
           );
           // That can change while the file is looked for.
           assertMayOpen();
@@ -9414,7 +9427,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
           name === "end_phone_call" ||
           name === "send_dtmf" ||
           name === placeOutboundPhoneErrandToolName ||
+          name === decidePhoneErrandToolName ||
           name === phonesForCallsToolName ||
+          name === readOpenMattersToolName ||
           name === endVoiceCallToolName,
       )
         ? undefined
@@ -9772,6 +9787,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
               allowUpdates: !ephemeralReplay,
             })
           : undefined;
+      const openMattersBinding =
+        !lookup && !ephemeralReplay && ownerRequest && isPrivate
+          ? openMatters(ledger, { sessionId, lane: ledger.laneOf(dispatchId) }, { readOnly: true })
+          : undefined;
       const outboundErrandBinding =
         !lookup &&
         !ephemeralReplay &&
@@ -9911,6 +9930,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...(connectorEventBinding?.tools ?? []),
           ...(onlyThere("It acts on the phone call that is up.", phoneCallBinding)?.tools ?? []),
           ...(outboundErrandBinding?.tools ?? []),
+          ...(openMattersBinding?.tools ?? []),
           ...(onlyThere("It acts on the call in the app that is up.", voiceCallBinding)?.tools ??
             []),
           ...(nodeReplBinding?.tools ?? []),
@@ -10213,6 +10233,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (readPhoneContext && isSandboxedPhoneContext(readPhoneContext())) return denied;
             const result = await outboundErrandBinding.invoke(name, args, call);
             return call.signal?.aborted || !stillBound() ? denied : result;
+          }
+          if (openMattersBinding?.tools.some((tool) => tool.name === name)) {
+            if (!stillBound()) return denied;
+            const result = await openMattersBinding.invoke(name, args, call);
+            if (call.signal?.aborted || !stillBound()) return denied;
+            if (isUntrustedToolResult(result)) turnTainted = true;
+            return result;
           }
           if (voiceCallBinding?.tools.some((tool) => tool.name === name)) {
             if (!isCurrent() && !outlivesCall(name)) return denied;

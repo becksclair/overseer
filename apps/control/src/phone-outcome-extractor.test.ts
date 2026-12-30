@@ -730,6 +730,114 @@ const priceMandate: NonNullable<PhoneOutcomeExtractionContext["mandate"]> = {
   partySize: 2,
 };
 const noticeMandate: typeof priceMandate = { ...priceMandate, requested: ["price", "notice"] };
+const moved = (
+  language: "es-ES" | "en",
+  lines: string[],
+  stated?: { etaOrTime?: number },
+  context: Partial<PhoneOutcomeExtractionContext> = {},
+  verdict: "agreed" | "changed" = "agreed",
+) =>
+  extractSpeakerAttributedOutcome(
+    lines.map((line) => turn("UserTurnFinal", line)),
+    true,
+    {
+      ...baseContext,
+      language,
+      goal: "Move the delivery of parcel EP-552 to Thursday 7 January",
+      mandate: { action: "transaction", requested: ["etaOrTime"] },
+      review: {
+        verdict,
+        evidence: lines.length - 1,
+        commitment: verdict === "agreed" ? "made" : "none",
+        stated,
+      },
+      scrubbedTurns: lines.map((text) => ({ text })),
+      ...context,
+    },
+  );
+
+describe("the time that was asked for", () => {
+  test.each([
+    ["es-ES", "Queda cambiada al jueves 7 de enero, entre las diez y las doce."],
+    ["es-ES", "Llega el jueves 7 de enero, de diez a doce."],
+    ["es-ES", "Llega el jueves 7 de enero por la mañana."],
+    ["en", "It comes on Thursday 7 January, between ten and twelve."],
+  ] as const)("is given if the review found it, in %s: %s", (language, said) => {
+    const outcome = moved(language, [said, "Vale."], { etaOrTime: 0 });
+    expect(outcome).toMatchObject({ classification: "confirmed", missingAnswers: [] });
+    expect(outcome.openQuestion).toBeUndefined();
+    // Another turn settled it, so this one is quoted as well.
+    expect(outcome.notes).toContain(said);
+  });
+
+  test("is missing if the review found none, whatever else has an hour", () => {
+    const said = "It is Thursday, I cannot tell you the hour. Another parcel is ready at 9:00.";
+    const outcome = moved("en", [said], {});
+    expect(outcome).toMatchObject({ classification: "partial", missingAnswers: ["pickup time"] });
+    expect(outcome.etaOrTime).toBeUndefined();
+    expect(outcome.acceptedTerms.etaOrTime).toBeUndefined();
+    // A review from before it was asked for the time says nothing of it.
+    expect(moved("en", [said]).missingAnswers).toEqual([]);
+  });
+
+  const yours = "Yours comes between ten and twelve.";
+
+  test.each([
+    ["another parcel's", "The other parcel is ready at 9:00."],
+    ["a corrected one", "It is ready at 9:00. Oh, wait."],
+  ])("is the one that the review found, not %s", (_which, other) => {
+    const outcome = moved("en", [other, yours, "Confirmed."], { etaOrTime: 1 });
+    expect(outcome.classification).toBe("confirmed");
+    expect(outcome.acceptedTerms.etaOrTime).toBe(`“${yours}”`);
+    for (const told of [outcome.notes, outcome.acceptedTermsSummary, outcome.followupEntry]) {
+      expect(told).toContain(yours);
+      expect(told).not.toContain("9:00");
+    }
+  });
+
+  test("is told in the venue's words though a pattern took another one from them", () => {
+    const said = `The other parcel is ready at 9:00. ${yours}`;
+    const outcome = moved("en", [said, "Confirmed."], { etaOrTime: 0 });
+    expect(outcome).toMatchObject({ classification: "confirmed" });
+    expect(outcome.notes).toContain(said);
+  });
+
+  test("comes from the appointment that was read, though only the time was asked for", () => {
+    const said = ["At five.", "On Thursday.", "Yes."];
+    const event = { title: "Visit", start: "2027-01-07T17:00", end: "2027-01-07T17:30" };
+    const settled = moved(
+      "en",
+      said,
+      { etaOrTime: 0 },
+      { reading: { appointment: "settled", event } },
+    );
+    expect(settled.etaOrTime).toBe("17:00");
+    const reading = { appointment: "unclear", day: "2027-01-07" } as const;
+    expect(moved("en", said, { etaOrTime: 0 }, { reading }).etaOrTime).toBeUndefined();
+  });
+
+  test("replaces the one from an earlier call once it is agreed, and not when it is only offered", () => {
+    const earlier = { etaOrTime: "ready at 9:00", price: "45 euros" };
+    const callback = { isCallback: true, previousTerms: earlier };
+    const given = moved("en", [`Actually, no. ${yours}`], { etaOrTime: 0 }, callback);
+    const merged = mergeAcceptedTerms(earlier, given, "en");
+    expect(merged).toMatchObject({ etaOrTime: `“Actually, no. ${yours}”`, price: "45 euros" });
+    expect(merged.summary).not.toContain("9:00");
+
+    // One that is too long to save as a time still ends the earlier one.
+    const long = `Actually, no. ${"The van starts in the north of the town. ".repeat(4)}${yours}`;
+    const late = moved("en", [long], { etaOrTime: 0 }, callback);
+    expect(late.notes).toContain(long);
+    expect(late.missingAnswers).toEqual([]);
+    expect(mergeAcceptedTerms(earlier, late, "en").etaOrTime).toBeUndefined();
+
+    const said = "We could also bring it between ten and twelve.";
+    const offered = moved("en", [said], { etaOrTime: 0 }, callback, "changed");
+    expect(offered.notes).toContain(said);
+    expect(mergeAcceptedTerms(earlier, offered, "en").etaOrTime).toBe("ready at 9:00");
+  });
+});
+
 describe("restaurant price enquiries", () => {
   const goal =
     "Pregunta cuánto nos costaría una paella de marisco para dos y si hay que encargarla con antelación.";

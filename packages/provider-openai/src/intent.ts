@@ -5865,6 +5865,8 @@ const CALLBACK_WAITS = {
 export type ErrandReview = {
   /** Absent when the reviewer could not tell. That is not a sign of a commitment. */
   commitment?: ErrandCommitment;
+  /** On a status call (`authority: "status"`), whether the venue holds an existing booking or order. */
+  venueHolds?: "yes" | "no" | "unclear";
   priceBasis?: "each" | "total";
   supportingTurns?: number[];
   noticeRequired?: boolean;
@@ -6421,7 +6423,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
         })),
         ...statedFields.map((field) => ({
           name: "stated_" + field,
-          instructions: `In which turn did the venue give ${STATED[field]}? Take the final one after any correction.`,
+          instructions: `In which turn did the venue give ${STATED[field]}? Take the final one after any correction.${field === "etaOrTime" ? " A range counts, such as between ten and twelve. A part of the day counts if the owner asked for no more than that." : ""}`,
           choices: [
             {
               value: "none",
@@ -6504,10 +6506,53 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
             },
           ],
         },
+        ...(authority === "status"
+          ? [
+              {
+                name: "venue_holds",
+                instructions:
+                  "By the end of this call, does the venue hold an existing booking, order or arrangement for this errand?",
+                choices: [
+                  {
+                    value: "yes",
+                    description:
+                      "The venue clearly confirmed that it holds a booking, order or arrangement for this errand.",
+                  },
+                  {
+                    value: "no",
+                    description:
+                      "The venue clearly established that it holds no booking, order or arrangement for this errand.",
+                  },
+                  {
+                    value: "unclear",
+                    description:
+                      "The venue did not check, could not tell, gave an ambiguous answer, or the call ended before it was clear.",
+                  },
+                ],
+              },
+            ]
+          : []),
         ...(actions ? PHONE_TASK_QUESTIONS : []),
         ...(authority === "transaction" ? BEYOND_QUESTIONS : []),
       ]);
       const selected = prices?.length ? extra.shift() : undefined;
+      /**
+       * A venue that names a price twice is asked about both, for the words around them differ. The
+       * model can then not say which one it is, though it is sure of the price.
+       */
+      const confidenceInPrice = (quoted: NonNullable<typeof quoteOptions>[number]) => {
+        const amountOf = ({ price, basis }: typeof quoted) => JSON.stringify([price.value, basis]);
+        const same = quoteOptions!.filter((option) => amountOf(option) === amountOf(quoted));
+        if (same.length === 1) return selected!.confidence;
+        // As the model counts its own: nothing for a guess among the answers, and one if it is sure.
+        // However often an amount was named, it is one answer, and "none" is one.
+        const guess = 1 / (new Set(quoteOptions!.map(amountOf)).size + 1);
+        const chance = same.reduce(
+          (sum, { value }) => sum + (selected!.probabilities[value] ?? 0),
+          0,
+        );
+        return Math.max(selected!.confidence, (chance - guess) / (1 - guess));
+      };
       const readback = turns.some((t) => t.speaker === "assistant") ? extra.shift() : undefined;
       let noticeRequired = false;
       const selectedConditions: ErrandReview["conditions"] = {};
@@ -6536,7 +6581,12 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
       const stated: NonNullable<ErrandReview["stated"]> = {};
       for (const field of statedFields) {
         const turn = extra.shift();
-        if (turn && turn.choice !== "none" && turn.confidence >= 0.5)
+        // Two turns that both give it share the confidence.
+        if (
+          turn &&
+          turn.choice !== "none" &&
+          (turn.probabilities.none ?? 1 - turn.confidence) <= 0.5
+        )
           stated[field] = Number(turn.choice.slice(5));
       }
       const wait = onlyQuoted ? extra.shift() : undefined;
@@ -6555,6 +6605,14 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
         return confidence < 0.5 ? { code, sure: false } : [];
       });
       const standing = extra.shift();
+      const holds = authority === "status" ? extra.shift() : undefined;
+      const venueHolds: ErrandReview["venueHolds"] = !holds
+        ? undefined
+        : holds.choice === "yes" && holds.confidence >= 0.75
+          ? "yes"
+          : holds.choice === "no" && holds.confidence >= 0.75
+            ? "no"
+            : "unclear";
       const [task, operation, navigation] = actions
         ? extra.splice(0, PHONE_TASK_QUESTIONS.length)
         : [];
@@ -6705,12 +6763,11 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
           !turn || turn.choice === "include" || (grounded && answers && turn.confidence < 0.75)
         );
       });
-      const price =
-        selected && selected.confidence >= 0.75 && selected.choice !== "none"
-          ? quoteOptions?.find((option) => option.value === selected.choice)
-          : null;
+      const quoted = quoteOptions?.find(({ value }) => value === selected?.choice);
+      const price = quoted && confidenceInPrice(quoted) >= 0.75 ? quoted : null;
       const findings = {
         ...(commitment ? { commitment } : {}),
+        ...(venueHolds ? { venueHolds } : {}),
         ...(codes.length ? { codes: given } : {}),
         ...(kinds.length ? { conditions: selectedConditions } : {}),
         ...(noticeRequired ? { noticeRequired: true } : {}),

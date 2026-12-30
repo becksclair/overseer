@@ -114,7 +114,7 @@ function sseReader(response: Response) {
   let done = false;
 
   return {
-    async nextEvent(): Promise<SseEvent | null> {
+    async nextEvent(timeoutMs?: number): Promise<SseEvent | null> {
       for (;;) {
         const separator = buffer.indexOf("\n\n");
         if (separator !== -1) {
@@ -130,7 +130,7 @@ function sseReader(response: Response) {
           return event;
         }
         if (done) return null;
-        const chunk = await readWithTimeout(reader.read(), "SSE event");
+        const chunk = await readWithTimeout(reader.read(), "SSE event", timeoutMs);
         if (chunk.done) {
           done = true;
           if (buffer.trim().length > 0) {
@@ -435,6 +435,26 @@ describe("PhoneLineControlBridge command stream", () => {
     const failedResponse = await failedPromise;
     expect(failedResponse.status).toBe(409);
     expect(await failedResponse.json()).toEqual(failedAck);
+  });
+
+  test("a quiet standby line gets six signals in two minutes and answers only three", async () => {
+    const bridge = new PhoneLineControlBridge({ authorizedDeviceId: DEVICE_ID });
+    activeBridges.push(bridge);
+    const { sse } = await openStream(bridge);
+    expect((await sse.nextEvent())?.event).toBe("connected");
+    const start = Date.now();
+    for (let i = 1; i <= 6; i++) {
+      const event = await sse.nextEvent(21_000);
+      expect(Date.now() - start).toBe(i * 20_000);
+      if (i % 2) {
+        expect(event?.event).toBe("");
+      } else {
+        expect(event?.data).toMatchObject({ type: "ping", commandId: event?.id });
+        bridge.recordCommandAck(ackBody(event!.id!), { kind: "device", deviceId: DEVICE_ID });
+      }
+    }
+    expect(bridge.snapshot().connected).toBe(true);
+    await sse.cancel();
   });
 
   test("counts a phone as gone after a while without a word, and keeps its stream", async () => {

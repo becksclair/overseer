@@ -14,6 +14,7 @@ import {
   type LiveDiagnostic,
 } from "./index.ts";
 import type { WorkState } from "./prompts/index.ts";
+import { RESULT_IS_IN } from "./prompts/phone-line.ts";
 
 ownClock();
 
@@ -1236,8 +1237,9 @@ describe("direct phone-call function events", () => {
           output,
           request: `Tuesday at eleven is taken.\n${handoff}`,
         });
-        // What makes her speak is the end of the result itself.
-        expect(told().at(-1)).toContain(String(output.summary).slice(-11));
+        // All of it is hers to know, and none of it is given to her to say.
+        expect(given().join("\n")).toContain(String(output.summary).slice(-11));
+        expect(told().at(-1)).toBe(RESULT_IS_IN.en);
         const before = given().length;
         for (const usage_ratio of [0.92, 0.31])
           socket.emit({
