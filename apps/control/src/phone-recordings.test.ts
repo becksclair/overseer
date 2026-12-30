@@ -163,3 +163,19 @@ test.skipIf(!Bun.which("ffmpeg"))(
     expect(readdirSync(folder)).toEqual([]);
   },
 );
+
+test("ZDR startup stops pending downloads and allows deletion without contacting the provider", async () => {
+  let fetched = false;
+  const { store, open } = fixture(async () => {
+    fetched = true;
+    throw new Error("unexpected fetch");
+  });
+  store.start("phone", "before-zdr", Date.now());
+  const restarted = open();
+  await restarted.resume(true);
+  expect(fetched).toBe(false);
+  expect(await restarted.request(read)).toEqual({ status: "failed" });
+  expect(await restarted.request(remove)).toEqual({ status: "absent" });
+  await open().resume(false);
+  expect(fetched).toBe(false);
+});

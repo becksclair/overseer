@@ -52,6 +52,10 @@ type PhoneLineSettingsRow = {
 
 export function migratePhoneLineSettings(database: Database): void {
   database.exec(`
+    CREATE TABLE IF NOT EXISTS phone_recording_choices (
+      session_id TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE,
+      enabled INTEGER NOT NULL CHECK (enabled IN (0,1))
+    ) STRICT;
     CREATE TABLE IF NOT EXISTS phone_line_settings (
       singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
       inbound_persona_id TEXT NOT NULL,

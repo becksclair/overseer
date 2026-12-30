@@ -1,3 +1,4 @@
+import { startSession } from "./main-conversation-fixture.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -1196,3 +1197,29 @@ test("Zero Data Retention reports recording as unavailable", async () => {
     recordPhoneCalls: false,
   });
 });
+
+test.each([true, false])(
+  "restart retains the first recording choice (%s) for this phone session",
+  (enabled) => {
+    const { ledgerPath } = makeTempState();
+    const first = new Ledger(ledgerPath);
+    startSession(first, "current", { phoneCall: true });
+    const settings = first.phoneLineSettings();
+    const changed = first.setPhoneLineSettings(settings.revision, {
+      ...settings,
+      recordPhoneCalls: enabled,
+    });
+    expect(first.phoneRecordingChoice("current", false)).toBe(enabled);
+    first.setPhoneLineSettings(changed.revision, { ...changed, recordPhoneCalls: !enabled });
+    first.close();
+    const reopened = new Ledger(ledgerPath);
+    try {
+      expect(reopened.phoneRecordingChoice("current", false)).toBe(enabled);
+      expect(reopened.phoneRecordingChoice("current", true)).toBe(false);
+      startSession(reopened, "next", { phoneCall: true });
+      expect(reopened.phoneRecordingChoice("next", false)).toBe(!enabled);
+    } finally {
+      reopened.close();
+    }
+  },
+);

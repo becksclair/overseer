@@ -12865,9 +12865,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   markPhoneCall(sessionId);
                   const existingMeta = phoneCallMeta.get(sessionId);
                   const phone = existingMeta ?? mergePhoneCallMeta(sessionId);
-                  phone.recordCalls ??=
-                    !options.recordingUnavailable &&
-                    ledger.phoneLineSettings().recordPhoneCalls === true;
+                  phone.recordCalls ??= ledger.phoneRecordingChoice(
+                    sessionId,
+                    !!options.recordingUnavailable,
+                  );
                   const bridge = options.phoneLineControl ?? service?.phoneLineControl;
                   const resolvedPhoneLineDeviceId =
                     phoneLineDeviceId ??

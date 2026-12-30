@@ -1,3 +1,4 @@
+import { saveRecording, type RecordingChunk } from "./recording-save.ts";
 import {
   Capacitor,
   registerPlugin,
@@ -404,6 +405,7 @@ type NativeBridge = {
 const isIPad = Capacitor.getPlatform() === "ios";
 const Native = registerPlugin<NativeBridge>("SecureCredential");
 const ChatMedia = registerPlugin<{
+  recordingChunk(part: RecordingChunk): Promise<void>;
   save(media: { url: string; title: string }): Promise<{ gallery: boolean }>;
   share(media: { url: string; title: string }): Promise<void>;
 }>("ChatMedia");
@@ -634,15 +636,7 @@ function deactivatePhoneInbox(reason?: string, options?: AndroidPhoneInboxDeacti
 const phoneInboxClient = createAndroidPhoneInboxClient({
   saveRecording: isIPad
     ? undefined
-    : async (blob) => {
-        const url = await new Promise<string>((resolve, reject) => {
-          const reader = new FileReader();
-          reader.addEventListener("load", () => resolve(String(reader.result)));
-          reader.addEventListener("error", () => reject(reader.error));
-          reader.readAsDataURL(blob);
-        });
-        await ChatMedia.save({ url, title: "Phone call.mp3" });
-      },
+    : (blob) => saveRecording(blob, (part) => ChatMedia.recordingChunk(part)),
   onUnlockOffer: (approve) => {
     approvePhoneCall = approve;
     unlockPhoneButton.hidden = !approve;

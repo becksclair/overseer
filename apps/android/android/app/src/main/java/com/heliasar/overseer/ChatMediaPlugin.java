@@ -15,12 +15,16 @@ import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 import java.io.ByteArrayInputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.IOException;
+import java.io.RandomAccessFile;
 import java.io.InputStream;
 import java.io.PushbackInputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.HashMap;
 import java.util.Locale;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -54,6 +58,60 @@ public final class ChatMediaPlugin extends Plugin {
             PhoneFiles.save(getContext(), fileName(title, mime), mime, bytes);
             return new JSObject().put("gallery", gallery);
         });
+    }
+
+    private final Map<String, RandomAccessFile> recordings = new HashMap<>();
+
+    @PluginMethod
+    public void recordingChunk(PluginCall call) {
+        io.execute(() -> {
+            String id = call.getString("id");
+            try {
+                RandomAccessFile complete = null;
+                synchronized (recordings) {
+                    if (io.isShutdown()) throw new IOException("Closed");
+                    if (Boolean.TRUE.equals(call.getBoolean("cancel"))) {
+                        discard(id);
+                    } else {
+                        complete = appendRecording(id, call.getLong("offset"), Base64.decode(call.getString("data"), Base64.DEFAULT),
+                                Boolean.TRUE.equals(call.getBoolean("last")));
+                    }
+                }
+                if (complete != null) {
+                    try (RandomAccessFile saved = complete) {
+                        saved.seek(0);
+                        try (InputStream input = new FileInputStream(saved.getFD())) {
+                            PhoneFiles.save(getContext(), "Phone call.mp3", "audio/mpeg", input);
+                        }
+                    }
+                }
+                call.resolve();
+            } catch (Exception error) {
+                synchronized (recordings) { discard(id); }
+                call.reject("Could not save recording.");
+            }
+        });
+    }
+
+    private RandomAccessFile appendRecording(String id, long offset, byte[] bytes, boolean last) throws IOException {
+        RandomAccessFile file = recordings.get(id);
+        if (file == null && offset == 0) {
+            File path = File.createTempFile("recording-", ".mp3", getContext().getCacheDir());
+            file = new RandomAccessFile(path, "rw");
+            recordings.put(id, file);
+            // Android keeps the open descriptor usable and reclaims it even after a process crash.
+            Files.delete(path.toPath());
+        }
+        if (file == null || file.getFilePointer() != offset) throw new IOException("Unexpected offset");
+        file.write(bytes);
+        return last ? recordings.remove(id) : null;
+    }
+
+    private void discard(String id) {
+        RandomAccessFile file = recordings.remove(id);
+        if (file != null) {
+            try { file.close(); } catch (IOException ignored) {}
+        }
     }
 
     @PluginMethod
@@ -205,5 +263,10 @@ public final class ChatMediaPlugin extends Plugin {
     }
 
     @Override
-    protected void handleOnDestroy() { io.shutdown(); }
+    protected void handleOnDestroy() {
+        io.shutdown();
+        synchronized (recordings) {
+            for (String id : recordings.keySet().toArray(new String[0])) discard(id);
+        }
+    }
 }

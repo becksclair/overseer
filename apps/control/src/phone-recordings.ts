@@ -36,7 +36,11 @@ export class PhoneRecordings {
       .run(crypto.randomUUID(), session, provider, started);
   }
 
-  async resume() {
+  async resume(zeroDataRetention = false) {
+    if (zeroDataRetention) {
+      this.db.query("UPDATE phone_recordings SET state = 'failed' WHERE state = 'pending'").run();
+      return;
+    }
     // Live retains stored sessions for 30 days, even if the first download failed.
     this.db
       .query("UPDATE phone_recordings SET state = 'pending' WHERE state = 'failed' AND started > ?")

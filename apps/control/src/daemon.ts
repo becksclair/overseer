@@ -1558,7 +1558,7 @@ async function startDaemon(
       noteLive(event);
     },
   });
-  if (!zdr) void phoneRecordings.resume().catch((error) => console.error(errorMessage(error)));
+  void phoneRecordings.resume(zdr).catch((error) => console.error(errorMessage(error)));
   const { token, publish: publishControlToken } = await resolveControlToken({
     environmentToken: process.env.OVERSEER_CONTROL_TOKEN,
     port,
