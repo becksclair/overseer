@@ -1047,6 +1047,30 @@ describe("direct phone-call function events", () => {
     },
   );
 
+  test("asks them for a moment, without a reason, if it has to wait", async () => {
+    const { gateway, socket, told } = await handOver({});
+    try {
+      await gateway.sendFunctionOutput({
+        voiceSessionId: "sess-phone",
+        providerSessionId: "live_phone_1",
+        providerCallId: "del-failed",
+        output: { status: "queued" },
+      });
+      expect(socket.sent.at(-1)).toMatchObject({
+        type: "session.commentary.append",
+        content: openAiPrompts("en").callWorkWaits,
+      });
+      // What comes of it can still answer the handoff.
+      expect(told()).toEqual([]);
+      for (const locale of ["en", "es-ES"] as const) {
+        const { callWorkWaits } = openAiPrompts(locale);
+        expect(new TextEncoder().encode(callWorkWaits).length).toBeLessThanOrEqual(APPEND_TOKENS);
+      }
+    } finally {
+      gateway.closeAll();
+    }
+  });
+
   test("restates it as private once the call was compacted, also with what had come in", async () => {
     const { gateway, socket, told } = await handOver({ activeTask: () => task });
     try {

@@ -716,6 +716,8 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
     "Eso no ha llegado al trabajo en curso y no se ha iniciado nada nuevo. Díselo en pocas palabras y que puede volver a pedirlo cuando acabe.",
   delegateFailed: (isBusy) =>
     `Esto se ha tomado por una petición nueva y no se ha iniciado nada para ello${isBusy ? ", porque aún había otro trabajo en marcha" : ". No consta el motivo"}. No queda guardado ni se intentará más tarde.`,
+  callWorkWaits:
+    "Lo que has pasado está guardado, pero aún no ha empezado. Sigue solo y se te dirá en qué queda, así que no vuelvas a pasarlo. Hasta entonces no hay nada hecho, y el mensaje tampoco ha llegado a nadie. Esto es solo para ti: si quien está al teléfono espera, pídele un momento. No le des ningún motivo ni le hables de otro trabajo o de otra llamada.",
   callWorkFailed: ({ outcome, reason }) =>
     `${
       {

@@ -2541,6 +2541,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const beginLooks = () => {
     for (const begin of waitingLooks) begin();
   };
+  /** The last look that has begun, and until when a caller waits for it. */
+  let lastLook: { commandId: string; until: number } | undefined;
+  /**
+   * The requests of callers that wait for a look to be over. Each stays here until it has the
+   * operator, so that nothing which has waited its turn takes that in between.
+   */
+  const behindLook = new Map<FunctionCall, () => void>();
   /** By command, the question of a request that waits for the owner's answer without the operator. */
   const parkedQuestions = new Map<string, NonNullable<ActiveTask["question"]>>();
   let coordinatorReportDelivery = Promise.resolve();
@@ -16171,6 +16178,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   }
 
   function drainQueues(): void {
+    for (const goOn of behindLook.values()) goOn();
     beginLooks();
     if (closing) return;
     const heads: [Line, QueueHead][] = [];
@@ -16179,7 +16187,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const queue = () => (read ??= ledger.queuedTaskDispatches());
     try {
       for (const line of allLines) {
-        let head = line.slot.free && readQueueHead(line, queue);
+        const isFree = line.slot.free && !(line.slot === workSlot && behindLook.size);
+        let head = isFree && readQueueHead(line, queue);
         if (head && line.lane === "chat" && movesWithSettings(head))
           head = readQueueHead(line, queue);
         if (head) heads.push([line, head]);
@@ -19388,8 +19397,48 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     }
   };
 
-  /** Requests of callers that are not saved yet, some until a goodbye is over. A stop waits for them. */
+  /**
+   * Requests of callers that are not saved yet, some until a goodbye or a look at the calendar is
+   * over. A stop waits for them.
+   */
   const callerRequests = new Set<Promise<void>>();
+
+  /**
+   * Until when a caller can wait for what has the operator. Only a look at the calendar after a call
+   * is over that soon, and not one that needs the owner first.
+   */
+  const lookUntil = () => {
+    const { task } = workSlot;
+    if (closing || !task || task.commandId !== lastLook?.commandId) return;
+    if (service.cardsWaitingFor(task.sessionId, task.taskId).length) return;
+    if (service.awaitsCardTurn(task.sessionId, task.taskId)) return;
+    return performance.now() < lastLook.until ? lastLook.until : undefined;
+  };
+
+  /** Lets a caller wait while such a look runs, and their line is up. */
+  const waitForLook = async (call: FunctionCall, connection: OpenAiConnection): Promise<void> => {
+    const { voiceSessionId, providerSessionId, providerCallId } = call;
+    const isLineUp = () =>
+      openAiConnections.get(voiceSessionId) === connection && connection.state === "ready";
+    const until = lookUntil();
+    if (until === undefined || !isLineUp()) return;
+    const { promise, resolve } = Promise.withResolvers<void>();
+    behindLook.set(call, () => {
+      if (lookUntil() === undefined || !isLineUp()) resolve();
+    });
+    const timer = setTimeout(resolve, until - performance.now());
+    options.openAiRealtime
+      ?.sendFunctionOutput({
+        voiceSessionId,
+        providerSessionId,
+        providerCallId,
+        output: { status: "queued" },
+        outcomeKnownAt: undefined,
+        restsOn: NOTHING,
+      })
+      .catch((error: unknown) => options.onError?.(error));
+    await promise.finally(() => clearTimeout(timer));
+  };
 
   /**
    * Ends a phone call if its assistant wants nothing else, and only while the operator, who else does
@@ -19844,8 +19893,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (answers && !answers.asksMore) return answerOnCall(call, answers);
     if (asking.length > 0 && hasHungUp(call))
       return handleLastWords(matchedLast(call, answers), comesAfter);
-    // There is one operator for everybody. A caller does not wait for other work, which may need the
-    // owner first, and hears nothing of it: their request goes to the owner as a message.
+    // There is one operator for everybody. A caller waits for a look at the calendar after a call.
+    // Other work may need the owner first, so then their request goes to the owner as a message. In
+    // neither case do they hear what has the operator.
     const isCaller = externalPhoneSession && connection.callerNumber !== undefined;
     const ownerLine =
       phoneEntry &&
@@ -19860,12 +19910,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       if (!isCaller || workSlot.free) return;
       const request = options.openAiRealtime?.phoneRequest?.({ voiceSessionId, providerSessionId });
       goodbye = await endsCall(call, connection, sanitizedDelegateInstruction);
+      if (!goodbye.hasEnded) await waitForLook(call, connection);
       // What was said meanwhile belongs to it. If the line is gone, nothing else brings it.
       if (request) sanitizedDelegateInstruction = await sanitized(request());
     };
     const preparing = prepare();
     if (isCaller) callerRequests.add(preparing);
-    await preparing.finally(() => callerRequests.delete(preparing));
+    await preparing.finally(() => {
+      callerRequests.delete(preparing);
+      behindLook.delete(call);
+    });
     if (asking.length > 0 && isActedOn(call)) return;
     // A new request replaces whatever was offered to be held, or is still being offered.
     endOffer(connection);
@@ -20103,6 +20157,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       if (!look) return undefined;
       if (!connection.externalPhone || !connection.toolContext) return false;
       const { promise, resolve } = Promise.withResolvers<boolean | undefined>();
+      const until = performance.now() + waitMs;
       let isKnown = false;
       const isStillLast = () =>
         !closing &&
@@ -20116,14 +20171,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         // nothing still has the thread of the one before, with the words of whoever that was with.
         if (
           mayBegin &&
-          (!lineOf.work.slot.free ||
+          (!workSlot.free ||
+            behindLook.size > 0 ||
             jobAlerts.isCallAtWork(sessionId, connection.providerSessionId) ||
             hasEarlierThread(sessionId, connection))
         )
           return;
         waitingLooks.delete(begin);
         try {
-          if (mayBegin) startLook(sessionId, connection, turn, stands);
+          if (mayBegin) startLook(sessionId, connection, turn, stands, until);
           resolve(mayBegin);
         } catch (error) {
           options.onError?.(error);
@@ -20152,9 +20208,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     connection: OpenAiConnection,
     turn: AfterCallTurn,
     stands: () => boolean,
+    until: number,
   ) => {
     const jobId = crypto.randomUUID();
     const commandId = crypto.randomUUID();
+    lastLook = { commandId, until };
     const command: Extract<CommandEnvelope, { type: "TaskSteer" }> = {
       protocolVersion: 1,
       sessionId,
@@ -21477,6 +21535,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     async close() {
       closing = true;
       jobAlerts.close();
+      for (const goOn of behindLook.values()) goOn();
       beginLooks();
       t3WatchNews.close();
       messageWakes?.close();

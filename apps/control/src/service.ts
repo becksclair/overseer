@@ -2698,6 +2698,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         if (!isQueued) {
           note("approval.queued", { session: sessionId });
           onQueued?.();
+          // Its work waits for the owner from here on, as with a card of its own.
+          options.onCardsChanged?.(sessionId);
         }
         const { promise, resolve } = Promise.withResolvers<void>();
         place.look = resolve;
