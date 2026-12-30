@@ -961,6 +961,10 @@ test("the reader knows what came of the work for a call, and who hung up", async
   expect(says("The caller hung up, or the line dropped")).toEqual([false, false, true, false]);
   expect(says("still at some of the work")).toEqual([false, false, true, false]);
   expect(says("still waits for an answer")).toEqual([false, false, false, true]);
+  // A choice made for the owner is theirs to change, whatever else came of the call.
+  expect(says("Renata Valli chose or accepted something for the owner")).toEqual(
+    asked.map(() => true),
+  );
   // What the owner reads below it would say otherwise.
   expect(says("they need do nothing")).toEqual([true, true, false, false]);
 });

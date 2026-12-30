@@ -73,22 +73,28 @@ test.each([
     persona: "kate-public",
     offers: ["for a parcel too", "take a message for Rebecca", "unless it is written in one of"],
     parcels: "Rebecca's email and notes may show which parcel is expected",
+    asks: "you can ask meanwhile",
+    leaves: "that they let you choose is hers to choose",
   },
   {
     locale: "es-ES",
     persona: "marta-public",
     offers: ["también por un paquete", "tomar un recado para Rebecca", "salvo que esté escrito"],
     parcels: "En el correo y las notas de Rebecca puede estar qué paquete se espera",
+    asks: "se lo puedes preguntar mientras tanto",
+    leaves: "que te den a elegir le toca elegirlo a ella",
   },
   {
     locale: "it-IT",
     persona: "renata-public",
     offers: ["anche per un pacco", "un messaggio per Rebecca", "a meno che non sia scritto"],
     parcels: "Nella posta e nelle note di Rebecca può esserci quale pacco si aspetta",
+    asks: "puoi chiederglielo intanto",
+    leaves: "che ti fanno scegliere li sceglie lei",
   },
 ] as const)(
   "whoever rings without a known matter is offered what she can do, and no place that nobody named ($locale)",
-  async ({ persona, offers, parcels }) => {
+  async ({ persona, offers, parcels, asks, leaves }) => {
     const skyphoneSkills = await loadSkyphoneSkills();
     const given = (callDirection: "inbound" | "outbound") =>
       buildExternalPublicPhoneInstructions({
@@ -98,7 +104,8 @@ test.each([
         skyphoneSkills,
         allowOwnerEscalation: false,
       }).instructions;
-    for (const words of offers) {
+    // What only the caller knows need not wait for the check, and a choice of the owner's stays theirs.
+    for (const words of [...offers, asks, leaves]) {
       expect(given("inbound")).toContain(words);
       expect(given("outbound")).not.toContain(words);
     }

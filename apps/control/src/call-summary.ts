@@ -225,6 +225,7 @@ const incomingPrompt = (
           `"appointments" is what became of each appointment that ${assistant} wanted to save for the call. The owner reads it right below your text, so do not repeat it, and say nothing that it contradicts.`,
         ]
       : []),
+    `If ${assistant} chose or accepted something for the owner, and nothing here shows that the owner wanted it so, say what it was and that they can still change it. That is open.`,
     `End with what is still open for the owner.${afterCall?.isStillAtWork || hasOpenErrand ? "" : " If nothing is, say plainly that they need do nothing and need not ring back."}`,
     'Return strict JSON only: {"isSpam":false,"report":"..."}',
     "isSpam is true only for a call that was plainly unwanted advertising, a scam or a recording. Its report is one short sentence. If in doubt, it is false.",
