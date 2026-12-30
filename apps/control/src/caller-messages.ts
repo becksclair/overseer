@@ -11,7 +11,6 @@ import {
   type Sources,
   type VoiceLocale,
 } from "@overseer/protocol";
-import { personaLanguage } from "@overseer/personas";
 import { phoneHandoffDialogue } from "@overseer/provider-openai";
 import { callClock } from "./call-clock.ts";
 import { readCleared } from "./call-limits.ts";
@@ -20,7 +19,8 @@ import { cardLanguage } from "./card-language.ts";
 import type { CallWork } from "./job-alerts.ts";
 import type { EventDraft, Ledger, TaskDispatch } from "./ledger.ts";
 import { inOneTransaction } from "./leg-reads.ts";
-import { hasLegs, IS_TYPED, isShownLeg } from "./main-conversation.ts";
+import { hasLegs } from "./main-conversation.ts";
+import { newestOwnerSession } from "./owner-sessions.ts";
 import { callOf, recordedSources, recordSources } from "./source-labels.ts";
 
 /** One message is a sentence or two, as noted on the call. Longer ones are in the chat. */
@@ -412,77 +412,6 @@ function callerMessage(
       displayed: true,
     },
   };
-}
-
-/** One column of the last event of this type in a part. SQLite would not take this index by itself. */
-const LAST = (leg: string, type: string, column: string, which = "TRUE") => `(
-  SELECT e.${column} FROM session_events e INDEXED BY session_events_type
-  WHERE e.session_id = ${leg}.session_id AND e.event_type = '${type}' AND ${which}
-  ORDER BY e.sequence DESC LIMIT 1)`;
-
-/**
- * When the owner last used a part of their conversation: by what they said or typed there, or by
- * their answer to a card or question of it. Empty if they never did. What anybody else does there
- * is no use, so neither a post nor an app that connects makes it the one for the next notice. An
- * answer in words is a turn where it was given. The receipt of one on the screen gets a later time
- * once its effect is known, and an app can have a wrong clock, so the earlier time counts.
- */
-const LAST_USED = (leg: string) => `max(
-  coalesce(
-    ${LAST(
-      leg,
-      "TaskAccepted",
-      "created_at",
-      // Whoever only speaks has many requests and typed none of them.
-      `e.sequence > coalesce(${LAST(leg, "UserTurnFinal", "sequence")}, 0) AND ${IS_TYPED("e")}`,
-    )},
-    ${LAST(leg, "UserTurnFinal", "created_at")}, ''),
-  coalesce((SELECT min(answer.received_at, answer.completed_at) FROM command_receipts answer
-    WHERE answer.session_id = ${leg}.session_id
-      AND answer.command_type IN ('ApprovalRespond', 'QuestionRespond', 'DraftRespond', 'DraftEdit')
-      AND answer.envelope_json ->> '$.source' IN ('desktop', 'android')
-    ORDER BY answer.rowid DESC LIMIT 1), ''))`;
-
-/**
- * The parts of the owner's conversation, the one that they used last first. Those that they never
- * used follow by their last event. Those that left memory come after all others, because no other
- * part can read what is written there.
- */
-export const ownerSessions = (database: Database): string[] =>
-  hasLegs(database)
-    ? database
-        .query<{ id: string }, []>(`
-          SELECT s.session_id AS id FROM conversation_legs leg
-          JOIN sessions s ON s.session_id = leg.session_id
-          LEFT JOIN session_events e
-            ON e.session_id = s.session_id AND e.sequence = s.last_event_sequence
-          WHERE ${isShownLeg("leg")}
-          ORDER BY leg.withheld, ${LAST_USED("leg")} DESC, e.created_at DESC, leg.rowid DESC
-        `)
-        .all()
-        .map(({ id }) => id)
-    : [];
-
-/** Where a message to the owner belongs if it was asked for in none of them. */
-export const newestOwnerSession = (database: Database): string | undefined =>
-  ownerSessions(database)[0];
-
-/**
- * The language in which the owner reads what Overseer writes to them: that of the conversation that
- * it belongs to, if it can still go there. Otherwise that of the one they used last, or before the
- * first one, of the voice that they chose for new ones. What they have to know reaches them in
- * English if none can be told.
- */
-export function ownerLanguage(ledger: Ledger, sessionId?: string): VoiceLocale {
-  try {
-    const isOpen = sessionId && ledger.conversation.isWithheld(sessionId) === false;
-    const chat = isOpen ? sessionId : newestOwnerSession(ledger.database);
-    return chat
-      ? cardLanguage(ledger, chat)
-      : personaLanguage(ledger.personaPackage(ledger.defaultSettings().settings.persona_id));
-  } catch {
-    return "en";
-  }
 }
 
 /**

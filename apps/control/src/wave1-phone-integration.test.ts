@@ -1185,6 +1185,53 @@ describe("Wave 1 phone end-to-end integration", () => {
     },
   );
 
+  test.each([
+    ["Spanish", "marta"],
+    ["English", "sky"],
+  ])("a call asks the owner in %s, as in the chat that wanted it", async (language, persona) => {
+    const fixture = await createWave1Fixture({ phoneLinePersona: "kate-public" });
+    const { ledger } = fixture;
+    const sessionId = "wave1-errand-language";
+    try {
+      startSession(ledger, "wanted-it", { persona });
+      exchange(ledger, "wanted-it", "Call them.", "I will.");
+      startSession(ledger, "used-since", { persona: persona === "sky" ? "marta" : "sky" });
+      exchange(ledger, "used-since", "Hello.", "Hello.");
+      ledger.phoneErrands.createErrand({
+        errandId: "errand",
+        originatingSessionId: "wanted-it",
+        venueName: "Restaurante Menta",
+        normalizedPhone: "+34910555123",
+        goal: "Book a table",
+        state: "active",
+        activePhoneSessionId: sessionId,
+      });
+      const session = await openPhoneSession(fixture, sessionId, {
+        sessionChannel: "phone_call",
+        callerNumber: OWNER_NUMBER,
+        callDirection: "outbound",
+        outboundBrief: "Call Restaurante Menta to book a table.",
+      });
+      try {
+        const operator = await delegateToOperator(
+          fixture,
+          session,
+          sessionId,
+          "language-delegate",
+          "Ask about the terrace.",
+        );
+        const asks = operator.contexts[0]!.tools!.tools.find(
+          ({ name }) => name === "escalate_to_owner",
+        );
+        expect(asks!.description).toContain(`Bex reads all of it in ${language},`);
+      } finally {
+        session.socket.close();
+      }
+    } finally {
+      await fixture.close();
+    }
+  });
+
   test("public persona surnames and skyphone skills apply on phone_call sessions for marta-public/kate-public and never on standard sessions", async () => {
     const fixture = await createWave1Fixture({ phoneLinePersona: "marta-public" });
     try {

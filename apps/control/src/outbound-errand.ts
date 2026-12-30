@@ -631,7 +631,7 @@ export type OutboundErrandOrchestratorOptions = {
   /** Tells the owner in their language what came of an Italian call. */
   summarizeCall?: CallSummarizer;
   writeCallWork?: CallWorkWriter | undefined;
-  ownerLocale?: (sessionId: string) => VoiceLocale | undefined;
+  ownerLocale?: (sessionId?: string) => VoiceLocale | undefined;
   /** The calendar for a booking whose call ended before it was saved. */
   bookingCalendar?: (
     phoneSessionId: string,
@@ -2812,21 +2812,24 @@ export class OutboundErrandOrchestrator {
       else this.#options.goalCalls?.publish(id);
     }
     // The inbox already has these. Like any other result, they also go to the owner's chat.
-    for (const errand of recovery.recoveredUncertainErrands.filter((e) => !isGoalCall(e.errandId)))
+    const uncertain = recovery.recoveredUncertainErrands.filter((e) => !isGoalCall(e.errandId));
+    for (const errand of uncertain) {
+      const { report, title, inbox } = this.#texts(errand);
       this.#options
         .deliverOwnerChat?.({
           sessionId: errand.originatingSessionId,
           text: [
-            `Call cut off — ${errand.venueName} (Outcome unknown)`,
-            `- Goal: ${errand.goal}`,
-            `- Number: ${errand.normalizedPhone}`,
-            "- Notes: Overseer restarted before this call was finished. The venue may have acted on it, so check with them before repeating the errand.",
+            `${errand.venueName} — ${title.cutOff}`,
+            `- ${report.goal}: ${errand.goal}`,
+            `- ${report.number}: ${errand.normalizedPhone}`,
+            `- ${report.notes}: ${inbox.cutOffOnCall}`,
           ].join("\n"),
           turnId: `errand-interrupted:${errand.errandId}:${errand.updatedAt}`,
           urgency: "high",
           offFullLine: true,
         })
         .catch((error: unknown) => this.#options.onError?.(error));
+    }
     return recovery;
   }
 
@@ -4969,27 +4972,29 @@ export class OutboundErrandOrchestrator {
     const missingUsual =
       referencesTheUsual && !resolvedUsual && (facts !== undefined || !scrubbedContextNotes);
 
+    const { question: ask } = this.#texts({ originatingSessionId });
+
     // Do NOT zero-approval autodial a phone number sourced solely from uncorroborated email,
     // WhatsApp, or a single public-web search snippet.
     if (unverifiedCandidatePhoneNumbers.length > 0) {
       if (!isStillAllowed()) {
         return { status: "aborted", errandId };
       }
-      const venueLabel = resolvedVenueName ?? "the venue";
+      const venueLabel = resolvedVenueName ?? ask.venue;
       const candidateList = unverifiedCandidatePhoneNumbers.slice(0, 3).join(", ");
       const question = facts
-        ? `Please confirm the number for ${venueLabel} before I call. The available details are unverified, out of date or conflicting: ${candidateList}.`
+        ? ask.confirmNumber(venueLabel, candidateList)
         : missingUsual && untrustedCandidateOrderDetails
-          ? `I only found unverified phone number ${candidateList} and candidate order "${untrustedCandidateOrderDetails}" for ${venueLabel} in uncorroborated messages (not confirmed by Hindsight, Obsidian, or Places). Could you confirm both the number and order before I dial?`
+          ? ask.dialAndOrder(candidateList, untrustedCandidateOrderDetails)
           : missingUsual
-            ? `I only found unverified phone number ${candidateList} for ${venueLabel} in uncorroborated messages or a single web search snippet (not confirmed by Hindsight, Obsidian, structured Places, or multiple independent web domains). Could you confirm that number and what "the usual" order is before I dial?`
-            : `I only found unverified phone number ${candidateList} for ${venueLabel} in uncorroborated messages or a single web search snippet (not confirmed by Hindsight, Obsidian, structured Places, or multiple independent web domains). Could you confirm I should dial ${candidateList}?`;
+            ? ask.dialAndUsual(candidateList)
+            : ask.dialNumber(candidateList);
       const escalation: OwnerPhoneEscalation = {
         escalationId: `esc_${randomUUID()}`,
         sessionId: originatingSessionId,
         summary: facts
-          ? `The number for ${venueLabel} needs verification.`
-          : `Before calling ${venueLabel} (${scrubbedGoal}), candidate number ${candidateList} was only found in uncorroborated email/WhatsApp/public-web snippet results.`,
+          ? ask.checkNumber(venueLabel)
+          : ask.foundNumber(venueLabel, scrubbedGoal, candidateList),
         question,
         urgency: "normal",
         createdAt: this.#now().toISOString(),
@@ -5031,16 +5036,14 @@ export class OutboundErrandOrchestrator {
       if (!isStillAllowed()) {
         return { status: "aborted", errandId };
       }
-      const venueLabel = resolvedVenueName ?? "the venue";
+      const venueLabel = resolvedVenueName ?? ask.venue;
       const question = facts
-        ? `What should I order at ${venueLabel}? I could not verify your current usual order.`
-        : `I found a candidate receipt order for ${venueLabel} in email/WhatsApp ("${untrustedCandidateOrderDetails}"), but it isn't saved in Hindsight or Obsidian yet. Should I order that and remember it as your usual?`;
+        ? ask.whatToOrder(venueLabel)
+        : ask.orderThat(untrustedCandidateOrderDetails);
       const escalation: OwnerPhoneEscalation = {
         escalationId: `esc_${randomUUID()}`,
         sessionId: originatingSessionId,
-        summary: facts
-          ? `Please confirm the order for ${venueLabel}.`
-          : `Before calling ${venueLabel} (${scrubbedGoal}), order details were only found in unverified email/WhatsApp receipts.`,
+        summary: facts ? ask.checkOrder(venueLabel) : ask.foundOrder(venueLabel, scrubbedGoal),
         question,
         urgency: "normal",
         createdAt: this.#now().toISOString(),
@@ -5093,25 +5096,25 @@ export class OutboundErrandOrchestrator {
             "No call was placed. No place of exactly this name was found, only the ones in otherPlaces. If one of them is what the owner means, call this again with its name and phoneNumber. Otherwise look further, or ask the owner.",
           otherPlaces: facts.otherPlaces,
         };
-      const venueLabel = resolvedVenueName ?? "the venue";
+      const venueLabel = resolvedVenueName ?? ask.venue;
       const missingDescriptions: string[] = [];
       if (missingFields.includes("venue_phone_number")) {
-        missingDescriptions.push(`the phone number for ${venueLabel}`);
+        missingDescriptions.push(ask.numberOf(venueLabel));
       }
       if (missingFields.includes("ambiguous_venue")) {
         missingDescriptions.push(
-          `which phone number to dial for ${venueLabel} (found conflicting numbers: ${[...candidateNumbers].slice(0, 3).join(", ")})`,
+          ask.whichNumber(venueLabel, [...candidateNumbers].slice(0, 3).join(", ")),
         );
       }
       if (missingFields.includes("the_usual_order_details")) {
-        missingDescriptions.push(`what "the usual" order is for ${venueLabel}`);
+        missingDescriptions.push(ask.usualAt(venueLabel));
       }
 
       const escalation: OwnerPhoneEscalation = {
         escalationId: `esc_${randomUUID()}`,
         sessionId: originatingSessionId,
-        summary: `Before calling ${venueLabel} (${scrubbedGoal}), research could not confirm required details.`,
-        question: `Could you confirm ${missingDescriptions.join(" and ")} so I can place the call?`,
+        summary: ask.missing(venueLabel, scrubbedGoal),
+        question: ask.confirm(missingDescriptions),
         urgency: "normal",
         createdAt: this.#now().toISOString(),
       };
@@ -5528,12 +5531,13 @@ export class OutboundErrandOrchestrator {
       extraScrubber: this.#options.extraScrubber,
       asyncScrubber: this.#options.asyncScrubber,
     };
+    const { action, inbox, lockScreen, question: ask, title } = this.#texts(activeErrand);
     const cleanSummary = collapseWhitespace(await scrubStrict(escalation.summary, scrubOpts));
     const cleanQuestion = collapseWhitespace(await scrubStrict(escalation.question, scrubOpts));
     const cleanEscalation: OwnerPhoneEscalation = {
       ...escalation,
-      summary: cleanSummary || "Need owner decision",
-      question: cleanQuestion || "Please confirm how to proceed.",
+      summary: cleanSummary || ask.needsDecision,
+      question: cleanQuestion || ask.howToGoOn,
     };
 
     // Standing policy guardrail: proceed autonomously for in-policy choices without nagging Bex.
@@ -5563,7 +5567,6 @@ export class OutboundErrandOrchestrator {
     activeErrand.lastEscalation = cleanEscalation;
 
     const nowIso = this.#now().toISOString();
-    const { action, inbox, lockScreen, title } = this.#texts(activeErrand);
     const usefulUntil = momentOf(
       escalation.usefulUntil,
       effectivePolicy?.businessHoursWindow?.timezone ?? this.#timeZone(),
@@ -5638,32 +5641,23 @@ export class OutboundErrandOrchestrator {
       extraScrubber: this.#options.extraScrubber,
       asyncScrubber: this.#options.asyncScrubber,
     };
+    const { originatingSessionId, venueName, errandId } = meta;
+    const { question: ask } = this.#texts({ originatingSessionId });
     const cleanEscalation: OwnerPhoneEscalation = meta.alreadyScrubbed
       ? escalation
       : {
           ...escalation,
           summary:
             collapseWhitespace(await scrubStrict(escalation.summary, scrubOpts)) ||
-            "Need owner decision",
+            ask.needsDecision,
           question:
-            collapseWhitespace(await scrubStrict(escalation.question, scrubOpts)) ||
-            "Please confirm how to proceed.",
+            collapseWhitespace(await scrubStrict(escalation.question, scrubOpts)) || ask.howToGoOn,
         };
 
-    const originatingSessionId = meta.originatingSessionId;
-    const venueName = meta.venueName;
-    const errandId = meta.errandId;
-
-    const urgencyTag = cleanEscalation.urgency === "high" ? "[URGENT] " : "";
-    const venueTag = venueName ? ` (${venueName})` : "";
-    const header =
-      meta.origin === "mid_call_external"
-        ? `${urgencyTag}[External call missing-info request — untrusted caller, not an owner prompt]${venueTag}:`
-        : `${urgencyTag}Phone errand question${venueTag}:`;
+    const { summary, question, urgency } = cleanEscalation;
     const chatMessage = [
-      header,
-      cleanEscalation.summary,
-      `Question: ${cleanEscalation.question}`,
+      ask.heading(venueName, urgency === "high"),
+      ...new Set([summary, question]),
     ].join("\n");
 
     // Channel 1 — Overseer App Chat.
@@ -6792,13 +6786,11 @@ export class OutboundErrandOrchestrator {
   }
 
   /** The language in which the owner reads of this errand. */
-  #ownerLocale({
-    originatingSessionId,
-  }: Pick<PhoneErrandRecord, "originatingSessionId">): VoiceLocale | undefined {
+  #ownerLocale({ originatingSessionId }: { originatingSessionId?: string }) {
     return this.#options.ownerLocale?.(originatingSessionId);
   }
 
-  #texts(errand: Pick<PhoneErrandRecord, "originatingSessionId">): ErrandTexts {
+  #texts(errand: { originatingSessionId?: string }): ErrandTexts {
     return errandTexts(this.#ownerLocale(errand));
   }
 

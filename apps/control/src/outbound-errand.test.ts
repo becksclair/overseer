@@ -5010,10 +5010,9 @@ describe("Wave 4A security and correctness regressions", () => {
       });
     }
     expect(chats).toHaveLength(3);
-    expect(chats[0]!.text).toContain(
-      "[External call missing-info request — untrusted caller, not an owner prompt]",
+    expect(chats[0]!.text).toBe(
+      "Question about the call to Kebab El Sol:\nVenue question 1\nConfirm choice 1?",
     );
-    expect(chats[0]!.text).toContain("Kebab El Sol");
 
     const fourth = await orchestrator.handleOwnerEscalation(
       makeEscalation({

@@ -11,6 +11,7 @@ export const CALLS_STOPPED = "Further calls stopped. Check anything already agre
 
 /** What Overseer itself tells the owner of a goal's calls and payments when nobody writes it. */
 const EN = {
+  checksFailed: "Several checks couldn’t finish. They’ll retry automatically.",
   call: {
     state: (state: PhoneErrandState) => state.replaceAll("_", " "),
     booked: "A booking was agreed on the call. Check the confirmation for details.",
@@ -111,6 +112,7 @@ const ES_STATES: Record<PhoneErrandState, string> = {
 const toContact = (recipient: string) => (recipient ? `a ${recipient}` : "al contacto");
 
 const ES: GoalTexts = {
+  checksFailed: "Varias comprobaciones no han podido terminar. Se repetirán solas.",
   call: {
     state: (state) => ES_STATES[state],
     booked: "En la llamada se acordó una reserva. Mira los detalles en la confirmación.",

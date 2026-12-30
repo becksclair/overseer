@@ -70,8 +70,7 @@ import {
   voiceTroubleOf,
 } from "@overseer/provider-openai";
 import { NotReadAsWritten } from "@overseer/provider-openai/read-aloud";
-import { ownerLanguage } from "./caller-messages.ts";
-import { cardLanguage } from "./card-language.ts";
+import { cardLanguage, ownerLanguage } from "./card-language.ts";
 import { CallConnectLatencyStore } from "./call-latency-store.ts";
 import { asOfThread, type DeliveryThread } from "./delivery-thread.ts";
 import { goesOnStill, LANES } from "./operator-lanes.ts";
@@ -8586,7 +8585,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             ? bindOwnerEscalationTool({
                 sessionId,
                 isAuthorized: isCurrent,
-                ownerLanguage: ownerLanguage(ledger),
+                ownerLanguage: cardLanguage(ledger, sessionId),
                 onEscalate: options.onOwnerEscalation,
                 asyncScrubber: options.phoneDataScrubber,
               })

@@ -7,6 +7,7 @@ import { z } from "zod";
 import { task } from "./brain-driver-fixture.ts";
 import { ownerLanguage } from "./card-language.ts";
 import { addDiagnosticSink } from "./diagnostic-note.ts";
+import { goalTexts } from "./goal-texts.ts";
 import { Ledger } from "./ledger.ts";
 import { exchange, startSession } from "./main-conversation-fixture.ts";
 import { considerMessages } from "./message-runner.ts";
@@ -782,6 +783,40 @@ test("she sees current checks and recent words even with conflicting installed t
     await clock.until(() => ledger.objectives.read(made.objective.id)?.lastCheck);
   } finally {
     finish.resolve();
+    await runtime.close();
+    ledger.close();
+  }
+});
+
+test("a goal that cannot be checked says so in the language of its chat", async () => {
+  using clock = stoppedClock();
+  const ledger = new Ledger(":memory:");
+  ledger.operatorDriver = "brain";
+  startSession(ledger, "owner", { persona: "marta" });
+  const runtime = await createOperatorRuntime({
+    ledger,
+    operators: managerFor(new FakeOperator()),
+    ...fixture().options,
+    objectiveRunner: {
+      offers: () => [],
+      run: async () => {
+        throw new Error("No provider");
+      },
+    },
+  });
+  try {
+    const turn = { sessionId: "owner", id: exchange(ledger, "owner", "Míralo.", "Lo miro.") };
+    const often = { every: { minutes: 60 }, next: { kind: "wake" as const } };
+    const made = ledger.objectives.create(
+      { title: "Entradas", goal: "Dos entradas", ...often, seenOpen: [] },
+      { by: "kate", sources: [], turn },
+    );
+    if (!made.ok) throw new Error(made.reason);
+    const alerts = () => ledger.phoneErrands.listInboxItems({ kind: "job_result" });
+    await clock.skip(2 * 60 * 60_000);
+    await until(() => alerts().length);
+    expect(alerts()[0]!.summary).toContain(goalTexts("es-ES").checksFailed);
+  } finally {
     await runtime.close();
     ledger.close();
   }
