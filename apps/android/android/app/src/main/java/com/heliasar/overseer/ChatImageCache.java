@@ -14,7 +14,7 @@ import okio.Okio;
 /** In-memory only. A matching, authenticated 304 is required for every reuse. */
 final class ChatImageCache implements Interceptor {
     private static final long BUDGET = 8L * 1024 * 1024;
-    private record Key(String url, String client) {}
+    private record Key(String url, String client, boolean webp) {}
     private record Image(String tag, MediaType type, byte[] bytes) {}
     private final LinkedHashMap<Key, Image> images = new LinkedHashMap<>(16, 0.75f, true);
     private long size;
@@ -44,10 +44,14 @@ final class ChatImageCache implements Interceptor {
         if (request.header("Range") != null || !id.matches("[0-9a-f]{64}"))
             return chain.proceed(request);
 
-        Key key = new Key(request.url().toString(), request.header("X-Client-Id"));
+        boolean display = "webp".equals(request.header("X-Overseer-Display"));
+        Key original = new Key(request.url().toString(), request.header("X-Client-Id"), false);
+        Key variant = new Key(original.url, original.client, true);
+        Key key;
         Image cached;
         long started;
         synchronized (this) {
+            key = display && images.containsKey(variant) ? variant : original;
             cached = images.get(key);
             started = generation;
         }
@@ -71,8 +75,10 @@ final class ChatImageCache implements Interceptor {
         ResponseBody body = response.body();
         long length = body.contentLength();
         MediaType type = body.contentType();
+        boolean webp = display && ("W/\"" + id + ".webp\"").equals(tag)
+            && type != null && type.subtype().equals("webp");
         if (response.code() != 200 || type == null || !type.type().equals("image")
-                || length < 1 || length > BUDGET || !("\"" + id + "\"").equals(tag)
+                || length < 1 || length > BUDGET || (!webp && !("\"" + id + "\"").equals(tag))
                 || response.cacheControl().noStore() || !response.cacheControl().mustRevalidate())
             return response;
 
@@ -84,7 +90,7 @@ final class ChatImageCache implements Interceptor {
                 if (n > 0) {
                     sink.copyTo(copy, sink.size() - n, n);
                     if (copy.size() == length)
-                        put(started, key, new Image(tag, type, copy.readByteArray()));
+                        put(started, webp ? variant : original, new Image(tag, type, copy.readByteArray()));
                 }
                 return n;
             }

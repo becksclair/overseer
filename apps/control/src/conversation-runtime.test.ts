@@ -7,6 +7,7 @@ import {
   type ConversationPage,
 } from "@overseer/protocol";
 import { arrival, roundTrip } from "@overseer/test-support";
+import { DisplayImages } from "./display-images.ts";
 import { AttachmentStore } from "./attachments.ts";
 import { CallRecords } from "./call-records.ts";
 import { connectCall, delegate } from "./conversation-fixture.ts";
@@ -531,6 +532,38 @@ test("a phone opens a file of another leg only while its chat shows it", async (
   expect(await open("desk", "plan", "phone")).toBe("plan");
   revokePhone(ledger, "phone");
   expect(await open("desk", "plan", "phone")).toBe(404);
+});
+
+test("only an authorized display may use a prepared copy, including after a cache restart", async () => {
+  const id = "b".repeat(64);
+  showPicture(id);
+  const path = `/v1/sessions/${id}/assets/${id}`;
+  const view = (headers: Record<string, string> = {}) =>
+    fetch(`http://127.0.0.1:${runtime.port}${path}`, {
+      headers: { ...headersOf("phone"), "X-Overseer-Image-Cache": "memory", ...headers },
+    });
+  const display = { "X-Overseer-Display": "webp" };
+  const spy = spyOn(DisplayImages.prototype, "get").mockReturnValue(
+    new Blob(["copy"], { type: "image/webp" }),
+  );
+  const conditional = { "If-None-Match": `W/"${id}.webp"` };
+  try {
+    const first = await view(display);
+    expect(first.headers.get("content-type")).toBe("image/webp");
+    expect(first.headers.get("content-length")).toBe("4");
+    expect(first.headers.get("etag")).toBe(conditional["If-None-Match"]);
+    expect(await first.text()).toBe("copy");
+    expect(await (await view(conditional)).text()).toBe("picture");
+    expect(await (await get(path, "phone")).text()).toBe("picture");
+    expect(await (await view({ ...display, Range: "bytes=0-2" })).text()).toBe("pic");
+    expect((await view({ ...display, "If-None-Match": `"${id}"` })).status).toBe(304);
+  } finally {
+    spy.mockRestore();
+  }
+  expect((await view({ ...display, ...conditional })).status).toBe(304);
+  expect(await (await view(display)).text()).toBe("picture");
+  ledger.conversation.withhold(id);
+  expect((await view({ ...display, ...conditional })).status).toBe(404);
 });
 
 test("every repeat image view needs current permission even with the exact validator", async () => {

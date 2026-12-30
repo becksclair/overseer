@@ -72,7 +72,15 @@ type SharpInstance = {
   }): SharpInstance;
   png(options?: { compressionLevel?: number; palette?: boolean; quality?: number }): SharpInstance;
   jpeg(options?: { quality?: number; mozjpeg?: boolean }): SharpInstance;
-  webp(options?: { quality?: number }): SharpInstance;
+  webp(options?: {
+    quality?: number;
+    lossless?: boolean;
+    exact?: boolean;
+    effort?: number;
+  }): SharpInstance;
+  ensureAlpha(): SharpInstance;
+  raw(): SharpInstance;
+  toBuffer(): Promise<Buffer<ArrayBuffer>>;
   toBuffer(options: { resolveWithObject: true }): Promise<{ data: Buffer; info: SharpOutputInfo }>;
 };
 
@@ -121,7 +129,7 @@ export function resolveSharpModulePath(overridePath?: string): string | undefine
   return undefined;
 }
 
-function loadSharp(overridePath?: string): SharpConstructor | undefined {
+export function loadSharp(overridePath?: string): SharpConstructor | undefined {
   const modulePath = resolveSharpModulePath(overridePath);
   if (!modulePath) return undefined;
 

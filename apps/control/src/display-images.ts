@@ -1,0 +1,97 @@
+import { MAX_DISPLAY_ASSET_BYTES } from "@overseer/protocol";
+import { loadSharp } from "./image-fit.ts";
+
+// Ignore only chunks that cannot change the image. In particular, keep the original
+// for animation, orientation, colour profiles, HDR and more than eight bits per channel.
+const plainChunks = new Set([
+  "IHDR",
+  "PLTE",
+  "IDAT",
+  "tRNS",
+  "tEXt",
+  "zTXt",
+  "iTXt",
+  "tIME",
+  "pHYs",
+]);
+
+function plainPng(png: Buffer) {
+  if (
+    png.length < 33 ||
+    png.toString("hex", 0, 8) !== "89504e470d0a1a0a" ||
+    png.toString("ascii", 12, 16) !== "IHDR" ||
+    png[24]! > 8
+  )
+    return false;
+  // Bound the two decoded RGBA buffers independently of compressed input size.
+  if (png.readUInt32BE(16) * png.readUInt32BE(20) * 4 > MAX_DISPLAY_ASSET_BYTES) return false;
+  for (let offset = 8; offset + 12 <= png.length;) {
+    const name = png.toString("latin1", offset + 4, offset + 8);
+    offset += 12 + png.readUInt32BE(offset);
+    if (name === "IEND") return offset === png.length;
+    if (!plainChunks.has(name)) return false;
+  }
+  return false;
+}
+
+export async function losslessWebp(bytes: Uint8Array): Promise<Blob | undefined> {
+  const png = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (!plainPng(png)) return;
+  const sharp = loadSharp();
+  if (!sharp) return;
+  const webp = await sharp(png).webp({ lossless: true, exact: true, effort: 3 }).toBuffer();
+  if (webp.length >= png.length) return;
+  // Some encoder versions silently discard RGB under fully transparent pixels.
+  const pixels = (input: Buffer) =>
+    sharp(input).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+  const a = await pixels(png);
+  const b = await pixels(webp);
+  if (a.info.width !== b.info.width || a.info.height !== b.info.height || !a.data.equals(b.data))
+    return;
+  return new Blob([webp], { type: "image/webp" });
+}
+
+/** Per attachment store. Only the original is durable. A miss never stalls a display. */
+export class DisplayImages {
+  private readonly copies = new Map<string, Blob | undefined>();
+  private readonly pending = new Map<string, Promise<void>>();
+  private tail = Promise.resolve();
+  private queued = 0;
+  private retained = 0;
+
+  constructor(private readonly encode = losslessWebp) {}
+
+  get(id: string) {
+    return this.copies.get(id);
+  }
+
+  prepare(id: string, size: number, read: () => Uint8Array | Promise<Uint8Array>) {
+    if (this.copies.has(id)) return;
+    const existing = this.pending.get(id);
+    if (existing) return existing;
+    if (this.queued + size > MAX_DISPLAY_ASSET_BYTES || this.pending.size >= 128) return;
+
+    this.queued += size;
+    const job = this.tail.then(async () => {
+      let copy: Blob | undefined;
+      try {
+        copy = await this.encode(await read());
+      } catch {
+        // A missing file or decoder leaves the original response untouched.
+      } finally {
+        this.copies.set(id, copy);
+        this.retained += copy?.size ?? 0;
+        while (this.retained > MAX_DISPLAY_ASSET_BYTES || this.copies.size > 128) {
+          const first = this.copies.keys().next().value!;
+          this.retained -= this.copies.get(first)?.size ?? 0;
+          this.copies.delete(first);
+        }
+        this.queued -= size;
+        this.pending.delete(id);
+      }
+    });
+    this.pending.set(id, job);
+    this.tail = job;
+    return job;
+  }
+}
