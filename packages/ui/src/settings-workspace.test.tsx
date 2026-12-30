@@ -26,6 +26,18 @@ test("a new chat shows its acknowledged identity and pacing, including the reada
   expect(view).not.toContain("In this call");
 });
 
+const drawsWaves = (personaId: string) =>
+  /settings-portrait"[^>]*><svg/.test(
+    renderToStaticMarkup(
+      <SessionSummary active={false} next={{ ...next, personaId }} unsaved={[]} />,
+    ),
+  );
+
+test("every persona has the portrait, and only the plain one draws the waves", () => {
+  const personas = ["sky", "marta", "renata", "marta-public", "base"];
+  expect(personas.filter(drawsWaves)).toEqual(["base"]);
+});
+
 test("active persona stays distinct from a new default without inventing a current voice", () => {
   const session = { sessionId: "abc", personaId: "marta", personaName: "Marta" };
   const view = renderToStaticMarkup(
