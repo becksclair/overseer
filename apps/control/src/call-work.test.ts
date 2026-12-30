@@ -23,7 +23,7 @@ import { AFTER_CALL_WITH_OTHERS, AFTER_CALL_WITHOUT_SUMMARY } from "./phone-call
 import { FakePhoneLines, openCall, putPhoneLineSettings } from "./phone-runtime-fixture.ts";
 import { openAiCall } from "./runtime-fixture.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
-import { type Call, CARDS, openRequestsIn, startTypedWork } from "./typed-work-fixture.ts";
+import { type Call, CARDS, openRequestsIn, startTypedWork, writes } from "./typed-work-fixture.ts";
 import { VOICE_SPEAKS_WITH_THEM, voiceNoteTag } from "./voice-note.ts";
 
 useBrainDaemon();
@@ -1401,6 +1401,31 @@ test("only what the inbox says of a call counts as sent for its report", async (
   const inbox = [title, summary, ...openItems].join("\n");
   for (const line of given[0]!.toldAlready!.split("\n")) expect(inbox).toContain(line);
 });
+
+test.each([
+  ["en", "es-ES", "English", "They can lift the boat at nine."],
+  ["es-ES", "en", "Spanish", "Pueden levantar el barco a las nueve."],
+] as const)(
+  "in a chat in %s a call in %s leaves one message, of hers, who knows that they speak %s",
+  async (locale, spoken, language, message) => {
+    const { work, places, rings } = await setup({ locale });
+    work.ledger.setOwnWriting(2, true);
+    await places(spoken);
+    const call = await rings("outbound");
+    await call.ask("They can lift it at nine.", [HANG_UP, { says: FOUND }]);
+    work.follow([writes(message)]);
+    await call.hangUp();
+    const inChat = () =>
+      work.ledger
+        .replay("mac", 0)
+        .events.flatMap(({ type, payload }) => (type === "AssistantTurnFinal" ? payload.text : []));
+    await until(() => inChat().length > 0);
+    await until(() => work.ledger.database.query("SELECT 1 FROM job_alerts").all().length === 0);
+    expect(inChat()).toEqual([message]);
+    const own = work.requests.find(({ tools }) => tools.includes("write_to_owner"));
+    expect(own!.text).toContain(`You speak ${language} with the owner in this conversation`);
+  },
+);
 
 for (const [locale, lead, heading] of [
   ["en", "Call to Harbour yard, added after its report:", "Not said on the call"],

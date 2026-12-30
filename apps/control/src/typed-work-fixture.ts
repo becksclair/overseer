@@ -29,6 +29,7 @@ import { askOwnerTool } from "./ask-owner.ts";
 import { command, task } from "./brain-driver-fixture.ts";
 import { makeFakeBrainFactory } from "./brain-subagents-fixture.ts";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
+import { cardLanguage } from "./card-language.ts";
 import type { Ledger } from "./ledger.ts";
 import { installMessenger } from "./messenger-plugin-fixture.ts";
 import { changeRequestTool } from "./request-tools.ts";
@@ -261,6 +262,7 @@ export async function startTypedWork(
           : { instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] },
       onChanged: (id) => runtime?.workerResultsChanged(id),
       allowResults: (id) => runtime!.canHoldWorkerResults(id),
+      ownerLanguage: (id) => cardLanguage(ledger, id),
       isOwnerIn: (id) => runtime!.isOwnerIn(id),
       openCards: {
         of: (id) => runtime!.openCardsOf(id),
