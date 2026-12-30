@@ -47,6 +47,7 @@ import {
   type SpeakerAttributedFact,
   type TrustTier,
   type VoiceLocale,
+  type VoiceTrouble,
 } from "@overseer/protocol";
 import { z } from "zod";
 import { CONTEXT_POINTER_SHOWN_SUMMARY_CHARS } from "./context-pointers.ts";
@@ -98,7 +99,9 @@ import { type RequestProgress, RequestRecord } from "./request-progress.ts";
 import { errandTexts, type ErrandTexts } from "./errand-texts.ts";
 import { CALLS_STOPPED } from "./goal-texts.ts";
 import { utcOffset, writtenTime } from "./owner-clock.ts";
+import type { OpenAiChecks } from "./openai-checks.ts";
 import { PhoneLineControlError, type PhoneLineControlBridge } from "./phone-line-control.ts";
+import { voiceReason } from "./voice-watch.ts";
 import type { PhoneLineSettingsRecord } from "./phone-line-settings.ts";
 import {
   extractSpeakerAttributedOutcome,
@@ -357,6 +360,10 @@ export type PendingOutboundCallContext = Readonly<{
   checkStatusFirst?: boolean;
   /** The model this call was placed with, read from Settings before dialing. */
   callModel?: OperatorModelSelection;
+  /** The venue picked up and the voice did not start, so the call will not end unanswered. */
+  isPickedUp?: boolean;
+  /** Why it did not start, if that is known. */
+  voiceTrouble?: VoiceTrouble | undefined;
 }>;
 
 /** The slot as the calendar returned it after saving, never as the caller requested it. */
@@ -382,6 +389,8 @@ export type ActiveOutboundErrandSession = PendingOutboundCallContext &
     phoneSessionId: string;
     connectedAt: string;
     ending?: boolean;
+    /** The phone hung up while the voice was still being connected. */
+    isHungUp?: boolean;
     escalated: boolean;
     escalationCount: number;
     lastEscalation?: OwnerPhoneEscalation;
@@ -583,6 +592,8 @@ export type OutboundErrandOrchestratorOptions = {
   };
   /** How long the report of a finished call waits for the answer to a request of it. */
   callWorkWaitMs?: number;
+  /** Whether a voice can start at all. While none can, no call goes out. */
+  openAiChecks?: OpenAiChecks | undefined;
   deliverOwnerChat?: (input: OwnerChatDeliveryInput) => Promise<OwnerChatDeliveryResult>;
   /** She tells the owner herself how an errand ended, if she may write to them unasked now. */
   ownPosts?: {
@@ -1618,7 +1629,7 @@ const bookingMayStand = (
 function extractStructuredOutcomeFromTranscript(
   active: ActiveOutboundErrandSession,
   events: readonly EventEnvelope[],
-  connected: boolean,
+  connected: boolean | "mute",
   observedAt: string,
   previousTerms: PhoneErrandRecord["acceptedTerms"],
   review: import("@overseer/provider-openai").ErrandReview | null | undefined,
@@ -2636,6 +2647,9 @@ export class OutboundErrandOrchestrator {
   /** Takes back a dial that waits for the phone. Gone once the dial may have gone out. */
   readonly #unsentDials = new Map<string, () => void>();
   #unsubscribeCallState?: () => void;
+  #stopVoiceNews?: (() => void) | undefined;
+  /** The waiting calls for which OpenAI was asked again since the voice went away. */
+  readonly #askedForVoice = new Set<string>();
   #schedulerTimer?: ReturnType<typeof setInterval>;
   #scheduledWorkChain: Promise<void> = Promise.resolve();
   #scheduledWorkQueued = false;
@@ -2691,6 +2705,11 @@ export class OutboundErrandOrchestrator {
       this.recoverOnStartup();
     }
 
+    this.#stopVoiceNews = options.openAiChecks?.onChange((trouble) => {
+      if (trouble) return;
+      this.#askedForVoice.clear();
+      this.#wakeScheduledWork();
+    });
     if (options.phoneLineControl?.onCallStateChange) {
       this.#unsubscribeCallState = options.phoneLineControl.onCallStateChange((event, previous) => {
         this.#handleCellularCallStateChange(event, previous);
@@ -2916,6 +2935,7 @@ export class OutboundErrandOrchestrator {
       clearInterval(this.#schedulerTimer);
       this.#schedulerTimer = undefined;
     }
+    this.#stopVoiceNews?.();
     this.#unsubscribeCallState?.();
     this.#unsubscribeCallState = undefined;
     for (const waiters of this.#replyWaitersBySessionId.values()) {
@@ -4293,33 +4313,50 @@ export class OutboundErrandOrchestrator {
 
   /**
    * Restores a claimed outbound context back to pending if `createOpenAiCall` aborts or throws
-   * before establishing the live WebRTC call, preventing stranded retries and memory leaks.
+   * before establishing the live WebRTC call. The phone can try again for as long as the venue is
+   * on the line, and the end of the call reports what is still pending then.
    */
-  releaseClaimedOutboundCall(phoneSessionId: string, errandId?: string): void {
+  releaseClaimedOutboundCall(
+    phoneSessionId: string,
+    errandId?: string,
+    voiceTrouble?: VoiceTrouble,
+  ): void {
     const active = this.#activeByPhoneSessionId.get(phoneSessionId);
     if (!active) return;
     if (errandId && active.errandId !== errandId) return;
     this.#activeByPhoneSessionId.delete(phoneSessionId);
-    if (!this.#closed && active.expiresAtMs > this.#now().getTime()) {
-      const {
-        phoneSessionId: _sid,
-        connectedAt: _connectedAt,
-        escalated: _escalated,
-        escalationCount: _escalationCount,
-        lastEscalation: _lastEsc,
-        ...pending
-      } = active;
-      this.#pendingByErrandId.set(pending.errandId, pending);
-      if (pending.kind === "errand") {
-        this.#store.updateErrand(pending.errandId, {
-          state: "dialing",
-          outcomeClassification: null,
-          completedAt: null,
-          activePhoneSessionId: null,
-          updatedAt: this.#now().toISOString(),
-        });
-      }
+    if (this.#closed) return;
+    const {
+      phoneSessionId: _sid,
+      connectedAt: _connectedAt,
+      escalated: _escalated,
+      escalationCount: _escalationCount,
+      lastEscalation: _lastEsc,
+      isHungUp,
+      ...pending
+    } = active;
+    if (pending.kind !== "errand") {
+      if (!isHungUp) this.#pendingByErrandId.set(pending.errandId, pending);
+      return;
     }
+    this.#pendingByErrandId.set(pending.errandId, { ...pending, isPickedUp: true, voiceTrouble });
+    this.#store.updateErrand(pending.errandId, {
+      state: "dialing",
+      outcomeClassification: null,
+      completedAt: null,
+      activePhoneSessionId: null,
+      updatedAt: this.#now().toISOString(),
+    });
+    if (isHungUp) this.#endUnclaimed(pending.errandId, true);
+  }
+
+  /** The call of an errand ended before a voice took it over. */
+  #endUnclaimed(errandId: string, isPickedUp: boolean) {
+    void this.handlePhoneCallEnded({
+      errandId,
+      connected: false,
+      ...(isPickedUp && { isVoiceLost: true }),
+    }).catch((error: unknown) => this.#options.onError?.(error));
   }
 
   /**
@@ -5118,6 +5155,8 @@ export class OutboundErrandOrchestrator {
     if (chosen && "refused" in chosen)
       return { status: "unavailable", errandId, reason: chosen.refused, brief };
 
+    const trouble = await this.#options.openAiChecks?.recheck();
+
     // Final TOCTOU check immediately before committing irreversible PSTN dialing.
     if (!isStillAllowed()) {
       return { status: "aborted", errandId };
@@ -5191,6 +5230,14 @@ export class OutboundErrandOrchestrator {
         status: "unavailable",
         errandId,
         reason: "Phone-line call control is not configured on this daemon.",
+        brief,
+      };
+    }
+    if (trouble) {
+      return {
+        status: "unavailable",
+        errandId,
+        reason: `No call was placed, because no voice can start: ${voiceReason(trouble)} The call can be placed once that is over.`,
         brief,
       };
     }
@@ -5608,6 +5655,10 @@ export class OutboundErrandOrchestrator {
     errandId?: string;
     events?: readonly EventEnvelope[];
     connected?: boolean;
+    /** The voice never started, or its provider ended it. */
+    isVoiceLost?: boolean;
+    /** Why, if that is known. */
+    voiceTrouble?: VoiceTrouble | undefined;
     /** Only the daemon that had the call can give its work another turn. */
     askAfter?: AskAfterCall | undefined;
   }): Promise<OutboundErrandWrapUpResult | undefined> {
@@ -5730,6 +5781,10 @@ export class OutboundErrandOrchestrator {
         : []);
 
     const events = spokenOnCall(recorded);
+    // Nothing can come of a call on which the venue heard nobody.
+    const isMute = !!input.isVoiceLost && !events.some(({ type }) => type === "AssistantTurnFinal");
+    const heard = isMute ? [] : events;
+    if (isMute) connected = false;
 
     // Dialing an enrolled number proves neither identity nor intent. Outbound calls
     // remain external_public: only the private, targeted decision may resume the job.
@@ -5779,7 +5834,7 @@ export class OutboundErrandOrchestrator {
       const pendingOutcome = this.#store.pendingOutcome(active.phoneSessionId);
       const judge = this.#options.judgeErrand;
       let snapshot: ReturnType<typeof privateObjective>;
-      const transcript = extractTranscriptTurns(events, nowIso);
+      const transcript = extractTranscriptTurns(heard, nowIso);
       let review: import("@overseer/provider-openai").ErrandReview | null | undefined;
       const turns = connected
         ? await Promise.all(
@@ -5847,8 +5902,8 @@ export class OutboundErrandOrchestrator {
           : undefined;
       const { outcome: rawOutcome, extraction } = extractStructuredOutcomeFromTranscript(
         active,
-        events,
-        connected,
+        heard,
+        isMute ? "mute" : connected,
         nowIso,
         this.#store.getErrand(active.errandId)?.acceptedTerms,
         review,
@@ -5856,7 +5911,12 @@ export class OutboundErrandOrchestrator {
         reading,
         this.#zoneOf(reading, active.connectedAt),
       );
-      const scrubbedNotes = collapseWhitespace(await scrubStrict(rawOutcome.notes, scrubOpts));
+      const { voiceTrouble = input.voiceTrouble } = active;
+      const notes =
+        isMute && voiceTrouble
+          ? `${rawOutcome.notes} ${voiceReason(voiceTrouble, locale)}`
+          : rawOutcome.notes;
+      const scrubbedNotes = collapseWhitespace(await scrubStrict(notes, scrubOpts));
       const scrubbedFollowupEntry = rawOutcome.followupEntry
         ? truncateChars(
             collapseWhitespace(await scrubStrict(rawOutcome.followupEntry, scrubOpts)),
@@ -7068,6 +7128,15 @@ export class OutboundErrandOrchestrator {
     }
   }
 
+  /**
+   * The line or the voice is free, so whatever is due gets its turn. Work that is already running may
+   * have come too early for that, so it runs once more.
+   */
+  #wakeScheduledWork(): void {
+    this.#scheduledWorkAgain = this.#scheduledWorkQueued;
+    this.#triggerScheduledWork();
+  }
+
   #triggerScheduledWork(): void {
     if (this.#closed || this.#scheduledWorkQueued) return;
     this.#scheduledWorkQueued = true;
@@ -7351,9 +7420,14 @@ export class OutboundErrandOrchestrator {
     const { errandId } = errand;
     const { inbox, title } = this.#texts(errand);
     const awaySince = this.#lineAwaySince();
+    const trouble = this.#options.openAiChecks?.trouble;
     const text = [
       inbox.notPlacedYet,
-      awaySince ? inbox.lineAway(this.#when(errand, awaySince)) : inbox.notInTime,
+      trouble
+        ? inbox.noVoice(voiceReason(trouble, this.#ownerLocale(errand)))
+        : awaySince
+          ? inbox.lineAway(this.#when(errand, awaySince))
+          : inbox.notInTime,
       inbox.plannedFor(this.#when(errand, plannedAt)),
     ].join(" ");
     if (isGoalCall(errandId)) {
@@ -7365,7 +7439,7 @@ export class OutboundErrandOrchestrator {
     await this.#reportNotCalled(
       errand,
       `waiting:${errandId}:${calls}`,
-      `${text} ${inbox.stillGoesOut}`,
+      `${text} ${trouble ? inbox.goesOutWithVoice : inbox.stillGoesOut}`,
       title.notCalledYet,
     );
   }
@@ -7386,6 +7460,20 @@ export class OutboundErrandOrchestrator {
 
   #timeZone() {
     return this.#options.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
+  }
+
+  /**
+   * A call that waits has OpenAI asked again once, not each time its turn comes round. If the voice
+   * is back, that starts the scheduled work again.
+   */
+  #isVoiceAway(errandId: string) {
+    const checks = this.#options.openAiChecks;
+    if (!checks?.trouble) return false;
+    if (!this.#askedForVoice.has(errandId)) {
+      this.#askedForVoice.add(errandId);
+      void checks.recheck();
+    }
+    return true;
   }
 
   #lineAwaySince() {
@@ -7981,7 +8069,7 @@ export class OutboundErrandOrchestrator {
       return "busy";
     }
 
-    if (this.#isLineTaken()) {
+    if (this.#isVoiceAway(errand.errandId) || this.#isLineTaken()) {
       return "busy";
     }
 
@@ -8268,22 +8356,8 @@ export class OutboundErrandOrchestrator {
       if (dispatched) {
         // A lost acknowledgement does not prove that Android never dialed.
         // Keep the pending correlation for a late connection and never reclaim the effect.
-        if (this.#store.getErrand(errand.errandId)?.state === "dialing") {
-          this.#store.updateErrand(errand.errandId, {
-            state: "uncertain",
-            outcomeClassification: "uncertain",
-            commitmentLocked: true,
-            nextRetryAt: null,
-            pendingQuestion: "Dial acknowledgement lost; check call status before retrying.",
-            updatedAt: nowIso,
-          });
-          await this.#reportNotCalled(
-            errand,
-            options.effectKey,
-            this.#texts(errand).inbox.neverConfirmed,
-            this.#texts(errand).title.notConfirmed,
-          );
-        }
+        if (this.#store.getErrand(errand.errandId)?.state === "dialing")
+          await this.#reportUnconfirmed(errand, options.effectKey, nowIso);
         this.#options.onError?.(error);
         return "uncertain";
       }
@@ -8659,6 +8733,7 @@ export class OutboundErrandOrchestrator {
 
   /** The turn of a queued callback. One whose question was answered has left the queue. */
   async #callOwnerBack(callback: QueuedOwnerCallback) {
+    if (this.#options.openAiChecks?.trouble) return;
     const control = this.#options.phoneLineControl;
     if (!control || !this.queuedOwnerCallbacks().includes(callback) || this.#isLineTaken()) return;
     if (!control.snapshot().connected) {
@@ -8743,25 +8818,25 @@ export class OutboundErrandOrchestrator {
       return;
     }
 
-    this.#pruneExpiredPending();
-
-    // Only treat dialing/ringing -> ended/idle as an unanswered outbound call when the previous
-    // cellular state was genuinely outbound (never let an unrelated inbound call kill a pending errand).
+    // Only the end of an outbound call can end an errand (never let an unrelated inbound call kill
+    // a pending one). One that was never picked up went unanswered.
     if (
-      previous &&
-      previous.direction === "outbound" &&
-      (previous.state === "dialing" || previous.state === "ringing")
+      previous?.direction === "outbound" &&
+      previous.state !== "ended" &&
+      previous.state !== "idle"
     ) {
       const normalizedNumber = normalizeE164PhoneNumber(
         event.callerNumber ?? previous.callerNumber,
       );
+      for (const active of this.#activeByPhoneSessionId.values())
+        if (!normalizedNumber || normalizedNumber === active.phoneNumber) active.isHungUp = true;
       for (const pending of Array.from(this.#pendingByErrandId.values())) {
         if (normalizedNumber && pending.phoneNumber !== normalizedNumber) continue;
         if (pending.kind === "errand") {
-          void this.handlePhoneCallEnded({
-            errandId: pending.errandId,
-            connected: false,
-          }).catch((error: unknown) => this.#options.onError?.(error));
+          this.#endUnclaimed(
+            pending.errandId,
+            previous.state === "active" || pending.isPickedUp === true,
+          );
         } else {
           // Evict unanswered owner_callback so it doesn't stall future dials or callback drains.
           this.#pendingByErrandId.delete(pending.errandId);
@@ -8769,25 +8844,53 @@ export class OutboundErrandOrchestrator {
         break;
       }
     }
+    this.#pruneExpiredPending();
 
-    // The line is clear, so whatever is due gets its turn. Work that is already running may have
-    // found the line taken, so it runs once more.
-    this.#scheduledWorkAgain = this.#scheduledWorkQueued;
-    this.#triggerScheduledWork();
+    this.#wakeScheduledWork();
+  }
+
+  #isOnLine({ phoneNumber }: PendingOutboundCallContext) {
+    const call = this.#options.phoneLineControl?.snapshot().callState;
+    return (
+      call?.direction === "outbound" &&
+      call.state !== "ended" &&
+      call.state !== "idle" &&
+      normalizeE164PhoneNumber(call.callerNumber) === phoneNumber
+    );
   }
 
   #pruneExpiredPending(): void {
     const nowMs = this.#now().getTime();
     for (const [errandId, entry] of this.#pendingByErrandId) {
-      if (entry.expiresAtMs <= nowMs) {
-        this.#pendingByErrandId.delete(errandId);
-        if (isGoalCall(errandId))
-          this.#store.updateErrand(errandId, {
-            state: "uncertain",
-            updatedAt: this.#now().toISOString(),
-          });
+      if (entry.expiresAtMs > nowMs || this.#isOnLine(entry)) continue;
+      if (entry.isPickedUp) {
+        this.#endUnclaimed(errandId, true);
+        continue;
       }
+      this.#pendingByErrandId.delete(errandId);
+      const errand = this.#store.getErrand(errandId);
+      const updatedAt = this.#now().toISOString();
+      if (isGoalCall(errandId))
+        this.#store.updateErrand(errandId, { state: "uncertain", updatedAt });
+      else if (entry.kind === "errand" && errand?.state === "dialing")
+        void this.#reportUnconfirmed(errand, `expired:${entry.attemptToken}`, updatedAt).catch(
+          (error: unknown) => this.#options.onError?.(error),
+        );
     }
+  }
+
+  /** The phone took the call and never said what became of it. */
+  async #reportUnconfirmed(errand: PhoneErrandRecord, effectKey: string, updatedAt: string) {
+    const { inbox, title } = this.#texts(errand);
+    this.#store.updateErrand(errand.errandId, {
+      state: "uncertain",
+      outcomeClassification: "uncertain",
+      commitmentLocked: true,
+      nextRetryAt: null,
+      pendingQuestion: "Dial acknowledgement lost; check call status before retrying.",
+      updatedAt,
+    });
+    await this.#reportNotCalled(errand, effectKey, inbox.neverConfirmed, title.notConfirmed);
   }
 }
 

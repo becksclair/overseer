@@ -952,7 +952,8 @@ function reviewedCodes(
 
 export function extractSpeakerAttributedOutcome(
   events: readonly EventEnvelope[],
-  connected: boolean,
+  /** `mute` is a call that they picked up and on which the assistant had no voice. */
+  connected: boolean | "mute",
   context: PhoneOutcomeExtractionContext,
 ): PhoneOutcomeExtraction {
   const observedAt = context.observedAt ?? new Date().toISOString();
@@ -1493,7 +1494,9 @@ export function extractSpeakerAttributedOutcome(
               ? followup.declined
               : nothingAgreed
                 ? followup.leftOpen
-                : followup.unconfirmed;
+                : connected === "mute"
+                  ? followup.mute
+                  : followup.unconfirmed;
     followupEntry = followup.review(context.venueName, reasonLabel, context.goal);
   } else if (
     classification === "confirmed" &&
@@ -1578,7 +1581,7 @@ export function extractSpeakerAttributedOutcome(
     }
     if (notesParts.length > 1 && verdict === "answered") notesParts.push(text.onlyAsked);
   } else if (classification === "failed") {
-    notesParts.push(text.noTranscript);
+    notesParts.push(connected === "mute" ? text.mute : text.noTranscript);
   } else if (classification === "unanswered") {
     notesParts.push(isVoicemail ? text.voicemail : text.unanswered);
   } else if (classification === "escalated" || (classification === "uncertain" && evidence)) {
@@ -1638,7 +1641,7 @@ export function extractSpeakerAttributedOutcome(
   }
 
   const standing = (() => {
-    if (classification === "unanswered") return undefined;
+    if (classification === "unanswered" || connected === "mute") return undefined;
     if (verdict === "agreed" || commitment === "made" || (concern && concern !== "possible"))
       return "made";
     // These outcomes say that nothing was settled, so they need no separate confirmation.

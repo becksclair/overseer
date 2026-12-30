@@ -12,6 +12,7 @@ import {
   PHONE_INBOX_SUMMARY_MAX,
   type EventEnvelope,
   type VoiceLocale,
+  type VoiceTrouble,
   voiceTurnLeg,
 } from "@overseer/protocol";
 import { callClock } from "./call-clock.ts";
@@ -27,6 +28,7 @@ import type { Ledger } from "./ledger.ts";
 import { inOneTransaction } from "./leg-reads.ts";
 import { buildScrubbedTranscriptEntries } from "./outbound-errand.ts";
 import { callOf, recordSources } from "./source-labels.ts";
+import { voiceReason } from "./voice-watch.ts";
 
 /** Like `caller_requests`, a table that an older daemon does not know and leaves alone. */
 export function createIncomingCalls(database: Database): void {
@@ -95,6 +97,8 @@ const TEXTS = {
     lead: (number: string | null, at: string) =>
       `Somebody called ${number ? `from ${number}` : "without showing a number"}. It was ${at}. Nobody checked who it was.`,
     nothingSaid: "None of their words were recorded.",
+    unspoken: (reason: string) =>
+      `Your assistant picked up but could not speak, so they heard nothing and the call was ended. ${reason} You may want to ring back.`,
     lockScreen: "Open Overseer to review a call.",
     locked:
       "That is one of your own numbers, but they did not give the passphrase. What was said is not kept, because it can hold attempts at it.",
@@ -109,6 +113,8 @@ const TEXTS = {
     lead: (number: string | null, at: string) =>
       `Ha llamado alguien ${number ? `desde el ${number}` : "sin mostrar el número"}. Fue el ${at}. Nadie ha comprobado quién era.`,
     nothingSaid: "No se ha registrado nada de lo que dijo.",
+    unspoken: (reason: string) =>
+      `Tu asistente contestó, pero no podía hablar, así que quien llamó no oyó nada y la llamada se cortó. ${reason} Quizá quieras devolverle la llamada.`,
     lockScreen: "Abre Overseer para ver una llamada.",
     locked:
       "Es uno de tus números, pero no dio la contraseña. Lo que se dijo no se guarda, porque puede contener intentos de decirla.",
@@ -171,9 +177,9 @@ export class IncomingCallReports {
   }
 
   /** `settled` ends once the last words are saved and an errand has taken what it wanted. */
-  async ended(callId: string, settled: Promise<unknown>): Promise<void> {
+  async ended(callId: string, settled: Promise<unknown>, trouble?: VoiceTrouble): Promise<void> {
     await settled;
-    for (const call of openCalls(this.#database, callId)) await this.#report(call);
+    for (const call of openCalls(this.#database, callId)) await this.#report(call, trouble);
   }
 
   /** Whatever an earlier run of the daemon left untold. No call outlives that. */
@@ -198,7 +204,8 @@ export class IncomingCallReports {
       .run(by, callId);
   }
 
-  async #report(call: IncomingCall): Promise<void> {
+  /** `trouble` is why she lost her voice on it, or never had one. */
+  async #report(call: IncomingCall, trouble?: VoiceTrouble): Promise<void> {
     const { ledger, isClosing } = this.options;
     if (isClosing()) return;
     const { callId, sessionId, voiceCall, number, assistant, isLocked, startedAt, after } = call;
@@ -208,6 +215,7 @@ export class IncomingCallReports {
       ? []
       : buildScrubbedTranscriptEntries(spoken, this.options.scrub, startedAt);
     const isHeard = transcript.some(({ role }) => role === "caller");
+    const isUnspoken = !!trouble && !spoken.some(({ type }) => type === "AssistantTurnFinal");
 
     const reader = newestOwnerSession(this.#database);
     const locale = (reader && this.options.localeOf(reader)) || "en";
@@ -248,14 +256,18 @@ export class IncomingCallReports {
       locale,
       title: CALL_NAMES[locale].from(number),
       lead: text.lead(number, at),
-      outcome: isLocked
-        ? text.locked
-        : (reading?.report ??
-          (isHeard ? [text.unread, dialogue.join("\n")].join("\n\n") : text.nothingSaid)),
+      outcome: isUnspoken
+        ? text.unspoken(voiceReason(trouble, locale))
+        : isLocked
+          ? text.locked
+          : (reading?.report ??
+            (isHeard ? [text.unread, dialogue.join("\n")].join("\n\n") : text.nothingSaid)),
       errands,
       transcript,
       // The owner waits for a call from the number of an open errand, whatever came of it.
-      isQuiet: isLocked === 1 || (!errands.length && (!isHeard || reading?.isSpam === true)),
+      isQuiet:
+        isLocked === 1 ||
+        (!isUnspoken && !errands.length && (!isHeard || reading?.isSpam === true)),
       legs: new Set(spoken.flatMap((event) => legOf(event) ?? [])),
     });
   }

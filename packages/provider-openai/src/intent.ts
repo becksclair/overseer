@@ -1483,6 +1483,24 @@ async function judgeKept(
   }
 }
 
+/** The smallest request there is. All that matters is whether OpenAI takes it. */
+export const createOpenAiCheck = (options: DecisionsOptions) => async (): Promise<void> => {
+  await decideWithConfidence(
+    options,
+    [{ role: "user", text: "Hello" }],
+    [
+      {
+        name: "greeting",
+        instructions: "Is this a greeting?",
+        choices: [
+          { value: "yes", description: "It is." },
+          { value: "no", description: "It is not." },
+        ],
+      },
+    ],
+  );
+};
+
 /** A classifier backed by the Decisions API. Any failure resolves to "unsure". */
 export function createDecisionsClassifier(options: DecisionsOptions): TurnClassifier {
   return async (

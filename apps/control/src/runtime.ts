@@ -249,6 +249,7 @@ import {
   OPENAI_LIVE_MODEL,
   type LiveGatewayOptions,
   phoneHandoffDialogue,
+  voiceTroubleOf,
 } from "@overseer/provider-openai";
 import { CallConnectLatencyStore } from "./call-latency-store.ts";
 import type {
@@ -329,6 +330,7 @@ import {
   type SessionModel,
   type UnconnectedModel,
   OPENAI_OUT_OF_CREDITS,
+  type VoiceTrouble,
   isParkedQuestionId,
   newParkedQuestionId,
 } from "@overseer/protocol";
@@ -2979,6 +2981,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     externalPhone?: AskedBy["externalPhone"];
     /** The provider ended this phone call, and the line has not hung up yet. */
     isLineDead?: boolean;
+    /** Why the voice was turned down in the middle of the call. */
+    voiceTrouble?: VoiceTrouble;
     /** Direct live/bridge phone-call tool binding, shared with runtime.invokePhoneCallTool. */
     phoneCallTools?: OperatorToolBinding;
     phoneObservation?: PhoneCallObservation;
@@ -3448,11 +3452,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     analysisSelfDiagnostics?.clearSession(sessionId);
   };
   options.openAiRealtime?.setCallClosedObserver?.((sessionId, providerSessionId, code) => {
+    if (code === "out_of_credits") options.openAiChecks?.failed("credit");
     const connection = openAiConnections.get(sessionId);
     if (connection?.providerSessionId !== providerSessionId) return;
     clearAnalysis(sessionId);
     if (connection.isPhoneCall) {
       connection.isLineDead = true;
+      if (code === "out_of_credits") {
+        connection.voiceTrouble = "credit";
+        hangUpSilentLine(sessionId);
+      }
       callMediaLost(sessionId, connection);
       // The gateway still has to record the last turn.
       queueMicrotask(() => endLostLine(sessionId));
@@ -4293,8 +4302,34 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (!connection.incomingCallId) return;
     const wrapUp = callbackWrapUps.get(callIdForUsage(connection));
     void incomingCalls
-      .ended(connection.incomingCallId, Promise.all([allSaved(sessionId), wrapUp]))
+      .ended(
+        connection.incomingCallId,
+        Promise.all([allSaved(sessionId), wrapUp]),
+        connection.voiceTrouble,
+      )
       .catch((error: unknown) => options.onError?.(error));
+  };
+  /** Somebody rang, the phone picked up and no voice could start. */
+  const reportUnspokenCall = (
+    sessionId: string,
+    callerNumber: string | null | undefined,
+    trouble: VoiceTrouble,
+  ) => {
+    try {
+      const callId = incomingCalls.started({
+        sessionId,
+        voiceCall: `unspoken:${crypto.randomUUID()}`,
+        number: callerNumber ?? phoneCallMeta.get(sessionId)?.callerNumber ?? null,
+        assistant: phoneAssistant(sessionId),
+        isLocked: canHoldPassphrase(sessionId),
+        startedAt: new Date().toISOString(),
+      });
+      void incomingCalls
+        .ended(callId, Promise.resolve(), trouble)
+        .catch((error: unknown) => options.onError?.(error));
+    } catch (error) {
+      options.onError?.(error);
+    }
   };
   const isOwnersCall = (sessionId: string) => {
     const id = openAiConnections.get(sessionId)?.incomingCallId;
@@ -7152,8 +7187,33 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    * session for each call, so nobody comes back to this one.
    */
   const endLostLine = (sessionId: string) => {
-    if (closing || service.appConnected(sessionId)) return;
+    if (closing || (service.appConnected(sessionId) && !isCellularCallOver(sessionId))) return;
     if (isPhoneLineSession(ledger.database, sessionId)) endDeadLine(sessionId);
+  };
+  /**
+   * Nobody is left on a line where nobody speaks. A call on the owner's own phone is theirs, and they
+   * can go on with it themselves. A refusal can come once another call has the line, and that one is
+   * left alone.
+   */
+  const hangUpSilentLine = (sessionId: string) => {
+    const line = options.phoneLineControl ?? service.phoneLineControl;
+    const own = phoneCallMeta.get(sessionId)?.nativeCall;
+    if (!line || !own || line.deviceRole(own.deviceId) !== "full_line") return;
+    const { deviceId: targetDeviceId, callId } = own;
+    const call = line.currentCallState(targetDeviceId);
+    if (call?.callId !== callId || call.state === "ended" || call.state === "idle") return;
+    line
+      .endCallCommand({ callId, reason: "No voice could start", targetDeviceId })
+      .then(({ ok, error }) => {
+        if (!ok) throw new Error(error ?? "The phone did not hang up");
+      })
+      .catch((error: unknown) => options.onError?.(error));
+  };
+  const isCellularCallOver = (sessionId: string) => {
+    const line = options.phoneLineControl ?? service.phoneLineControl;
+    const deviceId = line?.sessionDeviceId?.(sessionId);
+    const state = deviceId && line?.currentCallState?.(deviceId)?.state;
+    return state === "ended" || state === "idle";
   };
 
   /**
@@ -8425,6 +8485,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           outboundErrands?.handlePhoneCallEnded({
             phoneSessionId: endedPhoneErrandSession,
             connected: true,
+            isVoiceLost: connection.isLineDead === true,
+            voiceTrouble: connection.voiceTrouble,
             events: saidOnCall(ledger, endedPhoneErrandSession, callIdForUsage(connection)),
             askAfter: askAfterCall(endedPhoneErrandSession, connection),
           }),
@@ -13414,8 +13476,22 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               ) {
                 options.camera?.cancelAnalysisSwap?.(sessionId);
               }
+              const trouble = voiceTroubleOf(error);
+              // What comes of a request is noticed on its way, except for one refused later on.
+              if (trouble === "credit") options.openAiChecks?.failed(trouble);
+              if (trouble && !analysisSwap && resolvedSessionChannel === "phone_call") {
+                // A call that only lost its media can still get it back once OpenAI answers.
+                if (!recoveringMediaConnection || trouble !== "outage") hangUpSilentLine(sessionId);
+                if (
+                  !recoveringMediaConnection &&
+                  !phoneCallMeta.get(sessionId)?.rehearsal &&
+                  (callDirection ?? phoneCallMeta.get(sessionId)?.callDirection) !== "outbound" &&
+                  sessionAuthState(sessionId) !== "owner_unlocked"
+                )
+                  reportUnspokenCall(sessionId, callerNumber, trouble);
+              }
               if (claimedErrandId) {
-                outboundErrands?.releaseClaimedOutboundCall(sessionId, claimedErrandId);
+                outboundErrands?.releaseClaimedOutboundCall(sessionId, claimedErrandId, trouble);
               }
               // A call that only lost its media can still be hung up, and its errand takes the answer.
               if (registeredInboundCallback && !recoveringMediaConnection) {
@@ -14097,6 +14173,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         reported: (sessionId) => jobChanged(sessionId),
       },
       callWorkWaitMs: options.callWorkWaitMs,
+      openAiChecks: options.openAiChecks,
       deliverOwnerChat: (input) => service.deliverOwnerChatMessage(input),
       ownPosts: {
         mayTell: (sessionId, generation) =>
@@ -14208,6 +14285,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     options.workGraph?.markDirty(id);
     // The report of one that was called off waits for no look.
     beginLooks();
+  });
+  const lineControl = options.phoneLineControl ?? service.phoneLineControl;
+  const unsubscribeCellular = lineControl?.onCallStateChange?.(() => {
+    for (const [sessionId, { isLineDead }] of openAiConnections)
+      if (isLineDead) endLostLine(sessionId);
   });
   const unsubscribeWorkGraph = options.workGraph?.subscribe((snapshot) => {
     service.broadcastWorkGraphChanged(snapshot.sessionId, snapshot);
@@ -21407,6 +21489,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       forgetRequests();
       forgetInbox();
       unsubscribeErrands();
+      unsubscribeCellular?.();
       unsubscribeWorkGraph?.();
       unsubscribePlugins?.();
       options.openAiRealtime?.setCallClosedObserver?.(undefined);

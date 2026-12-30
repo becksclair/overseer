@@ -78,6 +78,7 @@ import {
   settingsCapabilitiesSchema,
   voiceCallEndedControlMessageSchema,
   OPENAI_OUT_OF_CREDITS,
+  voiceTroubleText,
   sessionCallControlMessageSchema,
   waitingTasksControlMessageSchema,
 } from "@overseer/protocol";
@@ -4425,7 +4426,7 @@ function showError(error: unknown) {
 
 function endForCredits() {
   if (!running || callLifetime.signal.aborted) return;
-  entry("error", OPENAI_OUT_OF_CREDITS);
+  entry("error", voiceTroubleText("credit", identity?.persona.language));
   void queueSessionStop();
 }
 

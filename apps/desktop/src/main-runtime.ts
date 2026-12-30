@@ -134,7 +134,8 @@ import {
   btwCancelCommandSchema,
   isSafePluginAuthorizationUrl,
   marketplaceIdSchema,
-  OPENAI_OUT_OF_CREDITS,
+  voiceTroubleOfStatus,
+  voiceTroubleText,
   OPENAI_WEBRTC_DATA_CHANNEL_ID,
   operatorModelChoiceSchema,
   PhoneDecisionReplyRequestSchema,
@@ -2893,6 +2894,13 @@ ipcMain.handle("openai-set-analysis-mode", (_event, request) => {
   });
 });
 
+const refusalMessage = (body: string): string | undefined => {
+  try {
+    const message: unknown = JSON.parse(body)?.error?.message;
+    return typeof message === "string" ? message : undefined;
+  } catch {}
+};
+
 ipcMain.handle("openai-create-call", async (event, sdp, dcid, options) => {
   const token = controlToken();
   const record = controlSockets.get(event.sender.id);
@@ -2972,8 +2980,15 @@ ipcMain.handle("openai-create-call", async (event, sdp, dcid, options) => {
           : "call response could not be read",
     };
   }
-  if (response.status === 402)
-    return { available: false, rateLimited: true, reason: OPENAI_OUT_OF_CREDITS };
+  const trouble = voiceTroubleOfStatus(response.status);
+  if (trouble)
+    return {
+      available: false,
+      // OpenAI can answer again on the next try.
+      rateLimited: trouble !== "outage",
+      // In the owner's language.
+      reason: refusalMessage(text) ?? voiceTroubleText(trouble),
+    };
   if (response.status === 429) {
     const seconds = response.headers.get("retry-after");
     return {

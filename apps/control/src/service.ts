@@ -56,8 +56,14 @@ import {
   ownCardTitle,
   SHORT_APPROVAL_SUMMARY,
   type VoiceLocale,
+  VOICE_TROUBLE_STATUS,
+  voiceTroubleText,
 } from "@overseer/protocol";
-import { LiveCreditsExhausted, LiveSessionRateLimit } from "@overseer/provider-openai";
+import {
+  LiveCreditsExhausted,
+  LiveSessionRateLimit,
+  voiceTroubleOf,
+} from "@overseer/provider-openai";
 import { NotReadAsWritten } from "@overseer/provider-openai/read-aloud";
 import { ownerLanguage } from "./caller-messages.ts";
 import { CallConnectLatencyStore } from "./call-latency-store.ts";
@@ -205,7 +211,9 @@ import {
   isPhoneLineLiveWsMessage,
   type PhoneLineLiveEndpoint,
 } from "./phone-line-live-routes.ts";
+import type { OpenAiChecks } from "./openai-checks.ts";
 import { PhoneLineWatch } from "./phone-line-watch.ts";
+import { VoiceWatch } from "./voice-watch.ts";
 import {
   actionToJudge,
   judgedDispatch,
@@ -610,6 +618,7 @@ export type SessionBootstrap = {
   afterSequence: number;
   /** The device resumes this session without going on with it. */
   visit?: true;
+  /** The cellular call that it is for, as the phone names it. */
   nativeCall?: { deviceId: string; callId: string };
   sessionChannel?: SessionChannel;
   callerNumber?: string | null;
@@ -862,6 +871,8 @@ export type ControlServiceOptions = {
   phoneCallControl?: PhoneCallControlAdapter;
   /** Live Redmi cellular call-state and remote call-control bridge. */
   phoneLineControl?: PhoneLineControlBridge;
+  /** Whether OpenAI takes requests, without which there is no voice. */
+  openAiChecks?: OpenAiChecks;
   /**
    * Shared per-session phone-call binding owned by the runtime. When provided, operator turns and
    * direct live/bridge invocations share one idempotency state and event stream.
@@ -2167,6 +2178,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
   const phoneLineWatch =
     phoneLineControl instanceof PhoneLineControlBridge
       ? new PhoneLineWatch(ledger, phoneLineControl)
+      : undefined;
+  const voiceWatch =
+    options.openAiChecks && phoneLineControl instanceof PhoneLineControlBridge
+      ? new VoiceWatch(ledger, phoneLineControl, options.openAiChecks)
       : undefined;
   const routineOwner =
     options.routineOwner ?? (options.objectiveRunner ? currentOwner() : undefined);
@@ -5604,8 +5619,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return errorResponse("invalid_request", "Voice unavailable for this persona");
           return privateJson(sample);
         } catch (error) {
-          if (error instanceof LiveCreditsExhausted)
+          if (error instanceof LiveCreditsExhausted) {
+            options.openAiChecks?.failed("credit");
             return errorResponse("out_of_credits", error.message, 402);
+          }
           if (error instanceof LiveSessionRateLimit)
             return errorResponse(
               "rate_limited",
@@ -5649,8 +5666,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (error instanceof ReadingGone) return errorResponse("interrupted", error.message, 410);
           if (error instanceof NotReadAsWritten)
             return errorResponse("misread", error.message, 409);
-          if (error instanceof LiveCreditsExhausted)
+          if (error instanceof LiveCreditsExhausted) {
+            options.openAiChecks?.failed("credit");
             return errorResponse("out_of_credits", error.message, 402);
+          }
           if (error instanceof LiveSessionRateLimit)
             return errorResponse("rate_limited", "Too much is read or said at once.", 429);
           options.onError?.(error);
@@ -6701,8 +6720,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (error instanceof RequestBodyTooLarge)
             return errorResponse("invalid_request", "OpenAI call request is too large", 413);
           // The phones' native bridge passes on only the status.
-          if (error instanceof LiveCreditsExhausted)
-            return errorResponse("out_of_credits", error.message, 402);
+          const trouble = voiceTroubleOf(error);
+          if (trouble)
+            return errorResponse(
+              trouble === "credit" ? "out_of_credits" : "voice_unavailable",
+              voiceTroubleText(trouble, ownerLanguage(ledger)),
+              VOICE_TROUBLE_STATUS[trouble],
+            );
           if (error instanceof LiveSessionRateLimit) {
             const response = errorResponse("rate_limited", error.message, 429);
             if (error.retryAfterSeconds !== undefined)
@@ -6879,7 +6903,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
               init.mode === "start" &&
               init.provider === "openai" &&
               init.sessionChannel === "phone_call" &&
-              init.callDirection === "inbound" &&
               data.principal.kind === "device" &&
               typeof value.nativePhoneCallId === "string"
             ) {
@@ -10802,6 +10825,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       liveVideoTelemetry.clear();
       const lastReadings = readings?.close();
       phoneLineWatch?.close();
+      voiceWatch?.close();
       if (ownsPhoneLineControl) phoneLineControl.close();
       stopSessionPlanBroadcast();
       conversationFeed?.close();
