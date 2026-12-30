@@ -1,0 +1,144 @@
+package com.heliasar.overseer;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
+import static org.junit.Assume.assumeTrue;
+
+import android.app.AppOpsManager;
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.net.Uri;
+import android.os.Bundle;
+import android.os.ParcelFileDescriptor;
+import android.os.Process;
+import android.telecom.Call;
+import android.telecom.DisconnectCause;
+import android.telecom.TelecomManager;
+import androidx.test.ext.junit.runners.AndroidJUnit4;
+import androidx.test.platform.app.InstrumentationRegistry;
+import java.io.FileInputStream;
+import java.io.IOException;
+import java.util.function.BooleanSupplier;
+import org.junit.After;
+import org.junit.Test;
+import org.junit.runner.RunWith;
+
+/**
+ * Places calls on the virtual modem of a disposable emulator whose phone app is another one. Start
+ * it with {@code -e phoneLineCompanion 1}.
+ */
+@RunWith(AndroidJUnit4.class)
+public class PhoneLineCompanionKeysTest {
+    private static final String NUMBER = "5550100";
+    private final Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
+    private final TelecomManager telecom = context.getSystemService(TelecomManager.class);
+
+    @After
+    public void hangUp() throws Exception {
+        if (!asked("phoneLineCompanion")) return;
+        endCall();
+    }
+
+    @Test
+    public void theAssistantsCallTakesRealKeysAndTellsWhyItEnded() throws Exception {
+        PhoneLineCallController line = companionPhone();
+        shell("appops set " + context.getPackageName() + " MANAGE_ONGOING_CALLS allow");
+
+        String token = line.companionCall.arm("companion-test", System.currentTimeMillis());
+        telecom.placeCall(Uri.fromParts("tel", NUMBER, null), PhoneLineCompanionCall.dialExtras(token));
+        until(() -> stateIs(line, Call.STATE_ACTIVE));
+        assertFalse(line.hasBoundCall());
+
+        PhoneLineDtmfPlayer.Result keys = line.companionKeys.playDtmf("companion-test", "12#", 100, () -> false);
+        assertTrue(keys.error(), keys.ok());
+        assertEquals("12#", keys.digitsSent());
+        assertEquals(PhoneLineDtmfPlayer.SENT_AS_NETWORK_KEY, keys.sentAs());
+
+        endCall();
+        until(() -> stateIs(line, Call.STATE_DISCONNECTED));
+        DisconnectCause cause = line.companionCallStatus().disconnectCause();
+        assertNotNull(cause);
+        assertEquals(DisconnectCause.LOCAL, cause.getCode());
+        until(() -> line.companionKeys == null);
+    }
+
+    @Test
+    public void theOwnersCallIsLeftAlone() throws Exception {
+        PhoneLineCallController line = companionPhone();
+        shell("appops set " + context.getPackageName() + " MANAGE_ONGOING_CALLS allow");
+
+        // A dial request that never became a call is still waiting for its token.
+        line.companionCall.arm("companion-unused", System.currentTimeMillis());
+        telecom.placeCall(Uri.fromParts("tel", NUMBER, null), new Bundle());
+        until(() -> shell("dumpsys telecom").contains(PhoneLineCompanionInCallService.class.getSimpleName()));
+        until(telecom::isInCall);
+        InstrumentationRegistry.getInstrumentation().waitForIdleSync();
+
+        assertNull(line.companionKeys);
+        assertNull(line.companionCallStatus());
+    }
+
+    /** Needs a running Shizuku that has granted its permission to this app. */
+    @Test
+    public void shizukuGivesTheAccessWithoutTheOwner() throws Exception {
+        assumeTrue(asked("phoneLineShizuku"));
+        PhoneLineCallController line = companionPhone();
+        shell("appops set " + context.getPackageName() + " MANAGE_ONGOING_CALLS default");
+        assertFalse(mayManageOngoingCalls());
+
+        SharedPreferences pairing = context.getSharedPreferences("overseer-secure-credentials", 0);
+        assertTrue(pairing.edit().putString("encrypted-device-config", "unreadable").commit());
+        try {
+            line.allowCompanionKeys(SecureCredentialPlugin.pairing(context));
+        } finally {
+            pairing.edit().clear().commit();
+        }
+        assertTrue(mayManageOngoingCalls());
+    }
+
+    private PhoneLineCallController companionPhone() {
+        assumeTrue(asked("phoneLineCompanion"));
+        assertFalse(PhoneLineCallController.isDialerRoleHeld(context));
+        assertFalse("A call from before is still there", telecom.isInCall());
+        return PhoneLineCallController.getInstance(context);
+    }
+
+    private boolean mayManageOngoingCalls() {
+        return context.getSystemService(AppOpsManager.class).unsafeCheckOpNoThrow(
+            "android:manage_ongoing_calls", Process.myUid(), context.getPackageName()
+        ) == AppOpsManager.MODE_ALLOWED;
+    }
+
+    private static boolean stateIs(PhoneLineCallController line, int state) {
+        PhoneLineCompanionCall.Status status = line.companionCallStatus();
+        return status != null && status.telecomState() == state;
+    }
+
+    @SuppressWarnings("deprecation")
+    private void endCall() throws InterruptedException {
+        telecom.endCall();
+        until(() -> !telecom.isInCall());
+    }
+
+    private static boolean asked(String argument) {
+        return "1".equals(InstrumentationRegistry.getArguments().getString(argument));
+    }
+
+    private static void until(BooleanSupplier done) throws InterruptedException {
+        for (int i = 0; i < 300 && !done.getAsBoolean(); i++) Thread.sleep(100);
+        assertTrue(done.getAsBoolean());
+    }
+
+    private static String shell(String command) {
+        try (FileInputStream out = new ParcelFileDescriptor.AutoCloseInputStream(
+            InstrumentationRegistry.getInstrumentation().getUiAutomation().executeShellCommand(command)
+        )) {
+            return new String(out.readAllBytes());
+        } catch (IOException error) {
+            throw new IllegalStateException(error);
+        }
+    }
+}
