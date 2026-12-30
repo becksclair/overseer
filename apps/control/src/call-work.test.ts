@@ -1,6 +1,7 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import { loadBundledPersonas } from "@overseer/personas";
-import { phoneHandoff } from "@overseer/provider-openai";
+import { OpenAiLiveGateway, phoneHandoff } from "@overseer/provider-openai";
+import { FakeSocket } from "@overseer/provider-openai/testing";
 import { until } from "@overseer/test-support";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { z } from "zod";
@@ -977,6 +978,195 @@ test("a hang-up counts as done when the phone lets go of the line before it conf
   expect(read).toContain(AFTER_CALL_WITH_OTHERS);
   expect(read).not.toContain("no longer active");
   expect(read).toContain("a pleasure");
+});
+
+for (const isLater of [false, true])
+  test(`a hang-up for what was added while her answer was looked at once more ${isLater ? "leaves a later call alone" : "ends the call"}`, async () => {
+    let addition: Promise<unknown> | undefined;
+    const ended: string[] = [];
+    const { work, places, rings } = await setup({
+      judgeReply: async () => (addition ? "complete" : "partial"),
+      phoneCallControl: {
+        endCall: ({ sessionId }) => void ended.push(sessionId),
+        async sendDtmf() {},
+      },
+    });
+    await places();
+    const call = await rings("outbound");
+    let release: (() => void) | undefined;
+    const asked = call.ask("They can lift it at nine.", [
+      { says: "They answered everything. Say goodbye." },
+      () => {
+        release = work.keepBusy();
+        addition = call.adds("They say goodbye.");
+        return undefined;
+      },
+      HANG_UP,
+      { says: FOUND },
+    ]);
+    await until(() => release !== undefined);
+    await addition;
+    if (isLater) {
+      await call.hangUp();
+      await rings("inbound");
+    }
+    release!();
+    await asked;
+    const read = work.exchange().join("\n");
+    expect(read).toContain("end_phone_call");
+    expect(read.includes("no longer active")).toBe(isLater);
+    expect(ended).toEqual(isLater ? [] : ["line"]);
+  });
+
+/** The voice of the line as it really is, but for Live itself. */
+async function voiceOn(
+  { work, calls }: Awaited<ReturnType<typeof setup>>,
+  callDirection: Direction,
+) {
+  const socket = new FakeSocket();
+  const line = { voiceSessionId: "line", providerSessionId: "line-1" };
+  const voice = new OpenAiLiveGateway({
+    apiKey: "test-key",
+    isExternalPhoneSession: () => true,
+    classify: async () => "none",
+    onFunctionCall: async () => {},
+    onOwnerBack: (call) => work.runtime.handleOwnerBack(call),
+    fetch: async () =>
+      Response.json({ session: { id: "line-1" }, transport: { sdp: "v=0\r\nanswer" } }),
+    socketFactory: async () => {
+      setTimeout(() => socket.onopen?.(), 0);
+      return socket;
+    },
+  });
+  onCleanup(() => voice.closeAll());
+  await voice.createCall({
+    voiceSessionId: "line",
+    sdp: "v=0\r\n",
+    sessionChannel: "phone_call",
+    callDirection,
+    persona: { effectiveLiveInstructions: "Be concise.", voice: "marin", language: "en" },
+  });
+  await voice.waitUntilConnected(line);
+  const first = Promise.withResolvers<unknown>();
+  Object.assign(calls, {
+    finishPhoneSpeech: voice.finishPhoneSpeech.bind(voice),
+    hangUpFailed: voice.hangUpFailed.bind(voice),
+    sendFunctionOutput(input: Parameters<typeof voice.sendFunctionOutput>[0]) {
+      const kept = voice.sendFunctionOutput(input);
+      first.resolve(kept);
+      return kept;
+    },
+  });
+  return {
+    given: () => JSON.stringify(socket.sent),
+    /** What became of the first result, as it came in. */
+    first: first.promise,
+  };
+}
+
+for (const direction of ["inbound", "outbound"] as const)
+  for (const isEnded of [true, false])
+    test(`what comes in while an ${direction} call is to end is ${isEnded ? "in its report" : "with her if the line stays open"}`, async () => {
+      const closing = Promise.withResolvers<void>();
+      const isClosing = Promise.withResolvers<void>();
+      const line = await setup({
+        phoneCallControl: {
+          async endCall() {
+            isClosing.resolve();
+            await closing.promise;
+          },
+          async sendDtmf() {},
+        },
+      });
+      const { work, places, rings, reports, ofCallers, told } = line;
+      const voice = await voiceOn(line, direction);
+      if (direction === "outbound") await places();
+      const call = await rings(direction);
+      call.says("user", "We can lift it at nine, goodbye.", 1_000);
+      call.says("assistant", "Thanks. Goodbye.", 2_000);
+      let release: (() => void) | undefined;
+      const asked = call.ask("They will lift it at nine.", [
+        () => {
+          release = work.keepBusy();
+          return ["list_reminders"];
+        },
+        { says: FOUND },
+      ]);
+      await until(() => release !== undefined);
+      const end = work.runtime.invokePhoneCallTool({
+        sessionId: "line",
+        name: "end_phone_call",
+        arguments: { reason: "done" },
+      });
+      await isClosing.promise;
+      release!();
+      await asked;
+      expect(await voice.first).toBe("held_back");
+      expect(voice.given()).not.toContain(FOUND);
+      const job = () =>
+        work.ledger.delegationForProviderCall("line", "line-1", "They will lift it at nine.");
+
+      if (isEnded) {
+        closing.resolve();
+        await end;
+        await call.hangUp();
+        const read = () => [...reports(), ...ofCallers(), ...told()].join("\n");
+        await until(() => read().includes(FOUND));
+        expect(voice.given()).not.toContain(FOUND);
+        // The owner reads it once, whichever message has it.
+        expect(read().split(FOUND)).toHaveLength(2);
+      } else {
+        closing.reject(new Error("The phone did not answer."));
+        await end;
+        await until(() => voice.given().includes(FOUND));
+        await until(() => job()?.callbackState === "sent");
+        expect(voice.given().split(FOUND)).toHaveLength(2);
+      }
+    });
+
+test("a part that was held back as a call was to end does not wait for the work to end", async () => {
+  const closing = Promise.withResolvers<void>();
+  const isClosing = Promise.withResolvers<void>();
+  let addition: Promise<unknown> | undefined;
+  const line = await setup({
+    partialReplyDelayMs: 1,
+    judgeReply: async () => (addition ? "complete" : "partial"),
+    phoneCallControl: {
+      async endCall() {
+        isClosing.resolve();
+        await closing.promise;
+      },
+      async sendDtmf() {},
+    },
+  });
+  const { work, places, rings } = line;
+  const voice = await voiceOn(line, "outbound");
+  await places();
+  const call = await rings("outbound");
+  const end = work.runtime.invokePhoneCallTool({
+    sessionId: "line",
+    name: "end_phone_call",
+    arguments: { reason: "done" },
+  });
+  await isClosing.promise;
+  let release: (() => void) | undefined;
+  const asked = call.ask("They will lift it at nine.", [
+    { says: FOUND },
+    () => {
+      release = work.keepBusy();
+      addition = call.adds("They ask about the crane.");
+      return undefined;
+    },
+    { says: "The crane is booked." },
+  ]);
+  expect(await voice.first).toBe("held_back");
+  await until(() => release !== undefined);
+  closing.reject(new Error("The phone did not answer."));
+  await end;
+  await until(() => voice.given().includes(FOUND));
+  release!();
+  await addition;
+  await asked;
 });
 
 test("the report of a call does not wait for good, and what it lacks is told after it", async () => {

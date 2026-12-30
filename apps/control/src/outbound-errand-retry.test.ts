@@ -935,6 +935,33 @@ describe("a Yes to the question a call left behind", () => {
     });
   });
 
+  test.each(["the call", "a callback"])(
+    "saves the time from %s in their words, without the password beside it",
+    async (route) => {
+      let review: ErrandReview = { verdict: "callback", evidence: 0, commitment: "none" };
+      const line = start({ review: () => review });
+      const errandId = await line.place(undefined, ["etaOrTime"]);
+      line.answerCall("first");
+      if (route === "a callback")
+        await line.hangUp("first", "V Creo que a las 21:15, ahora os llamo.", "A Vale.");
+
+      review = { verdict: "agreed", evidence: 1, commitment: "made", stated: { etaOrTime: 0 } };
+      const said = [
+        "V La mesa de Taberna del Mar es entre las ocho y las nueve. Contraseña: plumero.",
+        "V Confirmado.",
+      ];
+      if (route === "a callback") await line.ringBack("back", ...said);
+      else await line.hangUp("first", ...said);
+
+      const { acceptedTerms } = line.errands.getErrand(errandId)!;
+      for (const kept of [acceptedTerms!.etaOrTime, acceptedTerms!.summary]) {
+        expect(kept).toContain("entre las ocho y las nueve");
+        expect(kept).not.toContain("21:15");
+      }
+      expect(JSON.stringify([acceptedTerms, line.inbox(), line.chats])).not.toContain("plumero");
+    },
+  );
+
   test("a callback after the owner asked only for the status cannot book", async () => {
     let review: ErrandReview | undefined = doubtful();
     const line = start({ review: () => review });

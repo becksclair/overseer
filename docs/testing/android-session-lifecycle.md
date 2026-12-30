@@ -40,7 +40,7 @@ The 2026-07-30 physical run passed all semantic assertions with four observed co
 
 Starting voice in the visible app opens provider media and an Android microphone foreground service. Locking the screen or switching apps keeps that call active. The microphone icon mutes the current provider's input track. Tap the speaker icon beside it to choose **Speaker** or an available headset. **Speaker** uses the loudspeaker away from your face and the earpiece when the proximity sensor detects your ear.
 
-The enrolled app offers notification permission when opened. Allow it to receive walking directions and the ongoing call notification with **End call**. If notifications are disabled, reopen Overseer to hang up. A transient audio-focus interruption holds input and output. When focus returns, Overseer reopens microphone capture on the same call and restores the user's mute choice. Permanent focus loss, ending from the notification, and dismissing the task stop the call. Activity destruction releases its WebView media and the native provider connection.
+The enrolled app offers notification permission when opened. Allow it to receive walking directions and the ongoing call notification with **Hang Up**. If notifications are disabled, reopen Overseer to hang up. A transient audio-focus interruption holds input and output. When focus returns, Overseer reopens microphone capture on the same call and restores the user's mute choice. Permanent focus loss, ending from the notification, and dismissing the task stop the call. A call from the assistant button goes on when the task is dismissed. Activity destruction releases its WebView media and the native provider connection.
 
 To reproduce a phone-call interruption on the QA emulator, start the [voice self-test](android-openai-voice.md) with `--hold`. Start voice in the app, verify a spoken turn, and mute. Use the bound Device panel driver to simulate the interruption.
 
@@ -54,3 +54,23 @@ To reproduce a phone-call interruption on the QA emulator, start the [voice self
 Confirm the microphone icon still shows a slash and the **Mute microphone** toggle is pressed. Unmute and run `bun run android:voice:audio --device "$ANDROID_SERIAL" --active-call --say "Repeat this phrase exactly. Yellow tulips."` Listen to the recording and verify the words. End voice and press Enter in the self-test terminal to clean up.
 
 To verify on a physical phone, start a call with earbuds connected. Open the output picker, select the earbuds, lock the screen and complete another spoken turn. Move the phone to and from your ear and confirm the call stays on the earbuds. Unlock the phone, select **Speaker** with the earbuds still connected, then repeat and confirm the call switches between earpiece and loudspeaker. Select the earbuds again, disconnect them, and verify the picker removes them and the call continues on **Speaker**. Mute, interrupt the call with another audio app, and return. Verify that mute still holds, then unmute and speak. End the call from the notification with the phone locked. Confirm the notification and microphone indicator clear and that the same thread opens silently afterward. Emulator microphone/speaker tests cover the virtual audio path; radio, headset hardware and OEM power policy require the phone run.
+
+## Calls from the assistant button
+
+[Calls from the assistant button](../architecture/android-assistant-calls.md) says what the owner must see. The call lab runs the real daemon with a pretend voice that answers with a tone. It reaches no provider and costs nothing. It clears the debug app on the emulator, enrolls it and makes it the assistant.
+
+```sh
+bun run --cwd apps/android sync
+apps/android/android/gradlew -p apps/android/android :app:installDebug :app:installDebugAndroidTest
+ANDROID_SERIAL=emulator-5554 bun test ./scripts/android-assistant-call-lab.ts
+```
+
+It serves until it is stopped. Press the assistant key with `adb shell input keyevent KEYCODE_ASSIST`, or hold the power button. `curl localhost:8931/state` gives the state of each call, the microphone frames that arrived and the epoch of each session. `/say` adds a turn to the transcript and `/hangup` ends the call as she would.
+
+Go through these after a change to the window, the notification or who runs the call:
+
+1. Start over the camera and over another full-screen app. Go Back, Home, to recent apps and into another app, and turn the phone. The window stays or comes back.
+2. **Hide**, drag the small window, open it again, and press the button a second time. There is still one call.
+3. Open Overseer while the call connects and while it runs. The call view shows the same call with its whole time, and the window is gone. Leave, return, and swipe the app away. The microphone frames go on throughout, unless the call is muted.
+4. Lock and unlock the phone. The window comes back after the PIN and is never over the lock screen.
+5. End one call each from the window, the small window, the app, the notification and `/hangup`. The window, the notification, the call view and the service all go.

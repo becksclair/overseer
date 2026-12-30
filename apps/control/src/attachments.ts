@@ -205,9 +205,14 @@ export class AttachmentStore {
     return importDisplayAsset(this.ledger, this.displayRoots, input);
   }
 
-  async assetResponse(sessionId: string, id: string, range: string | null) {
+  async assetResponse(
+    sessionId: string,
+    id: string,
+    range: string | null,
+    imageCache?: { ifNoneMatch: string | null },
+  ) {
     await this.ready();
-    return sessionAssetResponse(this.ledger, this.root, sessionId, id, range);
+    return sessionAssetResponse(this.ledger, this.root, sessionId, id, range, imageCache);
   }
 
   async remove(id: string, sessionId: string, ownerId: string, epoch: number): Promise<void> {
