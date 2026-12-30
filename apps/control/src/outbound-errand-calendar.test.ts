@@ -1495,6 +1495,13 @@ const calls = [
 /** Whatever language the call was in. */
 const owners = [
   {
+    ownerLocale: "it-IT",
+    settled: "- Data: giovedì 7 gennaio\n- Ora: 17:00",
+    confirmedAs: "(Confermato)",
+    open: "- Ora: 5, non è chiaro se di mattina o di sera",
+    hour: "Ora:",
+  },
+  {
     ownerLocale: "en",
     settled: "- Date: Thursday 7 January\n- ETA / Time: 17:00",
     confirmedAs: "(Confirmed)",

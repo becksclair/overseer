@@ -285,7 +285,7 @@ const englishHours = "one two three four five six seven eight nine ten eleven tw
 const timeWords = {
   en: { locale: "en-GB", on: "", open: ", morning or afternoon not clear" },
   "es-ES": { locale: "es-ES", on: "el ", open: ", mañana o tarde sin aclarar" },
-  "it-IT": { locale: "it-IT", on: "il ", open: ", non è chiaro se di mattina o di sera" },
+  "it-IT": { locale: "it-IT", on: "", open: ", non è chiaro se di mattina o di sera" },
 } as const satisfies Record<VoiceLocale, unknown>;
 
 type Appointment = Pick<PhoneOutcomeExtractionContext, "ownerLocale" | "zone">;
