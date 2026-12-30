@@ -9001,7 +9001,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     slot.claim(claimed);
     if (goesOn) restoreProgress(claimed);
     const hasAdded = resumed !== undefined && isAdditionPending(claimed);
-    if (hasAdded) ownerSpoke(claimed);
+    if (answer || hasAdded) ownerSpoke(claimed);
+    if (hasAdded) service.withdrawOwnCards(ownWorker(claimed.commandId));
     options.workGraph?.markDirty(claimed.sessionId);
     const callWeather = foregroundTools && weatherForDispatch(foregroundTools.scope);
     let result: OperatorResult | undefined;
@@ -10180,8 +10181,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           // It goes on with that, and asks again if it still has to.
           task.asks = undefined;
           if (isSteer) {
-            task.hasLastWord = task.isOwnerSilent = false;
-            noteOwnerSpoke(ledger.database, task.commandId);
+            task.hasLastWord = false;
+            ownerSpoke(task);
           } else task.sentBack = (task.sentBack ?? 0) + 1;
           if (tools) task.foregroundToolsClosed = false;
         }
@@ -14833,14 +14834,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     };
   };
 
-  /**
-   * The owner has added something to this request, so nothing in it is unasked any more, and what it
-   * had asked them itself before that is closed.
-   */
+  /** An answer or addition ends the silent check. Only an addition withdraws open cards. */
   const ownerSpoke = (task: ActiveTask): void => {
     task.isOwnerSilent = false;
     noteOwnerSpoke(ledger.database, task.commandId);
-    service.withdrawOwnCards(ownWorker(task.commandId));
   };
   /** What an addition says beside it of the cards that it closed. */
   const closedByAddition = (task: ActiveTask) => {
@@ -14855,14 +14852,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const own = ownWorker(task.commandId);
     const helpers = agentIds.filter((id) => id !== own && id !== UNASKED);
     // A previous turn may have left an approved call for this one.
-    if (agentIds.includes(own)) service.tellOwnAgain(own);
+    service.tellOwnAgain(own);
     const cards = service.ownCards(own);
     if (helpers.length && !cards.approved.length && !cards.closed.length)
       return { text: resumedPrompt(task.instruction, helpers, isSettled(helpers)) };
     const open = agentIds.filter(isUnsettled);
     if (open.length) waitOnCards(task, open);
     else endCardWait(ledger.database, task.commandId);
-    if (!cards.approved.length && !cards.closed.length && !hasAdded)
+    if (open.length && !cards.approved.length && !cards.closed.length && !hasAdded)
       return {
         text: "The card of this request is still open. You are called back once it is answered.",
       };

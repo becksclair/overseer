@@ -527,21 +527,35 @@ describe("the card of a request follows what the owner says", () => {
   });
 });
 
+async function withQuestion(question: string) {
+  const its = await asking(new FakePhoneRealtime());
+  const { work, desk } = its;
+  const up = await its.asks([its.deletes(its.ferry), asksOwner(question)]);
+  setSystemTime(new Date(Date.now() + 1.1 * HOUR));
+  const asked = () =>
+    work.ledger.replay("mac", 0).events.findLast((e) => e.type === "TaskQuestion");
+  await until(() => asked() !== undefined);
+  const { taskId, payload } = asked()!;
+  const answer = (words: string) =>
+    desk.socket.send({
+      ...command("mac", desk.socket.epoch, "answer-day"),
+      type: "QuestionRespond",
+      source: "desktop",
+      taskId,
+      payload: { questionId: payload.questionId, answers: [[words]] },
+    });
+  const ends = () =>
+    work.ledger
+      .replay("mac", 0)
+      .events.some((e) => e.type === "TaskCompleted" && e.taskId === taskId);
+  return { ...its, up, answer, ends };
+}
+
 test.each(["approve", "deny", "question first"] as const)(
   "a request also asked a question, with the owner answering %s",
   async (decision) => {
-    const its = await asking(new FakePhoneRealtime());
-    const { work, desk } = its;
-    const up = await its.asks([its.deletes(its.ferry), asksOwner("Which day is the ferry back?")]);
-    setSystemTime(new Date(Date.now() + 1.1 * HOUR));
-    const asked = () =>
-      work.ledger.replay("mac", 0).events.findLast((e) => e.type === "TaskQuestion");
-    await until(() => asked() !== undefined);
-    const { taskId, payload } = asked()!;
-    const completed = () =>
-      work.ledger
-        .replay("mac", 0)
-        .events.some((e) => e.type === "TaskCompleted" && e.taskId === taskId);
+    const its = await withQuestion("Which day is the ferry back?");
+    const { work, desk, up, ends: completed } = its;
     if (decision !== "question first") {
       desk.approve(up, decision);
       await until(() => its.stands(up)?.state === (decision === "approve" ? "approved" : "closed"));
@@ -549,13 +563,7 @@ test.each(["approve", "deny", "question first"] as const)(
     const before = work.requests.length;
     const action = [its.deletes(its.ferry), { says: RESULT }];
     work.follow(decision === "approve" ? action : [{ says: "Friday it is." }]);
-    desk.socket.send({
-      ...command("mac", desk.socket.epoch, "answer-day"),
-      type: "QuestionRespond",
-      source: "desktop",
-      taskId,
-      payload: { questionId: payload.questionId, answers: [["Friday"]] },
-    });
+    its.answer("Friday");
     if (decision === "question first") {
       await until(() => its.waitRow() === "parked" || completed());
       expect(its.stands(up)?.state).toBe("aside");
@@ -632,4 +640,39 @@ test("a yes survives an ordinary restart while a second card is still open", asy
   await until(() => its.left().length === 1 && its.waitRow() === "parked");
   expect(its.left()).toEqual(["Ferry ticket"]);
   expect(its.rows()[1]?.state).toBe("aside");
+});
+
+test("what the answer asks for needs no further card", async () => {
+  const its = await withQuestion("Which other one is to go?");
+  its.desk.approve(its.up, "deny");
+  await until(() => its.stands(its.up)?.state === "closed");
+  its.work.follow([its.deletes(its.ticket), { says: "The ticket is gone." }]);
+  its.answer("The one for the ticket. Delete it.");
+  await until(() => its.left().length === 1 || its.rows().length > 1 || its.ends());
+  expect(its.rows()).toHaveLength(1);
+  expect(its.left()).toEqual(["Ferry to the island"]);
+});
+
+test("a card used in the run that asked is no longer described as open", async () => {
+  const its = await asking();
+  const hold = Promise.withResolvers<() => void>();
+  const up = await its.asks([
+    its.deletes(its.ferry),
+    () => (hold.resolve(its.work.keepBusy()), its.deletes(its.ferry)),
+    { says: "It is gone." },
+    { says: "Next." },
+  ]);
+  setSystemTime(new Date(Date.now() + 1.1 * HOUR));
+  const release = await hold.promise;
+  its.desk.approve(up);
+  await until(() => its.stands(up)?.state === "approved");
+  const before = its.work.requests.length;
+  release();
+  await ended(its);
+  expect(its.left()).toEqual(["Ferry ticket"]);
+  expect(
+    its.work.requests
+      .slice(before)
+      .some((r) => r.text.includes("The card of this request is still open")),
+  ).toBe(false);
 });
