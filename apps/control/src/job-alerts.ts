@@ -1045,32 +1045,37 @@ export class JobAlerts {
 
     // The answer can only cover what the job had received by then, and a silent end covers nothing.
     // A message that was passed on to this job has an answer of its own, for what it was given.
-    const answersOf = ({ message }: JobWorkers["finished"][number]) =>
+    const answersWith = ({ message, toldAt }: JobWorkers["finished"][number]) =>
       [terminal, message && this.#answerOf(sessionId, message)].flatMap((end) =>
-        end && !(end.type === "TaskCompleted" && end.payload.isSilent) ? [end] : [],
+        end &&
+        !(end.type === "TaskCompleted" && end.payload.isSilent) &&
+        toldAt !== undefined &&
+        toldAt <= end.createdAt
+          ? [end]
+          : [],
       );
-    const wasAtHand = (result: JobWorkers["finished"][number]) => {
-      const { toldAt } = result;
-      return toldAt !== undefined && answersOf(result).some((end) => toldAt <= end.createdAt);
-    };
+    const wasAtHand = (result: JobWorkers["finished"][number]) => answersWith(result).length > 0;
     /**
      * That something was not done is news beside the answer that had it at hand: that can be about
      * what was done, and leave this out. In the chat, a model reads whether it does.
      */
     const isLeftOut = async (result: JobWorkers["finished"][number]) => {
-      const answers = answersOf(result).flatMap((end) =>
+      const answers = answersWith(result).flatMap((end) =>
         end.type === "TaskCompleted" && end.payload.summary ? [end.payload.summary] : [],
       );
-      const isReadable = () => isTaskReadable() && result.sources !== "kept-out";
+      const isReadable = () =>
+        isTaskReadable() &&
+        joinSources([result.sources, ...sourcesOfMessages([result])]) !== "kept-out";
       if (isFromCall || !this.options.judge || !answers.length || !isReadable()) return true;
       const words = JSON.stringify([result.text, answers]);
-      const known = this.#leftOut.get(key);
-      if (known?.has(words)) return known.get(words)!;
+      const known = this.#leftOut.get(key)?.get(words);
+      if (known !== undefined) return known;
       const { request } = this.#requested(row);
       const input = { request, result: result.text, said: answers, asked: [], callPlaced: false };
       const ask = () => this.options.judge?.(input, commandId);
       const read = await askWhile(isReadable, ask, this.options.onError);
-      if (read) this.#leftOut.set(key, new Map(known).set(words, !read.told));
+      // Others can have been read meanwhile.
+      if (read) this.#leftOut.set(key, new Map(this.#leftOut.get(key)).set(words, !read.told));
       return !read?.told;
     };
     const unsettled = workers.finished.filter(
@@ -1092,8 +1097,10 @@ export class JobAlerts {
       const news = this.options.savedNews?.(sessionId, saved);
       return news ? [{ ...news, saved }] : [];
     });
-    if (isAnswerTold && !later.length && !savedParts.length)
+    if (isAnswerTold && !later.length && !savedParts.length) {
+      if (hasMore()) return this.#check(key);
       return workers.running ? undefined : settle();
+    }
     const hasFailed = !isAnswerTold && (!!stopped || terminal.type === "TaskFailed");
     const answer = isAnswerTold
       ? undefined

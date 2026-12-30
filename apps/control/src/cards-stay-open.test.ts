@@ -1075,6 +1075,30 @@ describe("a request goes on with a change, which took its card away", () => {
       expect(writing(its)[0]!.text).not.toContain("Her yes on the card");
     });
 
+    test("but what an answer from before said tells nothing of what came after it", async () => {
+      const { read, judgeJob } = judge("Book the museum");
+      const before = "The museum was closed. Still to do: book the museum.";
+      const its = await waiting(PLAIN, undefined, {
+        says: before,
+        judgeJob,
+        timing: { seenWaitMs: 0 },
+      });
+      const { work, desk } = its;
+      work.followInWorkers([leaves("Book the museum"), script("See you at nine"), "answers"]);
+      const says = "It is on a new card.";
+      const steps: Step[] = [passesOn(), ["wait_agent", { targets: [its.agentId] }], { says }];
+      await desk.say(
+        "nine",
+        "Try it again, and make it nine",
+        [],
+        [...steps, tellsInPlace("Book the museum")],
+      );
+      await until(() => unread(its).includes("Book the museum"), "what is still to be done");
+      const ofUndone = read.filter(({ result }) => result.includes("Book the museum"));
+      expect(ofUndone.some(({ said }) => said.includes(says))).toBe(true);
+      expect(ofUndone.flatMap(({ said }) => said)).not.toContain(before);
+    });
+
     test("but not what else is still to be done", async () => {
       const { judgeJob } = judge("Book the museum");
       const its = await waiting(PLAIN, undefined, { first: [leaves("Book the museum")], judgeJob });

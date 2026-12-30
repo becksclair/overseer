@@ -686,10 +686,10 @@ function withWorkers(
   /** What no longer is as it was saved. */
   const gone = new Set<string>();
   /** What the judge finds, and since when it was known what came of what they approved. */
-  const about: { knownAt?: number; whileRead?: (result: string) => void } & Omit<
-    Verdict,
-    "open" | "doubtful"
-  > & {
+  const about: {
+    knownAt?: number;
+    whileRead?: (result: string, said: readonly string[]) => void;
+  } & Omit<Verdict, "open" | "doubtful"> & {
       open?: number[];
       doubtful?: number[];
     } = { told: false, stands: "done" };
@@ -705,7 +705,7 @@ function withWorkers(
     }),
     judge: async (input) => {
       said.push([input.result]);
-      about.whileRead?.(input.result);
+      about.whileRead?.(input.result, input.said.map(String));
       const { knownAt: _knownAt, whileRead: _whileRead, ...verdict } = about;
       return judges ? judges.judge(input) : verdict;
     },
@@ -2528,6 +2528,93 @@ describe("what she told them right as they asked", () => {
 });
 
 /** They told her on the call to leave it, and something came of it all the same. */
+/** The answer to typed work was told, and then they change it. */
+async function changedOn() {
+  const job = await typedOn();
+  const { ledger, taskId, workers, alerts, about } = job;
+  workers.running = false;
+  alerts.changed("voice-1");
+  await until(() => open(ledger) === 0);
+  const { ask, finish } = on(ledger, "voice-1");
+  const [request] = ledger.requests.of({ kind: "task", id: taskId, sessionId: "voice-1" });
+  /** A worker found this for a change, before she answered that. */
+  const change = (id: string, result: { text: string; isUndone?: boolean }) => {
+    const goOn = alerts.goesOn("voice-1", taskId);
+    const message = ask({ id, instruction: `About ${id}` });
+    const to = { kind: "helper", id: "worker" } as const;
+    noteReceipt(ledger.database, request!.id, "change", { to, turn: `accepted:${id}` });
+    const at = new Date().toISOString();
+    finish(message, `She answers ${id}.`);
+    const toldAt = result.isUndone ? { toldAt: at } : {};
+    const found = { said: "no", at, message: message.id, sources: [], ...toldAt } as const;
+    workers.finished = [...workers.finished, { ...result, ...found }];
+    return { message, goOn };
+  };
+  // Her words tell all of it, and without any nothing is told.
+  const read: { result: string; said: readonly string[] }[] = [];
+  const during: { read?: () => void } = {};
+  about.whileRead = (result, said) => {
+    about.told = said.length > 0;
+    if (!about.told) return;
+    read.push({ result, said });
+    during.read?.();
+  };
+  const summaries = () =>
+    jobs(ledger)
+      .map(({ summary }) => summary)
+      .join();
+  return { ...job, change, read, during, summaries };
+}
+
+describe("something left undone that her answer to a change tells", () => {
+  const UNDONE = { text: "Book the museum", isUndone: true };
+
+  test("is no news", async () => {
+    const { ledger, change, read, summaries } = await changedOn();
+    change("tickets", UNDONE).goOn();
+    await until(() => open(ledger) === 0);
+    expect(read).toEqual([{ result: UNDONE.text, said: ["She answers tickets."] }]);
+    expect(summaries()).not.toContain(UNDONE.text);
+  });
+
+  test("loses nothing that comes in while a model reads that", async () => {
+    const { ledger, during, change, summaries } = await changedOn();
+    const text = "The tickets were cancelled.";
+    during.read = () => {
+      delete during.read;
+      change("trains", { text }).goOn();
+    };
+    change("tickets", UNDONE).goOn();
+    await until(() => open(ledger) === 0);
+    expect(summaries()).toContain(text);
+    expect(summaries()).not.toContain(UNDONE.text);
+  });
+
+  test("is read once for each of them, however often the job is looked at", async () => {
+    const { ledger, workers, alerts, change, read } = await changedOn();
+    Object.assign(workers, { running: true, onCard: true });
+    const others = change("tickets", UNDONE);
+    const last = change("trains", { text: "Find a train", isUndone: true });
+    others.goOn();
+    last.goOn();
+    await until(() => read.length === 2);
+    workers.running = false;
+    alerts.changed("voice-1");
+    await until(() => open(ledger) === 0);
+    expect(read).toHaveLength(2);
+  });
+
+  test("is told if no model may read that answer", async () => {
+    const { ledger, change, read, summaries } = await changedOn();
+    const { message, goOn } = change("tickets", UNDONE);
+    recordSources(ledger.database, "voice-1", message.id, "kept-out");
+    goOn();
+    await until(() => open(ledger) === 0);
+    expect(read).toEqual([]);
+    expect(summaries()).toContain(UNDONE.text);
+  });
+});
+
 describe("what came of a request that they dropped", () => {
   const FOUND = "The charger is in the red bag.";
   const dropped = {
