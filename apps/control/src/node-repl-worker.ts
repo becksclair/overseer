@@ -10,9 +10,9 @@ import { fitPicture } from "./image-fit.ts";
 import { scriptClock } from "./script-clock.ts";
 import {
   accessOf,
-  beginScript,
-  COUNT_CALLS,
+  callsLeft,
   type ScriptAccess,
+  scriptWith,
   SESSION_KEPT,
   SESSION_TOOLS_SETUP,
 } from "./session-script.ts";
@@ -1019,7 +1019,7 @@ export class NodeReplWorkerPool {
           {
             name: NODE_REPL_JS_TOOL_NAME,
             arguments: {
-              code: access ? beginScript(access) + input.code : input.code,
+              code: access ? scriptWith(access, input.code) : input.code,
               ...(access
                 ? { timeout_ms: NO_LIMIT_MS }
                 : input.timeout_ms !== undefined && { timeout_ms: input.timeout_ms }),
@@ -1031,7 +1031,8 @@ export class NodeReplWorkerPool {
         );
         if (access) {
           clock?.stop();
-          await access.settled(Number(await this.runOwn(kernel, COUNT_CALLS, options.signal)));
+          const left = await this.runOwn(kernel, callsLeft(access), options.signal);
+          await access.settled(JSON.parse(left) as number[]);
         }
         const formatted = await this.formatMcpResult(raw, options.getSecrets);
         const prevTurns = this.statuses.get(sessionId)?.turnCount ?? 0;

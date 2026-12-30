@@ -6,7 +6,7 @@ import {
   type NodeReplEmittedImage,
   type NodeReplSessions,
 } from "./node-repl-worker.ts";
-import { accessOf, beginScript, SESSION_TOOLS_SETUP } from "./session-script.ts";
+import { accessOf, scriptWith, SESSION_TOOLS_SETUP } from "./session-script.ts";
 
 /** The real definitions of the session's tools. Nothing is started. */
 const definitions = new NodeReplWorkerPool({
@@ -59,7 +59,7 @@ export const sessionHere = (): OperatorToolBinding => ({
     const own = { nodeRepl };
     const script = new AsyncFunction(
       "globalThis",
-      `with (globalThis) { ${SESSION_TOOLS_SETUP} ${beginScript(access)} ${(args as { code: string }).code} }`,
+      `with (globalThis) { ${SESSION_TOOLS_SETUP} ${scriptWith(access, (args as { code: string }).code)} }`,
     );
     let isError = false;
     try {
@@ -68,7 +68,7 @@ export const sessionHere = (): OperatorToolBinding => ({
       isError = true;
       written.push(String(error));
     }
-    await access.settled(await Reflect.get(own, "__overseer")?.begun());
+    await access.settled(await Reflect.get(own, "__overseer")?.left(access.key));
     const data = { text: written.join("\n"), images: [], isError };
     return { kind: "untrusted", source: "node-repl", data };
   },

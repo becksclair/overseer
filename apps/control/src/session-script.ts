@@ -14,10 +14,10 @@ export type ScriptAccess = {
   /** What its tools read. The session adds what earlier scripts left in its variables. */
   reads: ContextSources;
   /**
-   * Ends its use of the tools, and waits for what it began and did not wait for itself. `begun` is how
-   * many calls it says it made, as the last ones can still be on their way.
+   * Ends its use of the tools, and waits until what it began has ended or the owner stops it. `open`
+   * are the calls that it did not wait for itself, by their numbers.
    */
-  settled: (begun?: number) => Promise<void>;
+  settled: (open?: readonly number[]) => Promise<void>;
 };
 export const accessOf = new WeakMap<object, ScriptAccess>();
 
@@ -72,20 +72,24 @@ export const sessionWriter = (
   };
   /** The beginning and the end of a text that takes `size` characters where there is room for `left`. */
   const cut = (text: string, size: number, left: number) => {
-    const fits = (left * text.length) / size;
+    const fits = (Math.max(left, 40) * text.length) / size;
     // No character is cut in half.
     const start = text.slice(0, Math.ceil(fits * 0.7)).replace(/[\ud800-\udbff]$/, "");
     const end = text.slice(text.length - Math.floor(fits * 0.2)).replace(/^[\udc00-\udfff]/, "");
     return `${start} [… ${text.length - start.length - end.length} characters not shown …] ${end}`;
   };
-  const glance = (value: unknown, left: number): unknown => {
+  const glance = (value: unknown, left: number, above: readonly unknown[] = []): unknown => {
     if (value === null || (typeof value !== "object" && typeof value !== "string")) return value;
     const text = textOf(value);
     if (text.length <= Math.max(left, 40)) return value;
     if (typeof value === "string") return cut(value, text.length, left);
+    if (above.includes(value)) return "[Circular]";
+    // What is nested deeper than anyone builds by hand would fill the stack.
+    if (above.length > 100) return cut(text, text.length, left);
+    const within = [...above, value];
     if (ArrayBuffer.isView(value)) return inspect(value);
     if (Array.isArray(value)) {
-      const shown = [glance(value[0], left / 2)];
+      const shown = [glance(value[0], left / 2, within)];
       let free = left - textOf(shown[0]).length;
       for (const one of value.slice(1)) {
         free -= textOf(one).length + 1;
@@ -104,9 +108,9 @@ export const sessionWriter = (
     const shown = new Map<string, unknown>();
     let free = left;
     for (const [index, { key, one }] of bySize.entries()) {
-      if (free < 40) break;
+      if (free < key.length + 40) continue;
       const share = Math.max(40, free / (bySize.length - index));
-      shown.set(key, glance(one, share - key.length - 4));
+      shown.set(key, glance(one, share - key.length - 4, within));
       free -= key.length + 4 + textOf(shown.get(key)).length;
     }
     const missing = entries.length - shown.size;
@@ -161,18 +165,27 @@ else {
     const send = (kind, name, args) => new Promise((resolve, reject) => {
       const at = access.getStore();
       if (!at) return reject(new Error("Tools can only be used while a script runs."));
-      const request = JSON.stringify({ key: at.key, kind, name, args });
+      const n = at.sent.length;
+      const request = JSON.stringify({ key: at.key, kind, name, args, n });
       const socket = connect(at.socket);
       let text = "";
       socket.setEncoding("utf8");
       socket.on("error", () => reject(new Error("The connection to the tools is gone.")));
+      at.open.add(n);
+      // The first that comes back only says that the call has arrived.
+      at.sent.push(new Promise((arrived) => {
+        socket.once("data", arrived);
+        socket.on("close", arrived);
+      }));
       socket.on("data", (more) => { text += more; });
+      socket.on("close", () => at.open.delete(n));
       socket.on("end", () => {
-        if (!text) return reject(new Error("This script has ended, so it can use no more tools."));
+        at.open.delete(n);
+        if (!text.trim()) return reject(new Error("This script has ended, so it can use no more tools."));
         const { value, error } = JSON.parse(text);
         if (error === undefined) resolve(value); else reject(new Error(name + ": " + error));
       });
-      at.sent.push(new Promise((done) => socket.write(request + "\\n", (error) => done(!error))));
+      socket.write(request + "\\n");
     });
     const inspectAll = (value) => {
       const usual = buffer.INSPECT_MAX_BYTES;
@@ -182,9 +195,16 @@ else {
       } finally { buffer.INSPECT_MAX_BYTES = usual; }
     };
     const { Whole, writer } = (${sessionWriter.toString()})(${GLANCE_CHARS}, ${TEXT_CHARS}, inspect, inspectAll);
-    const begin = (at) => access.enterWith(__overseer.now = { ...at, sent: [] });
-    const begun = async () => (await Promise.all(__overseer.now.sent)).filter(Boolean).length;
-    return { access, send, Whole, writer, begin, begun };
+    let now;
+    const begin = (at) => access.enterWith(now = { ...at, sent: [], open: new Set(), left: [] });
+    const end = () => { now.left = [...now.open]; };
+    /** A script with a mistake in its syntax never began, and has nothing left open. */
+    const left = async (key) => {
+      if (now?.key !== key) return [];
+      await Promise.all(now.sent);
+      return now.left;
+    };
+    return { access, send, Whole, writer, begin, end, left };
   })();
   globalThis.tools = new Proxy({}, { get: (_, name) => typeof name === "string" && name !== "then" ? (args = {}) => __overseer.send("call", name, args) : undefined });
   globalThis.whole = (value) => new __overseer.Whole(value);
@@ -193,8 +213,9 @@ else {
   globalThis.api = (...names) => __overseer.send("api", "api", names);
 }
 `;
-/** On the line of the script's own first one, so that its errors name the right lines. */
-export const beginScript = ({ socket, key }: ScriptAccess) =>
-  `__overseer.begin(${JSON.stringify({ socket, key })}); `;
-/** Run after a script, for how many calls it made. */
-export const COUNT_CALLS = "nodeRepl.write(String(await __overseer.begun()));";
+/** Begins on the line of the script's own first one, so that its errors name the right lines. */
+export const scriptWith = ({ socket, key }: ScriptAccess, code: string) =>
+  `__overseer.begin(${JSON.stringify({ socket, key })}); ${code}\n;__overseer.end();`;
+/** Run after a script. Once all of its calls have arrived, it writes those that it did not wait for. */
+export const callsLeft = ({ key }: ScriptAccess) =>
+  `nodeRepl.write(JSON.stringify(await __overseer.left(${JSON.stringify(key)})));`;

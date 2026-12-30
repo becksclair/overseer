@@ -197,15 +197,61 @@ inRealSession("what a script left behind cannot act for a later one", async () =
 });
 
 test("a call that the script did not wait for is told of, with its end", async () => {
+  // It ends at once, and so before anyone could look which calls still run.
   const run = session({
-    send: () => Bun.sleep(1).then(() => ({ kind: "denied", reason: "No such person." })),
+    find: () => ({ ok: true }),
+    send: () => ({ kind: "denied", reason: "No such person." }),
   });
-  const { data } = await run('tools.send({ to: "Tom" }).catch(() => {}); nodeRepl.write("sent");');
-  expect(data).toMatchObject({
-    text: "sent",
-    isError: false,
-    callsNotWaitedFor: [{ tool: "send", outcome: "failed", why: "No such person." }],
+  const { data } = await run(
+    'await tools.find({ what: "a" }); tools.send({ to: "Tom" }).catch(() => {}); nodeRepl.write("sent");',
+  );
+  expect(data).toMatchObject({ text: "sent", isError: false });
+  expect(data.callsNotWaitedFor).toEqual([
+    { tool: "send", args: { to: "Tom" }, outcome: "failed", why: "No such person." },
+  ]);
+});
+
+inRealSession("a script with a mistake in it says which, and the session goes on", async () => {
+  const run = session({ find: () => ({ kind: "result", value: 1 }) });
+  const isWrong = { isError: true, text: expect.stringContaining("Unexpected token") };
+  expect((await run("const = ;")).data).toMatchObject(isWrong);
+  expect((await run('nodeRepl.write(await tools.find({ what: "a" }))')).data.text).toBe("1");
+  expect((await run("const = ;")).data).toMatchObject(isWrong);
+  // Something left out at the end is still a mistake.
+  expect((await run("var half = 1 +")).data).toMatchObject(isWrong);
+  expect((await run("nodeRepl.write(2) // the last line")).data.text).toBe("2");
+});
+
+inRealSession("the owner can stop a call that nobody waits for and that never ends", async () => {
+  const isOver = Promise.withResolvers<void>();
+  const found = Promise.withResolvers<unknown>();
+  const run = session({ find: () => found.promise }, undefined, {
+    spawnProcess: (binary, args, options) => {
+      const child = spawn(binary, args, { ...options, stdio: "pipe" });
+      const { stdin, stdout } = child;
+      const write = stdin.write.bind(stdin) as (text: string) => boolean;
+      stdin.write = ((text: string) => {
+        // The answer to this is the last thing that the script itself takes.
+        if (text.includes("__overseer.left(")) stdout.once("data", () => isOver.resolve());
+        return write(text);
+      }) as typeof stdin.write;
+      return child;
+    },
   });
+  const stop = new AbortController();
+  const script = run(
+    'var later = tools.find({ what: "a" }).catch((error) => error.message); nodeRepl.write("began");',
+    { signal: stop.signal },
+  );
+  const next = run("nodeRepl.write(42)");
+  await isOver.promise;
+  await nextTurn();
+  stop.abort();
+  expect((await script).data.callsNotWaitedFor).toMatchObject([{ outcome: "unknown" }]);
+  expect((await next).data.text).toBe("42");
+  // What comes after all has no source any more, so the session does not get it.
+  found.resolve({ kind: "untrusted", source: "whatsapp", data: "Hello" });
+  expect((await run("nodeRepl.write(await later)")).data.text).toContain("stopped before");
 });
 
 inRealSession("what a script did not wait for keeps its source in the next one", async () => {

@@ -69,7 +69,7 @@ const catalogOf = (tools: readonly Tool[]): CodeModeDiscoveryCatalog => ({
 
 type Running = {
   key: Buffer;
-  answer: (kind: string, name: string, args: unknown) => Promise<unknown>;
+  answer: (kind: string, name: string, args: unknown, n: number) => Promise<unknown>;
 };
 
 export class SessionTools {
@@ -91,6 +91,8 @@ export class SessionTools {
           (reply) => void socket.end(reply),
           () => socket.end(),
         );
+        // It is known from here on, so the script can end.
+        socket.write("\n");
       });
     });
     await new Promise<void>((resolve, reject) =>
@@ -101,14 +103,14 @@ export class SessionTools {
   }
 
   async #answer(text: string) {
-    const { key, kind, name, args } = JSON.parse(text) as Record<string, unknown>;
+    const { key, kind, name, args, n } = JSON.parse(text) as Record<string, unknown>;
     const given = Buffer.from(String(key));
     const script = [...this.#running].find(
       (one) => one.key.length === given.length && timingSafeEqual(one.key, given),
     );
     if (!script) return "";
     try {
-      const value = await script.answer(String(kind), String(name), args);
+      const value = await script.answer(String(kind), String(name), args, Number(n));
       return JSON.stringify({ value: value ?? null });
     } catch (error) {
       return JSON.stringify({ error: messageOf(error) });
@@ -136,7 +138,7 @@ export class SessionTools {
         );
       },
       invoke: (name, args, call) =>
-        name === NODE_REPL_JS_TOOL_NAME
+        name === NODE_REPL_JS_TOOL_NAME && binding.tools.some((tool) => tool.name === name)
           ? this.run(binding.tools.filter(canBeInScript), inScript, call, (script) =>
               binding.invoke(name, args, script),
             )
@@ -158,12 +160,12 @@ export class SessionTools {
     const made: Made[] = [];
     const labels = new Set<string>();
     const reads = new ContextSources();
-    const open = new Map<Promise<unknown>, Made>();
+    const open = new Set<Promise<unknown>>();
+    const byNumber = new Map<number, Made>();
     let late: Made[] = [];
     let kept: Sources | undefined;
     let onBusy: (busy: boolean) => void = nobodyWaits;
-    let arrived = 0;
-    let onArrival = nobodyWaits;
+    let isOver = false;
 
     const use = async (entry: Made) => {
       const { tool: name, args } = entry;
@@ -207,16 +209,18 @@ export class SessionTools {
 
     const running: Running = {
       key: Buffer.from(randomBytes(32).toString("hex")),
-      async answer(kind, name, args) {
-        arrived++;
-        onArrival();
+      async answer(kind, name, args, n) {
         if (kind === "api") return describe(args);
         if (!open.size) onBusy(true);
         const entry: Made = { tool: name, args, outcome: "unknown" };
+        byNumber.set(n, entry);
         const work = use(entry);
-        open.set(work, entry);
+        open.add(work);
         try {
-          return await work;
+          const value = await work;
+          // Nobody would know any more where this in the session is from.
+          if (isOver) throw new Error("The script was stopped before this ended.");
+          return value;
         } finally {
           open.delete(work);
           if (!open.size) onBusy(false);
@@ -224,13 +228,16 @@ export class SessionTools {
       },
     };
     /** From here it can begin nothing more. What it began has an outcome that she has to know. */
-    const settled = async (begun = 0) => {
-      if (arrived < begun)
-        await new Promise<void>((resolve) => {
-          onArrival = () => void (arrived >= begun && resolve());
-        });
-      if (this.#running.delete(running)) late = [...open.values()];
-      if (!call.signal?.aborted) await Promise.allSettled(open.keys());
+    const settled = async (left: readonly number[] = []) => {
+      if (this.#running.delete(running)) late = left.flatMap((n) => byNumber.get(n) ?? []);
+      const { signal } = call;
+      const stopped = Promise.withResolvers<void>();
+      const stop = () => stopped.resolve();
+      signal?.addEventListener("abort", stop);
+      if (signal?.aborted) stop();
+      await Promise.race([Promise.allSettled(open), stopped.promise]);
+      signal?.removeEventListener("abort", stop);
+      isOver = true;
     };
     accessOf.set(call, {
       socket: path,

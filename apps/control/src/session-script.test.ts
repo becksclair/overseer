@@ -35,6 +35,11 @@ const whole = (value: unknown) => shown(new Whole(value)).text;
 const fields = (count: number, size: number) =>
   Object.fromEntries(Array.from({ length: count }, (_, i) => [`k${i}`, "x".repeat(size)]));
 
+const long = (count: number, name: number, size: number) =>
+  Object.fromEntries(
+    Array.from({ length: count }, (_, i) => [`${i}`.padEnd(name, "k"), "Y".repeat(size)]),
+  );
+
 test("an object with many fields shows as many as there is room for", () => {
   const few = JSON.parse(look(fields(200, 60)));
   expect(Object.keys(few).length).toBeGreaterThan(80);
@@ -69,6 +74,21 @@ test("what JSON would lose or cannot hold is there", () => {
   );
   expect(whole(undefined)).toBe("undefined");
   expect(whole({ when: new Date(5) })).toBe('{"when":"1970-01-01T00:00:00.005Z"}');
+});
+
+test("a list that contains itself, and one that is nested very deeply, can be looked at", () => {
+  const ring: unknown[] = [];
+  ring.push(ring, "x".repeat(7_000));
+  expect(look(ring)).toStartWith('["[Circular]",');
+  let deep: unknown = "x".repeat(7_000);
+  for (let i = 0; i < 20_000; i++) deep = i % 2 ? [deep] : { deep };
+  look(deep);
+});
+
+test("long names of fields leave no more room than there is", () => {
+  expect(look(long(200, 50, 2_000)).length).toBeLessThan(7_000);
+  expect(look(long(1, 50, 20_000)).match(/Y/g)!.length).toBeLessThan(6_000);
+  expect(look(long(2, 9_000, 10))).toBe('{"…":"2 of 2 fields not shown"}');
 });
 
 test("small values deep inside stay as they are", () => {
