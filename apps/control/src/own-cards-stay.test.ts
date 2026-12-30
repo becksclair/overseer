@@ -1,0 +1,396 @@
+/** A card that a request puts up itself stays open without its run, and the request goes on after it. */
+import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
+import { until } from "@overseer/test-support";
+import { reset, useBrainDaemon } from "./brain-driver-daemon.ts";
+import { task } from "./brain-driver-fixture.ts";
+import { phoneLine } from "./outbound-errand-fixture.ts";
+import { FakePhoneLines, FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
+import type { OperatorRuntimeOptions } from "./runtime.ts";
+import { type Call, CARDS, startTypedWork, type Step } from "./typed-work-fixture.ts";
+
+useBrainDaemon();
+afterEach(() => void setSystemTime());
+
+const HOUR = 60 * 60 * 1000;
+const CAN = { ...CARDS, chatApprovalCards: 1, conversationCards: 1 };
+const WORDS = "Tell me the tide, and clear up the reminders for the ferry";
+const REPLY = "High water is at nine.";
+const WAITS = "Two reminders are for a ferry that has left.";
+const RESULT = "The reminder is gone.";
+
+type Card = { state: string; approvalId: string; taskId: string; reason: string };
+const card = (one: object) => one as Card;
+const summaryOf = (one: object) => (one as { args: { summary: string } }).args.summary;
+
+/** Her check of her own reply asks on a card whether to delete a reminder of the owner's. */
+async function asking(voice?: FakePhoneRealtime, options: Partial<OperatorRuntimeOptions> = {}) {
+  const verdicts = ["partial" as const];
+  const work = await startTypedWork({
+    judgeReply: async () => verdicts.pop() ?? "complete",
+    ...(voice && { openAiRealtime: voice }),
+    ...options,
+  });
+  const desk = await work.owner("mac", undefined, CAN);
+  const remind = (title: string) =>
+    work.ledger.reminders.create(
+      { title, dueAt: new Date(Date.now() + 100 * 24 * HOUR).toISOString(), timezone: "UTC" },
+      Date.now(),
+    ).reminder;
+  const ferry = remind("Ferry to the island");
+  const ticket = remind("Ferry ticket");
+  const deletes = ({ id, revision }: typeof ferry): Call => [
+    "delete_reminder",
+    { reminderId: id, revision },
+  ];
+  const says = (name: "delegate_to_operator" | "steer_operator", instruction: string) =>
+    work.runtime.handleOpenAiFunctionCall({
+      voiceSessionId: "mac",
+      providerSessionId: "rtc_mac",
+      providerCallId: instruction,
+      name,
+      instruction,
+    });
+  const asks = async (steps: Step[]) => {
+    work.follow([{ says: REPLY }, ...steps]);
+    if (voice) {
+      await openCall(work.runtime, "mac", desk.socket.epoch, { sessionChannel: "standard" });
+      await says("delegate_to_operator", WORDS);
+    } else
+      desk.socket.send({ ...task("mac", desk.socket.epoch, "tide", WORDS), source: "desktop" });
+    return card(await desk.card());
+  };
+  const left = () => work.ledger.reminders.scheduled().map(({ title }) => title);
+  const rows = () =>
+    work.ledger.database
+      .query<
+        { id: string; state: string; closed: string | null; text: string | null; asked: string },
+        []
+      >("SELECT approval_id AS id, state, closed, text, asked FROM open_cards ORDER BY rowid")
+      .all();
+  const stands = (one: { approvalId: string }) => rows().find(({ id }) => id === one.approvalId);
+  const waitRow = () =>
+    work.ledger.database.query<{ state: string }, []>("SELECT state FROM card_waits").get()?.state;
+  const events = (type: string) =>
+    work.ledger
+      .replay("mac", 0)
+      .events.filter((event) => event.type === type && event.taskId === "task-tide");
+  const answers = () =>
+    work.ledger
+      .replay("mac", 0)
+      .events.flatMap((event) => (event.type === "AssistantTurnFinal" ? event.payload.text : []));
+  return {
+    work,
+    desk,
+    ferry,
+    ticket,
+    deletes,
+    says,
+    asks,
+    left,
+    rows,
+    stands,
+    waitRow,
+    events,
+    answers,
+  };
+}
+type Asking = Awaited<ReturnType<typeof asking>>;
+type Desk = Asking["desk"];
+
+const ENDS: Record<string, (its: Asking) => Promise<Desk>> = {
+  "its hour is over": async ({ desk }) => {
+    setSystemTime(new Date(Date.now() + 1.1 * HOUR));
+    return desk;
+  },
+  "a restart": async ({ work }) => {
+    await work.restart();
+    return work.owner("mac", undefined, CAN);
+  },
+  "a kill": async ({ work }) => {
+    await work.kill();
+    return work.owner("mac", undefined, CAN);
+  },
+};
+const ways = Object.entries(ENDS);
+
+const parked = async (its: Asking, end = ENDS["its hour is over"]!) => {
+  const desk = await end(its);
+  await until(() => its.waitRow() === "parked", "a request that waits with its card");
+  expect(its.work.state("tide")).toBe("queued");
+  return desk;
+};
+const ended = (its: Asking, state = "completed") =>
+  until(() => its.work.state("tide") === state, `a request that is ${state}`);
+
+/** A request that waits with the card for the ferry, its run over. */
+async function waiting(end = ENDS["its hour is over"]!) {
+  const its = await asking();
+  const up = await its.asks([its.deletes(its.ferry), { says: WAITS }]);
+  const desk = await parked(its, end);
+  return { ...its, desk, up };
+}
+const textsSince = ({ work }: Asking, asked: number) =>
+  work.requests
+    .slice(asked)
+    .map(({ text }) => text)
+    .join();
+
+describe("what a request asks on a card itself is done after a late yes", () => {
+  test.each(ways)("once, and told, after %s", async (_, end) => {
+    const its = await waiting(end);
+    const { work, desk, up } = its;
+    expect(its.stands(up)).toMatchObject({ state: "aside" });
+    // Its lane is free for whatever else the owner wants.
+    await desk.say("time", "What time is it?", [], [{ says: "Noon." }]);
+    expect(its.left()).toHaveLength(2);
+
+    const asked = work.requests.length;
+    work.follow([its.deletes(its.ferry), { says: RESULT }]);
+    desk.approve(card(await desk.card()));
+    await ended(its);
+    expect(its.left()).toEqual(["Ferry ticket"]);
+    const back = textsSince(its, asked);
+    expect(back).toContain("The owner approved this call");
+    expect(back).toContain(its.ferry.id);
+    expect(back).toContain(WORDS);
+    expect(its.answers().at(-1)).toBe(RESULT);
+    expect(its.events("TaskCompleted")).toHaveLength(1);
+    expect(its.stands(up)).toMatchObject({ state: "used", text: null });
+    expect(its.stands(up)!.asked).not.toContain(its.ferry.id);
+    expect(its.waitRow()).toBeUndefined();
+
+    // The yes was for one call.
+    work.follow([{ says: "Noon." }]);
+    desk.approve(up);
+    await desk.say("later", "What time is it now?", [], [{ says: "One." }]);
+    expect(its.left()).toEqual(["Ferry ticket"]);
+  });
+
+  test("and not after a no, of which she learns", async () => {
+    const its = await waiting();
+    const asked = its.work.requests.length;
+    its.work.follow([{ says: "It stays." }]);
+    its.desk.approve(its.up, "deny");
+    await ended(its);
+    expect(textsSince(its, asked)).toContain("the owner declined it");
+    expect(its.left()).toHaveLength(2);
+    expect(its.stands(its.up)).toMatchObject({ state: "closed", closed: "declined", text: null });
+    expect(its.answers().at(-1)).toBe("It stays.");
+  });
+
+  test("and what the owner had not approved then has a card that says what is different", async () => {
+    const its = await waiting();
+    const { work, desk } = its;
+    work.ledger.reminders.update(
+      its.ferry.id,
+      { revision: its.ferry.revision, title: "Ferry back home" },
+      Date.now(),
+    );
+    work.follow([its.deletes(its.ferry), { says: "It is on a new card." }]);
+    const asked = work.requests.length;
+    desk.approve(its.up);
+    const next = card(await desk.card(its.up));
+    expect(summaryOf(next)).toContain("Ferry back home");
+    expect(next.reason).toContain("Ferry to the island");
+    // Nobody waits an hour for this one, as she comes back for it in any case.
+    await until(() => its.waitRow() === "parked");
+    expect(its.left()).toHaveLength(2);
+    expect(its.stands(its.up)).toMatchObject({ state: "closed", closed: "changed" });
+    const told = textsSince(its, asked);
+    expect(told).toContain("What would have been done by then was not what they had approved");
+    expect(told).toContain("A new card that says so was put up for them at once");
+
+    work.follow([{ says: "It stays." }]);
+    desk.approve(next, "deny");
+    await ended(its);
+    expect(its.left()).toHaveLength(2);
+  });
+
+  test("and nothing is, if she leaves it, which the card says", async () => {
+    const its = await waiting();
+    its.work.follow([{ says: "I left it." }]);
+    its.desk.approve(its.up);
+    await ended(its);
+    await until(() => its.stands(its.up)?.state === "closed");
+    expect(its.stands(its.up)).toMatchObject({ closed: "unused" });
+    expect(its.left()).toHaveLength(2);
+    // The next request knows that nothing came of their yes.
+    const [next] = await its.desk.say("so", "Is it gone?", [], [{ says: "No." }]);
+    expect(next!.text).toContain("did not make the approved call");
+  });
+
+  test("while a second card is still open, which it waits with again", async () => {
+    const its = await asking();
+    const { work } = its;
+    const first = await its.asks([
+      its.deletes(its.ferry),
+      its.deletes(its.ticket),
+      { says: WAITS },
+    ]);
+    setSystemTime(new Date(Date.now() + 1.1 * HOUR));
+    const second = card(await its.desk.card(first));
+    setSystemTime(new Date(Date.now() + 1.1 * HOUR));
+    await until(() => its.waitRow() === "parked");
+    expect(its.rows().map(({ state }) => state)).toEqual(["aside", "aside"]);
+
+    const asked = work.requests.length;
+    work.follow([its.deletes(its.ticket), { says: "One is gone." }]);
+    its.desk.approve(second);
+    await until(() => its.left().length === 1);
+    await until(() => its.waitRow() === "parked");
+    expect(its.left()).toEqual(["Ferry to the island"]);
+    expect(textsSince(its, asked)).toContain("Another card of this request is still open");
+    work.follow([its.deletes(its.ferry), { says: RESULT }]);
+    its.desk.approve(first);
+    await ended(its);
+    expect(its.left()).toEqual([]);
+  });
+
+  test("once, with a kill between the yes and her going on", async () => {
+    const its = await waiting();
+    const { work, desk } = its;
+    // Another request has her for now, so this one cannot go on yet.
+    const { promise: isAtOther, resolve } = Promise.withResolvers<() => void>();
+    work.follow([() => (resolve(work.keepBusy()), ["list_reminders", {}])]);
+    desk.socket.send({
+      ...task("mac", desk.socket.epoch, "sky", "And the sky?"),
+      source: "desktop",
+    });
+    const release = await isAtOther;
+    desk.approve(its.up);
+    await until(() => its.stands(its.up)?.state === "approved");
+    expect(work.state("tide")).toBe("queued");
+    await work.kill(undefined, () => {
+      release();
+      work.follow([{ says: "Sunny." }, its.deletes(its.ferry), { says: RESULT }]);
+    });
+    await ended(its);
+    expect(its.left()).toEqual(["Ferry ticket"]);
+    expect(its.events("TaskCompleted")).toHaveLength(1);
+  });
+
+  test("once, with a kill as she goes on after the yes", async () => {
+    const its = await waiting();
+    const { work } = its;
+    const { promise: isBack, resolve } = Promise.withResolvers<() => void>();
+    work.follow([() => (resolve(work.keepBusy()), its.deletes(its.ferry))]);
+    its.desk.approve(its.up);
+    const release = await isBack;
+    await work.kill(undefined, () => {
+      release();
+      work.follow([its.deletes(its.ferry), { says: RESULT }]);
+    });
+    await ended(its);
+    expect(its.left()).toEqual(["Ferry ticket"]);
+    expect(its.events("TaskCompleted")).toHaveLength(1);
+  });
+});
+
+const errand = (goal: string): Call => [
+  "place_outbound_phone_errand",
+  {
+    goal,
+    venueName: "Harbour yard",
+    phoneNumber: "+34600111222",
+    targetLanguage: "en",
+    mandate: { action: "information" },
+  },
+];
+describe("a phone call that a request plans itself", () => {
+  const ASKS = errand("Ask when the ferry leaves.");
+  const planned = async () => {
+    const dialled: string[] = [];
+    const placeCall: typeof phoneLine.placeCall = (number, options) => {
+      dialled.push(number);
+      return phoneLine.placeCall(number, options);
+    };
+    const its = await asking(undefined, {
+      openAiRealtime: new FakePhoneLines({ namesSession: true }),
+      phoneLineControl: Object.assign(Object.create(phoneLine), {
+        placeCall,
+        forSession: () => undefined,
+      }),
+      outboundResearchSources: {},
+    });
+    const up = await its.asks([ASKS, { says: WAITS }]);
+    return { ...its, up, desk: await parked(its, ENDS["a kill"]!), dialled };
+  };
+
+  test("is placed once after a late yes", async () => {
+    const its = await planned();
+    expect(its.dialled).toEqual([]);
+    const asked = its.work.requests.length;
+    its.work.follow([ASKS, { says: "It rings there." }]);
+    its.desk.approve(card(await its.desk.card()));
+    await ended(its);
+    expect(its.dialled).toHaveLength(1);
+    expect(textsSince(its, asked)).toContain("Ask when the ferry leaves.");
+    expect(its.stands(its.up)).toMatchObject({ state: "used", text: null });
+  });
+
+  test("is not placed for something else on that yes", async () => {
+    const its = await planned();
+    its.work.follow([errand("Cancel the booking."), { says: "It is on a new card." }]);
+    its.desk.approve(card(await its.desk.card()));
+    const next = card(await its.desk.card(its.up));
+    expect(summaryOf(next)).toContain("Cancel the booking.");
+    its.work.follow([{ says: "No call then." }]);
+    its.desk.approve(next, "deny");
+    await ended(its);
+    await until(() => its.stands(its.up)?.state === "closed");
+    expect(its.stands(its.up)).toMatchObject({ closed: "unused" });
+    expect(its.dialled).toEqual([]);
+  });
+});
+
+describe("the card of a request follows what the owner says", () => {
+  test("a Cancel takes it along", async () => {
+    const its = await waiting();
+    its.desk.cancel("tide");
+    await ended(its, "cancelled");
+    await until(() => its.stands(its.up)?.state === "closed");
+    const asked = its.work.requests.length;
+    its.desk.approve(its.up);
+    await its.desk.say("time", "What time is it?", [], [{ says: "Noon." }]);
+    expect(its.work.requests.slice(asked)).toHaveLength(1);
+    expect([its.left().length, its.waitRow()]).toEqual([2, undefined]);
+  });
+
+  test("a Reset takes it along, with all that it was about", async () => {
+    const its = await waiting();
+    const { socket } = its.desk;
+    socket.send(reset("mac", socket.epoch, "reset", 1));
+    await until(() => its.work.ledger.commandResult(reset("mac", socket.epoch, "reset", 1)));
+    expect([its.rows(), its.waitRow()]).toEqual([[], undefined]);
+  });
+
+  test("their own words for the same do it, and leave no card", async () => {
+    const its = await waiting();
+    await its.desk.say(
+      "so",
+      "Delete the ferry one",
+      [],
+      [its.deletes(its.ferry), { says: "Done." }],
+    );
+    expect(its.left()).toEqual(["Ferry ticket"]);
+    await until(() => its.stands(its.up)?.closed === "sent");
+    await ended(its);
+  });
+
+  test("an addition closes it, and she goes by what they say", async () => {
+    const voice = new FakePhoneRealtime();
+    const its = await asking(voice);
+    const up = await its.asks([its.deletes(its.ferry), { says: WAITS }]);
+    setSystemTime(new Date(Date.now() + 1.1 * HOUR));
+    await until(() => its.waitRow() === "parked");
+    const asked = its.work.requests.length;
+    its.work.follow([its.deletes(its.ticket), { says: "The ticket is gone." }]);
+    await its.says("steer_operator", "Only the one for the ticket");
+    await until(() => its.left().length === 1);
+    expect(its.left()).toEqual(["Ferry to the island"]);
+    expect(its.stands(up)).toMatchObject({ state: "closed", closed: "withdrawn" });
+    const told = textsSince(its, asked);
+    expect(told).toContain("Only the one for the ticket");
+    expect(told).toContain("the owner had said something more");
+  });
+});

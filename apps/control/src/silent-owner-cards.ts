@@ -245,6 +245,8 @@ export async function refusedOnCard(
   call: {
     tool: string;
     args: unknown;
+    /** What the request passed, where the card shows more than that. */
+    given?: unknown;
     /** What the call is about, when its arguments alone do not say. */
     details?: ActionDetails | undefined;
     signal?: AbortSignal | undefined;
@@ -266,6 +268,7 @@ export async function refusedOnCard(
     },
     arguments: { ...(call.args as Record<string, unknown>) },
     isOwnTool: true,
+    ownArgs: { ...((call.given ?? call.args) as Record<string, unknown>) },
     permissionTier: "ask",
     decision: "require_approval",
     ...(call.details && { details: call.details }),

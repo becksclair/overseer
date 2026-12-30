@@ -114,7 +114,19 @@ export type OpenCardText = {
 };
 
 /** How the message was asked for, which a send claims for the request. */
-export type AskedAs = { key?: string; fromDraft?: true };
+export type AskedAs = {
+  key?: string;
+  fromDraft?: true;
+  /** What a request passed to a tool of Overseer's own, to do that after a late yes. Gone after it. */
+  args?: Record<string, unknown>;
+  /** The request has heard how its card ended. */
+  isTold?: true;
+};
+
+/** Whose a card is that a request put up itself, with a tool of Overseer's own and no helper. */
+export const ownWorker = (dispatchId: string) => `request:${dispatchId}`;
+export const isOwnCard = ({ agentId, scope }: Pick<OpenCard, "agentId" | "scope">) =>
+  agentId === ownWorker(scope.dispatchId);
 
 export type OpenCard = {
   scope: DaemonToolScope;
@@ -282,6 +294,35 @@ export class OpenCardStore {
       .run(shownJson(card), JSON.stringify(card.scope), card.shown.approvalId);
   }
 
+  /** The cards of one request's own that it has yet to act on or to hear of. */
+  untold(agentId: string): OpenCard[] {
+    return this.database
+      .query<Row, [string]>(
+        `SELECT * FROM open_cards WHERE agent_id = ? AND state IN ('approved', 'closed')
+           AND asked ->> 'isTold' IS NULL ORDER BY rowid`,
+      )
+      .all(agentId)
+      .map(toCard);
+  }
+
+  /** The request knows by now how this one ended. */
+  noteTold(approvalId: string): void {
+    this.database
+      .query(
+        "UPDATE open_cards SET asked = json_set(asked, '$.isTold', json('true')) WHERE approval_id = ?",
+      )
+      .run(approvalId);
+  }
+
+  /** The request comes back for the calls that the owner approved, as it was cut off before them. */
+  tellAgain(agentId: string): void {
+    this.database
+      .query(
+        "UPDATE open_cards SET asked = json_remove(asked, '$.isTold') WHERE agent_id = ? AND state = 'approved'",
+      )
+      .run(agentId);
+  }
+
   /**
    * Moves a card on, if it still stands as it did here. False if a Reset, a deletion or another
    * answer was faster. The text goes with the answer.
@@ -290,7 +331,8 @@ export class OpenCardStore {
     const { changes } = this.database
       .query(`
         UPDATE open_cards SET state = ?1, closed = ?2, since = ?3, shown = ?4,
-          text = CASE WHEN ?1 IN ('up', 'aside') THEN text END
+          text = CASE WHEN ?1 IN ('up', 'aside') THEN text END,
+          asked = CASE WHEN ?1 IN ('used', 'closed') THEN json_remove(asked, '$.args') ELSE asked END
         WHERE approval_id = ?5 AND state = ?6
       `)
       .run(state, closed ?? null, Date.now(), shownJson(card), card.shown.approvalId, card.state);

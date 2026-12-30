@@ -193,8 +193,10 @@ import {
   cameToNothing,
   lastBefore,
   type KnownCard,
+  type OwnRequest,
   type PluginApprovalChange,
 } from "./plugin-approvals.ts";
+import { ownWorker } from "./open-cards.ts";
 import { doneKey, stillHolds, type WorkDone } from "./done-so-far.ts";
 import {
   describeRemovals,
@@ -536,7 +538,11 @@ import {
   beginCardWait,
   cardWaitOf,
   endCardWait,
+  noteOwnerSpoke,
+  ownCardsWithdrawn,
+  ownResumedPrompt,
   resumedPrompt,
+  UNASKED,
   waitsOnCard,
 } from "./card-waits.ts";
 import {
@@ -1175,6 +1181,7 @@ export type OperatorRuntimeOptions = Omit<
   | "onDesktopEdge"
   | "onOwnWritingChanged"
   | "onCardsChanged"
+  | "isClosing"
   | "camera"
   | "canStartCamera"
   | "setAnalysisMode"
@@ -7458,7 +7465,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     taskTrustTier(task) === "owner" &&
     task.isOwnerSilent === true &&
     task.state === "active" &&
-    !task.cancelledBy;
+    !task.cancelledBy &&
+    // It came back to do what they have approved, which a new message does not undo.
+    !service.hasOwnToMake(ownWorker(task.commandId));
 
   /** Whether `task` is the one the operator is working for. */
   const isActive = (task: TaskDispatch) => slotOf(task).task?.commandId === task.commandId;
@@ -8911,6 +8920,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (heardOnCall?.isLasting) noteLasting(claimed.taskId);
     slot.claim(claimed);
     if (goesOn) restoreProgress(claimed);
+    const hasAdded = resumed !== undefined && isAdditionPending(claimed);
+    if (hasAdded) ownerSpoke(claimed);
     options.workGraph?.markDirty(claimed.sessionId);
     const callWeather = foregroundTools && weatherForDispatch(foregroundTools.scope);
     let result: OperatorResult | undefined;
@@ -9127,11 +9138,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   ...baseAction,
                   ...(hostNote && { hostNote }),
                   ...(resumed && {
-                    text: resumedPrompt(
-                      claimed.instruction,
-                      wait!.agentIds,
-                      isSettled(wait!.agentIds),
-                    ),
+                    text: textOnReturn(claimed, wait!.agentIds, hasAdded),
                     isHostText: true as const,
                   }),
                 }
@@ -9299,6 +9306,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       ...(canReachRequests && {
                         requestChanges: requestChangesOf(claimed, fromOwnerLine),
                       }),
+                      ownRequest: () => ownRequestOf(claimed),
                       ...(claimed.canAsk && {
                         askOwner: (question) => askOwner(claimed, question),
                       }),
@@ -10086,8 +10094,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           (task.acceptedFollowups ??= []).push(action.commandId);
           // It goes on with that, and asks again if it still has to.
           task.asks = undefined;
-          if (isSteer) task.hasLastWord = task.isOwnerSilent = false;
-          else task.sentBack = (task.sentBack ?? 0) + 1;
+          if (isSteer) {
+            task.hasLastWord = task.isOwnerSilent = false;
+            noteOwnerSpoke(ledger.database, task.commandId);
+          } else task.sentBack = (task.sentBack ?? 0) + 1;
           if (tools) task.foregroundToolsClosed = false;
         }
       }
@@ -10274,6 +10284,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           const heard = isBrain
             ? [
                 isTypedAddition(claimed) ? TYPED_TOO : HEARD_TOO,
+                closedByAddition(task),
                 ...passedOnNotes(claimed),
                 isLasting && HEARD_LASTING,
                 stoppedMac && STOPPED_MAC,
@@ -11825,6 +11836,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         void ownPosts.stop();
         drainSoon();
       },
+      isClosing: () => closing,
       onCardsChanged(sessionId) {
         // Work that has ended does not wait with a card, whichever of them came first.
         drainSoon();
@@ -14561,7 +14573,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (task.state !== "queued") return;
     const { state, agentIds } = cardWaitOf(ledger.database, task.commandId) ?? {};
     if (state === "parked")
-      return isSettled(agentIds!) || additionsTo(task).some((steer) => steer.state === "pending")
+      return isSettled(agentIds!) ||
+        service.ownCards(ownWorker(task.commandId)).approved.length ||
+        isAdditionPending(task)
         ? undefined
         : task;
     const asked = ledger.askedOwner(task);
@@ -14573,11 +14587,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const waits = { ...task, question };
     return openQuestion(waits) && waits;
   };
+  const isUnsettled = (id: string) =>
+    service.awaitsOwner(id) || options.brainSubagents?.isAtWork(id) === true;
   /** Whether the owner has answered the cards of these helpers, and what came of them is known. */
-  const isSettled = (agentIds: readonly string[]) =>
-    !agentIds.some(
-      (id) => service.awaitsOwner(id) || options.brainSubagents?.isAtWork(id) === true,
-    );
+  const isSettled = (agentIds: readonly string[]) => !agentIds.some(isUnsettled);
+  const isAdditionPending = (task: TaskDispatch) =>
+    additionsTo(task).some(({ state }) => state === "pending");
   /** Whether it still waits for an answer to this. It can have been given on a screen, or called off. */
   const stillAsks = (task: ActiveTask) => {
     const now = taskAt(task.taskId);
@@ -14679,6 +14694,74 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const waiterOf = (sessionId: string, id: string) => {
     const task = isPhoneCallSessionId(sessionId) ? undefined : runningTask(sessionId, id);
     return task && !task.requiredLookup && taskTrustTier(task) === "owner" ? task : undefined;
+  };
+
+  /** Whether this request has cards of its own that are open or that it has yet to hear of. */
+  const hasOwnCards = (own: string) => {
+    const { approved, closed } = service.ownCards(own);
+    return approved.length + closed.length > 0 || service.awaitsOwner(own);
+  };
+  /** Its run can end from here on, and it goes on once these cards are settled. */
+  const waitOnCards = (task: ActiveTask, agentIds: Iterable<string>) =>
+    beginCardWait(ledger.database, task, [
+      ...new Set([...agentIds, ...(task.isOwnerSilent ? [UNASKED] : [])]),
+    ]);
+
+  /** Lets the request go on after its run, once the owner has answered a card that it put up itself. */
+  const ownRequestOf = ({ sessionId, taskId: of }: ActiveTask): OwnRequest | undefined => {
+    const task = waiterOf(sessionId, of);
+    if (!task) return;
+    const id = ownWorker(task.commandId);
+    const helpers = () => {
+      const wait = cardWaitOf(ledger.database, task.commandId);
+      return wait?.state === "waiting"
+        ? wait.agentIds.filter((one) => one !== id && one !== UNASKED)
+        : [];
+    };
+    return {
+      id,
+      begins: () => waitOnCards(task, [...helpers(), id]),
+      ends() {
+        if (!helpers().length && !hasOwnCards(id)) endCardWait(ledger.database, task.commandId);
+      },
+    };
+  };
+
+  /**
+   * The owner has added something to this request, so nothing in it is unasked any more, and what it
+   * had asked them itself before that is closed.
+   */
+  const ownerSpoke = (task: ActiveTask): void => {
+    task.isOwnerSilent = false;
+    noteOwnerSpoke(ledger.database, task.commandId);
+    service.withdrawOwnCards(ownWorker(task.commandId));
+  };
+  /** What an addition says beside it of the cards that it closed. */
+  const closedByAddition = (task: ActiveTask): string | undefined => {
+    const own = ownWorker(task.commandId);
+    if (!service.withdrawOwnCards(own)) return;
+    const cards = service.ownCards(own);
+    service.ownCardsTold(cards);
+    ownRequestOf(task)?.ends();
+    return ownCardsWithdrawn(cards);
+  };
+
+  /** What a request that waited with cards reads as it comes back. It waits on with those still open. */
+  const textOnReturn = (task: ActiveTask, agentIds: readonly string[], hasAdded: boolean) => {
+    const own = ownWorker(task.commandId);
+    const helpers = agentIds.filter((id) => id !== own && id !== UNASKED);
+    const cards = service.ownCards(own);
+    if (helpers.length && !cards.approved.length && !cards.closed.length)
+      return resumedPrompt(task.instruction, helpers, isSettled(helpers));
+    const open = agentIds.filter(isUnsettled);
+    if (open.length) waitOnCards(task, open);
+    service.ownCardsTold(cards);
+    return ownResumedPrompt(
+      task.instruction,
+      cards,
+      helpers.filter((id) => !open.includes(id)),
+      { hasAdded, waitsOn: open.length > 0 },
+    );
   };
 
   /** Asks it on the call, also later if she may not speak of it now. */
@@ -15673,6 +15756,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       source: "operator" as const,
       ingestionPolicy: "eligible" as const,
     };
+    // A restart cut it off before a call that the owner has approved. A second attempt would have no
+    // tools, so it goes back to the queue instead and comes from there with all that it needs.
+    if (
+      event.kind === "failed" &&
+      !event.isFinal &&
+      !task.start &&
+      service.tellOwnAgain(ownWorker(task.commandId))
+    )
+      ownRequestOf(task)?.begins();
     // It asked, so what the run ended with is neither a result nor a failure. The same goes for one
     // that waits with a card, also if a restart cut that wait off.
     const isWaiting = cardWaitOf(ledger.database, task.commandId)?.state === "waiting";
@@ -16006,6 +16098,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const additions = additionsTo(task);
     // Once more was sent, its replies add up.
     task.accumulate = additions.some(({ state }) => state !== "pending");
+    if (cardWaitOf(ledger.database, task.commandId)?.agentIds.includes(UNASKED))
+      task.isOwnerSilent = true;
     // Only the Brain can say afterwards whether an addition of unknown outcome was taken up.
     if (ledger.operatorGeneration(task.sessionId)?.driver !== "brain")
       task.hasLostAddition = additions.some(({ state }) => state === "indeterminate");
@@ -21809,12 +21903,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     /** A request waits with the cards of these helpers. False if it could not go on after its run. */
     waitsWithCards(sessionId: string, id: string, agentIds: readonly string[]) {
       const task = waiterOf(sessionId, id);
-      if (task) beginCardWait(ledger.database, task, agentIds);
-      return task !== undefined;
+      if (!task) return false;
+      const own = ownWorker(task.commandId);
+      waitOnCards(task, hasOwnCards(own) ? [...agentIds, own] : agentIds);
+      return true;
     },
     cardWaitEnded(sessionId: string, id: string) {
       const task = runningTask(sessionId, id);
-      if (task) endCardWait(ledger.database, task.commandId);
+      if (!task) return;
+      const own = ownWorker(task.commandId);
+      if (hasOwnCards(own)) waitOnCards(task, [own]);
+      else endCardWait(ledger.database, task.commandId);
     },
     outboundErrands: outboundErrands!,
     watchRules,

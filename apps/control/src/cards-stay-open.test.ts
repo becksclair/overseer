@@ -681,6 +681,10 @@ describe("the card of another action of a helper stays open as well", () => {
     await until(() => its.work.notes.length === 1);
     expect(its.work.notes).toEqual(["hide_entry e-7"]);
     expect(its.stands()?.state).toBe("aside");
+    // The steps below are for the first helper alone.
+    await until(() =>
+      its.work.ledger.subagents.listForSession("mac").every(({ status }) => status === "completed"),
+    );
     its.work.followInWorkers([...repeatsApproved(), "answers"]);
     its.desk.approve(its.card);
     await until(() => its.work.notes.length === 2);
