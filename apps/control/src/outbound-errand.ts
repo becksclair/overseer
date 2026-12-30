@@ -1633,7 +1633,8 @@ function extractStructuredOutcomeFromTranscript(
     extraction,
     outcome: {
       informationOnly:
-        active.brief.mandate?.action === "information" || review?.verdict === "answered",
+        active.brief.mandate?.action === "information" ||
+        (review?.verdict === "answered" && review?.venueHolds !== "yes"),
       ...buildOutcomeFromExtraction(
         {
           errandId: active.errandId,
@@ -1708,14 +1709,96 @@ function standingAfterCall(
   { standing }: PhoneOutcomeExtraction,
   review: import("@overseer/provider-openai").ErrandReview | null | undefined,
   calendarAttempted: boolean | undefined,
+  isTakenOver?: boolean,
 ): PhoneErrandBriefSnapshot["earlierCommitment"] {
   // Errands from before this was recorded were locked for a commitment.
   const earlier = brief?.earlierCommitment ?? (commitmentLocked ? "made" : undefined);
   if (earlier === "made" || standing === "made") return "made";
-  // Saving an event means the caller took something as settled.
-  if (standing === "possible" || calendarAttempted) return "possible";
+  // Saving an event or taking the call over means something may have been settled unseen.
+  if (standing === "possible" || calendarAttempted || isTakenOver) return "possible";
   if (earlier === "possible" && review?.commitment !== "none") return "possible";
   return standing ?? earlier;
+}
+
+/**
+ * How an ordinary errand (without `toPutRight`) stands after a call that only asked how things
+ * stand (`checkStatusFirst`). Only a clear `"no"` lifts doubt; `"yes"` confirms the booking;
+ * `"unclear"` (or an unverified / taken-over call) keeps doubt open.
+ */
+function afterOrdinaryStatusCheck(
+  errand: PhoneErrandRecord,
+  extraction: PhoneOutcomeExtraction,
+  review: import("@overseer/provider-openai").ErrandReview | null | undefined,
+  call: Pick<ActiveOutboundErrandSession, "savesFor" | "isTakenOver"> | undefined,
+  earlier: PhoneErrandBriefSnapshot["earlierCommitment"],
+): {
+  state: PhoneErrandState;
+  checkStatusFirst: true | undefined;
+  earlierCommitment: PhoneErrandBriefSnapshot["earlierCommitment"];
+  unlockPossible: boolean;
+  lockCommitment: boolean;
+} {
+  const isTransaction = errand.brief?.mandate?.action === "transaction";
+  const isTakenOver = Boolean(call?.isTakenOver);
+  const clean = extraction.agreement === "none" && !call?.savesFor?.size && !isTakenOver;
+  const holds = clean ? review?.venueHolds : undefined;
+
+  if (isTakenOver) {
+    const kept = ["awaiting_owner_input", "partial", "awaiting_venue_callback"].includes(
+      extraction.errandState,
+    )
+      ? extraction.errandState
+      : "uncertain";
+    return {
+      state: kept,
+      checkStatusFirst: true,
+      earlierCommitment: earlier === "made" ? "made" : "possible",
+      unlockPossible: false,
+      lockCommitment: true,
+    };
+  }
+  if (holds === "yes") {
+    return {
+      state: extraction.errandState,
+      checkStatusFirst: undefined,
+      earlierCommitment: "made",
+      unlockPossible: false,
+      lockCommitment: true,
+    };
+  }
+  if (holds === "no") {
+    const wasMade = errand.brief?.earlierCommitment === "made";
+    return {
+      state:
+        isTransaction && extraction.errandState === "confirmed"
+          ? "partial"
+          : extraction.errandState,
+      checkStatusFirst: undefined,
+      earlierCommitment: wasMade ? "made" : "none",
+      unlockPossible: !wasMade,
+      lockCommitment: wasMade,
+    };
+  }
+  if (clean && holds === undefined && extraction.classification === "escalated") {
+    return {
+      state: extraction.errandState,
+      checkStatusFirst: undefined,
+      earlierCommitment: earlier,
+      unlockPossible: false,
+      lockCommitment: false,
+    };
+  }
+  const staysOpen =
+    isTransaction &&
+    (extraction.errandState === "confirmed" ||
+      (holds === "unclear" && extraction.errandState === "declined"));
+  return {
+    state: staysOpen ? "uncertain" : extraction.errandState,
+    checkStatusFirst: true,
+    earlierCommitment: earlier === "made" ? "made" : "possible",
+    unlockPossible: false,
+    lockCommitment: true,
+  };
 }
 
 /**
@@ -3931,10 +4014,17 @@ export class OutboundErrandOrchestrator {
     // settled something. While that is in doubt, the caller asks the venue before booking.
     const { earlierCommitment: earlier, toPutRight, checkStatusFirst } = errand.brief ?? {};
     // What stands there is known while it is to be changed, and that is what the owner decides on.
-    const isStillToChange = toPutRight && !checkStatusFirst;
+    const isStillToChange = Boolean(toPutRight && !checkStatusFirst);
+    const hasNoStandingCommitment =
+      !checkStatusFirst &&
+      errand.state !== "uncertain" &&
+      errand.state !== "awaiting_venue_callback" &&
+      earlier === "none";
     const keepsAuthority =
       !statusOnly &&
-      (isStillToChange || (answersCallQuestion && (earlier === "none" || earlier === "possible")));
+      (isStillToChange ||
+        hasNoStandingCommitment ||
+        (answersCallQuestion && (earlier === "none" || earlier === "possible")));
     const mustCheckStatusFirst =
       !keepsAuthority &&
       (statusOnly ||
@@ -6288,13 +6378,6 @@ export class OutboundErrandOrchestrator {
         active.brief.targetLanguage,
         locale,
       );
-      const shouldLockCommitment =
-        existingErrand.commitmentLocked ||
-        extraction.commitmentEvidence ||
-        extraction.classification === "confirmed" ||
-        extraction.classification === "partial" ||
-        (extraction.classification === "uncertain" && connected && events.length > 0);
-
       const attemptInput = {
         errandId: active.errandId,
         direction: "outbound" as const,
@@ -6319,6 +6402,7 @@ export class OutboundErrandOrchestrator {
         // A status check is reviewed without the earlier doubt, so it cannot settle it.
         active.checkStatusFirst ? undefined : review,
         !!active.savesFor?.size,
+        active.isTakenOver,
       );
       const brief = existingErrand.brief && {
         ...existingErrand.brief,
@@ -6326,23 +6410,49 @@ export class OutboundErrandOrchestrator {
           ? asDialed(existingErrand.brief, active)
           : stillToPutRight(existingErrand, extraction, active)),
       };
+      const statusResolution =
+        active.checkStatusFirst && !brief?.toPutRight && !isAsBefore
+          ? afterOrdinaryStatusCheck(existingErrand, extraction, review, active, earlierCommitment)
+          : undefined;
+      const resolvedEarlier = statusResolution?.earlierCommitment ?? earlierCommitment;
+      const shouldLockCommitment = statusResolution
+        ? (existingErrand.commitmentLocked && !statusResolution.unlockPossible) ||
+          statusResolution.lockCommitment
+        : existingErrand.commitmentLocked ||
+          extraction.commitmentEvidence ||
+          Boolean(active.isTakenOver) ||
+          extraction.classification === "confirmed" ||
+          extraction.classification === "partial" ||
+          (extraction.classification === "uncertain" && connected && events.length > 0);
+      const mustAskFirstNext = statusResolution
+        ? statusResolution.checkStatusFirst
+        : brief?.toPutRight
+          ? brief.checkStatusFirst
+          : active.isTakenOver ||
+              (extraction.classification === "uncertain" && shouldLockCommitment)
+            ? true
+            : brief?.checkStatusFirst;
       const nextBriefSnapshot = brief
         ? {
             ...brief,
             pendingDialReason: undefined,
-            earlierCommitment,
-            ...(extraction.classification === "uncertain" &&
-            shouldLockCommitment &&
-            !brief.toPutRight
-              ? { checkStatusFirst: true }
-              : {}),
+            earlierCommitment: resolvedEarlier,
+            checkStatusFirst: mustAskFirstNext || undefined,
           }
         : briefToSnapshot(active.brief, {
-            checkStatusFirst: extraction.classification === "uncertain" && shouldLockCommitment,
-            earlierCommitment,
+            checkStatusFirst: Boolean(mustAskFirstNext),
+            earlierCommitment: resolvedEarlier,
           });
 
-      const state = stateAfterCall(extraction, brief?.toPutRight);
+      const baseState = statusResolution
+        ? statusResolution.state
+        : stateAfterCall(extraction, brief?.toPutRight);
+      const state: PhoneErrandState =
+        active.isTakenOver &&
+        !brief?.toPutRight &&
+        ["confirmed", "declined", "unanswered", "failed"].includes(baseState)
+          ? "uncertain"
+          : baseState;
       const attemptRecord = this.#store.commitAttempt(attemptInput, reached, {
         state,
         outcomeClassification: extraction.classification,
@@ -6356,8 +6466,11 @@ export class OutboundErrandOrchestrator {
         completedAt: ["confirmed", "declined", "failed"].includes(state) ? nowIso : null,
         updatedAt: nowIso,
       });
+      if (attemptRecord.created && statusResolution?.unlockPossible) {
+        this.#store.clearPossibleCommitmentLock(active.errandId, nowIso);
+      }
       if (ending && attemptRecord.created) this.#store.recordEnding(active.phoneSessionId, ending);
-      let persistedErrand = attemptRecord.errand;
+      let persistedErrand = this.#store.getErrand(active.errandId) ?? attemptRecord.errand;
       const closedObjective = attemptRecord.created
         ? this.#applyObjective(persistedErrand, snapshot, review?.objectiveResolved)
         : undefined;
@@ -6399,11 +6512,11 @@ export class OutboundErrandOrchestrator {
           })!;
         } else if (
           policy?.allowAlternateVenues === true &&
+          !isEndedHere &&
           !persistedErrand.commitmentLocked &&
           !persistedErrand.brief?.checkStatusFirst &&
           (extraction.classification === "declined" ||
             (extraction.classification === "unanswered" &&
-              !isEndedHere &&
               // The other number is worth a call only if this phone can place one.
               !isPhoneStuck(why) &&
               (why === "bad_number" || persistedErrand.retryCount >= maxRetries)))
@@ -7345,7 +7458,8 @@ export class OutboundErrandOrchestrator {
         ...(acceptedOffer ? { acceptedOffer } : {}),
         ...(calendar ? { calendar } : {}),
         informationOnly:
-          matchedErrand.brief?.mandate?.action === "information" || review?.verdict === "answered",
+          matchedErrand.brief?.mandate?.action === "information" ||
+          (review?.verdict === "answered" && review?.venueHolds !== "yes"),
         ...(scrubbedConfirmationRef ? { confirmationReference: scrubbedConfirmationRef } : {}),
         ...(scrubbedEta ? { etaOrTime: scrubbedEta } : {}),
         ...(scrubbedDate ? { date: scrubbedDate } : {}),
@@ -7368,11 +7482,44 @@ export class OutboundErrandOrchestrator {
           ? [...matchedErrand.alternatePhones, normalizedCaller].slice(-16)
           : matchedErrand.alternatePhones;
       const change = stillToPutRight(matchedErrand, extraction, inboundState);
-      const isResolved =
-        reached.classification === "declined" ||
-        (reached.classification === "confirmed" && !change.toPutRight);
+      const inboundEarlier = standingAfterCall(
+        matchedErrand,
+        extraction,
+        // Reviewed on its own, so finding nothing new does not settle the earlier call.
+        undefined,
+        !!inboundState?.savesFor?.size,
+        inboundState?.isTakenOver,
+      );
+      const inboundStatus =
+        matchedErrand.brief?.checkStatusFirst && !change.toPutRight
+          ? afterOrdinaryStatusCheck(
+              matchedErrand,
+              extraction,
+              review,
+              inboundState,
+              inboundEarlier,
+            )
+          : undefined;
+      const inboundBaseState = inboundStatus
+        ? inboundStatus.state
+        : stateAfterCall(extraction, change.toPutRight);
+      const inboundStateNext: PhoneErrandState =
+        inboundState?.isTakenOver &&
+        !change.toPutRight &&
+        ["confirmed", "declined", "unanswered", "failed"].includes(inboundBaseState)
+          ? "uncertain"
+          : inboundBaseState;
+      const inboundCheckStatusFirst = inboundStatus
+        ? inboundStatus.checkStatusFirst
+        : change.toPutRight
+          ? change.checkStatusFirst
+          : inboundState?.isTakenOver
+            ? true
+            : change.checkStatusFirst;
+      const commitResolved =
+        inboundStateNext === "declined" || (inboundStateNext === "confirmed" && !change.toPutRight);
 
-      const { errand: updatedErrand } = this.#store.commitAttempt(
+      const { created: inboundCreated, errand: committedInbound } = this.#store.commitAttempt(
         {
           errandId: matchedErrand.errandId,
           direction: "inbound",
@@ -7397,19 +7544,14 @@ export class OutboundErrandOrchestrator {
             brief: {
               ...matchedErrand.brief,
               ...change,
-              earlierCommitment: standingAfterCall(
-                matchedErrand,
-                extraction,
-                // Reviewed on its own, so finding nothing new does not settle the earlier call.
-                undefined,
-                !!inboundState?.savesFor?.size,
-              ),
+              checkStatusFirst: inboundCheckStatusFirst || undefined,
+              earlierCommitment: inboundStatus?.earlierCommitment ?? inboundEarlier,
             },
           }),
-          state: stateAfterCall(extraction, change.toPutRight),
+          state: inboundStateNext,
           outcomeClassification: extraction.classification,
           acceptedTerms: mergedTerms,
-          pendingQuestion: isResolved
+          pendingQuestion: commitResolved
             ? null
             : (scrubbedOpenQuestion ?? matchedErrand.pendingQuestion),
           callbackExpectedUntil:
@@ -7420,15 +7562,25 @@ export class OutboundErrandOrchestrator {
             extraction.classification === "pending_callback"
               ? (reached.callbackWindowText ?? matchedErrand.callbackWindowText)
               : null,
-          commitmentLocked:
-            matchedErrand.commitmentLocked ||
-            extraction.commitmentEvidence ||
-            extraction.classification === "confirmed" ||
-            extraction.classification === "partial",
-          completedAt: isResolved ? nowIso : null,
+          commitmentLocked: inboundStatus
+            ? (matchedErrand.commitmentLocked && !inboundStatus.unlockPossible) ||
+              inboundStatus.lockCommitment
+            : matchedErrand.commitmentLocked ||
+              extraction.commitmentEvidence ||
+              Boolean(inboundState?.isTakenOver) ||
+              extraction.classification === "confirmed" ||
+              extraction.classification === "partial",
+          completedAt: commitResolved ? nowIso : null,
           updatedAt: nowIso,
         },
       );
+      if (inboundCreated && inboundStatus?.unlockPossible) {
+        this.#store.clearPossibleCommitmentLock(matchedErrand.errandId, nowIso);
+      }
+      const updatedErrand = this.#store.getErrand(matchedErrand.errandId) ?? committedInbound;
+      const isResolved =
+        updatedErrand.state === "declined" ||
+        (updatedErrand.state === "confirmed" && !change.toPutRight);
       this.#mayHaveSettled.delete(input.phoneSessionId);
 
       const closedObjective = isReconcilingReplay

@@ -1141,6 +1141,25 @@ export class PhoneErrandStore {
     return result.changes > 0;
   }
 
+  /**
+   * Lifts a precautionary commitment lock only after a status call proved nothing stands at the
+   * venue. Never unlocks an errand whose earlier commitment was confirmed (`made`).
+   */
+  clearPossibleCommitmentLock(errandId: string, nowIso = new Date().toISOString()): boolean {
+    return this.#runTx(() => {
+      const existing = this.getErrand(errandId);
+      if (!existing || !existing.commitmentLocked || existing.brief?.earlierCommitment === "made") {
+        return false;
+      }
+      const updatedAt = toCanonicalUtcIso(nowIso);
+      const result = this.#database
+        .query("UPDATE phone_errands SET commitment_locked = 0, updated_at = ? WHERE errand_id = ?")
+        .run(updatedAt, errandId);
+      if (result.changes > 0) this.#errandChanged(existing.originatingSessionId, errandId);
+      return result.changes > 0;
+    });
+  }
+
   recordAttempt(input: {
     attemptId?: string;
     errandId: string;
