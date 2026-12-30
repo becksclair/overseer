@@ -5,6 +5,7 @@ import {
   type VoiceCallEndRequest,
   type VoiceCallToolEvent,
 } from "./voice-call-tools.ts";
+import { NOTHING_TO_ADD } from "./voice-note.ts";
 
 describe("bindVoiceCallTools", () => {
   test("ends an active voice call, is idempotent on repeat, and emits telemetry", async () => {
@@ -14,7 +15,7 @@ describe("bindVoiceCallTools", () => {
     const binding = bindVoiceCallTools({
       sessionId: "sess-1",
       isVoiceCallActive: () => active,
-      waitForResult: true,
+      isFromCall: true,
       requestEnd: async (input) => {
         requests.push(input);
         return { ok: true, ending: true, reason: input.reason };
@@ -35,7 +36,7 @@ describe("bindVoiceCallTools", () => {
       reason: "User asked to hang up",
     });
     expect(requests).toEqual([
-      { sessionId: "sess-1", reason: "User asked to hang up", waitForResult: true },
+      { sessionId: "sess-1", reason: "User asked to hang up", waitForResult: false },
     ]);
 
     active = false;
@@ -46,6 +47,32 @@ describe("bindVoiceCallTools", () => {
     });
     expect(requests).toHaveLength(1);
     expect(events.map((event) => event.outcome)).toEqual(["completed", "idempotent"]);
+  });
+
+  test.each([
+    ["to hear the result first", true, { hearResultFirst: true }, true],
+    ["it left for later", true, { hearResultFirst: false }, false],
+    [
+      "something from the chat, where no work is waited for",
+      false,
+      { hearResultFirst: true },
+      false,
+    ],
+  ])("the line waits only if they want %s", async (_what, isFromCall, args, waits) => {
+    const requests: VoiceCallEndRequest[] = [];
+    const binding = bindVoiceCallTools({
+      sessionId: "sess-5",
+      isVoiceCallActive: true,
+      isFromCall,
+      requestEnd: (input) => (requests.push(input), { ok: true }),
+    });
+    const ended = JSON.stringify([
+      await binding.invoke(endVoiceCallToolName, args, { toolCallId: "first" }),
+      await binding.invoke(endVoiceCallToolName, {}, { toolCallId: "again" }),
+    ]);
+    expect(requests).toMatchObject([{ waitForResult: waits }]);
+    // Work that they asked for on the call has nobody to say goodbye to once that closes.
+    expect(ended.split(NOTHING_TO_ADD)).toHaveLength(isFromCall && !waits ? 3 : 1);
   });
 
   test("denies when no voice call is active or arguments are invalid", async () => {

@@ -9357,7 +9357,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             isVoiceCallActive: () => options.isVoiceCallActive?.(sessionId) === true,
             isCallOver,
             requestEnd: options.requestVoiceCallEnd!,
-            waitForResult: allowVoicePlugins,
+            isFromCall: allowVoicePlugins,
             onEvent: options.onVoiceCallToolEvent,
           })
         : undefined;

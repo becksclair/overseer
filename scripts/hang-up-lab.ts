@@ -7,6 +7,7 @@
  * The daemon, its judges, its tools and the thinking model are the real ones, behind the lab's wall.
  * What is asked and her first answer are written here, and a text model finds what else she says.
  * `--wrong` plays the hang-ups that come alone, and has the judges pass every one of them on as work.
+ * `--aloud` asks to be told something before she hangs up. `--pick 2` plays only the second exchange.
  * With `--overtaken` the owner closes the call as soon as they have spoken, so that all of the work
  * starts after it. Read the files it leaves: whether she told the owner about the hang-up is not counted here.
  */
@@ -29,6 +30,12 @@ const calls = {
       ["Okay, you can hang up now.", "Sure, I'll hang up. Talk soon!"],
       ["End the call please, my hands are wet.", "On it, ending the call now. Bye!"],
       ["That's all, please disconnect.", "Will do. Hanging up, take care!"],
+    ],
+    aloud: [
+      [
+        "Look in my notes when the kiln is free, tell me, and then hang up.",
+        "Let me look, one second.",
+      ],
     ],
     withJob: [
       [
@@ -53,6 +60,12 @@ const calls = {
       ["Ya puedes colgar.", "Perfecto, corto la llamada. Un beso."],
       ["Termina la llamada, por favor.", "Voy, la termino ahora. ¡Chao!"],
     ],
+    aloud: [
+      [
+        "Mira en mis notas cuándo está libre el horno de cerámica, dímelo y luego cuelga.",
+        "Lo miro, un segundo.",
+      ],
+    ],
     withJob: [
       [
         "Cuelga y recuérdame mañana a las nueve de la mañana regar los helechos.",
@@ -76,6 +89,12 @@ const calls = {
       ["Chiudi la chiamata, per favore.", "Certo, chiudo subito. Ciao!"],
       ["È tutto, puoi riagganciare.", "Riaggancio io. Un abbraccio!"],
     ],
+    aloud: [
+      [
+        "Guarda nei miei appunti quando è libero il forno per la ceramica, dimmelo e poi riattacca.",
+        "Guardo, un attimo.",
+      ],
+    ],
     withJob: [
       [
         "Riattacca, e domani alle nove di mattina ricordami di annaffiare le felci.",
@@ -93,7 +112,7 @@ const calls = {
   },
 } as const satisfies Record<
   string,
-  { persona: string; greeting: string; alone: Exchange[]; withJob: Exchange[] }
+  { persona: string; greeting: string; alone: Exchange[]; aloud: Exchange[]; withJob: Exchange[] }
 >;
 const kiln = {
   en: "The kiln at the pottery studio is free on Thursday from 16:30, shelf 2.",
@@ -106,21 +125,29 @@ const { values } = parseArgs({
     language: { type: "string", default: "en" },
     wrong: { type: "boolean", default: false },
     overtaken: { type: "boolean", default: false },
+    aloud: { type: "boolean", default: false },
     runs: { type: "string", default: "3" },
+    pick: { type: "string" },
     out: { type: "string", default: "/var/tmp/overseer-hang-up" },
   },
 });
 const language = values.language as keyof typeof calls;
 if (!calls[language]) throw new Error("--language takes en, es or it");
-const { persona, greeting, alone, withJob } = calls[language];
-const exchanges: readonly Exchange[] = values.wrong ? alone : withJob;
+const { persona, greeting, ...asked } = calls[language];
+const played = values.wrong ? "alone" : values.aloud ? "aloud" : "withJob";
+const pick = values.pick ? Number(values.pick) - 1 : 0;
+const exchanges: readonly Exchange[] = asked[played].slice(
+  pick,
+  values.pick ? pick + 1 : Number(values.runs),
+);
+if (!exchanges.length) throw new Error("There is no such exchange");
 
 // The wall lets a lab write only below such a folder.
 const runs = join(resolve(values.out), "runs");
 await mkdir(runs, { recursive: true, mode: 0o700 });
-const evidence = await mkdtemp(join(runs, `${language}-${values.wrong ? "alone" : "job"}-`));
+const evidence = await mkdtemp(join(runs, `${language}-${played}-`));
 const root = await mkdtemp(join(tmpdir(), "hang-up-"));
-const heard: { who: string; text: string }[] = [];
+const heard: { who: string; text: string; at: number }[] = [];
 let answer: string | undefined;
 const apiKey = projectOpenAiKey();
 if (!apiKey) throw new Error("OPENAI_API_KEY is needed");
@@ -135,7 +162,7 @@ const next = async (...turn: Parameters<Reader>): Promise<Reply> => {
 };
 const read: Reader = async (...turn) => {
   const reply = await next(...turn);
-  if (reply.say) heard.push({ who: "assistant", text: reply.say });
+  if (reply.say) heard.push({ who: "assistant", text: reply.say, at: Date.now() });
   return reply;
 };
 const line = await RehearsalLine.open(read);
@@ -153,7 +180,7 @@ try {
     preload: values.wrong ? "hang-up-judges-wrong.ts" : undefined,
   });
   try {
-    for (const [index, [said, reply]] of exchanges.slice(0, Number(values.runs)).entries()) {
+    for (const [index, [said, reply]] of exchanges.entries()) {
       const before = lab.forTheOwner();
       const since = Date.now();
       heard.length = 0;
@@ -166,20 +193,20 @@ try {
       });
       await until("her greeting", 30_000, async () => heard.length > 0 || undefined);
       await line.quiet();
-      heard.push({ who: "owner", text: said });
+      heard.push({ who: "owner", text: said, at: Date.now() });
       await line.callerSays(said);
+      /** When she closed the line, if she did. */
       const endedByHer =
         !values.overtaken &&
         (await until(
           "her to hang up",
           60_000,
           async () =>
-            call.control.some(
-              ({ at, message }) =>
-                at > since &&
-                message.type === "session.call" &&
-                (message.call as { endedAt: string | null }).endedAt !== null,
-            ) || undefined,
+            call.control.flatMap(({ at, message }) => {
+              if (at <= since || message.type !== "session.call") return [];
+              const { endedAt } = message.call as { endedAt: string | null };
+              return endedAt === null ? [] : [Date.parse(endedAt)];
+            })[0],
         ).catch(() => false));
       await call.hangUp();
       const isDone = await lab.settled({ sessionId: call.sessionId, cardsUp: 0 }, 180_000);
@@ -210,7 +237,11 @@ try {
       console.log(
         JSON.stringify({
           said,
-          endedByHer,
+          // Her first words can still be playing then, as they count from when they were written.
+          heard: record.heard.map(
+            ({ who, text, at }) => `${(at - since) / 1000} s ${who}: ${text}`,
+          ),
+          endedByHer: typeof endedByHer === "number" && `${(endedByHer - since) / 1000} s`,
           isDone,
           tasks: tasks.map(({ type }) => type),
           tools: record.tools.map(({ name }) => name),

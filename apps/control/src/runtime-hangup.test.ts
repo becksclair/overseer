@@ -1,4 +1,4 @@
-import { expect, spyOn, test } from "bun:test";
+import { expect, jest, spyOn, test } from "bun:test";
 import { CONTROL_CALL_ELSEWHERE, CONTROL_TAKEN_OVER } from "@overseer/protocol";
 import { HeldByWork, type ReplyJudge } from "@overseer/provider-openai";
 import { arrival, roundTrip, until } from "@overseer/test-support";
@@ -492,6 +492,22 @@ test("work that has nothing to tell after the call ends without a word, and is n
   // Left open, it would count as work of the conversation for good.
   expect(job.ledger.delegationForTask("voice-1", ended.taskId!)?.callbackState).toBe("sent");
 });
+
+test.each([true, false])(
+  "work that ends the call has the line wait for its result only if they want to hear it: %p",
+  async (hearResultFirst) => {
+    await using job = await delegatedJob();
+    const requestCallEnd = jest.fn((_call: object, _how: object) => true);
+    Object.assign(job.realtime, { requestCallEnd });
+    expect(await job.invoke("end_voice_call", { hearResultFirst })).toMatchObject({ ending: true });
+    expect(requestCallEnd.mock.calls[0]![1]).toMatchObject({ waitForResult: hearResultFirst });
+    await job.finish(NOTHING_TO_ADD);
+    await until(() => job.realtime.outputs.length > 0);
+    expect(job.realtime.outputs.map(({ output }) => output)).toEqual([
+      { status: "completed", isSilent: true },
+    ]);
+  },
+);
 
 test("work that is asked whether it left something out can still end without a word", async () => {
   await using job = await delegatedJob({

@@ -2721,6 +2721,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    */
   const endedTasks = new Map<string, ActiveTask>();
   const terminalOutputForVoice = (event: EventEnvelope, scenes?: VoiceScenes) => {
+    // Without the mark she would be given to say that it is done.
+    if (event.type === "TaskCompleted" && event.payload.isSilent)
+      return { status: "completed", isSilent: true };
     const lead = controlPrompts(sessionLocale(event.sessionId)).leftToVoice;
     const task = event.taskId ? endedTasks.get(event.taskId) : undefined;
     if (scenes && event.type === "TaskCompleted" && !task?.stoppedPart) {

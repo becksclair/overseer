@@ -140,6 +140,8 @@ export type FunctionOutputPrompts = {
   /** What came back on a question that she had spoken about herself by then. */
   readonly answeredMeanwhile: (about: string) => string;
   readonly completedAlreadyGiven: string;
+  /** Closes the hand-off of work that ended without a word for them. */
+  readonly completedSilently: string;
   /** Closes the hand-off of something that came in once they had said goodbye. */
   readonly afterGoodbye: string;
   readonly completedWrapUpThinking: string;
@@ -998,6 +1000,8 @@ const EN_PROMPTS: OpenAiLivePrompts = {
       `You have already spoken about this on the call. This came back on it: “${about}”`,
     completedAlreadyGiven:
       "That work has now finished. You were given all of its answer before. No separate reply.",
+    completedSilently:
+      "That work has now finished, and there is nothing to tell them about it. No separate reply.",
     afterGoodbye:
       "They have said goodbye. What came of this waits for them in the app. No separate reply.",
     completedWrapUpThinking:
