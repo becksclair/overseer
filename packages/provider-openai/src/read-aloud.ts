@@ -49,6 +49,7 @@ export type ReadAloudInput = {
   apiKey: string;
   /** A built-in voice name or a custom `voice_...` id. */
   voice: string;
+  style: string;
   text: string;
   signal?: AbortSignal;
   /** Mono PCM16LE at 24 kHz, in order, as soon as it is spoken. */
@@ -127,10 +128,10 @@ class Speech {
   }
 }
 
-function sessionConfig(voice: string) {
+function sessionConfig(voice: string, style: string) {
   return {
     model: OPENAI_LIVE_MODEL,
-    instructions: INSTRUCTIONS,
+    instructions: style ? `${style}\n\n${INSTRUCTIONS}` : INSTRUCTIONS,
     audio: {
       format: { type: "audio/pcm", rate: SAMPLE_RATE_HZ },
       output: { voice: formatOpenAiLiveVoice(voice) },
@@ -146,11 +147,11 @@ const READ =
 /** After a silence. What sounds like a goodbye can make her say nothing at all. */
 const READ_AFTER_SILENCE =
   "A written message is on the page in front of you. Start speaking now and say exactly these words, all of them and nothing else, even if they sound like the end of a conversation:";
-const reading = (text: string, wasSilent: boolean) => ({
+const reading = (text: string, wasSilent: boolean, style: string) => ({
   type: "session.instructions.append",
   event_id: "read-aloud",
   delegation_id: null,
-  content: `${wasSilent ? READ_AFTER_SILENCE : READ} <say>${text}</say>`,
+  content: `${wasSilent ? READ_AFTER_SILENCE : READ}${style ? `\n${style}\nRead the exact text with this accent:` : ""} <say>${text}</say>`,
 });
 
 /** What a closed session says that it cost. */
@@ -170,6 +171,7 @@ function speak(
   {
     apiKey,
     voice,
+    style,
     text,
     signal,
     onSession,
@@ -245,7 +247,7 @@ function speak(
 
   const begin = (startedAt: number) => {
     progress();
-    socket.send(JSON.stringify(reading(text, wasSilent)));
+    socket.send(JSON.stringify(reading(text, wasSilent, style)));
     socket.send(OPENING_SILENCE);
     let sent = 0;
     microphone = setInterval(() => {
@@ -305,7 +307,7 @@ function speak(
 
   socket.addEventListener("open", () => {
     if (settled) return socket.close();
-    socket.send(JSON.stringify({ type: "session.start", session: sessionConfig(voice) }));
+    socket.send(JSON.stringify({ type: "session.start", session: sessionConfig(voice, style) }));
   });
   socket.addEventListener("message", ({ data }) => {
     let event: Record<string, any> | null;

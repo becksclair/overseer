@@ -15,7 +15,8 @@ interface IPhoneLineNativeAudioService {
     void stopDuplexForTakeOver();
     String registerPreciseCallCallback(IPhoneLinePreciseCallCallback callback);
     void unregisterPreciseCallCallback();
-    String placeCallPrivileged(String e164PhoneNumber);
+    String placeCallPrivileged(String e164PhoneNumber, String callToken);
+    String allowOngoingCallAccess();
     String endCallPrivileged();
     void destroy();
 }

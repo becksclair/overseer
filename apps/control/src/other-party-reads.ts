@@ -1,6 +1,6 @@
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { joinSources, type Sources } from "@overseer/protocol";
-import { LIST_PLUGINS_TOOL_NAME } from "./brain-subagents.ts";
+import { LIST_PLUGINS_TOOL_NAME, notListedOf } from "./brain-subagents.ts";
 import { LIST_CONNECTED_READS } from "./connected-reads.ts";
 import { combineOperatorToolBindings } from "./external-phone-policy.ts";
 import { applyAsyncScrubber, type AsyncPersonalDataScrubber } from "./personal-data-scrubber.ts";
@@ -46,17 +46,20 @@ export const appsOnCall = (apps: {
     .filter(Boolean)
     .join(" ");
 };
-/** The connected apps without those that are closed on such a call, so that she does not ask them. */
-const openApps = (data: unknown) => {
-  const { servers, plugins } = fieldsOf(data);
+/**
+ * The connected apps without those that are closed on such a call, so that she does not ask them. One
+ * that she asked about reads as if it were not installed.
+ */
+const openApps = (data: unknown, args: unknown) => {
+  const { servers, plugins, notListed: _, ...rest } = fieldsOf(data);
+  const open = Array.isArray(plugins) && plugins.filter((app) => !whyClosed(fieldsOf(app).name));
+  const { details_of: detailsOf } = fieldsOf(args);
   return {
-    ...fieldsOf(data),
+    ...rest,
     ...(Array.isArray(servers) && {
       servers: servers.filter((app) => !whyClosed(fieldsOf(app).plugin)),
     }),
-    ...(Array.isArray(plugins) && {
-      plugins: plugins.filter((app) => !whyClosed(fieldsOf(app).name)),
-    }),
+    ...(open && { plugins: open, ...notListedOf(open, Array.isArray(detailsOf) ? detailsOf : []) }),
   };
 };
 /** Tools that say which apps there are, and nothing of what is in them. */
@@ -156,7 +159,7 @@ export function toolsOnCall(options: {
       if (!outside) return withoutPhrase(result);
       if (sourcesRead(outside) === "kept-out") return { kind: "denied", reason: SECRETS };
       if (isWeb(name)) return result;
-      const data = APP_LISTS.has(name) ? openApps(outside.data) : outside.data;
+      const data = APP_LISTS.has(name) ? openApps(outside.data, args) : outside.data;
       const { images, ...words } = fieldsOf(data);
       if (outside.source !== "phone_files" || images === undefined)
         return { ...outside, data: await withoutPhrase(data) };

@@ -5624,7 +5624,7 @@ describe("SQLite ledger", () => {
     expect(() => t3Ledger(path, settings)).toThrow("changed without a revision bump");
   });
 
-  test("keeps frozen Base revision 1 snapshots while new sessions adopt revision 6", () => {
+  test("keeps frozen Base revision 1 snapshots while new sessions adopt the bundled revision", () => {
     const path = databasePath();
     const bundled = loadBundledPersonas();
     const settings = { ...DEFAULT_VOICE_SETTINGS, persona_id: "base" };
@@ -5675,7 +5675,7 @@ describe("SQLite ledger", () => {
     );
     expect(ledger.personaSnapshot("persona-old")).toEqual(oldSnapshot);
     expect(ledger.personaSnapshot("persona-new")).toMatchObject({
-      revision: 7,
+      revision: bundled.get("base").revision,
       hashes: { package: bundled.get("base").hashes.package },
     });
     ledger.close();
