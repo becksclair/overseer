@@ -18,6 +18,7 @@ import { createPortal, flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { ArrowDown, ChevronRight, Minimize2 } from "lucide-react";
 import { ObjectiveLinks } from "../objectives.tsx";
+import { CallRecording } from "../call-recording.tsx";
 import { CallBar, CallCard, OutsideCallCard } from "./call.tsx";
 import { CopyButton } from "./copy-button.tsx";
 import {
@@ -1242,7 +1243,16 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
         {opened && call && (
           <>
             {createPortal(
-              <CallBar key={opened.callId} call={call} autoFocus={!found} onBack={leaveCall} />,
+              <>
+                <CallBar key={opened.callId} call={call} autoFocus={!found} onBack={leaveCall} />
+                {"turns" in call && call.callSessionId && options.recording && (
+                  <CallRecording
+                    key={call.callSessionId}
+                    session={call.callSessionId}
+                    api={options.recording}
+                  />
+                )}
+              </>,
               opened.bar,
             )}
             {createPortal(

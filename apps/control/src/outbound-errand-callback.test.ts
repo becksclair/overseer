@@ -14,6 +14,7 @@ import {
   voiceTurnId,
 } from "@overseer/protocol";
 import type { ErrandJudge } from "@overseer/provider-openai";
+import type { AppointmentReader } from "./booking-reader.ts";
 import type { CallBack, CallBackReader } from "./callback-reader.ts";
 import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
 import { renderPointerIndex } from "./context-pointers.ts";
@@ -36,7 +37,12 @@ import {
 import type { CallSummarizer } from "./call-summary.ts";
 import { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
 import { createOperatorRuntime } from "./runtime.ts";
-import { makeSettings, OWNER_SYNTHETIC_NUMBER, ringsAbout } from "./outbound-errand-fixture.ts";
+import {
+  makeSettings,
+  OWNER_SYNTHETIC_NUMBER,
+  ringsAbout,
+  settlesOn,
+} from "./outbound-errand-fixture.ts";
 import type { BusinessCallChoice } from "./worker-profiles.ts";
 
 // Strictly synthetic RFC / fictional numbers (zero real phone numbers).
@@ -362,9 +368,9 @@ describe("First Acceptance Slice E2E: Repair shop outbound -> callback across si
       },
     });
     const matchJson = JSON.stringify(matchRes);
+    // From here on she knows the errand as on a call that she places.
+    expect(matchJson).toContain("Calle Privada 99");
     expect(matchJson).not.toMatch(/\bBex\b/iu);
-    expect(matchJson).not.toContain("Calle Privada 99");
-    expect(matchJson).not.toContain("Rebecca");
     expect(matchJson).not.toContain(dialed.errandId);
     expect(matchJson).not.toContain("maxBudgetEur");
     expect(matchJson).not.toContain("approvedSubstitutions");
@@ -575,8 +581,14 @@ describe("Inbound callback edge cases: ambiguous switchboard, unrelated caller, 
   test("caller ID cannot break a tie and operator guesses cannot replace caller evidence", async () => {
     const transcript: EventEnvelope[] = [];
     let read = tie;
+    const slot = {
+      start: new Date(2026, 11, 20, 18).toISOString(),
+      end: new Date(2026, 11, 20, 18, 30).toISOString(),
+    };
+    let readAppointment: AppointmentReader = settlesOn(slot);
     const orch = new OutboundErrandOrchestrator({
       readCallBack: (...call) => read(...call),
+      readAppointment: (...call) => readAppointment(...call),
       readSessionEvents: () => transcript,
       getPhoneLineSettings: () => makeSettings(),
       phoneLineControl: new FakePhoneLineControl(),
@@ -644,11 +656,7 @@ describe("Inbound callback edge cases: ambiguous switchboard, unrelated caller, 
       },
     };
     const wrapped = orch.wrapPhoneCalendarBinding(second.phoneSessionId, calendar);
-    const args = {
-      title: "Pickup",
-      start: new Date(2026, 11, 20, 18).toISOString(),
-      end: new Date(2026, 11, 20, 18, 30).toISOString(),
-    };
+    const args = { title: "Pickup", ...slot };
     const create = () =>
       wrapped.invoke(paCalendarCreateEventToolName, args, { toolCallId: "wrong-ticket" });
     transcript.push(
@@ -673,9 +681,10 @@ describe("Inbound callback edge cases: ambiguous switchboard, unrelated caller, 
       ),
       makeTurnEvent("UserTurnFinal", "No, cancel that."),
     );
-    read = ringsAbout("BK-4821");
-    expect(await create()).toMatchObject({ kind: "denied" });
     read = noCallBack;
+    readAppointment = async () => ({ appointment: "none" });
+    expect(await create()).toMatchObject({ data: { saved: false } });
+    readAppointment = settlesOn(slot);
     expect(
       await orch.handleInboundCallEnded({
         ...second,
@@ -701,6 +710,10 @@ describe("Inbound callback edge cases: ambiguous switchboard, unrelated caller, 
     let isSameCall = true;
     const orch = new OutboundErrandOrchestrator({
       readCallBack: ringsAbout("", "BK-4820"),
+      readAppointment: settlesOn({
+        start: "2026-12-20T17:00:00.000Z",
+        end: "2026-12-20T17:30:00.000Z",
+      }),
       readSessionEvents: (_, call) => (call === "current" && !isSameCall ? [own] : [earlier, own]),
       getPhoneLineSettings: () => makeSettings(),
       schedulerIntervalMs: 0,
@@ -734,7 +747,7 @@ describe("Inbound callback edge cases: ambiguous switchboard, unrelated caller, 
     };
     const save = () =>
       calendar.invoke(paCalendarCreateEventToolName, slot, { toolCallId: "viewing" });
-    // Somebody who names the errand on this call has to be matched to it first.
+    // The errand that they name gives no leave to book.
     expect(await save()).toMatchObject({ kind: "denied" });
     isSameCall = false;
     expect(await save()).toEqual(saved);
@@ -3421,7 +3434,7 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
 });
 
 describe("Round 1 Review, Security & Crash-Reconciliation Regressions (S1-S18 + Bugbot #1-#4)", () => {
-  test("S6 + Bugbot #3 + S11: callback corroboration takes nothing from tool arguments or a caller ID, never offers an errand in awaiting_owner_input, and strips all private terms from tool output", async () => {
+  test("S6 + Bugbot #3 + S11: callback corroboration takes nothing from tool arguments or a caller ID, never offers an errand in awaiting_owner_input, and keeps limits and other errands out of tool output", async () => {
     const chats: OwnerChatDeliveryInput[] = [];
     const offered = new Set<string>();
     const orch = new OutboundErrandOrchestrator({
@@ -3441,7 +3454,7 @@ describe("Round 1 Review, Security & Crash-Reconciliation Regressions (S1-S18 + 
     });
     cleanups.push(() => orch.close());
 
-    // 1. Errand in awaiting_venue_callback with rich private terms that MUST stay strictly server-side!
+    // 1. Errand in awaiting_venue_callback with private terms that nobody hears of before a match!
     orch.store.createErrand({
       errandId: "errand_sec_cb",
       originatingSessionId: "owner-1",
@@ -3581,7 +3594,7 @@ describe("Round 1 Review, Security & Crash-Reconciliation Regressions (S1-S18 + 
         ],
       }),
     ).toBeUndefined();
-    // (e) Exact stored ticket code BK-4821 corroborates cleanly, AND returned tool payload leaks ZERO private terms!
+    // (e) Exact stored ticket code BK-4821 corroborates cleanly, AND the payload has this errand only, without the owner's limits!
     orch.matchInboundCallbackContext({
       callerNumber: REPAIR_SHOP_NUMBER,
       phoneSessionId: "phone-real-cb",
@@ -3605,16 +3618,14 @@ describe("Round 1 Review, Security & Crash-Reconciliation Regressions (S1-S18 + 
       },
     });
     const payloadJson = JSON.stringify(corroborated);
+    for (const known of ["Rebecca's commuter bike", "invoice to Calle Privada 99"])
+      expect(payloadJson).toContain(known);
     for (const forbidden of [
       "maxBudgetEur",
       "maxFeeEur",
       "approvedSubstitutions",
       "organic ceramic pads",
       "85",
-      "12",
-      "Calle Privada 99",
-      "commuter bike",
-      "Rebecca",
       "Bex",
       "errand_sec_cb",
       "Farmacia Central",
@@ -3712,11 +3723,11 @@ describe("Round 1 Review, Security & Crash-Reconciliation Regressions (S1-S18 + 
     expect(control.placeCalls).toEqual([]);
   });
 
-  test("S7: scrubs passphrase and IBAN from recordOwnerChatReply and answerDecisionCard BEFORE SQLite persist and live injection", async () => {
+  test("S7: scrubs passphrase and card from recordOwnerChatReply and answerDecisionCard BEFORE SQLite persist and live injection", async () => {
     const control = new FakePhoneLineControl();
     const liveInjections: Array<{ phoneSessionId: string; brief: string }> = [];
     const PASSPHRASE = "velvet-thunder-99";
-    const TEST_IBAN = "ES91 2100 0418 4502 0005 1332";
+    const TEST_CARD = "4111 1111 1111 1111";
 
     const orch = new OutboundErrandOrchestrator({
       getPhoneLineSettings: () => makeSettings(),
@@ -3754,10 +3765,10 @@ describe("Round 1 Review, Security & Crash-Reconciliation Regressions (S1-S18 + 
     });
     const card1 = orch.store.getPendingDecisionCardForErrand(dialed.errandId)!;
 
-    // 1. Mid-call recordOwnerChatReply with passphrase + IBAN + nickname "Bex".
+    // 1. Mid-call recordOwnerChatReply with passphrase + card + nickname "Bex".
     const handled = orch.recordOwnerChatReply(
       "owner-1",
-      `Yes approve 95 EUR for Bex, passphrase ${PASSPHRASE}, IBAN ${TEST_IBAN}`,
+      `Yes approve 95 EUR for Bex, passphrase ${PASSPHRASE}, card ${TEST_CARD}`,
       { decisionCardId: card1.cardId },
     );
     expect(handled).toBe(true);
@@ -3772,11 +3783,11 @@ describe("Round 1 Review, Security & Crash-Reconciliation Regressions (S1-S18 + 
       liveInjections[0]!.brief,
     ]) {
       expect(surface).not.toContain(PASSPHRASE);
-      expect(surface).not.toContain("ES91 2100");
+      expect(surface).not.toContain("4111 1111");
     }
     expect(liveInjections[0]!.brief).not.toMatch(/\bBex\b/iu);
 
-    // 2. answerDecisionCard with passphrase + IBAN in freeTextReply.
+    // 2. answerDecisionCard with passphrase + card in freeTextReply.
     const card2 = orch.store.createDecisionCard({
       errandId: dialed.errandId,
       sessionId: "owner-1",
@@ -3807,7 +3818,7 @@ describe("Round 1 Review, Security & Crash-Reconciliation Regressions (S1-S18 + 
       cardId: card2.cardId,
       revision: card2.revision,
       clientRequestId: "req-scrub-2",
-      freeTextReply: `Approve bleed, passphrase ${PASSPHRASE}, IBAN ${TEST_IBAN}`,
+      freeTextReply: `Approve bleed, passphrase ${PASSPHRASE}, card ${TEST_CARD}`,
     });
     expect(ansRes.status).toBe("accepted");
     const storedCard2 = orch.store.getDecisionCard(card2.cardId)!;
@@ -3819,7 +3830,7 @@ describe("Round 1 Review, Security & Crash-Reconciliation Regressions (S1-S18 + 
       liveInjections[1]!.brief,
     ]) {
       expect(surface).not.toContain(PASSPHRASE);
-      expect(surface).not.toContain("ES91 2100");
+      expect(surface).not.toContain("4111 1111");
     }
   });
 

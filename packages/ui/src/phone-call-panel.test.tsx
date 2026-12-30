@@ -360,7 +360,7 @@ describe("PhoneCallPanel rendering", () => {
     const html = renderPanel(liveCall());
     expect(html).toContain("Whisper silently to Marta Serrano…");
     expect(html).toMatch(/<button[^>]*disabled=""[^>]*>.*?Whisper</s);
-    expect(html).toContain("Silent guidance — never spoken verbatim · No call audio recorded");
+    expect(html).toContain("Silent guidance — never spoken verbatim");
     expect(html).not.toContain('class="phone-call-panel__feedback"');
   });
 });

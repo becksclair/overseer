@@ -13,6 +13,7 @@ import {
 } from "@overseer/protocol";
 import { personaLanguage } from "@overseer/personas";
 import { phoneHandoffDialogue } from "@overseer/provider-openai";
+import { actionsOf } from "./call-end.ts";
 import { callClock } from "./call-clock.ts";
 import { readCleared } from "./call-limits.ts";
 import type { CallFindings } from "./call-summary.ts";
@@ -649,11 +650,13 @@ export function findingsOfCall(ledger: Ledger, work: CallWork): CallFindings {
   const errand = isOutbound ? errandOf(ledger, work.sessionId, commandId) : undefined;
   // A caller can have tried the passphrase, and has a report of their own that says what they said.
   const words = isOutbound ? lastRequest(database, work) : undefined;
+  const ending = errand && work.sessionId && ledger.phoneErrands.callEnding(work.sessionId);
   return {
     isPlaced: isOutbound,
     place: isOutbound ? errand?.venueName : (number ?? undefined),
     goal: errand?.goal,
     dialogue: words && phoneHandoffDialogue(words),
+    actions: ending ? actionsOf(ending) : undefined,
     toldAlready: toldOfCall(ledger, work).join("\n\n") || undefined,
     findings: work.findings,
   };

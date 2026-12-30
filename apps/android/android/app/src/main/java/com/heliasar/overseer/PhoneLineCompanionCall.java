@@ -10,8 +10,8 @@ import java.util.UUID;
  * The assistant's own call on a phone where another app is the phone app, as Telecom reports it.
  *
  * Every dial request carries a new random token, which Telecom hands back with the call. That token
- * alone tells the assistant's call from the owner's, so nothing else of a call has to be read. A
- * token that never comes back expires, and none survives the process.
+ * alone tells the assistant's call from the owner's, so nothing else of a call has to be read. No
+ * token survives the process.
  */
 final class PhoneLineCompanionCall {
     private static final String EXTRA_TOKEN = "com.heliasar.overseer.extra.COMPANION_CALL_TOKEN";
@@ -40,28 +40,23 @@ final class PhoneLineCompanionCall {
 
     private String armedCallId;
     private String armedToken;
-    private long armedUntilMs;
     private Status status;
     private boolean live;
+    private boolean inConference;
 
     /** Returns the token for the dial request of this call. */
-    synchronized String arm(String callId, long nowMs) {
+    synchronized String arm(String callId) {
         armedCallId = callId;
         armedToken = UUID.randomUUID().toString();
-        armedUntilMs = nowMs + PhoneLineCompanionGuard.DEFAULT_ARM_WINDOW_MS;
         status = null;
         live = false;
+        inConference = false;
         return armedToken;
     }
 
     synchronized void disarm() {
         armedCallId = null;
         armedToken = null;
-    }
-
-    /** False while there is only the owner's own use of the phone, which this app leaves alone. */
-    synchronized boolean isExpectedOrLive(long nowMs) {
-        return (armedToken != null && nowMs <= armedUntilMs) || live;
     }
 
     /** Returns the id of the call that this token was made for, once, and null for any other call. */
@@ -85,9 +80,27 @@ final class PhoneLineCompanionCall {
         return status;
     }
 
+    /** The owner merged it with another call, or split them again. */
+    synchronized void setInConference(String callId, boolean nextInConference) {
+        if (status != null && status.callId().equals(callId)) inConference = nextInConference;
+    }
+
+    synchronized boolean isInConference(String callId) {
+        return inConference && status.callId().equals(callId);
+    }
+
     /** Telecom took the call back. What it said last stays readable. */
     synchronized void release() {
         live = false;
+    }
+
+    /**
+     * What Telecom says of this call now, as a {@code Call.STATE_*}. Null if it never handed the call
+     * over, or took it back while it was still going on.
+     */
+    synchronized Integer stateOf(String callId) {
+        boolean isKnown = status != null && status.callId().equals(callId) && (live || status.ended());
+        return isKnown ? status.telecomState() : null;
     }
 
     /** The current or last call, or null if Telecom never handed it over. */

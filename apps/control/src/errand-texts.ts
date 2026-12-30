@@ -145,6 +145,17 @@ const EN = {
     savedFor: (slot: string) => `Event saved for ${slot}.`,
     unconfirmed: "The booking itself is not confirmed, so check whether the event should stay.",
     checkTime: "Check that its time still matches.",
+    endEstimated: "Nobody said when it ends, so the end is an estimate.",
+    unchecked: "It was not checked against what was said on the call.",
+  },
+  /** An appointment that was asked for on a call that came in. */
+  appointment: {
+    saved: (at: string) => `The appointment on ${at} is in your calendar.`,
+    unconfirmed: (at: string) =>
+      `The appointment on ${at} was sent to your calendar, but the calendar has not confirmed it, so please check whether it is there.`,
+    failed: (at: string) => `The appointment on ${at} could not be saved to your calendar.`,
+    unsettled: (at: string) =>
+      `An appointment on ${at} was not saved to your calendar, because what was said on the call does not settle it.`,
   },
   title: {
     outcome: {
@@ -339,6 +350,8 @@ const EN = {
     lastHeard: (words: string) => `The last I heard: “${words}”`,
     endedWaiting: "The call ended while waiting for your decision.",
     promisedCallback: (words: string) => `Venue promised callback: ${words}`,
+    performed: "I did what you asked on the phone.",
+    notPerformed: "I couldn't complete the phone task as requested.",
     finished: "Call finished.",
     codes: "Codes they gave",
     codesToCheck: "Codes to check with them",
@@ -506,6 +519,16 @@ const ES: ErrandTexts = {
     savedFor: (slot) => `Evento guardado para el ${slot}.`,
     unconfirmed: "La reserva en sí no está confirmada, así que mira si el evento debe quedarse.",
     checkTime: "Comprueba que la hora sigue siendo la misma.",
+    endEstimated: "Nadie dijo cuándo termina, así que la hora de fin es una estimación.",
+    unchecked: "No se ha comprobado con lo que se dijo en la llamada.",
+  },
+  appointment: {
+    saved: (at) => `La cita del ${at} está en tu calendario.`,
+    unconfirmed: (at) =>
+      `La cita del ${at} se envió a tu calendario, pero el calendario no lo ha confirmado, así que comprueba si está.`,
+    failed: (at) => `La cita del ${at} no se ha podido guardar en tu calendario.`,
+    unsettled: (at) =>
+      `No se ha guardado en tu calendario una cita del ${at}, porque lo que se dijo en la llamada no la deja cerrada.`,
   },
   title: {
     outcome: {
@@ -697,6 +720,8 @@ const ES: ErrandTexts = {
     lastHeard: (words) => `Lo último que oí: «${words}»`,
     endedWaiting: "La llamada terminó mientras se esperaba tu decisión.",
     promisedCallback: (words) => `El local dijo que llamaría: ${words}`,
+    performed: "Hice lo que me pediste en la llamada.",
+    notPerformed: "No pude completar la gestión como me pediste.",
     finished: "La llamada terminó.",
     codes: "Códigos que dieron",
     codesToCheck: "Códigos por comprobar",

@@ -1,6 +1,7 @@
 import {
   TASK_STEER_TRANSCRIPT_TAIL_LIMITS,
   type ObjectiveGrant,
+  type PhoneLineDtmfSentAs,
   type PurchaseTerms,
 } from "@overseer/protocol";
 import { LiveCreditsExhausted } from "./live-session-rate-limit.ts";
@@ -3231,6 +3232,11 @@ export type PhoneMenuJudge = (heard: {
   before: readonly string[];
   /** The same since then. */
   now: readonly string[];
+  /**
+   * The last key, if one of these readings chose it. Of one that her work chose nobody has judged
+   * whether it commits her to something.
+   */
+  pressed?: string | undefined;
   owner?: UsageOwner | undefined;
 }) => Promise<PhoneMenuVerdict | undefined>;
 
@@ -3359,6 +3365,11 @@ const PHONE_MENU_QUESTIONS: readonly Question[] = [
  * them from 0.5 to 0.6.
  */
 const MENU_CONFIDENCE = { key: 0.6, holds: 0.4, menu: 0.5, next: 0.7, effect: 0.7, line: 0.6 };
+/**
+ * For the key that the other end just turned down. Pressing it again opens nothing that it did not
+ * before. With two open questions the menu offers a key for each, and `key` is torn between them.
+ */
+const RETRY_CONFIDENCE = { key: 0.2, commits: 0.2 };
 
 /**
  * Tells which key of a phone menu to press now, asked while the menu is still talking. It names one
@@ -3367,7 +3378,7 @@ const MENU_CONFIDENCE = { key: 0.6, holds: 0.4, menu: 0.5, next: 0.7, effect: 0.
  * or cancel something. Her work knows what was asked for, and may press those.
  */
 export function createPhoneMenuJudge(options: DecisionsOptions): PhoneMenuJudge {
-  return async ({ errand, language, before, now, owner }) => {
+  return async ({ errand, language, before, now, pressed, owner }) => {
     const [key, fit, effect, menu, line, next] = await decideWithConfidence(
       { ...options, owner, timeoutMs: options.timeoutMs ?? 2_000 },
       [
@@ -3377,7 +3388,7 @@ export function createPhoneMenuJudge(options: DecisionsOptions): PhoneMenuJudge 
       before.length ? [...PHONE_MENU_QUESTIONS, PHONE_MENU_NEXT] : PHONE_MENU_QUESTIONS,
     );
     if (!key || !fit || !effect || !menu || !line) return;
-    const { another = 0, refused = 0 } = next?.probabilities ?? {};
+    const { another = 0, refused = 0, repeat = 0 } = next?.probabilities ?? {};
     const best = MENU_KEYS.find((value) => value === key.choice);
     const isMachine = line.choice === "machine" && line.confidence >= MENU_CONFIDENCE.line;
     // Whatever this asks for holds of every reading that a key goes out on.
@@ -3397,11 +3408,29 @@ export function createPhoneMenuJudge(options: DecisionsOptions): PhoneMenuJudge 
       key.confidence >= MENU_CONFIDENCE.key &&
       menu.choice === "waits" &&
       menu.confidence >= MENU_CONFIDENCE.menu;
+    const retry = MENU_KEYS.find((value) => value === pressed);
+    const isRetry =
+      retry !== undefined &&
+      isMachine &&
+      refused >= MENU_CONFIDENCE.next &&
+      (key.probabilities[retry] ?? 0) >= RETRY_CONFIDENCE.key &&
+      (effect.probabilities.commits ?? 0) <= RETRY_CONFIDENCE.commits &&
+      // A clear one for something else speaks against it.
+      (key.choice === retry || key.confidence < MENU_CONFIDENCE.key) &&
+      menu.choice === "waits" &&
+      menu.confidence >= MENU_CONFIDENCE.menu;
     return {
-      press: isClear ? best : undefined,
-      holds: isHolding ? best : undefined,
+      press: isRetry ? retry : isClear ? best : undefined,
+      holds: isRetry ? retry : isHolding ? best : undefined,
       isRefused: refused > another,
-      next: isMachine && next && next.confidence >= MENU_CONFIDENCE.next ? next.choice : undefined,
+      next: !isMachine
+        ? undefined
+        : next && next.confidence >= MENU_CONFIDENCE.next
+          ? next.choice
+          : // The menu begins again either way, and only what it said of the key is open.
+            refused + repeat >= MENU_CONFIDENCE.next
+            ? "repeat"
+            : undefined,
       key: key.choice,
       confidence: key.confidence,
       line: line.choice as PhoneMenuVerdict["line"],
@@ -5856,10 +5885,29 @@ export type ErrandReview = {
   codes?: { code: string; sure: boolean; corrected?: true }[];
 } & (
   | { verdict: ErrandVerdict; evidence: number }
+  /** The phone record itself is the evidence. No venue turn establishes these. */
+  | { verdict: "performed" | "not_performed"; evidence?: undefined }
   /** The outcome failed the confidence or speaker check. */
   | { verdict: "unverified"; evidence?: undefined }
 );
+/** Only observed results. Keypad sequences can contain private codes. */
+export type CallActions = Readonly<{
+  endedBy: string;
+  /** Older calls kept only the total, without a breakdown by attempt. */
+  keysPressed?: number;
+  hangup?: "completed" | "denied" | "held" | undefined;
+  keypad?:
+    | readonly {
+        count: number;
+        purpose?: "menu" | "number" | undefined;
+        result: "sent" | "failed" | "held";
+        sentAs?: PhoneLineDtmfSentAs | "unknown" | undefined;
+      }[]
+    | undefined;
+}>;
+
 export type ErrandJudge = (input: {
+  actions?: CallActions | undefined;
   /** Local day and time of the call, so relative days can be checked against dates. */
   callDate?: string;
   partySize?: number;
@@ -5994,6 +6042,51 @@ const BEYOND_QUESTIONS: readonly Question[] = [
   },
 ];
 
+const PHONE_TASK_QUESTIONS: readonly Question[] = [
+  {
+    name: "phone_task",
+    instructions:
+      "Is the entire goal a phone operation? Separate sending keys from needing the menu to accept them. Both can include hanging up. A call to get information or make arrangements is other, even if a phone menu came first.",
+    choices: [
+      { value: "keypad", description: "Press keys. No particular response is needed." },
+      {
+        value: "navigate",
+        description: "Navigate a menu, gain access or reach a particular destination.",
+      },
+      { value: "hangup", description: "Hang up as requested, without a keypad task." },
+      { value: "other", description: "Anything else." },
+    ],
+  },
+  {
+    name: "performed",
+    instructions:
+      "Did the assistant perform every phone operation requested, including hanging up if asked? Only endedBy assistant shows she hung up. Check the count and any requested method. Ignore whether keys were accepted here.",
+    choices: [
+      {
+        value: "yes",
+        description:
+          "All requested actions succeeded on this phone. Sent keys count even if rejected.",
+      },
+      {
+        value: "no",
+        description:
+          "A requested action failed, differed or was interrupted. The other end hung up first when she was meant to, or the specified keypad method is unverified.",
+      },
+    ],
+  },
+  {
+    name: "navigation",
+    instructions: "Did the menu accept the selection and get the assistant where the owner wanted?",
+    choices: [
+      { value: "yes", description: "The call shows the intended selection worked." },
+      {
+        value: "no",
+        description: "The selection failed, was refused or never took effect.",
+      },
+    ],
+  },
+];
+
 /** Post-call only. No tools, no authority to approve anything, and no generated text in the report. */
 export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
   return async ({
@@ -6018,9 +6111,10 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
     mayAlreadyStand,
     venueRangBack,
     keysPressed,
+    actions,
     privateObjective,
   }) => {
-    if (!turns.length) return undefined;
+    if (!turns.length && !actions) return undefined;
     // On a call that may arrange nothing, the offer stays in ownerDecisions as background.
     if (authority !== "transaction") acceptedOffer = undefined;
     try {
@@ -6075,6 +6169,9 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
             (foundOnCall
               ? " The details were written before the call. foundOnCall is what the assistant looked up while it went on, so where the two differ, it counts. It shows what is so, not what the owner allows."
               : "") +
+            (actions
+              ? " The phone recorded actions independently of speech. network_key means the normal keypad. audio_tone means sound played instead of pressing the normal keys. With sentAs unknown the method cannot be verified. A failed or held attempt does not establish delivery. endedBy says who ended the call even when someone else also tried to hang up. A menu can reject a key that was successfully sent. Judge against what the owner asked to accomplish."
+              : "") +
             (callDate ? ` The call took place on ${callDate}.` : ""),
         },
         {
@@ -6091,6 +6188,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
             conditions,
             authority,
             privateObjective,
+            actions,
             ...((keysPressed || saidNothing) && {
               assistantOnTheCall: {
                 turnsSpoken: turns.filter((t) => t.speaker === "assistant").length,
@@ -6173,6 +6271,14 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
               : ""),
           choices: [
             { value: "none", description: "No grounded evidence" },
+            ...(!turns.length
+              ? [
+                  {
+                    value: "actions",
+                    description: "The phone record establishes what the assistant did.",
+                  },
+                ]
+              : []),
             ...turns.map(({ speaker }, index) => ({
               value: "turn_" + index,
               description: speaker + " turn " + index,
@@ -6386,6 +6492,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
             },
           ],
         },
+        ...(actions ? PHONE_TASK_QUESTIONS : []),
         ...(authority === "transaction" ? BEYOND_QUESTIONS : []),
       ]);
       const selected = prices?.length ? extra.shift() : undefined;
@@ -6436,9 +6543,16 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
         return confidence < 0.5 ? { code, sure: false } : [];
       });
       const standing = extra.shift();
+      const [task, operation, navigation] = actions
+        ? extra.splice(0, PHONE_TASK_QUESTIONS.length)
+        : [];
+      const performed =
+        task?.choice === "navigate" && operation?.choice === "yes" && operation.confidence >= 0.5
+          ? navigation
+          : operation;
       const [when, cost, more, subject, permission] = authority === "transaction" ? extra : [];
       if (!verdict) return undefined;
-      const chosen = source && source.choice !== "none" ? Number(source.choice.slice(5)) : -1;
+      const chosen = source?.choice.startsWith("turn_") ? Number(source.choice.slice(5)) : -1;
       // The caller's readback can win over the answer it repeats. It counts only if the venue gave
       // that answer in words of its own. Elsewhere a pattern would read that turn, and could take
       // "seven, in the evening" for a certain 07:00.
@@ -6517,6 +6631,40 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
           (verdict.choice === "changed" && verdict.confidence >= 0.4)) &&
         certain &&
         standing.choice === "none";
+      if (
+        actions &&
+        task &&
+        task.choice !== "other" &&
+        task.confidence >= 0.75 &&
+        performed &&
+        performed.confidence >= 0.5 &&
+        !(
+          task.choice === "navigate" &&
+          performed.choice === "no" &&
+          ["menu", "voicemail"].includes(outcome)
+        ) &&
+        certain &&
+        standing.choice === "none" &&
+        !(
+          verdict.confidence >= 0.5 &&
+          ["agreed", "possible", "outside", "changed", "callback"].includes(outcome)
+        )
+      ) {
+        const observed =
+          task.choice !== "hangup"
+            ? actions.keypad?.some((press) => press.result === "sent" && press.count > 0)
+            : actions.endedBy === "assistant";
+        if (performed.choice === "yes" && !observed)
+          return { verdict: "unverified", commitment: "none" };
+        return {
+          verdict: performed.choice === "yes" ? "performed" : "not_performed",
+          commitment: "none",
+          ...(codes.length ? { codes: given } : {}),
+          ...(objective
+            ? { objectiveResolved: objective.choice === "resolved" && objective.confidence >= 0.9 }
+            : {}),
+        };
+      }
       const grounded =
         (verdict.confidence >= 0.75 || booked || nothingStands) &&
         turns[evidence] &&

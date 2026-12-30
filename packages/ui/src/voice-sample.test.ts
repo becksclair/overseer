@@ -179,3 +179,20 @@ test("draws the requested number of bars from the recording's own levels", () =>
   expect(waveformPath(clip("marin").levels, 42).match(/M/g)).toHaveLength(42);
   expect(waveformPath(clip("marin").levels, 42)).not.toBe(waveformPath(clip("senda").levels, 42));
 });
+
+test("pausing a phone recording resumes the same audio at its previous position", () => {
+  const { player, latest } = createPlayer();
+  const recording = clip("marin");
+  player.toggle(recording, true);
+  const audio = FakeAudio.all[0]!;
+  audio.currentTime = 2;
+  player.toggle(recording, true);
+  expect(latest()?.paused).toBe(recording);
+  expect(audio.paused).toBe(true);
+  player.toggle(recording, true);
+  expect(latest()?.playing).toBe(recording);
+  expect(FakeAudio.all).toHaveLength(1);
+  expect(audio.currentTime).toBe(2);
+  expect(audio.paused).toBe(false);
+  player.stop();
+});

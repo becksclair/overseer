@@ -446,7 +446,7 @@ const goesBy = ({ name, displayName }: PluginNames, asked: readonly string[] = [
   asked.some((one) => [name, displayName].some((own) => own.toLowerCase() === one.toLowerCase()));
 /** What was asked about and is none of these plugins, as a field of the result. */
 export const notListedOf = (plugins: readonly PluginNames[], asked: readonly string[]) => {
-  const notListed = [...new Set(asked)].filter(
+  const notListed = [...new Set(asked.map((one) => one.trim()))].filter(
     (one) => !plugins.some((plugin) => goesBy(plugin, [one])),
   );
   return notListed.length > 0 && { notListed };
