@@ -513,7 +513,7 @@ const timed = (message: Message, minutes = 0) => ({
 });
 
 /** The line needs a page for sound alone, and nobody listens to a rehearsal. */
-function silentPage() {
+export function silentPage() {
   const known = new Map<string, (...args: never[]) => unknown>();
   const page = {
     exposeFunction: async (name: string, run: (...args: never[]) => unknown) =>
@@ -530,7 +530,7 @@ function silentPage() {
 }
 
 /** The lines of a file that the daemon adds to. It is not there before the first one. */
-const entriesOf = async <T>(path: string) =>
+export const entriesOf = async <T>(path: string) =>
   (await readFile(path, "utf8").catch(() => ""))
     .split("\n")
     .filter(Boolean)
