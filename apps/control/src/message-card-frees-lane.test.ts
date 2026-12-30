@@ -3,6 +3,7 @@
  * and what comes of the card reaches the owner by itself. On the real daemon with scripted models.
  */
 import { describe, expect, onTestFinished, setSystemTime, spyOn, test } from "bun:test";
+import { loadBundledPersonas } from "@overseer/personas";
 import { type PluginMcpApproval, PURCHASE_CARD_TOOL } from "@overseer/protocol";
 import { HeldByWork, type JobJudge } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
@@ -784,7 +785,7 @@ const TELLS = "So, that is what came of it, and now you know all of it.";
 const KITCHEN = "The kitchen has a new oven.";
 
 /** The owner is on a call on the phone. What she has to say goes out at once, and nobody hears it. */
-async function elsewhere(options: Parameters<typeof session>[0] = {}) {
+async function elsewhere(options: Parameters<typeof session>[0] = {}, persona?: string) {
   // After the call it goes by what she said.
   const c = await at({
     judgeJob: async ({ said, result }) => ({
@@ -795,6 +796,11 @@ async function elsewhere(options: Parameters<typeof session>[0] = {}) {
   });
   const pocket = await c.work.owner("pocket", "phone");
   const { epoch } = pocket.socket;
+  if (persona)
+    c.ledger.database.run(
+      "UPDATE session_persona_snapshots SET snapshot_json = ? WHERE session_id = 'pocket'",
+      [JSON.stringify(loadBundledPersonas().get(persona))],
+    );
   await openCall(c.runtime, "pocket", epoch);
   Object.assign(c.realtime, {
     enqueueIdleNudge({ content, onSent }: Nudge) {
@@ -834,6 +840,22 @@ describe("a call on another device", () => {
     // Nobody has found it told there, so it is hers to write after the call.
     await c.hangUp();
     await until(() => toTell(c).includes(toHer));
+  });
+
+  test.each([
+    ["sky", / [A-Z][a-z]{2}, \d+ [A-Z][a-z]{2} \d{4}, /u],
+    ["marta", / \d+ de [a-z]+ de \d{4}, /u],
+    ["renata", / (?:domenica|sabato|\p{L}+dì) \d+ [a-z]+ \d{4} /u],
+  ])("reads since when in the language of %s", async (persona, date) => {
+    const c = await elsewhere({}, persona);
+    c.type("nora", "Tell Nora when it closes", [write("It closes at ten"), { says: "It waits." }]);
+    const card = await c.desk.card();
+    await c.isOver("nora");
+    c.desk.approve(card);
+    c.desk.socket.close();
+    const since = () => c.notes.find(({ key }) => key.startsWith("outcome:"))?.brief;
+    await until(() => since());
+    expect(since()).toMatch(date);
   });
 
   describe.each([

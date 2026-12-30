@@ -5,7 +5,7 @@
 import { describe, expect, jest, test } from "bun:test";
 import { until } from "@overseer/test-support";
 import { ownClock } from "@overseer/test-support/clock";
-import type { ContextSnapshot } from "@overseer/protocol";
+import type { ContextSnapshot, VoiceLocale } from "@overseer/protocol";
 import { budget, FakeSocket } from "./gateway-fixture.ts";
 import {
   APPEND_TOKENS,
@@ -103,7 +103,7 @@ async function call(
     isInPart?: (result: string, asked: Asked) => boolean;
     /** Whether they would miss it if they never heard it. */
     isMissed?: (result: string, asked: Asked) => boolean;
-    language?: "en" | "es-ES";
+    language?: VoiceLocale;
     /** What an earlier process had stored of this call, which goes on here. */
     stored?: StillUnheard;
     /** What the ledger still has of it then. */
@@ -546,7 +546,7 @@ describe("what stands around an answer", () => {
     expect(splitText("á🌷b", 0)).toEqual(["á", "🌷", "b", ""]);
   });
 
-  test.each(["en", "es-ES"] as const)(
+  test.each(["en", "es-ES", "it-IT"] as const)(
     "leaves room for it, however it stands, in %s",
     (language) => {
       const { functionOutput: prompts } = openAiPrompts(language);
@@ -571,7 +571,7 @@ describe("what stands around an answer", () => {
     },
   );
 
-  test.each(["en", "es-ES"] as const)(
+  test.each(["en", "es-ES", "it-IT"] as const)(
     "she gets all of one that is late, asked for, from outside and not the newest, in %s",
     async (language) => {
       const c = await call(() => "awaited", { language });
@@ -893,7 +893,7 @@ describe("a result that answers several requests", () => {
     expect(state).not.toContain("Not listed here");
   });
 
-  for (const locale of ["en", "es-ES"] as const)
+  for (const locale of ["en", "es-ES", "it-IT"] as const)
     test(`fits the state after a compaction, with its end and some of every part (${locale})`, async () => {
       const long = "Año tras año, señaló la niña, el jardín añade piñas. ".repeat(12);
       const c = await call((text) => (text.startsWith("Told") ? "told" : "awaited"), {
@@ -5866,7 +5866,7 @@ describe("a long result that is brought up again", () => {
   });
 
   /** In other scripts three such results take more than one append holds. */
-  test.each(["en", "es-ES"] as const)(
+  test.each(["en", "es-ES", "it-IT"] as const)(
     "leaves some of every result, however long the others are (%s)",
     async (language) => {
       const LONG = [

@@ -120,6 +120,7 @@ export class CodingInbox {
         connectionEpoch,
         cardId: key,
         taskId,
+        language: cardLanguage(ledger, sessionId),
         kind: "question",
         card: asked,
       };

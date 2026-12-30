@@ -1,9 +1,11 @@
 import { isDeepStrictEqual } from "node:util";
 import {
+  defineLocaleCatalog,
   pluginMcpApprovalSchema,
   SHORT_APPROVAL_SUMMARY,
   type OutgoingMessage,
   type PluginMcpApproval,
+  type VoiceLocale,
   type VoiceProvider,
 } from "@overseer/protocol";
 import {
@@ -14,7 +16,12 @@ import {
   type DaemonToolScope,
 } from "./daemon-tool-approvals.ts";
 import { keepsDelivery } from "@overseer/brain-operator";
-import { forCard, HIDDEN_CONTROL_CHARS, LINE_BREAK_CHARS } from "./approval-display.ts";
+import {
+  forCard,
+  HIDDEN_CONTROL_CHARS,
+  isHiddenOnCard,
+  LINE_BREAK_CHARS,
+} from "./approval-display.ts";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import type { ActionDetails } from "./action-review.ts";
 import { ApprovedCardStore } from "./approved-cards.ts";
@@ -939,16 +946,50 @@ const visible = (text: string, unseen = HIDDEN_CONTROL_CHARS) =>
 export const shownLine = (text: string, fallback: string) =>
   visible(text).replace(LINE_BREAK_CHARS, " ").replace(/\s+/g, " ").trim() || fallback;
 
+const ARGUMENT_TEXTS = defineLocaleCatalog<
+  Record<"none" | "unnamed" | "empty" | "detail" | "also", string>
+>({
+  en: {
+    none: "(no arguments)",
+    unnamed: "A name",
+    empty: "(none)",
+    detail: "Detail",
+    also: "Also",
+  },
+  "es-ES": {
+    none: "(sin argumentos)",
+    unnamed: "Un nombre",
+    empty: "(nada)",
+    detail: "Detalle",
+    also: "Además",
+  },
+  "it-IT": {
+    none: "(nessun argomento)",
+    unnamed: "Un nome",
+    empty: "(niente)",
+    detail: "Dettaglio",
+    also: "Inoltre",
+  },
+});
+
 /**
  * The arguments as JSON and a line for each that is hidden, or nothing if a part of them would be
  * missing from it.
  */
-function shownArguments(args: Record<string, unknown>, isOwnTool?: boolean): string | undefined {
-  if (Object.keys(args).length === 0) return "(no arguments)";
+function shownArguments(
+  args: Record<string, unknown>,
+  language: VoiceLocale,
+  isOwnTool?: boolean,
+): string | undefined {
+  const texts = ARGUMENT_TEXTS[language];
+  if (Object.keys(args).length === 0) return texts.none;
   const card = forCard(args, isOwnTool);
   if (!card) return;
   const text = visible(visible(JSON.stringify(card.shown)), /[\p{Zl}\p{Zp}]/gu);
-  const hidden = card.hidden.map(({ label, value }) => `${shownLine(label, "A name")}: ${value}`);
+  const hidden = card.hidden.map(
+    ({ path, isWhole }) =>
+      `${shownLine(path, texts.unnamed)}: ${isHiddenOnCard(isWhole, language)}`,
+  );
   return [text, ...hidden].join("\n");
 }
 
@@ -959,17 +1000,19 @@ function shownArguments(args: Record<string, unknown>, isOwnTool?: boolean): str
 function describeAction(
   { details, covers }: ActionDetails,
   args: Record<string, unknown>,
+  language: VoiceLocale,
   isOwnTool?: boolean,
 ): string | undefined {
+  const texts = ARGUMENT_TEXTS[language];
   const others = Object.entries(args).filter(([name]) => !covers.includes(name));
-  const rest = others.length ? shownArguments(Object.fromEntries(others), isOwnTool) : "";
+  const rest = others.length ? shownArguments(Object.fromEntries(others), language, isOwnTool) : "";
   if (rest === undefined) return;
-  const shown = details.map(({ label, value }) => {
-    const lines = visible(value.trim() || "(none)").split(/\r\n|[\r\n\p{Zl}\p{Zp}]/u);
+  const shown = details(language).map(({ label, value }) => {
+    const lines = visible(value.trim() || texts.empty).split(/\r\n|[\r\n\p{Zl}\p{Zp}]/u);
     const text = lines.length > 1 ? ["", ...lines].join("\n  ") : ` ${lines[0]}`;
-    return `${shownLine(label, "Detail")}:${text}`;
+    return `${shownLine(label, texts.detail)}:${text}`;
   });
-  return [...shown, ...(rest ? [`Also: ${rest}`] : [])].join("\n");
+  return [...shown, ...(rest ? [`${texts.also}: ${rest}`] : [])].join("\n");
 }
 
 /**
@@ -2440,7 +2483,7 @@ export class PluginApprovals {
         files: attached.map(({ content }) => content),
         // What the plugin says that the call is about, as an ID in it can stand for something else by now.
         // An order says all of that in its arguments.
-        ...(details && !purchase && { details: details.details }),
+        ...(details && !purchase && { details: details.details("en") }),
       };
       const unclearBefore = () => (purchase || isOwnTool ? undefined : mayPayTwice(thisCall));
       /**
@@ -2616,10 +2659,12 @@ export class PluginApprovals {
       };
       const draft = subject && { session, plugin: asksFor.plugin, fingerprint: matches[0]! };
       using _ = { [Symbol.dispose]: () => draft && this.#queuedDrafts.delete(draft) };
-      const shownAction = () =>
-        details
-          ? describeAction(details, toolArgs, isOwnTool)
-          : shownArguments(toolArgs, isOwnTool);
+      const shownAction = () => {
+        const language = cardLanguage(this.ledger, session);
+        return details
+          ? describeAction(details, toolArgs, language, isOwnTool)
+          : shownArguments(toolArgs, language, isOwnTool);
+      };
       const request = ownArgs && !by ? options.ownRequest?.() : undefined;
       const account = ownArgs ? OWN_ACCOUNT : signIn;
       /** The card that the owner approved after its call was over, if this may be that call again. */

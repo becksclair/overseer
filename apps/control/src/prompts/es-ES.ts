@@ -592,7 +592,6 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
     "No hay ninguna conexión activa con la pantalla del escritorio ahora mismo.",
   visualDesktopChanged:
     "La conexión con la pantalla del escritorio cambió antes de que pudiera terminar de mirar.",
-  visualNoSelection: "No he podido leer ningún texto seleccionado ahora mismo.",
   visualCaptureFailed: "No he podido capturar la ventana activa ahora mismo.",
   visualNoActiveCapture: "No hay ninguna captura de pantalla activa para mirar ahora mismo.",
 };

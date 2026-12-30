@@ -4,7 +4,8 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
-    "./clock": "./src/clock.ts"
+    "./clock": "./src/clock.ts",
+    "./untranslated": "./src/untranslated.ts"
   },
   "scripts": {
     "build": "../../node_modules/.bin/tsc -b",

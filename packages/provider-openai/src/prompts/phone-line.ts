@@ -116,10 +116,6 @@ export const RESULT_IS_IN: CallLanguageCatalog<string> = {
     "È arrivato quello che è venuto fuori dal tuo lavoro, e adesso lo sai. Se chi è in linea lo aspetta, riprendi il discorso e di' quello che gli serve. Se vi siete già salutati, non serve altro.",
 };
 
-/** `foldedInto.completed` for a call in Italian, which the prompts of the owner do not have. */
-export const DONE_TOGETHER_IT =
-  "Questo è stato fatto insieme alla richiesta di prima, e quel lavoro è finito. Quello che ne è venuto fuori arriva subito dopo. Non serve una risposta a parte.";
-
 /** Closes the handoff after that. The errand can go on, so it does not say that all is done. */
 export const STEP_DONE: CallLanguageCatalog<string> = {
   en: "The call goes on. No separate reply.",

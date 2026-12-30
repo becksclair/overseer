@@ -1,8 +1,13 @@
-import { draftMessageSchema, type DraftCard as DraftCardState } from "@overseer/protocol";
+import {
+  draftMessageSchema,
+  type DraftCard as DraftCardState,
+  type VoiceLocale,
+} from "@overseer/protocol";
 import { useEffect, useId, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import type { OwnCards, StillUp } from "./own-cards";
 import { Button } from "./button";
+import { cardTexts } from "./card-texts.ts";
 
 type PendingDraft = Extract<DraftCardState, { state: "pending" }>;
 export type DraftEditInput = { subject?: string; body: string };
@@ -17,13 +22,6 @@ export function parseDraftEdit(subject: string, body: string) {
   return editFields.safeParse(subject === "" ? { body } : { subject, body });
 }
 
-const outcomeText: Record<Extract<DraftCardState, { state: "resolved" }>["outcome"], string> = {
-  sent: "Message sent.",
-  cancelled: "Message cancelled. Nothing was sent.",
-  failed: "The message was not sent.",
-  indeterminate: "Send outcome unknown. Check the conversation before sending again.",
-};
-
 type Attempt = { of: string; opening?: number; error?: string };
 type Edit = { of: string } & Record<"subject" | "body", string>;
 
@@ -33,6 +31,7 @@ export function DraftCard({
   decided,
   opening,
   onEdit,
+  language,
 }: {
   draft: DraftCardState;
   actions: DraftCardActions;
@@ -42,7 +41,11 @@ export function DraftCard({
   opening?: number;
   /** Whether the owner has typed something that is not in the draft. */
   onEdit?: (draftId: string, isUnsaved: boolean) => void;
+  /** Of the persona that asks. */
+  language?: VoiceLocale | undefined;
 }) {
+  const labels = cardTexts(language);
+  const texts = labels.draft;
   const [expiredAt, setExpiredAt] = useState<number>();
   /** Of the revision and the opening that it names, so that another one starts afresh. */
   const [lastAttempt, setAttempt] = useState<Attempt>();
@@ -55,7 +58,8 @@ export function DraftCard({
   if (draft.state === "pending") last.current = draft;
   const pending = draft.state === "pending" && !decided ? draft : undefined;
   const shown = last.current;
-  const outcome = decided ?? (draft.state === "resolved" ? outcomeText[draft.outcome] : undefined);
+  const outcome =
+    decided ?? (draft.state === "resolved" ? texts.outcomes[draft.outcome] : undefined);
   const expiresAt = pending?.expiresAt;
   const expired = expiresAt !== undefined && expiredAt === expiresAt;
 
@@ -93,8 +97,7 @@ export function DraftCard({
       // The daemon's next card supplies the new revision or the durable outcome.
     } catch (failure) {
       if (submitting.current === sent) submitting.current = undefined;
-      const problem =
-        failure instanceof Error ? failure.message : "The draft could not be updated.";
+      const problem = failure instanceof Error ? failure.message : texts.notUpdated;
       // Another one can be under way by now.
       setAttempt((current) => (current === sent ? { ...sent, error: problem } : current));
     }
@@ -106,36 +109,36 @@ export function DraftCard({
     setAttempt({
       of: pending!.revisionHash,
       opening,
-      error: `${issue.path[0] === "subject" ? "Subject" : "Message"}: ${issue.message}`,
+      error: texts.invalid[issue.path[0] === "subject" ? "subject" : "body"](issue.message),
     });
   }
 
   if (!shown || (!pending && !decided && !isUnsaved))
     return (
-      <section className="action-approval-card draft-card" aria-label="Message draft">
-        <h2>Message draft</h2>
+      <section className="action-approval-card draft-card" aria-label={texts.title}>
+        <h2>{texts.title}</h2>
         <p role="status">{outcome}</p>
       </section>
     );
   return (
-    <section className="action-approval-card draft-card" aria-label="Review message">
-      <h2>{pending ? "Review message" : "Message draft"}</h2>
+    <section className="action-approval-card draft-card" aria-label={texts.review}>
+      <h2>{pending ? texts.review : texts.title}</h2>
       <dl>
-        <dt>To</dt>
+        <dt>{labels.to}</dt>
         <dd className="action-approval-card__verbatim" dir="auto">
           {shown.recipient.name}
         </dd>
-        <dt>Address</dt>
+        <dt>{texts.address}</dt>
         <dd className="action-approval-card__verbatim" dir="auto">
           <code>{shown.recipient.address}</code>
         </dd>
-        <dt>Channel</dt>
+        <dt>{texts.channel}</dt>
         <dd className="action-approval-card__verbatim" dir="auto">
           {shown.channel}
         </dd>
         {shown.subject && !(pending && editing) && (
           <>
-            <dt>Subject</dt>
+            <dt>{labels.subject}</dt>
             <dd className="action-approval-card__verbatim" dir="auto">
               {shown.subject}
             </dd>
@@ -150,7 +153,7 @@ export function DraftCard({
           <p role="status">{outcome}</p>
           {isUnsaved && (
             <div className="draft-card__edit">
-              <label htmlFor={`${fieldId}-kept`}>What you typed here was not in it</label>
+              <label htmlFor={`${fieldId}-kept`}>{texts.unsaved}</label>
               <textarea
                 id={`${fieldId}-kept`}
                 dir="auto"
@@ -160,7 +163,7 @@ export function DraftCard({
               />
               <div className="action-approval-card__actions">
                 <Button type="button" variant="outline" onClick={() => setEdit(undefined)}>
-                  Discard text
+                  {texts.discardText}
                 </Button>
               </div>
             </div>
@@ -176,16 +179,13 @@ export function DraftCard({
         >
           {edit.of !== revision && (
             <>
-              <p role="status">
-                The draft was changed while you were typing. Your text is still here. Saving it
-                replaces this version:
-              </p>
+              <p role="status">{texts.changedMeanwhile}</p>
               <p className="draft-card__body" dir="auto">
                 {[pending.subject, pending.body].filter(Boolean).join("\n\n")}
               </p>
             </>
           )}
-          <label htmlFor={`${fieldId}-subject`}>Subject</label>
+          <label htmlFor={`${fieldId}-subject`}>{labels.subject}</label>
           {/* A text input would silently strip pasted line breaks before validation. */}
           <textarea
             id={`${fieldId}-subject`}
@@ -194,7 +194,7 @@ export function DraftCard({
             rows={1}
             onChange={(event) => setEdit({ ...edit, subject: event.target.value })}
           />
-          <label htmlFor={`${fieldId}-body`}>Message</label>
+          <label htmlFor={`${fieldId}-body`}>{texts.message}</label>
           <textarea
             id={`${fieldId}-body`}
             dir="auto"
@@ -214,10 +214,10 @@ export function DraftCard({
                 setEdit(undefined);
               }}
             >
-              Discard edits
+              {texts.discardEdits}
             </Button>
             <Button type="submit" disabled={busy || expired || !isUnsaved || !edit.body.trim()}>
-              Save edits
+              {texts.saveEdits}
             </Button>
           </div>
         </form>
@@ -229,9 +229,9 @@ export function DraftCard({
           {error && <p role="alert">{error}</p>}
           {busy ? (
             // A Send pressed before expiry may still be delivering; only the daemon knows.
-            <p role="status">Waiting for the outcome…</p>
+            <p role="status">{texts.waiting}</p>
           ) : expired ? (
-            <p role="status">Draft expired. Nothing was sent.</p>
+            <p role="status">{texts.expired}</p>
           ) : (
             <div className="action-approval-card__actions">
               <Button
@@ -240,7 +240,7 @@ export function DraftCard({
                 disabled={busy}
                 onClick={() => void run((current) => actions.respond(current, "cancel"))}
               >
-                Cancel
+                {texts.cancel}
               </Button>
               <Button
                 type="button"
@@ -254,14 +254,14 @@ export function DraftCard({
                   })
                 }
               >
-                Edit
+                {texts.edit}
               </Button>
               <Button
                 type="button"
                 disabled={busy}
                 onClick={() => void run((current) => actions.respond(current, "send"))}
               >
-                Send
+                {texts.send}
               </Button>
             </div>
           )}
@@ -306,7 +306,8 @@ export function mountDraftCard(
                 respond: (of, action) => actions.respond(of, action, stillUp),
                 edit: (of, change) => actions.edit(of, change, stillUp),
               }}
-              decided={shown === kept ? "This draft is not open here right now." : undefined}
+              decided={shown === kept ? cardTexts(ownCards.language()).draft.notOpen : undefined}
+              language={ownCards.language()}
               onEdit={onEdit}
             />
           ),

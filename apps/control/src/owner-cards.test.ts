@@ -1,13 +1,19 @@
 import { expect, test } from "bun:test";
+import { loadBundledPersonas } from "@overseer/personas";
 import type { ConversationCard } from "@overseer/protocol";
 import { Ledger } from "./ledger.ts";
 import { OwnerCards } from "./owner-cards.ts";
 
-test("an older app gets the card of a chat message without the warning that it would refuse", () => {
+test("an older app gets the card of a chat message without what it would refuse", () => {
   const ledger = new Ledger(":memory:");
   try {
     for (const session of ["mac", "newer", "older"])
       ledger.startSessionConnection(session, "openai", "desktop");
+    // The card belongs to a chat in Italian, wherever it is shown.
+    ledger.database.run(
+      "UPDATE session_persona_snapshots SET snapshot_json = ? WHERE session_id = 'mac'",
+      [JSON.stringify(loadBundledPersonas().get("renata"))],
+    );
     const approvalId = `daemon:plugin:${crypto.randomUUID()}`;
     const message = {
       kind: "chat",
@@ -40,13 +46,16 @@ test("an older app gets the card of a chat message without the warning that it w
       },
     } as ConversationCard;
     const shown: Record<string, unknown> = {};
-    const listener = (sessionId: string, showsRepeats: boolean) => ({
+    const listener = (sessionId: string, isCurrent: boolean) => ({
       sessionId,
       connection: {},
       showsLongCards: true,
-      showsRepeats,
+      showsRepeats: isCurrent,
       readsInbox: () => false,
-      send: (sent: string) => void (shown[sessionId] = JSON.parse(sent).open[0].card.args.message),
+      send: (sent: string) => {
+        const { card, language } = JSON.parse(sent).open[0];
+        shown[sessionId] = { message: card.args.message, language };
+      },
     });
     const cards = new OwnerCards({
       ledger,
@@ -57,7 +66,10 @@ test("an older app gets the card of a chat message without the warning that it w
       onChange() {},
     });
     cards.tell(new Set(["mac"]));
-    expect(shown).toEqual({ newer: { ...message, mayAlreadyBeSent: true }, older: message });
+    expect(shown).toEqual({
+      newer: { message: { ...message, mayAlreadyBeSent: true }, language: "it-IT" },
+      older: { message, language: "it-IT" },
+    });
   } finally {
     ledger.close();
   }
@@ -107,7 +119,13 @@ test("a card of another leg that is over by now goes with what became of it", ()
       readsInbox: () => false,
       send: (sent: string) => void shown.push(JSON.parse(sent)),
     };
-    const waiting = { sessionId: "mac", cardId: "draft", taskId: "task-1", kind: "draft" };
+    const waiting = {
+      sessionId: "mac",
+      cardId: "draft",
+      taskId: "task-1",
+      kind: "draft",
+      card: { draftId: "draft" },
+    };
     let isExpired = false;
     const cards = new OwnerCards({
       ledger,

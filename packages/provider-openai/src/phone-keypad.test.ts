@@ -11,8 +11,8 @@ import {
   phoneHandoffDialogue,
 } from "./index.ts";
 import { NO_MORE_WORDS_MS } from "./phone-keypad.ts";
+import { openAiPrompts } from "./prompts/index.ts";
 import {
-  DONE_TOGETHER_IT,
   JUST_READ,
   ON_THE_LINE_NOW,
   RESULT_FOR_HER,
@@ -342,7 +342,7 @@ test("the key goes out while the menu still talks", async () => {
   });
 
   // She learns it without having to say anything, and the log can be checked.
-  await until(() => call.told().includes("Key 2 was just pressed"));
+  await until(() => /\btasto 2\b/u.test(call.told()));
   expect(call.log).toContainEqual(
     expect.objectContaining({ type: "phone_menu", press: "2", line: "machine" }),
   );
@@ -864,7 +864,7 @@ test("a key that the phone could not press is told as such", async () => {
   using call = await ring(heardAll("Per gli orari, due."), { failsToPress: true });
   call.say("Per gli orari, due.");
   await until(() => call.errors.length > 0);
-  expect(call.told()).not.toContain("Key 2 was just pressed");
+  expect(call.told()).not.toMatch(/\btasto \d/u);
   call.handOver();
   await until(() => call.handedOver.length > 0);
   expect(call.handedOver[0]).toContain("Keypad: The phone could not press 2.");
@@ -1399,6 +1399,48 @@ test("she is told that a machine is on the line, and that a person comes on afte
   expect(who()).toEqual(["machine", "person", "machine"]);
 });
 
+test("how her work stands is for a person who waits, and told in the language of the call", async () => {
+  using call = await ring(
+    async ({ now }) => {
+      const words = now.at(-1);
+      if (words?.includes("un attimo"))
+        return { ...verdict(undefined, "person"), lineConfidence: 0.4 };
+      return verdict(undefined, words?.includes("Tullio") ? "person" : "machine");
+    },
+    { intent: "delegate" },
+  );
+  const { stillWorking } = openAiPrompts("it-IT");
+  const [opening] = stillWorking({ seconds: 0, quietFor: 0, isWithOthers: true }).split(/\d/u);
+  const cues = () => call.given("commentary").filter((note) => note.startsWith(opening!));
+  const says = async (words: string) => {
+    const { length } = call.answered;
+    call.say(words);
+    await until(() => call.answered.length > length);
+    await call.finishes();
+  };
+
+  await says("Museo, sono Tullio.");
+  call.handOver();
+  await until(() => cues().length === 1);
+
+  // More than a minute of a recording that has nothing more to say.
+  await says("Per gli orari, due.");
+  const before = cues().length;
+  await Bun.sleep(70_000);
+  expect(cues()).toHaveLength(before);
+
+  // What she missed is not made up for.
+  await says("Sono di nuovo Tullio.");
+  expect(cues()).toHaveLength(before);
+  await until(() => cues().length === before + 1);
+
+  // A recording again, and then somebody of whom it is not clear that it is a person.
+  await says("Per gli orari, due.");
+  const inDoubt = cues().length;
+  await says("Sì, un attimo.");
+  await until(() => cues().length === inDoubt + 1);
+});
+
 test("only with a person does Live ask her to say that she sees to it", async () => {
   using call = await ring(async ({ now }) =>
     verdict(undefined, now.at(-1)?.includes("Tullio") ? "person" : "machine"),
@@ -1480,7 +1522,7 @@ test("a handover right after new words is acknowledged only if they turn out to 
 
 test("no note on the line takes the acknowledgement from a person who has just come on", async () => {
   const { machine, person } = ON_THE_LINE_NOW["it-IT"];
-  const pressed = "Key 2 was just pressed";
+  const pressed = openAiPrompts("it-IT").menuKeyPressed("2");
   for (const meanwhile of ["she is heard", "it is refused", "a key is refused"] as const) {
     const late = Promise.withResolvers<void>();
     using call = await ring(async ({ now }) => {
@@ -1493,9 +1535,7 @@ test("no note on the line takes the acknowledgement from a person who has just c
     await until(() =>
       call
         .given("thinking")
-        .some((note) =>
-          meanwhile === "a key is refused" ? note.startsWith(pressed) : note === machine,
-        ),
+        .some((note) => (meanwhile === "a key is refused" ? note === pressed : note === machine)),
     );
     call.say(" Per che giorno?");
     call.handOver();
@@ -1504,7 +1544,7 @@ test("no note on the line takes the acknowledgement from a person who has just c
     else {
       call.takesAllBut(
         silent.find((note) =>
-          meanwhile === "a key is refused" ? note.startsWith(pressed) : note === machine,
+          meanwhile === "a key is refused" ? note === pressed : note === machine,
         )!,
       );
       await until(() => call.log.some(({ type }) => type === "append.refused"));
@@ -1922,7 +1962,10 @@ test("a hand-over that went into the work before it is closed in the language of
   await call.gives(second, { status: "steered" });
   await call.answers(id, { status: "completed", summary: "Sabato è libero, cento euro." });
   await until(() => call.isReleased(second));
-  expect(call.given("commentary")).toEqual([DONE_TOGETHER_IT, RESULT_IS_IN["it-IT"]]);
+  expect(call.given("commentary")).toEqual([
+    openAiPrompts("it-IT").foldedInto.completed,
+    RESULT_IS_IN["it-IT"],
+  ]);
   // It answers both, so nothing is still to come.
   expect(call.given("thinking").at(-1)).toBe(
     RESULT_WITH_A_PERSON["it-IT"]("Sabato è libero, cento euro."),

@@ -3021,7 +3021,7 @@ describe("strict owner-only security invariant", () => {
       researchSources: {},
     });
     const progress = { run: 1, additions: 0, isOwnerSilent: true };
-    const shown: object[] = [];
+    const shown: unknown[] = [];
     let answer: string | undefined = "The owner chose not to go ahead.";
     const bind = (isCardOffered = true) =>
       orchestrator.bindOwnerTool({
@@ -3030,8 +3030,8 @@ describe("strict owner-only security invariant", () => {
         getPolicyContext: () => ({ trustTier: "owner" }),
         progress: () => ({ ...progress }),
         ...(isCardOffered && {
-          refusedOnCard: async (call) => {
-            shown.push(call);
+          refusedOnCard: async (details) => {
+            shown.push(details("en"));
             return answer;
           },
         }),

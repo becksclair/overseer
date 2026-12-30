@@ -2,9 +2,11 @@ import {
   loudnessLevels,
   WAVEFORM_SLICES,
   type PhoneInboxItem,
+  type VoiceLocale,
   type WhatsAppAudio,
 } from "@overseer/protocol";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
+import { cardTexts } from "./card-texts.ts";
 import type { AudioClip } from "./voice-clips.ts";
 import { useVoiceSample, VoiceSampleGlyph, VoiceWaveform } from "./voice-sample.tsx";
 
@@ -107,13 +109,16 @@ export function AudioPlayer({
   pausable,
   seconds: expected,
   onLoad,
+  language,
 }: {
   label: string;
   pausable?: boolean;
   seconds?: number;
   /** Called again for each attempt, so it should keep what it has loaded. */
   onLoad: () => Promise<AudioClip>;
+  language?: VoiceLocale;
 }) {
+  const texts = cardTexts(language);
   const row = useRef<HTMLDivElement>(null);
   const [clip, setClip] = useState<AudioClip>();
   const [loading, setLoading] = useState(false);
@@ -147,13 +152,13 @@ export function AudioPlayer({
       setClip(loaded);
       if (request === lastRequest && !document.hidden) player.toggle(loaded, pausable);
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : "Couldn’t load the audio.");
+      setError(failure instanceof Error ? failure.message : texts.noAudio);
     } finally {
       setLoading(false);
     }
   }
 
-  const problem = failed ? "Couldn’t play. Tap to retry." : error;
+  const problem = failed ? texts.audioStopped : error;
   return (
     <>
       <div
@@ -165,7 +170,7 @@ export function AudioPlayer({
           type="button"
           className="ui-voice-play"
           data-playing={active}
-          aria-label={`${active ? (pausable ? "Pause" : "Stop") : "Play"} ${label}`}
+          aria-label={(active ? (pausable ? texts.pause : texts.stop) : texts.play)(label)}
           aria-busy={loading}
           disabled={loading}
           onClick={() => void toggle()}

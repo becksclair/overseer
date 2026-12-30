@@ -680,8 +680,9 @@ test.each([false, true])(
       expect(send?.args.message.mayAlreadyBeSent).toBe(true);
     }
     at.answer(send!.approvalId, "approve");
+    // The wait for the worker can end with the second card, before the message has gone.
+    await until(() => at.chat.sent.length === (repeat ? 2 : 1), "the message");
     await sending;
-    expect(at.chat.sent).toHaveLength(repeat ? 2 : 1);
     // Only the one before was checked, when a clear message could still go without a tap.
     expect(at.state.judged).toHaveLength(repeat ? 1 : 0);
   },
@@ -1708,7 +1709,7 @@ test("a job for a worker that is already there can carry one", async () => {
   expect(at.shown()).toBe(0);
 });
 
-test.each(["en", "es-ES"] as const)("a call hears what became of it, in %s", (locale) => {
+test.each(["en", "es-ES", "it-IT"] as const)("a call hears what became of it, in %s", (locale) => {
   const { approvalCardBrief, blockedSendNote } = controlPrompts(locale);
   const change = {
     sessionId: "s",
@@ -1728,7 +1729,7 @@ test.each(["en", "es-ES"] as const)("a call hears what became of it, in %s", (lo
   for (const brief of told) {
     expect(brief).toContain("Ilse");
     // They approved nothing and saw no card.
-    expect(brief).not.toMatch(/approved|aprobado/u);
+    expect(brief).not.toMatch(/approved|aprobado|approvat/u);
   }
   const senders = [{ name: "chat", draftsFreely: true }];
   expect(blockedSendNote(senders, "later", true)).not.toBe(

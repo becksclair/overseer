@@ -96,7 +96,7 @@ import type {
   OwningClientSession,
 } from "@overseer/protocol";
 import {
-  ON_ITS_WAY,
+  cardTexts,
   ArrowDown,
   ArrowUp,
   Square,
@@ -258,6 +258,7 @@ const questionEyebrow = element<HTMLElement>("#question .eyebrow");
 const questionFields = element<HTMLElement>("#question-fields");
 const questionSubmit = element<HTMLButtonElement>("#question-submit");
 const approval = element<HTMLElement>("#approval");
+const approvalHeading = element<HTMLElement>("#approval-heading");
 const approvalPrompt = element<HTMLElement>("#approval-prompt");
 const approveButton = element<HTMLButtonElement>("#approval-approve");
 const denyButton = element<HTMLButtonElement>("#approval-deny");
@@ -298,23 +299,11 @@ const reminderPauseRoot = element<HTMLElement>("#reminder-pause-root");
 const reminderPauseCard = mountReminderPauseCard(reminderPauseRoot, ownCards, respondToApproval);
 const reminderCreateRoot = element<HTMLElement>("#reminder-create-root");
 const reminderCreateCard = mountReminderCreateCard(reminderCreateRoot, ownCards, respondToApproval);
-/** A daemon approval's receipt subject, by ID prefix, and what to say when it can't be verified. */
-const DAEMON_LOOKUP_COPY = [
-  [
-    "daemon:reminder:",
-    "Reminder pause",
-    "Could not verify the pause. Check the reminder before trying again.",
-  ],
-  [
-    "daemon:reminder-create:",
-    "Reminder create",
-    "Could not verify whether the reminder was created. Check your reminders before asking again.",
-  ],
-  [
-    "daemon:reminder-move:",
-    "Reminder move",
-    "Could not verify whether the reminder was moved. Check your reminders before asking again.",
-  ],
+/** A daemon approval's receipt subject, by ID prefix, and what it was about. */
+const DAEMON_LOOKUPS = [
+  ["daemon:reminder:", "Reminder pause", "pause"],
+  ["daemon:reminder-create:", "Reminder create", "create"],
+  ["daemon:reminder-move:", "Reminder move", "move"],
 ] as const;
 const reminderMoveRoot = element<HTMLElement>("#reminder-move-root");
 const reminderMoveCard = mountReminderMoveCard(reminderMoveRoot, ownCards, respondToApproval);
@@ -688,6 +677,7 @@ const phoneInbox = mountPhoneInbox(element("#phone-inbox-root"), desktopPhoneInb
     return {
       key: `own ${cardId} ${ownPrompt.opening()}`,
       question: own,
+      language: ownCards.language(),
       notice: ownerCards.notice(),
       answer: (answers) => respondToQuestion(own, answers),
     };
@@ -964,7 +954,7 @@ function setActiveAssistantName(displayName?: string, personaId?: string) {
   chatTimeline.setAssistantName(name);
   taskInput.placeholder = `Message ${name}…`;
   taskInput.setAttribute("aria-label", `Message ${name}`);
-  questionEyebrow.textContent = `${name} has a question`;
+  questionEyebrow.textContent = cardTexts(ownCards.language()).asksYou(name);
   activeName.textContent = name;
   for (const target of [document.documentElement, voiceStage]) {
     if (personaId) target.dataset.persona = personaId;
@@ -2984,7 +2974,13 @@ function showPrompt(event: OpenPrompt | undefined) {
     ownerCards.own(own);
     setChatDrawer(true);
   }
-  if (pendingApproval && event) approvalPrompt.textContent = event.payload.prompt;
+  if (pendingApproval && event) {
+    const { approvalNeeded, buttons } = cardTexts(ownCards.language());
+    approvalHeading.textContent = approvalNeeded;
+    approveButton.textContent = buttons.approve;
+    denyButton.textContent = buttons.deny;
+    approvalPrompt.textContent = event.payload.prompt;
+  }
   approval.dataset.visible = String(!!pendingApproval);
   renderQuestion();
 }
@@ -2997,6 +2993,8 @@ function renderQuestion() {
     questionForm.dataset.visible = "false";
     return;
   }
+  const texts = cardTexts(ownCards.language());
+  questionSubmit.textContent = texts.sendAnswer;
   pendingQuestion.questions.forEach((question, index) => {
     const fieldset = document.createElement("fieldset");
     const legend = document.createElement("legend");
@@ -3026,7 +3024,7 @@ function renderQuestion() {
       const input = document.createElement("input");
       input.className = "question-custom";
       input.name = `question-${index}-custom`;
-      input.placeholder = "Your answer…";
+      input.placeholder = question.options.length ? texts.otherAnswer : texts.yourAnswer;
       input.autocomplete = "off";
       fieldset.append(input);
     }
@@ -3078,26 +3076,23 @@ const { deliver, deliverOnce, deliverMessage } = createCommandDelivery({
 
 /** Why it is not known what became of an answer that is never sent again. */
 function unclearApproval(approvalId: string, reason?: string) {
-  const [, subject, unverified] = DAEMON_LOOKUP_COPY.find(([prefix]) =>
-    approvalId.startsWith(prefix),
-  ) ?? [
+  const [, subject, action] = DAEMON_LOOKUPS.find(([prefix]) => approvalId.startsWith(prefix)) ?? [
     "",
     "Tool approval",
-    "Could not verify the approval decision. Check the watch rule before trying again.",
+    "tool",
   ];
+  const texts = cardTexts(ownCards.language());
   return new Error(
     reason === `${subject} has no committed receipt` ||
       reason === `${subject} is stale or unavailable`
-      ? "No approval decision was recorded. Ask for a fresh approval."
-      : unverified,
+      ? texts.notRecorded
+      : texts.unverified[action],
   );
 }
-const unclearDraft = (reason?: string) =>
-  new Error(
-    reason === "Draft has no committed receipt"
-      ? "Nothing was recorded for this draft. Review it again before sending."
-      : "Could not verify the draft. Check the conversation before sending again.",
-  );
+function unclearDraft(reason?: string) {
+  const { notRecorded, unverified } = cardTexts(ownCards.language()).draft;
+  return new Error(reason === "Draft has no committed receipt" ? notRecorded : unverified);
+}
 
 function sendCommand(
   type: Parameters<typeof createDesktopCommand>[1],
@@ -3106,7 +3101,7 @@ function sendCommand(
 ) {
   const from = identity?.sessionId;
   return queueCommand(async (): Promise<SendResult> => {
-    if (!identity) throw new Error("Not connected right now. Try again in a moment.");
+    if (!identity) throw new Error(cardTexts(ownCards.language()).notConnected);
     // An answer is for the leg that asked.
     if (identity.sessionId !== from) throw new Error("The connection changed");
     const command = createDesktopCommand(identity, type, payload, taskId);
@@ -3321,7 +3316,8 @@ window.overseer.control.onMessage((raw) => {
       if (visiting) return connecting.resolve(connected);
       lastIdentity = connected;
       objectives.connected();
-      ownerCards.connected(connected.sessionId);
+      ownCards.connected(connected);
+      ownerCards.connected(connected.sessionId, connected.cardLanguage);
       attention.connected();
       void conversation
         .connected(connected.sessionId)
@@ -5145,7 +5141,7 @@ async function answerQuestion() {
 }
 
 async function respondToQuestion(pending: PendingQuestion, answers: string[][]) {
-  if (questionSubmitting) throw new Error(ON_ITS_WAY);
+  if (questionSubmitting) throw new Error(cardTexts(ownCards.language()).onItsWay);
   questionSubmitting = true;
   questionSubmit.disabled = true;
   reportDesktopIdleState();

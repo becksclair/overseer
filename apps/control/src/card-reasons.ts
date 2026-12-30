@@ -1,4 +1,4 @@
-import { type OutgoingMessage, ownCardTitle, type VoiceLocale } from "@overseer/protocol";
+import type { OutgoingMessage, VoiceLocale } from "@overseer/protocol";
 import type { CardClosed } from "./open-cards.ts";
 import type { PluginPermissionTier } from "./plugin-state-store.ts";
 import { quotedLabel } from "./prompts/en.ts";
@@ -68,36 +68,6 @@ export const HOW_TO_ANSWER: Words = {
   "es-ES": "Abre la conversación para responder. No se hace nada hasta que respondas.",
   "it-IT": "Apri la conversazione per rispondere. Finché non rispondi non succede nulla.",
 };
-
-const OWN_TITLES_ES: Readonly<Record<string, string>> = {
-  "Buy this?": "¿Comprar esto?",
-  "Make this phone call?": "¿Hacer esta llamada?",
-  "Run this script?": "¿Ejecutar este script?",
-  "Delete this reminder?": "¿Eliminar este recordatorio?",
-  "Change this standing instruction?": "¿Cambiar esta instrucción permanente?",
-  "Delete this standing instruction?": "¿Eliminar esta instrucción permanente?",
-  "Allow this?": "¿Permitir esto?",
-};
-
-const OWN_TITLES_IT: Readonly<Record<string, string>> = {
-  "Buy this?": "Vuoi procedere con l’acquisto?",
-  "Make this phone call?": "Faccio questa telefonata?",
-  "Run this script?": "Eseguo questo script?",
-  "Delete this reminder?": "Elimino questo promemoria?",
-  "Change this standing instruction?": "Modifico questa istruzione permanente?",
-  "Delete this standing instruction?": "Elimino questa istruzione permanente?",
-  "Allow this?": "Dai il permesso?",
-};
-
-/** What the card of one of Overseer's own tools asks, or nothing if a plugin asks. */
-export function ownTitle(
-  args: Parameters<typeof ownCardTitle>[0],
-  language: VoiceLocale,
-): string | undefined {
-  const title = ownCardTitle(args);
-  if (title && language === "it-IT") return OWN_TITLES_IT[title] ?? title;
-  return title && language === "es-ES" ? (OWN_TITLES_ES[title] ?? title) : title;
-}
 
 export const orderWaits = ({ en, "es-ES": es, "it-IT": it }: Words) =>
   reason(
@@ -553,13 +523,13 @@ export const DOUBTS = {
     "This request has already sent it, tried to, or had your no.",
     "For the same request, this was already sent or tried, or you said no to it. Please check that you want it now.",
     "En la misma solicitud esto ya se envió o se intentó, o dijiste que no. Comprueba que ahora lo quieres.",
-    "Per la stessa richiesta il messaggio è già partito, c’è stato un tentativo di invio o hai detto di no. Controlla che ora vada bene.",
+    "Per la stessa richiesta il messaggio è già partito, c’è stato un tentativo o hai detto di no. Controlla che ora vada bene.",
   ),
   triedToWrite: reason(
     "This request already tried to send them a message.",
     "For the same request, a message to them was already sent or tried, so please check that you want this one too.",
     "En la misma solicitud ya se les envió o se intentó enviar un mensaje, así que comprueba que también quieres este.",
-    "Per la stessa richiesta c’è già stato un invio o un tentativo di invio agli stessi destinatari. Controlla di voler inviare anche questo.",
+    "Hai già inviato o provato a inviare un messaggio agli stessi destinatari. Vuoi inviare anche questo?",
   ),
   earlierUnclear: reason(
     "It is not certain that an earlier message to them came through.",
@@ -747,14 +717,14 @@ function changedLines(approved: string, now: string): Reason[] {
 /** Details omitted from the short label on a card. */
 function recipientDetails(message: OutgoingMessage, locale: VoiceLocale) {
   if ("recipient" in message) {
-    const kinds = {
+    const kinds: Record<VoiceLocale, Record<typeof message.recipient.kind, string>> = {
       en: { person: "person", group: "group", self: "self" },
       "es-ES": { person: "persona", group: "grupo", self: "yo" },
       "it-IT": { person: "persona", group: "gruppo", self: "me stesso" },
     };
     return comma.format([kinds[locale][message.recipient.kind], ...recipients(message)]);
   }
-  const fields = {
+  const fields: Record<VoiceLocale, Record<"to" | "cc" | "bcc", string>> = {
     en: { to: "To", cc: "Cc", bcc: "Bcc" },
     "es-ES": { to: "Para", cc: "Cc", bcc: "Cco" },
     "it-IT": { to: "A", cc: "Cc", bcc: "Ccn" },

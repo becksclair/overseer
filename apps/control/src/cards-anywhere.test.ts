@@ -1817,7 +1817,13 @@ describe("a card of a part where a secret was opened", () => {
     expect(pocket.shown()).toEqual({
       open: [],
       withheld: [
-        { sessionId: "mac", cardId: card.approvalId, isConnected: true, device: expect.anything() },
+        {
+          sessionId: "mac",
+          cardId: card.approvalId,
+          isConnected: true,
+          device: expect.anything(),
+          language: "en",
+        },
       ],
       decided: [],
     });
