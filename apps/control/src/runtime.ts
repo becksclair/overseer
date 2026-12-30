@@ -8396,15 +8396,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       };
     },
     unread(sessionId) {
-      const posts = jobAlerts.unreadPosts(sessionId);
+      const posts = jobAlerts.unreadMessages(sessionId);
       const { full } = clockIn(options.ownerClock?.timeZone, true);
       const shown = readSharedTurns(ledger.database, sessionId, {
         sequences: posts.keys(),
       }).turns.filter(({ message }) => !message.isHidden);
       return {
         messages: shown.map(({ event, message }) => {
-          const { itemId, createdAt } = posts.get(event.sequence)!;
-          return { id: itemId, writtenAt: full(createdAt), text: message.text };
+          const { id, createdAt } = posts.get(event.sequence)!;
+          return { id, writtenAt: full(createdAt), text: message.text };
         }),
         sources: eventSources(
           ledger.database,
@@ -8413,7 +8413,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ),
       };
     },
-    replace: (sessionId, ids) => jobAlerts.replacePosts(sessionId, ids),
+    replace: (sessionId, ids) => jobAlerts.replaceMessages(sessionId, ids),
     post: postToOwner,
     recheck: (sessionId) => jobChanged(sessionId),
     tellCall,
@@ -21816,6 +21816,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       const task = runningTask(sessionId, id);
       if (task) endCardWait(ledger.database, task.commandId);
     },
+    requestTakenOver: (sessionId: string, id: string) => jobAlerts.takenOver(sessionId, id),
     outboundErrands: outboundErrands!,
     watchRules,
     whatsappActivity,

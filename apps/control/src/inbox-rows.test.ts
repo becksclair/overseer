@@ -433,6 +433,12 @@ describe("the inbox", () => {
       expect(items()).toMatchObject([{ summary: `${LEFT}\nThe train leaves at 9:40.` }]);
     });
 
+    test("and says that it went out once its app took it for sending", () => {
+      const { parts, database } = left("Done.");
+      noteGone(database, draft, true);
+      expect(parts().slice(0, 2)).toEqual([NOW, "The message to Alex was accepted for sending."]);
+    });
+
     test("also below a later answer, and where an answer says nothing else", () => {
       const { parts, task, save, all } = left(LEFT);
       expect(parts()).toEqual(LEFT_NOW);

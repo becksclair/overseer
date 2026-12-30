@@ -1482,7 +1482,8 @@ const words = {
       return `Draft ${number} was saved${where}.${says} ${mayBeSent ? "Nobody knows whether it still stands. It may have been sent already." : "It has not been sent from here, and goes out only when the owner sends it or asks for that."}`;
     },
     card: (card: WorkerCard) => {
-      const { plugin, tool, sendsMessage, saysWhatSentMeans, to, isAsked, at, state } = card;
+      const { plugin, tool, sendsMessage, saysWhatSentMeans, to, isAsked, at, state, replacedBy } =
+        card;
       const what = sendsMessage
         ? `the message ${to ? `to ${quotedLabel(to)} ` : ""}through ${quotedLabel(plugin)}`
         : `the ${quotedLabel(plugin)} action ${quotedLabel(tool)}`;
@@ -1490,7 +1491,9 @@ const words = {
       const approved = isAsked
         ? `the owner had asked for exactly ${what}, so it needed no card`
         : `${shown} and approved it there`;
-      const went = `a card with ${what} went away before the owner had answered it`;
+      const went = replacedBy
+        ? `a card with ${what} was taken away before the owner had answered it, because the worker was told to go on with a change. Nothing was sent or done on that card`
+        : `a card with ${what} went away before the owner had answered it`;
       const notAsked = `the owner was not asked about ${what}`;
       const how = {
         approved: `${approved}. The call is under way`,
@@ -1574,7 +1577,8 @@ const words = {
       return `El borrador ${number} se guardó${where}.${says} ${mayBeSent ? "No se sabe si sigue ahí. Puede que ya se haya enviado." : "Desde aquí no se ha enviado, y solo sale cuando ella lo envíe o lo pida."}`;
     },
     card: (card: WorkerCard) => {
-      const { plugin, tool, sendsMessage, saysWhatSentMeans, to, isAsked, at, state } = card;
+      const { plugin, tool, sendsMessage, saysWhatSentMeans, to, isAsked, at, state, replacedBy } =
+        card;
       const what = sendsMessage
         ? `el mensaje ${to ? `para ${quotedLabel(to)} ` : ""}por ${quotedLabel(plugin)}`
         : `la acción ${quotedLabel(tool)} de ${quotedLabel(plugin)}`;
@@ -1582,7 +1586,9 @@ const words = {
       const approved = isAsked
         ? `había pedido exactamente ${what}, así que no hizo falta una tarjeta`
         : `${shown} y la aprobó ahí`;
-      const went = `una tarjeta con ${what} desapareció antes de que respondiera`;
+      const went = replacedBy
+        ? `una tarjeta con ${what} se retiró antes de que respondiera, porque el trabajo sigue con un cambio. Con esa tarjeta no se envió ni se hizo nada`
+        : `una tarjeta con ${what} desapareció antes de que respondiera`;
       const notAsked = `no se le preguntó por ${what}`;
       const how = {
         approved: `${approved}. La llamada está en marcha`,
@@ -1727,6 +1733,8 @@ export function workerResultText(result: WorkerResult, locale: VoiceLocale = "en
   return `[${result.handle}] ${result.taskName}. ${body.join(" ").trim()}`;
 }
 
+type AskedFor = Pick<WorkerCard, "plugin" | "tool" | "sendsMessage" | "to" | "isAsked">;
+
 /** What a result comes to for the owner. The other words are for whoever started the worker. */
 const forOwner = {
   en: {
@@ -1753,7 +1761,7 @@ const forOwner = {
         ? `${saved}. Nobody knows whether it is still there. It may have been sent already.`
         : `${saved} and left unsent.`;
     },
-    card: ({ plugin, tool, sendsMessage, to, isAsked }: Omit<WorkerCard, "state">) => {
+    card: ({ plugin, tool, sendsMessage, to, isAsked }: AskedFor) => {
       const allowed = isAsked ? "asked for" : "approved";
       const what = sendsMessage
         ? `message${to ? ` to ${to}` : ""}`
@@ -1768,6 +1776,7 @@ const forOwner = {
         elsewhere: `The ${what} was ${done} another way, so your approval was not needed.`,
         unknown: `Nobody knows whether the ${what} was ${done}.`,
         unapproved: `The ${what} was not ${done}, because you had not approved it yet.`,
+        replaced: `The ${what} was not ${done} as it first stood, because the work went on with a change.`,
       };
     },
     work: { failed: "The work on it failed.", stopped: "The work on it was stopped." },
@@ -1796,7 +1805,7 @@ const forOwner = {
         ? `${saved}. No se sabe si sigue ahí. Puede que ya se haya enviado.`
         : `${saved} y se ha dejado sin enviar.`;
     },
-    card: ({ plugin, tool, sendsMessage, to, isAsked }: Omit<WorkerCard, "state">) => {
+    card: ({ plugin, tool, sendsMessage, to, isAsked }: AskedFor) => {
       const allowed = isAsked ? "pedido" : "aprobado";
       const it = sendsMessage ? "lo" : "la";
       const what = sendsMessage
@@ -1813,6 +1822,7 @@ const forOwner = {
         elsewhere: `${The} ${what} se ha ${done} por otra vía, así que tu aprobación no hizo falta.`,
         unknown: `No se sabe si ${the} ${what} se ha ${done}.`,
         unapproved: `${The} ${what} no se ha ${done}, porque todavía no ${it} habías aprobado.`,
+        replaced: `${The} ${what} no se ha ${done} como estaba al principio, porque el trabajo siguió con un cambio.`,
       };
     },
     work: { failed: "El trabajo en ello falló.", stopped: "El trabajo en ello se detuvo." },
@@ -1820,8 +1830,12 @@ const forOwner = {
 } satisfies Record<VoiceLocale, unknown>;
 
 /** Whether the work goes by another card or by what was done another way, whatever became of this one. */
-export const isMadeUpFor = ({ closed, isAskedAnew }: Pick<WorkerCard, "closed" | "isAskedAnew">) =>
-  isAskedAnew === true || closed === "sent";
+export const isMadeUpFor = ({
+  closed,
+  isAskedAnew,
+  replacedBy,
+}: Pick<WorkerCard, "closed" | "isAskedAnew" | "replacedBy">) =>
+  isAskedAnew === true || closed === "sent" || replacedBy !== undefined;
 
 /** What became of a message or another call of a worker, by the record of its card, for the owner. */
 export function cardOutcome(card: WorkerCard | UnansweredCard, locale: VoiceLocale = "en"): string {
@@ -1842,9 +1856,13 @@ export function cardOutcome(card: WorkerCard | UnansweredCard, locale: VoiceLoca
     case "unreadable":
       return w.unknown;
     default:
-      return w.unapproved;
+      return card.replacedBy ? w.replaced : w.unapproved;
   }
 }
+
+/** That an app took a message for sending, for the owner. */
+export const messageSent = (to?: string, locale: VoiceLocale = "en"): string =>
+  forOwner[locale].card({ plugin: "", tool: "", sendsMessage: true, ...(to && { to }) }).done;
 
 /** That the work on a request ended without being done, for the owner. */
 export const workOutcome = (state: "failed" | "stopped", locale: VoiceLocale = "en") =>

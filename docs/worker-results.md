@@ -106,6 +106,13 @@ had asked for exactly it, and when an approved call came to nothing. If the daem
 approved call, nobody knows whether it went through, and the record says so. The worker itself reads
 the same answers under `ownerApprovals` in the result of its run.
 
+When the owner changes a request, the operator can tell the worker to go on with the change, which takes
+away a card that they had not answered. The event of that card then names in `replacedBy` the task that
+the change came with, and the worker is told that nothing was sent or done by the stopped call. The
+earlier request has no news of such a card or of what was still to do for it, and its answer counts as
+read in the inbox: the later request tells how it went. Anything else that the worker did for the
+earlier request is still told, as is a card that the owner answered just before.
+
 A call that can do more than read and needs no card is noted before it goes out (`mcp_begun`), and its
 end by the `mcp_call` with the same ID. If the daemon is killed in between, the next start finds a
 beginning without an end. An ordinary restart cuts the call off itself. The line then says `Stopped
@@ -941,9 +948,10 @@ does, and so does an errand or a coding job that ended. Kate writes those to the
   counts there also if nobody said a word after it, and typed work once she has spoken on one since.
   What they have probably heard does not come to her, unless it is longer than an inbox item can be:
   then she gets it to tell.
-  She is also given those of her own messages in this conversation that the owner has not read yet.
-  If her new one makes one of them out of date, she names it in `replaces`, and its inbox item counts
-  as read from then on. It stays in the chat. What she does not name stays unread.
+  She is also given those of her own messages in this conversation that the owner has not read yet,
+  her answers to requests among them. If her new one makes one of them out of date, she names it in
+  `replaces`, and its inbox item counts as read from then on. It stays in the chat. What she does not
+  name stays unread.
   What she writes outside the tool is not shown.
   The other tools of the conversation are withdrawn for this turn. The next request brings them back
   by name (`tools-again.ts`), so a report does not add all of their definitions to the conversation

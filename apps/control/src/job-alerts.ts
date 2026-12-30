@@ -48,6 +48,7 @@ import {
 } from "./source-labels.ts";
 import { isAfterCall, type Ledger } from "./ledger.ts";
 import type { EndedWork } from "./own-posts.ts";
+import { EVENT_TASK } from "./main-conversation.ts";
 import { wholeReply } from "./voice-note.ts";
 import type { ResultItem, SaidOnCall } from "./worker-results.ts";
 
@@ -582,12 +583,15 @@ export class JobAlerts {
   /** A call ended, or a job or a worker finished. */
   changed(sessionId: string, taskId?: string): void {
     if (this.#closed) return;
-    const rows = this.#database
-      .query<JobRow, [string]>("SELECT * FROM job_alerts WHERE session_id = ?")
-      .all(sessionId);
-    for (const { task_id: key } of rows)
+    for (const { task_id: key } of this.#rowsOf(sessionId))
       if ((!taskId || key === taskId) && !this.#held.has(key)) void this.#run(key);
     this.#reportWaits.get(sessionId)?.();
+  }
+
+  #rowsOf(sessionId: string): JobRow[] {
+    return this.#database
+      .query<JobRow, [string]>("SELECT * FROM job_alerts WHERE session_id = ?")
+      .all(sessionId);
   }
 
   /** Whether how this job ended is still to be told, also while it is at work. */
@@ -623,22 +627,89 @@ export class JobAlerts {
     return () => this.changed(sessionId, key);
   }
 
-  /** Her own messages here that they have not read, by the event that each of them is. */
-  unreadPosts(sessionId: string): Map<number, PhoneInboxItem> {
-    const posts = this.#unread(sessionId).filter(({ dedupeKey }) => dedupeKey.startsWith(POST));
+  /** A later request goes on with what this one had left on a card, so its answer is out of date. */
+  takenOver(sessionId: string, taskId: string): void {
+    const answer = this.#answerOf(sessionId, taskId);
+    if (answer) this.#settleAnswers(sessionId, [answer.sequence]);
+    this.changed(sessionId, taskId);
+  }
+
+  /**
+   * What she wrote here that they have not read, by the event that shows it in the chat. An answer
+   * that they can still be reading is among them before the inbox has it.
+   */
+  unreadMessages(sessionId: string): Map<number, { id: string; createdAt: string }> {
     return new Map(
-      posts.flatMap((item) => {
-        const sequence = sequenceOf(item);
-        return sequence ? [[sequence, item] as const] : [];
-      }),
+      this.#unreadHere(sessionId).map(({ sequence, ...message }) => [
+        this.#shownAs(sessionId, sequence),
+        message,
+      ]),
     );
   }
 
   /** A later message of hers says what still holds of these. They stay in the chat. */
-  replacePosts(sessionId: string, ids: readonly string[]): void {
-    for (const { itemId } of this.unreadPosts(sessionId).values())
-      if (ids.includes(itemId))
-        this.options.ledger.phoneErrands.markInboxItemReviewed(itemId, "read");
+  replaceMessages(sessionId: string, ids: readonly string[]): void {
+    this.#settleAnswers(
+      sessionId,
+      this.#unreadHere(sessionId).flatMap(({ id, sequence }) =>
+        ids.includes(id) ? [sequence] : [],
+      ),
+    );
+  }
+
+  /** By the event that ended the request, or that is the message itself. */
+  #unreadHere(sessionId: string): { id: string; sequence: number; createdAt: string }[] {
+    const items = this.#unread(sessionId).flatMap((item) => {
+      const sequence = sequenceOf(item);
+      return sequence ? [{ id: item.itemId, sequence, createdAt: item.createdAt }] : [];
+    });
+    const pending = this.#rowsOf(sessionId).flatMap(({ task_id: id, seen_sequence, told_at }) => {
+      const { sequence, createdAt } = this.#answerOf(sessionId, id) ?? { sequence: 0 };
+      const isNew = told_at === null && sequence > seen_sequence;
+      return isNew && createdAt && !items.some((item) => item.sequence === sequence)
+        ? [{ id, sequence, createdAt }]
+        : [];
+    });
+    return [...items, ...pending];
+  }
+
+  /** The chat has the words of an answer in an event before the one that ends its request. */
+  #shownAs(sessionId: string, sequence: number): number {
+    const answer = this.#database
+      .query<{ sequence: number | null }, [string, number]>(`
+        SELECT max(said.sequence) AS sequence FROM session_events said JOIN session_events ended
+          ON ended.session_id = said.session_id AND ${EVENT_TASK("ended")} = ${EVENT_TASK("said")}
+        WHERE ended.session_id = ? AND ended.sequence = ? AND ended.event_type = 'TaskCompleted'
+          AND said.event_type = 'AssistantTurnFinal' AND said.sequence < ended.sequence
+      `)
+      .get(sessionId, sequence);
+    return answer?.sequence ?? sequence;
+  }
+
+  /** The owner need not read these any more. What else came of the same work is still told. */
+  #settleAnswers(sessionId: string, sequences: readonly number[]) {
+    for (const item of this.#unread(sessionId))
+      if (sequences.some((sequence) => sequence === sequenceOf(item)))
+        this.options.ledger.phoneErrands.markInboxItemReviewed(item.itemId, "read");
+    for (const { task_id: key } of this.#rowsOf(sessionId)) {
+      const { sequence } = this.#answerOf(sessionId, key) ?? {};
+      if (sequence && sequences.includes(sequence))
+        this.#database.run(
+          "UPDATE job_alerts SET seen_sequence = MAX(seen_sequence, ?) WHERE task_id = ?",
+          [sequence, key],
+        );
+    }
+    this.#wake();
+  }
+
+  /** The answer that a request of theirs ended with. */
+  #answerOf(sessionId: string, taskId: string): EventEnvelope | undefined {
+    const { ledger } = this.options;
+    const sequence = (
+      ledger.delegationForTask(sessionId, taskId) ?? ledger.taskOutcome(sessionId, taskId)
+    )?.terminalEventSequence;
+    const event = sequence ? this.#event(sessionId, sequence) : undefined;
+    return event?.type === "TaskCompleted" ? event : undefined;
   }
 
   #messageTitle(sessionId: string) {

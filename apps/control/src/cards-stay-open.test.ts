@@ -17,6 +17,9 @@ import {
   type Card,
   CARDS,
   deleteHistory,
+  given,
+  lastBlock,
+  openRequestsIn,
   pick,
   repeatsApproved,
   startTypedWork,
@@ -63,7 +66,11 @@ type TypedWork = Awaited<ReturnType<typeof startTypedWork>>;
 async function waiting(
   call = PLAIN,
   before?: (work: TypedWork) => void,
-  { files, handOver }: { files?: string[]; handOver?: PhoneFiles["handOver"] } = {},
+  {
+    files,
+    handOver,
+    first = [],
+  }: { files?: string[]; handOver?: PhoneFiles["handOver"]; first?: Step[] } = {},
 ) {
   const work = await startTypedWork(
     // What a restart leaves to be told is told at once.
@@ -85,7 +92,7 @@ async function waiting(
     await until(() => work.state(id) === "completed");
     return card;
   };
-  const card = await asks("nora", [spawnsFor("nora", files)]);
+  const card = await asks("nora", [spawnsFor("nora", files)], undefined, [...first, call]);
   const [helper] = work.ledger.subagents.listForSession("mac");
   const { agentId } = helper!;
   const sent = () => work.notes.filter((note) => /^send(_message|_photo)? /.test(note));
@@ -755,7 +762,7 @@ test("it holds up neither another card nor an update, and each is answered for i
 test("the key of a draft is in the transcript of its helper and nowhere else", async () => {
   const noted: string[] = [];
   const remove = addDiagnosticSink({
-    record: (...given) => void noted.push(JSON.stringify(given)),
+    record: (...entry) => void noted.push(JSON.stringify(entry)),
     protect: () => {},
   });
   const its = await waiting(KEYED);
@@ -802,4 +809,79 @@ test("the key of a draft is in the transcript of its helper and nowhere else", a
   expect(noted.join("\n")).not.toMatch(key);
   expect(JSON.stringify(desk.socket.messages)).not.toMatch(key);
   remove();
+});
+
+/** The helper files where it stands before it asks, as its prompt has it do. */
+const FILES: Call = [
+  "report_result",
+  {
+    outcome: "unknown",
+    decision: "It is for Nora",
+    uncertain: "Whether it suits",
+    undone: "Her yes on the card",
+  },
+];
+const tells = (its: Waiting): Step => [
+  "send_input",
+  { ...helperOf(its), message: "Make it nine", interrupt: true },
+];
+const passesOn = (): Step => (request) => {
+  const { request_id } = openRequestsIn(contents(request)).at(-1)!;
+  return ["change_request", { request_id }];
+};
+const contents = (request: string) =>
+  (JSON.parse(request) as { content: string | null | { text?: string }[] }[])
+    .flatMap(({ content }) =>
+      Array.isArray(content) ? content.map((part) => part.text ?? "") : [content ?? ""],
+    )
+    .join("\n");
+const unread = ({ work }: Waiting) =>
+  work.ledger.phoneErrands
+    .listInboxItems({ kind: "job_result" })
+    .flatMap(({ state, summary }) => (state === "unread" ? [summary] : []));
+/** Tells the owner of all that ended, in place of whatever of hers they have not read. */
+const tellsInPlace =
+  (message: string): Step =>
+  (request) => {
+    const ids = [...request.matchAll(/\\"messageId\\":\\"([^\\]+)\\"/gu)].map(([, id]) => id);
+    return ["write_to_owner", { message, covers: given(request), replaces: ids }];
+  };
+
+describe("a request goes on with a change, which took its card away", () => {
+  test.each([
+    ["the helper", "its call", tells],
+    ["the helper", "a restart", tells],
+    ["the request", "its call", passesOn],
+  ] as const)("told to %s after %s, and tells nothing of it", async (_, since, change) => {
+    const its = await waiting(PLAIN, undefined, { first: [FILES] });
+    const desk = since === "a restart" ? await ENDS[since](its) : its.desk;
+    its.work.followInWorkers([script("See you at nine"), "answers"]);
+    its.work.follow([change(its), { says: "It is on a new card." }]);
+    desk.socket.send({
+      ...task("mac", desk.socket.epoch, "nine", "Make it nine"),
+      source: "desktop",
+    });
+    const again = await desk.card(its.card);
+    await until(() => its.work.state("nine") === "completed");
+    const helped = its.work.requests.findLast(({ text }) => text.includes("See you at eight"))!;
+    expect(helped.text).toContain("nothing was sent or done by it");
+    expect(helped.text).toContain("withdraw that draft, or the owner finds both");
+
+    its.work.follow([tellsInPlace("Nora has it.")]);
+    desk.approve(again);
+    await until(() => unread(its).includes("Nora has it."), "her message to the owner");
+    const open = () =>
+      its.work.ledger.database
+        .query<{ id: string }, []>("SELECT task_id AS id FROM job_alerts")
+        .all()
+        .filter(({ id }) => id.startsWith("task-"));
+    await until(() => open().length === 0, "nothing else to be told");
+    expect(its.sent()).toEqual(["send_message See you at nine"]);
+    const news = its.work.requests.filter(({ tools }) => tools.includes("write_to_owner"));
+    expect(news.map(({ text }) => lastBlock(text)).join()).not.toMatch(
+      /had not approved|went away|Her yes on the card|See you at eight/u,
+    );
+    // What the first answer and the second one said of their cards is over with them.
+    expect(unread(its)).toEqual(["Nora has it."]);
+  });
 });

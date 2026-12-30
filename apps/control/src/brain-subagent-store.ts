@@ -107,12 +107,17 @@ export type WorkerCard = {
   closed?: CardClosed;
   /** The same turn put up a new card for the message. */
   isAskedAnew?: true;
+  /** The task whose instruction to the worker took the card away unanswered. That one goes on with it. */
+  replacedBy?: string;
 };
 
 /** A card that has no answer yet: it is up, or first waits for the answer to another one. */
 export type UnansweredCard = Omit<WorkerCard, "state"> & { state: "waiting" | "queued" };
 export const isUnanswered = (card: WorkerCard | UnansweredCard): card is UnansweredCard =>
   card.state === "waiting" || card.state === "queued";
+
+/** How a card stands that its worker was stopped at. */
+const TAKEN_AWAY: ReadonlySet<WorkerCard["state"]> = new Set(["withdrawn", "away", "over"]);
 
 const NOTED_CALL = "noted_call";
 /** A call that waits for the owner's yes, by the name that the helper calls the tool. */
@@ -772,6 +777,43 @@ export class BrainSubagentStore {
   /** Noted again as its state changes. The last one counts. */
   noteOwnerCard(agentId: string, voiceSessionId: string, card: WorkerCard | UnansweredCard): void {
     this.appendEvent(agentId, voiceSessionId, "owner_card", card);
+  }
+
+  /** Every card that this helper has put up, as it stands now. */
+  #ownerCards(agentId: string): (WorkerCard | UnansweredCard)[] {
+    const cards = new Map<string, WorkerCard | UnansweredCard>();
+    for (const { detail } of this.#ready()
+      .query<{ detail: string }, [string]>(
+        `SELECT detail_json AS detail FROM brain_subagent_events
+         WHERE agent_id = ? AND event_type = 'owner_card' ORDER BY seq`,
+      )
+      .all(agentId)) {
+      const card = JSON.parse(detail) as WorkerCard | UnansweredCard;
+      cards.set(card.id, card);
+    }
+    return [...cards.values()];
+  }
+
+  /** The cards of this helper that wait for an answer. */
+  unansweredCards(agentId: string): string[] {
+    return this.#ownerCards(agentId).flatMap((card) => (isUnanswered(card) ? [card.id] : []));
+  }
+
+  /**
+   * Notes which of these cards an instruction has taken away, and returns whether that is all of
+   * them. One that the owner answered in the meantime keeps what they said.
+   */
+  noteReplaced(
+    agentId: string,
+    voiceSessionId: string,
+    ids: readonly string[],
+    replacedBy: string,
+  ): boolean {
+    const taken = this.#ownerCards(agentId).flatMap((card) =>
+      !ids.includes(card.id) || isUnanswered(card) || !TAKEN_AWAY.has(card.state) ? [] : [card],
+    );
+    for (const card of taken) this.noteOwnerCard(agentId, voiceSessionId, { ...card, replacedBy });
+    return taken.length === ids.length;
   }
 
   /**

@@ -1014,6 +1014,7 @@ async function startDaemon(
     },
     waitsWithCards: (...wait) => voice?.waitsWithCards(...wait) === true,
     cardWaitEnded: (...wait) => voice?.cardWaitEnded(...wait),
+    takenOver: (...request) => voice?.requestTakenOver(...request),
     readUpload: async (voiceSessionId, id) => voice?.readUpload(voiceSessionId, id),
     readPhoneFile: phoneFiles.handOver,
     notesFolder:
@@ -1201,6 +1202,7 @@ async function startDaemon(
         | "hasCardToKeep"
         | "waitsWithCards"
         | "cardWaitEnded"
+        | "requestTakenOver"
         | "workerResultsChanged"
         | "codingJobEnded"
       >

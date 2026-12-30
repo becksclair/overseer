@@ -951,6 +951,41 @@ describe("the workers of one job", () => {
     expect(wentOn()).toEqual([true, false]);
   });
 
+  test.each([
+    ["nothing if that was all there was", false],
+    ["what they answered before that", true],
+  ])("tell of cards that another request took away: %s", async (_, hasAnswered) => {
+    const { does, receives, job, ledger, worker } = reused();
+    const { subagents } = ledger;
+    await does("nora", "Her card is up", { ...answered, undone: "Her yes" });
+    await receives("nora");
+    const cards = ["Nora", "Tom"].map((to) => {
+      const at = new Date().toISOString();
+      const asks = {
+        id: to,
+        plugin: "messenger",
+        tool: "send_message",
+        sendsMessage: true,
+        to,
+        at,
+      };
+      const comesTo = (state: "waiting" | "declined" | "withdrawn") =>
+        subagents.noteOwnerCard(worker(), SESSION, { ...asks, state });
+      comesTo("waiting");
+      return comesTo;
+    });
+    const ids = subagents.unansweredCards(worker());
+    expect(ids).toEqual(["Nora", "Tom"]);
+    cards[0]!("withdrawn");
+    cards[1]!(hasAnswered ? "declined" : "withdrawn");
+    expect(subagents.noteReplaced(worker(), SESSION, ids, "nine")).toBe(!hasAnswered);
+    await does("nine", "It is on a new card");
+    const told = job("nora").map(({ text }) => text);
+    if (!hasAnswered) return expect(told).toEqual([]);
+    expect(told.join()).toContain("The message to Tom was not sent, because you declined it.");
+    expect(told.join()).not.toContain("Nora");
+  });
+
   test("finished when they filed it, whatever becomes of them later", async () => {
     const made = background();
     const { data } = await hand(made, "hotels", "Compare hotels");
@@ -5252,6 +5287,11 @@ test.each([
       told,
     );
     expect(new Set(others).size).toBe(others.length);
+    // They did not leave that one without an answer: a change took it away.
+    const replaced = { ...card, sendsMessage: true, to: "Nora", replacedBy: "nine" } as const;
+    expect(cardOutcome({ ...replaced, state: "withdrawn" }, locale)).toMatch(
+      /Nora.*(was not sent as it first stood|no se ha enviado como estaba al principio)/u,
+    );
     // A new card has what came of it since, which this must not contradict.
     const anew = { ...card, sendsMessage: true, to: "Nora", isAskedAnew: true } as const;
     expect(cardOutcome({ ...anew, state: "not_run" }, locale)).toMatch(

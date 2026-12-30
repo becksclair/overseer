@@ -324,7 +324,7 @@ export type PluginSubagentRuntimeOptions = SessionChannelContext & {
   /** Asked as a call to a plugin starts, for who is to hear whether it brought an answer. */
   noteUse?: () => (plugin: string, worked: boolean) => void;
   /** The same, for whose request a draft in an app was saved, or is no longer there. */
-  noteDraft?: () => (draft: NotedDraft, state: "saved" | "changed" | "gone") => void;
+  noteDraft?: () => (draft: NotedDraft, state: "saved" | "changed" | "sent" | "gone") => void;
   /** Something became of this draft, or a job has news of it. */
   draftsChanged?: (key: string) => void;
   /** Whether this turn is there to make a call again that the owner has approved. */
@@ -966,8 +966,8 @@ export async function createPluginSubagentRuntime(
               if (state === "saved" || state === "read" || state === "ended")
                 noteDraft?.(noted(draft), "saved");
               if (state === "changed") noteDraft?.(noted(draft), state);
-              if (state === "gone" || state === "ended") {
-                noteDraft?.(noted(draft), "gone");
+              if (state === "sent" || state === "gone" || state === "ended") {
+                noteDraft?.(noted(draft), state === "sent" ? state : "gone");
                 drafts.delete(key);
                 return;
               }
