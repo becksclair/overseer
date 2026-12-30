@@ -819,6 +819,8 @@ type ActiveTask = TaskDispatch & {
   notesInChat?: Set<string>;
   /** Speaks the latest replies as a partial result if the work is still going on. */
   partialTimer?: ReturnType<typeof setTimeout>;
+  /** A part was due as the work seemed over, so it was left to the end. */
+  isPartOwed?: boolean;
   /** Replies still being judged, in order, and narration set aside in case nothing else comes. */
   replyChecks?: Promise<void>;
   pendingReplyChecks?: number;
@@ -10605,7 +10607,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     }
     ledger.transitionDelegationSteer(claimed.steerId, "dispatching", "completed");
     // The operator is answering more now, so a finished round's replies are parts again.
-    if (isActive(task)) task.finishing = false;
+    if (isActive(task)) {
+      task.finishing = false;
+      tellOwedPart(task);
+    }
     await notify("steered");
     return "steered";
   };
@@ -15268,6 +15273,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const part = { session: task.sessionId, task: task.commandId, part: ++partsDue };
     const noteOutcome = (outcome: string) => note("part.outcome", { ...part, outcome });
     note("part.due", part);
+    task.isPartOwed = isOver;
     if (isOver) return noteOutcome("work_over");
     const fresh = task.replies?.filter(isUntold) ?? [];
     if (!fresh.length || !task.replies) return noteOutcome("nothing_new");
@@ -15297,6 +15303,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             .join("\n\n"),
         );
     });
+  }
+
+  /** The work goes on after all, so a part that was left to its end has waited long enough. */
+  function tellOwedPart(task: ActiveTask) {
+    if (task.isPartOwed && task.replies?.some(isUntold)) schedulePartial(task, 0);
   }
 
   /**
@@ -15602,6 +15613,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (task.cancelledBy) return true;
     append(task, { ...base, type: "TaskProgress", payload: { message: SEND_BACK[kind].progress } });
     void tellVoice(task, { status: SEND_BACK[kind].voice });
+    tellOwedPart(task);
     return true;
   }
 

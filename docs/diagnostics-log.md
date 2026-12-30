@@ -40,7 +40,8 @@ Each file is JSON Lines, one event per line, named
   - `held_back`: it may not be told now. `failed`: no call could take it, or sending it
     went wrong. After either one, the end of the work still has to carry it.
   - `dropped`: it no longer applied.
-  - `work_over`: the work had ended or was ending, and its end carries it.
+  - `work_over`: the work had ended or was ending, and its end carries it. If it goes on
+    after all, the part is due again at once.
   - `nothing_new`: all that had come in was told already or withdrawn.
 
   A `part.due` without an outcome was still on its way. An answer whose work ends
