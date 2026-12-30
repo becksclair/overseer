@@ -106,6 +106,7 @@ test("says when a picture could not be made ready, to the worker and to her", as
   );
   const file = {
     ref: "overseer-file:1",
+    from: "/a.heic",
     name: "a.heic",
     location: "a.heic",
     mime: "image/heic",

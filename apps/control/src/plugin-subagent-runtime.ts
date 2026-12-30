@@ -24,6 +24,7 @@ import { scriptsInLog } from "./diagnostic-sources.ts";
 import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
 import { withoutDraftKeys } from "./message-review.ts";
 import { onePasswordToolNames } from "./onepassword-secrets.ts";
+import { RESTARTING } from "./open-cards.ts";
 import type { CachedMcpTool } from "./plugin-state-store.ts";
 import { PortableMcpAuthRequiredError } from "./portable-mcp-oauth.ts";
 import { isCodingConnector } from "./portable-mcp-pool.ts";
@@ -326,6 +327,8 @@ export type PluginSubagentRuntimeOptions = SessionChannelContext & {
   noteDraft?: () => (draft: NotedDraft, state: "saved" | "changed" | "gone") => void;
   /** Something became of this draft, or a job has news of it. */
   draftsChanged?: (key: string) => void;
+  /** Whether this turn is there to make a call again that the owner has approved. */
+  isRepeat?: () => boolean;
   timeoutMs?: number;
   maxConcurrentWorkers?: number;
   /** Per-run turn budget advertised in the subagent prompt (defaults to `DEFAULT_SUBAGENT_MAX_TURNS`). */
@@ -400,11 +403,13 @@ export async function createPluginSubagentRuntime(
   }));
   /** For the notes on a script, which are there to find faults. Its own record keeps what it wrote. */
   const withoutKeys = (text: string) => withoutDraftKeys(text, pool.draftKeysOf(servers));
-  scriptsInLog.set(thread, withoutKeys);
+  /** After a restart nobody knows yet what in the script of an approved call is the key of its draft. */
+  const scriptInNotes = (script: string) =>
+    options.isRepeat?.() ? "[makes an approved call again]" : withoutKeys(script);
+  scriptsInLog.set(thread, scriptInNotes);
   /** Approved sends finish even at shutdown. A resumable job has not withdrawn its draft. */
   const sending = new Set<Promise<unknown>>();
   const openDrafts = new Set<Promise<unknown>>();
-  const restarting = Symbol("restarting");
   // Only a pending draft needs extra context. After a decision the card record speaks for
   // itself. Even an uncertain send must never turn back into a suggestion to send.
   const drafts = new Map<string, Pick<PendingDraft, "number" | "state">>();
@@ -1032,6 +1037,22 @@ export async function createPluginSubagentRuntime(
                     ...invocation,
                     by: agentId,
                     onQueued: (card) => waits("queued", card),
+                    ...(invocation.message && {
+                      noteCall: (approvalId) =>
+                        store.noteCall(agentId, {
+                          approvalId,
+                          tool: `${bindingForNs!.namespace}.${matched!.name}`,
+                          arguments: args ?? {},
+                          ...(invocation.attached && {
+                            // A picture and its copy come from the same file.
+                            files: [
+                              ...new Map(
+                                invocation.attached.map(({ file }) => [file.ref, file]),
+                              ).values(),
+                            ],
+                          }),
+                        }),
+                    }),
                     onCard(card) {
                       waits("waiting", card);
                       if (requested && invocation.message)
@@ -1048,7 +1069,7 @@ export async function createPluginSubagentRuntime(
                     },
                     ...(invocation.withdrawDraft && {
                       withdrawDraft() {
-                        if (turn.reason !== restarting) invocation.withdrawDraft?.();
+                        if (turn.reason !== RESTARTING) invocation.withdrawDraft?.();
                       },
                     }),
                     answered(given) {
@@ -1065,7 +1086,9 @@ export async function createPluginSubagentRuntime(
                       answer: says,
                     };
                     ownerApprovals.push(approval);
-                    store.noteOwnerCard(agentId, voiceSessionId, { ...card, state: outcome });
+                    // One that was put aside waits on, as it was noted.
+                    if (outcome !== "aside")
+                      store.noteOwnerCard(agentId, voiceSessionId, { ...card, state: outcome });
                     if (approved)
                       cameTo = invocation.outcome?.then((state) => {
                         if (card.sendsMessage && state === "done")
@@ -1264,7 +1287,7 @@ export async function createPluginSubagentRuntime(
         }
 
         // Before it is cut, or a part of a key could be left at the end.
-        const shown = withoutKeys(source);
+        const shown = scriptInNotes(source);
         const runDetail = sanitizeEventPayload({
           ok: result.ok,
           durationMs,
@@ -1341,7 +1364,7 @@ export async function createPluginSubagentRuntime(
     },
     async stopAsking(resumable) {
       // Let the operator abort before an unanswered worker can complete. Recovery reports it.
-      asking.abort(resumable ? restarting : undefined);
+      asking.abort(resumable ? RESTARTING : undefined);
       const finishing = resumable ? [...sending] : [...sending, ...openDrafts];
       if (!finishing.length) return;
       await isSlowerThan(Promise.allSettled(finishing), SEND_GRACE_MS);
@@ -1360,7 +1383,7 @@ export async function createPluginSubagentRuntime(
       pendingInitSkillOverrideSource = undefined;
       if (closed) return;
       closed = true;
-      if (scriptsInLog.get(thread) === withoutKeys) scriptsInLog.delete(thread);
+      if (scriptsInLog.get(thread) === scriptInNotes) scriptsInLog.delete(thread);
       await sandbox.close();
     },
   };

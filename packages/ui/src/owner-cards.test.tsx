@@ -268,6 +268,31 @@ test("an answer that comes too late shows what was decided, and no error", async
   expect(html()).not.toContain('role="alert"');
 });
 
+test("a card that closed without its message going out says why, also after an answer to it", async () => {
+  const { snapshot, press, html, sent, cards } = app();
+  const reason = "A newer card for this message took its place. Nothing was sent on this one.";
+  const closed = { ...decision(purchase, "closed"), reason };
+  snapshot([purchase]);
+  snapshot([], [closed]);
+  expect(html()).toContain(reason);
+  press("Close");
+
+  snapshot([{ ...purchase, cardId: "later" }]);
+  press("Allow once");
+  await settle();
+  const answer = { ...closed, cardId: "later" };
+  cards.handleMessage({
+    type: "conversation.decided",
+    commandId: sent[0]!.command.commandId,
+    decision: answer,
+  });
+  // The list that no longer has it can come right after.
+  snapshot([], [answer]);
+  await settle();
+  expect(html()).toContain(reason);
+  expect(html()).not.toContain('role="alert"');
+});
+
 test("after a lost connection it asks what became of the same answer, and says if it did not arrive", async () => {
   const { snapshot, press, html, sent, cards, button } = app({ sent: false, uncertain: true });
   snapshot([purchase]);
@@ -713,6 +738,14 @@ test("an app may restart unless the owner can answer here or has typed something
   // What was decided stays to be read, and asks for nothing.
   snapshot([], [decision(purchase, "approved", place.device)]);
   expect(cards.holdsApp()).toBe(false);
+
+  // One that stays open is there again after the restart.
+  const expiresAt = Date.now() + 14 * 24 * 60 * 60_000;
+  const stays = { ...purchase, card: { ...purchase.card, expiresAt } } as ConversationCard;
+  snapshot([stays]);
+  expect(cards.holdsApp()).toBe(false);
+  snapshot([stays, { ...purchase, cardId: "other" }]);
+  expect(cards.holdsApp()).toBe(true);
 
   const bank = { sessionId: "ipad", cardId: "bank", isConnected: true };
   snapshot([], [], [bank]);

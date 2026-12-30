@@ -4,8 +4,6 @@ import { FIREWORKS_BRAIN_MODEL, FIREWORKS_GLM_MODEL } from "@overseer/operator-c
 import {
   createOwningClientDeliveryController,
   owningClientSessionSchema,
-  type VoiceSettings,
-  withBrainChoice,
 } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
 import {
@@ -19,7 +17,7 @@ import { task } from "./brain-driver-fixture.ts";
 import { reset } from "./main-conversation-fixture.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { openAiCall } from "./runtime-fixture.ts";
-import { CARDS, startTypedWork, write } from "./typed-work-fixture.ts";
+import { CARDS, pick, startTypedWork, write } from "./typed-work-fixture.ts";
 
 const PHONE = "pocket";
 const MAC = "mac";
@@ -54,21 +52,6 @@ async function legOf({ runtime }: Work) {
     headers: { "x-client-id": "android:phone" },
   });
   return ((await page.json()) as { leg: { sessionId: string; mode: string } }).leg;
-}
-
-/** Saves the model in Settings, as an app does. */
-async function pick({ runtime }: Work, model: string) {
-  const url = `http://127.0.0.1:${runtime.port}/v1/settings/defaults`;
-  const { revision, settings } = (await (await fetch(url)).json()) as {
-    revision: number;
-    settings: VoiceSettings;
-  };
-  const operator = withBrainChoice(settings.operator, model, undefined);
-  const saved = await fetch(url, {
-    method: "PATCH",
-    body: JSON.stringify({ expectedRevision: revision, settings: { ...settings, operator } }),
-  });
-  expect(saved.status).toBe(200);
 }
 
 /** Does it while no app is there, so that only what comes next can move the thread. */

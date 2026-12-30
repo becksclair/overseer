@@ -185,6 +185,8 @@ export interface ControlPrompts {
   readonly sourceWithdrawnUntouched: string;
   /** The same, when what the owner added to that request still goes on. */
   readonly firstPartWithdrawn: string;
+  /** More of a request follows once the owner has answered the card of a message. */
+  readonly waitsForCard: string;
   /** Shows the owner what an operator left for the voice, once no call is there to be told. */
   readonly leftForCall: (note: string) => string;
   /** Shows the owner how something is, after she said it wrong on a call and it ended with that. */
@@ -604,7 +606,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
       }
       switch (state) {
         case "waiting":
-          return `Waiting for an answer: an approval card with ${subject}, in full, is open ${keptTo ? `only on ${keptTo === "this device" ? keptTo : "the device that asked"}, due to a secret` : "wherever they have Overseer open"}. ${nothing}. Only its buttons approve it, not a spoken yes.${openUntil ? ` Left alone, it stays open until ${openUntil} and then closes by itself, with nothing ${did} through it.` : ""}${before} You hear of an answer at once${change.mayRepeat ? ", so a tap they speak of was not on this one" : `. Until then nothing is known to be ${did}, ${saysTapped}`}.`;
+          return `Waiting for an answer: an approval card with ${subject}, in full, is open ${keptTo ? `only on ${keptTo === "this device" ? keptTo : "the device that asked"}, due to a secret` : "wherever they have Overseer open"}. ${nothing}. Only its buttons approve it, not a spoken yes.${openUntil ? ` Left alone, it stays open until ${openUntil} and then closes by itself, with nothing ${did} through it.` : change.staysOpen ? " It stays open until they answer it, however long that takes." : ""}${before} You hear of an answer at once${change.mayRepeat ? ", so a tap they speak of was not on this one" : `. Until then nothing is known to be ${did}, ${saysTapped}`}.`;
         case "approved":
           return `The owner approved the card with ${subject}. It is under way and whether it worked is not known yet.${before} ${once}`;
         case "done":
@@ -852,6 +854,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     "This stopped because something it was using was removed. You can ask again.",
   firstPartWithdrawn:
     "The part before your addition stopped because something it was using was removed. Some of it may already be done. You can ask for it again.",
+  waitsForCard: "The rest follows once you have answered the card.",
   leftForCall: (note) => `This was left for your call, and you may not have heard it:\n\n${note}`,
   toldWrong: (text) => `I got this wrong on the call. This is how it is:\n\n${text}`,
   earlierInWork: (text) => `Earlier in this work: ${text}`,

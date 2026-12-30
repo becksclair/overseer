@@ -1008,6 +1008,13 @@ async function startDaemon(
     allowResults: (voiceSessionId) => voice?.canHoldWorkerResults(voiceSessionId) === true,
     isOwnerIn: (voiceSessionId) => voice?.isOwnerIn(voiceSessionId) === true,
     ownerCardNews: (voiceSessionId, generation) => voice?.ownerCardNews(voiceSessionId, generation),
+    openCards: {
+      of: (agentId) => voice?.openCardsOf(agentId) ?? [],
+      withdraw: (agentId) => voice?.withdrawCardsOf(agentId) ?? [],
+      outliveCall: (agentId) => voice?.hasCardToKeep(agentId) === true,
+    },
+    waitsWithCards: (...wait) => voice?.waitsWithCards(...wait) === true,
+    cardWaitEnded: (...wait) => voice?.cardWaitEnded(...wait),
     readUpload: async (voiceSessionId, id) => voice?.readUpload(voiceSessionId, id),
     readPhoneFile: phoneFiles.handOver,
     notesFolder:
@@ -1190,6 +1197,11 @@ async function startDaemon(
         | "canHoldWorkerResults"
         | "isOwnerIn"
         | "ownerCardNews"
+        | "openCardsOf"
+        | "withdrawCardsOf"
+        | "hasCardToKeep"
+        | "waitsWithCards"
+        | "cardWaitEnded"
         | "workerResultsChanged"
         | "codingJobEnded"
       >

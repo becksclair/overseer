@@ -2156,6 +2156,14 @@ export class PhoneErrandStore {
     this.#inboxChanged();
   }
 
+  /** What the item is about stays open for longer. */
+  keepInboxItem(itemId: string, until: number): void {
+    this.#database
+      .query("UPDATE phone_inbox_items SET expires_at = ? WHERE item_id = ?")
+      .run(new Date(until).toISOString(), itemId);
+    this.#inboxChanged();
+  }
+
   /** Only remove the review copy, never cancel an errand or consume a pending decision. */
   removeInboxItem(itemId: string): void {
     this.#database.query("DELETE FROM phone_inbox_items WHERE item_id = ?").run(itemId);

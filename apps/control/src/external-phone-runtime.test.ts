@@ -605,24 +605,26 @@ describe("external phone runtime integration", () => {
         (id, cardId) =>
           id === sessionId && (cardId === undefined || cardId === "shared") ? scope : undefined,
       );
-      const card = spyOn(PluginApprovals.prototype, "currentCard");
+      const card = spyOn(PluginApprovals.prototype, "cardsFor");
       try {
         for (const approvalId of ["shared", "another"]) {
-          card.mockReturnValue({
-            state: "pending",
-            approvalId,
-            taskId: scope.taskId,
-            expiresAt: 1,
-            reason: "",
-            tool: "plugin_mcp_call",
-            args: {
-              plugin: "messenger",
-              server: "messenger",
-              mcpTool: "send",
-              destructive: true,
-              summary: "Directions",
+          card.mockReturnValue([
+            {
+              state: "pending",
+              approvalId,
+              taskId: scope.taskId,
+              expiresAt: 1,
+              reason: "",
+              tool: "plugin_mcp_call",
+              args: {
+                plugin: "messenger",
+                server: "messenger",
+                mcpTool: "send",
+                destructive: true,
+                summary: "Directions",
+              },
             },
-          });
+          ]);
           expect(service.waitingCards(sessionId)).toEqual(
             approvalId === "shared" ? [{ taskId: scope.taskId, waitsFor: "approval" }] : [],
           );
