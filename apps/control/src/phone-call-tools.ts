@@ -107,7 +107,11 @@ export type PhoneCallToolEvent = {
   detail?: string;
 };
 
-export type PhoneHold = { isOver?: boolean };
+export type PhoneHold = {
+  isOver?: boolean;
+  /** The call was to be ended and was not because of this hold, so somebody still has to do it. */
+  endRefused?: () => void;
+};
 
 /**
  * A hold that was over before somebody began to end the call. Any other one can have kept her
@@ -221,6 +225,7 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
       const heldUp = () => {
         const hold = options.hold?.();
         if (evenIfWaiting || !hold || hold === before || !isOpen()) return;
+        hold.endRefused?.();
         options.onHangUpFailed?.();
         emit({ name: endPhoneCallToolName, outcome: "held", reason });
         return {

@@ -1762,7 +1762,13 @@ type ActiveCall = {
   lastWordsIn?: OpenTurn;
   outputPlayoutUntil?: number;
   lastAssistantTranscriptAt?: number;
-  lastPhoneWords?: { role: "assistant" | "user"; at: number; playoutUntil: number };
+  lastPhoneWords?: {
+    role: "assistant" | "user";
+    at: number;
+    playoutUntil: number;
+    /** When the turn that they are in began. */
+    begunAt: number;
+  };
   phoneMenu?: PhoneMenuReader;
   /** When the clock began that Live times what it hears on this call with. */
   liveSince?: number;
@@ -1919,6 +1925,8 @@ type ActiveCall = {
   /** Work that a newer request took the place of, by its call id, until its last result is told. */
   earlierWork?: Map<string, NonNullable<ActiveCall["work"]>>;
   workEndedAt?: number;
+  /** When there last was word that nobody spoke, which her next step can rest on. */
+  silenceToldAt?: number;
   appends: number;
   /** The id of the last one. */
   lastAppend?: string;
@@ -1990,6 +1998,7 @@ type ActiveCall = {
   /** Unsolicited watch nudges queued until the call is quiet and idle. */
   idleNudges: Array<{
     key?: string;
+    ofSilence?: boolean | undefined;
     words: () => string;
     sources: Sources;
     onSent?: () => void;
@@ -5061,6 +5070,7 @@ export class OpenAiLiveGateway {
           role,
           at: call.lastTranscriptAt,
           playoutUntil: call.outputPlayoutUntil ?? 0,
+          begunAt: call.open[role]?.startedAt ?? call.lastTranscriptAt,
         };
       }
       if (role === "assistant") {
@@ -7269,8 +7279,10 @@ export class OpenAiLiveGateway {
         ? heldAgain.request
         : undefined;
     // A voicemail says nothing more, so on a phone call what was said since the last work is news
-    // enough. Decided on arrival: a repeat of work still running must not start it again later.
-    const news = !call.work && (call.lastPhoneWords?.at ?? 0) > (call.workEndedAt ?? 0);
+    // enough, and so is what she was told. Decided on arrival: a repeat of work still running must
+    // not start it again later.
+    const newsAt = Math.max(call.lastPhoneWords?.at ?? 0, call.silenceToldAt ?? 0);
+    const news = !call.work && newsAt > (call.workEndedAt ?? 0);
     const request = call.lateRequest;
     // Its words can lag behind the handoff. Where the service does not say that she is speaking,
     // held words that are still her last wait only that long for others.
@@ -13182,21 +13194,34 @@ export class OpenAiLiveGateway {
      * given it to say in another way, she is not given it once more.
      */
     follows?: string;
+    /**
+     * It is Overseer's own word that nobody speaks. So it goes as it is, and not at all if somebody
+     * has begun to by then.
+     */
+    ofSilence?: boolean;
   }): boolean {
     const call = this.calls.get(input.voiceSessionId);
     if (!call || call.closed) return false;
     if (input.providerSessionId && call.providerSessionId !== input.providerSessionId) return false;
-    const { content, onSent, onDropped, follows } = input;
-    const words = () => trimmed(typeof content === "string" ? content : content());
+    const { content, onSent, onDropped, follows, ofSilence } = input;
+    const queuedAt = Date.now();
+    const words = () => {
+      const { voiceSessionId } = input;
+      const { lastPhoneWords } = this.calls.get(voiceSessionId) ?? call;
+      if (ofSilence && lastPhoneWords && lastPhoneWords.begunAt >= queuedAt) return "";
+      return trimmed(typeof content === "string" ? content : content());
+    };
     if (!words()) return false;
     const key = trimmed(input.key).slice(0, MAX_WATCH_KEY_CHARS) || undefined;
     if (key) this.supersedeWatch(call, key);
     // Standby, analysis mode and a goodbye suppress proactive nudges, while still superseding older
     // updates.
     if (call.standby || call.analysis || this.isOver(call)) return false;
+    if (ofSilence) call.silenceToldAt = queuedAt;
     call.idleNudges.push({
       key,
       words,
+      ofSilence,
       sources: input.sources ?? "unknown",
       onSent,
       onDropped,
@@ -13208,7 +13233,8 @@ export class OpenAiLiveGateway {
       .filter(({ begun }) => begun?.on !== call)
       .slice(0, Math.max(0, call.idleNudges.length - MAX_IDLE_NUDGES));
     call.idleNudges = call.idleNudges.filter((nudge) => !dropped.includes(nudge));
-    this.scheduleIdleNudge(call);
+    // What was quiet before does not count towards that silence.
+    this.scheduleIdleNudge(call, ofSilence ? this.timing.idleNudgeQuietMs : 0);
     for (const nudge of dropped) nudge.onDropped?.();
     return true;
   }
@@ -13303,7 +13329,7 @@ export class OpenAiLiveGateway {
       this.scheduleIdleNudge(call);
       return;
     }
-    const appends = nudgeAppends(words, openAiPrompts(call.locale));
+    const appends = nudge.ofSilence ? [words] : nudgeAppends(words, openAiPrompts(call.locale));
     // After a failure it goes on from there. What reads otherwise by then begins again.
     const { begun } = nudge;
     let sent = begun?.on === call && begun.words === words ? begun.sent : 0;
@@ -13322,8 +13348,9 @@ export class OpenAiLiveGateway {
       this.scheduleIdleNudge(call, this.timing.idleNudgeQuietMs);
       return;
     }
-    const { onSent } = call.idleNudges.shift()!;
+    const { onSent, ofSilence } = call.idleNudges.shift()!;
     call.lastTranscriptAt = Date.now();
+    if (ofSilence) call.silenceToldAt = call.lastTranscriptAt;
     call.unheard.gaveNewer();
     onSent?.();
     if (call.idleNudges.length > 0) this.scheduleIdleNudge(call);

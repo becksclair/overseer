@@ -1,6 +1,7 @@
 import { afterEach, expect, setSystemTime, test } from "bun:test";
 import { until } from "@overseer/test-support";
 import { Ledger } from "./ledger.ts";
+import { endPhoneCallToolName } from "./phone-call-tools.ts";
 import { controlPrompts } from "./prompts/index.ts";
 import { createOperatorRuntime } from "./runtime.ts";
 import {
@@ -23,6 +24,7 @@ test("she is told that her phone call is on hold, and for how long once it is ba
     operators: managerFor(new FakeOperator()),
     openAiRealtime: realtime,
     authenticate: () => ({ kind: "admin" }),
+    phoneCallControl: { endCall: () => expect.unreachable(), sendDtmf() {} },
   });
   const line = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
   try {
@@ -62,6 +64,22 @@ test("she is told that her phone call is on hold, and for how long once it is ba
     expect(phoneOffHold(130)).not.toContain("se cortó");
     expect(phoneOffHold(130)).toContain("130 segundos");
     expect(controlPrompts("en").phoneOffHold(130)).toContain("130 seconds");
+    // If nobody speaks then, she is given a reason to, as whoever is there may wait for nothing.
+    const { phoneLineSilent } = controlPrompts("es-ES");
+    expect(realtime.nudges).toEqual([phoneLineSilent]);
+
+    hold(true);
+    await until(() => told().length === 3);
+    const end = runtime.invokePhoneCallTool({
+      sessionId: "voice-1",
+      name: endPhoneCallToolName,
+      arguments: { reason: "done" },
+    });
+    expect(await end).toMatchObject({ ended: false, onHold: true });
+    // Until it is back, nobody would hear her.
+    expect(realtime.nudges).toHaveLength(1);
+    hold(false);
+    await until(() => realtime.nudges.length === 2);
   } finally {
     line.socket.close();
     await runtime.close();

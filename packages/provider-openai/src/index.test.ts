@@ -6703,6 +6703,88 @@ describe("Decisions judges", () => {
     }
   });
 
+  describe("word of a silence on a phone call", () => {
+    const silent = "Nadie ha dicho nada.";
+    const start = async () => {
+      const live = harness({
+        sessionChannel: "phone_call",
+        timing: { idleNudgeQuietMs: 50, userTurnGapMs: 20 },
+      });
+      const { providerSessionId } = await live.start();
+      const target = { voiceSessionId: "voice-1", providerSessionId };
+      live.say("Hasta mañana.");
+      live.delegate("first");
+      await until(() => live.calls.length === 1);
+      await live.gateway.sendFunctionOutput({
+        ...target,
+        providerCallId: "first",
+        output: { status: "completed", summary: "La llamada está en espera." },
+      });
+      const endedAt = Date.now();
+      // Only what is later than that is news, and both can be in the same millisecond.
+      await until(() => Date.now() > endedAt);
+      let isAsked = false;
+      live.gateway.enqueueIdleNudge({
+        ...target,
+        content: () => ((isAsked = true), silent),
+        ofSilence: true,
+      });
+      isAsked = false;
+      return {
+        live,
+        isAsked: () => isAsked,
+        cues: () =>
+          live.sent.filter(
+            ({ type, content }) =>
+              type === "session.commentary.append" && JSON.stringify(content).includes(silent),
+          ),
+      };
+    };
+
+    test("reaches her as it is, and what she hands over then is work again", async () => {
+      const { live, cues } = await start();
+      try {
+        await until(() => cues().length === 1);
+        expect(JSON.stringify(cues()[0].content)).not.toContain("<<<");
+        // Her goodbye comes in words only after she has handed it over.
+        live.delegate("hangup");
+        await until(() => live.calls.length === 2);
+        expect(live.calls[1]).toMatchObject({
+          name: "delegate_to_operator",
+          providerCallId: "hangup",
+        });
+      } finally {
+        live.gateway.closeAll();
+      }
+    });
+
+    test("is work again too if she hands over before it", async () => {
+      const { live, cues } = await start();
+      try {
+        live.delegate("hangup");
+        await until(() => live.calls.length === 2);
+        expect(cues()).toEqual([]);
+      } finally {
+        live.gateway.closeAll();
+      }
+    });
+
+    test.each(["say", "reply"] as const)("is dropped once somebody speaks: %s", async (speak) => {
+      const { live, cues, isAsked } = await start();
+      try {
+        live[speak]("¿Sigue ahí?");
+        const next = { voiceSessionId: "voice-1", content: "Otra cosa." };
+        let isNextGiven = false;
+        live.gateway.enqueueIdleNudge({ ...next, onSent: () => (isNextGiven = true) });
+        await until(() => isNextGiven);
+        expect(cues()).toEqual([]);
+        expect(isAsked()).toBeFalse();
+      } finally {
+        live.gateway.closeAll();
+      }
+    });
+  });
+
   test.each(["while it runs", "before she says the result"])(
     "a phone handoff repeated %s does not start the work again",
     async (when) => {

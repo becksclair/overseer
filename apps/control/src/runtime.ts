@@ -1572,6 +1572,8 @@ export type OperatorRuntimeOptions = Omit<
       onDropped?: () => void;
       /** The `id` of a followed result. It is not given to her to say if she has told it. */
       follows?: string;
+      /** Overseer's own word that nobody speaks. It is dropped once somebody has begun to. */
+      ofSilence?: boolean;
     }): boolean;
     isAnalysisMode?(voiceSessionId: string): boolean;
     hasPendingAnalysisSwap?(voiceSessionId: string): boolean;
@@ -12336,27 +12338,41 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         if (call?.state !== "ready" || call.connectionEpoch !== connectionEpoch) return;
         const hold = call.hold?.isOver ? undefined : call.hold;
         if (onHold === (hold !== undefined)) return;
-        const target = { voiceSessionId: sessionId, providerSessionId: call.providerSessionId };
-        if (hold) hold.isOver = true;
-        else
-          call.hold = {
-            sinceMs: Date.now(),
-            cutOff: options.openAiRealtime?.phoneCutOff?.(target),
-          };
         const prompts = controlPrompts(sessionLocale(sessionId));
-        options.openAiRealtime?.noteWatch?.({
-          ...target,
-          key: "phone-hold",
-          brief: hold
-            ? prompts.phoneOffHold(
-                Math.max(1, Math.round((Date.now() - hold.sinceMs) / 1_000)),
-                hold.cutOff?.(),
-              )
-            : prompts.phoneOnHold,
-          sources: [],
-          restsOn: NOTHING,
-          bare: true,
-        });
+        const target = { voiceSessionId: sessionId, providerSessionId: call.providerSessionId };
+        const rests = { sources: [], restsOn: NOTHING };
+        const tell = (brief: string) =>
+          options.openAiRealtime?.noteWatch?.({
+            ...target,
+            ...rests,
+            key: "phone-hold",
+            brief,
+            bare: true,
+          });
+        // Knowing it does not make her speak, and whoever is there may think that all was said.
+        const breakSilence = (over: PhoneHold) =>
+          options.openAiRealtime?.enqueueIdleNudge?.({
+            ...target,
+            ...rests,
+            key: "phone-hold-silence",
+            content: () => (call.hold === over ? prompts.phoneLineSilent : undefined),
+            ofSilence: true,
+          });
+        if (hold) {
+          hold.isOver = true;
+          const seconds = Math.max(1, Math.round((Date.now() - hold.sinceMs) / 1_000));
+          tell(prompts.phoneOffHold(seconds, hold.cutOff?.()));
+          breakSilence(hold);
+          return;
+        }
+        const begun: NonNullable<typeof call.hold> = {
+          sinceMs: Date.now(),
+          cutOff: options.openAiRealtime?.phoneCutOff?.(target),
+          // Before it is over, that itself comes at the right time.
+          endRefused: () => void (begun.isOver && breakSilence(begun)),
+        };
+        call.hold = begun;
+        tell(prompts.phoneOnHold);
       },
       onDesktopEdge(owner, phase) {
         const c = openAiConnections.get(owner.sessionId);
@@ -20075,6 +20091,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     }
     const hold = holdOf(voiceSessionId, connection);
     const isOnHold = hold !== undefined && hold !== before;
+    if (isOnHold) hold.endRefused?.();
     // Another call has the line, or may have it.
     if (isOnHold || (options.phoneCallControl?.callId?.(voiceSessionId) ?? theirs) !== theirs) {
       options.openAiRealtime?.hangUpFailed?.(target);

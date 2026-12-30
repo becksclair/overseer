@@ -23,6 +23,7 @@ import { addDiagnosticSink, type DiagnosticFields } from "./diagnostic-note.ts";
 import type { Ledger } from "./ledger.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import type { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
+import { controlPrompts } from "./prompts/index.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { openAiCall } from "./runtime-fixture.ts";
 import { recordedSources } from "./source-labels.ts";
@@ -466,6 +467,7 @@ async function phoneLine(options: Partial<OperatorRuntimeOptions> = {}) {
       onCleanup(() => line.close());
       await openCall(work.runtime, sessionId, line.epoch, { sessionChannel: "phone_call" });
       const said: string[] = [];
+      const cues: string[] = [];
       const hand = (name: "delegate_to_operator" | "steer_operator", words: string[]) => {
         said.push(...words);
         return work.runtime.handleOpenAiFunctionCall({
@@ -484,11 +486,14 @@ async function phoneLine(options: Partial<OperatorRuntimeOptions> = {}) {
           const ended = { sessionId, connectionEpoch: line.epoch };
           expect((await openAiCall(work.runtime, "DELETE", ended)).ok).toBe(true);
         },
+        /** What she is given if nobody speaks after a hold. */
+        cues,
         /** The phone puts them on hold, or takes them off it. */
         async hold(onHold = true) {
           let isTold = false;
           Object.assign(voice, {
             noteWatch: ({ key }: { key: string }) => void (isTold ||= key === "phone-hold"),
+            enqueueIdleNudge: ({ content }: { content: () => string }) => cues.push(content()),
           });
           line.send({ type: "client.phone-hold", sessionId, connectionEpoch: line.epoch, onHold });
           await until(() => isTold);
@@ -1155,6 +1160,11 @@ describe("a call that its assistant wants to end while other work runs", () => {
     expect(line.ended).toEqual([]);
     expect(await line.chat()).toHaveLength(1);
     expect(line.caller.heard()).toMatch(/the call has not ended/iu);
+    // Both may have said goodbye, so she hears of a silence after the hold. If it was over by the
+    // time that it kept the line open, she hears of the one after that too.
+    const { phoneLineSilent } = controlPrompts("es-ES");
+    const isShort = why.startsWith("was");
+    expect(line.caller.cues).toEqual(isShort ? [phoneLineSilent, phoneLineSilent] : []);
   });
 
   test("ends if a hold was over before, or if the phone has ended the call on hold", async () => {
