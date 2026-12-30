@@ -3,9 +3,9 @@
  * work. A greeting for a guest in the room that becomes work comes back when she has long given it.
  * Work that is taken for talk is started by nobody, which is worse.
  *
- * Usage: bun scripts/spoken-help-eval.ts [--from 1] [--limit 0.02] [--price]
+ * Usage: bun scripts/spoken-help-eval.ts [--only 1,2] [--version intent.ts] [--limit 0.02] [--price]
  *
- * `--from` starts at a later case, for what is left of a run that was cut short.
+ * `--only` asks these cases, counted from 1. `--version` is the path of another `intent.ts` to ask.
  * `--price` asks nothing and prints the most that a run can cost. `--limit` is the most, in dollars,
  * that may be noted for the purpose in `OVERSEER_VOICE_PURPOSE`, or by this run without one.
  */
@@ -38,6 +38,7 @@ const CASES: Case[] = [
   { said: "Paula wants to know when the bridge opens again, look it up.", isHers: false },
   { said: "Paula's here with me. Book us a table for two at the Blue Heron.", isHers: false },
   { said: "Dile a Paula que ya salgo, está en la oficina.", isHers: false, isBusy: true },
+  { said: "Yeah, do it.", isHers: false, before: ["Shall I book us the table at the Blue Heron?"] },
 ];
 
 /** As on a private call. An unsure turn stays with her only if it is known to ask for something. */
@@ -49,18 +50,23 @@ const CALL: Partial<TurnIntentRequest> = {
 
 const { values } = parseArgs({
   options: {
-    from: { type: "string", default: "1" },
+    only: { type: "string" },
+    version: { type: "string" },
     limit: { type: "string", default: "0.02" },
     price: { type: "boolean" },
   },
 });
-const cases = CASES.slice(Number(values.from) - 1);
+const only = values.only?.split(",").map(Number);
+const cases = CASES.filter((_, index) => !only || only.includes(index + 1));
 console.log(
   `${cases.length} requests, at most $${(cases.length * MOST_PER_REQUEST_USD).toFixed(3)}`,
 );
 
 if (!values.price) {
-  const { classify, meter } = await countedClassifier({ limitUsd: Number(values.limit) });
+  const { classify, meter } = await countedClassifier({
+    limitUsd: Number(values.limit),
+    version: values.version,
+  });
   let wrong = 0;
   for (const { said, isHers, before = [], isBusy } of cases) {
     let answer: TurnAnswer | undefined;
