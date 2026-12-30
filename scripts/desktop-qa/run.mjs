@@ -771,7 +771,7 @@ try {
       await sheet.waitFor();
       const faces = sheet.locator(".ui-persona-face");
       assert.deepEqual(
-        await faces.evaluateAll((items) => items.map((item) => item.dataset.persona).sort()),
+        await faces.evaluateAll((items) => items.map((item) => item.dataset.persona).toSorted()),
         ["marta", "renata", "sky"],
       );
       await page.screenshot({
