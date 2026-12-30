@@ -22,6 +22,7 @@ type Wanted = {
   repeat?: string;
   reminders?: number[];
   calendar?: string;
+  timeZone?: string;
 };
 /** What the phone has to do. Without an appointment the event is taken out. */
 type Change = {
@@ -74,7 +75,8 @@ export function labPhoneCalendar(
       };
     });
   });
-  const reading = ({ from, to }: Days) => ({
+  /** The copy of the days around today says less than the days that the phone is asked for. */
+  const reading = ({ from, to }: Days, isCopy = false) => ({
     observedAt: new Date().toISOString(),
     timeZone,
     events: events
@@ -82,7 +84,9 @@ export function labPhoneCalendar(
         const { first, last } = daysOf(event, date);
         return first <= to && last >= from;
       })
-      .map(({ reminders: _reminders, ...event }) => event),
+      .map(({ title, start, endExclusive, allDay, reminders: _reminders, ...details }) =>
+        Object.assign({ title, start, endExclusive, allDay }, isCopy ? {} : details),
+      ),
   });
   const stored = ({ endExclusive, allDay, ...event }: Event) => ({
     ...event,
@@ -112,7 +116,7 @@ export function labPhoneCalendar(
       return { kind: "removed", was };
     }
 
-    const { start, end, repeat, ...rest } = wanted;
+    const { start, end, repeat, timeZone: _, ...rest } = wanted;
     const allDay = !(start ?? known!.start).includes("T");
     const length = known ? Date.parse(known.endExclusive) - Date.parse(known.start) : 3_600_000;
     const from = start ?? known!.start;
@@ -158,7 +162,7 @@ export function labPhoneCalendar(
       kind: "calendar",
       revision: ++revision,
       canRefresh: true,
-      reading: reading({ from: day(-2), to: day(3) }),
+      reading: reading({ from: day(-2), to: day(3) }, true),
     });
     const { asked, appointments } = (await response.json()) as {
       asked: (Days & { id: string })[];

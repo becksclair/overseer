@@ -132,6 +132,8 @@ async function save(what: string, input: Parameters<PhoneAppointments["save"]>[0
 }
 /** The weeks of the choir, counted from the first. */
 const week = (n: number) => 1 + n * 7;
+/** In hours from today: four weeks of a series from that day on, without the second. */
+const leftOf = (first: number, hours: number) => [0, 14, 21].map((n) => (first + n) * 24 + hours);
 const every = (from: number, count: number, hours: number) =>
   Array.from({ length: count }, (_, n) => (from + n * 7) * 24 + hours);
 const same = (one: string, other: string) => Date.parse(one) === Date.parse(other);
@@ -365,9 +367,11 @@ try {
   check("The fair is gone", !(await inCalendar("Garden fair")).length, longer);
 
   // As in an account that syncs, where a server gave the series an ID. The course below has none.
-  await phone.shell(
-    `content update --uri ${PROVIDER}/events?caller_is_syncadapter=true\\&account_name=${ACCOUNT}\\&account_type=LOCAL --bind _sync_id:s:choir --where "title='Choir'"`,
-  );
+  const syncs = (title: string) =>
+    phone.shell(
+      `content update --uri ${PROVIDER}/events?caller_is_syncadapter=true\\&account_name=${ACCOUNT}\\&account_type=LOCAL --bind _sync_id:s:${title} --where "title='${title}'"`,
+    );
+  await syncs("Choir");
   // Their choir, each week from tomorrow at ten.
   const choir = async (weeks = 9) => {
     const { events } = await read("the choir", { from: day(1), to: day(week(weeks)) });
@@ -410,6 +414,13 @@ try {
     start: at(week(2), 13),
   });
   check("It is the same day", same(again2.now.start, at(week(2), 13)), again2);
+  // Two of the later ones are different already: one is out, and one is at noon.
+  await remove({ event: (await find(week(7), "Choir")).event, which: "this" });
+  await save("another day of it", {
+    event: (await find(week(8), "Choir")).event,
+    which: "this",
+    start: at(week(8), 12),
+  });
   const later5 = await save("from the sixth week on", {
     event: (await find(week(5), "Choir")).event,
     which: "later",
@@ -417,13 +428,15 @@ try {
     title: "Big choir",
   });
   check("A series of its own", same(later5.now.start, at(week(5) + 1, 18)), later5);
-  const split = await choir(8);
+  const split = await choir(10);
   const afterSplit = [
     onAt(week(0), 10),
     onAt(week(1), 10),
     onAt(week(2), 13),
     onAt(week(4), 10),
-    ...[5, 6, 7].map((n) => onAt(week(n) + 1, 18, "Big choir")),
+    ...[5, 6].map((n) => onAt(week(n) + 1, 18, "Big choir")),
+    onAt(week(8), 12, "Big choir"),
+    onAt(week(9) + 1, 18, "Big choir"),
   ];
   check("Each part has its own", Bun.deepEquals(split, afterSplit), [split, afterSplit]);
   const all = await save("all of the later ones", {
@@ -433,21 +446,48 @@ try {
   });
   check("It is the day that was meant", same(all.now.start, at(week(6) + 1, 19)), all);
   await remove({
-    event: (await find(week(7) + 1, "Big choir")).event,
+    event: (await find(week(9) + 1, "Big choir")).event,
     which: "later",
   });
-  const ends = await choir(9);
+  const ends = await choir(11);
   const afterEnd = [
     onAt(week(0), 10),
     onAt(week(1), 10),
     onAt(week(2), 13),
     onAt(week(4), 10),
     ...[5, 6].map((n) => onAt(week(n) + 1, 19, "Big choir")),
+    onAt(week(8), 12, "Big choir"),
   ];
   check("It ends there", Bun.deepEquals(ends, afterEnd), [ends, afterEnd]);
   await remove({ event: (await find(week(1), "Choir")).event, which: "all" });
-  const rest = await choir(9);
+  const rest = await choir(11);
   check("The first series is gone whole", Bun.deepEquals(rest, afterEnd.slice(4)), rest);
+
+  // One that ends on a date, with a day that is out. Its server gave it an ID as well.
+  const swims = async () => {
+    const { events } = await read("swimming", { from: day(43), to: day(80) });
+    return (events as Data[])
+      .filter(({ title }) => title === "Swimming")
+      .map(({ start: from }) => (Date.parse(from) - today) / 3_600_000);
+  };
+  const swim = await save("one that ends on a date", {
+    title: "Swimming",
+    start: at(45, 18),
+    repeat: `FREQ=WEEKLY;UNTIL=${at(66, 18).replace(/[-:]|\.000/gu, "")}`,
+  });
+  check("Four times", Bun.deepEquals(await swims(), every(45, 4, 18)), [swim, await swims()]);
+  await syncs("Swimming");
+  await remove({ event: (await find(52, "Swimming")).event, which: "this" });
+  const swimAll = async (inDays: number, to: number, hours: number) =>
+    save("all of it, on another day", {
+      event: (await find(inDays, "Swimming")).event,
+      which: "all",
+      start: at(to, hours),
+    });
+  await swimAll(45, 46, 20);
+  check("As many as before", Bun.deepEquals(await swims(), leftOf(46, 20)), await swims());
+  await swimAll(60, 59, 9);
+  check("And once more", Bun.deepEquals(await swims(), leftOf(45, 9)), await swims());
 
   // One that she adds, each week on that weekday, ten times.
   const weekday = ["SU", "MO", "TU", "WE", "TH", "FR", "SA"];

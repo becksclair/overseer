@@ -13,6 +13,7 @@ import { parseArgs } from "node:util";
 import { labPhoneCalendar } from "./lab-phone-calendar.ts";
 import { spendDesk } from "./lab-spend-gate.ts";
 import { localIso, openLab } from "./live-awareness-lab.ts";
+import { noteCall } from "./voice-spend.ts";
 
 const { values, positionals } = parseArgs({
   allowPositionals: true,
@@ -163,11 +164,19 @@ const phone = labPhoneCalendar(
   ZONE,
   ({ from, to }) => days.push(`${from} to ${to}`),
 );
+// The shared limit counts all that this run may spend until it says what it did.
+const note = noteCall({ line: "text", usd: Number(values.limit), isMost: true });
 const held = () => desk.held().openaiUsd + desk.held().otherUsd;
 const spent = () => desk.spent.openaiUsd + desk.spent.otherUsd;
 const desk: ReturnType<typeof spendDesk> = spendDesk({
   left: () => Number(values.limit) - spent() - held(),
-  changed: () => {},
+  changed: () =>
+    note.soFar({
+      usd: 0,
+      seconds: 0,
+      openaiUsd: desk.spent.openaiUsd,
+      otherUsd: desk.spent.otherUsd,
+    }),
   refused: (why) => console.error("Not sent:", why),
 });
 const evidence = resolve(import.meta.dir, "../.overseer/phone-calendar-rehearsal", `${Date.now()}`);
@@ -185,6 +194,10 @@ const lab = await openLab({
     chats: [],
     messages: [],
   },
+}).catch((error: unknown) => {
+  // Nothing was asked of a model yet, so nothing of it stays held.
+  note.settle({ usd: 0, seconds: 0 });
+  throw error;
 });
 
 try {
@@ -214,5 +227,6 @@ try {
   console.log(`Spent $${spent().toFixed(3)}. Evidence: ${evidence}`);
   await lab.close();
   desk.close();
+  note.settle({ usd: 0, seconds: 0, ...desk.spent });
   await phone.close();
 }
