@@ -1,8 +1,9 @@
 /**
  * Every call that came in reaches the owner once it is over: who rang as far as they said, what they
- * wanted and what they left, with the conversation below it. A call that settled an errand reports on
- * itself, and one of the owner's own needs no report. The call is written down as it starts, so it is
- * told even if the caller hangs up in the middle or the daemon restarts.
+ * wanted and what they left, with the conversation below it. What the work for the call came to after
+ * it is in the same report. A call that settled an errand reports on itself, and one of the owner's own
+ * needs no report. The call is written down as it starts, so it is told even if the caller hangs up in
+ * the middle or the daemon restarts.
  */
 import type { Database } from "bun:sqlite";
 import {
@@ -15,18 +16,22 @@ import {
   type VoiceTrouble,
   voiceTurnLeg,
 } from "@overseer/protocol";
+import { phoneHandoffDialogue } from "@overseer/provider-openai";
 import { callClock } from "./call-clock.ts";
 import type { IncomingCallReader } from "./call-summary.ts";
 import {
   CALL_NAMES,
   callerMessageTurnId,
+  lastRequest,
   legSources,
   newestOwnerSession,
   quoted,
+  toldSources,
 } from "./caller-messages.ts";
+import type { IncomingCallWork } from "./job-alerts.ts";
 import { isAfterCall, type Ledger } from "./ledger.ts";
 import { inOneTransaction } from "./leg-reads.ts";
-import { buildScrubbedTranscriptEntries } from "./outbound-errand.ts";
+import { buildScrubbedTranscriptEntries, CALL_WORK_WAIT_MS } from "./outbound-errand.ts";
 import { callOf, recordSources } from "./source-labels.ts";
 import { voiceReason } from "./voice-watch.ts";
 
@@ -53,6 +58,15 @@ export function createIncomingCalls(database: Database): void {
       told_by TEXT
     ) STRICT;
   `);
+  const columns = database.query<{ name: string }, []>("PRAGMA table_info(incoming_calls)").all();
+  for (const column of [
+    // 'assistant' if she hung up. Null if the caller did or the line dropped, and for older calls.
+    "ended_by",
+    // Null while it goes on. What the next call saves is not of this one, however late its report is.
+    "ended_at",
+  ])
+    if (!columns.some(({ name }) => name === column))
+      database.exec(`ALTER TABLE incoming_calls ADD COLUMN ${column} TEXT`);
 }
 
 type IncomingCall = {
@@ -64,13 +78,16 @@ type IncomingCall = {
   isLocked: number;
   startedAt: string;
   after: number;
+  endedBy: "assistant" | null;
+  endedAt: string | null;
 };
 
 const openCalls = (database: Database, callId?: string) =>
   database
     .query<IncomingCall, [string | null]>(`
       SELECT call_id AS callId, session_id AS sessionId, voice_call AS voiceCall, number, assistant,
-        is_locked AS isLocked, started_at AS startedAt, after_sequence AS after
+        is_locked AS isLocked, started_at AS startedAt, after_sequence AS after,
+        ended_by AS endedBy, ended_at AS endedAt
       FROM incoming_calls WHERE reported IS NULL AND (?1 IS NULL OR call_id = ?1)
       ORDER BY started_at
     `)
@@ -140,6 +157,8 @@ const TEXTS = {
     unread: "The call could not be summed up. This is what was said:",
     caller: "Caller",
     assistant: "Assistant",
+    found: "What was done for the call, which nobody on it was told:",
+    atWork: "I am still working on something from this call and will tell you what comes of it.",
     due: "You are still waiting for an answer from this number. The inbox says which. This call has not settled it.",
     errand: (venue: string, goal: string) =>
       `The number belongs to ${venue}, and an answer from there is still due. This call has not settled it. You wanted: “${goal}”`,
@@ -147,6 +166,10 @@ const TEXTS = {
       "An appointment was saved to your calendar on this call, but it is not clear what the call was about. The inbox says what it was saved for.",
     saved: (venue: string, goal: string) =>
       `An appointment was saved to your calendar on this call for ${venue}, but it is not clear that the call was about that, so please check it. An answer from there is still due. You wanted: “${goal}”`,
+    unconfirmedDue:
+      "On this call I tried to save an appointment to your calendar, but the calendar has not confirmed it, so please check whether it is there. The inbox says what it was for.",
+    unconfirmed: (venue: string, goal: string) =>
+      `On this call I tried to save an appointment to your calendar for ${venue}, but the calendar has not confirmed it, so please check whether it is there. An answer from there is still due. You wanted: “${goal}”`,
   },
   "es-ES": {
     lead: (number: string | null, at: string) =>
@@ -160,6 +183,8 @@ const TEXTS = {
     unread: "No se ha podido resumir la llamada. Esto es lo que se dijo:",
     caller: "Quien llamó",
     assistant: "Asistente",
+    found: "Lo que se hizo para la llamada, que a nadie se le dijo en ella:",
+    atWork: "Sigo ocupándome de algo de esta llamada y te diré en qué queda.",
     due: "Sigues esperando una respuesta de este número. En la bandeja pone cuál. Esta llamada no lo ha cerrado.",
     errand: (venue: string, goal: string) =>
       `El número es de ${venue}, y sigue pendiente su respuesta. Esta llamada no lo ha cerrado. Querías: «${goal}»`,
@@ -167,6 +192,10 @@ const TEXTS = {
       "En esta llamada se guardó una cita en tu calendario, pero no está claro de qué era la llamada. En la bandeja pone para qué se guardó.",
     saved: (venue: string, goal: string) =>
       `En esta llamada se guardó una cita en tu calendario para ${venue}, pero no está claro que la llamada fuera de eso, así que compruébala. Sigue pendiente su respuesta. Querías: «${goal}»`,
+    unconfirmedDue:
+      "En esta llamada intenté guardar una cita en tu calendario, pero el calendario no lo ha confirmado, así que comprueba si está. En la bandeja pone para qué era.",
+    unconfirmed: (venue: string, goal: string) =>
+      `En esta llamada intenté guardar una cita en tu calendario para ${venue}, pero el calendario no lo ha confirmado, así que comprueba si está. Sigue pendiente su respuesta. Querías: «${goal}»`,
   },
 } as const;
 
@@ -180,6 +209,15 @@ export class IncomingCallReports {
       scrub: (text: string) => string;
       timeZone?: string | undefined;
       publish: (event: EventEnvelope) => void;
+      /** What nobody on this call was told of the work for it, once that is done or after this wait. */
+      workOf: (
+        sessionId: string,
+        voiceCall: string,
+        waitMs: number,
+      ) => Promise<IncomingCallWork | undefined>;
+      workWaitMs?: number | undefined;
+      /** The owner has the report, or needs none. What comes of the call from now on is told by itself. */
+      onSettled: (sessionId: string) => void;
       onError?: ((error: unknown) => void) | undefined;
       /** The daemon is closing. The next one goes on with what was not told. */
       isClosing: () => boolean;
@@ -198,7 +236,9 @@ export class IncomingCallReports {
     assistant,
     isLocked,
     startedAt,
-  }: Omit<IncomingCall, "callId" | "isLocked" | "after"> & { isLocked: boolean }): string {
+  }: Omit<IncomingCall, "callId" | "isLocked" | "after" | "endedBy" | "endedAt"> & {
+    isLocked: boolean;
+  }): string {
     const callId = `call:${crypto.randomUUID()}`;
     this.#database
       .query(`
@@ -219,14 +259,48 @@ export class IncomingCallReports {
     return callId;
   }
 
+  /** Whether the owner is still to get the report of this call, with what came of its work. */
+  isDue(sessionId: string, voiceCall: string): boolean {
+    return openCalls(this.#database).some(
+      (call) => call.sessionId === sessionId && call.voiceCall === voiceCall,
+    );
+  }
+
+  /** She hung up, and not the caller. */
+  hungUp(callId: string): void {
+    this.#database
+      .query("UPDATE incoming_calls SET ended_by = 'assistant' WHERE call_id = ?")
+      .run(callId);
+  }
+
+  /** Whether she did. The line can stay up for a moment after that. */
+  hasHungUp(sessionId: string, voiceCall: string): boolean {
+    return !!this.#database
+      .query(
+        "SELECT 1 FROM incoming_calls WHERE session_id = ? AND voice_call = ? AND ended_by IS NOT NULL",
+      )
+      .get(sessionId, voiceCall);
+  }
+
   /** `settled` ends once the last words are saved and an errand has taken what it wanted. */
   async ended(callId: string, settled: Promise<unknown>, trouble?: VoiceTrouble): Promise<void> {
+    this.#over(callId);
     await settled;
     for (const call of openCalls(this.#database, callId)) await this.#report(call, trouble);
   }
 
+  /** Without an ID it is every call that is not known to be over. */
+  #over(callId: string | null = null): void {
+    this.#database
+      .query(
+        "UPDATE incoming_calls SET ended_at = ?1 WHERE ended_at IS NULL AND reported IS NULL AND (?2 IS NULL OR call_id = ?2)",
+      )
+      .run(new Date().toISOString(), callId);
+  }
+
   /** Whatever an earlier run of the daemon left untold. No call outlives that. */
   async recover(): Promise<void> {
+    this.#over();
     await Promise.all(
       openCalls(this.#database).map((call) => {
         // It can have ended after an errand took the call and before that was written here.
@@ -240,25 +314,43 @@ export class IncomingCallReports {
     );
   }
 
-  /** An errand took what the call answered, whoever rang was the owner, or the report is out. */
-  settled(callId: string, by: "errand" | "owner" | "told"): void {
-    this.#database
-      .query("UPDATE incoming_calls SET reported = ? WHERE call_id = ? AND reported IS NULL")
-      .run(by, callId);
+  /** An errand took what the call answered, or whoever rang was the owner. */
+  settled(callId: string, by: "errand" | "owner"): void {
+    const sessionId = this.#settle(callId, by);
+    if (sessionId !== undefined) this.options.onSettled(sessionId);
+  }
+
+  #settle(callId: string, by: "errand" | "owner" | "told"): string | undefined {
+    return this.#database
+      .query<{ sessionId: string }, [string, string]>(`
+        UPDATE incoming_calls SET reported = ? WHERE call_id = ? AND reported IS NULL
+        RETURNING session_id AS sessionId
+      `)
+      .get(by, callId)?.sessionId;
   }
 
   /** `trouble` is why she lost her voice on it, or never had one. */
   async #report(call: IncomingCall, trouble?: VoiceTrouble): Promise<void> {
-    const { ledger, isClosing } = this.options;
+    const { ledger, isClosing, workOf, workWaitMs = CALL_WORK_WAIT_MS } = this.options;
     if (isClosing()) return;
     const { callId, sessionId, voiceCall, number, assistant, isLocked, startedAt, after } = call;
 
+    const done = await workOf(sessionId, voiceCall, workWaitMs);
+    // The next daemon goes on with it.
+    if (!done || isClosing()) return;
+    const { work, isOpen } = done;
+    const { endedBy, endedAt } = openCalls(this.#database, callId)[0] ?? call;
     const spoken = saidOnCall(ledger, sessionId, voiceCall, after);
     const transcript = isLocked
       ? []
       : buildScrubbedTranscriptEntries(spoken, this.options.scrub, startedAt);
-    // Only one call has the line at a time, so what was saved since this one began was saved on it.
-    const saved = ledger.phoneErrands.openWithEventSince(startedAt);
+    // Only one call has the line at a time, so what was saved while this one went on was saved on it.
+    const saved = ledger.phoneErrands.openWithEventFrom(startedAt, endedAt ?? startedAt);
+    const due = ledger.phoneErrands
+      .findPendingCallbackCandidates(number)
+      .numberMatched.filter(
+        ({ errandId }) => !saved.some(({ errand }) => errand.errandId === errandId),
+      );
     const isHeard = transcript.some(({ role }) => role === "caller");
     const isUnspoken = !!trouble && !spoken.some(({ type }) => type === "AssistantTurnFinal");
 
@@ -275,6 +367,14 @@ export class IncomingCallReports {
                 speaker: role === "caller" ? "caller" : "assistant",
                 text,
               })),
+              ...((work || isOpen) && {
+                afterCall: {
+                  findings: work?.findings ?? [],
+                  isStillAtWork: isOpen,
+                  hasAssistantHungUp: endedBy === "assistant",
+                },
+              }),
+              ...((saved.length || due.length) && { hasOpenErrand: true }),
             },
             locale,
             sessionId,
@@ -293,11 +393,17 @@ export class IncomingCallReports {
     const dialogue = transcript.map(({ role, text: words }) =>
       quoted(`${role === "caller" ? text.caller : text.assistant}: ${words}`),
     );
-    const due = ledger.phoneErrands
-      .findPendingCallbackCandidates(number)
-      .numberMatched.filter(({ errandId }) => !saved.some((one) => one.errandId === errandId));
+    // A daemon that was killed can have lost words that a request still has.
+    const asked = !isHeard && work ? lastRequest(this.#database, work) : undefined;
+    const words = asked
+      ? quoted(this.options.scrub(phoneHandoffDialogue(asked) ?? asked))
+      : dialogue.join("\n");
+    const isRead = reading !== undefined && !isUnspoken;
+    const isQuoted = !reading && !isUnspoken && !isLocked && (isHeard || !!asked);
     const errands = [
-      ...saved.map(({ venueName, goal }) => text.saved(venueName, goal)),
+      ...saved.map(({ errand: { venueName, goal }, isConfirmed }) =>
+        text[isConfirmed ? "saved" : "unconfirmed"](venueName, goal),
+      ),
       ...due.map(({ venueName, goal }) => text.errand(venueName, goal)),
     ];
     this.#save({
@@ -309,15 +415,22 @@ export class IncomingCallReports {
         ? text.unspoken(voiceReason(trouble, locale))
         : isLocked
           ? text.locked
-          : (reading?.report ??
-            (isHeard ? [text.unread, dialogue.join("\n")].join("\n\n") : text.nothingSaid)),
+          : (reading?.report ?? (isQuoted ? [text.unread, words].join("\n\n") : text.nothingSaid)),
+      isQuoted,
+      // Without a reader they get it as it is.
+      found: work && !isRead ? [text.found, quoted(work.text)].join("\n\n") : undefined,
       errands,
-      dues: [...(saved.length ? [text.savedDue] : []), ...(due.length ? [text.due] : [])],
+      dues: [
+        ...(saved.some(({ isConfirmed }) => isConfirmed) ? [text.savedDue] : []),
+        ...(saved.some(({ isConfirmed }) => !isConfirmed) ? [text.unconfirmedDue] : []),
+        ...(due.length ? [text.due] : []),
+      ],
       transcript,
+      done,
       // The owner waits for a call from the number of an open errand, whatever came of it.
       isQuiet:
         isLocked === 1 ||
-        (!isUnspoken && !errands.length && (!isHeard || reading?.isSpam === true)),
+        (!isUnspoken && !errands.length && !isOpen && (isHeard ? reading?.isSpam === true : !work)),
       legs: new Set(spoken.flatMap((event) => legOf(event) ?? [])),
     });
   }
@@ -328,9 +441,12 @@ export class IncomingCallReports {
     title,
     lead,
     outcome,
+    isQuoted,
+    found,
     errands,
     dues,
     transcript,
+    done,
     isQuiet,
     legs,
   }: {
@@ -339,6 +455,11 @@ export class IncomingCallReports {
     title: string;
     lead: string;
     outcome: string;
+    /** It is the conversation itself. */
+    isQuoted: boolean;
+    /** What came of the work for the call, where the outcome does not have it. */
+    found: string | undefined;
+    done: IncomingCallWork;
     /**
      * What the owner has asked for goes to the inbox alone. The conversation is also on the phone
      * that carries the line.
@@ -351,33 +472,43 @@ export class IncomingCallReports {
     isQuiet: boolean;
     legs: ReadonlySet<string>;
   }) {
-    const { ledger, publish } = this.options;
+    const { ledger, publish, onSettled } = this.options;
     const turnId = callerMessageTurnId(callId);
     const eventId = ownerMessageEventId(turnId);
     const itemId = crypto.randomUUID();
     const now = new Date();
     const at = now.toISOString();
+    const text = TEXTS[locale];
+    // The inbox can cut a conversation short, so nothing else stands behind one.
+    const atWork = done.isOpen ? [text.atWork] : [];
+    const body = [
+      ...(found ? [found] : []),
+      ...(found || isQuoted ? [...atWork, outcome] : [outcome, ...atWork]),
+    ];
 
-    const event = inOneTransaction(this.#database, () => {
+    let event: EventEnvelope | undefined;
+    const save = () => {
       const chat = newestOwnerSession(this.#database);
       if (chat)
         recordSources(
           this.#database,
           chat,
           eventId,
-          joinSources([[{ kind: "outside" }], legSources(this.#database, sessionId, legs)]),
+          joinSources([
+            toldSources(done.work?.sources ?? []),
+            legSources(this.#database, sessionId, legs),
+          ]),
         );
       // Without a conversation the inbox has it alone.
-      const saved =
-        chat &&
-        ledger.appendEvent(chat, ledger.currentSessionConnection(chat)!.connectionEpoch, {
+      if (chat)
+        event = ledger.appendEvent(chat, ledger.currentSessionConnection(chat)!.connectionEpoch, {
           eventId,
           source: "system",
           ingestionPolicy: "exclude",
           type: "AssistantTurnFinal",
           payload: {
             turnId,
-            text: [lead, outcome, ...dues].join("\n\n"),
+            text: [lead, ...body, ...dues].join("\n\n"),
             displayed: true,
           },
         });
@@ -391,12 +522,12 @@ export class IncomingCallReports {
         callSessionId: sessionId,
         ...(chat && { sessionId: chat }),
         title,
-        summary: [outcome, ...errands]
+        summary: [...body, ...errands]
           .join("\n\n")
           .slice(0, PHONE_INBOX_SUMMARY_MAX)
           // The cut can leave half a character, which the inbox refuses.
           .replace(/[\uD800-\uDBFF]$/u, ""),
-        lockScreenSummary: TEXTS[locale].lockScreen,
+        lockScreenSummary: text.lockScreen,
         scrubbedTranscript: transcript,
         actions: [],
         deepLink: `overseer://phone-inbox/${itemId}`,
@@ -405,13 +536,14 @@ export class IncomingCallReports {
         expiresAt: new Date(now.getTime() + PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS).toISOString(),
         dedupeKey: turnId,
       });
-      this.settled(callId, "told");
+      this.#settle(callId, "told");
       if (isQuiet)
         this.#database
           .query("UPDATE incoming_calls SET told_by = 'nobody' WHERE call_id = ?")
           .run(callId);
-      return saved;
-    });
+    };
+    inOneTransaction(this.#database, () => done.settle(save));
     if (event) publish(event);
+    onSettled(sessionId);
   }
 }
