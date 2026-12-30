@@ -112,6 +112,8 @@ export const appointmentAnswer = z.strictObject({
       calendar: z.string(),
       now: stored,
       was: stored.optional(),
+      /** An event of the series that this day has left, if it is one of its own since. */
+      series: z.string().optional(),
     }),
     z.strictObject({ kind: z.literal("removed"), was: stored.optional() }),
     z.strictObject({ kind: z.literal("notAllowed") }),
@@ -462,12 +464,18 @@ export class PhoneAppointments {
     const about = known ? this.#about(known, days) : { id: idOf(wanted), change: {} };
     if (!about) return NOT_THERE_YET;
     return this.#change(about.id, { ...about.change, appointment: wanted }, signal, (outcome) => {
-      const { now, was } = outcome as Extract<Outcome, { kind: "saved" }>;
+      const { now, was, series } = outcome as Extract<Outcome, { kind: "saved" }>;
       if (!was) return { saved: true, now };
       return ofCalendar({
         saved: true,
         now,
         was,
+        ...(series && {
+          series: {
+            event: series,
+            note: "This day is a single event now. The other days of the series have this event, so a change for all of them needs both.",
+          },
+        }),
         ...(now.organizer && {
           caution: `This event is from ${now.organizer}, who has not let guests change it. The calendar can put it back as it was, so tell the owner.`,
         }),
@@ -611,6 +619,7 @@ function foundOn<T extends Answered>(phone: string, outcome: T): T {
     ...outcome,
     ...("now" in outcome && { now: on(outcome.now) }),
     ...("was" in outcome && outcome.was && { was: on(outcome.was) }),
+    ...("series" in outcome && outcome.series && { series: eventOn(phone, outcome.series) }),
   };
 }
 

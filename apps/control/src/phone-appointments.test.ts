@@ -114,6 +114,25 @@ test("the phone saves an appointment for the chat, and nothing of it stays here"
   expect(f.told).toEqual([]);
 });
 
+test("a day that left its series comes with an event for the others", async () => {
+  const was = { ...inCalendar, title: "Band", event: "12@1773936000000" };
+  const now = { ...was, title: "Big band", event: "31@1773936000000" };
+  await using f = fixture(({ event }) =>
+    event === was.event
+      ? { ...saved, now, was, series: "30@1774540800000" }
+      : { ...saved, now, was },
+  );
+  await f.upload();
+  await f.control.connect("private", "android");
+  const chat = f.control.offered("private");
+  const change = { event: eventOn(f.device, was.event), which: "later", title: "Big band" };
+  const answer = await chat.invoke(saveAppointment.name, change, { toolCallId: "split" });
+  const { series } = (answer as { data: { series: { event: string } } }).data;
+  const others = { event: series.event, which: "all", reminders: [30] };
+  await chat.invoke(saveAppointment.name, others, { toolCallId: "others" });
+  expect(f.phone.asked.at(-1)).toMatchObject({ event: "30@1774540800000", which: "all" });
+});
+
 test("any event is changed and removed by the ID that the calendar gives it", async () => {
   const was = { ...inCalendar, title: "Choir", event: "12@1773936000000" };
   const now = { ...was, start: "2026-03-20T09:00:00Z", end: "2026-03-20T09:30:00Z" };

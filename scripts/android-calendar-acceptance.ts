@@ -531,9 +531,44 @@ try {
       Bun.deepEquals(big.now.reminders, [60]) &&
       same(big.now.start, at(97, 12)) &&
       same(big.was.start, at(97, 12)) &&
-      big.now.repeats,
+      !big.now.repeats,
     [amp, big],
   );
+  // That day is an event of its own now, and the answer leads to the others.
+  const small = await save("all the others", {
+    event: big.series.event,
+    which: "all",
+    title: "Small band",
+    reminders: [30],
+  });
+  const three = await datesOf(/band/iu);
+  const both = [
+    ...dates("Band", [90, 10]),
+    ...dates("Big band", [97, 12]),
+    ...dates("Small band", [104, 10], [111, 10]),
+  ];
+  check(
+    "Both of them, and not that day",
+    Bun.deepEquals(three, both) && Bun.deepEquals(small.now.reminders, [30]) && small.now.repeats,
+    [three, small],
+  );
+
+  // All of it into another calendar, said of its third day, which is then the one to go.
+  await save("Chess, each week", {
+    title: "Chess",
+    start: at(90, 20),
+    repeat: "FREQ=WEEKLY;COUNT=4",
+  });
+  const chess = await save("all of it into another calendar", {
+    event: (await find(104, "Chess")).event,
+    which: "all",
+    calendar: "Club",
+  });
+  check("She hears of the third", same(chess.now.start, at(104, 20)), chess);
+  await remove({ event: chess.now.event, which: "this" });
+  const games = await datesOf(/chess/iu);
+  const kept = dates("Chess", [90, 20], [97, 20], [111, 20]);
+  check("Only the third is gone", Bun.deepEquals(games, kept), [games, kept]);
 
   // The whole series on another weekday, while one was put on a day of its own.
   await seriesOf("Yoga", 8, { start: at(99, 8) });
