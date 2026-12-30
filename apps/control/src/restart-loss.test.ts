@@ -8,7 +8,7 @@ import { connect, onCleanup, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { command, task } from "./brain-driver-fixture.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
-import { send, startTypedWork } from "./typed-work-fixture.ts";
+import { send, startTypedWork, waitsAgain } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
 afterEach(() => void setSystemTime());
@@ -75,12 +75,13 @@ test.each([
   const { work, mac, takeOver, losesWork, silence } = await onTheMac();
   const id = await mac.upload("menu.txt", "Menu");
   const [name, args] = send("Ana", `overseer-file:${id}`);
-  work.follow([[name, { ...args, wait }]]);
+  work.follow([[name, { ...args, wait }], ...(wait ? [waitsAgain] : [])]);
   const input = task("mac", mac.socket.epoch, "send", "Send the menu to Ana");
   input.payload.attachmentIds.push(id);
   mac.socket.send({ ...input, source: "desktop" });
   const card = (await mac.card())!;
-  if (!wait) await until(() => work.state("send") === "completed");
+  if (wait) await until(() => work.requests.at(-1)?.got.startsWith("wait_agent "));
+  else await until(() => work.state("send") === "completed");
   const other = await takeOver();
   expect(await losesWork()).toBe(true);
   silence();
