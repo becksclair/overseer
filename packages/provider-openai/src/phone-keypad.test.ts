@@ -226,12 +226,13 @@ async function ring(
       });
       await until(() => turns().length > length);
     },
-    /** Returns its ID. */
-    handOver: () => {
+    /** Returns its ID. It was raised that long ago. */
+    handOver: (agoMs = 0) => {
       const id = `handover-${++events}`;
       socket.emit({
         type: "session.delegation.created",
         event_id: `event-${events}`,
+        offset_ms: Date.now() - began - agoMs,
         delegation: { id },
       });
       return id;
@@ -1507,44 +1508,52 @@ test("no note on the line takes the acknowledgement from a person who has just c
 });
 
 test("a step that she hands over twice is not taken for the next menu", async () => {
-  const since = [
-    "nothing",
-    "a key",
-    "words",
-    "her words",
-    "a voice",
-    "its result",
-    "a person",
-  ] as const;
-  for (const what of since) {
+  type Call = Awaited<ReturnType<typeof ring>>;
+  const result = { status: "completed", summary: "Il museo apre alle dieci." };
+  const cases: {
+    happens: string;
+    before?: (call: Call, first: string) => unknown;
+    /** What is said next, and how long before the second handover that began. */
+    next?: [words: string, beganBeforeMs: number];
+    isLate?: boolean;
+    isPerson?: boolean;
+    isSame?: boolean;
+  }[] = [
+    { happens: "nothing", isSame: true },
+    { happens: "its key goes out", before: (call) => call.press("#"), isSame: true },
+    { happens: "the next menu begins before Live tells of it", isLate: true, isSame: true },
+    // The words come after the handover that they led to, and nothing told that they had begun.
+    { happens: "somebody speaks", next: ["Domani?", 400] },
+    { happens: "somebody speaks as she hands it over", next: ["Domani?", 0] },
+    { happens: "it is done", before: (call, first) => call.answers(first, result) },
+    { happens: "a person is there", isPerson: true },
+  ];
+  for (const { happens, before, next, ...is } of cases) {
+    const [words, beganBeforeMs] = next ?? ["Per i biglietti, uno.", -300];
     using call = await ring(async ({ now }) =>
-      verdict(undefined, now.join().includes("Tullio") ? "person" : "machine"),
+      verdict(undefined, /Tullio|Domani/.test(now.join()) ? "person" : "machine"),
     );
-    call.say(what === "a person" ? "Attenda in linea." : "Per tornare indietro, cancelletto.");
+    call.say("Per tornare indietro, cancelletto.");
     await until(() => call.answered.length === 1);
-    if (what === "a person") {
+    if (is.isPerson) {
       call.say(" Museo, sono Tullio.");
       await until(() => call.ackDelays().length === 2);
     }
     const first = call.handOver();
     await until(() => call.handedOver.length === 1);
-
-    if (what === "a key") call.press("#");
-    if (what === "words") call.say("Per i biglietti,");
-    if (what === "her words") call.say("Vediamo.", "output");
-    if (what === "a voice") call.begins();
-    const result = { status: "completed", summary: "Il museo apre alle dieci." };
-    if (what === "its result") await call.answers(first, result);
     await Bun.sleep(700);
-    const second = call.handOver();
-    const isSame = what === "nothing";
-    if (isSame) call.press("#");
+    await before?.(call, first);
+
+    const second = is.isLate ? (await Bun.sleep(500), call.handOver(500)) : call.handOver();
     await Bun.sleep(300);
-    call.say(" Per i biglietti, uno.");
+    call.say(words, "input", is.isLate ? 400 : 300 + beganBeforeMs, 200);
     await call.finishes();
     await Bun.sleep(5_000);
-    expect(call.handedOver).toHaveLength(isSame ? 1 : 2);
-    if (!isSame) continue;
+    expect([happens, call.handedOver.length]).toEqual([happens, is.isSame ? 1 : 2]);
+    if (!is.isSame) {
+      expect(call.handedOver.at(-1)).toContain(words);
+      continue;
+    }
 
     // It ends with the work that it belongs to, and the next one is a step of its own.
     expect(call.isReleased(second)).toBe(false);
@@ -1552,6 +1561,7 @@ test("a step that she hands over twice is not taken for the next menu", async ()
     expect([first, second].map(call.isReleased)).toEqual([true, true]);
     call.handOver();
     await until(() => call.handedOver.length === 2);
+    expect(call.handedOver.at(-1)).toContain(words);
   }
 });
 

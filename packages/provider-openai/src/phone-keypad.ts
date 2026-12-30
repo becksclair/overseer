@@ -98,10 +98,6 @@ export class PhoneMenuReader {
   private untold: Line[] = [];
   /** The keys that a handover names, until it is known whether it began any work. */
   private readonly named = new Map<string, readonly Line[]>();
-  /** How often either side was heard. */
-  private words = 0;
-  /** What the last handover knew. */
-  private handedOver: { presses: number; words: number } | undefined;
   private paused = false;
   private closed = false;
   private readonly end = Promise.withResolvers<void>();
@@ -128,7 +124,6 @@ export class PhoneMenuReader {
   /** Words of either side, as they are transcribed, and when they were said if that is known. */
   heard(who: Side, delta: string, saidAt?: number): void {
     if (this.closed) return;
-    if (delta.trim()) this.words += 1;
     // The transcript comes a second or more after the words, so a key can overtake the end of what
     // led to it. Read as what came of the key, that would look like the rest of the menu.
     const key = this.lines.findIndex(({ at }) => at !== undefined && at > (saidAt ?? Date.now()));
@@ -274,7 +269,6 @@ export class PhoneMenuReader {
 
   /** The keys pressed so far, for the handover with this ID. */
   handOver(id: string): string[] {
-    this.handedOver = { presses: this.presses, words: this.words };
     const notes = this.lines.filter(({ who }) => who === "note");
     // One that is still going out can fail, so the work does not count as told of it yet.
     this.named.set(
@@ -282,20 +276,6 @@ export class PhoneMenuReader {
       notes.filter((line) => !this.isGoingOut(line)),
     );
     return notes.map((line) => this.told(line));
-  }
-
-  /**
-   * On a recording, nobody has said a word and no key has gone out since the last handover. Nor has
-   * somebody begun to speak whose words are still to come.
-   */
-  isSameStep(): boolean {
-    const { handedOver, presses, words, begunAt, saidAt } = this;
-    return (
-      this.isKnownMachine() &&
-      handedOver?.presses === presses &&
-      handedOver.words === words &&
-      saidAt >= begunAt
-    );
   }
 
   /**

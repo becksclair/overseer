@@ -1819,6 +1819,8 @@ type ActiveCall = {
     analysis?: boolean;
     phoneLocked?: boolean;
     videoActive: boolean;
+    /** When it was raised, on Live's clock, if a recording is on the line and work already runs. */
+    onMenuAtMs?: number | undefined;
   };
   /** Delegations deferred during standby so they conclude silently upon wake without standby commentary. */
   pendingStandbyDelegations?: string[];
@@ -4322,7 +4324,7 @@ export class OpenAiLiveGateway {
       }
       this.heard(call, "assistant", event);
     } else if (event.type === "session.delegation.created")
-      this.delegated(call, event.delegation?.id, event.event_id);
+      this.delegated(call, event.delegation?.id, event.event_id, event.offset_ms);
     else if (
       event.type === "session.function_call" &&
       (event.name === "end_phone_call" || event.name === "send_dtmf")
@@ -5332,6 +5334,9 @@ export class OpenAiLiveGateway {
         this.tell(call, orphan.delegationId, openAiPrompts(call.locale).folded, "conclude", true);
       else if (turn.desktopSpeech)
         this.tell(call, orphan.delegationId, openAiPrompts(call.locale).desktopRetired);
+      // She can hand a step of a menu over twice. What began only after that is the next menu.
+      else if (orphan.onMenuAtMs !== undefined && Number(event.start_ms) > orphan.onMenuAtMs)
+        this.fold(call, orphan.delegationId);
       else if (turn.delegationId) (turn.folded ??= []).push(orphan.delegationId);
       else turn.delegationId = orphan.delegationId;
     }
@@ -7173,7 +7178,12 @@ export class OpenAiLiveGateway {
   }
 
   /** The voice model asked for work. Tie the request to the words it belongs to. */
-  private delegated(call: ActiveCall, delegationId: unknown, eventId: unknown): void {
+  private delegated(
+    call: ActiveCall,
+    delegationId: unknown,
+    eventId: unknown,
+    offsetMs: unknown,
+  ): void {
     if (typeof delegationId !== "string" || !idPattern.test(delegationId)) return;
     if (call.delegations.has(delegationId)) return;
     call.delegations.set(delegationId, "open");
@@ -7244,9 +7254,6 @@ export class OpenAiLiveGateway {
     // cause an already judged request to run again.
     if (this.desktopMode(call) === "on" && this.opts.onDesktopRequest)
       return this.tell(call, delegationId, openAiPrompts(call.locale).desktopRetired);
-    // With nothing said to her on a menu, she can hand a step over once more while it is under way.
-    // Kept for the words to come, it would hand over the next menu before that has been said.
-    if (call.work && call.phoneMenu?.isSameStep()) return this.fold(call, delegationId);
     // Its words have not been transcribed yet, or were already used by an earlier delegation.
     if (call.orphan) this.clearOrphan(call);
     const delegatedAt = Date.now();
@@ -7277,6 +7284,10 @@ export class OpenAiLiveGateway {
       analysis: call.analysis === true,
       phoneLocked,
       videoActive: this.isVideoActive(call),
+      onMenuAtMs:
+        call.work && call.phoneMenu?.isKnownMachine() && typeof offsetMs === "number"
+          ? offsetMs
+          : undefined,
       timer: setTimeout(() => {
         if (call.orphan !== orphan) return;
         call.orphan = undefined;
