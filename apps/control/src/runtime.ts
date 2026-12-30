@@ -17711,11 +17711,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 ...(seeFirst !== undefined && { owner_asked: { see_first: seeFirst } }),
               },
               type,
+              request.createdAt,
             )
-          : use("coding_steer", { jobId: work.id, message }, type));
+          : use("coding_steer", { jobId: work.id, message }, type, request.createdAt));
         if (isDenied(result)) return result;
+        const { data } = result as { data?: { stillSeesFirst?: true } };
         return isHelper
-          ? helperHasIt(work.id, seeFirst)
+          ? helperHasIt(work.id, data?.stillSeesFirst ? "kept" : seeFirst)
           : codingOutcome((result as { status: string }).status);
       });
     }

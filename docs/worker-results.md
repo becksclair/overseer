@@ -427,7 +427,9 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
   `change_request` and `stop_request` give a worker the owner's message and show her nothing of what
   that returns, so no result counts as told by them. With `see_first`, `change_request` also says
   whether the owner still wants to see what the worker sends before it goes out. What needs no card
-  ends with the request, so after a no the operator waits for the worker with `wait_agent`.
+  ends with the request, so after a no the operator waits for the worker with `wait_agent`. If the
+  owner approved the card that was still up after they had written the message, a no does not count:
+  the first message is out, and another one goes on a new card.
 - **After the answer to its request.** What comes in later is followed until the owner has heard it,
   like an answer: silently before Kate's next reply, and aloud once in a silence. It comes under its
   `about`, and between markers as text from outside. It is not followed if the owner called the

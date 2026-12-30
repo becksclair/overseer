@@ -262,6 +262,39 @@ describe("a later instruction to the same helper", () => {
     );
   });
 
+  test.each([
+    ["the change", "See you at nine"],
+    ["the same again", "See you at eight"],
+  ])(
+    "that passes it on sends one message if they approve the old card meanwhile, and %s waits",
+    async (_, text) => {
+      const its = await begun([script("See you at eight"), "answers"]);
+      const first = await its.card();
+      await its.isOver("first");
+      const goesOn = its.work.keepBusy();
+      const asked = its.work.requests.length;
+      its.work.followInWorkers([script("See you at eight"), "answers"]);
+      its.asks("second", [passesOn({ see_first: false }), waits(its)]);
+      await until(() => its.work.requests.length > asked);
+      its.approve(first);
+      await until(() => its.sent().length > 0);
+      its.work.followInWorkers([script(text), "answers"]);
+      goesOn();
+      await until(() => its.shown().length > 1);
+      expect(its.sent()).toEqual([EIGHT]);
+      expect(instruction(its, "About second")).toContain("As before, the owner wants to see");
+      const next = await its.card();
+      expect(next.approvalId).not.toBe(first.approvalId);
+      its.approve(next);
+      await until(() => its.sent().length > 1);
+      expect(its.sent()).toEqual([EIGHT, `send_message ${text}`]);
+      await its.isOver("second");
+      expect(its.work.requests.map((request) => request.text).join()).toContain(
+        "the message on that card went out or may have",
+      );
+    },
+  );
+
   test("that passes on what they wrote can have them see it first", async () => {
     const job: Call = ["spawn_agent", { ...JOB[1], owner_asked: undefined }];
     const its = await begun([script("See you at eight"), "answers"], [], job, "allow_low_risk");

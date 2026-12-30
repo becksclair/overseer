@@ -355,6 +355,35 @@ test("the startup sweep leaves no approved call under way, whatever became of it
   }
 });
 
+test.each([
+  ["after that", "10:02", ["approved", "done"], true],
+  ["after that, and it is still under way", "10:02", ["approved"], true],
+  ["before that, whenever its answer came", "10:00", ["approved", "done"], false],
+  ["after that, but nothing went out on it", "10:02", ["approved", "not_run"], false],
+  ["not at all", "10:02", ["declined"], false],
+] as const)(
+  "a message counts as sent since they wrote if they approved it %s",
+  (_, at, states, is) => {
+    using ctx = withSession();
+    const store = ctx.ledger.subagents;
+    store.create({
+      agentId: "ag_test1",
+      voiceSessionId: ctx.sessionId,
+      threadGeneration: 1,
+      agentType: "plugin",
+      taskName: "Write to Nora",
+      plugins: ["messenger"],
+      model: { instanceId: "fireworks", model: "any", options: [] },
+    });
+    const shown = { id: "one", plugin: "messenger", tool: "send_message", sendsMessage: true };
+    const note = (state: WorkerCard["state"] | "waiting", time: string) =>
+      store.noteOwnerCard("ag_test1", ctx.sessionId, { ...shown, state, at: `2030-01-01T${time}` });
+    note("waiting", "09:00");
+    for (const [index, state] of states.entries()) note(state, index ? "10:05" : at);
+    expect(store.sentOnCardSince("ag_test1", "2030-01-01T10:01")).toBe(is);
+  },
+);
+
 test("a scratchpad persists, refuses oversize writes whole, and never keeps a secret", () => {
   using ctx = withSession();
   const store = ctx.ledger.subagents;

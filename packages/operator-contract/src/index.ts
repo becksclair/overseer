@@ -457,6 +457,8 @@ export type OperatorToolBinding = {
        * the result, so nothing in there has reached the model.
        */
       readonly passesOn?: "change" | "stop";
+      /** When the owner said what is passed on. */
+      readonly saidAt?: string;
       /** Stable host-generated Google Calendar event ID for replayable phone errands. */
       readonly calendarEventId?: string;
       /** Host-owned goal entry. Its private marker must match before changing an existing event. */

@@ -119,6 +119,18 @@ export type UnansweredCard = Omit<WorkerCard, "state"> & { state: "waiting" | "q
 export const isUnanswered = (card: WorkerCard | UnansweredCard): card is UnansweredCard =>
   card.state === "waiting" || card.state === "queued";
 
+/** Each of these cards as it was noted last. */
+const latest = (events: (WorkerCard | UnansweredCard)[]) => [
+  ...new Map(events.map((card) => [card.id, card])).values(),
+];
+
+/** How a card stands whose message went out, or can have. */
+const MAY_BE_SENT: ReadonlySet<(WorkerCard | UnansweredCard)["state"]> = new Set([
+  "approved",
+  "done",
+  "unknown",
+  "unreadable",
+]);
 /** How a card stands that its worker was stopped at. */
 const TAKEN_AWAY: ReadonlySet<WorkerCard["state"]> = new Set(["withdrawn", "away", "over"]);
 
@@ -782,19 +794,35 @@ export class BrainSubagentStore {
     this.appendEvent(agentId, voiceSessionId, "owner_card", card);
   }
 
-  /** Every card that this helper has put up, as it stands now. */
-  #ownerCards(agentId: string): (WorkerCard | UnansweredCard)[] {
-    const cards = new Map<string, WorkerCard | UnansweredCard>();
-    for (const { detail } of this.#ready()
+  /** All that was noted of the cards that this helper has put up, in that order. */
+  #cardEvents(agentId: string): (WorkerCard | UnansweredCard)[] {
+    return this.#ready()
       .query<{ detail: string }, [string]>(
         `SELECT detail_json AS detail FROM brain_subagent_events
          WHERE agent_id = ? AND event_type = 'owner_card' ORDER BY seq`,
       )
-      .all(agentId)) {
-      const card = JSON.parse(detail) as WorkerCard | UnansweredCard;
-      cards.set(card.id, card);
-    }
-    return [...cards.values()];
+      .all(agentId)
+      .map(({ detail }) => JSON.parse(detail) as WorkerCard | UnansweredCard);
+  }
+
+  /** Every card that this helper has put up, as it stands now. */
+  #ownerCards(agentId: string): (WorkerCard | UnansweredCard)[] {
+    return latest(this.#cardEvents(agentId));
+  }
+
+  /**
+   * Whether a message of this helper went out, or can have, on a card that the owner approved after
+   * that time.
+   */
+  sentOnCardSince(agentId: string, time: string): boolean {
+    const events = this.#cardEvents(agentId);
+    // It is noted again with a later time once it is known what came of the message.
+    const approved = events.filter(({ state }) => MAY_BE_SENT.has(state)).toReversed();
+    const approvedAt = new Map(approved.map(({ id, at }) => [id, at]));
+    return latest(events).some(
+      ({ id, sendsMessage, isAsked, state }) =>
+        sendsMessage && !isAsked && MAY_BE_SENT.has(state) && approvedAt.get(id)! >= time,
+    );
   }
 
   /** The cards of this helper that wait for an answer. */

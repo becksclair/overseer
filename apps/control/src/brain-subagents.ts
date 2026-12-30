@@ -3210,7 +3210,7 @@ export class BrainSubagentCoordinator {
             sessionId,
             threadGeneration,
             parsed.data,
-            (seesFirst) => asInput(parsed.data, seesFirst),
+            asInput,
             call,
             params.authorizePluginCall,
             sessionContext,
@@ -3693,9 +3693,12 @@ export class BrainSubagentCoordinator {
   async #handleSendInput(
     sessionId: string,
     threadGeneration: number,
-    input: z.infer<typeof sendInputArgsSchema>,
-    asJob: (seesFirst: boolean) => ReturnType<typeof asWorkerInput<typeof input>>,
-    { toolCallId: callId, signal: parentSignal, ownerAdded, passesOn }: ToolCall,
+    input: z.infer<typeof sendAskedInputArgsSchema>,
+    asJob: (
+      given: typeof input,
+      seesFirst: boolean,
+    ) => ReturnType<typeof asWorkerInput<typeof input>>,
+    { toolCallId: callId, signal: parentSignal, ownerAdded, passesOn, saidAt }: ToolCall,
     authorizePluginCall: PortableMcpCallAuthorization | undefined,
     sessionContext: SessionChannelContext,
     taskId: string | undefined,
@@ -3745,7 +3748,13 @@ export class BrainSubagentCoordinator {
       };
     }
     if (live.look) {
-      const joined = await this.#alsoCheck(live, asJob(false).input, summary, parentSignal, taskId);
+      const joined = await this.#alsoCheck(
+        live,
+        asJob(input, false).input,
+        summary,
+        parentSignal,
+        taskId,
+      );
       return joined ?? { kind: "denied" as const, reason: lookIsOver(live.agentId).denied };
     }
 
@@ -3775,6 +3784,7 @@ export class BrainSubagentCoordinator {
 
     let runPromise: Promise<void>;
     let open: ReturnType<typeof openCards>;
+    let stillSeesFirst = false;
     const { store } = this.#options;
     /** Those that it had open, and the requests that they were for. */
     let unanswered: string[] | undefined;
@@ -3848,7 +3858,17 @@ export class BrainSubagentCoordinator {
       }
 
       const saw = this.#seesFirst(live.agentId);
-      const { input: job, authorize, seesFirst } = asJob(saw);
+      // They said that they need not see it, and then approved the card of it that was still up. That
+      // message is out, and what they said was not about another one.
+      stillSeesFirst =
+        saw &&
+        input.owner_asked?.see_first === false &&
+        saidAt !== undefined &&
+        store.sentOnCardSince(live.agentId, saidAt);
+      const given = stillSeesFirst
+        ? { ...input, owner_asked: { ...input.owner_asked, see_first: undefined } }
+        : input;
+      const { input: job, authorize, seesFirst } = asJob(given, saw);
       live.currentAuthorize = authorize;
       // Somebody else can have come into the session meanwhile.
       const staysReadOnly = onlyReads();
@@ -3897,7 +3917,12 @@ export class BrainSubagentCoordinator {
       if (!record)
         return { kind: "denied" as const, reason: "Subagent record is no longer present." };
       return this.#returned(
-        { ...summary(record), ...withdrawn(), ...stillOpen() },
+        {
+          ...summary(record),
+          ...withdrawn(),
+          ...stillOpen(),
+          ...(stillSeesFirst && { stillSeesFirst }),
+        },
         [record.agentId],
         taskId,
         summary,
