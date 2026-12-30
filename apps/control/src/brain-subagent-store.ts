@@ -804,7 +804,8 @@ export class BrainSubagentStore {
 
   /**
    * Notes which of these cards an instruction has taken away, and returns whether that is all of
-   * them. One that the owner answered in the meantime keeps what they said.
+   * them. Without any there is nothing to be sure of. One that the owner answered in the meantime
+   * keeps what they said.
    */
   noteReplaced(
     agentId: string,
@@ -816,7 +817,7 @@ export class BrainSubagentStore {
       !ids.includes(card.id) || isUnanswered(card) || !TAKEN_AWAY.has(card.state) ? [] : [card],
     );
     for (const card of taken) this.noteOwnerCard(agentId, voiceSessionId, { ...card, replacedBy });
-    return taken.length === ids.length;
+    return ids.length > 0 && taken.length === ids.length;
   }
 
   /**

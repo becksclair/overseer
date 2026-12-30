@@ -1974,6 +1974,20 @@ export class PluginApprovals {
         );
       return isOver || (unclear.length && !openingOf(tool.name, args)) ? unclear : undefined;
     };
+    /**
+     * That they need not see what a helper sends any more is about the message that it had for them.
+     * If they approved a card of it that was not settled when they said so, that one can be out, so
+     * another needs their yes as well.
+     */
+    const showsNext: PortableMcpCallAuthorization["showsNext"] = ({ by, plugin, tool }) =>
+      by !== undefined &&
+      !asked?.seesFirst &&
+      this.#store.showsNext({
+        by,
+        plugin: shownLine(plugin, "plugin"),
+        tool: shownLine(tool.name, "tool"),
+        taskId: scope.taskId,
+      });
     const authorize: PortableMcpCallAuthorization = async ({
       plugin,
       server,
@@ -2393,6 +2407,7 @@ export class PluginApprovals {
       // What it did before, or after they had their answer, the card says.
       if (requestChanged) doubt = DOUBTS.hasAdded;
       else if (stated && asked?.wantsToSee(stated)) doubt = DOUBTS.wantedToSee;
+      else if (message && showsNext({ by, plugin, tool })) doubt = DOUBTS.approvedOne;
       else if (
         permissionTier !== "ask" &&
         asked &&
@@ -2820,6 +2835,7 @@ export class PluginApprovals {
     return Object.assign(authorize, {
       takesAsked: options.ownerAsks !== undefined,
       askedByOwner: () => asked,
+      showsNext,
       forThisRun: (stated: JobAsked = {}) => {
         const ofRun = acted.forThisRun();
         const check = options.ownerAsks?.(stated);
@@ -2926,7 +2942,7 @@ export class PluginApprovals {
         const same = calls.findLast(({ what }) => what.matches.includes(args));
         if (same?.repeat === "unclear") return "ask" as const;
         if (acted.isOwnerSilent || mayPayTwice(call)) return "harmless" as const;
-        if (asked?.seesFirst) return "low_risk" as const;
+        if (asked?.seesFirst || showsNext(call)) return "low_risk" as const;
         // They let this job go on, although they knew that it could pay again.
         if (acceptedBy(call).length) return;
         if (calls.some(({ what }) => what.state !== "declined")) return "low_risk" as const;

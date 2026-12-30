@@ -971,6 +971,8 @@ function authorizeWorker(
   return Object.assign(authorize, {
     followUpLimit: (call: Parameters<NonNullable<typeof authorize.followUpLimit>>[0]) =>
       (live()?.currentAuthorize ?? spawnedWith)?.followUpLimit?.(call),
+    showsNext: (call: Parameters<NonNullable<typeof authorize.showsNext>>[0]) =>
+      (live()?.currentAuthorize ?? spawnedWith)?.showsNext?.(call),
     askedByOwner: () => (live()?.currentAuthorize ?? spawnedWith)?.askedByOwner?.(),
   });
 }
@@ -1242,7 +1244,8 @@ export class BrainSubagentCoordinator {
     const lent = files.filter((file) => !holdsFiles(live.handed, [file]));
     const previousLock = live.turnLock;
     const release = Promise.withResolvers<void>();
-    live.turnLock = previousLock.then(() => release.promise);
+    const ownLock = previousLock.then(() => release.promise);
+    live.turnLock = ownLock;
     await previousLock;
     let run: Promise<void> | undefined;
     try {
@@ -1260,8 +1263,8 @@ export class BrainSubagentCoordinator {
       await run;
     } finally {
       for (const file of lent) live.handed.splice(live.handed.indexOf(file), 1);
-      // Nobody else has it open. It is there again for the next instruction.
-      if (!running) await this.#closeLive(live, true);
+      // Nobody else has it open, unless an instruction has ended this turn and goes on with it.
+      if (!running && live.turnLock === ownLock) await this.#closeLive(live, true);
     }
     return store.get(agentId)?.status === "completed" ? "over" : "later";
   }

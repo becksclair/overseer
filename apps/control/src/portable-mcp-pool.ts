@@ -545,6 +545,14 @@ export type PortableMcpCallAuthorization = ((invocation: {
       }) => "ask" | "harmless" | "low_risk" | undefined)
     | undefined;
   /**
+   * Whether a message of this helper needs a card, because it can be one that the owner approved
+   * before, going out again. It is asked again right before a call goes out without a card, as they
+   * can answer at any time.
+   */
+  showsNext?:
+    | ((call: { plugin: string; tool: CachedMcpTool; by?: string }) => boolean | undefined)
+    | undefined;
+  /**
    * The same for a worker that starts now. It works for this run also once Overseer asks for the
    * rest of the request, so that alone never makes a call of it a repeat.
    */
@@ -1878,6 +1886,14 @@ export class PortableMcpPool {
       throw new PortableMcpError(notRun("The owner's request changed before sending."));
     // The owner's choice to be asked every time holds for what has not been sent yet.
     if (isAsked && latestInstallation.permissionTier === "ask") {
+      ended.resolve("not_run");
+      return this.#callTool(id, toolName, input, options, true);
+    }
+    // They can have approved another card of it since this one was let through.
+    const goesUnseen = needsApproval
+      ? isAsked && card.reviewed
+      : permission("allow_low_risk") === "require_approval";
+    if (goesUnseen && options.authorize?.showsNext?.({ ...id, tool: rawTool })) {
       ended.resolve("not_run");
       return this.#callTool(id, toolName, input, options, true);
     }

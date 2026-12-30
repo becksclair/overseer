@@ -247,7 +247,7 @@ import { forgetPhonePurchases } from "./objective-purchase-store.ts";
 import { purgeObjectiveWake } from "./objective-wakes.ts";
 import { purgeSessionPlans } from "./session-plan-store.ts";
 import { purgeCallEpisodes } from "./call-episodes.ts";
-import { purgeApprovedCards } from "./approved-cards.ts";
+import { noteOwnerWords, purgeApprovedCards } from "./approved-cards.ts";
 import { purgeOpenCards } from "./open-cards.ts";
 import {
   cardWaitOf,
@@ -5486,6 +5486,8 @@ export class Ledger {
             lane,
           );
         noteWork(this.database, { kind: "task", id: taskId, sessionId: command.sessionId });
+        if (!isCallers)
+          noteOwnerWords(this.database, { sessionId: command.sessionId, taskId, lane, repeats });
         if (finalDelegation) {
           if (
             finalDelegation.sessionId !== command.sessionId ||

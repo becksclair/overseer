@@ -5,7 +5,14 @@ import { useBrainDaemon } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
 import type { OwnerAsked } from "./owner-asked.ts";
 import type { PluginPermissionTier } from "./plugin-state-store.ts";
-import { type Call, CARDS, startTypedWork, type Step } from "./typed-work-fixture.ts";
+import {
+  type Call,
+  type Card,
+  CARDS,
+  openRequestsIn,
+  startTypedWork,
+  type Step,
+} from "./typed-work-fixture.ts";
 
 useBrainDaemon();
 
@@ -91,19 +98,32 @@ const JOB: Call = [
 ];
 
 /** A helper that has full access has the job, and does this with it. */
-async function begun(by: Step[], more: Step[] = [], job = JOB) {
+async function begun(
+  by: Step[],
+  more: Step[] = [],
+  job = JOB,
+  permissionTier: PluginPermissionTier = "full_access",
+) {
   const work = await startTypedWork({}, undefined, false, true);
   work.ledger.plugins.upsertInstallation({
     plugin: "messenger",
     enabled: true,
-    permissionTier: "full_access",
+    permissionTier,
   });
-  const can = { ...CARDS, chatApprovalCards: 1 };
+  const can = { ...CARDS, chatApprovalCards: 1, conversationCards: 1 };
   let desk = await work.owner("mac", undefined, can);
   const its = {
     work,
     sent: () => work.notes.filter((note) => note.startsWith("send_message ")),
     cards: () => desk.socket.messages.filter(({ approval }) => approval).length,
+    /** Which cards came up, each once. */
+    shown: () => [
+      ...new Set(
+        desk.socket.messages.flatMap(
+          ({ approval }) => (approval as Card | undefined)?.approvalId ?? [],
+        ),
+      ),
+    ],
     card: () => desk.card(),
     approve: (card: Awaited<ReturnType<typeof desk.card>>) => desk.approve(card),
     asks(id: string, steps: Step[]) {
@@ -129,6 +149,19 @@ const tells =
     const [helper] = work.ledger.subagents.listForSession("mac");
     return ["send_input", { target: helper!.agentId, message, ...more }];
   };
+/** Passes the message on to the request that is still open, as listed in the prompt. */
+const passesOn =
+  (more: object): Step =>
+  (request) => {
+    const { request_id } = openRequestsIn(request.replaceAll('\\"', '"'))[0]!;
+    return ["change_request", { request_id, ...more }];
+  };
+const waits =
+  ({ work }: Begun) =>
+  (): Call => [
+    "wait_agent",
+    { targets: work.ledger.subagents.listForSession("mac").map(({ agentId }) => agentId) },
+  ];
 const waitsForYes = async (its: Begun) => {
   const card = await its.card();
   expect(card.reason).toContain("You wanted to see this before it goes out.");
@@ -208,6 +241,38 @@ describe("a later instruction to the same helper", () => {
     expect(its.cards()).toBe(0);
   });
 
+  test.each([
+    ["ends it at once, with the card that is up", false, "holds no longer"],
+    ["keeps it if nothing is said of it", undefined, "As before, the owner wants to see"],
+  ])("that passes on what they wrote %s", async (_, see_first, says) => {
+    const its = await begun([script("See you at eight"), "answers"]);
+    const first = await its.card();
+    await its.isOver("first");
+    its.work.followInWorkers([script("See you at nine"), "answers"]);
+    // Without a card it can only send while a request goes on.
+    its.asks("second", [passesOn({ see_first }), ...(see_first === false ? [waits(its)] : [])]);
+    await until(() => its.sent().length > 0 || its.cards() > 1);
+    expect(instruction(its, "About second")).toContain(says);
+    if (see_first === undefined) return waitsForYes(its);
+    await its.isOver("second");
+    expect(its.sent()).toEqual([NINE]);
+    expect(its.shown()).toEqual([first.approvalId]);
+    expect(its.work.requests.map(({ text }) => text).join()).toContain(
+      "wait for it with wait_agent",
+    );
+  });
+
+  test("that passes on what they wrote can have them see it first", async () => {
+    const job: Call = ["spawn_agent", { ...JOB[1], owner_asked: undefined }];
+    const its = await begun([script("See you at eight"), "answers"], [], job, "allow_low_risk");
+    expect((await its.card()).reason).not.toContain("before it goes out");
+    await its.isOver("first");
+    its.work.followInWorkers([script("See you at nine"), "answers"]);
+    its.asks("second", [passesOn({ see_first: true })]);
+    await until(() => its.shown().length > 1);
+    await waitsForYes(its);
+  });
+
   test("brings up no card if they never asked to see one", async () => {
     const job: Call = ["spawn_agent", { ...JOB[1], owner_asked: undefined }];
     const its = await begun([{ says: "Found Nora." }], [], job);
@@ -218,5 +283,126 @@ describe("a later instruction to the same helper", () => {
     expect(its.sent()).toEqual([NINE]);
     expect(its.cards()).toBe(0);
     expect(instruction(its, "Now send it")).not.toContain("wants to see");
+  });
+});
+
+const entries = ({ work }: Begun) => work.notes.filter((note) => note.startsWith("add_entry "));
+const isDone = ({ work }: Begun) =>
+  until(
+    () => work.ledger.subagents.listForSession("mac")[0]!.status === "completed",
+    "the end of its turn",
+  );
+
+/** The first message is out, unless its answer got lost, and the helper has reported. */
+async function settled({ isLost = false } = {}) {
+  const its = await begun([script("See you at eight"), "answers"]);
+  const card = await its.card();
+  await its.isOver("first");
+  if (isLost) its.work.loseAnswers();
+  its.approve(card);
+  await until(() => its.sent().length > 0, "the first message");
+  await isDone(its);
+  return its;
+}
+
+describe("once they approved a message of the helper", () => {
+  const NO_NEED = { owner_asked: { see_first: false } };
+  const appointment: Call = [
+    "codemode",
+    { code: `return await tools.messenger.add_entry({ text: "Dentist on Monday" });` },
+  ];
+  test.each([
+    ["another message", "See you at nine", false],
+    ["another message after a restart", "See you at nine", true],
+    ["the same words again", "See you at eight", false],
+  ])("%s goes out on their word alone", async (_, text, restarts) => {
+    const its = await settled();
+    if (restarts) await its.restart();
+    its.work.followInWorkers([script(text), "answers"]);
+    its.asks("second", [tells(its, "And tell her this too", NO_NEED), waits(its)]);
+    await its.isOver("second");
+    expect(its.sent()).toEqual([EIGHT, `send_message ${text}`]);
+    // The app that comes back after a restart has not seen the first card.
+    expect(its.shown().length).toBe(restarts ? 0 : 1);
+  });
+
+  test("one of a request that is still open does as well", async () => {
+    const its = await settled();
+    its.work.followInWorkers([script("See you at nine"), "answers"]);
+    its.asks("second", [
+      tells(its, "Show them this one", { owner_asked: { see_first: true }, wait: false }),
+    ]);
+    await until(() => its.shown().length > 1, "the second card");
+    await its.isOver("second");
+    its.work.followInWorkers([script("See you at nine"), "answers"]);
+    its.asks("third", [passesOn({ see_first: false }), waits(its)]);
+    await its.isOver("third");
+    expect(its.sent()).toEqual([EIGHT, NINE]);
+    expect(its.shown().length).toBe(2);
+  });
+
+  test("another needs their yes if nobody knows whether the first one is out", async () => {
+    const its = await settled({ isLost: true });
+    its.work.followInWorkers([script("See you at nine"), "answers"]);
+    its.asks("second", [tells(its, "And tell her this too", NO_NEED)]);
+    await until(() => its.shown().length > 1 || its.sent().length > 1, "the second message");
+    expect(its.sent()).toEqual([EIGHT]);
+    expect((await its.card()).reason).toContain("You approved an earlier card of this work");
+  });
+
+  test("another needs their yes if nothing says how things stood as they wrote", async () => {
+    const its = await settled();
+    const loses: Step = () => {
+      its.work.ledger.database.run("DELETE FROM owner_words WHERE task_id = 'task-second'");
+      return tells(its, "And tell her this too", NO_NEED)();
+    };
+    its.work.followInWorkers([script("See you at nine"), "answers"]);
+    its.asks("second", [loses]);
+    await until(() => its.shown().length > 1 || its.sent().length > 1, "the second message");
+    expect(its.sent()).toEqual([EIGHT]);
+  });
+
+  test.each([
+    ["is out", false],
+    ["is on its way", true],
+  ])("anything but a message goes on without a card while the first %s", async (_, isHeld) => {
+    const its = await begun([script("See you at eight"), "answers"]);
+    const card = await its.card();
+    await its.isOver("first");
+    const answers = isHeld ? its.work.holdAnswers() : undefined;
+    its.approve(card);
+    await until(() => its.sent().length > 0, "the first message");
+    if (!isHeld) await isDone(its);
+    its.work.followInWorkers([appointment, "answers"]);
+    const more = { ...NO_NEED, interrupt: true };
+    its.asks("second", [tells(its, "Note the dentist", more), waits(its)]);
+    await until(() => its.work.requests.some(({ got }) => got.startsWith("send_input")), "it");
+    answers?.();
+    await its.isOver("second");
+    expect(entries(its)).toEqual(["add_entry Dentist on Monday"]);
+    expect(its.shown().length).toBe(1);
+  });
+
+  test("a restart does not make what they wrote before the end count from later", async () => {
+    const its = await begun([script("See you at eight"), "answers"]);
+    const card = await its.card();
+    await its.isOver("first");
+    const answers = its.work.holdAnswers();
+    its.approve(card);
+    await until(() => its.sent().length > 0, "the first message");
+    const looksOn: Step = () => {
+      its.work.follow([looksOn]);
+      return ["list_agents", {}];
+    };
+    its.asks("second", [looksOn]);
+    await until(() => its.work.requests.some(({ got }) => got.startsWith("list_agents")), "it");
+    answers();
+    await isDone(its);
+    await its.restart();
+    expect(its.work.state("second")).toBe("cancelled");
+    its.work.followInWorkers([script("See you at nine"), "answers"]);
+    its.asks("third", [tells(its, "Just send it", NO_NEED)]);
+    await until(() => its.shown().length > 0 || its.sent().length > 1, "the second message");
+    expect(its.sent()).toEqual([EIGHT]);
   });
 });

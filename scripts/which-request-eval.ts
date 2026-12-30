@@ -62,7 +62,7 @@ function toolsFor({ ids, requests }: ReturnType<typeof listed>, done: Done): Ope
   const nameOf = (id: string) =>
     id === ids.first ? "first" : id === ids.second ? "second" : "beside";
   const changes: RequestChanges = {
-    async change(id, _use, questionId) {
+    async change(id, _use, { questionId } = {}) {
       const request = requests.find((one) => one.id === id);
       if (!request) return nothingDone("There is no such open request.");
       const { question, questionId: asked } = request;
@@ -84,6 +84,7 @@ function toolsFor({ ids, requests }: ReturnType<typeof listed>, done: Done): Ope
     changes,
     () => true,
     async () => undefined,
+    true,
   );
   return {
     tools: [

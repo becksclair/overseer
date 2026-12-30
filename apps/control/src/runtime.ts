@@ -17690,6 +17690,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       entry: RequestEntry,
       type: "change" | "stop",
       use: UseTool,
+      seeFirst?: boolean,
     ): Promise<RequestToolResult> {
       const others = alsoFor(work, entry);
       const isHelper = work.kind === "helper";
@@ -17713,13 +17714,19 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         const result = await (isHelper
           ? use(
               SEND_INPUT_TOOL_NAME,
-              { target: work.id, message, interrupt: true, wait: false },
+              {
+                target: work.id,
+                message,
+                interrupt: true,
+                wait: false,
+                ...(seeFirst !== undefined && { owner_asked: { see_first: seeFirst } }),
+              },
               type,
             )
           : use("coding_steer", { jobId: work.id, message }, type));
         if (isDenied(result)) return result;
         return isHelper
-          ? helperHasIt(work.id)
+          ? helperHasIt(work.id, seeFirst)
           : codingOutcome((result as { status: string }).status);
       });
     }
@@ -17817,7 +17824,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     }
 
     return {
-      async change(id, use, questionId) {
+      async change(id, use, { questionId, seeFirst } = {}) {
         const entry = find(id);
         if (!entry) return nothingDone(refused.unknown);
         const receipt = ledger.requests.receiptOf(id, turn);
@@ -17841,7 +17848,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         const taker = takerOf(request, entry, fromOwnerLine);
         if (typeof taker === "string") return nothingDone(taker);
         if (isPrivateFor(entry)) return nothingDone(refused.private);
-        if (!("task" in taker)) return tellWorker(taker.worker, entry, "change", use);
+        if (!("task" in taker)) return tellWorker(taker.worker, entry, "change", use, seeFirst);
         const task = asker ?? taker.task;
         const asks = openQuestion(task);
         if (!asks) return tellTask(task, entry);
