@@ -12,6 +12,7 @@ import { stoppedClock } from "@overseer/test-support/clock";
 import type { AppointmentCall, AppointmentReading } from "./booking-reader.ts";
 import type { CallBack, CallBackReader, CallBackReading } from "./callback-reader.ts";
 import { Ledger } from "./ledger.ts";
+import { PHONE_WORK } from "./phone-call-rules.ts";
 import { formatPolicyPromptConstraints, keepLimitsPrivate } from "./phone-errand-policy.ts";
 import { makeSettings, ringsAbout, settlesOn } from "./outbound-errand-fixture.ts";
 import {
@@ -335,6 +336,7 @@ describe("a matched errand", () => {
       expect(theErrand).toContain(": date, etaOrTime, confirmationReference");
       expect(note).toContain("what the owner wants first");
       expect(note).toContain("They know of the errand only what you write to them.");
+      expect(note).toContain(PHONE_WORK.callback);
     },
   );
 

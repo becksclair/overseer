@@ -3,7 +3,12 @@ import { withSpokenCodes } from "@overseer/provider-openai";
 import { createHash } from "node:crypto";
 import { afterAll, beforeAll, expect, setSystemTime, test } from "bun:test";
 import { callClock } from "./call-clock.ts";
+import {
+  EXTERNAL_PUBLIC_BASE_ALLOWED_TOOL_NAMES,
+  OUTBOUND_OWNER_ESCALATION_TOOL_NAME,
+} from "./external-phone-policy.ts";
 import { brainForegroundPrompt } from "./operator-drivers.ts";
+import { matchPendingCallbackToolName } from "./outbound-errand.ts";
 import { type Call, openPhoneCall, personas, TIME_ZONE } from "./phone-call-prompts-fixture.ts";
 import {
   buildExternalPublicPhoneInstructions,
@@ -38,7 +43,11 @@ function told(persona: PersonaSnapshot, facts: Facts) {
 
 /** Stands for what the call is about, which both read. */
 const BRIEF = "<brief>";
-const RINGS_IN = { callDirection: "inbound", allowOwnerEscalation: false } as const;
+const RINGS_IN = {
+  callDirection: "inbound",
+  allowOwnerEscalation: false,
+  courierCheckAvailable: true,
+} as const;
 const PLACED = {
   callDirection: "outbound",
   allowOwnerEscalation: true,
@@ -139,8 +148,8 @@ test.each(CASES)(
  * runtime, with the brief that the voice has too.
  */
 test("the wording is what was last read, and one for each language", async () => {
-  const withTools = { ...RINGS_IN, courierCheckAvailable: true, canSaveToCalendar: true };
-  const facts = [withTools, ...CASES.map(([, , each]) => each)];
+  const otherTools = { ...RINGS_IN, courierCheckAvailable: false, canSaveToCalendar: true };
+  const facts = [otherTools, ...CASES.map(([, , each]) => each)];
   const nobody = { live: "-", operator: "-" };
   const rules = speakers.map((persona) => [
     ...facts.map((each) => told({ ...persona, raw: nobody }, each)),
@@ -150,9 +159,14 @@ test("the wording is what was last read, and one for each language", async () =>
   expect(new Set(rules.map((each) => each.join()))).toHaveProperty("size", languages.size);
 
   const given = await Promise.all(CASES.map(([kind]) => callOf(kind)));
-  const ofTheLine = /^(end_phone_call|send_dtmf|escalate_to_owner|match_pending_callback)$/u;
-  const tools = given.flatMap((call) => call.tools.filter(({ name }) => ofTheLine.test(name)));
-  expect(new Set(tools.map(({ name }) => name))).toHaveProperty("size", 4);
+  // What only calls have. The rest is in the chat too and has its words from there.
+  const ofCalls = new Set<string>([
+    ...EXTERNAL_PUBLIC_BASE_ALLOWED_TOOL_NAMES,
+    OUTBOUND_OWNER_ESCALATION_TOOL_NAME,
+    matchPendingCallbackToolName,
+  ]);
+  const tools = given.flatMap((call) => call.tools.filter(({ name }) => ofCalls.has(name)));
+  expect(new Set(tools.map(({ name }) => name))).toHaveProperty("size", 6);
 
   const wording = new Set([
     ...rules.flat(),
@@ -164,5 +178,5 @@ test("the wording is what was last read, and one for each language", async () =>
     .toSorted()
     .join("\n")
     .replace(/\d+:\d\d/gu, "<time>");
-  expect(createHash("sha256").update(text).digest("hex").slice(0, 16)).toBe("cf8318659fcc1636");
+  expect(createHash("sha256").update(text).digest("hex").slice(0, 16)).toBe("97a8703727e5146e");
 });

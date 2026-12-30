@@ -689,6 +689,7 @@ import {
   buildOwnerLinePrompt,
   buildOwnerUnlockedHotSwapPrompt,
   buildPhoneWorkInstructions,
+  type InboundCallback,
   loadSkyphoneSkills,
   type LoadedSkyphoneSkill,
 } from "./phone-call-prompt.ts";
@@ -4783,7 +4784,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     isEarlierNumber?: boolean;
     callDirection?: PhoneCallDirection;
     outboundBrief?: string;
-    inboundCallbackHint?: string;
+    inboundCallback?: InboundCallback;
     phoneLineDeviceId?: string;
     allowOwnerEscalation?: boolean;
     personaIdOverride?: string;
@@ -4831,9 +4832,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         : {}),
       ...(meta?.callDirection !== undefined ? { callDirection: meta.callDirection } : {}),
       ...(meta?.outboundBrief !== undefined ? { outboundBrief: meta.outboundBrief } : {}),
-      ...(meta?.inboundCallbackHint !== undefined
-        ? { inboundCallbackHint: meta.inboundCallbackHint }
-        : {}),
+      ...(meta?.inboundCallback && { inboundCallback: meta.inboundCallback }),
       ...(meta?.phoneLineDeviceId !== undefined
         ? { phoneLineDeviceId: meta.phoneLineDeviceId }
         : {}),
@@ -5521,7 +5520,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       outboundBrief: currentPhoneBrief(meta),
       goalCall: isGoalCall(meta?.errandId ?? ""),
       isWithheld: canHoldPassphrase(sessionId),
-      inboundCallbackHint: meta?.inboundCallbackHint,
+      inboundCallback: meta?.inboundCallback,
       locale,
       allowOwnerEscalation: meta?.allowOwnerEscalation ?? callDirection === "outbound",
       timeZone: options.phoneTimeZone,
@@ -13247,7 +13246,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     if (inboundCallbackMatch) {
                       registeredInboundCallback = true;
                       mergePhoneCallMeta(sessionId, {
-                        inboundCallbackHint: await inboundCallbackMatch.promptHint(),
+                        inboundCallback: {
+                          matchMode: inboundCallbackMatch.matchMode,
+                          hint: await inboundCallbackMatch.promptHint(),
+                        },
                       });
                     }
                   }
@@ -13701,9 +13703,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       outboundBrief: effectiveOutboundBrief,
                       goalCall: isGoalCall(currentPhoneMeta?.errandId ?? ""),
                       isWithheld: canHoldPassphrase(sessionId),
-                      ...(currentPhoneMeta?.inboundCallbackHint
-                        ? { inboundCallbackHint: currentPhoneMeta.inboundCallbackHint }
-                        : {}),
+                      inboundCallbackHint: currentPhoneMeta?.inboundCallback?.hint,
                       skyphoneSkills,
                       timeZone: options.phoneTimeZone,
                       allowOwnerEscalation: Boolean(

@@ -1293,8 +1293,9 @@ export function createCourierDeliveryMatcher(options: CourierDeliveryMatcherOpti
           {
             name: VERIFY_EXPECTED_DELIVERY_TOOL_NAME,
             description:
-              "Narrow read-only check for whether an inbound courier matches an expected parcel across scrubbed shipping email subjects, delivery calendar windows, and expected-delivery pointers. " +
-              "Returns what matched and what is still open (no email bodies, tracking links, or private contents). A delivery that fits no order can still be real.",
+              "Read-only check of what an inbound courier says of a parcel against the subjects of the owner's shipping emails. " +
+              "It has no email bodies and does not look in her calendar, notes or messages. " +
+              "Returns what fits and what is still open. If it says `incomplete`, not every email was read, and if it is unavailable, none was: neither means that there is no such parcel. A delivery that fits no order can still be real.",
             inputSchema: verifyExpectedDeliveryInputSchema,
             validateRawArguments: true as const,
           },

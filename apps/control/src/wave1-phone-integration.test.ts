@@ -1173,7 +1173,8 @@ describe("Wave 1 phone end-to-end integration", () => {
           ownerLanguage: "en",
           onEscalate: async () => undefined,
         });
-        for (const told of [voice, work, tool.tools[0]!.description]) {
+        const description = language === "en" ? [tool.tools[0]!.description] : [];
+        for (const told of [voice, work, ...description]) {
           const aboutDetails = told
             .split(/(?<=[.!?:])\s|\n/u)
             .filter(
@@ -1401,9 +1402,20 @@ describe("Wave 1 phone end-to-end integration", () => {
             expect(
               rules?.match(/(?:Private note|Nota priva[dt]a): [^,]+?(?= belongs| es de| è di)/gu),
             ).toEqual([note]);
+          expect(work).toContain(PHONE_WORK.callback);
         } finally {
           call.socket.close();
         }
+        const unrelated = await openPhoneSession(fixture, "somebody-else", {
+          sessionChannel: "phone_call",
+          callerNumber: "+12025550199",
+          callDirection: "inbound",
+        });
+        unrelated.socket.close();
+        // Only what they say can show that they ring about it, so nothing is updated by itself yet.
+        const work = fixture.runtime.externalPhoneOperatorContext("somebody-else");
+        expect(work).toContain("match_pending_callback");
+        expect(work).not.toContain(PHONE_WORK.callback);
       } finally {
         await fixture.close();
       }

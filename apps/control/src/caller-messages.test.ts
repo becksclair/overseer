@@ -17,6 +17,7 @@ import {
   useBrainDaemon,
 } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
+import { askOwnerTool } from "./ask-owner.ts";
 import { callClock } from "./call-clock.ts";
 import { callerMessageTurnId, describeCallerMessages } from "./caller-messages.ts";
 import { addDiagnosticSink, type DiagnosticFields } from "./diagnostic-note.ts";
@@ -552,11 +553,18 @@ test("what the caller answers reaches the work that lacked it, with what it had 
   await caller.ask("Assistant: Which grower are you with?", "Caller: Marlow Nurseries.");
   await caller.ended(2);
   expect(requests).toHaveLength(2);
-  const [lacks, answer] = ["It takes the name of theirs.", "Caller: Marlow Nurseries."].map(
-    (text) => requests[1]!.text.indexOf(text),
+  const [before, now] = requests.map(
+    ({ text }) => JSON.parse(text) as { role: string; content: unknown }[],
   );
-  expect(lacks).toBeGreaterThan(-1);
-  expect(answer).toBeGreaterThan(lacks!);
+  // It is the same thread, which goes on after its own words with theirs.
+  expect(now!.slice(0, before!.length)).toEqual(before!);
+  const added = now!.slice(before!.length);
+  expect(added.map(({ role, content }) => [role, JSON.stringify(content)])).toEqual([
+    ["assistant", expect.stringContaining("It takes the name of theirs.")],
+    ["user", expect.stringContaining("Caller: Marlow Nurseries.")],
+  ]);
+  // The caller answers aloud. A formal question would go to the owner.
+  for (const { tools } of requests) expect(tools).not.toContain(askOwnerTool.name);
 });
 
 test.each([

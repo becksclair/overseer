@@ -16,6 +16,7 @@ import {
 import { withSpokenCodes } from "@overseer/provider-openai";
 import { callClock } from "./call-clock.ts";
 import { italianCallRules } from "./italian-calls.ts";
+import type { InboundCallbackContext } from "./outbound-errand.ts";
 import {
   buildValidatedPhoneCallLessonsSection,
   type BuildValidatedPhoneCallLessonsOptions,
@@ -122,11 +123,14 @@ function formatSkyphoneSkillsPrompt(skills: readonly LoadedSkyphoneSkill[]): str
   return `## SkyPhone Call Playbooks (Active For This Phone Call Only)\n\n${sections.join("\n\n")}`;
 }
 
+/** What is known when somebody rings while an errand waits for a call back. */
+export type InboundCallback = Pick<InboundCallbackContext, "matchMode"> & { hint: string };
+
 /** What the work behind a call with other people is told: what is true of this call and nothing else. */
 export function buildPhoneWorkInstructions(input: {
   callDirection: PhoneCallDirection;
   outboundBrief?: string | undefined;
-  inboundCallbackHint?: string | undefined;
+  inboundCallback?: InboundCallback | undefined;
   /** The language of the call, which the answers are in. */
   locale: CallLanguage;
   /** Not on a call that tells whoever picks up only that a decision waits for the owner. */
@@ -140,16 +144,17 @@ export function buildPhoneWorkInstructions(input: {
   timeZone?: string | undefined;
 }): string {
   const isInbound = input.callDirection === "inbound";
-  const callBack = isInbound && input.inboundCallbackHint?.trim();
+  const callBack = isInbound ? input.inboundCallback : undefined;
+  const isPlaced = !isInbound && input.allowOwnerEscalation;
   return [
     PHONE_WORK.role(input.locale),
     isInbound && PHONE_WORK.incoming,
     isInbound && !input.isWithheld && PHONE_WORK.reported,
-    callBack && PHONE_WORK.callback,
-    !isInbound && input.allowOwnerEscalation && PHONE_WORK.placed,
-    !input.goalCall && PHONE_WORK.time(input.canSaveToCalendar),
+    callBack && callBack.matchMode !== "no_number_match" && PHONE_WORK.callback,
+    isPlaced && PHONE_WORK.placed,
+    (isInbound || isPlaced) && !input.goalCall && PHONE_WORK.time(input.canSaveToCalendar),
     `It is now: ${callClock(new Date(), input.timeZone)}. Count "tomorrow" or "Friday" from there. The time zone is only for you.`,
-    callBack || input.outboundBrief?.trim(),
+    callBack?.hint || input.outboundBrief?.trim(),
   ]
     .filter(Boolean)
     .join("\n\n");
@@ -368,7 +373,7 @@ export function buildExternalPublicPhoneInstructions(input: {
   phoneLine: Pick<PhoneLineSettingsRecord, "martaSurname" | "kateSurname">;
   callDirection: PhoneCallDirection;
   outboundBrief?: string;
-  inboundCallbackHint?: string;
+  inboundCallbackHint?: string | undefined;
   skyphoneSkills: readonly LoadedSkyphoneSkill[];
   courierCheckAvailable?: boolean;
   /** Whether a time that is agreed can be saved from this call. */

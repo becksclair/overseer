@@ -1,4 +1,7 @@
 import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   type PersonaSnapshot,
   loadBundledPersonas,
@@ -11,6 +14,7 @@ import { Ledger } from "./ledger.ts";
 import { exchange, startSession } from "./main-conversation-fixture.ts";
 import { brainForegroundPrompt } from "./operator-drivers.ts";
 import { chooseObjectiveTools } from "./objective-authority.ts";
+import { configureNowFollowupWrite } from "./now-followup-tool.ts";
 import { phoneLine } from "./outbound-errand-fixture.ts";
 import { GOAL_CALL } from "./phone-errand-goal.ts";
 import type { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
@@ -69,6 +73,8 @@ export async function openPhoneCall(kind: Call, personaId: string, asked: readon
   });
   const realtime = new FakePhoneRealtime();
   const operators = new RecordingOperatorManager();
+  const vault = mkdtempSync(join(tmpdir(), "phone-prompts-"));
+  const nowFollowup = await configureNowFollowupWrite(vault, () => {});
   const runtime = await createOperatorRuntime({
     ledger,
     operators,
@@ -78,6 +84,9 @@ export async function openPhoneCall(kind: Call, personaId: string, asked: readon
     phoneCallControl: { endCall: async () => {}, sendDtmf: async () => {} },
     outboundResearchSources: {},
     phoneTimeZone: TIME_ZONE,
+    // Both are only there for what they say of themselves.
+    nowFollowup: () => nowFollowup,
+    courierReceiptMail: { bind: () => ({ tools: [], invoke: async () => undefined }) },
     phoneLinePassphrase: {
       hasPassphrase: async () => true,
       verifySpokenUtterance: async () => false,
@@ -198,5 +207,7 @@ export async function openPhoneCall(kind: Call, personaId: string, asked: readon
     for (const socket of sockets) socket.close();
     await runtime.close();
     ledger.close();
+    nowFollowup?.[Symbol.dispose]();
+    rmSync(vault, { recursive: true });
   }
 }

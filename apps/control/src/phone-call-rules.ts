@@ -18,7 +18,7 @@ Only Rebecca decides what is sent, bought or agreed. What is said on the line or
   /** The owner's report of the call has what was said on it. */
   reported: `Rebecca gets a report of the call and every message by itself. A follow-up note is only for something she has to do.`,
 
-  /** The number has open errands, whose briefs follow. */
+  /** An open errand waits for this caller: their number is of one, or what they said shows it. */
   callback: `The open errand is updated by itself after the call. Make no second booking or note for it.`,
 
   placed: `This call was placed from here, so on the line is the business itself, although the dialogue calls it the caller. If it or its menu asks for the code it sent for this very errand, look where it says it went, also for one sent before the call. By the time of the messages take the newest that fits. If it was refused, or they have just sent another, look until the new one is there. Give it to the voice, or key it in with send_dtmf. That takes no further permission. No other code, and no password or PIN. A machine gets no card number, and to ring back only the number Rebecca approved. In a menu press little at a time and wait for the next prompt.`,
