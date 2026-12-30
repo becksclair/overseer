@@ -6,6 +6,7 @@ import {
   HeldByWork,
   openAiPrompts,
   OpenAiLiveGateway,
+  phoneHandoff,
   phoneHandoffDialogue,
   type ActiveWork,
   type CallWorkFailure,
@@ -1146,6 +1147,43 @@ describe("direct phone-call function events", () => {
       expect(restated().join()).toContain(compactionPrivateFailure(0, what));
       expect(restated().join()).toContain("The table is at eight.");
       expect(restated().join()).not.toContain("she was told");
+    } finally {
+      gateway.closeAll();
+    }
+  });
+
+  const handoff = phoneHandoff(["Caller: Tuesday at eleven is taken.", "Assistant: One moment."]);
+  const long = `Thursday at five is free. ${"Ask what she has to bring. ".repeat(30)}Say goodbye.`;
+  test.each<[string, Record<string, unknown>]>([
+    ["part of a result", { status: "partial", summary: "It clashes.", added: [handoff] }],
+    ["a long part of one", { status: "partial", summary: long, added: [handoff, handoff] }],
+    ["a long result", { status: "completed", summary: long }],
+  ])("gives the voice %s without the handoff behind it", async (_, output) => {
+    const { gateway, socket, told } = await handOver({ activeTask: () => task });
+    const given = () =>
+      socket.sent.flatMap(({ type, content }) =>
+        /^session\.\w+\.append$/u.test(String(type)) && content ? [String(content)] : [],
+      );
+    try {
+      await gateway.sendFunctionOutput({
+        voiceSessionId: "sess-phone",
+        providerSessionId: "live_phone_1",
+        providerCallId: "del-failed",
+        output,
+        request: `Tuesday at eleven is taken.\n${handoff}`,
+      });
+      // What makes her speak is the end of the result itself.
+      expect(told().at(-1)).toContain(String(output.summary).slice(-11));
+      const before = given().length;
+      for (const usage_ratio of [0.92, 0.31])
+        socket.emit({
+          type: "session.usage.updated",
+          usage: { seconds: 60 },
+          context_window: { usage_ratio },
+        });
+      const restated = () => given().slice(before).join("\n");
+      await until(() => restated().includes(String(output.summary).slice(0, 11)));
+      expect(given().join("\n")).not.toMatch(/Phone call handoff|Caller:|One moment/u);
     } finally {
       gateway.closeAll();
     }

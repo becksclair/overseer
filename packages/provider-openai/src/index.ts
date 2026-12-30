@@ -139,8 +139,10 @@ import {
 } from "./live-session-rate-limit.ts";
 import { type CodeEar, codesIn } from "./code-ear.ts";
 import { readableSigns } from "./italian-signs.ts";
+import { phoneHandoff, phoneHandoffDialogue } from "./phone-handoff.ts";
 import { withMarkedCodes, withSpokenCodes } from "./spoken-codes.ts";
 export { createCodeEar, writtenCodes } from "./code-ear.ts";
+export { phoneHandoff, phoneHandoffDialogue };
 export { createPassphraseSpeller } from "./passphrase-speller.ts";
 export { withMarkedCodes, withSpokenCodes };
 export { partsOf, sentencesOf };
@@ -343,20 +345,6 @@ export class HeldByApproval extends Error {
 
 /** The operator is at other work, and the request that came meanwhile is not kept. */
 export class HeldByWork extends Error {}
-
-const PHONE_HANDOFF =
-  "Phone call handoff from live voice assistant. Inspect the call dialogue and your active call context/playbooks, execute only the tools currently authorized for this call's trust state as needed, and reply concisely with the verified result or action taken.";
-const PHONE_DIALOGUE = "\n\nCall dialogue so far:\n";
-
-/** The request that hands over what was said on a phone call. */
-export const phoneHandoff = (dialogue: readonly string[]): string =>
-  PHONE_HANDOFF + (dialogue.length > 0 ? PHONE_DIALOGUE + dialogue.join("\n") : "");
-
-/** What was said, line by line, if this is such a request. */
-export const phoneHandoffDialogue = (instruction: string): string | undefined =>
-  instruction.startsWith(PHONE_HANDOFF)
-    ? instruction.slice(PHONE_HANDOFF.length + PHONE_DIALOGUE.length)
-    : undefined;
 
 /** What the voice said that it would do, and nothing was started for. */
 export type KeptPromise = {

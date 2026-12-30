@@ -1,5 +1,6 @@
 import type { Sources } from "@overseer/protocol";
 import type { HeardResult } from "./intent.ts";
+import { hasPhoneHandoff } from "./phone-handoff.ts";
 
 type Visibility = { visual?: boolean; withheld?: boolean };
 export const isKept = ({ visual, withheld }: Visibility) => !visual && !withheld;
@@ -415,9 +416,11 @@ const MIN_REQUEST = 40;
 
 /**
  * Each request by its start and its end, because either can be only a remark. If there is not room
- * for all of them there is none, because the ones left out could be what was meant.
+ * for all of them there is none, because the ones left out could be what was meant. There is also
+ * none on a call with somebody else, where the operator got a handoff that she knows nothing of.
  */
 export function requestsIn(request: string | undefined, room: number): string[] {
+  if (request && hasPhoneHandoff(request)) return [];
   const requests = request?.split("\n") ?? [];
   const rooms = roomFor(requests, room);
   if (requests.some(({ length }, index) => rooms[index]! < Math.min(length, MIN_REQUEST)))
