@@ -821,7 +821,7 @@ function correctionRoute(
 const CHANGES_KEPT_MIN_CONFIDENCE = 0.3;
 /**
  * Where the words are taken for talk, only this question makes work of them. `changes-kept-eval.ts`
- * found corrections among those from 0.52 on, and mere talk up to 0.49.
+ * found corrections among those from 0.52 on, and mere talk up to 0.49 but for one at 0.64.
  */
 const TALK_CHANGES_KEPT_MIN_CONFIDENCE = 0.5;
 const TALK = new Set(["none", "offer", "acknowledge", "hangup"]);
