@@ -58,7 +58,11 @@ test("the plugin list says what is out of the ordinary, and the rest on request"
   expect<unknown>(pluginListing([plain, { ...plain, name: "notes", oauthStatus: "none" }])).toEqual(
     [short, { ...short, name: "notes" }],
   );
-  expect<unknown>(pluginListing([plain], ["mail"])).toEqual([
+  const [, send] = plain.skills;
+  expect<unknown>(pluginListing([{ ...plain, skills: [send!] }])[0]!.skills).toEqual({
+    send: send!.description,
+  });
+  expect<unknown>(pluginListing([plain], ["MAIL"])).toEqual([
     {
       ...short,
       skills: Object.fromEntries(plain.skills.map((skill) => [skill.name, skill.description])),
@@ -179,10 +183,14 @@ test("BrainSubagentCoordinator handles list_plugins, delta cues, warm follow-up 
       enabled: false,
       oauthStatus: "disconnected",
     });
-    // A name that is not there is said, rather than left out.
+    // A name that is not there is said, rather than left out. Either name of a plugin will do.
     expect(
-      await bindingA.invoke("list_plugins", { details_of: ["media"] }, { toolCallId: "t1b" }),
-    ).toMatchObject({ data: { notListed: ["media"] } });
+      await bindingA.invoke(
+        "list_plugins",
+        { details_of: ["films", "films", "MEDIA"] },
+        { toolCallId: "t1b" },
+      ),
+    ).toMatchObject({ data: { notListed: ["films"] } });
     const deniedSpawn = (await bindingA.invoke(
       "spawn_agent",
       { task_name: "Pick movie", message: "Find a sci-fi movie", plugins: ["media-mcp"] },

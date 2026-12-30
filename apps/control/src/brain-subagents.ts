@@ -77,7 +77,7 @@ import {
   type SessionChannel,
   type SessionChannelContext,
 } from "./session-channel.ts";
-import { scrubOwnerPointerText } from "./context-pointers.ts";
+import { clipAtWordBoundary, scrubOwnerPointerText } from "./context-pointers.ts";
 import {
   areOnly,
   contributedSources,
@@ -424,9 +424,21 @@ export type PluginCatalogSummary = {
   activeAgents: { agentId: string; taskName: string; status: string }[];
 };
 
+type PluginNames = Pick<PluginCatalogSummary, "name" | "displayName">;
+/** Whether these words name the plugin. The list shows both of its names side by side. */
+const goesBy = ({ name, displayName }: PluginNames, asked: readonly string[] = []) =>
+  asked.some((one) => [name, displayName].some((own) => own.toLowerCase() === one.toLowerCase()));
+/** What was asked about and is none of these plugins, as a field of the result. */
+export const notListedOf = (plugins: readonly PluginNames[], asked: readonly string[]) => {
+  const notListed = [...new Set(asked)].filter(
+    (one) => !plugins.some((plugin) => goesBy(plugin, [one])),
+  );
+  return notListed.length > 0 && { notListed };
+};
+
 /**
  * The plugins as the main Brain reads them, often right before it starts a worker. Only what is out
- * of the ordinary is said of each, and of a skill how its description begins.
+ * of the ordinary is said of each, and of one skill among several how its description begins.
  */
 export const pluginListing = (
   plugins: readonly PluginCatalogSummary[],
@@ -434,6 +446,7 @@ export const pluginListing = (
 ) =>
   plugins.map(({ name, displayName, description, enabled, permissionTier, ...plugin }) => {
     const { oauthStatus, skills, mcpServers, activeAgents } = plugin;
+    const isWhole = skills.length === 1 || goesBy({ name, displayName }, detailsOf);
     return {
       name,
       displayName,
@@ -450,9 +463,9 @@ export const pluginListing = (
       }),
       ...(skills.length && {
         skills: Object.fromEntries(
-          skills.map((skill) => [
-            skill.name,
-            detailsOf.includes(name) ? (skill.description ?? "") : openingOf(skill.description),
+          skills.map(({ name: skill, description: about = "" }) => [
+            skill,
+            isWhole ? about : clipAtWordBoundary(about, OPENING_CHARS),
           ]),
         ),
       }),
@@ -462,11 +475,6 @@ export const pluginListing = (
 
 /** Enough to tell which skill fits. Names alone were not: "home-tv" also has the radio. */
 const OPENING_CHARS = 90;
-const openingOf = (text = "") => {
-  if (text.length <= OPENING_CHARS) return text;
-  const wordEnd = text.lastIndexOf(" ", OPENING_CHARS);
-  return `${text.slice(0, wordEnd > 0 ? wordEnd : OPENING_CHARS).replace(/[\s.,;:—-]+$/u, "")}…`;
-};
 
 const needsSignIn = (status: PortableMcpOAuthStatus) =>
   status === "disconnected" || status === "expired";
@@ -2862,19 +2870,16 @@ export class BrainSubagentCoordinator {
           const actions =
             actionsOf &&
             (await this.#actionsThatAsk(
-              plugins.filter((plugin) => actionsOf.includes(plugin.name)),
+              plugins.filter((plugin) => goesBy(plugin, actionsOf)),
               call.signal,
             ));
-          const notListed = [...(detailsOf ?? []), ...(actionsOf ?? [])].filter(
-            (asked) => !plugins.some((plugin) => plugin.name === asked),
-          );
           return {
             kind: "untrusted",
             source: "portable-mcp",
             sourceLabels: [],
             data: {
               plugins: pluginListing(plugins, detailsOf),
-              ...(notListed.length && { notListed }),
+              ...notListedOf(plugins, [...(detailsOf ?? []), ...(actionsOf ?? [])]),
               ...(actions && { actions }),
               // Read right before a worker is briefed, and "let me see it first" is easily taken
               // for "only draft it", which shows the owner nothing.
