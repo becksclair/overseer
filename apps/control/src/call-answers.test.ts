@@ -233,6 +233,41 @@ describe("the log has each time that a part was due and what became of it, witho
   });
 });
 
+test.each(["its check finds more to do", "they add something"])(
+  "a part that was left to the end is told at once if the work goes on, as %s",
+  async (why) => {
+    using log = partsLogged();
+    const verdict = Promise.withResolvers<"complete" | "partial">();
+    const live = await call({ partialReplyDelayMs: 0, judgeReply: () => verdict.promise });
+    const parts = () =>
+      live.outputs.flatMap(({ output }) => {
+        const { status, summary } = output as { status: string; summary?: string };
+        return status === "partial" ? [summary] : [];
+      });
+    try {
+      operatorReply(live.operator, "one", "It opens at nine.");
+      operatorFinish(live.operator, "run-1:completed");
+      await until(() => log.parts.length === 2);
+      expect(parts()).toEqual([]);
+      if (why === "they add something")
+        await live.runtime.handleOpenAiFunctionCall({
+          ...live.voiceCall,
+          providerCallId: "more",
+          name: "steer_operator",
+          instruction: "And when does it close?",
+        });
+      else verdict.resolve("partial");
+      await until(() => log.parts.length === 4);
+      expect(parts()).toEqual(["It opens at nine."]);
+      expect(log.parts).toEqual([...logged(1, "work_over"), ...logged(2, "told")]);
+      expect(live.types()).not.toContain("TaskCompleted");
+    } finally {
+      verdict.resolve("complete");
+      await live.stop();
+    }
+  },
+);
+
 test("a result given in parts is one answer, once all of it was given", async () => {
   const live = await call({ partialReplyDelayMs: 30, judgeNarration: async () => false });
   try {

@@ -1,4 +1,4 @@
-/** An emulator with the app on it, for the scripts that find and save files on a phone. */
+/** An emulator with the app on it, for the scripts that ask a phone for files or its calendar. */
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -14,7 +14,7 @@ import { type Invented, writeInvented } from "./phone-files-fixture.ts";
 const SHARED = "/sdcard";
 const FOLDERS = ["DCIM", "Pictures", "Movies", "Download", "Documents"];
 
-export function filesPhone(device: string) {
+export function filesPhone(device: string, wakeFor = "phoneFiles") {
   // The owner's phones can be connected too.
   if (!/^emulator-\d+$/u.test(device)) throw new Error("Give an emulator");
   async function adb(...args: string[]) {
@@ -33,7 +33,7 @@ export function filesPhone(device: string) {
   let woken = Promise.resolve();
   async function wake() {
     const output = await shell(
-      `am instrument -w -e class com.heliasar.overseer.PhoneFilesWakeTest -e overseerFilesAcceptance 1 ${ANDROID_DEBUG_TEST_APPLICATION_ID}/androidx.test.runner.AndroidJUnitRunner`,
+      `am instrument -w -e class com.heliasar.overseer.PhoneFilesWakeTest -e overseerFilesAcceptance 1 -e wake ${wakeFor} ${ANDROID_DEBUG_TEST_APPLICATION_ID}/androidx.test.runner.AndroidJUnitRunner`,
     );
     if (!output.includes("OK (1 test)")) throw new Error(`The phone did not wake: ${output}`);
   }

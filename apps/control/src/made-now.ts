@@ -5,7 +5,7 @@ import { recipients } from "./plugin-approvals.ts";
 import { controlPrompts } from "./prompts/index.ts";
 import { type HelperCard, isOpenRequest, type RequestState } from "./request-work.ts";
 import { shownApp, type AppNames, type MadeNow } from "./requests.ts";
-import { cardOutcome, draftLeft } from "./worker-results.ts";
+import { cardOutcome, draftLeft, messageSent } from "./worker-results.ts";
 
 const quoted = (text: string) => text.replace(/^/gm, "> ");
 
@@ -28,11 +28,14 @@ export function asItIsNow(
   const { leftBehind, savedForOwner } = controlPrompts(locale);
   switch (made.kind) {
     case "draft": {
-      const { message, plugin, stands } = made;
+      const { message, plugin, stands, wasSent } = made;
       const app = shownApp(plugin, appName);
+      const to = message && recipients(message);
       const line = stands
         ? draftLeft({ state: "saved", message, app }, locale)
-        : leftBehind({ kind: "draft", app, to: (message && recipients(message)) ?? "" });
+        : wasSent
+          ? messageSent(to, locale)
+          : leftBehind({ kind: "draft", app, to: to ?? "" });
       // Its app has the text as well.
       return message?.text && isWhole ? `${line}\n\n${quoted(message.text)}` : line;
     }

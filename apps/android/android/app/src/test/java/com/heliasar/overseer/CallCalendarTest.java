@@ -43,6 +43,18 @@ public class CallCalendarTest {
         assertFalse(event.getBoolean("allDay"));
     }
 
+    @Test public void anyDaysCanBeReadAndOneDayIsWhole() throws Exception {
+        var day = LocalDate.of(2026, 10, 25);
+        var window = CallCalendar.Window.of(day, day, ZoneId.of("Europe/Madrid"));
+        // The clocks go back that night, so the day has 25 hours.
+        assertEquals(Instant.parse("2026-10-24T22:00:00Z").toEpochMilli(), window.start());
+        assertEquals(Instant.parse("2026-10-25T23:00:00Z").toEpochMilli(), window.end());
+        assertNotNull(window.event("last", window.end() - 1, window.end(), false, 0, 0, true, null, true));
+        assertNull(window.event("next", window.end(), window.end() + 1, false, 0, 0, true, null, true));
+        assertEquals(WINDOW, CallCalendar.Window.of(LocalDate.of(2026, 3, 27), LocalDate.of(2026, 4, 1),
+            ZoneId.of("Europe/Madrid")));
+    }
+
     @Test public void aServerThatReadsAnswersGetsThemAndTheDeclinedEvents() throws Exception {
         long first = WINDOW.start(), after = WINDOW.end();
         int[] responses = {Attendees.ATTENDEE_STATUS_NONE, Attendees.ATTENDEE_STATUS_ACCEPTED,

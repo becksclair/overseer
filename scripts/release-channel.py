@@ -55,6 +55,12 @@ def carry_mac(releases, current, directory, record, registering):
 def verify(directory, record, mac):
     version = record["tag"][1:]
     expected = {f"Overseer-{version}.apk", "android.json", f"mac-{record['arch']}.json"}
+    blocks = f"Overseer-{version}.apk.blocks"
+    if blocks in record["files"]:
+        expected.add(blocks)
+        feed = json.loads((directory / "android.json").read_text())
+        if feed.get("blocksV1") != record["files"][blocks]:
+            raise ValueError("Android block index does not match feed")
     if mac == "without-mac":
         if not record.get("linuxSigner"):
             raise ValueError("--without-mac requires signed Linux artifacts")

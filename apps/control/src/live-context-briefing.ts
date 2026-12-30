@@ -76,28 +76,28 @@ const calendarReach = {
     // The call can have the calendars of the device too, now or later.
     others: () => "every other calendar that you were not given",
     read: (when, without) =>
-      `Read ${when}. In the 36 hours from then, the one Google calendar that Bex selected lists nothing besides the plans you have been told. It leaves out ${without}, and what those hold is unknown here. What comes later is unknown too, and nothing on this call can look it up.`,
+      `Read ${when}. In the 36 hours from then, the one Google calendar that Bex selected lists nothing besides the plans you have been told. It leaves out ${without}, and what those hold is unknown here. What comes later is unknown too.`,
     cut: (when) =>
-      `Read ${when}, but it was cut short. More events follow the plans you were given from it. What comes after them is unknown here, and nothing on this call can look it up.`,
+      `Read ${when}, but it was cut short. More events follow the plans you were given from it. What comes after them is unknown here.`,
     cutAtOnce: (when) =>
-      `Read ${when}, but it was cut short before the first plan. There are more events, so what is in it is unknown here, not empty, and nothing on this call can look it up.`,
+      `Read ${when}, but it was cut short before the first plan. There are more events, so what is in it is unknown here, not empty.`,
     inDoubt: (when) =>
-      `Last read ${when}. Later tries failed, so what is in it now is unknown, not empty. What you were given from it may have changed since, and nothing on this call can look it up.`,
+      `Last read ${when}. Later tries failed, so what is in it now is unknown, not empty. What you were given from it may have changed since.`,
     unread: () =>
-      "The Google calendar that Bex selected could not be read. What is in it is unknown here, not empty, and nothing on this call can look it up.",
+      "The Google calendar that Bex selected could not be read. What is in it is unknown here, not empty.",
   },
   "es-ES": {
     others: () => "cualquier otro calendario que no te hayan dado",
     read: (when, without) =>
-      `Leído ${when}. En las 36 horas siguientes, el único calendario de Google que eligió Bex no muestra nada aparte de los planes que ya te han dicho. No incluye ${without}, y aquí no se sabe qué hay en ellos. Lo que viene después tampoco se sabe, y en esta llamada no hay nada con que consultarlo.`,
+      `Leído ${when}. En las 36 horas siguientes, el único calendario de Google que eligió Bex no muestra nada aparte de los planes que ya te han dicho. No incluye ${without}, y aquí no se sabe qué hay en ellos. Lo que viene después tampoco se sabe.`,
     cut: (when) =>
-      `Leído ${when}, pero quedó cortado. Después de los planes que te dio hay más citas. Lo que viene luego no se sabe aquí, y en esta llamada no hay nada con que consultarlo.`,
+      `Leído ${when}, pero quedó cortado. Después de los planes que te dio hay más citas. Lo que viene luego no se sabe aquí.`,
     cutAtOnce: (when) =>
-      `Leído ${when}, pero quedó cortado antes del primer plan. Hay más citas, así que no se sabe qué hay en él, no es que esté vacío, y en esta llamada no hay nada con que consultarlo.`,
+      `Leído ${when}, pero quedó cortado antes del primer plan. Hay más citas, así que no se sabe qué hay en él, no es que esté vacío.`,
     inDoubt: (when) =>
-      `Leído por última vez ${when}. Los intentos posteriores fallaron, así que no se sabe qué hay en él ahora, no es que esté vacío. Lo que te dio puede haber cambiado, y en esta llamada no hay nada con que consultarlo.`,
+      `Leído por última vez ${when}. Los intentos posteriores fallaron, así que no se sabe qué hay en él ahora, no es que esté vacío. Lo que te dio puede haber cambiado.`,
     unread: () =>
-      "No se ha podido leer el calendario de Google que eligió Bex. No se sabe qué hay en él, no es que esté vacío, y en esta llamada no hay nada con que consultarlo.",
+      "No se ha podido leer el calendario de Google que eligió Bex. No se sabe qué hay en él, no es que esté vacío.",
   },
 } satisfies Record<
   VoiceLocale,

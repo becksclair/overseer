@@ -1,4 +1,5 @@
 import { $ } from "bun";
+import { apkBlocks } from "./apk-blocks.ts";
 import { createHash } from "node:crypto";
 import { copyFile, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
@@ -585,9 +586,20 @@ async function build(config: PublishConfig, identity: AndroidReleaseIdentity) {
   };
   const digest = (name: string) => sha256(Bun.file(join(files, name)).stream());
   record.files[apkName] = await digest(apkName);
+  const blocksName = apkName + ".blocks";
+  const apk = Bun.file(join(files, apkName));
+  await Bun.write(join(files, blocksName), apkBlocks(await apk.bytes()));
+  record.files[blocksName] = await digest(blocksName);
   const url = (name: string) => `${baseUrl}/releases/${releaseTag}/${name}`;
   const feeds: Record<string, unknown> = {
-    "android.json": { versionName, versionCode, url: url(apkName), sha256: record.files[apkName] },
+    "android.json": {
+      versionName,
+      versionCode,
+      url: url(apkName),
+      sha256: record.files[apkName],
+      size: apk.size,
+      blocksV1: record.files[blocksName],
+    },
   };
   if (macRequirement) {
     const zipName = `Overseer-${versionName}-mac-${arch}.zip`;
