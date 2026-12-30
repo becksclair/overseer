@@ -54,6 +54,7 @@ import {
   placeOutboundPhoneErrandToolName,
 } from "./outbound-errand.ts";
 import { endPhoneCallToolName, sendDtmfToolName } from "./phone-call-tools.ts";
+import { removeAppointment, saveAppointment } from "./phone-appointments.ts";
 import { phoneContactsTool } from "./phone-contacts.ts";
 import { phoneFileReadNames, saveToPhone } from "./phone-files.ts";
 import { phoneTextsTool } from "./phone-texts.ts";
@@ -213,6 +214,9 @@ export const SILENT_OWNER_RULES: ReadonlyMap<string, SilentOwnerRule> = new Map<
   [CLOSE_AGENT_TOOL_NAME, "free"],
   // It adds a file to the owner's own phone and replaces none.
   [saveToPhone.name, "free"],
+  // The same for their own calendar, where it can change or remove only what she put there.
+  [saveAppointment.name, "free"],
+  [removeAppointment.name, "free"],
   // On the owner's own screen, or in this conversation alone.
   [showInConversation.name, "free"],
   [sceneHostTool.name, "free"],

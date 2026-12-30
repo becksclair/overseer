@@ -31,7 +31,8 @@ const slot = {
   start: "2026-12-24T20:00:00+01:00",
   end: "2026-12-24T21:30:00+01:00",
 };
-const saved = "- Calendar: Event saved for Thursday, 24 December 2026, 20:00–21:30.";
+const saved =
+  '- Calendar: Event saved in "PA Calendar" for Thursday, 24 December 2026, 20:00–21:30.';
 const LOOKED = "It was in your calendar already.";
 const missing = "- Calendar: No event was saved. Add it yourself if you want one.";
 const confirmed: ErrandReview = { verdict: "agreed", commitment: "made", evidence: 0 };
@@ -66,6 +67,8 @@ async function bookingCall(
     onRead?: () => void;
     /** Answers each event the calendar is sent. */
     google?: (attempt: number) => Response | Promise<Response>;
+    /** The owner's phone saves instead, and answers this. */
+    phone?: (args: unknown) => object;
     mandate?: PhoneErrandMandate;
     calendarSaveWaitMs?: number;
     /**
@@ -113,7 +116,8 @@ async function bookingCall(
   let isAsked: boolean | undefined;
   let review = "review" in options ? options.review : confirmed;
   let backReview = confirmed;
-  const calendar = paCalendarCreateEvent(
+  const { phone } = options;
+  const google = paCalendarCreateEvent(
     { paCalendarId: "bookings@group.calendar.google.com" },
     {
       accessToken: async () => "token",
@@ -130,6 +134,9 @@ async function bookingCall(
       },
     },
   );
+  const calendar = phone
+    ? { bind: () => ({ tools: [], invoke: async (_: string, args: unknown) => phone(args) }) }
+    : google;
   const dials: string[] = [];
   const plans = options.objective ? new SessionPlanStore(ledger.database) : undefined;
   const owners = { voiceSessionId: "owner", threadGeneration: 1, updatedBy: "user" } as const;
@@ -335,7 +342,8 @@ async function bookingCall(
     ledger,
     errandId,
     /** The operator saves the event while the call is up. */
-    save: () => binding.invoke(paCalendarCreateEventToolName, slot, { toolCallId: "save" }),
+    save: (more: object = {}) =>
+      binding.invoke(paCalendarCreateEventToolName, { ...slot, ...more }, { toolCallId: "save" }),
     cancel: () =>
       ledger.phoneErrands.updateErrand(errandId, { state: "cancelled", updatedAt: now }),
     /** The owner goes on with the venue themselves. */
@@ -1412,6 +1420,39 @@ test("a save that failed during the call is tried once more, under the same even
   expect(down.sent).toHaveLength(1);
 });
 
+test.each([
+  ["is kept", { isKept: true }, "Not saved yet, because your phone could not do it."],
+  [
+    "cannot go where she said",
+    { calendars: ["Family"] },
+    "The event could not be saved. Your phone can write to these calendars: Family.",
+  ],
+])("one that %s on the phone is not sent again after the call", async (_, why, told) => {
+  const asked: unknown[] = [];
+  const phone = (args: unknown) => {
+    asked.push(args);
+    return { kind: "unavailable", reason: "Not done.", ...why };
+  };
+  const call = await bookingCall({ phone });
+  await call.save({ calendar: "Club" });
+  expect(await call.hangUp()).toContain(told);
+  expect(asked).toEqual([{ ...slot, calendar: "Club" }]);
+});
+
+test("one that failed on the phone is tried again in the calendar that she named", async () => {
+  const asked: object[] = [];
+  const phone = (args: unknown) => {
+    asked.push(args as object);
+    return asked.length === 1
+      ? { kind: "unavailable", reason: "Not done." }
+      : { kind: "untrusted", data: { eventId: "entry", calendarName: "Club", ...slot } };
+  };
+  const call = await bookingCall({ phone });
+  await call.save({ calendar: "Club" });
+  expect(await call.hangUp()).toContain('Event saved in "Club" for');
+  expect(asked).toMatchObject([{ calendar: "Club" }, { calendar: "Club" }]);
+});
+
 test("a save whose answer was lost is never reported as failed", async () => {
   const unknown = "its result is unknown. Check the calendar.";
   // The event got through, and the reader estimates a longer dinner than she did.
@@ -1880,7 +1921,9 @@ test.each([
   const report = (await call.hangUp())!;
   const named = zone ? ` (${zone})` : "";
   expect(report.split("\n")).toContain(`- ETA / Time: 17:00${named}`);
-  expect(report).toContain(`Event saved for Thursday, 7 January 2027, 17:00–17:30${named}.`);
+  expect(report).toContain(
+    `Event saved in "PA Calendar" for Thursday, 7 January 2027, 17:00–17:30${named}.`,
+  );
 });
 
 test("an hour the call left open names the zone too", async () => {

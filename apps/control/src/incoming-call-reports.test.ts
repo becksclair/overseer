@@ -476,9 +476,9 @@ async function asksToSave(
 test.each<[string, object, AppointmentReading | undefined, string]>([
   [
     "sky",
-    { kind: "untrusted", data: { eventId: "event-1", ...VISIT } },
+    { kind: "untrusted", data: { eventId: "event-1", calendarName: "Family", ...VISIT } },
     undefined,
-    "7 January 2099 at 17:00–18:30 is in your calendar. It was not checked against what was said on the call.",
+    '7 January 2099 at 17:00–18:30 is in your calendar "Family". It was not checked against what was said on the call.',
   ],
   [
     "marta",

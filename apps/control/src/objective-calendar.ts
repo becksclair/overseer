@@ -15,7 +15,7 @@ export const occasion = z
   .describe(
     "Leave out for the main appointment. For additional appointments use the same key across changes of time or venue.",
   );
-const entrySchema = createEventInputSchema.extend({ occasion });
+type SaveSchema = typeof createEventInputSchema;
 const times = z.looseObject({
   start: z.iso.datetime({ offset: true }),
   end: z.iso.datetime({ offset: true }),
@@ -31,11 +31,16 @@ export function goalCalendar(
   ownerZone: string | undefined,
   grants: ObjectiveGrants,
 ): ObjectiveToolOffer {
+  const save = calendar.tools.find((tool) => tool.name === paCalendarCreateEventToolName);
+  // The owner's phone takes the name of a calendar too.
+  const entrySchema = ((save?.inputSchema ?? createEventInputSchema) as SaveSchema).extend({
+    occasion,
+  });
   return {
     grant: { id, allows: current },
     effectOf: () => "grant",
     binding: {
-      tools: calendar.tools.some((t) => t.name === paCalendarCreateEventToolName)
+      tools: save
         ? [
             {
               name: paCalendarCreateEventToolName,

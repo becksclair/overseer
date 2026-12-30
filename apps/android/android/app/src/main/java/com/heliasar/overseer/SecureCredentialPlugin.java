@@ -83,7 +83,9 @@ import org.json.JSONObject;
     name = "SecureCredential",
     permissions = {
         @Permission(alias = "microphone", strings = Manifest.permission.RECORD_AUDIO),
-        @Permission(alias = "calendar", strings = Manifest.permission.READ_CALENDAR),
+        @Permission(alias = "calendar", strings = {
+            Manifest.permission.READ_CALENDAR, Manifest.permission.WRITE_CALENDAR
+        }),
         @Permission(alias = "texts", strings = {Manifest.permission.READ_SMS, Manifest.permission.RECEIVE_SMS}),
         @Permission(alias = "contacts", strings = Manifest.permission.READ_CONTACTS),
         @Permission(alias = "photos", strings = {
@@ -171,6 +173,7 @@ public class SecureCredentialPlugin extends Plugin {
     }
 
     private CallCalendarWatch callCalendar;
+    private boolean askedToAdd;
     /**
      * Asks again once the owner is back from the page where Android lifts its restriction. Android
      * can end this page in the meantime. `PhoneTexts.askAgain` outlives that.
@@ -1200,22 +1203,40 @@ public class SecureCredentialPlugin extends Plugin {
             }
             if (call.getBoolean("settings", false)) {
                 openAppPage(activity);
-            } else if (call.getBoolean("enabled", false) && !CallCalendar.permitted(activity)) {
-                requestPermissionForAlias("calendar", call, "calendarDecision");
+            } else if (call.getBoolean("enabled", false)
+                    ? !(CallCalendar.permitted(activity) && PhoneAppointments.permitted(activity))
+                    : call.getBoolean("enabled") == null && lacksOnlyAdding(activity)) {
+                requestPermissionForAlias("calendar", call, "calendarAllowed");
                 return;
             }
             calendarDecision(call);
         });
     }
 
-    @PermissionCallback private void calendarDecision(PluginCall call) {
+    /**
+     * Sharing from before appointments could be added has only the permission to read. Android then
+     * gives the other one of the pair without a dialog. Asked once, as the answer resumes the app.
+     */
+    private boolean lacksOnlyAdding(Activity activity) {
+        if (askedToAdd || !CallCalendar.enabled(activity) || PhoneAppointments.permitted(activity)) return false;
+        return askedToAdd = true;
+    }
+
+    @PermissionCallback private void calendarAllowed(PluginCall call) {
+        // An appointment can have waited for this.
+        if (call.getBoolean("enabled") == null) CalendarChanges.sync(getContext());
+        calendarDecision(call);
+    }
+
+    private void calendarDecision(PluginCall call) {
         Boolean enabled = call.getBoolean("enabled");
         if (enabled != null) {
             CallCalendar.enable(getContext(), enabled);
             CalendarChanges.sync(getContext());
         }
         call.resolve(new JSObject().put("enabled", CallCalendar.enabled(getContext()))
-            .put("permission", CallCalendar.permitted(getContext()) ? "allowed" : "off"));
+            .put("permission", !CallCalendar.permitted(getContext()) ? "off"
+                : PhoneAppointments.permitted(getContext()) ? "allowed" : "reading only"));
     }
 
     /** Android's page about this app, with its permissions. */

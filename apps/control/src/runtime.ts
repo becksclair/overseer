@@ -12033,6 +12033,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       noteApprovalCard(change);
   };
   const speechPending = (id: string) => options.openAiRealtime?.ownerSpeechPending?.(id) === true;
+  if (options.phoneAppointments)
+    options.phoneAppointments.tellOwner = (text, turnId) =>
+      void service
+        .deliverOwnerChatMessage({ text: text(service.ownerChatLanguage({})), turnId })
+        .catch((error: unknown) => options.onError?.(error));
   try {
     service = createControlService({
       ...options,

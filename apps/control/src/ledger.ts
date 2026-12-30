@@ -199,6 +199,7 @@ import {
 import { createT3Watches } from "./t3-watch-store.ts";
 import { migrateWatchRules } from "./watch-rule-store.ts";
 import { migrateJobAlerts } from "./job-alerts.ts";
+import { createPhoneAppointments, forgetPhoneAppointments } from "./phone-appointments.ts";
 import { forgetPhoneContacts, migratePhoneContacts } from "./phone-contacts.ts";
 import { forgetPhoneFiles, migratePhoneFiles } from "./phone-files.ts";
 import { forgetPhoneTexts, migratePhoneTexts } from "./phone-texts.ts";
@@ -1318,6 +1319,7 @@ export class Ledger {
     createCodingStarts(this.database);
     createT3Watches(this.database);
     createCardWaits(this.database);
+    createPhoneAppointments(this.database);
     this.addSteerColumn();
     addQuestionColumns(this.database);
     migrateOwnWriting(this.database);
@@ -3132,6 +3134,7 @@ export class Ledger {
       forgetPhoneTexts(this.database, deviceId);
       forgetPhoneContacts(this.database, deviceId);
       forgetPhoneFiles(this.database, deviceId);
+      forgetPhoneAppointments(this.database, deviceId);
       this.database.query("DELETE FROM android_handoff_tokens WHERE device_id = ?").run(deviceId);
       this.database.query("DELETE FROM android_handoffs WHERE device_id = ?").run(deviceId);
       this.database
