@@ -140,6 +140,8 @@ export type FunctionOutputPrompts = {
   /** What came back on a question that she had spoken about herself by then. */
   readonly answeredMeanwhile: (about: string) => string;
   readonly completedAlreadyGiven: string;
+  /** Closes the hand-off of work that ended without a word for them. */
+  readonly completedSilently: string;
   /** Closes the hand-off of something that came in once they had said goodbye. */
   readonly afterGoodbye: string;
   readonly completedWrapUpThinking: string;
@@ -375,6 +377,7 @@ export type OpenAiLivePrompts = {
   // Additional model-facing guidance that surrounds the named prompt entries.
   readonly desktopStatus: DesktopStatusPrompts;
   readonly endingCallNote: string;
+  readonly hangUpFailed: string;
   readonly desktopHeldChange: string;
   readonly desktopIdlePrompt: string;
   readonly androidScreenNotNeeded: string;
@@ -1004,6 +1007,8 @@ const EN_PROMPTS: OpenAiLivePrompts = {
       `You have already spoken about this on the call. This came back on it: “${about}”`,
     completedAlreadyGiven:
       "That work has now finished. You were given all of its answer before. No separate reply.",
+    completedSilently:
+      "That work has now finished, and there is nothing to tell them about it. No separate reply.",
     afterGoodbye:
       "They have said goodbye. What came of this waits for them in the app. No separate reply.",
     completedWrapUpThinking:
@@ -1172,6 +1177,8 @@ speech>>>`,
       } Tell her where it stands in one short sentence, naming the task in a few words. Don't call any step done, guess what's left or repeat an answer you just gave.`,
   },
   endingCallNote: "The caller is ending this call. Say a short goodbye if you haven't already.",
+  hangUpFailed:
+    "You tried to end this call for the caller, and that did not work. The call is still open. Tell them so in a few words, and that they can end it in the app.",
   desktopHeldChange: "The Mac task is paused. Ask which change the caller wants to keep.",
   desktopIdlePrompt: "What would you like me to do?",
   androidScreenNotNeeded:

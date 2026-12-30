@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import type { EventEnvelope, PhoneLineCallCommandAck } from "@overseer/protocol";
+import { errandTexts } from "./errand-texts.ts";
 import { makeSettings, ringsAbout } from "./outbound-errand-fixture.ts";
 import type { BusinessCallChoice } from "./worker-profiles.ts";
 import {
@@ -231,5 +232,113 @@ describe("errand notifications", () => {
     const [item] = lab.errands.store.listInboxItems({ nowIso: lab.clock.now.toISOString() });
     expect(item!.openItems!.length).toBeGreaterThan(1);
     expect(item!.openItems!.join(" ")).toContain(said);
+  });
+});
+
+/** The errand is of a Spanish chat that is closed, and the owner has an English one open. */
+function elsewhere(sheMayWrite: boolean, options: Partial<OutboundErrandOrchestratorOptions>) {
+  const posts: string[] = [];
+  const hers: string[] = [];
+  const lab = setup({
+    ownerLocale: () => "es-ES",
+    chatLocale: () => "en",
+    ownPosts: { mayTell: () => sheMayWrite, tell: (_, key) => void hers.push(key) },
+    deliverOwnerChat: async ({ text }) => {
+      posts.push(text);
+      return { delivered: true, persisted: true, liveClients: 1, pushSent: false };
+    },
+    ...options,
+  });
+  const items = () => lab.errands.store.listInboxItems({ nowIso: lab.clock.now.toISOString() });
+  return { ...lab, posts, hers, items };
+}
+
+describe("an errand whose chat is closed while another is open", () => {
+  const [own, open] = [errandTexts("es-ES"), errandTexts("en")];
+
+  const agreed = { judgeErrand: async () => ({ verdict: "agreed", evidence: 0 }) as const };
+
+  test("has its report in its own language if she writes of it there herself", async () => {
+    const lab = elsewhere(true, agreed);
+    await call(lab, {}, [venueSays("Yes, that is booked.")]);
+    expect(lab.posts).toEqual([]);
+    expect(lab.hers).toHaveLength(1);
+    expect(lab.items()).toMatchObject([{ lockScreenSummary: own.lockScreen.confirmed }]);
+  });
+
+  test("has it in that of the open one if the report goes there", async () => {
+    const lab = elsewhere(false, agreed);
+    await call(lab, {}, [venueSays("Yes, that is booked.")]);
+    expect(lab.posts).toEqual([expect.stringContaining(`${open.report.goal}: `)]);
+    expect(lab.items()).toMatchObject([{ lockScreenSummary: open.lockScreen.confirmed }]);
+  });
+
+  test.each([
+    ["nobody answered and she calls again", { maxRetryAttempts: 2 }, undefined, {}],
+    [
+      "they are to call back",
+      {},
+      [venueSays("We will call you back in an hour.")],
+      { judgeErrand: async () => ({ verdict: "callback", evidence: 0 }) as const },
+    ],
+  ] as const)(
+    "has it in that of the open one if the errand goes on, as when %s",
+    async (_, policy, events, options) => {
+      const lab = elsewhere(true, options);
+      await call(lab, policy, events && [...events]);
+      expect(lab.hers).toEqual([]);
+      expect(lab.posts).toEqual([expect.stringContaining(`${open.report.goal}: `)]);
+    },
+  );
+
+  test("has its report in its own language if they are to call back and the owner stopped it", async () => {
+    const lab = elsewhere(true, {
+      judgeErrand: async () => {
+        // The owner decides while the call is up.
+        const [errand] = lab.errands.store.listErrands();
+        lab.errands.store.setOwnerCancelledLive(
+          errand!.errandId,
+          true,
+          lab.clock.now.toISOString(),
+        );
+        return { verdict: "callback", evidence: 0 } as const;
+      },
+    });
+    const errandId = await call(lab, {}, [venueSays("We will call you back in an hour.")]);
+    expect(lab.errands.getErrand(errandId)?.state).toBe("cancelled");
+    expect(lab.posts).toEqual([]);
+    expect(lab.hers).toHaveLength(1);
+    expect(lab.items()).toMatchObject([{ lockScreenSummary: own.lockScreen.waiting }]);
+  });
+
+  test.each([true, false])(
+    "tells that the venue never called back where that is read (by herself: %p)",
+    async (sheMayWrite) => {
+      const lab = elsewhere(sheMayWrite, {});
+      lab.errands.store.createErrand({
+        errandId: "waiting",
+        originatingSessionId: "closed",
+        venueName: "Restaurante A",
+        normalizedPhone: VENUE,
+        goal: "Book a table",
+        state: "awaiting_venue_callback",
+        callbackExpectedUntil: "2026-12-21T08:00:00.000Z",
+        retryCount: 1,
+        policy: { maxRetryAttempts: 1 },
+      });
+      await lab.errands.processScheduledWork(lab.clock.now);
+      const { title } = sheMayWrite ? own : open;
+      expect(lab.posts).toHaveLength(sheMayWrite ? 0 : 1);
+      expect(lab.items()).toMatchObject([{ title: `Restaurante A — ${title.noConfirmedAnswer}` }]);
+    },
+  );
+
+  test("leaves in its own language what only the inbox has", async () => {
+    const lab = elsewhere(false, {});
+    await call(lab, { maxRetryAttempts: 2 }, undefined);
+    lab.line.answer = async () => ({ ok: false, error: "Not ready" });
+    lab.clock.now = new Date("2026-12-21T09:25:00.000Z");
+    await lab.errands.processScheduledWork(lab.clock.now);
+    expect(lab.notified()).toEqual([`Restaurante A — ${own.title.notCalled}`]);
   });
 });

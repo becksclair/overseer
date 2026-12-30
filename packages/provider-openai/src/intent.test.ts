@@ -2080,6 +2080,24 @@ test("a promise is judged beside what runs and what is done", async () => {
   for (const text of [both, done]) expect(text).not.toContain(NONE);
 });
 
+/** What it makes of her word that something gets done, once the call is over. */
+async function afterTheCall(left: { choice: string; confidence: number }) {
+  const { bodies, fetcher } = answering([{ choice: "takes_on", confidence: 0.9 }, left]);
+  const isPromised = await createPromiseJudge({ apiKey: "dummy-key", fetch: fetcher })({
+    said: "Hang up now.",
+    reply: "I'll hang up.",
+    askedEarlier: [],
+    isCallOver: true,
+  });
+  expect(bodies).toMatchObject([{ questions: [{ name: "takes_on" }, { name: "left" }] }]);
+  return isPromised;
+}
+test("once the call is over, a promise to end it is met, and in doubt a job is not lost", async () => {
+  expect(await afterTheCall({ choice: "nothing", confidence: 0.9 })).toBe(false);
+  expect(await afterTheCall({ choice: "nothing", confidence: 0.6 })).toBe(true);
+  expect(await afterTheCall({ choice: "more", confidence: 0.9 })).toBe(true);
+});
+
 test("only a rule that the owner wants themselves is changed, and a failure is not taken for a no", async () => {
   const errors: unknown[] = [];
   const ask = (answers: { choice: string; confidence: number }[], before?: string) =>

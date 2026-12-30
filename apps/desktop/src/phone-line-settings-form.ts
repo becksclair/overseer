@@ -33,6 +33,7 @@ export type PhoneLineDraft = {
   kateSurname: string;
   ownerPhoneNumbers: string[];
   ownerNumberTestBypass: boolean;
+  askOwnerPassphrase?: boolean;
   paCalendarName: string;
   paCalendarId: string | null;
   answerRingDelay: number;
@@ -146,6 +147,7 @@ export function buildPhoneLineUpdatePayload(
     kateSurname: draft.kateSurname,
     ownerPhoneNumbers: draft.ownerPhoneNumbers,
     ownerNumberTestBypass: draft.ownerNumberTestBypass,
+    askOwnerPassphrase: draft.askOwnerPassphrase,
     paCalendarName: draft.paCalendarName,
     paCalendarId: draft.paCalendarId,
     answerRingDelay: draft.answerRingDelay,

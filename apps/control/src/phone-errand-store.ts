@@ -42,6 +42,7 @@ import { z } from "zod";
 import type { CallEnding } from "./call-end.ts";
 import { openCodingQuestions } from "./coding-starts.ts";
 import { errandTexts } from "./errand-texts.ts";
+import { LEFT_OPEN } from "./goal-texts.ts";
 import { ledgerHint } from "./ledger-hint.ts";
 import type { OutboundCallOutcome } from "./outbound-errand.ts";
 import { migratePhoneAuthThrottle } from "./phone-auth-throttle.ts";
@@ -100,12 +101,20 @@ function toOptionalCanonicalUtcIso(value: string | null | undefined): string | n
 }
 
 /** Nobody reviewed the interrupted call, so anything it settled is in doubt. */
-function interruptedBrief({ brief, commitmentLocked }: PhoneErrandRecord) {
+function interruptedBrief(
+  { brief, commitmentLocked }: PhoneErrandRecord,
+  options?: { keepQuestionAuthority?: boolean },
+) {
   if (!brief) return null;
   const earlier = brief.earlierCommitment ?? (commitmentLocked ? "made" : undefined);
+  const keepQuestionAuthority = Boolean(
+    options?.keepQuestionAuthority && !brief.toPutRight && earlier !== "made",
+  );
   return {
     ...brief,
-    checkStatusFirst: true,
+    ...(keepQuestionAuthority
+      ? { checkStatusFirst: brief.checkStatusFirst || undefined }
+      : { checkStatusFirst: true }),
     earlierCommitment: earlier === "made" ? ("made" as const) : ("possible" as const),
   };
 }
@@ -1139,6 +1148,25 @@ export class PhoneErrandStore {
       .query("UPDATE phone_errands SET commitment_locked = 1, updated_at = ? WHERE errand_id = ?")
       .run(toCanonicalUtcIso(nowIso), errandId);
     return result.changes > 0;
+  }
+
+  /**
+   * Lifts a precautionary commitment lock only after a status call proved nothing stands at the
+   * venue. Never unlocks an errand whose earlier commitment was confirmed (`made`).
+   */
+  clearPossibleCommitmentLock(errandId: string, nowIso = new Date().toISOString()): boolean {
+    return this.#runTx(() => {
+      const existing = this.getErrand(errandId);
+      if (!existing || !existing.commitmentLocked || existing.brief?.earlierCommitment === "made") {
+        return false;
+      }
+      const updatedAt = toCanonicalUtcIso(nowIso);
+      const result = this.#database
+        .query("UPDATE phone_errands SET commitment_locked = 0, updated_at = ? WHERE errand_id = ?")
+        .run(updatedAt, errandId);
+      if (result.changes > 0) this.#errandChanged(existing.originatingSessionId, errandId);
+      return result.changes > 0;
+    });
   }
 
   recordAttempt(input: {
@@ -2432,6 +2460,80 @@ export class PhoneErrandStore {
     });
   }
 
+  /** Records whether the next dial for this errand was explicitly restricted to status-only by the owner. */
+  setOwnerStatusOnly(
+    errandId: string,
+    statusOnly: boolean,
+    nowIso = new Date().toISOString(),
+  ): void {
+    const canonicalNow = toCanonicalUtcIso(nowIso);
+    this.#database
+      .query(
+        `
+        INSERT INTO phone_errand_effects (
+          effect_key, errand_id, effect_type, status, external_ref, payload_hash, created_at, completed_at
+        ) VALUES (?, ?, 'inbox_upsert', 'completed', NULL, ?, ?, ?)
+        ON CONFLICT(effect_key) DO UPDATE SET
+          payload_hash = excluded.payload_hash,
+          completed_at = excluded.completed_at
+      `,
+      )
+      .run(
+        `owner_status_only:${errandId}`,
+        errandId,
+        statusOnly ? "1" : "0",
+        canonicalNow,
+        canonicalNow,
+      );
+  }
+
+  /** Whether the owner explicitly asked for the next call to check status only without booking elsewhere. */
+  isOwnerStatusOnly(errandId: string): boolean {
+    const row = this.#database
+      .query<{ payload_hash: string }, [string]>(
+        "SELECT payload_hash FROM phone_errand_effects WHERE effect_key = ?",
+      )
+      .get(`owner_status_only:${errandId}`);
+    return row?.payload_hash === "1";
+  }
+
+  /** Records whether the owner asked to cancel an active or dialing call so wrap-up never auto-redials. */
+  setOwnerCancelledLive(
+    errandId: string,
+    cancelled: boolean,
+    nowIso = new Date().toISOString(),
+  ): void {
+    const canonicalNow = toCanonicalUtcIso(nowIso);
+    this.#database
+      .query(
+        `
+        INSERT INTO phone_errand_effects (
+          effect_key, errand_id, effect_type, status, external_ref, payload_hash, created_at, completed_at
+        ) VALUES (?, ?, 'inbox_upsert', 'completed', NULL, ?, ?, ?)
+        ON CONFLICT(effect_key) DO UPDATE SET
+          payload_hash = excluded.payload_hash,
+          completed_at = excluded.completed_at
+      `,
+      )
+      .run(
+        `owner_cancelled_live:${errandId}`,
+        errandId,
+        cancelled ? "1" : "0",
+        canonicalNow,
+        canonicalNow,
+      );
+  }
+
+  /** Whether the owner asked to cancel the active or dialing call for this errand. */
+  isOwnerCancelledLive(errandId: string): boolean {
+    const row = this.#database
+      .query<{ payload_hash: string }, [string]>(
+        "SELECT payload_hash FROM phone_errand_effects WHERE effect_key = ?",
+      )
+      .get(`owner_cancelled_live:${errandId}`);
+    return row?.payload_hash === "1";
+  }
+
   /**
    * Startup crash recovery:
    * - Stale `dialing` / `active` errands from a previous daemon crash transition safely to
@@ -2465,15 +2567,20 @@ export class PhoneErrandStore {
       for (const row of staleRows) {
         const existing = rowToErrand(row);
         const lockCommitment = existing.commitmentLocked || existing.state === "active";
-        const pendingQuestion =
-          existing.pendingQuestion ??
-          "Daemon restarted while call was in progress; verify current status with the venue before taking any action — DO NOT place a duplicate order.";
+        const pendingQuestion = existing.pendingQuestion ?? LEFT_OPEN.callCutOff;
+        const hasPendingCard = Boolean(this.getPendingDecisionCardForErrand(existing.errandId));
         const updated = this.updateErrand(existing.errandId, {
           state: "uncertain",
           outcomeClassification: "uncertain",
           activePhoneSessionId: null,
           commitmentLocked: lockCommitment,
-          brief: interruptedBrief(existing),
+          brief: interruptedBrief(existing, {
+            keepQuestionAuthority:
+              hasPendingCard &&
+              existing.state === "active" &&
+              !this.isOwnerCancelledLive(existing.errandId) &&
+              !this.isOwnerStatusOnly(existing.errandId),
+          }),
           pendingQuestion,
           updatedAt: canonicalNow,
         });
@@ -2525,8 +2632,7 @@ export class PhoneErrandStore {
               activePhoneSessionId: null,
               commitmentLocked: true,
               brief: interruptedBrief(errand),
-              pendingQuestion:
-                "Previous dial or commitment was interrupted before completion; CHECK STATUS FIRST — DO NOT PLACE A DUPLICATE ORDER.",
+              pendingQuestion: LEFT_OPEN.dialCutOff,
               updatedAt: canonicalNow,
             });
             if (updated && !recoveredById.has(updated.errandId))

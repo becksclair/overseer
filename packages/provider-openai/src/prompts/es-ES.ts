@@ -553,6 +553,8 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
       `Ya has hablado de esto en la llamada. Esto es lo que ha llegado sobre ello: «${about}»`,
     completedAlreadyGiven:
       "Ese trabajo ya ha terminado. Ya se te había dado toda la respuesta. No hace falta una respuesta aparte.",
+    completedSilently:
+      "Ese trabajo ya ha terminado y no hay nada que contarle de él. No hace falta una respuesta aparte.",
     afterGoodbye:
       "Ya se ha despedido. Lo que ha salido de esto le espera en la app. No hace falta una respuesta aparte.",
     completedWrapUpThinking:
@@ -710,6 +712,8 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
   },
   endingCallNote:
     "Quien llama está terminando esta llamada. Di una despedida corta si no lo has hecho ya.",
+  hangUpFailed:
+    "Has intentado terminar esta llamada por quien llama y no ha funcionado. La llamada sigue abierta. Díselo en pocas palabras, y que puede terminarla en la aplicación.",
   desktopHeldChange:
     "La tarea del Mac está en pausa. Pregunta qué cambio quiere conservar quien llama.",
   desktopIdlePrompt: "¿Qué quieres que haga?",

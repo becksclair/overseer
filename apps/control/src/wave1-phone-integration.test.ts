@@ -120,7 +120,11 @@ class FakeRealtime extends FakePhoneRealtime {
 async function openPhoneSession(
   fixture: Awaited<ReturnType<typeof createWave1Fixture>>,
   sessionId: string,
-  extra: {
+  {
+    type = "start",
+    ...extra
+  }: {
+    type?: "start" | "resume";
     sessionChannel?: "standard" | "phone_call";
     callerNumber?: string | null;
     callDirection?: "inbound" | "outbound";
@@ -129,7 +133,7 @@ async function openPhoneSession(
 ) {
   const socket = await ControlSocket.open(`ws://127.0.0.1:${fixture.runtime.port!}/v1/control`);
   socket.send({
-    type: "start",
+    type,
     sessionId,
     provider: "openai",
     owner: "desktop",
@@ -170,6 +174,7 @@ async function requireOwnerPassphrase(fixture: Wave1Fixture): Promise<void> {
   await putPhoneLineSettings(fixture.runtime, {
     ownerPhoneNumbers: [OWNER_NUMBER],
     ownerNumberTestBypass: false,
+    askOwnerPassphrase: true,
     ownerPassphrase: PASSPHRASE,
   });
 }
@@ -730,6 +735,7 @@ describe("Wave 1 phone end-to-end integration", () => {
       await putPhoneLineSettings(fixture.runtime, {
         ownerPhoneNumbers: [OWNER_NUMBER],
         ownerNumberTestBypass: false,
+        askOwnerPassphrase: true,
         ownerPassphrase: PASSPHRASE,
         martaSurname: "Navarro",
         kateSurname: "Mercer",
@@ -873,11 +879,11 @@ describe("Wave 1 phone end-to-end integration", () => {
         });
         const followupData = (followupResult as { data: { bullet: string } }).data;
         expect(followupData.bullet).not.toContain(PASSPHRASE);
-        expect(followupData.bullet).not.toContain("ES91 2100");
+        expect(followupData.bullet).not.toContain(TEST_IBAN);
         expect(followupData.bullet).toContain(REDACTED_PASSPHRASE_MARKER);
         const nowText = readFileSync(join(fixture.vault, NOW_FOLLOWUP_NOTE_PATH), "utf8");
         expect(nowText).not.toContain(PASSPHRASE);
-        expect(nowText).not.toContain("ES91 2100");
+        expect(nowText).toContain(TEST_IBAN);
         expect(nowText).toContain(REDACTED_PASSPHRASE_MARKER);
         expect(nowText).toContain("Call back about");
 
@@ -936,7 +942,8 @@ describe("Wave 1 phone end-to-end integration", () => {
           source: "pa_calendar",
           data: {
             calendarName: "Custom PA Bookings",
-            eventId: "pa-evt-1",
+            // The calendar keeps the id that the line chose for the event.
+            eventId: expect.stringMatching(/^[0-9a-f]{32}$/),
           },
         });
         expect(fixture.calendarPhoneLineBindings).toContainEqual({
@@ -1011,7 +1018,7 @@ describe("Wave 1 phone end-to-end integration", () => {
     }
   });
 
-  test("external_public outbound call exposes escalate_to_owner, injects outboundBrief, and scrubs passphrase/IBAN", async () => {
+  test("external_public outbound call exposes escalate_to_owner, injects outboundBrief, and scrubs the passphrase", async () => {
     const fixture = await createWave1Fixture({ phoneLinePersona: "kate-public" });
     const sessionId = "wave1-outbound-public";
     const outboundBrief =
@@ -1020,6 +1027,7 @@ describe("Wave 1 phone end-to-end integration", () => {
       await putPhoneLineSettings(fixture.runtime, {
         ownerPhoneNumbers: [OWNER_NUMBER],
         ownerNumberTestBypass: false,
+        askOwnerPassphrase: true,
         ownerPassphrase: PASSPHRASE,
         kateSurname: "Mercer",
       });
@@ -1117,9 +1125,8 @@ describe("Wave 1 phone end-to-end integration", () => {
         expect(escalation.sessionId).toBe(sessionId);
         expect(escalation.urgency).toBe("high");
         expect(escalation.summary).not.toContain(PASSPHRASE);
-        expect(escalation.summary).not.toContain("ES91 2100");
+        expect(escalation.summary).toContain(TEST_IBAN);
         expect(escalation.summary).toContain(REDACTED_PASSPHRASE_MARKER);
-        expect(escalation.summary).toContain("[REDACTED]");
         expect(escalation.question).not.toContain(PASSPHRASE);
         expect(escalation.question).toContain(REDACTED_PASSPHRASE_MARKER);
         expect(JSON.stringify(escalationResult)).not.toContain(PASSPHRASE);
@@ -1171,6 +1178,7 @@ describe("Wave 1 phone end-to-end integration", () => {
         const tool = bindOwnerEscalationTool({
           sessionId,
           isAuthorized: () => true,
+          ownerLanguage: "en",
           onEscalate: async () => undefined,
         });
         for (const told of [voice, operator, tool.tools[0]!.description]) {
@@ -1202,6 +1210,60 @@ describe("Wave 1 phone end-to-end integration", () => {
       }
     },
   );
+
+  test.each([
+    ["Spanish", "marta", false],
+    ["English", "sky", false],
+    ["English", "marta", true],
+    ["Spanish", "sky", true],
+  ])("a call asks in %s for %s, another chat open: %p", async (language, persona, isOpen) => {
+    const fixture = await createWave1Fixture({ phoneLinePersona: "kate-public" });
+    const { ledger } = fixture;
+    const sessionId = "wave1-errand-language";
+    try {
+      startSession(ledger, "wanted-it", { persona });
+      exchange(ledger, "wanted-it", "Call them.", "I will.");
+      startSession(ledger, "used-since", { persona: persona === "sky" ? "marta" : "sky" });
+      exchange(ledger, "used-since", "Hello.", "Hello.");
+      // The question goes to the chat that is open, and to the one that wanted the call if none is.
+      const open = isOpen
+        ? await openPhoneSession(fixture, "used-since", { type: "resume" })
+        : undefined;
+      ledger.phoneErrands.createErrand({
+        errandId: "errand",
+        originatingSessionId: "wanted-it",
+        venueName: "Restaurante Menta",
+        normalizedPhone: "+34910555123",
+        goal: "Book a table",
+        state: "active",
+        activePhoneSessionId: sessionId,
+      });
+      const session = await openPhoneSession(fixture, sessionId, {
+        sessionChannel: "phone_call",
+        callerNumber: OWNER_NUMBER,
+        callDirection: "outbound",
+        outboundBrief: "Call Restaurante Menta to book a table.",
+      });
+      try {
+        const operator = await delegateToOperator(
+          fixture,
+          session,
+          sessionId,
+          "language-delegate",
+          "Ask about the terrace.",
+        );
+        const asks = operator.contexts[0]!.tools!.tools.find(
+          ({ name }) => name === "escalate_to_owner",
+        );
+        expect(asks!.description).toContain(`Bex reads all of it in ${language},`);
+      } finally {
+        open?.socket.close();
+        session.socket.close();
+      }
+    } finally {
+      await fixture.close();
+    }
+  });
 
   test("public persona surnames and skyphone skills apply on phone_call sessions for marta-public/kate-public and never on standard sessions", async () => {
     const fixture = await createWave1Fixture({ phoneLinePersona: "marta-public" });
@@ -1537,6 +1599,7 @@ describe("Wave 1 phone end-to-end integration", () => {
     const settings = {
       ownerPhoneNumbers: [OWNER_NUMBER],
       ownerNumberTestBypass: false,
+      askOwnerPassphrase: true,
       ownerPassphrase: PASSPHRASE,
     };
     try {
@@ -2481,6 +2544,7 @@ describe("Wave 1 phone end-to-end integration", () => {
       await putPhoneLineSettings(fixture.runtime, {
         ownerPhoneNumbers: [OWNER_NUMBER],
         ownerNumberTestBypass: false,
+        askOwnerPassphrase: true,
         ownerPassphrase: PASSPHRASE,
         martaSurname: "Navarro",
         kateSurname: "Mercer",
@@ -2627,6 +2691,7 @@ describe("Wave 1 phone end-to-end integration", () => {
     const queuedBinding = bindOwnerEscalationTool({
       sessionId: "esc-queued-session",
       isAuthorized: () => true,
+      ownerLanguage: "en",
       onEscalate: async () => ({
         delivered: false,
         status: "queued",
@@ -2658,6 +2723,7 @@ describe("Wave 1 phone end-to-end integration", () => {
     const voidBinding = bindOwnerEscalationTool({
       sessionId: "esc-void-session",
       isAuthorized: () => true,
+      ownerLanguage: "en",
       onEscalate: () => undefined,
     });
     const voidResult = await voidBinding.invoke(
@@ -2700,6 +2766,7 @@ describe("Wave 1 phone end-to-end integration", () => {
       await putPhoneLineSettings(fixture.runtime, {
         ownerPhoneNumbers: [OWNER_NUMBER],
         ownerNumberTestBypass: false,
+        askOwnerPassphrase: true,
         ownerPassphrase: PASSPHRASE,
         inboundPersonaId: "marta-public",
         outboundPersonaId: "kate-public",

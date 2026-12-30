@@ -4,6 +4,7 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
+import android.app.Person;
 import android.app.Service;
 import android.content.BroadcastReceiver;
 import android.content.Context;
@@ -21,15 +22,22 @@ public final class VoiceCallService extends Service {
     static final String END = "com.heliasar.overseer.END_VOICE";
     static final String ASSISTANT_START = "com.heliasar.overseer.START_ASSISTANT_VOICE";
     static final String STOP_CAMERA = "com.heliasar.overseer.STOP_CAMERA";
-    private static final String CHANNEL = "active_voice";
+    /** The channel of earlier versions. It was silent, so the call was hidden below everything else. */
+    private static final String OLD_CHANNEL = "active_voice";
+    private static final String CHANNEL = "running_call";
+    private static final String ALERT_CHANNEL = "running_call_alert";
     private static final int NOTIFICATION = 14;
+    private static VoiceCallService current;
 
     private String activeCallId;
+    private long connectedAt;
+    private boolean alerting;
     private boolean cameraActive;
     private boolean watchingScreen;
     private final BroadcastReceiver screen = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) {
             if (Intent.ACTION_SCREEN_OFF.equals(intent.getAction())) AssistantVoice.screenOff();
+            else CallWindow.refresh();
         }
     };
 
@@ -55,12 +63,55 @@ public final class VoiceCallService extends Service {
     void promote(String id) {
         activeCallId = id;
         cameraActive = false;
+        connectedAt = 0;
+        alerting = false;
+        current = this;
         updateForeground(false, true);
         if (!watchingScreen) {
             IntentFilter filter = new IntentFilter(Intent.ACTION_SCREEN_OFF);
+            filter.addAction(Intent.ACTION_SCREEN_ON);
+            filter.addAction(Intent.ACTION_USER_PRESENT);
             registerReceiver(screen, filter, Context.RECEIVER_NOT_EXPORTED);
             watchingScreen = true;
         }
+        CallWindow.refresh();
+    }
+
+    /** The voice answered. The time of the call begins. */
+    static void connected(String id) {
+        VoiceCallService service = current;
+        if (service == null || service.connectedAt != 0 || !id.equals(service.activeCallId)) return;
+        service.connectedAt = System.currentTimeMillis();
+        refresh();
+    }
+
+    /** When the voice answered, in the time of `System.currentTimeMillis()`. 0 until then. */
+    static long connectedAt() {
+        VoiceCallService service = current;
+        return service == null ? 0 : service.connectedAt;
+    }
+
+    static VoiceCallService running() { return current; }
+
+    static void refresh() {
+        VoiceCallService service = current;
+        if (service != null) service.updateForeground(service.cameraActive, false);
+    }
+
+    /** Whether the notification itself has to come up, because nothing else shows the call. */
+    static void alert(boolean needed) {
+        VoiceCallService service = current;
+        if (service == null || service.alerting == needed) return;
+        service.alerting = needed;
+        refresh();
+    }
+
+    /** The call is over. Nothing brings its notification back after this. */
+    void end() {
+        activeCallId = null;
+        if (current == this) current = null;
+        stopForeground(STOP_FOREGROUND_REMOVE);
+        stopSelf();
     }
 
     void setCameraActive(boolean active) {
@@ -82,30 +133,37 @@ public final class VoiceCallService extends Service {
         String id = activeCallId;
         if (id == null) return;
         NotificationManager manager = getSystemService(NotificationManager.class);
-        manager.createNotificationChannel(
-            new NotificationChannel(CHANNEL, "Active voice calls", NotificationManager.IMPORTANCE_LOW)
-        );
-        Notification.Builder builder = new Notification.Builder(this, CHANNEL);
+        manager.deleteNotificationChannel(OLD_CHANNEL);
+        // Neither makes a sound: the voice is already in the owner's ear.
+        NotificationChannel quiet = new NotificationChannel(CHANNEL, "Calls", NotificationManager.IMPORTANCE_DEFAULT);
+        NotificationChannel loud = new NotificationChannel(ALERT_CHANNEL, "Calls without a window",
+            NotificationManager.IMPORTANCE_HIGH);
+        for (NotificationChannel channel : new NotificationChannel[] {quiet, loud}) {
+            channel.setSound(null, null);
+            manager.createNotificationChannel(channel);
+        }
         int immutable = PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT;
-        boolean assistant = AssistantVoice.owns(this);
         Intent end = new Intent(this, VoiceCallService.class).setAction(END)
             .setData(Uri.fromParts("overseer-call", id, null)).putExtra("callId", id);
-        builder
+        PendingIntent open = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class)
+            .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP), immutable);
+        CallPersona persona = CallPersona.load(this);
+        Notification.Builder builder = new Notification.Builder(this, alerting ? ALERT_CHANNEL : CHANNEL)
             .setSmallIcon(R.drawable.ic_voice_call)
-            .setContentTitle(withCamera ? "Overseer voice call · Camera on" : "Overseer voice call")
-            .setContentText(
-                withCamera
-                    ? "Live camera is active. Tap to return or turn off camera."
-                    : assistant ? "Assistant voice is active" : "Tap to return to your conversation"
-            )
+            .setContentTitle(persona.name())
+            .setContentText(connectedAt == 0 ? "Calling…" : withCamera ? "On a call · Camera on" : "On a call")
+            .setStyle(Notification.CallStyle.forOngoingCall(
+                new Person.Builder().setName(persona.name()).setIcon(persona.icon(this)).setImportant(true).build(),
+                PendingIntent.getService(this, 0, end, immutable)))
             .setCategory(Notification.CATEGORY_CALL)
-            .setOnlyAlertOnce(true)
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
+            .setContentIntent(open)
+            .setOnlyAlertOnce(!alerting)
             .setOngoing(true);
-        if (!assistant) {
-            Intent open = new Intent(this, MainActivity.class)
-                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-            builder.setContentIntent(PendingIntent.getActivity(this, 0, open, immutable));
-        }
+        // Android leaves a call like this on the screen until the owner has dealt with it.
+        if (alerting) builder.setFullScreenIntent(open, true);
+        if (connectedAt != 0) builder.setWhen(connectedAt).setShowWhen(true).setUsesChronometer(true);
         if (withCamera) {
             Intent stopCamera = new Intent(this, VoiceCallService.class).setAction(STOP_CAMERA)
                 .setData(Uri.fromParts("overseer-camera", id, null)).putExtra("callId", id);
@@ -115,11 +173,6 @@ public final class VoiceCallService extends Service {
                 PendingIntent.getService(this, 1, stopCamera, immutable)
             ).build());
         }
-        builder.addAction(new Notification.Action.Builder(
-            null,
-            "End call",
-            PendingIntent.getService(this, 0, end, immutable)
-        ).build());
         Notification notification = builder.build();
         try {
             int serviceTypes = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
@@ -139,7 +192,8 @@ public final class VoiceCallService extends Service {
     }
 
     @Override public void onTaskRemoved(Intent intent) {
-        if (AssistantVoice.owns(this)) return;
+        // A call from the assistant button did not begin with the app and does not end with it.
+        if (AssistantVoice.owns(this) || CallAudioPlugin.giveBack()) return;
         LiveCameraPlugin.stopFromSystem("task_removed");
         CallAudioPlugin.serviceLost(this);
         stopSelf();
@@ -148,6 +202,7 @@ public final class VoiceCallService extends Service {
     @Override public void onDestroy() {
         if (watchingScreen) unregisterReceiver(screen);
         cameraActive = false;
+        if (current == this) current = null;
         LiveCameraPlugin.stopFromSystem("service_destroyed");
         CallAudioPlugin.serviceLost(this);
         AssistantVoice.serviceLost(this);

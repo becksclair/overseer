@@ -22,14 +22,8 @@ import {
 } from "@overseer/provider-openai";
 import { readCleared, type Cleared } from "./call-limits.ts";
 import type { CallFinding } from "./call-summary.ts";
-import {
-  isCallToOthers,
-  isInCallersReport,
-  isPassedOn,
-  ownerLanguage,
-  whyStopped,
-} from "./caller-messages.ts";
-import { cardLanguage } from "./card-language.ts";
+import { isCallToOthers, isInCallersReport, isPassedOn, whyStopped } from "./caller-messages.ts";
+import { cardLanguage, ownerLanguage } from "./card-language.ts";
 import { inSpokenOrder, startOf } from "./spoken-order.ts";
 import { readRepliesSince } from "./said-elsewhere.ts";
 import { idOf, type SavedThing } from "./done-so-far.ts";
@@ -811,7 +805,9 @@ export class JobAlerts {
         ({ id, at }) => !workers.finished.some((known) => known.id === id && known.at === at),
       );
 
-    const isAnswerTold = isCalledOff || (toldThrough !== null && terminal.createdAt <= toldThrough);
+    const isSilent = terminal.type === "TaskCompleted" && terminal.payload.isSilent;
+    const isAnswerTold =
+      isCalledOff || isSilent || (toldThrough !== null && terminal.createdAt <= toldThrough);
     const cleared = readCleared(this.#database, sessionId);
     const knownAt = this.options.outcomeKnownAt(sessionId, key);
     const isOutcome = knownAt !== undefined;
@@ -911,10 +907,11 @@ export class JobAlerts {
       return { standings, judged, asksThem };
     };
 
-    // The answer can only cover what the job had received by then. That something was not done is
-    // read beside it all the same: the answer can be about what was done, and leave this out.
+    // The answer can only cover what the job had received by then, and a silent end covers nothing.
+    // That something was not done is read beside it all the same: the answer can be about what was
+    // done, and leave this out.
     const wasAtHand = ({ toldAt }: JobWorkers["finished"][number]) =>
-      toldAt !== undefined && toldAt <= terminal.createdAt;
+      !isSilent && toldAt !== undefined && toldAt <= terminal.createdAt;
     const received = workers.finished.filter(
       (result) =>
         (!isCalledOff || result.isOwed) &&

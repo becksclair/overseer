@@ -306,6 +306,7 @@ test("wrapBinding dynamically reflects a real PhoneTrustGate upgrade after passp
     callId: "call-dynamic-1",
     callerId: "+34669910242",
     ownerPhoneNumbers: ["+34669910242"],
+    askOwnerPassphrase: true,
     verifier,
     now: () => 1_000,
   });

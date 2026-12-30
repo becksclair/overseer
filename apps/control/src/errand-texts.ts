@@ -207,6 +207,38 @@ const EN = {
     callback: "Call back for status",
     cancel: "Cancel errand",
   },
+  /** A question to the owner before a call or from one. The heading stands above it in the chat. */
+  question: {
+    heading: (venue: string | undefined, isUrgent: boolean) =>
+      `${isUrgent ? "Urgent question" : "Question"} about ${venue ? `the call to ${venue}` : "a call"}:`,
+    needsDecision: "This needs your decision.",
+    howToGoOn: "Please confirm how to proceed.",
+    venue: "the venue",
+    checkNumber: (venue: string) => `The number for ${venue} needs verification.`,
+    confirmNumber: (venue: string, numbers: string) =>
+      `Please confirm the number for ${venue} before I call. The available details are unverified, out of date or conflicting: ${numbers}.`,
+    foundNumber: (venue: string, goal: string, numbers: string) =>
+      `Before calling ${venue} (${goal}), I found ${numbers} only in email, WhatsApp or a single web page, and nothing confirms it.`,
+    dialNumber: (numbers: string) => `Should I dial ${numbers}?`,
+    dialAndUsual: (numbers: string) =>
+      `Should I dial ${numbers}, and what "the usual" order is there?`,
+    dialAndOrder: (numbers: string, order: string) =>
+      `Should I dial ${numbers} and order "${order}"?`,
+    checkOrder: (venue: string) => `Please confirm the order for ${venue}.`,
+    whatToOrder: (venue: string) =>
+      `What should I order at ${venue}? I could not verify your current usual order.`,
+    foundOrder: (venue: string, goal: string) =>
+      `Before calling ${venue} (${goal}), I found the order only in email or WhatsApp receipts, and nothing confirms it.`,
+    orderThat: (order: string) => `Should I order "${order}" and remember it as your usual?`,
+    missing: (venue: string, goal: string) =>
+      `Before calling ${venue} (${goal}), I could not find out everything I need.`,
+    numberOf: (venue: string) => `the phone number for ${venue}`,
+    whichNumber: (venue: string, numbers: string) =>
+      `which phone number to dial for ${venue} (found conflicting numbers: ${numbers})`,
+    usualAt: (venue: string) => `what "the usual" order is for ${venue}`,
+    confirm: (details: readonly string[]) =>
+      `Could you confirm ${details.join(" and ")} so I can place the call?`,
+  },
   inbox: {
     cancelled: (answer: string) => `Errand cancelled per owner instruction: ${answer}`,
     scheduled: (at: string) => `Outside business hours; scheduled to dial at ${at}.`,
@@ -280,6 +312,22 @@ const EN = {
       `This was about ${at}, which has passed. I did not call ${venue}, and the errand is closed.`,
     passesFirst: (venue: string, at: string, opens: string) =>
       `This was about ${at}, but ${venue} can only be called from ${opens}. I did not call, and the errand is closed.`,
+  },
+  /** What the owner reads when a decision from the conversation reaches an errand. */
+  decision: {
+    stillUnclear: "It is still unclear what stands at the venue.",
+    notFound: "No phone errand has that id.",
+    callInProgress: "A call for this errand is already in progress. Wait until it ends.",
+    callStillActiveForStatus:
+      "The venue call is still active. Wait until it ends to request a status call.",
+    wrappingUp: "The last call is still wrapping up. Try again once it finishes.",
+    alreadyScheduled: (venue: string, at: string) =>
+      `A call to ${venue} is already planned for ${at}.`,
+    updatedScheduled: (venue: string, at: string) =>
+      `I updated the planned call to ${venue} (${at}) with your instructions.`,
+    updatedRetry: (venue: string) =>
+      `I updated the queued retry to ${venue} with your instructions.`,
+    sentToLiveCall: (venue: string) => `I passed your answer on to the active call with ${venue}.`,
   },
   outcome: {
     and: (items: readonly string[]) => items.join(" and "),
@@ -576,6 +624,34 @@ const ES: ErrandTexts = {
     callback: "Llamar para saber cómo va",
     cancel: "Cancelar el encargo",
   },
+  question: {
+    heading: (venue, isUrgent) =>
+      `${isUrgent ? "Pregunta urgente" : "Pregunta"} sobre ${venue ? `la llamada a ${venue}` : "una llamada"}:`,
+    needsDecision: "Esto necesita tu decisión.",
+    howToGoOn: "Dime cómo sigo.",
+    venue: "ese local",
+    checkNumber: (venue) => `Hay que comprobar el número de ${venue}.`,
+    confirmNumber: (venue, numbers) =>
+      `Confírmame el número de ${venue} antes de que llame. Lo que hay está sin comprobar, anticuado o se contradice: ${numbers}.`,
+    foundNumber: (venue, goal, numbers) =>
+      `Antes de llamar a ${venue} (${goal}): solo he encontrado ${numbers} en correos, WhatsApp o una única página web, y nada lo confirma.`,
+    dialNumber: (numbers) => `¿Llamo al ${numbers}?`,
+    dialAndUsual: (numbers) => `¿Llamo al ${numbers}? ¿Y qué es «lo de siempre» allí?`,
+    dialAndOrder: (numbers, order) => `¿Llamo al ${numbers} y pido «${order}»?`,
+    checkOrder: (venue) => `Confírmame el pedido de ${venue}.`,
+    whatToOrder: (venue) =>
+      `¿Qué pido en ${venue}? No he podido comprobar qué es ahora lo de siempre.`,
+    foundOrder: (venue, goal) =>
+      `Antes de llamar a ${venue} (${goal}): el pedido solo aparece en recibos de correo o WhatsApp, y nada lo confirma.`,
+    orderThat: (order) => `¿Pido «${order}» y lo recuerdo como lo de siempre?`,
+    missing: (venue, goal) =>
+      `Antes de llamar a ${venue} (${goal}): no he podido averiguar todo lo que necesito.`,
+    numberOf: (venue) => `el teléfono de ${venue}`,
+    whichNumber: (venue, numbers) =>
+      `a qué número de ${venue} llamo (he encontrado varios que no coinciden: ${numbers})`,
+    usualAt: (venue) => `qué es «lo de siempre» en ${venue}`,
+    confirm: (details) => `¿Me confirmas ${details.join(" y ")} para que pueda llamar?`,
+  },
   inbox: {
     cancelled: (answer) => `Encargo cancelado como pediste: ${answer}`,
     scheduled: (at) => `Está cerrado ahora. La llamada queda programada para el ${at}.`,
@@ -650,6 +726,19 @@ const ES: ErrandTexts = {
       `Esto era para el ${at}, y ya ha pasado. No he llamado a ${venue} y el encargo queda cerrado.`,
     passesFirst: (venue, at, opens) =>
       `Esto era para el ${at}, pero a ${venue} no se le puede llamar hasta el ${opens}. No he llamado y el encargo queda cerrado.`,
+  },
+  decision: {
+    stillUnclear: "Sigue sin saberse cómo quedó en el local.",
+    notFound: "No hay ningún encargo telefónico con ese identificador.",
+    callInProgress: "Ya hay una llamada en curso para este encargo. Espera a que termine.",
+    callStillActiveForStatus:
+      "La llamada con el local sigue activa. Espera a que termine para pedir que consulten el estado.",
+    wrappingUp: "La última llamada aún se está cerrando. Vuelve a intentarlo cuando termine.",
+    alreadyScheduled: (venue, at) => `Ya hay una llamada programada a ${venue} para el ${at}.`,
+    updatedScheduled: (venue, at) =>
+      `He actualizado la llamada programada a ${venue} (${at}) con tus indicaciones.`,
+    updatedRetry: (venue) => `He actualizado el reintento en cola a ${venue} con tus indicaciones.`,
+    sentToLiveCall: (venue) => `He pasado tu respuesta a la llamada en curso con ${venue}.`,
   },
   outcome: {
     and: (items) =>

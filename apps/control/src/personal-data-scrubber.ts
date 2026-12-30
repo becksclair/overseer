@@ -31,6 +31,12 @@ export type PersonalDataScrubOptions = {
    * can be one of them. Without it, the text itself tells.
    */
   isNearCard?: boolean;
+  /**
+   * For what the owner reads of a call: the cards that were talked of on it, besides those in the
+   * text itself. Codes, account numbers and identity numbers that were said there stay, and so does
+   * a date if there was no card.
+   */
+  reportOf?: ReturnType<typeof cardsIn>;
   /** Optional additional daemon-side scrubber callback (for example passphrase scrubbing). */
   extraScrubber?: (text: string) => string;
 };
@@ -206,8 +212,14 @@ const LABELED_EXPIRY_RE =
   /\b(exp(?:iry|iration|ires)?(?:[ \t]+date)?|valid[ \t]+thru|caducidad)[*_`"']{0,3}[ \t]*[:=#-]?[ \t]*[*_`"']{0,3}[ \t]*(?:0?[1-9]|1[0-2])[ \t]*[/-][ \t]*(?:\d{2}|\d{4})\b/gi;
 const LABELED_PIN_SEPARATOR_RE =
   /\b(pin(?:[ \t]+code)?|c[oó]digo[ \t]+pin|clave[ \t]+pin)[*_`"']{0,3}[ \t]*[:=#-][ \t]*[*_`"']{0,3}[ \t]*\d{4,8}\b/gi;
-const LABELED_PIN_CONTEXT_RE =
-  /((?:^|[\r\n([,;|])[ \t]*(?:[-*][ \t]+)?|\b(?:card|atm|sim|bank|debit|credit|phone|account|login)[ \t]+)[*_`"']{0,3}(pin(?:[ \t]+code)?|c[oó]digo[ \t]+pin|clave[ \t]+pin)[*_`"']{0,3}[ \t]*[:=#-]?[ \t]*[*_`"']{0,3}[ \t]*\d{4,8}\b/gi;
+/** A PIN of one of these is no code that a place gives. */
+const PRIVATE_PIN = "card|atm|sim|bank|debit|credit|phone|account|login";
+/** Between two words of a label, either of which can be marked up. */
+const LABEL_GAP = "[*_`\"' \\t]{1,8}";
+const LABELED_PIN_CONTEXT_RE = new RegExp(
+  `((?:^|[\\r\\n([,;|])[ \\t]*(?:[-*][ \\t]+)?|\\b(?:${PRIVATE_PIN})${LABEL_GAP})[*_\`"']{0,3}(pin(?:[ \\t]+code)?|c[oó]digo[ \\t]+pin|clave[ \\t]+pin)[*_\`"']{0,3}[ \\t]*[:=#-]?[ \\t]*[*_\`"']{0,3}[ \\t]*\\d{4,8}\\b`,
+  "gi",
+);
 
 // Spanish DNI: 8 digits (optional dots `12.345.678`) + check letter from TRWAGMYFPDXBNJZSQVHLCKE.
 const SPANISH_DNI_RE = new RegExp(
@@ -511,7 +523,7 @@ const ONE_TIME_LABEL =
 
 const CARD_DETAILS = [
   LABELED_CARD_RE,
-  /\b(?:cvv|cvc)2?\b|\bcard[ \t]+(?:pin|verification|security)\b/i,
+  new RegExp(`\\b(?:cvv|cvc)2?\\b|\\bcard${LABEL_GAP}(?:pin|verification|security)\\b`, "i"),
 ];
 
 const blank = (match: string) => " ".repeat(match.length);
@@ -531,6 +543,9 @@ export function hasCardDetails(text: string): boolean {
     !!searched.match(CARD_CANDIDATE_RE)?.some(isCardNumber)
   );
 }
+
+/** The cards that were talked of in all that was said on a call. */
+export const cardsIn = (said: string) => ({ hasCard: hasCardDetails(said) });
 
 /** The codes, account numbers and identity numbers that `answer` has, which it gives on purpose. */
 export function numbersGiven(answer: string): string[] {
@@ -570,25 +585,37 @@ const ONE_CODE_NEAR_CARD = "\\d{5,8}";
 const loneOneTimeCode = (code: string) =>
   `(?<=\\b(?:${ONE_TIME_LABEL})[*_\`"' \\t:=#-]{0,12})(?:${code})(?=[${MARKUP}]{0,3}(?:[ \\t]*$|(?:[ \\t]*\\r?\\n|(?:[.;:!?]|[ \\t]+[—–-])[${MARKUP}]{0,3}(?:$|\\s))(?!\\s*\\S*\\d{3})|,?\\s+["'(]?\\p{L}+(?![\\p{L}\\p{N}-])))`;
 
+const PLACE_PIN = `(?<!\\b(?:${PRIVATE_PIN})${LABEL_GAP})pin(?:[ \\t]+code)?`;
+const SAID_CODE = "\\d(?:[ -]?\\d){2,7}";
+/** What a place gives: "447", "4471, 5582", and after a label for a one-time code also "QF-3085". */
+const saidCodes = (code: string) =>
+  `(?:(?<=\\b(?:${ONE_TIME_LABEL}|${PLACE_PIN}|clave|security[ \\t]+code|c[oó]digo[ \\t]+de[ \\t]+seguridad)[*_\`"' \\t:=#-]{0,12})${code}(?:(?:[,/][ \\t]*|[ \\t]+)${code})*|(?<=\\b(?:${ONE_TIME_LABEL})[*_\`"' \\t]{0,6}[:=][*_\`"' \\t]{0,6})[\\p{L}\\d](?:-?[\\p{L}\\d]){3,9})${CODE_ENDS}`;
+
 /** Puts the codes of the matter out of sight, so that no rule redacts them, and lists them. */
-function hideCodes(input: string, codes: readonly string[], isNearCard?: boolean) {
+function hideCodes(
+  input: string,
+  { matterCodes = [], isNearCard, reportOf }: PersonalDataScrubOptions,
+) {
   const hidden: string[] = [];
   const hide = (value: string) => `\uE000${hidden.push(value) - 1}\uE000`;
-  const accounts = new Set(codes.map(compact));
+  const accounts = new Set(matterCodes.map(compact));
   const text = replaceIbans(input.replaceAll("\uE000", ""), (iban) =>
-    accounts.has(compact(iban)) ? hide(iban) : iban,
+    reportOf || accounts.has(compact(iban)) ? hide(iban) : iban,
   );
-  const hasCard = isNearCard ?? hasCardDetails(text);
+  const hasCard = reportOf
+    ? reportOf.hasCard || hasCardDetails(text)
+    : (isNearCard ?? hasCardDetails(text));
   // A group of a longer number is no code either.
   const searched = replaceIbans(text, blank)
     .replace(LABELED_CARD_RE, blank)
     .replace(CARD_CANDIDATE_RE, (match) => (isCardNumber(match) ? blank(match) : match));
 
-  const named = codes
+  const named = matterCodes
     .filter(isCode)
     .toSorted((a, b) => b.length - a.length)
     .map(grouped);
-  const wanted = [loneOneTimeCode(hasCard ? ONE_CODE_NEAR_CARD : ONE_CODE)];
+  const [unnamed, figures] = reportOf ? [saidCodes, SAID_CODE] : [loneOneTimeCode, ONE_CODE];
+  const wanted = [unnamed(hasCard ? ONE_CODE_NEAR_CARD : figures)];
   if (named.length) wanted.unshift(`${CODE_BEGINS}(?:${named.join("|")})${CODE_ENDS}`);
   let kept = "";
   let from = 0;
@@ -598,7 +625,7 @@ function hideCodes(input: string, codes: readonly string[], isNearCard?: boolean
     kept += text.slice(from, index) + hide(code);
     from = index + code.length;
   }
-  return { text: kept + text.slice(from), hidden };
+  return { text: kept + text.slice(from), hidden, hasCard };
 }
 
 function escapeRegExp(value: string): string {
@@ -863,15 +890,16 @@ export function scrubPersonalDataDetailed(
   text = codeList.text;
   redactionCount += codeList.count;
 
-  const forCall = options.matterCodes && hideCodes(text, options.matterCodes, options.isNearCard);
-  if (forCall) text = forCall.text;
+  const { reportOf } = options;
+  const kept = options.matterCodes || reportOf ? hideCodes(text, options) : undefined;
+  if (kept) text = kept.text;
 
   // 2. Structured Markdown tables and JSON-quoted secret fields
   replace(MARKDOWN_TABLE_SECRET_RE, `$1${REDACTED_PLACEHOLDER}`);
   replace(JSON_QUOTED_SECRET_RE, `$1"${REDACTED_PLACEHOLDER}"`);
 
   // 3. Labeled secrets, passwords, passphrases, API keys, OTP/2FA/recovery codes
-  if (forCall) {
+  if (kept) {
     const secrets = redactSecrets(text);
     text = secrets.text;
     redactionCount += secrets.count;
@@ -887,27 +915,27 @@ export function scrubPersonalDataDetailed(
   replace(BEARER_TOKEN_RE, `$1 ${REDACTED_PLACEHOLDER}`);
 
   // 5. IBANs (labeled, Spanish ES..., and general ISO 13616 including 1-char trailing groups)
-  replace(LABELED_IBAN_RE, (match, label) => {
-    const bodyStart = match.search(/[A-Za-z]{2}\d{2}/);
-    if (bodyStart < 0) {
+  if (!reportOf) {
+    replace(LABELED_IBAN_RE, (match, label) => {
+      const bodyStart = match.search(/[A-Za-z]{2}\d{2}/);
+      if (bodyStart < 0) {
+        redactionCount++;
+        return `${label}: ${REDACTED_PLACEHOLDER}`;
+      }
+      const candidate = match.slice(bodyStart);
+      const prefixEnd = findValidIsoIbanPrefixEnd(candidate);
       redactionCount++;
+      if (prefixEnd > 0 && prefixEnd < candidate.length) {
+        return `${label}: ${REDACTED_PLACEHOLDER}${candidate.slice(prefixEnd)}`;
+      }
       return `${label}: ${REDACTED_PLACEHOLDER}`;
-    }
-    const candidate = match.slice(bodyStart);
-    const prefixEnd = findValidIsoIbanPrefixEnd(candidate);
-    redactionCount++;
-    if (prefixEnd > 0 && prefixEnd < candidate.length) {
-      return `${label}: ${REDACTED_PLACEHOLDER}${candidate.slice(prefixEnd)}`;
-    }
-    return `${label}: ${REDACTED_PLACEHOLDER}`;
-  });
-  replace(SPANISH_IBAN_RE, REDACTED_PLACEHOLDER);
-  text = text.replace(GENERAL_IBAN_CANDIDATE_RE, (match) => {
-    const prefixEnd = findValidIsoIbanPrefixEnd(match);
-    if (prefixEnd < 0) return match;
-    redactionCount++;
-    return `${REDACTED_PLACEHOLDER}${match.slice(prefixEnd)}`;
-  });
+    });
+    replace(SPANISH_IBAN_RE, REDACTED_PLACEHOLDER);
+    text = replaceIbans(text, () => {
+      redactionCount++;
+      return REDACTED_PLACEHOLDER;
+    });
+  }
 
   // 6. Payment card numbers + labeled CVV/CVC/expiry/PINs
   replace(LABELED_CARD_RE, `$1$2${REDACTED_PLACEHOLDER}`);
@@ -917,21 +945,23 @@ export function scrubPersonalDataDetailed(
     return REDACTED_PLACEHOLDER;
   });
   replace(LABELED_CVV_RE, `$1: ${REDACTED_PLACEHOLDER}`);
-  replace(LABELED_EXPIRY_RE, `$1: ${REDACTED_PLACEHOLDER}`);
+  if (!reportOf || kept?.hasCard) replace(LABELED_EXPIRY_RE, `$1: ${REDACTED_PLACEHOLDER}`);
   replace(LABELED_PIN_SEPARATOR_RE, `$1: ${REDACTED_PLACEHOLDER}`);
   replace(LABELED_PIN_CONTEXT_RE, `$1$2: ${REDACTED_PLACEHOLDER}`);
 
   // 7. Spanish DNI, NIE, and labeled Passport/NIF/NSS/SSN
-  replace(LABELED_GOV_ID_RE, (match, label, value) => {
-    if (!/\d/.test(value)) return match;
-    redactionCount++;
-    return `${label}: ${REDACTED_PLACEHOLDER}`;
-  });
-  replace(SPANISH_DNI_RE, REDACTED_PLACEHOLDER);
-  replace(SPANISH_NIE_RE, REDACTED_PLACEHOLDER);
+  if (!reportOf) {
+    replace(LABELED_GOV_ID_RE, (match, label, value) => {
+      if (!/\d/.test(value)) return match;
+      redactionCount++;
+      return `${label}: ${REDACTED_PLACEHOLDER}`;
+    });
+    replace(SPANISH_DNI_RE, REDACTED_PLACEHOLDER);
+    replace(SPANISH_NIE_RE, REDACTED_PLACEHOLDER);
+  }
 
-  if (forCall)
-    text = text.replace(/\uE000(\d+)\uE000/gu, (_, index) => forCall.hidden[Number(index)] ?? "");
+  if (kept)
+    text = text.replace(/\uE000(\d+)\uE000/gu, (_, index) => kept.hidden[Number(index)] ?? "");
 
   // 8. Extra explicit secrets (e.g., active phone passphrase)
   if (options.extraSecrets) {
