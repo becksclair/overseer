@@ -784,6 +784,8 @@ type ActiveTask = TaskDispatch & {
   awaitsApproval?: boolean;
   /** The operator's reply so far. */
   replyText?: string;
+  /** It answered with `NOTHING_TO_ADD` alone, so without other words nobody hears of its end. */
+  hasNothingToTell?: boolean;
   /** Media already published for this task, including rows replayed after a restart. */
   displayedAssetIds?: Set<string>;
   publishedDisplayEvents?: Set<string>;
@@ -6076,6 +6078,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const delegation = ledger.delegationForTask(event.sessionId, event.taskId);
     const binding = ledger.operatorGeneration(event.sessionId);
     if (!delegation?.terminalEventSequence || !binding) return;
+    if (event.type === "TaskCompleted" && event.payload.isSilent) {
+      const { delegationId, sessionId, providerSessionId, providerCallId } = delegation;
+      const callback = [delegationId, sessionId, providerSessionId, providerCallId] as const;
+      if (ledger.claimDelegationCallback(...callback))
+        ledger.completeDelegationCallback(...callback);
+      return;
+    }
     const closedCall = closedOpenAiCalls.get(delegation.providerSessionId);
     ledger.createLateOutcomeCandidate(
       {
@@ -12071,6 +12080,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       },
       onPhoneCallToolEvent: emitPhoneCallToolEvent,
       isVoiceCallActive,
+      whetherCallOver: (sessionId) => {
+        const callId = unendedCallId(sessionId);
+        return () => unendedCallId(sessionId) !== callId;
+      },
       requestVoiceCallEnd,
       callsUp: () => callSessions().filter(isCallUp),
       isAskedElsewhere: (card) =>
@@ -14906,7 +14919,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // Parts already spoken are not spoken again: the voice gets only the rest.
     if (task.stoppedPart || task.replies?.some(isSpoken)) endedTasks.set(task.taskId, task);
     // Empty when the whole reply was for the voice.
-    const payload = task.replyText ? { summary: task.replyText } : {};
+    const isSilent = task.hasNothingToTell && !notesOwed(task);
+    const payload = task.replyText
+      ? { summary: task.replyText }
+      : { ...(isSilent && { isSilent }) };
     append(task, { ...base, type: "TaskCompleted", payload }, "completed");
     const slot = slotOf(task);
     slot.endTask(task, settle);
@@ -15877,6 +15893,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         if (isDone) {
           reply.text = "";
           task.replyText ??= postedReplies(task);
+          task.hasNothingToTell = true;
         } else if (task.askedForRest) reply.text = withoutMark(reply.text);
         if (!isDone || reply.forVoice) {
           replyEvents.set(reply, base.eventId);

@@ -71,6 +71,22 @@ describe("bindVoiceCallTools", () => {
     expect(events.map((event) => event.outcome)).toEqual(["denied", "denied"]);
   });
 
+  test("a call that is over already is no failure, and a later one is left alone", async () => {
+    const events: VoiceCallToolEvent[] = [];
+    const binding = bindVoiceCallTools({
+      sessionId: "sess-4",
+      isVoiceCallActive: true,
+      isCallOver: () => true,
+      requestEnd: () => {
+        throw new Error("should not be called");
+      },
+      onEvent: (event) => events.push(event),
+    });
+    const result = await binding.invoke(endVoiceCallToolName, {}, { toolCallId: "late" });
+    expect(result).toMatchObject({ ok: true, ended: true });
+    expect(events.map((event) => event.outcome)).toEqual(["idempotent"]);
+  });
+
   test("shares a single in-flight hangup request across concurrent calls", async () => {
     let calls = 0;
     const gate = Promise.withResolvers<void>();

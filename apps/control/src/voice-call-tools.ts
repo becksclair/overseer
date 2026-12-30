@@ -12,6 +12,10 @@ import { z } from "zod";
 
 export const endVoiceCallToolName = "end_voice_call";
 
+/** Told only to say goodbye, the work left the rest of the request for after the call, undone. */
+const WHAT_IS_LEFT =
+  "That is settled, so do not wait for it, check on it or tell them about it. Anything else they asked for with it, also what is to come after it, is yours to do now: your reply with the result reaches them in the app once the call is over. If there was nothing else, reply with a short, natural goodbye and no follow-up questions.";
+
 export const endVoiceCallArgsSchema = z.strictObject({
   reason: z.string().trim().min(1).max(240).optional(),
 });
@@ -38,6 +42,8 @@ export type VoiceCallToolEvent = {
 export type BindVoiceCallToolsOptions = {
   sessionId: string;
   isVoiceCallActive: boolean | (() => boolean);
+  /** Whether the call that this work got the tool on has ended. A later one is not for it to end. */
+  isCallOver?: (() => boolean) | undefined;
   requestEnd: (input: VoiceCallEndRequest) => VoiceCallEndOutcome | Promise<VoiceCallEndOutcome>;
   waitForResult?: boolean;
   onEvent?: (event: VoiceCallToolEvent) => void;
@@ -99,7 +105,7 @@ export function bindVoiceCallTools(options: BindVoiceCallToolsOptions): Operator
         ok: true as const,
         ending: true as const,
         reason,
-        note: "The voice call is already ending. Give a short goodbye if you haven't already, with no follow-up questions.",
+        note: `The voice call is already ending. ${WHAT_IS_LEFT}`,
       };
     }
     if (requesting) {
@@ -111,6 +117,14 @@ export function bindVoiceCallTools(options: BindVoiceCallToolsOptions): Operator
         return { ...shared, reason };
       }
       return shared;
+    }
+    if (options.isCallOver?.()) {
+      emit({ name: endVoiceCallToolName, outcome: "idempotent", reason });
+      return {
+        ok: true as const,
+        ended: true as const,
+        note: "The voice call is over already, so this is done and there is nothing to tell about it. Whatever else they asked for is still yours to do.",
+      };
     }
     if (!isActive(options.isVoiceCallActive)) {
       emit({
@@ -153,7 +167,7 @@ export function bindVoiceCallTools(options: BindVoiceCallToolsOptions): Operator
         ok: true as const,
         ending: true as const,
         reason,
-        note: "The voice call will end automatically as soon as your reply finishes. Give a short, natural goodbye (plus any requested answer) with no follow-up questions.",
+        note: `The voice call ends by itself as soon as your reply finishes, or after a short wait. ${WHAT_IS_LEFT}`,
       };
     })();
     requesting = attempt;

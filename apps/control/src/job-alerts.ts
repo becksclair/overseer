@@ -811,7 +811,9 @@ export class JobAlerts {
         ({ id, at }) => !workers.finished.some((known) => known.id === id && known.at === at),
       );
 
-    const isAnswerTold = isCalledOff || (toldThrough !== null && terminal.createdAt <= toldThrough);
+    const isSilent = terminal.type === "TaskCompleted" && terminal.payload.isSilent;
+    const isAnswerTold =
+      isCalledOff || isSilent || (toldThrough !== null && terminal.createdAt <= toldThrough);
     const cleared = readCleared(this.#database, sessionId);
     const knownAt = this.options.outcomeKnownAt(sessionId, key);
     const isOutcome = knownAt !== undefined;

@@ -13,6 +13,7 @@ import { BRAIN_PROJECT_ID } from "./operator-drivers.ts";
 import type { ScheduledReminder } from "./reminders.ts";
 import { createOperatorRuntime } from "./runtime.ts";
 import { CALL_OVER } from "./source-facts.ts";
+import { NOTHING_TO_ADD } from "./voice-note.ts";
 import {
   cancelTask,
   FakeOpenAiRealtime,
@@ -144,7 +145,7 @@ async function delegatedJob(
       latest!.invoke(name, args, { toolCallId: crypto.randomUUID() }),
     offered: () => tools!.tools.map(({ name }) => name),
     /** One request is worked on at a time. */
-    async finish() {
+    async finish(text = "Done.") {
       await until(() => operator.actions.length > finished.length);
       const { threadId } = operator.target;
       const lastPromptId = operator.actions.at(-1)!.commandId;
@@ -155,7 +156,7 @@ async function delegatedJob(
         eventId: crypto.randomUUID(),
         threadId,
         messageID,
-        text: "Done.",
+        text,
         finalized: true,
       });
       operator.emit({
@@ -211,7 +212,7 @@ test("only what acts on the call itself ends with it", async () => {
   for (const name of job.offered()) {
     // A tool that is still bound rejects these arguments instead.
     const result = await job.invoke(name, {}).catch(() => "reached");
-    if (JSON.stringify(result).includes("no longer active")) ended.push(name);
+    if (/no longer active|call is over/u.test(JSON.stringify(result))) ended.push(name);
   }
   expect(ended).toEqual(["end_voice_call"]);
   expect(job.offered().length).toBeGreaterThan(30);
@@ -247,6 +248,23 @@ test("hanging up before the job has started leaves it the same tools", async () 
   await job.given();
   expect(await job.remind("Book the hotel")).toMatchObject({ saved: true });
   expect(await job.invoke("end_voice_call", {})).toMatchObject({ kind: "denied" });
+});
+
+test("work that ends the call after the owner did learns that it is over, and ends no other", async () => {
+  await using job = await delegatedJob();
+  await job.dropMedia();
+  // The call can still go on, so nobody may say that it is over.
+  expect(await job.invoke("end_voice_call", {})).toMatchObject({ kind: "denied" });
+  await job.hangUp();
+  expect(await job.invoke("end_voice_call", {})).toMatchObject({ ok: true, ended: true });
+  const next = await job.connect({ type: "resume", lastEventSequence: 0 });
+  job.realtime.providerSessionId = "rtc_voice_2";
+  expect(
+    (await openAiCall(job.runtime, "POST", { connectionEpoch: next.connectionEpoch })).ok,
+  ).toBeTrue();
+  const ended = spyOn(job.realtime, "closeCall");
+  expect(await job.invoke("end_voice_call", {})).toMatchObject({ ok: true, ended: true });
+  expect(ended).not.toHaveBeenCalled();
 });
 
 test("a result reaches the owner once a dropped call can no longer recover", async () => {
@@ -450,6 +468,25 @@ test("work that gets their last words knows that the call is over, and no other 
   await job.lastWords("Hang up, and look up the museum's hours");
   await until(() => told().includes("museum"));
   expect(told()).toContain(CALL_OVER);
+});
+
+test("work that has nothing to tell after the call ends without a word, and is not tried again", async () => {
+  await using job = await delegatedJob();
+  await job.finish();
+  await job.hangUp();
+  await until(() => job.alerts().length === 1);
+  await job.lastWords("Hang up now");
+  await job.finish(NOTHING_TO_ADD);
+  const { events } = job.ledger.replay("voice-1", 0);
+  const ended = events.findLast(({ type }) => type === "TaskCompleted")!;
+  expect(ended.payload).toEqual({ isSilent: true });
+  expect(events.filter(({ type }) => type === "AssistantTurnFinal")).toHaveLength(1);
+  expect(job.operator.actions).toHaveLength(2);
+  const awaited = job.ledger.database.query("SELECT 1 FROM job_alerts WHERE task_id = ?");
+  await until(() => awaited.get(ended.taskId!) === null);
+  expect(job.alerts()).toHaveLength(1);
+  // Left open, it would count as work of the conversation for good.
+  expect(job.ledger.delegationForTask("voice-1", ended.taskId!)?.callbackState).toBe("sent");
 });
 
 /** The gateway keeps what she promised, and hands it over with the hang-up or once nobody came back. */
