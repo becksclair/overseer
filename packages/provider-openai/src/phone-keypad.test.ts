@@ -11,6 +11,7 @@ import {
   phoneHandoffDialogue,
 } from "./index.ts";
 import { NO_MORE_WORDS_MS } from "./phone-keypad.ts";
+import { ON_THE_LINE_NOW } from "./prompts/phone-line.ts";
 
 ownClock();
 
@@ -193,6 +194,16 @@ async function ring(
         delegation: { id: `handover-${events}` },
       }),
     told: () => JSON.stringify(socket.sent),
+    /** Live takes all that she was given silently, but for what says this. */
+    takesAllBut: (refused: string) => {
+      for (const { type, event_id, content } of socket.sent.slice())
+        if (type === "session.thinking.append")
+          socket.emit(
+            content === refused
+              ? { type: "error", error: { client_event_id: event_id, code: "refused" } }
+              : { type: "session.thinking.appended", client_event_id: event_id },
+          );
+    },
     [Symbol.dispose]: () => gateway.closeAll(),
   };
 }
@@ -939,5 +950,76 @@ test("who may be a person by now is heard out and judged before the line closes"
     const took = await call.finishSpeech();
     expect(judged > 0).toBe(isJudged);
     if (isJudged) expect(took).toBeGreaterThan(500);
+  }
+});
+
+test("she is told that a machine is on the line, and that a person comes on after it", async () => {
+  let reads: Verdict = verdict(undefined, "person");
+  let isRead: Promise<unknown> = Promise.resolve();
+  using call = await ring(async () => {
+    const now = reads;
+    await isRead;
+    return now;
+  });
+  const { machine, person } = ON_THE_LINE_NOW["it-IT"];
+  /** Which of the two she was told, in turn. */
+  const who = () =>
+    (call.told().match(new RegExp(`${machine}|${person}`, "gu")) ?? []).map((note) =>
+      note === machine ? "machine" : "person",
+    );
+  const hears = async (words: string, as: Verdict) => {
+    reads = as;
+    const { length } = call.answered;
+    call.say(words);
+    await until(() => call.answered.length > length);
+  };
+
+  // Of a person whom she met first, she needs no word.
+  await hears("Museo, buongiorno.", verdict(undefined, "person"));
+  await hears(" Per gli orari,", { ...verdict(), lineConfidence: 0.7 });
+  expect(who()).toEqual([]);
+
+  // Once, however much it goes on to say.
+  await hears(" due.", verdict());
+  await hears(" Per i biglietti, tre.", verdict());
+  await hears(" Attenda.", verdict(undefined, "unknown"));
+  expect(who()).toEqual(["machine"]);
+
+  await hears(" Pronto, sono Tullio.", verdict(undefined, "person"));
+  await hears(" Mi dica.", verdict(undefined, "person"));
+  expect(who()).toEqual(["machine", "person"]);
+
+  // By the time that this has been read, somebody else speaks.
+  const late = Promise.withResolvers<void>();
+  isRead = late.promise;
+  reads = verdict();
+  const { length } = call.asked;
+  call.say(" La chiamata viene trasferita.");
+  await until(() => call.asked.length > length);
+  call.begins();
+  reads = verdict(undefined, "person");
+  const { length: before } = call.answered;
+  late.resolve();
+  await until(() => call.answered.length > before);
+  expect(who()).toEqual(["machine", "person"]);
+
+  await hears(" Per gli orari, due.", verdict());
+  expect(who()).toEqual(["machine", "person", "machine"]);
+});
+
+test("what Live refused to tell her of the line comes once more only while it holds", async () => {
+  const { machine } = ON_THE_LINE_NOW["it-IT"];
+  for (const isStillThere of [true, false]) {
+    using call = await ring(async ({ now }) =>
+      verdict(undefined, now.some((line) => line.includes("Tullio")) ? "person" : "machine"),
+    );
+    call.say("Per gli orari, due.");
+    await until(() => call.answered.length === 1);
+    if (!isStillThere) call.say(" Pronto, sono Tullio.");
+    await until(() => call.answered.length === (isStillThere ? 1 : 2));
+    call.takesAllBut(machine);
+    await until(() => call.log.some(({ type }) => type === "append.refused"));
+    await Bun.sleep(5_000);
+    expect(call.told().split(machine)).toHaveLength(isStillThere ? 3 : 2);
   }
 });

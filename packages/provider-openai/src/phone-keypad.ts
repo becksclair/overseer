@@ -54,6 +54,8 @@ export class PhoneMenuReader {
   /** How often the other end was heard, and how often it had been when a machine was read last. */
   private heardThem = 0;
   private machineAt: number | undefined;
+  /** Who she was last told is there. */
+  private toldOf: "machine" | "person" | undefined;
   private readAt = 0;
   /**
    * How many keys went out, and how many turns the other end has begun. What was decided before the
@@ -93,6 +95,8 @@ export class PhoneMenuReader {
       press: (key: MenuKey, toolCallId: string, isTone: boolean) => Promise<void>;
       onVerdict: (verdict: PhoneMenuVerdict & { latencyMs: number }) => void;
       onPressed: (key: MenuKey) => void;
+      /** A machine is there now, or a person after one. `holds` says whether that is still so. */
+      onLine: (who: "machine" | "person", holds: () => boolean) => void;
       /** How many tries in a row the menu has not taken, or 0 once that no longer holds. */
       onNotTaken: (tries: number) => void;
       onError: (error: unknown) => void;
@@ -337,6 +341,9 @@ export class PhoneMenuReader {
     this.noteNext(verdict);
     if (this.closed) return;
     onVerdict({ ...verdict, latencyMs: Date.now() - startedAt });
+    // That it is a machine goes only for what is being said now. She takes anybody for a person anyway.
+    if (this.isMachine()) this.tell("machine");
+    else if (this.isPerson && this.toldOf) this.tell("person");
     if (!this.canPress({ presses, turns })) return;
     const isRefused = verdict.isRefused === true;
     if (likely && likely.key === verdict.holds)
@@ -355,6 +362,12 @@ export class PhoneMenuReader {
   /** It goes on listening while the phone presses a key, and presses the next one after that. */
   private canPress(decided: Moment): boolean {
     return !this.closed && !this.paused && !this.own && this.isStill(decided);
+  }
+
+  private tell(who: "machine" | "person"): void {
+    if (who === this.toldOf) return;
+    this.toldOf = who;
+    this.options.onLine(who, () => this.toldOf === who);
   }
 
   private expect(likely: PhoneMenuReader["likely"]): void {

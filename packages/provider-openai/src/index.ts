@@ -128,6 +128,7 @@ import {
   type OpenWorkState,
   type ReconnectUpdate,
 } from "./prompts/index.ts";
+import { ON_THE_LINE_NOW } from "./prompts/phone-line.ts";
 import { splitText } from "./prompts/en.ts";
 import { OpenAiLiveForkClient, LiveForkError } from "./live-fork.ts";
 import {
@@ -10960,6 +10961,7 @@ export class OpenAiLiveGateway {
         last = now;
       },
       onPressed: (key) => this.giveNote(call, openAiPrompts(call.locale).menuKeyPressed(key)),
+      onLine: (who, holds) => this.giveNote(call, ON_THE_LINE_NOW[call.language][who], holds),
       onNotTaken: (tries) => {
         // A call can be over by now, but not replaced by a voice that met no menu yet.
         const now = this.calls.get(voiceSessionId);
