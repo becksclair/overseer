@@ -42,7 +42,12 @@ export type PhoneCallPredicate = boolean | (() => boolean);
 export type PhoneCallEndInput = {
   sessionId: string;
   reason: string;
+  /** The call that is meant. The line can have another one once speech has ended. */
+  callId?: string;
 };
+
+/** Starts the ID of a hang-up that waits for no speech: the owner asked for it, or it has waited. */
+export const HANGS_UP_AT_ONCE = "owner-hangup:";
 
 export type PhoneCallDtmfInput = {
   sessionId: string;
@@ -55,6 +60,8 @@ export type PhoneCallDtmfInput = {
  * Implementations should tolerate a repeated end call for the same session.
  */
 export interface PhoneCallControlAdapter {
+  /** The call that the line of a session has now, if that is known. */
+  callId?(sessionId: string): string | undefined;
   endCall(input: PhoneCallEndInput): void | Promise<void>;
   sendDtmf(input: PhoneCallDtmfInput): void | Promise<void>;
 }
@@ -152,11 +159,12 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
         return denied("Invalid end_phone_call arguments.");
       }
       const { reason, evenIfWaiting } = parsed.data;
+      const callId = adapter.callId?.(sessionId);
       // Wait outside the shared hangup promise so a manual hangup can preempt speech.
       if (
         !ended &&
         !ending &&
-        !call.toolCallId.startsWith("owner-hangup:") &&
+        !call.toolCallId.startsWith(HANGS_UP_AT_ONCE) &&
         readPredicate(options.isCallActive)
       ) {
         const pending = options.finishSpeech?.();
@@ -220,7 +228,7 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
       const attempt = (async () => {
         afterCall = options.afterCall?.();
         try {
-          await adapter.endCall({ sessionId, reason });
+          await adapter.endCall({ sessionId, reason, ...(callId && { callId }) });
         } catch {
           emit({
             name: endPhoneCallToolName,

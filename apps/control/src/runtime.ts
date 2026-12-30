@@ -395,6 +395,7 @@ import {
   AFTER_CALL_WITHOUT_SUMMARY,
   bindPhoneCallTools,
   endPhoneCallToolName,
+  HANGS_UP_AT_ONCE,
   sendDtmfToolName,
   type PhoneCallToolEvent,
 } from "./phone-call-tools.ts";
@@ -4356,7 +4357,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             true),
         adapter: options.phoneCallControl,
         finishSpeech: async () => {
-          if (phoneCallMeta.get(sessionId)?.callDirection !== "outbound") return;
+          // The owner asks for it themselves, and nobody else waits.
+          if (isOwnersSession(sessionId)) return;
           const lastWords = await options.openAiRealtime?.finishPhoneSpeech?.({
             voiceSessionId: sessionId,
             providerSessionId: connection.providerSessionId,
@@ -12055,7 +12057,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 conn,
                 endPhoneCallToolName,
                 { reason },
-                `owner-hangup:${crypto.randomUUID()}`,
+                HANGS_UP_AT_ONCE + crypto.randomUUID(),
               );
             }
           } finally {
@@ -19203,6 +19205,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const dialogue = phoneHandoffDialogue(instruction);
     const usage = usageForLeg(voiceSessionId, providerSessionId);
     if (!dialogue || !(await options.judgeCallEnd?.(dialogue, usage))) return goesOn;
+    const callOnLine = () => options.phoneCallControl?.callId?.(voiceSessionId);
+    const theirs = callOnLine();
     // Her goodbye plays out first, and whoever called may answer it. They may still want something.
     const target = { voiceSessionId, providerSessionId };
     const unanswered = await options.openAiRealtime?.finishPhoneSpeech?.({
@@ -19215,14 +19219,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       connection.leaveBy ??= Date.now() + LEAVE_MS;
       if (Date.now() < connection.leaveBy) return { ...goesOn, leaveBy: connection.leaveBy };
     }
-    // This also refuses if the caller hung up meanwhile.
+    // Theirs has ended, and somebody else is on the line.
+    const nowOnLine = callOnLine();
+    if (theirs && nowOnLine && nowOnLine !== theirs) return goesOn;
+    // This also refuses if the caller hung up meanwhile. It does not wait again.
     const args = { reason: "The assistant ended the call" };
     const result = await invokePhoneCallToolFor(
       voiceSessionId,
       connection,
       endPhoneCallToolName,
       args,
-      providerCallId,
+      HANGS_UP_AT_ONCE + providerCallId,
     );
     if (isDeniedToolResult(result)) return goesOn;
     note("caller.call_ended", { session: voiceSessionId, call: providerCallId });

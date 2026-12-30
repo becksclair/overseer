@@ -1907,6 +1907,7 @@ async function startDaemon(
             },
           }
         : {
+            callId: (sessionId) => phoneLineAdapter.callId?.(sessionId),
             async endCall(input) {
               await phoneLineAdapter.endCall(input);
               openAiRealtime.closeCall(input.sessionId);

@@ -954,12 +954,15 @@ async function busyLine(
   judgeCallEnd: OperatorRuntimeOptions["judgeCallEnd"],
   endCall = () => {},
   options: Partial<OperatorRuntimeOptions> = {},
+  /** Which call the phone has. */
+  callId?: () => string,
 ) {
   const ended: string[] = [];
   const line = await phoneLine({
     ...options,
     judgeCallEnd,
     phoneCallControl: {
+      callId,
       endCall({ sessionId }) {
         endCall();
         ended.push(sessionId);
@@ -1003,15 +1006,15 @@ describe("a call that its assistant wants to end while other work runs", () => {
     );
     const judged: string[] = [];
     const line = await busyLine(async (dialogue) => judged.push(dialogue) > 0);
-    let hasPlayed = false;
+    let waits = 0;
     line.voice.finishPhoneSpeech = async () => {
       expect(line.ended).toEqual([]);
-      hasPlayed = true;
+      waits += 1;
       return undefined;
     };
     await line.caller.ask(...GOODBYE);
     expect(judged).toEqual([GOODBYE.join("\n")]);
-    expect(hasPlayed).toBe(true);
+    expect(waits).toBe(1);
     expect(line.ended).toEqual(["caller"]);
     const [message, ...others] = await line.chat();
     expect(others).toEqual([]);
@@ -1050,6 +1053,22 @@ describe("a call that its assistant wants to end while other work runs", () => {
       expect(line.caller.heard()).toMatch(/the call has not ended/iu);
     },
   );
+
+  test("leaves the call alone that took the line during the goodbye", async () => {
+    let onLine = "theirs";
+    const line = await busyLine(
+      async () => true,
+      undefined,
+      undefined,
+      () => onLine,
+    );
+    line.voice.finishPhoneSpeech = async () => {
+      onLine = "next";
+      return undefined;
+    };
+    await line.caller.ask(...CALLER);
+    expect(line.ended).toEqual([]);
+  });
 
   test("leaves its message if the caller hangs up during the goodbye", async () => {
     const line = await busyLine(async () => true);

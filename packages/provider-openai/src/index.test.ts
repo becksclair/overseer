@@ -15,6 +15,7 @@ import {
   formatLiveDialogueHistory,
   createTandemPicker,
   createDecisionsClassifier,
+  createHangupJudge,
   createReplyJudge,
   createWatchTriage,
   DEFAULT_TIMING,
@@ -6285,6 +6286,66 @@ describe("Decisions judges", () => {
       expect(await live.gateway.finishPhoneSpeech(target)).toBeUndefined();
       live.push({ type: "session.input_audio.speech_stopped" });
       expect(await live.gateway.finishPhoneSpeech(incoming)).toBeUndefined();
+      live.gateway.closeCall(target.voiceSessionId);
+    },
+  );
+
+  test.each([
+    ["has no credit", async () => new Response("", { status: 429 }), 0],
+    ["has its key refused", async () => new Response("", { status: 401 }), 0],
+    [
+      "does not answer",
+      (signal: AbortSignal) =>
+        new Promise<Response>((_, reject) =>
+          signal.addEventListener("abort", () => reject(signal.reason)),
+        ),
+      1_500,
+    ],
+  ])("a call can be hung up if the judge %s", async (_, answer, takes) => {
+    const live = harness({
+      sessionChannel: "phone_call",
+      timing: { callEndPlayoutBufferMs: 10, callEndMaxWaitMs: 12_000 },
+      judgeHangup: createHangupJudge({
+        apiKey: "fixture",
+        fetch: (async (_url, init) => answer(init!.signal!)) as typeof fetch,
+      }),
+    });
+    const { providerSessionId } = await live.start();
+    const target = { voiceSessionId: "voice-1", providerSessionId };
+    await live.gateway.waitUntilConnected(target);
+    live.say("Just the long number, please.");
+    await until(() => live.turns.length === 1);
+    const asked = Date.now();
+    expect(await live.gateway.finishPhoneSpeech(target)).toBeUndefined();
+    expect(Date.now() - asked).toBeWithin(takes, takes + 100);
+    live.gateway.closeCall(target.voiceSessionId);
+  });
+
+  test.each([true, false])(
+    "a recording that never stops holds a hangup only for so long, also if it seems to wait: %s",
+    async (waits) => {
+      const live = harness({
+        sessionChannel: "phone_call",
+        timing: { userTurnGapMs: 5_000, callEndPlayoutBufferMs: 10, callEndMaxWaitMs: 12_000 },
+        judgeHangup: async () => waits,
+      });
+      const { providerSessionId } = await live.start();
+      const target = { voiceSessionId: "voice-1", providerSessionId };
+      await live.gateway.waitUntilConnected(target);
+      const goesOn = () => {
+        live.push({ type: "session.input_audio.speech_started" });
+        live.say("Press one for your prize.");
+      };
+      goesOn();
+      const talks = setInterval(goesOn, 400);
+      // The second time is after it was told that they wait, when it hangs up regardless.
+      for (let time = 0; time < 2; time++) {
+        const asked = Date.now();
+        const lastWords = await live.gateway.finishPhoneSpeech(target);
+        expect(!!lastWords).toBe(waits);
+        expect(Date.now() - asked).toBeWithin(12_000, 12_100);
+      }
+      clearInterval(talks);
       live.gateway.closeCall(target.voiceSessionId);
     },
   );

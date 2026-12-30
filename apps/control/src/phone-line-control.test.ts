@@ -1050,6 +1050,28 @@ describe("PhoneLineControlBridge asPhoneCallControlAdapter", () => {
     ).rejects.toThrow("Invalid DTMF digit sequence.");
   });
 
+  test("endCall leaves the call alone that took the line while it waited", async () => {
+    const { bridge, adapter } = await setupBoundTools({
+      state: callState({ state: "active", callId: "theirs" }),
+    });
+    const sent = spyOn(bridge, "dispatchCommand");
+    const tools = bindPhoneCallTools({
+      sessionId: SESSION_ID,
+      isPhoneCallSession: true,
+      isCallActive: true,
+      adapter,
+      async finishSpeech() {
+        bridge.recordCallState(callState({ state: "active", callId: "next" }), DEVICE_ID);
+        return undefined;
+      },
+    });
+    const end = { toolCallId: "end" };
+    expect(await tools.invoke(endPhoneCallToolName, { reason: "Goodbye" }, end)).toMatchObject({
+      ended: true,
+    });
+    expect(sent).not.toHaveBeenCalled();
+  });
+
   test("endCall tolerates already idle or ended cellular call state idempotently", async () => {
     for (const state of ["idle", "ended"] as const) {
       const { bridge } = makeBridge();

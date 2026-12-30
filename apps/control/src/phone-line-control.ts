@@ -1252,15 +1252,18 @@ export class PhoneLineControlBridge {
         this.#resolvedLineDeviceId();
       return { deviceId: fallback, strict: false };
     };
+    const callOn = (deviceId: string | null) =>
+      deviceId ? this.#deviceStates.get(deviceId)?.event : undefined;
     return {
-      endCall: async ({ sessionId, reason }) => {
+      callId: (sessionId) => callOn(resolveTargetDevice(sessionId).deviceId)?.callId ?? undefined,
+      endCall: async ({ sessionId, reason, callId }) => {
         const { deviceId: targetDeviceId, strict } = resolveTargetDevice(sessionId);
-        const current = targetDeviceId
-          ? (this.#deviceStates.get(targetDeviceId)?.event ?? null)
-          : null;
+        const current = callOn(targetDeviceId);
         if (current && (current.state === "idle" || current.state === "ended")) {
           return;
         }
+        // Theirs has ended, and somebody else is on the line.
+        if (callId && current && current.callId !== callId) return;
         if (strict && !current && (!targetDeviceId || !this.#subscribers.has(targetDeviceId))) {
           throw phoneOffline();
         }
@@ -1278,9 +1281,7 @@ export class PhoneLineControlBridge {
           throw new Error("Invalid DTMF digit sequence.");
         }
         const { deviceId: targetDeviceId, strict } = resolveTargetDevice(sessionId);
-        const current = targetDeviceId
-          ? (this.#deviceStates.get(targetDeviceId)?.event ?? null)
-          : null;
+        const current = callOn(targetDeviceId);
         if (current && current.state !== "active" && current.state !== "dialing") {
           throw new Error(`Cannot send DTMF while cellular call state is ${current.state}.`);
         }
