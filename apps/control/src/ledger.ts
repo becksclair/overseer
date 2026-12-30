@@ -8986,7 +8986,15 @@ export class Ledger {
       throw new Error("beforeSequence must be a positive integer");
 
     this.session(sessionId);
-    const assistantName = this.personaSnapshot(sessionId).displayName;
+    // A conversation can predate snapshots. Running a persona still requires its snapshot.
+    const persona = this.database
+      .query<{ persona_id: string; display_name: string | null }, [string]>(`
+        SELECT persona_id, json_extract(snapshot_json, '$.displayName') AS display_name
+        FROM session_persona_snapshots WHERE session_id = ?
+      `)
+      .get(sessionId);
+    const name = persona && !this.#usesDefault(persona.persona_id) && persona.display_name?.trim();
+    const assistantName = name || this.defaultPersona().displayName;
     const projected = projectSessionChatMessages(this.database, sessionId, beforeSequence);
     const start = Math.max(0, projected.length - limit);
     const messages = projected.slice(start);
