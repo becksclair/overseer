@@ -277,7 +277,7 @@ describe.each(ENDS)("a first run that %s", (_, ending) => {
       const at = await conversation();
       const sends = send("Ana", await at.menu());
       const approved = at.approveEach();
-      await at.ask(ending, [sends], [sends]);
+      await at.ask(ending, [sends, waits], [sends]);
       const requests = await at.over();
       expect(requests.at(-1)!.text).toContain("already");
       expect(at.received).toEqual([FILE]);
@@ -289,7 +289,7 @@ describe.each(ENDS)("a first run that %s", (_, ending) => {
       const at = await conversation();
       const menu = await at.menu();
       at.letSend();
-      await at.ask(ending, [send("Ana", menu)], [send("Ana", menu), send("Ana Ruiz", menu)]);
+      await at.ask(ending, [send("Ana", menu)], [send("Ana", menu), send("Ana Ruiz", menu), waits]);
       // The same is refused. What may be the same in other words is for the owner to decide.
       const card = await at.screen.sees();
       expect(card).toMatchObject({ kind: "action", card: { tool: "plugin_mcp_call" } });
@@ -368,8 +368,8 @@ describe.each(ENDS)("a first run that %s", (_, ending) => {
     const second = { title: "Feed the cat", asksFor: "another" };
     await at.ask(
       ending,
-      [send("Ana", menu), ["save_reminder", { ...tulips, ...onCall }]],
-      [send("Ben", menu), ["save_reminder", { ...tulips, ...onCall, ...second }]],
+      [send("Ana", menu), waits, ["save_reminder", { ...tulips, ...onCall }]],
+      [send("Ben", menu), waits, ["save_reminder", { ...tulips, ...onCall, ...second }]],
       "spoken",
     );
     await at.over();
@@ -400,6 +400,7 @@ describe.each(ENDS)("a first run that %s", (_, ending) => {
           return waits(request) as Call;
         },
         send("Cleo", menu),
+        waits,
       ],
     );
     const card = await at.screen.sees();
@@ -479,7 +480,7 @@ describe.each(ENDS)("a first run that %s", (_, ending) => {
         await at.startCall();
         const sends = send("Ana", await at.menu());
         at.letSend();
-        await at.ask(ending, [sends, at.whileOwnerAdds(words)], [sends], "spoken");
+        await at.ask(ending, [sends, at.whileOwnerAdds(words)], [sends, waits], "spoken");
         const card = await at.screen.sees();
         expect(at.received).toEqual([FILE]);
         const isWanted = words.startsWith("Send");
@@ -495,7 +496,7 @@ describe.each(ENDS)("a first run that %s", (_, ending) => {
       const sends = send("Ana", await at.menu());
       at.letSend();
       const adds = at.whileOwnerAdds("And tell me the weather");
-      await at.ask(ending, [sends], [adds, sends], "spoken");
+      await at.ask(ending, [sends], [adds, sends, waits], "spoken");
       at.screen.elsewhere(at.screen.approval(await at.screen.sees(), "deny"));
       await at.over();
       expect(at.received).toEqual([FILE]);
@@ -621,7 +622,7 @@ describe("while the owner has said nothing since the reply", () => {
       const at = await conversation();
       const menu = await at.menu();
       at.letSend(tier);
-      await at.ask(ASKS, [], [send("Amparo", menu)]);
+      await at.ask(ASKS, [], [send("Amparo", menu), waits]);
       const card = await at.screen.sees();
       expect(card).toMatchObject({ kind: "action", card: { tool: "plugin_mcp_call" } });
       expect(JSON.stringify(card)).toContain(ownerSilent.en);
@@ -640,7 +641,7 @@ describe("while the owner has said nothing since the reply", () => {
       const at = await conversation();
       const menu = await at.menu();
       at.letSend(tier);
-      await at.ask(ASKS, [], [send("Post that we are open", menu)]);
+      await at.ask(ASKS, [], [send("Post that we are open", menu), waits]);
       const card = await at.screen.sees();
       expect(at.notes).toEqual([]);
       at.screen.elsewhere(at.screen.approval(card, "deny"));
@@ -653,7 +654,7 @@ describe("while the owner has said nothing since the reply", () => {
     const at = await conversation();
     const menu = await at.menu();
     at.letSend();
-    await at.ask("fails", [{ ...ASKS, call: LIST }], [send("Amparo", menu)]);
+    await at.ask("fails", [{ ...ASKS, call: LIST }], [send("Amparo", menu), waits]);
     at.screen.elsewhere(at.screen.approval(await at.screen.sees(), "deny"));
     await at.over();
     expect(at.received).toEqual([]);
@@ -663,7 +664,7 @@ describe("while the owner has said nothing since the reply", () => {
     const at = await conversation();
     const menu = await at.menu();
     at.letSend();
-    await at.ask(ASKS, [], ["fails", send("Amparo", menu)]);
+    await at.ask(ASKS, [], ["fails", send("Amparo", menu), waits]);
     at.screen.elsewhere(at.screen.approval(await at.screen.sees(), "deny"));
     await at.over();
     expect(at.received).toEqual([]);
@@ -699,6 +700,7 @@ describe("while the owner has said nothing since the reply", () => {
           release!();
           return waits(request) as Call;
         },
+        waits,
       ],
       "spoken",
     );
