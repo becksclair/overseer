@@ -936,7 +936,8 @@ describe("Wave 1 phone end-to-end integration", () => {
           source: "pa_calendar",
           data: {
             calendarName: "Custom PA Bookings",
-            eventId: "pa-evt-1",
+            // The calendar keeps the id that the line chose for the event.
+            eventId: expect.stringMatching(/^[0-9a-f]{32}$/),
           },
         });
         expect(fixture.calendarPhoneLineBindings).toContainEqual({

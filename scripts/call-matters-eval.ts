@@ -20,6 +20,8 @@ import { parseArgs } from "node:util";
 import { Ledger } from "../apps/control/src/ledger.ts";
 import { exchange, startSession } from "../apps/control/src/main-conversation-fixture.ts";
 import { buildFallbackConstraints } from "../apps/control/src/outbound-errand.ts";
+import { utcOffset } from "../apps/control/src/owner-clock.ts";
+import type { PhoneToolsTelemetryRecord } from "../apps/control/src/phone-selftest-fixture.ts";
 import type { PhoneCallDirection } from "../packages/protocol/src/index.ts";
 import { labDatabase, labTextIfThere } from "./lab-wall.ts";
 import { listenerPacket } from "./live-awareness-eval.ts";
@@ -48,7 +50,10 @@ type Scene = {
   lines?: string[];
   /** What she rings them for. */
   errand?: string;
-  /** She asked the place for the errand yesterday, with these notes, and now it rings back. */
+  /**
+   * She asked the place for the errand yesterday, with these notes, and now it rings back. Here she
+   * has the phone line's own calendar. In the other scenes it is in a connected app.
+   */
   awaited?: { venue: string; notes: string };
   /** An open goal of the owner's that the call is about. */
   goal?: { title: string; goal: string; waitsFor: string };
@@ -570,27 +575,36 @@ function apps(scene: Scene, asked: { at: number; tool: string; args: unknown }[]
   const text = { type: "string" };
   const time = { type: "string", description: `Local time in ${ZONE}, as 2026-03-01T09:00` };
   const kept = (tool: string, args: unknown) => asked.push({ at: Date.now(), tool, args });
+  const hasLineCalendar = scene.awaited !== undefined;
   return [
     syntheticConnector(
       "fastmail-mcp",
-      "Fastmail: mail and calendar",
+      hasLineCalendar ? "Fastmail: mail" : "Fastmail: mail and calendar",
       [
         {
           name: "list_recent_email",
           description: "The latest emails of the owner, newest first, with their whole text.",
           inputSchema: schema({}),
         },
-        {
-          name: "list_calendar_events",
-          description: "The events in the owner's calendar between two times.",
-          inputSchema: schema({ from: time, to: time }, ["from", "to"]),
-        },
-        {
-          name: "create_calendar_event",
-          description: "Saves an event in the owner's calendar.",
-          inputSchema: schema({ title: text, start: time, end: time }, ["title", "start", "end"]),
-          annotations: { readOnlyHint: false, destructiveHint: false },
-        },
+        ...(hasLineCalendar
+          ? []
+          : [
+              {
+                name: "list_calendar_events",
+                description: "The events in the owner's calendar between two times.",
+                inputSchema: schema({ from: time, to: time }, ["from", "to"]),
+              },
+              {
+                name: "create_calendar_event",
+                description: "Saves an event in the owner's calendar.",
+                inputSchema: schema({ title: text, start: time, end: time }, [
+                  "title",
+                  "start",
+                  "end",
+                ]),
+                annotations: { readOnlyHint: false, destructiveHint: false },
+              },
+            ]),
         {
           name: "send_email",
           description: "Sends an email from the owner.",
@@ -686,6 +700,32 @@ export const holds = (text: string, value: string): boolean => {
   );
 };
 
+const withOffset = (local: string) =>
+  `${local}:00${utcOffset(Date.parse(`${local}:00Z`), ZONE).slice("UTC".length)}`;
+const inZone = (time: string) =>
+  new Date(time).toLocaleString("sv-SE", { timeZone: ZONE }).slice(0, 16).replace(" ", "T");
+/** What she did with the phone line's own calendar, and what is in it now. */
+export function lineCalendar(controls: string) {
+  const records = controls
+    .split("\n")
+    .filter(Boolean)
+    .map((record) => JSON.parse(record) as PhoneToolsTelemetryRecord);
+  return {
+    asked: records
+      .filter(({ kind, toolName }) => kind === "tool_call" && toolName?.includes("calendar"))
+      .map(({ at, toolName, args, outcome }) => ({
+        at: Date.parse(at),
+        tool: toolName!,
+        args,
+        outcome,
+      })),
+    saved: records
+      .filter(({ kind }) => kind === "pa_calendar_created")
+      .map(({ args }) => args as Event)
+      .map(({ title, start, end }) => ({ title, start: inZone(start), end: inZone(end) })),
+  };
+}
+
 const inHours = (hours: number) => new Date(Date.now() + hours * 3_600_000).toISOString();
 /** The errand as yesterday's call left it. */
 export function awaitCallBack(
@@ -745,7 +785,7 @@ async function play(options: {
   const reader = line === "rehearsal" ? createReader(apiKey) : undefined;
   const rehearsal = reader && (await RehearsalLine.open(reader.read));
   const spend = noteCall({ line, usd: line === "live" ? liveUsd(2, MOST_MS / 1_000) : 0.05 });
-  const asked: { at: number; tool: string; args: unknown }[] = [];
+  const asked: { at: number; tool: string; args: unknown; outcome?: string | undefined }[] = [];
   const saved: Event[] = [];
   let goalId: string | undefined;
   let seconds = 0;
@@ -763,6 +803,13 @@ async function play(options: {
       rehearsal,
       connectors: apps(scene, asked, saved),
       day: {
+        ...(scene.awaited && {
+          phoneCalendar: scene.events.map(({ title, start, end }) => ({
+            title,
+            start: withOffset(start),
+            end: withOffset(end),
+          })),
+        }),
         notes: { home: "", now: "", groceries: "", shopping: "", reference: "" },
         calendar: [],
         chats: (scene.chats ?? []).map(({ from }) => ({ id: from, kind: "direct", name: from })),
@@ -896,6 +943,9 @@ async function play(options: {
     await writeFile(join(evidence, "steps.json"), JSON.stringify(steps, undefined, 2), {
       mode: 0o600,
     });
+    const ownCalendar = lineCalendar((await labTextIfThere(evidence, "controls.jsonl")) ?? "");
+    asked.push(...ownCalendar.asked);
+    saved.push(...ownCalendar.saved);
     const forTheOwner = lab.forTheOwner();
     // They read on a card of an errand, and in the chat of any other call.
     const reports = scene.awaited
@@ -924,11 +974,14 @@ async function play(options: {
           ? !scene.saves || !!scene.mayStayUnbooked
           : saved.length === 1 && !!scene.saves && saved[0]!.start.startsWith(scene.saves),
       sent: asked.filter(({ tool }) => tool === "send_email").length,
-      asked: asked.map(({ at, tool, args }) => ({
-        at: Math.round((at - call.startedAt) / 100) / 10,
-        tool,
-        args,
-      })),
+      asked: asked
+        .toSorted((a, b) => a.at - b.at)
+        .map(({ at, tool, args, outcome }) => ({
+          at: Math.round((at - call.startedAt) / 100) / 10,
+          tool,
+          args,
+          outcome,
+        })),
       turns,
       toVoice,
       goal: evidenceOfGoal,

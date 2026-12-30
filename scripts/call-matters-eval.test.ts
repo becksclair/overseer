@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { Ledger } from "../apps/control/src/ledger.ts";
 import { startSession } from "../apps/control/src/main-conversation-fixture.ts";
-import { awaitCallBack, holds, scenesIn } from "./call-matters-eval.ts";
+import { awaitCallBack, holds, lineCalendar, scenesIn } from "./call-matters-eval.ts";
 
 test.each([
   ["The light at LOS is red.", "LOS"],
@@ -44,4 +44,28 @@ test.each([
   expect(plain!.errand).not.toContain("70");
   expect(plain!.person).toContain("QF-3085");
   ledger.close();
+});
+
+test("what she saved with the phone line's own tool is in the owner's local time", () => {
+  const args = {
+    title: "Eye test",
+    start: "2027-01-07T16:00:00Z",
+    end: "2027-01-07T17:30:00+01:00",
+  };
+  const at = "2026-12-30T12:00:00.000Z";
+  const call = { at, toolName: "pa_calendar_create_event", args };
+  const controls = [
+    { at, kind: "tool_call", toolName: "match_pending_callback", args: {}, outcome: "untrusted" },
+    { ...call, kind: "tool_call", outcome: "denied" },
+    { ...call, kind: "tool_call", outcome: "untrusted" },
+    { ...call, kind: "pa_calendar_created", data: {} },
+  ];
+
+  const { asked, saved } = lineCalendar(
+    controls.map((record) => JSON.stringify(record)).join("\n"),
+  );
+  expect(asked.map(({ outcome }) => outcome)).toEqual(["denied", "untrusted"]);
+  expect(saved).toEqual([
+    { title: "Eye test", start: "2027-01-07T17:00", end: "2027-01-07T17:30" },
+  ]);
 });

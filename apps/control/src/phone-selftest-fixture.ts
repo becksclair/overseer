@@ -349,7 +349,10 @@ export function observePhoneToolBinding(
   };
 }
 
-/** Builds a real `phoneCalendarTools` binding backed by deterministic fixture HTTP responses. */
+/**
+ * Builds a real `phoneCalendarTools` binding backed by deterministic fixture HTTP responses. An event
+ * that is saved goes into the fixture, so whoever looks later finds it.
+ */
 export function createFixturePhoneCalendarBinding(
   fixture: PhoneToolsFixture,
   phoneLine: Pick<PhoneLineSettingsRecord, "paCalendarName" | "paCalendarId">,
@@ -364,8 +367,6 @@ export function createFixturePhoneCalendarBinding(
     phoneLine.paCalendarId ??
     calendarFixture.paCalendarId ??
     "pa-calendar-selftest@group.calendar.google.com";
-  let createdSeq = 0;
-
   const mockFetch = async (
     url: string,
     init: RequestInit & { proxy: false },
@@ -469,8 +470,19 @@ export function createFixturePhoneCalendarBinding(
     // POST /calendar/v3/calendars/<id>/events
     if (method === "POST" && eventsMatch) {
       const body = typeof init.body === "string" ? JSON.parse(init.body) : {};
-      createdSeq += 1;
-      const eventId = `pa-evt-${createdSeq}`;
+      const calendarId = decodeURIComponent(eventsMatch[1]!);
+      const saved = calendarFixture.events.filter((ev) => ev.calendarId === calendarId).length;
+      const eventId = body.id ?? `pa-evt-${saved + 1}`;
+      calendarFixture.events.push({
+        id: eventId,
+        calendarId,
+        summary: body.summary,
+        description: body.description,
+        location: body.location,
+        start: body.start.dateTime,
+        end: body.end.dateTime,
+        status: "confirmed",
+      });
       return new Response(
         JSON.stringify({
           id: eventId,
