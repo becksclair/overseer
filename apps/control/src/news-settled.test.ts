@@ -43,12 +43,13 @@ const SITES: { what: string; pattern: RegExp; within?: RegExp; sites: Site[] }[]
     sites: [
       site(
         "job-alerts",
-        8,
+        9,
         ["read", "owner", "over", "kept"],
         "`#check` once its answers were read; `#checkCall` once its workers left nothing, or with " +
           "the message to the owner; `#checkItem` as `OwnPosts` settled it; `#checkPost` " +
-          "once seen or alerted; `seen` on a screen; `told_at` once everything was read and its " +
-          "workers go on; `rules` as saved",
+          "once seen or alerted; `seen` on a screen; `#settleAnswers` for an answer that a later " +
+          "message or request replaced; `told_at` once everything was read and its workers go on; " +
+          "`rules` as saved",
       ),
       site(
         "worker-jobs",

@@ -159,6 +159,8 @@ const draft = (text: string, stands: boolean) => ({
   plugin: "messenger",
   id: text,
   stands,
+  // The ones that are gone here were sent.
+  ...(!stands && { wasSent: true }),
   message: expect.objectContaining({ recipient: expect.anything(), text }),
 });
 
