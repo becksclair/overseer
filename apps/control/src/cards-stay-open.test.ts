@@ -872,13 +872,8 @@ describe("a request goes on with a change, which took its card away", () => {
     const its = await waiting(PLAIN, undefined, { first: [first] });
     const desk = since === "its call" ? its.desk : await ENDS[since](its);
     its.work.followInWorkers([script("See you at nine"), "answers"]);
-    its.work.follow([change(its), { says: "It is on a new card." }]);
-    desk.socket.send({
-      ...task("mac", desk.socket.epoch, "nine", "Make it nine"),
-      source: "desktop",
-    });
+    await desk.say("nine", "Make it nine", [], [change(its), { says: "It is on a new card." }]);
     const again = await desk.card(its.card);
-    await until(() => its.work.state("nine") === "completed");
     const helped = its.work.requests.findLast(({ text }) => text.includes("See you at eight"))!;
     expect(helped.text).toContain("nothing was sent or done by it");
     expect(helped.text).toContain("withdraw that draft, or the owner finds both");
@@ -893,7 +888,11 @@ describe("a request goes on with a change, which took its card away", () => {
         .filter(({ id }) => id.startsWith("task-"));
     await until(() => open().length === 0, "nothing else to be told");
     expect(its.sent()).toEqual(["send_message See you at nine"]);
-    const news = its.work.requests.filter(({ tools }) => tools.includes("write_to_owner"));
+    // After a restart she can have begun to tell of the first card before the change came.
+    const changed = its.work.requests.findIndex(({ text }) => text.includes("Make it nine"));
+    const news = its.work.requests
+      .slice(changed)
+      .filter(({ tools }) => tools.includes("write_to_owner"));
     expect(news.map(({ text }) => lastBlock(text)).join()).not.toMatch(
       /had not approved|went away|Her yes on the card|See you at eight/u,
     );
@@ -909,11 +908,7 @@ describe("a request goes on with a change, which took its card away", () => {
     const { work, desk } = its;
     await until(() => unread(its).includes(says), "the first answer in the inbox");
     work.followInWorkers([script("See you at nine"), "answers"]);
-    work.follow([tells(its), { says: "It is on a new card." }]);
-    desk.socket.send({
-      ...task("mac", desk.socket.epoch, "nine", "Make it nine"),
-      source: "desktop",
-    });
+    await desk.say("nine", "Make it nine", [], [tells(its), { says: "It is on a new card." }]);
     await desk.card(its.card);
     await until(() => unread(its).includes("It is on a new card."), "the second one");
     expect(unread(its).join()).toContain(says);
@@ -926,16 +921,9 @@ describe("a request goes on with a change, which took its card away", () => {
       ["report_result", { outcome: "answered", decision: "Nora knows already" }],
       "answers",
     ]);
-    work.follow([
-      passesOn(),
-      ["wait_agent", { targets: [its.agentId] }],
-      { says: "Nora knows already, so nothing goes out." },
-    ]);
-    desk.socket.send({
-      ...task("mac", desk.socket.epoch, "nine", "Leave it if she knows"),
-      source: "desktop",
-    });
-    await until(() => work.state("nine") === "completed");
+    const steps: Step[] = [passesOn(), ["wait_agent", { targets: [its.agentId] }]];
+    const says = "Nora knows already, so nothing goes out.";
+    await desk.say("nine", "Leave it if she knows", [], [...steps, { says }]);
     const isOpen = (id: string) =>
       work.ledger.database.query("SELECT 1 FROM job_alerts WHERE task_id = ?").get(id) !== null;
     await until(() => !isOpen("task-nora"), "nothing to be told of the first request");

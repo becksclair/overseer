@@ -951,42 +951,105 @@ describe("the workers of one job", () => {
     expect(wentOn()).toEqual([true, false]);
   });
 
-  test.each([
-    ["nothing if that was all there was", undefined, true],
-    ["a message that they declined before that", "The message to Tom was not sent, because", true],
-    ["another action that they declined before that", '"remove_entry"', false],
-  ])("tell of cards that another request took away: %s", async (_, declined, sendsMessage) => {
-    const { does, receives, job, ledger, worker } = reused();
-    const { subagents } = ledger;
-    await does("nora", "Her card is up", { ...answered, undone: "Her yes" });
-    await receives("nora");
-    const cards = ["Nora", "Tom"].map((to) => {
-      const isMessage = to === "Nora" || sendsMessage;
-      const at = new Date().toISOString();
-      const asks = {
-        id: to,
-        plugin: "messenger",
-        tool: isMessage ? "send_message" : "remove_entry",
-        sendsMessage: isMessage,
-        to,
-        at,
+  /** What a worker can leave of a request besides the card that a change to it takes away. */
+  type Beside = {
+    ends?: Partial<WorkerReport> | Error;
+    card?: Partial<WorkerCard>;
+    /** How an action without a card stood when the worker was cut off. */
+    acted?: { isError: boolean; isUnsettled?: true; isBegun?: true };
+    leaves?: string;
+  };
+  const message = { tool: "send_message", sendsMessage: true, to: "Tom" };
+  const action = { tool: "remove_entry", sendsMessage: false };
+  const BESIDE: Record<string, Beside> = {
+    nothing: {},
+    "what they found": {
+      ends: { ...answered, decision: "The museum is closed" },
+      leaves: "The museum is closed",
+    },
+    "what they did not get done": {
+      ends: { ...answered, decision: "It is written", undone: "Book the museum" },
+      leaves: "Book the museum",
+    },
+    "a question": {
+      ends: { ...answered, outcome: "unknown", uncertain: "Which train suits" },
+      leaves: "Which train suits",
+    },
+    "a failure": { ends: new Error("The museum is offline"), leaves: "The museum is offline" },
+    "a message that was declined": {
+      card: { ...message, state: "declined" },
+      leaves: "The message to Tom was not sent",
+    },
+    "a message that perhaps went out": {
+      card: { ...message, state: "unknown" },
+      leaves: "Nobody knows whether the message to Tom",
+    },
+    "another action that was declined": {
+      card: { ...action, state: "declined" },
+      leaves: '"remove_entry"',
+    },
+    "another action that was perhaps done": {
+      card: { ...action, state: "unknown" },
+      leaves: '"remove_entry"',
+    },
+    "an action without a card that was done": {
+      acted: { isError: false, isBegun: true },
+      leaves: '"post"',
+    },
+    "an action without a card that was perhaps done": {
+      acted: { isError: true, isUnsettled: true },
+      leaves: '"post"',
+    },
+  };
+  // Its call was waiting for it, it was still to come up, or it was open without a call.
+  const TAKEN = ["withdrawn", "over", "away"] as const;
+  const TABLE = Object.entries(BESIDE).flatMap(([beside, left]) =>
+    TAKEN.flatMap((taken) =>
+      [true, false].map((hadIt) => [beside, taken, hadIt ? "had" : "had not", left] as const),
+    ),
+  );
+  test.each(TABLE)(
+    "lose nothing but the card that a change took away: %s beside one that is %s, and the request %s received it",
+    async (_, taken, had, { ends = { ...answered, decision: "" }, card, acted, leaves }) => {
+      using clock = stoppedClock();
+      const { ends: finishes, receives, job, ledger, worker, call } = reused();
+      const { subagents } = ledger;
+      await finishes("nora", ends);
+      // The card came up in that turn, and not as the next one began.
+      const note = async (of: Partial<WorkerCard>, state: WorkerCard["state"] | "waiting") => {
+        const at = new Date().toISOString();
+        const id = of.to ?? "other";
+        const shown = { id, plugin: "messenger", at, ...of, state } as WorkerCard;
+        subagents.noteOwnerCard(worker(), SESSION, shown);
+        await clock.pass(1);
       };
-      const comesTo = (state: "waiting" | "declined" | "withdrawn") =>
-        subagents.noteOwnerCard(worker(), SESSION, { ...asks, state });
-      comesTo("waiting");
-      return comesTo;
-    });
-    const ids = subagents.unansweredCards(worker());
-    expect(ids).toEqual(["Nora", "Tom"]);
-    cards[0]!("withdrawn");
-    cards[1]!(declined ? "declined" : "withdrawn");
-    expect(subagents.noteReplaced(worker(), SESSION, ids, "nine")).toBe(!declined);
-    await does("nine", "It is on a new card");
-    const told = job("nora").map(({ text }) => text);
-    if (!declined) return expect(told).toEqual([]);
-    expect(told.join()).toContain(declined);
-    expect(told.join()).not.toContain("Nora");
-  });
+      const nora = { ...message, to: "Nora" };
+      await note(nora, "waiting");
+      if (card) await note(card, "waiting");
+      if (acted) {
+        const post = { id: "post", plugin: "social", tool: "post" };
+        subagents.noteBegun(worker(), SESSION, post);
+        const came = { ...post, mayChange: true, ...acted };
+        subagents.appendEvent(worker(), SESSION, "mcp_call", came);
+        subagents.appendEvent(worker(), SESSION, "interrupted", {});
+        await clock.pass(1);
+      }
+      const told = had === "had" ? await receives("nora") : undefined;
+      const open = subagents.unansweredCards(worker());
+      await note(nora, taken);
+      if (card) await note(card, card.state!);
+      expect(subagents.noteReplaced(worker(), SESSION, open, "nine")).toBe(!card);
+
+      const change = { target: worker(), message: "Make it nine", wait: false };
+      const passedOn = await call("send_input", change, 1, "nine");
+      const news = job("nora").map(({ text }) => text);
+      // What the worker filed goes to whoever asks it next. The rest only its own request can tell.
+      const known = card || acted ? news : [...news, JSON.stringify([told, passedOn])];
+      if (leaves) expect(known.join()).toContain(leaves);
+      else expect(news).toEqual([]);
+      expect(news.join()).not.toContain("Nora");
+    },
+  );
 
   test("finished when they filed it, whatever becomes of them later", async () => {
     const made = background();
