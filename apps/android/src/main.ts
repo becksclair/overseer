@@ -34,6 +34,7 @@ import {
   settingsCapabilitiesSchema,
   voiceCallEndedControlMessageSchema,
   OPENAI_OUT_OF_CREDITS,
+  voiceTroubleText,
   alertedCard,
   assistantMessageSequence,
   type CallConnectLatencySample,
@@ -2462,9 +2463,10 @@ async function startOpenAiMedia(
                   .catch(showError);
               },
               isCurrent,
+              thread.identity?.persona.language,
             )
           : post().catch((error: unknown) => {
-              throw voiceRefusal(error) ?? error;
+              throw voiceRefusal(error, thread.identity?.persona.language) ?? error;
             });
       },
     },
@@ -2863,8 +2865,9 @@ async function endCall() {
 
 function endForCredits() {
   if (voiceCall.phase !== "active" && voiceCall.phase !== "connecting") return;
+  const reason = voiceTroubleText("credit", thread.identity?.persona.language);
   void stopVoice()
-    .finally(() => setResult(OPENAI_OUT_OF_CREDITS))
+    .finally(() => setResult(reason))
     .catch(showError);
 }
 

@@ -1,11 +1,16 @@
-import { OPENAI_OUT_OF_CREDITS } from "@overseer/protocol";
+import { type VoiceLocale, voiceTroubleOfStatus, voiceTroubleText } from "@overseer/protocol";
 import { VoiceStartupFence } from "./control.ts";
 
-/** Why OpenAI refused a call for now, from the only thing the native bridge passes on. */
-export function voiceRefusal(error: unknown): Error | undefined {
-  const code = (error as { code?: unknown } | null)?.code;
-  if (code === "HTTP_402") return new Error(OPENAI_OUT_OF_CREDITS);
-  if (code === "HTTP_429") return new Error("Voice rate limit reached. Try again later.");
+/** The only thing the native bridge passes on. */
+const statusOf = (error: unknown) =>
+  Number(/^HTTP_(\d{3})$/.exec(String((error as { code?: unknown } | null)?.code))?.[1]);
+
+/** Why OpenAI refused a call for now, in the owner's language. */
+export function voiceRefusal(error: unknown, language?: VoiceLocale | null): Error | undefined {
+  const status = statusOf(error);
+  const trouble = voiceTroubleOfStatus(status);
+  if (trouble) return new Error(voiceTroubleText(trouble, language));
+  if (status === 429) return new Error("Voice rate limit reached. Try again later.");
 }
 
 /** A user-started call can end independently while its thread remains open. */
@@ -52,13 +57,15 @@ export class AndroidVoiceLifecycle extends VoiceStartupFence {
     post: () => Promise<T>,
     stop: (reason: Error) => void,
     isCurrent: () => boolean = () => this.isCurrent(generation),
+    language?: VoiceLocale | null,
   ): Promise<T> {
     if (!isCurrent()) throw new Error("Voice replacement was cancelled");
     try {
       return await post();
     } catch (error) {
-      const reason = voiceRefusal(error);
-      if (!reason) throw error;
+      const reason = voiceRefusal(error, language);
+      // OpenAI can answer again on the next try.
+      if (!reason || voiceTroubleOfStatus(statusOf(error)) === "outage") throw error;
       if (isCurrent()) stop(reason);
       throw reason;
     }
