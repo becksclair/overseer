@@ -102,6 +102,7 @@ import {
   nextBusinessHoursOpenIso,
   openingEnds,
 } from "./phone-errand-policy.ts";
+import { PHONE_WORK } from "./phone-call-rules.ts";
 import {
   isReplyTo,
   PhoneErrandStore,
@@ -4593,7 +4594,7 @@ export class OutboundErrandOrchestrator {
             matched: true,
             matchStatus: "corroborated",
             safeMatterTopic: "Pending venue callback update",
-            note: "theErrand has what the owner wants first, and what will do only if that is not possible. Whoever speaks on this call has seen none of it. They know of the errand only what you write to them.",
+            note: `theErrand has what the owner wants first, and what will do only if that is not possible. Whoever speaks on this call has seen none of it. They know of the errand only what you write to them. ${PHONE_WORK.callback}`,
             theErrand,
           },
         } as const;

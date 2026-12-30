@@ -16,11 +16,13 @@ import {
 import { withSpokenCodes } from "@overseer/provider-openai";
 import { callClock } from "./call-clock.ts";
 import { italianCallRules } from "./italian-calls.ts";
+import type { InboundCallbackContext } from "./outbound-errand.ts";
 import {
   buildValidatedPhoneCallLessonsSection,
   type BuildValidatedPhoneCallLessonsOptions,
   type ValidatedPhoneCallLesson,
 } from "./phone-call-learning.ts";
+import { PHONE_WORK } from "./phone-call-rules.ts";
 import type { PhoneLineSettingsRecord } from "./phone-line-settings.ts";
 import {
   bundledPortablePluginRoots,
@@ -32,7 +34,6 @@ import { liveStandingGuidance } from "./standing-instructions.ts";
 
 export type ResolvedPublicPersonaIdentity = {
   livePrompt: string;
-  operatorPrompt: string;
   displayName: string;
   surname?: string;
 };
@@ -49,7 +50,6 @@ export function applyPhonePersonaSurname(
     const surname = phoneLine.martaSurname.trim() || DEFAULT_PUBLIC_SURNAMES["marta-public"];
     return {
       livePrompt: applyPublicPersonaSurname(persona.raw.live, persona.id, surname),
-      operatorPrompt: applyPublicPersonaSurname(persona.raw.operator, persona.id, surname),
       displayName: `Marta ${surname}`,
       surname,
     };
@@ -58,7 +58,6 @@ export function applyPhonePersonaSurname(
     const surname = phoneLine.kateSurname.trim() || DEFAULT_PUBLIC_SURNAMES["kate-public"];
     return {
       livePrompt: applyPublicPersonaSurname(persona.raw.live, persona.id, surname),
-      operatorPrompt: applyPublicPersonaSurname(persona.raw.operator, persona.id, surname),
       displayName: `Kate ${surname}`,
       surname,
     };
@@ -67,14 +66,12 @@ export function applyPhonePersonaSurname(
     const surname = DEFAULT_PUBLIC_SURNAMES[persona.id];
     return {
       livePrompt: persona.raw.live,
-      operatorPrompt: persona.raw.operator,
       displayName: `Renata ${surname}`,
       surname,
     };
   }
   return {
     livePrompt: persona.raw.live,
-    operatorPrompt: persona.raw.operator,
     displayName: persona.displayName,
   };
 }
@@ -118,7 +115,7 @@ export async function loadSkyphoneSkills(options?: {
 }
 
 /** Formats loaded `skyphone` skills into a compact standing playbook section for phone calls. */
-export function formatSkyphoneSkillsPrompt(skills: readonly LoadedSkyphoneSkill[]): string {
+function formatSkyphoneSkillsPrompt(skills: readonly LoadedSkyphoneSkill[]): string {
   if (skills.length === 0) return "";
   const sections = skills.map(
     (skill) => `### Skill: ${skill.name}\nSummary: ${skill.description}\n\n${skill.body}`,
@@ -126,9 +123,43 @@ export function formatSkyphoneSkillsPrompt(skills: readonly LoadedSkyphoneSkill[
   return `## SkyPhone Call Playbooks (Active For This Phone Call Only)\n\n${sections.join("\n\n")}`;
 }
 
+/** What is known when somebody rings while an errand waits for a call back. */
+export type InboundCallback = Pick<InboundCallbackContext, "matchMode"> & { hint: string };
+
+/** What the work behind a call with other people is told: what is true of this call and nothing else. */
+export function buildPhoneWorkInstructions(input: {
+  callDirection: PhoneCallDirection;
+  outboundBrief?: string | undefined;
+  inboundCallback?: InboundCallback | undefined;
+  /** Not on a call that tells whoever picks up only that a decision waits for the owner. */
+  allowOwnerEscalation: boolean;
+  goalCall: boolean;
+  /** Whether a time that is agreed can be saved from this call. */
+  canSaveToCalendar: boolean;
+  /** The owner's report of the call will not have what was said on it. */
+  isWithheld: boolean;
+  /** The phone line's zone. Defaults to this computer's. */
+  timeZone?: string | undefined;
+}): string {
+  const isInbound = input.callDirection === "inbound";
+  const callBack = isInbound ? input.inboundCallback : undefined;
+  const isPlaced = !isInbound && input.allowOwnerEscalation;
+  return [
+    PHONE_WORK.role,
+    isInbound && PHONE_WORK.incoming,
+    isInbound && !input.isWithheld && PHONE_WORK.reported,
+    callBack && callBack.matchMode !== "no_number_match" && PHONE_WORK.callback,
+    isPlaced && PHONE_WORK.placed,
+    (isInbound || isPlaced) && !input.goalCall && PHONE_WORK.time(input.canSaveToCalendar),
+    `It is now: ${callClock(new Date(), input.timeZone)}. Count "tomorrow" or "Friday" from there. The time zone is only for you.`,
+    callBack?.hint || input.outboundBrief?.trim(),
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+}
+
+/** What she who speaks on the line is told of this call. */
 export function buildPhoneCallContextBlock(input: {
-  /** For her who speaks on the line, and not for the work in the background. */
-  isForVoice?: boolean;
   callDirection: PhoneCallDirection;
   outboundBrief?: string;
   inboundCallbackHint?: string;
@@ -275,7 +306,6 @@ export function buildPhoneCallContextBlock(input: {
 }
 
 function callbackAndBrief(input: {
-  isForVoice?: boolean;
   callDirection: PhoneCallDirection;
   outboundBrief?: string;
   inboundCallbackHint?: string;
@@ -289,7 +319,7 @@ function callbackAndBrief(input: {
       "### Pending Callback Handling",
       trimmedCallbackHint,
       ON_A_CALL_BACK[input.locale],
-      ...(input.isForVoice ? [READ_BACK[input.locale]] : []),
+      READ_BACK[input.locale],
     );
   }
   const trimmedBrief = input.outboundBrief?.trim();
@@ -307,7 +337,6 @@ const ON_A_CALL_BACK: CallLanguageCatalog<string> = {
     "- Se è un locale che richiama, fatti dare tutte le risposte che mancano. Se qualcosa non è chiaro, chiedi separatamente la data esatta con il mese, l'ora e il codice che serve. A telefonata finita il sistema aggiorna la commissione già aperta: non creare un altro appunto né un'altra prenotazione solo per tenerne traccia.",
 };
 
-/** Only for the voice. Who works in the background does not hear whether it has been done. */
 const READ_BACK: CallLanguageCatalog<string> = {
   en: "- Before the goodbye they have heard the final details and the job reference from you once, so that they can correct them. Once is enough.",
   "es-ES":
@@ -342,7 +371,7 @@ export function buildExternalPublicPhoneInstructions(input: {
   phoneLine: Pick<PhoneLineSettingsRecord, "martaSurname" | "kateSurname">;
   callDirection: PhoneCallDirection;
   outboundBrief?: string;
-  inboundCallbackHint?: string;
+  inboundCallbackHint?: string | undefined;
   skyphoneSkills: readonly LoadedSkyphoneSkill[];
   courierCheckAvailable?: boolean;
   /** Whether a time that is agreed can be saved from this call. */
@@ -364,7 +393,6 @@ export function buildExternalPublicPhoneInstructions(input: {
     ON_THE_LINE[locale],
     callSpokenCodeRule(locale),
     buildPhoneCallContextBlock({
-      isForVoice: true,
       callDirection: input.callDirection,
       outboundBrief: input.outboundBrief && withSpokenCodes(input.outboundBrief, locale),
       inboundCallbackHint:

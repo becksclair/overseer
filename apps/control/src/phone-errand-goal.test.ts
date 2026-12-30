@@ -2016,7 +2016,7 @@ test.each([
   f.connect();
   await callBack(f);
   const { operator, runtime, voice, delegate, results, ...line } = await withVoice(f);
-  const known = () => runtime.externalPhoneOperatorContext("return")!.extraGuidance;
+  const known = () => runtime.externalPhoneOperatorContext("return")!;
   try {
     await line.connect("return", "inbound");
     expect(known()).toContain('"max":60');

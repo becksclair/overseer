@@ -892,6 +892,9 @@ describe("direct phone-call function events", () => {
       expect(phoneHandoffDialogue(ctx.functionCalls[0]!.instruction!)).toBe(
         "Caller: Solo nos queda pollo o falafel, ¿qué prefieres?",
       );
+      const storedEarlier =
+        "Phone call handoff from live voice assistant. Inspect your playbooks.\n\nCall dialogue so far:\nCaller: Hello";
+      expect(phoneHandoffDialogue(storedEarlier)).toBe("Caller: Hello");
       expect(ctx.errors).toEqual([]);
     } finally {
       ctx.gateway.closeAll();

@@ -1,5 +1,4 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
@@ -13,6 +12,7 @@ import type { FunctionCall } from "@overseer/provider-openai";
 import type { AnalysisBrainFactory } from "./analysis-mode.ts";
 import type { CameraSessions } from "./camera-sessions.ts";
 import { clearRuntimeSecrets, sanitize as sanitizeDiagnostics } from "./diagnostic-sanitize.ts";
+import { PHONE_WORK } from "./phone-call-rules.ts";
 import { bindOwnerEscalationTool } from "./phone-escalation-tool.ts";
 import { buildFallbackConstraints } from "./outbound-errand.ts";
 import { settlesOn } from "./outbound-errand-fixture.ts";
@@ -756,12 +756,6 @@ describe("Wave 1 phone end-to-end integration", () => {
         expect(created.persona.language).toBe("en");
         expect(created.persona.assistantName).toBe("Kate Mercer");
         expect(created.persona.effectiveLiveInstructions).not.toContain("verify_expected_delivery");
-        expect(
-          fixture.runtime.externalPhoneOperatorContext(sessionId)?.extraGuidance,
-        ).not.toContain("verify_expected_delivery");
-        expect(fixture.runtime.operatorPersonaSnapshot(sessionId).effective.operator).not.toContain(
-          "verify_expected_delivery",
-        );
         expect(created.persona.effectiveLiveInstructions).toContain(
           "This is an inbound call from an external caller.",
         );
@@ -1058,11 +1052,9 @@ describe("Wave 1 phone end-to-end integration", () => {
         );
         expect(created.persona.effectiveLiveInstructions).not.toContain(PASSPHRASE);
 
-        const snapshot = fixture.runtime.operatorPersonaSnapshot(sessionId);
-        expect(snapshot.displayName).toBe("Kate Mercer");
-        expect(snapshot.effective.operator).toContain("Call direction: outbound");
-        expect(snapshot.effective.operator).toContain(outboundBrief);
-        expect(snapshot.effective.operator).toContain("`escalate_to_owner` is available");
+        const work = fixture.runtime.externalPhoneOperatorContext(sessionId);
+        expect(work).toContain(PHONE_WORK.placed);
+        expect(work).toContain(outboundBrief);
 
         const operator = await delegateToOperator(
           fixture,
@@ -1174,14 +1166,15 @@ describe("Wave 1 phone end-to-end integration", () => {
       });
       try {
         const voice = fixture.realtime.created.at(-1)!.persona.effectiveLiveInstructions;
-        const { operator } = fixture.runtime.operatorPersonaSnapshot(sessionId).effective;
+        const work = fixture.runtime.externalPhoneOperatorContext(sessionId)!;
         const tool = bindOwnerEscalationTool({
           sessionId,
           isAuthorized: () => true,
           ownerLanguage: "en",
           onEscalate: async () => undefined,
         });
-        for (const told of [voice, operator, tool.tools[0]!.description]) {
+        const description = language === "en" ? [tool.tools[0]!.description] : [];
+        for (const told of [voice, work, ...description]) {
           const aboutDetails = told
             .split(/(?<=[.!?:])\s|\n/u)
             .filter(
@@ -1197,13 +1190,13 @@ describe("Wave 1 phone end-to-end integration", () => {
             ),
           ).toEqual([]);
         }
-        for (const told of [voice, operator]) {
+        for (const told of [voice, work]) {
           expect(told).toContain(nowhere);
-          expect(told).toContain(look);
           // It once kept Spanish calls from looking while the place was glad to hold.
           expect(told).not.toContain("esperar una respuesta");
-          expect(told.includes("Outbound errand escalation")).toBe(language === "en");
         }
+        expect(voice).toContain(look);
+        expect(voice.includes("Outbound errand escalation")).toBe(language === "en");
       } finally {
         session.socket.close();
         await fixture.close();
@@ -1301,16 +1294,6 @@ describe("Wave 1 phone end-to-end integration", () => {
         );
         expect(created.persona.effectiveLiveInstructions).toContain("gloriosamente viva");
         expect(created.persona.effectiveLiveInstructions).not.toContain(PASSPHRASE);
-
-        const snapshot = fixture.runtime.operatorPersonaSnapshot(martaSessionId);
-        expect(snapshot.displayName).toBe("Marta Navarro");
-        expect(snapshot.raw.live).toContain("Marta Navarro");
-        expect(snapshot.raw.live).not.toContain("Marta Serrano");
-        expect(snapshot.effective.operator).toContain("## SkyPhone Call Playbooks");
-        for (const skill of SKYPHONE_SKILLS) {
-          expect(snapshot.effective.operator).toContain(skill);
-        }
-        expect(snapshot.effective.operator).toContain("Call direction: inbound");
       } finally {
         marta.socket.close();
       }
@@ -1328,14 +1311,7 @@ describe("Wave 1 phone end-to-end integration", () => {
         for (const skill of SKYPHONE_SKILLS) {
           expect(created.persona.effectiveLiveInstructions).not.toContain(skill);
         }
-        const rawSnapshot = fixture.ledger.personaSnapshot(standardSessionId);
-        const effectiveSnapshot = fixture.runtime.operatorPersonaSnapshot(standardSessionId);
-        expect(effectiveSnapshot).toEqual(rawSnapshot);
-        expect(effectiveSnapshot.displayName).toBe("Kate");
-        expect(effectiveSnapshot.effective.operator).not.toContain("## SkyPhone Call Playbooks");
-        for (const skill of SKYPHONE_SKILLS) {
-          expect(effectiveSnapshot.effective.operator).not.toContain(skill);
-        }
+        expect(fixture.runtime.externalPhoneOperatorContext(standardSessionId)).toBeUndefined();
       } finally {
         standard.socket.close();
       }
@@ -1358,15 +1334,6 @@ describe("Wave 1 phone end-to-end integration", () => {
         for (const skill of SKYPHONE_SKILLS) {
           expect(created.persona.effectiveLiveInstructions).toContain(skill);
         }
-
-        const snapshot = fixture.runtime.operatorPersonaSnapshot(kateSessionId);
-        expect(snapshot.displayName).toBe("Kate Mercer");
-        expect(snapshot.raw.live).toContain("Kate Mercer");
-        expect(snapshot.raw.live).not.toContain("Kate Vance");
-        expect(snapshot.effective.operator).toContain("## SkyPhone Call Playbooks");
-        for (const skill of SKYPHONE_SKILLS) {
-          expect(snapshot.effective.operator).toContain(skill);
-        }
       } finally {
         kate.socket.close();
       }
@@ -1383,13 +1350,13 @@ describe("Wave 1 phone end-to-end integration", () => {
         try {
           const { persona } = fixture.realtime.created.at(-1)!;
           expect(persona.language).toBe("it-IT");
-          const { operator } = fixture.runtime.operatorPersonaSnapshot(renataSessionId).effective;
-          for (const rules of [persona.effectiveLiveInstructions, operator]) {
-            expect(rules).toContain("Cosa puoi consultare");
-            expect(rules).toContain("Lo fa `pa_calendar_create_event`");
-            expect(rules.includes("I codici usa e getta")).toBe(callDirection === "inbound");
-            expect(rules).not.toContain(PASSPHRASE);
-          }
+          const rules = persona.effectiveLiveInstructions;
+          expect(rules).toContain("Cosa puoi consultare");
+          expect(rules).toContain("Lo fa `pa_calendar_create_event`");
+          expect(rules.includes("I codici usa e getta")).toBe(callDirection === "inbound");
+          const work = fixture.runtime.externalPhoneOperatorContext(renataSessionId)!;
+          expect(work).toContain(PHONE_WORK.time(true));
+          for (const told of [rules, work]) expect(told).not.toContain(PASSPHRASE);
           const tools = inspectOperatorBinding(fixture, renataSessionId, renata);
           expect(toolNames(tools!)).toEqual(
             expect.arrayContaining(["phone_calendar_list", "public_web_search"]),
@@ -1430,14 +1397,25 @@ describe("Wave 1 phone end-to-end integration", () => {
         });
         try {
           const heard = fixture.realtime.created.at(-1)!.persona.effectiveLiveInstructions;
-          const { operator } = fixture.runtime.operatorPersonaSnapshot(sessionId).effective;
-          for (const rules of [heard, operator])
+          const work = fixture.runtime.externalPhoneOperatorContext(sessionId);
+          for (const rules of [heard, work])
             expect(
               rules?.match(/(?:Private note|Nota priva[dt]a): [^,]+?(?= belongs| es de| è di)/gu),
             ).toEqual([note]);
+          expect(work).toContain(PHONE_WORK.callback);
         } finally {
           call.socket.close();
         }
+        const unrelated = await openPhoneSession(fixture, "somebody-else", {
+          sessionChannel: "phone_call",
+          callerNumber: "+12025550199",
+          callDirection: "inbound",
+        });
+        unrelated.socket.close();
+        // Only what they say can show that they ring about it, so nothing is updated by itself yet.
+        const work = fixture.runtime.externalPhoneOperatorContext("somebody-else");
+        expect(work).toContain("match_pending_callback");
+        expect(work).not.toContain(PHONE_WORK.callback);
       } finally {
         await fixture.close();
       }
@@ -1563,12 +1541,6 @@ describe("Wave 1 phone end-to-end integration", () => {
         );
         expect(toolNames(tools)).not.toContain("fastmail_search_subjects");
         expect(toolNames(tools)).toContain("verify_expected_delivery");
-        expect(fixture.runtime.externalPhoneOperatorContext(sessionId)?.extraGuidance).toContain(
-          "verify_expected_delivery",
-        );
-        expect(fixture.runtime.operatorPersonaSnapshot(sessionId).effective.operator).toContain(
-          "verify_expected_delivery",
-        );
         const result = await tools.invoke(
           "verify_expected_delivery",
           { carrier: "DHL", orderRefHint: "1244" },
@@ -2185,13 +2157,6 @@ describe("Wave 1 phone end-to-end integration", () => {
             expect(surface).not.toContain(PASSPHRASE);
           }
 
-          // operatorPersonaSnapshot switches to the regular owner persona.
-          const unlockedSnapshot = fixture.runtime.operatorPersonaSnapshot(sessionId);
-          expect(unlockedSnapshot.id).toBe(ownerPersona.id);
-          expect(unlockedSnapshot.displayName).toBe(ownerPersona.displayName);
-          expect(unlockedSnapshot.raw.live).toBe(ownerPersona.raw.live);
-          expect(unlockedSnapshot.raw.operator).toBe(ownerPersona.raw.operator);
-
           // The very next operator dispatch receives full owner tools.
           const operator = await delegateToOperator(
             fixture,
@@ -2584,58 +2549,20 @@ describe("Wave 1 phone end-to-end integration", () => {
         expect(fixture.runtime.sessionTrustTier(sessionId)).toBe("external_phone");
         const snapshot = fixture.ledger.personaSnapshot(sessionId);
         const externalPhoneContext = fixture.runtime.externalPhoneOperatorContext(sessionId);
-        expect(externalPhoneContext?.operatorPromptOverride).toBeTruthy();
-        expect(externalPhoneContext?.extraGuidance).toContain("Call direction: outbound");
-        expect(
-          fixture.runtime.externalPhoneOperatorContext(sessionId)?.extraGuidance,
-        ).not.toContain("verify_expected_delivery");
-        expect(fixture.runtime.operatorPersonaSnapshot(sessionId).effective.operator).not.toContain(
-          "verify_expected_delivery",
-        );
-        expect(externalPhoneContext?.extraGuidance).toContain(outboundBrief);
-        // Give the raw projection a default-surname token so the override must actually replace it.
-        const rawProjection = `${snapshot.raw.operator}\n\nDefault full name: Kate Vance.`;
-        const snapshotWithDefaultSurname = {
-          ...snapshot,
-          raw: { ...snapshot.raw, operator: rawProjection },
-          hashes: {
-            ...snapshot.hashes,
-            operator: createHash("sha256").update(rawProjection, "utf8").digest("hex"),
-          },
-        };
+        expect(externalPhoneContext).toContain(outboundBrief);
         const foregroundRule = "OVERSEER_BRAIN_RULE owner-only secret guidance";
-        const ownerPrompt = brainForegroundPrompt(
-          snapshotWithDefaultSurname,
-          foregroundRule,
-          true,
-          true,
-          true,
-        );
+        const ownerPrompt = brainForegroundPrompt(snapshot, foregroundRule, true, true, true);
         expect(ownerPrompt).toContain(foregroundRule);
         expect(ownerPrompt).toContain(PROCEDURE_DISCOVERY_PROMPT);
         expect(ownerPrompt).toContain(pluginDiscoveryPrompt(false));
         expect(ownerPrompt).toContain(OWN_NODE_REPL_GUIDANCE);
 
-        const prompt = brainForegroundPrompt(
-          snapshotWithDefaultSurname,
-          foregroundRule,
-          true,
-          true,
-          true,
-          {
-            trustTier: "external_phone",
-            externalPhoneContext,
-          },
-        );
-        expect(prompt).toContain("You are Overseer's operator brain.");
-        expect(prompt).toContain(externalPhoneContext!.operatorPromptOverride!);
-        expect(prompt).not.toContain("Kate Vance");
-        expect(prompt).toContain("Call direction: outbound");
-        expect(prompt).toContain(outboundBrief);
-        expect(prompt).toContain("## SkyPhone Call Playbooks");
-        for (const skill of SKYPHONE_SKILLS) {
-          expect(prompt).toContain(skill);
-        }
+        const prompt = brainForegroundPrompt(snapshot, foregroundRule, true, true, true, {
+          trustTier: "external_phone",
+          externalPhoneContext,
+        });
+        expect(prompt).toStartWith(externalPhoneContext!);
+        expect(prompt).not.toContain(snapshot.raw.operator);
         expect(prompt).not.toContain(foregroundRule);
         expect(prompt).not.toContain(PROCEDURE_DISCOVERY_PROMPT);
         expect(prompt).not.toContain(pluginDiscoveryPrompt(false));

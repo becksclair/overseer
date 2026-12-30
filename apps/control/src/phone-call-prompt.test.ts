@@ -103,18 +103,13 @@ test.each([
 ] as const)(
   "the controls of a call and what to do when somebody rings back are in its language (%s)",
   (locale, controls, callback, readBack) => {
-    const contextFor = (isForVoice: boolean) =>
-      buildPhoneCallContextBlock({
-        isForVoice,
-        callDirection: "inbound",
-        locale,
-        allowOwnerEscalation: false,
-        inboundCallbackHint: "The hint",
-      });
-    const context = contextFor(true);
+    const context = buildPhoneCallContextBlock({
+      callDirection: "inbound",
+      locale,
+      allowOwnerEscalation: false,
+      inboundCallbackHint: "The hint",
+    });
     expect(context).toContain(readBack);
-    // The work does not hear whether she has read it back, so it would only ask for it again.
-    expect(contextFor(false)).not.toContain(readBack);
     expect(context).toContain(controls);
     expect(context.includes("On a return call")).toBe(locale === "en");
     expect(context.includes("Phone call controls available")).toBe(locale === "en");

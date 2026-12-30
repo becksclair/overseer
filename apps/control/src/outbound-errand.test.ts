@@ -67,6 +67,7 @@ import {
   type OwnerChatDeliveryResult,
   type OwnerHindsightRetainInput,
 } from "./outbound-errand.ts";
+import { PHONE_WORK } from "./phone-call-rules.ts";
 import type { OwnerPhoneEscalation } from "./phone-escalation-tool.ts";
 import { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
 import type { PhoneLineCallStateListener } from "./phone-line-control.ts";
@@ -3770,10 +3771,11 @@ describe("Wave 4A security and correctness regressions", () => {
     });
     expect(fixture.runtime.phoneTrustGate("callback-outbound")?.authState).toBe("external_public");
     expect(orchestrator.activeCallForSession("callback-outbound")?.kind).toBe("owner_callback");
-    const context = fixture.runtime.externalPhoneOperatorContext("callback-outbound");
-    expect(context?.extraGuidance).toContain("Call direction: outbound");
-    expect(context?.extraGuidance).not.toContain("escalate_to_owner");
-    expect(context?.extraGuidance).not.toContain("what stayed unanswered");
+    const work = fixture.runtime.externalPhoneOperatorContext("callback-outbound");
+    expect(work).toContain(PHONE_WORK.role);
+    for (const canSave of [true, false]) expect(work).not.toContain(PHONE_WORK.time(canSave));
+    expect(work).not.toContain(PHONE_WORK.placed);
+    expect(work).not.toContain("escalate_to_owner");
     expect(toolNames(inspectBinding(fixture.runtime, "callback-outbound", session))).not.toContain(
       OUTBOUND_OWNER_ESCALATION_TOOL_NAME,
     );

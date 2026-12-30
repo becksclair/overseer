@@ -124,7 +124,7 @@ async function bookingOnTheLine(
   return {
     sent,
     read,
-    operatorGuidance: runtime.externalPhoneOperatorContext(call)!.extraGuidance,
+    operatorGuidance: runtime.externalPhoneOperatorContext(call)!,
     voiceInstructions: realtime.created[0]!.persona.effectiveLiveInstructions,
     tools: contexts[0]!.tools!,
     reports,
@@ -187,7 +187,9 @@ test("both the voice and the operator know what day it is where the line is", as
   await using booking = await bookingOnTheLine();
   const [today] = callClock(new Date(), "Europe/Madrid").split(" at ");
   for (const prompt of [booking.operatorGuidance, booking.voiceInstructions])
-    expect(prompt).toMatch(new RegExp(`Ahora es: ${today} at \\d\\d:\\d\\d, Europe/Madrid`, "u"));
+    expect(prompt).toMatch(
+      new RegExp(`(?:It is now|Ahora es): ${today} at \\d\\d:\\d\\d, Europe/Madrid`, "u"),
+    );
 });
 
 test("a save under way when she hangs up is reported by the call it belongs to", async () => {
