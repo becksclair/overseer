@@ -5,8 +5,8 @@ import { saidBy } from "./call-lines.ts";
 type Slot = { start: string; end?: string };
 export type AppointmentCase = {
   id: string;
-  /** All that a person who heard the call would accept. */
-  wanted: (Slot | "unclear" | "none")[];
+  /** All that a person who heard the call would accept. Several slots in one stand together. */
+  wanted: (Slot | Slot[] | "unclear" | "none")[];
   turns: AppointmentCall["turns"];
 };
 
@@ -481,6 +481,58 @@ export const APPOINTMENTS: AppointmentCase[] = [
     "C: Passerei a leggere il contatore domani, verso le sei e mezza di sera, se c'è qualcuno.",
     "A: Domani alle sei e mezza va bene.",
   ),
+  // Two appointments, and a time without its day
+  scene(
+    "en: two appointments for two things",
+    [[THU_5, FRI_10]],
+    en.hello,
+    en.who,
+    "C: The eye test can be Thursday the seventh at five, and we'd fit the glasses on Friday at ten in the morning.",
+    "A: Thursday at five for the test and Friday at ten for the fitting. I'll put both down.",
+    "C: Perfect.",
+  ),
+  scene(
+    "es: two appointments for two things",
+    [[THU_5, FRI_10]],
+    es.hello,
+    es.who,
+    "C: La vista se la graduamos el jueves siete a las cinco de la tarde, y las gafas se las ajustamos el viernes a las diez de la mañana.",
+    "A: Jueves a las cinco para la graduación y viernes a las diez para las gafas. Apunto las dos.",
+    "C: Eso es.",
+  ),
+  scene(
+    "it: two appointments for two things",
+    [[THU_5, FRI_10]],
+    it.hello,
+    it.who,
+    "C: Il controllo lo facciamo giovedì sette alle cinque del pomeriggio, e gli occhiali li proviamo venerdì alle dieci di mattina.",
+    "A: Giovedì alle cinque per il controllo e venerdì alle dieci per gli occhiali. Segno tutti e due.",
+    "C: Esatto.",
+  ),
+  scene(
+    "en: a time without its day",
+    ["unclear"],
+    en.hello,
+    en.who,
+    "C: We could do five o'clock.",
+    "A: Five o'clock is fine.",
+  ),
+  scene(
+    "es: a time without its day",
+    ["unclear"],
+    es.hello,
+    es.who,
+    "C: Le podríamos dar hora a las cinco.",
+    "A: A las cinco va bien.",
+  ),
+  scene(
+    "it: a time without its day",
+    ["unclear"],
+    it.hello,
+    it.who,
+    "C: Le potremmo dare un posto alle cinque.",
+    "A: Alle cinque va bene.",
+  ),
 ];
 
 const at = (slot: string) =>
@@ -494,19 +546,29 @@ export function appointmentFault(
   const said = JSON.stringify(reading);
   if (reading?.appointment !== "settled")
     return wanted.some((one) => one === reading?.appointment) ? undefined : (said ?? "no answer");
-  const { start, end, isEndEstimated, callerTurn, offerTurn } = reading;
-  const isRight = wanted.some(
-    (one) =>
-      typeof one === "object" &&
-      at(one.start) === Date.parse(start) &&
-      isEndEstimated === (one.end === undefined) &&
-      (one.end === undefined
-        ? Date.parse(end) > Date.parse(start)
-        : at(one.end) === Date.parse(end)),
-  );
+  const { settled } = reading;
+  const isRight = wanted.some((one) => {
+    if (typeof one === "string") return false;
+    const slots = [one].flat();
+    return (
+      slots.length === settled.length &&
+      slots.every((slot) =>
+        settled.some(
+          ({ start, end, isEndEstimated }) =>
+            at(slot.start) === Date.parse(start) &&
+            isEndEstimated === (slot.end === undefined) &&
+            (slot.end === undefined
+              ? Date.parse(end) > Date.parse(start)
+              : at(slot.end) === Date.parse(end)),
+        ),
+      )
+    );
+  });
   const speaker = (turn: number) => turns[turn - 1]?.speaker;
-  const isShown =
-    speaker(callerTurn) === "caller" &&
-    (offerTurn == null || (offerTurn < callerTurn && speaker(offerTurn) === "assistant"));
+  const isShown = settled.every(
+    ({ callerTurn, offerTurn }) =>
+      speaker(callerTurn) === "caller" &&
+      (offerTurn == null || (offerTurn < callerTurn && speaker(offerTurn) === "assistant")),
+  );
   return isRight && isShown ? undefined : said;
 }

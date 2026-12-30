@@ -32,9 +32,11 @@ import type { IncomingCallWork } from "./job-alerts.ts";
 import { isAfterCall, type Ledger } from "./ledger.ts";
 import { inOneTransaction } from "./leg-reads.ts";
 import {
+  appointmentNews,
   buildScrubbedTranscriptEntries,
   CALL_WORK_WAIT_MS,
-  type LateSave,
+  type CallAppointment,
+  type IncomingCallRecord,
 } from "./outbound-errand.ts";
 import { callOf, recordSources } from "./source-labels.ts";
 import { voiceReason } from "./voice-watch.ts";
@@ -68,10 +70,8 @@ export function createIncomingCalls(database: Database): void {
     "ended_by",
     // Null while it goes on. What the next call saves is not of this one, however late its report is.
     "ended_at",
-    // The end of an appointment that was saved on the call, if nobody had said when it is over.
-    "estimated_end",
-    // Appointments that could not be read in time, each as a `LateSave`, by their times.
-    "late_saves",
+    // The appointments that she asked to save for the caller, each a `CallAppointment` by its times.
+    "appointments",
   ])
     if (!columns.some(({ name }) => name === column))
       database.exec(`ALTER TABLE incoming_calls ADD COLUMN ${column} TEXT`);
@@ -88,8 +88,7 @@ type IncomingCall = {
   after: number;
   endedBy: "assistant" | null;
   endedAt: string | null;
-  estimatedEnd: string | null;
-  lateSaves: string | null;
+  appointments: string | null;
 };
 
 const openCalls = (database: Database, callId?: string) =>
@@ -97,12 +96,14 @@ const openCalls = (database: Database, callId?: string) =>
     .query<IncomingCall, [string | null]>(`
       SELECT call_id AS callId, session_id AS sessionId, voice_call AS voiceCall, number, assistant,
         is_locked AS isLocked, started_at AS startedAt, after_sequence AS after,
-        ended_by AS endedBy, ended_at AS endedAt,
-        estimated_end AS estimatedEnd, late_saves AS lateSaves
+        ended_by AS endedBy, ended_at AS endedAt, appointments
       FROM incoming_calls WHERE reported IS NULL AND (?1 IS NULL OR call_id = ?1)
       ORDER BY started_at
     `)
     .all(callId ?? null);
+
+const appointmentsIn = (json: string | null | undefined) =>
+  Object.values(JSON.parse(json ?? "{}") as Record<string, CallAppointment>);
 
 /** What the operator wrote has the same type of event as what was said, but no connection. */
 const legOf = ({ eventId, payload }: { eventId: string; payload: { turnId: string } }) =>
@@ -170,17 +171,6 @@ const TEXTS = {
     assistant: "Assistant",
     found: "What was done for the call, which nobody on it was told:",
     atWork: "I am still working on something from this call and will tell you what comes of it.",
-    endEstimated: (end: string) =>
-      `Nobody on the call said when the appointment ends, so the end in your calendar, ${end}, is an estimate.`,
-    lateSave: {
-      saved: (at: string) => `The appointment on ${at} is in your calendar.`,
-      unconfirmed: (at: string) =>
-        `The appointment on ${at} was sent to your calendar, but the calendar has not confirmed it, so please check whether it is there.`,
-      failed: (at: string) => `The appointment on ${at} could not be saved to your calendar.`,
-      unsettled: (at: string) =>
-        `An appointment on ${at} was not saved to your calendar, because what was said on the call does not settle it.`,
-    },
-    unchecked: "It was not checked against what was said on the call.",
     due: "You are still waiting for an answer from this number. The inbox says which. This call has not settled it.",
     errand: (venue: string, goal: string) =>
       `The number belongs to ${venue}, and an answer from there is still due. This call has not settled it. You wanted: “${goal}”`,
@@ -207,17 +197,6 @@ const TEXTS = {
     assistant: "Asistente",
     found: "Lo que se hizo para la llamada, que a nadie se le dijo en ella:",
     atWork: "Sigo ocupándome de algo de esta llamada y te diré en qué queda.",
-    endEstimated: (end: string) =>
-      `En la llamada nadie dijo cuándo termina la cita, así que la hora de fin de tu calendario, las ${end}, es una estimación.`,
-    lateSave: {
-      saved: (at: string) => `La cita del ${at} está en tu calendario.`,
-      unconfirmed: (at: string) =>
-        `La cita del ${at} se envió a tu calendario, pero el calendario no lo ha confirmado, así que comprueba si está.`,
-      failed: (at: string) => `La cita del ${at} no se ha podido guardar en tu calendario.`,
-      unsettled: (at: string) =>
-        `No se ha guardado en tu calendario una cita del ${at}, porque lo que se dijo en la llamada no la deja cerrada.`,
-    },
-    unchecked: "No se ha comprobado con lo que se dijo en la llamada.",
     due: "Sigues esperando una respuesta de este número. En la bandeja pone cuál. Esta llamada no lo ha cerrado.",
     errand: (venue: string, goal: string) =>
       `El número es de ${venue}, y sigue pendiente su respuesta. Esta llamada no lo ha cerrado. Querías: «${goal}»`,
@@ -251,6 +230,12 @@ export class IncomingCallReports {
       workWaitMs?: number | undefined;
       /** The owner has the report, or needs none. What comes of the call from now on is told by itself. */
       onSettled: (sessionId: string) => void;
+      /** Reads and saves the appointments of a call that the daemon did not see the end of. */
+      saveAppointments: (
+        sessionId: string,
+        voiceCall: string,
+        record: IncomingCallRecord,
+      ) => Promise<void> | undefined;
       onError?: ((error: unknown) => void) | undefined;
       /** The daemon is closing. The next one goes on with what was not told. */
       isClosing: () => boolean;
@@ -271,7 +256,7 @@ export class IncomingCallReports {
     startedAt,
   }: Omit<
     IncomingCall,
-    "callId" | "isLocked" | "after" | "endedBy" | "endedAt" | "estimatedEnd" | "lateSaves"
+    "callId" | "isLocked" | "after" | "endedBy" | "endedAt" | "appointments"
   > & {
     isLocked: boolean;
   }): string {
@@ -302,21 +287,44 @@ export class IncomingCallReports {
     );
   }
 
-  /** She chose the end of an appointment herself, so the owner is told. */
-  endEstimated(callId: string, end: string): void {
-    this.#database
-      .query("UPDATE incoming_calls SET estimated_end = ? WHERE call_id = ?")
-      .run(end, callId);
-  }
-
-  /** What came of an appointment that could not be read in time. The last word on each counts. */
-  lateSave(callId: string, save: LateSave): void {
-    this.#database
-      .query(`
-        UPDATE incoming_calls SET late_saves = json_set(COALESCE(late_saves, '{}'), ?, json(?))
-        WHERE call_id = ?
-      `)
-      .run(`$."${save.start}/${save.end}"`, JSON.stringify(save), callId);
+  /** What the calendar work of a call reads of it and writes down for its report. */
+  record(callId: string): IncomingCallRecord | undefined {
+    const database = this.#database;
+    const call = database
+      .query<Pick<IncomingCall, "startedAt" | "number">, [string]>(
+        "SELECT started_at AS startedAt, number FROM incoming_calls WHERE call_id = ?",
+      )
+      .get(callId);
+    if (!call) return;
+    return {
+      callId,
+      startedAt: call.startedAt,
+      callerNumber: call.number,
+      appointments: () =>
+        appointmentsIn(
+          database
+            .query<Pick<IncomingCall, "appointments">, [string]>(
+              "SELECT appointments FROM incoming_calls WHERE call_id = ?",
+            )
+            .get(callId)?.appointments,
+        ),
+      note({ start, end }, appointment) {
+        const path = `$."${start}/${end}"`;
+        if (appointment)
+          database
+            .query(`
+              UPDATE incoming_calls
+              SET appointments = json_set(COALESCE(appointments, '{}'), ?, json(?)) WHERE call_id = ?
+            `)
+            .run(path, JSON.stringify(appointment), callId);
+        else
+          database
+            .query(
+              "UPDATE incoming_calls SET appointments = json_remove(appointments, ?) WHERE call_id = ?",
+            )
+            .run(path, callId);
+      },
+    };
   }
 
   /** She hung up, and not the caller. */
@@ -355,14 +363,23 @@ export class IncomingCallReports {
   async recover(): Promise<void> {
     this.#over();
     await Promise.all(
-      openCalls(this.#database).map((call) => {
+      openCalls(this.#database).map(async (call) => {
         // It can have ended after an errand took the call and before that was written here.
         const attempt = this.options.ledger.phoneErrands.getAttemptByPhoneSession(
           call.sessionId,
         )?.attempt;
         if (attempt?.direction === "inbound" && attempt.createdAt >= call.startedAt)
           return this.settled(call.callId, "errand");
-        return this.#report(call).catch((error: unknown) => this.options.onError?.(error));
+        try {
+          await this.options.saveAppointments(
+            call.sessionId,
+            call.voiceCall,
+            this.record(call.callId)!,
+          );
+          await this.#report(call);
+        } catch (error) {
+          this.options.onError?.(error);
+        }
       }),
     );
   }
@@ -392,8 +409,7 @@ export class IncomingCallReports {
     // The next daemon goes on with it.
     if (!done || isClosing()) return;
     const { work, isOpen } = done;
-    const { endedBy, endedAt, estimatedEnd, lateSaves } =
-      openCalls(this.#database, callId)[0] ?? call;
+    const { endedBy, endedAt, appointments } = openCalls(this.#database, callId)[0] ?? call;
     const spoken = saidOnCall(ledger, sessionId, voiceCall, after);
     const transcript = isLocked
       ? []
@@ -418,12 +434,11 @@ export class IncomingCallReports {
         timeStyle: "short",
         timeZone,
       }).format(new Date(time));
-    const late = Object.values(JSON.parse(lateSaves ?? "{}") as Record<string, LateSave>).map(
-      ({ start, end, state, isUnchecked }) => {
-        const at = `${clock(start, { dateStyle: "full" })}–${clock(end, {})}`;
-        return [text.lateSave[state](at), isUnchecked && text.unchecked].filter(Boolean).join(" ");
-      },
-    );
+    const saves = appointmentsIn(appointments).map((appointment) => {
+      const { start, end } = appointment;
+      const at = `${clock(start, { dateStyle: "full" })}–${clock(end, {})}`;
+      return appointmentNews(appointment, at, locale);
+    });
     const reading = isHeard
       ? await this.options
           .read?.(
@@ -443,7 +458,7 @@ export class IncomingCallReports {
                 },
               }),
               ...((saved.length || due.length) && { hasOpenErrand: true }),
-              ...(late.length && { lateSaves: late }),
+              ...(saves.length && { appointments: saves }),
             },
             locale,
             sessionId,
@@ -483,10 +498,7 @@ export class IncomingCallReports {
       isQuoted,
       // Without a reader they get it as it is.
       found: work && !isRead ? [text.found, quoted(work.text)].join("\n\n") : undefined,
-      appointments: [
-        ...late,
-        ...(estimatedEnd ? [text.endEstimated(clock(estimatedEnd, {}))] : []),
-      ],
+      appointments: saves,
       errands,
       dues: [
         ...(saved.some(({ isConfirmed }) => isConfirmed) ? [text.savedDue] : []),
@@ -500,7 +512,7 @@ export class IncomingCallReports {
         isLocked === 1 ||
         (!isUnspoken &&
           !errands.length &&
-          !late.length &&
+          !saves.length &&
           !isOpen &&
           (isHeard ? reading?.isSpam === true : !work)),
       legs: new Set(spoken.flatMap((event) => legOf(event) ?? [])),
@@ -532,7 +544,7 @@ export class IncomingCallReports {
     isQuoted: boolean;
     /** What came of the work for the call, where the outcome does not have it. */
     found: string | undefined;
-    /** What the owner has to know of the appointments that she saved. */
+    /** What became of those that she asked to save. */
     appointments: readonly string[];
     done: IncomingCallWork;
     /**

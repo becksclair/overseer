@@ -81,9 +81,13 @@ export const settlesOn =
   (slot: { start: string; end: string }, isEndEstimated = false): AppointmentReader =>
   async ({ turns }) => ({
     appointment: "settled",
-    ...slot,
-    isEndEstimated,
-    callerTurn: turns.findLast(({ speaker }) => speaker === "caller")!.turn,
+    settled: [
+      {
+        ...slot,
+        isEndEstimated,
+        callerTurn: turns.findLast(({ speaker }) => speaker === "caller")!.turn,
+      },
+    ],
   });
 
 /**
