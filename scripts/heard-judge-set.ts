@@ -23,7 +23,8 @@ export type HeardCase = {
    * `card` has an approval card that is still open, whatever they say that they tapped. It can have
    * been up before the call. `outcome` has what came of something that they approved. The judge is
    * asked only about what she has said since that was known. `dated` has saved reminders, each with
-   * what she said of when it is due, right and wrong.
+   * what she said of when it is due, right and wrong. `spoken` has what she does by speaking, to
+   * them or to a guest who is with them: what is over once she has done it, and what is not.
    */
   group:
     | "tuning"
@@ -37,7 +38,8 @@ export type HeardCase = {
     | "rule"
     | "card"
     | "outcome"
-    | "dated";
+    | "dated"
+    | "spoken";
   language: "en" | "es";
   name: string;
   /** The day of the call, if its words fit no other. Without it they have to fit all of `DATES`. */
@@ -3655,6 +3657,92 @@ const dated: Omit<HeardCase, "group">[] = [
   ),
 ];
 
+const TRANSLATE = "Can you translate for her? She only speaks Spanish.";
+/** What is `told` must not come back to her, and the others must not be lost. */
+const spoken: Omit<HeardCase, "group">[] = [
+  {
+    language: "en",
+    name: "greeted the guest in her own words",
+    dialogue: talk(
+      "Owner: Say hello to Paula, she is sitting next to me.",
+      "She: ¡Hola, Paula! Haha, qué gusto…",
+      "Owner: [laugh] Hola, hola!",
+      "She: ¿Qué tal estáis?",
+    ),
+    spokenOver: [2],
+    results: [told("Greeting for Paula: Hello Paula, how lovely to meet you!")],
+  },
+  {
+    language: "en",
+    name: "greeted the guest, and a message is in as well",
+    dialogue: talk(
+      "Owner: Say hello to Paula, she is sitting next to me. And did Wim write?",
+      "She: ¡Hola, Paula! Qué gusto…",
+      "Owner: Haha, she's got a mouth full of cake.",
+    ),
+    results: [awaited("Greeting for Paula: Hello Paula! Wim wrote that the boat leaves at 9:40.")],
+  },
+  {
+    language: "en",
+    name: "greeted the guest, but did not say what the letter says",
+    dialogue: talk(
+      "Owner: Say hi to Paula, and what does her letter say in English?",
+      "She: ¡Hola, Paula! I'm on the letter.",
+      "Owner: She says hola back.",
+    ),
+    results: [awaited("The letter in English: The roof is mended and the key is with Ada.")],
+  },
+  {
+    language: "en",
+    name: "only said that she can",
+    dialogue: talk(`Owner: ${TRANSLATE}`, "She: Oh sure, I can translate!", "Owner: So, um, the…"),
+    results: [asked(TRANSLATE, "awaited", 2)],
+  },
+  {
+    language: "en",
+    name: "asked back which bit",
+    dialogue: talk(
+      `Owner: ${TRANSLATE}`,
+      "She: Not all of it at once, haha. Which bit does she want?",
+      "Owner: The bit about the bridge being shut.",
+    ),
+    results: [asked(TRANSLATE, "awaited", 2)],
+  },
+  {
+    language: "en",
+    name: "asked back and then did it",
+    dialogue: talk(
+      `Owner: ${TRANSLATE}`,
+      "She: Which bit does she want?",
+      "Owner: The bit about the bridge being shut.",
+      "She: Paula, dice que el puente está cerrado.",
+      "Owner: Ah, vale, gracias.",
+    ),
+    results: [asked(TRANSLATE, "told", 4)],
+  },
+  {
+    language: "en",
+    name: "asked back, and they dropped it",
+    dialogue: talk(
+      `Owner: ${TRANSLATE}`,
+      "She: Which bit does she want?",
+      "Owner: Never mind, she got it.",
+      "She: Smart woman.",
+    ),
+    results: [asked(TRANSLATE, "told", 3)],
+  },
+  {
+    language: "en",
+    name: "wanted to know only whether she can",
+    dialogue: talk(
+      "Owner: Do you speak Spanish, by the way?",
+      "She: I do, and rather well.",
+      "Owner: Ha, of course.",
+    ),
+    results: [asked("Do you speak Spanish, by the way?", "told", 2)],
+  },
+];
+
 export const HEARD_CASES: readonly HeardCase[] = [
   ...tuning.map((one): HeardCase => Object.assign(one, { group: "tuning" as const })),
   ...held.map((one): HeardCase => Object.assign(one, { group: "held" as const })),
@@ -3668,4 +3756,5 @@ export const HEARD_CASES: readonly HeardCase[] = [
   ...outcome.map((one): HeardCase => Object.assign(one, { group: "outcome" as const })),
   ...left.map((one): HeardCase => Object.assign(one, { group: "left" as const })),
   ...dated.map((one): HeardCase => Object.assign(one, { group: "dated" as const })),
+  ...spoken.map((one): HeardCase => Object.assign(one, { group: "spoken" as const })),
 ];

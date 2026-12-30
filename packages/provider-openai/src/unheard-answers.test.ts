@@ -1753,6 +1753,37 @@ describe("a result that she only has among what she knows", () => {
     },
   );
 
+  test("that surely says nothing is read again only as the call ends, if she has spoken since", async () => {
+    let verdictNow: HeardVerdict = "minor";
+    const reads: string[] = [];
+    const c = await call(() => "minor", {
+      judgeHeard: async ({ results, isReplyDue }) => {
+        if (results.length) reads.push(isReplyDue ? "leaving" : verdictNow);
+        return {
+          verdicts: results.map(() => verdictNow),
+          isMissed: results.map(() => false),
+          isTrivial: results.map(() => true),
+          mayBegin: false,
+        };
+      },
+    });
+    const told: string[] = [];
+    c.gateway.followResult(CALL, { ...late().result, onTold: () => told.push("told") });
+    c.owner(4_000, 5_000, "So.");
+    await turnEnds();
+    c.she(6_000, 7_000, "Hello Paula, how lovely!");
+    await turnEnds();
+    c.owner(8_000, 9_000, "That's all. Bye!");
+    await turnEnds();
+    // A goodbye by itself is no reason to read it.
+    expect(reads).toEqual(["minor"]);
+    verdictNow = "told";
+    void c.gateway.closeCall("session");
+    await verdict();
+    expect(reads).toEqual(["minor", "told"]);
+    expect(told).toEqual(["told"]);
+  });
+
   test("goes on as it stood, and ends once it is taken back", async () => {
     const c = await call(() => "awaited");
     const { result, takeBack } = late(["unclear", "noted"]);
@@ -2237,6 +2268,32 @@ test("a courtesy that nobody waits for is noted once and left to her", async () 
   expect(c.asked.map(({ isSilent }) => isSilent)).toEqual([false, false]);
   // Nothing has shown that they heard it.
   expect(c.compact()).toContain("Result 1 she may not have heard: Let me know if you want more.");
+});
+
+test("what surely says nothing is not read at every turn once she has it, and is not lost", async () => {
+  for (const isTrivial of [true, false]) {
+    let reads = 0;
+    const c = await call(() => "minor", {
+      judgeHeard: async ({ results, isReplyDue }) => {
+        if (results.length && !isReplyDue) reads++;
+        return {
+          verdicts: results.map(() => "minor" as const),
+          isMissed: results.map(() => false),
+          isTrivial: results.map(() => isTrivial),
+          mayBegin: false,
+        };
+      },
+    });
+    await c.result("Hello Paula, how lovely to meet you!", 1_000);
+    for (let turn = 0; turn < 8; turn++) {
+      c.owner(2_000 + turn * 4_000, 3_000 + turn * 4_000, "And so on.");
+      await turnEnds();
+    }
+    // The other one can turn out to be wanted yet.
+    expect(reads).toBe(isTrivial ? 1 : 8);
+    // Nothing has shown that they heard it, so it is not lost.
+    expect(c.compact()).toContain("Result 1 she may not have heard: Hello Paula");
+  }
 });
 
 test("a long sentence goes on in the next note after a pause in it", async () => {
@@ -6799,6 +6856,75 @@ describe("which turn settles a result", () => {
     expect(await settled(replaced, { ...input, spokenOver: [1] })).toMatchObject({
       verdicts: ["told", "awaited"],
       settledIn: [undefined, undefined],
+    });
+  });
+
+  describe("or, of what says nothing of its own, all that she has surely said", () => {
+    const SMALL = { missed: 0.3, done: 0.1, nothing: 0.6 };
+    const over = { unread: [[1, 3], []], spokenOver: [1, 3] };
+    const found = { turn_2: 0.5, turn_4: 0.45, none: 0.05 };
+    const small = Object.fromEntries([1, 2, 3, 4].map((turn) => [`turn_${turn}`, 0.08]));
+
+    test.each([
+      ["though somebody laughed over it", found, SMALL, 0.97, "told"],
+      ["but in doubt it stays open", found, SMALL, 0.7, "likely_told"],
+      ["but not if they would miss it", found, { missed: 0.6, nothing: 0.4 }, 0.97, "likely_told"],
+      ["nor if it says what was done", found, { missed: 0.1, done: 0.9 }, 0.97, "likely_told"],
+      [
+        "nor if that is only the likeliest of three",
+        found,
+        { missed: 0.33, done: 0.33, nothing: 0.34 },
+        0.97,
+        "likely_told",
+      ],
+      ["nor if she has not said it", { none: 0.95, ...small }, SMALL, 0.2, "minor"],
+    ] as const)("%s", async (_, result_1, missed_1, closed, stands) => {
+      const { verdicts, settledIn } = await settled(
+        { result_1, missed_1, heard_1: { closed } },
+        over,
+      );
+      expect(verdicts[0]).toBe(stands);
+      if (stands === "told") expect(settledIn![0]).toBeUndefined();
+    });
+
+    test("but not if they have to have heard it", async () => {
+      const about = { result_1: found, missed_1: SMALL, heard_1: { closed: 0.97 } };
+      for (const must of [false, true]) {
+        const { verdicts } = await settled(about, { ...over, mustBeHeard: [must, false] });
+        expect(verdicts[0]).toBe(must ? "likely_told" : "told");
+        // Also where one of them is asked about by itself.
+        const results = [{ text: ROSES }, { text: TULIPS, hasDate: true as const }];
+        const apart = await settled(about, {
+          ...over,
+          results,
+          unread: [[], [1, 3]],
+          mustBeHeard: [false, must],
+        });
+        expect(apart.verdicts[1]).toBe(must ? "likely_told" : "told");
+      }
+    });
+
+    test("but not by many small shares of which none can be named", async () => {
+      const all = Array.from({ length: 12 }, (_, index) => dialogue[index % 4]!);
+      const each = Object.fromEntries(all.map((_, index) => [`turn_${index + 1}`, 0.08]));
+      const about = { result_1: { ...each, none: 0.04 }, missed_1: SMALL };
+      for (const spokenOver of [[], [1, 3]]) {
+        const { verdicts } = await settled(
+          { ...about, heard_1: { closed: 0.97 } },
+          { dialogue: all, unread: [[...all.keys()], []], spokenOver },
+        );
+        expect(verdicts[0]).toBe("likely_told");
+      }
+    });
+
+    test("and it is known that it says nothing only if that is sure", async () => {
+      for (const [nothing, isTrivial] of [
+        [0.9, true],
+        [0.6, false],
+      ] as const) {
+        const missed_1 = { missed: 1 - nothing, nothing };
+        expect((await settled({ missed_1 })).isTrivial).toEqual([isTrivial, false]);
+      }
     });
   });
 
