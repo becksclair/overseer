@@ -1098,6 +1098,21 @@ test("what came of her work is hers to know while a machine is on the line", asy
   }
 });
 
+test("the end of work that she knows all of does not say that the call is done", async () => {
+  for (const line of ["machine", "person"] as const) {
+    using call = await ring(async () => verdict(undefined, line));
+    call.say("Per gli orari, due.");
+    await until(() => call.answered.length === 1);
+    const id = call.handOver();
+    await until(() => call.handedOver.length === 1);
+    await call.answers(id, { status: "partial", summary: "Il museo apre alle dieci." });
+    await call.answers(id, { status: "completed", earlierPartsTold: true });
+    expect(call.isReleased(id)).toBe(true);
+    const last = call.given("commentary").at(-1);
+    expect(last === STEP_WITH_MACHINE_DONE["it-IT"]).toBe(line === "machine");
+  }
+});
+
 test("what a machine had no use for is with her when a person comes on after it", async () => {
   using call = await ring(async ({ before, now }) =>
     verdict(

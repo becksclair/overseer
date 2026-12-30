@@ -13929,6 +13929,11 @@ export class OpenAiLiveGateway {
     let answer: UnheardAnswer | undefined;
     let appendsBefore = call.appends;
     const isMachineThere = () => call.phoneMenu?.isKnownMachine() === true;
+    /** Closes a handoff whose result she has. With a machine there the errand mostly goes on. */
+    const allGiven = () =>
+      isMachineThere()
+        ? STEP_WITH_MACHINE_DONE[call.language]
+        : outputPrompts.completedAlreadyGiven;
     /** `ending` is what she must be given to say, also if there is much before it. */
     const deliverResult = (summary: string, ending?: string) => {
       if (isKeptBack) {
@@ -13994,8 +13999,7 @@ export class OpenAiLiveGateway {
       };
       call.unheard.sent(last, answer);
       this.onceGiven(call, answer.onGiven);
-      if (isKnowledge && output.status === "completed")
-        deliver("conclude", STEP_WITH_MACHINE_DONE[call.language]);
+      if (isKnowledge && output.status === "completed") deliver("conclude", allGiven());
     };
     const told = (result: string) => {
       const kept: KeptResult = {
@@ -14140,15 +14144,14 @@ export class OpenAiLiveGateway {
       told(summary);
       if (answered === "heard") call.unheard.saidBefore(answer);
       // One that she handed off herself stays open until it is closed.
-      if (output.status === "completed" && work?.isHandedOff)
-        deliver("conclude", outputPrompts.completedAlreadyGiven);
+      if (output.status === "completed" && work?.isHandedOff) deliver("conclude", allGiven());
     } else if (output.status === "completed" && output.earlierPartsTold) {
       endWork("completed");
       if (summary) {
         noteWhenItCame();
         deliverResult(outputPrompts.completedRest(spoken(summary)));
         told(summary);
-      } else deliver("conclude", outputPrompts.completedAlreadyGiven);
+      } else deliver("conclude", allGiven());
     } else if (output.status === "completed") {
       endWork("completed");
       if (summary && !isKeptBack) {
