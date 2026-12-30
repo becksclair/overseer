@@ -202,6 +202,7 @@ export {
   createJobJudge,
   type EntryJudges,
   type JobJudge,
+  type CallActions,
   type ErrandBeyond,
   type ErrandCommitment,
   type ErrandJudge,
