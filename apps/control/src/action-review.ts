@@ -1,5 +1,6 @@
+import type { LocaleCatalog, VoiceLocale } from "@overseer/protocol";
 import { z } from "zod";
-import { forCard } from "./approval-display.ts";
+import { forCard, isHiddenOnCard } from "./approval-display.ts";
 import { MessageReviewError } from "./message-review.ts";
 
 /**
@@ -18,9 +19,11 @@ const reviewedAction = z.object({
   details: z.array(z.object({ label: z.string().min(1), value: z.string() })).min(1),
 });
 
+export type ActionDetail = z.infer<typeof reviewedAction>["details"][number];
 /** The details, and the arguments they stand for on the card. */
 export type ActionDetails = {
-  details: z.infer<typeof reviewedAction>["details"];
+  /** As the owner reads them. What a plugin says of itself comes in its own words alone. */
+  details: (language: VoiceLocale) => ActionDetail[];
   covers: string[];
 };
 
@@ -35,23 +38,34 @@ export function actionDetails(
   const parsed = reviewedAction.safeParse(meta?.[META_KEY]);
   if (!parsed.success)
     throw new MessageReviewError("The plugin did not say what this action is about.");
-  return { details: parsed.data.details, covers };
+  const { details } = parsed.data;
+  return { details: () => details, covers };
 }
 
 /**
  * Says what a call is about in place of the arguments that `covers` names, or nothing if one of the
- * lines is unknown.
+ * lines is unknown. `labels` has what each line is called.
  */
-export function aboutCall(
+export function aboutCall<Line extends string>(
   covers: string[],
-  lines: Record<string, unknown>,
+  lines: Partial<Record<Line, unknown>>,
+  labels: LocaleCatalog<Record<Line, string>>,
 ): ActionDetails | undefined {
   if (Object.values(lines).some((value) => typeof value !== "string")) return;
   const card = forCard(lines, true);
   if (!card) return;
-  const details = Object.entries(card.shown).map(([label, value]) => ({
-    label,
-    value: `${value}`,
-  }));
-  return { details: [...details, ...card.hidden], covers };
+  const label = (line: string, language: VoiceLocale) => labels[language][line as Line];
+  return {
+    details: (language) => [
+      ...Object.entries(card.shown).map(([line, value]) => ({
+        label: label(line, language),
+        value: `${value}`,
+      })),
+      ...card.hidden.map(({ path, isWhole }) => ({
+        label: label(path, language),
+        value: isHiddenOnCard(isWhole, language),
+      })),
+    ],
+    covers,
+  };
 }

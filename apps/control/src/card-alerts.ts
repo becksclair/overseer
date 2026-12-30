@@ -5,17 +5,12 @@ import {
   cardItemKey,
   type ConversationAttention,
   type ConversationCard,
+  ownCardTitle,
   type PhoneInboxItem,
   type VoiceLocale,
 } from "@overseer/protocol";
 import { cardLanguage } from "./card-language.ts";
-import {
-  HOW_TO_ANSWER,
-  messageWaits,
-  ownTitle,
-  reminderWaits,
-  YOUR_REQUEST,
-} from "./card-reasons.ts";
+import { HOW_TO_ANSWER, messageWaits, reminderWaits, YOUR_REQUEST } from "./card-reasons.ts";
 import { saveJobItem, taskOfItem } from "./job-items.ts";
 import type { Ledger } from "./ledger.ts";
 import { isFreeOfSecrets } from "./main-conversation.ts";
@@ -634,7 +629,7 @@ function whatWaits(card: ActionApproval, language: VoiceLocale): string | undefi
   const { message } = card.args;
   return message
     ? messageWaits(shownLine(addressees(message) ?? "", ""))[language]
-    : ownTitle(card.args, language);
+    : ownCardTitle(card.args, language);
 }
 
 function asks(waiting: ConversationCard, language: VoiceLocale): string {

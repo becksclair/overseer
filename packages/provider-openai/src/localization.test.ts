@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import type { VoiceLocale } from "@overseer/protocol";
 import { ownClock } from "@overseer/test-support/clock";
 import { OpenAiLiveGateway, type LiveTurn, type Register, type TurnIntent } from "./index.ts";
 import type { TurnIntentRequest } from "./intent.ts";
@@ -14,7 +15,7 @@ import { budget } from "./gateway-fixture.ts";
 
 ownClock();
 
-test.each(["en", "es-ES"] as const)(
+test.each(["en", "es-ES", "it-IT"] as const)(
   "%s greetings and conversation cues leave pitch open",
   (locale) => {
     const { greetingStyles, registerLines } = openAiPrompts(locale);
@@ -28,6 +29,8 @@ test.each(["en", "es-ES"] as const)(
 
 const SDP = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n";
 type GatewayOptions = {
+  /** Who is on a phone line. Without one the call is with the app. */
+  line?: "owner" | "others";
   activeTask?: string;
   onAnalysisQuestion?: (question: { text: string }) => Promise<string | undefined>;
   judgeRegister?: () => Promise<{ register: Register; confidence: number }>;
@@ -84,6 +87,7 @@ function harness(options: GatewayOptions = {}) {
     ...(options.activeTask ? { activeTask: () => options.activeTask } : {}),
     ...(options.judgeRegister ? { judgeRegister: options.judgeRegister } : {}),
     ...(options.onAnalysisQuestion ? { onAnalysisQuestion: options.onAnalysisQuestion } : {}),
+    ...(options.line && { isExternalPhoneSession: () => options.line === "others" }),
     onError: (error) => errors.push(error),
   });
   const push = (event: Record<string, unknown>) =>
@@ -99,7 +103,7 @@ function harness(options: GatewayOptions = {}) {
     input: {
       voiceSessionId?: string;
       voice?: string;
-      language?: "en" | "es-ES";
+      language?: VoiceLocale;
       assistantName?: string;
       contextSnapshot?: unknown;
     } = {},
@@ -113,6 +117,7 @@ function harness(options: GatewayOptions = {}) {
         ...(input.assistantName ? { assistantName: input.assistantName } : {}),
         ...(input.language ? { language: input.language } : {}),
       },
+      ...(options.line && { sessionChannel: "phone_call" }),
       ...(input.contextSnapshot !== undefined
         ? { contextSnapshot: input.contextSnapshot as any }
         : {}),
@@ -351,3 +356,30 @@ test("Italian analysis mode greets and reads the findings in Italian", () => {
   expect(italian.recallInstructions).toContain("in italiano");
   expect(italian.formatReadoutCommentary("prova")).toContain("in italiano");
 });
+
+test.each(["en", "es-ES", "it-IT"] as const)(
+  "on a call with somebody else no question sends her to the owner, who is not there (%s)",
+  async (language) => {
+    const isForOwner = async (line: "owner" | "others") => {
+      const h = harness({ line, intent: "delegate" });
+      try {
+        const { providerSessionId } = await h.create({ language });
+        const target = { voiceSessionId: "voice-es", providerSessionId };
+        await h.gateway.waitUntilConnected(target);
+        h.delegate("item_1");
+        await h.gateway.sendFunctionOutput({
+          ...target,
+          providerCallId: "item_1",
+          output: { status: "question", prompt: "Pyotr?", choices: ["1", "2"] },
+        });
+        const question = h.appends("commentary").at(-1).content;
+        expect(question).toContain("Pyotr?");
+        return /she answers|Ask her|Pregúntaselo|Chiediglielo/u.test(question);
+      } finally {
+        h.gateway.closeAll();
+      }
+    };
+    expect(await isForOwner("owner")).toBe(true);
+    expect(await isForOwner("others")).toBe(false);
+  },
+);

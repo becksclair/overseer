@@ -1285,7 +1285,7 @@ describe("sending work back to the operator", () => {
     }
   });
 
-  test.each(["en", "es-ES"] as const)(
+  test.each(["en", "es-ES", "it-IT"] as const)(
     "the approval fact reaches the voice whole in %s",
     (locale) => {
       // As long as `approvedSenders` lets a name be.

@@ -3,6 +3,8 @@ import {
   type PhoneErrandMandate,
   type PhoneErrandPolicy,
   phoneErrandPolicySchema,
+  SUPPORTED_VOICE_LOCALES,
+  type VoiceLocale,
 } from "@overseer/protocol";
 import { errandCard } from "./errand-card.ts";
 
@@ -30,9 +32,10 @@ const POLICY: Required<PhoneErrandPolicy> = {
 };
 
 function card(
-  policy?: PhoneErrandPolicy,
+  policy: PhoneErrandPolicy = {},
   mandate: Partial<PhoneErrandMandate> = {},
   brief: Partial<Parameters<typeof errandCard>[0]> = {},
+  language: VoiceLocale = "en",
 ) {
   const details = errandCard(
     {
@@ -55,8 +58,9 @@ function card(
       ...brief,
       mandate: { action: "transaction", ...mandate },
     } as Parameters<typeof errandCard>[0],
-    { ...RETRIES, most: policy?.maxRetryAttempts ?? RETRIES.most },
+    { ...RETRIES, most: policy.maxRetryAttempts ?? RETRIES.most },
     policy,
+    language,
   );
   return Object.fromEntries(details.map(({ label, value }) => [label, value]));
 }
@@ -155,3 +159,34 @@ test("the usual order goes to no other venue, and an unknown zone is read as UTC
   expect(shown.When).toContain("(UTC)");
   expect(shown["Latest time for their call back"]).toContain("16:00");
 });
+
+test.each(SUPPORTED_VOICE_LOCALES.filter((language) => language !== "en"))(
+  "a card in %s says as much as the English one, with the same facts and limits",
+  (language) => {
+    const { standingPreferences: _, ...permitted } = POLICY;
+    const facts =
+      /[€\d](?:[\d.:+]*\d)?|Order a cake for Friday|Chocolate, for eight\. Ring the lower bell\.|after five|Almond cake|Lemon cake|No nuts|(?:First |Second )?Bakery|Ana Example|Marta/gu;
+    for (const [policy, mandate] of [
+      [permitted, { requested: ["price", "notice"], partySize: 8 }],
+      [{ ...permitted, maxRetryAttempts: 1 }, {}],
+      [POLICY, {}],
+      [undefined, {}],
+      [{ permittedActions: ["purchase"] }, {}],
+      [POLICY, { action: "information" }],
+      [POLICY, { action: "status" }],
+    ] as [PhoneErrandPolicy | undefined, Partial<PhoneErrandMandate>][]) {
+      const english = Object.entries(card(policy, mandate));
+      const here = Object.entries(card(policy, mandate, {}, language));
+      expect(here).toHaveLength(english.length);
+      here.forEach(([label, value], line) => {
+        const [englishLabel, englishValue] = english[line]!;
+        expect(label).not.toBe(englishLabel);
+        // A single number can be a word.
+        const factsOf = (text: string) => (text.match(facts) ?? []).filter((fact) => fact !== "1");
+        expect(factsOf(value)).toEqual(factsOf(englishValue));
+        // Whatever is not a fact alone is in words of that language.
+        if (/\p{L}{4}/u.test(englishValue.replace(facts, ""))) expect(value).not.toBe(englishValue);
+      });
+    }
+  },
+);

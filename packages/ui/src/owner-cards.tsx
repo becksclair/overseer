@@ -7,22 +7,18 @@ import {
   type ConversationAnswer,
   type ConversationCard,
   type ConversationCardsMessage,
+  type VoiceLocale,
   type WithheldCard,
 } from "@overseer/protocol";
 import { createRoot } from "react-dom/client";
 import { ActionApprovalCard } from "./action-approval-card.tsx";
+import { type CardTexts, cardTexts } from "./card-texts.ts";
 import type { ApprovalFiles } from "./approval-files.ts";
 import { Button } from "./button.tsx";
-import { placeOf } from "./chat/conversation.ts";
 import { DraftCard } from "./draft-card.tsx";
 import type { ObjectiveLinksSource } from "./objectives-api.ts";
 import { ObjectiveLinks } from "./objectives.tsx";
-import {
-  ON_ITS_WAY,
-  PromptApprovalCard,
-  QuestionCard,
-  type WaitingQuestion,
-} from "./prompt-cards.tsx";
+import { PromptApprovalCard, QuestionCard, type WaitingQuestion } from "./prompt-cards.tsx";
 import { ReminderCreateCard } from "./reminder-create-card.tsx";
 
 type AnswerType = "ApprovalRespond" | "DraftRespond" | "DraftEdit" | "QuestionRespond";
@@ -37,11 +33,6 @@ export type OwnCard = { cardId: string } & (ConversationCard extends infer C
     : never
   : never);
 
-const AWAY = "Not connected right now. You can answer as soon as the connection is back.";
-const GONE = "This is not open any more.";
-const NOT_ARRIVED = "Your answer did not arrive. Please answer again.";
-const UNCERTAIN =
-  "Overseer has not confirmed your answer. You can answer again. Only the first answer counts.";
 /** How long an answer may take before this asks what became of it. */
 const REPLY_MS = 10_000;
 /** As long as an approval waits for its answer. */
@@ -55,29 +46,12 @@ const staysOpen = ({ kind, card }: ConversationCard) =>
 const revisionOf = (card: ConversationCard) => (card.kind === "draft" ? card.card.revision : 0);
 
 /** What the owner decided and, if it was not here, where. */
-function decisionText({ outcome, device, reason }: CardDecision, isHere: boolean): string {
-  if (reason) return reason;
-  const at = isHere ? "" : ` ${placeOf(device)}`;
-  switch (outcome) {
-    case "approved":
-      return `Approved${at}.`;
-    case "declined":
-      return `Declined${at}.`;
-    case "answered":
-      return `Answered${at}.`;
-    case "sending":
-      return `Approved${at}. It is being sent.`;
-    case "sent":
-      return `Approved${at} and sent.`;
-    case "cancelled":
-      return `Cancelled${at}. Nothing was sent.`;
-    case "failed":
-      return `Approved${at}, but it did not work.`;
-    case "uncertain":
-      return `Approved${at}. Nobody knows whether it worked, so check before you ask again.`;
-    case "closed":
-      return "This ended without your answer. Nothing was done.";
-  }
+function decisionText(
+  { outcome, device, reason }: CardDecision,
+  isHere: boolean,
+  { place, decided }: CardTexts,
+): string {
+  return reason || decided(isHere ? "" : ` ${place(device)}`)[outcome];
 }
 
 function CardBody({
@@ -98,6 +72,7 @@ function CardBody({
   const decide = (decision: "approve" | "deny") =>
     answer(card, "ApprovalRespond", { approvalId: card.cardId, decision });
   const respond = (_: unknown, decision: "approve" | "deny") => decide(decision);
+  const { language } = card;
   switch (card.kind) {
     case "action":
       return (
@@ -106,6 +81,7 @@ function CardBody({
           respond={respond}
           files={{ load: (approvalId, index) => files.load(approvalId, index, card.sessionId) }}
           decided={decided}
+          language={language}
         />
       );
     case "draft":
@@ -115,6 +91,7 @@ function CardBody({
           decided={decided}
           opening={opening}
           onEdit={onEdit}
+          language={language}
           actions={{
             // The revision that is on this screen, and no later one.
             respond: ({ draftId, revision, revisionHash }, action) =>
@@ -130,14 +107,29 @@ function CardBody({
         />
       );
     case "reminder.create":
-      return <ReminderCreateCard create={card.card} respond={respond} decided={decided} />;
+      return (
+        <ReminderCreateCard
+          create={card.card}
+          respond={respond}
+          decided={decided}
+          language={language}
+        />
+      );
     case "approval":
-      return <PromptApprovalCard approval={card.card} respond={decide} decided={decided} />;
+      return (
+        <PromptApprovalCard
+          approval={card.card}
+          respond={decide}
+          decided={decided}
+          language={language}
+        />
+      );
     case "question":
       return (
         <QuestionCard
           question={card.card}
           decided={decided}
+          language={language}
           answer={(answers) => answerQuestion(answer, card, answers)}
         />
       );
@@ -171,6 +163,7 @@ export function mountOwnerCards(
 ) {
   const root = createRoot(host);
   let own: string | undefined;
+  let ownLanguage: VoiceLocale | undefined;
   let isAway = false;
   let parts: Snapshot[] = [];
   let open: ConversationCard[] = [];
@@ -196,6 +189,7 @@ export function mountOwnerCards(
     string,
     {
       message: ConversationAnswer;
+      texts: CardTexts;
       isLookup: boolean;
       settle(error?: Error): void;
       timer?: ReturnType<typeof setTimeout>;
@@ -214,7 +208,7 @@ export function mountOwnerCards(
       if (isAway) return;
       if (!waiting.isLookup) return askWhatBecame(commandId);
       unconfirmed.add(commandId);
-      waiting.settle(new Error(UNCERTAIN));
+      waiting.settle(new Error(waiting.texts.uncertain));
     }, REPLY_MS);
   }
   function askWhatBecame(commandId: string) {
@@ -224,7 +218,7 @@ export function mountOwnerCards(
     expectReply(commandId);
     void options.send({ ...waiting.message, lookup: true }).then(
       ({ sent, uncertain }) => {
-        if (!sent && !uncertain) awaited.get(commandId)?.settle(new Error(NOT_ARRIVED));
+        if (!sent && !uncertain) waiting.settle(new Error(waiting.texts.notArrived));
       },
       () => undefined,
     );
@@ -236,11 +230,12 @@ export function mountOwnerCards(
   const answer: AnswerCard = async (card, type, payload) => {
     // The card says so above, until there is a connection.
     if (isAway) throw new Error("");
+    const texts = cardTexts(card.language);
     // The question can be on the screen in the inbox as well.
     const isAnswering = ({ message }: { message: ConversationAnswer }) =>
       message.command.type === "QuestionRespond" &&
       message.command.payload.questionId === card.cardId;
-    if ([...awaited.values()].some(isAnswering)) throw new Error(ON_ITS_WAY);
+    if ([...awaited.values()].some(isAnswering)) throw new Error(texts.onItsWay);
     const commandId = crypto.randomUUID();
     const command = parseCommandEnvelope({
       protocolVersion: 1,
@@ -260,6 +255,7 @@ export function mountOwnerCards(
     const reply = Promise.withResolvers<void>();
     awaited.set(commandId, {
       message,
+      texts,
       isLookup: false,
       settle(error) {
         clearTimeout(awaited.get(commandId)?.timer);
@@ -275,10 +271,12 @@ export function mountOwnerCards(
         if (sent || uncertain) return;
         // The connection can be back before the owner reads this.
         const problem = code === "disconnected" ? undefined : reason;
-        awaited.get(commandId)?.settle(new Error(problem ?? NOT_ARRIVED));
+        awaited.get(commandId)?.settle(new Error(problem ?? texts.notArrived));
       },
       (error: unknown) =>
-        awaited.get(commandId)?.settle(error instanceof Error ? error : new Error(NOT_ARRIVED)),
+        awaited
+          .get(commandId)
+          ?.settle(error instanceof Error ? error : new Error(texts.notArrived)),
     );
     await reply.promise;
     if (type !== "DraftEdit") answered.add(card.cardId);
@@ -316,30 +314,35 @@ export function mountOwnerCards(
   function render() {
     // What still waits comes first.
     const shown = [
-      ...open.map((card) => ({ card, decided: undefined, isClosed: false })),
-      ...Array.from(closed.values(), ({ card, decision }) => ({
+      ...open.map((card) => ({
         card,
-        decided: decision ? decisionText(decision, isHere(decision)) : GONE,
-        isClosed: true,
+        texts: cardTexts(card.language),
+        decided: undefined,
+        isClosed: false,
       })),
+      ...Array.from(closed.values(), ({ card, decision }) => {
+        const texts = cardTexts(card.language);
+        const decided = decision ? decisionText(decision, isHere(decision), texts) : texts.gone;
+        return { card, texts, decided, isClosed: true };
+      }),
     ].toSorted((a, b) => Number(b.card.cardId === focused) - Number(a.card.cardId === focused));
     host.hidden = !shown.length && !withheld.length;
     // What is decided asks for nothing. The call and its analysis look at this.
     host.dataset.visible = String(open.length + withheld.length > 0);
     root.render(
       <>
-        {shown.map(({ card, decided, isClosed }) => (
+        {shown.map(({ card, texts, decided, isClosed }) => (
           <div
             // A draft can have text of the owner in it, so it stays and frees its buttons itself.
             key={card.kind === "draft" ? card.cardId : `${card.cardId} ${openingOf(card.cardId)}`}
             className="owner-card"
           >
             {card.sessionId !== own && (
-              <p className="owner-card__place">Asked {placeOf(card.device)}</p>
+              <p className="owner-card__place">{texts.asked(texts.place(card.device))}</p>
             )}
             {isAway && !isClosed && (
               <p className="owner-card__place" role="status">
-                {AWAY}
+                {texts.away}
               </p>
             )}
             <CardBody
@@ -361,21 +364,26 @@ export function mountOwnerCards(
                 className="owner-card__close"
                 onClick={() => dismiss(card.cardId)}
               >
-                Close
+                {texts.close}
               </Button>
             )}
           </div>
         ))}
-        {withheld.map(({ cardId, device, isConnected }) => (
-          <section key={cardId} className="action-approval-card" aria-label="Waits elsewhere">
-            <h2>Waiting for your answer {placeOf(device)}</h2>
-            <p>
-              You opened something secret there, and this can repeat it. That is why you can read
-              and answer it only {placeOf(device)}.
-            </p>
-            {!isConnected && <p role="status">Overseer is not open there now.</p>}
-          </section>
-        ))}
+        {withheld.map(({ cardId, device, isConnected, language }) => {
+          const texts = cardTexts(language);
+          const there = texts.place(device);
+          return (
+            <section
+              key={cardId}
+              className="action-approval-card"
+              aria-label={texts.waitsElsewhere}
+            >
+              <h2>{texts.waitsThere(there)}</h2>
+              <p>{texts.secretThere(there)}</p>
+              {!isConnected && <p role="status">{texts.closedThere}</p>}
+            </section>
+          );
+        })}
       </>,
     );
     options.onChange?.();
@@ -393,7 +401,13 @@ export function mountOwnerCards(
     if (!mine || (!decision.reason && (!decision.device || isHere(decision)))) return;
     ownCards.delete(cardId);
     closed.set(cardId, {
-      card: { ...mine, sessionId, taskId: "own", connectionEpoch: 1 } as ConversationCard,
+      card: {
+        ...mine,
+        sessionId,
+        language: ownLanguage,
+        taskId: "own",
+        connectionEpoch: 1,
+      } as ConversationCard,
       decision,
     });
     options.onDecidedElsewhere?.(cardId);
@@ -433,17 +447,18 @@ export function mountOwnerCards(
       return {
         key: `${cardId} ${opening}`,
         question: card.card,
-        notice: isAway ? AWAY : undefined,
+        language: card.language,
+        notice: isAway ? cardTexts(card.language).away : undefined,
         // The inbox says itself what went wrong.
         answer: (answers) => answerQuestion(answer, card, answers),
       };
     },
     /** Why nothing can be answered right now. */
-    notice: () => (isAway ? AWAY : undefined),
+    notice: () => (isAway ? cardTexts(ownLanguage).away : undefined),
     /** What was decided about a card that was on the screen, and where. */
     decisionOf(cardId: string): string | undefined {
-      const decision = closed.get(cardId)?.decision;
-      return decision && decisionText(decision, isHere(decision));
+      const { card, decision } = closed.get(cardId) ?? {};
+      return card && decision && decisionText(decision, isHere(decision), cardTexts(card.language));
     },
     /** Puts a card first, also once it comes. Returns whether it is on the screen. */
     focus(cardId: string): boolean {
@@ -486,13 +501,14 @@ export function mountOwnerCards(
         const { code, message } = (raw.error ?? {}) as { code?: string; message?: string };
         // A lookup that finds nothing is refused, unless the daemon can say what became of it.
         const isKnown = !waiting.isLookup || code === ANSWER_NOT_TAKEN;
-        waiting.settle(new Error((isKnown && message) || NOT_ARRIVED));
+        waiting.settle(new Error((isKnown && message) || waiting.texts.notArrived));
       }
       return true;
     },
     /** There is a connection to this leg. It also asks what became of answers from before it. */
-    connected(sessionId: string) {
+    connected(sessionId: string, language?: VoiceLocale) {
       own = sessionId;
+      ownLanguage = language;
       isAway = false;
       render();
       for (const commandId of awaited.keys()) askWhatBecame(commandId);
@@ -533,7 +549,7 @@ export function mountOwnerCards(
           [...withheldSince.values()].some((since) => Date.now() - since < APPROVAL_MS))),
     /** This app belongs to nobody or to another Overseer now. */
     reset() {
-      for (const { settle } of awaited.values()) settle(new Error(AWAY));
+      for (const { settle, texts } of awaited.values()) settle(new Error(texts.away));
       ({ open, inInbox, withheld, parts } = { open: [], inInbox: [], withheld: [], parts: [] });
       withheldSince = new Map();
       closed = new Map();

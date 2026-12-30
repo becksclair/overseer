@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { approvalText, approvalLine, quotedText } from "./approval-text.ts";
+import type { LocaleCatalog, VoiceLocale } from "./locale.ts";
 
 export function isDaemonApprovalId(id: string): boolean {
   return id.startsWith("daemon:");
@@ -104,18 +105,52 @@ const OWN_TOOLS = "Overseer";
 /** Asks before the last click of a purchase on the owner's computer. */
 export const PURCHASE_CARD_TOOL = "ask_to_buy";
 
-const OWN_CARD_TITLES = new Map([
-  [PURCHASE_CARD_TOOL, "Buy this?"],
-  ["place_outbound_phone_errand", "Make this phone call?"],
-  ["js", "Run this script?"],
-  ["delete_reminder", "Delete this reminder?"],
-  ["update_standing_instruction", "Change this standing instruction?"],
-  ["delete_standing_instruction", "Delete this standing instruction?"],
-]);
+/** What the cards of Overseer's own tools ask. `other` is for one without a question of its own. */
+const OWN_CARD_TITLES = {
+  [PURCHASE_CARD_TOOL]: {
+    en: "Buy this?",
+    "es-ES": "¿Comprar esto?",
+    "it-IT": "Vuoi procedere con l’acquisto?",
+  },
+  place_outbound_phone_errand: {
+    en: "Make this phone call?",
+    "es-ES": "¿Hacer esta llamada?",
+    "it-IT": "Faccio questa telefonata?",
+  },
+  js: {
+    en: "Run this script?",
+    "es-ES": "¿Ejecutar este script?",
+    "it-IT": "Eseguo questo script?",
+  },
+  delete_reminder: {
+    en: "Delete this reminder?",
+    "es-ES": "¿Eliminar este recordatorio?",
+    "it-IT": "Elimino questo promemoria?",
+  },
+  update_standing_instruction: {
+    en: "Change this standing instruction?",
+    "es-ES": "¿Cambiar esta instrucción permanente?",
+    "it-IT": "Modifico questa istruzione permanente?",
+  },
+  delete_standing_instruction: {
+    en: "Delete this standing instruction?",
+    "es-ES": "¿Eliminar esta instrucción permanente?",
+    "it-IT": "Elimino questa istruzione permanente?",
+  },
+  other: { en: "Allow this?", "es-ES": "¿Permitir esto?", "it-IT": "Dai il permesso?" },
+} satisfies Record<string, LocaleCatalog<string>>;
+
+const hasOwnTitle = (tool: string): tool is keyof typeof OWN_CARD_TITLES =>
+  Object.hasOwn(OWN_CARD_TITLES, tool);
 
 /** What the card of one of Overseer's own tools asks, or nothing if a plugin asks. */
-export const ownCardTitle = ({ plugin, mcpTool }: { plugin: string; mcpTool: string }) =>
-  plugin === OWN_TOOLS ? (OWN_CARD_TITLES.get(mcpTool) ?? "Allow this?") : undefined;
+export const ownCardTitle = (
+  { plugin, mcpTool }: { plugin: string; mcpTool: string },
+  language: VoiceLocale,
+): string | undefined =>
+  plugin === OWN_TOOLS
+    ? OWN_CARD_TITLES[hasOwnTitle(mcpTool) ? mcpTool : "other"][language]
+    : undefined;
 
 /** The longest summary that every app shows. A longer one needs `longApprovalCards`. */
 export const SHORT_APPROVAL_SUMMARY = 2_000;
