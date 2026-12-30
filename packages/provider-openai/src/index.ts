@@ -139,7 +139,7 @@ import {
 } from "./live-session-rate-limit.ts";
 import { type CodeEar, codesIn } from "./code-ear.ts";
 import { readableSigns } from "./italian-signs.ts";
-import { phoneHandoff, phoneHandoffDialogue } from "./phone-handoff.ts";
+import { hasPhoneHandoff, phoneHandoff, phoneHandoffDialogue } from "./phone-handoff.ts";
 import { withMarkedCodes, withSpokenCodes } from "./spoken-codes.ts";
 export { createCodeEar, writtenCodes } from "./code-ear.ts";
 export { phoneHandoff, phoneHandoffDialogue };
@@ -2231,6 +2231,9 @@ const appendId = (kind: string, count: number) => `overseer_${kind}_${count}`;
 
 const clip = (text: string, limit: number, more: string) =>
   text.length > limit ? `${text.slice(0, limit).trimEnd()}… ${more}` : text;
+/** What was asked for, or nothing on a call with somebody else, where it is only the handoff. */
+const ownRequest = (request: string, room: number) =>
+  hasPhoneHandoff(request) ? undefined : clip(request, room, "");
 
 /** What she had said that it proves wrong, until she has read that once. */
 const wrongWords = ({ corrects }: UnheardAnswer) =>
@@ -4434,12 +4437,12 @@ export class OpenAiLiveGateway {
         desktop && this.currentDesktopOwner(call, desktop)
           ? prompts.compactionDesktopOpen
           : work
-            ? prompts.compactionWorkInProgress(clip(work, requestRoom, ""))
+            ? prompts.compactionWorkInProgress(ownRequest(work, requestRoom))
             : prompts.compactionNoWork(
                 waitingTask
                   ? {
                       state: waitingTask.state,
-                      instruction: clip(waitingTask.instruction, requestRoom, ""),
+                      instruction: ownRequest(waitingTask.instruction, requestRoom),
                     }
                   : undefined,
               ),
