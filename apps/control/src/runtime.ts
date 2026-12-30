@@ -6658,6 +6658,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     await Promise.race([Promise.all(endless.map(stopped)), waited.promise]).finally(() =>
       clearTimeout(timer),
     );
+    // The ledger can be closed by now.
+    if (closing) throw closingError();
   };
 
   /** Once the turn of a cancelled task no longer holds the lane. */
