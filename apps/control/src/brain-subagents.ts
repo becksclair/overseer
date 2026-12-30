@@ -1128,23 +1128,27 @@ export class BrainSubagentCoordinator {
       }
       return live.cause === "invalidated" || live.cause === "reopen" ? "later" : "over";
     }
+    const lent = files.filter((file) => !holdsFiles(live.handed, [file]));
     const previousLock = live.turnLock;
     const release = Promise.withResolvers<void>();
     live.turnLock = previousLock.then(() => release.promise);
     await previousLock;
-    let run: Promise<void>;
+    let run: Promise<void> | undefined;
     try {
-      if (live.activeRun || live.closing || !card.isOpen()) return "again";
-      live.handed.push(...files.filter((file) => !holdsFiles(live.handed, [file])));
-      if (!holdsFiles(live.handed, named)) return "again";
-      live.currentAuthorize = authorize;
-      run = this.#startTurn(live, REPEAT_APPROVED, { taskId, repeats: approvalId });
+      if (live.activeRun || live.closing) return "again";
+      live.handed.push(...lent);
+      if (card.isOpen() && holdsFiles(live.handed, named)) {
+        live.currentAuthorize = authorize;
+        run = this.#startTurn(live, REPEAT_APPROVED, { taskId, repeats: approvalId });
+      }
     } finally {
       release.resolve();
     }
     try {
+      if (!run) return "again";
       await run;
     } finally {
+      for (const file of lent) live.handed.splice(live.handed.indexOf(file), 1);
       // Nobody else has it open. It is there again for the next instruction.
       if (!running) await this.#closeLive(live, true);
     }

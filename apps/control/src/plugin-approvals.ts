@@ -1675,7 +1675,12 @@ export class PluginApprovals {
         if (isSame(up.shown, card) && this.#everywhere(up.shown.sessionId).includes(card))
           this.#report(up.waiting());
       for (const open of this.#open.values())
-        if (open.state === "aside" && isSame(open.shown, card))
+        if (
+          open.state === "aside" &&
+          this.#isKept(open) &&
+          isSame(open.shown, card) &&
+          this.#everywhere(open.shown.sessionId).includes(card)
+        )
           this.#report(this.#answerable(open).waiting());
       this.#reviewWaiting();
     });
