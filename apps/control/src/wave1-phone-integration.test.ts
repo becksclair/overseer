@@ -1146,19 +1146,19 @@ describe("Wave 1 phone end-to-end integration", () => {
       "kate-public",
       "en",
       "in none of the places you can look",
-      "look up what the errand needs to know about Rebecca",
+      "look up what they ask about Rebecca that belongs to the matter",
     ],
     [
       "marta-public",
       "es-ES",
       "no está en ningún sitio donde puedas mirar",
-      "que el encargo necesita, como una preferencia, haz que lo miren",
+      "que es del asunto, como una preferencia o cuántos van, haz que lo miren",
     ],
     [
       "renata-public",
       "it-IT",
       "non è in nessuno dei posti dove puoi guardare",
-      "che serve alla commissione, come una preferenza, fallo guardare",
+      "che c'entra, come una preferenza o in quanti vengono, fallo guardare",
     ],
   ] as const)(
     "%s is told on a placed call to look for a detail before asking the owner",
