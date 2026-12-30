@@ -86,6 +86,8 @@ export type OperatorAction =
       isHostText?: true;
       /** What the host adds to the request. It is not part of what the owner said. */
       hostNote?: string;
+      /** Outside text that belongs to the request, such as what an app says of itself, and what it is. */
+      hostData?: { note: string; source: string; data: unknown };
       /** Runtime context from the authenticated Overseer session, independent of the user request. */
       deviceContext?: string;
       deviceSources?: Sources;
