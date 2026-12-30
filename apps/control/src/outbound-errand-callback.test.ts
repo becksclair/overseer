@@ -2414,9 +2414,8 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
       });
       const waiting = orch.getErrand("civetta");
       const call = { phoneSessionId: "civetta-back", callerNumber };
-      const context = orch.matchInboundCallbackContext(call);
-      if (callerNumber === italianPhone)
-        expect(context?.promptHint).toContain("dopo la telefonata riceve un resoconto");
+      const context = orch.matchInboundCallbackContext({ ...call, locale: "it-IT" });
+      expect(context?.promptHint).toContain("dopo la telefonata riceve un resoconto");
 
       const calendar = orch.wrapPhoneCalendarBinding(call.phoneSessionId, {
         tools: [],
@@ -2502,7 +2501,7 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
         items: () => orch.store.listInboxItems({ nowIso: new Date().toISOString() }),
         async ring(callerNumber: string | null = italianPhone) {
           const call = { phoneSessionId: "civetta-back", callerNumber, assistant: "Marta" };
-          orch.matchInboundCallbackContext(call);
+          orch.matchInboundCallbackContext({ ...call, locale: "it-IT" });
           return orch.handleInboundCallEnded(call);
         },
       };
@@ -2802,7 +2801,7 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
         createdAt: new Date().toISOString(),
       });
     const call = { phoneSessionId: "withheld", callerNumber: undefined };
-    orch.matchInboundCallbackContext(call);
+    orch.matchInboundCallbackContext({ ...call, locale: "it-IT" });
     const matcher = orch.bindPendingCallbackTool({
       sessionId: call.phoneSessionId,
       isCurrent: () => true,
@@ -2847,7 +2846,7 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
     });
     // It was called on its Spanish number and rings back from an Italian mobile.
     const call = { phoneSessionId: "mobile", callerNumber: "+393330000000" };
-    orch.matchInboundCallbackContext(call);
+    orch.matchInboundCallbackContext({ ...call, locale: "it-IT" });
     expect(
       await orch.handleInboundCallEnded({
         ...call,
@@ -3263,7 +3262,11 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
       return saveItem(...item);
     };
 
-    orch.matchInboundCallbackContext({ phoneSessionId, callerNumber: REPAIR_SHOP_NUMBER });
+    orch.matchInboundCallbackContext({
+      phoneSessionId,
+      callerNumber: REPAIR_SHOP_NUMBER,
+      locale: "es-ES",
+    });
     await orch.handleInboundCallEnded({
       phoneSessionId,
       callerNumber: REPAIR_SHOP_NUMBER,
@@ -3333,6 +3336,7 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
     orch.matchInboundCallbackContext({
       phoneSessionId: "phone-337-race-callback",
       callerNumber: REPAIR_SHOP_NUMBER,
+      locale: "es-ES",
     });
     await orch.processScheduledWork(now);
     expect(orch.getErrand(errandId)?.state).toBe("awaiting_venue_callback");
