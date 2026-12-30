@@ -6579,6 +6579,12 @@ describe("Decisions judges", () => {
     // `waits` is what the judge finds, `closesAt` counts from the caller's goodbye.
     { she: "says nothing", next: [], waits: [false], closesAt: 2_500 },
     {
+      she: "answers it at once",
+      next: [{ at: 400, role: "output", text: "Ciao." }],
+      waits: [false],
+      closesAt: 400 + 1_000 + 700,
+    },
+    {
       she: "answers it while it is judged",
       next: [{ at: 800, role: "output", text: "Grazie, arrivederci." }],
       waits: [false, false],
@@ -6606,6 +6612,8 @@ describe("Decisions judges", () => {
     const heard: string[] = [];
     const live = harness({
       sessionChannel: "phone_call",
+      // As it is on a real call. Her turn stays open long after her words are out.
+      timing: { assistantTurnGapMs: 1_500, userTurnGapMs: 700 },
       judgeHangup: async (dialogue) => {
         heard.push(dialogue.at(-1)!.text);
         await Bun.sleep(300);
@@ -6628,15 +6636,36 @@ describe("Decisions judges", () => {
       setTimeout(() => words(role, text, 1_000 + at), at);
 
     const lastWords = await live.gateway.finishPhoneSpeech(target);
-    expect(heard).toEqual(["Arrivederci.", ...scene.next.map(({ text }) => text)]);
+    // What she says before it is judged is judged with it.
+    const all = ["Arrivederci.", ...scene.next.map(({ text }) => text)];
+    expect(heard).toEqual(all.slice(-scene.waits.length));
     if (scene.closesAt === undefined) {
       expect(lastWords?.at(-1)).toEndWith(scene.next[0]!.text);
     } else {
       expect(lastWords).toBeUndefined();
       // The second verdict takes its time as well.
-      const judging = scene.next.length * 300;
+      const judging = 300;
       expect(Date.now() - saidAt).toBeWithin(scene.closesAt, scene.closesAt + judging + 150);
     }
+    live.gateway.closeCall(target.voiceSessionId);
+  });
+
+  test("a caller who speaks again while she has time for her goodbye is not cut off", async () => {
+    let judged = 0;
+    const live = harness({
+      sessionChannel: "phone_call",
+      judgeHangup: async () => ((judged += 1), false),
+    });
+    const { providerSessionId } = await live.start();
+    const target = { voiceSessionId: "voice-1", providerSessionId, isIncoming: true };
+    await live.gateway.waitUntilConnected(target);
+    live.say("Goodbye then.");
+    // They are heard to speak, and no words of it have come yet when the longest wait is over.
+    setTimeout(() => {
+      expect(judged).toBe(1);
+      live.push({ type: "session.input_audio.speech_started" });
+    }, 1_500);
+    expect(await live.gateway.finishPhoneSpeech(target)).toEqual(["Caller: Goodbye then."]);
     live.gateway.closeCall(target.voiceSessionId);
   });
 

@@ -14714,13 +14714,30 @@ export class OpenAiLiveGateway {
     };
     // They want nothing else and had the last word, so only her own goodbye is still to come.
     let isFarewell = false;
+    // Once she has answered what they said, nobody is due. Whether they are is then for the judge.
+    let hadTheLastWord = false;
+    const isAnswered = () => {
+      const role = call.lastPhoneWords?.role;
+      hadTheLastWord ||= role === "user";
+      return hadTheLastWord && role === "assistant";
+    };
     let judgedAt: ActiveCall["lastPhoneWords"];
     for (;;) {
-      const waits = target.evenIfWaiting ? "even if waiting" : isFarewell ? "farewell" : undefined;
-      await this.drainPhoneSpeech(call, deadline, limitAt, isMachine, waits);
-      if (call.closed || target.evenIfWaiting || !this.opts.judgeHangup) return;
+      const { evenIfWaiting = false } = target;
+      const isLast = evenIfWaiting || isFarewell;
+      await this.drainPhoneSpeech(call, {
+        deadline,
+        limitAt,
+        isMachine,
+        isAnswered,
+        evenIfWaiting,
+        herReplyMs: isLast ? this.timing.callEndNoSpeechMs : this.timing.callEndPlayoutBufferMs,
+      });
+      if (call.closed || evenIfWaiting || !this.opts.judgeHangup) return;
       if (isMachine()) return;
-      if (isFarewell && call.lastPhoneWords === judgedAt) return;
+      // What they have begun to say since has no words yet, and may not be a goodbye.
+      const isSilent = call.userSpeechStopped !== false && call.lastPhoneWords === judgedAt;
+      if (isFarewell && isSilent) return;
       judgedAt = call.lastPhoneWords;
       // Words still being transcribed are often the ones that matter: "one second", "sure".
       const unfinished = (["user", "assistant"] as const)
@@ -14777,15 +14794,26 @@ export class OpenAiLiveGateway {
 
   private async drainPhoneSpeech(
     call: ActiveCall,
-    deadline: number,
-    limitAt: number,
-    isMachine: () => boolean,
-    waits?: "farewell" | "even if waiting",
+    {
+      deadline,
+      limitAt,
+      isMachine,
+      isAnswered,
+      evenIfWaiting,
+      herReplyMs,
+    }: {
+      deadline: number;
+      limitAt: number;
+      isMachine: () => boolean;
+      isAnswered: () => boolean;
+      evenIfWaiting: boolean;
+      /**
+       * How long she has to begin after their last word. That is longer where the line closes after
+       * this wait than where it is judged first whether they still wait for her.
+       */
+      herReplyMs: number;
+    },
   ): Promise<void> {
-    const evenIfWaiting = waits === "even if waiting";
-    // The line closes after this wait, so what she answers them has time to begin. Otherwise it is
-    // judged first whether they still wait for her.
-    const herReplyMs = waits ? this.timing.callEndNoSpeechMs : this.timing.callEndPlayoutBufferMs;
     // And they get no more than that, or each of their sentences would hold the line anew.
     const theirLimit = evenIfWaiting ? Date.now() + herReplyMs : Infinity;
     // Allow a return farewell even when the hangup tool arrives after playout.
@@ -14795,13 +14823,14 @@ export class OpenAiLiveGateway {
       // must not postpone hangup. Once the other side replies, drain that reply.
       const last = call.lastPhoneWords;
       const heardAt = (last?.playoutUntil ?? 0) + this.timing.callEndPlayoutBufferMs;
+      const isReplyDue = !isAnswered() || evenIfWaiting;
       const theirsUntil = () =>
         Math.min(
           theirLimit,
           Math.max(
             last?.role === "user"
               ? last.at + herReplyMs
-              : last && waits !== "farewell"
+              : last && isReplyDue
                 ? Math.max(last.playoutUntil, last.at) + this.timing.phoneReplyWindowMs
                 : 0,
             call.userSpeechStopped === false ? Date.now() + 100 : 0,
@@ -14809,9 +14838,7 @@ export class OpenAiLiveGateway {
         );
       const isToMachine = isMachine();
       // Where theirs gives her no time, a pause between two sentences of hers is not the end.
-      const isHerTurn =
-        (isToMachine || evenIfWaiting || (waits && last?.role === "assistant")) &&
-        call.open.assistant !== undefined;
+      const isHerTurn = (isToMachine || evenIfWaiting) && call.open.assistant !== undefined;
       const queuedUntil = Math.max(
         heardAt,
         isToMachine ? 0 : theirsUntil(),
