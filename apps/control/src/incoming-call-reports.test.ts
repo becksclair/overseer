@@ -982,6 +982,8 @@ test("the reader knows what came of the work for a call, and who hung up", async
   const says = (words: string) => asked.map((system) => system.includes(words));
   expect(says('"afterCall"')).toEqual([false, true, true, false]);
   expect(says("Renata Valli hung up")).toEqual([false, true, false, false]);
+  // Read without this, "unrecorded" told the owner that nothing of the call had been recorded.
+  expect(says('"unrecorded": only its text says how it ended')).toEqual([false, true, true, false]);
   expect(says("The caller hung up, or the line dropped")).toEqual([false, false, true, false]);
   expect(says("still at some of the work")).toEqual([false, false, true, false]);
   expect(says("still waits for an answer")).toEqual([false, false, false, true]);

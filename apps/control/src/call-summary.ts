@@ -152,6 +152,8 @@ async function readTwice<T>(
     return read(await ask(again, { ...call, earlierAnswer }));
   }
 }
+const OUTCOMES =
+  '"outcome" is what is on record for a finding. "answered": it is settled. "empty": nothing was found. "uncertain": something in it is open, or nobody knows whether it was done. "not_done" and "failed": something in it was not done. "unrecorded": only its text says how it ended.';
 const UNCHECKED =
   "Nobody checked who they were or whether it is true, so give it as what they said.";
 
@@ -229,6 +231,7 @@ const incomingPrompt = (
     ...(afterCall
       ? [
           `"afterCall" is what ${assistant} did for the call by the time you read this, and nobody on the call was told of it. It belongs into the same report: what was saved or done, what failed or was not done, and whatever else in it the owner needs to know. Say each thing once. A finding says what was done or looked up, and the call says what the caller agreed to. Say that something was saved, sent or booked only if a finding says so.`,
+          OUTCOMES,
           `${afterCall.hasAssistantHungUp ? `${assistant} hung up, which she mostly does after the goodbyes` : "The caller hung up, or the line dropped"}. If the call shows that the caller still waited for an answer as it ended, say so, because the owner may want to ring back. Nobody waits for something that was only left to be saved or passed on, so say nothing of the kind then.`,
           ...(afterCall.isStillAtWork
             ? [
@@ -287,7 +290,7 @@ const workPrompt = (work: CallFindings, locale: VoiceLocale) => {
       ? 'Your text stands right below "toldAlready", in the same report, under a heading which says that this was not said on the call but looked up or done by you. A finding often only repeats what the place itself said there. That is in "dialogue" and does not belong under this heading. Start with the finding that matters most to them. If none has anything of its own to add, "report" is "".'
       : `They read this by itself. Start with the result, in a sentence that names ${isPlaced ? "the place that was called" : "who rang, as far as that is known"}. If "place" is missing, "dialogue" or "findings" can have it.`,
     "Several workers can have reported the same thing. Say each thing once, and leave out how the work was done. Say 'I' for what you did yourself, such as an entry in their calendar. Keep everything else that the owner needs: what was agreed or saved, what they have to do, bring or pay, what failed or was not done, and each question that is still open.",
-    '"outcome" is what is on record for a finding. "answered": it is settled. "empty": nothing was found. "uncertain": something in it is open, or nobody knows whether it was done. "not_done" and "failed": something in it was not done. "unrecorded": only its text says how it ended.',
+    OUTCOMES,
     ...(findings.some(({ isLastLook }) => isLastLook)
       ? [
           'The finding with "isLastLook" is what the calendar holds now. Where another one says otherwise about the calendar, it is out of date.',
