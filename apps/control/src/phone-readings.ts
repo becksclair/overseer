@@ -60,7 +60,7 @@ const days = z.strictObject({ from: z.iso.date().optional(), to: z.iso.date().op
 export const phoneTools = {
   calendar: tool(
     "calendar",
-    "Read the owner's shared phone calendars, including responses and availability. For any date, past or to come, pass from and to: the first and the last day, in the phone's time zone. One of them alone means that day. The phone itself is asked, which can take some seconds. Without them it answers from the copy that the phone keeps here, from two days before observedAt to three days after. A day that no reading covers is unknown, not free. If leftOutFrom is there, events that start on that day or later are left out, so ask again from it.",
+    "Read the owner's shared phone calendars, including responses and availability. For any date, past or to come, pass from and to: the first and the last day, in the phone's time zone. One of them alone means that day. The phone itself is asked, which can take some seconds. Without them it answers from the copy that the phone keeps here, from two days before observedAt to three days after. A day that no reading covers is unknown, not free. If leftOutFrom is there, events that start on that day or later are left out, so ask again from it. With from and to, an event with entry is one that you saved.",
     days,
   ),
   location: tool(
@@ -176,6 +176,9 @@ export class PhoneReadings {
     const asked = this.#asked.get(id);
     if (asked?.device === device) asked.answer(reading ?? "unread");
   }
+
+  /** The owner's phones that share their calendar, from the one that was heard from last. */
+  calendarPhones = () => this.#phones("calendar");
 
   #phones(kind: Kind) {
     return this.database

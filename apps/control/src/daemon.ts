@@ -173,11 +173,13 @@ import { onLegChanged } from "./leg-changes.ts";
 import { LANES } from "./operator-lanes.ts";
 import { canComeBack, conversationOf } from "./script-sessions.ts";
 import { brainPointerIndex, refreshOpenPointers } from "./context-pointer-sources.ts";
+import { PhoneAppointments } from "./phone-appointments.ts";
 import { PhoneReadings } from "./phone-readings.ts";
 import { PhoneContacts } from "./phone-contacts.ts";
 import { PhoneFiles } from "./phone-files.ts";
 import { PhoneTexts } from "./phone-texts.ts";
 import {
+  fcmPhoneAppointments,
   fcmPhoneRefresh,
   fcmPhoneFiles,
   fcmPhoneTexts,
@@ -987,6 +989,20 @@ async function startDaemon(
     brain.manager
       .unavailable(instanceId, model, AbortSignal.timeout(10_000))
       .catch(() => "unreachable" as const);
+  const phoneReadings = new PhoneReadings(
+    ledger.database,
+    (id) => phoneLineControl.deviceRole(id) !== "full_line",
+    process.env.OVERSEER_FCM_PROJECT_ID
+      ? fcmPhoneRefresh(process.env.OVERSEER_FCM_PROJECT_ID)
+      : undefined,
+  );
+  const phoneAppointments = new PhoneAppointments(
+    ledger.database,
+    phoneReadings.calendarPhones,
+    process.env.OVERSEER_FCM_PROJECT_ID
+      ? fcmPhoneAppointments(process.env.OVERSEER_FCM_PROJECT_ID)
+      : undefined,
+  );
   const phoneFiles = new PhoneFiles(
     ledger.database,
     (id) => phoneLineControl.deviceRole(id) === "full_line",
@@ -1770,13 +1786,8 @@ async function startDaemon(
     },
     obsidianRead: () => obsidian,
     dashboardRead: () => dashboard,
-    phoneReadings: new PhoneReadings(
-      ledger.database,
-      (id) => phoneLineControl.deviceRole(id) !== "full_line",
-      process.env.OVERSEER_FCM_PROJECT_ID
-        ? fcmPhoneRefresh(process.env.OVERSEER_FCM_PROJECT_ID)
-        : undefined,
-    ),
+    phoneReadings,
+    phoneAppointments,
     phoneContacts: new PhoneContacts(ledger.database),
     phoneTexts: new PhoneTexts(
       ledger.database,
@@ -1890,7 +1901,9 @@ async function startDaemon(
         ? createFixturePhoneCalendarBinding(phoneToolsFixture, phoneLine, phoneDataScrubber).bind(
             isCurrent,
           )
-        : phoneCalendarStartup?.bind(phoneLine, isCurrent, phoneDataScrubber);
+        : phoneCalendarStartup
+          ? phoneCalendarStartup.bind(phoneLine, isCurrent, phoneDataScrubber)
+          : phoneAppointments.bindCall(isCurrent, { asyncScrubber: phoneDataScrubber });
       if (!bound) return undefined;
       return process.env.OVERSEER_SELFTEST_PHONE_TOOLS_LOG
         ? observePhoneToolBinding(bound, sessionId, phoneToolsTelemetry)

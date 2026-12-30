@@ -213,8 +213,8 @@ const DEFAULT_RESEARCH_SOURCE_TIMEOUT_MS = 8_000;
 const DEFAULT_RESEARCH_TOTAL_TIMEOUT_MS = 25_000;
 const DEFAULT_URGENT_REPLY_WAIT_MS = 0;
 const DEFAULT_SCHEDULER_INTERVAL_MS = 30_000;
-/** A calendar request gives up after 10 seconds, so a save has answered by then. */
-const CALENDAR_SAVE_WAIT_MS = 12_000;
+/** A calendar request gives up after 10 seconds and the owner's phone has 15, so a save has answered by then. */
+const CALENDAR_SAVE_WAIT_MS = 17_000;
 /** The report has the outcome of the call, which must not wait for work that takes long or never ends. */
 export const CALL_WORK_WAIT_MS = 60_000;
 /** Somebody is on the line, so she goes on without an answer that takes longer. */
@@ -476,6 +476,8 @@ type SavedCalendarEvent = Readonly<{
   zone?: string;
   /** Nobody on the call said when it ends. */
   isEndEstimated?: boolean;
+  /** The calendar that it is in, if that said its name. */
+  calendarName?: string;
 }>;
 
 /** What became of an appointment that she asked to save on a call that came in. */
@@ -484,9 +486,13 @@ export type CallAppointment = Readonly<{
   end: string;
   /**
    * It is `waiting` until somebody has read what was agreed. `unsettled` was read after the call, and
-   * what was said does not settle it.
+   * what was said does not settle it. One that is `kept` is saved once the owner's phone is back.
    */
-  state: "waiting" | "saved" | "unconfirmed" | "failed" | "unsettled";
+  state: "waiting" | "saved" | "unconfirmed" | "failed" | "kept" | "unsettled";
+  /** Those that could be used, if it `failed` because the main one cannot. */
+  calendars?: readonly string[] | undefined;
+  /** The calendar that it is in, if that said its name. */
+  calendarName?: string | undefined;
   /** What she asked for, as long as it waits. */
   args?: unknown;
   /** Nobody could read whether the call settled it, so it was sent as she gave it. */
@@ -508,12 +514,15 @@ export type IncomingCallRecord = Readonly<{
 }>;
 
 /** What a call did with the one calendar event of its errand. */
+type NotSaved = Pick<CallAppointment, "calendars"> & { state: "failed" | "kept" };
 type CalendarSaves = {
   savedEvent?: SavedCalendarEvent;
   /** The errands it tried to save one for. Whoever rings back can be matched to several in turn. */
   savesFor?: Set<string>;
   /** An event was sent, and the calendar never said whether it kept it. */
   saveUnconfirmed?: boolean;
+  /** Why the last one is not there, as the calendar said. */
+  notSaved?: NotSaved;
   /** The last one was sent as she gave it, as nobody could read whether the call had settled it. */
   isUnchecked?: boolean;
   /** Settles when all saves in progress have been recorded, whatever became of the call. */
@@ -603,12 +612,15 @@ export type OutboundCallOutcome = Readonly<{
       | "saved"
       | "earlier"
       | "failed"
+      | "kept"
       | "unknown"
       | "missing"
       | "unseen"
       | "looking"
       | "unfinished"
       | "told";
+    /** Those that could be used, if it `failed` because the main one cannot. */
+    calendars?: readonly string[] | undefined;
     /** What was found there, in the owner's language, once it is `told`. */
     words?: string;
   };
@@ -1871,14 +1883,15 @@ function calendarParts(value: string | undefined, locale: VoiceLocale | undefine
 
 /** What became of an appointment `at` a time, for the owner to read. */
 export function appointmentNews(
-  { state, isUnchecked, isEndEstimated }: CallAppointment,
+  { state, isUnchecked, isEndEstimated, calendars, calendarName }: CallAppointment,
   at: string,
   locale: VoiceLocale | undefined,
 ): string {
   const { appointment: text, calendar } = errandTexts(locale);
   // One that still waits is told only if there is no calendar to save it in.
   return [
-    text[state === "waiting" ? "failed" : state](at),
+    text[state === "waiting" ? "failed" : state](at, calendarName),
+    calendars && calendar.usable(calendars.join(", ")),
     isUnchecked && calendar.unchecked,
     isEndEstimated && state !== "failed" && calendar.endEstimated,
   ]
@@ -1921,15 +1934,19 @@ function eventNews(
   // Without words of its own, the work for the call says it.
   if (status === "told") return words && `${report.calendar}: ${words}`;
   const unchecked = calendar.isUnchecked ? text.unchecked : "";
+  const usable = calendar.calendars && text.usable(calendar.calendars.join(", "));
   if (status !== "saved" && status !== "earlier")
-    return [`${report.calendar}: ${text[status]}`, unchecked].filter(Boolean).join(" ");
+    return [`${report.calendar}: ${text[status]}`, usable, unchecked].filter(Boolean).join(" ");
   const start = calendarParts(calendar.start, locale);
   const end = calendarParts(calendar.end, locale);
   const zone = calendar.zone ? ` (${calendar.zone})` : "";
   const agreed =
     classification === "confirmed" || classification === "partial" || agreement === "unchecked";
   const isEarlier = status === "earlier";
-  const news = isEarlier || !start ? text[status] : text.savedFor(`${slotText(start, end)}${zone}`);
+  const news =
+    isEarlier || !start
+      ? text[status]
+      : text.savedFor(`${slotText(start, end)}${zone}`, calendar.calendarName);
   const check = !agreed ? text.unconfirmed : isEarlier ? text.checkTime : "";
   const estimate = calendar.isEndEstimated ? text.endEstimated : "";
   return [`${report.calendar}: ${news}`, unchecked, estimate, check].filter(Boolean).join(" ");
@@ -2908,14 +2925,26 @@ const READ_AFTER_CALL = notSaved({
 const isUnconfirmed = (result: unknown) =>
   !!result && typeof result === "object" && "unconfirmed" in result;
 
-/** When the event ends that the calendar says it has saved. */
-const savedEnd = (result: unknown): string | undefined =>
+const notSavedIn = (result: unknown): NotSaved => {
+  const { isKept, calendars } =
+    z
+      .object({ isKept: z.boolean().optional(), calendars: z.array(z.string()).optional() })
+      .safeParse(result).data ?? {};
+  return { state: isKept ? "kept" : "failed", ...(calendars?.length && { calendars }) };
+};
+
+/** The event as the calendar says that it has saved it. */
+const savedAs = (result: unknown) =>
   z
     .object({
       kind: z.literal("untrusted"),
-      data: z.object({ eventId: z.string().min(1), end: z.string() }),
+      data: z.object({
+        eventId: z.string().min(1),
+        end: z.string(),
+        calendarName: z.string().optional(),
+      }),
     })
-    .safeParse(result).data?.data.end;
+    .safeParse(result).data?.data;
 
 /** An appointment that she asked to save while somebody who rang was on the line. */
 type AppointmentAsk = {
@@ -3722,11 +3751,14 @@ export class OutboundErrandOrchestrator {
     const isUnchecked = !settled;
     const isEndEstimated = settled?.isEndEstimated;
     let loose: LooseSave | undefined;
-    const isNow = (state: CallAppointment["state"], end = slot.end) =>
+    const isNow = (
+      now: Pick<CallAppointment, "state" | "calendars" | "calendarName">,
+      end = slot.end,
+    ) =>
       record?.note(slot, {
         start: slot.start,
         end,
-        state,
+        ...now,
         isUnchecked,
         isEndEstimated,
         errandId: errand?.errandId ?? loose?.errandId,
@@ -3735,7 +3767,7 @@ export class OutboundErrandOrchestrator {
     const send = (guard?: { calendarEventId: string }) => {
       isSent = true;
       // The daemon can stop before the calendar has answered.
-      isNow("unconfirmed");
+      isNow({ state: "unconfirmed" });
       if (errand && inbound) {
         inbound.isUnchecked = isUnchecked;
         (inbound.slotOfErrand ??= new Map()).set(errand.errandId, slot);
@@ -3753,11 +3785,12 @@ export class OutboundErrandOrchestrator {
     }
 
     const result = await sent;
-    const end = savedEnd(result);
+    const { end, calendarName } = savedAs(result) ?? {};
     if (!isSent && isOther) record?.note(slot, { ...slot, state: "failed" });
     // The errand had its event already, or its goal sees to the calendar.
     else if (!isSent) record?.note(slot, ask.before);
-    else isNow(end ? "saved" : isUnconfirmed(result) ? "unconfirmed" : "failed", end);
+    else if (end) isNow({ state: "saved", calendarName }, end);
+    else isNow(isUnconfirmed(result) ? { state: "unconfirmed" } : notSavedIn(result));
     return result;
   }
 
@@ -4149,11 +4182,13 @@ export class OutboundErrandOrchestrator {
         const completedAt = this.#now().toISOString();
         this.#store.completeEffect(effectKey, createdEventId, completedAt);
         const { start, end } = (result as { data: { start?: unknown; end?: unknown } }).data;
+        const calendarName = savedAs(result)?.calendarName;
         if (session)
           session.savedEvent = {
             ...(typeof start === "string" ? this.#toldStart(start) : {}),
             ...(typeof end === "string" ? { end: this.#onLineClock(end) } : {}),
             ...(isEndEstimated && { isEndEstimated }),
+            ...(calendarName && { calendarName }),
           };
         this.#store.updateErrand(errandId, {
           calendarEventId: createdEventId,
@@ -4161,6 +4196,7 @@ export class OutboundErrandOrchestrator {
         });
       } else {
         if (session && isUnconfirmed(result)) session.saveUnconfirmed = true;
+        if (session) session.notSaved = notSavedIn(result);
         this.#store.failEffect(effectKey);
       }
       return result;
@@ -4341,7 +4377,9 @@ export class OutboundErrandOrchestrator {
     // Only the call that was turned down knows that nothing is there. A restart forgets it.
     const refused =
       effect.status === "failed" && session?.savesFor?.has(errandId) && !session.saveUnconfirmed;
-    return refused ? { status: "failed" } : { status: "unknown", ...unchecked };
+    if (!refused) return { status: "unknown", ...unchecked };
+    const { state = "failed", calendars } = session?.notSaved ?? {};
+    return { status: state, ...(calendars && { calendars }) };
   }
 
   /** Queued owner callbacks waiting for an active cellular call to hang up before dialing Bex. */

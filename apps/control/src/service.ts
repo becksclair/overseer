@@ -154,6 +154,12 @@ import { SQLiteError } from "bun:sqlite";
 import { askOwnerTool, bindAskOwner } from "./ask-owner.ts";
 import { bindRequestTools, type RequestChanges } from "./request-tools.ts";
 import { PhoneActions, parseCallMotion } from "./phone-actions.ts";
+import {
+  appointmentAnswer,
+  removeAppointment,
+  saveAppointment,
+  type PhoneAppointments,
+} from "./phone-appointments.ts";
 import { calendarDays, phoneReadNames, phoneUpdate, type PhoneReadings } from "./phone-readings.ts";
 import { contactsUpdate, phoneContactsTool, type PhoneContacts } from "./phone-contacts.ts";
 import {
@@ -834,6 +840,7 @@ export type ControlServiceOptions = {
   obsidianRead?: () => ObsidianReadBinding | undefined;
   dashboardRead?: () => ObsidianReadBinding | undefined;
   phoneReadings?: PhoneReadings;
+  phoneAppointments?: PhoneAppointments;
   phoneTexts?: PhoneTexts;
   phoneContacts?: PhoneContacts;
   phoneFiles?: PhoneFiles;
@@ -5196,10 +5203,30 @@ export function createControlService(options: ControlServiceOptions = {}) {
           )
         )
           return errorResponse("forbidden", "Active owner device required", 403);
-        // An app from before it could answer for given days does not say that it can.
-        if (update.kind !== "calendar" || !url.searchParams.has("days"))
-          return new Response(null, { status: 204 });
-        return json({ asked: options.phoneReadings.asked(authenticated.deviceId) });
+        if (update.kind !== "calendar") return new Response(null, { status: 204 });
+        const { deviceId } = authenticated;
+        const { phoneAppointments } = options;
+        // An app from before it could do one of these does not say that it can.
+        const saves = url.searchParams.has("saves");
+        if (update.reading === null) phoneAppointments?.withdrawn(deviceId);
+        else if (!saves) phoneAppointments?.olderApp(deviceId);
+        if (!url.searchParams.has("days")) return new Response(null, { status: 204 });
+        return json({
+          asked: options.phoneReadings.asked(deviceId),
+          ...(saves && { appointments: phoneAppointments?.open(deviceId) ?? [] }),
+        });
+      }
+      if (
+        request.method === "POST" &&
+        url.pathname === "/v1/android/devices/self/appointment" &&
+        options.phoneAppointments
+      ) {
+        if (authenticated.kind !== "device" || !handoffs.active(authenticated.deviceId))
+          return errorResponse("forbidden", "Active Android device authorization required", 403);
+        const answer = appointmentAnswer.safeParse(await request.json().catch(() => undefined));
+        if (!answer.success) return errorResponse("invalid_request", "Invalid answer", 400);
+        options.phoneAppointments.answer(authenticated.deviceId, answer.data);
+        return new Response(null, { status: 204 });
       }
       if (
         request.method === "POST" &&
@@ -9444,6 +9471,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
           name === phoneContactsTool.name ||
           phoneFileReadNames.has(name) ||
           name === saveToPhone.name ||
+          name === saveAppointment.name ||
+          name === removeAppointment.name ||
           name === googleDriveReadToolName ||
           name === googleContactsReadToolName ||
           name === skyCuaObserveToolName ||
@@ -9534,6 +9563,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const savesToPhone =
         ownerRequest && isPrivate && options.phoneFiles?.isThere() !== false
           ? options.saveToPhone
+          : undefined;
+      const appointments =
+        ownerRequest && isPrivate && options.phoneAppointments?.isThere()
+          ? options.phoneAppointments
           : undefined;
       const lookAtScreen = ownerRequest && isPrivate ? options.lookAtPhoneScreen : undefined;
       const sceneHost = ownerVisuals
@@ -9955,6 +9988,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...(placesTool ? [placesTool] : []),
           ...(showFiles ? [showInConversation] : []),
           ...(savesToPhone ? [saveToPhone] : []),
+          ...(appointments ? [saveAppointment, removeAppointment] : []),
           ...(lookAtScreen ? [lookAtPhoneScreen] : []),
           ...(memory?.tools ?? []),
           ...ownerTools.flatMap((group) => group?.tools ?? []),
@@ -10070,6 +10104,18 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (!jobContinues()) return denied;
             const { taskId } = expected;
             return savesToPhone({ sessionId, taskId, onLine: unlocked }, input.data, call.signal);
+          }
+          if (appointments && name === saveAppointment.name) {
+            const input = saveAppointment.inputSchema.safeParse(args);
+            if (!input.success) return { kind: "denied", reason: z.prettifyError(input.error) };
+            if (!jobContinues()) return denied;
+            return appointments.save(input.data, call.signal);
+          }
+          if (appointments && name === removeAppointment.name) {
+            const input = removeAppointment.inputSchema.safeParse(args);
+            if (!input.success) return { kind: "denied", reason: z.prettifyError(input.error) };
+            if (!jobContinues()) return denied;
+            return appointments.remove(input.data, call.signal);
           }
           if (lookAtScreen && name === lookAtPhoneScreen.name) {
             const input = lookAtPhoneScreen.inputSchema.safeParse(args);

@@ -31,7 +31,8 @@ const slot = {
   start: "2026-12-24T20:00:00+01:00",
   end: "2026-12-24T21:30:00+01:00",
 };
-const saved = "- Calendar: Event saved for Thursday, 24 December 2026, 20:00–21:30.";
+const saved =
+  '- Calendar: Event saved in "PA Calendar" for Thursday, 24 December 2026, 20:00–21:30.';
 const LOOKED = "It was in your calendar already.";
 const missing = "- Calendar: No event was saved. Add it yourself if you want one.";
 const confirmed: ErrandReview = { verdict: "agreed", commitment: "made", evidence: 0 };
@@ -1880,7 +1881,9 @@ test.each([
   const report = (await call.hangUp())!;
   const named = zone ? ` (${zone})` : "";
   expect(report.split("\n")).toContain(`- ETA / Time: 17:00${named}`);
-  expect(report).toContain(`Event saved for Thursday, 7 January 2027, 17:00–17:30${named}.`);
+  expect(report).toContain(
+    `Event saved in "PA Calendar" for Thursday, 7 January 2027, 17:00–17:30${named}.`,
+  );
 });
 
 test("an hour the call left open names the zone too", async () => {

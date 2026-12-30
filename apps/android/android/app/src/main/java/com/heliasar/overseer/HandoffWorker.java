@@ -47,8 +47,8 @@ public final class HandoffWorker extends Worker {
     private static final String INBOX_NOTIFICATIONS = DEVICE + "/inbox-notifications";
     /** This app shows the cards of the whole conversation, so a tap leads to any of them. */
     private static final String SHOWS_CARDS = "?cards=1";
-    /** This app can read the calendar for the days that the computer asks for. */
-    private static final String ANSWERS_DAYS = "?days=1";
+    /** This app can read the calendar for the days that the computer asks for, and save appointments in it. */
+    private static final String ANSWERS = "?days=1&saves=1";
     /** With exponential backoff from 30 seconds, about four hours of a network that cannot reach Overseer. */
     private static final int INBOX_ATTEMPTS = 10;
     /** Room for as many entries as the inbox can hold, with the full title of every due reminder. */
@@ -164,8 +164,8 @@ public final class HandoffWorker extends Worker {
                     || PhoneReading.LAST.equals(operation)) {
                 JSONObject update = PhoneReading.read(context, pairing, operation, getRunAttemptCount() == 0);
                 if (!current.getAsBoolean()) return Result.success();
-                return share(Network.HTTP, device, update, asked -> PhoneReading.days(context, asked),
-                    () -> current.getAsBoolean() && CallCalendar.enabled(context));
+                return share(Network.HTTP, device, update, () -> current.getAsBoolean() && CallCalendar.enabled(context),
+                    asked -> PhoneReading.days(context, asked), asked -> PhoneAppointments.run(context, asked));
             }
             if (INBOX.equals(operation)) {
                 boolean delivered = deliverInbox(Network.HTTP, device, PhoneInboxNotifications::beginRead,
@@ -228,21 +228,25 @@ public final class HandoffWorker extends Worker {
             .put("walkingDirections", token != null && walkingDirections));
     }
 
-    interface CalendarDays { JSONObject read(JSONObject asked) throws JSONException; }
+    interface CalendarWork { JSONObject answer(JSONObject asked) throws JSONException; }
 
     /**
-     * The computer answers an upload of the calendar with the days that somebody waits for. A query can
-     * outlast the owner's choice to share, the pairing or this work, so `mayAnswer` is asked again after it.
-     * Days that are not sent stay open there for the upload that replaces this one.
+     * The computer answers an upload of the calendar with the appointments to save and the days that
+     * somebody waits for. A query can outlast the owner's choice to share, the pairing or this work, so
+     * `mayAnswer` is asked again after it. What is not answered stays open there for the next upload.
      */
     static Result share(OkHttpClient client, SecureCredentialPlugin.DeviceConfig device, JSONObject reading,
-            CalendarDays days, BooleanSupplier mayAnswer) throws Exception {
+            BooleanSupplier mayAnswer, CalendarWork days, CalendarWork appointments) throws Exception {
         boolean isCalendar = "calendar".equals(reading.getString("kind"));
         try {
-            JSONArray asked = request(client, device, DEVICE + "/reading" + (isCalendar ? ANSWERS_DAYS : ""), "PUT",
-                reading).optJSONArray("asked");
+            JSONObject work = request(client, device, DEVICE + "/reading" + (isCalendar ? ANSWERS : ""), "PUT", reading);
+            JSONArray toSave = work.optJSONArray("appointments");
+            for (int i = 0; toSave != null && i < toSave.length() && mayAnswer.getAsBoolean(); i++)
+                // What was done is true whatever changed meanwhile.
+                request(client, device, DEVICE + "/appointment", "POST", appointments.answer(toSave.getJSONObject(i)));
+            JSONArray asked = work.optJSONArray("asked");
             for (int i = 0; asked != null && i < asked.length() && mayAnswer.getAsBoolean(); i++) {
-                JSONObject answer = days.read(asked.getJSONObject(i));
+                JSONObject answer = days.answer(asked.getJSONObject(i));
                 if (mayAnswer.getAsBoolean()) request(client, device, DEVICE + "/calendar-days", "POST", answer);
             }
             return Result.success();

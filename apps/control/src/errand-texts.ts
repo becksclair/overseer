@@ -134,6 +134,8 @@ const EN = {
   } satisfies Record<EndedBy, string>,
   calendar: {
     failed: "The event could not be saved.",
+    kept: "Not saved yet, because your phone could not do it. It adds the event once it can, and I will tell you.",
+    usable: (names: string) => `Your phone can write to these calendars: ${names}.`,
     looking: "I am still looking whether this is in it, and will tell you.",
     unfinished:
       "I could not finish looking at your calendar after the call, so check whether this is in it.",
@@ -142,7 +144,8 @@ const EN = {
     unknown: "A save was started, but its result is unknown. Check the calendar.",
     earlier: "An event was already saved for this errand.",
     saved: "Event saved.",
-    savedFor: (slot: string) => `Event saved for ${slot}.`,
+    savedFor: (slot: string, calendar?: string) =>
+      `Event saved${calendar ? ` in "${calendar}"` : ""} for ${slot}.`,
     unconfirmed: "The booking itself is not confirmed, so check whether the event should stay.",
     checkTime: "Check that its time still matches.",
     endEstimated: "Nobody said when it ends, so the end is an estimate.",
@@ -150,10 +153,13 @@ const EN = {
   },
   /** An appointment that was asked for on a call that came in. */
   appointment: {
-    saved: (at: string) => `The appointment on ${at} is in your calendar.`,
+    saved: (at: string, calendar?: string) =>
+      `The appointment on ${at} is in your calendar${calendar ? ` "${calendar}"` : ""}.`,
     unconfirmed: (at: string) =>
       `The appointment on ${at} was sent to your calendar, but the calendar has not confirmed it, so please check whether it is there.`,
     failed: (at: string) => `The appointment on ${at} could not be saved to your calendar.`,
+    kept: (at: string) =>
+      `The appointment on ${at} is not in your calendar yet, because your phone could not do it. It adds it once it can, and I will tell you.`,
     unsettled: (at: string) =>
       `An appointment on ${at} was not saved to your calendar, because what was said on the call does not settle it.`,
   },
@@ -556,6 +562,8 @@ const ES: ErrandTexts = {
   },
   calendar: {
     failed: "No se pudo guardar el evento.",
+    kept: "Todavía no está guardado, porque tu teléfono no ha podido. Añadirá el evento en cuanto pueda, y te lo diré.",
+    usable: (names) => `Tu teléfono puede escribir en estos calendarios: ${names}.`,
     looking: "Todavía estoy mirando si está, y te lo diré.",
     unfinished:
       "No pude terminar de mirar tu calendario después de la llamada, así que comprueba si está.",
@@ -564,17 +572,21 @@ const ES: ErrandTexts = {
     unknown: "Se empezó a guardar, pero no se sabe si quedó guardado. Mira el calendario.",
     earlier: "Ya había un evento guardado para este encargo.",
     saved: "Evento guardado.",
-    savedFor: (slot) => `Evento guardado para el ${slot}.`,
+    savedFor: (slot, calendar) =>
+      `Evento guardado${calendar ? ` en «${calendar}»` : ""} para el ${slot}.`,
     unconfirmed: "La reserva en sí no está confirmada, así que mira si el evento debe quedarse.",
     checkTime: "Comprueba que la hora sigue siendo la misma.",
     endEstimated: "Nadie dijo cuándo termina, así que la hora de fin es una estimación.",
     unchecked: "No se ha comprobado con lo que se dijo en la llamada.",
   },
   appointment: {
-    saved: (at) => `La cita del ${at} está en tu calendario.`,
+    saved: (at, calendar) =>
+      `La cita del ${at} está en tu calendario${calendar ? ` «${calendar}»` : ""}.`,
     unconfirmed: (at) =>
       `La cita del ${at} se envió a tu calendario, pero el calendario no lo ha confirmado, así que comprueba si está.`,
     failed: (at) => `La cita del ${at} no se ha podido guardar en tu calendario.`,
+    kept: (at) =>
+      `La cita del ${at} todavía no está en tu calendario, porque tu teléfono no ha podido. La añadirá en cuanto pueda, y te lo diré.`,
     unsettled: (at) =>
       `No se ha guardado en tu calendario una cita del ${at}, porque lo que se dijo en la llamada no la deja cerrada.`,
   },
@@ -963,6 +975,8 @@ const IT: ErrandTexts = {
   },
   calendar: {
     failed: "Non è stato possibile salvare l’evento.",
+    kept: "Non è ancora salvato, perché il tuo telefono non ha potuto farlo. Aggiungerà l’evento appena può, e te lo dirò.",
+    usable: (names) => `Il tuo telefono può scrivere in questi calendari: ${names}.`,
     looking: "Sto ancora controllando se c’è. Ti farò sapere.",
     unfinished:
       "Dopo la chiamata non sono riuscita a finire il controllo del calendario. Guarda se c’è.",
@@ -972,17 +986,21 @@ const IT: ErrandTexts = {
       "Il salvataggio è iniziato, ma non so se sia andato a buon fine. Controlla il calendario.",
     earlier: "C’era già un evento salvato per questo incarico.",
     saved: "Evento salvato.",
-    savedFor: (slot) => `Evento salvato per ${slot}.`,
+    savedFor: (slot, calendar) =>
+      `Evento salvato${calendar ? ` in «${calendar}»` : ""} per ${slot}.`,
     unconfirmed: "La prenotazione non è confermata. Controlla se è il caso di tenere l’evento.",
     checkTime: "Controlla che l’orario sia ancora quello.",
     endEstimated: "Nessuno ha detto quando finisce, quindi l’ora di fine è indicativa.",
     unchecked: "Non è stato verificato rispetto a quanto detto al telefono.",
   },
   appointment: {
-    saved: (at) => `L’appuntamento di ${at} è nel tuo calendario.`,
+    saved: (at, calendar) =>
+      `L’appuntamento di ${at} è nel tuo calendario${calendar ? ` «${calendar}»` : ""}.`,
     unconfirmed: (at) =>
       `Ho inviato l’appuntamento di ${at} al tuo calendario, ma non ho ricevuto conferma. Controlla se c’è.`,
     failed: (at) => `Non sono riuscita a salvare l’appuntamento di ${at} nel tuo calendario.`,
+    kept: (at) =>
+      `L’appuntamento di ${at} non è ancora nel tuo calendario, perché il tuo telefono non ha potuto. Lo aggiungerà appena può, e te lo dirò.`,
     unsettled: (at) =>
       `Non ho salvato l’appuntamento di ${at} nel tuo calendario perché dalla telefonata non risulta confermato.`,
   },

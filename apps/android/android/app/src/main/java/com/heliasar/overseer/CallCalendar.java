@@ -158,18 +158,19 @@ final class CallCalendar {
     /** The days around today. */
     static JSONObject read(Context app, boolean answers) throws JSONException {
         ZoneId zone = ZoneId.systemDefault();
-        return read(app, zone, answers, () -> Window.around(LocalDate.now(zone), zone));
+        return read(app, zone, answers, false, () -> Window.around(LocalDate.now(zone), zone));
     }
 
+    /** These days, with the ID of each event that {@link PhoneAppointments} added. */
     static JSONObject read(Context app, LocalDate first, LocalDate last) throws JSONException {
         ZoneId zone = ZoneId.systemDefault();
-        return read(app, zone, true, () -> Window.of(first, last, zone));
+        return read(app, zone, true, true, () -> Window.of(first, last, zone));
     }
 
-    private static JSONObject read(Context app, ZoneId zone, boolean answers, Supplier<Window> window)
-            throws JSONException {
+    private static JSONObject read(Context app, ZoneId zone, boolean answers, boolean entries,
+            Supplier<Window> window) throws JSONException {
         String device = Settings.Secure.getString(app.getContentResolver(), Settings.Secure.ANDROID_ID);
-        return read(device, zone, () -> visible(app), () -> events(app, window.get(), answers));
+        return read(device, zone, () -> visible(app), () -> events(app, window.get(), answers, entries));
     }
 
     private static List<Long> visible(Context app) {
@@ -181,20 +182,21 @@ final class CallCalendar {
         return calendars;
     }
 
-    private static JSONArray events(Context app, Window window, boolean answers) throws JSONException {
+    private static JSONArray events(Context app, Window window, boolean answers, boolean entries)
+            throws JSONException {
         var uri = Instances.CONTENT_URI.buildUpon();
         ContentUris.appendId(uri, Math.min(window.start, window.dateStart));
         ContentUris.appendId(uri, Math.max(window.end, window.dateEnd));
         String[] columns = {Instances.TITLE, Instances.BEGIN, Instances.END, Instances.ALL_DAY,
             Instances.STATUS, Instances.SELF_ATTENDEE_STATUS, Instances.IS_PRIMARY,
-            Instances.AVAILABILITY};
+            Instances.AVAILABILITY, Instances.CUSTOM_APP_URI};
         JSONArray events = new JSONArray();
         try (Cursor rows = query(app, uri.build(), columns, Instances.VISIBLE + " = 1", ORDER)) {
             while (rows.moveToNext()) {
                 JSONObject event = window.event(rows.getString(0), rows.getLong(1), rows.getLong(2),
                     rows.getInt(3) != 0, rows.getInt(4), rows.getInt(5), rows.getInt(6) != 0,
                     rows.isNull(7) ? null : rows.getInt(7), answers);
-                if (event != null) events.put(event);
+                if (event != null) events.put(entries ? event.put("entry", PhoneAppointments.entry(rows.getString(8))) : event);
             }
         }
         return events;
