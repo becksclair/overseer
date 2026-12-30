@@ -701,6 +701,9 @@ const talkingOver = (words: string, ...readings: AppointmentReading[]) => {
   return { ...line, seen };
 };
 
+const reportOf = ({ orch }: ReturnType<typeof ring>) =>
+  orch.store.listInboxItems({ nowIso: NOW.toISOString() })[0]?.summary;
+
 describe("an appointment that a caller wants saved", () => {
   const OFFER = "A: Would tomorrow from five to half past suit you?";
   const settled = settlesOn(SLOT);
@@ -870,8 +873,6 @@ describe("an appointment that a caller wants saved", () => {
       ["there is no reader", { readAppointment: undefined }],
     ];
     const UNCHECKED = "It was not checked against what was said on the call.";
-    const reportOf = ({ orch }: ReturnType<typeof ring>) =>
-      orch.store.listInboxItems({ nowIso: NOW.toISOString() })[0]?.summary;
 
     test.each(DOWN)("is saved as she gave it when she asks again and %s", async (_what, down) => {
       const line = ring(["optician"], { ...matched, ...down }, OFFER, "C: Yes.");
@@ -990,9 +991,12 @@ describe("an appointment that a caller wants saved", () => {
     });
 
     test("is saved for no errand if it could be several and nobody can be asked any more", async () => {
-      const readCallBack = async () => "several" as const;
       for (const reading of [undefined, YES]) {
-        const line = ring(["optician"], { ...readings(undefined, reading), readCallBack }, OFFER);
+        const line = ring(
+          ["optician"],
+          { ...readings(undefined, reading), readCallBack: async () => "several" },
+          OFFER,
+        );
         line.says("C: Yes.");
         await line.save(SLOT);
         await line.end();

@@ -431,9 +431,9 @@ export class IncomingCallReports {
               callClock: callClock(startedAt, this.options.timeZone),
               assistant,
               number,
-              turns: transcript.map(({ role, text }) => ({
+              turns: transcript.map(({ role, text: words }) => ({
                 speaker: role === "caller" ? "caller" : "assistant",
-                text,
+                text: words,
               })),
               ...((work || isOpen) && {
                 afterCall: {
