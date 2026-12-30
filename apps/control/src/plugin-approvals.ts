@@ -721,6 +721,12 @@ const mayBeMade = ({ mayBeClick, hadPlugins }: Click, plugin?: string) =>
   mayBeClick.some((one) => one.state !== "not_run" && (!plugin || one.plugin === plugin)) ||
   (hadPlugins !== undefined && (!plugin || hadPlugins.includes(plugin)));
 
+/** The helper that has the click of a purchase that was approved on this card, if one has it. */
+const clickerOf = (card: OpenCard) =>
+  card.asked.clickOf ?? (isOwnCard(card) ? undefined : card.agentId);
+/** Whether that helper still goes on with it. */
+const hasClick = (card: OpenCard) =>
+  card.state === "used" && !card.asked.click && clickerOf(card) !== undefined;
 const hasLook = (record: RequestRecord<Acted> | false | undefined) =>
   !!record && record.some(({ purchase }) => purchase?.isLookedAfter !== undefined);
 /** So that what is kept of a card says nothing of another one, or of the sign-in itself. */
@@ -1081,7 +1087,7 @@ export class PluginApprovals {
    */
   #noteCutOff(card: OpenCard): void {
     const { asked, shown } = card;
-    const worker = asked.clickOf ?? (isOwnCard(card) ? undefined : card.agentId);
+    const worker = clickerOf(card);
     if (!worker || asked.click) return;
     this.#openStore.noteAsked(card, { click: "unclear" });
     if (this.ledger.subagents.get(worker)) this.#noteForHelper(worker, shown, "unknown");
@@ -1278,11 +1284,16 @@ export class PluginApprovals {
     return record;
   }
 
-  /** Lets others go on with this record, for as long as the card of a purchase is kept. */
+  /**
+   * Lets others go on with this record. Once no card of its request is open and nobody has a click,
+   * what is kept of the cards is enough to build it again.
+   */
   #shareRecord(scope: DaemonToolScope, record: RequestRecord<Acted>): void {
     if (this.#ordering.has(scope.dispatchId)) return;
+    const waiting = new Set([...this.#open.values()].map((card) => card.scope.dispatchId));
     for (const dispatchId of this.#ordering.keys())
-      if (!this.#openStore.orders(dispatchId).length) this.#ordering.delete(dispatchId);
+      if (!waiting.has(dispatchId) && !this.#openStore.orders(dispatchId).some(hasClick))
+        this.#ordering.delete(dispatchId);
     this.#ordering.set(scope.dispatchId, record);
   }
 
@@ -1304,9 +1315,9 @@ export class PluginApprovals {
 
   /** The purchase of a card that the owner answered, as the request has it on record. */
   #answeredOrder(card: OpenCard): Acted {
-    const { server, shown, asked, agentId, text } = card;
+    const { server, shown, asked, text } = card;
     const { plugin, tool, matches, approvalId, to = "" } = shown;
-    const worker = asked.clickOf ?? (isOwnCard(card) ? undefined : agentId);
+    const worker = clickerOf(card);
     const isUsed = card.state === "used";
     const isLeftOpen = isUsed && worker !== undefined && asked.click !== "settled";
     return {
@@ -1339,21 +1350,25 @@ export class PluginApprovals {
   /**
    * The cards of this request that the owner has yet to answer, or whose click is yet to be made, and
    * that can be of the same order. `waiting` by the shop and the total. `former` are from who asks now
-   * and says what has changed: any of those from the same shop can be what the order was.
+   * and says what has changed: any of those from the same shop can be what the order was, unless
+   * that is known to be `original`.
    */
   #openOrdersLike(
     { dispatchId }: DaemonToolScope,
     purchase: PurchaseOrder & { isChanged: boolean },
     agentId: string | undefined,
+    original: OpenCard | undefined,
   ): { waiting: OpenCard | undefined; former: OpenCard[] } {
+    const ofShop = ({ asked: { order } }: OpenCard) =>
+      order !== undefined && isSameShop(order.shop, purchase.shop);
+    const hasOriginal = original !== undefined && ofShop(original);
     const those = [...this.#open.values()].filter(
       ({ state, scope }) => state !== "up" && scope.dispatchId === dispatchId,
     );
     return {
       waiting: those.find(({ asked: { order } }) => order && mayBeSameOrder(order, purchase)),
       former: those.filter(
-        ({ asked: { order }, agentId: by }) =>
-          purchase.isChanged && by === agentId && order && isSameShop(order.shop, purchase.shop),
+        (card) => purchase.isChanged && !hasOriginal && card.agentId === agentId && ofShop(card),
       ),
     };
   }
@@ -2775,7 +2790,9 @@ export class PluginApprovals {
         }
       }
       const asker = request?.id ?? by;
-      const { waiting, former = [] } = purchase ? this.#openOrdersLike(scope, purchase, asker) : {};
+      const { waiting, former = [] } = purchase
+        ? this.#openOrdersLike(scope, purchase, asker, repeated)
+        : {};
       if ([waiting, ...former].some((card) => card?.state === "approved"))
         return settle("busy", undefined, undefined, ORDER_APPROVED);
       // As with one that they have answered, a change counts once who says so knows what it was.

@@ -826,6 +826,35 @@ describe("the card of a purchase stays open", () => {
     expect(shop.orders).toBe(0);
   });
 
+  test("beside that of another order, also if one that they approved has changed since", async () => {
+    const { shop, work, mac, askWith, buys, start } = await shopping();
+    work.helpWith(async (tools) => {
+      await askWith(tools);
+      await askWith(tools, BOOK);
+      return "They wait for the owner";
+    });
+    const desk = await mac();
+    start(desk);
+    const first = await desk.card();
+    setSystemTime(new Date(Date.now() + 1.1 * HOUR));
+    const second = await desk.card(first);
+    setSystemTime(new Date(Date.now() + 1.1 * HOUR));
+    await until(() => stands({ work }, second)?.state === "aside");
+
+    const changed = { total: 21.4, changed: "The total is EUR 2 lower." };
+    work.helpWith((tools) => buys(tools, changed));
+    desk.approve(first);
+    const orders = () =>
+      work.ledger.database
+        .query("SELECT shown ->> 'to' AS total, state FROM open_cards ORDER BY rowid")
+        .values();
+    await until(() => orders()[2]?.[1] === "aside");
+    expect(orders()[2]![0]).toContain("EUR 21.40");
+    expect(stands({ work }, first)?.closed).toBe("changed");
+    expect(stands({ work }, second)?.state).toBe("aside");
+    expect(shop.orders).toBe(0);
+  });
+
   test.each(["its hour is over", "a kill"])(
     "after %s, and a late no is a no for whoever goes on",
     async (end) => {
