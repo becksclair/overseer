@@ -12,6 +12,7 @@ import { Ledger } from "./ledger.ts";
 import { BRAIN_PROJECT_ID } from "./operator-drivers.ts";
 import type { ScheduledReminder } from "./reminders.ts";
 import { createOperatorRuntime } from "./runtime.ts";
+import { CALL_OVER } from "./source-facts.ts";
 import {
   cancelTask,
   FakeOpenAiRealtime,
@@ -434,6 +435,21 @@ test("what she asked for just before hanging up starts afterwards, for the same 
   });
   await lastWords("Look up the way there");
   expect(accepted()).toHaveLength(3);
+});
+
+test("work that gets their last words knows that the call is over, and no other does", async () => {
+  await using job = await delegatedJob();
+  const told = () => JSON.stringify(job.operator.actions.at(-1));
+  expect(told()).not.toContain(CALL_OVER);
+  await job.hangUp();
+  await job.lastWords("Add the ticket price, and hang up", "steer_operator");
+  expect(told()).toContain("Add the ticket price");
+  expect(told()).toContain(CALL_OVER);
+
+  await job.finish();
+  await job.lastWords("Hang up, and look up the museum's hours");
+  await until(() => told().includes("museum"));
+  expect(told()).toContain(CALL_OVER);
 });
 
 /** The gateway keeps what she promised, and hands it over with the hang-up or once nobody came back. */

@@ -706,6 +706,8 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
   },
   endingCallNote:
     "Quien llama está terminando esta llamada. Di una despedida corta si no lo has hecho ya.",
+  hangUpFailed:
+    "Has intentado terminar esta llamada por quien llama y no ha funcionado. La llamada sigue abierta. Díselo en pocas palabras, y que puede terminarla en la aplicación.",
   desktopHeldChange:
     "La tarea del Mac está en pausa. Pregunta qué cambio quiere conservar quien llama.",
   desktopIdlePrompt: "¿Qué quieres que haga?",

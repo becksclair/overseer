@@ -1543,7 +1543,7 @@ type HeldTurn = {
   /** Her answer as it stood when the wait began. */
   reply?: string;
   /** What the judge made of her answer. */
-  judged?: { reply: string; promised: boolean };
+  judged?: { reply: string; isCallOver: boolean; promised: boolean };
   timer?: Timer;
 };
 /** What a call that is over left to do, for as long as the owner's hang-up can still arrive. */
@@ -7976,7 +7976,11 @@ export class OpenAiLiveGateway {
     const isOver = () => turn.isHandled || this.isForgotten(call, turn);
     const reply = this.replyForJudge(turn);
     if (!reply || isOver()) return false;
-    if (held.judged?.reply !== reply)
+    // A hang-up that did not work leaves neither, so her word on it stays a promise.
+    const isCallOver = call.endings > 0 || call.pendingEnd !== undefined;
+    const before = held.judged?.reply === reply ? held.judged : undefined;
+    // The end of the call can only settle what she promised, so nothing else is read again.
+    if (!before || (before.promised && isCallOver && !before.isCallOver))
       try {
         // Her answer can be about these as well. Not all of their words may be read here.
         const done = this.opts.doneWork?.(voiceSessionId, providerSessionId) ?? [];
@@ -7991,16 +7995,23 @@ export class OpenAiLiveGateway {
               : [],
         );
         const promised = await this.judgePromise(
-          { said: turn.text, reply, askedEarlier, ...(done.length && { done }) },
+          {
+            said: turn.text,
+            reply,
+            askedEarlier,
+            ...(done.length && { done }),
+            ...(isCallOver && { isCallOver }),
+          },
           { voiceSessionId, providerSessionId },
         );
-        held.judged = { reply, promised };
+        held.judged = { reply, isCallOver, promised };
         this.diagnose(call, "turn.promise", { startMs: turn.startMs, promised });
       } catch (error) {
         this.opts.onError?.(error);
-        return false;
+        // What was a promise during the call stays one, or a job would be lost.
+        return before !== undefined && !isOver();
       }
-    return held.judged.promised && !isOver();
+    return held.judged!.promised && !isOver();
   }
 
   private promiseTo(call: ActiveCall, turn: DialogueTurn): KeptPromise {
@@ -9188,7 +9199,19 @@ export class OpenAiLiveGateway {
         name: "end_voice_call",
         reason: reasonOverride?.trim() || turn.text.trim() || "Caller asked to end the voice call",
       }),
-    ).catch((error) => this.opts.onError?.(error));
+    ).catch((error) => {
+      this.opts.onError?.(error);
+      this.tellHangUpFailed(call, turn);
+    });
+  }
+
+  /** She has said goodbye by now, and the owner takes the call for ended. */
+  private tellHangUpFailed(call: ActiveCall, turn: DialogueTurn): void {
+    if (call.closed) return;
+    const note = openAiPrompts(call.locale).hangUpFailed;
+    // Also for a handoff of these words that arrives later.
+    if (call.heldBack.has(turn)) call.heldBack.set(turn, note);
+    this.tell(call, undefined, note, "commentary");
   }
 
   /**
@@ -15210,6 +15233,7 @@ export class OpenAiLiveGateway {
           ...this.inspection(call, turn, dialogue),
           // She already did.
           allowHangup: false,
+          isCallOver: true,
           ...(activeTask !== undefined ? { activeTask } : waitingTask && { waitingTask }),
           ...this.stoppable(call, { activeTask, waitingTask }, unstarted),
         });

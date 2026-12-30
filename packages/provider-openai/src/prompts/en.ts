@@ -372,6 +372,7 @@ export type OpenAiLivePrompts = {
   // Additional model-facing guidance that surrounds the named prompt entries.
   readonly desktopStatus: DesktopStatusPrompts;
   readonly endingCallNote: string;
+  readonly hangUpFailed: string;
   readonly desktopHeldChange: string;
   readonly desktopIdlePrompt: string;
   readonly androidScreenNotNeeded: string;
@@ -1165,6 +1166,8 @@ speech>>>`,
       } Tell her where it stands in one short sentence, naming the task in a few words. Don't call any step done, guess what's left or repeat an answer you just gave.`,
   },
   endingCallNote: "The caller is ending this call. Say a short goodbye if you haven't already.",
+  hangUpFailed:
+    "You tried to end this call for the caller, and that did not work. The call is still open. Tell them so in a few words, and that they can end it in the app.",
   desktopHeldChange: "The Mac task is paused. Ask which change the caller wants to keep.",
   desktopIdlePrompt: "What would you like me to do?",
   androidScreenNotNeeded:

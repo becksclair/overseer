@@ -427,6 +427,7 @@ import {
   HEARD,
   HEARD_IN_PUBLIC,
   HEARD_LASTING,
+  CALL_OVER,
   HEARD_TOO,
   STOPPED_MAC,
   ABOUT_REQUEST,
@@ -5632,6 +5633,19 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
 
   const callIdOfLeg = (sessionId: string, leg: string) =>
     ledger.usage.logicalCallForLeg(sessionId, leg) ?? leg;
+  /**
+   * Whether the owner's call with this leg has ended or is ending, so that a wish to hang up is met.
+   * One that lost its media can still go on, unless what it left to do is being done already.
+   */
+  const isCallOver = (sessionId: string, leg: string) => {
+    const going = unendedCallId(sessionId);
+    return (
+      going === undefined ||
+      going !== callIdOfLeg(sessionId, leg) ||
+      hungUpCalls.get(leg)?.goesOn === false ||
+      openAiConnections.get(sessionId)?.endingReason !== undefined
+    );
+  };
   /** What cannot be kept leaves an answer open, so that the owner is told once too often. */
   const keepUnheard = (sessionId: string, leg: string, change: UnheardChange) => {
     if (hasClosed) return;
@@ -9470,6 +9484,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   ? [
                       facts?.text,
                       heard,
+                      delegated &&
+                        !isOutsideCaller &&
+                        isCallOver(claimed.sessionId, delegated.providerSessionId) &&
+                        CALL_OVER,
                       stoppedMac && STOPPED_MAC,
                       // Once they have hung up, nobody speaks with them any more.
                       afterCall?.note ??
@@ -10353,6 +10371,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             ? [
                 isTypedAddition(claimed) ? TYPED_TOO : HEARD_TOO,
                 ...passedOnNotes(claimed),
+                steerOwner &&
+                  !isTypedAddition(claimed) &&
+                  isCallOver(claimed.sessionId, claimed.providerSessionId) &&
+                  CALL_OVER,
                 isLasting && HEARD_LASTING,
                 stoppedMac && STOPPED_MAC,
                 claimed.afterHiddenQuestion && transcriptTail && AFTER_HIDDEN_QUESTION,
