@@ -2,15 +2,17 @@
  * A plan told on a call that ends before its opening hours are known, or before they were said. She
  * writes to the owner of them in the chat, once and only if they change the plan.
  */
+import type { Sources } from "@overseer/protocol";
 import type { EntryJudges, JobJudge } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { expect, test } from "bun:test";
 import { useBrainDaemon } from "./brain-driver-daemon.ts";
 import { GIVEN_ON_CALL } from "./own-posts.ts";
 import { lineSession, setup } from "./owner-line-fixture.ts";
+import { putPhoneLineSettings } from "./phone-runtime-fixture.ts";
 import { FakeOperator, operatorFinish, operatorReply, resetCommand } from "./runtime-fixture.ts";
 import { NO_GOODBYE } from "./spoken-conversation-fixture.ts";
-import { lastBlock, writes } from "./typed-work-fixture.ts";
+import { lastBlock, type Step, writes } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
 
@@ -18,12 +20,25 @@ const PLAN = "I'll drop by Fernhollow Books tomorrow around seven.";
 const CLOSED = "Fernhollow Books is open from 10 to 2 tomorrow, so it is closed at seven.";
 const NEWS = "Careful, Fernhollow only opens from ten to two tomorrow.";
 
+/** She leaves the hours in the inbox. */
+const notWorthIt: Step = (request) => [
+  "write_to_owner",
+  { not_worth_a_message: [...lastBlock(request).matchAll(/visit:[\w-]+/gu)].map(([id]) => id) },
+];
+
 /** They told of a plan on a call, whose helper has not answered yet. */
 async function told({
   onApp = true,
   judgeJob,
   farewell = NO_GOODBYE.farewell,
-}: { onApp?: boolean; judgeJob?: JobJudge; farewell?: EntryJudges["farewell"] } = {}) {
+  sources,
+}: {
+  onApp?: boolean;
+  judgeJob?: JobJudge;
+  farewell?: EntryJudges["farewell"];
+  /** What the plan draws on. */
+  sources?: Sources;
+} = {}) {
   const helper = new FakeOperator();
   const look: { signal?: AbortSignal; isClosed?: true } = {};
   const at = await setup({
@@ -44,7 +59,7 @@ async function told({
     },
   });
   const { sessionId, providerSessionId, ledger, work } = at;
-  await at.say(PLAN);
+  await at.say(PLAN, sources);
   const looked = work.runtime.handleOpenAiVisit({
     voiceSessionId: sessionId,
     providerSessionId,
@@ -57,7 +72,7 @@ async function told({
     ...at,
     look,
     async finds(text: string) {
-      operatorReply(helper, "reply", text);
+      operatorReply(helper, "reply", text, undefined, []);
       operatorFinish(helper, "done");
       await looked;
     },
@@ -164,12 +179,7 @@ test("nothing is left behind if she finds that they know it", async () => {
 
 test("hours that she finds not worth a message are in the inbox, and alert nobody", async () => {
   const at = await told();
-  at.work.follow([
-    (request) => [
-      "write_to_owner",
-      { not_worth_a_message: [...lastBlock(request).matchAll(/visit:[\w-]+/gu)].map(([id]) => id) },
-    ],
-  ]);
+  at.work.follow([notWorthIt]);
   await at.hang();
   await at.finds(CLOSED);
   await until(() => at.items().length > 0);
@@ -212,5 +222,32 @@ test.each(["writes", "cannot write"])(
     expect(at.posts()).toEqual(how === "writes" ? [NEWS] : []);
     expect(at.posts("chat")).toEqual([]);
     expect(at.items().map(({ sessionId }) => sessionId)).toEqual([at.sessionId]);
+  },
+);
+
+test.each([
+  ["writes", "kept-out", false],
+  ["cannot write", "kept-out", false],
+  ["finds it not worth a message", "kept-out", false],
+  ["cannot write", [], true],
+] as const)(
+  "if she %s, a plan from %p in a withheld conversation is seen on another device: %p",
+  async (how, sources, isSeen) => {
+    const at = await told({ sources });
+    at.ledger.conversation.withhold(at.sessionId);
+    if (how !== "cannot write") at.work.follow([how === "writes" ? writes(NEWS) : notWorthIt]);
+    await at.hang();
+    await at.finds(CLOSED);
+    await until(() => at.items().length > 0);
+    const own = await fetch(`http://127.0.0.1:${at.work.runtime.port}/v1/phone-inbox`);
+    expect(await own.text()).toContain(how === "writes" ? NEWS : CLOSED);
+    // Only the phone that places calls gets the whole inbox.
+    await putPhoneLineSettings(at.work.runtime, { outboundCompanionDeviceId: "pocket" });
+    at.socket.send({ type: "phone_inbox.request", requestId: "probe", action: "get" });
+    const answer = () => at.socket.messages.find(({ requestId }) => requestId === "probe");
+    await until(() => !!answer());
+    expect(answer()!.ok).toBe(true);
+    const shown = JSON.stringify(answer());
+    expect([PLAN, CLOSED, NEWS].some((words) => shown.includes(words))).toBe(isSeen);
   },
 );

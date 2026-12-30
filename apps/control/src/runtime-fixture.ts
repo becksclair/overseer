@@ -921,6 +921,7 @@ export const operatorReply = (
   eventId: string,
   text: string,
   lastPromptId?: string,
+  sources?: Sources,
 ) =>
   operator.emit({
     kind: "assistant-text",
@@ -930,6 +931,7 @@ export const operatorReply = (
     text,
     finalized: true,
     ...(lastPromptId !== undefined && { lastPromptId }),
+    ...(sources && { sources }),
   });
 export const operatorFail = (operator: FakeOperator, eventId: string, message = "T3 run failed") =>
   operator.emit({ kind: "failed", eventId, threadId: operator.target.threadId, message });

@@ -1,5 +1,6 @@
 import { expect } from "bun:test";
 import { type LiveGatewayOptions, OpenAiLiveGateway } from "@overseer/provider-openai";
+import type { Sources } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
 import { connect, enrollPhone, onCleanup, outcomes } from "./brain-driver-daemon.ts";
 import { cardScreen } from "./card-screen-fixture.ts";
@@ -116,9 +117,9 @@ export async function setup({
   await openCall(runtime, sessionId, phone.epoch, onApp ? undefined : call, clientId);
   const providerSessionId = "rtc_" + sessionId;
   let time = 0;
-  async function say(text: string) {
+  async function say(text: string, sources: Sources = []) {
     const turn = { providerSessionId, role: "user" as const, startMs: (time += 1000) };
-    runtime.recordVoiceTurn({ ...turn, voiceSessionId: sessionId, text, sources: [] });
+    runtime.recordVoiceTurn({ ...turn, voiceSessionId: sessionId, text, sources });
     await settledTurn(ledger, sessionId, turn);
     return turn;
   }

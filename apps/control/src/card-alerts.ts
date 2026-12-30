@@ -331,6 +331,7 @@ export class CardAlerts {
     if (isCard) return false;
     if (key.startsWith("post:"))
       return isFreeOfSecrets(database, sessionId, { eventId: key.slice("post:".length) });
+    if (key.startsWith("visit:")) return isFreeOfSecrets(database, sessionId, { eventId: key });
     if (key.startsWith("coding:")) {
       const sources = codingResultSources(database, sessionId, key);
       return !!sources && areNamed(sources);

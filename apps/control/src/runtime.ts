@@ -19314,6 +19314,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           isOpen = false;
           if (as === "told" || (as === "inbox" && isKnown)) return;
           const priority = as === "alert" ? "high" : "normal";
+          recordSources(ledger.database, chat, id, sources);
           saveJobItem(ledger, {
             sessionId: chat,
             dedupeKey: id,
@@ -19403,7 +19404,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       const { voiceSessionId } = call;
       const { kind, found } = finding;
       const news = kind === "changes" &&
-        found && { said, found, sources, since, at: new Date().toISOString() };
+        found && {
+          said,
+          found,
+          // It was found for a plan that they told of on the call.
+          sources: joinSources([sources, asCarried(connection.spoken.current)]),
+          since,
+          at: new Date().toISOString(),
+        };
       if (isHungUp) {
         if (news) await writeOfVisit(voiceSessionId, news);
         return;
