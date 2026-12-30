@@ -9,16 +9,24 @@
 import type { MenuKey, PhoneMenuJudge, PhoneMenuVerdict } from "./intent.ts";
 
 /**
- * From here on a person is taken for one, and is read less often. Not never, since a recording that
- * greets like one can go straight on to its menu.
+ * From here on a person or a machine is taken for one. A person is read less often. Not never, since
+ * a recording that greets like one can go straight on to its menu.
  */
-const PERSON_CONFIDENCE = 0.8;
+const LINE_CONFIDENCE = 0.8;
 const READ_PERSON_EVERY_MS = 2_000;
 /** Words of a sentence come at most this far apart, on calls of the lab. */
 export const NO_MORE_WORDS_MS = 1_000;
 
 type Side = "other end" | "assistant";
-type Line = { who: Side | "note"; text: string; press?: KeyPress };
+/** A reading that found a machine: how much of the other end it covers, up to when, and in which turn. */
+type Machine = { heardThem: number; saidAt: number; turns: number };
+/** `machineAt` is what was known before a key, which counts again if the phone cannot press it. */
+type Line = {
+  who: Side | "note";
+  text: string;
+  press?: KeyPress;
+  machineAt?: Machine | undefined;
+};
 
 type Moment = { presses: number; turns: number };
 /** As in the handover of a phone call. */
@@ -51,6 +59,14 @@ export class PhoneMenuReader {
   /** Something came in while the judge was asked. */
   private isBehind = false;
   private isPerson = false;
+  /** How often the other end was heard. */
+  heardThem = 0;
+  private machineAt: Machine | undefined;
+  /** When the other end last began to speak, and up to when what is transcribed was said. */
+  private begunAt = -Infinity;
+  private saidAt = -Infinity;
+  /** Who she was last told is there. */
+  private toldOf: "machine" | "person" | undefined;
   private readAt = 0;
   /**
    * How many keys went out, and how many turns the other end has begun. What was decided before the
@@ -90,16 +106,22 @@ export class PhoneMenuReader {
       press: (key: MenuKey, toolCallId: string, isTone: boolean) => Promise<void>;
       onVerdict: (verdict: PhoneMenuVerdict & { latencyMs: number }) => void;
       onPressed: (key: MenuKey) => void;
+      /** A machine is there now, or a person after one. `holds` says whether that is still so. */
+      onLine: (who: "machine" | "person", holds: () => boolean) => void;
       /** How many tries in a row the menu has not taken, or 0 once that no longer holds. */
       onNotTaken: (tries: number) => void;
       onError: (error: unknown) => void;
     },
   ) {}
 
-  /** Words of either side, as they are transcribed. */
-  heard(who: Side, delta: string): void {
+  /** Words of either side, as they are transcribed, and when they were said if that is known. */
+  heard(who: Side, delta: string, saidAt = -Infinity): void {
     if (this.closed) return;
     const isTheirs = who === "other end" && delta.trim() !== "";
+    if (isTheirs) {
+      this.heardThem += 1;
+      this.saidAt = saidAt;
+    }
     if (isTheirs && !this.isTheirTurn) {
       this.isTheirTurn = true;
       this.turns += 1;
@@ -114,6 +136,31 @@ export class PhoneMenuReader {
     }
     const isDue = !this.isPerson || Date.now() - this.readAt >= READ_PERSON_EVERY_MS;
     if (isTheirs && isDue) void this.read();
+  }
+
+  /** The other end makes itself heard, and what it says is not transcribed yet. */
+  began(at: number): void {
+    this.begunAt = at;
+  }
+
+  /**
+   * A machine is at the other end, going by a reading that covers what was heard of it up to `since`,
+   * or else all of it. Some recordings never pause, and then there are always words not read yet. The
+   * transcript is late, so the last of a recording can come once somebody else has begun to speak.
+   */
+  isMachine(since = this.heardThem): boolean {
+    const { machineAt, turns, begunAt } = this;
+    return (
+      machineAt !== undefined &&
+      machineAt.turns === turns &&
+      machineAt.heardThem >= since &&
+      machineAt.saidAt >= begunAt
+    );
+  }
+
+  /** She was told that a machine is on the line, and not yet that a person came on after it. */
+  isKnownMachine(): boolean {
+    return this.toldOf === "machine";
   }
 
   /** A side has finished what it said. A person at the other end may have given way to a menu. */
@@ -167,11 +214,14 @@ export class PhoneMenuReader {
     const line: Line = {
       who: "note",
       press,
+      machineAt: this.machineAt,
       text: menuKeys
         ? `The assistant pressed ${menuKeys}${isTone ? ", as a tone in the call" : ""}.`
         : "The assistant entered something on the keypad.",
     };
     this.presses += 1;
+    // It can lead to a person, who is not heard at once.
+    this.machineAt = undefined;
     this.expect(undefined);
     this.tried.push(press);
     this.reportNotTaken();
@@ -189,6 +239,7 @@ export class PhoneMenuReader {
     // The menu never got that one, so what was known before it still holds.
     this.tried = this.tried.filter((one) => one !== line.press);
     this.reportNotTaken();
+    if (line === this.lines.findLast(({ press }) => press)) this.machineAt ??= line.machineAt;
     line.text = `The phone could not press ${menuKeys ?? "the keys"}.`;
     this.untold = this.untold.filter((one) => one !== line);
   }
@@ -292,7 +343,7 @@ export class PhoneMenuReader {
 
   private async ask(): Promise<void> {
     const { errand, language, judge, onVerdict } = this.options;
-    const { presses, turns } = this;
+    const { presses, turns, heardThem, saidAt, machineAt } = this;
     const startedAt = Date.now();
     this.readAt = startedAt;
     const wanted = errand();
@@ -314,11 +365,18 @@ export class PhoneMenuReader {
     });
     if (!verdict || !this.isStill({ presses, turns })) return;
 
-    this.isPerson = verdict.line === "person" && verdict.lineConfidence >= PERSON_CONFIDENCE;
+    const line = verdict.lineConfidence >= LINE_CONFIDENCE ? verdict.line : "unknown";
+    this.isPerson = line === "person";
+    this.machineAt = line === "machine" ? { heardThem, saidAt, turns } : undefined;
     // Also of a call that is over by now, as a menu can turn a key down and hang up.
     this.noteNext(verdict);
     if (this.closed) return;
     onVerdict({ ...verdict, latencyMs: Date.now() - startedAt });
+    // That it is a machine goes only for what is being said now. She takes anybody for a person anyway.
+    // Words that came meanwhile can be a person's, but hardly after two such readings in a row.
+    const isSecond = machineAt?.turns === turns;
+    if (this.isMachine(isSecond ? heardThem : undefined)) this.tell("machine");
+    else if (this.isPerson && this.toldOf) this.tell("person");
     if (!this.canPress({ presses, turns })) return;
     const isRefused = verdict.isRefused === true;
     if (likely && likely.key === verdict.holds)
@@ -337,6 +395,12 @@ export class PhoneMenuReader {
   /** It goes on listening while the phone presses a key, and presses the next one after that. */
   private canPress(decided: Moment): boolean {
     return !this.closed && !this.paused && !this.own && this.isStill(decided);
+  }
+
+  private tell(who: "machine" | "person"): void {
+    if (who === this.toldOf) return;
+    this.toldOf = who;
+    this.options.onLine(who, () => this.toldOf === who);
   }
 
   private expect(likely: PhoneMenuReader["likely"]): void {

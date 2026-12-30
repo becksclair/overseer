@@ -88,6 +88,7 @@ async function firstKey({ language, errand, before = [], says }: WholeMenu) {
     },
     onVerdict() {},
     onPressed() {},
+    onLine() {},
     onNotTaken() {},
     onError: (error) => console.error(`${language}: ${error}`),
   });
