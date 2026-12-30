@@ -467,11 +467,14 @@ describe("when what was booked does not suit the owner after all", () => {
   const LATER = "2026-12-23T18:01:00.000Z";
   const RINGS = "ringing them again to change it";
   /** The last turn has the venue rung again each time, and keeps what it was answered. */
-  const ringsAgain = async (options: Parameters<typeof bookingCall>[0] = {}) => {
+  const ringsAgain = async ({
+    isLeftToOwner,
+    ...options
+  }: Parameters<typeof bookingCall>[0] & { isLeftToOwner?: () => boolean } = {}) => {
     const answers: unknown[] = [];
     const call = await bookingCall({
       ...options,
-      lastTurn: ({ ringAgain }) => answers.push(ringAgain!(WRONG)) > 0,
+      lastTurn: ({ ringAgain }) => !!isLeftToOwner?.() || answers.push(ringAgain!(WRONG)) > 0,
     });
     return { ...call, answers, errand: () => call.ledger.phoneErrands.getErrand(call.errandId)! };
   };
@@ -866,6 +869,78 @@ describe("when what was booked does not suit the owner after all", () => {
       expect(call.dials).toEqual([now]);
     },
   );
+
+  test.each<[string, Ends | "restart"]>([
+    ["it was unclear what was agreed", { review: UNCLEAR }],
+    ["she saved an event", { saves: true }],
+    ["the owner took the call over", { isTakenOver: true }],
+    ["a restart cut the call off", "restart"],
+  ])("what they approved is changed after %s and the venue was asked", async (_what, ends) => {
+    let isLeftToOwner = false;
+    const options = { isLeftToOwner: () => isLeftToOwner };
+    const isCutOff = ends === "restart";
+    const call = isCutOff
+      ? await ringsAgain(options)
+      : await secondCall({ asks: true, ...ends }, options);
+    if (isCutOff) {
+      await call.hangUp();
+      await call.nextCall(LATER);
+      call.join();
+      await call.ask();
+      call.ledger.phoneErrands.recoverOnStartup(LATER);
+      call.restart();
+    }
+    await call.answer("yes");
+    expectToAskFirst(await call.nextCall(AGAIN));
+
+    // It stands there as before, and she leaves it to the owner what to do.
+    call.join();
+    call.judge(OPEN);
+    isLeftToOwner = true;
+    await call.hangUp();
+    expect(call.errand()).toMatchObject({ state: "partial", completedAt: null });
+    expect(await call.resume("resume")).toMatchObject({ action: "dialing" });
+    const prompt = await call.nextCall("2026-12-23T18:03:00.000Z");
+    expectToChange(prompt);
+    expect(prompt).toContain("¿La cojo?");
+  });
+
+  /** It is in doubt whether they changed it, so they are asked, and that call is over. */
+  const statusCall = async (answered: ErrandReview) => {
+    const call = await secondCall({ asks: true, review: UNCLEAR });
+    await call.answer("yes");
+    await call.nextCall(AGAIN);
+    call.join();
+    call.judge(answered);
+    return { ...call, report: await call.hangUp() };
+  };
+
+  test("she has it changed by herself once they said how it stands", async () => {
+    const call = await statusCall(OPEN);
+    expect(call.report).toContain(RINGS);
+    expectToChange(await call.nextCall("2026-12-23T18:03:00.000Z"));
+  });
+
+  test.each<[string, ErrandReview]>([
+    ["nobody could tell what they said", UNCLEAR],
+    ["it could not be told whether they agreed something", { verdict: "answered", evidence: 0 }],
+    ["they told only a part of it", { verdict: "partial", commitment: "none", evidence: 0 }],
+  ])("it stays in doubt if %s when they were asked", async (_what, answered) => {
+    const call = await statusCall(answered);
+    expect(call.report).not.toContain(RINGS);
+    expect(await call.resume("resume")).toMatchObject({ action: "dialing" });
+    expectToAskFirst(await call.nextCall("2026-12-23T18:03:00.000Z"));
+  });
+
+  test("a call back can say how it stands as well, and leaves it to be changed", async () => {
+    const call = await secondCall({ asks: true, review: BACK, saves: true });
+    expect(call.errand().brief).toMatchObject({ toPutRight: WRONG, checkStatusFirst: true });
+    call.judgeBack(OPEN);
+    expect(await call.ringsBack()).toMatchObject({ nowFollowupClosed: false });
+    expect(call.errand()).toMatchObject({ state: "partial", completedAt: null });
+    await call.answer("yes");
+    expectToChange(await call.nextCall(AGAIN));
+  });
 
   test("it is over once they have changed it", async () => {
     let isWrong = true;

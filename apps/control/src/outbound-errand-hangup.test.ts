@@ -242,5 +242,5 @@ test("what the owner settles after they take a call over may have changed what w
   });
   expect(await (await booking.takeOver()).json()).toMatchObject({ takenOver: true });
   await booking.report();
-  expect(errands.getErrand(errandId)!.brief!.toPutRight).toBeUndefined();
+  expect(errands.getErrand(errandId)!.brief).toMatchObject({ toPutRight, checkStatusFirst: true });
 });

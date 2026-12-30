@@ -1712,17 +1712,35 @@ function standingAfterCall(
 }
 
 /**
- * What the next call still has to change, because nothing was agreed on this one. The owner can have
- * settled it with the venue after they took the call over, and nobody here heard that.
+ * What is still to be changed now that somebody has spoken with the venue, and whether it is asked
+ * first how things stand. Only an agreement settles that. The owner can have settled it as well after
+ * they took the call over, and nobody here heard that.
  */
-const stillToPutRight = (
+function stillToPutRight(
   { brief }: PhoneErrandRecord,
-  { agreement }: PhoneOutcomeExtraction,
+  { agreement, classification }: PhoneOutcomeExtraction,
   call: Pick<ActiveOutboundErrandSession, "savesFor" | "isTakenOver"> | undefined,
-) =>
-  agreement === "none" && !call?.savesFor?.size && !call?.isTakenOver
-    ? brief?.toPutRight
-    : undefined;
+): Pick<PhoneErrandBriefSnapshot, "toPutRight" | "checkStatusFirst"> {
+  const { toPutRight, checkStatusFirst: wasOnlyAsked } = brief ?? {};
+  const isAgreed =
+    (classification === "confirmed" || classification === "partial") && agreement !== "none";
+  if (!toPutRight || (isAgreed && !wasOnlyAsked))
+    return { toPutRight: undefined, checkStatusFirst: wasOnlyAsked };
+
+  // A call that only asks lifts the doubt once it has its answer.
+  const isKnown =
+    agreement === "none" &&
+    !call?.savesFor?.size &&
+    !call?.isTakenOver &&
+    (!wasOnlyAsked || classification === "confirmed");
+  return { toPutRight, checkStatusFirst: isKnown ? undefined : true };
+}
+
+/** An errand is not done while what stands at the venue is still to be changed. */
+const stateAfterCall = (
+  { errandState }: PhoneOutcomeExtraction,
+  toPutRight: string | undefined,
+): PhoneErrandState => (toPutRight && errandState === "confirmed" ? "partial" : errandState);
 
 /**
  * What the errand knew when this call was dialed. Meanwhile it may have been unclear whether the call
@@ -6238,10 +6256,6 @@ export class OutboundErrandOrchestrator {
         extraction.classification === "confirmed" ||
         extraction.classification === "partial" ||
         (extraction.classification === "uncertain" && connected && events.length > 0);
-      const isTerminalState =
-        extraction.errandState === "confirmed" ||
-        extraction.errandState === "declined" ||
-        extraction.errandState === "failed";
 
       const attemptInput = {
         errandId: active.errandId,
@@ -6268,17 +6282,20 @@ export class OutboundErrandOrchestrator {
         active.checkStatusFirst ? undefined : review,
         !!active.savesFor?.size,
       );
-      const brief = isAsBefore ? asDialed(existingErrand.brief, active) : existingErrand.brief;
-      const toPutRight = isAsBefore
-        ? brief?.toPutRight
-        : stillToPutRight(existingErrand, extraction, active);
+      const brief = existingErrand.brief && {
+        ...existingErrand.brief,
+        ...(isAsBefore
+          ? asDialed(existingErrand.brief, active)
+          : stillToPutRight(existingErrand, extraction, active)),
+      };
       const nextBriefSnapshot = brief
         ? {
             ...brief,
             pendingDialReason: undefined,
-            toPutRight,
             earlierCommitment,
-            ...(extraction.classification === "uncertain" && shouldLockCommitment && !toPutRight
+            ...(extraction.classification === "uncertain" &&
+            shouldLockCommitment &&
+            !brief.toPutRight
               ? { checkStatusFirst: true }
               : {}),
           }
@@ -6287,8 +6304,9 @@ export class OutboundErrandOrchestrator {
             earlierCommitment,
           });
 
+      const state = stateAfterCall(extraction, brief?.toPutRight);
       const attemptRecord = this.#store.commitAttempt(attemptInput, reached, {
-        state: extraction.errandState,
+        state,
         outcomeClassification: extraction.classification,
         acceptedTerms: mergedTerms,
         brief: nextBriefSnapshot,
@@ -6297,7 +6315,7 @@ export class OutboundErrandOrchestrator {
         callbackWindowText: reached.callbackWindowText ?? null,
         commitmentLocked: shouldLockCommitment,
         activePhoneSessionId: null,
-        completedAt: isTerminalState ? nowIso : null,
+        completedAt: ["confirmed", "declined", "failed"].includes(state) ? nowIso : null,
         updatedAt: nowIso,
       });
       if (ending && attemptRecord.created) this.#store.recordEnding(active.phoneSessionId, ending);
@@ -7307,8 +7325,10 @@ export class OutboundErrandOrchestrator {
         !matchedErrand.alternatePhones.includes(normalizedCaller)
           ? [...matchedErrand.alternatePhones, normalizedCaller].slice(-16)
           : matchedErrand.alternatePhones;
+      const change = stillToPutRight(matchedErrand, extraction, inboundState);
       const isResolved =
-        reached.classification === "confirmed" || reached.classification === "declined";
+        reached.classification === "declined" ||
+        (reached.classification === "confirmed" && !change.toPutRight);
 
       const { errand: updatedErrand } = this.#store.commitAttempt(
         {
@@ -7334,7 +7354,7 @@ export class OutboundErrandOrchestrator {
           ...(matchedErrand.brief && {
             brief: {
               ...matchedErrand.brief,
-              toPutRight: stillToPutRight(matchedErrand, extraction, inboundState),
+              ...change,
               earlierCommitment: standingAfterCall(
                 matchedErrand,
                 extraction,
@@ -7344,7 +7364,7 @@ export class OutboundErrandOrchestrator {
               ),
             },
           }),
-          state: extraction.errandState,
+          state: stateAfterCall(extraction, change.toPutRight),
           outcomeClassification: extraction.classification,
           acceptedTerms: mergedTerms,
           pendingQuestion: isResolved
