@@ -444,7 +444,7 @@ const REPLY: Question = {
     {
       value: "other",
       description:
-        "Anything else: the assistant only offered to talk, tell, explain, repeat or keep company, offered and asked nothing about a task, or the reply is only about something else",
+        "Anything else: what the assistant offered or asked about is met just by speaking on this call, such as to talk, tell, explain, repeat, keep company, greet somebody who is there or translate for them, it offered and asked nothing about a task, or the reply is only about something else",
     },
   ],
 };
