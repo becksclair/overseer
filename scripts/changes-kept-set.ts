@@ -62,6 +62,28 @@ const remembered = {
   ],
 };
 
+/** They tell of plans of their own, which nobody was given to keep. */
+const outing = {
+  kept: [],
+  before: [
+    "I'm having a slow afternoon with a cup of tea.",
+    "Mm, that sounds perfect. Anything on for tomorrow?",
+  ],
+};
+const recado = {
+  kept: [],
+  before: [
+    "Mañana me paso por la librería, que quiero una novela para mi madre.",
+    "Ojo, mañana solo abre de diez a dos.",
+    "Uy, gracias por avisarme, entonces voy por la mañana.",
+    "Así no te encuentras la persiana bajada.",
+  ],
+};
+const giro = {
+  kept: [],
+  before: ["Oggi pomeriggio tranquillo, tè e biscotti.", "Che bello! E domani?"],
+};
+
 export const KEPT_TURNS: readonly KeptTurn[] = [
   ...turns(
     "tuning",
@@ -159,6 +181,29 @@ export const KEPT_TURNS: readonly KeptTurn[] = [
     remembered,
     "Ilse always brings those awful almond biscuits, poor thing.",
   ),
+  ...turns(
+    "tuning",
+    false,
+    recado,
+    "Y mañana quiero pasarme también por la floristería, sobre las ocho de la tarde… ay, no, mejor a las once de la mañana, que por la tarde quiero estar en casa.",
+    "Ah",
+  ),
+  ...turns(
+    "held",
+    false,
+    recado,
+    "Bueno, da igual, a la floristería mejor voy el sábado.",
+    "Y luego al cine a las nueve. No, a las diez, que cenamos antes.",
+  ),
+  ...turns(
+    "held",
+    false,
+    outing,
+    "I'll drop by the bookshop around seven. No, wait, eleven, I want the evening to myself.",
+    "Swimming at six, I think. Or no, I'll skip the pool this week.",
+    "Oh",
+  ),
+  ...turns("held", false, giro, "Domani passo dal fioraio verso le otto. Anzi no, alle undici."),
 ];
 
 /** Nothing is saved yet that has to do with what comes. */

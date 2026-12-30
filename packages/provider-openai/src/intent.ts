@@ -819,6 +819,12 @@ function correctionRoute(
 }
 
 const CHANGES_KEPT_MIN_CONFIDENCE = 0.3;
+/**
+ * Where the words are taken for talk, only this question makes work of them. `changes-kept-eval.ts`
+ * found corrections among those from 0.52 on, and mere talk up to 0.49.
+ */
+const TALK_CHANGES_KEPT_MIN_CONFIDENCE = 0.5;
+const TALK = new Set(["none", "offer", "acknowledge", "hangup"]);
 
 /**
  * Asked beside it. A wish for the future said in passing sounds like talk, a request and an offer all
@@ -2177,7 +2183,10 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       const correction =
         changesKept &&
         changesKept.choice !== "no" &&
-        changesKept.confidence >= CHANGES_KEPT_MIN_CONFIDENCE &&
+        changesKept.confidence >=
+          (changesKept.choice === "yes" && answer && TALK.has(answer.choice)
+            ? TALK_CHANGES_KEPT_MIN_CONFIDENCE
+            : CHANGES_KEPT_MIN_CONFIDENCE) &&
         (!askScreen || needsNoScreen)
           ? changesKept
           : undefined;

@@ -1449,6 +1449,38 @@ test("what changes something that is saved for the owner is work, however it was
   expect(JSON.stringify(bodies)).toContain("Order the Heron on Fridays.");
 });
 
+// On calls a plan moved in passing, and a bare "Ah", started work at 0.35 to 0.43.
+test.each([
+  ["none", {}],
+  ["offer", {}],
+  ["acknowledge", { desktopMode: "on" }],
+  ["hangup", { allowHangup: true }],
+] as const)(
+  "a doubt whether something saved changes makes no work of what is taken for talk, as %s",
+  async (choice, on) => {
+    const input = { kept: [], ...on };
+    const talk = await judgeChangesKept(choice, { choice: "no", confidence: 0.9 }, input).verdict;
+    const at = (confidence: number) =>
+      judgeChangesKept(choice, { choice: "yes", confidence }, input).verdict;
+    expect(await at(0.43)).toBe(talk);
+    expect(await at(0.52)).toBe("delegate");
+  },
+);
+
+test("the same doubt still counts beside what is taken for a stop", async () => {
+  let isLasting = false;
+  const { verdict } = judgeChangesKept(
+    "cancel",
+    { choice: "yes", confidence: 0.35 },
+    {
+      kept: ["Order the Heron on Fridays."],
+      activeTask: "Send Nora the letter",
+      onLasting: () => (isLasting = true),
+    },
+  );
+  expect([await verdict, isLasting]).toEqual(["steer", true]);
+});
+
 /** All that the judge is sent with a turn. */
 const sentWith = async (input: Partial<TurnIntentRequest>) => {
   const { verdict, bodies } = judgeChangesKept("none", { choice: "no", confidence: 0.9 }, input);
