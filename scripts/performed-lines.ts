@@ -9,7 +9,7 @@ import { createHash } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { VoiceLocale } from "../packages/protocol/src/index.ts";
+export type ProbeLocale = "en" | "es-ES";
 import {
   createTranscriber,
   misread,
@@ -25,7 +25,7 @@ export type Cue = {
   code?: string;
 };
 
-const ACTOR: Record<VoiceLocale, { voice: string; brief: string; line: (text: string) => string }> =
+const ACTOR: Record<ProbeLocale, { voice: string; brief: string; line: (text: string) => string }> =
   {
     en: {
       voice: "vesper",
@@ -75,7 +75,7 @@ export async function performed(
     apiKey,
     onUsage,
     cache = defaultCache(),
-  }: { locale: VoiceLocale; apiKey: string; onUsage?: UsageObserver; cache?: string },
+  }: { locale: ProbeLocale; apiKey: string; onUsage?: UsageObserver; cache?: string },
 ): Promise<Uint8Array[]> {
   const actor = ACTOR[locale];
   const pathOf = ({ text }: Cue) =>

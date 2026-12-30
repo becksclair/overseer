@@ -5335,6 +5335,12 @@ describe("a result that the call is about to be given to say", () => {
 test.each([
   ["en", "was not sent, because you had not approved it yet", "Nobody knows whether", "asked for"],
   ["es-ES", "no se ha enviado, porque todavía no lo habías aprobado", "No se sabe si", "pedido"],
+  [
+    "it-IT",
+    "non risulta inviato perché mancava ancora la tua approvazione",
+    "Non si sa se",
+    "la tua richiesta",
+  ],
 ] as const)(
   "a worker that was cut off says what became of its messages (%s)",
   (locale, unsent, maybe, askedFor) => {
@@ -5354,16 +5360,16 @@ test.each([
     // They did not leave that one without an answer: a change took it away.
     const replaced = { ...card, sendsMessage: true, to: "Nora", replacedBy: "nine" } as const;
     expect(cardOutcome({ ...replaced, state: "withdrawn" }, locale)).toMatch(
-      /Nora.*(was not sent as it first stood|no se ha enviado como estaba al principio)/u,
+      /Nora.*(was not sent as it first stood|no se ha enviado como estaba al principio|non è stato inviato nella forma iniziale)/u,
     );
     // A new card has what came of it since, which this must not contradict.
     const anew = { ...card, sendsMessage: true, to: "Nora", isAskedAnew: true } as const;
     expect(cardOutcome({ ...anew, state: "not_run" }, locale)).toMatch(
-      /Nora.*(earlier approval|aprobación anterior).*(new card|tarjeta nueva)/u,
+      /Nora.*(earlier approval|aprobación anterior|approvazione precedente).*(new card|tarjeta nueva|nuova scheda)/u,
     );
     const elsewhere = { ...card, sendsMessage: true, to: "Nora", closed: "sent" } as const;
     expect(cardOutcome({ ...elsewhere, state: "not_run" }, locale)).toMatch(
-      /Nora.*(sent another way|enviado por otra vía)/u,
+      /Nora.*(sent another way|enviado por otra vía|inviato per un’altra via)/u,
     );
     // It went without a card, so they had not approved it.
     const asked = { ...card, sendsMessage: true, isAsked: true, state: "refused" } as const;

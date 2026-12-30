@@ -44,6 +44,13 @@ const NOT_SENT: Record<VoiceLocale, Partial<Record<CardClosed, string>>> = {
     file: "Un archivo que va con el mensaje ya no estaba o no se podía abrir",
     unused: "El trabajo no hizo la llamada aprobada",
   },
+  "it-IT": {
+    replaced: "Non si sapeva ancora se lo stesso messaggio fosse già partito per un’altra via",
+    changed: "Il messaggio che sarebbe partito era diverso da quello approvato",
+    account: "La sessione o le impostazioni del plugin erano cambiate dopo l’approvazione",
+    file: "Un allegato mancava o non si apriva più",
+    unused: "Il lavoro non ha effettuato la chiamata approvata",
+  },
 };
 
 const NOT_DONE: typeof NOT_SENT = {
@@ -58,6 +65,12 @@ const NOT_DONE: typeof NOT_SENT = {
     replaced: "Para entonces no se sabía si lo mismo se había hecho por otra vía",
     changed: "Lo que se habría hecho para entonces no era lo que había aprobado",
     file: "Un archivo que hace falta ya no estaba o no se podía abrir",
+  },
+  "it-IT": {
+    ...NOT_SENT["it-IT"],
+    replaced: "Non si sapeva ancora se l’azione fosse già stata eseguita in un altro modo",
+    changed: "L’azione era diversa da quella approvata",
+    file: "Un file necessario mancava o non si apriva più",
   },
 };
 
@@ -78,6 +91,10 @@ export function notSent(
 ): string | undefined {
   const why = closed && (sendsMessage ? NOT_SENT : NOT_DONE)[locale][closed];
   if (!why) return undefined;
+  if (locale === "it-IT") {
+    const changes = differs?.[locale] ? ` Cosa è cambiato: ${differs[locale]}.` : "";
+    return `${why}, quindi con quel consenso non è stato ${sendsMessage ? "inviato" : "fatto"} nulla.${changes} ${isAskedAnew ? "È comparsa subito una nuova scheda che lo spiega" : "Serve una nuova scheda"}`;
+  }
   const changes = differs
     ? ` ${locale === "en" ? "What is different" : "Lo que ha cambiado"}: ${differs[locale]}.`
     : "";

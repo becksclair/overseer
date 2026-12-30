@@ -131,6 +131,7 @@ import {
   attachmentMimeSchema,
   isParkedQuestionId,
   resolveVoiceLocale,
+  personaLanguageField,
   type EnrolledAndroidDevice,
   type OwnWriting,
 } from "@overseer/protocol";
@@ -2329,7 +2330,7 @@ export class Ledger {
   }
 
   personaCatalog() {
-    return this.#personas.catalog();
+    return this.#personas.catalog().filter(({ id }) => id !== "base");
   }
   personaPackage(id: string): PersonaSnapshot {
     return this.#personas.get(id);
@@ -2351,8 +2352,23 @@ export class Ledger {
     return saved;
   }
 
+  // Keep old snapshots and hashes intact. A retired choice follows today's owner settings.
+  #usesDefault(id: string): boolean {
+    return id === "base" || !this.#personas.has(id);
+  }
+
+  #defaultIdentity() {
+    const { id, revision, displayName, language } = this.defaultPersona();
+    return { id, revision, displayName, ...personaLanguageField(language) };
+  }
+
+  defaultPersona() {
+    return this.personaPackage(this.defaultSettings().settings.persona_id);
+  }
+
   /** The persona frozen with a session, or the one with this ID, as a phone line can have another. */
   personaSnapshot(sessionId: string, personaId?: string): PersonaSnapshot {
+    if (personaId === "base") return this.defaultPersona();
     if (personaId)
       try {
         return this.personaPackage(personaId);
@@ -2365,7 +2381,10 @@ export class Ledger {
       )
       .get(sessionId);
     if (!row) throw new Error(`Session ${sessionId} has no persona snapshot`);
-    return JSON.parse(row.snapshot_json) as PersonaSnapshot;
+    const persona = JSON.parse(row.snapshot_json) as PersonaSnapshot;
+    return typeof persona?.id === "string" && this.#usesDefault(persona.id)
+      ? this.defaultPersona()
+      : persona;
   }
 
   private migrateAttachments(): void {
@@ -3344,6 +3363,10 @@ export class Ledger {
 
   /** Reads a public persona, saved while it could still be chosen, as the owner's own. */
   #ownersOwn(settings: VoiceSettings): VoiceSettings {
+    if (this.#usesDefault(settings.persona_id)) {
+      const { voice: _retired, ...realtime } = settings.realtime;
+      return { ...settings, persona_id: DEFAULT_VOICE_SETTINGS.persona_id, realtime };
+    }
     const own = OWNER_PERSONA_FOR[settings.persona_id];
     if (!own) return settings;
     const { voice, ...realtime } = settings.realtime;
@@ -3434,7 +3457,8 @@ export class Ledger {
   }
 
   updateDefaultSettings(expectedRevision: number, input: unknown): DefaultSettingsRecord {
-    const settings = selectableVoiceSettingsSchema.parse(input);
+    const requested = selectableVoiceSettingsSchema.parse(input);
+    const settings = requested.persona_id === "base" ? this.#sessionChoice(requested) : requested;
     const persona = this.#personas.get(settings.persona_id);
     if (isPublicPersona(persona))
       throw new Error(`${persona.displayName} is only for phone calls with other people`);
@@ -3473,6 +3497,17 @@ export class Ledger {
     });
   }
 
+  #sessionChoice(settings: VoiceSettings): VoiceSettings {
+    if (!this.#usesDefault(settings.persona_id)) return settings;
+    const defaults = this.defaultSettings().settings;
+    const { voice: _retired, ...realtime } = settings.realtime;
+    return {
+      ...settings,
+      persona_id: defaults.persona_id,
+      realtime: { ...realtime, ...(defaults.realtime.voice && { voice: defaults.realtime.voice }) },
+    };
+  }
+
   sessionSettings(sessionId: string): SessionSettingsRecord {
     const row = this.database
       .query<SessionSettingsRow, [string]>(`
@@ -3487,8 +3522,8 @@ export class Ledger {
       desiredRevision: row.desired_revision,
       appliedRevision: row.applied_revision,
       state: row.apply_state,
-      desired: voiceSettingsSchema.parse(JSON.parse(row.desired_json)),
-      applied: voiceSettingsSchema.parse(JSON.parse(row.applied_json)),
+      desired: this.#sessionChoice(voiceSettingsSchema.parse(JSON.parse(row.desired_json))),
+      applied: this.#sessionChoice(voiceSettingsSchema.parse(JSON.parse(row.applied_json))),
       ...(row.error_code && row.error_message
         ? {
             lastError: {
@@ -4361,12 +4396,16 @@ export class Ledger {
         hasOutstandingWork: deletion ? false : !!quarantineReason || blocked.has(row.session_id),
         ...(quarantineReason && { quarantineReason }),
         ...(summaries && !deletion ? { library: summaries.get(row.session_id)?.library } : {}),
-        persona: {
-          id: row.persona_id,
-          revision: row.persona_revision,
-          displayName: row.persona_display_name,
-          ...(row.persona_language ? { language: resolveVoiceLocale(row.persona_language) } : {}),
-        },
+        persona: this.#usesDefault(row.persona_id)
+          ? this.#defaultIdentity()
+          : {
+              id: row.persona_id,
+              revision: row.persona_revision,
+              displayName: row.persona_display_name,
+              ...personaLanguageField(
+                row.persona_language ? resolveVoiceLocale(row.persona_language) : undefined,
+              ),
+            },
         ...(deletion
           ? {
               deletion: {
@@ -8948,15 +8987,15 @@ export class Ledger {
       throw new Error("beforeSequence must be a positive integer");
 
     this.session(sessionId);
-    const personaRow = this.database
-      .query<{ display_name: string | null }, [string]>(`
-        SELECT json_extract(snapshot_json, '$.displayName') AS display_name
-        FROM session_persona_snapshots
-        WHERE session_id = ?
-        LIMIT 1
+    // A conversation can predate snapshots. Running a persona still requires its snapshot.
+    const persona = this.database
+      .query<{ persona_id: string; display_name: string | null }, [string]>(`
+        SELECT persona_id, json_extract(snapshot_json, '$.displayName') AS display_name
+        FROM session_persona_snapshots WHERE session_id = ?
       `)
       .get(sessionId);
-    const assistantName = personaRow?.display_name?.trim() || "Overseer";
+    const name = persona && !this.#usesDefault(persona.persona_id) && persona.display_name?.trim();
+    const assistantName = name || this.defaultPersona().displayName;
     const projected = projectSessionChatMessages(this.database, sessionId, beforeSequence);
     const start = Math.max(0, projected.length - limit);
     const messages = projected.slice(start);

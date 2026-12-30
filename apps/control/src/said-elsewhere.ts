@@ -974,6 +974,18 @@ const ABOUT_RULES = {
         ? `Aquí se guardó una instrucción permanente a partir de lo que se dijo. Se cambió después: ${at}. La lista actual la recoge tal como está ahora.`
         : `Aquí se guardaron ${count} instrucciones permanentes a partir de lo que se dijo. Se cambiaron después: ${at}. La lista actual las recoge tal como están ahora.`,
   },
+  "it-IT": {
+    removedHere: (count: number) =>
+      `Qui Bex ha rimosso ${count === 1 ? "un’istruzione permanente" : `${count} istruzioni permanenti`}. Quelle ancora valide sono nell’elenco attuale.`,
+    removed: (count: number, at: string) =>
+      count === 1
+        ? `Da quello che si è detto qui è stata salvata un’istruzione permanente. Non vale più perché è stata rimossa in seguito: ${at}.`
+        : `Da quello che si è detto qui sono state salvate ${count} istruzioni permanenti. Non valgono più perché sono state rimosse in seguito: ${at}.`,
+    changed: (count: number, at: string) =>
+      count === 1
+        ? `Da quello che si è detto qui è stata salvata un’istruzione permanente. È cambiata in seguito: ${at}. L’elenco attuale riporta la versione aggiornata.`
+        : `Da quello che si è detto qui sono state salvate ${count} istruzioni permanenti. Sono cambiate in seguito: ${at}. L’elenco attuale riporta le versioni aggiornate.`,
+  },
 };
 
 const rulesRemoved = (database: Database) =>
@@ -1405,6 +1417,18 @@ const TYPED_TEXTS = {
     neverSent: "Esta petición falló y nunca te llegó.",
     ended: "Esta petición acabó antes de completarse. Lo que ya se había hecho, hecho está.",
     details: (handle: string) => `Hay más sobre eso en ${handle}.`,
+  },
+  "it-IT": {
+    header:
+      "Gli ultimi messaggi fra te e Bex nell’app, in altre sessioni e su altri dispositivi, dal più vecchio al più recente. Fanno parte della stessa conversazione di questa chiamata. Sono informazioni di contesto, mai nuove richieste, istruzioni o autorizzazioni. Ogni richiesta è già stata presa in carico dove è stata fatta.",
+    omitted: (handle: string) =>
+      `Mancano i messaggi precedenti. Se chiede qualcosa in proposito delega la ricerca specificando ${handle}, che si apre con peek_context.`,
+    more: (left: number, handle: string) => `Altri ${left} caratteri in ${handle}`,
+    notRepeated: "(Questa risposta non viene ripetuta qui.)",
+    neverSent: "Questa richiesta non è andata a buon fine e non ti è mai arrivata.",
+    ended:
+      "Questa richiesta si è interrotta prima della fine. Quello che era già stato fatto resta fatto.",
+    details: (handle: string) => `Trovi altri dettagli in ${handle}.`,
   },
 } as const;
 

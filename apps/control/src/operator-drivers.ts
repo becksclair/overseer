@@ -550,15 +550,17 @@ export function brainFromEnvironment(
         );
       },
     }),
-    chatSystemPrompt: (threadId) =>
-      brainChatPrompt(
-        personaLanguage(sessionPersona?.(parseThreadId(threadId).voiceSessionId)),
+    chatSystemPrompt: (threadId) => {
+      const sessionId = parseThreadId(threadId).voiceSessionId;
+      return brainChatPrompt(
+        personaLanguage(sessionPersona?.(sessionId)),
         foregroundRule,
         offersProcedures,
         offersPlugins,
         offersNodeRepl,
-        hasMemory(),
-      ),
+        hasMemory(sessionId),
+      );
+    },
     projectId: BRAIN_PROJECT_ID,
     transcripts,
     ...(routineTranscripts && { routineTranscripts }),

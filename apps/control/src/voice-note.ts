@@ -47,8 +47,11 @@ export type Reply = { text: string; forVoice?: string };
  * is missing or the rest waits for the owner. Its reply then stands, and they get no second one.
  */
 export const NOTHING_TO_ADD = "<nothing-to-add/>";
-/** As a model may write it: open, closed or as a pair. */
-const MARK = /<nothing-to-add\s*\/?>(?:\s*<\/nothing-to-add\s*>)?|<\/nothing-to-add\s*>/g;
+const NAME = [..."nothing-to-add"].join("\\p{Cf}*");
+const GAP = "[\\s\\p{Cf}]*";
+const CLOSES = `<${GAP}/${GAP}${NAME}${GAP}>`;
+/** As a model may write it: open, closed or as a pair, and with characters in it that nobody sees. */
+const MARK = new RegExp(`<${GAP}${NAME}${GAP}/?${GAP}>(?:${GAP}${CLOSES})?|${CLOSES}`, "gu");
 /** One layer of emphasis, code or quotes around nothing but the mark. */
 const LAYER = /([*_~`"'])\s*<nothing-to-add\/>\s*\1|[“„«‘]\s*<nothing-to-add\/>\s*[”“»’]/g;
 

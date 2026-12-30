@@ -480,6 +480,7 @@ const purchaseName = ({ shop, price }: { shop: string; price: string }) => `${pr
 const shownPurchase = (order: PurchaseOrder): Words => ({
   en: shownLine(purchaseName(order), "a purchase"),
   "es-ES": shownLine(`${order.price} en ${order.shop}`, "una compra"),
+  "it-IT": shownLine(`${order.price} da ${order.shop}`, "un acquisto"),
 });
 
 /** What the card for a call asks, in the words the operator hears it in. */

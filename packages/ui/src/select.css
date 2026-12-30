@@ -111,7 +111,7 @@ label.ui-select-field.ui-select-field:has(> .ui-select-mount > .ui-pacing):not([
   font-size: 14px;
   font-weight: 600;
 }
-.ui-persona-face[data-persona]:where(:not([data-persona="base"]))::after {
+.ui-persona-face[data-persona]::after {
   position: absolute;
   inset: 0;
   background: var(--halo-kate) 62% 20% / 112% no-repeat;

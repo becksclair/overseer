@@ -105,6 +105,8 @@ test("an app from before Renata can still read the settings that list her", () =
   const renata = catalog.find(({ id }) => id === "renata-public")!;
   // Those apps take a persona without a language, but refuse the whole answer over an unknown one.
   expect(renata).not.toHaveProperty("language");
+  expect(catalog.find(({ id }) => id === "renata")).not.toHaveProperty("language");
+  expect(personas.get("renata").language).toBe("it-IT");
   const { personas: accepted } = settingsCapabilitiesSchema.shape;
   expect(accepted.safeParse(catalog).success).toBe(true);
 });
@@ -671,10 +673,10 @@ describe("what an Italian venue said", () => {
       "partNumber",
       "confirmationReference",
     ]);
-    expect(statedFields({ ...mandate, requested: [...mandate.requested] }, "es-ES")).toEqual([]);
-    expect(statedFields({ action: "status", requested: ["date", "etaOrTime"] }, "es-ES")).toEqual([
-      "etaOrTime",
-    ]);
+    // In the other languages it looks only for the day and the time.
+    expect(
+      statedFields({ ...mandate, requested: [...mandate.requested, "etaOrTime"] }, "es-ES"),
+    ).toEqual(["date", "etaOrTime"]);
   });
 });
 

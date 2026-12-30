@@ -22,6 +22,7 @@ const STATUSES: Readonly<Record<string, JobStatus>> = {
 const UNNAMED_THREAD: Record<VoiceLocale, string> = {
   en: "A thread in T3 Code",
   "es-ES": "Un hilo de T3 Code",
+  "it-IT": "Una conversazione di T3 Code",
 };
 const KEY = "t3:";
 /** The ID of an event holds that of its thread, which can be longer than a key may be. */

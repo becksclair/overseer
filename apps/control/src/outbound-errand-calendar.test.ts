@@ -412,6 +412,11 @@ async function bookingCall(
   };
 }
 
+test("Renata reports the calendar date in Italian after a booking", async () => {
+  const call = await bookingCall({ ownerLocale: "it-IT" });
+  expect(await call.hangUp()).toContain("giovedì 24 dicembre 2026, 20:00–21:30");
+});
+
 test("a booking is saved once when the call ends before the save", async () => {
   const call = await bookingCall();
   expect(await call.hangUp()).toContain(saved);
@@ -1553,6 +1558,13 @@ const calls = [
 
 /** Whatever language the call was in. */
 const owners = [
+  {
+    ownerLocale: "it-IT",
+    settled: "- Data: giovedì 7 gennaio\n- Ora: 17:00",
+    confirmedAs: "(Confermato)",
+    open: "- Ora: 5, non è chiaro se di mattina o di sera",
+    hour: "Ora:",
+  },
   {
     ownerLocale: "en",
     settled: "- Date: Thursday 7 January\n- ETA / Time: 17:00",

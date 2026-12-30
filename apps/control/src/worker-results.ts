@@ -1678,6 +1678,95 @@ const words = {
         .filter(Boolean)
         .join("; ")}.`,
   },
+  "it-IT": {
+    draft: (draft: PendingDraft) => {
+      const { number, state } = draft;
+      if (state === "open") return `La scheda per inviare la bozza ${number} è aperta.`;
+      const { app, to, subject, text, files, mayBeSent } = draftFacts(draft);
+      const where = `${app ? ` in ${quotedLabel(app)}` : ""}${to ? ` per ${quotedLabel(to)}` : ""}${subject ? `, con oggetto ${quotedLabel(subject)}` : ""}`;
+      const says = `${text ? ` Testo salvato: ${quotedLabel(text)}.` : ""}${files ? ` Allegati: ${files}.` : ""}`;
+      return `La bozza ${number} è stata salvata${where}.${says} ${mayBeSent ? "Non si sa se ci sia ancora. Potrebbe essere già partita." : "Da qui non è partita. Parte solo se la invia lei o chiede di inviarla."}`;
+    },
+    card: (card: WorkerCard) => {
+      const { plugin, tool, sendsMessage, saysWhatSentMeans, to, isAsked, at, state, replacedBy } =
+        card;
+      const what = sendsMessage
+        ? `il messaggio ${to ? `per ${quotedLabel(to)} ` : ""}tramite ${quotedLabel(plugin)}`
+        : `l’azione ${quotedLabel(tool)} di ${quotedLabel(plugin)}`;
+      const shown = `le è apparsa una scheda con ${what}`;
+      const approved = isAsked
+        ? `aveva chiesto proprio ${what}, quindi non serviva una scheda`
+        : `${shown} e l’ha approvata lì`;
+      const went = replacedBy
+        ? `la scheda con ${what} è stata ritirata prima che rispondesse perché la richiesta è cambiata. Con quella scheda non è stato inviato né eseguito nulla`
+        : `una scheda con ${what} è sparita prima che rispondesse`;
+      const notAsked = `non le è stato chiesto nulla su ${what}`;
+      const how = {
+        approved: `${approved}. La chiamata è in corso`,
+        done: `${approved}. Il plugin ha risposto alla chiamata${saysWhatSentMeans ? ". Se il messaggio risulta inviato, significa che è stato accettato per l’invio. La risposta non indica se sia arrivato o sia stato letto" : ""}`,
+        refused: `${approved}. Il plugin ha risposto alla chiamata con un errore`,
+        not_run: `${approved}. ${notSent("it-IT", card) ?? "La chiamata si è fermata prima di arrivare al plugin"}`,
+        unreadable: `${approved}. Il plugin ha risposto, ma Overseer non ha potuto leggere la risposta. Non si sa se l’azione sia stata eseguita`,
+        unknown: `${approved}. Il plugin non ha risposto. Non si sa se l’azione sia stata eseguita`,
+        declined: `${shown} e l’ha rifiutata`,
+        unanswered: `${shown}, che si è chiusa senza risposta`,
+        aside: `${shown}, ancora in attesa di una sua risposta`,
+        away: went,
+        withdrawn: went,
+        screen_lost: went,
+        over: notAsked,
+        no_screen: notAsked,
+        outdated_app: notAsked,
+        unshowable: notAsked,
+        busy: notAsked,
+      }[state];
+      const timing =
+        isAsked && state === "done"
+          ? " Se un tentativo precedente è fallito prima dell’invio, indica quando è avvenuto l’invio stavolta."
+          : "";
+      return `Dal registro di Overseer, indipendente dal lavoro: ${minute(at)} ${how}.${timing}`;
+    },
+    answered: "Risolto: ",
+    earlier: "Precede la risposta alla sua richiesta. Se non coincidono fa fede la risposta.",
+    notDone: "Da fare: ",
+    undone: "Manca: ",
+    empty: "Ha cercato senza trovare nulla: ",
+    unknown: "I dati non lo chiariscono: ",
+    unfiled:
+      "Il lavoro è finito senza consegnare un risultato. Leggi la risposta usando l’identificativo.",
+    failed: "Il lavoro non è riuscito, quindi non dà indicazioni sulla risposta. ",
+    cancelled: "Si è fermato prima di ottenere una risposta.",
+    cutOff: (actions: readonly WorkerAction[]) =>
+      `Quando si è fermato era già in corso ${actions.map(forOwner["it-IT"].action).join(" e ")}, quindi potrebbe essere andata a buon fine.`,
+    doneBefore: (actions: readonly WorkerAction[], hasFiled: boolean) =>
+      `Con risposta e senza errori ${hasFiled ? "fra quel risultato e l’interruzione" : "prima di allora"}: ${actions.map(forOwner["it-IT"].action).join(" e ")}.`,
+    reference: "Decisione di: ",
+    uncertain: "Resta in sospeso: ",
+    certain: "Nessun dubbio segnalato.",
+    files: "file sul computer di Overseer",
+    notes: "note",
+    someFailed: "alcune ricerche non sono riuscite",
+    closed: "lì c’è un’area a cui i lavori non hanno accesso",
+    used: (sources: string) => `Fonti consultate: ${sources || "nessuna"}.`,
+    before: (sources: string) => `Prima della sua ultima istruzione: ${sources}.`,
+    tried: (sources: string) => `Tentativi falliti: ${sources}.`,
+    source: (project: string, revision?: string) =>
+      revision ? `Da ${project}, versione ${revision}.` : `Da ${project}, versione non indicata.`,
+    superseded: (revision: string) =>
+      `Dato superato. Il progetto è alla versione ${revision}. Controlla prima di farci affidamento.`,
+    followUp: {
+      unfiled: (n: number) =>
+        `L’ultimo messaggio ha risposto alla domanda successiva ${n} e non cambia questo risultato.`,
+      failed: (n: number) =>
+        `La richiesta successiva ${n} non è riuscita. Questo è l’ultimo risultato consegnato.`,
+      cancelled: (n: number) =>
+        `La richiesta successiva ${n} si è fermata. Questo è l’ultimo risultato consegnato.`,
+    },
+    result: "risultato",
+    profile: "Profilo: ",
+    stillOpen: ({ isWorkedOn, running, unnamed, onCard }: Interim) =>
+      `Per la stessa richiesta resta in sospeso anche questo: ${[isWorkedOn && "il lavoro sulla richiesta continua", running.length > 0 && `in corso: ${running.join(", ")}`, onCard.length > 0 && `in attesa di una risposta su una scheda: ${onCard.join(", ")}`, unnamed > 0 && `${unnamed} ${running.length + onCard.length ? "in più" : unnamed > 1 ? "altri" : "altro"}`].filter(Boolean).join("; ")}.`,
+  },
 } satisfies Record<VoiceLocale, unknown>;
 
 export const draftText = words.en.draft;
@@ -1841,6 +1930,52 @@ const forOwner = {
       };
     },
     work: { failed: "El trabajo en ello falló.", stopped: "El trabajo en ello se detuvo." },
+  },
+  "it-IT": {
+    answered: "",
+    undone: "Manca: ",
+    empty: "Non ho trovato nulla: ",
+    unknown: "Non è certo: ",
+    failed: "Non è stato possibile finire il lavoro",
+    partFailed: "Una parte non è riuscita.",
+    uncertain: "Resta in sospeso: ",
+    action: ({ plugin, tool }: WorkerAction) =>
+      `l’azione ${quotedLabel(tool)} di ${quotedLabel(plugin)}`,
+    maybeDone: (action: string) => `Non si sa se l’azione sia stata eseguita: ${action}.`,
+    doneBefore: (action: string, hasFiled: boolean) =>
+      `Fatto ${hasFiled ? "da allora" : "prima di allora"}: ${action}.`,
+    superseded: (revision: string) =>
+      `Il progetto è già alla versione ${revision}, quindi le cose potrebbero essere cambiate.`,
+    draft: (pending: LeftDraft) => {
+      const { app, to, mayBeSent } = draftFacts(pending);
+      const draft = `bozza${to ? ` per ${to}` : ""}`;
+      if (pending.state === "open")
+        return `La ${draft} è su una scheda in attesa della tua risposta.`;
+      const saved = `Ho salvato una ${draft}${app ? ` in ${app}` : ""}`;
+      return mayBeSent
+        ? `${saved}. Non so se ci sia ancora. Potrebbe essere già partita.`
+        : `${saved} senza inviarla.`;
+    },
+    card: ({ plugin, tool, sendsMessage, to, isAsked }: AskedFor) => {
+      const allowed = isAsked ? "la tua richiesta" : "la tua approvazione";
+      const what = sendsMessage
+        ? `messaggio${to ? ` per ${to}` : ""}`
+        : `operazione ${quotedLabel(tool)} di ${quotedLabel(plugin)}`;
+      const [the, The] = sendsMessage ? ["il ", "Il "] : ["l’", "L’"];
+      const done = sendsMessage ? "inviato" : "eseguita";
+      return {
+        done: `${The}${what} è ${sendsMessage ? "stato accettato per l’invio" : "stata eseguita"}.`,
+        declined: `${The}${what} non risulta ${done} perché hai rifiutato.`,
+        refused: `${The}${what} ha dato errore nonostante ${allowed}.`,
+        unreached: `${The}${what} non risulta ${done} nonostante ${allowed}.`,
+        askedAnew: `${The}${what} è rimast${sendsMessage ? "o" : "a"} in sospeso. L’approvazione precedente non valeva più per la nuova versione. È comparsa una nuova scheda.`,
+        elsewhere: `${The}${what} risulta ${done} per un’altra via. Non è servita la tua approvazione.`,
+        unknown: `Non si sa se ${the}${what} risulti ${done}.`,
+        replaced: `${The}${what} non è stat${sendsMessage ? "o" : "a"} ${done} nella forma iniziale perché la richiesta è cambiata.`,
+        unapproved: `${The}${what} non risulta ${done} perché mancava ancora la tua approvazione.`,
+      };
+    },
+    work: { failed: "Il lavoro non è riuscito.", stopped: "Il lavoro si è fermato." },
   },
 } satisfies Record<VoiceLocale, unknown>;
 

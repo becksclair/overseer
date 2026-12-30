@@ -163,6 +163,13 @@ public class SecureCredentialPlugin extends Plugin {
     private Runnable retry;
     private Runnable handshakeDeadline;
     private volatile WebSocket controlSocket;
+    private ControlHeartbeat heartbeat;
+
+    private void stopHeartbeat() {
+        if (heartbeat != null) heartbeat.stop();
+        heartbeat = null;
+    }
+
     private CallCalendarWatch callCalendar;
     /**
      * Asks again once the owner is back from the page where Android lifts its restriction. Android
@@ -175,6 +182,7 @@ public class SecureCredentialPlugin extends Plugin {
             synchronized (SecureCredentialPlugin.this) {
                 changed = !network.equals(defaultNetwork);
                 defaultNetwork = network;
+                if (changed && heartbeat != null) heartbeat.activity();
                 scheduleResume(true);
             }
             if (!BuildConfig.DEBUG && changed) ReleaseUpdateWorker.wake(getContext());
@@ -183,6 +191,7 @@ public class SecureCredentialPlugin extends Plugin {
             synchronized (SecureCredentialPlugin.this) {
                 if (network.equals(defaultNetwork)) {
                     defaultNetwork = null;
+                    if (heartbeat != null) heartbeat.activity();
                     cancelRetry();
                 }
             }
@@ -568,6 +577,7 @@ public class SecureCredentialPlugin extends Plugin {
         if (!callbackState.finishControl(generation)) return false;
         if (controlSocket != null && controlSocket != socket) return false;
         controlSocket = null;
+        stopHeartbeat();
         stopCallCalendar();
         withdrawScreen();
         return true;
@@ -1467,7 +1477,7 @@ public class SecureCredentialPlugin extends Plugin {
         synchronized (plugin) {
             ControlResume target = plugin.resume;
             if (plugin.controlSocket != null && target != null && target.ready)
-                plugin.controlSocket.send(CallLocality.sharingFrame(target.sessionId, target.epoch, enabled).toString());
+                plugin.sendOnControl(plugin.controlSocket, CallLocality.sharingFrame(target.sessionId, target.epoch, enabled).toString());
         }
     }
 
@@ -2519,7 +2529,7 @@ public class SecureCredentialPlugin extends Plugin {
         java.util.function.Consumer<JSObject> reply = result -> {
             synchronized (this) {
                 if (!currentPhoneAction(socket, generation, target, epoch)) return;
-                socket.send(new JSObject().put("type", "phone.result").put("requestId", id)
+                sendOnControl(socket, new JSObject().put("type", "phone.result").put("requestId", id)
                     .put("sessionId", target.sessionId).put("connectionEpoch", epoch).put("result", result).toString());
             }
         };
@@ -2560,8 +2570,12 @@ public class SecureCredentialPlugin extends Plugin {
         final long generation = beginControlConnection(call);
         try {
             JSONObject bootstrap = target.bootstrap(mode, phoneName(), WearPhoneService.binding(getContext()));
-            WebSocket opened = Clients.CONTROL.newWebSocket(controlRequest, new WebSocketListener() {
+            // Keep the five-second OkHttp ping throughout calls (including wrist) and visits.
+            boolean interactive = bootstrap.has("voiceCallId") || bootstrap.has("visit");
+            OkHttpClient client = interactive ? Clients.CONTROL : Clients.REQUEST;
+            WebSocket opened = client.newWebSocket(controlRequest, new WebSocketListener() {
                 private boolean refused;
+                private boolean alerts;
 
                 @Override public void onOpen(@NonNull WebSocket socket, @NonNull Response response) {
                     synchronized (SecureCredentialPlugin.this) {
@@ -2592,6 +2606,7 @@ public class SecureCredentialPlugin extends Plugin {
                         try {
                             JSONObject value = new JSONObject(text);
                             String type = value.optString("type");
+                            if (heartbeat != null && heartbeat.received(type, value.optString("requestId"))) return;
                             if ("phone.action".equals(type)) {
                                 handlePhoneAction(socket, generation, target, value);
                                 return;
@@ -2620,6 +2635,7 @@ public class SecureCredentialPlugin extends Plugin {
                             }
                             if ("session".equals(type) && target.session(value,
                                 socket.request().header("X-Client-Id"))) {
+                                alerts = value.optInt("phoneCallAlerts") == 1;
                                 stopCallCalendar();
                                 CallPersona.save(getContext(), value);
                                 callbackState.advanceActiveCallEpoch(target.sessionId, target.epoch);
@@ -2630,6 +2646,17 @@ public class SecureCredentialPlugin extends Plugin {
                                         value.optBoolean("replay"));
                                     if (target.ready) {
                                         cancelHandshakeDeadline();
+                                        if (!interactive && heartbeat == null) {
+                                            heartbeat = new ControlHeartbeat(alerts, SystemClock::uptimeMillis, (task, delay) -> {
+                                                Runnable guarded = () -> {
+                                                    synchronized (SecureCredentialPlugin.this) {
+                                                        if (controlSocket == socket) task.run();
+                                                    }
+                                                };
+                                                controlTimer.postDelayed(guarded, delay);
+                                                return () -> controlTimer.removeCallbacks(guarded);
+                                            }, socket::send, socket::cancel);
+                                        }
                                         WearPhoneService.selected(getContext(), target.sessionId);
                                         if (target.voiceCallId != null)
                                             socket.send(CallLocality.sharingFrame(target.sessionId, target.epoch,
@@ -2802,6 +2829,21 @@ public class SecureCredentialPlugin extends Plugin {
         call.resolve(new JSObject().put("sent", sent));
     }
 
+    private boolean sendOnControl(WebSocket socket, String message) {
+        boolean sent = socket.send(message);
+        if (sent && heartbeat != null) heartbeat.activity();
+        return sent;
+    }
+
+    @PluginMethod
+    public synchronized void controlBusy(PluginCall call) {
+        if (heartbeat != null && resume != null && resume.ready
+                && resume.sessionId.equals(call.getString("sessionId"))
+                && Integer.valueOf(resume.epoch).equals(call.getInt("connectionEpoch")))
+            heartbeat.busy(Boolean.TRUE.equals(call.getBoolean("busy")));
+        call.resolve();
+    }
+
     @PluginMethod
     public synchronized void sendControl(PluginCall call) {
         String message = call.getString("message");
@@ -2823,7 +2865,7 @@ public class SecureCredentialPlugin extends Plugin {
                     return;
                 }
             }
-            boolean sent = socket.send(message);
+            boolean sent = sendOnControl(socket, message);
             if (sent && "ClientAck".equals(type)) {
                 JSONObject payload = value.optJSONObject("payload");
                 if (payload != null)
@@ -2882,6 +2924,7 @@ public class SecureCredentialPlugin extends Plugin {
             pending = callbackState.cancelControl();
             socket = controlSocket;
             controlSocket = null;
+            stopHeartbeat();
         }
         if (pending != null)
             pending.reject("Control connection cancelled", "CONTROL_UNAVAILABLE");

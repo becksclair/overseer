@@ -99,6 +99,19 @@ const calendarReach = {
     unread: () =>
       "No se ha podido leer el calendario de Google que eligió Bex. No se sabe qué hay en él, no es que esté vacío.",
   },
+  "it-IT": {
+    others: () => "gli altri calendari che non ti sono stati mostrati",
+    read: (when, without) =>
+      `Ultima lettura: ${when}. Nelle 36 ore successive l’unico calendario Google scelto da Bex riporta solo gli impegni già segnalati. Non include ${without} e non ne conosci il contenuto. Qui non hai informazioni sugli impegni successivi.`,
+    cut: (when) =>
+      `Ultima lettura: ${when}. Si è interrotta. Ci sono altri appuntamenti dopo quelli riportati. Non sai quali siano gli impegni successivi.`,
+    cutAtOnce: (when) =>
+      `Ultima lettura: ${when}. Si è interrotta prima del primo impegno. Ci sono impegni, ma non sai quali.`,
+    inDoubt: (when) =>
+      `Ultima lettura riuscita: ${when}. I tentativi successivi sono falliti. Gli impegni potrebbero essere cambiati. Non dare per scontato che il calendario sia vuoto.`,
+    unread: () =>
+      "Non è stato possibile leggere il calendario Google scelto da Bex. Non significa che sia vuoto.",
+  },
 } satisfies Record<
   VoiceLocale,
   Record<

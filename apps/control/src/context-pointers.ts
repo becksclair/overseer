@@ -1418,6 +1418,7 @@ export const isNamedRecap = ({ kind, trust, sources }: Origin): boolean =>
 const UNNAMED_OUTSIDE: Record<VoiceLocale, string> = {
   en: "may repeat something from outside that is not named here",
   "es-ES": "puede repetir algo de fuera que no se nombra aquí",
+  "it-IT": "può ripetere informazioni esterne non menzionate qui",
 };
 /**
  * Of a recap the sources that were read on its call, without those that the call only held. Someone
@@ -1486,7 +1487,12 @@ function formatHotPointerLine(
         : cleanOwnerLine(loop, 90, options.extraSecrets),
     )
     .filter(Boolean);
-  const loopLabel = options.locale === "es-ES" ? "Pendiente" : "Open loops";
+  const loopLabel =
+    options.locale === "it-IT"
+      ? "In sospeso"
+      : options.locale === "es-ES"
+        ? "Pendiente"
+        : "Open loops";
   const loopSuffix = loops.length > 0 ? ` ${loopLabel}: ${loops.join("; ")}.` : "";
   const forkBadge =
     pointer.forkable && pointer.providerSessionId && !untrusted ? " (forkable)" : "";
@@ -1647,9 +1653,11 @@ export function renderPointerIndex(
   const defaultHeader =
     surface === "brain"
       ? "Context Pointers (active/warm handles; call peek_context(pointerId) for details or search_pointers(query) for faded history):"
-      : locale === "es-ES"
-        ? "Contexto reciente y trabajo en curso (punteros activos/tibios):"
-        : "Active & recent context pointers:";
+      : locale === "it-IT"
+        ? "Contesto recente e lavoro in corso:"
+        : locale === "es-ES"
+          ? "Contexto reciente y trabajo en curso (punteros activos/tibios):"
+          : "Active & recent context pointers:";
   const header = options.header ?? defaultHeader;
 
   const candidateLines: Array<{

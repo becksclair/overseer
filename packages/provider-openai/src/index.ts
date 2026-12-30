@@ -285,6 +285,8 @@ export { OPENAI_LIVE_MODEL } from "./live-http.ts";
 export const MAX_OPENAI_SDP_CHARS = 1_000_000;
 /** Commentary and context appends take up to 500 tokens; stay well inside that. */
 const MAX_APPEND_CHARS = 1_600;
+/** The longest that Live waits before it asks for the acknowledgement of a handover. */
+const MAX_ACK_DELAY_MS = 800;
 /** What one full append can cost. A byte is a conservative token bound, so also a note's most bytes. */
 export const APPEND_TOKENS = 500;
 /**
@@ -1837,6 +1839,8 @@ type ActiveCall = {
     analysis?: boolean;
     phoneLocked?: boolean;
     videoActive: boolean;
+    /** When it was raised, on Live's clock, if a recording is on the line and work already runs. */
+    onMenuAtMs?: number | undefined;
   };
   /** Delegations deferred during standby so they conclude silently upon wake without standby commentary. */
   pendingStandbyDelegations?: string[];
@@ -1974,6 +1978,12 @@ type ActiveCall = {
    * thinking or commentary append cancels pending acknowledgements, so watch updates wait.
    */
   ackDueUntil?: number;
+  /** The same, whatever is heard of her meanwhile: that can be older than the handover. */
+  ackOpenUntil?: number | undefined;
+  /** How long Live was told to wait before it asks for one. Without it, not at all. */
+  ackDelayMs?: number;
+  /** One that a recording would get, if it was a recording that she had heard up to `since`. */
+  ackForNobody?: { delegationId: string; since: number; until: number } | undefined;
   /** The latest watch update per watched thing, and those not yet given to the voice model. */
   watchFacts: Map<string, WatchFact>;
   watchPending: Set<string>;
@@ -4011,6 +4021,7 @@ export class OpenAiLiveGateway {
           if (notice?.pending) this.sendAndroidScreenNotice(call, notice.signal, notice.pending);
           if (!call.standby) this.flushPendingCameraSync(call);
           this.flushCapabilities(call);
+          this.timeAcknowledgements(call);
           this.giveNext(call);
           this.giveOwed(call);
           this.flushPendingAnalysisInstructions(call);
@@ -4342,7 +4353,7 @@ export class OpenAiLiveGateway {
       }
       this.heard(call, "assistant", event);
     } else if (event.type === "session.delegation.created")
-      this.delegated(call, event.delegation?.id, event.event_id);
+      this.delegated(call, event.delegation?.id, event.event_id, event.offset_ms);
     else if (
       event.type === "session.function_call" &&
       (event.name === "end_phone_call" || event.name === "send_dtmf")
@@ -5352,6 +5363,9 @@ export class OpenAiLiveGateway {
         this.tell(call, orphan.delegationId, openAiPrompts(call.locale).folded, "conclude", true);
       else if (turn.desktopSpeech)
         this.tell(call, orphan.delegationId, openAiPrompts(call.locale).desktopRetired);
+      // She can hand a step of a menu over twice. What began only after that is the next menu.
+      else if (orphan.onMenuAtMs !== undefined && Number(event.start_ms) > orphan.onMenuAtMs)
+        this.fold(call, orphan.delegationId);
       else if (turn.delegationId) (turn.folded ??= []).push(orphan.delegationId);
       else turn.delegationId = orphan.delegationId;
     }
@@ -7193,14 +7207,26 @@ export class OpenAiLiveGateway {
   }
 
   /** The voice model asked for work. Tie the request to the words it belongs to. */
-  private delegated(call: ActiveCall, delegationId: unknown, eventId: unknown): void {
+  private delegated(
+    call: ActiveCall,
+    delegationId: unknown,
+    eventId: unknown,
+    offsetMs: unknown,
+  ): void {
     if (typeof delegationId !== "string" || !idPattern.test(delegationId)) return;
     if (call.delegations.has(delegationId)) return;
     call.delegations.set(delegationId, "open");
     if (this.awaitingDesktopOnset(call))
       return this.tell(call, delegationId, openAiPrompts(call.locale).desktopRetired);
     if (call.standby) this.setStandby(call, false, eventId);
-    if (!call.analysis) call.ackDueUntil = Date.now() + this.timing.ackWindowMs;
+    const { phoneMenu, ackDelayMs = 0 } = call;
+    if (!call.analysis)
+      call.ackDueUntil = call.ackOpenUntil = Date.now() + ackDelayMs + this.timing.ackWindowMs;
+    if (phoneMenu?.isKnownMachine()) {
+      const since = phoneMenu.heardThem;
+      call.ackForNobody = { delegationId, since, until: Date.now() + ackDelayMs };
+      this.callOffAcknowledgement(call);
+    }
     const speaking = call.open.user;
     const speech = call.desktopSpeech;
     if (speech && !speech.finished && (!speech.resumedAt || speech.endedAt !== undefined))
@@ -7287,6 +7313,10 @@ export class OpenAiLiveGateway {
       analysis: call.analysis === true,
       phoneLocked,
       videoActive: this.isVideoActive(call),
+      onMenuAtMs:
+        call.work && call.phoneMenu?.isKnownMachine() && typeof offsetMs === "number"
+          ? offsetMs
+          : undefined,
       timer: setTimeout(() => {
         if (call.orphan !== orphan) return;
         call.orphan = undefined;
@@ -11049,6 +11079,47 @@ export class OpenAiLiveGateway {
     }
   }
 
+  /**
+   * Live asks for the acknowledgement of a handover at once, before anybody can call it off. While a
+   * recording is on the line it waits as long as it can, and with a person it does not.
+   */
+  private timeAcknowledgements(call: ActiveCall): void {
+    const delayMs = call.phoneMenu?.isKnownMachine() ? MAX_ACK_DELAY_MS : 0;
+    if (delayMs === (call.ackDelayMs ?? 0)) return;
+    const isSent = this.sendRawSidebandEvent(call, {
+      type: "session.update",
+      event_id: `overseer_acknowledgement_${delayMs}`,
+      session: { delegation: { type: "client", acknowledgement_delay_ms: delayMs } },
+    });
+    if (isSent) call.ackDelayMs = delayMs;
+  }
+
+  /**
+   * Live asks her to say that she sees to a handover. That is for a person who waits, not for a
+   * recording, and any silent note calls it off. What she says of her own accord goes on. A person may
+   * just have come on, so it has to have been read that all that she had heard is a recording.
+   */
+  private callOffAcknowledgement(call: ActiveCall): void {
+    const { ackForNobody, phoneMenu } = call;
+    if (!ackForNobody || !phoneMenu?.isKnownMachine()) return;
+    const { delegationId, since, until } = ackForNobody;
+    // Live has asked for it by then.
+    if (Date.now() >= until) call.ackForNobody = undefined;
+    else if (phoneMenu.isMachine(since) && this.append(call, "thinking", delegationId, "", []))
+      call.ackForNobody = call.ackDueUntil = call.ackOpenUntil = undefined;
+  }
+
+  /**
+   * A silent note on what goes on at the other end. It would call off an acknowledgement that a
+   * person may be waiting for, so it comes after that, also when it is given once more.
+   */
+  private noteLine(call: ActiveCall, note: string, holds: () => boolean = () => true): void {
+    const again = () => holds() && this.noteLine(call, note, holds);
+    const waitMs = (call.ackOpenUntil ?? 0) - Date.now();
+    if (waitMs > 0) setTimeout(again, waitMs).unref?.();
+    else if (this.append(call, "thinking", undefined, note, [])) this.ifRefused(call, again);
+  }
+
   /** A phone-call handoff for the sandboxed Brain operator, with everything said on the call. */
   private buildPhoneCallDelegationInstruction(
     call: ActiveCall,
@@ -11088,9 +11159,14 @@ export class OpenAiLiveGateway {
         const now = [verdict.press, verdict.key, verdict.line, verdict.next].join();
         if (now !== last) this.diagnose(call, "phone_menu", { ...verdict, latencyMs });
         last = now;
+        this.callOffAcknowledgement(call);
       },
-      onPressed: (key) => this.giveNote(call, openAiPrompts(call.locale).menuKeyPressed(key)),
-      onLine: (who, holds) => this.giveNote(call, ON_THE_LINE_NOW[call.language][who], holds),
+      onPressed: (key) => this.noteLine(call, openAiPrompts(call.locale).menuKeyPressed(key)),
+      onLine: (who, holds) => {
+        this.timeAcknowledgements(call);
+        if (who === "person") call.ackForNobody = undefined;
+        this.noteLine(call, ON_THE_LINE_NOW[call.language][who], holds);
+      },
       onNotTaken: (tries) => {
         // A call can be over by now, but not replaced by a voice that met no menu yet.
         const now = this.calls.get(voiceSessionId);

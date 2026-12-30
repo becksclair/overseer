@@ -1212,6 +1212,7 @@ describe("Wave 1 phone end-to-end integration", () => {
   );
 
   test.each([
+    ["Italian", "renata", false],
     ["Spanish", "marta", false],
     ["English", "sky", false],
     ["English", "marta", true],
@@ -1254,6 +1255,11 @@ describe("Wave 1 phone end-to-end integration", () => {
         );
         const asks = operator.contexts[0]!.tools!.tools.find(
           ({ name }) => name === "escalate_to_owner",
+        );
+        const action = operator.actions[0]!;
+        if (action.kind !== "prompt") throw new Error("Expected prompt action");
+        expect(action.hostNote).toContain(
+          `summary and question in escalate_to_owner in ${language}`,
         );
         expect(asks!.description).toContain(`Bex reads all of it in ${language},`);
       } finally {
@@ -1755,7 +1761,7 @@ describe("Wave 1 phone end-to-end integration", () => {
 
         const created = fixture.realtime.created[0]!;
         expect(created.persona.language).toBe("en");
-        expect(created.persona.assistantName).toBe("Kate (Public)");
+        expect(created.persona.assistantName).toBe("Kate");
         expect(created.persona.effectiveLiveInstructions).toContain(
           "a private phone line that is still locked (`owner_locked`)",
         );
@@ -1973,7 +1979,17 @@ describe("Wave 1 phone end-to-end integration", () => {
 
   test.each([
     {
-      label: "es-ES marta-public -> marta owner via recordVoiceTurn",
+      label: "it-IT renata owner on a Spanish public line",
+      publicPersona: "marta-public",
+      ownerPersona: "renata",
+      locale: "it-IT",
+      unlockVia: "recordPhoneTurn" as const,
+      lockedCopy: "una linea privata ancora bloccata",
+      unlockedCopy: "LINEA APERTA",
+      assistantName: "Renata",
+    },
+    {
+      label: "es-ES marta owner via recordVoiceTurn",
       publicPersona: "marta-public",
       ownerPersona: "marta",
       locale: "es-ES",
@@ -1983,7 +1999,7 @@ describe("Wave 1 phone end-to-end integration", () => {
       assistantName: "Marta",
     },
     {
-      label: "en kate-public -> sky owner via recordPhoneTurn",
+      label: "en sky owner via recordPhoneTurn",
       publicPersona: "kate-public",
       ownerPersona: "sky",
       locale: "en",
@@ -1998,6 +2014,11 @@ describe("Wave 1 phone end-to-end integration", () => {
       const fixture = await createWave1Fixture({ phoneLinePersona: testCase.publicPersona });
       const sessionId = `wave1-unlock-${testCase.locale}`;
       try {
+        const { revision, settings } = fixture.ledger.defaultSettings();
+        fixture.ledger.updateDefaultSettings(revision, {
+          ...settings,
+          persona_id: testCase.ownerPersona,
+        });
         await requireOwnerPassphrase(fixture);
         expect(await fixture.passphraseStore.hasPassphrase()).toBe(true);
         const encrypted = readFileSync(fixture.passphraseStore.encryptedPath, "utf8");
@@ -2011,17 +2032,19 @@ describe("Wave 1 phone end-to-end integration", () => {
           expect(fixture.runtime.sessionAuthState(sessionId)).toBe("owner_locked");
           expect(fixture.runtime.sessionTrustTier(sessionId)).toBe("external_phone");
 
-          const publicPersona = fixture.ledger.personaPackage(testCase.publicPersona);
           const ownerPersona = fixture.ledger.personaPackage(testCase.ownerPersona);
           const created = fixture.realtime.created[0]!;
           expect(created.persona.language).toBe(testCase.locale);
-          expect(created.persona.assistantName).toBe(publicPersona.displayName);
+          expect(created.persona.assistantName).toBe(ownerPersona.displayName);
+          expect(created.persona.voice).toBe(ownerPersona.voices.openai);
           expect(created.persona.effectiveLiveInstructions).toContain(testCase.lockedCopy);
           expect(created.persona.effectiveLiveInstructions).toContain("owner_locked");
           expect(created.persona.effectiveLiveInstructions).toContain(
-            testCase.locale === "es-ES"
-              ? "La única herramienta permitida en este estado es `end_phone_call`."
-              : "The ONLY tool permitted while locked is `end_phone_call`.",
+            testCase.locale === "it-IT"
+              ? "L’unico strumento permesso è end_phone_call."
+              : testCase.locale === "es-ES"
+                ? "La única herramienta permitida en este estado es `end_phone_call`."
+                : "The ONLY tool permitted while locked is `end_phone_call`.",
           );
           expect(created.persona.effectiveLiveInstructions).not.toContain(ownerPersona.raw.live);
           expect(created.persona.effectiveLiveInstructions).not.toContain(PASSPHRASE);
@@ -2909,8 +2932,7 @@ describe("Wave 1 phone end-to-end integration", () => {
         outboundSocket.close();
       }
 
-      // Locked owner call with private desktop persona ("sky") starts with public inbound persona ("marta-public")
-      // and transitions live monitor getPersona to the unlocked owner persona ("marta") upon passphrase unlock.
+      // The public line must not change who answers the owner, even during verification.
       const ownerSessionId = "wave1-private-desktop-owner-unlock";
       const ownerSocket = await ControlSocket.open(
         `ws://127.0.0.1:${fixture.runtime.port!}/v1/control`,
@@ -2955,7 +2977,7 @@ describe("Wave 1 phone end-to-end integration", () => {
           authState?: string;
         };
         expect(lockedSnap.authState).toBe("owner_locked");
-        expect(lockedSnap.personaId).toBe("marta-public");
+        expect(lockedSnap.personaId).toBe("sky");
 
         await fixture.runtime.recordPhoneTurn({
           voiceSessionId: ownerSessionId,
@@ -2973,7 +2995,7 @@ describe("Wave 1 phone end-to-end integration", () => {
           authState?: string;
         };
         expect(unlockedSnap.authState).toBe("owner_unlocked");
-        expect(unlockedSnap.personaId).toBe("marta");
+        expect(unlockedSnap.personaId).toBe("sky");
       } finally {
         ownerSocket.close();
       }

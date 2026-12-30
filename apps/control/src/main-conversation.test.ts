@@ -141,6 +141,9 @@ describe("membership", () => {
   test("a private session joins when it is created. Phone calls and public personas never do", () => {
     startSession(ledger, "kate");
     startSession(ledger, "marta", { persona: "marta" });
+    startSession(ledger, "renata", { persona: "renata" });
+    startSession(ledger, "legacy", { persona: "base" });
+    startSession(ledger, "venue", { persona: "renata-public" });
     startSession(ledger, "public", { persona: "kate-public" });
     startSession(ledger, "line", { phoneCall: true });
     ledger.beginConnection("direct", "openai", "desktop");
@@ -149,7 +152,12 @@ describe("membership", () => {
       ledger.database
         .query("SELECT session_id, kind FROM conversation_legs ORDER BY session_id")
         .all(),
-    ).toEqual(["direct", "kate", "marta"].map((session_id) => ({ session_id, kind: "session" })));
+    ).toEqual(
+      ["direct", "kate", "legacy", "marta", "renata"].map((session_id) => ({
+        session_id,
+        kind: "session",
+      })),
+    );
   });
 });
 

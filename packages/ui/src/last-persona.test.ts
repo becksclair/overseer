@@ -30,7 +30,14 @@ test("shows the last persona until the server answers", () => {
 
 test("falls back when storage holds something else", () => {
   useStorage();
-  for (const value of ["{", "null", '"sky"', '{"id":4}']) {
+  for (const value of [
+    '{"id":"base","name":"Overseer"}',
+    '{"id":"missing"}',
+    "{",
+    "null",
+    '"sky"',
+    '{"id":4}',
+  ]) {
     store.set("overseer.persona", value);
     expect(lastPersona()).toEqual({ id: DEFAULT_VOICE_SETTINGS.persona_id });
   }
