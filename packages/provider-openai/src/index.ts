@@ -14516,9 +14516,13 @@ export class OpenAiLiveGateway {
             call.userSpeechStopped === false ? Date.now() + 100 : 0,
           ),
         );
+      const isMachine = call.phoneMenu?.isMachine();
+      // Where theirs gives her no time, a pause between two sentences of hers is not the end.
+      const isHerTurn = (isMachine || evenIfWaiting) && call.open.assistant !== undefined;
       const queuedUntil = Math.max(
         heardAt,
-        call.phoneMenu?.isMachine() ? (call.open.assistant ? Date.now() + 100 : 0) : theirsUntil(),
+        isMachine ? 0 : theirsUntil(),
+        isHerTurn ? Date.now() + 100 : 0,
         codeHold(call),
       );
       // After the deadline the line stays open only for what she is saying, and that has a limit too.

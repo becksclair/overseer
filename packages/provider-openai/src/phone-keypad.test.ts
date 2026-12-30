@@ -968,12 +968,14 @@ test("a line that closes even if they wait is not held by all that they still sa
   expect(took).toBeWithin(2_400, 2_800);
   await going;
 
-  // What she answers within that time is still heard in full.
+  // What she answers within that time is still heard in full, also after a pause of hers.
   going = goOn();
   const closes = call.finishSpeech(true);
   await Bun.sleep(2_000);
+  call.say(" Grazie.", "output");
+  await Bun.sleep(1_200);
   const from = Date.now();
-  call.say(" Grazie, arrivederci.", "output", 0, 4_000);
+  call.say(" Arrivederci.", "output", 0, 4_000);
   await closes;
   expect(Date.now() - from).toBeWithin(4_600, 5_000);
   await going;
