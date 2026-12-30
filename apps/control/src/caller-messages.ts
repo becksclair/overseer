@@ -390,8 +390,11 @@ function callerMessage(
   };
 }
 
-/** Where a message to the owner belongs: the part of their conversation that was used last. */
-export const newestOwnerSession = (database: Database): string | undefined =>
+/**
+ * The parts of the owner's conversation, the one used last first. Those that left memory come after
+ * all others, because no other part can read what is written there.
+ */
+export const ownerSessions = (database: Database): string[] =>
   hasLegs(database)
     ? database
         .query<{ id: string }, []>(`
@@ -399,10 +402,16 @@ export const newestOwnerSession = (database: Database): string | undefined =>
           JOIN sessions s ON s.session_id = leg.session_id
           LEFT JOIN session_events e
             ON e.session_id = s.session_id AND e.sequence = s.last_event_sequence
-          WHERE ${isShownLeg("leg")} ORDER BY e.created_at DESC LIMIT 1
+          WHERE ${isShownLeg("leg")}
+          ORDER BY leg.withheld, e.created_at DESC, leg.rowid DESC
         `)
-        .get()?.id
-    : undefined;
+        .all()
+        .map(({ id }) => id)
+    : [];
+
+/** Where a message to the owner belongs if it was asked for in none of them. */
+export const newestOwnerSession = (database: Database): string | undefined =>
+  ownerSessions(database)[0];
 
 /**
  * The language in which the owner reads what Overseer writes to them: that of the conversation that
