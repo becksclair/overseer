@@ -140,6 +140,7 @@ import { zonedIso } from "./reminders.ts";
 import { callEndedBeforeSave, paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
 import {
   GOOGLE_HOURS_FIELDS,
+  googlePlaceClock,
   googlePlaceHours,
   type Coordinates,
   type GooglePlaceHours,
@@ -2349,6 +2350,9 @@ export function createPlacesWebResearchSource(options: {
             const name = place.displayName?.text?.trim();
             const phone = normalizeE164PhoneNumber(place.internationalPhoneNumber);
             const hours = googlePlaceHours(place);
+            const { openNow, localTime } = googlePlaceClock(place, Date.now());
+            // It holds for now alone, so it is no part of the hours, which a later call can still use.
+            const checked = openNow && localTime && `${openNow}, checked ${localTime}`;
             if (name || phone) {
               hits.push({
                 source: "places_web",
@@ -2359,7 +2363,9 @@ export function createPlacesWebResearchSource(options: {
                 ...(phone ? { phoneNumber: phone } : {}),
                 ...(place.formattedAddress ? { address: place.formattedAddress } : {}),
                 ...(hours ? { openingHours: hours } : {}),
-                snippet: [name, place.formattedAddress, phone, hours].filter(Boolean).join(" — "),
+                snippet: [name, place.formattedAddress, phone, hours, checked]
+                  .filter(Boolean)
+                  .join(" — "),
                 tags: ["google_places"],
               });
             }
@@ -7952,9 +7958,10 @@ export class OutboundErrandOrchestrator {
             "Autonomously research and place an outbound phone errand on Bex's behalf (restaurants, " +
             "bookings, shops, appointments). Works from either English Kate or Spanish Marta and " +
             "automatically selects the matching public phone persona (`marta-public` for Spanish / " +
-            "+34 venues, `renata-public` for Italian / +39 venues, `kate-public` for English / +44/+1 venues). It looks up the number, hours " +
-            "and address of the venue by itself, in the business notes, the memory, places and the " +
-            "web, and dials directly without an approval card when those are clear. It does not read " +
+            "+34 venues, `renata-public` for Italian / +39 venues, `kate-public` for English / +44/+1 venues). It looks up the number " +
+            "and address of the venue by itself, in the business notes, the memory, a search for places and " +
+            "the web, and dials directly without an approval card when those are clear. If its opening hours " +
+            "matter to the call, put what Google Maps says of them into contextNotes. It does not read " +
             "the owner's notes, email, messages or calendar, so look there before you place the call, at " +
             "all that can matter in one go: the notes for what the other side is likely to ask about the " +
             "owner, the email and the messages for the confirmation of a booking or what somebody wrote " +

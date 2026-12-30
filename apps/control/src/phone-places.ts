@@ -1,3 +1,5 @@
+import { utcOffset } from "./owner-clock.ts";
+
 export type Coordinates = { latitude: number; longitude: number };
 export type NearbyPlace = Coordinates & {
   name: string;
@@ -55,18 +57,28 @@ export type GooglePlaceHours = {
 export function googlePlaceClock(place: GooglePlaceHours, atMs: number): PlaceClock {
   const { openNow, nextOpenTime, nextCloseTime } = place.currentOpeningHours ?? {};
   const timeZone = place.timeZone?.id;
-  const there = (at: string | number) => {
-    const date = new Date(at);
-    const weekday = date.toLocaleDateString("en", { weekday: "long", timeZone });
-    const time = date.toLocaleString("sv-SE", { dateStyle: "short", timeStyle: "short", timeZone });
-    return `${weekday} ${time}`;
+  // With the offset, because on the night the clocks go back an hour comes twice.
+  const there = (at: string | number | undefined) => {
+    const date = new Date(at ?? NaN);
+    if (!timeZone || Number.isNaN(date.getTime())) return;
+    try {
+      const weekday = date.toLocaleDateString("en", { weekday: "long", timeZone });
+      const time = date.toLocaleString("sv-SE", {
+        dateStyle: "short",
+        timeStyle: "short",
+        timeZone,
+      });
+      return `${weekday} ${time} ${utcOffset(date.getTime(), timeZone)}`;
+    } catch {
+      // Google can know a zone that this computer does not. The place itself still counts.
+    }
   };
-  const changes = openNow ? nextCloseTime : nextOpenTime;
+  const localTime = there(atMs);
+  const changes = there(openNow ? nextCloseTime : nextOpenTime);
   return {
-    ...(timeZone && { timeZone, localTime: there(atMs) }),
+    ...(localTime && { timeZone, localTime }),
     ...(openNow !== undefined && {
-      openNow:
-        (openNow ? "Open" : "Closed") + (timeZone && changes ? ` until ${there(changes)}` : ""),
+      openNow: (openNow ? "Open" : "Closed") + (changes ? ` until ${changes}` : ""),
     }),
   };
 }

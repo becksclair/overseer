@@ -182,6 +182,7 @@ test.each([
   expect(second!.includes("This job only reads.")).toBe(!isOwner);
   expect(second!.includes("Your earlier job only read.")).toBe(isOwner);
   expect(second!.includes(NODE_REPL_GUIDANCE)).toBe(isOwner);
+  expect(second!.includes(controlPrompts("en").visitHours("browser"))).toBe(isOwner);
   expect(third!.includes("only read")).toBe(!isOwner);
 });
 
@@ -205,6 +206,22 @@ test("a general worker finds places and their hours anywhere, and is told so", a
   const shelf = { task_name: "Shelf", message: "Count them", plugins: ["shelf"], wait: true };
   await at.ask("spawn_agent", shelf);
   expect(at.prompts[1]).not.toContain("Opening hours come from");
+});
+
+test("a general worker without the owner's files still looks places up", async () => {
+  await using at = await workers({
+    allowResults: false,
+    placeSearch: async () => [
+      { name: "Loom Hall", address: "Portmar", latitude: 52.1, longitude: -9.5 },
+    ],
+  });
+  await at.ask("spawn_agent", { task_name: "Hours", message: "When is it open?", wait: true });
+  expect(at.prompts[0]).toContain(controlPrompts("en").visitHours("browser, not places"));
+  const names = at.given[0]!.tools.map(({ name }) => name);
+  expect(names).toContain("find_nearby_place");
+  expect(names).not.toContain("find_files");
+  const found = await at.given[0]!.invoke("find_nearby_place", { query: "Loom Hall" }, call());
+  expect(found).toMatchObject({ data: { results: [{ address: "Portmar" }] } });
 });
 
 test("a worker that only reads gets no more if somebody comes in while it is interrupted", async () => {
