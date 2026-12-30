@@ -108,6 +108,10 @@ const TEXTS = {
     due: "You are still waiting for an answer from this number. The inbox says which. This call has not settled it.",
     errand: (venue: string, goal: string) =>
       `The number belongs to ${venue}, and an answer from there is still due. This call has not settled it. You wanted: “${goal}”`,
+    savedDue:
+      "An appointment was saved to your calendar on this call, but it is not clear what the call was about. The inbox says what it was saved for.",
+    saved: (venue: string, goal: string) =>
+      `An appointment was saved to your calendar on this call for ${venue}, but it is not clear that the call was about that, so please check it. An answer from there is still due. You wanted: “${goal}”`,
   },
   "es-ES": {
     lead: (number: string | null, at: string) =>
@@ -124,6 +128,10 @@ const TEXTS = {
     due: "Sigues esperando una respuesta de este número. En la bandeja pone cuál. Esta llamada no lo ha cerrado.",
     errand: (venue: string, goal: string) =>
       `El número es de ${venue}, y sigue pendiente su respuesta. Esta llamada no lo ha cerrado. Querías: «${goal}»`,
+    savedDue:
+      "En esta llamada se guardó una cita en tu calendario, pero no está claro de qué era la llamada. En la bandeja pone para qué se guardó.",
+    saved: (venue: string, goal: string) =>
+      `En esta llamada se guardó una cita en tu calendario para ${venue}, pero no está claro que la llamada fuera de eso, así que compruébala. Sigue pendiente su respuesta. Querías: «${goal}»`,
   },
 } as const;
 
@@ -214,6 +222,8 @@ export class IncomingCallReports {
     const transcript = isLocked
       ? []
       : buildScrubbedTranscriptEntries(spoken, this.options.scrub, startedAt);
+    // Only one call has the line at a time, so what was saved since this one began was saved on it.
+    const saved = ledger.phoneErrands.openWithEventSince(startedAt);
     const isHeard = transcript.some(({ role }) => role === "caller");
     const isUnspoken = !!trouble && !spoken.some(({ type }) => type === "AssistantTurnFinal");
 
@@ -248,9 +258,13 @@ export class IncomingCallReports {
     const dialogue = transcript.map(({ role, text: words }) =>
       quoted(`${role === "caller" ? text.caller : text.assistant}: ${words}`),
     );
-    const errands = ledger.phoneErrands
+    const due = ledger.phoneErrands
       .findPendingCallbackCandidates(number)
-      .numberMatched.map(({ venueName, goal }) => text.errand(venueName, goal));
+      .numberMatched.filter(({ errandId }) => !saved.some((one) => one.errandId === errandId));
+    const errands = [
+      ...saved.map(({ venueName, goal }) => text.saved(venueName, goal)),
+      ...due.map(({ venueName, goal }) => text.errand(venueName, goal)),
+    ];
     this.#save({
       call,
       locale,
@@ -263,6 +277,7 @@ export class IncomingCallReports {
           : (reading?.report ??
             (isHeard ? [text.unread, dialogue.join("\n")].join("\n\n") : text.nothingSaid)),
       errands,
+      dues: [...(saved.length ? [text.savedDue] : []), ...(due.length ? [text.due] : [])],
       transcript,
       // The owner waits for a call from the number of an open errand, whatever came of it.
       isQuiet:
@@ -279,6 +294,7 @@ export class IncomingCallReports {
     lead,
     outcome,
     errands,
+    dues,
     transcript,
     isQuiet,
     legs,
@@ -293,6 +309,8 @@ export class IncomingCallReports {
      * that carries the line.
      */
     errands: readonly string[];
+    /** That there is something of the kind, for the chat. */
+    dues: readonly string[];
     transcript: ReturnType<typeof buildScrubbedTranscriptEntries>;
     /** It is theirs to read, but no device alerts them and she does not bring it up. */
     isQuiet: boolean;
@@ -324,7 +342,7 @@ export class IncomingCallReports {
           type: "AssistantTurnFinal",
           payload: {
             turnId,
-            text: [lead, outcome, ...(errands.length ? [TEXTS[locale].due] : [])].join("\n\n"),
+            text: [lead, outcome, ...dues].join("\n\n"),
             displayed: true,
           },
         });

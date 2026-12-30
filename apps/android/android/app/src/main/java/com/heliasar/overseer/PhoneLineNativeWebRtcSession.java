@@ -681,7 +681,7 @@ final class PhoneLineNativeWebRtcSession {
             () -> {
                 duplexMonitor.onAssistantPlaybackStopped(System.currentTimeMillis());
                 final long startedNs = System.nanoTime();
-                final long[] writtenMs = { 0L };
+                final long[] writtenBytes = { 0L };
                 PhoneLineDtmfPlayer.Result result = PhoneLineInBandDtmfSynthesizer.streamSequence(
                     digits,
                     SAMPLE_RATE,
@@ -692,9 +692,9 @@ final class PhoneLineNativeWebRtcSession {
                         if (!txGate.offerDtmfFrame(frame, 50L, closed, aborted)) {
                             return false;
                         }
-                        writtenMs[0] += PhoneLineInBandDtmfSynthesizer.FRAME_MS;
+                        writtenBytes[0] += frame.length;
                         TimeUnit.NANOSECONDS.sleep(PhoneLineInBandDtmfSynthesizer.waitNs(
-                            writtenMs[0], System.nanoTime() - startedNs
+                            writtenBytes[0], SAMPLE_RATE, System.nanoTime() - startedNs
                         ));
                         return !closed.get();
                     }
@@ -704,6 +704,10 @@ final class PhoneLineNativeWebRtcSession {
                 return result.via(PhoneLineDtmfPlayer.SENT_AS_AUDIO_TONE);
             }
         );
+    }
+
+    boolean canSendTones() {
+        return !closed.get() && txOutputStream != null;
     }
 
     String callId() {

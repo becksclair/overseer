@@ -13,6 +13,7 @@ import { errandTexts } from "./errand-texts.ts";
 import { Ledger } from "./ledger.ts";
 import { OutboundErrandOrchestrator } from "./outbound-errand.ts";
 import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
+import { ringsAbout } from "./outbound-errand-fixture.ts";
 
 ownClock();
 
@@ -62,6 +63,7 @@ async function finish(call: {
       asked.push(input);
       return call.review;
     },
+    readCallBack: ringsAbout(),
     judgeCallback: async () => call.callback?.review,
     ownPosts: {
       mayTell: () => call.isHers === true,

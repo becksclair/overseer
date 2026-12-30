@@ -15,7 +15,7 @@ import {
 } from "./call-summary.ts";
 import { cardScreen } from "./card-screen-fixture.ts";
 import { LIST_CONNECTED_READS } from "./connected-reads.ts";
-import { phoneLine } from "./outbound-errand-fixture.ts";
+import { phoneLine, ringsAbout } from "./outbound-errand-fixture.ts";
 import { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
 import { AFTER_CALL_WITH_OTHERS, AFTER_CALL_WITHOUT_SUMMARY } from "./phone-call-tools.ts";
 import { FakePhoneLines, openCall, putPhoneLineSettings } from "./phone-runtime-fixture.ts";
@@ -1742,7 +1742,12 @@ test("a caller does not wait for a card that has to wait for another one either"
 
 test("another look that waits for its turn does not come before the caller", async () => {
   const line = await looks(
-    { judgeCallback: CALLED_OFF.judgeCallback },
+    {
+      readCallBack: CALLED_OFF.readCallBack,
+      judgeCallback: CALLED_OFF.judgeCallback,
+      // The report waits for the look, however long the calls of this test take.
+      callWorkWaitMs: 24 * 60 * 60_000,
+    },
     [{ says: SAVED }, { says: "High at noon." }, { says: TAKEN_OUT }],
     async ({ work }) => expectBack(work),
   );
@@ -2004,6 +2009,7 @@ test("a helper of the look writes nothing once the errand is called off", async 
 });
 
 const CALLED_OFF: Partial<OperatorRuntimeOptions> = {
+  readCallBack: ringsAbout("", "Harbour yard"),
   judgeCallback: async () => ({ verdict: "declined", commitment: "none", evidence: 0 }),
   readBooking: async () => ({ appointment: "none" }),
 };
