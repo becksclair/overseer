@@ -330,7 +330,7 @@ const toldAs = (item: ResultItem) => ({
   $number: item.number ?? null,
 });
 /** The error of a run that ended without anyone recording why. */
-const STOPPED = "It stopped before finishing.";
+export const STOPPED = "It stopped before finishing.";
 const clean = (text?: string) => (text ? scrubOwnerPointerText(text) : null);
 /** The tasks in which workers did something for a job, and those that work for another in its own. */
 export type JobTurns = { tasks: readonly string[]; lent: readonly string[] };

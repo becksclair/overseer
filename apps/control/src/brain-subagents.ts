@@ -121,6 +121,7 @@ import {
   forLaterReader,
   isMadeUpFor,
   settlesJob,
+  STOPPED,
   partFailed,
   stillToDo,
   WORKER_REPORT_RULE,
@@ -911,6 +912,9 @@ function leftInApps({ pluginRuntime }: LiveSubagent) {
     .filter(Boolean)
     .join("");
 }
+
+/** The last words of a worker that ended its turn without any. */
+const NO_WORDS = "(no text summary)";
 
 /**
  * The job as the worker gets it, and what it may do without asking. `seesFirst`: whether the owner
@@ -1927,14 +1931,18 @@ export class BrainSubagentCoordinator {
             ({ replacedBy, sendsMessage }) => !replacedBy && (sendsMessage || isTakenOver),
           );
           const received = turn ? turn.receivedAt : this.results.toldAt(result);
-          // The worker goes on with this for whoever changed it, so that request tells the rest.
+          // The worker goes on with this for whoever changed it, so that request tells the rest. What
+          // it left without filing it counts as read by nobody, unless there is nothing in it.
+          const leftNothing =
+            result.error === STOPPED ||
+            (result.outcome === "unfiled" && (!summary || summary === NO_WORDS));
           if (
             isTakenOver &&
             !cards.length &&
             !result.cutOff &&
             (result.doneBefore ?? []).every(({ savedDraft }) => savedDraft) &&
             !purchases &&
-            (received || ["unfiled", "failed"].includes(result.outcome))
+            (received || leftNothing)
           )
             return [];
           // The card's own record tells it. What the worker filed before does not have it, and one
@@ -4440,7 +4448,7 @@ export class BrainSubagentCoordinator {
             answerText = event.text.trim();
           } else if (event.kind === "completed") {
             settled = true;
-            end("completed", { summary: answerText || "(no text summary)", lastError: null });
+            end("completed", { summary: answerText || NO_WORDS, lastError: null });
             this.#options.store.appendEvent(live.agentId, live.voiceSessionId, "completed", {
               summaryLength: answerText.length,
               loadedSkills: live.pluginRuntime?.loadedSkills() ?? [],

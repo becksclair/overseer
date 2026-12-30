@@ -113,8 +113,8 @@ earlier request has no news of such a card or of what was still to do for it: th
 how it went. The answer to the earlier request is told no further. It can say more than what was on the
 card, so it stays unread in the inbox until the owner reads it or a message of Kate's names it in
 `replaces`. Anything else that the worker did for the earlier request is still told, as is a card that
-the owner answered just before, whether for a message or another action. A call that only saved
-a draft (`savedDraft` on its `mcp_call`) is not told as such work, because the draft is on record with
+the owner answered just before, whether for a message or another action, and why the worker had failed,
+if that is on record. A call that only saved a draft (`savedDraft` on its `mcp_call`) is not told as such work, because the draft is on record with
 the request. If the change was passed on to the request and Kate's answer to it was given after the
 worker's result had reached her, that answer has told it.
 

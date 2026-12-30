@@ -221,7 +221,13 @@ function workers(
   });
 
   let calls = 0;
-  const call = (name: string, args: Record<string, unknown>, generation = 1, taskId?: string) =>
+  const call = (
+    name: string,
+    args: Record<string, unknown>,
+    generation = 1,
+    taskId?: string,
+    passesOn?: "change",
+  ) =>
     coordinator
       .bind({
         sessionId: SESSION,
@@ -229,7 +235,7 @@ function workers(
         taskId,
         isCurrent: options.isCurrent ?? (() => true),
       })
-      .invoke(name, args, { toolCallId: `call-${++calls}` }) as Promise<Reply>;
+      .invoke(name, args, { toolCallId: `call-${++calls}`, passesOn }) as Promise<Reply>;
   const spawn = (message: string, args: Record<string, unknown> = {}) =>
     call("spawn_agent", { task_name: "Oak hire", message, ...args });
   const results = () => coordinator.workerResults(SESSION, 1);
@@ -954,7 +960,7 @@ describe("the workers of one job", () => {
 
   /** What a worker can leave of a request besides the card that a change to it takes away. */
   type Beside = {
-    ends?: Partial<WorkerReport> | Error;
+    ends?: Partial<WorkerReport> | string | Error;
     card?: Partial<WorkerCard>;
     /** How an action without a card stood when the worker was cut off. */
     acted?: { isError: boolean; isUnsettled?: true; isBegun?: true };
@@ -977,6 +983,7 @@ describe("the workers of one job", () => {
       leaves: "Which train suits",
     },
     "a failure": { ends: new Error("The museum is offline"), leaves: "The museum is offline" },
+    "words that they did not file": { ends: "The cafe is open", leaves: "The cafe is open" },
     "a message that was declined": {
       card: { ...message, state: "declined" },
       leaves: "The message to Tom was not sent",
@@ -1004,14 +1011,14 @@ describe("the workers of one job", () => {
   };
   // Its call was waiting for it, it was still to come up, or it was open without a call.
   const TAKEN = ["withdrawn", "over", "away"] as const;
+  // `change_request` passes their words on without reading what the worker has filed.
+  const KNOWN = ["had received it", "had not", "had not, nor does the change"] as const;
   const TABLE = Object.entries(BESIDE).flatMap(([beside, left]) =>
-    TAKEN.flatMap((taken) =>
-      [true, false].map((hadIt) => [beside, taken, hadIt ? "had" : "had not", left] as const),
-    ),
+    TAKEN.flatMap((taken) => KNOWN.map((known) => [beside, taken, known, left] as const)),
   );
   test.each(TABLE)(
-    "lose nothing but the card that a change took away: %s beside one that is %s, and the request %s received it",
-    async (_, taken, had, { ends = { ...answered, decision: "" }, card, acted, leaves }) => {
+    "lose nothing but the card that a change took away: %s beside one that is %s, and the request %s",
+    async (_, taken, had, { ends = "", card, acted, leaves }) => {
       using clock = stoppedClock();
       const { ends: finishes, receives, job, ledger, worker, call } = reused();
       const { subagents } = ledger;
@@ -1035,17 +1042,18 @@ describe("the workers of one job", () => {
         subagents.appendEvent(worker(), SESSION, "interrupted", {});
         await clock.pass(1);
       }
-      const told = had === "had" ? await receives("nora") : undefined;
+      const told = had === "had received it" ? await receives("nora") : undefined;
       const open = subagents.unansweredCards(worker());
       await note(nora, taken);
       if (card) await note(card, card.state!);
       expect(subagents.noteReplaced(worker(), SESSION, open, "nine")).toBe(!card);
 
       const change = { target: worker(), message: "Make it nine", wait: false };
-      const passedOn = await call("send_input", change, 1, "nine");
+      const isUnread = had === "had not, nor does the change";
+      const passedOn = await call("send_input", change, 1, "nine", isUnread ? "change" : undefined);
       const news = job("nora").map(({ text }) => text);
       // What the worker filed goes to whoever asks it next. The rest only its own request can tell.
-      const known = card || acted ? news : [...news, JSON.stringify([told, passedOn])];
+      const known = card || acted ? news : [...news, JSON.stringify([told, !isUnread && passedOn])];
       if (leaves) expect(known.join()).toContain(leaves);
       else expect(news).toEqual([]);
       expect(news.join()).not.toContain("Nora");
