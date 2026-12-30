@@ -871,6 +871,15 @@ export type LiveGatewayOptions = {
     providerSessionId: string;
     conversation: string;
   }) => void | Promise<void>;
+  /**
+   * A plan to go to a place that keeps opening hours, told without asking for anything. The hours are
+   * looked up quietly, and she hears of them only if they change the plan. Without it nobody does.
+   */
+  onVisit?: (input: {
+    voiceSessionId: string;
+    providerSessionId: string;
+    conversation: string;
+  }) => void | Promise<void>;
   /** Judges user turns. Defaults to the Decisions API. */
   classify?: TurnClassifier;
   /** Judges whether a turn that `classify` left open is about the screen. Defaults to the Decisions API. */
@@ -1078,6 +1087,8 @@ type DialogueTurn = {
   knownPlans?: boolean;
   /** How things stand with what was asked for, which is known, settles it. */
   knownWork?: boolean;
+  /** It tells of going to a place that keeps opening hours. */
+  visit?: boolean;
   /** What she had offered to hold until these words, which ended that. */
   offered?: OpenWork | undefined;
   /** What she had of the owner's briefing as she answered it, if that is not what she has now. */
@@ -1190,6 +1201,7 @@ type HeardOfTurn = Pick<
   | "lookupMode"
   | "offeredScreen"
   | "sendsMessage"
+  | "visit"
 >;
 /**
  * What the caller said, once finished, and everything she said before the caller spoke again.
@@ -1202,6 +1214,13 @@ type Exchange = {
   after?: Exchange;
   answers: DialogueTurn[];
 };
+/** The end of a conversation, for whoever quietly looks into it. */
+const recentWords = (dialogue: Dialogue) =>
+  dialogue
+    .filter(isKept)
+    .slice(-6)
+    .map(({ role, text }) => `${role === "user" ? "Her" : "Assistant"}: ${text}`)
+    .join("\n");
 /** Something has placed these words on the screen. That is final. */
 const isPlaced = ({ unsettled }: Pick<DialogueTurn, "unsettled">) =>
   unsettled === "screen" || unsettled === "desktop";
@@ -7518,6 +7537,7 @@ export class OpenAiLiveGateway {
     let answer: TurnAnswer | undefined;
     turn.knownPlans = false;
     turn.knownWork = undefined;
+    turn.visit = undefined;
     turn.offeredScreen = undefined;
     turn.about = undefined;
     turn.answers = undefined;
@@ -7573,6 +7593,8 @@ export class OpenAiLiveGateway {
       ...(!turn.desktopSpeech &&
         !turn.camera &&
         !this.isExternalPhone(call) && { askIfAsked: true }),
+      ...(this.opts.onVisit &&
+        !this.isExternalPhone(call) && { onVisit: () => (heard.visit = true) }),
       ...((this.blockedSend(call) || this.sendingFact(call)) && {
         onSendsMessage: () => {
           heard.sendsMessage = true;
@@ -7828,9 +7850,8 @@ export class OpenAiLiveGateway {
     request?: Request,
     isOffer?: boolean,
   ): HeldNote {
-    const { knownPlans, knownWork, notWork, notAsked, answerHer, nothingDone } = openAiPrompts(
-      call.locale,
-    );
+    const { knownPlans, knownWork, notWork, notAsked, visitToldOf, answerHer, nothingDone } =
+      openAiPrompts(call.locale);
     const isOffered = this.waiting(call).waitingTask?.state === "offered";
     const again =
       request?.turn === turn &&
@@ -7841,24 +7862,28 @@ export class OpenAiLiveGateway {
         ? request
         : undefined;
     if (!isOffered) this.hold(call, turn);
-    const note: HeldNote = isOffer
-      ? { text: notAsked }
-      : turn.knownPlans
-        ? { text: knownPlans }
-        : turn.knownWork
-          ? { text: knownWork, saysState: true, offered: turn.offered }
-          : {
-              // Told that nothing was started for mere talk, she has denied work that was running.
-              // Where it may be more than that she has to know, or she promises what nobody does. So
-              // she does where she cannot hand it over again.
-              text:
-                again && turn.asksNothing
-                  ? turn.asksNothing === "surely"
-                    ? answerHer
-                    : nothingDone
-                  : notWork,
-              saysState: !turn.asksNoState,
-            };
+    if (turn.visit) this.lookIntoVisit(call, turn, request?.context);
+    const note: HeldNote =
+      isOffer && !turn.visit
+        ? { text: notAsked }
+        : turn.knownPlans
+          ? { text: knownPlans }
+          : turn.knownWork
+            ? { text: knownWork, saysState: true, offered: turn.offered }
+            : turn.visit
+              ? { text: visitToldOf }
+              : {
+                  // Told that nothing was started for mere talk, she has denied work that was
+                  // running. Where it may be more than that she has to know, or she promises what
+                  // nobody does. So she does where she cannot hand it over again.
+                  text:
+                    again && turn.asksNothing
+                      ? turn.asksNothing === "surely"
+                        ? answerHer
+                        : nothingDone
+                      : notWork,
+                  saysState: !turn.asksNoState,
+                };
     return { ...note, about: turn, isUntilHandled: true, ...(again && { again }) };
   }
 
@@ -8237,6 +8262,7 @@ export class OpenAiLiveGateway {
         changesKept: answer?.changesKept,
         lastingWish: answer?.lastingWish,
         putsRight: answer?.putsRight,
+        visit: answer?.visit,
         latencyMs: Math.round(performance.now() - started),
         // The same rules and requests with every turn would fill the log.
         input: {
@@ -10039,15 +10065,22 @@ export class OpenAiLiveGateway {
     }
   }
 
+  /** Not for words that start work, as whoever does that looks the hours up. */
+  private lookIntoVisit(call: ActiveCall, turn: DialogueTurn, context: Dialogue = []): void {
+    const { onVisit } = this.opts;
+    if (!onVisit || call.closed || call.analysis || this.isForgotten(call, turn)) return;
+    const { voiceSessionId, providerSessionId } = call;
+    const conversation = recentWords([...context, turn]);
+    void Promise.resolve(onVisit({ voiceSessionId, providerSessionId, conversation })).catch(
+      (error) => this.opts.onError?.(error),
+    );
+  }
+
   /** Fast read-only memory recall that does not wait for `missedDelegationMs`. */
   private recallMemory(call: ActiveCall, dialogue: Dialogue): void {
     const recall = this.opts.onMemoryRecall;
     if (!recall || call.closed || call.analysis || this.isExternalPhone(call)) return;
-    const conversation = dialogue
-      .filter(isKept)
-      .slice(-6)
-      .map(({ role, text }) => `${role === "user" ? "Her" : "Assistant"}: ${text}`)
-      .join("\n");
+    const conversation = recentWords(dialogue);
     if (!conversation) return;
     void Promise.resolve(
       recall({
@@ -10062,11 +10095,7 @@ export class OpenAiLiveGateway {
   private prepare(call: ActiveCall, dialogue: Dialogue, turn: DialogueTurn): void {
     // Work covers words that she handed over again while they were being looked into.
     if (this.isForgotten(call, turn) || turn.handedOverAgain) return;
-    const conversation = dialogue
-      .filter(isKept)
-      .slice(-6)
-      .map(({ role, text }) => `${role === "user" ? "Her" : "Assistant"}: ${text}`)
-      .join("\n");
+    const conversation = recentWords(dialogue);
     if (!conversation) return;
     // Named here, so that work for the same words can end it.
     turn.lookId ??= newProviderCallId();

@@ -2059,3 +2059,65 @@ describe("words that are judged again as they hang up", () => {
     expect(await stopped(NO_STOP, STOPS)).toEqual([["cancel_operator_task", "t"]]);
   });
 });
+
+/** A plan, and what the gateway asks to have looked into. */
+const visiting = (visit: Verdict) => {
+  const visits: unknown[] = [];
+  return {
+    visits,
+    asked: NO,
+    aboutScreen: { visit },
+    onVisit: (input: unknown) => void visits.push(input),
+  };
+};
+
+describe("a plan to go somewhere that keeps opening hours", () => {
+  const PLAN = "I'll drop by Fernhollow Books tomorrow around seven.";
+  test("is looked into, and she knows that it is", async () => {
+    const { visits, ...options } = visiting(YES);
+    const c = await call(verdict("offer", 0.8), options);
+    c.says(PLAN);
+    c.sheHandsOver();
+    await Bun.sleep(3_000);
+    expect([c.calls, c.told()]).toEqual([[], [held(PLAN, prompts.visitToldOf)]]);
+    expect(visits).toMatchObject([{ conversation: `Her: ${PLAN}` }]);
+  });
+
+  test("is looked into though she does not hand it over", async () => {
+    const { visits, ...options } = visiting(YES);
+    const c = await call(TALK, options);
+    c.says(PLAN);
+    await Bun.sleep(6_000);
+    expect(visits).toHaveLength(1);
+    expect(c.told()).toEqual([]);
+  });
+
+  test("is left to the work that is started for the same words", async () => {
+    const { visits, ...options } = visiting(YES);
+    const c = await call(verdict("delegate", 0.9), options);
+    c.says(`${PLAN} Text Nora that I'll be late.`);
+    c.sheHandsOver();
+    await Bun.sleep(3_000);
+    expect(c.calls).toMatchObject([{ name: "delegate_to_operator" }]);
+    expect(visits).toEqual([]);
+  });
+
+  test("changes nothing for other remarks", async () => {
+    const { visits, ...options } = visiting(NO);
+    const words = "Ugh, the plants again.";
+    const c = await call(verdict("offer", 0.8), options);
+    c.says(words);
+    c.sheHandsOver();
+    await Bun.sleep(3_000);
+    expect([c.told(), visits]).toEqual([[held(words, notAsked)], []]);
+  });
+
+  test("is not asked about where nobody can look it up", async () => {
+    const c = await call(verdict("offer", 0.8), { asked: NO });
+    c.says(PLAN);
+    c.sheHandsOver();
+    await Bun.sleep(3_000);
+    expect(c.questions.flat()).not.toContain("visit");
+    expect(c.told()).toEqual([held(PLAN, notAsked)]);
+  });
+});

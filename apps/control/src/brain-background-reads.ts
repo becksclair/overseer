@@ -1,8 +1,10 @@
 import type { BrainOperatorManager } from "@overseer/brain-operator";
 import type { OperatorModelSelection, OperatorToolBinding } from "@overseer/operator-contract";
 import { z } from "zod";
+import type { NamedPlaceSearch } from "./phone-places.ts";
 import type { PortableMcpPool } from "./portable-mcp-pool.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
+import { VISIT_HOURS_SYSTEM_PROMPT, visitHoursTools } from "./visit-hours.ts";
 
 const unread = "whatsapp_get_unread_messages";
 const defaults = z.strictObject({});
@@ -12,12 +14,28 @@ export function brainBackgroundReads(
   brain: Pick<BrainOperatorManager, "createEphemeral" | "discard">,
   model: OperatorModelSelection,
   pool: Pick<PortableMcpPool, "callReadOnlyTool">,
-  enabled: { unread: boolean; weather: boolean },
+  /** `visits` is a search that knows opening hours. */
+  { visits, ...enabled }: { unread: boolean; weather: boolean; visits?: NamedPlaceSearch },
 ): NonNullable<OperatorRuntimeOptions["backgroundReads"]> {
   return {
     ...enabled,
+    visits: !!visits,
     async open({ kind, current, signal }) {
       const admit = () => !signal.aborted && current();
+      if (kind === "visit") {
+        if (!visits) throw new Error("Nothing here knows opening hours");
+        const operator = await brain.createEphemeral(
+          crypto.randomUUID(),
+          model,
+          VISIT_HOURS_SYSTEM_PROMPT,
+          { admit, allowTools: true, maxTurns: 4 },
+        );
+        return {
+          operator,
+          close: () => brain.discard(operator),
+          ...visitHoursTools(visits, admit),
+        };
+      }
       const operator = await brain.createEphemeral(
         crypto.randomUUID(),
         model,

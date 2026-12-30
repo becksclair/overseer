@@ -706,6 +706,7 @@ import {
   noteTurnId,
   withoutMark,
 } from "./voice-note.ts";
+import { QUIET_NOTHING_RELEVANT, visitHoursPrompt } from "./visit-hours.ts";
 
 const isEnding = (
   event: OperatorEvent,
@@ -868,8 +869,6 @@ function quietPrepPrompt(conversation: string, locale?: VoiceLocale): string {
   return controlPrompts(locale).quietPrepPrompt(conversation);
 }
 
-/** The quiet lookup prompts' exact sentinel for "no facts". Everything else is the model's report. */
-export const QUIET_NOTHING_RELEVANT = "Nothing relevant";
 export function isQuietNothingRelevant(line: string): boolean {
   const trimmed = line.trim();
   return !trimmed || trimmed === QUIET_NOTHING_RELEVANT || trimmed === `${QUIET_NOTHING_RELEVANT}.`;
@@ -1621,8 +1620,10 @@ export type OperatorRuntimeOptions = Omit<
   backgroundReads?: {
     unread: boolean;
     weather: boolean;
+    /** Whether it can hold a plan told on a call against opening hours. */
+    visits?: boolean;
     open(input: {
-      kind: "unread" | "weather" | "context";
+      kind: "unread" | "weather" | "context" | "visit";
       sessionId: string;
       connectionEpoch: number;
       current: () => boolean;
@@ -2388,6 +2389,10 @@ type QuietTalk = {
   /** The memory lookup that runs, and what was said since it began, which the next one is for. */
   recall?: { current: () => boolean; abort: AbortController };
   nextRecall?: MemoryRequest;
+  /** Ends the look into the visit they told of last, as a newer remark can add to it. */
+  visit?: AbortController;
+  /** What such looks found. */
+  visitsFound: string[];
   /** Last conversation key passed to `recallMidCallMemory` so immediate + delayed passes do not duplicate work. */
   lastMemoryRecallKey?: string;
 };
@@ -2397,6 +2402,7 @@ const newTalk = (): QuietTalk => ({
   memoryBriefs: [],
   completedContextKeys: new Set(),
   completedCallIds: new Set(),
+  visitsFound: [],
 });
 
 /** A model as Settings names it. */
@@ -17801,6 +17807,74 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     });
   };
 
+  /** Puts one prompt to a short-lived reader. Whatever it found is its last reply. */
+  const readInBackground = async (
+    {
+      call,
+      connectionEpoch,
+      kind,
+      prompt,
+    }: {
+      call: CallIdentity;
+      connectionEpoch: number;
+      kind: QuietWorkKind | "visit";
+      prompt: string;
+    },
+    signal: AbortSignal,
+    current: () => boolean,
+  ): Promise<{ completed: boolean; brief?: string; sources?: Sources }> => {
+    if (!options.backgroundReads) return { completed: false };
+    const read = await options.backgroundReads.open({
+      kind,
+      sessionId: call.voiceSessionId,
+      connectionEpoch,
+      signal,
+      current,
+    });
+    const { operator } = read;
+    let running = false;
+    try {
+      const events = await operator.events(signal);
+      if (signal.aborted || !current()) return { completed: false };
+      const sent = await operator.dispatch(
+        {
+          kind: "prompt",
+          text: prompt,
+          commandId: crypto.randomUUID(),
+          ingestionPolicy: "exclude",
+        },
+        { tools: read.tools, usageCall: usageForLeg(call.voiceSessionId, call.providerSessionId) },
+      );
+      if (sent.kind !== "accepted") return { completed: false };
+      running = true;
+      let brief: string | undefined;
+      let sources: Sources = "unknown";
+      let completed = false;
+      for await (const event of events) {
+        if (event.kind === "assistant-text") ({ text: brief, sources = "unknown" } = event);
+        if (event.kind === "progress" && event.approval) break;
+        completed = event.kind === "completed";
+        if (completed || event.kind === "failed" || event.kind === "cancelled") {
+          running = false;
+          break;
+        }
+      }
+      // A run that failed, was cancelled or timed out may have said only what it would do.
+      if (!completed || signal.aborted || !current() || read.hasEvidence?.() === false)
+        return { completed: false };
+      const trimmed = brief?.trim();
+      if (!trimmed || trimmed.split(/\r?\n/u).every((line) => isQuietNothingRelevant(line)))
+        return { completed: true };
+      return { completed: true, brief: trimmed, sources };
+    } finally {
+      if (running)
+        await operator
+          .dispatch({ kind: "abort", commandId: crypto.randomUUID() })
+          .catch((error: unknown) => options.onError?.(error));
+      await read.close().catch((error: unknown) => options.onError?.(error));
+    }
+  };
+
   const runQuietLookup = async (
     call: CallIdentity,
     connectionEpoch: number,
@@ -17866,10 +17940,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       options.quietPrepTimeoutMs ?? QUIET_PREP_TIMEOUT_MS,
     );
     timer.unref?.();
-    let read:
-      | Awaited<ReturnType<NonNullable<OperatorRuntimeOptions["backgroundReads"]>["open"]>>
-      | undefined;
-    let running = false;
     try {
       if (child) {
         const result = await child(abort.signal, current);
@@ -17881,63 +17951,22 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         }
         return result;
       }
-      if (!options.backgroundReads) return { completed: false };
-      read = await options.backgroundReads.open({
-        kind,
-        sessionId: call.voiceSessionId,
-        connectionEpoch,
-        signal: abort.signal,
+      const read = await readInBackground(
+        { call, connectionEpoch, kind, prompt },
+        abort.signal,
         current,
-      });
-      const { operator } = read;
-      const events = await operator.events(abort.signal);
-      if (abort.signal.aborted || !current()) return { completed: false };
-      const sent = await operator.dispatch(
-        {
-          kind: "prompt",
-          text: prompt,
-          commandId: crypto.randomUUID(),
-          ingestionPolicy: "exclude",
-        },
-        { tools: read.tools, usageCall: usageForLeg(call.voiceSessionId, call.providerSessionId) },
       );
-      if (sent.kind !== "accepted") return { completed: false };
-      running = true;
-      let brief: string | undefined;
-      let sources: Sources = "unknown";
-      let completed = false;
-      for await (const event of events) {
-        if (event.kind === "assistant-text") ({ text: brief, sources = "unknown" } = event);
-        if (event.kind === "progress" && event.approval) break;
-        completed = event.kind === "completed";
-        if (completed || event.kind === "failed" || event.kind === "cancelled") {
-          running = false;
-          break;
-        }
-      }
-      // A run that failed, was cancelled or timed out may have said only what it would do.
-      if (!completed || abort.signal.aborted || !current() || read.hasEvidence?.() === false)
-        return { completed: false };
-      if (context) {
+      if (read.completed && context) {
         lane.talk.completedContextKeys.add(context.contextKey);
         if (context.callId) lane.talk.completedCallIds.add(context.callId);
       }
-      const trimmed = brief?.trim();
-      if (!trimmed || trimmed.split(/\r?\n/u).every((line) => isQuietNothingRelevant(line)))
-        return { completed: true };
-      return { completed: true, brief: trimmed, sources };
+      return read;
     } catch (error) {
       if (!operatorUnreachable(error)) options.onError?.(error);
       return { completed: false };
     } finally {
       clearTimeout(timer);
       abort.abort();
-      if (running && read) {
-        await read.operator
-          .dispatch({ kind: "abort", commandId: crypto.randomUUID() })
-          .catch((error: unknown) => options.onError?.(error));
-      }
-      await read?.close().catch((error: unknown) => options.onError?.(error));
       // A still-live waiting caller claims the next slot before a later request can take it.
       if (!lane.work?.waiting?.()) delete lane.work;
       delete lane.abort;
@@ -18927,6 +18956,69 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     void recallMidCallMemory(call, conversation, lane, current).catch((error: unknown) =>
       options.onError?.(error),
     );
+  };
+
+  /** Holds a plan they told of against the opening hours of the place, and speaks up if it must. */
+  const handleOpenAiVisit = async ({
+    conversation,
+    ...call
+  }: CallIdentity & { conversation: string }): Promise<void> => {
+    if (closing || !isPrivateConversation(call.voiceSessionId)) return;
+    if (options.backgroundChecksEnabled === false || !options.backgroundReads?.visits) return;
+    const connection = openAiConnections.get(call.voiceSessionId);
+    if (!connection) return;
+    const lane = quietLaneFor(call.voiceSessionId);
+    const isCurrent = quietTalkCurrent(call, lane);
+    if (!isCurrent()) return;
+    const { talk } = lane;
+    // The newer remark comes with the one before it, so one look is enough for both.
+    talk.visit?.abort();
+    const wanted = (talk.visit = new AbortController());
+    const signal = AbortSignal.any([
+      wanted.signal,
+      AbortSignal.timeout(options.quietPrepTimeoutMs ?? QUIET_PREP_TIMEOUT_MS),
+    ]);
+    try {
+      const { brief, sources = "unknown" } = await readInBackground(
+        {
+          call,
+          connectionEpoch: connection.connectionEpoch,
+          kind: "visit",
+          prompt: visitHoursPrompt({
+            conversation,
+            clock: controlPrompts("en").localClock(
+              localClock(Date.now(), {
+                timeZone: zoneOf(call.voiceSessionId, connection.callDevice),
+              }),
+            ),
+            location:
+              connection.surroundings?.location && locationBrief(connection.surroundings.location),
+            found: talk.visitsFound,
+          }),
+        },
+        signal,
+        isCurrent,
+      );
+      if (!brief || signal.aborted || !isCurrent()) return;
+      talk.visitsFound.push(brief);
+      const { visitChanged } = controlPrompts(sessionLocale(call.voiceSessionId));
+      options.openAiRealtime?.noteWatch?.({
+        ...call,
+        key: `visit:${talk.visitsFound.length}`,
+        brief: visitChanged(brief),
+        bare: true,
+        sources,
+        // It read a public map, and the words of the call itself.
+        restsOn: NOTHING,
+        isCurrent,
+        outcomeKnownAt: undefined,
+        toSay: () => (isCurrent() ? visitChanged(brief, "to say") : undefined),
+      });
+    } catch (error) {
+      if (!signal.aborted && !operatorUnreachable(error)) options.onError?.(error);
+    } finally {
+      if (talk.visit === wanted) delete talk.visit;
+    }
   };
 
   const prepareContext = async (call: FunctionCall, connectionEpoch: number) => {
@@ -21790,6 +21882,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     handleOpenAiFunctionCall,
     handleLastWordsDropped,
     handleOpenAiMemoryRecall,
+    handleOpenAiVisit,
     handleOpenAiContextCompacted,
     canPeekContext,
     isThreadAtRest,
