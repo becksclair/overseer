@@ -131,19 +131,6 @@ const answerLabel = (key: AnswerKey, isAppointment: boolean): MissingAnswer => {
   return answerLabels[key];
 };
 
-/** What the owner still wants to know from the venue, after what earlier calls came to. */
-export const openAnswers = (
-  requested: NonNullable<PhoneErrandMandate["requested"]>,
-  known: PhoneErrandAcceptedTerms | null | undefined,
-): MissingAnswer[] =>
-  requested
-    .filter((key) => !known?.[key])
-    .map((key) => {
-      if (key === "minimum") return "minimum";
-      if (key === "notice") return "advance notice";
-      return answerLabel(key, requested.includes("date"));
-    });
-
 const DEFAULT_CALLBACK_WINDOW_MS = 4 * 60 * 60 * 1000;
 
 function collapseWhitespace(value: string): string {

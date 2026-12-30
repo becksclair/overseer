@@ -144,7 +144,7 @@ if (import.meta.main) {
   const problems: string[] = [];
   const under: { way?: AbortController } = {};
   const manager = new BrainOperatorManager({
-    systemPrompt: brainChatPrompt(),
+    systemPrompt: brainChatPrompt("en"),
     anthropicKeyFile,
     onUsage: meter.observe,
     onDiagnostic: ({ type, error, status }) => {

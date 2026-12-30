@@ -4,6 +4,7 @@ import {
   type EventEnvelope,
   type PhoneErrandBriefSnapshot,
   type PhoneErrandPolicy,
+  type PhoneErrandRecord,
   voiceTurnId,
 } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
@@ -296,56 +297,47 @@ describe("a caller whose words show which errand they ring about", () => {
       expect(await line.match()).toMatchObject({ data: { matched: true } });
     expect(line.read).toHaveLength(2);
   });
-
-  test("may be told in any language what the owner still wants to know, and nothing else", async () => {
-    const cues = await Promise.all(
-      (["optician", "cerrajero", "sarta"] as const).map(async (venue) => {
-        const locale = ({ optician: "en", cerrajero: "es-ES", sarta: "it-IT" } as const)[venue];
-        const line = ring(
-          [venue],
-          { locale, readCallBack: ringsAbout() },
-          "C: About your request.",
-        );
-        line.orch.store.updateErrand(venue, {
-          acceptedTerms: { price: "35 euros" },
-          brief: {
-            ...line.orch.getErrand(venue)!.brief!,
-            mandate: {
-              action: "transaction",
-              requested: ["price", "date", "etaOrTime", "confirmationReference"],
-            },
-          },
-        });
-        const { data } = (await line.match()) as { data: { safePendingQuestion: string } };
-        return data.safePendingQuestion;
-      }),
-    );
-    expect(new Set(cues).size).toBe(1);
-    expect(cues[0]).toContain(
-      "the appointment date and the appointment time and the confirmation code.",
-    );
-    // An earlier call had that.
-    expect(cues[0]).not.toMatch(/price|35/u);
-  });
 });
 
 /** What she hears of an errand with this brief once its venue has rung back. */
-const matchedWith = async (
+const matchWith = async (
   brief: Partial<PhoneErrandBriefSnapshot>,
-  policy?: PhoneErrandPolicy,
-  venue: Venue = "optician",
+  {
+    venue = "optician",
+    ...changes
+  }: { venue?: Venue } & Pick<Partial<PhoneErrandRecord>, "policy" | "acceptedTerms"> = {},
 ) => {
   const locale = venue === "optician" ? "en" : venue === "sarta" ? "it-IT" : "es-ES";
   const line = ring([venue], { locale, readCallBack: ringsAbout() }, "C: About your request.");
   line.orch.store.updateErrand(venue, {
     brief: { ...line.orch.getErrand(venue)!.brief!, ...brief },
-    ...(policy && { policy }),
+    ...changes,
   });
-  const { data } = (await line.match()) as { data: { theErrand: string } };
-  return data.theErrand;
+  return ((await line.match()) as { data: { theErrand: string; note: string } }).data;
 };
+const matchedWith = async (...input: Parameters<typeof matchWith>) =>
+  (await matchWith(...input)).theErrand;
 
 describe("a matched errand", () => {
+  test.each(["optician", "cerrajero", "sarta"] as const)(
+    "comes with what is still open and with what the voice on the call does not know (%s)",
+    async (venue) => {
+      const { theErrand, note } = await matchWith(
+        {
+          mandate: {
+            action: "transaction",
+            requested: ["price", "date", "etaOrTime", "confirmationReference"],
+          },
+        },
+        { venue, acceptedTerms: { price: "35 euros" } },
+      );
+      // An earlier call had the price.
+      expect(theErrand).toContain(": date, etaOrTime, confirmationReference");
+      expect(note).toContain("what the owner wants first");
+      expect(note).toContain("They know of the errand only what you write to them.");
+    },
+  );
+
   test("is known to her as on a call that she places: goal, wanted time, notes and what came since", async () => {
     const errand = await matchedWith({
       preferredTime: "Tuesday morning",
@@ -368,7 +360,7 @@ describe("a matched errand", () => {
     ["cerrajero", "el resto te lo guardas"],
     ["sarta", "quello che avanza lo tieni per te"],
   ] as const)("leaves to her what the caller needs to hear of it (%s)", async (venue, words) => {
-    expect(await matchedWith({}, undefined, venue)).toContain(words);
+    expect(await matchedWith({}, { venue })).toContain(words);
   });
 
   test.each([
@@ -382,7 +374,7 @@ describe("a matched errand", () => {
       const words = keepLimitsPrivate(language);
       expect(onHerCall).toContain(words);
       // A limit can also stand in the goal alone.
-      expect(await matchedWith({}, undefined, venue)).toContain(words);
+      expect(await matchedWith({}, { venue })).toContain(words);
     },
   );
 
@@ -392,7 +384,7 @@ describe("a matched errand", () => {
     ["as a question", { mandate: { action: "information" } }, undefined, "information only"],
     ["to see how it stands", { checkStatusFirst: true }, undefined, "information only"],
   ])("says what she may agree to if it was asked for %s", async (_how, brief, policy, says) => {
-    const errand = await matchedWith(brief, policy);
+    const errand = await matchedWith(brief, { policy });
     expect(errand).toContain(says);
     // As on a call that she places, she learns that there are limits and not which.
     expect(errand).not.toMatch(/85|€|EUR/u);

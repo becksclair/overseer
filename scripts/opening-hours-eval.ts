@@ -383,7 +383,7 @@ if (import.meta.main) {
       },
     });
   const managers = {
-    chat: managerWith(brainChatPrompt(undefined, false, true, true)),
+    chat: managerWith(brainChatPrompt("en", undefined, false, true, true)),
     call: managerWith([kateOnCallPrompt("en"), OWN_NODE_REPL_GUIDANCE].join("\n\n")),
   };
   const selection = {

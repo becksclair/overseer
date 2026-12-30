@@ -1,5 +1,10 @@
 import { describe, expect, setSystemTime, test } from "bun:test";
-import { conversationPageSchema, ownerMessageEventId, type Sources } from "@overseer/protocol";
+import {
+  DEFAULT_VOICE_SETTINGS,
+  conversationPageSchema,
+  ownerMessageEventId,
+  type Sources,
+} from "@overseer/protocol";
 import { phoneHandoff } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { rmSync } from "node:fs";
@@ -127,9 +132,9 @@ test("the owner hears once what a caller wanted, in the chat and as they write n
 
 test("an owner who reads Spanish reads in it who called, around the words of the call", async () => {
   const { ledger, leaveMessage, notices } = await call();
-  ledger.database.run(
-    "UPDATE session_persona_snapshots SET snapshot_json=json_set(snapshot_json,'$.language','es-ES')",
-  );
+  // The call took the place of their only chat, so the voice for new ones tells what they read.
+  const { revision } = ledger.defaultSettings();
+  ledger.updateDefaultSettings(revision, { ...DEFAULT_VOICE_SETTINGS, persona_id: "marta" });
   await leaveMessage();
   await leaveMessage("Also ask about the fig tree.");
   const [first, second] = notices();
