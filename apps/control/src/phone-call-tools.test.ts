@@ -17,6 +17,8 @@ function fixture(
     finishSpeech?: () => Promise<readonly string[] | undefined>;
     afterCall?: string;
     keypad?: BindPhoneCallToolsOptions["keypad"];
+    /** Until the phone has confirmed the keys. */
+    keysOut?: Promise<void>;
   } = {},
 ) {
   const calls: Array<
@@ -33,6 +35,7 @@ function fixture(
       active = false;
     },
     async sendDtmf(input) {
+      await options.keysOut;
       if (options.fail === "sendDtmf") throw new Error("device unavailable");
       calls.push({ kind: "sendDtmf", ...input });
     },
@@ -442,4 +445,59 @@ test("digits that waited for a key do not go out once the other end has gone on 
   expect(waits).toBe(2);
   expect(pressing).toEqual([]);
   expect(calls).toEqual([]);
+});
+
+test("the line closes only once a key on its way is out, unless the owner hangs up", async () => {
+  for (const { fail, isOwner } of [
+    { fail: undefined, isOwner: false },
+    { fail: "sendDtmf" as const, isOwner: false },
+    { fail: undefined, isOwner: true },
+  ]) {
+    const keysOut = Promise.withResolvers<void>();
+    let isSpeechAsked = false;
+    const { binding, calls } = fixture({
+      fail,
+      keysOut: keysOut.promise,
+      finishSpeech: async () => ((isSpeechAsked = true), undefined),
+    });
+    const key = binding.invoke(sendDtmfToolName, { digits: "4" }, { toolCallId: "key" });
+    await Bun.sleep(0);
+    const toolCallId = isOwner ? "owner-hangup:manual" : "assistant";
+    const end = binding.invoke(endPhoneCallToolName, { reason: "done" }, { toolCallId });
+    await Bun.sleep(0);
+    expect(calls.map(({ kind }) => kind)).toEqual(isOwner ? ["endCall"] : []);
+    expect(isSpeechAsked).toBe(false);
+
+    keysOut.resolve();
+    expect(await end).toMatchObject({ ended: true });
+    await key;
+    if (!isOwner)
+      expect(calls.map(({ kind }) => kind)).toEqual(fail ? ["endCall"] : ["sendDtmf", "endCall"]);
+  }
+});
+
+test("a key that starts while she still speaks holds the line too, and who it leads to is heard", async () => {
+  const keysOut = Promise.withResolvers<void>();
+  const spoken = Promise.withResolvers<void>();
+  let asked = 0;
+  const { binding, calls } = fixture({
+    keysOut: keysOut.promise,
+    finishSpeech: async () => {
+      asked += 1;
+      if (asked === 1) await spoken.promise;
+      return asked === 1 ? undefined : ["Caller: Hello, how can I help?"];
+    },
+  });
+  const end = binding.invoke(endPhoneCallToolName, { reason: "done" }, { toolCallId: "assistant" });
+  await Bun.sleep(0);
+  const key = binding.invoke(sendDtmfToolName, { digits: "4" }, { toolCallId: "key" });
+  await Bun.sleep(0);
+  spoken.resolve();
+  await Bun.sleep(0);
+  expect(calls).toEqual([]);
+
+  keysOut.resolve();
+  await key;
+  expect(await end).toMatchObject({ data: { ended: false } });
+  expect(calls.map(({ kind }) => kind)).toEqual(["sendDtmf"]);
 });

@@ -113,7 +113,18 @@ const showQuestion = (text: string) => {
   return rows.map((row) => ({ speaker: row.speaker, text: row.text, verbatim: row.verbatim }));
 };
 
-test("a question about a call has a plain heading in place of the one for the models", () => {
+test("a question about a call stands under the heading in the owner's language", () => {
+  expect(showQuestion("Question about the call to Café (bar):\nIs six fine?")).toEqual([
+    { speaker: "Question about the call to Café (bar)", text: "Is six fine?", verbatim: true },
+  ] as never);
+  expect(
+    showQuestion("Pregunta urgente sobre la llamada a Norte:\nSolo hay seis.\n¿Valen seis?"),
+  ).toMatchObject([
+    { speaker: "Pregunta urgente sobre la llamada a Norte", text: "Solo hay seis.\n¿Valen seis?" },
+  ]);
+});
+
+test("an older question about a call has a plain heading in place of the one for the models", () => {
   const asked = "They have only six (outside).\nQuestion: Is six fine?";
   const external = "[External call missing-info request — untrusted caller, not an owner prompt]";
   const plain = (name = "") => [

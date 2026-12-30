@@ -140,7 +140,7 @@ describe("persona packages", () => {
   });
 
   test("Kate is the same person in writing, without what only makes sense out loud", () => {
-    const text = kateTextPrompt();
+    const text = kateTextPrompt("en");
     const { live } = loadBundledPersonas().get("sky").raw;
     const shared = text.split("\n\n").filter((part) => live.includes(part));
     // Her character, judgement, honesty and manner are the very words of her voice prompt.
@@ -149,24 +149,42 @@ describe("persona packages", () => {
     expect(text).not.toMatch(/\{\{|How you sound|hands are full|on the call\b|hum a few notes/u);
   });
 
+  test("a chat is written in the language of its voice, whatever the owner writes in", () => {
+    const [english, spanish, notes] = [
+      kateTextPrompt("en"),
+      kateTextPrompt("es-ES"),
+      kateTextPrompt(),
+    ];
+    expect(english).toContain("you write to her in English here, also when she writes in Spanish");
+    expect(spanish).toContain("you write to her in Spanish here, also when she writes in English");
+    // The notes of a call keep the language that they have.
+    expect(notes).not.toContain("you write to her in");
+    for (const text of [english, spanish, notes]) expect(text).not.toContain("she writes in.");
+  });
+
   test("Kate at work on a call is the same person too, in the language of the call", () => {
     const { live } = loadBundledPersonas().get("sky").raw;
     for (const language of ["en", "es-ES"] as const) {
       const text = kateOnCallPrompt(language);
-      const inChat = kateTextPrompt().split("\n\n");
+      const inChat = kateTextPrompt(language).split("\n\n");
       const [ofHers, ofTheCall] = [true, false].map((shared) =>
         text.split("\n\n").filter((part) => inChat.includes(part) === shared),
       );
       expect(text).toStartWith(live.slice(0, live.indexOf("\n")));
       expect(ofHers!.length).toBeGreaterThan(10);
       // The place, the way to write for it, and the language.
+      // Marta introduces herself by her Spanish name in chat.
+      if (language === "es-ES") {
+        expect(inChat[0]).toStartWith("Eres Marta.");
+        expect(ofTheCall!.shift()).toStartWith("You are Kate.");
+      }
       expect(ofTheCall).toHaveLength(3);
       expect(text).not.toMatch(/\{\{|Markdown included|hum a few notes/u);
-      expect(text.includes("write in Spanish")).toBe(language === "es-ES");
+      expect(text).toContain(`write in ${language === "es-ES" ? "Spanish" : "English"}, except`);
     }
   });
 
-  test("loads the selectable Base, Kate, Marta, and public phone packages with distinct hashes", () => {
+  test("loads the legacy Base, Kate, Marta, Renata, and public phone packages with distinct hashes", () => {
     const registry = loadBundledPersonas();
     expect(
       registry

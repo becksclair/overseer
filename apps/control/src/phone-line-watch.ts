@@ -1,5 +1,5 @@
 import { PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS, type VoiceLocale } from "@overseer/protocol";
-import { ownerLanguage } from "./caller-messages.ts";
+import { ownerLanguage } from "./card-language.ts";
 import type { Ledger } from "./ledger.ts";
 import type { PhoneLineControlBridge } from "./phone-line-control.ts";
 

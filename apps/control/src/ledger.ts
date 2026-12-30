@@ -1309,6 +1309,7 @@ export class Ledger {
     });
     try {
       this.migrate(path);
+      this.transaction(() => migratePhoneLineSettings(this.database));
     } catch (error) {
       // The ledger stays as it was found, also without the files of a log beside it.
       this.close();
@@ -3400,6 +3401,25 @@ export class Ledger {
   /** Non-secret Phone Line settings persisted in SQLite. */
   phoneLineSettings(): PhoneLineSettingsRecord {
     return readPhoneLineSettings(this.database);
+  }
+
+  /** A phone session can make several media offers, including after a restart. */
+  phoneRecordingChoice(sessionId: string, unavailable: boolean): boolean {
+    return this.transaction(() => {
+      this.database
+        .query(`INSERT INTO phone_recording_choices (session_id, enabled)
+        SELECT ?, record_phone_calls AND NOT ? FROM phone_line_settings WHERE singleton = 1
+        ON CONFLICT(session_id) DO NOTHING`)
+        .run(sessionId, Number(unavailable));
+      return (
+        !unavailable &&
+        this.database
+          .query<{ enabled: number }, [string]>(
+            "SELECT enabled FROM phone_recording_choices WHERE session_id = ?",
+          )
+          .get(sessionId)?.enabled === 1
+      );
+    });
   }
 
   setPhoneLineSettings(

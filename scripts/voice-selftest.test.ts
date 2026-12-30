@@ -1155,6 +1155,20 @@ test("createFixturePhoneCalendarBinding uses phoneLine paCalendarName and paCale
       },
     });
 
+    // Every call gets a binding of its own, and the calendar is the same one.
+    fixture.calendar!.calendars = [{ calendarId: "pa-marta@group.calendar.google.com" }];
+    const later = createFixturePhoneCalendarBinding(fixture, {
+      paCalendarName: "Marta PA",
+      paCalendarId: "pa-marta@group.calendar.google.com",
+    }).bind(() => true);
+    expect(
+      await later.invoke(
+        "phone_calendar_list",
+        { timeMin: "2026-12-19T00:00:00Z", timeMax: "2026-12-20T00:00:00Z" },
+        { toolCallId: "cal-2" },
+      ),
+    ).toMatchObject({ data: { events: [{ title: "Dentist appointment" }] } });
+
     expect(() =>
       createFixturePhoneCalendarBinding(fixture, {
         paCalendarName: "Marta PA",

@@ -44,6 +44,7 @@ import { HindsightSpeech } from "./hindsight-live.ts";
 import { FakePhoneRealtime, openCall, toolDefinition } from "./phone-runtime-fixture.ts";
 import { markCorrectionToolName } from "./learning/brain-learning-tools.ts";
 import { procedureDiscovery } from "./learning/discovery.ts";
+import { spokenWithOwner } from "./card-language.ts";
 import { Ledger } from "./ledger.ts";
 import { excludeTask } from "./main-conversation-fixture.ts";
 import { configureObsidianRead, obsidianReadNoteToolName } from "./obsidian-read.ts";
@@ -86,7 +87,7 @@ const standsFor = (output: string) =>
 const answeredBy = ({ requests }: { requests: FixtureRequest[] }) =>
   requests.map(({ instructions }) => {
     const prompt = instructions.join("\n");
-    if (prompt.startsWith(kateTextPrompt())) return "in the chat";
+    if (prompt.startsWith(kateTextPrompt("en"))) return "in the chat";
     return prompt.startsWith(kateOnCallPrompt("en")) ? "for the call" : prompt;
   });
 
@@ -978,7 +979,7 @@ describe("brain driver", () => {
       if (scenario === "admin") {
         expect(outcomes(ledger, sessionId)[0]?.type).toBe("TaskCompleted");
         // Typed in the chat, so Kate answers it like any other request.
-        expect(fixture.requests[0]!.instructions.join("\n")).toStartWith(kateTextPrompt());
+        expect(fixture.requests[0]!.instructions.join("\n")).toStartWith(kateTextPrompt("en"));
         const fence = /untrusted_data_[0-9a-f]{32}/.exec(
           fixture.requests[0]!.instructions.join("\n"),
         )?.[0];
@@ -2944,6 +2945,7 @@ describe("brain driver", () => {
           await until(() => outcomes(ledger, session).length > 0);
           const request = fixture.requests.at(-1)!;
           expect(request.instructions.join("\n")).toStartWith(kateTextPrompt(locale));
+          expect(JSON.stringify(request)).toContain(spokenWithOwner(locale));
           expect(JSON.stringify(request).includes(fact)).toBe(true);
         } finally {
           owner.close();

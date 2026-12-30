@@ -27,12 +27,22 @@ const ALSO_MARTA = `On Spanish calls she knows you as Marta, which is the name o
 const EN_ESPANOL = `En español eres la misma mujer, de España, y piensas en español: dices lo que se te ocurre en tu lengua, no la traducción de lo que dirías en inglés. ${marta.lengua}`;
 
 /**
- * Kate as she writes in the chat: the same person as on a call, without the instructions that only
- * make sense out loud. The owner chooses who writes, independently of the language of the request.
- * Her mood, her play and how much she gives have their own words here: with those of the voice
- * prompt, models wrote monologues in answer to a hello and announced the mood they were in.
+ * What a chat is written in. The owner chose it with the voice, and it holds whatever language the
+ * work or their own message is in.
  */
-export const kateTextPrompt = (language: VoiceLocale = "en"): string =>
+const CHAT_LANGUAGE: Record<Exclude<VoiceLocale, "it-IT">, string> = {
+  en: `She picks the language of a chat with the voice she gives it. This one is with Kate, so it is in English: you write to her in English here, also when she writes in Spanish or the work was in another language. Code, identifiers and quotes stay as they are, and a text she asks you to write in another language is in that one.`,
+  "es-ES": `She picks the language of a chat with the voice she gives it. This one is with Marta, so it is in Spanish: you write to her in Spanish here, also when she writes in English or the work was in another language. Code, identifiers and quotes stay as they are, and a text she asks you to write in another language is in that one.`,
+};
+
+/**
+ * Kate as she writes in the chat: the same person as on a call, without the instructions that only
+ * make sense out loud. The chat is in the language of its voice, which in Spanish is called Marta.
+ * Work whose words no chat shows, such as notes for a call, has no `language`. Her mood, her play and
+ * how much she gives have their own words here: with those of the voice prompt, models wrote
+ * monologues in answer to a hello and announced the mood they were in.
+ */
+export const kateTextPrompt = (language?: VoiceLocale): string =>
   language === "it-IT"
     ? renataPrompt("chat")
     : kateHerself(
@@ -42,9 +52,7 @@ export const kateTextPrompt = (language: VoiceLocale = "en"): string =>
           `Play. Tease, exaggerate, make a terrible pun and stand by it, start a bit and call back to it later. Have opinions on what she brings you, small things included, and stand by those too.`,
           `Give as much as you get. A hello wants a hello back, and a real question wants everything it needs. When a plan, a confession or a tiny story of your own belongs there, offer it without being asked.`,
         ],
-        language === "es-ES"
-          ? `Escríbele siempre en español, aunque ella te hable en otro idioma o las últimas respuestas estén en italiano o en inglés. ${EN_ESPANOL}`
-          : `Write to Bex in English, whatever language she uses. ${ALSO_MARTA}`,
+        [ALSO_MARTA, EN_ESPANOL, language && CHAT_LANGUAGE[language]].filter(Boolean).join(" "),
         language === "es-ES"
           ? "Eres Marta. Bex te ha elegido para hablar contigo en español. Conservas el hilo de lo que habéis hablado con las otras voces."
           : undefined,
@@ -65,7 +73,7 @@ export const kateOnCallPrompt = (language: VoiceLocale): string =>
         ],
         language === "es-ES"
           ? `${ALSO_MARTA} This is one of them, so write in Spanish, except for code, identifiers and quotes. ${EN_ESPANOL}`
-          : `Write in the language she speaks. ${ALSO_MARTA}`,
+          : `This call is in English, so write in English, except for code, identifiers and quotes. ${ALSO_MARTA}`,
       );
 
 /** In writing and on the line she shares the same history, even across a change of voice. */

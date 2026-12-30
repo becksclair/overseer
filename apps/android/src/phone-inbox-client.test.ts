@@ -520,3 +520,24 @@ describe("Android private phone inbox wiring", () => {
     expect(setup).not.toContain("sessionStorage");
   });
 });
+
+it("uses the owner inbox socket for recording status and deletion", async () => {
+  const client = createAndroidPhoneInboxClient({
+    send: async (message) => {
+      if (message.action !== "recording") throw new Error("Unexpected request");
+      client.handleMessage({
+        type: "phone_inbox.response",
+        requestId: message.requestId,
+        ok: true,
+        action: "recording",
+        result: { status: message.request.kind === "delete" ? "absent" : "pending" },
+      });
+      return { sent: true };
+    },
+  });
+  const api = client.recording!;
+  expect(await api.request({ kind: "read", session: "lab", offset: 0 })).toEqual({
+    status: "pending",
+  });
+  expect(await api.request({ kind: "delete", session: "lab" })).toEqual({ status: "absent" });
+});

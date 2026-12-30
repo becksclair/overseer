@@ -3723,11 +3723,11 @@ describe("Round 1 Review, Security & Crash-Reconciliation Regressions (S1-S18 + 
     expect(control.placeCalls).toEqual([]);
   });
 
-  test("S7: scrubs passphrase and IBAN from recordOwnerChatReply and answerDecisionCard BEFORE SQLite persist and live injection", async () => {
+  test("S7: scrubs passphrase and card from recordOwnerChatReply and answerDecisionCard BEFORE SQLite persist and live injection", async () => {
     const control = new FakePhoneLineControl();
     const liveInjections: Array<{ phoneSessionId: string; brief: string }> = [];
     const PASSPHRASE = "velvet-thunder-99";
-    const TEST_IBAN = "ES91 2100 0418 4502 0005 1332";
+    const TEST_CARD = "4111 1111 1111 1111";
 
     const orch = new OutboundErrandOrchestrator({
       getPhoneLineSettings: () => makeSettings(),
@@ -3765,10 +3765,10 @@ describe("Round 1 Review, Security & Crash-Reconciliation Regressions (S1-S18 + 
     });
     const card1 = orch.store.getPendingDecisionCardForErrand(dialed.errandId)!;
 
-    // 1. Mid-call recordOwnerChatReply with passphrase + IBAN + nickname "Bex".
+    // 1. Mid-call recordOwnerChatReply with passphrase + card + nickname "Bex".
     const handled = orch.recordOwnerChatReply(
       "owner-1",
-      `Yes approve 95 EUR for Bex, passphrase ${PASSPHRASE}, IBAN ${TEST_IBAN}`,
+      `Yes approve 95 EUR for Bex, passphrase ${PASSPHRASE}, card ${TEST_CARD}`,
       { decisionCardId: card1.cardId },
     );
     expect(handled).toBe(true);
@@ -3783,11 +3783,11 @@ describe("Round 1 Review, Security & Crash-Reconciliation Regressions (S1-S18 + 
       liveInjections[0]!.brief,
     ]) {
       expect(surface).not.toContain(PASSPHRASE);
-      expect(surface).not.toContain("ES91 2100");
+      expect(surface).not.toContain("4111 1111");
     }
     expect(liveInjections[0]!.brief).not.toMatch(/\bBex\b/iu);
 
-    // 2. answerDecisionCard with passphrase + IBAN in freeTextReply.
+    // 2. answerDecisionCard with passphrase + card in freeTextReply.
     const card2 = orch.store.createDecisionCard({
       errandId: dialed.errandId,
       sessionId: "owner-1",
@@ -3818,7 +3818,7 @@ describe("Round 1 Review, Security & Crash-Reconciliation Regressions (S1-S18 + 
       cardId: card2.cardId,
       revision: card2.revision,
       clientRequestId: "req-scrub-2",
-      freeTextReply: `Approve bleed, passphrase ${PASSPHRASE}, IBAN ${TEST_IBAN}`,
+      freeTextReply: `Approve bleed, passphrase ${PASSPHRASE}, card ${TEST_CARD}`,
     });
     expect(ansRes.status).toBe("accepted");
     const storedCard2 = orch.store.getDecisionCard(card2.cardId)!;
@@ -3830,7 +3830,7 @@ describe("Round 1 Review, Security & Crash-Reconciliation Regressions (S1-S18 + 
       liveInjections[1]!.brief,
     ]) {
       expect(surface).not.toContain(PASSPHRASE);
-      expect(surface).not.toContain("ES91 2100");
+      expect(surface).not.toContain("4111 1111");
     }
   });
 

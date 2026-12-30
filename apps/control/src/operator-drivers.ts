@@ -33,6 +33,7 @@ import {
   type OperatorModelChoice,
   type OperatorSettings,
   type UnconnectedModel,
+  type VoiceLocale,
 } from "@overseer/protocol";
 import {
   CLAUDE_BRAIN_MODELS,
@@ -216,16 +217,17 @@ const kateWith = (who: string, ...guidance: Parameters<typeof ownerGuidance>) =>
   [who, ...ownerGuidance(...guidance), KATE_CONTRACT].join("\n\n");
 
 /**
- * The system prompt of a request that the owner typed in the chat: Kate herself, whichever of her
- * voices the session has. It is not frozen with the session, so a later edit reaches every thread.
+ * The system prompt of a request that the owner typed in the chat: Kate herself, in the language of
+ * the voice that the session has. It is not frozen with the session, so a later edit reaches every
+ * thread.
  */
 export const brainChatPrompt = (
+  language: VoiceLocale,
   rule?: string,
   offersProcedures = false,
   offersPlugins = false,
   offersNodeRepl = false,
   hasMemory = false,
-  language?: ReturnType<typeof personaLanguage>,
 ): string =>
   kateWith(
     kateTextPrompt(language),
@@ -551,12 +553,12 @@ export function brainFromEnvironment(
     chatSystemPrompt: (threadId) => {
       const sessionId = parseThreadId(threadId).voiceSessionId;
       return brainChatPrompt(
+        personaLanguage(sessionPersona?.(sessionId)),
         foregroundRule,
         offersProcedures,
         offersPlugins,
         offersNodeRepl,
         hasMemory(sessionId),
-        personaLanguage(sessionPersona?.(sessionId)),
       );
     },
     projectId: BRAIN_PROJECT_ID,

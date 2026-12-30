@@ -9,7 +9,7 @@ import {
   type PhonesForCalls,
   type VoiceLocale,
 } from "@overseer/protocol";
-import { ownerLanguage } from "./caller-messages.ts";
+import { ownerLanguage } from "./card-language.ts";
 import { note } from "./diagnostic-note.ts";
 import type { Ledger } from "./ledger.ts";
 import { canPlaceCalls, isPaired } from "./phone-pairing.ts";

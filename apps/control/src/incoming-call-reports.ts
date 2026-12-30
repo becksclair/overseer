@@ -12,7 +12,6 @@ import {
   PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS,
   PHONE_INBOX_SUMMARY_MAX,
   type EventEnvelope,
-  type VoiceLocale,
   type VoiceTrouble,
   voiceTurnLeg,
 } from "@overseer/protocol";
@@ -24,11 +23,12 @@ import {
   callerMessageTurnId,
   lastRequest,
   legSources,
-  newestOwnerSession,
   quoted,
   toldSources,
 } from "./caller-messages.ts";
+import { ownerLanguage } from "./card-language.ts";
 import type { IncomingCallWork } from "./job-alerts.ts";
+import { newestOwnerSession } from "./owner-sessions.ts";
 import { isAfterCall, type Ledger } from "./ledger.ts";
 import { inOneTransaction } from "./leg-reads.ts";
 import {
@@ -243,8 +243,6 @@ export class IncomingCallReports {
     private readonly options: {
       ledger: Ledger;
       read?: IncomingCallReader | undefined;
-      /** The language that the owner has their conversation in. */
-      localeOf: (sessionId: string) => VoiceLocale | undefined;
       scrub: (text: string) => string;
       timeZone?: string | undefined;
       publish: (event: EventEnvelope) => void;
@@ -451,8 +449,7 @@ export class IncomingCallReports {
     const isHeard = transcript.some(({ role }) => role === "caller");
     const isUnspoken = !!trouble && !spoken.some(({ type }) => type === "AssistantTurnFinal");
 
-    const reader = newestOwnerSession(this.#database);
-    const locale = (reader && this.options.localeOf(reader)) || "en";
+    const locale = ownerLanguage(ledger);
     const text = TEXTS[locale];
     const { timeZone } = this.options;
     const clock = (time: string, style: Intl.DateTimeFormatOptions) =>

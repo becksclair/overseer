@@ -1326,22 +1326,25 @@ describe("a brain generation's system prompt", () => {
   });
 });
 
-test("the chat prompt is Kate with the owner's guidance, and none of the operator's", () => {
-  const base = loadBundledPersonas().get("base");
-  const chat = brainChatPrompt("Keep receipts.", true, true);
-  const legwork = brainForegroundPrompt(base, "Keep receipts.", true, true);
-  expect(chat).toStartWith(kateTextPrompt());
-  // Everything between who is speaking and the limits is the same guidance.
-  const guidance = legwork.slice(
-    legwork.indexOf("Owner guidance"),
-    legwork.indexOf("Act only within the authority"),
-  );
-  expect(guidance).toContain("Keep receipts.");
-  expect(chat).toContain(guidance);
-  expect(chat).toContain("```editable-table");
-  for (const part of [base.raw.operator, "operator brain", "never impersonate", "read back"])
-    expect(chat).not.toContain(part);
-});
+test.each(["en", "es-ES"] as const)(
+  "the chat prompt in %s is Kate with the owner's guidance, and none of the operator's",
+  (language) => {
+    const base = loadBundledPersonas().get("base");
+    const chat = brainChatPrompt(language, "Keep receipts.", true, true);
+    const legwork = brainForegroundPrompt(base, "Keep receipts.", true, true);
+    expect(chat).toStartWith(kateTextPrompt(language));
+    // Everything between who is speaking and the limits is the same guidance.
+    const guidance = legwork.slice(
+      legwork.indexOf("Owner guidance"),
+      legwork.indexOf("Act only within the authority"),
+    );
+    expect(guidance).toContain("Keep receipts.");
+    expect(chat).toContain(guidance);
+    expect(chat).toContain("```editable-table");
+    for (const part of [base.raw.operator, "operator brain", "never impersonate", "read back"])
+      expect(chat).not.toContain(part);
+  },
+);
 
 /** What follows in a prompt that begins with who she is. */
 function afterHer(prompt: string, who: string) {
@@ -1352,9 +1355,11 @@ function afterHer(prompt: string, who: string) {
 test("on the owner's calls Kate does the work herself, and on nobody else's", () => {
   const personas = loadBundledPersonas();
   const guided = ["Keep receipts.", true, true] as const;
-  const chat = afterHer(brainChatPrompt(...guided), kateTextPrompt());
+  const chat = afterHer(brainChatPrompt("en", ...guided), kateTextPrompt("en"));
   for (const [id, language] of [
     ["sky", "en"],
+    ["base", "en"],
+    ["renata", "it-IT"],
     ["marta", "es-ES"],
   ] as const) {
     const persona = personas.get(id);
@@ -1370,7 +1375,7 @@ test("on the owner's calls Kate does the work herself, and on nobody else's", ()
     expect(withOthers).not.toContain(persona.raw.operator);
     expect(withOthers).not.toContain("Bex");
   }
-  for (const id of ["base", "kate-public", "marta-public", "renata-public"]) {
+  for (const id of ["kate-public", "marta-public", "renata-public"]) {
     const persona = personas.get(id);
     const prompt = brainForegroundPrompt(persona, ...guided);
     expect(prompt).toStartWith("You are Overseer's operator brain.");

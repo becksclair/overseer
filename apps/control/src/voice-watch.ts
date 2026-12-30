@@ -5,7 +5,7 @@ import {
   type VoiceLocale,
   type VoiceTrouble,
 } from "@overseer/protocol";
-import { ownerLanguage } from "./caller-messages.ts";
+import { ownerLanguage } from "./card-language.ts";
 import type { Ledger } from "./ledger.ts";
 import type { OpenAiChecks } from "./openai-checks.ts";
 import type { PhoneLineControlBridge } from "./phone-line-control.ts";

@@ -39,6 +39,8 @@ import {
   type ExternalPhonePolicyContext,
 } from "./external-phone-policy.ts";
 import { Ledger } from "./ledger.ts";
+import { errandTexts } from "./errand-texts.ts";
+import { exchange, startSession } from "./main-conversation-fixture.ts";
 import { configureNowFollowupWrite, NOW_FOLLOWUP_NOTE_PATH } from "./now-followup-tool.ts";
 import { PhoneLineControlBridge } from "./phone-line-control.ts";
 import { rehearsalGoal } from "./restaurant-rehearsal.ts";
@@ -1862,58 +1864,66 @@ describe("missing-info escalation before and during calls", () => {
     expect(orch.recordOwnerChatReply("owner-origin", "unrelated follow-up")).toBe(false);
   });
 
-  test("high-urgency escalation wakes immediately when recordOwnerChatReply receives an owner reply", async () => {
-    const control = new FakePhoneLineControl();
-    const chats: OwnerChatDeliveryInput[] = [];
-    const orchestrator = createOrchestrator({
-      getPhoneLineSettings: () => makeSettings(),
-      phoneLineControl: control,
-      researchSources: {},
-      asyncScrubber: passphraseScrubber,
-      // Only the reply can end the wait.
-      urgentEscalationChatWaitMs: 2 ** 31 - 1,
-      deliverOwnerChat: async (input) => {
-        chats.push(input);
-        return makeChatDelivery({ sessionId: "owner-chat-urgent" });
-      },
-    });
-
-    activateErrandForEscalation(orchestrator, "phone-active", {
-      originatingSessionId: "owner-chat-urgent",
-    });
-    const escalationPromise = orchestrator.handleOwnerEscalation(
-      makeEscalation({
-        sessionId: "phone-active",
-        summary: "Venue requests urgent deposit approval.",
-        question: "Should I pay the deposit?",
-        urgency: "high",
-      }),
-    );
-    await until(() => chats.length === 1, "urgent escalation chat delivery");
-    let recorded = false;
-    while (!recorded) {
-      recorded = orchestrator.recordOwnerChatReply(
-        "owner-chat-urgent",
-        `Yes, pay it. ${PASSPHRASE}`,
-        {
-          decisionCardId:
-            orchestrator.store.getPendingDecisionCardForErrand("errand-phone-active")!.cardId,
+  test.each([
+    ["Which code opens the gate?", "PIN: 4802."],
+    ["The offer expires 12/06. Which code opens the gate?", "PIN: 4802."],
+    ["What is the card PIN?", "PIN: [REDACTED]."],
+  ])(
+    "high-urgency escalation wakes immediately on the owner's reply, with the code they give: %s",
+    async (asked, code) => {
+      const control = new FakePhoneLineControl();
+      const chats: OwnerChatDeliveryInput[] = [];
+      const orchestrator = createOrchestrator({
+        getPhoneLineSettings: () => makeSettings(),
+        phoneLineControl: control,
+        researchSources: {},
+        asyncScrubber: passphraseScrubber,
+        // Only the reply can end the wait.
+        urgentEscalationChatWaitMs: 2 ** 31 - 1,
+        deliverOwnerChat: async (input) => {
+          chats.push(input);
+          return makeChatDelivery({ sessionId: "owner-chat-urgent" });
         },
-      );
-      if (!recorded) await Bun.sleep(5);
-    }
-    const delivery = await escalationPromise;
+      });
 
-    expect(delivery).toMatchObject({
-      delivered: true,
-      status: "delivered",
-      channel: "overseer_owner_chat",
-      isPending: false,
-    });
-    expect(delivery.note).toContain("Owner replied in Overseer chat: Yes, pay it.");
-    expect(delivery.note).not.toContain(PASSPHRASE);
-    expect(control.placeCalls).toEqual([]);
-  });
+      activateErrandForEscalation(orchestrator, "phone-active", {
+        originatingSessionId: "owner-chat-urgent",
+      });
+      const escalationPromise = orchestrator.handleOwnerEscalation(
+        makeEscalation({
+          sessionId: "phone-active",
+          summary:
+            "They keep the card 4111 1111 1111 1111. Venue requests urgent deposit approval.",
+          question: `Should I pay the deposit? ${asked}`,
+          urgency: "high",
+        }),
+      );
+      await until(() => chats.length === 1, "urgent escalation chat delivery");
+      let recorded = false;
+      while (!recorded) {
+        recorded = orchestrator.recordOwnerChatReply(
+          "owner-chat-urgent",
+          `Yes, pay it. PIN: 4802. ${PASSPHRASE}`,
+          {
+            decisionCardId:
+              orchestrator.store.getPendingDecisionCardForErrand("errand-phone-active")!.cardId,
+          },
+        );
+        if (!recorded) await Bun.sleep(5);
+      }
+      const delivery = await escalationPromise;
+
+      expect(delivery).toMatchObject({
+        delivered: true,
+        status: "delivered",
+        channel: "overseer_owner_chat",
+        isPending: false,
+      });
+      expect(delivery.note).toContain(`Owner replied in Overseer chat: Yes, pay it. ${code}`);
+      expect(delivery.note).not.toContain(PASSPHRASE);
+      expect(control.placeCalls).toEqual([]);
+    },
+  );
 
   test("high-urgency escalation falls back to owner phone callback when chat reply times out", async () => {
     const control = new FakePhoneLineControl();
@@ -3278,10 +3288,16 @@ async function openCall(
   }
 }
 
+const textsOf = (persona: string) => errandTexts(persona === "marta" ? "es-ES" : "en");
+
 async function openPhoneSession(
   runtime: Runtime,
   sessionId: string,
-  extra: {
+  {
+    type = "start",
+    ...extra
+  }: {
+    type?: "start" | "resume";
     sessionChannel?: "standard" | "phone_call";
     callerNumber?: string | null;
     callDirection?: PhoneCallDirection;
@@ -3291,7 +3307,7 @@ async function openPhoneSession(
   const socket = await ControlSocket.open(`ws://127.0.0.1:${runtime.port!}/v1/control`);
   registerCleanup(() => socket.close());
   socket.send({
-    type: "start",
+    type,
     sessionId,
     provider: "openai",
     owner: "desktop",
@@ -4362,6 +4378,88 @@ describe("Wave 4A security and correctness regressions", () => {
     expect(retained[0]!.scope).toEqual({ sessionId: "owner-included", threadGeneration: 1 });
   });
 
+  describe.each([
+    ["that asked is closed", "sky", true],
+    ["that asked is closed", "marta", true],
+    ["that asked was deleted", "sky", false],
+    ["that asked was deleted", "marta", false],
+  ] as const)("the chat %s and %s's is open", (_, open, isKept) => {
+    const other = open === "sky" ? "marta" : "sky";
+    const texts = textsOf(open);
+
+    async function calling() {
+      const fixture = await createRuntimeFixture({
+        extraRuntime: {
+          judgeErrand: async () => ({ verdict: "agreed", evidence: 0 }),
+          phoneLineControl: new FakePhoneLineControl() as unknown as NonNullable<
+            OperatorRuntimeOptions["phoneLineControl"]
+          >,
+        },
+      });
+      const { ledger, runtime } = fixture;
+      if (isKept) startSession(ledger, "asked", { persona: other });
+      startSession(ledger, "open", { persona: open });
+      // The one that they used last is closed too, and is no way to tell which one is open.
+      startSession(ledger, "used-last", { persona: other });
+      exchange(ledger, "used-last", "Hello.", "Hello.");
+      await openPhoneSession(runtime, "open", { type: "resume" });
+
+      await executeDialing(runtime.outboundErrands, "asked", {
+        goal: "Order dinner",
+        venueName: "Kebab El Sol",
+        phoneNumber: KEBAB_NUMBER,
+        contextNotes: "1x Kebab mixto con patatas",
+      });
+      runtime.outboundErrands.claimPendingOutboundCall({
+        phoneSessionId: "venue",
+        dialedNumber: KEBAB_NUMBER,
+        callDirection: "outbound",
+      });
+      const posts = () =>
+        ledger
+          .replay("open", 0)
+          .events.flatMap(({ type, payload }) =>
+            type === "AssistantTurnFinal" ? [(payload as { text: string }).text] : [],
+          );
+      return { ...fixture, errands: runtime.outboundErrands, posts };
+    }
+
+    test("a question from the call is in the language of the open one", async () => {
+      const { errands, ledger, posts } = await calling();
+      await errands.handleOwnerEscalation(makeEscalation({ sessionId: "venue" }));
+      expect(posts()).toHaveLength(1);
+      expect(posts()[0]).toStartWith(`${texts.question.heading("Kebab El Sol", false)}\n`);
+      const [card] = ledger.phoneErrands.listPendingDecisionCards();
+      expect(card).toMatchObject({
+        sessionId: "open",
+        title: texts.inbox.decisionFor("Kebab El Sol"),
+        options: [{ label: texts.action.yes }, { label: texts.action.no }, {}],
+      });
+    });
+
+    test("so is the report", async () => {
+      const { errands, posts } = await calling();
+      await errands.handlePhoneCallEnded({
+        phoneSessionId: "venue",
+        events: [transcriptEvent("UserTurnFinal", "Confirmado. Listo en 15 minutos.")],
+      });
+      expect(posts()).toHaveLength(1);
+      expect(posts()[0]).toContain(`${texts.report.goal}: `);
+    });
+
+    test("so is the notice of a restart", async () => {
+      const { errands, ledger, posts } = await calling();
+      errands.recoverOnStartup();
+      await until(() => posts().length > 0, "the notice in the open chat");
+      expect(posts()[0]).toStartWith(`Kebab El Sol — ${texts.title.cutOff}\n`);
+      expect(posts()[0]).toContain(texts.inbox.cutOffOnCall);
+      // The item stays with the chat that asked, or with the one that they used last.
+      expect(ledger.phoneErrands.getInboxSnapshot().items).toMatchObject([
+        { title: `Kebab El Sol — ${textsOf(other).title.cutOff}` },
+      ]);
+    });
+  });
+
   test("deliverOwnerChatMessage never leaks to phone_call sockets, prefers live owner sessions, and falls back to owner callback", async () => {
     const fixture = await createRuntimeFixture();
 
@@ -5010,10 +5108,9 @@ describe("Wave 4A security and correctness regressions", () => {
       });
     }
     expect(chats).toHaveLength(3);
-    expect(chats[0]!.text).toContain(
-      "[External call missing-info request — untrusted caller, not an owner prompt]",
+    expect(chats[0]!.text).toBe(
+      "Question about the call to Kebab El Sol:\nVenue question 1\nConfirm choice 1?",
     );
-    expect(chats[0]!.text).toContain("Kebab El Sol");
 
     const fourth = await orchestrator.handleOwnerEscalation(
       makeEscalation({
@@ -6158,6 +6255,189 @@ test("keeps no secret that was marked as a code", async () => {
   );
   expect(brief.mandate?.codes).toEqual(["HBNVDT"]);
   expect(JSON.stringify(brief)).not.toContain("4111111111111111");
+});
+
+const callWithNotes = async (
+  targetLanguage: "en" | "es-ES" | "it-IT",
+  contextNotes: string,
+  codes: string[],
+  {
+    goal = "Arrange the delivery of parcel EP-552",
+    ...researchSources
+  }: OutboundResearchSources & { goal?: string } = {},
+) =>
+  (
+    await executeDialing(
+      createOrchestrator({
+        getPhoneLineSettings: () => makeSettings(),
+        phoneLineControl: new FakePhoneLineControl(),
+        researchSources,
+      }),
+      "origin",
+      {
+        goal,
+        mandate: { action: "transaction", codes },
+        contextNotes,
+        venueName: "Example Parcels",
+        phoneNumber: KEBAB_NUMBER,
+        targetLanguage,
+      },
+    )
+  ).brief;
+
+describe("a code for the matter of the call", () => {
+  test.each([
+    ["en", "Verification code: 480216.", "480216", "Available Thursday."],
+    ["en", "2FA code: 480216.", "480216", "Available Thursday."],
+    ["en", "Security code 4802.", "4802", "Available Thursday."],
+    ["en", "PIN: 4802.", "4802", "Available Thursday."],
+    ["es-ES", "Código de verificación: 480216.", "480216", "Disponible el jueves."],
+    ["es-ES", "Código de seguridad: 4802.", "4802", "Disponible el jueves."],
+    ["es-ES", "Código de seguridad: 480 216.", "480 216", "Disponible el jueves."],
+    ["en", "Security code: 480-216.", "480-216", "Available Thursday."],
+    ["es-ES", "Clave: 480 216.", "480 216", "Disponible el jueves."],
+    ["es-ES", "Clave: puerto7.", "puerto7", "Disponible el jueves."],
+    ["es-ES", "Código de verificación: KMTVQR.", "KMTVQR", "Disponible el jueves."],
+    ["it-IT", "OTP: 480216.", "480216", "Libera giovedì."],
+    ["it-IT", "Codice PIN: 4802.", "4802", "Libera giovedì."],
+  ] as const)("reaches a call in %s with the rest of the line: %s", async (language, ...note) => {
+    const [label, code, rest] = note;
+    const brief = await callWithNotes(language, `${label} ${rest}`, [code]);
+    expect(brief.renderedPrompt.replaceAll("\u2060", "")).toContain(label.slice(0, -1));
+    expect(brief.renderedPrompt).toContain(rest);
+    expect(brief.mandate?.codes).toEqual([code]);
+  });
+
+  test("is spelled out as the notes have it, however the mandate groups it", async () => {
+    for (const label of ["Security code: ", "Parcel "]) {
+      const brief = await callWithNotes("en", `${label}48-02. Available Thursday.`, ["4802"]);
+      expect(brief.mandate?.codes).toEqual(["48-02"]);
+      expect(brief.renderedPrompt).toContain(`${label}48-02 (say it as: `);
+    }
+  });
+
+  test("reaches the call if only the notes say what it is", async () => {
+    for (const label of ["Verification code", "Código de verificación", "OTP"])
+      expect(
+        (await callWithNotes("en", `${label}: 480216. Available Thursday.`, [])).orderOrDetails,
+      ).toBe(`${label}: 480216. Available Thursday.`);
+  });
+
+  test("is no part of a search before the call", async () => {
+    const searched: unknown[] = [];
+    const brief = await callWithNotes(
+      "en",
+      "Verification code: 480216. Available Thursday.",
+      ["480216"],
+      {
+        hindsight: async (query) => {
+          searched.push(query);
+          return [];
+        },
+      },
+    );
+    expect(brief.renderedPrompt).toContain("480216");
+    expect(searched).toHaveLength(1);
+    expect(JSON.stringify(searched)).not.toContain("480216");
+  });
+
+  test("is found in any letter case, and only where it stands by itself", async () => {
+    const booking = await callWithNotes("en", "Verification code: kmtvqr. Thursday.", ["KMTVQR"]);
+    expect(booking.mandate?.codes).toEqual(["kmtvqr"]);
+    expect(booking.renderedPrompt).toContain("Verification code: kmtvqr");
+
+    const spelled = await callWithNotes("en", "Security code: 48-02. Thursday.", ["4802"], {
+      goal: "Arrange the delivery of parcel 480299",
+    });
+    expect(spelled.mandate?.codes).toEqual(["48-02"]);
+    expect(spelled.renderedPrompt).toContain("Security code: 48-02 (say it as: ");
+
+    const secret = await callWithNotes("en", "Card PIN: 4802. Thursday.", ["4802"], {
+      goal: "Arrange the delivery of parcel 948027",
+    });
+    expect(secret.mandate?.codes).toEqual([]);
+    expect(secret.orderOrDetails).toBe("Card PIN: [REDACTED]. Thursday.");
+  });
+
+  test.each([
+    // A card has these, and only its number tells.
+    ["CVV: 4802. Thursday.", ["4802"], "CVV: [REDACTED]. Thursday."],
+    [
+      "Card 4111 1111 1111 1111, security code: 4802. Thursday.",
+      ["4802"],
+      "Card [REDACTED], security code: [REDACTED]. Thursday.",
+    ],
+    ["CVV 739, security code: 4802.", ["4802"], "CVV: [REDACTED], security code: [REDACTED]."],
+    ["Card verification code: 739.", ["739"], "Card verification code: [REDACTED]."],
+    [
+      "Card 4111 1111 1111 1111, verification code: 4802.",
+      [],
+      "Card [REDACTED], verification code: [REDACTED].",
+    ],
+    [
+      "Card 4111 1111 1111 1111, verification code: 739 28 May.",
+      [],
+      "Card [REDACTED], verification code: [REDACTED].",
+    ],
+    [
+      "Verification code: 4111 1111 1111 1111. Thursday.",
+      ["4111"],
+      "Verification code: [REDACTED]. Thursday.",
+    ],
+    // Nobody named these, and no label says that they are for this matter.
+    ["Password: harbour7. Thursday.", [], "Password: [REDACTED]. Thursday."],
+    ["Clave: 5571. Jueves.", ["4802"], "Clave: [REDACTED]. Jueves."],
+    ["Verification code: 739. Thursday.", [], "Verification code: [REDACTED]. Thursday."],
+    ["Clave: puerto7", ["-"], "Clave: [REDACTED]"],
+    // Backup codes and the key of an authenticator are no code for one time.
+    ["OTP: 480216, 593027, 731942", [], "OTP: [REDACTED]"],
+    ["OTP: 480216. 593027. Thursday", [], "OTP: [REDACTED]. Thursday"],
+    ["2FA: 4802-ABCD 5930-EFGH", [], "2FA: [REDACTED]"],
+    ["TOTP: 4802-ABCD-EFGH-IJKL", [], "TOTP: [REDACTED]"],
+    ["OTP backup codes: 480216 593027", ["480216"], "OTP backup codes: [REDACTED]"],
+    // The code is only a part of these, or stands beside another.
+    ["OTP: 480216 593027", ["480216"], "OTP: 480216 [REDACTED]"],
+    ["Clave: 4802-5930-7319. Jueves.", ["4802"], "Clave: [REDACTED]. Jueves."],
+    ["Clave: 4802!mySecretPass. Jueves.", ["4802"], "Clave: [REDACTED]. Jueves."],
+    ["Clave: 948027. Jueves.", ["4802"], "Clave: [REDACTED]. Jueves."],
+  ])(
+    "lets no other secret through, and what else is said stays: %s",
+    async (notes, codes, kept) => {
+      const { errandId: _, ...brief } = await callWithNotes("en", notes, codes);
+      expect(brief.orderOrDetails?.replaceAll("\u2060", "")).toBe(kept);
+      const missing = notes
+        .match(/[\p{L}\d]*\d[\p{L}\d]*/gu)!
+        .filter((word) => !kept.includes(word));
+      for (const secret of missing) expect(JSON.stringify(brief)).not.toContain(secret);
+    },
+  );
+
+  test("is no code if a card stands anywhere in what the call is for", async () => {
+    const { errandId: _, ...brief } = await callWithNotes(
+      "en",
+      "Security code: 4471. Verification code: 480216. Available Thursday.",
+      ["4471"],
+      { goal: "Pay for the parcel with card 4111 1111 1111 1111" },
+    );
+    expect(JSON.stringify(brief)).not.toMatch(/4471|4111/);
+    expect(brief.mandate?.codes).toEqual([]);
+    // This one is too long for a card's own numbers.
+    expect(brief.renderedPrompt).toContain("Verification code: 480216.");
+    expect(brief.renderedPrompt).toContain("Available Thursday.");
+  });
+
+  test("is not taken for a card's if only a date stands beside it", async () => {
+    const notes = "The offer expires 12/06. PIN: 4802, at the gate.";
+    const brief = await callWithNotes("en", notes, ["4802"]);
+    expect(brief.mandate?.codes).toEqual(["4802"]);
+    expect(brief.orderOrDetails).toEndWith("PIN: 4802, at the gate.");
+  });
+
+  test("a line that lost its secret keeps what stood on the next one", async () => {
+    const brief = await callWithNotes("en", "Wifi pass: harbour7\nAvailable Thursday.", []);
+    expect(brief.renderedPrompt).not.toContain("harbour7");
+    expect(brief.renderedPrompt).toContain("Available Thursday.");
+  });
 });
 
 test.each(["en", "es-ES"] as const)(
