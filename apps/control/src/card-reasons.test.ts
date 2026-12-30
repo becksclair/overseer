@@ -370,3 +370,60 @@ test("a card says in what a message differs from the one that was approved", () 
   const copied = notAsApproved(written, { ...written, bcc: [{ email: "lee@example.com" }] });
   expect(copied.en).toContain("different: who it goes to (before: nora@example.com).");
 });
+
+const address = { email: "team@example.com" };
+test.each([
+  [
+    "email role",
+    mail({ to: [address] }),
+    mail({ to: [], cc: [address] }),
+    ["To: team@example.com", "Cc: team@example.com"],
+    ["Para: team@example.com", "Cc: team@example.com"],
+    ["A: team@example.com", "Cc: team@example.com"],
+  ],
+  [
+    "email name",
+    mail({ to: [{ ...address, name: "Blue" }] }),
+    mail({ to: [{ ...address, name: "Green" }] }),
+    ["Blue", "Green"],
+    ["Blue", "Green"],
+    ["Blue", "Green"],
+  ],
+  [
+    "chat kind",
+    chat({ kind: "person", name: "Team" }),
+    chat({ kind: "group", name: "Team" }),
+    ["person", "group"],
+    ["persona", "grupo"],
+    ["persona", "gruppo"],
+  ],
+  [
+    "details without a visible difference",
+    chat({ kind: "person", name: "123" }),
+    chat({ kind: "person", number: "123" }),
+    ["the recipient details"],
+    ["los datos del destinatario"],
+    ["i dati del destinatario"],
+  ],
+] as const)(
+  "only the record explains a change of %s behind identical labels",
+  (_, before, after, en, es, it) => {
+    const differs = whatDiffers(before, after);
+    const card = notAsApproved(before, after);
+    for (const [locale, expected, heading] of [
+      ["en", en, "who it goes to (before:"],
+      ["es-ES", es, "a quién va (antes:"],
+      ["it-IT", it, "i destinatari (prima:"],
+    ] as const) {
+      if (expected.length === 1) expect(differs[locale]).toBe(expected[0]);
+      else {
+        expect(differs[locale]).toContain(expected[0]);
+        expect(differs[locale].indexOf(expected[1])).toBeGreaterThan(
+          differs[locale].indexOf(expected[0]),
+        );
+      }
+      expect(card[locale]).toContain(heading);
+    }
+    expect(card.exact).toContain(differs.en);
+  },
+);
