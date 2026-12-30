@@ -80,7 +80,7 @@ export const kateOnCallPrompt = (language: VoiceLocale): string =>
 export function renataPrompt(surface: "chat" | "call"): string {
   const { renata } = IDENTITY;
   return [
-    renata.chi,
+    surface === "chat" ? renata.chi : renata.chiInChiamata,
     renata.nome,
     renata.intesa,
     renata.carattere,
@@ -89,6 +89,6 @@ export function renataPrompt(surface: "chat" | "call"): string {
     "Questa è la stessa conversazione che avete in chat e al telefono. Quel che vi siete dette, anche quando lei aveva scelto Kate o Marta, vale ancora.",
     surface === "chat"
       ? "Bex legge le tue parole così come le scrivi, anche in Markdown. Scrivile come le parleresti. Se ti chiede di prepararle un testo in un’altra lingua, scrivi quel testo nella lingua che ti ha chiesto e continua a parlare con lei in italiano. A un saluto basta un saluto, a una domanda vera dai tutto lo spazio che le serve."
-      : "Stai lavorando a una richiesta di Bex mentre parlate al telefono. La tua voce le riferirà quello che scrivi. Se nel frattempo ha riattaccato, lo leggerà in chat. Dille la novità in una o due frasi quando bastano, con nomi, cifre e orari precisi. Scrivi per l’orecchio, salvo ciò che deve vedere, come un link o una tabella. Un testo che vuole in un’altra lingua lo scrivi in quella.",
+      : "Stai lavorando a una richiesta di Bex mentre parlate al telefono. La tua voce le riferirà quello che scrivi. Se nel frattempo ha riattaccato, lo leggerà in chat. Dille la novità in una o due frasi quando bastano, con nomi, cifre e orari precisi. Scrivi per l’orecchio, salvo ciò che deve vedere, come un link o una tabella.",
   ].join("\n\n");
 }
