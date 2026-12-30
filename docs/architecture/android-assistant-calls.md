@@ -8,7 +8,7 @@ The phone's assistant button starts a call over whatever is on the screen, witho
 | ------------------------------------------------ | ------------------------------------------------------------------------ |
 | Any other app, the home screen or recent apps    | The call window, and the call in the status bar where Android has a chip |
 | The same places after **Hide**                   | A small window with the portrait and a button that ends the call         |
-| Overseer                                         | The normal call view. The window goes away                               |
+| Overseer                                         | The normal call view. The window goes away once that view is up          |
 | The lock screen                                  | The call notification. The window comes back when the phone is unlocked  |
 | Anywhere the window cannot open or does not stay | The call notification comes up by itself and stays on the screen         |
 
@@ -22,13 +22,13 @@ A call that began in the app shows in the same ways while the owner is in anothe
 
 The window takes no focus. Back, the keyboard and the system bars belong to the app below, and only the painted part takes touches. It is part of screenshots, because a protected window would black out every screenshot that the owner takes during a call.
 
-A second press shows the same call again and offers the text of the new screen. See [screen context](android-assistant-screen-context.md).
+A second press shows the same call again and offers the text of the new screen. In Overseer itself the window leaves again after a moment. See [screen context](android-assistant-screen-context.md).
 
 ## One call, two owners
 
 `AssistantVoice` runs the call while the app is away, and the app's plugins run it once the page is in front. The call itself does not change hands: its foreground service, audio route, media connection, session and start time are objects that pass from one owner to the other. The new owner opens its own control connection with the same `voiceCallId`, which the daemon takes as a resume with a higher `connectionEpoch`. The media does not depend on that connection, so the audio goes on while it changes.
 
-- **The app opens during a call.** The page asks for the call with `takeOver` and gets it when the call is up and the app is in front. A call that is still connecting stays with `AssistantVoice` until then.
+- **The app opens during a call.** The page asks for the call with `takeOver` and gets it when the call is up and the app is in front. A call that is still connecting stays with `AssistantVoice` until then. The window stays until the page listens to the media (`adopt`), so there is always a button that ends the call. If the call ends before that, the native side ends it and tells the page.
 - **The app goes to the background.** The page keeps the call, and the window shows it.
 - **The app is swiped away or its activity is destroyed.** `giveBack` returns a call that came from the button, and it goes on. A call that began in the app ends, as it always did.
 - **Android ends the process.** The microphone and the media end with it, so no call is left that nobody shows.
