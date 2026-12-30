@@ -4,7 +4,11 @@ import type { AndroidThreadConnection } from "./thread-connection.ts";
 
 type Activity = NonNullable<ChatTimelineOptions["sceneActivity"]>;
 
-export function deviceSceneActivity(read: Activity["read"]) {
+export function deviceSceneActivity(
+  read: Activity["read"],
+  here?: (watch: string) => Promise<boolean>,
+) {
+  const layouts = new Map<string, () => void>();
   const listeners = new Set<() => void>();
   const conversation = new Set<() => void>();
   let state = read();
@@ -18,6 +22,24 @@ export function deviceSceneActivity(read: Activity["read"]) {
       conversation.add(notify);
       return () => conversation.delete(notify);
     },
+    changed(watch: string) {
+      layouts.get(watch)?.();
+    },
+    watchLayout:
+      here &&
+      ((watch: string, changed: () => void) => {
+        const owner = state.connection;
+        layouts.set(watch, changed);
+        return {
+          renew: async () =>
+            owner && state.connection === owner && state.onCall && !state.covered
+              ? here(watch)
+              : false,
+          stop: () => {
+            layouts.delete(watch);
+          },
+        };
+      }),
     received(type: EventEnvelope["type"]) {
       switch (type) {
         case "UserTurnFinal":

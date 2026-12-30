@@ -1378,11 +1378,15 @@ const attention = createAttentionReporter({
   cards: () => (isChatInView() ? waitingCards() : []),
   send: sendControl,
 });
-const sceneActivity = deviceSceneActivity(() => ({
-  connection: thread.ready ? thread.identity : undefined,
-  covered: !!document.documentElement.dataset.panel,
-  onCall: voiceCall.phase === "active",
-}));
+const sceneActivity = deviceSceneActivity(
+  () => ({
+    connection: thread.ready ? thread.identity : undefined,
+    covered: !!document.documentElement.dataset.panel,
+    onCall: voiceCall.phase === "active",
+  }),
+  async (watch) =>
+    (await Native.sendControl({ message: JSON.stringify({ type: "scene.here", watch }) })).sent,
+);
 function checkView() {
   sceneActivity.update();
   seenReporter.check();
@@ -2183,6 +2187,10 @@ async function onControlMessage(raw: string) {
   }
   if (message.type === "reminders.changed" && typeof message.watch === "string") {
     if (!suspended) reminderStrip.changed(message.watch);
+    return;
+  }
+  if (message.type === "scene.changed" && typeof message.watch === "string") {
+    sceneActivity.changed(message.watch);
     return;
   }
   if (message.type === "phone_inbox.changed") {

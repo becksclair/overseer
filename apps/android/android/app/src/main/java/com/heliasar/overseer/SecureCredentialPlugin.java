@@ -112,7 +112,7 @@ public class SecureCredentialPlugin extends Plugin {
         "phone_line.active_call.get", "phone_line.active_call.whisper", "phone_line.active_call.hangup",
         "phone_line.active_call.take_over",
         "btw.ask", "btw.cancel", "approval.file.request", "session.call.brief", "conversation.seen",
-        "conversation.answer", "conversation.attention",
+        "conversation.answer", "conversation.attention", "scene.here",
         "client.delivery.read", "client.delivery.ack", "client.late_outcome.retrieve", "client.command.lookup",
         "client.live_video.stats"
     );
@@ -2863,6 +2863,10 @@ public class SecureCredentialPlugin extends Plugin {
         try {
             JSONObject value = new JSONObject(message);
             String type = value.getString("type");
+            if ("scene.here".equals(type) && !foreground) {
+                call.reject("Scene is no longer visible");
+                return;
+            }
             if (!COMMAND_TYPES.contains(type))
                 throw new IllegalArgumentException("Unsupported Android command");
             if ("SessionReset".equals(type) || type.startsWith("HistoryDelete")) {
