@@ -918,40 +918,25 @@ const digitPairs = (code: string) => {
 };
 
 /**
- * The codes that the assistant gave: she had them from the errand or from her work before she said
- * them, and nothing like them had come from the venue. Any other may be one that she reads back
- * after the transcript missed theirs.
+ * The codes that her work on the call found. "Saved under QF-3085" can be one that the venue gave, so
+ * a code counts only if nothing like it had been said by then. The venue's may be written down badly.
  */
-function herCodes(
+const foundCodes = (
   turns: readonly TranscriptTurn[],
-  { mandate, workAnswers = [] }: PhoneOutcomeExtractionContext,
-) {
-  const errandCodes = (mandate?.codes ?? []).map(plainCode);
-  const found = workAnswers.map(({ text, turnIndex }) => ({
-    turnIndex,
-    codes: writtenCodes(text),
-  }));
-  /** Every two digits in a row that the venue said. Theirs may be written down badly. */
-  const theirs = new Set<string>();
-  const hers = new Set<string>();
-  for (const { speaker, text, turnIndex } of turns) {
-    if (speaker === "venue") {
-      for (const group of writtenCodes(text, 1))
-        for (const pair of digitPairs(group)) theirs.add(pair);
-      continue;
-    }
-    const had = errandCodes.concat(
-      ...found.filter((answer) => answer.turnIndex <= turnIndex).map(({ codes }) => codes),
+  { workAnswers = [] }: PhoneOutcomeExtractionContext,
+) =>
+  workAnswers.flatMap(({ text, turnIndex }) => {
+    const before = turns.slice(0, turnIndex);
+    const said = new Set(before.flatMap((turn) => writtenCodes(turn.text)));
+    const theirs = new Set(
+      before.flatMap((turn) =>
+        turn.speaker === "venue" ? digitPairs(writtenCodes(turn.text, 1).join("")) : [],
+      ),
     );
-    for (const code of writtenCodes(text))
-      if (
-        had.some((one) => one.includes(code)) &&
-        !digitPairs(code).some((pair) => theirs.has(pair))
-      )
-        hers.add(code);
-  }
-  return [...hers];
-}
+    return writtenCodes(text).filter(
+      (code) => !said.has(code) && !digitPairs(code).some((pair) => theirs.has(pair)),
+    );
+  });
 
 /**
  * The codes to ask the reviewer about. None on an Italian call: "sei" is six and "you are", so "tre
@@ -976,7 +961,7 @@ function reviewedCodes(
   context: PhoneOutcomeExtractionContext,
 ) {
   const owners = ownersCodes(context);
-  const hers = herCodes(turns, context);
+  const found = foundCodes(turns, context);
   const { codes: spoken, forms } = spokenCodes(turns, context);
   const sure = reviewed.flatMap((one) => (one.sure ? [one.code] : []));
   const takenBack = reviewed.flatMap(({ code, corrected }) =>
@@ -1000,10 +985,9 @@ function reviewedCodes(
   return {
     codes: settled.filter((code) => !isPiece(code, settled.concat(longer, unsure))),
     doubtful: doubtful
+      .filter((code) => !found.includes(code) && !isPiece(code, found))
       .concat(unsure)
-      .filter(
-        (code, _, all) => !hers.includes(code) && !isPiece(code, all.concat(settled, owners, hers)),
-      ),
+      .filter((code, _, all) => !isPiece(code, all.concat(settled, owners))),
     takenBack: takenBack.filter(
       (code) =>
         !isPiece(

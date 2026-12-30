@@ -133,7 +133,15 @@ test("a code keeps the hyphens it is written or said with", () => {
     ["SN 55027", "SN55027", "SN55027"],
     // These only keep the figures apart, and the dash stands before the code.
     ["It is 5-5-0-2-7.", "55027", "55027"],
+    ["It is 5-5-0-27.", "55027", "55027"],
     ["Dash 4567", "4567", "4567"],
+    ["SN - 55027", "SN55027", "SN-55027"],
+    ["S-N-5-5-0-2-7", "SN55027", "SN55027"],
+    // One of them has it, whichever comes first.
+    ["SN55027, SN-55027", "SN55027", "SN-55027"],
+    ["SN-55027, SN55027", "SN55027", "SN-55027"],
+    ["QF3085: cu, efe, guion, tres cero ocho cinco", "QF3085", "QF-3085"],
+    ["300055866, 300-055-866", "300055866", "300-055-866"],
   ] as const)
     expect(codesAsWritten(said).get(code)).toBe(written);
 });

@@ -2057,39 +2057,71 @@ describe("codes given on the call", () => {
 
   const listed = (
     lines: EventEnvelope[],
-    code: string,
-    known: Pick<PhoneOutcomeExtractionContext, "mandate" | "workAnswers">,
+    codes: { code: string; sure: boolean }[],
+    known: Pick<PhoneOutcomeExtractionContext, "workAnswers"> = {},
   ) =>
     extractSpeakerAttributedOutcome(lines, true, {
       ...baseContext,
       ...known,
       goal,
       language: "en",
-      review: { verdict: "answered", evidence: 0, codes: [doubtful(code), doubtful("55027")] },
+      review: { verdict: "answered", evidence: 0, codes },
     }).notes.match(/^Codes to check with them: (.*?)\./u)?.[1];
 
-  test("are not to be checked with them if the assistant had them first", () => {
+  test("are not to be checked with them if the assistant had them from elsewhere", () => {
     const asks = turn("UserTurnFinal", "Which serial number does it have?");
     const says = turn("AssistantTurnFinal", "It is S for Sierra, N for November, 55027.");
     const agrees = turn("UserTurnFinal", "Yes, SN-55027.");
     const call = [asks, says, agrees];
+    const codes = [doubtful("SN55027"), doubtful("55027")];
     const text = "The papers say SN-55027.";
-    const errand = { mandate: { action: "information" as const, codes: ["SN-55027"] } };
 
-    expect(listed(call, "SN55027", errand)).toBeUndefined();
-    expect(listed(call, "SN55027", { workAnswers: [{ text, turnIndex: 1 }] })).toBeUndefined();
-    // Theirs may not have been understood, and then her read-back is all there is of it.
-    expect(listed(call, "SN55027", {})).toBe("SN-55027");
-    expect(listed([says], "SN55027", {})).toBe("SN55027");
-    // She said it before her work did, or they said it before her.
-    expect(listed(call, "SN55027", { workAnswers: [{ text, turnIndex: 2 }] })).toBe("SN-55027");
-    const garbled = turn("UserTurnFinal", "It is tea and fifty-five, or two seven.");
-    expect(listed([garbled, says], "SN55027", { workAnswers: [{ text, turnIndex: 1 }] })).toBe(
-      "SN55027",
-    );
+    // What stands in the notes for the call is not even asked about.
+    const spoken = call.map(({ type, payload }) => ({
+      speaker: type === "UserTurnFinal" ? ("venue" as const) : ("assistant" as const),
+      text: (payload as { text: string }).text,
+    }));
+    expect(codeCandidates(spoken, { goal, orderOrDetails: text })).toEqual([]);
+    expect(listed(call, codes, { workAnswers: [{ text, turnIndex: 1 }] })).toBeUndefined();
     // They wrote down another one.
     const other = turn("UserTurnFinal", "Yes, SN-55072.");
-    expect(listed([asks, says, other], "SN55072", errand)).toBe("SN-55072");
+    expect(
+      listed([asks, says, other], [doubtful("SN55072")], { workAnswers: [{ text, turnIndex: 1 }] }),
+    ).toBe("SN-55072");
+  });
+
+  test("stay to be checked if they may be the venue's, whoever is written down with them first", () => {
+    const readsBack = turn("AssistantTurnFinal", "So QF-3085, right?");
+    const yes = turn("UserTurnFinal", "Yes.");
+    const codes = [doubtful("QF3085")];
+    const text = "Saved under QF-3085.";
+    // Theirs was not understood, or is written down after hers.
+    for (const theirs of ["Your reference is...", "It is three, wait, zero, sorry, eight, five."]) {
+      const says = turn("UserTurnFinal", theirs);
+      expect(listed([says, readsBack, yes], codes)).toBe("QF-3085");
+      expect(listed([readsBack, says, yes], codes)).toBe("QF-3085");
+    }
+    // Her work had it from the call.
+    for (const theirs of [
+      "Three, wait, zero, sorry, eight, five.",
+      "Tres y cero y ocho y cinco.",
+    ]) {
+      const says = turn("UserTurnFinal", theirs);
+      const workAnswers = [{ text, turnIndex: 1 }];
+      expect(listed([says, readsBack, yes], codes, { workAnswers })).toBe("QF-3085");
+    }
+    const workAnswers = [{ text, turnIndex: 2 }];
+    expect(listed([yes, readsBack, yes], codes, { workAnswers })).toBe("QF-3085");
+  });
+
+  test("never go missing when the reviewer is sure of them", () => {
+    const lines = [
+      turn("AssistantTurnFinal", "M M D nine nine one four."),
+      turn("UserTurnFinal", "Yes."),
+    ];
+    const codes = [{ code: "MMD9914", sure: true }, doubtful("MD9914")];
+    for (const text of ["The papers say MMD-9914.", "The papers say MD-9914."])
+      expect(listed(lines, codes, { workAnswers: [{ text, turnIndex: 0 }] })).toBe("MMD9914");
   });
 
   test("are the ones the owner knew, with or without a hyphen", () => {

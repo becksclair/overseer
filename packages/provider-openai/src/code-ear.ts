@@ -346,9 +346,41 @@ type Part = {
   named?: string;
   isSpelled?: boolean;
   at: number;
-  /** Whether a hyphen comes before it. */
-  isHyphened?: boolean;
+  /** Whether a hyphen comes before it: a written one, or the word. */
+  hyphen?: "written" | "said" | undefined;
 };
+
+const hyphened = (parts: Part[]) =>
+  parts.map(({ text, hyphen }, index) => (index && hyphen ? `-${text}` : text)).join("");
+
+/** `code` with the hyphens it has anywhere in `parts`: "QF3085: Q, F, dash, three zero eight five". */
+function hyphenedIn(parts: Part[], code: string): string {
+  for (let from = 0; from < parts.length; from += 1) {
+    let said = "";
+    let to = from;
+    while (to < parts.length && said.length < code.length) said += parts[to++]!.text;
+    const written = hyphened(parts.slice(from, to));
+    if (said === code && written !== code) return written;
+  }
+  return code;
+}
+
+/** Without the hyphens of what is read out one by one: "5-5-0-27", "S-N-55027". */
+function withoutReadOut(parts: Part[]): Part[] {
+  const isWritten = (index: number) => parts[index]?.hyphen === "written";
+  const isFigure = (index: number) => /^\d+$/u.test(parts[index]!.text);
+  const isOneByOne = (index: number) =>
+    parts[index - 1]!.text.length === 1 && parts[index]!.text.length === 1;
+  const readOut = new Set<number>();
+  for (let from = 0, to = 0; from < parts.length; from = to) {
+    to = from + 1;
+    while (isWritten(to) && isFigure(to - 1) === isFigure(to)) to += 1;
+    const dashed = Array.from({ length: to - from - 1 }, (_, step) => from + step + 1);
+    if (dashed.some(isOneByOne)) for (const index of dashed) readOut.add(index);
+    if (isWritten(to) && isOneByOne(to)) readOut.add(to);
+  }
+  return parts.map((part, index) => (readOut.has(index) ? { ...part, hyphen: undefined } : part));
+}
 
 /**
  * A code that stands there written as one, if what is beside it says it again. Joined to it, that
@@ -434,15 +466,14 @@ function readings(text: string, least: number, corrects: boolean): string[] {
   /** Whether it is written apart from what comes before it. A hyphen keeps a code together. */
   const isApart = ({ at }: Part) => !/^-?$/u.test(between(spoken, matches, at - 1));
   const end = () => {
-    parts = saidAgain(parts, isApart) ?? parts;
+    const all = withoutReadOut(parts);
+    parts = saidAgain(all, isApart) ?? all;
     const first = parts.findIndex(({ unclear }) => !unclear);
     const last = parts.findLastIndex(({ unclear }) => !unclear);
     for (let from = 0; from <= first; from += 1)
       for (let to = parts.length; to > last; to -= 1) {
-        const code = parts
-          .slice(from, to)
-          .map(({ text: part, isHyphened }, index) => (index && isHyphened ? `-${part}` : part))
-          .join("");
+        const written = hyphened(parts.slice(from, to));
+        const code = parts === all || written.includes("-") ? written : hyphenedIn(all, written);
         const digits = code.replaceAll(/\D/gu, "").length;
         if (digits >= (/[A-Z]/u.test(code) ? least - 1 : least)) codes.push(code);
       }
@@ -450,13 +481,8 @@ function readings(text: string, least: number, corrects: boolean): string[] {
     afterDash = false;
   };
   const add = (part: Part) => {
-    // "5-5-0" is read out one by one. That hyphen is not in the code.
-    const last = parts.at(-1);
-    const isWritten =
-      !!last &&
-      between(spoken, matches, part.at - 1) === "-" &&
-      (part.text.length > 1 || last.text.length > 1);
-    parts.push({ ...part, isHyphened: afterDash || isWritten });
+    const isWritten = parts.length && /^\s*-\s*$/u.test(between(spoken, matches, part.at - 1));
+    parts.push({ ...part, hyphen: afterDash ? "said" : isWritten ? "written" : undefined });
     afterDash = false;
   };
   for (let index = 0; index < tokens.length; index += 1) {
