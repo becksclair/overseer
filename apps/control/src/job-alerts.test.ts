@@ -43,7 +43,7 @@ import {
   taskCommand,
   voiceTask,
 } from "./runtime-fixture.ts";
-import { voiceNoteTag } from "./voice-note.ts";
+import { NOTHING_TO_ADD, voiceNoteTag } from "./voice-note.ts";
 
 const cleanups: Array<() => unknown> = [];
 afterEach(async () => {
@@ -2880,6 +2880,25 @@ describe("what the inbox keeps of a job after the call", () => {
     expect(await lines(true)).toEqual([failed, saved]);
     expect(await lines(false)).toEqual([saved, failed]);
   });
+
+  // The job had received it, but its end told them nothing.
+  test.each([true, false])(
+    "what a worker found if the job then ended without a word, paid for: %p",
+    async (isOwed) => {
+      const text = "The deposit was paid.";
+      const after = async (said: SaidOnCall) => {
+        const { items } = await afterCall({
+          replies: [NOTHING_TO_ADD],
+          turns: said === "yes" ? [["assistant", text]] : [],
+          found: [{ text, said, isOwed, wasAtHand: true }],
+          heard: (part, words) => words.includes(part),
+        });
+        return items;
+      };
+      expect(await after("no")).toMatchObject([{ summary: text, state: "unread" }]);
+      expect(await after("yes")).toEqual([]);
+    },
+  );
 
   // The job knew that one of two things had failed, and its answer speaks only of the other.
   test("the one of two things that was not done, also if the answer leaves it out", async () => {

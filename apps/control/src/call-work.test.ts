@@ -1087,6 +1087,8 @@ for (const direction of ["inbound", "outbound"] as const)
       await asked;
       expect(await voice.first).toBe("held_back");
       expect(voice.given()).not.toContain(FOUND);
+      const job = () =>
+        work.ledger.delegationForProviderCall("line", "line-1", "They will lift it at nine.");
 
       if (isEnded) {
         closing.resolve();
@@ -1095,10 +1097,14 @@ for (const direction of ["inbound", "outbound"] as const)
         const read = () => [...reports(), ...ofCallers(), ...told()].join("\n");
         await until(() => read().includes(FOUND));
         expect(voice.given()).not.toContain(FOUND);
+        // The owner reads it once, whichever message has it.
+        expect(read().split(FOUND)).toHaveLength(2);
       } else {
         closing.reject(new Error("The phone did not answer."));
         await end;
         await until(() => voice.given().includes(FOUND));
+        await until(() => job()?.callbackState === "sent");
+        expect(voice.given().split(FOUND)).toHaveLength(2);
       }
     });
 
