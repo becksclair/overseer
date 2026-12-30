@@ -53,7 +53,8 @@ Most of a bill is the same call placed again. Before dialling, ask what changed 
   once both sides of the first call have been heard. The file holds
   `{ "<label>": ["--partner", "<scene>", ...] }`.
 - **Say what a run is for:** `OVERSEER_VOICE_PURPOSE="final proof of the new wording"`. A run
-  without it opens no key file and takes no key from the shell.
+  without it opens no key file and takes no key from the shell. Neither does one that finds no room
+  under the limit all runs share (AGENTS.md, "Make every paid check settle something").
   `bun run voice:spend --by purpose` (or `thread`, `branch`, `harness`) shows where the money went.
   `openai` is transcription, text models and clips on top of the voices, `other` is the Brain.
 

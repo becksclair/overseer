@@ -50,6 +50,7 @@ if (!values.price) {
     onUsage: meter.observe,
     onError: (error) => {
       failed++;
+      meter.lost();
       console.error(String(error));
     },
   });
@@ -60,7 +61,7 @@ if (!values.price) {
     Array.from({ length: AT_ONCE }, async () => {
       for (const one of queue) {
         const release = await meter.hold(2 * costUsd);
-        if (!release) throw new Error(meter.refusal());
+        if (!release) throw new Error(meter.refusal(2 * costUsd));
         const said = [...(one.before ?? []), one.said];
         const ask = async (more: Partial<TurnIntentRequest>) => {
           let answer: TurnAnswer | undefined;

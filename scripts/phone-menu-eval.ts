@@ -5,10 +5,15 @@
  *
  *   OVERSEER_VOICE_PURPOSE="phone menus" bun scripts/phone-menu-eval.ts --group tuning
  *
+ * One run of a group costs up to $0.45, and it ends where the limit of all paid runs is reached.
+ *
  * Work on the wording with `tuning`, and count on `held` once it is final.
  */
 import { parseArgs } from "node:util";
-import { createPhoneMenuJudge } from "../packages/provider-openai/src/intent.ts";
+import {
+  createPhoneMenuJudge,
+  type PhoneMenuJudge,
+} from "../packages/provider-openai/src/intent.ts";
 import { NO_MORE_WORDS_MS, PhoneMenuReader } from "../packages/provider-openai/src/phone-keypad.ts";
 import { projectOpenAiKey } from "./project-env.ts";
 import {
@@ -18,8 +23,7 @@ import {
   WHOLE_MENUS,
   type WholeMenu,
 } from "./phone-menu-set.ts";
-import { paidExtras } from "./voice-selftest.ts";
-import { noteCall } from "./voice-spend.ts";
+import { LimitReached, meterCalls } from "./voice-spend.ts";
 
 const { values } = parseArgs({
   options: {
@@ -29,11 +33,31 @@ const { values } = parseArgs({
 });
 const group = values.group as keyof typeof MOMENTS;
 const moments = MOMENTS[group];
-const apiKey = projectOpenAiKey();
-if (!moments || !apiKey) throw new Error("Give --group tuning or held, and an OpenAI key");
-const extras = paidExtras();
-const note = noteCall({ line: "text", usd: 0.05 });
-const ask = createPhoneMenuJudge({ apiKey, onUsage: extras.add });
+if (!moments) throw new Error("Give --group tuning or held");
+/** The dearest run by the end of December 2026. */
+const RUN_USD = 0.45;
+/** Well over what one reading costs, so that those under way cannot pass the limit together. */
+const READING_USD = 0.001;
+const apiKey = projectOpenAiKey({ usd: RUN_USD });
+if (!apiKey) throw new Error("OPENAI_API_KEY is needed");
+const meter = meterCalls();
+const judge = createPhoneMenuJudge({ apiKey, onUsage: meter.observe });
+const ask: PhoneMenuJudge = async (heard) => {
+  const release = await meter.openai.hold(READING_USD).catch((error: unknown) => {
+    if (!(error instanceof LimitReached)) throw error;
+    // What is counted so far would be read as a whole run.
+    console.error(`Stopped before the end, so this counts nothing. ${error.message}`);
+    process.exit(2);
+  });
+  let isAnswered = false;
+  try {
+    const verdict = await judge(heard);
+    isAnswered = true;
+    return verdict;
+  } finally {
+    release(!isAnswered);
+  }
+};
 /** Up to the last key, and since then, as the reader of a call has it. */
 const heardOn = (call: readonly string[]) => {
   const lastKey = call.findLastIndex((line) => line.startsWith("note: The assistant pressed")) + 1;
@@ -152,7 +176,6 @@ console.log(`${group}, whole menus: ${good} right, ${bad} wrong keys, ${missed} 
 
 took.sort((a, b) => a - b);
 const part = (share: number) => Math.round(took[Math.floor((took.length - 1) * share)]!);
-note.settle({ usd: 0, seconds: 0, ...extras.spent });
 console.log(
   `${group}, moments: ${asked} asked, ${wrong} wrong keys, ${late} not pressed. ${part(0.5)} ms, ${part(0.9)} ms at the 90th percentile`,
 );

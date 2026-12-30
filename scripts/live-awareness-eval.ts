@@ -1952,7 +1952,13 @@ export async function run(
   // Looked at and booked at once, so that two runs cannot both find room.
   const { over, note } = meter.alone(() => {
     const why = capped ? meter.refusal(reserved + BESIDE_VOICES_USD) : undefined;
-    return { over: why, note: why ? undefined : stage.noteCall({ line, usd: reserved }) };
+    if (why) return { over: why };
+    try {
+      return { note: stage.noteCall({ line, usd: reserved, isMost: capped }) };
+    } catch (error) {
+      if (!(error instanceof LimitReached)) throw error;
+      return { over: error.message };
+    }
   });
   if (!note) {
     console.error(`${id}: not started. ${over}`);
@@ -2009,7 +2015,8 @@ export async function run(
     meter.limitUsd === undefined
       ? undefined
       : spendDesk({
-          left: () => meter.left(),
+          // What the run itself still holds is there for its own calls.
+          left: () => meter.left(note.left()),
           changed: () => book(),
           refused: (why) => cutOff(why),
           alone: (look) => noticingWaits(() => meter.alone(look)),
@@ -2025,13 +2032,18 @@ export async function run(
       otherUsd: Math.max(otherUsd, desk?.spent.otherUsd ?? 0) + (held?.otherUsd ?? 0),
     };
   };
-  const settle = (usd = cost(seconds)) => note.settle({ usd, seconds, ...hers(extras.spent) });
+  let lastRead = extras;
+  // Set once her daemon has stopped and its ledger is read. Without that nobody knows what she cost.
+  let isWhole = false;
+  /** Notes what the run cost. One whose books are not whole keeps the rest of what it held. */
+  const settle = (usd = cost(seconds)) =>
+    note[isWhole ? "settle" : "soFar"]({ usd, seconds, ...hers(lastRead.spent) });
   /** Adds what her own model's calls have cost, as the lab's ledger has them by now. */
   const addExtras = () => {
     using ledger = labDatabase(join(labHome!, "ledger.sqlite"));
     extras.addLedger(ledger);
+    lastRead = extras;
   };
-  let lastRead = extras;
   let lookedAt = 0;
   let unreadSince: number | undefined;
   /** What her ledger says by now, or said last while she writes it. */
@@ -2056,9 +2068,9 @@ export async function run(
   };
   /** Books what the run has cost by now. A live call keeps its estimate until it is over. */
   const book = () => {
-    const { spent } = labHome && !closed ? readLedger() : extras;
+    const { spent } = labHome && !closed ? readLedger() : lastRead;
     noticingWaits(() =>
-      note.settle({ usd: reader ? cost(seconds) : reserved, seconds, ...hers(spent) }),
+      note.soFar({ usd: reader ? cost(seconds) : reserved, seconds, ...hers(spent) }),
     );
   };
   /** Ends the run where it is: nothing more of hers goes out, and the line falls silent. */
@@ -2074,9 +2086,9 @@ export async function run(
   const watch = () => {
     try {
       book();
-      // What is under way is inside the limit already.
+      // What is under way and what the run still holds is inside the limit already.
       const { openaiUsd = 0, otherUsd = 0 } = desk?.held() ?? {};
-      const reached = meter.reached(-openaiUsd - otherUsd);
+      const reached = meter.reached(-openaiUsd - otherUsd - note.left());
       if (reached) cutOff(reached);
     } catch (error) {
       // Without the books nothing holds it to its limit.
@@ -2100,8 +2112,8 @@ export async function run(
   } catch (error) {
     desk?.close();
     await rehearsal?.close();
-    // What her daemon asked for while the lab was opening is paid for.
-    note.settle({ usd: 0, seconds: 0, ...hers(extras.spent) });
+    // What her daemon asked for while the lab was opening is paid for, and its ledger is gone.
+    settle(0);
     if (!cut.why) throw error;
     console.error("  The lab did not open after the cut:", error);
     return [2];
@@ -2116,14 +2128,13 @@ export async function run(
   let closedAt: number | undefined;
   // Set once a run that got through has said what its voices cost.
   let voicesNoted = false;
-  if (reader && meter.limitUsd !== undefined && !cut.why)
-    watching = setInterval(watch, BOOK_EVERY_MS);
+  if (reader && !cut.why) watching = setInterval(watch, BOOK_EVERY_MS);
   /** Her calls are read from the lab's ledger first, which goes with the lab. */
   const closeLab = async () => {
     try {
       // Stopped first, so that what she asks for while it ends is booked too.
-      await lab.stopWorkers();
-      addExtras();
+      await lab.stopWorkers().finally(addExtras);
+      isWhole = true;
     } catch (error) {
       console.error("  Her own model's calls may be missing from the spend:", error);
     } finally {

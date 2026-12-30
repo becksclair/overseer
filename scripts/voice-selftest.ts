@@ -159,7 +159,7 @@ import {
   spawnWalled,
   type Walled,
 } from "./lab-wall.ts";
-import { NO_PURPOSE, opensKeys, projectOpenAiKey } from "./project-env.ts";
+import { NO_PURPOSE, openPaidRun, opensKeys, projectOpenAiKey } from "./project-env.ts";
 import { beatsSeconds, parseBeats, withBeats } from "./scene-beats.ts";
 import { createSceneJudge, followScene } from "./scene-end.ts";
 import { readAloud } from "./script-voice.ts";
@@ -991,6 +991,7 @@ export async function loadSelftestBrainEnv(
     if (typeof existing === "string" && existing.length > 0) continue;
     if (parsed.value.length > 0) loaded[parsed.key] = parsed.value;
   }
+  if (opensKeys()) openPaidRun();
   const model = currentEnv.OVERSEER_BRAIN_MODEL || loaded.OVERSEER_BRAIN_MODEL;
   if (isCodexBrainModel(model)) {
     delete loaded.OVERSEER_FIREWORKS_KEY_FILE;
@@ -2817,7 +2818,7 @@ export async function placeCall(
   let dialedAt: number | undefined;
   const extras = paidExtras();
   /** Clips of scripted lines, noted beside the call as each is made. */
-  const lineClips = meterCalls();
+  let lineClips: ReturnType<typeof meterCalls> | undefined;
   const removeFolders = async () => {
     for (const folder of [scratch, aside]) await rm(folder, { recursive: true, force: true });
   };
@@ -2846,6 +2847,8 @@ export async function placeCall(
       line: selected.line,
       usd: selected.line === "live" ? liveUsd(legs, planned) : rehearsalUsd(planned),
     });
+    // After the call, so that the call takes the place of what was held with the key.
+    lineClips = meterCalls();
     if (selected.line === "rehearsal") {
       reader = createReader(mergedEnv.OPENAI_API_KEY ?? "");
       rehearsal = await RehearsalLine.open(reader.read);
@@ -3006,7 +3009,7 @@ export async function placeCall(
       readAloud(text, {
         locale: personaLanguage,
         apiKey: mergedEnv.OPENAI_API_KEY ?? "",
-        purse: lineClips.openai,
+        purse: lineClips!.openai,
       });
     // A public persona speaks only on the phone line, which chooses its own.
     const phonePersona = personaMeta.audience === "public";
@@ -3817,7 +3820,8 @@ export async function placeCall(
   }
   const seconds = dialedAt ? (Date.now() - dialedAt) / 1_000 : 0;
   const usd = reader ? reader.spent.usd : liveUsd(legs, seconds);
-  note?.settle({ usd, seconds });
+  // Her daemon still runs and spends, so this is settled once it has stopped.
+  note?.soFar({ usd, seconds });
   report.voices = {
     line: selected.line,
     sessions: legs,
@@ -3881,11 +3885,6 @@ export async function placeCall(
     }
   try {
     const ledger = labDatabase(database);
-    extras.addLedger(ledger);
-    note?.settle({ usd, seconds, ...extras.spent });
-    // The clips are in the spending record already, under a note of their own.
-    extras.addUsd(lineClips.usd);
-    Object.assign(report.voices as object, extras.spent);
     report.brain = brainRecord(ledger);
     if (selected.apparitionLab) report.labUsage = labUsage(ledger);
     if (callbackPhone) report.callbackOutcome = callbackEvidence(ledger);
@@ -4016,6 +4015,21 @@ export async function placeCall(
     await stopChildren();
     await rehearsal?.close();
     stopGuard?.();
+    try {
+      // Only now does nothing of the call spend any more. Without her ledger it keeps what it held.
+      await reader?.idle();
+      if (children.length) {
+        using ledger = labDatabase(database);
+        extras.addLedger(ledger);
+      }
+      const voices = reader ? reader.spent.usd : usd;
+      note?.settle({ usd: voices, seconds, ...extras.spent });
+      // The clips are in the spending record already, under a note of their own.
+      extras.addUsd(lineClips?.usd ?? 0);
+      Object.assign(report.voices as object, { usd: voices, ...extras.spent });
+    } catch (error) {
+      report.ledgerError ??= error instanceof Error ? error.message : String(error);
+    }
     if (!failure && selected.record && selected.sessionChannel !== "phone_call") {
       const checkpoint = await readSelftestCheckpoint(scratch, selected.forkFrom).catch(
         () => undefined,

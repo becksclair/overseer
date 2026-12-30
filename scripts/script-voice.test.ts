@@ -3,6 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readAloud } from "./script-voice.ts";
+import { setSharedLimit } from "./voice-spend-fixture.ts";
 import { meterCalls, spendByDay } from "./voice-spend.ts";
 
 const folders: string[] = [];
@@ -167,7 +168,7 @@ test.each([
   async (_, line, cost, error) => {
     const folder = await mkdtemp(join(tmpdir(), "voice-spend-"));
     folders.push(folder);
-    const path = join(folder, "spend.sqlite");
+    const path = setSharedLimit(join(folder, "spend.sqlite"));
     const booked = () => spendByDay({ path }).reduce((sum, { usd }) => sum + usd, 0);
     let estimate = 0;
     const { asked, realtimeUrl } = realtime([line], { onAsked: () => (estimate = booked()) });

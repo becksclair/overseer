@@ -80,6 +80,9 @@ Keep the recorder receipt and original video together.
 
 Use the harness’s dry run before `--live`. For a live run use approved test
 credentials on stdin, the real packaged app and a new private evidence directory.
+The guest has no record of what test runs cost, so hold the price of the call on the
+computer that hands it the credentials, and go on only if there is room for it:
+`OVERSEER_VOICE_PURPOSE="…" OVERSEER_VOICE_USD=<dollars> bun -e 'import { openPaidRun } from "./scripts/project-env.ts"; openPaidRun()'`.
 The harness connects Joe and Kate with synthetic audio. It controls the call
 and the delivery of the caller’s lines. It must not simulate
 the operator, a file move, drawing, export or reopen. Joe speaks the corrections

@@ -19,6 +19,7 @@ import {
 import { spendDesk, type SpendDesk } from "./lab-spend-gate.ts";
 import { spawnWalled, WALLED_PROJECT } from "./lab-wall.ts";
 import { projectOpenAiKey } from "./project-env.ts";
+import { meterCalls } from "./voice-spend.ts";
 
 type Turns = Parameters<ErrandJudge>[0]["turns"];
 type Language = "en" | "es-ES" | "it-IT";
@@ -258,20 +259,22 @@ async function inside(runs: number) {
 }
 
 async function outside(limitUsd: number) {
-  const apiKey = projectOpenAiKey();
+  const apiKey = projectOpenAiKey({ usd: limitUsd });
   if (!apiKey) throw new Error("No OpenAI key");
   const root = await mkdtemp(join(tmpdir(), "call-reach-"));
   const home = join(root, "lab");
   await mkdir(home);
   const result = join(root, "result.log");
   const output = await open(result, "w", 0o600);
+  const meter = meterCalls({ limitUsd });
   const spentAndHeld = () => {
     const held = desk.held();
     return desk.spent.openaiUsd + desk.spent.otherUsd + held.openaiUsd + held.otherUsd;
   };
   const desk: SpendDesk = spendDesk({
-    left: () => limitUsd - spentAndHeld(),
-    changed: () => {},
+    left: () => meter.left(),
+    alone: meter.alone,
+    changed: () => meter.add("openai", spentAndHeld() - meter.usd),
     refused: (why) => console.error(why),
   });
   try {

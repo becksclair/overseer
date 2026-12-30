@@ -157,10 +157,12 @@ export async function replay(folder: string, out: string, apiKey: string) {
         spoken.slice(from, from + AT_ONCE).map((part, index) => listen(part, from + index)),
       );
   } finally {
-    note.settle({ usd: 0, seconds: 0, ...extras.spent });
+    note.soFar({ usd: 0, seconds: 0, ...extras.spent });
   }
   // A judge that failed keeps quiet, which must not pass for a clean call.
   if (errors.length) throw errors[0];
+  note.settle({ usd: 0, seconds: 0, ...extras.spent });
+
   console.log(
     [
       ...slips,

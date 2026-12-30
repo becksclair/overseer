@@ -5,11 +5,10 @@
  * twice.
  *
  * Usage: bun scripts/job-judge-eval.ts [--runs 1] [--group tuning|held] [--kind early] [--name <part of it>] [--limit 0.05] [--price]
- *          [--judge <another version of intent.ts>] [--books <file>]
+ *          [--judge <another version of intent.ts>]
  *
  * `--price` asks nothing and prints the most that a run can cost. `--limit` is the most, in dollars,
- * that may be noted for the purpose in `OVERSEER_VOICE_PURPOSE`, or by this run without one. `--books`
- * notes the cost in another file than the one that all scripts share.
+ * that may be noted for the purpose in `OVERSEER_VOICE_PURPOSE`, or by this run without one.
  */
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -56,7 +55,6 @@ if (import.meta.main) {
       name: { type: "string", default: "" },
       limit: { type: "string", default: "0.05" },
       judge: { type: "string", default: "packages/provider-openai/src/intent.ts" },
-      books: { type: "string" },
       price: { type: "boolean" },
     },
   });
@@ -78,21 +76,19 @@ if (import.meta.main) {
       createJobJudge: typeof createJobJudge;
       createEntryJudges?: typeof createEntryJudges;
     } = await import(resolve(values.judge));
-    const meter = meterCalls({
-      limitUsd: Number(values.limit),
-      ...(values.books && { path: values.books }),
-    });
+    const meter = meterCalls({ limitUsd: Number(values.limit) });
     let failed = 0;
     const judged = await Promise.all(
       asks.map(async (one) => {
         const release = await meter.hold(costUsd);
-        if (!release) throw new Error(meter.refusal());
+        if (!release) throw new Error(meter.refusal(costUsd));
         const reads: string[] = [];
         const options = {
           apiKey,
           onUsage: meter.observe,
           onError: (error: unknown) => {
             failed++;
+            meter.lost();
             console.error(String(error));
           },
           // The judge only tells its verdict. What it read shows why.

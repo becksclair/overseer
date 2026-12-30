@@ -57,6 +57,7 @@ if (import.meta.main) {
       onUsage: meter.observe,
       onError: (error) => {
         failed++;
+        meter.lost();
         console.error(String(error));
       },
       // The judge only tells a verdict it is sure of. This shows how close it was.
@@ -69,7 +70,7 @@ if (import.meta.main) {
     const counts = { right: 0, REPEATED: 0, "KEPT BACK": 0 };
     for (const { language, name, kind, asked, reply, later = [], result, wanted } of asks) {
       const release = await meter.hold(costUsd);
-      if (!release) throw new Error(meter.refusal());
+      if (!release) throw new Error(meter.refusal(costUsd));
       given = [];
       const { verdicts } = await judge({
         dialogue: [{ role: "user", text: asked }, { role: "assistant", text: reply }, ...later],

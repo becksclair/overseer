@@ -1,7 +1,7 @@
 /** What a sitting of the awareness eval pays, and where it is noted. No model is called. */
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, expect, jest, spyOn, test } from "bun:test";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { freshTestDirectory } from "../packages/brain-operator/src/testing/test-directory.ts";
@@ -10,6 +10,7 @@ import { until } from "../packages/test-support/src/index.ts";
 import { walledSignIn } from "./lab-wall.ts";
 import { assess, assessTyped, run } from "./live-awareness-eval.ts";
 import { callerRole, CANARY, type Step } from "./live-awareness-scenarios.ts";
+import { setSharedLimit } from "./voice-spend-fixture.ts";
 import { liveUsd, meterCalls, noteCall, spendByDay } from "./voice-spend.ts";
 
 /** Each answers one request to a judge. */
@@ -62,6 +63,8 @@ type Sitting = {
   opening?: (desk: string | undefined) => unknown;
   /** Each time the run books what it has cost. */
   onBooked?: () => void;
+  /** What an earlier run of its kind has cost, which this one so holds. */
+  earlierUsd?: number;
 };
 
 /** Plays the scene on a lab that only keeps what her own model cost. */
@@ -76,6 +79,7 @@ async function sitting(
     openLine = () => ({ close: async () => {} }),
     opening,
     onBooked,
+    earlierUsd,
   }: Sitting = {},
 ) {
   const home = await freshTestDirectory("awareness-spend-");
@@ -85,7 +89,7 @@ async function sitting(
     "CREATE TABLE usage_events (id, provider, billing_mode, cost_usd REAL, reported_cost_usd REAL)",
   );
   ledger.run("INSERT INTO usage_events VALUES (1, 'fireworks', 'api', 0.25, NULL)");
-  const path = join(home, "spend.sqlite");
+  const path = setSharedLimit(join(home, "spend.sqlite"));
   const lab = {
     home,
     chat: async () => ({ sessionId: "typed", send, close: async () => {} }),
@@ -99,6 +103,11 @@ async function sitting(
     close: async () => {},
     ...labbed,
   };
+  if (earlierUsd)
+    noteCall({ line, usd: 0, harness: "voices" }, { path, env: {} }).settle({
+      usd: earlierUsd,
+      seconds: 60,
+    });
   const env = limitUsd === undefined ? {} : { OVERSEER_VOICE_PURPOSE: "a limited run" };
   const opened: { programTool?: boolean | undefined; spend?: { url: string } | undefined }[] = [];
   const ran = run(
@@ -129,6 +138,10 @@ async function sitting(
           settle: (cost) => {
             onBooked?.();
             note.settle(cost);
+          },
+          soFar: (cost) => {
+            onBooked?.();
+            note.soFar(cost);
           },
         };
       },
@@ -296,7 +309,7 @@ async function capped(
   } = {},
 ) {
   const home = await freshTestDirectory("awareness-capped-");
-  const path = join(home, "spend.sqlite");
+  const path = setSharedLimit(join(home, "spend.sqlite"));
   const env = { OVERSEER_VOICE_PURPOSE: "one call" };
   noteCall({ line: "live", usd: spentUsd, harness: "earlier" }, { path, env });
   using ledger = new Database(join(home, "ledger.sqlite"));
@@ -411,9 +424,14 @@ async function capped(
         books?.(path);
         const note = noteCall({ ...call, harness: "voices" }, { path, env });
         return {
+          ...note,
           settle: (cost) => {
             books?.(path);
             note.settle(cost);
+          },
+          soFar: (cost) => {
+            books?.(path);
+            note.soFar(cost);
           },
         };
       },
@@ -804,6 +822,73 @@ test("a rehearsal is cut short once her own model's calls reach the limit", asyn
   // A leak is one however the sitting ended.
   await Bun.write(join(own, "typed.json"), JSON.stringify({ ...record, ledger: [CANARY] }));
   expect(await assessTyped(own, undefined, () => "invented")).toBe(1);
+});
+
+test("a rehearsal under way keeps what it holds, and gives the rest back once it is over", async () => {
+  judges = [greeted, judged({ claims: [], remarks: [] })];
+  let books = 0;
+  const thirdTime = Promise.withResolvers<void>();
+  let during: number | undefined;
+  let asked: number | undefined;
+  let atTheEnd: number | undefined;
+  const started = await sitting("rehearsal", {
+    // Its hold takes all of it, and is there for the run's own calls.
+    limitUsd: 1,
+    earlierUsd: 1,
+    // By the third time the second is in the books.
+    onBooked: () => void (++books === 3 && thirdTime.resolve()),
+    send: async () => {
+      await thirdTime.promise;
+      during = started.spent().voices!.usd;
+      const room = await atDesk(started.opened[0]!.spend?.url, "/hold", request(0.1));
+      asked = room.status;
+      const { id } = (await room.json()) as { id: string };
+      await atDesk(started.opened[0]!.spend?.url, "/settle", { id, used: 0 });
+      return { askedAt: Date.now(), outcome: "TaskCompleted", declined: [] };
+    },
+    labbed: {
+      // Her daemon asks one more model as it ends.
+      stopWorkers: async () => {
+        atTheEnd = started.spent().voices!.usd;
+        spend(started.home, 0.1);
+      },
+    },
+  });
+  await started.ran;
+
+  expect(asked).toBe(200);
+  // The earlier run, and all that this one held, of which $0.25 is spent.
+  expect(during).toBeCloseTo(2);
+  expect(atTheEnd).toBeCloseTo(2);
+  expect(started.spent().voices!.usd).toBeCloseTo(1.35);
+});
+
+test("a run whose daemon does not stop, or whose ledger is gone, keeps what it held and booked", async () => {
+  for (const [more, total, end] of [
+    // Her daemon spent less than the run holds, and then more.
+    [0.1, 2, () => Promise.reject(new Error("Still up"))],
+    [0.1, 2, (home: string) => unlink(join(home, "ledger.sqlite"))],
+    [1.2, 2.45, (home: string) => unlink(join(home, "ledger.sqlite"))],
+  ] as const) {
+    judges = [greeted, judged({ claims: [], remarks: [] })];
+    let books = 0;
+    const read = Promise.withResolvers<void>();
+    const started = await sitting("rehearsal", {
+      // No limit of its own, so no desk knows what she asked for.
+      earlierUsd: 1,
+      onBooked: () => void (++books === 3 && read.resolve()),
+      send: async () => {
+        spend(started.home, more);
+        books = 0;
+        await read.promise;
+        return { askedAt: Date.now(), outcome: "TaskCompleted", declined: [] };
+      },
+      labbed: { stopWorkers: () => end(started.home) },
+    });
+    await started.ran;
+
+    expect(started.spent().voices!.usd).toBeCloseTo(total);
+  }
 });
 
 test("the voices count towards the limit, and words under way at the cut are booked", async () => {

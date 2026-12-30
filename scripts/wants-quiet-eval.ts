@@ -34,7 +34,7 @@ if (import.meta.main) {
 
   const { costUsd } = priceLlmUsage({ provider: "openai", model: "gpt-6-luna", ...TOKENS });
   const release = await meter.hold(asks.length * costUsd);
-  if (!release) throw new Error(meter.refusal());
+  if (!release) throw new Error(meter.refusal(asks.length * costUsd));
 
   let failed = 0;
   const wrong: string[] = [];
@@ -46,6 +46,7 @@ if (import.meta.main) {
         onUsage: meter.observe,
         onError: (error) => {
           failed++;
+          meter.lost();
           console.error(String(error));
         },
         fetch: (async (url: string, init: RequestInit) => {

@@ -6,9 +6,7 @@
  * words. Costs a few cents a run.
  *
  * Usage: bun scripts/changes-kept-eval.ts [--group tuning|held]
- *   [--only corrections|wishes|unsaved|promises|rules] [--verbose] [--books <file>]
- *
- * `--books` notes the cost in another file than the one that all scripts share.
+ *   [--only corrections|wishes|unsaved|promises|rules] [--verbose]
  */
 import { parseArgs } from "node:util";
 import {
@@ -37,18 +35,18 @@ const { values } = parseArgs({
     group: { type: "string" },
     only: { type: "string" },
     verbose: { type: "boolean" },
-    books: { type: "string" },
   },
 });
 const apiKey = projectOpenAiKey();
 if (!apiKey) throw new Error("OPENAI_API_KEY is needed");
 
-const meter = meterCalls(values.books === undefined ? {} : { path: values.books });
+const meter = meterCalls();
 const options = {
   apiKey,
   timeoutMs: 20_000,
   onUsage: meter.observe,
   onError: (error: unknown) => {
+    meter.lost();
     throw error;
   },
 };
@@ -77,6 +75,7 @@ async function judgeTurns<Turn extends Pick<KeptTurn, "group" | "kept" | "before
 ) {
   for (const kind of ["plain", "briefed", "Mac", "Mac in use, briefed"])
     for (const activeTask of [undefined, "Look up the opening hours of the library"]) {
+      meter.allow();
       const verdicts = await Promise.all(
         turns.filter(inGroup).map(async (turn) => {
           let answer: TurnAnswer | undefined;
@@ -117,6 +116,7 @@ if (isWanted("unsaved")) {
   const requests = new Map(UNSAVED_TURNS.filter(inGroup).map((turn) => [turn.request, turn]));
   // As on a call, only what the judge finds to be a wish is told with the turns.
   const wishes = new Set<string>();
+  meter.allow();
   report(
     "Written requests that were wishes",
     await Promise.all(
@@ -134,6 +134,7 @@ if (isWanted("unsaved")) {
 
 if (isWanted("promises")) {
   const isPromised = createPromiseJudge(options);
+  meter.allow();
   report(
     "Promises",
     await Promise.all(
@@ -153,7 +154,8 @@ if (isWanted("rules")) {
   for (const [name, changes] of [
     ["Changes to a rule", RULE_CHANGES],
     ["Removals of a rule", RULE_REMOVALS],
-  ] as const)
+  ] as const) {
+    meter.allow();
     report(
       name,
       await Promise.all(
@@ -164,5 +166,6 @@ if (isWanted("rules")) {
         })),
       ),
     );
+  }
 }
 console.log(`$${meter.usd.toFixed(3)}`);

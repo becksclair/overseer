@@ -179,7 +179,8 @@ async function probe(spec: ProbeSpec, evidence: string, apiKey: string): Promise
     line.close();
     await mkdir(evidence, { recursive: true });
     await Bun.write(join(evidence, "call.wav"), line.recording());
-    note.settle({ usd: liveUsd(1, seconds), seconds, ...extras.spent });
+    // What she said is still to be transcribed.
+    note.soFar({ usd: liveUsd(1, seconds), seconds, ...extras.spent });
   }
   const transcribe = createTranscriber({ apiKey, onUsage: extras.add, timeoutMs: 20_000 });
   const readings = await Promise.all(

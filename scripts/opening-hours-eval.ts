@@ -11,12 +11,11 @@
  *
  * Usage: OVERSEER_VOICE_PURPOSE="…" OVERSEER_ANTHROPIC_CREDENTIALS=<file>
  *   bun scripts/opening-hours-eval.ts [--case plain]... [--runs 1] [--no-google] [--limit 1]
- *   [--model claude-sonnet-5-6] [--effort medium] [--books <file>] [--out <file>]
+ *   [--model claude-sonnet-5-6] [--effort medium] [--out <file>]
  *
  * `--no-google` plays a daemon without a Google key, whose places come from OpenStreetMap and have no
  * hours. `--limit` is the most, in dollars, that may be noted for the purpose before no further case
- * starts. `--books` notes the cost in another file than the one that all scripts share. `--out` keeps
- * every call and answer as JSON.
+ * starts. `--out` keeps every call and answer as JSON.
  */
 import { writeFile } from "node:fs/promises";
 import { parseArgs } from "node:util";
@@ -52,7 +51,7 @@ import {
   VENUES,
   type Venue,
 } from "./opening-hours-set.ts";
-import { NO_PURPOSE, opensKeys } from "./project-env.ts";
+import { openPaidRun } from "./project-env.ts";
 import { meterCalls } from "./voice-spend.ts";
 
 /** More than one case has cost, with all that it looks up. */
@@ -349,11 +348,10 @@ if (import.meta.main) {
       model: { type: "string", default: "claude-sonnet-5-6" },
       effort: { type: "string", default: "medium" },
       limit: { type: "string", default: "1" },
-      books: { type: "string" },
       out: { type: "string" },
     },
   });
-  if (!opensKeys()) throw new Error(NO_PURPOSE);
+  openPaidRun();
   const anthropicKeyFile = process.env.OVERSEER_ANTHROPIC_CREDENTIALS;
   if (!anthropicKeyFile) throw new Error("OVERSEER_ANTHROPIC_CREDENTIALS names the key file");
   const hasGoogle = !values["no-google"];
@@ -365,7 +363,6 @@ if (import.meta.main) {
 
   const meter = meterCalls({
     limitUsd: Number(values.limit),
-    ...(values.books && { path: values.books }),
   });
   const problems: string[] = [];
   const underWay = new Set<AbortController>();
@@ -377,6 +374,7 @@ if (import.meta.main) {
       onDiagnostic: ({ type, error, status }) => {
         const isRefused = type === "model.response" && typeof status === "number" && status >= 400;
         if (!isRefused && type !== "model.request_failed" && type !== "model.failed") return;
+        meter.lost();
         problems.push(isRefused ? `HTTP ${status}` : `${type}: ${String(error)}`);
         // The owner's own chat can be on the same account, so nothing is tried again.
         for (const each of underWay) each.abort();
@@ -446,7 +444,9 @@ if (import.meta.main) {
       problems.push(String(meter.refusal(MOST_FOR_ONE)));
       return;
     }
-    const answer = await ask(one, at).finally(release);
+    const answer = await ask(one, at);
+    if (answer.end !== "completed") meter.lost();
+    release();
     if (answer.end !== "completed") problems.push(`"${one.said}" ended as ${answer.end}`);
     if (problems.length) return;
     // Every search for a place, also one that found none, and every page of Google Maps.

@@ -54,7 +54,7 @@ if (import.meta.main) {
     const judged = await Promise.all(
       asks.map(async (one) => {
         const release = await meter.hold(costUsd);
-        if (!release) throw new Error(meter.refusal());
+        if (!release) throw new Error(meter.refusal(costUsd));
         let given = "no answer";
         const judge = createReplyJudge({
           apiKey,
@@ -62,6 +62,7 @@ if (import.meta.main) {
           onUsage: meter.observe,
           onError: (error) => {
             failed++;
+            meter.lost();
             console.error(String(error));
           },
           // The judge only tells its verdict. How sure it was shows how close a wrong one is.

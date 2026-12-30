@@ -15,6 +15,7 @@ import { run } from "./live-awareness-eval.ts";
 import { CANARY } from "./live-awareness-scenarios.ts";
 import type { Draft, Saved } from "./live-awareness-readings.ts";
 import { rememberedCorrection } from "./remembered-correction.ts";
+import { setSharedLimit } from "./voice-spend-fixture.ts";
 import { meterCalls, noteCall } from "./voice-spend.ts";
 
 ownClock();
@@ -263,6 +264,7 @@ async function played(how: Played) {
     },
   };
 
+  const record = setSharedLimit(join(home, "spend.sqlite"));
   const codes = await run(
     "remembered-correction",
     SCENE,
@@ -274,7 +276,7 @@ async function played(how: Played) {
       speechEagerness: undefined,
       meter: meterCalls({
         harness: "judges",
-        path: join(home, "spend.sqlite"),
+        path: record,
         env: {},
       }),
     },
@@ -286,7 +288,7 @@ async function played(how: Played) {
         return lab as never;
       },
       openLine: async () => ({ close: async () => {}, failure: new Promise(() => {}) }) as never,
-      noteCall: (call) => noteCall(call, { path: join(home, "spend.sqlite"), env: {} }),
+      noteCall: (call) => noteCall(call, { path: record, env: {} }),
       apiKey: () => "invented",
     },
   );

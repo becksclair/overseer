@@ -228,7 +228,11 @@ async function main() {
     for (let run = 0; run < Number(values.runs); run++)
       for (const said of CHAT) {
         meter.allow();
-        times.push((await brain.ask({ said })).ms);
+        const { ms } = await brain.ask({ said }).catch((error: unknown) => {
+          meter.lost();
+          throw error;
+        });
+        times.push(ms);
       }
     console.log(
       `ordinary chat, effort ${values.effort}: ${times.length} replies, median ${Math.round(quantile(times, 0.5))} ms, p90 ${Math.round(quantile(times, 0.9))} ms`,
@@ -278,6 +282,7 @@ async function main() {
       return { ...row, ...verdict };
     } catch (error) {
       lost++;
+      meter.lost();
       console.error(`${paper.id}: ${error instanceof Error ? error.message : String(error)}`);
     } finally {
       release();

@@ -10,7 +10,7 @@
  *
  * Usage: OVERSEER_VOICE_PURPOSE="…" OVERSEER_ANTHROPIC_CREDENTIALS=<file>
  *   bun scripts/visit-hours-eval.ts [--runs 1] [--limit 1] [--model claude-sonnet-5-6]
- *   [--effort medium] [--books <file>] [--out <file>]
+ *   [--effort medium] [--out <file>]
  */
 import { writeFile } from "node:fs/promises";
 import { parseArgs } from "node:util";
@@ -21,7 +21,7 @@ import { visitFinding, visitHoursPrompt } from "../apps/control/src/visit-hours.
 import { ANTHROPIC_PROVIDER, BrainOperatorManager } from "../packages/brain-operator/src/index.ts";
 import { placeSearch, reachAnthropicAlone } from "./opening-hours-eval.ts";
 import { ASKED_AT, TIME_ZONE } from "./opening-hours-set.ts";
-import { NO_PURPOSE, opensKeys } from "./project-env.ts";
+import { openPaidRun } from "./project-env.ts";
 import { meterCalls } from "./voice-spend.ts";
 
 type Case = {
@@ -196,19 +196,17 @@ const { values } = parseArgs({
     limit: { type: "string", default: "1" },
     model: { type: "string", default: "claude-sonnet-5-6" },
     effort: { type: "string", default: "medium" },
-    books: { type: "string" },
     out: { type: "string" },
   },
 });
 const anthropicKeyFile = process.env.OVERSEER_ANTHROPIC_CREDENTIALS;
-if (!opensKeys()) throw new Error(NO_PURPOSE);
+openPaidRun();
 if (!anthropicKeyFile) throw new Error("Needs OVERSEER_ANTHROPIC_CREDENTIALS");
 process.env.OVERSEER_GOOGLE_PLACES_API_KEY = "stand-in";
 reachAnthropicAlone();
 
 const meter = meterCalls({
   limitUsd: Number(values.limit),
-  ...(values.books && { path: values.books }),
 });
 const refused: string[] = [];
 const manager = new BrainOperatorManager({
@@ -216,8 +214,9 @@ const manager = new BrainOperatorManager({
   anthropicKeyFile,
   onUsage: meter.observe,
   onDiagnostic: ({ type, error }) => {
-    if (type === "model.request_failed" || type === "model.failed")
-      refused.push(`${type}: ${String(error)}`);
+    if (type !== "model.request_failed" && type !== "model.failed") return;
+    meter.lost();
+    refused.push(`${type}: ${String(error)}`);
   },
 });
 
@@ -307,6 +306,7 @@ await Promise.all(
           ].join("\n  "),
         );
       } catch (error) {
+        meter.lost();
         refused.push(String(error));
       } finally {
         release();

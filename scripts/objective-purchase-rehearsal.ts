@@ -9,6 +9,7 @@ import { copyFile, mkdir, mkdtemp, open, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnWalled, WALLED_PROJECT } from "./lab-wall.ts";
+import { openPaidRun } from "./project-env.ts";
 import { spendDesk, type SpendDesk } from "./lab-spend-gate.ts";
 import { Ledger } from "../apps/control/src/ledger.ts";
 import { exchange, startSession } from "../apps/control/src/main-conversation-fixture.ts";
@@ -349,6 +350,7 @@ async function run(binary: string) {
   const model = process.env.OVERSEER_CHAT_MODEL ?? "claude-sonnet-5-6";
   const limit = Math.min(2, Number(process.env.SHOP_REHEARSAL_USD ?? 2));
   if (!Number.isFinite(limit) || limit <= 0) throw new Error("Invalid limit");
+  openPaidRun(limit);
   const desk: SpendDesk = spendDesk({
     left: () =>
       limit -

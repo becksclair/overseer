@@ -5,6 +5,7 @@ import { freshTestDirectory } from "../packages/brain-operator/src/testing/test-
 import { assessTyped } from "./live-awareness-eval.ts";
 import { judgeClaims, type Claim } from "./paper-claims.ts";
 import { REHEARSAL_MODEL } from "./voice-rehearsal.ts";
+import { setSharedLimit } from "./voice-spend-fixture.ts";
 
 const claim = (verdict: Claim["verdict"]): Claim => ({
   claim: "A trip that begins on 4 May is not covered",
@@ -138,6 +139,7 @@ test("the judge is told the owner's day, which need not be the day in UTC", asyn
 /** Runs the probe on one paper that needs no browser, and tells what it asked her model. */
 async function probe(runs: number, limit: string) {
   const home = await freshTestDirectory("paper-claims-spend-");
+  setSharedLimit(join(home, ".overseer", "voice-tests.sqlite"));
   const asked = join(home, "asked");
   const keyFile = join(home, "fireworks.key");
   await writeFile(keyFile, "fw_test\n", { mode: 0o600 });

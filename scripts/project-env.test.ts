@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
-import { copyFile, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, rm, symlink } from "node:fs/promises";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
+import { setSharedLimit } from "./voice-spend-fixture.ts";
 
 /** A home, and a checkout in it, with invented keys where the real ones are kept. */
 async function inventedKeys() {
@@ -30,13 +31,21 @@ async function run(args: string[], env: Record<string, string>, cwd: string) {
   return { code: await child.exited, out: out.trim(), errors };
 }
 
-const purpose = { OVERSEER_VOICE_PURPOSE: "an invented purpose" };
+const purpose = { OVERSEER_VOICE_PURPOSE: "an invented purpose", OVERSEER_VOICE_USD: "0.4" };
+
+/** Copies what hands out the key, so that the checkout it belongs to is the invented one. */
+async function ownScripts(root: string) {
+  for (const name of ["project-env.ts", "voice-spend.ts", "lab-clock.ts"])
+    await copyFile(join(import.meta.dir, name), join(root, "scripts", name));
+  await symlink(join(import.meta.dir, "../apps"), join(root, "apps"));
+  return join(root, "scripts/project-env.ts");
+}
 
 test("a key is opened only for a run that says what it is for, and never for a test", async () => {
   const root = await inventedKeys();
   try {
-    const script = join(root, "scripts/project-env.ts");
-    await copyFile(join(import.meta.dir, "project-env.ts"), script);
+    const script = await ownScripts(root);
+    setSharedLimit(join(root, ".overseer/voice-tests.sqlite"));
     // Started as a script is, so that Bun reads the checkout's `.env` by itself.
     const ask = (env: Record<string, string>, said = "projectOpenAiKey()") =>
       run(
@@ -83,6 +92,51 @@ test("a key is opened only for a run that says what it is for, and never for a t
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("no script gets a key without room under the limit of all runs, and what it takes is held", async () => {
+  const root = await inventedKeys();
+  try {
+    // A home of its own keeps it from this checkout's keys.
+    const script = join(import.meta.dir, "project-env.ts");
+    const record = join(root, ".overseer/voice-tests.sqlite");
+    const ask = async (env: Record<string, string> = purpose, said = "projectOpenAiKey()") => {
+      const { code, out, errors } = await run(
+        [
+          "--no-env-file",
+          "--eval",
+          `const { projectOpenAiKey } = await import(${JSON.stringify(script)});
+           const { loadSelftestBrainEnv } = await import(${JSON.stringify(join(import.meta.dir, "voice-selftest.ts"))});
+           console.log(${said});`,
+        ],
+        { HOME: root, ...env },
+        root,
+      );
+      return { code, out, why: errors.trim() };
+    };
+    const lab = "(await loadSelftestBrainEnv({ currentEnv: {} })).OPENAI_API_KEY";
+
+    for (const said of ["projectOpenAiKey()", lab]) {
+      const { code, out, why } = await ask(purpose, said);
+      expect([code, out]).toEqual([2, ""]);
+      expect(why).toContain("No paid test run starts without");
+      expect(why.split("\n")).toHaveLength(1);
+    }
+
+    setSharedLimit(record, 1);
+    const { OVERSEER_VOICE_USD: _, ...unpriced } = purpose;
+    expect((await ask(unpriced)).why).toContain("set OVERSEER_VOICE_USD");
+    // Two take $0.40 each, by either way to a key, and note nothing of their own.
+    expect((await ask()).out).toStartWith("invented-of-");
+    expect((await ask(purpose, `${lab} && projectOpenAiKey()`)).out).toStartWith("invented-of-");
+    const third = await ask();
+    expect([third.code, third.out]).toEqual([2, ""]);
+    expect(third.why).toContain("$0.800 is spent and held by all test runs");
+    expect(third.why.split("\n")).toHaveLength(1);
+    expect((await ask({ ...purpose, OVERSEER_VOICE_USD: "0.2" })).code).toBe(0);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 60_000);
 
 test("Bun's own reading of `.env` leaves a script with no purpose no key that costs money", async () => {
   const root = await mkdtemp(join(tmpdir(), "no-key-"));
