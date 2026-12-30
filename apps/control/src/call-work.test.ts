@@ -2113,8 +2113,8 @@ test("a call back that ends while a hang-up waits is looked at once and reported
     await back.hangUp();
     return undefined;
   };
-  const looks = { says: TAKEN_OUT };
-  await back.ask("They call the lift off.", [HANG_UP, looks, looks, looks]);
+  const look = { says: TAKEN_OUT };
+  await back.ask("They call the lift off.", [HANG_UP, look, look, look]);
   await until(() => ofBacks().length > 0);
   expect(ofBacks()).toEqual([expect.stringContaining(TAKEN_OUT)]);
   expect(work.exchange().filter((turn) => turn.includes("The call is over"))).toHaveLength(1);
