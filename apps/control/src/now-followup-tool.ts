@@ -900,7 +900,8 @@ class NowFollowupWriter {
           name: appendNowFollowupToolName,
           description:
             "Append a single follow-up bullet to Bex's `00 System/Now.md` note under `Needs review`, `Assistant Tasks`, or `Waiting`. " +
-            "Append-only: never modifies or deletes existing notes. Card details and passwords are scrubbed automatically before writing.",
+            "Append-only: never modifies or deletes existing notes. Card details and passwords are scrubbed automatically before writing. " +
+            "For a delivery put in what came up: the carrier and a number to ring back, the parcel's reference, whether it checked out, what was agreed or told them, when they try again, and what Bex has to do.",
           inputSchema: inputSchema.omit({ trackingId: true }),
           validateRawArguments: true as const,
         },

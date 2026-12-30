@@ -59,7 +59,6 @@ test.each([
     const { calls, work, ledger, say, phone } = at;
     expect(work.runtime.sessionAuthState(lineSession)).toBe("owner_unlocked");
     expect(work.runtime.sessionTrustTier(lineSession)).toBe("owner");
-    expect(work.runtime.operatorPersonaSnapshot(lineSession).id).toBe(persona);
 
     const { displayName, raw } = ledger.personaPackage(persona);
     const [started] = calls.created;

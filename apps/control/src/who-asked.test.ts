@@ -8,6 +8,7 @@ import { kateOnCallPrompt } from "@overseer/personas";
 import type { FunctionCall } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { askOwnerTool } from "./ask-owner.ts";
+import { spokenWithOwner } from "./card-language.ts";
 import {
   connect,
   daemonParts,
@@ -17,6 +18,7 @@ import {
   useBrainDaemon,
 } from "./brain-driver-daemon.ts";
 import { command, task } from "./brain-driver-fixture.ts";
+import { answerIn, PHONE_WORK } from "./phone-call-rules.ts";
 import {
   choosePersona,
   FakePhoneLines,
@@ -179,6 +181,8 @@ async function call({ from = OWNER, app = "sky", line = "kate-public", chat = fa
     ended: (count = 1) => until(() => outcomes(ledger, LINE).length === count),
     /** The system prompt that went out with each request that has these words, or with each one. */
     prompts: (words = "") => requests(words).map(({ instructions }) => instructions[0]!),
+    /** What came with those words, the notes for that turn too. */
+    texts: (words: string) => requests(words).map(({ userBlocks }) => userBlocks.join("\n")),
     models: (words: string) => requests(words).map(({ model }) => model),
     /** What came of the last tool that she used. */
     toolResult: () => fixture.requests.at(-1)!.toolOutputs.at(-1),
@@ -203,8 +207,8 @@ function holdThreads() {
 
 /** Everything of the owner's own that a caller could be answered with. */
 function expectForCaller(prompt: string) {
-  expect(prompt).toStartWith("You are Overseer's operator brain.");
-  expect(prompt).toContain("This is an inbound call from an external caller.");
+  expect(prompt).toStartWith(PHONE_WORK.role);
+  expect(prompt).toContain(PHONE_WORK.incoming);
   for (const own of [RULE, "You are Kate", "Owner guidance", "list_plugins"])
     expect(prompt).not.toContain(own);
 }
@@ -229,7 +233,10 @@ describe("somebody else calls", () => {
   );
 
   test("their thread stays theirs, also for what the owner types there later", async () => {
-    const { ask, ended, hangUp, prompts, restart, type } = await call({ from: STRANGER });
+    const { ask, ended, hangUp, prompts, restart, texts, type } = await call({
+      app: "marta",
+      from: STRANGER,
+    });
     const asked = ask("Please ask for a call back about the lemon trees.");
     await hangUp();
     await asked;
@@ -242,6 +249,15 @@ describe("somebody else calls", () => {
     const [first, ...later] = prompts();
     expectForCaller(first!);
     expect(later).toEqual([first!, first!]);
+
+    // The language goes with each turn: that of the line, and then the owner's.
+    const [theirs] = texts("lemon trees");
+    expect(theirs).toContain(answerIn("en"));
+    for (const words of ["Who wanted a call back?", "And when?"]) {
+      const [typed] = texts(words);
+      expect(typed).toContain(spokenWithOwner("es-ES"));
+      expect(typed).not.toContain("Answer in");
+    }
   });
 });
 

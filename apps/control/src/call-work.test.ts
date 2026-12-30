@@ -3072,6 +3072,8 @@ for (const way of ["placed", "that she ended", "placed after a restart", "made b
     const [during, after] = looked.split("The call is over");
     expect(during!.includes(VOICE_SPEAKS_WITH_THEM)).toBe(way === "that she ended");
     expect(after).not.toContain(VOICE_SPEAKS_WITH_THEM);
+    // What the owner reads then is in their own language, which its note names.
+    expect(looked.split("The call is over").slice(1).join()).not.toContain("Answer in");
     // Nor does the owner read them as words of this call.
     const items = work.ledger.phoneErrands.listInboxItems({ limit: 9 });
     const report = items.find(({ kind }) => kind === (isBack ? "callback_update" : "call_summary"));

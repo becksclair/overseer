@@ -239,8 +239,8 @@ export async function startTypedWork(
       systemPrompt: "Fixture prompt",
       foregroundSystemPrompt: (threadId) => {
         const { voiceSessionId } = parseThreadId(threadId);
-        const { extraGuidance } = runtime!.externalPhoneOperatorContext(voiceSessionId) ?? {};
-        return ["Fixture prompt", extraGuidance].filter(Boolean).join("\n\n");
+        const ofTheCall = runtime!.externalPhoneOperatorContext(voiceSessionId);
+        return ["Fixture prompt", ofTheCall].filter(Boolean).join("\n\n");
       },
       transcripts: ledger.brainTranscripts.transcripts,
       ...(chatLane.goalsAcrossProviders && {

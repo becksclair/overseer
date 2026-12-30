@@ -22,10 +22,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { callClock } from "../apps/control/src/call-clock.ts";
-import {
-  buildExternalPublicPhoneInstructions,
-  loadSkyphoneSkills,
-} from "../apps/control/src/phone-call-prompt.ts";
+import { buildExternalPublicPhoneInstructions } from "../apps/control/src/phone-call-prompt.ts";
 import { loadBundledPersonas, resolvePersonaVoice } from "../packages/personas/src/index.ts";
 
 import {
@@ -78,9 +75,6 @@ const LONGEST_TURN_MS = 25_000;
 const AT_ONCE = 4;
 
 const personas = loadBundledPersonas();
-/** Her playbooks say how to read a code back, so a count without them is not about real calls. */
-const skyphoneSkills = await loadSkyphoneSkills();
-if (!skyphoneSkills.length) throw new Error("Her phone playbooks could not be loaded");
 
 function sessionFor({ persona: id, brief }: ProbeSpec, now = new Date()) {
   const persona = personas.get(id)!;
@@ -90,7 +84,6 @@ function sessionFor({ persona: id, brief }: ProbeSpec, now = new Date()) {
     phoneLine: { martaSurname: "Serrano", kateSurname: "Vance" },
     callDirection: "outbound",
     outboundBrief: brief,
-    skyphoneSkills,
     allowOwnerEscalation: true,
     now,
   });

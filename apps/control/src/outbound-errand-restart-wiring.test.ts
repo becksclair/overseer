@@ -612,9 +612,7 @@ describe("Callback recovery through the control runtime", () => {
     )!;
     expect(createdInbound).toBeDefined();
     const liveInstructions = createdInbound.persona.effectiveLiveInstructions;
-    const matter = liveInstructions.slice(
-      liveInstructions.indexOf("### Pending Callback Handling"),
-    );
+    const matter = liveInstructions.slice(liveInstructions.indexOf("- Nota privada:"));
     expect(matter).toContain("Taller Ciclos Norte");
     expect(matter).toContain("Queda por saber: price, etaOrTime");
     expect(matter).not.toMatch(/Bex|85/u);
