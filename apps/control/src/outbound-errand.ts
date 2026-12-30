@@ -4825,10 +4825,22 @@ export class OutboundErrandOrchestrator {
   ): Promise<OwnerErrandDecisionResult> {
     const capturedCard = this.#store.getPendingDecisionCardForErrand(errandId);
     const initialCard = capturedCard
-      ? { cardId: capturedCard.cardId, revision: capturedCard.revision }
-      : undefined;
+      ? {
+          cardId: capturedCard.cardId,
+          revision: capturedCard.revision,
+          question: capturedCard.question,
+        }
+      : null;
+    const initialPendingQuestion =
+      initialCard?.question ?? this.#store.getErrand(errandId)?.pendingQuestion ?? "";
     return this.#serializeDecision(errandId, () =>
-      this.#resumeErrandWithOwnerAnswerSerialized(errandId, rawAnswer, meta, initialCard),
+      this.#resumeErrandWithOwnerAnswerSerialized(
+        errandId,
+        rawAnswer,
+        meta,
+        initialCard,
+        initialPendingQuestion,
+      ),
     );
   }
 
@@ -4842,7 +4854,8 @@ export class OutboundErrandOrchestrator {
       clientRequestId?: string;
       isCurrent?: () => boolean;
     },
-    initialCard?: { cardId: string; revision: number },
+    initialCard: { cardId: string; revision: number; question: string } | null = null,
+    initialPendingQuestion = "",
   ): Promise<OwnerErrandDecisionResult> {
     const decision = meta?.decision;
     if (!decision || this.#closed || meta?.source !== "owner_chat") {
@@ -4853,37 +4866,16 @@ export class OutboundErrandOrchestrator {
     }
 
     // Perform ALL async scrubbing before re-checking live state or consuming any card.
-    const initialQuestion =
-      this.#store.getPendingDecisionCardForErrand(errandId)?.question ??
-      this.#store.getErrand(errandId)?.pendingQuestion ??
-      "";
     const answerScrubOpts = {
       ...this.#options,
-      ...this.#answerCodes(errandId, rawAnswer, initialQuestion),
+      ...this.#answerCodes(errandId, rawAnswer, initialPendingQuestion),
     };
     const clean = collapseWhitespace(await scrubStrict(rawAnswer, answerScrubOpts));
     if (!clean) return { resumed: false, action: "ignored" };
 
-    let scrubbedCardId: string | undefined;
-    let scrubbedCardRevision: number | undefined;
-    let scrubbedQuestion = "";
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      const candidateCard = this.#store.getPendingDecisionCardForErrand(errandId);
-      if (
-        !candidateCard ||
-        (candidateCard.cardId === scrubbedCardId && candidateCard.revision === scrubbedCardRevision)
-      ) {
-        break;
-      }
-      scrubbedQuestion = collapseWhitespace(
-        await scrubStrict(candidateCard.question, {
-          ...this.#options,
-          ...this.#answerCodes(errandId, rawAnswer, candidateCard.question),
-        }),
-      );
-      scrubbedCardId = candidateCard.cardId;
-      scrubbedCardRevision = candidateCard.revision;
-    }
+    const scrubbedQuestion = initialCard
+      ? collapseWhitespace(await scrubStrict(initialCard.question, answerScrubOpts))
+      : "";
 
     // Synchronous re-check right before any state mutation or card settlement.
     if (this.#closed || (meta.isCurrent && !meta.isCurrent())) {
@@ -4933,14 +4925,11 @@ export class OutboundErrandOrchestrator {
         ...(lateNote ? { note: lateNote } : {}),
       };
     }
-    if (
-      pendingCard &&
-      (pendingCard.cardId !== scrubbedCardId || pendingCard.revision !== scrubbedCardRevision)
-    ) {
+    if (!initialCard && pendingCard) {
       return {
         resumed: false,
         action: "ignored",
-        note: texts.decision.wrappingUp,
+        note: texts.late.newer,
       };
     }
 

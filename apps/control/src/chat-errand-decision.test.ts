@@ -1522,6 +1522,57 @@ describe("decide_phone_errand across every errand state and exit", () => {
     });
     expect(h3.ledger.phoneErrands.getDecisionCard(rev2.cardId)?.state).toBe("pending");
     expect(h3.dialed).toEqual([]);
+
+    // 5. No card at entry on a live call -> new escalation card appears during async scrubbing ->
+    //    newly appeared card stays pending, gate PIN is NOT injected as its answer, and owner gets honest feedback.
+    const noCardGate = Promise.withResolvers<void>();
+    const noCardEntered = Promise.withResolvers<void>();
+    let pauseNoCard = false;
+    const h4 = createHarness({
+      asyncScrubber: async (text) => {
+        if (pauseNoCard) {
+          pauseNoCard = false;
+          noCardEntered.resolve();
+          await noCardGate.promise;
+        }
+        return text;
+      },
+    });
+    const placed4 = await h4.errands.executeOutboundErrand("owner", {
+      goal: "Book table for two",
+      venueName: VENUE_NAME,
+      phoneNumber: VENUE_PHONE,
+      mandate: { action: "transaction" },
+    });
+    if (placed4.status !== "dialing") throw new Error("expected dialing");
+    h4.errands.claimPendingOutboundCall({
+      phoneSessionId: "phone-no-card-to-card",
+      dialedNumber: VENUE_PHONE,
+      callDirection: "outbound",
+    });
+    pauseNoCard = true;
+    const livePinUpdate = h4.decide({
+      errandId: placed4.errandId,
+      decision: "resume",
+      answer: "The gate PIN is 4829",
+    });
+    await noCardEntered.promise;
+    const paymentCard = h4.seedCard(
+      placed4.errandId,
+      "They asked for a payment card number to hold the table. Proceed?",
+    );
+    noCardGate.resolve();
+    const noCardRes = await livePinUpdate;
+    expect(noCardRes.data).toMatchObject({
+      status: "ignored",
+      resumed: false,
+      note: expect.stringContaining("newer question"),
+    });
+    expect(h4.ledger.phoneErrands.getDecisionCard(paymentCard.cardId)?.state).toBe("pending");
+    expect(h4.liveInjections).toEqual([]);
+    expect(
+      h4.ledger.phoneErrands.getErrand(placed4.errandId)?.brief?.ownerInstructions,
+    ).toBeUndefined();
   });
 
   test("live or dialing cancel stops automatic retries and alternate venues while preserving the call report, and explicit status survives unanswered retry", async () => {
