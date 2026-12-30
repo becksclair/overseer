@@ -14,6 +14,7 @@ import type { CallFindings, SummarizedCall } from "./call-summary.ts";
 import { errandTexts } from "./errand-texts.ts";
 import { Ledger } from "./ledger.ts";
 import { ringsAbout } from "./outbound-errand-fixture.ts";
+import type { EntryChange } from "./owner-calendar.ts";
 import {
   OutboundErrandOrchestrator,
   type OutboundErrandOrchestratorOptions,
@@ -37,6 +38,15 @@ const LOOKED = "It was in your calendar already.";
 const missing = "- Calendar: No event was saved. Add it yourself if you want one.";
 const confirmed: ErrandReview = { verdict: "agreed", commitment: "made", evidence: 0 };
 const settled: BookingReading = { appointment: "settled", event: slot };
+const UNSURE: ErrandReview = { verdict: "unverified", commitment: "possible" };
+
+/** In the owner's own calendar before the call. */
+const own = {
+  event: "7@1782900000000@abcdef01",
+  title: "Dinner with Ana",
+  start: "2026-12-26T19:00:00Z",
+  endExclusive: "2026-12-26T19:15:00Z",
+};
 
 const cleanups: (() => void)[] = [];
 afterEach(() => {
@@ -95,6 +105,12 @@ async function bookingCall(
     losesDial?: () => boolean;
     /** Brings the notes of a later call up to date. */
     look?: NonNullable<OutboundErrandOrchestratorOptions["lookAgain"]>;
+    /** The owner's phone shares its calendar, and this is what is read from it after the call. */
+    owns?: {
+      found: number | "unclear" | "missing";
+      became?: EntryChange;
+      isWhole?: boolean;
+    };
     /** Finds the errand that somebody rings back about. */
     finds?: NonNullable<OutboundErrandOrchestratorOptions["readCallBack"]>;
     policy?: Parameters<OutboundErrandOrchestrator["executeOutboundErrand"]>[1]["policy"];
@@ -105,6 +121,8 @@ async function bookingCall(
   const read: BookingCall[] = [];
   const summed: SummarizedCall[] = [];
   const written: CallFindings[] = [];
+  /** What was changed in the owner's own calendar, without a start if it was taken out. */
+  const changed: { event: string; start?: string | undefined }[] = [];
   const judgedBack: Parameters<import("@overseer/provider-openai").ErrandJudge>[0][] = [];
   const messages: string[] = [];
   /** What became of the errand's line in the owner's note. */
@@ -181,6 +199,16 @@ async function bookingCall(
         if (options.reading instanceof Error) throw options.reading;
         return options.reading ?? settled;
       },
+      readEarlierEntry: async () => options.owns!.found,
+      ownerCalendar: () =>
+        options.owns && {
+          entries: async () => ({ entries: [own], isWhole: options.owns!.isWhole ?? true }),
+          change: async (event, to) => {
+            changed.push({ event, start: to });
+            const became = options.owns!.became ?? "done";
+            return { became, ...(to && { end: "2026-12-24T19:15:00Z", calendarName: "Ana" }) };
+          },
+        },
       bookingCalendar: (_session, isAuthorized) =>
         options.lastTurn ? undefined : calendar.bind(isAuthorized),
       ...(options.lastTurn && {
@@ -290,6 +318,7 @@ async function bookingCall(
     dials,
     dialedNumbers,
     sent,
+    changed,
     read,
     summed,
     judgedBack,
@@ -1366,6 +1395,76 @@ describe("when what was booked does not suit the owner after all", () => {
     await call.hangUp();
     expect(answers).toEqual([{ refused: "This errand is over." }]);
     expect(call.ledger.phoneErrands.getErrand(call.errandId)!.state).toBe("cancelled");
+  });
+});
+
+describe("an entry that the owner had before, which the call moved or cancelled", () => {
+  const earlier = "The table on Saturday at eight";
+  const moved: BookingReading = { ...settled, earlier };
+  const cancelled: BookingReading = { appointment: "none", earlier };
+  const LEFT = errandTexts("en").earlierEntry.left;
+
+  test("it is moved, and no second event is added", async () => {
+    const call = await bookingCall({ reading: moved, owns: { found: 1 } });
+    const told = await call.hangUp();
+    expect(call.changed).toEqual([{ event: own.event, start: slot.start }]);
+    expect(call.sent).toEqual([]);
+    expect(told).toContain(
+      '- Calendar: "Dinner with Ana" is now on Thursday, 24 December 2026, 20:00–20:15, in "Ana".',
+    );
+  });
+
+  test("one that was cancelled is taken out", async () => {
+    const call = await bookingCall({ reading: cancelled, owns: { found: 1 } });
+    expect(await call.hangUp()).toContain('- Calendar: "Dinner with Ana" is out of it.');
+    expect(call.changed).toEqual([{ event: own.event }]);
+    expect(call.sent).toEqual([]);
+  });
+
+  test("it goes once she has saved the new time on the call", async () => {
+    const call = await bookingCall({ reading: moved, owns: { found: 1 } });
+    await call.save();
+    expect(await call.hangUp()).toContain(`${saved} "Dinner with Ana" is out of it.`);
+    expect(call.changed).toEqual([{ event: own.event }]);
+    expect(call.sent).toHaveLength(1);
+  });
+
+  test.each<[string, Parameters<typeof bookingCall>[0]]>([
+    ["it is not clear which one it is", { owns: { found: "unclear" } }],
+    ["not all of the calendar could be read", { owns: { found: "missing", isWhole: false } }],
+    ["the calendar does not take it", { owns: { found: 1, became: "failed" } }],
+    ["the venue may not have agreed", { owns: { found: 1 }, review: UNSURE }],
+  ])("the owner hears that it is as it was when %s", async (_what, options) => {
+    const call = await bookingCall({ reading: cancelled, ...options });
+    expect(await call.hangUp()).toContain(`- Calendar: ${LEFT}`);
+  });
+
+  test("the new time is saved by itself when it is not clear which one it was", async () => {
+    const call = await bookingCall({ reading: moved, owns: { found: "unclear" } });
+    expect(await call.hangUp()).toContain(`${saved} ${LEFT}`);
+    expect(call.changed).toEqual([]);
+    expect(call.sent).toHaveLength(1);
+  });
+
+  test("nothing is said of one that was never in the calendar", async () => {
+    const call = await bookingCall({ reading: cancelled, owns: { found: "missing" } });
+    expect(await call.hangUp()).not.toContain("Calendar:");
+    expect(call.changed).toEqual([]);
+  });
+
+  test("a phone that is off does it later, and nothing else is added meanwhile", async () => {
+    const call = await bookingCall({ reading: moved, owns: { found: 1, became: "kept" } });
+    expect(await call.hangUp()).toContain(
+      '- Calendar: "Dinner with Ana" is not on Thursday, 24 December 2026, 20:00–20:15 yet',
+    );
+    expect(call.sent).toEqual([]);
+  });
+
+  test("with a connected app instead, the work of the call gets its last turn for it", async () => {
+    const turns: AfterCallTurn[] = [];
+    const lastTurn = (turn: AfterCallTurn) => (turns.push(turn), true);
+    await (await bookingCall({ reading: cancelled, lastTurn })).hangUp();
+    expect(turns).toHaveLength(1);
   });
 });
 

@@ -151,6 +151,17 @@ const EN = {
     endEstimated: "Nobody said when it ends, so the end is an estimate.",
     unchecked: "It was not checked against what was said on the call.",
   },
+  /** An entry that stood in the calendar before a call moved or cancelled it. */
+  earlierEntry: {
+    moved: (title: string, slot: string, calendar?: string) =>
+      `"${title}" is now on ${slot}${calendar ? `, in "${calendar}"` : ""}.`,
+    moving: (title: string, slot: string, _calendar?: string) =>
+      `"${title}" is not on ${slot} yet, because your phone could not do it. It moves it once it can, and I will tell you.`,
+    removed: (title: string) => `"${title}" is out of it.`,
+    removing: (title: string) =>
+      `"${title}" is still in it, because your phone could not do it. It takes it out once it can, and I will tell you.`,
+    left: "If the appointment that this call changed is in it, it is still there as it was, so please check it.",
+  },
   /** An appointment that was asked for on a call that came in. */
   appointment: {
     saved: (at: string, calendar?: string) =>
@@ -576,6 +587,16 @@ const ES: ErrandTexts = {
     endEstimated: "Nadie dijo cuándo termina, así que la hora de fin es una estimación.",
     unchecked: "No se ha comprobado con lo que se dijo en la llamada.",
   },
+  earlierEntry: {
+    moved: (title, slot, calendar) =>
+      `«${title}» está ahora el ${slot}${calendar ? `, en «${calendar}»` : ""}.`,
+    moving: (title, slot) =>
+      `«${title}» aún no está el ${slot}, porque tu teléfono no ha podido hacerlo. Lo cambiará cuando pueda, y te lo diré.`,
+    removed: (title) => `«${title}» ya no está.`,
+    removing: (title) =>
+      `«${title}» sigue ahí, porque tu teléfono no ha podido quitarlo. Lo quitará cuando pueda, y te lo diré.`,
+    left: "Si la cita que ha cambiado esta llamada está apuntada, sigue como estaba, así que compruébala.",
+  },
   appointment: {
     saved: (at, calendar) =>
       `La cita del ${at} está en tu calendario${calendar ? ` «${calendar}»` : ""}.`,
@@ -987,6 +1008,16 @@ const IT: ErrandTexts = {
     checkTime: "Controlla che l’orario sia ancora quello.",
     endEstimated: "Nessuno ha detto quando finisce, quindi l’ora di fine è indicativa.",
     unchecked: "Non è stato verificato rispetto a quanto detto al telefono.",
+  },
+  earlierEntry: {
+    moved: (title, slot, calendar) =>
+      `«${title}» adesso è ${slot}${calendar ? `, in «${calendar}»` : ""}.`,
+    moving: (title, slot) =>
+      `«${title}» non è ancora ${slot}, perché il tuo telefono non ha potuto farlo. Lo sposterà appena può, e te lo dirò.`,
+    removed: (title) => `«${title}» non c’è più.`,
+    removing: (title) =>
+      `«${title}» c’è ancora, perché il tuo telefono non ha potuto toglierlo. Lo toglierà appena può, e te lo dirò.`,
+    left: "Se l’appuntamento che questa chiamata ha cambiato è segnato, è ancora com’era, quindi controllalo.",
   },
   appointment: {
     saved: (at, calendar) =>

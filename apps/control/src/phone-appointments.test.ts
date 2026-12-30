@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { AndroidHandoffs } from "./android-handoffs.ts";
 import { DeferredToolRegistry } from "./brain-tool-search.ts";
+import { ownerCalendar } from "./owner-calendar.ts";
 import { PhoneAppointments, removeAppointment, saveAppointment } from "./phone-appointments.ts";
 import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
 import { eventOn, PhoneReadings } from "./phone-readings.ts";
@@ -37,23 +38,33 @@ const saved = { kind: "saved" as const, calendar: "Ana", now: inCalendar };
  * answers what it is asked to save.
  */
 function fixture(does: (ask: Ask) => Outcome | undefined = () => saved, app = "?days=1&saves=any") {
-  const phone = { isOn: true, app, asked: [] as Ask[], pushes: 0, revision: 0 };
+  const phone = {
+    isOn: true,
+    app,
+    asked: [] as Ask[],
+    has: [] as object[],
+    pushes: 0,
+    revision: 0,
+  };
   const told: string[] = [];
   let patience = new AbortController();
   let appointments!: PhoneAppointments;
+  let readings!: PhoneReadings;
+  const push = async () => {
+    phone.pushes++;
+    if (phone.isOn) await upload();
+    else patience.abort();
+  };
   const control = toolService((ledger) => {
-    const phoneReadings = new PhoneReadings(ledger.database, () => true);
+    const phoneReadings = new PhoneReadings(ledger.database, () => true, push);
     const start = () =>
       new PhoneAppointments(
         ledger.database,
         phoneReadings.calendarPhones,
-        async () => {
-          phone.pushes++;
-          if (phone.isOn) await upload();
-          else patience.abort();
-        },
+        push,
         () => (patience = new AbortController()).signal,
       );
+    readings = phoneReadings;
     appointments = start();
     appointments.tellOwner = (text) => told.push(text("en"), text("es-ES"), text("it-IT"));
     return { phoneReadings, phoneAppointments: appointments };
@@ -75,7 +86,16 @@ function fixture(does: (ask: Ask) => Outcome | undefined = () => saved, app = "?
         : null,
     });
     if (response.status !== 200) return;
-    for (const ask of ((await response.json()) as { appointments?: Ask[] }).appointments ?? []) {
+    const open = (await response.json()) as { appointments?: Ask[]; asked?: { id: string }[] };
+    for (const { id } of open.asked ?? []) {
+      const reading = {
+        observedAt: "2026-03-05T10:00:00Z",
+        timeZone: "Etc/UTC",
+        events: phone.has,
+      };
+      expect((await send("POST", "calendar-days", { id, reading })).status).toBe(204);
+    }
+    for (const ask of open.appointments ?? []) {
       phone.asked.push(ask);
       const outcome = does(ask);
       const { id, revision } = ask;
@@ -90,6 +110,7 @@ function fixture(does: (ask: Ask) => Outcome | undefined = () => saved, app = "?
     told,
     upload,
     appointments,
+    readings,
     ledger,
     control,
     device,
@@ -112,6 +133,40 @@ test("the phone saves an appointment for the chat, and nothing of it stays here"
   ).not.toContain("Optician");
   // They have her answer, so no message tells it again.
   expect(f.told).toEqual([]);
+});
+
+test("a call finds and changes what the owner had in their calendar", async () => {
+  const now = { ...inCalendar, title: "Check-up", event: "12@1773936000000" };
+  await using f = fixture(({ appointment }) =>
+    appointment ? { ...saved, now, was: now } : { kind: "removed", was: now },
+  );
+  f.phone.has = [
+    {
+      event: now.event,
+      title: now.title,
+      start: "2026-03-19T16:00:00Z",
+      endExclusive: "2026-03-19T16:30:00Z",
+      allDay: false,
+    },
+  ];
+  expect(ownerCalendar(f.readings, f.appointments)).toBeUndefined();
+  await f.upload();
+  const calendar = ownerCalendar(f.readings, f.appointments)!;
+  const { entries, isWhole } = await calendar.entries("2026-03-06", "2026-09-05");
+  const event = eventOn(f.device, now.event);
+  expect(entries).toMatchObject([{ event, title: "Check-up", start: "2026-03-19T16:00:00Z" }]);
+  expect(isWhole).toBe(true);
+
+  const start = "2026-03-20T09:00:00Z";
+  expect(await calendar.change(event, start)).toMatchObject({ became: "done", end: now.end });
+  expect(await calendar.change(event)).toMatchObject({ became: "done" });
+  expect(f.phone.asked).toMatchObject([
+    { event: now.event, which: "this", appointment: { start } },
+    { event: now.event, which: "this" },
+  ]);
+  // A phone that is off keeps it, and says nothing about what is in its calendar.
+  f.phone.isOn = false;
+  expect(await calendar.change(event, "2026-03-21T09:00:00Z")).toMatchObject({ became: "kept" });
 });
 
 test("a day that left its series comes with an event for the others", async () => {
