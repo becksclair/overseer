@@ -36,24 +36,24 @@ function definitionIn({ type, tool }: Fields): Fields[] {
   return isFields(definition) ? [definition] : [];
 }
 
+const nameOf = (tool: Fields) => String(tool.name);
 const textOfDefinition = (tool: Fields) => JSON.stringify({ ...tool, cache_control: undefined });
 
 /** What is left once every change in the messages has been made to the request's own list. */
 function availableIn({ tools, messages }: MessagesRequest): Map<string, string> {
-  const listed = new Map(
-    listOf(tools)
-      .filter(isSent)
-      .map((tool) => [String(tool.name), textOfDefinition(tool)]),
-  );
-  const available = new Map(listed);
+  const list = listOf(tools);
+  /** Each definition as it was last given, also of a tool that is not available. */
+  const defined = new Map(list.map((tool) => [nameOf(tool), textOfDefinition(tool)]));
+  const available = new Set(list.filter(isSent).map(nameOf));
   for (const { type, tool } of messages.flatMap(({ content }) => listOf(content))) {
-    if (!isFields(tool) || (type !== "tool_addition" && type !== "tool_removal")) continue;
+    if (!isFields(tool)) continue;
     const definition = isFields(tool.definition) ? tool.definition : undefined;
-    const name = String(definition?.name ?? tool.name);
+    const name = nameOf(definition ?? tool);
+    if (definition) defined.set(name, textOfDefinition(definition));
+    if (type === "tool_addition") available.add(name);
     if (type === "tool_removal") available.delete(name);
-    else available.set(name, definition ? textOfDefinition(definition) : listed.get(name)!);
   }
-  return available;
+  return new Map([...available].map((name) => [name, defined.get(name)!]));
 }
 
 const isSent = (tool: Fields) => !tool.defer_loading;
@@ -117,7 +117,7 @@ export function claudeMeter() {
       ...request.messages.flatMap(({ content }) => listOf(content).flatMap(definitionIn)),
     ];
     const definitions = tools.map((tool) => ({
-      name: String(tool.name),
+      name: nameOf(tool),
       text: textOfDefinition(tool),
     }));
     return {

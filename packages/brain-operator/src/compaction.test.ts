@@ -298,6 +298,19 @@ describe("the list of tools in front", () => {
     expect(sent.slice(1)).toEqual([summary, day[4]!, day[5]!, said("three", 5)]);
   });
 
+  test("keeps one tool that is gone for Claude alone when there are no others", () => {
+    const summary = said(`${COMPACTION_SUMMARY_PREFIX}Much was said.`, 5);
+    const without = [day[0]!, summary, system([], [mail, search]), said("three", 5)];
+    const sent = withToolsInFront(without, 10, 5);
+    expect(sent[0]).toMatchObject({ toolsAdded: [mail] });
+    expect(sent[2]).toMatchObject({ toolsRemoved: [{ name: "mail" }] });
+    expect(withToolsInFront(without, undefined, 5)).toEqual([
+      { ...day[0]!, toolsAdded: [] },
+      summary,
+      said("three", 5),
+    ]);
+  });
+
   test("keeps what else a message with tools says", () => {
     const note = { ...system([newer], [search]), content: "A note", sections: { rule: "Kept" } };
     expect(front([day[0]!, said("one", 0), answer(0), note, said("two", 100)], 100)[3]).toEqual({
