@@ -13108,6 +13108,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               phoneTrustSessions.delete(sessionId);
               const next = phoneCallMeta.get(sessionId);
               if (next?.isEarlierNumber) delete next.callerNumber;
+              delete next?.inboundCallbackHint;
               lineEnded(sessionId);
             }
             const hadPhoneCallBefore = phoneCallSessions.has(sessionId);
@@ -21061,6 +21062,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const externalPhone = externalPhoneSession
       ? externalPhoneOperatorContext(voiceSessionId)
       : undefined;
+    const changed = phoneCorrection(voiceSessionId);
     // A daemon that stops asks no judge. The next one has the question on record with the request.
     const asking = externalPhoneSession || closing ? [] : mayAnswer(call);
     if (!asking) return;
@@ -21131,7 +21133,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const delegatedTaskId = crypto.randomUUID();
     const commandId = crypto.randomUUID();
     const meta = phoneCallMeta.get(voiceSessionId);
-    const changed = phoneCorrection(voiceSessionId);
     if (meta && changed) (meta.goalRevisions ??= new Map()).set(delegatedTaskId, changed.revision);
     const command: Extract<CommandEnvelope, { type: "TaskSteer" }> = {
       protocolVersion: 1,
