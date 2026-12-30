@@ -1,6 +1,13 @@
 import { expect, test } from "bun:test";
 import type { PhoneLineCallEnd } from "@overseer/protocol";
-import { type EndedBy, endedBy, isPhoneStuck, type NoPickup, noPickup } from "./call-end.ts";
+import {
+  actionsOf,
+  type EndedBy,
+  endedBy,
+  isPhoneStuck,
+  type NoPickup,
+  noPickup,
+} from "./call-end.ts";
 
 test.each<[string, PhoneLineCallEnd | undefined, NoPickup | undefined]>([
   ["nothing is known of it", undefined, undefined],
@@ -61,4 +68,15 @@ test.each<[PhoneLineCallEnd | undefined, EndedBy]>([
   [{ disconnectCause: 65 }, "unknown"],
 ])("a call that was picked up and ended with %p", (end, by) => {
   expect(endedBy(end)).toBe(by);
+});
+
+test("an older ending has a count without a known keypad method or purpose", () => {
+  const actions = actionsOf({
+    by: "other_side",
+    voiceClosedBy: "phone",
+    spokenTurns: 0,
+    keysPressed: 3,
+  });
+  expect(actions.keysPressed).toBe(3);
+  expect(actions.keypad).toBeUndefined();
 });

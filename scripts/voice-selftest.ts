@@ -3077,7 +3077,12 @@ export async function placeCall(
     }
 
     const enrollCallerAsOwner = Boolean(selected.ownerPassphrase && selected.callerNumber);
-    if (selected.ownerBypass || enrollCallerAsOwner || phonePersona) {
+    if (
+      selected.ownerBypass ||
+      enrollCallerAsOwner ||
+      phonePersona ||
+      selected.sessionChannel === "phone_call"
+    ) {
       const phoneRes = await fetch(`http://127.0.0.1:${controlPort}/v1/settings/phone-line`, {
         headers: controlHeaders,
       });
@@ -3097,6 +3102,7 @@ export async function placeCall(
           expectedRevision: phoneRevision,
           ...restPhone,
           ownerPhoneNumbers,
+          recordPhoneCalls: selected.record,
           ...(selected.ownerBypass ? { ownerNumberTestBypass: true } : {}),
           ...(phonePersona && {
             inboundPersonaId: targetPersonaId,

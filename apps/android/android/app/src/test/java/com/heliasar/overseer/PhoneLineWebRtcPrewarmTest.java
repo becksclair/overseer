@@ -14,9 +14,8 @@ public final class PhoneLineWebRtcPrewarmTest {
     public void prewarmStartsOnRingingEnforcesStrictActiveMediaGateAndOpensImmediatelyOnActive() {
         var gate = new PhoneLineNativeWebRtcSession.MediaGate();
 
-        // Initially IDLE: strict closed gate and recordCalls == false.
+        // Initially IDLE: strict closed gate.
         assertEquals(PhoneLineNativeWebRtcSession.MediaGate.Phase.IDLE, gate.phase());
-        assertFalse(gate.recordCalls());
         assertTrue(gate.isTxMuted());
         assertTrue(gate.isRxMuted());
         assertFalse(gate.isMediaGateOpen());
@@ -89,7 +88,6 @@ public final class PhoneLineWebRtcPrewarmTest {
         assertEquals(1L, gate.forwardedCaptureFrames());
         assertEquals(1L, gate.forwardedPlaybackFrames());
 
-        assertFalse(gate.recordCalls());
     }
 
     @Test
@@ -203,7 +201,7 @@ public final class PhoneLineWebRtcPrewarmTest {
     }
 
     @Test
-    public void openAiCallCreatePayloadAlwaysEnforcesPhoneCallChannelAndRecordCallsFalse() throws Exception {
+    public void openAiCallCreatePayloadLeavesRecordingToDaemon() throws Exception {
         JSONObject payload = PhoneLineNativeWebRtcSession.buildOpenAiCallCreatePayload(
             "phone-line-native-abc",
             3,
@@ -217,7 +215,7 @@ public final class PhoneLineWebRtcPrewarmTest {
         assertEquals("phone_call", payload.getString("sessionChannel"));
         assertEquals("inbound", payload.getString("callDirection"));
         assertEquals("+34669910242", payload.getString("callerNumber"));
-        assertFalse("recordCalls invariant must always be false", payload.getBoolean("recordCalls"));
+        assertFalse(payload.has("recordCalls"));
         assertNull(payload.opt("audioData"));
     }
 

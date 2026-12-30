@@ -44,9 +44,9 @@ export const sendDtmfArgsSchema = z.strictObject({
 
 export const DEFAULT_DTMF_PAUSE_MS = 250;
 
-/** Whoever reads the report of a call has only what was said on it. */
+/** Findings that never reached the line can still matter to the owner. */
 export const AFTER_CALL_WITH_OTHERS =
-  "The line is closed, so nobody on it hears your answer. It goes to the owner, who otherwise learns only what was said on the call. What you found and did not say there, such as something that they have to prepare for what was agreed, reaches them only through this answer.";
+  "The line is closed, so nobody on it hears your answer. It goes to the owner. What you found and did not say there, such as something that they have to prepare for what was agreed, reaches them only through this answer.";
 
 /** The same where nobody writes up the call for the owner, so what was left open on it has no other place. */
 export const AFTER_CALL_WITHOUT_SUMMARY = `${AFTER_CALL_WITH_OTHERS} So does what the other party asked about the owner and nobody could answer.`;
@@ -98,6 +98,8 @@ export type PhoneCallToolEvent = {
   reason?: string;
   /** Present for a valid `send_dtmf` call. */
   digits?: string;
+  purpose?: "menu" | "number" | undefined;
+  sentAs?: PhoneLineDtmfSentAs | undefined;
   /** The digits again, readable in the log. Only if they were stated to be the choice from a menu. */
   menuKeys?: string;
   pauseMs?: number;
@@ -164,6 +166,8 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
   const now = options.now ?? (() => new Date());
   let ended = false;
   let ending: Promise<unknown> | undefined;
+  /** Keys on their way to the phone, which has not confirmed them yet. */
+  const pressing = new Set<Promise<unknown>>();
   /** Kept for whoever asks again: once the line is closed, nobody can tell any more whose call it was. */
   let afterCall: string | undefined;
   const hungUp = (reason: string) => ({
@@ -210,10 +214,11 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
         return denied("Invalid end_phone_call arguments.");
       }
       const { reason, evenIfWaiting } = parsed.data;
+      const isOpen = () => !ended && !ending && readPredicate(options.isCallActive);
       const before = holdBefore(options.hold?.());
       const heldUp = () => {
         const hold = options.hold?.();
-        if (evenIfWaiting || ended || ending || !hold || hold === before) return;
+        if (evenIfWaiting || !hold || hold === before || !isOpen()) return;
         emit({ name: endPhoneCallToolName, outcome: "held", reason });
         return {
           ok: false as const,
@@ -226,25 +231,19 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
       };
       const callId = options.callId && (options.callId() ?? null);
       // Wait outside the shared hangup promise so a manual hangup can preempt speech.
-      if (
-        !ended &&
-        !ending &&
-        !call.toolCallId.startsWith(HANGS_UP_AT_ONCE) &&
-        readPredicate(options.isCallActive)
-      ) {
-        const onHold = heldUp();
-        if (onHold) return onHold;
-        const pending = options.finishSpeech?.(evenIfWaiting);
-        const lastWords = pending && (await pending);
-        const heldSince = readPredicate(options.isCallActive) && heldUp();
+      if (!call.toolCallId.startsWith(HANGS_UP_AT_ONCE) && isOpen()) {
+        let lastWords: readonly string[] | undefined;
+        do {
+          // Whoever a key leads to can be there once it is out. One can also start while she finishes.
+          if (pressing.size) await Promise.allSettled(pressing);
+          const held = heldUp();
+          if (held) return held;
+          const pending = options.finishSpeech?.(evenIfWaiting);
+          lastWords = pending && (await pending);
+        } while (pressing.size && isOpen());
+        const heldSince = heldUp();
         if (heldSince) return heldSince;
-        if (
-          lastWords?.length &&
-          !evenIfWaiting &&
-          !ended &&
-          !ending &&
-          readPredicate(options.isCallActive)
-        ) {
+        if (lastWords?.length && !evenIfWaiting && isOpen()) {
           emit({ name: endPhoneCallToolName, outcome: "held", reason });
           return {
             kind: "untrusted" as const,
@@ -347,7 +346,7 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
                 ? "There is no active phone call for DTMF."
                 : undefined;
         if (!detail) return;
-        emit({ name: sendDtmfToolName, outcome: "denied", digits, pauseMs, detail });
+        emit({ name: sendDtmfToolName, outcome: "denied", digits, purpose, pauseMs, detail });
         return denied(detail);
       };
       const held = (
@@ -358,6 +357,7 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
           name: sendDtmfToolName,
           outcome: "held",
           digits,
+          purpose,
           ...(menuKeys && { menuKeys }),
           pauseMs,
         });
@@ -386,19 +386,18 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
           "Phone menus are also read while they talk, and what stands here was pressed after this call was handed to you, so your digits were not sent. If they are still needed after that, ask again and they are.",
         );
       let sent: PhoneCallDtmfSent | void;
+      const sending = (async () =>
+        adapter.sendDtmf({ sessionId, digits, pauseMs, ...(sendAs ? { sendAs } : {}) }))();
+      pressing.add(sending);
       try {
-        sent = await adapter.sendDtmf({
-          sessionId,
-          digits,
-          pauseMs,
-          ...(sendAs ? { sendAs } : {}),
-        });
+        sent = await sending;
       } catch {
         options.keypad?.failed(press);
         emit({
           name: sendDtmfToolName,
           outcome: "denied",
           digits,
+          purpose,
           ...(menuKeys && { menuKeys }),
           pauseMs,
           detail: "Could not send DTMF digits.",
@@ -408,11 +407,15 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
           ...denied("Could not send DTMF digits."),
           ...(recoveryProcedure ? { recoveryProcedure } : {}),
         };
+      } finally {
+        pressing.delete(sending);
       }
       emit({
         name: sendDtmfToolName,
         outcome: "completed",
         digits,
+        purpose,
+        sentAs: sent?.sentAs,
         ...(menuKeys && { menuKeys }),
         pauseMs,
       });

@@ -140,6 +140,7 @@ import {
   OPENAI_WEBRTC_DATA_CHANNEL_ID,
   operatorModelChoiceSchema,
   PhoneDecisionReplyRequestSchema,
+  recordingRequestSchema,
   inboxRefSchema,
   problemReportRequestSchema,
   problemReportResultSchema,
@@ -1719,6 +1720,16 @@ function createWindow() {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(request),
+    });
+  });
+  window.webContents.ipc.handle("phone-recording", (event, body) => {
+    const parsed = recordingRequestSchema.safeParse(body);
+    if (!fromDesktopPage(event) || !parsed.success)
+      return { available: false, reason: "Invalid recording request." };
+    return controlHttpRequest("/v1/phone-inbox/recording", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(parsed.data),
     });
   });
   window.webContents.ipc.handle("phone-inbox-audio", (event, body) => {
