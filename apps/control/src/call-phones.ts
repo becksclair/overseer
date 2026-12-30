@@ -6,11 +6,13 @@ import {
   phoneLineDeviceHealthSchema,
   type PhoneLineReadinessAlertEvent,
   phoneLineReadinessAlertEventSchema,
+  type PhonesForCalls,
   type VoiceLocale,
 } from "@overseer/protocol";
 import { ownerLanguage } from "./caller-messages.ts";
 import { note } from "./diagnostic-note.ts";
 import type { Ledger } from "./ledger.ts";
+import { canPlaceCalls, isPaired } from "./phone-pairing.ts";
 import { type PhoneLineControlBridge, PhoneLineControlError } from "./phone-line-control.ts";
 
 type Role = "full_line" | "outbound_companion";
@@ -38,6 +40,8 @@ const MISSING = {
     vocalis_headset_disconnected: "The headset for the sound of calls is not connected to it.",
     vocalis_gateway_unhealthy: "The service for the sound of its headset is not running.",
     no_viable_audio_path: "The assistant cannot reach the sound of calls on it.",
+    no_sim: "It has no SIM card or eSIM that is switched on.",
+    airplane_mode: "It is in airplane mode.",
   },
   "es-ES": {
     unreachable:
@@ -61,6 +65,8 @@ const MISSING = {
     vocalis_headset_disconnected: "No tiene conectados los auriculares del sonido de las llamadas.",
     vocalis_gateway_unhealthy: "No está en marcha el servicio del sonido de sus auriculares.",
     no_viable_audio_path: "La asistente no tiene acceso al sonido de sus llamadas.",
+    no_sim: "No tiene ninguna SIM ni eSIM activa.",
+    airplane_mode: "Está en modo avión.",
   },
 } satisfies Record<VoiceLocale, Record<string, string>>;
 
@@ -74,6 +80,8 @@ const NOT_THE_PHONE = new Set([
 
 /** Without Shizuku these are missing too. */
 const FROM_SHIZUKU = new Set(["native_audio_unavailable", "precise_call_observer_unavailable"]);
+/** Only the second way for the sound of calls, where the phone's own is missing as well. */
+const HEADSET = new Set(["vocalis_headset_disconnected", "vocalis_gateway_unhealthy"]);
 
 const NOTICES = {
   en: {
@@ -214,14 +222,35 @@ export class CallPhones {
     this.ledger.database.query("DELETE FROM call_phone_health WHERE device_id = ?").run(deviceId);
   }
 
+  /** For the settings on one of the phones, which are in English throughout. */
+  forApp(deviceId: string): PhonesForCalls {
+    const { revision, defaultOutboundDeviceRole: usual } = this.ledger.phoneLineSettings();
+    return {
+      revision,
+      usual,
+      canCall: canPlaceCalls(this.ledger, deviceId),
+      phones: this.#phones().map(([role, id]) => {
+        const { readiness, missing = [] } = this.#describe(role, id, usual);
+        const isThisPhone = id === deviceId;
+        const isReachable = this.#isReachable(id);
+        return { role, name: this.nameOf(id), isThisPhone, isReachable, readiness, missing };
+      }),
+    };
+  }
+
   list(): CallPhone[] {
+    const usual = this.bridge.defaultOutboundDeviceRole();
+    return this.#phones().map(([role, deviceId]) => this.#describe(role, deviceId, usual));
+  }
+
+  /** A phone that the owner removed can still have its role in the settings. */
+  #phones() {
     const phones = [
       ["full_line", this.bridge.fullLineDeviceId()],
       ["outbound_companion", this.bridge.outboundCompanionDeviceId()],
     ] as const;
-    const usual = this.bridge.defaultOutboundDeviceRole();
     return phones.flatMap(([role, deviceId]) =>
-      deviceId ? this.#describe(role, deviceId, usual) : [],
+      deviceId && isPaired(this.ledger, deviceId) ? [[role, deviceId] as const] : [],
     );
   }
 
@@ -268,16 +297,19 @@ export class CallPhones {
     return this.bridge.snapshot({ kind: "device", deviceId }).connected;
   }
 
+  #isReachable(deviceId: string) {
+    return this.#isConnected(deviceId) || this.canWake(deviceId);
+  }
+
   /** What keeps this phone from placing calls, each with what the owner does about it. */
   missing(deviceId: string, locale: VoiceLocale = "en", report = this.#reportOf(deviceId)) {
     const { nativeAudio } = this.bridge.currentCallState(deviceId) ?? {};
     const texts = report
-      ? causes(report.health, locale)
+      ? causes(report.health, locale, this.#isConnected(deviceId))
       : nativeAudio?.available === false
         ? [MISSING[locale].native_audio_unavailable]
         : [];
-    const isReachable = this.#isConnected(deviceId) || this.canWake(deviceId);
-    return isReachable ? texts : [...texts, MISSING[locale].unreachable];
+    return this.#isReachable(deviceId) ? texts : [...texts, MISSING[locale].unreachable];
   }
 
   #reportOf(deviceId: string): Report | undefined {
@@ -316,16 +348,23 @@ export class CallPhones {
 function causes(
   { role, actionableAlerts }: Pick<PhoneLineDeviceHealth, "role" | "actionableAlerts">,
   locale: VoiceLocale = "en",
+  isConnected = true,
 ): string[] {
   const texts: Record<string, string> = MISSING[locale];
   if (role === "disabled") return [texts.companion_mode_off!];
   const alerts = actionableAlerts.filter(
-    ({ code, severity }) => severity === "error" && !NOT_THE_PHONE.has(code),
+    ({ code, severity }) =>
+      severity !== "info" &&
+      !NOT_THE_PHONE.has(code) &&
+      // A phone says this before it goes, and nothing once the owner has landed.
+      (isConnected || code !== "airplane_mode"),
   );
   const isShizuku = alerts.some(({ code }) => code.startsWith("shizuku_"));
+  const lacksOwnSound = isShizuku || alerts.some(({ code }) => code === "native_audio_unavailable");
   return alerts
     .filter(({ code }) => {
       if (code === "no_viable_audio_path") return alerts.length === 1;
+      if (HEADSET.has(code)) return !lacksOwnSound;
       return !isShizuku || !FROM_SHIZUKU.has(code);
     })
     .map(({ code, summary }) => (Object.hasOwn(texts, code) ? texts[code]! : summary));

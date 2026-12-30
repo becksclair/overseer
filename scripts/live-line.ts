@@ -18,6 +18,8 @@ export type LiveSession = {
   opening?: string;
   /** How quickly she takes her turn. */
   eagerness?: "low" | "medium" | "high";
+  /** Gets everything the session sends but audio, with the clock of the session at that moment. */
+  onEvent?: (event: Record<string, unknown>, atMs: number) => void;
 };
 
 /** Grows as audio is written to it, and is silent wherever nothing was. */
@@ -62,7 +64,7 @@ export class LiveLine {
   private constructor(private readonly socket: WebSocket) {}
 
   static async open(
-    { instructions, voice, opening, eagerness = "low" }: LiveSession,
+    { instructions, voice, opening, eagerness = "low", onEvent }: LiveSession,
     apiKey: string,
   ) {
     const socket = new WebSocket("wss://api.openai.com/v1/live/sessions", {
@@ -108,6 +110,7 @@ export class LiveLine {
     );
     socket.addEventListener("message", ({ data }) => {
       const event = JSON.parse(String(data)) as Record<string, unknown>;
+      if (event.type !== "session.output_audio.delta") onEvent?.(event, line.clockMs);
       if (event.type === "error") fail(`The live session: ${JSON.stringify(event.error)}`);
       else if (event.type === "session.started") started.resolve();
       else if (event.type === "session.output_audio.delta") line.hear(event);

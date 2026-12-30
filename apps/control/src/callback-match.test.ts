@@ -474,6 +474,8 @@ describe("a reading that comes after its time", () => {
     await line.answer(0, "optician");
     expect(await matched).toMatchObject({ data: { matched: true } });
   };
+  /** The clock of these calls stands still. */
+  const DURING = [NOW.toISOString(), NOW.toISOString()] as const;
   const savesEyeTest = async (line: ReturnType<typeof answersByHand>) => {
     await matchesEyeTest(line);
     expect(await line.save(SLOT)).toMatchObject({ data: { eventId: "saved" } });
@@ -535,8 +537,8 @@ describe("a reading that comes after its time", () => {
       // The call is reported by itself then, and the report names the appointment.
       expect(await ended).toBeUndefined();
       isWaiting(line, "optician", "tuner");
-      expect(line.orch.store.openWithEventSince(NOW.toISOString())).toMatchObject([
-        { errandId: "optician" },
+      expect(line.orch.store.openWithEventFrom(...DURING)).toMatchObject([
+        { errand: { errandId: "optician" }, isConfirmed: true },
       ]);
     },
   );
@@ -554,12 +556,12 @@ describe("a reading that comes after its time", () => {
     await other;
     const ended = line.end();
     // What the report of the call can name, which is written then.
-    const named = ended.then(() => line.orch.store.openWithEventSince(NOW.toISOString()));
+    const named = ended.then(() => line.orch.store.openWithEventFrom(...DURING));
     await line.answer(2, "tuner");
     await Bun.sleep(0);
     release();
     expect(await ended).toBeUndefined();
-    expect(await named).toMatchObject([{ errandId: "optician" }]);
+    expect(await named).toMatchObject([{ errand: { errandId: "optician" }, isConfirmed: true }]);
     await saving;
     isWaiting(line, "optician", "tuner");
     expect(line.orch.getErrand("tuner")?.brief?.earlierCommitment).toBeUndefined();

@@ -63,6 +63,10 @@ final class PhoneLineReadinessGate {
     static final String REASON_NO_VIABLE_AUDIO_PATH = "no_viable_audio_path";
     static final String REASON_PRECISE_CALL_OBSERVER_UNAVAILABLE = "precise_call_observer_unavailable";
 
+    /** These show in the alerts only. Whether a call gets out anyway is up to Android. */
+    static final String ALERT_NO_SIM = "no_sim";
+    static final String ALERT_AIRPLANE_MODE = "airplane_mode";
+
     // Structured readiness event types matching phoneLineReadinessEventTypeSchema.
     static final String EVENT_AUTO_ANSWER_SKIPPED_NOT_READY = "auto_answer_skipped_not_ready";
     static final String EVENT_COMPANION_DIAL_BLOCKED_NOT_READY = "companion_dial_blocked_not_ready";
@@ -457,6 +461,46 @@ final class PhoneLineReadinessGate {
             List.copyOf(reasons),
             Collections.unmodifiableList(alerts),
             inputs.nowMs()
+        );
+    }
+
+    /** Adds what keeps any call from getting out, whichever app places it. */
+    static ReadinessSnapshot withoutNetwork(ReadinessSnapshot health, boolean hasSim, boolean isInFlight) {
+        if (PhoneLineCallController.DEVICE_ROLE_DISABLED.equals(health.role()) || (hasSim && !isInFlight)) {
+            return health;
+        }
+        List<ActionableAlert> alerts = new ArrayList<>(health.actionableAlerts());
+        alerts.add(hasSim
+            ? new ActionableAlert(
+                ALERT_AIRPLANE_MODE,
+                SEVERITY_ERROR,
+                "The phone is in airplane mode",
+                "Switch airplane mode off, or Wi-Fi calling on."
+            )
+            : new ActionableAlert(
+                ALERT_NO_SIM,
+                SEVERITY_ERROR,
+                "The phone has no active SIM",
+                "Insert a SIM card or switch on an eSIM."
+            ));
+        return new ReadinessSnapshot(
+            health.deviceId(),
+            health.role(),
+            health.ready(),
+            health.autoAnswerReady(),
+            health.outboundDialReady(),
+            health.daemonConnected(),
+            health.daemonFresh(),
+            health.shizukuStatus(),
+            health.nativeAudioStatus(),
+            health.vocalisStatus(),
+            health.selectedAudioPath(),
+            health.roleConflict(),
+            health.manualFallbackActive(),
+            health.manualFallbackReason(),
+            health.failureReasons(),
+            Collections.unmodifiableList(alerts),
+            health.updatedAtMs()
         );
     }
 

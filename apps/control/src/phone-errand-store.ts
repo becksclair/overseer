@@ -1501,17 +1501,23 @@ export class PhoneErrandStore {
     });
   }
 
-  /** Errands that got their calendar event since then and still wait for the venue to ring back. */
-  openWithEventSince(from: string): PhoneErrandRecord[] {
+  /**
+   * Errands whose calendar event was sent off in this time, and which still wait for the venue to ring
+   * back. The calendar can have confirmed it later, or not at all.
+   */
+  openWithEventFrom(
+    from: string,
+    to: string,
+  ): { errand: PhoneErrandRecord; isConfirmed: boolean }[] {
     return this.#database
-      .query<PhoneErrandRow, [string]>(`
-        SELECT errand.* FROM phone_errands errand
+      .query<PhoneErrandRow & { event_status: string }, [string, string]>(`
+        SELECT errand.*, saved.status AS event_status FROM phone_errands errand
         JOIN phone_errand_effects saved ON saved.errand_id = errand.errand_id
-        WHERE saved.effect_type = 'calendar_upsert' AND saved.status = 'completed'
-          AND saved.completed_at >= ? AND errand.state = 'awaiting_venue_callback'
+        WHERE saved.effect_type = 'calendar_upsert' 
+          AND saved.created_at BETWEEN ? AND ? AND errand.state = 'awaiting_venue_callback'
       `)
-      .all(toCanonicalUtcIso(from))
-      .map(rowToErrand);
+      .all(toCanonicalUtcIso(from), toCanonicalUtcIso(to))
+      .map((row) => ({ errand: rowToErrand(row), isConfirmed: row.event_status === "completed" }));
   }
 
   completeEffect(effectKey: string, externalRef?: string, nowIso = new Date().toISOString()): void {

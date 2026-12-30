@@ -10,6 +10,8 @@ import {
   type CallFindings,
   type CallWorkWriter,
   createCallWorkWriter,
+  type IncomingCall,
+  type IncomingCallReader,
   type SummarizedCall,
   type WrittenCallWork,
 } from "./call-summary.ts";
@@ -22,7 +24,7 @@ import { FakePhoneLines, openCall, putPhoneLineSettings } from "./phone-runtime-
 import { openAiCall } from "./runtime-fixture.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { type Call, CARDS, openRequestsIn, startTypedWork } from "./typed-work-fixture.ts";
-import { VOICE_SPEAKS_WITH_THEM } from "./voice-note.ts";
+import { VOICE_SPEAKS_WITH_THEM, voiceNoteTag } from "./voice-note.ts";
 
 useBrainDaemon();
 
@@ -169,7 +171,7 @@ const areDone = (work: Awaited<ReturnType<typeof startTypedWork>>) =>
   !helpersOf(work).includes("running");
 
 test("what a helper found before the request that started it was over reaches the owner", async () => {
-  const { work, rings, told, inbox } = await setup();
+  const { work, rings, told, ofCallers, inbox } = await setup();
   const call = await rings("inbound");
   let release: (() => void) | undefined;
   const asked = call.ask("They say the sluice is open.", [
@@ -183,12 +185,13 @@ test("what a helper found before the request that started it was over reaches th
   release!();
   await asked;
   // It can still be told on the call.
-  expect(told()).toEqual([]);
+  expect(ofCallers()).toEqual([]);
   await call.hangUp();
-  await until(() => inbox().some(({ priority }) => priority === "high"));
-  expect(told()).toEqual([expect.stringContaining("The sluice is open")]);
-  expect(told()[0]).toStartWith(`Call from ${NUMBER}:\n\n> `);
-  expect(inbox()).toEqual([{ title: `Call from ${NUMBER}`, priority: "high" }]);
+  await until(() => ofCallers().length > 0);
+  expect(ofCallers()).toEqual([expect.stringContaining("The sluice is open")]);
+  // The report of the call has it, and nothing else tells of it.
+  expect(told()).toEqual([]);
+  expect(inbox()).toEqual([]);
 });
 
 test("all that comes of a call is one message, also while the next one is up", async () => {
@@ -250,20 +253,20 @@ const timesIn = (told: readonly string[], found: readonly string[]) =>
   found.map((one) => told.join("\n").split(one).length - 1);
 
 test("a helper used for two requests of a call has the result of each told once", async () => {
-  const { work, rings, told } = await setup();
+  const { work, rings, ofCallers } = await setup();
   const call = await rings("inbound");
   await call.ask("They want the tide.", [has("remember The tide is high")]);
   await until(() => areDone(work));
   await call.ask("They want the wind.", [hasToo(work, "remember The wind is low")]);
   await until(() => work.notes.length === 2 && areDone(work));
   await call.hangUp();
-  await until(() => told().length > 0);
-  expect(told()).toHaveLength(1);
-  expect(timesIn(told(), ["The tide is high", "The wind is low"])).toEqual([1, 1]);
+  await until(() => ofCallers().length > 0);
+  expect(ofCallers()).toHaveLength(1);
+  expect(timesIn(ofCallers(), ["The tide is high", "The wind is low"])).toEqual([1, 1]);
 });
 
 test("what the call had for its answer is not told again once its helper did something else", async () => {
-  const { work, rings, told } = await setup();
+  const { work, rings, ofCallers } = await setup();
   const call = await rings("inbound");
   const tide = { task_name: "Tide", message: "remember The tide is high", plugins: ["messenger"] };
   await call.ask("They want the tide.", [["spawn_agent", { ...tide, wait: true }]]);
@@ -271,9 +274,9 @@ test("what the call had for its answer is not told again once its helper did som
   await call.ask("They want the wind.", [hasToo(work, "remember The wind is low")]);
   await until(() => work.notes.length === 2 && areDone(work));
   await call.hangUp();
-  await until(() => told().length > 0);
-  expect(told()).toHaveLength(1);
-  expect(timesIn(told(), ["The tide is high", "The wind is low"])).toEqual([0, 1]);
+  await until(() => ofCallers().length > 0);
+  expect(ofCallers()).toHaveLength(1);
+  expect(timesIn(ofCallers(), ["The tide is high", "The wind is low"])).toEqual([0, 1]);
 });
 
 test("a helper that was to read still only reads for the call once they have hung up", async () => {
@@ -338,7 +341,7 @@ test("what fails after they have hung up is told to the owner, and not on the ne
 });
 
 test("what a helper did not get done reaches the owner, also if the call had its answer", async () => {
-  const { work, rings, told } = await setup();
+  const { work, rings, ofCallers } = await setup();
   work.helpWith(async (tools) => {
     const report = {
       outcome: "answered",
@@ -353,8 +356,8 @@ test("what a helper did not get done reaches the owner, also if the call had its
   const job = { task_name: "Ladder", message: "Order the ladder", plugins: ["messenger"] };
   await call.ask("They need the ladder.", [["spawn_agent", { ...job, wait: true }]]);
   await call.hangUp();
-  await until(() => told().length > 0);
-  expect(told()).toEqual([expect.stringContaining("The ladder is still to be ordered.")]);
+  await until(() => ofCallers().length > 0);
+  expect(ofCallers()).toEqual([expect.stringContaining("The ladder is still to be ordered.")]);
 });
 
 test("a helper that only read has left nothing undone for the owner", async () => {
@@ -386,23 +389,292 @@ test("a helper that only read has left nothing undone for the owner", async () =
 });
 
 test("a restart takes nothing of it", async () => {
-  const { work, rings, told, inbox } = await setup();
+  const { work, rings, ofCallers } = await setup();
   const call = await rings("inbound");
   await call.ask("They say the lamp is lit.", [has("remember The lamp is lit")]);
   await until(() => areDone(work));
   await work.kill();
+  await until(() => ofCallers().length > 0);
+  expect(ofCallers()).toEqual([expect.stringContaining("The lamp is lit")]);
+});
+
+/** Sums up every call as the same, and keeps what it was given to do so. */
+function incomingReader() {
+  const given: IncomingCall[] = [];
+  const readIncomingCall: IncomingCallReader = async (call) => {
+    given.push(call);
+    return { isSpam: false, report: "They come on Thursday at five, and it is saved." };
+  };
+  return { given, readIncomingCall };
+}
+
+describe("the report of a call that came in", () => {
+  const VISIT = "remember They come on Thursday at five";
+  const SAID = "We come on Thursday at five.";
+  test.each(["they", "she"])(
+    "has what was saved after the call, and nothing else tells of it (%s hung up)",
+    async (who) => {
+      const { given, readIncomingCall } = incomingReader();
+      const { work, rings, told, ofCallers } = await setup({ readIncomingCall });
+      const call = await rings("inbound");
+      const release = work.holdWorkers();
+      call.says("user", SAID, 1_000);
+      const goodbye: Call[] = who === "she" ? [HANG_UP] : [];
+      await call.ask("They say when they come.", [has(VISIT), ...goodbye, { says: "Goodbye." }]);
+      await call.hangUp();
+      expect(ofCallers()).toEqual([]);
+      release();
+      await until(() => ofCallers().length > 0);
+      expect(given).toMatchObject([
+        {
+          turns: [{ speaker: "caller", text: SAID }],
+          afterCall: {
+            findings: expect.arrayContaining([
+              expect.objectContaining({ text: "Done: They come on Thursday at five" }),
+            ]),
+            isStillAtWork: false,
+            hasAssistantHungUp: who === "she",
+          },
+        },
+      ]);
+      const [report] = ofCallers();
+      expect(report).toStartWith(`Somebody called from ${NUMBER}. It was `);
+      expect(report).toEndWith("\n\nThey come on Thursday at five, and it is saved.");
+
+      await work.kill();
+      expect(ofCallers()).toEqual([report!]);
+      expect(told()).toEqual([]);
+    },
+  );
+
+  test("says that something is still at work, and what comes of it is told once after it", async () => {
+    const { given, readIncomingCall } = incomingReader();
+    const line = await setup({ readIncomingCall, callWorkWaitMs: 1, locale: "es-ES" });
+    const { work, rings, told, ofCallers } = line;
+    const call = await rings("inbound");
+    const release = work.holdWorkers();
+    call.says("user", SAID, 1_000);
+    await call.ask("They say when they come.", [has(VISIT)]);
+    await call.hangUp();
+    await until(() => ofCallers().length > 0);
+    expect(given).toMatchObject([{ afterCall: { findings: [], isStillAtWork: true } }]);
+    expect(ofCallers()).toEqual([expect.stringMatching(/ y te diré en qué queda\.$/u)]);
+    release();
+    await until(() => told().length > 0);
+    expect(told()).toEqual([
+      expect.stringMatching(/, añadido después de su informe:\n\n> .*Thursday at five/su),
+    ]);
+    expect(ofCallers()).toHaveLength(1);
+  });
+
+  test("says it before the conversation if nobody could sum that up", async () => {
+    const { work, rings, ofCallers } = await setup({ callWorkWaitMs: 1 });
+    const call = await rings("inbound");
+    work.holdWorkers();
+    call.says("user", SAID, 1_000);
+    await call.ask("They say when they come.", [has(VISIT)]);
+    await call.hangUp();
+    await until(() => ofCallers().length > 0);
+    expect(ofCallers()).toEqual([
+      expect.stringMatching(
+        new RegExp(
+          `I am still working on something.*This is what was said:\\n\\n> Caller: ${SAID}$`,
+          "su",
+        ),
+      ),
+    ]);
+  });
+
+  test("says so if the work for it fails", async () => {
+    const { work, rings, told, ofCallers } = await setup();
+    const call = await rings("inbound");
+    const release = work.keepBusy();
+    call.says("user", SAID, 1_000);
+    const asked = call.ask("They say when they come.", ["fails", "fails"]);
+    await call.hangUp();
+    release();
+    await asked;
+    await until(() => ofCallers().length > 0);
+    // Nobody could sum the call up, so what was said stands below it.
+    expect(ofCallers()).toEqual([
+      expect.stringMatching(
+        new RegExp(
+          `nobody on it was told:\n\n> .*before it was finished.*\n> Caller: ${SAID}$`,
+          "su",
+        ),
+      ),
+    ]);
+    expect(told()).toEqual([]);
+  });
+
+  test("is written anew after a restart, with what came of the call", async () => {
+    const { given, readIncomingCall } = incomingReader();
+    let isFirst = true;
+    const { work, rings, told, ofCallers } = await setup({
+      readIncomingCall: async (...call) => {
+        const read = await readIncomingCall(...call);
+        if (isFirst) await new Promise(() => {});
+        return read;
+      },
+    });
+    const call = await rings("inbound");
+    call.says("user", SAID, 1_000);
+    await call.ask("They say when they come.", [has(VISIT)]);
+    await call.hangUp();
+    await until(() => given.length > 0);
+    expect(ofCallers()).toEqual([]);
+    isFirst = false;
+    await work.kill();
+    await until(() => ofCallers().length > 0);
+    expect(given[1]?.afterCall).toEqual(given[0]!.afterCall!);
+    expect(ofCallers()).toHaveLength(1);
+    expect(told()).toEqual([]);
+  });
+
+  test("has nothing of the next call in its session", async () => {
+    const { work, rings, told, ofCallers } = await setup();
+    const first = await rings("inbound");
+    const release = work.holdWorkers();
+    await first.ask("They want the tide.", [has("remember The tide is high")]);
+    await first.hangUp();
+    const second = await rings("inbound");
+    await second.ask("They want the wind.", [has("remember The wind is low")]);
+    await second.hangUp();
+    release();
+    await until(() => ofCallers().length > 1);
+    const found = ["The tide is high", "The wind is low"];
+    expect(ofCallers().map((report) => timesIn([report], found))).toEqual(
+      expect.arrayContaining([
+        [1, 0],
+        [0, 1],
+      ]),
+    );
+    expect(ofCallers()).toHaveLength(2);
+    expect(told()).toEqual([]);
+  });
+});
+
+test.each([
+  ["what it found", [{ says: "They lift it at nine." }], "They lift it at nine."],
+  ["that it failed", ["fails", "fails"], "before it was finished"],
+] as const)(
+  "once she has hung up, the report has %s, also while the line is still up",
+  async (_, ending, words) => {
+    const ended: string[] = [];
+    const { work, rings, told, ofCallers, calls } = await setup({
+      phoneCallControl: {
+        endCall: async ({ sessionId }) => void ended.push(sessionId),
+        async sendDtmf() {},
+      },
+    });
+    const call = await rings("inbound");
+    call.says("user", "When can you lift it?", 1_000);
+    await call.ask("They ask when it is lifted.", [HANG_UP, ...ending]);
+    expect(ended).toEqual(["line"]);
+    expect(calls.isCallActive({ voiceSessionId: "line", providerSessionId: "line-1" })).toBe(true);
+    await call.hangUp();
+    await until(() => ofCallers().length > 0);
+    // That it tries again is no result.
+    const given = calls.outputs.map(({ output }) => output);
+    expect(given.filter((output) => !Bun.deepEquals(output, { status: "retrying" }))).toEqual([]);
+    expect(ofCallers()).toEqual([expect.stringContaining(words)]);
+    expect(told()).toEqual([]);
+    expect(work.exchange().join("\n")).toContain(AFTER_CALL_WITH_OTHERS);
+  },
+);
+
+const now = () => new Date().toISOString();
+test.each(["as it runs", "after a restart"])(
+  "an appointment is in the report of the call that saved it (%s)",
+  async (when) => {
+    using timers = stoppedClock();
+    const { work, rings, ofCallers, inbox } = await setup({ readCallBack: async () => null });
+    const errands = work.ledger.phoneErrands;
+    const venues = ["Marina Alba", "Velas Norte"] as const;
+    for (const venueName of venues)
+      errands.createErrand({
+        errandId: venueName,
+        originatingSessionId: "mac",
+        venueName,
+        normalizedPhone: "+34600999888",
+        goal: "Ask when the boat can be lifted.",
+        state: "awaiting_venue_callback",
+        createdAt: now(),
+      });
+    const sends = (venue: string) =>
+      errands.claimEffect(`calendar_upsert:${venue}`, venue, "calendar_upsert", "visit", now());
+    const isKept = (venue: string) =>
+      errands.completeEffect(`calendar_upsert:${venue}`, `event of ${venue}`, now());
+
+    const first = await rings("inbound");
+    const release = work.holdWorkers();
+    await timers.through(first.ask("They want the tide.", [has("remember The tide is high")]));
+    sends(venues[0]);
+    await first.hangUp();
+    await timers.pass(1);
+    // The calendar answers only now.
+    isKept(venues[0]);
+    const second = await rings("inbound");
+    await timers.pass(1);
+    sends(venues[1]);
+    isKept(venues[1]);
+    await timers.pass(1);
+    await second.hangUp();
+    await timers.until(() => ofCallers().length > 0);
+    if (when === "after a restart") await timers.through(work.kill());
+    release();
+    await timers.until(() => ofCallers().length > 1);
+    const reports = work.ledger.phoneErrands
+      .listInboxItems({ limit: 50 })
+      .flatMap(({ kind, summary }) => (kind === "call_summary" ? summary : []));
+    expect(reports.map((report) => timesIn([report], venues))).toEqual(
+      expect.arrayContaining([
+        [1, 0],
+        [0, 1],
+      ]),
+    );
+    expect(reports).toHaveLength(2);
+    expect(inbox()).toEqual([]);
+  },
+);
+
+test("the report of a call does not wait for the passphrase, and what nobody could read follows it", async () => {
+  using timers = stoppedClock();
+  const waitMs = 20;
+  const { work, rings, told, ofCallers } = await setup({ callWorkWaitMs: waitMs });
+  await putPhoneLineSettings(work.runtime, {
+    ownerPhoneNumbers: [OWNER_NUMBER],
+    ownerNumberTestBypass: false,
+    ownerPassphrase: "quiet harbour lantern",
+  });
+  const release = work.holdWorkers();
+  const stranger = await rings("inbound");
+  await stranger.ask("They say the mill is shut.", [has("remember The mill is shut")]);
+  await stranger.hangUp();
+  const locked = await rings("inbound", OWNER_NUMBER);
+  release();
+  await until(() => areDone(work));
+  // It is done, but the line is one on which nobody may read what it found.
+  expect(ofCallers()).toEqual([]);
+  await timers.pass(waitMs);
+  await until(() => ofCallers().length > 0);
+  expect(ofCallers()).toEqual([expect.stringContaining("I am still working on something")]);
+  expect(ofCallers()[0]).not.toContain("The mill is shut");
+  expect(told()).toEqual([]);
+  await locked.hangUp();
   await until(() => told().length > 0);
-  expect(told()).toEqual([expect.stringContaining("The lamp is lit")]);
-  await until(() => inbox().length > 0);
+  expect(told()).toEqual([expect.stringContaining("The mill is shut")]);
 });
 
 test("a card of a call waits for the owner while the next call is up", async () => {
-  const { work, rings, told, screen } = await setup();
+  const { work, rings, told, ofCallers, screen } = await setup();
   const first = await rings("inbound");
   await first.ask("They ask for the proofs.", [has("send_message The proofs come on Thursday")]);
   const waiting = () => work.ledger.requests.open().filter(({ state }) => state === "waiting");
   await until(() => waiting().length > 0);
   await first.hangUp();
+  await until(() => ofCallers().length > 0);
+  expect(ofCallers()).toEqual([expect.stringContaining("I am still working on something")]);
   const second = await rings("outbound");
   await second.ask("They ask for a time.", [{ says: "Thursday at five." }]);
   // A card finds out within a tenth of a second that its owner is gone. One that is slower to do so
@@ -419,7 +691,7 @@ test("a card of a call waits for the owner while the next call is up", async () 
 });
 
 test("a line that waits for the passphrase gets nothing of an earlier call, and the owner does later", async () => {
-  const { work, rings, told } = await setup();
+  const { work, rings, told, ofCallers } = await setup();
   await putPhoneLineSettings(work.runtime, {
     ownerPhoneNumbers: [OWNER_NUMBER],
     ownerNumberTestBypass: false,
@@ -434,10 +706,11 @@ test("a line that waits for the passphrase gets nothing of an earlier call, and 
   expect(work.runtime.canHoldWorkerResults("line")).toBe(false);
   release();
   await until(() => areDone(work));
-  expect(told()).toEqual([]);
+  expect(ofCallers()).toEqual([]);
   await locked.hangUp();
-  await until(() => told().length > 0);
-  expect(told()).toEqual([expect.stringContaining("The mill is shut")]);
+  await until(() => ofCallers().length > 1);
+  expect(ofCallers().filter((report) => report.includes("The mill is shut"))).toHaveLength(1);
+  expect(told()).toEqual([]);
 });
 
 test("the owner sees the work of a call in the chat, cannot change it from there and can stop it", async () => {
@@ -940,10 +1213,14 @@ test("the report of a call without an errand is written from what was said on it
 
 test("what a caller said goes to nobody who writes of the work for their call", async () => {
   const { given, writeCallWork } = writer(async () => "The sluice is open.");
-  const { rings, told } = await setup({ writeCallWork });
+  // The report of the call does not wait for this, so it is an addition to it.
+  const { work, rings, told, ofCallers } = await setup({ writeCallWork, callWorkWaitMs: 1 });
+  const release = work.holdWorkers();
   const call = await rings("inbound");
   await call.ask(phoneHandoff(["Caller: The word is lantern."]), [has("remember It is open")]);
   await call.hangUp();
+  await until(() => ofCallers().length > 0);
+  release();
   await until(() => told().length > 0);
   expect(given).toMatchObject([{ isPlaced: false, place: NUMBER }]);
   expect(given[0]!.dialogue).toBeUndefined();
@@ -1113,7 +1390,7 @@ test("what comes of a call while its message is written is in that message", asy
     return `Written from: ${findings.map(({ text }) => text).join(" ")}`;
   });
   const { work, rings, told, screen } = await setup({ writeCallWork });
-  const call = await rings("inbound");
+  const call = await rings("outbound");
   await call.ask("They want the tide.", [has("remember The tide is high")]);
   await call.ask("They want the wind.", [has("remember The wind is low")]);
   await call.ask("They ask for the proofs.", [has("send_message The proofs come on Thursday")]);
@@ -1139,7 +1416,7 @@ test("a restart while its message is written loses nothing and tells it once", a
     return "The lamp is lit.";
   });
   const { work, rings, told, inbox } = await setup({ writeCallWork });
-  const call = await rings("inbound");
+  const call = await rings("outbound");
   await call.ask("They say the lamp is lit.", [has("remember The lamp is lit")]);
   await call.hangUp();
   await until(() => given.length > 0);
@@ -2180,6 +2457,38 @@ for (const way of ["placed", "made back to her"])
     await line.work.runtime.outboundErrands.processScheduledWork();
     await until(() => summed.length > 1);
     expect(summed[1]!.foundOnCall).toEqual(summed[0]!.foundOnCall);
+  });
+
+const doubtsCodes = async () =>
+  ({
+    verdict: "answered",
+    evidence: 0,
+    codes: ["SN55027", "QF3085"].map((code) => ({ code, sure: false })),
+  }) as const;
+
+for (const [way, end] of [
+  ["placed", "."],
+  ["placed", ""],
+  ["placed", "..."],
+  ["made back to her", "."],
+] as const)
+  test(`a number that she looked up on a call ${way} is not to be checked, with "${end}"`, async () => {
+    const isBack = way === "made back to her";
+    const options = { judgeErrand: doubtsCodes, judgeCallback: doubtsCodes };
+    const line = isBack ? await callsOff(options) : { ...(await setup(options)), back: undefined };
+    if (!isBack) await line.places("en", { mandate: { action: "information" } });
+    const call = line.back ?? (await line.rings("outbound"));
+    call.says("user", "Which serial number does it have?", 2_000);
+    // What it leaves for the voice begins with a number of its own.
+    const note = `<${voiceNoteTag("line")}>2 pairs came with it.</${voiceNoteTag("line")}>`;
+    await call.ask("They want the serial number.", [{ says: `It is SN-55027${end}\n${note}` }]);
+    call.says("assistant", "It is SN-55027. Is my reference QF-3085?", 3_000);
+    call.says("user", "Yes, SN-55027. That is right.", 4_000);
+    await call.hangUp();
+
+    const reports = isBack ? line.ofBacks : line.reports;
+    await until(() => reports().length > 0);
+    expect(reports()).toEqual([expect.stringContaining("Codes to check with them: QF-3085.")]);
   });
 
 test("work that failed stays out of a report if nothing says which call it was for", async () => {

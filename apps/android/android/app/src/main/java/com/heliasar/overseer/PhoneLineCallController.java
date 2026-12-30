@@ -26,6 +26,7 @@ import android.provider.Settings;
 import android.telecom.DisconnectCause;
 import android.telecom.PhoneAccountHandle;
 import android.telecom.TelecomManager;
+import android.telephony.ServiceState;
 import android.telephony.TelephonyCallback;
 import android.telephony.TelephonyManager;
 import android.util.Log;
@@ -47,6 +48,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import org.json.JSONObject;
 import rikka.shizuku.Shizuku;
 
@@ -70,7 +72,11 @@ final class PhoneLineCallController {
     private static final int SHIZUKU_PERMISSION_REQUEST_CODE = 4817;
     private static final long COMPANION_SHIZUKU_BIND_TIMEOUT_MS = 5_000L;
     private static final long FCM_WAKE_LOCK_TIMEOUT_MS = 20_000L;
+    private static final long COMPANION_CAUSE_WAIT_MS = 500L;
     private static final long TAKE_OVER_TEARDOWN_TIMEOUT_MS = 2_000L;
+    private static final long ENDED_STATE_MS = 350L;
+    private static final String ANOTHER_CALL_MAY_BE_OPEN =
+        "Another call may be open on this phone, so this one was not hung up from here";
     private static final String OP_MANAGE_ONGOING_CALLS = "android:manage_ongoing_calls";
     private static final String PERMISSION_READ_PRECISE_PHONE_STATE =
         "android.permission.READ_PRECISE_PHONE_STATE";
@@ -87,7 +93,9 @@ final class PhoneLineCallController {
         boolean activeCompanionCall,
         String activeCompanionCallId,
         boolean manualFallbackActive,
-        String manualFallbackReason
+        String manualFallbackReason,
+        /** Chosen during a call, and taken once that is over. */
+        String waitingDeviceRole
     ) {}
 
     interface TelemetryListener {
@@ -239,6 +247,7 @@ final class PhoneLineCallController {
     }
 
     static CompanionStatus resolveCompanionStatus(
+        String waitingDeviceRole,
         String configuredRole,
         boolean companionModeEnabled,
         boolean dialerRoleHeld,
@@ -272,7 +281,8 @@ final class PhoneLineCallController {
             activeCall,
             activeCallId,
             effectiveFallbackActive,
-            effectiveFallbackReason
+            effectiveFallbackReason,
+            waitingDeviceRole
         );
     }
 
@@ -470,7 +480,7 @@ final class PhoneLineCallController {
         t.setDaemon(true);
         return t;
     });
-    // A phone can take seconds to refuse the access, and a call has to end meanwhile.
+    // Reaching Shizuku can take seconds, and a call has to end or change hands meanwhile.
     private final ExecutorService companionAccessExecutor = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "overseer-phone-line-access");
         t.setDaemon(true);
@@ -485,7 +495,7 @@ final class PhoneLineCallController {
     private final CopyOnWriteArrayList<TelemetryListener> telemetryListeners = new CopyOnWriteArrayList<>();
 
     private final PhoneLineCallState.Tracker stateTracker;
-    private final PhoneLineCompanionGuard companionGuard = new PhoneLineCompanionGuard();
+    final PhoneLineCompanionGuard companionGuard = new PhoneLineCompanionGuard();
     private final PhoneLineAutoAnswerScheduler.SystemTimerScheduler timerScheduler =
         new PhoneLineAutoAnswerScheduler.SystemTimerScheduler();
     private final PhoneLineAutoAnswerScheduler autoAnswerScheduler;
@@ -504,6 +514,7 @@ final class PhoneLineCallController {
     private volatile String audioBackendPreference = PhoneLineNativeAudioCapability.BACKEND_AUTO;
     private volatile boolean allowBluetoothListenIn = false;
     private volatile boolean companionModeEnabled = false;
+    private volatile String waitingDeviceRole;
     private volatile String remoteDeviceRole = DEVICE_ROLE_DISABLED;
     private volatile PhoneLineNativeWebRtcSession activeNativeSession;
     private volatile String activeNativeCallId;
@@ -514,6 +525,8 @@ final class PhoneLineCallController {
     private volatile boolean manualFallbackActive = false;
     private volatile String manualFallbackReason;
     private volatile String manualFallbackCallId;
+    /** The assistant spoke or pressed keys on it, so the other side knows that somebody is there. */
+    private volatile String takenPartCallId;
     private volatile PhoneLineDuplexMonitor.LatencyMetricsSnapshot lastCallLatencyMetrics;
 
     private final Object standbyLock = new Object();
@@ -524,6 +537,9 @@ final class PhoneLineCallController {
     private ServiceConnection companionShizukuConnection;
     private boolean shizukuPreciseCallbackRegistered;
     private Object privAppPreciseCallback;
+    private final PhoneLineCallEnd.Recorder callEnds = new PhoneLineCallEnd.Recorder();
+    /** Reports the end of a companion call once its cause is known. */
+    private final AtomicReference<Runnable> companionEnd = new AtomicReference<>();
     private final Object wakeLockSync = new Object();
     private PowerManager.WakeLock companionWakeLock;
 
@@ -533,6 +549,7 @@ final class PhoneLineCallController {
             ensureCompanionObserverAsync();
         }
         refreshAudioAndRoleMetadata();
+        publishDeviceHealthAsync();
         notifyListeners(true);
     };
 
@@ -549,6 +566,7 @@ final class PhoneLineCallController {
         if (currentSession != null) {
             currentSession.notifyShizukuBinderDead();
         }
+        keepWatchingCompanionCallAsync();
         refreshAudioAndRoleMetadata();
         publishDeviceHealthAsync();
         notifyListeners(true);
@@ -630,6 +648,7 @@ final class PhoneLineCallController {
         cancelActiveDtmf(null);
         companionGuard.disarmIfCallMatches(null);
         companionCall.disarm();
+        companionEnd.set(null);
         manuallyRoutedCallId = null;
         takenOverFullLineCallId = null;
         stopNativeAudioSession("pairing_ended");
@@ -645,6 +664,7 @@ final class PhoneLineCallController {
             .remove(PREF_AUDIO_BACKEND)
             .remove(PREF_ALLOW_BLUETOOTH_LISTEN_IN)
             .apply();
+        waitingDeviceRole = null;
         syncCompanionPreferences();
         syncAudioBackendFromPreferences();
         vocalisGatewayHealthy = false;
@@ -775,7 +795,27 @@ final class PhoneLineCallController {
     }
 
     PhoneLineReadinessGate.ReadinessSnapshot getDeviceHealthSnapshot() {
-        return PhoneLineReadinessGate.evaluate(buildReadinessInputs());
+        TelephonyManager telephony = appContext.getSystemService(TelephonyManager.class);
+        return PhoneLineReadinessGate.withoutNetwork(
+            PhoneLineReadinessGate.evaluate(buildReadinessInputs()),
+            telephony == null || telephony.getSimState() != TelephonyManager.SIM_STATE_ABSENT,
+            isInFlight(telephony)
+        );
+    }
+
+    /** In airplane mode, and without the Wi-Fi calling that works in it. */
+    @SuppressLint("MissingPermission")
+    private boolean isInFlight(TelephonyManager telephony) {
+        if (Settings.Global.getInt(
+                appContext.getContentResolver(), Settings.Global.AIRPLANE_MODE_ON, 0) == 0) {
+            return false;
+        }
+        try {
+            ServiceState service = telephony != null ? telephony.getServiceState() : null;
+            return service == null || service.getState() != ServiceState.STATE_IN_SERVICE;
+        } catch (SecurityException notAllowed) {
+            return true;
+        }
     }
 
     void publishDeviceHealthAsync() {
@@ -788,10 +828,22 @@ final class PhoneLineCallController {
             }
         }
         try {
-            daemonTransport.postDeviceHealthAsync(health.toDeviceHealthJson());
+            JSONObject report = health.toDeviceHealthJson();
+            String country = simCountryIso();
+            if (country != null) report.put("simCountryIso", country);
+            daemonTransport.postDeviceHealthAsync(report);
         } catch (Exception err) {
             Log.w(TAG, "Unable to serialize device health snapshot: " + err.getMessage());
         }
+    }
+
+    /** Of the SIM and not of the network, which abroad is another one. */
+    private String simCountryIso() {
+        TelephonyManager telephony = appContext.getSystemService(TelephonyManager.class);
+        String country = telephony != null
+            ? PhoneLineNumberNormalizer.normalizeCountryIso(telephony.getSimCountryIso())
+            : null;
+        return country != null ? country.toLowerCase(Locale.ROOT) : null;
     }
 
     private void emitReadinessAlert(
@@ -1000,6 +1052,7 @@ final class PhoneLineCallController {
 
     CompanionStatus getCompanionStatus() {
         return resolveCompanionStatus(
+            waitingDeviceRole,
             remoteDeviceRole,
             companionModeEnabled,
             isDialerRoleHeld(appContext),
@@ -1008,39 +1061,6 @@ final class PhoneLineCallController {
             manualFallbackActive,
             manualFallbackReason
         );
-    }
-
-    CompanionStatus configureCompanionMode(boolean enabled) {
-        companionModeEnabled = enabled;
-        String nextRole = enabled ? DEVICE_ROLE_OUTBOUND_COMPANION : DEVICE_ROLE_DISABLED;
-        remoteDeviceRole = nextRole;
-        appContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putBoolean(PREF_COMPANION_MODE_ENABLED, enabled)
-            .putString(PREF_DEVICE_ROLE, nextRole)
-            .apply();
-        syncAutoAnswerFromPreferences();
-        if (isRoleConflict()) {
-            handleRoleConflictEnforcement();
-        } else if (isPhoneLineTransportEligible()) {
-            daemonTransport.start();
-            if (isOutboundCompanionActive()) {
-                ensureCompanionObserverAsync();
-            }
-        } else if (!isDialerRoleHeld(appContext)) {
-            stopNativeAudioSession("companion_mode_disabled");
-            companionGuard.disarmIfCallMatches(null);
-            PhoneLineCompanionService.stop(appContext);
-            releaseWakeLock();
-            teardownCompanionPreciseCallObserver();
-            daemonTransport.stop();
-        }
-        syncStandby();
-        refreshAudioAndRoleMetadata();
-        publishDeviceHealthAsync();
-        notifyListeners(true);
-        return getCompanionStatus();
     }
 
     boolean configureAllowBluetoothListenIn(boolean allow) {
@@ -1061,8 +1081,16 @@ final class PhoneLineCallController {
         return DEVICE_ROLE_DISABLED;
     }
 
+    /**
+     * The daemon keeps which role each phone has, and this one follows. During a call it would take
+     * the sound away and leave the line open, so then the new role waits for the end of the call.
+     */
     void applyRemoteDeviceRole(String rawRole) {
         String normalized = normalizeDeviceRole(rawRole);
+        // Noted before the look at the call, so that a call which ends meanwhile finds it.
+        waitingDeviceRole = normalized.equals(remoteDeviceRole) ? null : normalized;
+        if (waitingDeviceRole != null && isAssistantsCallOpen()) return;
+        waitingDeviceRole = null;
         remoteDeviceRole = normalized;
         boolean nextCompanion = DEVICE_ROLE_OUTBOUND_COMPANION.equals(normalized);
         companionModeEnabled = nextCompanion;
@@ -1093,6 +1121,17 @@ final class PhoneLineCallController {
         notifyListeners(false);
     }
 
+    private boolean isAssistantsCallOpen() {
+        return companionGuard.hasActiveOrTakenOverCall()
+            || !PhoneLineCallState.STATE_IDLE.equals(stateTracker.snapshot().state());
+    }
+
+    /** The daemon knows of the end of a call by then, which a role that ends the connection could stop. */
+    void onCallStatesSent() {
+        String role = waitingDeviceRole;
+        if (role != null && !isAssistantsCallOpen()) applyRemoteDeviceRole(role);
+    }
+
     private void handleRoleConflictEnforcement() {
         autoAnswerScheduler.cancelForCall(null, PhoneLineReadinessGate.REASON_ROLE_CONFLICT);
         abortPrewarmedSessionForCall(null, PhoneLineReadinessGate.REASON_ROLE_CONFLICT);
@@ -1107,15 +1146,14 @@ final class PhoneLineCallController {
     }
 
     /**
+     * A phone that has no role yet connects too, because the owner may have given it one since then.
+     * The daemon tells it, or turns it away.
+     *
      * Invoked by {@link HandoffMessagingService} on a strict zero-PII {@code phoneLineWake} FCM
      * push to wake a Doze-sleeping phone and immediately reconnect the SSE command stream.
      */
     void onFcmWakeReceived() {
         if (!SecureCredentialPlugin.hasStoredEnrollment(appContext)) return;
-        if (!isPhoneLineTransportEligible()) {
-            Log.i(TAG, "Ignoring FCM phoneLineWake on unassigned device");
-            return;
-        }
         acquireWakeLockBounded(FCM_WAKE_LOCK_TIMEOUT_MS);
         Log.i(TAG, "FCM phoneLineWake received; nudging daemon transport immediately");
         daemonTransport.nudgeForWake();
@@ -1198,6 +1236,7 @@ final class PhoneLineCallController {
             }
             if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
                 refreshAudioAndRoleMetadata();
+                publishDeviceHealthAsync();
                 notifyListeners(true);
                 callback.accept(getNativeAudioStatus());
                 return;
@@ -1210,6 +1249,7 @@ final class PhoneLineCallController {
                     // Listener already removed.
                 }
                 refreshAudioAndRoleMetadata();
+                publishDeviceHealthAsync();
                 notifyListeners(true);
                 callback.accept(getNativeAudioStatus());
             };
@@ -1394,6 +1434,9 @@ final class PhoneLineCallController {
             snap.callerNumber(),
             snap.direction(),
             allowBluetoothListenIn,
+            companionOutbound && !roleHeld
+                ? PhoneLineDuplexMonitor.Config.hangingUpUnheard()
+                : PhoneLineDuplexMonitor.Config.defaults(),
             new PhoneLineNativeWebRtcSession.Listener() {
                 @Override
                 public void onDuplexActive(String activeCallId, String activeMode, String txStrategy) {
@@ -1448,6 +1491,10 @@ final class PhoneLineCallController {
                                 return;
                             }
                         }
+                        if (companionOutbound && !roleHeld && !hasTakenPart(failedCallId, metrics)) {
+                            endUnheardCompanionCall(failedCallId, snap.callerNumber(), reason, alert);
+                            return;
+                        }
                         triggerSafeManualFallback(
                             failedCallId,
                             snap.callerNumber(),
@@ -1495,6 +1542,15 @@ final class PhoneLineCallController {
                     if (failedUnexpectedly && companionOutbound && !roleHeld) {
                         controlExecutor.execute(() -> {
                             if (!daemonTransport.current(pairing)) return;
+                            if (!hasTakenPart(endedCallId, holder[0].latencyMetricsSnapshot())) {
+                                endUnheardCompanionCall(
+                                    endedCallId,
+                                    snap.callerNumber(),
+                                    PhoneLineDuplexMonitor.REASON_NATIVE_AUDIO_ATTACH_FAILED,
+                                    null
+                                );
+                                return;
+                            }
                             triggerSafeManualFallback(
                                 endedCallId,
                                 snap.callerNumber(),
@@ -1581,6 +1637,7 @@ final class PhoneLineCallController {
             : PhoneLineReadinessGate.alertForDuplexFailure(resolvedReason);
         String eventType = PhoneLineDuplexMonitor.REASON_NATIVE_AUDIO_ATTACH_FAILED.equals(resolvedReason)
             && companionCall
+            && !Objects.equals(callId, takenPartCallId)
             ? PhoneLineReadinessGate.EVENT_COMPANION_NATIVE_AUDIO_ATTACH_FAILED
             : PhoneLineReadinessGate.EVENT_DUPLEX_MANUAL_FALLBACK;
 
@@ -1713,9 +1770,14 @@ final class PhoneLineCallController {
         String callerDisplayName,
         long connectTimeMillis,
         String disconnectCauseLabel,
+        Integer disconnectCode,
         PhoneAccountHandle accountHandle
     ) {
         PhoneLineCallState.Snapshot previous = stateTracker.snapshot();
+        if (PhoneLineCallState.STATE_ENDED.equals(PhoneLineCallState.mapInCallState(telecomState))) {
+            Integer cause = PhoneLineCallEnd.causeIn(telecomState, disconnectCode);
+            stateTracker.noteCallEnd(callEnds.ended(callId, cause));
+        }
         String defaultCountryIso = resolveDefaultCountryIso(appContext, accountHandle);
         PhoneLineCallState.Snapshot snap = stateTracker.updateFromInCall(
             callId,
@@ -1873,6 +1935,7 @@ final class PhoneLineCallController {
             }
         }
         cancelActiveDtmf(callId);
+        callEnds.forget(callId);
         autoAnswerScheduler.onCallRemoved(callId);
         if (callId != null && callId.equals(manuallyRoutedCallId)) {
             manuallyRoutedCallId = null;
@@ -2164,6 +2227,10 @@ final class PhoneLineCallController {
     }
 
     CommandOutcome endCall(String callId, String reason, boolean manual) {
+        return endCall(callId, manual, manual ? PhoneLineCallEnd.BY_OWNER : PhoneLineCallEnd.BY_SERVICE);
+    }
+
+    private CommandOutcome endCall(String callId, boolean manual, String by) {
         CommandOutcome conflictRejection = checkRoleConflictCommandGuard(
             manual,
             isRoleConflict(),
@@ -2185,65 +2252,79 @@ final class PhoneLineCallController {
         PhoneLineInCallService service = boundService;
         if (service != null) {
             cancelActiveDtmf(callId);
-            return service.endCall(callId);
+            return service.endCall(callId, endingId -> callEnds.hangingUp(endingId, by));
         }
-        String ownedCallId = companionGuard.activeCallId();
-        if (!manual && !roleHeld && callId != null && !callId.isBlank()
-                && ownedCallId != null && !callId.equals(ownedCallId)) {
+        String ownCallId = companionGuard.openCallId();
+        boolean isNamed = callId != null && !callId.isBlank();
+        if (!manual && !roleHeld && isNamed && ownCallId != null && !callId.equals(ownCallId)) {
             return CommandOutcome.failure("Requested callId does not match the active Overseer companion call");
         }
+        String endingCallId = isNamed
+            ? callId
+            : (ownCallId != null ? ownCallId : stateTracker.snapshot().callId());
 
-        // Execute Telecom / Shizuku hangup FIRST while keeping companion guard armed if hangup fails.
+        // Hang up FIRST, and keep the companion guard as it is if that fails.
         String pairing = SecureCredentialPlugin.pairing(appContext);
-        CommandOutcome hangupOutcome = endViaTelecomFallback();
-        if (!hangupOutcome.ok()) {
-            hangupOutcome = endCallViaShizuku(manual, pairing);
-        }
+        boolean isOver = isCompanionCallOver(endingCallId);
+        if (!isOver && endingCallId != null) callEnds.hangingUp(endingCallId, by);
+        CommandOutcome hangupOutcome = isOver
+            ? CommandOutcome.success(endingCallId)
+            : hangUp(endingCallId, manual || roleHeld, manual, pairing);
+        if (!hangupOutcome.ok() && endingCallId != null) callEnds.notHungUp(endingCallId);
         if (!hangupOutcome.ok() || (!manual && !daemonTransport.current(pairing))) {
             return hangupOutcome;
         }
 
-        // Only after hangup succeeds: tear down native audio, disarm guard, and transition to ENDED.
-        String endedCallId =
-            (callId != null && !callId.isBlank())
-                ? callId
-                : (ownedCallId != null ? ownedCallId : stateTracker.snapshot().callId());
-        String endedNumber = companionGuard.activePhoneNumber() != null
-            ? companionGuard.activePhoneNumber()
+        String endedNumber = companionGuard.openPhoneNumber() != null
+            ? companionGuard.openPhoneNumber()
             : stateTracker.snapshot().callerNumber();
-        cancelActiveDtmf(endedCallId);
-        clearManualFallbackState();
-        stopNativeAudioSession(manual ? "manual_hangup" : "remote_hangup");
-        PhoneLineCompanionService.stop(appContext);
-        releaseWakeLock();
-        companionGuard.disarmIfCallMatches(endedCallId);
-        long now = System.currentTimeMillis();
-        if (endedCallId != null) {
-            stateTracker.updateFromCompanionOutbound(
-                endedCallId,
-                PhoneLineCallState.STATE_ENDED,
-                endedNumber,
-                now
-            );
-            refreshAudioAndRoleMetadata();
-            notifyListeners(true);
-            final String scheduledEndedCallId = endedCallId;
-            mainHandler.postDelayed(() -> {
-                PhoneLineCallState.Snapshot latest = stateTracker.snapshot();
-                if (boundService == null
-                        && scheduledEndedCallId.equals(latest.callId())
-                        && PhoneLineCallState.STATE_ENDED.equals(latest.state())) {
-                    stateTracker.clearToIdle(System.currentTimeMillis());
-                    refreshAudioAndRoleMetadata();
-                    notifyListeners(true);
-                }
-            }, 350L);
-        } else {
-            stateTracker.clearToIdle(now);
-            refreshAudioAndRoleMetadata();
-            notifyListeners(true);
-        }
-        return CommandOutcome.success(endedCallId);
+        companionGuard.disarmIfCallMatches(endingCallId);
+        closeCompanionCall(pairing, endingCallId, endedNumber, manual ? "manual_hangup" : "remote_hangup");
+        return CommandOutcome.success(endingCallId);
+    }
+
+    enum HangUpWay { EXACT_CALL, OPEN_CALL, NONE }
+
+    /**
+     * Android can hang up either exactly one call that Telecom handed over, or whatever call rings
+     * or is in front. Only the owner's own hand may do the second without knowing whose that is, and
+     * nobody knows it while the radio is out of sight.
+     */
+    static HangUpWay planHangUp(
+        boolean holdsExactCall, boolean mayEndAnyCall, boolean isRadioInSight, boolean isOnlyOwnCallOpen
+    ) {
+        if (holdsExactCall) return HangUpWay.EXACT_CALL;
+        return mayEndAnyCall || (isRadioInSight && isOnlyOwnCallOpen) ? HangUpWay.OPEN_CALL : HangUpWay.NONE;
+    }
+
+    private CommandOutcome hangUp(
+        String callId, boolean mayEndAnyCall, boolean manual, String pairing
+    ) {
+        PhoneLineCompanionInCallService service = companionKeys;
+        boolean isHeld = service != null && callId != null && service.holds(callId);
+        Supplier<HangUpWay> way = () -> planHangUp(
+            isHeld,
+            mayEndAnyCall,
+            isCompanionObserverRegistered(),
+            companionGuard.isOnlyOwnCallOpen(System.currentTimeMillis())
+        );
+        return switch (way.get()) {
+            case EXACT_CALL -> service.disconnect(callId) || isCompanionCallOver(callId)
+                ? CommandOutcome.success(callId)
+                : CommandOutcome.failure("Telecom has just taken this call back");
+            case OPEN_CALL -> {
+                CommandOutcome outcome = endViaTelecomFallback();
+                yield outcome.ok()
+                    ? outcome
+                    : endCallViaShizuku(manual, pairing, () -> way.get() == HangUpWay.OPEN_CALL);
+            }
+            case NONE -> CommandOutcome.failure(ANOTHER_CALL_MAY_BE_OPEN);
+        };
+    }
+
+    private boolean isCompanionCallOver(String callId) {
+        PhoneLineCompanionCall.Status status = companionCallStatus();
+        return status != null && status.callId().equals(callId) && status.ended();
     }
 
     @SuppressLint("MissingPermission")
@@ -2435,6 +2516,7 @@ final class PhoneLineCallController {
             );
             return CommandOutcome.failure(health.primaryFailureSummary());
         }
+        settleUnseenDial(companionGuard.openCallId());
         if (companionGuard.hasActiveOrTakenOverCall()) {
             return CommandOutcome.busy("An Overseer companion outbound call is already active or taken over");
         }
@@ -2462,7 +2544,9 @@ final class PhoneLineCallController {
             );
         }
 
+        reportCompanionEndNow();
         clearManualFallbackState();
+        takenPartCallId = null;
         allowCompanionKeysAsync(pairing);
 
         String callId = "companion-" + companionCallSeq.incrementAndGet();
@@ -2515,7 +2599,50 @@ final class PhoneLineCallController {
         );
         refreshAudioAndRoleMetadata();
         notifyListeners(true);
+        onControlLater(
+            pairing,
+            () -> settleUnseenDial(callId),
+            PhoneLineCompanionGuard.DEFAULT_ARM_WINDOW_MS + 1L
+        );
         return CommandOutcome.success(callId);
+    }
+
+    /** Whatever changes the companion call runs there, one after the other. */
+    private void onControlLater(String pairing, Runnable task, long delayMs) {
+        mainHandler.postDelayed(() -> controlExecutor.execute(() -> {
+            if (daemonTransport.current(pairing)) task.run();
+        }), delayMs);
+    }
+
+    /**
+     * The radio never showed this dial, so nobody would notice when somebody picks up. If Telecom
+     * has it as a call, exactly that one is hung up. Otherwise no call came of it.
+     */
+    private void settleUnseenDial(String callId) {
+        if (callId == null || companionGuard.isFollowing(callId, System.currentTimeMillis())) return;
+        PhoneLineCallState.Snapshot current = stateTracker.snapshot();
+        boolean isDialing = callId.equals(current.callId())
+            && PhoneLineCallState.STATE_DIALING.equals(current.state());
+        if (!isDialing) return;
+
+        String pairing = SecureCredentialPlugin.pairing(appContext);
+        PhoneLineCompanionInCallService service = companionKeys;
+        boolean isHeld = service != null && service.holds(callId);
+        if (isHeld) {
+            callEnds.hangingUp(callId, PhoneLineCallEnd.BY_APP);
+            service.disconnect(callId);
+        } else if (callId.equals(companionGuard.openCallId())
+                && !isCompanionCallOver(callId)
+                && !isCompanionObserverRegistered()) {
+            // Without the radio's word it may have become a call after all.
+            triggerSafeManualFallback(
+                callId, current.callerNumber(), PhoneLineDuplexMonitor.REASON_SHIZUKU_DIED, true, null
+            );
+            return;
+        }
+        Log.w(TAG, "The radio never showed companion call " + callId + ", held by Telecom: " + isHeld);
+        companionGuard.disarmIfCallMatches(callId);
+        closeCompanionCall(pairing, callId, current.callerNumber(), "dial_not_seen");
     }
 
     private void onCompanionPreciseCallStateChanged(
@@ -2534,9 +2661,15 @@ final class PhoneLineCallController {
         );
         switch (transition.action()) {
             case IGNORE -> {
-                // Unarmed personal calls and inbound calls are strictly untouched.
+                // Unarmed personal calls and inbound calls are strictly untouched. This can be the end
+                // of a call that the owner took over, which was reported as idle when they did.
+                if (waitingDeviceRole != null) daemonTransport.onceStatesAreSent(pairing);
             }
             case REPORT_DIALING -> {
+                callEnds.dialing(
+                    transition.callId(),
+                    foregroundState == PhoneLineCompanionGuard.PRECISE_ALERTING
+                );
                 PhoneLineCallState.Snapshot snap = stateTracker.updateFromCompanionOutbound(
                     transition.callId(),
                     PhoneLineCallState.STATE_DIALING,
@@ -2565,52 +2698,165 @@ final class PhoneLineCallController {
                         true
                     );
                 } else {
-                    // Never strand the companion notification in "dialing" if native audio failed to attach!
-                    triggerSafeManualFallback(
+                    endUnheardCompanionCall(
                         transition.callId(),
                         transition.phoneNumber(),
                         PhoneLineDuplexMonitor.REASON_NATIVE_AUDIO_ATTACH_FAILED,
-                        true,
                         null
                     );
                 }
                 notifyListeners(true);
             }
-            case STOP_AND_END -> {
-                String endedCallId = transition.callId();
-                clearManualFallbackState();
-                cancelActiveDtmf(endedCallId);
-                abortPrewarmedSessionForCall(endedCallId, "companion_call_" + transition.mappedCallState());
-                stopNativeAudioSession("companion_call_" + transition.mappedCallState());
-                PhoneLineCompanionService.stop(appContext);
-                releaseWakeLock();
-                stateTracker.updateFromCompanionOutbound(
-                    endedCallId,
-                    PhoneLineCallState.STATE_ENDED,
-                    transition.phoneNumber(),
-                    now
+            case STOP_AND_END -> closeCompanionCall(pairing, transition);
+        }
+    }
+
+    private void closeCompanionCall(String pairing, PhoneLineCompanionGuard.Transition end) {
+        closeCompanionCall(
+            pairing, end.callId(), end.phoneNumber(), "companion_call_" + end.mappedCallState()
+        );
+    }
+
+    private void closeCompanionCall(String pairing, String callId, String phoneNumber, String reason) {
+        clearManualFallbackState();
+        cancelActiveDtmf(callId);
+        abortPrewarmedSessionForCall(callId, reason);
+        stopNativeAudioSession(reason);
+        PhoneLineCompanionService.stop(appContext);
+        releaseWakeLock();
+        publishDeviceHealthAsync();
+        reportCompanionEnd(pairing, callId, phoneNumber);
+    }
+
+    /**
+     * Telecom can give the cause a moment after the radio says that the call is over. The daemon
+     * reads the end only once, so a cause that is still to come is waited for, but not for long.
+     */
+    private void reportCompanionEnd(String pairing, String endedCallId, String phoneNumber) {
+        if (endedCallId == null) {
+            stateTracker.clearToIdle(System.currentTimeMillis());
+            refreshAudioAndRoleMetadata();
+            notifyListeners(true);
+            return;
+        }
+        Runnable report = () -> {
+            PhoneLineCallEnd end = callEnds.ended(endedCallId, companionCauseOf(endedCallId));
+            callEnds.forget(endedCallId);
+            // The next call can have begun meanwhile, and what is said now is said of that one.
+            PhoneLineCallState.Snapshot current = stateTracker.snapshot();
+            boolean isCurrent = endedCallId.equals(current.callId());
+            boolean isTold = PhoneLineCallState.STATE_ENDED.equals(current.state());
+            if (!isCurrent || isTold || !daemonTransport.current(pairing)) return;
+            stateTracker.noteCallEnd(end);
+            stateTracker.updateFromCompanionOutbound(
+                endedCallId,
+                PhoneLineCallState.STATE_ENDED,
+                phoneNumber,
+                System.currentTimeMillis()
+            );
+            refreshAudioAndRoleMetadata();
+            notifyListeners(true);
+            onControlLater(pairing, () -> clearEndedCompanionCall(endedCallId), ENDED_STATE_MS);
+        };
+        PhoneLineCompanionCall.Status status = companionCallStatus();
+        if (status == null || !status.callId().equals(endedCallId) || status.ended()) {
+            report.run();
+            return;
+        }
+        companionEnd.set(report);
+        onControlLater(pairing, () -> {
+            if (companionEnd.compareAndSet(report, null)) report.run();
+        }, COMPANION_CAUSE_WAIT_MS);
+    }
+
+    private void reportCompanionEndNow() {
+        Runnable report = companionEnd.getAndSet(null);
+        if (report != null) report.run();
+    }
+
+    private void clearEndedCompanionCall(String endedCallId) {
+        PhoneLineCallState.Snapshot latest = stateTracker.snapshot();
+        if (boundService == null
+                && endedCallId.equals(latest.callId())
+                && PhoneLineCallState.STATE_ENDED.equals(latest.state())) {
+            stateTracker.clearToIdle(System.currentTimeMillis());
+            refreshAudioAndRoleMetadata();
+            notifyListeners(true);
+        }
+    }
+
+    /** Null while Telecom has not said why this call ended, or does not hand such calls over. */
+    private Integer companionCauseOf(String callId) {
+        PhoneLineCompanionCall.Status status = companionCallStatus();
+        if (status == null || !status.callId().equals(callId)) return null;
+        DisconnectCause cause = status.disconnectCause();
+        return PhoneLineCallEnd.causeIn(status.telecomState(), cause != null ? cause.getCode() : null);
+    }
+
+    /**
+     * Whoever picks up hears nothing, and nobody looks at this phone, so the call must not stay open.
+     * If it cannot be ended from here, the owner gets the usual notice and takes it over.
+     */
+    private void endUnheardCompanionCall(
+        String callId,
+        String phoneNumber,
+        String reason,
+        PhoneLineReadinessGate.ActionableAlert alert
+    ) {
+        if (callId == null || !callId.equals(companionGuard.activeCallId())) return;
+        Log.w(TAG, "Ending companion call " + callId + " without sound: " + reason);
+        if (!endCall(callId, false, PhoneLineCallEnd.BY_APP).ok()) {
+            triggerSafeManualFallback(callId, phoneNumber, reason, true, alert);
+        }
+    }
+
+    /** Speaking counts, and so does a key pressed in a phone menu. */
+    private boolean hasTakenPart(String callId, PhoneLineDuplexMonitor.LatencyMetricsSnapshot metrics) {
+        if (metrics.activeToFirstGreetingMs() != null) takenPartCallId = callId;
+        return callId != null && callId.equals(takenPartCallId);
+    }
+
+    /**
+     * What tells this app about the radio has gone. If it does not come back, nothing tells when
+     * somebody picks up, and she could not speak to them.
+     */
+    private void keepWatchingCompanionCallAsync() {
+        if (!isCompanionObserverRegistered()) companionGuard.noteRadioOutOfSight();
+        String pairing = SecureCredentialPlugin.pairing(appContext);
+        companionAccessExecutor.execute(() -> {
+            String callId = companionGuard.openCallId();
+            if (callId == null || !daemonTransport.current(pairing)) return;
+            if (ensureCompanionPreciseCallObserver(pairing) == null) return;
+            controlExecutor.execute(() -> {
+                // Everything can have changed in the seconds that this took.
+                if (!daemonTransport.current(pairing)
+                        || isCompanionObserverRegistered()
+                        || !callId.equals(companionGuard.activeCallId())
+                        || !companionGuard.isUnanswered()) {
+                    return;
+                }
+                endUnheardCompanionCall(
+                    callId,
+                    companionGuard.activePhoneNumber(),
+                    PhoneLineDuplexMonitor.REASON_SHIZUKU_DIED,
+                    null
                 );
-                refreshAudioAndRoleMetadata();
-                publishDeviceHealthAsync();
-                notifyListeners(true);
-                mainHandler.postDelayed(() -> {
-                    PhoneLineCallState.Snapshot latest = stateTracker.snapshot();
-                    if (boundService == null
-                            && endedCallId != null
-                            && endedCallId.equals(latest.callId())
-                            && PhoneLineCallState.STATE_ENDED.equals(latest.state())) {
-                        stateTracker.clearToIdle(System.currentTimeMillis());
-                        refreshAudioAndRoleMetadata();
-                        notifyListeners(true);
-                    }
-                }, 350L);
-            }
+            });
+        });
+    }
+
+    private boolean isCompanionObserverRegistered() {
+        synchronized (companionObserverLock) {
+            return privAppPreciseCallback != null
+                || (shizukuPreciseCallbackRegistered
+                    && companionShizukuService != null
+                    && companionShizukuService.asBinder().pingBinder());
         }
     }
 
     private void ensureCompanionObserverAsync() {
         String pairing = SecureCredentialPlugin.pairing(appContext);
-        controlExecutor.execute(() -> {
+        companionAccessExecutor.execute(() -> {
             if (daemonTransport.current(pairing) && isOutboundCompanionActive()) {
                 ensureCompanionPreciseCallObserver(pairing);
                 allowCompanionKeysAsync(pairing);
@@ -2651,6 +2897,7 @@ final class PhoneLineCallController {
             String raw = svc.registerPreciseCallCallback(new IPhoneLinePreciseCallCallback.Stub() {
                 @Override
                 public void onPreciseCallStateChanged(int ringing, int foreground, int background) {
+                    companionGuard.noteOtherCall(ringing, background);
                     controlExecutor.execute(() ->
                         onCompanionPreciseCallStateChanged(pairing, ringing, foreground, background)
                     );
@@ -2753,11 +3000,11 @@ final class PhoneLineCallController {
             @Override
             public void onServiceDisconnected(ComponentName name) {
                 synchronized (companionObserverLock) {
-                    if (companionShizukuConnection == this) {
-                        companionShizukuService = null;
-                        shizukuPreciseCallbackRegistered = false;
-                    }
+                    if (companionShizukuConnection != this) return;
+                    companionShizukuService = null;
+                    shizukuPreciseCallbackRegistered = false;
                 }
+                keepWatchingCompanionCallAsync();
             }
         };
 
@@ -2869,7 +3116,7 @@ final class PhoneLineCallController {
         String callId = companionCall.claim(token, telecomState, cause);
         if (callId == null) return null;
         companionKeys = service;
-        logCompanionCallEnd(companionCall.status());
+        onCompanionCallEnd(companionCall.status());
         return callId;
     }
 
@@ -2880,12 +3127,21 @@ final class PhoneLineCallController {
     }
 
     void onCompanionCallUpdated(String callId, int telecomState, DisconnectCause cause) {
-        logCompanionCallEnd(companionCall.update(callId, telecomState, cause));
+        onCompanionCallEnd(companionCall.update(callId, telecomState, cause));
     }
 
-    private static void logCompanionCallEnd(PhoneLineCompanionCall.Status status) {
+    private void onCompanionCallEnd(PhoneLineCompanionCall.Status status) {
         if (status == null || !status.ended()) return;
         Log.i(TAG, "Companion call " + status.callId() + " ended, cause=" + status.disconnectCause());
+        String pairing = SecureCredentialPlugin.pairing(appContext);
+        controlExecutor.execute(() -> {
+            if (!daemonTransport.current(pairing)) return;
+            reportCompanionEndNow();
+            PhoneLineCompanionGuard.Transition end = companionGuard.onOwnCallEnded(status.callId());
+            if (end.action() == PhoneLineCompanionGuard.ActionType.STOP_AND_END) {
+                closeCompanionCall(pairing, end);
+            }
+        });
     }
 
     /**
@@ -2915,13 +3171,15 @@ final class PhoneLineCallController {
         }
     }
 
-    private CommandOutcome endCallViaShizuku(boolean manual, String pairing) {
+    /** Binding can take seconds, in which another call can come in. */
+    private CommandOutcome endCallViaShizuku(boolean manual, String pairing, BooleanSupplier mayEndOpenCall) {
         try {
             IPhoneLineNativeAudioService svc = bindCompanionShizukuService();
             if (svc == null) {
                 return CommandOutcome.failure("Shizuku service unavailable for privileged hangup");
             }
             if (!manual && !daemonTransport.current(pairing)) return CommandOutcome.failure("Pairing changed");
+            if (!mayEndOpenCall.getAsBoolean()) return CommandOutcome.failure(ANOTHER_CALL_MAY_BE_OPEN);
             JSONObject res = new JSONObject(svc.endCallPrivileged());
             if (res.optBoolean("ok", false)) {
                 return CommandOutcome.success(stateTracker.snapshot().callId());
@@ -2989,7 +3247,7 @@ final class PhoneLineCallController {
             nativeSession != null && nativeSession.canSendTones(),
             keys != null && keys.holds(nativeCallId)
         );
-        return switch (path) {
+        PhoneLineDtmfPlayer.Result result = switch (path) {
             case DIALER -> service.playDtmf(
                 callId, digits, PhoneLineDtmfPlayer.DEFAULT_TONE_DURATION_MS, pauseMs, cancelled
             );
@@ -3008,6 +3266,8 @@ final class PhoneLineCallController {
                 "Active InCallService or native cellular duplex session is required for mid-call DTMF"
             );
         };
+        if (nativeCallId != null && !result.digitsSent().isEmpty()) takenPartCallId = nativeCallId;
+        return result;
     }
 
     private static PhoneLineDtmfPlayer.Result sendTones(
@@ -3109,6 +3369,8 @@ final class PhoneLineCallController {
 
         if (protocolStateMayHaveChanged && daemonTransport.isRunning()) {
             daemonTransport.queueCallStateUpload(callSnap, false);
+        } else if (protocolStateMayHaveChanged) {
+            onCallStatesSent();
         }
 
         for (StateListener listener : listeners) {

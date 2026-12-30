@@ -38,6 +38,8 @@ export const DEFAULT_CORE_BRAIN_TOOLS: ReadonlySet<string> = new Set([
   "list_plugins",
   "apparition_host",
   "nearby_places",
+  // By its name alone she takes it to be only for what is near.
+  "find_nearby_place",
   showInConversation.name,
   // The phone holds a shared screen only for a short time.
   lookAtPhoneScreen.name,

@@ -29,9 +29,9 @@ const MESSAGE = "Please ask for a call back about the lemon trees.";
 const QUESTION = "What grows in the garden of Aunt Imelda?";
 const NUMBER = "+34600111222";
 
-/** Not the report of the whole call, which has its own tests. The calls here leave no recorded words. */
-const isAboutRequest = ({ eventId }: { eventId: string }) =>
-  !eventId.startsWith(ownerMessageEventId(callerMessageTurnId("call:")));
+/** The report of the whole call has its own tests. The calls here leave no recorded words. */
+const isReport = ({ eventId }: { eventId: string }) =>
+  eventId.startsWith(ownerMessageEventId(callerMessageTurnId("call:")));
 
 type Line = { direction?: "inbound" | "outbound"; number?: string | null };
 
@@ -84,7 +84,7 @@ async function call(first: Line = {}) {
     notices: (sessionId = "study") =>
       ledger
         .replay(sessionId, 0)
-        .events.filter(isAboutRequest)
+        .events.filter((event) => !isReport(event))
         .flatMap((event) =>
           event.type === "AssistantTurnFinal" && event.source === "system"
             ? event.payload.text
@@ -272,14 +272,24 @@ test("what a caller wanted is in the conversation that the owner goes on with el
 
 test("the number is still told if the caller hangs up at once, and that there is none", async () => {
   for (const [number, told] of [
-    [NUMBER, NUMBER],
-    [null, "the number is not known"],
+    [NUMBER, new RegExp(`\\${NUMBER}`, "u")],
+    [null, /without a number|the number is not known/u],
   ] as const) {
-    const { leaveMessage, hangUp, notices } = await call({ number });
+    const { ledger, leaveMessage, hangUp, notices } = await call({ number });
     const left = leaveMessage();
     await hangUp();
     await left;
-    expect(notices()).toEqual([expect.stringContaining(told)]);
+    // The caller has the only conversation, so the inbox has the report alone.
+    const reports = () =>
+      ledger.phoneErrands
+        .listInboxItems()
+        .flatMap(({ kind, title, summary }) =>
+          kind === "call_summary" ? `${title}\n${summary}` : [],
+        );
+    await until(() => reports().length > 0);
+    // A request that was passed on before they hung up has a message of its own.
+    const withWords = [...notices(), ...reports()].filter((text) => text.includes(MESSAGE));
+    expect(withWords).toEqual([expect.stringMatching(told)]);
   }
 });
 
@@ -428,7 +438,12 @@ test("the owner who comes back after a dead line has the conversation again", as
 /** Strangers call the phone line, which opens a session of its own for each call. */
 async function phoneLine(options: Partial<OperatorRuntimeOptions> = {}) {
   const voice = new FakePhoneRealtime();
-  const work = await startTypedWork({ openAiRealtime: voice, ...options });
+  const work = await startTypedWork({
+    openAiRealtime: voice,
+    // Nobody reconnects here after a restart.
+    jobAlertTiming: { startDelayMs: 0 },
+    ...options,
+  });
   enrollPhone(work.ledger, "phone");
   const mac = await work.owner("mac");
   return Object.assign(work, {
@@ -484,14 +499,20 @@ async function phoneLine(options: Partial<OperatorRuntimeOptions> = {}) {
           ),
       };
     },
-    /** The messages about callers that a device of the owner shows. */
+    /** The reports of whole calls, which have what their work came to after them. */
+    reports: () =>
+      work.ledger
+        .replay("mac", 0)
+        .events.filter(isReport)
+        .flatMap((event) => (event.type === "AssistantTurnFinal" ? event.payload.text : [])),
+    /** The other messages about callers that a device of the owner shows. */
     async chat(client?: string) {
       const response = await fetch(`http://127.0.0.1:${work.runtime.port}/v1/conversation`, {
         headers: client ? { "x-client-id": client } : {},
       });
       return conversationPageSchema
         .parse(await response.json())
-        .events.filter(isAboutRequest)
+        .events.filter((event) => !isReport(event))
         .flatMap((event) =>
           event.type === "AssistantTurnFinal" && event.source === "system"
             ? event.payload.text
@@ -506,26 +527,61 @@ const CALLER = ["Assistant: Hello, who is this?", `Caller: ${MESSAGE}`];
 test.each([
   ["cannot be reached", "untouched"],
   ["fails twice", "unfinished"],
-  ["is not asked before a restart", "untouched"],
-  ["has no thread before a restart", "untouched"],
-  ["is asked, and a restart ends it", "unfinished"],
-  ["is asked again when a restart comes", "unfinished"],
-])("the owner hears what a caller wanted if the provider %s", async (how, work) => {
+])("the owner hears during the call what a caller wanted if the provider %s", async (how, work) => {
   const line = await phoneLine();
-  const { ledger, owner, requests, follow, restart, keyFile, holdRequests } = line;
+  const { ledger, owner, follow, restart, keyFile } = line;
   // A secret was opened in the part of the conversation that was used last.
   await owner("pocket", "phone");
   ledger.conversation.withhold("pocket");
   const caller = await line.ring("caller");
   if (how === "cannot be reached") rmSync(keyFile);
-  if (how === "fails twice") follow(["fails", "fails"]);
+  else follow(["fails", "fails"]);
+  await caller.ask(...CALLER);
+  await caller.ended();
+
+  const messages = await line.chat();
+  expect(messages).toHaveLength(1);
+  const [message] = messages;
+  expect(message).toContain(`Somebody called. The call came from ${NUMBER}, but nobody checked`);
+  expect(message).toContain(
+    work === "untouched" ? "Nobody has worked on it." : "stopped before it was finished.",
+  );
+  const { createdAt } = ledger.database
+    .query<{ createdAt: string }, []>("SELECT created_at AS createdAt FROM task_dispatches")
+    .get()!;
+  expect(message).toContain(`It was ${callClock(createdAt)}.`);
+  // Their words alone, without what the operator was told to do with them.
+  expect(message!.split("\n\n").at(-1)).toBe(CALLER.map((said) => `> ${said}`).join("\n"));
+  expect(message).not.toContain("handoff");
+  expect(await line.chat("android:phone")).toEqual(messages);
+
+  // The report of the call says nothing of it once more.
+  await caller.hangUp();
+  await until(() => line.reports().length > 0);
+  expect(line.reports()).toEqual([expect.not.stringContaining("worked on it")]);
+  await restart();
+  expect(await line.chat()).toEqual(messages);
+});
+
+test.each([
+  ["is not asked before a restart", "untouched"],
+  ["has no thread before a restart", "untouched"],
+  ["is asked, and a restart ends it", "unfinished"],
+  ["is asked again when a restart comes", "unfinished"],
+])("the report of a call says what became of its request if the provider %s", async (how, work) => {
+  const line = await phoneLine();
+  const { ledger, owner, requests, follow, restart, holdRequests } = line;
+  // A secret was opened in the part of the conversation that was used last.
+  await owner("pocket", "phone");
+  ledger.conversation.withhold("pocket");
+  const caller = await line.ring("caller");
   const isUnsent = how.endsWith("before a restart");
   if (isUnsent) holdRequests();
   const isAskedAgain = how.startsWith("is asked again");
   if (isAskedAgain) follow(["fails"]);
   const release =
     isAskedAgain || how === "is asked, and a restart ends it" ? line.keepBusy() : undefined;
-  const asked = caller.ask(...CALLER);
+  void caller.ask(...CALLER);
   await caller.hangUp();
   const state = () =>
     ledger.database.query<{ state: string }, []>("SELECT state FROM task_dispatches").get()?.state;
@@ -546,28 +602,21 @@ test.each([
         WHERE voice_session_id = 'caller'
       `);
   };
-  if (isUnsent || release) await restart(whileDown);
-  if (!isUnsent) await asked;
-  await caller.ended();
+  await restart(whileDown);
+  await until(() => line.reports().length > 0);
 
-  const messages = await line.chat();
-  expect(messages).toHaveLength(1);
-  const [message] = messages;
-  expect(message).toContain(`Somebody called. The call came from ${NUMBER}, but nobody checked`);
-  expect(message).toContain(
+  const [report] = line.reports();
+  expect(report).toContain(`Somebody called from ${NUMBER}.`);
+  expect(report).toContain(
     work === "untouched" ? "Nobody has worked on it." : "stopped before it was finished.",
   );
-  const { createdAt } = ledger.database
-    .query<{ createdAt: string }, []>("SELECT created_at AS createdAt FROM task_dispatches")
-    .get()!;
-  expect(message).toContain(`It was ${callClock(createdAt)}.`);
   // Their words alone, without what the operator was told to do with them.
-  expect(message!.split("\n\n").at(-1)).toBe(CALLER.map((said) => `> ${said}`).join("\n"));
-  expect(message).not.toContain("handoff");
-  expect(await line.chat("android:phone")).toEqual(messages);
+  expect(report!.split("\n\n").at(-1)).toBe(CALLER.map((said) => `> ${said}`).join("\n"));
+  expect(report).not.toContain("handoff");
 
   await restart();
-  expect(await line.chat()).toEqual(messages);
+  expect(line.reports()).toEqual([report!]);
+  expect(await line.chat()).toEqual([]);
 });
 
 /** Their first try fails, and the second is sent only by the daemon that starts next. */
@@ -585,31 +634,32 @@ async function cutOff(line: Awaited<ReturnType<typeof phoneLine>>) {
 
 describe("a caller whose call is over before the answer", () => {
   const FOUND = "The lemon trees arrive on Monday.\nSomebody can call back then.";
-  const UNHEARD = "but the caller has not heard the answer.";
+  const ANSWER = [
+    "What was done for the call, which nobody on it was told:",
+    FOUND.split("\n")
+      .map((said) => `> ${said}`)
+      .join("\n"),
+  ];
+  const WORDS = CALLER.map((said) => `> ${said}`).join("\n");
 
   test("leaves the owner their words and the answer once if a restart cut them off", async () => {
     const line = await phoneLine();
     const caller = await cutOff(line);
     await line.restart(() => line.follow([{ says: FOUND }]));
     await caller.ended();
+    await until(() => line.reports().length > 0);
 
-    const messages = await line.chat();
-    expect(messages).toHaveLength(1);
-    const [message] = messages;
-    expect(message).toContain(`Somebody called. The call came from ${NUMBER}`);
-    expect(message).toContain("Overseer restarted while it was being worked on.");
-    expect(message).toContain(UNHEARD);
-    expect(message).not.toContain("stopped before it was finished");
-    expect(message!.split("\n\n").slice(1)).toEqual([
-      CALLER.map((said) => `> ${said}`).join("\n"),
-      "What the work on it found:",
-      FOUND.split("\n")
-        .map((said) => `> ${said}`)
-        .join("\n"),
+    const [report, ...others] = line.reports();
+    expect(others).toEqual([]);
+    expect(report!.split("\n\n").slice(1)).toEqual([
+      ...ANSWER,
+      "The call could not be summed up. This is what was said:",
+      WORDS,
     ]);
 
     await line.restart();
-    expect(await line.chat()).toEqual(messages);
+    expect(line.reports()).toEqual([report!]);
+    expect(await line.chat()).toEqual([]);
   });
 
   test("leaves the answer also if the owner has a message about their later request", async () => {
@@ -618,26 +668,24 @@ describe("a caller whose call is over before the answer", () => {
     await caller.ask("Caller: And is the shop open on Friday?");
     await line.restart(() => line.follow([{ says: FOUND }]));
     await caller.ended(2);
+    await until(() => line.reports().length > 0);
 
-    const messages = await line.chat();
-    expect(messages).toHaveLength(2);
-    expect(messages[1]).toContain("This belongs to a call that was already reported.");
-    expect(messages[1]).toContain(UNHEARD);
-    expect(messages[1]).not.toContain("no answer to it will come");
-    expect(messages[1]).toContain("> Somebody can call back then.");
+    expect(await line.chat()).toEqual([expect.stringContaining("is the shop open on Friday?")]);
+    expect(line.reports()).toEqual([expect.stringContaining(ANSWER.join("\n\n"))]);
+    // The one about the later request has been told.
+    expect(line.reports()[0]).not.toContain("worked on");
   });
 
   test("leaves the answer alone if the owner had made the call", async () => {
     const line = await phoneLine();
-    const caller = await cutOff(line);
+    await cutOff(line);
     line.ledger.database.run("UPDATE caller_requests SET is_outbound = 1");
+    line.ledger.database.run("DELETE FROM incoming_calls");
     await line.restart(() => line.follow([{ says: FOUND }]));
-    await caller.ended();
     // No caller had wanted anything, so there is only what was found.
+    await until(async () => (await line.chat()).length > 0);
     expect(await line.chat()).toEqual([
-      expect.stringMatching(
-        /^A call that you had me make, added after its report:\n\n> .*lemon trees/su,
-      ),
+      expect.stringMatching(/^A call that you had me make:\n\n> .*lemon trees/su),
     ]);
   });
 
@@ -650,17 +698,14 @@ describe("a caller whose call is over before the answer", () => {
     await until(() => line.requests.length > 0);
     await caller.hangUp();
     release();
-    await caller.ended();
-    await until(async () => (await line.chat()).length > 0);
+    await until(() => line.reports().length > 0);
 
-    const messages = await line.chat();
-    expect(messages).toHaveLength(1);
-    expect(messages[0]).toContain("but the call was over before the caller heard the answer.");
-    expect(messages[0]).not.toContain("restarted");
-    expect(messages[0]).toContain(`> Caller: ${MESSAGE}`);
-    expect(messages[0]).toContain("> Somebody can call back then.");
+    const reports = line.reports();
+    expect(reports).toEqual([expect.stringContaining(ANSWER.join("\n\n"))]);
+    expect(reports[0]).toEndWith(WORDS);
     await line.restart();
-    expect(await line.chat()).toEqual(messages);
+    expect(line.reports()).toEqual(reports);
+    expect(await line.chat()).toEqual([]);
   });
 
   test("leaves nothing if they were given the answer on the call", async () => {
@@ -728,8 +773,31 @@ describe("a caller who asks something else while the operator is at their first 
     await caller.ended(3);
   });
 
-  test.each(["fails", "fails after they hung up", "is cut short by a restart"])(
-    "the owner hears once if that then %s, with what they had asked",
+  test("the owner hears once if that then fails, with what they had asked", async () => {
+    const line = await phoneLine();
+    const caller = await line.ring("caller");
+    line.follow(["fails", "fails"]);
+    const free = line.keepBusy();
+    await caller.ask(...CALLER);
+    await until(() => line.requests.length === 1);
+    await caller.ask(LATER);
+    await caller.ended();
+    const [first] = await line.chat();
+    expect(first).toContain(UNDERWAY);
+
+    free();
+    await caller.ended(2);
+    const messages = await line.chat();
+    expect(messages).toHaveLength(2);
+    const stopped = messages.find((text) => text !== first)!;
+    // Nobody takes it for another caller.
+    expect(stopped).toStartWith("This belongs to a call that was already reported.");
+    expect(stopped).toContain("That work stopped before it was finished");
+    expect(stopped.split("\n\n").at(-1)).toBe(CALLER.map((said) => `> ${said}`).join("\n"));
+  });
+
+  test.each(["fails after they hung up", "is cut short by a restart"])(
+    "the report of the call says so if that then %s",
     async (end) => {
       const line = await phoneLine();
       const caller = await line.ring("caller");
@@ -739,20 +807,19 @@ describe("a caller who asks something else while the operator is at their first 
       await until(() => line.requests.length === 1);
       await caller.ask(LATER);
       await caller.ended();
-      const [first] = await line.chat();
-      expect(first).toContain(UNDERWAY);
+      const told = await line.chat();
+      expect(told).toEqual([expect.stringContaining(UNDERWAY)]);
 
-      if (end.endsWith("hung up")) await caller.hangUp();
-      if (end.endsWith("restart")) await line.restart(free);
-      else free();
-      await caller.ended(2);
-      const messages = await line.chat();
-      expect(messages).toHaveLength(2);
-      const stopped = messages.find((text) => text !== first)!;
-      // Nobody takes it for another caller.
-      expect(stopped).toStartWith("This belongs to a call that was already reported.");
-      expect(stopped).toContain("That work stopped before it was finished");
-      expect(stopped.split("\n\n").at(-1)).toBe(CALLER.map((said) => `> ${said}`).join("\n"));
+      if (end.endsWith("hung up")) {
+        await caller.hangUp();
+        free();
+      } else await line.restart(free);
+      await until(() => line.reports().length > 0);
+      expect(line.reports()).toEqual([
+        expect.stringContaining("The work on it stopped before it was finished."),
+      ]);
+      expect(line.reports()[0]).toContain(`> ${LATER}`);
+      expect(await line.chat()).toEqual(told);
     },
   );
 });
@@ -913,11 +980,11 @@ test("the owner hears what a caller added as the daemon stopped", async () => {
     line.ledger.database.query<{ state: string }, []>("SELECT state FROM delegation_steers").get();
   await until(() => added()?.state === "dispatching");
   await line.restart(free);
-  await caller.ended();
-  const messages = await line.chat();
-  expect(messages).toHaveLength(1);
-  expect(messages[0]).toContain("stopped before it was finished.");
-  expect(messages[0]).toContain("> Caller: Before Friday, please.");
+  await until(() => line.reports().length > 0);
+  expect(await line.chat()).toEqual([]);
+  expect(line.reports()).toHaveLength(1);
+  expect(line.reports()[0]).toContain("stopped before it was finished.");
+  expect(line.reports()[0]).toContain("> Caller: Before Friday, please.");
 });
 
 /** The kinds of sources that something names. */
