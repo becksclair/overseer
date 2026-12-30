@@ -141,7 +141,7 @@ import { type CodeEar, codesIn } from "./code-ear.ts";
 import { readableSigns } from "./italian-signs.ts";
 import { hasPhoneHandoff, phoneHandoff, phoneHandoffDialogue } from "./phone-handoff.ts";
 import { withMarkedCodes, withSpokenCodes } from "./spoken-codes.ts";
-export { createCodeEar, writtenCodes } from "./code-ear.ts";
+export { codesAsWritten, createCodeEar, writtenCodes } from "./code-ear.ts";
 export { phoneHandoff, phoneHandoffDialogue };
 export { createPassphraseSpeller } from "./passphrase-speller.ts";
 export { withMarkedCodes, withSpokenCodes };

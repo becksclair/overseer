@@ -2041,6 +2041,55 @@ describe("codes given on the call", () => {
     report([turn("UserTurnFinal", text)], ...codes);
   const takenBack = { code: "300055826", sure: false, corrected: true } as const;
 
+  test("are listed with the hyphens they were given with", () => {
+    const lines = [
+      turn("UserTurnFinal", "Your reference is QF 3085, and the ticket 7741-LM."),
+      turn("AssistantTurnFinal", "Q for Quebec, F for Foxtrot, dash three zero eight five."),
+    ];
+    const ticket = { code: "7741LM", sure: true };
+    expect(report(lines, doubtful("QF3085"), ticket).notes).toStartWith(
+      "Codes they gave: 7741-LM. Codes to check with them: QF-3085.",
+    );
+    expect(report(lines, { ...takenBack, code: "QF3085" }, ticket).notes).toStartWith(
+      "Codes they gave: 7741-LM. Codes they took back: QF-3085.",
+    );
+  });
+
+  test("are not to be checked with them if the assistant gave them", () => {
+    const hers = turn("AssistantTurnFinal", "The serial is S for Sierra, N for November, 55027.");
+    const readBack = turn("UserTurnFinal", "Serial SN-55027. Your order is 300055866.");
+    const codes = [doubtful("SN55027"), doubtful("55027")];
+    expect(report([hers, readBack], order, ...codes).notes).toStartWith(
+      "Codes they gave: 300055866. ",
+    );
+    expect(report([hers, readBack], order, ...codes).notes).not.toContain("Codes to check");
+    // They wrote down another one.
+    expect(
+      report([hers, turn("UserTurnFinal", "Serial SN-55072.")], doubtful("SN55072")).notes,
+    ).toStartWith("Codes to check with them: SN-55072.");
+    // This one is theirs, although only she was understood.
+    const theirs = turn("UserTurnFinal", "The code is tea vee fifty-five, or eight.");
+    const heard = turn(
+      "AssistantTurnFinal",
+      "T for Tango, V for Victor, dash five five zero eight.",
+    );
+    expect(report([theirs, heard], doubtful("TV5508")).notes).toStartWith(
+      "Codes to check with them: TV-5508.",
+    );
+  });
+
+  test("are the ones the owner knew, with or without a hyphen", () => {
+    const given = ["SN-55027", "SN55027", "SN-55072"].map(
+      (known) =>
+        extractSpeakerAttributedOutcome([turn("UserTurnFinal", "Yes, ticket SN-55027.")], true, {
+          ...baseContext,
+          goal: `Ask how job ${known} is coming on`,
+          language: "en",
+        }).confirmationReference,
+    );
+    expect(given).toEqual([undefined, undefined, "sn-55027"]);
+  });
+
   test("tell which ones the venue took back, whatever was said since", () => {
     const lines = [turn("UserTurnFinal", "The order number is 300055826, the invoice 300055912.")];
     expect(report(lines, takenBack, { code: "300055912", sure: true }).notes).toStartWith(

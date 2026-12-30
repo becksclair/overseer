@@ -316,6 +316,7 @@ export const codesIn = (said: string): Code[] => [
 const LETTER_OR_WORD = /^(?:a|e|o|y|i|be|ce|de|ka|te|u)$/iu;
 /** Said inside a code without being part of it. */
 const PASSED_OVER = /^(?:dash|hyphen|gui[oó]n|u[hm]+|e[hm]+|erm?|m+|hm+)$/iu;
+const HYPHEN = /^(?:dash|hyphen|gui[oó]n)$/iu;
 
 /**
  * Every code spoken in `text`, as it would be written: "eme de Madrid, tres, dos ceros" is M300.
@@ -323,12 +324,31 @@ const PASSED_OVER = /^(?:dash|hyphen|gui[oó]n|u[hm]+|e[hm]+|erm?|m+|hm+)$/iu;
  * beside letters.
  */
 export function writtenCodes(text: string, least = 4): string[] {
+  return [...codesAsWritten(text, least).keys()];
+}
+
+/** The same codes, each with the hyphens it was written or said with: SN55027 is SN-55027. */
+export function codesAsWritten(text: string, least = 4): Map<string, string> {
   // "5WV for Bravo" may be 5WB misheard, and "DNI de Marta" is no part of a code.
-  return [...new Set([...readings(text, least, false), ...readings(text, least, true)])];
+  const read = [...readings(text, least, false), ...readings(text, least, true)];
+  const codes = new Map<string, string>();
+  for (const written of read) {
+    const code = written.replaceAll("-", "");
+    if (!codes.get(code)?.includes("-")) codes.set(code, written);
+  }
+  return codes;
 }
 
 /** `text` goes by the word a letter is spelled with, `named` by its own name: "Q for Cordoba". */
-type Part = { text: string; unclear?: boolean; named?: string; isSpelled?: boolean; at: number };
+type Part = {
+  text: string;
+  unclear?: boolean;
+  named?: string;
+  isSpelled?: boolean;
+  at: number;
+  /** Whether a hyphen comes before it. */
+  isHyphened?: boolean;
+};
 
 /** Whether these only say all of `code` again, or its digits or letters: "QF-3085, Q for Quebec". */
 function saysAgain(parts: Part[], code: string): boolean {
@@ -363,7 +383,10 @@ function saidAgain(parts: Part[], isApart: (part: Part) => boolean): Part[] | un
   return undefined;
 }
 
-/** `corrects`: a word may correct the last of several letters written together. */
+/**
+ * The codes with their hyphens. `corrects`: a word may correct the last of several letters written
+ * together.
+ */
 function readings(text: string, least: number, corrects: boolean): string[] {
   // A redacted name ends a code. "[laugh]" does not.
   const spoken = text.replaceAll("[REDACTED]", ". ").replace(/\[[^\]]*\]/gu, " ");
@@ -373,6 +396,8 @@ function readings(text: string, least: number, corrects: boolean): string[] {
   const codes: string[] = [];
   /** `unclear` parts may be words beside the code: "ID 4567", "4567 a nombre de Clara". */
   let parts: Part[] = [];
+  /** Whether "dash" was the last word. */
+  let afterDash = false;
   /** Whether it is written apart from what comes before it. A hyphen keeps a code together. */
   const isApart = ({ at }: Part) => !/^-?$/u.test(between(spoken, matches, at - 1));
   const end = () => {
@@ -383,12 +408,23 @@ function readings(text: string, least: number, corrects: boolean): string[] {
       for (let to = parts.length; to > last; to -= 1) {
         const code = parts
           .slice(from, to)
-          .map((part) => part.text)
+          .map(({ text: part, isHyphened }, index) => (index && isHyphened ? `-${part}` : part))
           .join("");
         const digits = code.replaceAll(/\D/gu, "").length;
         if (digits >= (/[A-Z]/u.test(code) ? least - 1 : least)) codes.push(code);
       }
     parts = [];
+    afterDash = false;
+  };
+  const add = (part: Part) => {
+    // "5-5-0" is read out one by one. That hyphen is not in the code.
+    const last = parts.at(-1);
+    const isWritten =
+      !!last &&
+      between(spoken, matches, part.at - 1) === "-" &&
+      (part.text.length > 1 || last.text.length > 1);
+    parts.push({ ...part, isHyphened: afterDash || isWritten });
+    afterDash = false;
   };
   for (let index = 0; index < tokens.length; index += 1) {
     const word = matches[index]![0];
@@ -400,12 +436,12 @@ function readings(text: string, least: number, corrects: boolean): string[] {
     const owns = tokens[index] === "one" && /^['’]\p{L}/u.test(between(spoken, matches, index));
     const number = owns || (spelling?.used ?? 1) > 1 ? undefined : numberAt(tokens, index, joined);
     if (number) {
-      parts.push({ text: number.digits, at: index });
+      add({ text: number.digits, at: index });
       index += number.used - 1;
     } else if (spelling) {
       const { letters, spelled, used } = spelling;
       // The recogniser may take the letter for another, but not the word.
-      parts.push({
+      add({
         text: letters.slice(0, -1) + (spelled?.letter ?? letters.at(-1)),
         unclear: letters.length > 1 || (!spelled && LETTER_OR_WORD.test(word)),
         named: letters,
@@ -413,7 +449,8 @@ function readings(text: string, least: number, corrects: boolean): string[] {
         at: index,
       });
       index += used - 1;
-    } else if (!PASSED_OVER.test(word)) end();
+    } else if (HYPHEN.test(word)) afterDash = true;
+    else if (!PASSED_OVER.test(word)) end();
     if (SENTENCE_END.test(between(spoken, matches, index))) end();
   }
   end();

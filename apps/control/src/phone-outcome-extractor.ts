@@ -11,7 +11,12 @@ import type {
   SpeakerAttributedFactField,
   VoiceLocale,
 } from "@overseer/protocol";
-import { writtenCodes, type ErrandReview, type StatedField } from "@overseer/provider-openai";
+import {
+  codesAsWritten,
+  writtenCodes,
+  type ErrandReview,
+  type StatedField,
+} from "@overseer/provider-openai";
 import type { BookingReading } from "./booking-reader.ts";
 import type { NoPickup } from "./call-end.ts";
 import { errandTexts, type ErrandTexts, type MissingAnswer } from "./errand-texts.ts";
@@ -852,7 +857,8 @@ const ownersCodes = ({ goal, orderOrDetails }: KnownCodes) =>
 /**
  * Every code said on the call, except the ones the owner already had. A reference from an earlier
  * call is among them, because this call may correct it. `endings` are earlier codes with the digits
- * said later as their ending.
+ * said later as their ending. `hers` are those that the assistant gave, and `forms` has the hyphens,
+ * which nothing is compared by.
  */
 function spokenCodes(
   turns: readonly Pick<TranscriptTurn, "speaker" | "text">[],
@@ -862,12 +868,26 @@ function spokenCodes(
   const earlier = plainCode(known.previousTerms?.confirmationReference);
   const codes = new Set<string>();
   const corrected = new Set<string>();
+  const hers = new Set<string>();
+  const forms = codesAsWritten(known.previousTerms?.confirmationReference ?? "");
+  /** Every two digits in a row that the venue said. */
+  const theirs = new Set<string>();
   let latest = earlier ? [earlier] : [];
   let dictated = "";
   let aside = true;
   for (const { speaker, text } of turns) {
-    const said = writtenCodes(text);
+    const read = (words: string) => {
+      const written = codesAsWritten(words);
+      // Theirs counts before the way she reads it back.
+      for (const [code, form] of written)
+        if (form.includes("-") && (speaker === "venue" || !forms.has(code))) forms.set(code, form);
+      return written.keys();
+    };
+    const said = [...read(text)];
     if (speaker === "assistant") {
+      // What she reads back has digits that they said. Theirs may be written down badly.
+      for (const code of said)
+        if (!digitPairs(code).some((pair) => theirs.has(pair))) hers.add(code);
       const heard = writtenCodes(dictated, 1).at(-1);
       const group = writtenCodes(text, 1);
       const echo = group.length > 0 && group.every((code) => heard?.endsWith(code));
@@ -875,7 +895,9 @@ function spokenCodes(
     } else {
       // A code can be dictated over several turns, with only an "uh-huh" in between.
       dictated = aside ? `${dictated.replace(/[.,;]\s*$/u, "")} ${text}` : text;
-      said.push(...writtenCodes(dictated));
+      said.push(...read(dictated));
+      for (const group of writtenCodes(dictated, 1))
+        for (const pair of digitPairs(group)) theirs.add(pair);
       aside = true;
     }
     // "It ends in 866, not 826" can be all that is said of a corrected code. When another code was
@@ -894,8 +916,13 @@ function spokenCodes(
   if (earlier && codes.size + corrected.size > 0) codes.add(earlier);
   const others = (set: Set<string>) =>
     [...set].filter((code) => code === earlier || !owners.has(code));
-  return { codes: others(codes), endings: others(corrected) };
+  return { codes: others(codes), endings: others(corrected), hers: [...hers], forms };
 }
+
+const digitPairs = (code: string) => {
+  const digits = code.replaceAll(/\D/gu, "");
+  return Array.from(digits.slice(1), (digit, index) => digits[index]! + digit);
+};
 
 /**
  * The codes to ask the reviewer about. None on an Italian call: "sei" is six and "you are", so "tre
@@ -920,7 +947,7 @@ function reviewedCodes(
   context: PhoneOutcomeExtractionContext,
 ) {
   const owners = ownersCodes(context);
-  const spoken = spokenCodes(turns, context).codes;
+  const { codes: spoken, hers, forms } = spokenCodes(turns, context);
   const sure = reviewed.flatMap((one) => (one.sure ? [one.code] : []));
   const takenBack = reviewed.flatMap(({ code, corrected }) =>
     corrected && spoken.includes(code) ? [code] : [],
@@ -944,7 +971,9 @@ function reviewedCodes(
     codes: settled.filter((code) => !isPiece(code, settled.concat(longer, unsure))),
     doubtful: doubtful
       .concat(unsure)
-      .filter((code, _, all) => !isPiece(code, all.concat(settled, owners))),
+      .filter(
+        (code, _, all) => !hers.includes(code) && !isPiece(code, all.concat(settled, owners, hers)),
+      ),
     takenBack: takenBack.filter(
       (code) =>
         !isPiece(
@@ -952,6 +981,7 @@ function reviewedCodes(
           reviewed.map((one) => one.code),
         ),
     ),
+    asWritten: (code: string) => forms.get(code) ?? code,
   };
 }
 
@@ -974,10 +1004,9 @@ export function extractSpeakerAttributedOutcome(
     !transactional &&
     (Boolean(context.mandate?.partySize && requested.includes("price")) ||
       (!context.mandate && context.review?.verdict === "answered"));
-  const knownCodes = new Set([
-    ...context.goal.toLowerCase().split(/[^a-z0-9-]+/u),
-    ...jobTickets(context.goal),
-  ]);
+  const knownCodes = new Set(
+    [...context.goal.split(/[^a-z0-9-]+/iu), ...jobTickets(context.goal)].map(plainCode),
+  );
   const selectedPrice = context.review?.price;
   const reviewed = context.review != null;
   const candidates = reviewed ? quoteCandidates(turns, context.mandate, context.language) : [];
@@ -1182,7 +1211,7 @@ export function extractSpeakerAttributedOutcome(
     for (const item of rawFacts) {
       // A caller repeating the owner's ticket identifies the job; it is not
       // a new confirmation code and must not replace one given earlier.
-      if (item.field === "confirmation_ref" && knownCodes.has(item.value.toLowerCase())) continue;
+      if (item.field === "confirmation_ref" && knownCodes.has(plainCode(item.value))) continue;
       const accepted = item.field !== "price" || item.selected === true;
       const value =
         item.field === "price" &&
@@ -1250,7 +1279,11 @@ export function extractSpeakerAttributedOutcome(
     return undefined;
   };
 
-  const { codes, doubtful, takenBack } = reviewedCodes(review?.codes ?? [], turns, context);
+  const { codes, doubtful, takenBack, asWritten } = reviewedCodes(
+    review?.codes ?? [],
+    turns,
+    context,
+  );
   if (review?.codes) {
     // The reviewer knows about later corrections, so it can rule out a reference found above. Only
     // the first group of a spaced-out code may have been found.
@@ -1271,7 +1304,7 @@ export function extractSpeakerAttributedOutcome(
   );
   const reference =
     latestAccepted("confirmation_ref")?.value ??
-    (referenceTakenBack && codes.length === 1 ? codes[0] : undefined);
+    (referenceTakenBack && codes.length === 1 ? asWritten(codes[0]!) : undefined);
   const etaFact = latestAccepted("eta_or_time");
   const dateFact = latestAccepted("date");
   const priceFact = latestAccepted("price");
@@ -1622,14 +1655,15 @@ export function extractSpeakerAttributedOutcome(
     notesParts.push(text.finished);
   }
 
+  const listed = (all: string[]) => all.map(asWritten).join(" · ");
   const unsureCodes = [
-    doubtful.length && `${text.codesToCheck}: ${doubtful.join(" · ")}.`,
-    takenBack.length && `${text.codesTakenBack}: ${takenBack.join(" · ")}.`,
+    doubtful.length && `${text.codesToCheck}: ${listed(doubtful)}.`,
+    takenBack.length && `${text.codesTakenBack}: ${listed(takenBack)}.`,
   ]
     .filter(Boolean)
     .join(" ");
   if (unsureCodes) notesParts.unshift(unsureCodes);
-  if (codes.length) notesParts.unshift(`${text.codes}: ${codes.join(" · ")}.`);
+  if (codes.length) notesParts.unshift(`${text.codes}: ${listed(codes)}.`);
 
   // Rule 5: Safe memory gate — ONLY when confirmed with genuine venue evidence!
   let learnedMemory: string | undefined;

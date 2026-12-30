@@ -1,6 +1,13 @@
 import { expect, test } from "bun:test";
 import { ownClock } from "@overseer/test-support/clock";
-import { codesIn, createCodeEar, misread, writtenCodes, type CodeEar } from "./code-ear.ts";
+import {
+  codesAsWritten,
+  codesIn,
+  createCodeEar,
+  misread,
+  writtenCodes,
+  type CodeEar,
+} from "./code-ear.ts";
 import { FakeSocket } from "./gateway-fixture.ts";
 import { OpenAiLiveGateway } from "./index.ts";
 
@@ -97,6 +104,22 @@ test("a code that is said again beside itself is one code", () => {
     ["4567 4567", "45674567"],
   ] as const)
     expect(writtenCodes(said)).toEqual([...written]);
+});
+
+test("a code keeps the hyphens it is written or said with", () => {
+  for (const [said, code, written] of [
+    ["The serial is SN-55027.", "SN55027", "SN-55027"],
+    ["S for Sierra, N for November, dash five five zero, two seven", "SN55027", "SN-55027"],
+    ["ese de Sevilla, ene de Navarra, guion cinco cinco cero, dos siete", "SN55027", "SN-55027"],
+    ["SN 55027, that is SN-55027.", "SN55027", "SN-55027"],
+    ["Ticket 7741-LM", "7741LM", "7741-LM"],
+    ["Order 300-055-866", "300055866", "300-055-866"],
+    ["SN 55027", "SN55027", "SN55027"],
+    // These only keep the figures apart, and the dash stands before the code.
+    ["It is 5-5-0-2-7.", "55027", "55027"],
+    ["Dash 4567", "4567", "4567"],
+  ] as const)
+    expect(codesAsWritten(said).get(code)).toBe(written);
 });
 
 test("accepts a code however the listener writes it", () => {
