@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { PhoneErrandPolicy } from "@overseer/protocol";
 import { buildFallbackConstraints } from "./outbound-errand.ts";
+import { buildPhoneCallContextBlock } from "./phone-call-prompt.ts";
 import {
   authorizeProposalByStandingPolicy,
   callableFrom,
@@ -185,6 +186,30 @@ describe("standing errand policy", () => {
         rules.filter((rule) => ["escalate_to_owner", ...named].every((it) => rule.includes(it))),
       ).toHaveLength(1);
     }
+  });
+
+  // A call that only asks is told to promise no further one, so nothing on it may say the opposite.
+  test.each([
+    ["en", "ring the venue again", "promises to call back"],
+    ["es-ES", "vuelves a llamar tú", "prometas volver a llamar"],
+    ["it-IT", "richiami tu", "promettere di richiamare"],
+  ] as const)("in %s only a call that settles something rings again", (locale, again, promise) => {
+    const told = (options: Partial<Parameters<typeof buildFallbackConstraints>[2]>) => {
+      const rules = buildFallbackConstraints(locale, false, { goal: "An eye test", ...options });
+      const outboundBrief = rules.join("\n");
+      const call = { locale, outboundBrief, allowOwnerEscalation: true } as const;
+      return buildPhoneCallContextBlock({ ...call, callDirection: "outbound" });
+    };
+    for (const options of [
+      { mandate: { action: "information" } },
+      { mandate: { action: "status" } },
+      { checkStatusFirst: true },
+    ] as const) {
+      expect(told(options)).toContain(promise);
+      expect(told(options)).not.toContain(again);
+    }
+    expect(told({ mandate: { action: "transaction" } })).toContain(again);
+    expect(told({ mandate: { action: "transaction" } })).not.toContain(promise);
   });
 
   test("only a transaction errand can commit", () => {

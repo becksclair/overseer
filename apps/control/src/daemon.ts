@@ -1931,6 +1931,7 @@ async function startDaemon(
             },
           }
         : {
+            callId: (sessionId) => phoneLineAdapter.callId?.(sessionId),
             async endCall(input) {
               await phoneLineAdapter.endCall(input);
               openAiRealtime.closeCall(input.sessionId);
@@ -1959,7 +1960,12 @@ async function startDaemon(
           data: escalation,
           outcome: "recorded",
         });
-        return { delivered: true, status: "delivered", channel: "selftest_fixture" };
+        return {
+          delivered: true,
+          status: "delivered",
+          channel: "selftest_fixture",
+          isPending: true,
+        };
       }
       if (!voice?.outboundErrands) {
         return {

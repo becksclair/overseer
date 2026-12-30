@@ -400,6 +400,7 @@ import {
   AFTER_CALL_WITHOUT_SUMMARY,
   bindPhoneCallTools,
   endPhoneCallToolName,
+  HANGS_UP_AT_ONCE,
   sendDtmfToolName,
   type PhoneCallToolEvent,
 } from "./phone-call-tools.ts";
@@ -687,6 +688,7 @@ import {
   addsNothing,
   NOTHING_TO_ADD,
   REPLY_IS_FOR_VOICE,
+  VOICE_SPEAKS_WITH_THEM,
   replyForVoice,
   splitVoiceNote,
   wholeReply,
@@ -1341,6 +1343,7 @@ export type OperatorRuntimeOptions = Omit<
       voiceSessionId: string;
       providerSessionId: string;
       isIncoming?: boolean;
+      evenIfWaiting?: boolean | undefined;
     }): Promise<string[] | undefined>;
     phoneRequest?(input: {
       voiceSessionId: string;
@@ -2997,6 +3000,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     callers?: CallerNews | undefined;
     /** What an answer after the call is for, as it was when that ended. */
     afterCall?: { note: string | undefined };
+    /** The call that the line had when a hang-up began, for an app that does not name its own. */
+    callOnLine?: string | undefined;
+    /** The line of a call with somebody else that has ended, to check their last words with. */
+    endedLine?: RegisteredPhoneTrustSession | undefined;
     /** What its work goes by, if it was one with somebody else. Kept as it ends. */
     externalPhone?: AskedBy["externalPhone"];
     /** The provider ended this phone call, and the line has not hung up yet. */
@@ -4293,10 +4300,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (callbackWrapUps.has(key)) return;
     const callerNumber = phoneCallMeta.get(phoneSessionId)?.callerNumber;
     // Looked up while the call is still known. That can fail, but the hang-up must go on.
-    const lastWords = phoneTurnQueues.get(phoneSessionId);
     const done = Promise.try(phoneAssistant, phoneSessionId)
       .then(async (assistant) => {
-        await lastWords?.catch(() => undefined);
+        await allSaved(phoneSessionId).catch(() => undefined);
         return outboundErrands?.handleInboundCallEnded({
           phoneSessionId,
           callerNumber,
@@ -4402,6 +4408,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     }
     note("phone_call.tool", event);
   };
+  /** The call that the phone has for this session, never one that came to the line after it. */
+  const cellularCall = (sessionId: string, connection: OpenAiConnection) =>
+    phoneCallMeta.get(sessionId)?.nativeCall?.callId ??
+    (connection.callOnLine ??= options.phoneCallControl?.callId?.(sessionId));
   const phoneCallBindingForConnection = (
     sessionId: string,
     connection: OpenAiConnection,
@@ -4427,11 +4437,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           }) ??
             true),
         adapter: options.phoneCallControl,
-        finishSpeech: async () => {
-          if (phoneCallMeta.get(sessionId)?.callDirection !== "outbound") return;
+        ...(options.phoneCallControl.callId && {
+          callId: () => cellularCall(sessionId, connection),
+        }),
+        finishSpeech: async (evenIfWaiting) => {
+          // The owner asks for it themselves, and nobody else waits.
+          if (isOwnersSession(sessionId)) return;
           const lastWords = await options.openAiRealtime?.finishPhoneSpeech?.({
             voiceSessionId: sessionId,
             providerSessionId: connection.providerSessionId,
+            evenIfWaiting,
           });
           const gate = phoneTrustSessions.get(sessionId)?.gate;
           return gate && lastWords
@@ -8509,20 +8524,21 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (!recovering) keepCallContext(sessionId, connection);
     const endedPhoneErrandSession =
       !recovering && outboundErrands?.activeCallForSession(sessionId) ? sessionId : undefined;
-    const pendingTurns = endedPhoneErrandSession ? phoneTurnQueues.get(sessionId) : undefined;
-    // Before the number and the queue of its words are forgotten below.
+    // Before the number is forgotten below.
     if (!recovering) phoneCallOver(sessionId, connection);
     if (!recovering) {
       if (connection.isPhoneCall) connection.afterCall = { note: afterCallNote(sessionId) };
       phoneCallSessions.delete(sessionId);
       (options.phoneLineControl ?? service?.phoneLineControl)?.unbindSessionDevice(sessionId);
+      if (sessionAuthState(sessionId) === "external_public")
+        connection.endedLine = phoneTrustSessions.get(sessionId);
       clearAutoPhoneTrustGate(sessionId);
       // What its owner typed could not run during the call.
       drainSoon();
     }
     if (endedPhoneErrandSession) {
       outboundErrands?.markCallEnding(endedPhoneErrandSession);
-      void Promise.resolve(pendingTurns)
+      void allSaved(endedPhoneErrandSession)
         .catch(() => undefined)
         .then(() =>
           outboundErrands?.handlePhoneCallEnded({
@@ -9326,7 +9342,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       facts?.text,
                       heard,
                       stoppedMac && STOPPED_MAC,
-                      afterCall?.note,
+                      // Once they have hung up, nobody speaks with them any more.
+                      afterCall?.note ??
+                        (isOutsideCaller &&
+                          foregroundTools?.isCurrent?.() &&
+                          VOICE_SPEAKS_WITH_THEM),
                       keptForWishes.has(claimed.taskId) && HEARD_LASTING,
                       promised &&
                         describePromise(ledger.database, claimed.sessionId, promised, {
@@ -12306,7 +12326,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 conn,
                 endPhoneCallToolName,
                 { reason },
-                `owner-hangup:${crypto.randomUUID()}`,
+                HANGS_UP_AT_ONCE + crypto.randomUUID(),
               );
             }
           } finally {
@@ -19600,6 +19620,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const dialogue = phoneHandoffDialogue(instruction);
     const usage = usageForLeg(voiceSessionId, providerSessionId);
     if (!dialogue || !(await options.judgeCallEnd?.(dialogue, usage))) return goesOn;
+    const theirs = cellularCall(voiceSessionId, connection);
     // Her goodbye plays out first, and whoever called may answer it. They may still want something.
     const target = { voiceSessionId, providerSessionId };
     const unanswered = await options.openAiRealtime?.finishPhoneSpeech?.({
@@ -19612,14 +19633,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       connection.leaveBy ??= Date.now() + LEAVE_MS;
       if (Date.now() < connection.leaveBy) return { ...goesOn, leaveBy: connection.leaveBy };
     }
-    // This also refuses if the caller hung up meanwhile.
+    // Another call has the line, or may have it.
+    if ((options.phoneCallControl?.callId?.(voiceSessionId) ?? theirs) !== theirs) return goesOn;
+    // This also refuses if the caller hung up meanwhile. It does not wait again.
     const args = { reason: "The assistant ended the call" };
     const result = await invokePhoneCallToolFor(
       voiceSessionId,
       connection,
       endPhoneCallToolName,
       args,
-      providerCallId,
+      HANGS_UP_AT_ONCE + providerCallId,
     );
     if (isDeniedToolResult(result)) return goesOn;
     note("caller.call_ended", { session: voiceSessionId, call: providerCallId });
@@ -20587,9 +20610,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (turn.analysis) return Promise.resolve();
     // Snapshot the gate and locked state synchronously at enqueue time so unregister or unlock
     // races before the async callback runs can NEVER leak raw passphrases or mark them eligible.
+    const saidOn = openAiConnections.get(turn.voiceSessionId);
     const capturedEntry =
       phoneTrustSessions.get(turn.voiceSessionId) ??
-      lastLine(turn.voiceSessionId, turn.providerSessionId);
+      lastLine(turn.voiceSessionId, turn.providerSessionId) ??
+      (saidOn?.providerSessionIds?.has(turn.providerSessionId) ? saidOn.endedLine : undefined);
     const isLineLocked = sessionAuthState(turn.voiceSessionId) === "owner_locked";
     // A turn can begin on the locked line and end once it is open.
     const lockedAtEnqueue = isLineLocked || turn.whileLocked === true;

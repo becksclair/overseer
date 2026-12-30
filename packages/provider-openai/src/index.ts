@@ -139,8 +139,10 @@ import {
 } from "./live-session-rate-limit.ts";
 import { type CodeEar, codesIn } from "./code-ear.ts";
 import { readableSigns } from "./italian-signs.ts";
+import { hasPhoneHandoff, phoneHandoff, phoneHandoffDialogue } from "./phone-handoff.ts";
 import { withMarkedCodes, withSpokenCodes } from "./spoken-codes.ts";
 export { createCodeEar, writtenCodes } from "./code-ear.ts";
+export { phoneHandoff, phoneHandoffDialogue };
 export { createPassphraseSpeller } from "./passphrase-speller.ts";
 export { withMarkedCodes, withSpokenCodes };
 export { partsOf, sentencesOf };
@@ -343,20 +345,6 @@ export class HeldByApproval extends Error {
 
 /** The operator is at other work, and the request that came meanwhile is not kept. */
 export class HeldByWork extends Error {}
-
-const PHONE_HANDOFF =
-  "Phone call handoff from live voice assistant. Inspect the call dialogue and your active call context/playbooks, execute only the tools currently authorized for this call's trust state as needed, and reply concisely with the verified result or action taken.";
-const PHONE_DIALOGUE = "\n\nCall dialogue so far:\n";
-
-/** The request that hands over what was said on a phone call. */
-export const phoneHandoff = (dialogue: readonly string[]): string =>
-  PHONE_HANDOFF + (dialogue.length > 0 ? PHONE_DIALOGUE + dialogue.join("\n") : "");
-
-/** What was said, line by line, if this is such a request. */
-export const phoneHandoffDialogue = (instruction: string): string | undefined =>
-  instruction.startsWith(PHONE_HANDOFF)
-    ? instruction.slice(PHONE_HANDOFF.length + PHONE_DIALOGUE.length)
-    : undefined;
 
 /** What the voice said that it would do, and nothing was started for. */
 export type KeptPromise = {
@@ -2243,6 +2231,9 @@ const appendId = (kind: string, count: number) => `overseer_${kind}_${count}`;
 
 const clip = (text: string, limit: number, more: string) =>
   text.length > limit ? `${text.slice(0, limit).trimEnd()}… ${more}` : text;
+/** What was asked for, or nothing on a call with somebody else, where it is only the handoff. */
+const ownRequest = (request: string, room: number) =>
+  hasPhoneHandoff(request) ? undefined : clip(request, room, "");
 
 /** What she had said that it proves wrong, until she has read that once. */
 const wrongWords = ({ corrects }: UnheardAnswer) =>
@@ -4446,12 +4437,12 @@ export class OpenAiLiveGateway {
         desktop && this.currentDesktopOwner(call, desktop)
           ? prompts.compactionDesktopOpen
           : work
-            ? prompts.compactionWorkInProgress(clip(work, requestRoom, ""))
+            ? prompts.compactionWorkInProgress(ownRequest(work, requestRoom))
             : prompts.compactionNoWork(
                 waitingTask
                   ? {
                       state: waitingTask.state,
-                      instruction: clip(waitingTask.instruction, requestRoom, ""),
+                      instruction: ownRequest(waitingTask.instruction, requestRoom),
                     }
                   : undefined,
               ),
@@ -14263,6 +14254,8 @@ export class OpenAiLiveGateway {
     providerSessionId: string;
     /** Whoever still speaks when the wait is over has not finished either. */
     isIncoming?: boolean;
+    /** The call ends whatever they still want, so nobody judges that. */
+    evenIfWaiting?: boolean | undefined;
   }): Promise<string[] | undefined> {
     const call = this.calls.get(target.voiceSessionId);
     if (
@@ -14271,10 +14264,12 @@ export class OpenAiLiveGateway {
       call.providerSessionId !== target.providerSessionId
     )
       return;
-    const deadline = Date.now() + this.timing.callEndMaxWaitMs;
+    const startedAt = Date.now();
+    const deadline = startedAt + this.timing.callEndMaxWaitMs;
+    const limitAt = startedAt + this.timing.callEndLimitMs;
     for (;;) {
-      await this.drainPhoneSpeech(call, deadline);
-      if (call.closed || !this.opts.judgeHangup) return;
+      await this.drainPhoneSpeech(call, deadline, limitAt, target.evenIfWaiting);
+      if (call.closed || target.evenIfWaiting || !this.opts.judgeHangup) return;
       const judgedAt = call.lastPhoneWords;
       // Words still being transcribed are often the ones that matter: "one second", "sure".
       const unfinished = (["user", "assistant"] as const)
@@ -14328,24 +14323,36 @@ export class OpenAiLiveGateway {
     };
   }
 
-  private async drainPhoneSpeech(call: ActiveCall, deadline: number): Promise<void> {
+  private async drainPhoneSpeech(
+    call: ActiveCall,
+    deadline: number,
+    limitAt: number,
+    evenIfWaiting = false,
+  ): Promise<void> {
+    // Nobody judges here whether they still wait for her, so what she answers them has time to begin.
+    const herReplyMs = evenIfWaiting
+      ? this.timing.callEndNoSpeechMs
+      : this.timing.callEndPlayoutBufferMs;
     // Allow a return farewell even when the hangup tool arrives after playout.
     // The remote voice can start before its first transcript delta arrives.
     while (!call.closed && this.calls.get(call.voiceSessionId) === call) {
       // Silence deltas can continue while Live awaits the tool result. They
       // must not postpone hangup. Once the other side replies, drain that reply.
       const last = call.lastPhoneWords;
+      const heardAt = (last?.playoutUntil ?? 0) + this.timing.callEndPlayoutBufferMs;
       const queuedUntil = Math.max(
-        (last?.playoutUntil ?? 0) + this.timing.callEndPlayoutBufferMs,
+        heardAt,
         last?.role === "user"
-          ? last.at + this.timing.callEndPlayoutBufferMs
+          ? last.at + herReplyMs
           : last
             ? Math.max(last.playoutUntil, last.at) + this.timing.phoneReplyWindowMs
             : 0,
         call.userSpeechStopped === false ? Date.now() + 100 : 0,
         codeHold(call),
       );
-      const remaining = Math.min(deadline, queuedUntil) - Date.now();
+      // After the deadline the line stays open only for what she is saying, and that has a limit too.
+      const doneAt = Math.min(limitAt, Math.max(heardAt, Math.min(deadline, queuedUntil)));
+      const remaining = doneAt - Date.now();
       if (remaining <= 0) return;
       await new Promise((resolve) => setTimeout(resolve, Math.min(remaining, 100)));
     }
