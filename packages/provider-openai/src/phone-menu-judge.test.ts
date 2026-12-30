@@ -57,6 +57,9 @@ test("a key is pressed only if it is the very one, and a machine waits for it", 
     ).toBeUndefined();
   for (const line of ["person", "unknown"])
     expect((await judge(["2", sure], ["exact", sure], waits, [line, sure]))?.press).toBeUndefined();
+  expect(
+    (await judge(["2", sure], ["exact", sure], waits, ["machine", 0.4]))?.press,
+  ).toBeUndefined();
 
   // What pays, orders or cancels is for her work, which knows what was asked for.
   const does = async (effect: Answer) =>
@@ -69,7 +72,9 @@ test("a key is pressed only if it is the very one, and a machine waits for it", 
   const press = async (next: Answer) =>
     (await judge(["2", sure], ["exact", sure], waits, machine, next))?.press;
   expect(await press(["another", sure])).toBe("2");
-  expect(await press(["again", sure])).toBe("2");
+  expect(await press(["refused", sure])).toBe("2");
+  // A menu that only begins again may have taken the key just now.
+  expect(await press(["repeat", sure])).toBeUndefined();
   expect(await press(["another", 0.5])).toBeUndefined();
   expect(await press(["rest", sure])).toBeUndefined();
 });

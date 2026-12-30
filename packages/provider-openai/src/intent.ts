@@ -3180,8 +3180,8 @@ export type MenuKey = (typeof MENU_KEYS)[number];
 export type PhoneMenuVerdict = {
   /** The key to press now, if it is clear. */
   press?: MenuKey | undefined;
-  /** The menu that had the last key has begun again. */
-  isAgain?: boolean | undefined;
+  /** The other end turned the last key down, and offers the same menu again. */
+  isRefused?: boolean | undefined;
   /** The best key so far and how sure that is, for the host's log. */
   key: string;
   confidence: number;
@@ -3211,12 +3211,17 @@ const PHONE_MENU_NEXT: Question = {
     {
       value: "another",
       description:
-        "Another menu than the one that had the key: other options, mostly counted from the start. Or a key to go back or on after an answer.",
+        "Another menu than the one that had the key: other options, mostly counted from the start. Or a key to go back or on after an answer. Or options from earlier once more, after a key to go back or after the other end told what the key was for.",
     },
     {
-      value: "again",
+      value: "refused",
       description:
-        "The same menu from its beginning, with options that `before` has already. Mostly the key was not taken, or they have come back to it.",
+        "The same menu from its beginning, after the other end said that the key was wrong, not valid or not received.",
+    },
+    {
+      value: "repeat",
+      description:
+        "The same menu from its beginning, with options that `before` has already, and not a word on the key: neither that it was wrong nor what it was for. Also if the other end says that it repeats them.",
     },
     {
       value: "rest",
@@ -3311,9 +3316,9 @@ const PHONE_MENU_QUESTIONS: readonly Question[] = [
 
 /**
  * From sweeps over the `tuning` half of `phone-menu-set.ts`. No wrong key comes before no late one.
- * `effect` came later and has not been swept yet.
+ * `effect` and `line` came later and have not been swept yet.
  */
-const MENU_CONFIDENCE = { key: 0.6, fit: 0.25, menu: 0.5, next: 0.7, effect: 0.7 };
+const MENU_CONFIDENCE = { key: 0.6, menu: 0.5, next: 0.7, effect: 0.7, line: 0.6 };
 
 /**
  * Tells which key of a phone menu to press now, asked while the menu is still talking. It names one
@@ -3332,20 +3337,21 @@ export function createPhoneMenuJudge(options: DecisionsOptions): PhoneMenuJudge 
       before.length ? [...PHONE_MENU_QUESTIONS, PHONE_MENU_NEXT] : PHONE_MENU_QUESTIONS,
     );
     if (!key || !fit || !effect || !menu || !line) return;
-    const { another = 0, again = 0 } = next?.probabilities ?? {};
+    const { another = 0, refused = 0 } = next?.probabilities ?? {};
     const isClear =
       key.confidence >= MENU_CONFIDENCE.key &&
       fit.choice === "exact" &&
-      fit.confidence >= MENU_CONFIDENCE.fit &&
       (effect.probabilities.leads ?? 0) >= MENU_CONFIDENCE.effect &&
       menu.choice === "waits" &&
       menu.confidence >= MENU_CONFIDENCE.menu &&
       line.choice === "machine" &&
-      // The rest of a menu that had its key can hold the option for the next question.
-      (!before.length || another + again >= MENU_CONFIDENCE.next);
+      line.confidence >= MENU_CONFIDENCE.line &&
+      // The rest of a menu that had its key can hold the option for the next question. One that only
+      // begins again may have taken the key just now, so that is left to her work.
+      (!before.length || another + refused >= MENU_CONFIDENCE.next);
     return {
       press: isClear ? MENU_KEYS.find((value) => value === key.choice) : undefined,
-      isAgain: again > another,
+      isRefused: refused > another,
       key: key.choice,
       confidence: key.confidence,
       line: line.choice as PhoneMenuVerdict["line"],

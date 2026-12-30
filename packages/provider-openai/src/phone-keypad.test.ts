@@ -18,10 +18,10 @@ type Verdict = NonNullable<Awaited<ReturnType<PhoneMenuJudge>>>;
 const verdict = (
   press?: Verdict["press"],
   line: Verdict["line"] = "machine",
-  isAgain = false,
+  isRefused = false,
 ): Verdict => ({
   press,
-  isAgain,
+  isRefused,
   key: press ?? "none",
   confidence: 0.9,
   line,
@@ -115,7 +115,10 @@ async function ring(
     errors,
     log,
     press,
-    settled: () => gateway.keysSettled(line, "work"),
+    /** As the tool does it, which waits for a key that is just being pressed. */
+    pressInTurn: async (keys: string, isNumber = false, isTone = false) =>
+      (await gateway.keysSettled(line, { toolCallId: "work", isNumber, isTone })) ??
+      press(keys, "work", isNumber, isTone),
     say,
     handOver: () =>
       socket.emit({
@@ -423,14 +426,13 @@ test("a key counts as pressed only once the phone has confirmed it", async () =>
     "Keypad: The assistant pressed 2. The phone has not confirmed it yet.",
   );
 
-  let isSettled = false;
-  const settled = call.settled().then(() => (isSettled = true));
+  const pressed = call.pressInTurn("2");
   await Bun.sleep(100);
-  expect(isSettled).toBe(false);
+  expect(call.sent).toEqual(["2"]);
   taken.resolve();
-  await settled;
   // The phone turned it down, so the work presses it.
-  expect(call.press("2")).toBeUndefined();
+  expect(await pressed).toBeUndefined();
+  expect(call.sent).toEqual(["2", "2"]);
 });
 
 test("work that heard of a key before the phone confirmed it learns that it went out", async () => {
@@ -441,10 +443,83 @@ test("work that heard of a key before the phone confirmed it learns that it went
   call.handOver();
   await until(() => call.handedOver.length > 0);
   taken.resolve();
-  await call.settled();
-  expect(call.press("2")).toEqual([
+  expect(await call.pressInTurn("2")).toEqual([
     'The assistant pressed 2. It was right after: "Per gli orari, due."',
   ]);
+});
+
+test("a key that waited goes out where the menu has only gone on in the same turn", async () => {
+  const taken = Promise.withResolvers<void>();
+  using call = await ring(heardAll("Per gli orari, due."), {
+    taken: taken.promise,
+    failsToPress: true,
+  });
+  call.say("Per gli orari, due.");
+  await until(() => call.sent.length > 0);
+  const pressed = call.pressInTurn("2");
+  call.say(" Per il gruppo, tre.");
+  taken.resolve();
+  expect(await pressed).toBeUndefined();
+  expect(call.sent).toEqual(["2", "2"]);
+});
+
+test("a key that waited does not go out to a person who came on meanwhile", async () => {
+  const taken = Promise.withResolvers<void>();
+  using call = await ring(heardAll("Per gli orari, due."), {
+    taken: taken.promise,
+    failsToPress: true,
+  });
+  call.say("Per gli orari, due.");
+  await until(() => call.sent.length > 0);
+  const pressed = call.pressInTurn("2");
+  await until(() => call.log.some(({ type }) => type === "turn"));
+  call.say("Buongiorno, sono Tullio.");
+  taken.resolve();
+  expect(await pressed).toEqual([
+    "Keypad: The phone could not press 2.",
+    "Caller: Buongiorno, sono Tullio.",
+  ]);
+  expect(call.sent).toEqual(["2"]);
+
+  // It knows by now, and may still want it.
+  expect(await call.pressInTurn("2")).toBeUndefined();
+});
+
+test("a number does not wait for a key, and no key waits beyond the end of the call", async () => {
+  using call = await ring(heardAll("Per gli orari, due."), { taken: new Promise(() => {}) });
+  call.say("Per gli orari, due.");
+  await until(() => call.sent.length > 0);
+  expect(await call.pressInTurn("4711", true)).toBeUndefined();
+  expect(call.sent).toEqual(["2", "4711"]);
+
+  const waiting = call.pressInTurn("3");
+  call.gateway.closeCall("line");
+  expect(await waiting).toContain("Keypad: The assistant pressed 2.");
+  expect(call.sent).toEqual(["2", "4711"]);
+});
+
+test("a tone goes out though the phone's own key was not told of, but not after another tone", async () => {
+  using call = await ring(async ({ before, now }) =>
+    verdict(
+      now.some((line) => line.endsWith("Per gli orari, due.")) ? "2" : undefined,
+      "machine",
+      before.length > 0,
+    ),
+  );
+  call.say("Per gli orari, due.");
+  await until(() => call.sent.length === 1);
+  expect(await call.pressInTurn("2", false, true)).toBeUndefined();
+  expect(call.sent).toEqual(["2", "2 as a tone"]);
+
+  using other = await ring(async ({ before }) =>
+    verdict(before.length < 4 ? "2" : undefined, "machine", before.length > 0),
+  );
+  other.say("Per gli orari, due.");
+  await until(() => other.sent.length === 1);
+  other.say(" Scelta non corretta. Per gli orari, due.");
+  await until(() => other.sent.length === 2);
+  expect(await other.pressInTurn("2", false, true)).toHaveLength(2);
+  expect(other.sent).toEqual(["2", "2 as a tone"]);
 });
 
 test("the end of the call asks nothing more", async () => {

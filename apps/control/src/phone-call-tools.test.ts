@@ -377,7 +377,7 @@ test("keys do not go out where the menu had its key meanwhile, and the asker lea
   let pressed: string[] | undefined = ["The assistant pressed 2."];
   const waited: string[] = [];
   const keypad = {
-    settled: async (toolCallId: string) => void waited.push(toolCallId),
+    settled: async ({ toolCallId }: { toolCallId: string }) => void waited.push(toolCallId),
     pressing: (press: unknown) => (asked.push(press), pressed),
     failed: (press: unknown) => void failed.push(press),
   };
@@ -406,4 +406,39 @@ test("keys do not go out where the menu had its key meanwhile, and the asker lea
   await broken.binding.invoke(sendDtmfToolName, { digits: "3" }, { toolCallId: "other" });
   expect(failed).toEqual([{ toolCallId: "other", isNumber: false, isTone: false }]);
   expect(waited).toEqual(["key", "key", "other"]);
+});
+
+test("digits that waited for a key do not go out once the other end has gone on or the call is over", async () => {
+  const pressing: unknown[] = [];
+  let since: string[] | undefined = ["Caller: Buongiorno, sono Tullio."];
+  let whileWaiting: (() => void) | undefined;
+  let waits = 0;
+  const { binding, calls, events, setActive } = fixture({
+    keypad: {
+      settled: async () => {
+        waits += 1;
+        whileWaiting?.();
+        return since;
+      },
+      pressing: (press) => void pressing.push(press),
+      failed: () => {},
+    },
+  });
+  const press = () =>
+    binding.invoke(sendDtmfToolName, { digits: "2", purpose: "menu" }, { toolCallId: "key" });
+  expect(await press()).toMatchObject({
+    kind: "untrusted",
+    data: { sent: false, since: ["Caller: Buongiorno, sono Tullio."] },
+  });
+  expect(events.at(-1)).toMatchObject({ outcome: "held", menuKeys: "2" });
+
+  since = undefined;
+  whileWaiting = () => setActive(false);
+  expect(await press()).toMatchObject({ kind: "denied" });
+  expect(waits).toBe(2);
+  // There is nothing to wait for on a call that is over.
+  expect(await press()).toMatchObject({ kind: "denied" });
+  expect(waits).toBe(2);
+  expect(pressing).toEqual([]);
+  expect(calls).toEqual([]);
 });

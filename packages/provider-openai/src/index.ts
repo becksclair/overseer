@@ -6634,7 +6634,8 @@ export class OpenAiLiveGateway {
       if (turn.text.trim()) this.takeTurn(call, turn);
       this.giveNext(call);
     }
-    call.phoneMenu?.finished(role === "user" ? "other end" : "assistant");
+    if (this.isExternalPhone(call))
+      call.phoneMenu?.finished(role === "user" ? "other end" : "assistant");
     clearTimeout(turn.timer);
     // The second try lasts while she goes on from the note. A reply she begins after a silence is
     // about something else, so it does not carry the try on.
@@ -10956,12 +10957,15 @@ export class OpenAiLiveGateway {
     return this.phoneMenuOf(of)?.pressing(press);
   }
 
-  /** Until the phone has pressed a key that another asker sends, or could not. */
+  /**
+   * Until the phone has pressed a key of the reader, or could not. If this returns something, the
+   * other end has gone on since, and the keys that waited do not go out.
+   */
   async keysSettled(
     of: { voiceSessionId: string; providerSessionId: string },
-    toolCallId: string,
-  ): Promise<void> {
-    await this.phoneMenuOf(of)?.settled(toolCallId);
+    press: KeyPress,
+  ): Promise<readonly string[] | undefined> {
+    return this.phoneMenuOf(of)?.settled(press);
   }
 
   /** The phone could not press them. */

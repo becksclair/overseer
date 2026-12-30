@@ -120,8 +120,11 @@ export type BindPhoneCallToolsOptions = {
   afterCall?: () => string | undefined;
   /** Whoever else presses the keys of a phone menu on this call. */
   keypad?: {
-    /** Until a key that another asker sends has gone out, or could not. */
-    settled(toolCallId: string): Promise<void>;
+    /**
+     * Until a key that is just being pressed has gone out, or could not. If this returns what came
+     * since that key, the other end has gone on, and the keys that waited do not go out.
+     */
+    settled(press: KeyPress): Promise<readonly string[] | undefined>;
     /** Asked right before keys go out. They do not if this returns what was pressed meanwhile. */
     pressing(press: KeyPress): readonly string[] | undefined;
     failed(press: KeyPress): void;
@@ -296,55 +299,30 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
       // A menu is chosen from with one key. More digits can be a code, whatever they are said to be.
       const menuKeys = purpose === "menu" && /^[0-9*#]$/u.test(digits) ? digits : undefined;
       const pauseMs = parsed.data.pauseMs ?? DEFAULT_DTMF_PAUSE_MS;
-      await options.keypad?.settled(call.toolCallId);
-      if (ended) {
-        emit({
-          name: sendDtmfToolName,
-          outcome: "denied",
-          digits,
-          pauseMs,
-          detail: "The phone call has already ended.",
-        });
-        return denied("The phone call has already ended.");
-      }
-      if (!readPredicate(options.isPhoneCallSession)) {
-        emit({
-          name: sendDtmfToolName,
-          outcome: "denied",
-          digits,
-          pauseMs,
-          detail: "Phone-call controls are only available in phone-call sessions.",
-        });
-        return denied("Phone-call controls are only available in phone-call sessions.");
-      }
-      if (ending) {
-        emit({
-          name: sendDtmfToolName,
-          outcome: "denied",
-          digits,
-          pauseMs,
-          detail: "The phone call is ending.",
-        });
-        return denied("The phone call is ending.");
-      }
-      if (!readPredicate(options.isCallActive)) {
-        emit({
-          name: sendDtmfToolName,
-          outcome: "denied",
-          digits,
-          pauseMs,
-          detail: "There is no active phone call for DTMF.",
-        });
-        return denied("There is no active phone call for DTMF.");
-      }
       const press = {
         toolCallId: call.toolCallId,
         isNumber: purpose === "number",
         isTone: sendAs !== undefined,
         ...(menuKeys && { menuKeys }),
       };
-      const pressed = options.keypad?.pressing(press);
-      if (pressed) {
+      const refused = () => {
+        const detail = ended
+          ? "The phone call has already ended."
+          : !readPredicate(options.isPhoneCallSession)
+            ? "Phone-call controls are only available in phone-call sessions."
+            : ending
+              ? "The phone call is ending."
+              : !readPredicate(options.isCallActive)
+                ? "There is no active phone call for DTMF."
+                : undefined;
+        if (!detail) return;
+        emit({ name: sendDtmfToolName, outcome: "denied", digits, pauseMs, detail });
+        return denied(detail);
+      };
+      const held = (
+        data: { pressed: readonly string[] } | { since: readonly string[] },
+        note: string,
+      ) => {
         emit({
           name: sendDtmfToolName,
           outcome: "held",
@@ -355,13 +333,27 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
         return {
           kind: "untrusted" as const,
           source: "phone_call" as const,
-          data: {
-            sent: false,
-            pressed,
-            note: "Phone menus are also read while they talk, and what stands here was pressed after this call was handed to you, so your digits were not sent. If they are still needed after that, ask again and they are.",
-          },
+          data: { sent: false, ...data, note },
         };
-      }
+      };
+
+      const before = refused();
+      if (before) return before;
+      const since = await options.keypad?.settled(press);
+      // The call can have ended while they waited.
+      const after = refused();
+      if (after) return after;
+      if (since)
+        return held(
+          { since },
+          "Your digits waited for a key that was just being pressed, and the other end has gone on since. What stands here came after that key, so they were not sent. If they still fit what is there now, ask again and they are.",
+        );
+      const pressed = options.keypad?.pressing(press);
+      if (pressed)
+        return held(
+          { pressed },
+          "Phone menus are also read while they talk, and what stands here was pressed after this call was handed to you, so your digits were not sent. If they are still needed after that, ask again and they are.",
+        );
       let sent: PhoneCallDtmfSent | void;
       try {
         sent = await adapter.sendDtmf({

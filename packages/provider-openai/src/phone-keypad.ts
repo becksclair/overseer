@@ -14,6 +14,10 @@ const PERSON_CONFIDENCE = 0.8;
 type Side = "other end" | "assistant";
 type Line = { who: Side | "note"; text: string; press?: KeyPress };
 
+type Moment = { presses: number; turns: number };
+/** As in the handover of a phone call. */
+const HANDED_OVER_AS = { "other end": "Caller", assistant: "Assistant", note: "Keypad" } as const;
+
 /** Keys that are about to go to the phone, whoever decided it. */
 export type KeyPress = {
   toolCallId: string;
@@ -34,17 +38,20 @@ export class PhoneMenuReader {
   private isBehind = false;
   private isPerson = false;
   /**
-   * Goes up with every key and with every turn that the other end begins. What the judge said about
-   * an earlier one can be about a menu that is over, with a person or another menu there by now.
+   * How many keys went out, and how many turns the other end has begun. What was decided before the
+   * last one can be about a menu that is over, with a person or another menu there by now.
    */
-  private moment = 0;
+  private presses = 0;
+  private turns = 0;
+  private isTheirTurn = false;
   /** The key that the phone presses for it now, and when that was decided. */
-  private own: { toolCallId: string; moment: number; settled: Promise<void> } | undefined;
+  private own: (Moment & { toolCallId: string; settled: Promise<void> }) | undefined;
   /** Its keys that the work for this call was not told of when it began. */
   private untold: Line[] = [];
   /** The keys that a handover names, until it is known whether it began any work. */
   private readonly named = new Map<string, readonly Line[]>();
   private closed = false;
+  private readonly end = Promise.withResolvers<void>();
 
   constructor(
     private readonly options: {
@@ -64,13 +71,16 @@ export class PhoneMenuReader {
   /** Words of either side, as they are transcribed. */
   heard(who: Side, delta: string): void {
     if (this.closed) return;
+    if (who === "other end" && delta.trim() && !this.isTheirTurn) {
+      this.isTheirTurn = true;
+      this.turns += 1;
+    }
     const line = this.open.get(who);
     if (line) line.text += delta;
     else if (delta.trim()) {
       const begun = { who, text: delta.trimStart() };
       this.lines.push(begun);
       this.open.set(who, begun);
-      if (who === "other end") this.moment += 1;
     }
     if (who === "other end" && delta.trim() && !this.isPerson) void this.read();
   }
@@ -79,12 +89,26 @@ export class PhoneMenuReader {
   finished(who: Side): void {
     if (this.closed) return;
     this.open.delete(who);
-    if (who === "other end" && this.isPerson) void this.read();
+    if (who === "assistant") return;
+    this.isTheirTurn = false;
+    if (this.isPerson) void this.read();
   }
 
-  /** Until the phone has pressed a key for the reader, or could not. Its own key waits for none. */
-  async settled(toolCallId: string): Promise<void> {
-    while (this.own && this.own.toolCallId !== toolCallId) await this.own.settled;
+  /**
+   * Until the phone has pressed the key that it presses for the reader, or could not. If the other
+   * end has begun something new since that key, or the call is over, the keys that waited were
+   * decided for what is gone. Then this returns what came since, and they do not go out.
+   */
+  async settled({ toolCallId, isNumber }: KeyPress): Promise<readonly string[] | undefined> {
+    const { own } = this;
+    if (!own || own.toolCallId === toolCallId || isNumber) return;
+    const at = this.lines.findIndex((line) => this.isGoingOut(line));
+    const from = at < 0 ? this.lines.length : at;
+    await Promise.race([own.settled, this.end.promise]);
+    if (!this.closed && own.turns === this.turns) return;
+    const since = this.lines.slice(from);
+    this.untold = this.untold.filter((line) => !since.includes(line));
+    return since.map(({ who, text }) => `${HANDED_OVER_AS[who]}: ${text.trim()}`);
   }
 
   /**
@@ -94,9 +118,13 @@ export class PhoneMenuReader {
   pressing(press: KeyPress): readonly string[] | undefined {
     const { toolCallId, menuKeys, isNumber, isTone } = press;
     const isOwn = toolCallId === this.own?.toolCallId;
-    if (isOwn && this.own?.moment !== this.moment) return [];
-    if (!isOwn && !isNumber && this.untold.length > 0)
-      return this.untold.splice(0).map((line) => this.told(line));
+    if (isOwn && !this.isStill(this.own!)) return [];
+    // A tone is the way out where the phone's own keys do not get through, so none of those holds it.
+    const holds = this.untold.some((line) => !isTone || line.press?.isTone);
+    if (!isOwn && !isNumber) {
+      const untold = this.untold.splice(0);
+      if (holds) return untold.map((line) => this.told(line));
+    }
 
     const line: Line = {
       who: "note",
@@ -105,7 +133,7 @@ export class PhoneMenuReader {
         ? `The assistant pressed ${menuKeys}${isTone ? ", as a tone in the call" : ""}.`
         : "The assistant entered something on the keypad.",
     };
-    this.moment += 1;
+    this.presses += 1;
     this.lines.push(line);
     // What comes after a key is told apart from what led to it.
     this.open.clear();
@@ -144,6 +172,12 @@ export class PhoneMenuReader {
 
   close(): void {
     this.closed = true;
+    this.named.clear();
+    this.end.resolve();
+  }
+
+  private isStill({ presses, turns }: Moment): boolean {
+    return presses === this.presses && turns === this.turns;
   }
 
   private isGoingOut({ press }: Line): boolean {
@@ -180,7 +214,7 @@ export class PhoneMenuReader {
 
   private async ask(): Promise<void> {
     const { errand, language, judge, onVerdict } = this.options;
-    const { moment } = this;
+    const { presses, turns } = this;
     const startedAt = Date.now();
     const wanted = errand();
     if (!wanted) return;
@@ -192,27 +226,28 @@ export class PhoneMenuReader {
       before: said.slice(0, lastKey),
       now: said.slice(lastKey),
     });
-    if (!verdict || this.closed || moment !== this.moment) return;
+    if (!verdict || this.closed || !this.isStill({ presses, turns })) return;
 
     this.isPerson = verdict.line === "person" && verdict.lineConfidence >= PERSON_CONFIDENCE;
     onVerdict({ ...verdict, latencyMs: Date.now() - startedAt });
     // It goes on listening while the phone presses a key, and presses the next one after that.
     if (!verdict.press || this.own) return;
-    const tries = verdict.isAgain ? this.triesOf(verdict.press) : 0;
+    const last = this.lines.findLast(({ press }) => press)?.press;
+    const isRetry = verdict.isRefused === true && last?.menuKeys === verdict.press;
     // Neither way got through. What to do about it is up to her work, which sees both.
-    if (tries < 2) void this.press(verdict.press, tries > 0);
-  }
-
-  /** How often this key went out last, one time after the other. */
-  private triesOf(key: MenuKey): number {
-    const presses = this.lines.flatMap(({ press }) => press ?? []);
-    return presses.length - 1 - presses.findLastIndex(({ menuKeys }) => menuKeys !== key);
+    if (isRetry && last?.isTone) return;
+    void this.press(verdict.press, isRetry);
   }
 
   private async press(key: MenuKey, isTone: boolean): Promise<void> {
     const { press, onPressed, onError } = this.options;
     const { promise: settled, resolve } = Promise.withResolvers<void>();
-    const own = { toolCallId: `menu_${crypto.randomUUID()}`, moment: this.moment, settled };
+    const own = {
+      toolCallId: `menu_${crypto.randomUUID()}`,
+      presses: this.presses,
+      turns: this.turns,
+      settled,
+    };
     this.own = own;
     try {
       await press(key, own.toolCallId, isTone);
