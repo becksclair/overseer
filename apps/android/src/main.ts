@@ -608,7 +608,7 @@ let appReady = false;
 let foregroundEpoch = new AbortController();
 let serviceOrigin: string | undefined;
 let serviceOnline: boolean | undefined;
-let stopHealthPolling: ReturnType<typeof watchServiceHealth> | undefined;
+let healthPolling: ReturnType<typeof watchServiceHealth> | undefined;
 let sessionConnectionLabel: string | undefined;
 let chatReach: Reach = "fine";
 const CONTROL_RECOVERY = "Voice connected · Reconnecting control";
@@ -741,24 +741,28 @@ function renderConnectionBadge() {
 
 function syncHealthPolling() {
   if (!serviceOrigin || suspended || document.hidden) {
-    stopHealthPolling?.();
-    stopHealthPolling = undefined;
+    healthPolling?.stop();
+    healthPolling = undefined;
     serviceOnline = undefined;
     renderConnectionBadge();
-  } else if (!stopHealthPolling) {
-    stopHealthPolling = watchServiceHealth(serviceOrigin, (online) => {
-      // Reconcile reminders acknowledged elsewhere while this phone could not reach the daemon.
-      if (online && serviceOnline !== true) {
-        reminderStrip.refresh();
-        chat.retry();
-        legConnection.wake();
-        void legConnection.keep();
-        // A notification tapped while offline is still waiting to open.
-        void openPhoneInboxAction().catch(showError);
-      }
-      serviceOnline = online;
-      renderConnectionBadge();
-    });
+  } else if (!healthPolling) {
+    healthPolling = watchServiceHealth(
+      serviceOrigin,
+      (online) => {
+        // Reconcile reminders acknowledged elsewhere while this phone could not reach the daemon.
+        if (online && serviceOnline !== true) {
+          reminderStrip.refresh();
+          chat.retry();
+          legConnection.wake();
+          void legConnection.keep();
+          // A notification tapped while offline is still waiting to open.
+          void openPhoneInboxAction().catch(showError);
+        }
+        serviceOnline = online;
+        renderConnectionBadge();
+      },
+      () => thread.ready && chatReach === "fine" && serviceOnline === true,
+    );
   }
 }
 document.addEventListener("visibilitychange", syncHealthPolling);
@@ -1565,8 +1569,8 @@ const signOut = createSignOut({
     () => {
       enrolled = false;
       serviceOrigin = undefined;
-      const pending = stopHealthPolling?.();
-      stopHealthPolling = undefined;
+      const pending = healthPolling?.stop();
+      healthPolling = undefined;
       return pending;
     },
     forgetUnsent,
@@ -2096,6 +2100,7 @@ const ownerCards = mountOwnerCards($("#owner-cards-root"), {
 
 async function onControlMessage(raw: string) {
   const message = JSON.parse(raw) as Record<string, unknown>;
+  if (thread.ready) healthPolling?.heardFromService();
   if (
     message.type === "client.delivery" ||
     message.type === "client.delivery.batch" ||
