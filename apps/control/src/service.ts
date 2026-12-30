@@ -8656,7 +8656,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             ? options.phoneCallbackMatchTool(sessionId, isCurrent)
             : undefined;
         if (!configuredCallbackMatch) {
-          return policyWrapped;
+          return sessionTools.wrap(policyWrapped);
         }
         const guardedCallbackMatch: OperatorToolBinding = {
           get tools() {
@@ -8678,7 +8678,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return !isCurrent() ? denied : result;
           },
         };
-        return combineOperatorToolBindings([policyWrapped, guardedCallbackMatch]);
+        return sessionTools.wrap(
+          combineOperatorToolBindings([policyWrapped, guardedCallbackMatch]),
+        );
       }
       const initialTrustTier: TrustTier = initialPhoneContext?.trustTier ?? "owner";
       const ownerTrusted = () => !readPhoneContext || !isSandboxedPhoneContext(readPhoneContext());

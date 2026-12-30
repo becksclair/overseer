@@ -55,17 +55,20 @@ export const sessionHere = (): OperatorToolBinding => ({
       write: (value: unknown) =>
         void written.push(typeof value === "string" ? value : inspect(value)),
     };
+    const access = accessOf.get(call)!;
+    const own = { nodeRepl };
     const script = new AsyncFunction(
       "globalThis",
-      `with (globalThis) { ${SESSION_TOOLS_SETUP} ${beginScript(accessOf.get(call)!)} ${(args as { code: string }).code} }`,
+      `with (globalThis) { ${SESSION_TOOLS_SETUP} ${beginScript(access)} ${(args as { code: string }).code} }`,
     );
     let isError = false;
     try {
-      await script({ nodeRepl });
+      await script(own);
     } catch (error) {
       isError = true;
       written.push(String(error));
     }
+    await access.settled(await Reflect.get(own, "__overseer")?.begun());
     const data = { text: written.join("\n"), images: [], isError };
     return { kind: "untrusted", source: "node-repl", data };
   },

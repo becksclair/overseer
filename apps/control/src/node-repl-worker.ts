@@ -3,12 +3,19 @@ import { accessSync, constants, existsSync, readFileSync, statSync } from "node:
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { OperatorToolBinding, Sources } from "@overseer/operator-contract";
-import { asCarried } from "@overseer/protocol";
+import { asCarried, ContextSources } from "@overseer/protocol";
 import { z } from "zod";
 import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
 import { fitPicture } from "./image-fit.ts";
 import { scriptClock } from "./script-clock.ts";
-import { accessOf, beginScript, type ScriptAccess, SESSION_TOOLS_SETUP } from "./session-script.ts";
+import {
+  accessOf,
+  beginScript,
+  COUNT_CALLS,
+  type ScriptAccess,
+  SESSION_KEPT,
+  SESSION_TOOLS_SETUP,
+} from "./session-script.ts";
 
 export const NODE_REPL_JS_TOOL_NAME = "js";
 export const NODE_REPL_RESET_TOOL_NAME = "js_reset";
@@ -612,9 +619,10 @@ export class NodeReplWorkerPool {
   private readonly now: () => Date;
   private readonly spawnProcess?: NodeReplWorkerPoolOptions["spawnProcess"];
 
+  /** Sessions that have her tools for certain. One that was stopped may have become a new one. */
   private readonly withTools = new WeakSet<SessionKernel>();
   /** What the variables of a session can hold something of. */
-  private readonly read = new WeakMap<SessionKernel, Sources>();
+  private readonly read = new WeakMap<SessionKernel, ContextSources>();
   private readonly kernels = new Map<string, SessionKernel>();
   /** Those whose process still runs, also while it is being closed. */
   private readonly running = new Set<SessionKernel>();
@@ -758,9 +766,23 @@ export class NodeReplWorkerPool {
   }
 
   /** Nothing of it is left in the session. */
-  private forget(kernel: SessionKernel): void {
-    this.withTools.delete(kernel);
-    this.read.delete(kernel);
+  /** A script of the host, and what it writes. */
+  private async runOwn(kernel: SessionKernel, code: string, signal?: AbortSignal): Promise<string> {
+    const raw = await kernel.sendRequest(
+      "tools/call",
+      { name: NODE_REPL_JS_TOOL_NAME, arguments: { code } },
+      { timeoutMs: this.initTimeoutMs, signal },
+    );
+    const { content, isError } = raw as McpToolCallResult;
+    const text = (content ?? []).map((one) => (one.type === "text" ? one.text : "")).join("");
+    if (isError) throw new Error(text);
+    return text;
+  }
+
+  private async giveTools(kernel: SessionKernel, signal?: AbortSignal): Promise<void> {
+    const isKept = (await this.runOwn(kernel, SESSION_TOOLS_SETUP, signal)) === SESSION_KEPT;
+    if (!isKept) this.read.delete(kernel);
+    this.withTools.add(kernel);
   }
 
   private clearIdleTimer(sessionId: string): void {
@@ -977,24 +999,21 @@ export class NodeReplWorkerPool {
       });
 
       const { access } = options;
-      access?.reads.add(asCarried(this.read.get(kernel) ?? []));
-      const clock = access && scriptClock(timeoutMs);
-      let release: (() => void) | undefined;
-      access?.onBusy((busy) => {
-        release?.();
-        release = busy ? clock?.hold() : undefined;
-      });
-      const signals = [options.signal, clock?.signal].filter((one) => one !== undefined);
-      const signal = signals.length ? AbortSignal.any(signals) : undefined;
+      let clock: ReturnType<typeof scriptClock> | undefined;
       try {
-        if (access && !this.withTools.has(kernel)) {
-          await kernel.sendRequest(
-            "tools/call",
-            { name: NODE_REPL_JS_TOOL_NAME, arguments: { code: SESSION_TOOLS_SETUP } },
-            { timeoutMs: this.initTimeoutMs, signal: options.signal },
-          );
-          this.withTools.add(kernel);
+        if (access) {
+          if (!this.withTools.has(kernel)) await this.giveTools(kernel, options.signal);
+          access.reads.add(asCarried(this.read.get(kernel)?.current ?? []));
+          this.read.set(kernel, access.reads);
+          const own = (clock = scriptClock(timeoutMs));
+          let release: (() => void) | undefined;
+          access.onBusy((busy) => {
+            release?.();
+            release = busy ? own.hold() : undefined;
+          });
         }
+        const signals = [options.signal, clock?.signal].filter((one) => one !== undefined);
+        const signal = signals.length ? AbortSignal.any(signals) : undefined;
         const raw = await kernel.sendRequest(
           "tools/call",
           {
@@ -1010,6 +1029,10 @@ export class NodeReplWorkerPool {
           },
           { timeoutMs: access ? 0 : timeoutMs + HOST_TIMEOUT_GRACE_MS, signal },
         );
+        if (access) {
+          clock?.stop();
+          await access.settled(Number(await this.runOwn(kernel, COUNT_CALLS, options.signal)));
+        }
         const formatted = await this.formatMcpResult(raw, options.getSecrets);
         const prevTurns = this.statuses.get(sessionId)?.turnCount ?? 0;
         this.updateStatus(sessionId, {
@@ -1020,8 +1043,8 @@ export class NodeReplWorkerPool {
         });
         return formatted;
       } catch (cause) {
-        // A script that was stopped takes everything in the session with it.
-        this.forget(kernel);
+        // A script that was stopped takes everything in the session with it, unless it never began.
+        this.withTools.delete(kernel);
         const error =
           clock?.signal.aborted && !options.signal?.aborted ? clock.signal.reason : cause;
         if (error instanceof Error && error.name === "TimeoutError") {
@@ -1038,7 +1061,6 @@ export class NodeReplWorkerPool {
         throw safeError;
       } finally {
         clock?.stop();
-        if (access && this.withTools.has(kernel)) this.read.set(kernel, access.reads.current);
       }
     });
   }
@@ -1059,7 +1081,7 @@ export class NodeReplWorkerPool {
       }
 
       await existing.ready;
-      this.forget(existing);
+      this.withTools.delete(existing);
       this.updateStatus(sessionId, {
         activeCallTitle: NODE_REPL_RESET_TOOL_NAME,
         lastUsedAt: this.now().toISOString(),

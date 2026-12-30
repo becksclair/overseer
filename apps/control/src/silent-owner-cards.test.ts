@@ -11,6 +11,7 @@ import { command } from "./brain-driver-fixture.ts";
 import { toolService } from "./control-service-fixture.ts";
 import { append } from "./main-conversation-fixture.ts";
 import { sessionHere } from "./node-repl-fixture.ts";
+import type { ExternalPhoneBindOptions } from "./external-phone-policy.ts";
 import type { OutboundErrandToolBindingFactory } from "./outbound-errand.ts";
 import { createPublicWebVerifyBinding } from "./public-web-verify.ts";
 import type { RequestProgress } from "./request-progress.ts";
@@ -38,6 +39,7 @@ async function owner(
   from: "desktop" | "android",
   isPhoneCall = false,
   options: Pick<ControlServiceOptions, "nodeRepl" | "ownerWeb" | "judgeRuleChange"> = {},
+  line: ExternalPhoneBindOptions = { trustTier: "owner" },
 ) {
   const reached: string[] = [];
   let askOnCard: Parameters<OutboundErrandToolBindingFactory>[0]["refusedOnCard"];
@@ -65,7 +67,7 @@ async function owner(
     undefined,
     false,
     false,
-    isPhoneCall ? { trustTier: "owner" } : undefined,
+    isPhoneCall ? { ...line, currentContext: () => line } : undefined,
     { progress: () => progress },
   )!;
   const sent = (type: string) => client.messages.filter((message) => message.type === type);
@@ -135,6 +137,24 @@ async function owner(
 
 const NOT_OPENED = { kind: "denied", reason: expect.stringContaining("Nothing was opened.") };
 const DENIED = { kind: "denied", reason: expect.stringContaining("Nothing was done.") };
+
+test("a line that locks while a script runs stops its next call", async () => {
+  const nodeRepl = inBothLanes({ available: true, bind: sessionHere }) as never;
+  const line: ExternalPhoneBindOptions = { trustTier: "owner", authState: "owner_unlocked" };
+  await using at = await owner("android", true, { nodeRepl }, line);
+  const script = `
+    const press = () => tools.send_dtmf({}).then(() => "pressed", (error) => error.message);
+    nodeRepl.write(await press() + ", " + await press());
+  `;
+  const lock = at.reached.push.bind(at.reached);
+  at.reached.push = (...names) => {
+    line.authState = "owner_locked";
+    return lock(...names);
+  };
+  const { data } = (await at.invoke("js", { code: script })) as { data: { text: string } };
+  expect(data.text).toMatch(/^pressed, .*locked/u);
+  expect(at.reached).toEqual(["send_dtmf"]);
+});
 
 test("her JavaScript session never asks, whether or not the owner has spoken", async () => {
   await using at = await owner("desktop");

@@ -13,6 +13,11 @@ export type ScriptAccess = {
   onBusy: (listener: (busy: boolean) => void) => void;
   /** What its tools read. The session adds what earlier scripts left in its variables. */
   reads: ContextSources;
+  /**
+   * Ends its use of the tools, and waits for what it began and did not wait for itself. `begun` is how
+   * many calls it says it made, as the last ones can still be on their way.
+   */
+  settled: (begun?: number) => Promise<void>;
 };
 export const accessOf = new WeakMap<object, ScriptAccess>();
 
@@ -25,42 +30,84 @@ const TEXT_CHARS = 20_000;
  * What a script writes stays in the conversation from then on, and a large value is mostly written to
  * see what it looks like. So she gets its size and first entries, or how a very long text begins and
  * ends, and all of it stays in the session. Runs in the session, so it can use nothing else.
+ * `inspect` prints a value as the session does, and `inspectAll` leaves nothing out.
  */
-export const sessionWriter = (room: number, roomForText: number) => {
+export const sessionWriter = (
+  room: number,
+  roomForText: number,
+  inspect: (value: unknown) => string,
+  inspectAll: (value: unknown) => string,
+) => {
   class Whole {
     constructor(readonly value: unknown) {}
   }
-  const sizeOf = (value: unknown) => JSON.stringify(value)?.length ?? 0;
-  const glance = (value: unknown, left: number): unknown => {
-    if (sizeOf(value) <= left) return value;
-    if (typeof value === "string") {
-      const start = value.slice(0, Math.ceil(left * 0.7));
-      const end = value.slice(value.length - Math.floor(left * 0.2));
-      return `${start} [… ${value.length - start.length - end.length} characters not shown …] ${end}`;
+  const isPlain = (value: object) => {
+    const proto = Object.getPrototypeOf(value);
+    return !proto || !Object.getPrototypeOf(proto);
+  };
+  /** Whether JSON has all of it. It has no `undefined` or error, and nothing of a map. */
+  const isData = (whole: unknown) => {
+    const open = [whole];
+    const seen = new Set<unknown>();
+    for (const value of open) {
+      if (value === null || typeof value === "string" || typeof value === "boolean") continue;
+      if (typeof value === "number" && Number.isFinite(value)) continue;
+      if (typeof value !== "object") return false;
+      if (seen.has(value)) continue;
+      seen.add(value);
+      if (Array.isArray(value) || isPlain(value))
+        for (const one of Array.isArray(value) ? value : Object.values(value)) open.push(one);
+      else if (ArrayBuffer.isView(value) || !("toJSON" in value)) return false;
     }
+    return true;
+  };
+  const textOf = (value: unknown): string => {
+    if (!isData(value)) return inspectAll(value);
+    try {
+      return JSON.stringify(value);
+    } catch {
+      // It contains itself.
+      return inspectAll(value);
+    }
+  };
+  /** The beginning and the end of a text that takes `size` characters where there is room for `left`. */
+  const cut = (text: string, size: number, left: number) => {
+    const fits = (left * text.length) / size;
+    // No character is cut in half.
+    const start = text.slice(0, Math.ceil(fits * 0.7)).replace(/[\ud800-\udbff]$/, "");
+    const end = text.slice(text.length - Math.floor(fits * 0.2)).replace(/^[\udc00-\udfff]/, "");
+    return `${start} [… ${text.length - start.length - end.length} characters not shown …] ${end}`;
+  };
+  const glance = (value: unknown, left: number): unknown => {
+    if (value === null || (typeof value !== "object" && typeof value !== "string")) return value;
+    const text = textOf(value);
+    if (text.length <= Math.max(left, 40)) return value;
+    if (typeof value === "string") return cut(value, text.length, left);
+    if (ArrayBuffer.isView(value)) return inspect(value);
     if (Array.isArray(value)) {
       const shown = [glance(value[0], left / 2)];
-      let free = left - sizeOf(shown[0]);
+      let free = left - textOf(shown[0]).length;
       for (const one of value.slice(1)) {
-        free -= sizeOf(one);
+        free -= textOf(one).length + 1;
         if (free < 0) break;
         shown.push(one);
       }
-      return [
-        ...shown,
-        `[… ${value.length - shown.length} of ${value.length} entries not shown …]`,
-      ];
+      const missing = value.length - shown.length;
+      return missing ? [...shown, `[… ${missing} of ${value.length} entries not shown …]`] : shown;
     }
+    if (!isPlain(value)) return cut(text, text.length, left);
     // Small fields are shown whole and leave the rest of the room to the large ones.
-    const entries = Object.entries(value as object);
-    const bySize = entries.toSorted(([, one], [, other]) => sizeOf(one) - sizeOf(other));
+    const entries = Object.entries(value);
+    const bySize = entries
+      .map(([key, one]) => ({ key, one, size: textOf(one).length }))
+      .toSorted((one, other) => one.size - other.size);
     const shown = new Map<string, unknown>();
     let free = left;
-    for (const [index, [key, one]] of bySize.entries()) {
-      const share = free / (bySize.length - index);
-      if (share < 40) break;
-      shown.set(key, glance(one, share));
-      free -= key.length + sizeOf(shown.get(key));
+    for (const [index, { key, one }] of bySize.entries()) {
+      if (free < 40) break;
+      const share = Math.max(40, free / (bySize.length - index));
+      shown.set(key, glance(one, share - key.length - 4));
+      free -= key.length + 4 + textOf(shown.get(key)).length;
     }
     const missing = entries.length - shown.size;
     return Object.fromEntries([
@@ -81,57 +128,73 @@ export const sessionWriter = (room: number, roomForText: number) => {
   const writer = (real: { write: (value: unknown) => void }, written: unknown[]) => {
     return (value: unknown) => {
       if (value instanceof Whole)
-        return real.write(
-          typeof value.value === "string" ? value.value : JSON.stringify(value.value),
-        );
+        return real.write(typeof value.value === "string" ? value.value : textOf(value.value));
       const data = dataOf(value);
       const isText = typeof data === "string";
-      let size = 0;
-      try {
-        size = isText ? data.length : sizeOf(data);
-      } catch {
-        // It cannot be written as JSON, such as one that contains itself.
-      }
+      const size = isText ? data.length : textOf(data).length;
       if (size <= (isText ? roomForText : room)) return real.write(value);
+      const look = isText ? cut(data, size, room) : glance(data, room);
       const name = `_written[${written.push(data) - 1}]`;
       real.write(
-        `[A look at a ${isText ? "text" : "value"} of ${size} characters. All of it is in ${name}, for your next script. To read it all here, write whole(${name}).]\n${isText ? glance(data, room) : JSON.stringify(glance(data, room))}\n`,
+        `[A look at a ${isText ? "text" : "value"} of ${size} characters. All of it is in ${name}, for your next script. To read it all here, write whole(${name}).]\n${typeof look === "string" ? look : textOf(look)}\n`,
       );
     };
   };
   return { Whole, writer };
 };
 
-/** Run once in each new session. A key belongs to the script that it was given to, also in a timer. */
+/** What the setup writes in a session that has it already, with all of its variables. */
+export const SESSION_KEPT = "kept";
+/**
+ * Run before the first script of a session, and after one that was stopped, as only the session knows
+ * whether it is a new one since. A key belongs to the script that it was given to, also in a timer.
+ */
 export const SESSION_TOOLS_SETUP = `
-var __overseer = await (async () => {
-  const { AsyncLocalStorage } = await import("node:async_hooks");
-  const { connect } = await import("node:net");
-  const access = new AsyncLocalStorage();
-  const send = (kind, name, args) => new Promise((resolve, reject) => {
-    const at = access.getStore();
-    if (!at) return reject(new Error("Tools can only be used while a script runs."));
-    const socket = connect(at.socket);
-    let text = "";
-    socket.setEncoding("utf8");
-    socket.on("error", () => reject(new Error("The connection to the tools is gone.")));
-    socket.on("data", (more) => { text += more; });
-    socket.on("end", () => {
-      if (!text) return reject(new Error("This script has ended, so it can use no more tools."));
-      const { value, error } = JSON.parse(text);
-      if (error === undefined) resolve(value); else reject(new Error(name + ": " + error));
+if (globalThis.__overseer) nodeRepl.write("${SESSION_KEPT}");
+else {
+  globalThis.__overseer = await (async () => {
+    const { AsyncLocalStorage } = await import("node:async_hooks");
+    const { default: buffer } = await import("node:buffer");
+    const { connect } = await import("node:net");
+    const { inspect } = await import("node:util");
+    const access = new AsyncLocalStorage();
+    const send = (kind, name, args) => new Promise((resolve, reject) => {
+      const at = access.getStore();
+      if (!at) return reject(new Error("Tools can only be used while a script runs."));
+      const request = JSON.stringify({ key: at.key, kind, name, args });
+      const socket = connect(at.socket);
+      let text = "";
+      socket.setEncoding("utf8");
+      socket.on("error", () => reject(new Error("The connection to the tools is gone.")));
+      socket.on("data", (more) => { text += more; });
+      socket.on("end", () => {
+        if (!text) return reject(new Error("This script has ended, so it can use no more tools."));
+        const { value, error } = JSON.parse(text);
+        if (error === undefined) resolve(value); else reject(new Error(name + ": " + error));
+      });
+      at.sent.push(new Promise((done) => socket.write(request + "\\n", (error) => done(!error))));
     });
-    socket.write(JSON.stringify({ key: at.key, kind, name, args }) + "\\n");
-  });
-  const { Whole, writer } = (${sessionWriter.toString()})(${GLANCE_CHARS}, ${TEXT_CHARS});
-  return { access, send, Whole, writer };
-})();
-var tools = new Proxy({}, { get: (_, name) => typeof name === "string" && name !== "then" ? (args = {}) => __overseer.send("call", name, args) : undefined });
-var whole = (value) => new __overseer.Whole(value);
-var _written = [];
-globalThis.nodeRepl = Object.freeze({ ...nodeRepl, write: __overseer.writer(nodeRepl, _written) });
-var api = (...names) => __overseer.send("api", "api", names);
+    const inspectAll = (value) => {
+      const usual = buffer.INSPECT_MAX_BYTES;
+      buffer.INSPECT_MAX_BYTES = Infinity;
+      try {
+        return inspect(value, { depth: Infinity, maxArrayLength: Infinity, maxStringLength: Infinity });
+      } finally { buffer.INSPECT_MAX_BYTES = usual; }
+    };
+    const { Whole, writer } = (${sessionWriter.toString()})(${GLANCE_CHARS}, ${TEXT_CHARS}, inspect, inspectAll);
+    const begin = (at) => access.enterWith(__overseer.now = { ...at, sent: [] });
+    const begun = async () => (await Promise.all(__overseer.now.sent)).filter(Boolean).length;
+    return { access, send, Whole, writer, begin, begun };
+  })();
+  globalThis.tools = new Proxy({}, { get: (_, name) => typeof name === "string" && name !== "then" ? (args = {}) => __overseer.send("call", name, args) : undefined });
+  globalThis.whole = (value) => new __overseer.Whole(value);
+  globalThis._written = [];
+  globalThis.nodeRepl = Object.freeze({ ...nodeRepl, write: __overseer.writer(nodeRepl, _written) });
+  globalThis.api = (...names) => __overseer.send("api", "api", names);
+}
 `;
 /** On the line of the script's own first one, so that its errors name the right lines. */
 export const beginScript = ({ socket, key }: ScriptAccess) =>
-  `__overseer.access.enterWith(${JSON.stringify({ socket, key })}); `;
+  `__overseer.begin(${JSON.stringify({ socket, key })}); `;
+/** Run after a script, for how many calls it made. */
+export const COUNT_CALLS = "nodeRepl.write(String(await __overseer.begun()));";

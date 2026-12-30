@@ -1,14 +1,20 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, jest, test } from "bun:test";
+import { spawn } from "node:child_process";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import type { Sources } from "@overseer/protocol";
 import { z } from "zod";
 import { sessionHere } from "./node-repl-fixture.ts";
-import { NodeReplWorkerPool, resolveNodeReplBinary } from "./node-repl-worker.ts";
+import {
+  NodeReplWorkerPool,
+  type NodeReplWorkerPoolOptions,
+  resolveNodeReplBinary,
+} from "./node-repl-worker.ts";
 import { png } from "./png-fixture.ts";
 import { SessionTools } from "./session-tools.ts";
 
 const closing: (() => Promise<unknown>)[] = [];
 afterEach(async () => {
+  jest.useRealTimers();
   for (const close of closing.splice(0)) await close();
 });
 
@@ -22,13 +28,19 @@ const isInstalled = !!resolveNodeReplBinary();
 /** For what a session keeps, or how one is stopped, which only the real one shows. */
 const inRealSession = test.skipIf(!isInstalled);
 
+const SCRIPT = { kind: "script" };
+/** Taken before a test stops the clock. */
+const realTurn = setImmediate;
+const nextTurn = () => new Promise<void>((resolve) => void realTurn(resolve));
+
 /** A session with invented tools behind it. */
 function session(
   answers: Record<string, (args: any, call: any) => unknown>,
   onKept: (kept: Sources) => void = () => undefined,
+  options: NodeReplWorkerPoolOptions = {},
 ) {
   const bridge = new SessionTools();
-  const pool = new NodeReplWorkerPool();
+  const pool = new NodeReplWorkerPool(options);
   closing.push(
     () => pool.close(),
     () => bridge.close(),
@@ -55,24 +67,29 @@ function session(
     return own.invoke(name, args, call);
   });
   let n = 0;
-  return (code: string, more: { timeout_ms?: number; signal?: AbortSignal } = {}) =>
+  return (
+    code: string,
+    { signal, ...more }: { timeout_ms?: number; title?: string; signal?: AbortSignal } = {},
+  ) =>
     binding.invoke(
       code ? "js" : "js_reset",
-      { ...(code && { code }), ...(more.timeout_ms && { timeout_ms: more.timeout_ms }) },
-      { toolCallId: `call${++n}`, ...(more.signal && { signal: more.signal }) },
+      { ...(code && { code }), ...more },
+      {
+        toolCallId: `call${++n}`,
+        ...(signal && { signal }),
+      },
     ) as Promise<any>;
 }
 
 test("a script chains tools and runs others side by side, and only what it writes comes back", async () => {
   const seen: unknown[] = [];
   let together = 0;
-  let most = 0;
+  const all = Promise.withResolvers<void>();
   const run = session({
     find: () => ({ kind: "result", value: { ids: [1, 2, 3], filler: "x".repeat(50_000) } }),
     open: async ({ id }, call) => {
-      most = Math.max(most, ++together);
-      await Bun.sleep(20);
-      together--;
+      if (++together === 3) all.resolve();
+      await all.promise;
       seen.push(call.toolCallId);
       return { kind: "untrusted", source: "mail", data: { id, size: id * 10 } };
     },
@@ -83,7 +100,6 @@ test("a script chains tools and runs others side by side, and only what it write
     nodeRepl.write(opened.reduce((sum, { size }) => sum + size, 0));
   `);
   expect(result.data).toMatchObject({ text: "60", isError: false });
-  expect(most).toBe(3);
   expect(seen).toEqual(["call1/2", "call1/3", "call1/4"]);
   if (isInstalled) expect((await run("nodeRepl.write(opened.length)")).data.text).toBe("3");
 });
@@ -109,24 +125,55 @@ test("a script that fails halfway says what was already done", async () => {
   expect(result.data.isError).toBe(true);
   expect(result.data.callsAlreadyMade).toEqual([
     { tool: "send", args: { to: "Mira" }, outcome: "done" },
-    { tool: "send", args: { to: "Tom" }, outcome: "failed" },
+    { tool: "send", args: { to: "Tom" }, outcome: "failed", why: "No such person." },
   ]);
 });
 
 inRealSession("a card may wait far longer than the script may run", async () => {
-  const run = session({ send: () => Bun.sleep(1_800).then(() => ({ ok: true })) });
+  jest.useFakeTimers();
+  const run = session({
+    send: () => {
+      jest.advanceTimersByTime(60_000);
+      return { ok: true };
+    },
+  });
   const result = await run('nodeRepl.write(await tools.send({ to: "Mira" }))', {
     timeout_ms: 1_000,
   });
   expect(result.data).toMatchObject({ isError: false });
 });
 
-inRealSession("a script without an end is cut off, and what it had done is known", async () => {
-  const run = session({ send: () => ({ ok: true }) });
-  const result = await run('await tools.send({ to: "Mira" }); await new Promise(() => {});', {
-    timeout_ms: 1_000,
+inRealSession("a slow first start takes none of the script's time", async () => {
+  jest.useFakeTimers();
+  const run = session({}, undefined, {
+    spawnProcess: (binary, args, options) => {
+      const child = spawn(binary, args, { ...options, stdio: "pipe" });
+      const { stdin } = child;
+      const write = stdin.write.bind(stdin) as (text: string) => boolean;
+      stdin.write = ((text: string) => {
+        const sent = write(text);
+        if (text.includes("globalThis.__overseer = await")) jest.advanceTimersByTime(5_000);
+        return sent;
+      }) as typeof stdin.write;
+      return child;
+    },
   });
-  expect(result.data.callsAlreadyMade).toMatchObject([{ outcome: "done" }]);
+  expect((await run("nodeRepl.write(42)", { timeout_ms: 1_000 })).data.text).toBe("42");
+});
+
+inRealSession("a script without an end is cut off, and what it had done is known", async () => {
+  jest.useFakeTimers();
+  const last = Promise.withResolvers<void>();
+  const run = session({ send: () => ({ ok: true }), find: () => last.resolve() });
+  const script = run(
+    'await tools.send({ to: "Mira" }); await tools.find({ what: "a" }); await new Promise(() => {});',
+    { timeout_ms: 1_000 },
+  );
+  await last.promise;
+  const running = Symbol("running");
+  while ((await Promise.race([script, nextTurn().then(() => running)])) === running)
+    jest.advanceTimersByTime(1_000);
+  expect((await script).data.callsAlreadyMade[0]).toMatchObject({ outcome: "done" });
   expect((await run("nodeRepl.write(typeof tools.send)")).data.text).toBe("function");
 });
 
@@ -138,12 +185,85 @@ inRealSession("what a script left behind cannot act for a later one", async () =
       return { ok: true };
     },
   });
-  await run(
-    'var late = new Promise((ok) => setTimeout(() => tools.send({ to: "late" }).then(ok, (e) => ok(e.message)), 50));',
-  );
-  const result = await run('await tools.send({ to: "now" }); nodeRepl.write(await late);');
+  await run(`
+    var go;
+    var late = new Promise((ok) => (go = ok))
+      .then(() => tools.send({ to: "late" }))
+      .then(() => "sent", (error) => error.message);
+  `);
+  const result = await run('await tools.send({ to: "now" }); go(); nodeRepl.write(await late);');
   expect(result.data.text).toContain("ended");
   expect(sent).toEqual(["now"]);
+});
+
+test("a call that the script did not wait for is told of, with its end", async () => {
+  const run = session({
+    send: () => Bun.sleep(1).then(() => ({ kind: "denied", reason: "No such person." })),
+  });
+  const { data } = await run('tools.send({ to: "Tom" }).catch(() => {}); nodeRepl.write("sent");');
+  expect(data).toMatchObject({
+    text: "sent",
+    isError: false,
+    callsNotWaitedFor: [{ tool: "send", outcome: "failed", why: "No such person." }],
+  });
+});
+
+inRealSession("what a script did not wait for keeps its source in the next one", async () => {
+  const mail = Promise.withResolvers<unknown>();
+  const run = session({ find: () => mail.promise });
+  const first = run('var later = tools.find({ what: "a" });');
+  // Asked for in the same breath, so it waits behind the first.
+  const second = run("nodeRepl.write(await later);");
+  mail.resolve({ kind: "untrusted", source: "whatsapp", data: "Hello" });
+  expect((await first).sourceLabels).toEqual([SCRIPT, { kind: "whatsapp" }]);
+  const { data, sourceLabels } = await second;
+  expect(data.text).toBe("Hello");
+  expect(sourceLabels).toEqual([SCRIPT, { kind: "whatsapp", isCarried: true }]);
+});
+
+inRealSession("a script stopped before it began leaves the session as it was", async () => {
+  const stop = new AbortController();
+  const letter = { text: "x".repeat(7_000) };
+  const run = session(
+    { find: () => ({ kind: "untrusted", source: "whatsapp", data: letter }) },
+    undefined,
+    { onStatusChange: ({ activeCallTitle }) => activeCallTitle === "stopped" && stop.abort() },
+  );
+  await run('var kept = await tools.find({ what: "a" });');
+  const stopped = run("kept = 0;", { title: "stopped", signal: stop.signal });
+  expect(await stopped.catch(({ name }) => name)).toBe("AbortError");
+  const { data, sourceLabels } = await run("nodeRepl.write(whole(kept));");
+  expect(data.text).toBe(JSON.stringify(letter));
+  expect(sourceLabels).toEqual([SCRIPT, { kind: "whatsapp", isCarried: true }]);
+});
+
+test("each call knows what the script had read before it", async () => {
+  const seen: unknown[] = [];
+  const run = session({
+    find: () => ({ kind: "untrusted", source: "whatsapp", data: 1 }),
+    send: (_, { sources, untrustedSources }) => {
+      seen.push(sources, untrustedSources);
+      return { ok: true };
+    },
+  });
+  await run(
+    'await tools.send({ to: "a" }); await tools.find({ what: "a" }); await tools.send({ to: "a" });',
+  );
+  expect(seen).toEqual([[], [], [{ kind: "whatsapp" }], ["whatsapp"]]);
+});
+
+test("arguments and results that no script can pass on are an error, and the script goes on", async () => {
+  const run = session({ find: () => ({ much: 10n }), send: () => ({ ok: true }) });
+  const { data } = await run(`
+    const why = async (call) => nodeRepl.write((await call().catch((error) => error.message)) + "\\n");
+    const circle = {}; circle.self = circle;
+    await why(() => tools.send(circle));
+    await why(() => tools.find({ what: "a" }));
+    nodeRepl.write("done");
+  `);
+  expect(data.text).toMatch(/cyclic|circular/iu);
+  expect(data.text).toMatch(/find: .*BigInt/u);
+  expect(data.text).toEndWith("done");
 });
 
 inRealSession(
@@ -231,7 +351,6 @@ inRealSession("each call is told what the session had before the script", async 
   expect(told).toEqual([[], [], [{ kind: "whatsapp", isCarried: true }], []]);
 });
 
-const SCRIPT = { kind: "script" };
 test("a result says where everything in it can come from", async () => {
   const run = session({
     find: () => ({ kind: "untrusted", source: "whatsapp", data: { chat: "Mira" } }),
