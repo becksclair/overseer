@@ -31,13 +31,10 @@ import {
   type VoiceSettings,
 } from "@overseer/protocol";
 import { Ledger } from "./ledger.ts";
-import {
-  createOperatorRuntime,
-  type OpenBackgroundRead,
-  type OperatorRuntimeOptions,
-} from "./runtime.ts";
+import { createOperatorRuntime, type OperatorRuntimeOptions } from "./runtime.ts";
 import type {
   Arrival,
+  BackgroundTrust,
   FactReach,
   HeardState,
   StandingRule,
@@ -225,20 +222,23 @@ export class FakeOperatorManager implements OperatorManagerContract {
 
 export function fakeBackgroundReads(manager: OperatorManagerContract, startup = false) {
   const workers = new Map<number, OperatorContract>();
-  const open: OpenBackgroundRead = async ({ sessionId, connectionEpoch }) => {
-    const worker =
-      workers.get(connectionEpoch) ??
-      (await manager.create(
-        `${sessionId}:background`,
-        connectionEpoch,
-        { instanceId: "fixture-read", model: "fixture", options: [] },
-        "approval-required",
-        ASKED_IN_APP,
-      ));
-    workers.set(connectionEpoch, worker);
-    return { operator: worker, async close() {} };
-  };
-  return { context: open, ...(startup && { unread: open, weather: open }) };
+  return {
+    unread: startup,
+    weather: startup,
+    async open({ sessionId, connectionEpoch }) {
+      const worker =
+        workers.get(connectionEpoch) ??
+        (await manager.create(
+          `${sessionId}:background`,
+          connectionEpoch,
+          { instanceId: "fixture-read", model: "fixture", options: [] },
+          "approval-required",
+          ASKED_IN_APP,
+        ));
+      workers.set(connectionEpoch, worker);
+      return { operator: worker, async close() {} };
+    },
+  } satisfies NonNullable<Parameters<typeof createOperatorRuntime>[0]["backgroundReads"]>;
 }
 
 export const managerFor = (operator: FakeOperator) => new FakeOperatorManager(operator);
@@ -615,6 +615,7 @@ export class FakeOpenAiRealtime {
     voiceSessionId: string;
     providerSessionId: string;
     brief: string;
+    trust?: BackgroundTrust;
     sources?: Sources;
     isCurrent?: () => boolean;
     onSent?: () => void;
@@ -750,6 +751,7 @@ export async function localCallFixture(
     Parameters<typeof createOperatorRuntime>[0],
     | "fetchLocalWeather"
     | "backgroundReads"
+    | "quietPrep"
     | "backgroundChecksEnabled"
     | "messageBrain"
     | "whatsappRead"

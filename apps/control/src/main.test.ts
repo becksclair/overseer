@@ -264,10 +264,31 @@ function daemonFixture({ omitOpenAiKey = false } = {}) {
   };
 }
 
+function quietPrepRoute(effort: string, fallback?: { provider: string; model: string }) {
+  const backup = fallback
+    ? `[tandems.backup]
+provider = "${fallback.provider}"
+model = "${fallback.model}"
+effort = "high"
+description = "Backup"`
+    : "";
+  return `version = 1
+[subagents.quietPrep]
+tandem = "primary"
+${fallback ? 'fallbackTandem = "backup"' : ""}
+[tandems.primary]
+provider = "ollama-cloud"
+model = "glm-5.3"
+effort = "${effort}"
+description = "Fixture"
+${backup}
+`;
+}
+
 describe("overseerd route validation", () => {
   for (const existing of [false, true]) {
     test.each([
-      ["retired quote route", "OVERSEER_SUBAGENTS_CONFIG is invalid"],
+      ["unsupported effort", "OVERSEER_SUBAGENTS_CONFIG: glm-5.3 does not take effort medium"],
       ["missing key", "OPENAI_API_KEY is required"],
       ["invalid endpoint", "brain baseUrl override must point at a loopback host"],
     ] as const)(
@@ -279,14 +300,7 @@ describe("overseerd route validation", () => {
           const config = join(fixture.home, "routes.toml");
           writeFileSync(
             config,
-            `version = 1
-[tandems.primary]
-provider = "openai-codex"
-model = "gpt-6.1-terra"
-effort = "low"
-description = "Fixture"
-[subagents.${problem === "retired quote route" ? "quietPrep" : "plugin"}]
-tandem = "primary"`,
+            quietPrepRoute(problem === "unsupported effort" ? "medium" : "low"),
           );
           if (existing) {
             const ledger = new Ledger(path);
@@ -316,6 +330,52 @@ tandem = "primary"`,
       },
     );
   }
+
+  test("checks the fallback provider before startup and serves with a valid route", async () => {
+    const fixture = daemonFixture();
+    try {
+      const config = join(fixture.home, "routes.toml");
+      const env = { OVERSEER_SUBAGENTS_CONFIG: config };
+      writeFileSync(
+        config,
+        quietPrepRoute("low", { provider: "anthropic", model: "claude-haiku-5-5" }),
+      );
+      const rejected = fixture.spawn(false, env);
+      expect(await rejected.exited).toBe(1);
+      expect(await new Response(rejected.stderr).text()).toContain(
+        "needs OVERSEER_ANTHROPIC_CREDENTIALS",
+      );
+      expect(existsSync(join(fixture.config, "overseer.sqlite"))).toBe(false);
+      expect(fixture.requests).toBe(0);
+
+      writeFileSync(
+        config,
+        quietPrepRoute("low", { provider: "openai-codex", model: "gpt-6.1-terra" }),
+      );
+      const accepted = fixture.spawn(false, {
+        ...env,
+        OVERSEER_BRAIN_BASE_URL: "http://127.0.0.1:1",
+      });
+      const reader = accepted.stdout.getReader();
+      let output = "";
+      while (!output.includes("overseerd listening")) {
+        const { done, value } = await reader.read();
+        if (done) throw new Error(await new Response(accepted.stderr).text());
+        output += new TextDecoder().decode(value);
+      }
+      expect(output).toContain("quietPrep sends conversation excerpts to Ollama Cloud");
+      expect(output).toContain("quietPrep sends conversation excerpts to the brain");
+      await until(
+        async () => (await operatorStatus(fixture.port)) !== "connecting",
+        "the operator to connect",
+      );
+      expect(await operatorStatus(fixture.port)).toBe("available");
+      accepted.kill("SIGTERM");
+      expect(await accepted.exited).toBe(0);
+    } finally {
+      await fixture.close();
+    }
+  });
 });
 
 describe("the desktop of a daemon", () => {

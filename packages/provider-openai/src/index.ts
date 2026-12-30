@@ -748,6 +748,8 @@ export const DEFAULT_TIMING = {
 /** One step of a call for the host's private, local log. It carries what was said. */
 export type LiveDiagnostic = { type: string; voiceSessionId: string } & Record<string, unknown>;
 
+export type BackgroundTrust = "untrusted" | "owner_memory" | "daemon" | "transcript";
+
 export type LiveGatewayOptions = {
   onCausalTurn?: CausalObserver;
   apiKey: string;
@@ -10661,10 +10663,11 @@ export class OpenAiLiveGateway {
     brief: string;
     /**
      * `"untrusted"` (default) is private or third-party data.
+     * `"transcript"` is untrusted speech recognition from before a compaction.
      * `"owner_memory"` is reserved for facts already in the owner's own memory/dossier.
      * `"daemon"` is the daemon's own wording, such as the time, and needs no fence around it.
      */
-    trust?: "untrusted" | "owner_memory" | "daemon";
+    trust?: BackgroundTrust;
     /** Where it comes from. Untrusted text without this ends the capture of her replies. */
     sources?: Sources;
   }): void {
@@ -10682,12 +10685,14 @@ export class OpenAiLiveGateway {
         ? ["", ""]
         : isTrusted
           ? [prompts.addMemoryHeader, prompts.addMemoryFooter]
-          : [prompts.addBackgroundHeader, prompts.addBackgroundFooter];
+          : input.trust === "transcript"
+            ? [prompts.addTranscriptHeader, "\ntranscript>>>"]
+            : [prompts.addBackgroundHeader, prompts.addBackgroundFooter];
     const room = MAX_APPEND_CHARS - byteLength(header + end);
     // Pointer payloads have already been scrubbed and nonce-fenced. Escape
     // the outer wrapper only, not the inner opening and closing delimiters.
     const safe = input.volatile
-      ? brief.replace(/(facts|memory)>{3,}/giu, "$1>")
+      ? brief.replace(/(facts|memory|transcript)>{3,}/giu, "$1>")
       : brief.replace(/>{3,}/gu, ">");
     const parts = splitBrief(safe, room);
     if (input.isDay) {

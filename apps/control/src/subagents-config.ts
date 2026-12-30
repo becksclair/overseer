@@ -2,7 +2,7 @@ import { isForegroundModel } from "@overseer/brain-operator";
 import type { OperatorCatalog, OperatorModelSelection } from "@overseer/operator-contract";
 import { z } from "zod";
 
-/** Foreground tasks, plugins and scheduled learning opt in independently (ADR 0002). */
+/** Foreground tasks, quietPrep and scheduled learning opt in independently (ADR 0002). */
 const tandemName = z.string().regex(/^[a-z0-9][a-z0-9-]{0,47}$/u, "tandem names are a-z, 0-9, -");
 
 const tandemSchema = z.strictObject({
@@ -23,6 +23,17 @@ const adaptiveSchema = z.strictObject({
   candidates: z.array(tandemName),
 });
 
+const quietPrepSchema = z
+  .strictObject({
+    tandem: tandemName,
+    adaptive: adaptiveSchema.optional(),
+    fallbackTandem: tandemName.optional(),
+  })
+  .refine(
+    (route) => !route.adaptive || !route.fallbackTandem,
+    "A fallback tandem is for a static route only",
+  );
+
 const pluginRouteSchema = z.strictObject({
   tandem: tandemName,
 });
@@ -31,7 +42,13 @@ const subagentsConfigSchema = z
   .strictObject({
     version: z.literal(1),
     tandems: z.record(tandemName, tandemSchema),
-    subagents: z.strictObject({ plugin: pluginRouteSchema }).optional(),
+    subagents: z
+      .strictObject({
+        quietPrep: quietPrepSchema.optional(),
+        plugin: pluginRouteSchema.optional(),
+      })
+      .refine((s) => !!s.quietPrep || !!s.plugin, "Configure at least one subagent route")
+      .optional(),
     foreground: z.strictObject({ tandem: tandemName, adaptive: adaptiveSchema }).optional(),
     routines: z.strictObject({ learning: z.strictObject({ tandem: tandemName }) }).optional(),
   })
@@ -46,6 +63,15 @@ export type SubagentsConfig = {
   plugin?: {
     tandem: string;
     model: OperatorModelSelection;
+  };
+  quietPrep?: {
+    tandem: string;
+    /** The static tandem's selection: the only one, or the adaptive picker's default. */
+    model: OperatorModelSelection;
+    /** Present when the Decisions picker chooses each child's tandem from these candidates. */
+    adaptive?: TandemSelection;
+    /** A static route's backup on another provider, for a refusal before anything was sent. */
+    fallback?: { tandem: string; model: OperatorModelSelection };
   };
 };
 
@@ -84,6 +110,7 @@ export function parseSubagentsConfig(text: string, catalog: OperatorCatalog): Su
   if (!parsed.success)
     throw new Error(`OVERSEER_SUBAGENTS_CONFIG is invalid: ${z.prettifyError(parsed.error)}`);
   const { tandems, subagents, foreground, routines } = parsed.data;
+  const quiet = subagents?.quietPrep;
   const config: SubagentsConfig = {};
   const used = new Set<string>();
   const source = "OVERSEER_SUBAGENTS_CONFIG";
@@ -94,7 +121,8 @@ export function parseSubagentsConfig(text: string, catalog: OperatorCatalog): Su
     return tandems[name]!;
   }
 
-  function selection(name: string, candidates: string[]) {
+  // Only a route's own candidates reach its picker. Two routes may share a tandem.
+  function selection(lane: string, name: string, candidates: string[]) {
     return adaptiveCandidates(
       {
         static: name,
@@ -102,7 +130,7 @@ export function parseSubagentsConfig(text: string, catalog: OperatorCatalog): Su
         tandems: Object.fromEntries(candidates.map((key) => [key, named(key, "candidate")])),
       },
       catalog,
-      `${source}: foreground adaptive selection`,
+      `${source}: ${lane} adaptive selection`,
     );
   }
 
@@ -115,7 +143,7 @@ export function parseSubagentsConfig(text: string, catalog: OperatorCatalog): Su
     resolveModel(source, name, config.learning, catalog);
   }
   if (foreground) {
-    const route = selection(foreground.tandem, foreground.adaptive.candidates);
+    const route = selection("foreground", foreground.tandem, foreground.adaptive.candidates);
     if (route.static.model.instanceId !== "openai-codex")
       throw new Error(`${source}: foreground requires openai-codex candidates`);
     if (route.candidates.some((t) => t.model.model !== route.static.model.model))
@@ -147,6 +175,25 @@ export function parseSubagentsConfig(text: string, catalog: OperatorCatalog): Su
       };
     } else {
       throw new Error(`${source}: plugin subagents require an openai-codex or fireworks tandem`);
+    }
+  }
+  if (quiet?.adaptive) {
+    const adaptive = selection("quietPrep", quiet.tandem, quiet.adaptive.candidates);
+    config.quietPrep = { tandem: quiet.tandem, model: adaptive.static.model, adaptive };
+  } else if (quiet) {
+    const { tandem, fallbackTandem } = quiet;
+    const model = resolveTandem(source, tandem, named(tandem, "tandem"), catalog).model;
+    config.quietPrep = { tandem, model };
+    if (fallbackTandem) {
+      if (fallbackTandem === tandem)
+        throw new Error(`${source}: quietPrep names unknown fallback ${fallbackTandem}`);
+      const fallback = named(fallbackTandem, "fallback");
+      if (fallback.provider === model.instanceId)
+        throw new Error(`${source}: the fallback tandem must use another provider`);
+      config.quietPrep.fallback = {
+        tandem: fallbackTandem,
+        model: resolveTandem(source, fallbackTandem, fallback, catalog).model,
+      };
     }
   }
   if (Object.keys(tandems).length !== used.size)

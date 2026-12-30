@@ -886,7 +886,9 @@ test("what a call found beside a look at the camera counts as read", async () =>
     runtime: {
       openAiRealtime: realtime,
       backgroundReads: {
-        context: async () => ({ operator: background, close: async () => {} }),
+        unread: false,
+        weather: false,
+        open: async () => ({ operator: background, close: async () => {} }),
       },
     },
   });
