@@ -87,6 +87,7 @@ import {
   type TurnIntentRequest,
   type WaitingTask,
   type AnswersTo,
+  type PhoneMenuJudge,
 } from "./intent.ts";
 import { endReading, isQuietKnown, newQuiet, wishAfter, type Quiet } from "./asked-quiet.ts";
 import {
@@ -140,7 +141,9 @@ import {
 import { type CodeEar, codesIn } from "./code-ear.ts";
 import { readableSigns } from "./italian-signs.ts";
 import { hasPhoneHandoff, phoneHandoff, phoneHandoffDialogue } from "./phone-handoff.ts";
+import { type KeyPress, PhoneMenuReader } from "./phone-keypad.ts";
 import { withMarkedCodes, withSpokenCodes } from "./spoken-codes.ts";
+export type { KeyPress };
 export { createCodeEar, writtenCodes } from "./code-ear.ts";
 export { phoneHandoff, phoneHandoffDialogue };
 export { createPassphraseSpeller } from "./passphrase-speller.ts";
@@ -223,6 +226,8 @@ export {
   type WaitingTask,
   type WatchDelivery,
   type WatchTriage,
+  createPhoneMenuJudge,
+  type PhoneMenuJudge,
 } from "./intent.ts";
 import { LiveContextMeter } from "./client.ts";
 import {
@@ -384,6 +389,9 @@ export type FunctionCall = {
   reason?: string;
   /** For `send_dtmf`; validated by the runtime tool schema. */
   digits?: string;
+  /** The same. Only the choice from a menu is readable in the log. */
+  purpose?: string;
+  sendAs?: "audio_tone";
   pauseMs?: number;
   /**
    * For `queue_operator_task`, and a `cancel_operator_task` that answers an offer: the offer her
@@ -747,6 +755,8 @@ export type LiveGatewayOptions = {
   onFunctionCall: (call: FunctionCall) => void | Promise<void>;
   /** Whether her last turn, which nobody answered, still asks for something. */
   judgeLastWords?: LastWordsJudge;
+  /** Tells which key of a phone menu to press while the menu talks, on calls with an `errand`. */
+  judgePhoneMenu?: PhoneMenuJudge;
   /** Tells whether words answer what earlier work waits to be told. */
   matchAnswer?: AnswerMatcher;
   /** She asked for this as she hung up, and it needs the call. */
@@ -1725,6 +1735,7 @@ type ActiveCall = {
   outputPlayoutUntil?: number;
   lastAssistantTranscriptAt?: number;
   lastPhoneWords?: { role: "assistant" | "user"; at: number; playoutUntil: number };
+  phoneMenu?: PhoneMenuReader;
   pendingEnd?: {
     reason?: string;
     waitingForResult: boolean;
@@ -3117,6 +3128,8 @@ export class OpenAiLiveGateway {
     /** Present for SkyPhone calls; forces per-call audio recording off unless explicit selftest opt-in is enabled. */
     sessionChannel?: "standard" | "phone_call";
     callDirection?: "inbound" | "outbound";
+    /** What she rings somebody else for, if she does. Then the keys of a phone menu are pressed in time. */
+    errand?: () => string | undefined;
     /** Startup-only GPT-Live reply pacing; defaults to `low` for phone calls and model default otherwise. */
     speechEagerness?: OpenAiSpeechEagerness;
     /** Explicit per-call recording opt-out; `false` always disables OpenAI call audio storage & WAV fetch. */
@@ -3624,6 +3637,8 @@ export class OpenAiLiveGateway {
         codeSlips: [],
         codeChecks: 0,
       };
+      if (input.errand && effectiveSessionChannel === "phone_call")
+        this.readPhoneMenus(call, input.errand);
       if (recall) call.privateExit = "recall";
       if (input.startup || effectiveTasks?.length || dialogue.length > 0)
         call.sources.add(input.startup?.sources ?? "unknown");
@@ -4290,6 +4305,7 @@ export class OpenAiLiveGateway {
           name: event.name,
           ...(typeof args.reason === "string" ? { reason: args.reason } : {}),
           ...(typeof args.digits === "string" ? { digits: args.digits } : {}),
+          ...(typeof args.purpose === "string" ? { purpose: args.purpose } : {}),
           ...(typeof args.pauseMs === "number" ? { pauseMs: args.pauseMs } : {}),
         }),
       ).catch((error) => this.opts.onError?.(error));
@@ -4992,6 +5008,8 @@ export class OpenAiLiveGateway {
     if (role === "assistant") call.ackDueUntil = undefined;
     if (role === "assistant" && this.codeEarAllowed(call)) this.listenBack(call, event);
     if (call.idleNudges.length > 0) this.scheduleIdleNudge(call);
+    if (this.isExternalPhone(call))
+      call.phoneMenu?.heard(role === "user" ? "other end" : "assistant", event.delta);
     // The transcript may still be a prefix. Don't publish a backchannel or
     // diagnose its interrupted text until the caller's full request settles.
     if (role === "assistant" && call.open.user?.recallEligible && !call.analysis) {
@@ -6621,6 +6639,8 @@ export class OpenAiLiveGateway {
       if (turn.text.trim()) this.takeTurn(call, turn);
       this.giveNext(call);
     }
+    if (this.isExternalPhone(call))
+      call.phoneMenu?.finished(role === "user" ? "other end" : "assistant");
     clearTimeout(turn.timer);
     // The second try lasts while she goes on from the note. A reply she begins after a silence is
     // about something else, so it does not carry the try on.
@@ -10897,8 +10917,86 @@ export class OpenAiLiveGateway {
   }
 
   /** A phone-call handoff for the sandboxed Brain operator, with everything said on the call. */
-  private buildPhoneCallDelegationInstruction(call: ActiveCall, latestCallerText?: string): string {
-    return phoneHandoff(this.phoneLines(call, latestCallerText));
+  private buildPhoneCallDelegationInstruction(
+    call: ActiveCall,
+    delegationId: string,
+    latestCallerText?: string,
+  ): string {
+    return phoneHandoff(
+      this.phoneLines(call, latestCallerText),
+      call.phoneMenu?.handOver(delegationId),
+    );
+  }
+
+  /** Presses the keys of a phone menu while it talks, since her own handover of it mostly comes late. */
+  private readPhoneMenus(call: ActiveCall, errand: () => string | undefined): void {
+    const { judgePhoneMenu } = this.opts;
+    if (!judgePhoneMenu) return;
+    const { voiceSessionId, providerSessionId } = call;
+    let last: string | undefined;
+    call.phoneMenu = new PhoneMenuReader({
+      errand,
+      language: call.language,
+      judge: (heard) => judgePhoneMenu({ ...heard, owner: { voiceSessionId, providerSessionId } }),
+      press: async (key, providerCallId, isTone) =>
+        this.opts.onFunctionCall({
+          voiceSessionId,
+          providerSessionId,
+          providerCallId,
+          name: "send_dtmf",
+          digits: key,
+          purpose: "menu",
+          ...(isTone && { sendAs: "audio_tone" as const }),
+        }),
+      onVerdict: ({ latencyMs, ...verdict }) => {
+        // It is asked for every few words, so only what is new gets into the log.
+        const now = [verdict.press, verdict.key, verdict.line].join();
+        if (now !== last) this.diagnose(call, "phone_menu", { ...verdict, latencyMs });
+        last = now;
+      },
+      onPressed: (key) => this.giveNote(call, openAiPrompts(call.locale).menuKeyPressed(key)),
+      onError: (error) => this.opts.onError?.(error),
+    });
+  }
+
+  /**
+   * Asked right before keys go to the phone, whoever decided it. If this returns something, they do
+   * not: a key for the same menu went out that whoever asks could not know of.
+   */
+  pressingKeys(
+    of: { voiceSessionId: string; providerSessionId: string },
+    press: KeyPress,
+  ): readonly string[] | undefined {
+    return this.phoneMenuOf(of)?.pressing(press);
+  }
+
+  /**
+   * Until the phone has pressed a key of the reader, or could not. If this returns something, the
+   * other end has gone on since, and the keys that waited do not go out.
+   */
+  async keysSettled(
+    of: { voiceSessionId: string; providerSessionId: string },
+    press: KeyPress,
+  ): Promise<readonly string[] | undefined> {
+    return this.phoneMenuOf(of)?.settled(press);
+  }
+
+  /** While the owner takes the call over, no key of a menu goes into it. */
+  pauseMenuKeys(
+    of: { voiceSessionId: string; providerSessionId: string },
+    isPaused: boolean,
+  ): void {
+    this.phoneMenuOf(of)?.pause(isPaused);
+  }
+
+  /** The phone could not press them. */
+  keysFailed(of: { voiceSessionId: string; providerSessionId: string }, press: KeyPress): void {
+    this.phoneMenuOf(of)?.failed(press);
+  }
+
+  private phoneMenuOf(of: { voiceSessionId: string; providerSessionId: string }) {
+    const call = this.calls.get(of.voiceSessionId);
+    return call?.providerSessionId === of.providerSessionId ? call.phoneMenu : undefined;
   }
 
   private phoneLines(call: ActiveCall, latestCallerText?: string): string[] {
@@ -10948,7 +11046,11 @@ export class OpenAiLiveGateway {
       }
       return;
     }
-    const phoneInstruction = this.buildPhoneCallDelegationInstruction(call, latestCallerText);
+    const phoneInstruction = this.buildPhoneCallDelegationInstruction(
+      call,
+      delegationId,
+      latestCallerText,
+    );
     if (this.opts.activeTask?.(call.voiceSessionId) !== undefined) {
       for (const id of folded) this.fold(call, id);
       call.work?.folded.push(delegationId);
@@ -11087,6 +11189,7 @@ export class OpenAiLiveGateway {
     if (name === "delegate_to_operator") call.starting = sent.then(noop, noop);
     try {
       await sent;
+      if (name === "delegate_to_operator") call.phoneMenu?.beganWork(providerCallId);
     } catch (error) {
       sink?.({ type: "status", status: "failed" });
       this.diagnose(call, "request.failed", { name, providerCallId, error });
@@ -14501,6 +14604,7 @@ export class OpenAiLiveGateway {
 
   /** Gracefully disconnect the outgoing provider session during an atomic Analysis Mode hot-swap. */
   private retireSwappedCall(call: ActiveCall): void {
+    call.phoneMenu?.close();
     this.clearPrivateExit(call);
     this.diagnose(call, "call.end", { providerEnded: !!call.providerEnded, analysisSwap: true });
     if (call.desktopSpeech || call.desktopWork) this.endDesktopSpeech(call, "cancel");
@@ -14739,6 +14843,7 @@ export class OpenAiLiveGateway {
 
   /** Shared local cleanup for failed/aborted startup calls and teardown paths. */
   private teardownCallTimersAndHandles(call: ActiveCall): void {
+    call.phoneMenu?.close();
     this.clearPrivateExit(call);
     if (call.desktopSpeech || call.desktopWork) this.endDesktopSpeech(call, "cancel");
     call.desktopRequest = undefined;
@@ -14799,6 +14904,7 @@ export class OpenAiLiveGateway {
       if (ended.call.held.size) this.keepLastWords({ ...ended, unrouted: [] });
       return ended.settled;
     }
+    call.phoneMenu?.close();
     // A pause can have shown meanwhile that she had told all of it.
     this.reportLooks(call);
     this.calls.delete(voiceSessionId);

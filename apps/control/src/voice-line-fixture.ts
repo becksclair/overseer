@@ -56,6 +56,8 @@ type Setup = {
   judge?: ErrandJudge;
   /** How long a call waits for a phone that is off. */
   wakeWaitMs?: number;
+  /** What the phone calls a call as soon as it takes the order to place it. */
+  dialedAs?: string;
 };
 
 /** The whole daemon side of the phone line, with a voice service that can turn calls down. */
@@ -69,6 +71,7 @@ export async function voiceLine({
   hold,
   judge: judgeErrand,
   wakeWaitMs,
+  dialedAs,
 }: Setup = {}) {
   const cleanups: Array<() => unknown> = [];
   onTestFinished(async () => {
@@ -229,6 +232,7 @@ export async function voiceLine({
           void post("/v1/phone-line/commands/ack", {
             commandId,
             ok: true,
+            ...(value.type === "place_call" && { callId: dialedAs }),
             timestamp: new Date().toISOString(),
           }).catch(() => undefined);
         }
