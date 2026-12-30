@@ -6284,6 +6284,11 @@ describe("a code for the matter of the call", () => {
       "Card [REDACTED], verification code: [REDACTED].",
     ],
     [
+      "Card 4111 1111 1111 1111, verification code: 739 28 May.",
+      [],
+      "Card [REDACTED], verification code: [REDACTED].",
+    ],
+    [
       "Verification code: 4111 1111 1111 1111. Thursday.",
       ["4111"],
       "Verification code: [REDACTED]. Thursday.",
@@ -6320,14 +6325,14 @@ describe("a code for the matter of the call", () => {
   test("is no code if a card stands anywhere in what the call is for", async () => {
     const { errandId: _, ...brief } = await callWithNotes(
       "en",
-      "Security code: 4802. Verification code: 480 216. Available Thursday.",
-      ["4802"],
+      "Security code: 4471. Verification code: 480216. Available Thursday.",
+      ["4471"],
       { goal: "Pay for the parcel with card 4111 1111 1111 1111" },
     );
-    expect(JSON.stringify(brief)).not.toMatch(/4802|4111/);
+    expect(JSON.stringify(brief)).not.toMatch(/4471|4111/);
     expect(brief.mandate?.codes).toEqual([]);
     // This one is too long for a card's own numbers.
-    expect(brief.renderedPrompt.replaceAll("\u2060", "")).toContain("Verification code: 480 216.");
+    expect(brief.renderedPrompt).toContain("Verification code: 480216.");
     expect(brief.renderedPrompt).toContain("Available Thursday.");
   });
 

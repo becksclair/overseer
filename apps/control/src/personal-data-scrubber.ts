@@ -533,8 +533,12 @@ const MARKUP = "*_`\"'()\\[\\]{}«»|";
 // "4802" is no code of its own in "4802-5930" or in "4802!harbour".
 const CODE_BEGINS = `(?<=(?:^|[\\s:=])[${MARKUP}#]{0,3})`;
 const CODE_ENDS = `(?=[${MARKUP}.,;:!?…]*(?:\\s|$))`;
-/** One group of figures, with one gap at most, and no other code after it. */
-const LONE_ONE_TIME_CODE = `(?<=\\b(?:${ONE_TIME_LABEL})[*_\`"' \\t:=#-]{0,12})(?:\\d{4,8}|\\d{2,4}(?: \\u2060?|-)\\d{2,4})(?=[${MARKUP}]{0,3}(?:$|[.;:!?][${MARKUP}]{0,3}(?:$|\\s)(?!\\s*\\S*\\d{3})|,?\\s+["'(]?\\p{L}+(?![\\p{L}\\p{N}-])(?!\\s+\\S*\\d{4})))`;
+/** One group of figures, with one gap at most. Beside a card, its own code can stand before a gap. */
+const ONE_CODE = "\\d{4,8}|\\d{2,4}(?: \\u2060?|-)\\d{2,4}";
+const ONE_CODE_NEAR_CARD = "\\d{5,8}";
+/** With no other code after it. */
+const loneOneTimeCode = (code: string) =>
+  `(?<=\\b(?:${ONE_TIME_LABEL})[*_\`"' \\t:=#-]{0,12})(?:${code})(?=[${MARKUP}]{0,3}(?:$|[.;:!?][${MARKUP}]{0,3}(?:$|\\s)(?!\\s*\\S*\\d{3})|,?\\s+["'(]?\\p{L}+(?![\\p{L}\\p{N}-])(?!\\s+\\S*\\d{4})))`;
 
 const blank = (match: string) => " ".repeat(match.length);
 
@@ -556,7 +560,7 @@ function hideCodes(input: string, codes: readonly string[], isNearCard = false) 
     .filter(isCode)
     .toSorted((a, b) => b.length - a.length)
     .map(grouped);
-  const wanted = [LONE_ONE_TIME_CODE];
+  const wanted = [loneOneTimeCode(hasCard ? ONE_CODE_NEAR_CARD : ONE_CODE)];
   if (named.length) wanted.unshift(`${CODE_BEGINS}(?:${named.join("|")})${CODE_ENDS}`);
   let kept = "";
   let from = 0;
