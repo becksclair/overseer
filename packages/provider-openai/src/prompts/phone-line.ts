@@ -40,8 +40,7 @@ export const RESULT_FOR_HER: CallLanguageCatalog<(result: string) => string> = {
 
 /** Closes the handoff after that. The errand can go on, so it does not say that all is done. */
 export const STEP_WITH_MACHINE_DONE: CallLanguageCatalog<string> = {
-  en: "That was one step of the call, and the call goes on. No separate reply.",
-  "es-ES": "Eso era un paso de la llamada, y la llamada sigue. No hace falta una respuesta aparte.",
-  "it-IT":
-    "Era un passo della telefonata, e la telefonata continua. Non serve una risposta a parte.",
+  en: "The call goes on. No separate reply.",
+  "es-ES": "La llamada sigue. No hace falta una respuesta aparte.",
+  "it-IT": "La telefonata continua. Non serve una risposta a parte.",
 };
