@@ -604,7 +604,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
       }
       switch (state) {
         case "waiting":
-          return `Waiting for an answer: an approval card with ${subject}, in full, is open ${keptTo ? `only on ${keptTo === "this device" ? keptTo : "the device that asked"}, due to a secret` : "wherever they have Overseer open"}. ${nothing}. Only its buttons approve it, not a spoken yes.${openUntil ? ` Left alone, it stays open until ${openUntil} and then closes by itself, with nothing ${did} through it.` : ""}${before} You hear of an answer at once${change.mayRepeat ? ", so a tap they speak of was not on this one" : `. Until then nothing is known to be ${did}, ${saysTapped}`}.`;
+          return `Waiting for an answer: an approval card with ${subject}, in full, is open ${keptTo ? `only on ${keptTo === "this device" ? keptTo : "the device that asked"}, due to a secret` : "wherever they have Overseer open"}. ${nothing}. Only its buttons approve it, not a spoken yes.${openUntil ? ` Left alone, it stays open until ${openUntil} and then closes by itself, with nothing ${did} through it.` : change.staysOpen ? " It stays open until they answer it, however long that takes." : ""}${before} You hear of an answer at once${change.mayRepeat ? ", so a tap they speak of was not on this one" : `. Until then nothing is known to be ${did}, ${saysTapped}`}.`;
         case "approved":
           return `The owner approved the card with ${subject}. It is under way and whether it worked is not known yet.${before} ${once}`;
         case "done":

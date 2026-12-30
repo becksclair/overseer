@@ -200,6 +200,8 @@ export type PluginApprovalChange = {
   message?: MessageOnCard;
   /** When it closes if nobody answers it. Only while it waits, and not if it stays open. */
   expiresAt?: number;
+  /** It waits for as long as the owner needs. */
+  staysOpen?: true;
   /** It waits without the call that asked, so it holds nothing up. */
   isAside?: true;
   state: "waiting" | PluginApprovalOutcome | AllowedCallOutcome;
@@ -223,7 +225,7 @@ export type PluginApprovalChange = {
  */
 export type OwnerCard = Omit<
   PluginApprovalChange,
-  "state" | "message" | "expiresAt" | "isAside" | "mayRepeat" | "last"
+  "state" | "message" | "expiresAt" | "staysOpen" | "isAside" | "mayRepeat" | "last"
 > & {
   /** When it went up or, once approved, when the owner tapped it. */
   at: number;
@@ -1216,6 +1218,7 @@ export class PluginApprovals {
       waiting: () => ({
         ...reported(shown),
         state: "waiting",
+        staysOpen: true,
         isAside: true,
         ...mayRepeat(shown, this.#before(shown)),
       }),
@@ -2522,7 +2525,7 @@ export class PluginApprovals {
       const standing = (state: PluginApprovalChange["state"]): PluginApprovalChange => ({
         ...about,
         ...(state === "waiting" && {
-          ...(!open?.call && { expiresAt: waitsUntil }),
+          ...(open?.call ? { staysOpen: true } : { expiresAt: waitsUntil }),
           ...(message && { message: messageOnCard(message, author) }),
         }),
         state,

@@ -242,7 +242,7 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
       }
       switch (state) {
         case "waiting":
-          return `A la espera de su respuesta: la tarjeta con ${subject}, completo, está abierta ${keptTo ? `solo en ${keptTo === "this device" ? "este dispositivo" : "el dispositivo que la pidió"}, por un secreto` : "allí donde tenga Overseer abierto"}. ${nothing}. Solo se aprueba con sus botones, no de viva voz.${openUntil ? ` Si no le da, sigue abierta hasta el ${openUntil} y luego se cierra sola, sin que se haya ${did} nada con ella.` : ""}${before} Si responde a esta, lo sabrás al momento${change.mayRepeat ? "; si dice que ya le dio, no fue a esta" : `. Hasta entonces no consta que se haya ${did} nada, ${saysTapped}`}.`;
+          return `A la espera de su respuesta: la tarjeta con ${subject}, completo, está abierta ${keptTo ? `solo en ${keptTo === "this device" ? "este dispositivo" : "el dispositivo que la pidió"}, por un secreto` : "allí donde tenga Overseer abierto"}. ${nothing}. Solo se aprueba con sus botones, no de viva voz.${openUntil ? ` Si no le da, sigue abierta hasta el ${openUntil} y luego se cierra sola, sin que se haya ${did} nada con ella.` : change.staysOpen ? " Sigue abierta hasta que responda, tarde lo que tarde." : ""}${before} Si responde a esta, lo sabrás al momento${change.mayRepeat ? "; si dice que ya le dio, no fue a esta" : `. Hasta entonces no consta que se haya ${did} nada, ${saysTapped}`}.`;
         case "approved":
           return `Ha aprobado la tarjeta con ${subject}. Está en marcha y aún no se sabe si ha salido bien.${before} ${once}`;
         case "done":

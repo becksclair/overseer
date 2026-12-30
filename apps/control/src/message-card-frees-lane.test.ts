@@ -1093,12 +1093,12 @@ const draftWorker = (c: Awaited<ReturnType<typeof at>>) => {
 };
 
 test.each(["late", "never"])(
-  "a restart reports both unsent drafts if cancellation answers %s",
+  "a restart reports the draft whose card had not come up, if the app answers %s",
   async (response) => {
     const c = await at();
     draftWorker(c);
     c.type("nora", "Tell Nora about eight", [write("See you at eight"), { says: "It waits." }]);
-    await c.desk.card();
+    const { approvalId } = await c.desk.card();
     await c.isOver("nora");
     c.type("tulips", "Tell Nora about the tulips", [
       write("The tulips bloom"),
@@ -1111,7 +1111,10 @@ test.each(["late", "never"])(
     await c.work.restart(() => {
       if (response === "late") release();
     });
-    await until(() => c.inbox().filter((item) => item.includes(UNSENT)).length === 2);
+    await until(() => c.inbox().some((item) => item.includes(UNSENT)));
+    expect(c.inbox().filter((item) => item.includes(UNSENT))).toHaveLength(1);
+    // The one that was up waits on.
+    expect((await (await c.owner()).card()).approvalId).toBe(approvalId);
     expect(c.work.notes).toEqual([]);
   },
 );
