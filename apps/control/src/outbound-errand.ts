@@ -9206,7 +9206,7 @@ export class OutboundErrandOrchestrator {
               : null,
           callbackWindowText:
             extraction.classification === "pending_callback"
-              ? (inboundReached.callbackWindowText ?? matchedErrand.callbackWindowText)
+              ? (inboundReached.callbackWindowText ?? null)
               : null,
           commitmentLocked: inboundStatus
             ? (matchedErrand.commitmentLocked && !inboundStatus.unlockPossible) ||

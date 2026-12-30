@@ -311,11 +311,12 @@ describe("what an Italian venue said", () => {
       "Il menù viene trenta euro e dieci per il vino.",
       "Per tre notti la camera costa 100 euro a notte.",
       "La bistecca viene 55 euro al chilo.",
+      "Sono 45 euro e 50.",
+      "Viene 45 e 50 euro.",
       "Sono 45 euro a testa, bevande escluse e coperto di 3 euro a persona.",
     ]) {
       const turns = [{ speaker: "venue", text: said }] as const;
-      for (const candidate of quoteCandidates(turns, context.mandate, "it-IT"))
-        expect(said).toContain(candidate.value);
+      expect(quoteCandidates(turns, context.mandate, "it-IT")).toEqual([]);
       for (const [verdict, action] of [
         ["answered", "information"],
         ["partial", "information"],
@@ -323,10 +324,16 @@ describe("what an Italian venue said", () => {
       ] as const) {
         const outcome = outcomeOf(
           [said, "Confermato."],
-          { verdict, stated: { price: 0 }, ...(verdict === "agreed" && { commitment: "made" }) },
+          {
+            verdict,
+            price: quoteCandidates(turns, context.mandate)[0],
+            stated: { price: 0 },
+            ...(verdict === "agreed" && { commitment: "made" }),
+          },
           { action, partySize: 2, requested: ["price"] },
         );
         expect(outcome.missingAnswers).toEqual([]);
+        if (verdict === "answered") expect(outcome.classification).toBe("confirmed");
         expect(outcome.price).toBeUndefined();
         expect(outcome.acceptedTermsSummary).toBeUndefined();
         expect(mergeAcceptedTerms(null, outcome).summary).toBeUndefined();

@@ -269,6 +269,7 @@ test.each(["price_1_each", "price_1_total", "none", "price_1"])(
           "price_0_total",
           "price_1_each",
           "price_1_total",
+          "turn_0",
         ]);
         return Response.json({
           answers: ["answered", "turn_0", choice].map((answer) => ({
@@ -290,45 +291,45 @@ test.each(["price_1_each", "price_1_total", "none", "price_1"])(
   },
 );
 
-test.each([
-  ["shorten", 1, "con cuatro horas de aviso"],
-  ["shorten", 0.4, "con cuatro horas de aviso te la podemos preparar"],
-  ["keep", 1, "con cuatro horas de aviso te la podemos preparar"],
-] as const)(
-  "notice display choice %s at %s cannot invalidate a confirmed term",
-  async (choice, confidence, expected) => {
-    const value = "con cuatro horas de aviso te la podemos preparar";
-    const review = await createErrandJudge({
-      apiKey: "fixture",
-      fetch: (async (_, opts) => {
-        const { questions } = JSON.parse(String(opts?.body));
-        expect(questions.map((q: { name: string }) => q.name)).toEqual([
-          "outcome",
-          "evidence",
-          "notice",
-          "notice_excerpt_0",
-          "objective",
-          "commitment",
-          "callback_within",
-          "venue_language",
-        ]);
-        return Response.json({
-          answers: ["answered", "turn_0", "term_0", choice, "resolved"].map((item, i) => ({
-            choice: item,
-            confidence: i === 3 ? confidence : 1,
-          })),
-        });
-      }) as typeof fetch,
-    })({
-      goal: "How much notice?",
-      turns: [{ speaker: "venue", text: value }],
-      conditions: [{ turn: 0, kind: "notice", value, excerpt: "con cuatro horas de aviso" }],
-      privateObjective: { objective: "Get the lead time", evidence: [] },
-    });
-    expect(review?.conditions?.notice?.value).toBe(expected);
-    expect(review?.objectiveResolved).toBe(true);
-  },
-);
+test("the full notice and its shorter rendering are alternatives in the same question", async () => {
+  const value = "con cuatro horas de aviso te la podemos preparar";
+  const excerpt = "con cuatro horas de aviso";
+  const judge = createErrandJudge({
+    apiKey: "fixture",
+    fetch: (async (_, opts) => {
+      const { questions } = JSON.parse(String(opts?.body));
+      expect(questions.map((q: { name: string }) => q.name)).toEqual([
+        "outcome",
+        "evidence",
+        "notice",
+        "objective",
+        "commitment",
+        "callback_within",
+        "venue_language",
+      ]);
+      expect(questions[2].choices.map((c: { value: string }) => c.value)).toEqual([
+        "none",
+        "required",
+        "term_0",
+        "term_1",
+      ]);
+      return Response.json({
+        answers: ["answered", "turn_0", "term_1", "resolved"].map((choice) => ({
+          choice,
+          confidence: 1,
+        })),
+      });
+    }) as typeof fetch,
+  });
+  const result = await judge({
+    goal: "How much notice?",
+    turns: [{ speaker: "venue", text: value }],
+    conditions: [{ turn: 0, kind: "notice", value, excerpt }],
+    privateObjective: { objective: "Get the lead time", evidence: [] },
+  });
+  expect(result?.conditions?.notice?.value).toBe(excerpt);
+  expect(result?.objectiveResolved).toBe(true);
+});
 
 test("repeated notice in one venue turn gives one choice without conflating different sources", async () => {
   const turns = [
@@ -938,13 +939,11 @@ test("the same review finds the callback wait and verifies codes", async () => {
     await reviewOfCallback("two_hours", 0.3),
   ])
     expect(result).not.toHaveProperty("callbackWithin");
-  // From just after midnight to the last minute of the range.
   for (const [choice, hours] of [
-    ["twenty", 1 / 3],
-    ["ninety", 1.5],
+    ["half", 0.5],
     ["eight_hours", 8],
     ["today", 24],
-    ["tomorrow", 48],
+    ["tomorrow", 24],
     ["week", 8 * 24],
     ["month", 32 * 24],
     ["later", 366 * 24],

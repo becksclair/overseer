@@ -2864,7 +2864,7 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
       readback: ["no", 0.4],
       stated_date: ["turn_3", 0.94],
       stated_etaOrTime: ["turn_3", 0.94],
-      stated_price: ["turn_3", 0.83],
+      quote: ["price_0", 0.83],
       commitment: ["none", 0.63],
       beyond_time: ["open", 0.31],
       beyond_cost: ["no", 0.92],
@@ -3034,7 +3034,7 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
           expect(chats[0]?.text).toContain("Visita confermata");
           expect(state).toBe("confirmed");
           expect(outcome?.etaOrTime).toBe("17:00");
-          expect(outcome?.price).toBe(language === "it-IT" ? "45 euro" : "45 euros");
+          expect(outcome?.price).toBe(language === "it-IT" ? undefined : "45 euros");
           expect(chats).toHaveLength(1);
         }
       },
@@ -4621,7 +4621,7 @@ async function reviewUpdate({
   };
 }
 
-type Answers = Record<string, readonly [string, number]>;
+type Answers = Partial<Record<string, readonly [string, number]>>;
 function recordedReview(answers: Answers, asked = new Map<string, string[]>()) {
   return createErrandJudge({
     apiKey: "fixture",
@@ -4633,8 +4633,7 @@ function recordedReview(answers: Answers, asked = new Map<string, string[]>()) {
         answers: questions.map(({ name, choices }) => {
           const values = choices.map(({ value }) => value);
           asked.set(name, values);
-          const found = name === "quote" && values.find((value) => value !== "none");
-          const [choice, confidence] = answers[name] ?? [found || "none", 1];
+          const [choice, confidence] = answers[name] ?? ["none", 1];
           return { choice, confidence };
         }),
       });
@@ -4769,9 +4768,8 @@ describe("an answer belongs to its call", () => {
             ["date", "etaOrTime"],
             { one: gone },
             reviewed(language, verdict, {
-              prior_date: ["withdrawn", 1],
-              prior_etaOrTime: ["withdrawn", 1],
-              stated_date: [verdict === "answered" ? "none" : "turn_0", 1],
+              stated_date: ["withdrawn", 1],
+              stated_etaOrTime: ["withdrawn", 1],
             }),
             {},
             verdict === "answered" ? "information" : "transaction",
@@ -4796,7 +4794,7 @@ describe("an answer belongs to its call", () => {
             language,
             "declined",
             Object.fromEntries(
-              Object.keys(prior).map((key) => ["prior_" + key, ["withdrawn", 1] as const]),
+              Object.keys(prior).map((key) => ["stated_" + key, ["withdrawn", 1] as const]),
             ),
           ),
           {},
@@ -4813,15 +4811,15 @@ describe("an answer belongs to its call", () => {
           ["price"],
           { one: branch },
           reviewed(language, "answered", {
-            prior_address: ["withdrawn", 1],
-            prior_confirmationReference: ["withdrawn", 1],
+            stated_confirmationReference: ["withdrawn", 1],
             stated_address: ["turn_0", 1],
           }),
         );
         orch.store.updateErrand("job", { acceptedTerms: prior });
         await ring("one", language);
         const terms = orch.getErrand("job")?.acceptedTerms;
-        expect(terms?.address).toContain(branch);
+        expect(terms?.address).toBeUndefined();
+        expect(terms?.summary).not.toContain(branch);
         expect(terms?.confirmationReference).toBeUndefined();
         expect(terms?.price).toBe(prior.price);
         expect(chats[0]?.text).toContain(branch);
@@ -4868,13 +4866,13 @@ describe("an answer belongs to its call", () => {
         ]);
       });
       test.each([true, false])(
-        "literal amounts and corrected codes survive (language known %s)",
+        "corrected codes survive even when prices stay in the notes (language known %s)",
         async (known) => {
           const { orch, ring, chats } = callbackFixture(
             ["price"],
             { one: correction },
             async (input) => {
-              const answers: Answers = { stated_price: ["turn_0", 1] };
+              const answers: Answers = { quote: ["price_0", 1] };
               expect(input.codes).toContain("TK777");
               expect(input.codes).toContain("TK402");
               input.codes!.forEach((code, i) => {
@@ -4887,10 +4885,12 @@ describe("an answer belongs to its call", () => {
           orch.store.updateErrand("job", { acceptedTerms: prior });
           const result = await ring("one", language);
           expect(orch.getErrand("job")?.acceptedTerms).toMatchObject({
-            price: amount,
             confirmationReference: "TK-777",
             address: prior.address,
           });
+          expect(result?.outcome.price).toBe(known && language !== "it-IT" ? amount : undefined);
+          expect(result?.outcome.classification).toBe("confirmed");
+          expect(chats[0]?.text).toContain(correction);
           expect(result?.outcome.unsureCodes).toContain("TK-402");
           expect(chats[0]?.text).toContain("TK-777");
           expect(result?.outcome.acceptedTermsSummary).not.toContain("TK-402");
@@ -4910,7 +4910,7 @@ describe("an answer belongs to its call", () => {
         ["price"],
         { one },
         reviewed(language, "answered", {
-          stated_price: ["turn_0", 1],
+          quote: ["price_0", 1],
           venue_language: [language, confidence],
         }),
       );
@@ -4954,6 +4954,67 @@ describe("an answer belongs to its call", () => {
       expect(chats[0]?.text).not.toContain("ref 3");
     },
   );
+  test.each([
+    {
+      line: "Thursday is off, but the time is the same. We'll call back with a date.",
+      requested: "date",
+      old: { date: "Thursday", etaOrTime: "17:00" },
+      answers: { stated_date: ["withdrawn", 1], stated_etaOrTime: ["unchanged", 1] },
+      kept: "17:00",
+    },
+    {
+      line: "Forget the £45 quote. The minimum still stands. We'll call back with a price.",
+      requested: "price",
+      old: { price: "£45", minimum: "minimum four" },
+      answers: { quote: ["withdrawn", 1], minimum: ["unchanged", 1] },
+      kept: "minimum four",
+    },
+  ] as const)(
+    "withdrawing the $requested leaves the other term intact",
+    async ({ line, requested, old, answers, kept }) => {
+      const { orch, ring, chats } = callbackFixture(
+        [requested],
+        { one: line },
+        reviewed("en", "callback", answers),
+      );
+      orch.store.updateErrand("job", { acceptedTerms: old });
+      await ring("one");
+      const terms = orch.getErrand("job")?.acceptedTerms;
+      expect(terms?.[requested]).toBeUndefined();
+      expect(terms?.summary).toBe(kept);
+      expect(chats[0]?.text).toContain(kept);
+    },
+  );
+
+  test.each(["withdrawn", "unchanged"])("an unsure %s leaves the time to check", async (choice) => {
+    const { orch, ring, chats } = callbackFixture(
+      ["etaOrTime"],
+      { one: "That might still work." },
+      reviewed("en", "answered", { stated_etaOrTime: [choice, 0.51] }),
+    );
+    orch.store.updateErrand("job", { acceptedTerms: { etaOrTime: "17:00" } });
+    await ring("one");
+    expect(orch.getErrand("job")?.state).not.toBe("confirmed");
+    expect(orch.getErrand("job")?.acceptedTerms?.etaOrTime).toBeUndefined();
+    expect(chats[0]?.text).toContain("Please check");
+    expect(chats[0]?.text).not.toContain("17:00");
+  });
+
+  test.each([
+    ["it-IT", "La riparazione viene quarantacinque euro, la consegna 3 euro."],
+    ["en", "The repair is forty-five pounds, delivery is £3."],
+  ] as const)("a fee is not the price given in words in %s", async (language, one) => {
+    const { orch, ring, chats } = callbackFixture(
+      ["price"],
+      { one },
+      reviewed(language, "answered", { quote: ["turn_0", 1] }),
+    );
+    await ring("one");
+    expect(orch.getErrand("job")?.state).toBe("confirmed");
+    expect(orch.getErrand("job")?.acceptedTerms?.price).toBeUndefined();
+    expect(chats[0]?.text).toContain(one);
+  });
+
   test("a venue can reaffirm the existing price without saying the amount again", async () => {
     const asked = new Map<string, string[]>();
     const judge = recordedReview(
@@ -4973,6 +5034,14 @@ describe("an answer belongs to its call", () => {
       acceptedTerms: { price: "45 euros", confirmationReference: "TK-402" },
     });
     await ring("one", "es-ES");
+    expect(
+      [...asked.keys()].filter(
+        (name) =>
+          name.startsWith("stated_") ||
+          name.startsWith("prior_") ||
+          ["quote", "minimum", "notice"].includes(name),
+      ),
+    ).toEqual(["stated_price", "stated_etaOrTime", "stated_confirmationReference"]);
     expect(asked.get("stated_price")).toContain("unchanged");
     expect(orch.getErrand("job")).toMatchObject({
       state: "confirmed",

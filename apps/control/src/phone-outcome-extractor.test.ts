@@ -461,7 +461,8 @@ describe("extractSpeakerAttributedOutcome", () => {
     expect(outcome.price).toBe("52,50 euros");
     expect(outcome.date?.toLowerCase()).toContain("miércoles");
     expect(outcome.etaOrTime).toContain("11:30");
-    expect(outcome.terms?.toLowerCase()).toContain("iva incluido");
+    expect(outcome.notes.toLowerCase()).toContain("iva incluido");
+    expect(outcome.terms).toBeUndefined();
 
     const priceFacts = outcome.facts.filter((f) => f.field === "price");
     expect(priceFacts).toHaveLength(2);
@@ -820,18 +821,17 @@ describe("the time that was asked for", () => {
   ])("is the one that the review found, not %s", (_which, other) => {
     const outcome = moved("en", [other, yours, "Confirmed."], { etaOrTime: 1 });
     expect(outcome.classification).toBe("confirmed");
-    expect(outcome.acceptedTerms.etaOrTime).toBe(`“${yours}”`);
-    for (const told of [outcome.notes, outcome.acceptedTermsSummary, outcome.followupEntry]) {
-      expect(told).toContain(yours);
-      expect(told).not.toContain("9:00");
-    }
+    expect(outcome.notes).toContain(yours);
+    expect(outcome.acceptedTerms.etaOrTime).toBeUndefined();
+    expect(outcome.acceptedTermsSummary).toBeUndefined();
   });
 
-  test("is told in the venue's words though a pattern took another one from them", () => {
-    const said = `The other parcel is ready at 9:00. ${yours}`;
-    const outcome = moved("en", [said, "Confirmed."], { etaOrTime: 0 });
-    expect(outcome).toMatchObject({ classification: "confirmed" });
+  test("two times in the cited turn cannot identify a single slot", () => {
+    const said = "The other parcel is ready at 9:00. Yours is ready at 11:00.";
+    const outcome = moved("en", [said], { etaOrTime: 0 });
+    expect(outcome.classification).toBe("confirmed");
     expect(outcome.notes).toContain(said);
+    expect(outcome.etaOrTime).toBeUndefined();
   });
 
   test("comes from the appointment that was read, though only the time was asked for", () => {
@@ -853,7 +853,8 @@ describe("the time that was asked for", () => {
     const callback = { isCallback: true, previousTerms: earlier };
     const given = moved("en", [`Actually, no. ${yours}`], { etaOrTime: 0 }, callback);
     const merged = mergeAcceptedTerms(earlier, given, "en");
-    expect(merged).toMatchObject({ etaOrTime: `“Actually, no. ${yours}”`, price: "45 euros" });
+    expect(merged.etaOrTime).toBeUndefined();
+    expect(merged.price).toBe("45 euros");
     expect(merged.summary).not.toContain("9:00");
 
     // One that is too long to save as a time still ends the earlier one.
@@ -863,7 +864,7 @@ describe("the time that was asked for", () => {
     expect(late.missingAnswers).toEqual([]);
     expect(mergeAcceptedTerms(earlier, late, "en").etaOrTime).toBeUndefined();
 
-    const said = "We could also bring it between ten and twelve.";
+    const said = "We could also bring it at 11:00.";
     const offered = moved("en", [said], { etaOrTime: 0 }, callback, "changed");
     expect(offered.notes).toContain(said);
     expect(mergeAcceptedTerms(earlier, offered, "en").etaOrTime).toBe("ready at 9:00");
@@ -887,117 +888,39 @@ describe("the day that was asked for", () => {
     const outcome = moved(language, [said, "Vale."], stated, noAppointment);
     expect(outcome).toMatchObject({ classification: "confirmed", missingAnswers: [] });
     expect(outcome.notes).toContain(said);
-    expect(outcome.acceptedTerms.etaOrTime).toContain(said);
+    expect(outcome.acceptedTerms.etaOrTime).toBeUndefined();
   });
 
-  test("is told in the venue's words though the time came later", () => {
-    const said = ["It comes on Thursday.", "Between ten and twelve.", "Goodbye."];
-    const { notes } = moved("en", said, { date: 0, etaOrTime: 1 }, noAppointment);
-    for (const line of said.slice(0, 2)) expect(notes).toContain(line);
+  test("a day and time quoted in separate turns stay in this call's notes", () => {
+    const lines = [
+      "Thursday 7 January, the gate code is 4711.",
+      "Between ten and twelve.",
+      "Confirmed.",
+    ];
+    const earlier = { date: "Wednesday 6 January", etaOrTime: "9:00" };
+    const outcome = moved(
+      "en",
+      lines,
+      { date: 0, etaOrTime: 1 },
+      { ...noAppointment, isCallback: true, previousTerms: earlier },
+    );
+    expect(outcome.classification).toBe("confirmed");
+    for (const line of lines.slice(0, 2)) expect(outcome.notes).toContain(line);
+    expect(mergeAcceptedTerms(earlier, outcome)).toEqual({});
+    expect(outcome.followupEntry ?? "").not.toContain("4711");
   });
 
-  describe("on a later call", () => {
-    const apart = { date: "Wednesday 6 January", etaOrTime: "9:00" };
-    const inOne = { etaOrTime: "“Wednesday 6 January, between ten and twelve.”" };
-    const long = `It comes on Thursday 7 January, ${"as we wrote to you, ".repeat(8)}between ten and twelve.`;
-    const later = (
-      earlier: typeof inOne,
-      lines: string[],
-      stated: Parameters<typeof moved>[2],
-      verdict?: Parameters<typeof moved>[4],
-      scrubbedTurns = lines.map((text) => ({ text })),
-    ) => {
-      const context = { ...noAppointment, isCallback: true, previousTerms: earlier, scrubbedTurns };
-      const outcome = moved("en", lines, stated, context, verdict);
-      return { outcome, terms: mergeAcceptedTerms(earlier, outcome, "en") };
-    };
-
-    test.each([
-      ["apart", apart],
-      ["in one sentence", inOne],
-    ])("replaces an earlier day and time that were given %s", (_, earlier) => {
-      const lines = ["It comes on Thursday 7 January.", "Between ten and twelve.", "Confirmed."];
-      const { outcome, terms } = later(earlier, lines, { date: 0, etaOrTime: 1 });
-      expect(outcome).toMatchObject({ classification: "confirmed", missingAnswers: [] });
-      expect(terms).toMatchObject({ date: `“${lines[0]}”`, etaOrTime: `“${lines[1]}”` });
-      expect(terms.summary).toBe(`“${lines[0]}” · “${lines[1]}”`);
+  test("a corrected date replaces the earlier day, even when only the notes can give it", () => {
+    const earlier = { date: "January 5" };
+    const lines = ["The invoice is from January 6.", "It comes on Thursday."];
+    const outcome = moved("en", lines, undefined, {
+      mandate: { action: "information", requested: ["date"] },
+      isCallback: true,
+      previousTerms: earlier,
+      review: { verdict: "answered", evidence: 1, stated: { date: 1 } },
     });
-
-    test.each([
-      ["It comes on Thursday 7 January, between ten and twelve."],
-      ["It comes on Thursday 7 January at 9:00."],
-    ])("is kept once with its time: %s", (said) => {
-      const { terms } = later(apart, [said, "Confirmed."], { date: 0, etaOrTime: 0 });
-      expect(terms).toMatchObject({ etaOrTime: `“${said}”`, summary: `“${said}”` });
-      expect(terms.date).toBeUndefined();
-    });
-
-    test.each([
-      ["apart", apart],
-      ["in one sentence", inOne],
-    ])("ends the time of the earlier day, given %s, if they name no new one", (_, earlier) => {
-      const said = "It comes on Thursday 7 January.";
-      const { outcome, terms } = later(earlier, [said, "Confirmed."], { date: 0 });
-      expect(outcome).toMatchObject({
-        classification: "partial",
-        missingAnswers: ["appointment time"],
-      });
-      expect(terms.summary).toBe(`“${said}”`);
-    });
-
-    test.each([
-      ["It comes on January 7.", "january 7", undefined],
-      ["The invoice is from January 6.", "“It comes on Thursday.”", "It comes on Thursday."],
-    ])("replaces them on a call that only asks: %s", (first, date, second) => {
-      const lines = [first, ...(second ? [second] : [])];
-      const outcome = moved("en", lines, undefined, {
-        mandate: { action: "information", requested: ["date", "etaOrTime"] },
-        reading: { appointment: "none" },
-        isCallback: true,
-        previousTerms: inOne,
-        review: {
-          verdict: "answered",
-          commitment: "none",
-          evidence: lines.length - 1,
-          stated: { date: lines.length - 1 },
-        },
-      });
-      expect(outcome.missingAnswers).toEqual(["appointment time"]);
-      const terms = mergeAcceptedTerms(inOne, outcome, "en");
-      expect(terms).toMatchObject({ date, summary: date });
-      expect(terms.etaOrTime).toBeUndefined();
-    });
-
-    test("stands in the follow-up, also if it is quoted", () => {
-      const lines = ["It comes on Thursday 7 January.", "Between ten and twelve.", "Confirmed."];
-      const { outcome } = later(inOne, lines, { date: 0, etaOrTime: 1 });
-      for (const line of lines.slice(0, 2)) expect(outcome.followupEntry).toContain(line);
-    });
-
-    test("ends the earlier ones also if it is too long to be saved", () => {
-      const { outcome, terms } = later(inOne, [long, "Confirmed."], { date: 0, etaOrTime: 0 });
-      expect(outcome.classification).toBe("confirmed");
-      expect(outcome.notes).toContain(long);
-      expect(terms.summary).toBeUndefined();
-    });
-
-    test("is saved as it was scrubbed", () => {
-      const lines = ["Thursday 7 January, the gate code is 4711.", "Between ten and twelve."];
-      const scrubbed = [{ text: "Thursday 7 January, the gate code is [removed]." }, { text: "" }];
-      const { terms } = later(apart, lines, { date: 0, etaOrTime: 1 }, "agreed", scrubbed);
-      expect(terms.date).toBe(`“${scrubbed[0]!.text}”`);
-      expect(JSON.stringify(terms)).not.toContain("4711");
-    });
-
-    test.each([
-      ["apart", apart],
-      ["in one sentence", inOne],
-    ])("leaves the earlier ones, given %s, if it was only offered", (_, earlier) => {
-      const said = ["We could do Thursday 7 January, between ten and twelve."];
-      const { terms } = later(earlier, said, { date: 0, etaOrTime: 0 }, "changed");
-      expect(terms).toMatchObject(earlier);
-      expect(terms.summary).not.toContain("Thursday");
-    });
+    expect(outcome.notes).toContain(lines[1]!);
+    expect(mergeAcceptedTerms(earlier, outcome).date).toBeUndefined();
   });
 
   test("is missing if the review found none, whatever else has a day", () => {
@@ -1942,10 +1865,8 @@ test.each([
         },
       },
     });
-  expect(extractNotice(value).acceptedTerms).toMatchObject({
-    notice: value,
-    minimum: "para dos como mínimo.",
-  });
+  expect(extractNotice(value).acceptedTerms).toEqual({});
+  expect(extractNotice(value).missingAnswers).toEqual(["price"]);
   expect(extractNotice(value).notes).toContain(value);
   expect(extractNotice("inventado").classification).toBe("partial");
 });
@@ -2650,6 +2571,44 @@ describe("answers that only the venue's own words can give", () => {
     },
   );
 
+  test("a part number from an uncited turn cannot settle the errand", () => {
+    const result = extractSpeakerAttributedOutcome(
+      [
+        turn("UserTurnFinal", "The other part is SKU AB123."),
+        turn("UserTurnFinal", "I need to check yours."),
+      ],
+      true,
+      {
+        ...baseContext,
+        mandate: { action: "information", requested: ["partNumber"] },
+        review: { verdict: "answered", evidence: 1, stated: {} },
+      },
+    );
+    expect(result.acceptedTerms.partNumber).toBeUndefined();
+    expect(result.missingAnswers).toEqual(["part number"]);
+  });
+
+  test("without a reader, an inferred code nobody said literally stays out of the report", () => {
+    const result = extractSpeakerAttributedOutcome(
+      [turn("UserTurnFinal", "Il codice è tre uno otto.")],
+      true,
+      {
+        ...baseContext,
+        mandate: { action: "information", requested: ["confirmationReference"] },
+        review: {
+          verdict: "answered",
+          venueLanguage: "it-IT",
+          evidence: 0,
+          stated: { confirmationReference: 0 },
+          codes: [{ code: "318", sure: true }],
+        },
+      },
+    );
+    expect(result.acceptedTerms.confirmationReference).toBeUndefined();
+    expect(result.notes).toContain("tre uno otto");
+    expect(result.notes).not.toContain("318");
+  });
+
   test("a quoted reference replaces only the previous reference", () => {
     const earlier = { ...prior, price: "45 euros", minimum: "minimum four" };
     const line = "Your claim reference is blue umbrella.";
@@ -2688,7 +2647,7 @@ describe("answers that only the venue's own words can give", () => {
         review: { verdict: "answered", evidence: 0, stated: { price: 0, etaOrTime: 1 } },
       },
     );
-    expect(result.etaOrTime).toContain(lines[1]!);
+    expect(result.etaOrTime).toBeUndefined();
     expect(result.notes).toContain(lines.join(" "));
   });
 
@@ -2776,8 +2735,8 @@ describe("answers that only the venue's own words can give", () => {
 });
 
 test.each([
-  ["en", "We are closed today, I will call you back tomorrow.", 2880],
-  ["es-ES", "Hoy no puedo mirarlo, te llamo mañana.", 2880],
+  ["en", "We are closed today, I will call you back tomorrow.", 1440],
+  ["es-ES", "Hoy no puedo mirarlo, te llamo mañana.", 1440],
   ["it-IT", "Domani siamo chiusi, la richiamo la settimana prossima.", 11520],
   ["en", "I'll call you in 20 minutes, sorry, in two hours.", 120],
   [
@@ -2785,9 +2744,9 @@ test.each([
     "Ahora mismo está en el banco; te llamamos en un par de horas cuando lo revisemos.",
     120,
   ],
-  ["it-IT", "Il codice è 4702. La richiamo tra venti minuti.", 20],
+  ["it-IT", "Il codice è 4702. La richiamo tra venti minuti.", 30],
   ["it-IT", "Verifico e poi la richiamo.", undefined],
-  ["it-IT", "La richiamo tra un'ora e mezza.", 90],
+  ["it-IT", "La richiamo tra un'ora e mezza.", 120],
   ["en", "I'll call this afternoon.", 480],
 ] as const)(
   "only the review determines the wait for a %s callback (%#)",
