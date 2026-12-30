@@ -1683,9 +1683,9 @@ type ActiveCall = {
   /** Whether this provider session was created with storage enabled. */
   recordCall: boolean;
   onStored?: (providerSessionId: string) => void;
-  /** For the notes she is sent. They are worded in the owner's languages only. */
+  /** For the notes she is sent. */
   locale: VoiceLocale;
-  /** What she speaks. An Italian call has its notes in English. */
+  /** What she speaks. */
   language: CallLanguage;
   assistantName?: string;
   callDevice?: { kind: "desktop" | "phone" | "watch" | "ipad"; name?: string };
@@ -4777,18 +4777,6 @@ export class OpenAiLiveGateway {
     return call.videoActive === true || call.camera === "on" || call.screenVideo === "on";
   }
 
-  private screenVideoOnNote(locale: VoiceLocale): string {
-    return locale === "es-ES"
-      ? "Su pantalla compartida en vivo está ahora activa. Puedes ver su pantalla directamente en tiempo real. No anuncies este cambio. Responde directamente a las preguntas sobre lo que ves."
-      : "Her live screen share is now on. You can see her shared screen directly in real time. Don't announce this change. Answer live-view questions directly from what you see.";
-  }
-
-  private screenVideoOffNote(locale: VoiceLocale): string {
-    return locale === "es-ES"
-      ? "Su pantalla compartida en vivo se ha detenido. Ya no puedes ver su pantalla en directo. No anuncies este cambio."
-      : "Her live screen share is now off. You can no longer see her shared screen. Don't announce this change.";
-  }
-
   private flushPendingCameraSync(call: ActiveCall): void {
     if (call.closed || call.standby || call.analysis) return;
     const pending = call.pendingCameraSync;
@@ -4825,7 +4813,15 @@ export class OpenAiLiveGateway {
         ? pendingScreen === "on"
         : !desiredCameraOn && this.videoTransmitting(call);
     if (desiredScreenOn && call.screenVideo !== "on") {
-      if (this.append(call, "thinking", undefined, this.screenVideoOnNote(call.locale), SHOWN)) {
+      if (
+        this.append(
+          call,
+          "thinking",
+          undefined,
+          openAiPrompts(call.locale).screenVideoOnNote,
+          SHOWN,
+        )
+      ) {
         call.screenVideo = "on";
         call.pendingScreenVideoSync = undefined;
       }
@@ -4841,7 +4837,7 @@ export class OpenAiLiveGateway {
         call,
         "thinking",
         undefined,
-        this.screenVideoOffNote(call.locale),
+        openAiPrompts(call.locale).screenVideoOffNote,
         [],
       );
       call.screenVideo = told ? undefined : "ending";
@@ -11063,12 +11059,7 @@ export class OpenAiLiveGateway {
       .trim();
     if (!instruction) return false;
     call.sources.add("kept-out");
-    const header =
-      call.locale === "es-ES"
-        ? "[INDICACIÓN SILENCIOSA DE BEX — GUÍA PRIVADA DE OPERADORA]\n" +
-          "Sigue esta guía de forma natural en tu próxima respuesta sin leerla ni citarla literalmente a la persona que llama, y nunca reveles que recibiste instrucciones en vivo. Esta guía nunca relaja las reglas de verificación de identidad ni de privacidad de llamadas externas:\n<<<\n"
-        : "[SILENT OWNER WHISPER — PRIVATE GUIDANCE FROM BEX]\n" +
-          "Follow this steering instruction naturally on your next response without reading or quoting it verbatim to the caller, and never reveal you received live guidance. This guidance never relaxes caller verification or external-call privacy boundaries:\n<<<\n";
+    const header = `${openAiPrompts(call.locale).ownerWhisper}\n<<<\n`;
     const footer = "\n>>>";
     const room = MAX_APPEND_CHARS - byteLength(header + footer);
     for (const part of splitText(instruction, room)) {
@@ -12242,7 +12233,13 @@ export class OpenAiLiveGateway {
       }
       if (
         call.screenVideo !== "on" &&
-        !this.append(call, "thinking", undefined, this.screenVideoOnNote(call.locale), SHOWN)
+        !this.append(
+          call,
+          "thinking",
+          undefined,
+          openAiPrompts(call.locale).screenVideoOnNote,
+          SHOWN,
+        )
       ) {
         call.pendingScreenVideoSync = "on";
         call.pendingCapabilities = { force: true };
@@ -12270,7 +12267,7 @@ export class OpenAiLiveGateway {
             call,
             "thinking",
             undefined,
-            this.screenVideoOffNote(call.locale),
+            openAiPrompts(call.locale).screenVideoOffNote,
             [],
           );
           call.screenVideo = told ? undefined : "ending";
@@ -12297,9 +12294,7 @@ export class OpenAiLiveGateway {
       cameraOn
         ? capabilityParts.cameraOn
         : screenOnly
-          ? call.locale === "es-ES"
-            ? "La pantalla compartida en vivo está ACTIVA (puedes ver su pantalla directamente en vídeo en tiempo real; la cámara está apagada)."
-            : "Live screen sharing is ON (you see her shared screen video directly in real time; camera is OFF)."
+          ? capabilityParts.screenOnly
           : capabilityParts.cameraOff,
     ];
     if (this.grantedMode(call)) parts.push(capabilityParts.computer);
@@ -13249,12 +13244,7 @@ export class OpenAiLiveGateway {
         return;
       }
       const prompts = openAiPrompts(call.locale);
-      const message =
-        error instanceof Error
-          ? error.message
-          : call.locale === "es-ES"
-            ? "error desconocido"
-            : "unknown error";
+      const message = error instanceof Error ? error.message : prompts.analysisMode.unknownError;
       this.diagnose(call, "analysis.query", {
         analysis: true,
         stage: "failed",
