@@ -29,7 +29,8 @@ export type CardClosed =
   /** The owner said yes, and the helper did not repeat the call. */
   | "unused";
 
-const NOT_SENT: Record<VoiceLocale, Partial<Record<CardClosed, string>>> = {
+type AfterYes = Extract<CardClosed, "replaced" | "changed" | "account" | "file" | "unused">;
+const NOT_SENT: Record<VoiceLocale, Record<AfterYes, string>> = {
   en: {
     replaced: "Nobody knew by then whether the same message had gone out another way",
     changed: "What would have gone out by then was not what they had approved",
@@ -90,7 +91,8 @@ export function notSent(
     differs?: Words;
   },
 ): string | undefined {
-  const why = closed && (sendsMessage ? NOT_SENT : NOT_DONE)[locale][closed];
+  const whys: Partial<Record<CardClosed, string>> = (sendsMessage ? NOT_SENT : NOT_DONE)[locale];
+  const why = closed && whys[closed];
   if (!why) return undefined;
   if (locale === "it-IT") {
     const changes = differs?.[locale] ? ` Cosa è cambiato: ${differs[locale]}.` : "";

@@ -22,7 +22,10 @@ const EN = {
   agreesLimited: "What the goal says. Every price, fee and replacement comes back to you first.",
   agreesToGoal:
     "What the goal says. A deposit, a card guarantee, a cancellation charge, an unexpected fee or a replacement comes back to you first.",
-  commitments: { purchase: "a purchase", booking: "a booking" } as Record<Commitment, string>,
+  commitments: { purchase: "a purchase", booking: "a booking" } satisfies Record<
+    Commitment,
+    string
+  >,
   or: " or ",
   spends: "Spend at most",
   spendsNothing: "Nothing. No amount was set, so whatever costs money comes back to you first.",
@@ -49,7 +52,7 @@ const EN = {
     partNumber: "a part number",
     notice: "how much notice they need",
     minimum: "the minimum order",
-  } as Record<Asked, string>,
+  } satisfies Record<Asked, string>,
   name: "If they need your name",
   when: "When",
   onceApproved: "Once you approve.",

@@ -946,7 +946,9 @@ const visible = (text: string, unseen = HIDDEN_CONTROL_CHARS) =>
 export const shownLine = (text: string, fallback: string) =>
   visible(text).replace(LINE_BREAK_CHARS, " ").replace(/\s+/g, " ").trim() || fallback;
 
-const ARGUMENT_TEXTS = defineLocaleCatalog({
+const ARGUMENT_TEXTS = defineLocaleCatalog<
+  Record<"none" | "unnamed" | "empty" | "detail" | "also", string>
+>({
   en: {
     none: "(no arguments)",
     unnamed: "A name",

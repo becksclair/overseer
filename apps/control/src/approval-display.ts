@@ -6,7 +6,7 @@ export const HIDDEN_CONTROL_CHARS =
   /(?![\t\r\n\u200C\u200D])[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Cn}\u034F\u115F\u1160\u3164\uFFA0]/gu;
 export const LINE_BREAK_CHARS = /[\t\r\n\p{Zl}\p{Zp}]+/gu;
 
-const HIDDEN = defineLocaleCatalog({
+const HIDDEN = defineLocaleCatalog<Record<"whole" | "part", string>>({
   en: {
     whole: "hidden, because its name looks like that of a password or sign-in code",
     part: "partly hidden, because that part looks like a password or sign-in code",

@@ -717,14 +717,14 @@ function changedLines(approved: string, now: string): Reason[] {
 /** Details omitted from the short label on a card. */
 function recipientDetails(message: OutgoingMessage, locale: VoiceLocale) {
   if ("recipient" in message) {
-    const kinds = {
+    const kinds: Record<VoiceLocale, Record<typeof message.recipient.kind, string>> = {
       en: { person: "person", group: "group", self: "self" },
       "es-ES": { person: "persona", group: "grupo", self: "yo" },
       "it-IT": { person: "persona", group: "gruppo", self: "me stesso" },
     };
     return comma.format([kinds[locale][message.recipient.kind], ...recipients(message)]);
   }
-  const fields = {
+  const fields: Record<VoiceLocale, Record<"to" | "cc" | "bcc", string>> = {
     en: { to: "To", cc: "Cc", bcc: "Bcc" },
     "es-ES": { to: "Para", cc: "Cc", bcc: "Cco" },
     "it-IT": { to: "A", cc: "Cc", bcc: "Ccn" },

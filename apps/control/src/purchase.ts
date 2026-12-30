@@ -244,7 +244,9 @@ export function checkPurchase(args: unknown, forObjective = false) {
   return { changed, order };
 }
 
-const ORDER_LABELS = defineLocaleCatalog({
+const ORDER_LABELS = defineLocaleCatalog<
+  Record<"shop" | "items" | "total" | "delivery" | "pay_with" | "commits_to" | "changed", string>
+>({
   en: {
     shop: "Shop",
     items: "Items",

@@ -251,7 +251,9 @@ export const NEEDS_OWNERS_WORDS =
   "Nothing was done. Only the owner's own words can ask for this, and they have said nothing since the last reply.";
 
 /** What the cards of these tools call what they are about. */
-export const OWN_CARD_LABELS = defineLocaleCatalog({
+export const OWN_CARD_LABELS = defineLocaleCatalog<
+  Record<"reminder" | "now" | "next" | "instruction", string>
+>({
   en: {
     reminder: "Reminder",
     now: "The instruction now",
