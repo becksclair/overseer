@@ -915,7 +915,7 @@ describe("the day that was asked for", () => {
 
     test.each([
       ["It comes on January 7.", "january 7", undefined],
-      ["No longer January 6.", "“It comes on Thursday.”", "It comes on Thursday."],
+      ["The invoice is from January 6.", "“It comes on Thursday.”", "It comes on Thursday."],
     ])("replaces them on a call that only asks: %s", (first, date, second) => {
       const lines = [first, ...(second ? [second] : [])];
       const outcome = moved("en", lines, undefined, {
