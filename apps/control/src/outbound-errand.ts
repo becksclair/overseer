@@ -7914,9 +7914,10 @@ export class OutboundErrandOrchestrator {
             "owner, the email and the messages for the confirmation of a booking or what somebody wrote " +
             "about it, and the calendar for all the times that suit the owner on every day that would do. " +
             "Put what belongs to this matter into contextNotes. The caller reads them as her own " +
-            "knowledge, so an answer that is there is given at once, without keeping anybody waiting. On " +
-            "the call you can look up everything that you can look up here, also a message that arrives " +
-            "meanwhile. " +
+            "knowledge, so an answer that is there is given at once, without keeping anybody waiting. " +
+            "The number is dialled from here, so whoever answers is the place itself: when it asks for " +
+            "the code that it sent for this very matter, she can say it. On the call you can look up " +
+            "everything that you can look up here, also a message that arrives meanwhile. " +
             "couldNotRead names what gave no answer. Tell the owner if that matters.",
           inputSchema: ownerErrandArgsSchema,
           validateRawArguments: true as const,
