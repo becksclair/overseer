@@ -333,32 +333,48 @@ type Part = { text: string; unclear?: boolean; named?: string; isSpelled?: boole
 /** Whether these only say all of `code` again, or its digits or letters: "QF-3085, Q for Quebec". */
 function saysAgain(parts: Part[], code: string): boolean {
   const letters = code.replaceAll(/\d/gu, "");
-  const digits = code.replaceAll(/\D/gu, "");
+  const again = [code, code.replaceAll(/\D/gu, ""), ...(letters.length > 1 ? [letters] : [])];
   const isSpelled = parts.every((part) => part.isSpelled);
   return [
     parts.map(({ text }) => text).join(""),
     parts.map(({ text, named }) => named ?? text).join(""),
   ].some((said) => {
     if (isSpelled && letters.startsWith(said)) return true;
-    const again = letters.length > 1 ? [code, digits, letters] : [code];
-    return new RegExp(`^(?:${again.join("|")})*$`, "u").test(said);
+    // A pattern for this tries every way to split a long row of repeats. One pass is enough.
+    for (let at = 0; at < said.length;) {
+      const next = again.find((one) => said.startsWith(one, at));
+      if (!next) return false;
+      at += next.length;
+    }
+    return true;
   });
 }
 
 /**
- * A code that stands there written as one, if all beside it says it again. Joined to it, that would
- * make another code: "QF-3085: Q for Quebec, F for Foxtrot, three zero eight five".
+ * A code that stands there written as one, if what is beside it says it again. Joined to it, that
+ * would make another code: "QF-3085: Q for Quebec, F for Foxtrot, three zero eight five". An
+ * ordinary word can look like a letter at either end: "will be QF-3085", "OK?".
  */
 function saidAgain(parts: Part[], isApart: (part: Part) => boolean): Part[] | undefined {
   for (let from = 0, to = 0; from < parts.length; from = to) {
     to = from + 1;
     while (to < parts.length && !isApart(parts[to]!)) to += 1;
-    const one = parts.slice(from, to);
-    const code = one.map(({ text }) => text).join("");
+    const code = parts
+      .slice(from, to)
+      .map(({ text }) => text)
+      .join("");
     // Shorter figures can be a group of a longer number: "4567 4567".
-    const isWhole = /^(?=.*[A-Z])(?:\D*\d){3}|^\d{5}/u.test(code);
-    if (isWhole && [parts.slice(0, from), parts.slice(to)].every((rest) => saysAgain(rest, code)))
-      return one;
+    if (!/^(?=.*[A-Z])(?:\D*\d){3}|^\d{5}/u.test(code)) continue;
+
+    const isBefore = (first: number) => saysAgain(parts.slice(first, from), code);
+    const isAfter = (last: number) => saysAgain(parts.slice(to, last), code);
+    let first = 0;
+    while (!isBefore(first) && parts[first]!.unclear && isApart(parts[first + 1]!)) first += 1;
+    let last = parts.length;
+    while (!isAfter(last) && parts[last - 1]!.unclear && isApart(parts[last - 1]!)) last -= 1;
+    // A word right beside the code may still belong to it.
+    if ((first < from || last > to) && isBefore(first) && isAfter(last))
+      return parts.slice(first < from ? from : 0, last > to ? to : parts.length);
   }
   return undefined;
 }
