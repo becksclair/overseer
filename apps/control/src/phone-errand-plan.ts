@@ -1,3 +1,4 @@
+import { answeredTerms } from "./phone-outcome-extractor.ts";
 import type { PhoneErrandStore } from "./phone-errand-store.ts";
 import { createHash } from "node:crypto";
 import type { PhoneErrandMandate, PhoneErrandRecord, SessionPlanItem } from "@overseer/protocol";
@@ -39,8 +40,8 @@ export function planScope(
 }
 
 export function remainingFacts(errand: PhoneErrandRecord) {
-  const facts = errand.acceptedTerms;
-  return (errand.brief?.mandate?.requested ?? []).filter((key) => !facts?.[key]);
+  const facts = answeredTerms(errand.acceptedTerms);
+  return (errand.brief?.mandate?.requested ?? []).filter((key) => !facts[key]);
 }
 
 export function phoneProgress(errand: PhoneErrandRecord) {

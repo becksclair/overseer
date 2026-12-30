@@ -2358,7 +2358,6 @@ describe("an ordinary errand after take-over, an unclear call, or a status check
       expect(call.judgedBack.at(-1)).toMatchObject({
         goal: inDoubt ? "Check existing status only; no new commitments." : before.goal,
         authority: inDoubt ? "status" : "transaction",
-        onlyQuoted: true,
         venueRangBack: !inDoubt,
       });
       const after = call.ledger.phoneErrands.getErrand(call.errandId)!;

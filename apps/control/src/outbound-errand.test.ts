@@ -2055,6 +2055,7 @@ describe("production escalation decision cards after call disconnect", () => {
     const orchestrator = createOrchestrator({
       judgeErrand: async ({ turns }) => ({
         verdict: "callback",
+        callbackWithin: 120,
         evidence: turns.findLastIndex((t) => t.speaker === "venue"),
       }),
       getPhoneLineSettings: () => makeSettings({ ownerPhoneNumbers: [OWNER_NUMBER] }),
@@ -5818,6 +5819,10 @@ test("restaurant rehearsal hands over the quote privately without callbacks, cal
   const chats: OwnerChatDeliveryInput[] = [];
   const orchestrator = createOrchestrator({
     judgeErrand: async ({ prices }) => ({
+      conditions: {
+        minimum: { turn: 1, value: "mínimo dos." },
+        notice: { turn: 3, value: "con una hora de antelación" },
+      },
       price: prices?.at(-1),
       verdict: "answered",
       evidence: 1,
