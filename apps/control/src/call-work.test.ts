@@ -1565,57 +1565,6 @@ for (const who of ["she", "the yard"])
     expect(exchange.split("There is no such tool here")).toHaveLength(3);
   });
 
-const RING: Call = ["ring_venue_again", { what_is_wrong: "Friday at five is taken." }];
-
-test("she can have a place rung again for what turns out wrong after the call, and only then", async () => {
-  const { work, call, reports } = await books();
-  await call.ask("They have booked it.", [RING, { says: "Noted." }]);
-  expect(work.exchange().at(-1)).toContain("There is no such tool here");
-  work.follow([RING, { says: "Friday at five clashes with the ferry. I am ringing them again." }]);
-  await call.hangUp();
-  await until(() => reports().length > 0);
-  expect(reports()).toEqual([expect.stringMatching(/\(Still open\).*clashes with the ferry/su)]);
-  const [errand] = work.ledger.phoneErrands.listErrands({ limit: 9 });
-  expect(errand).toMatchObject({ brief: { toPutRight: "Friday at five is taken." } });
-});
-
-test("a helper that still runs is worth waiting for only while there is a call", async () => {
-  const { work, owner, call, reports } = await books();
-  /** How often she was told that one runs, and how often that her answer ends the wait for it. */
-  const seen = () =>
-    ['"status":"running"', "A worker here still runs"].map(
-      (text) => work.exchange().join("\n").replaceAll("\\", "").split(text).length - 1,
-    );
-  await owner.say("typed", "Remember the tide.", [], [has("remember The tide"), { says: "Yes." }]);
-  await until(() => areDone(work));
-  expect(seen()).toEqual([1, 0]);
-
-  await call.ask("Save it.", [has("remember Lift on Friday"), { says: "It is being saved." }]);
-  await until(() => areDone(work));
-  await call.ask("Is it saved?", [["list_agents", {}], { says: "It is saved." }]);
-  expect(seen()).toEqual([2, 1]);
-
-  work.follow([has("remember The ferry on Friday"), { says: "It is in the calendar." }]);
-  await call.hangUp();
-  await until(() => reports().length > 0);
-  expect(seen()).toEqual([3, 1]);
-});
-
-test("nobody is worth waiting for once she has hung up, even before the line is closed", async () => {
-  const { work, call } = await books({
-    // The phone has yet to end the call.
-    phoneCallControl: { async endCall() {}, async sendDtmf() {} },
-  });
-  await call.ask("They said goodbye.", [
-    HANG_UP,
-    has("remember Lift on Friday"),
-    { says: "It is being saved." },
-  ]);
-  const exchange = work.exchange().join("\n").replaceAll("\\", "");
-  expect(exchange).toContain('"status":"running"');
-  expect(exchange).not.toContain("A worker here still runs");
-});
-
 test("whoever writes the report knows which finding is the last look at the calendar", async () => {
   const { given, writeCallWork } = writer(async () => "It is in your calendar.");
   const { work, call, reports } = await books({ writeCallWork });

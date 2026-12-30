@@ -10,17 +10,14 @@ export function planScope(
   sessionId: string,
   generation: number | undefined,
   mandate?: PhoneErrandMandate,
-  /** The objective as a call of this errand has just closed it. Untouched since, it counts as open. */
-  closed?: SessionPlanItem,
 ) {
   if (!mandate?.planItemId && !mandate?.dependsOn?.length) return {};
   if (!store || !generation) return { error: "Cannot verify the private plan." };
   const items = store.getPlan(sessionId, generation).items;
   const objective = items.find((i) => i.id === mandate.planItemId);
-  const isClosed = objective?.status === "done" || objective?.status === "blocked";
   if (
     mandate.planItemId &&
-    (!objective || (isClosed && JSON.stringify(objective) !== JSON.stringify(closed)))
+    (!objective || objective.status === "done" || objective.status === "blocked")
   )
     return { error: "The plan objective is no longer open. Reassess the plan before calling." };
   const dependencies = mandate.dependsOn?.map((id) => items.find((i) => i.id === id)) ?? [];
@@ -159,7 +156,6 @@ export function privateObjective(
     context: { objective: objective.text, notes: objective.notes, evidence },
   };
 }
-/** Returns the objective as it is then, if this closed it. */
 export function applyObjectiveReview(
   records: PhoneErrandStore,
   store: SessionPlanStore | undefined,
@@ -167,7 +163,7 @@ export function applyObjectiveReview(
   generation: number | undefined,
   snapshot: ReturnType<typeof privateObjective>,
   resolved: boolean | undefined,
-): SessionPlanItem | undefined {
+) {
   if (
     !store ||
     !generation ||
@@ -176,50 +172,24 @@ export function applyObjectiveReview(
     errand.state !== "confirmed" ||
     remainingFacts(errand).length
   )
-    return undefined;
+    return;
   const current = privateObjective(records, store, errand, generation);
   if (
     !current ||
     current.id !== snapshot.id ||
     JSON.stringify(current.context) !== JSON.stringify(snapshot.context)
   )
-    return undefined;
+    return;
   const complete =
     resolved &&
     current.context.evidence.every((item) =>
       ["confirmed", "declined", "failed", "cancelled", "unanswered"].includes(item.state),
     );
-  const result = store.applyOps({
+  store.applyOps({
     voiceSessionId: errand.originatingSessionId,
     threadGeneration: generation,
     expectedRevision: current.revision,
     updatedBy: "kate",
     ops: [{ op: "update", id: current.id, status: complete ? "done" : "in_progress" }],
   });
-  return complete && result.ok
-    ? result.plan.items.find((item) => item.id === current.id)
-    : undefined;
-}
-
-/** Opens what a call of this errand had settled, because its result does not suit the owner. */
-export function reopenInPlan(
-  store: SessionPlanStore | undefined,
-  errand: PhoneErrandRecord,
-  closed: SessionPlanItem | undefined,
-) {
-  const { brief, errandId, originatingSessionId: voiceSessionId } = errand;
-  const threadGeneration = brief?.originatingGeneration;
-  if (!store || !threadGeneration) return;
-  const plan = store.getPlan(voiceSessionId, threadGeneration);
-  const ops = plan.items
-    .filter(({ id, status }) => status === "done" && (id === closed?.id || id === errandId))
-    .map(({ id }) => ({ op: "update" as const, id, status: "in_progress" as const }));
-  if (ops.length)
-    store.applyOps({
-      voiceSessionId,
-      threadGeneration,
-      expectedRevision: plan.revision,
-      updatedBy: "kate",
-      ops,
-    });
 }

@@ -868,7 +868,7 @@ const BEFORE_YOU_ANSWER =
   "A worker here still runs. The voice on the line gets its result only through your answer to this request, so if the other person waits for it, you have told them to hold, or it is still checking whether what was agreed suits the owner, call wait_agent before you answer: a clash can be put right only while the call goes on. The conversation goes on meanwhile. After your answer it still finishes its job, and what comes of that reaches the owner alone.";
 type RunningAgent = { status?: string };
 
-/** Says next to a worker that still runs what her answer ends, while there is a call. */
+/** Says next to a worker that still runs what her answer ends. A call can be over before it is. */
 function remindingToWait(reply: unknown) {
   const { data } = (reply ?? {}) as { data?: RunningAgent & { agents?: RunningAgent[] } };
   const isRunning = (data?.agents ?? [data]).some((agent) => agent?.status === "running");
@@ -2772,8 +2772,6 @@ export class BrainSubagentCoordinator {
       trustTier?: TrustTier;
       /** The jobs come from a call with somebody else, whose words can be in them. */
       briefedOnCall?: boolean;
-      /** Whether somebody else is on the line who could still be told what a worker finds. */
-      isOnCall?(): boolean;
       authorizePluginCall?: PortableMcpCallAuthorization;
     } & SessionChannelContext & { session?: SessionChannelContext },
   ): OperatorToolBinding {
@@ -3172,7 +3170,7 @@ export class BrainSubagentCoordinator {
         const began = new Date().toISOString();
         const reply = await binding.invoke(name, rawArgs, call);
         if (isCurrent() || name === CLOSE_AGENT_TOOL_NAME)
-          return params.isOnCall?.() ? remindingToWait(reply) : reply;
+          return params.briefedOnCall ? remindingToWait(reply) : reply;
         // The session changed hands while a worker ran, so this reply is not for whoever has it now.
         if (!ephemeralReplay) {
           const thread = `${sessionId}/${threadGeneration}`;

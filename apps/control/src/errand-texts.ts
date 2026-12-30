@@ -41,8 +41,6 @@ const EN = {
     open: "Open",
     notes: "Notes",
     saidYes: (offer: string) => `You said yes to: ${offer}`,
-    ringsAgain: (at: string) =>
-      `This does not suit you after all, so I am ringing them again to change it (${at}).`,
     /** Nobody on the call heard it, so it must not read like something said or agreed there. */
     unsaid: "Not said on the call. I looked this up or did it myself:",
     looked: "What it says of the calendar comes from looking at it after the call.",
@@ -293,7 +291,6 @@ const EN = {
     partialOpen: (words: string) => `Partial confirmation — still open: ${words}`,
     partialFrom: (venue: string) => `Partial confirmation from ${venue}; review remaining details`,
     callAgain: "Decide whether to call again.",
-    stillStands: (terms: string) => `What was agreed before still stands there: ${terms}`,
     nothingAgreed: NOTHING_AGREED,
     unchecked:
       "The result could not be checked, so it is unknown whether anything was settled. Ask the venue before repeating the errand.",
@@ -400,8 +397,6 @@ const ES: ErrandTexts = {
     open: "Pendiente",
     notes: "Notas",
     saidYes: (offer) => `Dijiste que sí a: ${offer}`,
-    ringsAgain: (at) =>
-      `Al final no te viene bien, así que vuelvo a llamar para cambiarlo (${at}).`,
     unsaid: "No se dijo en la llamada. Lo miré o lo hice yo:",
     looked: "Lo que dice del calendario viene de haberlo mirado después de la llamada.",
     restInChat: "El resto está en el chat, en el informe de esta llamada.",
@@ -650,7 +645,6 @@ const ES: ErrandTexts = {
     partialOpen: (words) => `Confirmado en parte. Sigue pendiente: ${words}`,
     partialFrom: (venue) => `${venue} lo confirmó en parte. Revisa lo que queda`,
     callAgain: "Decide si hay que volver a llamar.",
-    stillStands: (terms) => `Lo que se acordó antes sigue en pie allí: ${terms}`,
     nothingAgreed: NADA_ACORDADO,
     unchecked:
       "No se pudo comprobar el resultado, así que no se sabe si quedó algo cerrado. Pregunta al local antes de repetir el encargo.",

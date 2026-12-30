@@ -2071,7 +2071,7 @@ type DispatchStart = {
   /** What the call with somebody else that asked for it went by then. */
   externalPhone?: AskedBy["externalPhone"];
   /** That call is over, and this is what its work gets one more turn for. */
-  afterCall?: Pick<AfterCallTurn, "note" | "ringAgain"> & { stands: () => boolean };
+  afterCall?: { note: string; stands: () => boolean };
   /** What the call shared of the calendar when the request began, for one that goes on later. */
   callCalendar?: CallCalendarRead | undefined;
   foregroundTools?: {
@@ -9372,7 +9372,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                         afterCall: {
                           ownerHolds: () => !closing && afterCall?.stands() !== false,
                           jobRuns: () => isUnderWay() && afterCall?.stands() !== false,
-                          ringAgain: afterCall?.ringAgain,
                         },
                       }),
                       previousTask: previousTaskOf(claimed),
@@ -20608,7 +20607,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     moveCards(sessionId);
     dispatchPending(ledger.taskDispatchForCommand(commandId)!, {
       externalPhone: connection.externalPhone,
-      afterCall: { note: turn.note, ringAgain: turn.ringAgain, stands },
+      afterCall: { note: turn.note, stands },
       foregroundTools: {
         scope: { ...connection.toolContext!, taskId: jobId, dispatchId: commandId },
         trigger: "read-only",
