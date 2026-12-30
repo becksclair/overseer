@@ -170,33 +170,44 @@ test.each([
 test.each([
   {
     locale: "en",
+    persona: "kate-public",
     tells: "such as where a parcel may be left or when Rebecca is in",
+    home: "when she is available or at home: that you can say",
     waits: "Only the address and what opens the door wait until",
     asked: "that comes up only if they ask for it",
   },
   {
     locale: "es-ES",
+    persona: "marta-public",
     tells: "como dónde se puede dejar un paquete o cuándo está Rebecca en casa",
+    home: "es cuándo puede o cuándo está en casa, y eso sí lo puedes decir",
     waits: "Solo la dirección y lo que abre la puerta esperan a que",
     asked: "eso sale solo si lo pide",
   },
   {
     locale: "it-IT",
+    persona: "renata-public",
     tells: "come dove si può lasciare un pacco o quando Rebecca è in casa",
+    home: "quando può o quando è in casa, e questo puoi dirlo",
     waits: "Solo l'indirizzo e quello che apre il portone aspettano che",
     asked: "se ne parla solo se lo chiede",
   },
 ] as const)(
   "a courier is told what the delivery needs, and hears of a limit only when it is reached ($locale)",
-  ({ locale, tells, waits, asked }) => {
+  async ({ persona, tells, home, waits, asked }) => {
+    const skyphoneSkills = await loadSkyphoneSkills();
     for (const courierCheckAvailable of [false, true]) {
-      const context = buildPhoneCallContextBlock({
+      const { instructions } = buildExternalPublicPhoneInstructions({
+        persona: loadBundledPersonas().get(persona),
+        phoneLine: { martaSurname: "", kateSurname: "" },
         callDirection: "inbound",
-        locale,
+        skyphoneSkills,
         allowOwnerEscalation: false,
         courierCheckAvailable,
       });
-      for (const words of [tells, waits, asked]) expect(context.split(words)).toHaveLength(2);
+      // Her persona may not forbid what the rules of the call allow.
+      for (const words of [tells, home, waits, asked])
+        expect(instructions.split(words)).toHaveLength(2);
     }
   },
 );

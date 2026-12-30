@@ -675,42 +675,49 @@ async function raceWithAbort<T>(signal: AbortSignal, work: () => Promise<T>): Pr
   }
 }
 
-/** What the check found and what is still open. What she may tell a caller is in the rules of the call. */
+/** What the check compared and found. What she may tell a caller is in the rules of the call. */
 function buildGuidance(params: {
   matchStatus: CourierDeliveryMatchStatus;
   requiresAdditionalCorroboration: boolean;
   incomplete?: boolean;
   /** What of the caller's words the check could use. */
-  used: { recipientName?: string; carrier?: string; merchant?: string; orderRefSuffix?: string };
-  /** Nothing that the caller said is about a parcel, so there was nothing to compare. */
+  used: {
+    recipientName?: string;
+    carrier?: string;
+    merchant?: string;
+    orderRefSuffix?: string;
+    deliveryWindow?: CourierDeliveryWindow;
+    itemCategory?: string;
+  };
+  /** The check had nothing about the parcel, so it compared no records. */
   nothingToCompare?: boolean;
 }): string {
   const { used } = params;
-  const open = [
-    !used.recipientName && "the name on the label",
-    !used.carrier && "the carrier",
-    !used.merchant && "the sender",
-    !used.orderRefSuffix && "the order reference",
-  ].filter(Boolean);
-  const without = open.length ? ` The check was made without ${open.join(", ")}.` : "";
+  const cutShort = params.incomplete
+    ? " The email search was cut short, so there can be records that were not read."
+    : "";
   const placement =
-    " It does not look for where parcels go. That may be in the owner's notes or messages.";
+    " This check does not look for where parcels go. That may be in the owner's notes or messages.";
   if (params.nothingToCompare)
-    return `Nothing has been compared yet, as nothing about the parcel is known.${without}${placement}`;
+    return `No records were compared, because the check had no carrier, sender, delivery time, kind of parcel or order reference that it can use. A reference needs at least four letters or digits.${placement}`;
+  const details = [
+    used.recipientName && "the name on the label",
+    used.carrier && "the carrier",
+    used.merchant && "the sender",
+    used.orderRefSuffix && "the order reference",
+    used.deliveryWindow && "the delivery time",
+    used.itemCategory && "the kind of parcel",
+  ].filter(Boolean);
+  const basis = ` The check went by ${details.join(", ")}, as far as a record has them.${cutShort}`;
   if (params.matchStatus === "matched_expected")
-    return params.requiresAdditionalCorroboration
-      ? `An expected delivery fits, but too little was said to tell whether this is it.${without}`
-      : "This is a delivery that is expected. What the caller said fits it in more than one detail.";
+    return (
+      (params.requiresAdditionalCorroboration
+        ? "A record of a delivery fits, but too few details could be matched to tell whether it is this one."
+        : "A record of a delivery fits what the caller said in more than one detail.") + basis
+    );
   if (params.matchStatus === "ambiguous_multiple")
-    return `More than one expected delivery fits, and it is open which one this is.${without}`;
-  return (
-    "No expected order fits what the caller said. A gift or an order that nobody wrote down does not show here, so the delivery can still be real." +
-    (params.incomplete
-      ? " The email search was cut short, so an order can have been missed."
-      : "") +
-    without +
-    placement
-  );
+    return `Several records fit about equally well. They can be different deliveries or several notices about one.${basis}`;
+  return `None of the records that were read fits.${basis} A gift or an order that nobody wrote down has no record, so the delivery can still be real.${placement}`;
 }
 
 /**
