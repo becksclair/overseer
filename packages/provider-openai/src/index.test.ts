@@ -6704,52 +6704,73 @@ describe("Decisions judges", () => {
   });
 
   describe("word of a silence on a phone call", () => {
-    const silent = "Nadie ha dicho nada.";
-    const start = async () => {
+    afterEach(() => setSystemTime());
+
+    const silent = "Hay silencio.";
+    /** Longer than any test takes, so that only `at` lets it pass. */
+    const QUIET = 60_000;
+    /** When the line comes back, after a hold that swallowed their goodbyes. */
+    const BACK = 2 * QUIET;
+
+    /** `begins` is what she says as the line comes back. */
+    const start = async (begins?: string) => {
+      const zero = Date.now();
+      const at = (ms: number) => setSystemTime(new Date(zero + ms));
       const live = harness({
         sessionChannel: "phone_call",
-        timing: { idleNudgeQuietMs: 50, userTurnGapMs: 20 },
+        timing: { idleNudgeQuietMs: QUIET, userTurnGapMs: 20, assistantTurnGapMs: 20 },
       });
       const { providerSessionId } = await live.start();
       const target = { voiceSessionId: "voice-1", providerSessionId };
-      live.say("Hasta mañana.");
+      await live.gateway.waitUntilConnected(target);
+      const words = (who: "input" | "output", delta: string, start_ms: number, end_ms: number) =>
+        live.push({ type: `session.${who}_transcript.delta`, delta, start_ms, end_ms });
+      const cues = () =>
+        live.sent.filter(
+          ({ type, content }) =>
+            type === "session.commentary.append" && JSON.stringify(content).includes(silent),
+        );
+      const finish = (providerCallId: string) =>
+        live.gateway.sendFunctionOutput({
+          ...target,
+          providerCallId,
+          output: { status: "completed", summary: "La llamada está en espera." },
+        });
+      at(1_000);
+      words("input", "Hasta mañana.", 200, 900);
       live.delegate("first");
       await until(() => live.calls.length === 1);
-      await live.gateway.sendFunctionOutput({
-        ...target,
-        providerCallId: "first",
-        output: { status: "completed", summary: "La llamada está en espera." },
-      });
-      const endedAt = Date.now();
-      // Only what is later than that is news, and both can be in the same millisecond.
-      await until(() => Date.now() > endedAt);
-      let isAsked = false;
-      live.gateway.enqueueIdleNudge({
-        ...target,
-        content: () => ((isAsked = true), silent),
-        ofSilence: true,
-      });
-      isAsked = false;
-      return {
-        live,
-        isAsked: () => isAsked,
-        cues: () =>
-          live.sent.filter(
-            ({ type, content }) =>
-              type === "session.commentary.append" && JSON.stringify(content).includes(silent),
-          ),
+      await finish("first");
+      at(BACK - 500);
+      if (begins) words("output", begins, BACK - 500, BACK - 100);
+      at(BACK);
+      live.gateway.enqueueIdleNudge({ ...target, content: silent, ofSilence: true });
+      let isNextGiven = false;
+      /** Something else that waits for a pause has the time looked at anew. It goes out after this. */
+      const next = () => {
+        const onSent = () => (isNextGiven = true);
+        const other = { voiceSessionId: "voice-1", key: "other", content: "Otra cosa.", onSent };
+        if (!isNextGiven) live.gateway.enqueueIdleNudge(other);
+        return isNextGiven;
       };
+      return { live, at, words, cues, finish, next };
     };
 
     test("reaches her as it is, and what she hands over then is work again", async () => {
-      const { live, cues } = await start();
+      const { live, at, cues, finish, next } = await start();
       try {
-        await until(() => cues().length === 1);
-        expect(JSON.stringify(cues()[0].content)).not.toContain("<<<");
-        // Her goodbye comes in words only after she has handed it over.
-        live.delegate("hangup");
+        // Handed over before it was told, though nobody has said anything since the last work.
+        live.delegate("early");
         await until(() => live.calls.length === 2);
-        expect(live.calls[1]).toMatchObject({
+        at(BACK + 1_000);
+        await finish("early");
+        at(BACK + 1_000 + 2 * QUIET);
+        await until(() => (next(), cues().length === 1));
+        expect(cues()[0].content).toBe(silent);
+        // That work left the line open, so the word itself is news once more.
+        live.delegate("hangup");
+        await until(() => live.calls.length === 3);
+        expect(live.calls[2]).toMatchObject({
           name: "delegate_to_operator",
           providerCallId: "hangup",
         });
@@ -6758,27 +6779,47 @@ describe("Decisions judges", () => {
       }
     });
 
-    test("is work again too if she hands over before it", async () => {
-      const { live, cues } = await start();
+    test.each([
+      ["their goodbye from before it, that is transcribed only now", "input", -700, -100, true],
+      ["her goodbye from before it, that is transcribed only now", "output", -700, -100, true],
+      ["what they say after it", "input", 200, 600, false],
+      ["what she says after it", "output", 200, 600, false],
+    ] as const)("after %s", async (_, who, from, to, isTold) => {
+      const { live, at, words, cues, next } = await start();
       try {
-        live.delegate("hangup");
-        await until(() => live.calls.length === 2);
-        expect(cues()).toEqual([]);
+        at(BACK + Math.max(to, 0) + 200);
+        words(who, "Adiós.", BACK + from, BACK + to);
+        at(BACK + 1_000 + QUIET);
+        await until(() => next() || cues().length > 0);
+        expect(cues()).toHaveLength(isTold ? 1 : 0);
       } finally {
         live.gateway.closeAll();
       }
     });
 
-    test.each(["say", "reply"] as const)("is dropped once somebody speaks: %s", async (speak) => {
-      const { live, cues, isAsked } = await start();
+    test("reaches her if only the end of her goodbye was heard", async () => {
+      const { live, at, words, cues, next } = await start("Buenas");
       try {
-        live[speak]("¿Sigue ahí?");
-        const next = { voiceSessionId: "voice-1", content: "Otra cosa." };
-        let isNextGiven = false;
-        live.gateway.enqueueIdleNudge({ ...next, onSent: () => (isNextGiven = true) });
-        await until(() => isNextGiven);
+        at(BACK + 300);
+        words("output", " noches.", BACK, BACK + 400);
+        at(BACK + 1_000 + QUIET);
+        await until(() => next() || cues().length > 0);
+        expect(cues()).toHaveLength(1);
+      } finally {
+        live.gateway.closeAll();
+      }
+    });
+
+    test("waits for a silence of its own, whatever was quiet before", async () => {
+      const { live, at, cues, next } = await start();
+      try {
+        for (let look = 0; look < 5; look++) {
+          next();
+          await Bun.sleep(1);
+        }
         expect(cues()).toEqual([]);
-        expect(isAsked()).toBeFalse();
+        at(BACK + QUIET);
+        await until(() => (next(), cues().length === 1));
       } finally {
         live.gateway.closeAll();
       }

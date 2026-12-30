@@ -295,7 +295,7 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
       .filter(Boolean)
       .join(" "),
   phoneLineSilent:
-    "Quien está en la línea vuelve a oírte, pero nadie ha dicho nada desde que esta llamada volvió de la espera. La línea sigue abierta. Si no habíais terminado, o si puede que no les llegara una despedida, sigue desde ahí.",
+    "Ahora mismo la línea está abierta y en silencio, y quien está en ella puede oírte. Hace un momento estaba en espera, así que puede que no les llegara una despedida de entonces, y nada ha terminado la llamada.",
   doneNoLongerHolds:
     "Una de las cosas que en esta llamada te han dado por hechas se ha cambiado o quitado después. Lo que ha sido de ella forma parte de algo privado, así que no se te dice cuál es ni cómo está. Antes de decir cómo está cualquiera de ellas, haz que se compruebe o di que puede haber cambiado.",
   cardStillWaits: (change) => {

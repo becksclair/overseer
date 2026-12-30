@@ -1572,7 +1572,7 @@ export type OperatorRuntimeOptions = Omit<
       onDropped?: () => void;
       /** The `id` of a followed result. It is not given to her to say if she has told it. */
       follows?: string;
-      /** Overseer's own word that nobody speaks. It is dropped once somebody has begun to. */
+      /** Overseer's own word that nobody speaks. It is dropped once somebody has spoken. */
       ofSilence?: boolean;
     }): boolean;
     isAnalysisMode?(voiceSessionId: string): boolean;

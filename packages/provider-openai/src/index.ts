@@ -1762,13 +1762,11 @@ type ActiveCall = {
   lastWordsIn?: OpenTurn;
   outputPlayoutUntil?: number;
   lastAssistantTranscriptAt?: number;
-  lastPhoneWords?: {
-    role: "assistant" | "user";
-    at: number;
-    playoutUntil: number;
-    /** When the turn that they are in began. */
-    begunAt: number;
-  };
+  lastPhoneWords?: { role: "assistant" | "user"; at: number; playoutUntil: number };
+  /** When the latest of their words was spoken, or the turn of hers began that has her latest. */
+  spokenSince?: number;
+  /** The earliest that the audio clock can have begun: nothing is heard before it is spoken. */
+  audioSince?: number;
   phoneMenu?: PhoneMenuReader;
   /** When the clock began that Live times what it hears on this call with. */
   liveSince?: number;
@@ -1998,7 +1996,8 @@ type ActiveCall = {
   /** Unsolicited watch nudges queued until the call is quiet and idle. */
   idleNudges: Array<{
     key?: string;
-    ofSilence?: boolean | undefined;
+    /** It is word of a silence, which cannot have begun before this. */
+    silentFrom?: number | undefined;
     words: () => string;
     sources: Sources;
     onSent?: () => void;
@@ -5070,8 +5069,19 @@ export class OpenAiLiveGateway {
           role,
           at: call.lastTranscriptAt,
           playoutUntil: call.outputPlayoutUntil ?? 0,
-          begunAt: call.open[role]?.startedAt ?? call.lastTranscriptAt,
         };
+        // Transcripts lag, so words from before a moment can come in after it. The least delayed
+        // of theirs tells the audio clock best: Live says only later that it has begun.
+        if (role === "user" && Number.isFinite(said.endMs))
+          call.audioSince = Math.min(
+            call.audioSince ?? call.liveSince ?? Infinity,
+            call.lastTranscriptAt - said.endMs,
+          );
+        const audioSince = call.audioSince ?? call.liveSince ?? NaN;
+        const spokenAt = audioSince + said.startMs || call.lastTranscriptAt;
+        // A turn of hers that began before that moment can have been heard only in part.
+        const begunAt = (role === "assistant" && call.open.assistant?.startedAt) || Infinity;
+        call.spokenSince = Math.max(call.spokenSince ?? 0, Math.min(spokenAt, begunAt));
       }
       if (role === "assistant") {
         call.lastAssistantTranscriptAt = call.lastTranscriptAt;
@@ -13196,7 +13206,7 @@ export class OpenAiLiveGateway {
     follows?: string;
     /**
      * It is Overseer's own word that nobody speaks. So it goes as it is, and not at all if somebody
-     * has begun to by then.
+     * has spoken by then.
      */
     ofSilence?: boolean;
   }): boolean {
@@ -13206,9 +13216,8 @@ export class OpenAiLiveGateway {
     const { content, onSent, onDropped, follows, ofSilence } = input;
     const queuedAt = Date.now();
     const words = () => {
-      const { voiceSessionId } = input;
-      const { lastPhoneWords } = this.calls.get(voiceSessionId) ?? call;
-      if (ofSilence && lastPhoneWords && lastPhoneWords.begunAt >= queuedAt) return "";
+      const { spokenSince = 0 } = this.calls.get(input.voiceSessionId) ?? call;
+      if (ofSilence && spokenSince >= queuedAt) return "";
       return trimmed(typeof content === "string" ? content : content());
     };
     if (!words()) return false;
@@ -13221,7 +13230,7 @@ export class OpenAiLiveGateway {
     call.idleNudges.push({
       key,
       words,
-      ofSilence,
+      silentFrom: ofSilence ? queuedAt : undefined,
       sources: input.sources ?? "unknown",
       onSent,
       onDropped,
@@ -13233,8 +13242,7 @@ export class OpenAiLiveGateway {
       .filter(({ begun }) => begun?.on !== call)
       .slice(0, Math.max(0, call.idleNudges.length - MAX_IDLE_NUDGES));
     call.idleNudges = call.idleNudges.filter((nudge) => !dropped.includes(nudge));
-    // What was quiet before does not count towards that silence.
-    this.scheduleIdleNudge(call, ofSilence ? this.timing.idleNudgeQuietMs : 0);
+    this.scheduleIdleNudge(call);
     for (const nudge of dropped) nudge.onDropped?.();
     return true;
   }
@@ -13280,6 +13288,11 @@ export class OpenAiLiveGateway {
     );
   }
 
+  /** When it has been quiet for long enough, unless somebody speaks until then. */
+  private quietDue({ lastTranscriptAt, idleNudges: [next] }: ActiveCall): number {
+    return Math.max(lastTranscriptAt, next?.silentFrom ?? 0) + this.timing.idleNudgeQuietMs;
+  }
+
   private scheduleIdleNudge(call: ActiveCall, minDelayMs = 0): void {
     if (call.idleNudgeTimer) clearTimeout(call.idleNudgeTimer);
     call.idleNudgeTimer = undefined;
@@ -13291,10 +13304,7 @@ export class OpenAiLiveGateway {
       call.idleNudges.length === 0
     )
       return;
-    const quietRemaining = Math.max(
-      0,
-      this.timing.idleNudgeQuietMs - (Date.now() - call.lastTranscriptAt),
-    );
+    const quietRemaining = Math.max(0, this.quietDue(call) - Date.now());
     const busy = this.isIdleNudgeBlocked(call);
     const delay = Math.max(
       minDelayMs,
@@ -13308,7 +13318,7 @@ export class OpenAiLiveGateway {
 
   private flushIdleNudge(call: ActiveCall): void {
     if (call.closed || call.analysis || call.privateExit || call.idleNudges.length === 0) return;
-    const quietEnough = Date.now() - call.lastTranscriptAt >= this.timing.idleNudgeQuietMs;
+    const quietEnough = Date.now() >= this.quietDue(call);
     if (quietEnough && this.isOver(call)) this.leaveNudges(call);
     if (this.isIdleNudgeBlocked(call) || !quietEnough) {
       this.scheduleIdleNudge(call);
@@ -13329,7 +13339,7 @@ export class OpenAiLiveGateway {
       this.scheduleIdleNudge(call);
       return;
     }
-    const appends = nudge.ofSilence ? [words] : nudgeAppends(words, openAiPrompts(call.locale));
+    const appends = nudge.silentFrom ? [words] : nudgeAppends(words, openAiPrompts(call.locale));
     // After a failure it goes on from there. What reads otherwise by then begins again.
     const { begun } = nudge;
     let sent = begun?.on === call && begun.words === words ? begun.sent : 0;
@@ -13348,9 +13358,9 @@ export class OpenAiLiveGateway {
       this.scheduleIdleNudge(call, this.timing.idleNudgeQuietMs);
       return;
     }
-    const { onSent, ofSilence } = call.idleNudges.shift()!;
+    const { onSent, silentFrom } = call.idleNudges.shift()!;
     call.lastTranscriptAt = Date.now();
-    if (ofSilence) call.silenceToldAt = call.lastTranscriptAt;
+    if (silentFrom) call.silenceToldAt = call.lastTranscriptAt;
     call.unheard.gaveNewer();
     onSent?.();
     if (call.idleNudges.length > 0) this.scheduleIdleNudge(call);

@@ -132,7 +132,7 @@ export interface ControlPrompts {
   readonly phoneOnHold: string;
   /** It is back after so many seconds. What was said meanwhile is lost, and she is not to guess it. */
   readonly phoneOffHold: (seconds: number, cutOff?: PhoneCutOff) => string;
-  /** Nobody has spoken since then. It is given to her as something to act on. */
+  /** Some time after that nobody speaks. It is given to her as something to act on. */
   readonly phoneLineSilent: string;
   /** Takes the place of such a brief if what became of the thing since is private. */
   readonly doneNoLongerHolds: string;
@@ -743,7 +743,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
       .filter(Boolean)
       .join(" "),
   phoneLineSilent:
-    "Whoever is on the line can hear you again, but nobody has said anything since this call came back from hold. The line is still open. If you two were not finished, or a goodbye may not have reached them, go on from there.",
+    "The line is open and quiet right now, and whoever is on it can hear you. It was on hold a moment ago, so a goodbye from around then may not have reached them, and nothing has ended the call.",
   doneNoLongerHolds:
     "One of the things that you were told on this call as already done has been changed or removed since. What became of it belongs to something private, so you are not told which one it is or how it stands. Before you say how any of them stands, have it looked up, or say that it may have changed.",
   approvalCardText: ({ plugin, to }, message) =>
