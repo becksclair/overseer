@@ -52,7 +52,7 @@ test("the native codec initializes outside the service process", async () => {
     `,
     );
     process.env.SKY_CUA_ROOT = root;
-    const source = png(20, 20);
+    const source = png(20, 20, { sRGB: Buffer.of(0), caBX: Buffer.from("provenance") });
     const images = new DisplayImages();
     const pending = images.prepare("photo", source.length, () => source);
     expect(images.get("photo")).toBeUndefined();
@@ -80,7 +80,7 @@ test("copies age out and can be rebuilt", async () => {
 
 test("keep original animation, orientation, colour and high bit depth", async () => {
   const input = png(256, 256);
-  for (const name of ["acTL", "eXIf", "iCCP", "gAMA"]) {
+  for (const name of ["acTL", "eXIf", "iCCP", "cICP", "gAMA"]) {
     const header = Buffer.alloc(12);
     header.write(name, 4);
     expect(
@@ -92,6 +92,18 @@ test("keep original animation, orientation, colour and high bit depth", async ()
 });
 
 const sharp = loadSharp();
+test.skipIf(!sharp)("generated PNGs and sRGB PNGs keep every display pixel", async () => {
+  for (const source of [
+    png(256, 256, { caBX: Buffer.from("provenance") }),
+    png(256, 256, { sRGB: Buffer.of(0) }),
+  ]) {
+    const copy = await losslessWebp(source);
+    expect(copy?.type).toBe("image/webp");
+    const pixels = (input: Uint8Array) => sharp!(input).ensureAlpha().raw().toBuffer();
+    expect((await pixels(source)).equals(await pixels(await copy!.bytes()))).toBeTrue();
+  }
+});
+
 test.skipIf(!sharp)(
   "the two benchmark PNGs save over a third with every RGBA byte preserved",
   async () => {

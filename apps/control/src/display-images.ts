@@ -3,13 +3,15 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { resolveSharpModulePath } from "./image-fit.ts";
 
-// Ignore only chunks that cannot change the image. In particular, keep the original
-// for animation, orientation, colour profiles, HDR and more than eight bits per channel.
+// Unprofiled WebP is sRGB. Provenance (caBX) stays in the original PNG for saving
+// and sharing. Keep other colour descriptions, animation and orientation untouched.
 const plainChunks = new Set([
   "IHDR",
   "PLTE",
   "IDAT",
   "tRNS",
+  "sRGB",
+  "caBX",
   "tEXt",
   "zTXt",
   "iTXt",
