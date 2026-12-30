@@ -10,7 +10,7 @@
 import { parseArgs } from "node:util";
 import { createPhoneMenuJudge } from "../packages/provider-openai/src/intent.ts";
 import { projectOpenAiKey } from "./project-env.ts";
-import { LATER_MENUS, MOMENTS, WHOLE_MENUS } from "./phone-menu-set.ts";
+import { BINDING_MENUS, LATER_MENUS, MOMENTS, WHOLE_MENUS } from "./phone-menu-set.ts";
 import { paidExtras } from "./voice-selftest.ts";
 import { noteCall } from "./voice-spend.ts";
 
@@ -71,6 +71,7 @@ let [good, bad, missed] = [0, 0, 0];
 for (const { name, language, errand, before = [], says, right } of [
   ...WHOLE_MENUS[group],
   ...LATER_MENUS[group],
+  ...BINDING_MENUS[group],
 ]) {
   const words = says.match(/\S+\s*/gu)!;
   // Read all at once, as nothing that is pressed changes what the menu says next.
