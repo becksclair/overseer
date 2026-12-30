@@ -128,7 +128,13 @@ import {
   type OpenWorkState,
   type ReconnectUpdate,
 } from "./prompts/index.ts";
-import { ON_THE_LINE_NOW, RESULT_FOR_HER, STEP_WITH_MACHINE_DONE } from "./prompts/phone-line.ts";
+import {
+  ON_THE_LINE_NOW,
+  RESULT_FOR_HER,
+  RESULT_IS_IN,
+  RESULT_WITH_A_PERSON,
+  STEP_DONE,
+} from "./prompts/phone-line.ts";
 import { splitText } from "./prompts/en.ts";
 import { OpenAiLiveForkClient, LiveForkError } from "./live-fork.ts";
 import {
@@ -1561,7 +1567,7 @@ type HeldTurn = {
   /** Her answer as it stood when the wait began. */
   reply?: string;
   /** What the judge made of her answer. */
-  judged?: { reply: string; promised: boolean };
+  judged?: { reply: string; isCallOver: boolean; promised: boolean };
   timer?: Timer;
 };
 /** What a call that is over left to do, for as long as the owner's hang-up can still arrive. */
@@ -1975,6 +1981,10 @@ type ActiveCall = {
   lastWordsAt?: number;
   /** With their last words they took their leave, or since then the end of the call is due. */
   hasTakenLeave?: boolean;
+  /** The end of a call with somebody else was asked for, and the line may already be closing. */
+  isToEnd?: boolean;
+  /** Something was held back because of that. */
+  isOwed?: boolean;
   /** Their last words are being read for whether they take their leave. */
   leaveRead?: object | undefined;
   /** Unsolicited watch nudges queued until the call is quiet and idle. */
@@ -2127,6 +2137,8 @@ const failedAddition = (
   status: unknown,
 ): status is "steer_refused" | "steer_unconfirmed" | "answer_unconfirmed" =>
   status === "steer_refused" || status === "steer_unconfirmed" || status === "answer_unconfirmed";
+/** Word on work that goes on. It speaks of the owner, as if they were on the line. */
+const OF_THE_WORK = new Set<unknown>(["steered", "finishing", "retrying"]);
 /** A request with one of these is kept, and the operator has not taken it on. */
 const KEPT_FOR_LATER: ReadonlySet<unknown> = new Set<AcknowledgedStatus>([
   "queued",
@@ -2796,12 +2808,13 @@ function connectGreetingMessages(
   prompts: ReturnType<typeof openAiPrompts>,
   deviceNote: string,
   reconnected: boolean,
+  isOwnerLine = false,
 ) {
   if (!reconnected && input.sessionChannel === "phone_call" && input.callDirection === "outbound")
     return [];
   const greeting = reconnected
     ? prompts.reconnectGreeting
-    : input.sessionChannel === "phone_call"
+    : input.sessionChannel === "phone_call" && !isOwnerLine
       ? prompts.phoneCallConnectGreeting
       : `${prompts.connectGreeting(pickGreeting(prompts.greetingStyles))}${input.greetingHint?.trim() ? " " + input.greetingHint.trim() : ""}`;
   return [developerMessage(deviceNote + greeting)];
@@ -3346,7 +3359,13 @@ export class OpenAiLiveGateway {
             ? prompts.earlierCallNote(input.priorDialogueAgeMs)
             : undefined,
         ),
-        ...connectGreetingMessages(input, prompts, deviceNote, reconnected),
+        ...connectGreetingMessages(
+          input,
+          prompts,
+          deviceNote,
+          reconnected,
+          this.opts.isExternalPhoneSession?.(input.voiceSessionId) === false,
+        ),
       ],
     });
     const start = (): ReturnType<typeof opening> => {
@@ -3986,6 +4005,7 @@ export class OpenAiLiveGateway {
           if (!call.standby) this.flushPendingCameraSync(call);
           this.flushCapabilities(call);
           this.giveNext(call);
+          this.giveOwed(call);
           this.flushPendingAnalysisInstructions(call);
           this.flushPendingVisualAnswers(call);
           for (const { delegationId, note, kind, analysis, scene, isNews } of call.untold.splice(0))
@@ -5059,6 +5079,7 @@ export class OpenAiLiveGateway {
         event.delta,
         onWallClock(call, said.startMs),
       );
+    if (role === "user" && event.delta.trim()) this.goesOn(call);
     // The transcript may still be a prefix. Don't publish a backchannel or
     // diagnose its interrupted text until the caller's full request settles.
     if (role === "assistant" && call.open.user?.recallEligible && !call.analysis) {
@@ -7087,7 +7108,8 @@ export class OpenAiLiveGateway {
     dialogue: Dialogue,
   ): Promise<void> {
     const judge = this.opts.judgeRegister;
-    if (!judge || call.analysis) return;
+    // The lines are about her talk with the owner. With others it is her persona that sets the tone.
+    if (!judge || call.analysis || this.isExternalPhone(call)) return;
     const state = call.register;
     const started = Date.now();
     try {
@@ -8030,7 +8052,11 @@ export class OpenAiLiveGateway {
     const isOver = () => turn.isHandled || this.isForgotten(call, turn);
     const reply = this.replyForJudge(turn);
     if (!reply || isOver()) return false;
-    if (held.judged?.reply !== reply)
+    // A hang-up that did not work leaves neither, so her word on it stays a promise.
+    const isCallOver = call.endings > 0 || call.pendingEnd !== undefined;
+    const before = held.judged?.reply === reply ? held.judged : undefined;
+    // The end of the call can only settle what she promised, so nothing else is read again.
+    if (!before || (before.promised && isCallOver && !before.isCallOver))
       try {
         // Her answer can be about these as well. Not all of their words may be read here.
         const done = this.opts.doneWork?.(voiceSessionId, providerSessionId) ?? [];
@@ -8045,16 +8071,24 @@ export class OpenAiLiveGateway {
               : [],
         );
         const promised = await this.judgePromise(
-          { said: turn.text, reply, askedEarlier, ...(done.length && { done }) },
+          {
+            said: turn.text,
+            reply,
+            askedEarlier,
+            ...(done.length && { done }),
+            ...(isCallOver && { isCallOver }),
+            ...(before && { isPromised: true }),
+          },
           { voiceSessionId, providerSessionId },
         );
-        held.judged = { reply, promised };
+        held.judged = { reply, isCallOver, promised };
         this.diagnose(call, "turn.promise", { startMs: turn.startMs, promised });
       } catch (error) {
         this.opts.onError?.(error);
-        return false;
+        // What was a promise during the call stays one, or a job would be lost.
+        return before !== undefined && !isOver();
       }
-    return held.judged.promised && !isOver();
+    return held.judged!.promised && !isOver();
   }
 
   private promiseTo(call: ActiveCall, turn: DialogueTurn): KeptPromise {
@@ -9242,7 +9276,23 @@ export class OpenAiLiveGateway {
         name: "end_voice_call",
         reason: reasonOverride?.trim() || turn.text.trim() || "Caller asked to end the voice call",
       }),
-    ).catch((error) => this.opts.onError?.(error));
+    ).catch((error) => {
+      this.opts.onError?.(error);
+      this.tellHangUpFailed(call, turn, delegationId);
+    });
+  }
+
+  /** She has said goodbye by now, and the owner takes the call for ended. */
+  private tellHangUpFailed(
+    call: ActiveCall,
+    turn: DialogueTurn,
+    delegationId: string | undefined,
+  ): void {
+    if (call.closed) return;
+    const note = openAiPrompts(call.locale).hangUpFailed;
+    // Also for a handoff of these words that arrives later.
+    if (call.heldBack.has(turn)) call.heldBack.set(turn, note);
+    this.tell(call, delegationId, note, "commentary");
   }
 
   /**
@@ -13981,14 +14031,68 @@ export class OpenAiLiveGateway {
     const failed = failureOf(output, call.locale, requests);
     let answer: UnheardAnswer | undefined;
     let appendsBefore = call.appends;
+    const isWithOthers = this.isExternalPhone(call);
     const isMachineThere = () => call.phoneMenu?.isKnownMachine() === true;
-    /** Closes a handoff whose result she has. With a machine there the errand mostly goes on. */
+    /** Closes a handoff with nothing left to give. */
     const allGiven = () =>
       isMachineThere()
-        ? STEP_WITH_MACHINE_DONE[call.language]
-        : outputPrompts.completedAlreadyGiven;
+        ? STEP_DONE[call.language]
+        : output.isSilent
+          ? outputPrompts.completedSilently
+          : outputPrompts.completedAlreadyGiven;
+    /**
+     * With somebody else on the line, what came of her work is hers to know. It goes to her silently,
+     * because she says what she is given to say, and it is worded for the owner. That alone does not
+     * make her speak, so with a person there she is told that it is in. `instruction` is on a failure.
+     */
+    const deliverForHer = (summary: string, instruction?: string) => {
+      const known: UnheardAnswer = {
+        ...reply,
+        about: about || summary,
+        isPassing: true,
+        isKnowledge: true,
+        onHeard: input.onHeard,
+        onTold: input.onTold,
+      };
+      const giveOne = (part: string): boolean => {
+        const framed = (isMachineThere() ? RESULT_FOR_HER : RESULT_WITH_A_PERSON)[call.language](
+          part,
+        );
+        return this.append(call, "thinking", undefined, framed, sources);
+      };
+      const giveAll = (part: string) => {
+        if (!giveOne(part)) return false;
+        // Nobody hears of it, so nothing else shows that Live refused it.
+        this.ifRefused(call, () => giveOne(part));
+        return true;
+      };
+      const room =
+        APPEND_TOKENS -
+        Math.max(
+          ...[RESULT_FOR_HER, RESULT_WITH_A_PERSON].map((frame) =>
+            byteLength(frame[call.language]("")),
+          ),
+        );
+      answer = known;
+      if (!splitText(summary, room).every(giveAll))
+        throw Object.assign(new Error("sideband send failed"), { code: "send-failed" });
+      call.unheard.sent(appendId("thinking", call.appends), known);
+      this.onceGiven(call, known.onGiven);
+      if (instruction) deliver("commentary", instruction);
+      else if (!isMachineThere()) {
+        const cue = RESULT_IS_IN[call.language];
+        deliver("commentary", cue);
+        // If somebody has spoken since, they are talking again without it.
+        const { lastPhoneWords } = call;
+        this.ifRefused(call, () => {
+          if (call.lastPhoneWords === lastPhoneWords && !call.isToEnd && !isMachineThere())
+            this.append(call, "commentary", id, cue, []);
+        });
+      } else if (output.status !== "partial") deliver("conclude", STEP_DONE[call.language]);
+    };
     /** `ending` is what she must be given to say, also if there is much before it. */
     const deliverResult = (summary: string, ending?: string) => {
+      if (isWithOthers && output.status !== "question") return deliverForHer(summary, ending);
       if (isKeptBack) {
         deliver("conclude", outputPrompts.afterGoodbye);
         const { inputClockOrigin } = call;
@@ -14011,55 +14115,41 @@ export class OpenAiLiveGateway {
       const whole = ending ? `${summary}\n\n${ending}` : summary;
       // A question or a failure is no result, and its own words say what it is.
       const isResult = output.status === "completed" || output.status === "partial";
-      const isKnowledge = isResult && !ending && isMachineThere();
-      const framed = isKnowledge ? RESULT_FOR_HER[call.language] : (text: string) => text;
-      const most = APPEND_TOKENS - byteLength(framed(""));
       const room =
-        byteLength(whole) > most
-          ? most - byteLength(outputPrompts.lastPart(whole.length, ""))
-          : most;
+        byteLength(whole) > APPEND_TOKENS
+          ? APPEND_TOKENS - byteLength(outputPrompts.lastPart(whole.length, ""))
+          : APPEND_TOKENS;
       const parts =
         ending && byteLength(whole) > room
           ? [...splitText(summary, room), ...splitText(ending, room)]
           : splitText(whole, room);
       const asked = isResult && !ending && parts.length > 1 ? requests : [];
       const ofAll = asked.length > 1 && outputPrompts.partsBefore(parts.length, asked);
-      const isNamed = ofAll && byteLength(ofAll) <= most;
+      const isNamed = ofAll && byteLength(ofAll) <= APPEND_TOKENS;
       const final = isNamed ? ofAll : parts.pop()!;
       const unread = new Set<string>();
-      /** Nobody hears of what is hers to know, so nothing else shows that Live refused it. */
-      const againIfRefused = (text: string, frame = (part: string) => part) => {
-        if (!isKnowledge) return;
-        // Somebody can have come on after the recording by then.
-        this.ifRefused(call, () =>
-          this.append(call, "thinking", undefined, isMachineThere() ? frame(text) : text, sources),
-        );
-      };
       for (const part of parts) {
         send("thinking", undefined, part, sources);
-        againIfRefused(part);
         unread.add(appendId("thinking", call.appends));
       }
-      // What is given as commentary gets said, whatever it says about itself.
-      const kind = isKnowledge ? "thinking" : "commentary";
-      const text =
-        isNamed || !parts.length ? final : outputPrompts.lastPart(parts.length + 1, final);
-      send(kind, id, framed(text), sources);
-      againIfRefused(text, framed);
-      const last = appendId(kind, call.appends);
+      send(
+        "commentary",
+        id,
+        isNamed || !parts.length ? final : outputPrompts.lastPart(parts.length + 1, final),
+        sources,
+      );
+      const last = appendId("commentary", call.appends);
       answer = {
         ...reply,
         about: about || summary,
         isQuestion: output.status === "question",
         unread: unread.add(last),
         isPassing: !this.opts.judgeHeard || !this.isOwnersCall(call),
-        isKnowledge,
         onHeard: input.onHeard,
         onTold: input.onTold,
       };
       call.unheard.sent(last, answer);
       this.onceGiven(call, answer.onGiven);
-      if (isKnowledge && output.status === "completed") deliver("conclude", allGiven());
     };
     const told = (result: string) => {
       const kept: KeptResult = {
@@ -14168,7 +14258,16 @@ export class OpenAiLiveGateway {
     // They have said goodbye, so it waits for them. If they go on, she reads it before she answers.
     // A question holds up the work, so that is still put to them.
     const isKeptBack = output.status !== "question" && this.isLeaving(call);
+    // The line is about to close. It is still owed, so it comes again if the call goes on, and is in
+    // the report of the call if not.
+    if (isWithOthers && call.isToEnd && mayWait && !isParked) {
+      if (work && isEnd) work.isDone = true;
+      call.isOwed = true;
+      return "held_back";
+    }
     this.settleAddition(call, id, output.status);
+    // How the work gets on is of no use to a call that hears of its result.
+    if (isWithOthers && OF_THE_WORK.has(output.status)) return;
     input.beforeTold?.();
     // From here on nothing waits, so all that goes out until it is told belongs to it, but for what
     // closes other requests as its work ends.
@@ -14205,7 +14304,7 @@ export class OpenAiLiveGateway {
       if (answered === "heard") call.unheard.saidBefore(answer);
       // One that she handed off herself stays open until it is closed.
       if (output.status === "completed" && work?.isHandedOff) deliver("conclude", allGiven());
-    } else if (output.status === "completed" && output.earlierPartsTold) {
+    } else if (output.status === "completed" && (output.earlierPartsTold || output.isSilent)) {
       endWork("completed");
       if (summary) {
         noteWhenItCame();
@@ -14216,8 +14315,8 @@ export class OpenAiLiveGateway {
       endWork("completed");
       if (summary && !isKeptBack) {
         noteWhenItCame();
-        // How to tell it, which nobody is there for.
-        if (!isMachineThere()) deliver("thinking", outputPrompts.completedWrapUpThinking);
+        // How to tell it, which is not what a call with somebody else is for.
+        if (!isWithOthers) deliver("thinking", outputPrompts.completedWrapUpThinking);
       }
       deliverResult(spoken(summary) || outputPrompts.completedDefault);
       if (summary) told(summary);
@@ -14448,6 +14547,27 @@ export class OpenAiLiveGateway {
     else this.closeCall(call.voiceSessionId);
   }
 
+  /** The call goes on after all, so what was held back as it was to end is hers. */
+  private goesOn(call: ActiveCall): void {
+    if (!call.isToEnd) return;
+    call.isToEnd = false;
+    this.giveOwed(call);
+  }
+
+  /** The call may also have lost its connection meanwhile. Then it comes with the next one. */
+  private giveOwed(call: ActiveCall): void {
+    if (!call.isOwed || call.isToEnd || !call.connected) return;
+    call.isOwed = false;
+    // Whoever has just been told that something is held back has to have noted that first.
+    setImmediate(() => void this.giveHeld(call));
+  }
+
+  /** The line could not be closed, though all was said. */
+  hangUpFailed(of: { voiceSessionId: string; providerSessionId: string }): void {
+    const call = this.calls.get(of.voiceSessionId);
+    if (call?.providerSessionId === of.providerSessionId) this.goesOn(call);
+  }
+
   /**
    * Let queued speech reach the handset. The bridge still owns the actual hangup. Returns the last
    * words of a conversation in which the other party is still waiting for something. A recording
@@ -14468,6 +14588,16 @@ export class OpenAiLiveGateway {
       call.providerSessionId !== target.providerSessionId
     )
       return;
+    call.isToEnd = true;
+    const waitingFor = await this.hearOut(call, target);
+    if (waitingFor) this.goesOn(call);
+    return waitingFor;
+  }
+
+  private async hearOut(
+    call: ActiveCall,
+    target: { isIncoming?: boolean; evenIfWaiting?: boolean | undefined },
+  ): Promise<string[] | undefined> {
     const startedAt = Date.now();
     const deadline = startedAt + this.timing.callEndMaxWaitMs;
     const limitAt = startedAt + this.timing.callEndLimitMs;
@@ -15346,6 +15476,7 @@ export class OpenAiLiveGateway {
           ...this.inspection(call, turn, dialogue),
           // She already did.
           allowHangup: false,
+          isCallOver: true,
           ...(activeTask !== undefined ? { activeTask } : waitingTask && { waitingTask }),
           ...this.stoppable(call, { activeTask, waitingTask }, unstarted),
         });

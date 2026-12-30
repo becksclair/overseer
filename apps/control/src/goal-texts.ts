@@ -6,11 +6,20 @@ import {
 } from "@overseer/protocol";
 import { errandTexts } from "./errand-texts.ts";
 
-/** What a goal's stopped call leaves in its errand, for the model that reads the goal. */
-export const CALLS_STOPPED = "Further calls stopped. Check anything already agreed.";
+/** What is left open in the errand of a call that did not run its course, for whichever model reads it. */
+export const LEFT_OPEN = {
+  stopped: "Further calls stopped. Check anything already agreed.",
+  callCutOff:
+    "Daemon restarted while call was in progress; verify current status with the venue before taking any action — DO NOT place a duplicate order.",
+  dialCutOff:
+    "Previous dial or commitment was interrupted before completion; CHECK STATUS FIRST — DO NOT PLACE A DUPLICATE ORDER.",
+  dialUnconfirmed: "Dial acknowledgement lost; check call status before retrying.",
+  planChanged: "The plan changed. Reassess the objective and dependencies before calling again.",
+};
 
 /** What Overseer itself tells the owner of a goal's calls and payments when nobody writes it. */
 const EN = {
+  checksFailed: "Several checks couldn’t finish. They’ll retry automatically.",
   call: {
     state: (state: PhoneErrandState) => state.replaceAll("_", " "),
     booked: "A booking was agreed on the call. Check the confirmation for details.",
@@ -18,7 +27,16 @@ const EN = {
     answerSaved: "The answer is saved in the goal.",
     declined: "The venue declined the request.",
     noBooking: "The call ended without a confirmed booking.",
-    stopped: CALLS_STOPPED,
+    /** The same for the owner. */
+    leftOpen: {
+      stopped: LEFT_OPEN.stopped,
+      callCutOff:
+        "A restart cut the call off. Check with them what was agreed before ordering again.",
+      dialCutOff:
+        "A restart came as I was calling. Check with them whether anything was agreed before ordering again.",
+      dialUnconfirmed: "The phone didn’t confirm the call. Check whether it went out.",
+      planChanged: "The plan changed before the call, so I didn’t place it.",
+    },
     notHungUp: "Could not confirm the phone hung up. Check what was agreed.",
     retry: (at: string) => `Retry at ${at}`,
     callback: (at: string) => `Checking on the callback at ${at}`,
@@ -111,6 +129,7 @@ const ES_STATES: Record<PhoneErrandState, string> = {
 const toContact = (recipient: string) => (recipient ? `a ${recipient}` : "al contacto");
 
 const ES: GoalTexts = {
+  checksFailed: "Varias comprobaciones no han podido terminar. Se repetirán solas.",
   call: {
     state: (state) => ES_STATES[state],
     booked: "En la llamada se acordó una reserva. Mira los detalles en la confirmación.",
@@ -118,7 +137,15 @@ const ES: GoalTexts = {
     answerSaved: "La respuesta está guardada en el objetivo.",
     declined: "El local dijo que no.",
     noBooking: "La llamada terminó sin una reserva confirmada.",
-    stopped: "No se harán más llamadas. Comprueba lo que ya estuviera acordado.",
+    leftOpen: {
+      stopped: "No se harán más llamadas. Comprueba lo que ya estuviera acordado.",
+      callCutOff:
+        "Un reinicio cortó la llamada. Comprueba con ellos lo que se acordó antes de volver a pedir nada.",
+      dialCutOff:
+        "Hubo un reinicio justo al llamar. Comprueba con ellos si se acordó algo antes de volver a pedir nada.",
+      dialUnconfirmed: "El teléfono no confirmó la llamada. Comprueba si llegó a salir.",
+      planChanged: "El plan cambió antes de la llamada, así que no la hice.",
+    },
     notHungUp: "No se pudo confirmar que el teléfono colgara. Comprueba qué se acordó.",
     retry: (at) => `Próximo intento: ${at}`,
     callback: (at) => `Si no llaman, lo compruebo el ${at}`,

@@ -14,6 +14,7 @@ import {
   type LiveDiagnostic,
 } from "./index.ts";
 import type { WorkState } from "./prompts/index.ts";
+import { RESULT_IS_IN } from "./prompts/phone-line.ts";
 
 ownClock();
 
@@ -836,6 +837,22 @@ describe("direct phone-call function events", () => {
     }
   });
 
+  test("greets the owner as in their app when the line is theirs from the start", async () => {
+    const ctx = await setupCall({
+      sessionChannel: "phone_call",
+      callDirection: "inbound",
+      isExternalPhoneSession: () => false,
+    });
+    try {
+      const offer = ctx.requests.find((entry) => entry.url.endsWith("/v1/live/sessions"));
+      const input = JSON.stringify(offer?.body);
+      expect(input).toContain("for someone you know");
+      expect(input).not.toContain(openAiPrompts("en").phoneCallConnectGreeting);
+    } finally {
+      ctx.gateway.closeAll();
+    }
+  });
+
   test("dispatches unlocked phone_call delegations to operator without owner-chat classifier holdback", async () => {
     let classifyCalls = 0;
     const ctx = await setupCall({
@@ -1220,8 +1237,9 @@ describe("direct phone-call function events", () => {
           output,
           request: `Tuesday at eleven is taken.\n${handoff}`,
         });
-        // What makes her speak is the end of the result itself.
-        expect(told().at(-1)).toContain(String(output.summary).slice(-11));
+        // All of it is hers to know, and none of it is given to her to say.
+        expect(given().join("\n")).toContain(String(output.summary).slice(-11));
+        expect(told().at(-1)).toBe(RESULT_IS_IN.en);
         const before = given().length;
         for (const usage_ratio of [0.92, 0.31])
           socket.emit({

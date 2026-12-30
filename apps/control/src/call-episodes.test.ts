@@ -158,8 +158,10 @@ describe("call episode summaries", () => {
 
     let owner: unknown;
     let discarded = false;
+    let asked: string | undefined;
     const makeBrain = (reply: string) => ({
-      async createEphemeral() {
+      async createEphemeral(_id: string, _model: unknown, systemPrompt?: string) {
+        asked = systemPrompt;
         return {
           target: {
             projectId: "overseer:brain",
@@ -214,6 +216,7 @@ describe("call episode summaries", () => {
     expect(owner).toEqual({ voiceSessionId: "sess-r", logicalCallId: "a" });
     expect(discarded).toBe(true);
     expect(refined!.ownerBrief).toBe("You planned a listening test with Mary.");
+    expect(asked).toContain("Write it in English, the language of that chat");
     expect(JSON.stringify(refined!.episode)).not.toContain("listening test");
     expect(refined!.episode).toMatchObject({
       episodeId: baseline.episodeId,
@@ -454,6 +457,7 @@ describe("call episode summaries", () => {
     });
     expect(capturedPrompt).toContain("español peninsular");
     expect(capturedPrompt).toContain('"ownerBrief"');
+    expect(capturedPrompt).toContain("Escríbelo en español, el idioma de ese chat");
     expect(capturedPrompt).toContain("Marta");
     expect(capturedPrompt).not.toContain("Kate");
     expect(refined?.episode?.summary).toContain("Marta");

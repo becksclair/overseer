@@ -1,6 +1,7 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import { loadBundledPersonas } from "@overseer/personas";
-import { phoneHandoff } from "@overseer/provider-openai";
+import { OpenAiLiveGateway, phoneHandoff } from "@overseer/provider-openai";
+import { FakeSocket } from "@overseer/provider-openai/testing";
 import { until } from "@overseer/test-support";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { z } from "zod";
@@ -23,7 +24,7 @@ import { AFTER_CALL_WITH_OTHERS, AFTER_CALL_WITHOUT_SUMMARY } from "./phone-call
 import { FakePhoneLines, openCall, putPhoneLineSettings } from "./phone-runtime-fixture.ts";
 import { openAiCall } from "./runtime-fixture.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
-import { type Call, CARDS, openRequestsIn, startTypedWork } from "./typed-work-fixture.ts";
+import { type Call, CARDS, openRequestsIn, startTypedWork, writes } from "./typed-work-fixture.ts";
 import { VOICE_SPEAKS_WITH_THEM, voiceNoteTag } from "./voice-note.ts";
 
 useBrainDaemon();
@@ -412,6 +413,19 @@ test("a restart takes nothing of it", async () => {
   expect(ofCallers()).toEqual([expect.stringContaining("The lamp is lit")]);
 });
 
+test("a restart leaves the codes and accounts in it, and nothing of a card", async () => {
+  const { work, rings, ofCallers } = await setup();
+  const call = await rings("inbound");
+  const kept = "Verification code: QF-3085, and IBAN ES91 2100 0418 4502 0005 1332 by Thursday";
+  // The daemon ends before their words are saved. The request still has them.
+  await call.ask(`They say: ${kept}. Card PIN: 4802.`, [has("remember The lamp is lit")]);
+  await until(() => areDone(work));
+  await work.kill();
+  await until(() => ofCallers().length > 0);
+  expect(ofCallers()).toEqual([expect.stringContaining(kept)]);
+  expect(ofCallers()[0]).not.toContain("4802");
+});
+
 /** Sums up every call as the same, and keeps what it was given to do so. */
 function incomingReader() {
   const given: IncomingCall[] = [];
@@ -659,6 +673,7 @@ test("the report of a call does not wait for the passphrase, and what nobody cou
   await putPhoneLineSettings(work.runtime, {
     ownerPhoneNumbers: [OWNER_NUMBER],
     ownerNumberTestBypass: false,
+    askOwnerPassphrase: true,
     ownerPassphrase: "quiet harbour lantern",
   });
   const release = work.holdWorkers();
@@ -709,6 +724,7 @@ test("a line that waits for the passphrase gets nothing of an earlier call, and 
   await putPhoneLineSettings(work.runtime, {
     ownerPhoneNumbers: [OWNER_NUMBER],
     ownerNumberTestBypass: false,
+    askOwnerPassphrase: true,
     ownerPassphrase: "quiet harbour lantern",
   });
   const stranger = await rings("inbound");
@@ -833,6 +849,7 @@ async function calledBy(
   await putPhoneLineSettings(line.work.runtime, {
     ownerPhoneNumbers: [OWNER_NUMBER],
     ownerNumberTestBypass: false,
+    askOwnerPassphrase: true,
     ownerPassphrase: "quiet harbour lantern",
   });
   const call = await line.rings("inbound", from);
@@ -961,6 +978,195 @@ test("a hang-up counts as done when the phone lets go of the line before it conf
   expect(read).toContain(AFTER_CALL_WITH_OTHERS);
   expect(read).not.toContain("no longer active");
   expect(read).toContain("a pleasure");
+});
+
+for (const isLater of [false, true])
+  test(`a hang-up for what was added while her answer was looked at once more ${isLater ? "leaves a later call alone" : "ends the call"}`, async () => {
+    let addition: Promise<unknown> | undefined;
+    const ended: string[] = [];
+    const { work, places, rings } = await setup({
+      judgeReply: async () => (addition ? "complete" : "partial"),
+      phoneCallControl: {
+        endCall: ({ sessionId }) => void ended.push(sessionId),
+        async sendDtmf() {},
+      },
+    });
+    await places();
+    const call = await rings("outbound");
+    let release: (() => void) | undefined;
+    const asked = call.ask("They can lift it at nine.", [
+      { says: "They answered everything. Say goodbye." },
+      () => {
+        release = work.keepBusy();
+        addition = call.adds("They say goodbye.");
+        return undefined;
+      },
+      HANG_UP,
+      { says: FOUND },
+    ]);
+    await until(() => release !== undefined);
+    await addition;
+    if (isLater) {
+      await call.hangUp();
+      await rings("inbound");
+    }
+    release!();
+    await asked;
+    const read = work.exchange().join("\n");
+    expect(read).toContain("end_phone_call");
+    expect(read.includes("no longer active")).toBe(isLater);
+    expect(ended).toEqual(isLater ? [] : ["line"]);
+  });
+
+/** The voice of the line as it really is, but for Live itself. */
+async function voiceOn(
+  { work, calls }: Awaited<ReturnType<typeof setup>>,
+  callDirection: Direction,
+) {
+  const socket = new FakeSocket();
+  const line = { voiceSessionId: "line", providerSessionId: "line-1" };
+  const voice = new OpenAiLiveGateway({
+    apiKey: "test-key",
+    isExternalPhoneSession: () => true,
+    classify: async () => "none",
+    onFunctionCall: async () => {},
+    onOwnerBack: (call) => work.runtime.handleOwnerBack(call),
+    fetch: async () =>
+      Response.json({ session: { id: "line-1" }, transport: { sdp: "v=0\r\nanswer" } }),
+    socketFactory: async () => {
+      setTimeout(() => socket.onopen?.(), 0);
+      return socket;
+    },
+  });
+  onCleanup(() => voice.closeAll());
+  await voice.createCall({
+    voiceSessionId: "line",
+    sdp: "v=0\r\n",
+    sessionChannel: "phone_call",
+    callDirection,
+    persona: { effectiveLiveInstructions: "Be concise.", voice: "marin", language: "en" },
+  });
+  await voice.waitUntilConnected(line);
+  const first = Promise.withResolvers<unknown>();
+  Object.assign(calls, {
+    finishPhoneSpeech: voice.finishPhoneSpeech.bind(voice),
+    hangUpFailed: voice.hangUpFailed.bind(voice),
+    sendFunctionOutput(input: Parameters<typeof voice.sendFunctionOutput>[0]) {
+      const kept = voice.sendFunctionOutput(input);
+      first.resolve(kept);
+      return kept;
+    },
+  });
+  return {
+    given: () => JSON.stringify(socket.sent),
+    /** What became of the first result, as it came in. */
+    first: first.promise,
+  };
+}
+
+for (const direction of ["inbound", "outbound"] as const)
+  for (const isEnded of [true, false])
+    test(`what comes in while an ${direction} call is to end is ${isEnded ? "in its report" : "with her if the line stays open"}`, async () => {
+      const closing = Promise.withResolvers<void>();
+      const isClosing = Promise.withResolvers<void>();
+      const line = await setup({
+        phoneCallControl: {
+          async endCall() {
+            isClosing.resolve();
+            await closing.promise;
+          },
+          async sendDtmf() {},
+        },
+      });
+      const { work, places, rings, reports, ofCallers, told } = line;
+      const voice = await voiceOn(line, direction);
+      if (direction === "outbound") await places();
+      const call = await rings(direction);
+      call.says("user", "We can lift it at nine, goodbye.", 1_000);
+      call.says("assistant", "Thanks. Goodbye.", 2_000);
+      let release: (() => void) | undefined;
+      const asked = call.ask("They will lift it at nine.", [
+        () => {
+          release = work.keepBusy();
+          return ["list_reminders"];
+        },
+        { says: FOUND },
+      ]);
+      await until(() => release !== undefined);
+      const end = work.runtime.invokePhoneCallTool({
+        sessionId: "line",
+        name: "end_phone_call",
+        arguments: { reason: "done" },
+      });
+      await isClosing.promise;
+      release!();
+      await asked;
+      expect(await voice.first).toBe("held_back");
+      expect(voice.given()).not.toContain(FOUND);
+      const job = () =>
+        work.ledger.delegationForProviderCall("line", "line-1", "They will lift it at nine.");
+
+      if (isEnded) {
+        closing.resolve();
+        await end;
+        await call.hangUp();
+        const read = () => [...reports(), ...ofCallers(), ...told()].join("\n");
+        await until(() => read().includes(FOUND));
+        expect(voice.given()).not.toContain(FOUND);
+        // The owner reads it once, whichever message has it.
+        expect(read().split(FOUND)).toHaveLength(2);
+      } else {
+        closing.reject(new Error("The phone did not answer."));
+        await end;
+        await until(() => voice.given().includes(FOUND));
+        await until(() => job()?.callbackState === "sent");
+        expect(voice.given().split(FOUND)).toHaveLength(2);
+      }
+    });
+
+test("a part that was held back as a call was to end does not wait for the work to end", async () => {
+  const closing = Promise.withResolvers<void>();
+  const isClosing = Promise.withResolvers<void>();
+  let addition: Promise<unknown> | undefined;
+  const line = await setup({
+    partialReplyDelayMs: 1,
+    judgeReply: async () => (addition ? "complete" : "partial"),
+    phoneCallControl: {
+      async endCall() {
+        isClosing.resolve();
+        await closing.promise;
+      },
+      async sendDtmf() {},
+    },
+  });
+  const { work, places, rings } = line;
+  const voice = await voiceOn(line, "outbound");
+  await places();
+  const call = await rings("outbound");
+  const end = work.runtime.invokePhoneCallTool({
+    sessionId: "line",
+    name: "end_phone_call",
+    arguments: { reason: "done" },
+  });
+  await isClosing.promise;
+  let release: (() => void) | undefined;
+  const asked = call.ask("They will lift it at nine.", [
+    { says: FOUND },
+    () => {
+      release = work.keepBusy();
+      addition = call.adds("They ask about the crane.");
+      return undefined;
+    },
+    { says: "The crane is booked." },
+  ]);
+  expect(await voice.first).toBe("held_back");
+  await until(() => release !== undefined);
+  closing.reject(new Error("The phone did not answer."));
+  await end;
+  await until(() => voice.given().includes(FOUND));
+  release!();
+  await addition;
+  await asked;
 });
 
 test("the report of a call does not wait for good, and what it lacks is told after it", async () => {
@@ -1398,6 +1604,31 @@ test("only what the inbox says of a call counts as sent for its report", async (
   const inbox = [title, summary, ...openItems].join("\n");
   for (const line of given[0]!.toldAlready!.split("\n")) expect(inbox).toContain(line);
 });
+
+test.each([
+  ["en", "es-ES", "English", "They can lift the boat at nine."],
+  ["es-ES", "en", "Spanish", "Pueden levantar el barco a las nueve."],
+] as const)(
+  "in a chat in %s a call in %s leaves one message, of hers, who knows that they speak %s",
+  async (locale, spoken, language, message) => {
+    const { work, places, rings } = await setup({ locale });
+    work.ledger.setOwnWriting(2, true);
+    await places(spoken);
+    const call = await rings("outbound");
+    await call.ask("They can lift it at nine.", [HANG_UP, { says: FOUND }]);
+    work.follow([writes(message)]);
+    await call.hangUp();
+    const inChat = () =>
+      work.ledger
+        .replay("mac", 0)
+        .events.flatMap(({ type, payload }) => (type === "AssistantTurnFinal" ? payload.text : []));
+    await until(() => inChat().length > 0);
+    await until(() => work.ledger.database.query("SELECT 1 FROM job_alerts").all().length === 0);
+    expect(inChat()).toEqual([message]);
+    const own = work.requests.find(({ tools }) => tools.includes("write_to_owner"));
+    expect(own!.text).toContain(`You speak ${language} with the owner in this conversation`);
+  },
+);
 
 for (const [locale, lead, heading] of [
   ["en", "Call to Harbour yard, added after its report:", "Not said on the call"],
@@ -2507,6 +2738,101 @@ for (const way of ["placed", "made back to her"])
     await until(() => summed.length > 1);
     expect(summed[1]!.foundOnCall).toEqual(summed[0]!.foundOnCall);
   });
+
+for (const way of ["placed", "made back to her"])
+  test.each([
+    ["en", "Your verification code: 4471. Bring it on Thursday at five."],
+    ["es-ES", "Código de seguridad: 447. Tráelo el jueves, que caducidad 12/06."],
+    ["es-ES", "La clave: 4471, y el código de verificación: KMTVQR. El jueves a las cinco."],
+    ["it-IT", "PIN: 4471. OTP: 480216, valido fino a giovedì."],
+    ["en", "Verification code: QF-3085, for booking 5582 and DNI 12345678Z. Thursday."],
+    ["en", "Verification code: 4471 and account ES91 2100 0418 4502 0005 1332 for parcel EP-552."],
+  ] as const)(
+    `the owner reads all that the place said on a call ${way} in %s: %s`,
+    async (language, said) => {
+      const isBack = way === "made back to her";
+      // It sums up what it was given to read.
+      const options: Partial<OperatorRuntimeOptions> = {
+        summarizeCall: async ({ turns }) =>
+          turns.findLast(({ speaker }) => speaker === "venue")?.text,
+      };
+      const line = isBack
+        ? await callsOff(options)
+        : { ...(await setup(options)), back: undefined };
+      if (!isBack) await line.places(language, { mandate: { action: "information" } });
+      const call = line.back ?? (await line.rings("outbound"));
+      call.says("user", said, 2_000);
+      await call.hangUp();
+
+      const reports = isBack ? line.ofBacks : line.reports;
+      await until(() => reports().length > 0);
+      expect(reports()).toEqual([expect.stringContaining(said)]);
+      const items = line.work.ledger.phoneErrands.listInboxItems({ limit: 50 });
+      const spoken = items.flatMap(({ scrubbedTranscript = [] }) => scrubbedTranscript);
+      expect(spoken.map(({ text }) => text)).toContain(said);
+    },
+  );
+
+test("card details and passwords of a call stay out of its report, and take nothing else with them", async () => {
+  const card = "It is 4111 1111 1111 1111, expires 12/27.";
+  const summary = "They gave the wifi password: harbour7, and they open on Thursday at nine.";
+  const read: string[] = [];
+  const line = await setup({
+    summarizeCall: async ({ turns, record }) => {
+      read.push(JSON.stringify([turns, record]));
+      return summary;
+    },
+  });
+  await line.places("en", { mandate: { action: "information" } });
+  const call = await line.rings("outbound");
+  call.says("user", card, 1_000);
+  // Which of them it is shows only in what was said before.
+  call.says("user", "Verification code: 739. PIN: 4802. We open on Thursday.", 2_000);
+  await call.hangUp();
+  await until(() => line.reports().length > 0);
+
+  expect(line.reports()).toEqual([
+    expect.stringContaining("wifi password: [REDACTED], and they open on Thursday at nine."),
+  ]);
+  const items = line.work.ledger.phoneErrands.listInboxItems({ limit: 50 });
+  // Not all of an item, since a random ID can have the same figures.
+  const stored = items
+    .flatMap((item) =>
+      [item.title, item.summary, item.lockScreenSummary].concat(
+        item.openItems ?? [],
+        (item.scrubbedTranscript ?? []).map(({ text }) => text),
+      ),
+    )
+    .join("\n");
+  expect(read).toHaveLength(1);
+  for (const text of [stored, read[0]!]) {
+    expect(text).toContain("We open on Thursday.");
+    for (const secret of ["4111", "12/27", "739", "4802", "harbour7"])
+      expect(text).not.toContain(secret);
+  }
+});
+
+test("a card that was only looked up during a call stays out of its report too", async () => {
+  const read: string[] = [];
+  const line = await setup({
+    summarizeCall: async ({ foundOnCall }) => {
+      read.push(JSON.stringify(foundOnCall));
+      return foundOnCall?.[0]?.text;
+    },
+  });
+  await line.places("en", { mandate: { action: "information" } });
+  const call = await line.rings("outbound");
+  call.says("user", "We open on Thursday.", 1_000);
+  await call.ask("They ask how it was paid.", [
+    { says: "Paid by card. Card PIN: 4802, expires 12/27. Booking 5582." },
+  ]);
+  await call.hangUp();
+  await until(() => line.reports().length > 0);
+
+  expect(read).toEqual([expect.stringContaining("Booking 5582.")]);
+  expect(line.reports()).toEqual([expect.stringContaining("Booking 5582.")]);
+  for (const text of [...read, ...line.reports()]) expect(text).not.toMatch(/4802|12\/27/u);
+});
 
 const doubtsCodes = async () =>
   ({

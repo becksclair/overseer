@@ -28,6 +28,7 @@ function fixture(
     | { kind: "sendDtmf"; sessionId: string; digits: string; pauseMs: number }
   > = [];
   const events: PhoneCallToolEvent[] = [];
+  let failedHangUps = 0;
   let phoneCall = options.isPhoneCallSession ?? true;
   let active = options.isCallActive ?? true;
   const adapter: PhoneCallControlAdapter = {
@@ -49,6 +50,7 @@ function fixture(
     adapter,
     finishSpeech: options.finishSpeech,
     hold: options.hold,
+    onHangUpFailed: () => (failedHangUps += 1),
     keypad: options.keypad,
     // Only an open line can tell it.
     afterCall: () => (active ? options.afterCall : undefined),
@@ -59,6 +61,7 @@ function fixture(
     binding,
     calls,
     events,
+    failedHangUps: () => failedHangUps,
     setPhoneCall(value: boolean) {
       phoneCall = value;
     },
@@ -238,6 +241,8 @@ test("send_dtmf and end_phone_call stop after end and report adapter failures", 
   ).toMatchObject({ kind: "denied" });
   // A failed end does not mark the call ended, so a later attempt can retry.
   expect(failingEnd.events[0]).toMatchObject({ outcome: "denied" });
+  // The voice held results back for it, as the line was to close.
+  expect(failingEnd.failedHangUps()).toBe(1);
 
   const failingDtmf = fixture({ fail: "sendDtmf" });
   expect(
@@ -340,7 +345,7 @@ test("a call that the phone has on hold is not hung up, unless the operator insi
   let judged = 0;
   /** What the phone does while her goodbye plays and is judged. */
   let meanwhile: (() => void) | undefined;
-  const { binding, calls, events } = fixture({
+  const { binding, calls, events, failedHangUps } = fixture({
     hold: () => hold,
     finishSpeech: async () => {
       judged++;
@@ -364,6 +369,8 @@ test("a call that the phone has on hold is not hung up, unless the operator insi
   expect(judged).toBe(2);
   expect(events.map(({ outcome }) => outcome)).toEqual(["held", "held", "held"]);
   expect(calls).toEqual([]);
+  // Each time the call goes on, so what was held back for its end is hers after all.
+  expect(failedHangUps()).toBe(3);
 
   expect(await end({ evenIfWaiting: true })).toMatchObject({ ok: true, ended: true });
   expect(calls).toHaveLength(1);

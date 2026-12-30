@@ -3,8 +3,8 @@ import { z } from "zod";
 /**
  * Trust tier of an Overseer session or operator dispatch.
  *
- * - `owner`: authenticated desktop/Android app session or passphrase-unlocked owner phone call.
- * - `external_phone`: untrusted external telephony call (or locked owner-number call awaiting passphrase).
+ * - `owner`: authenticated desktop/Android app session, or the owner's own phone call.
+ * - `external_phone`: untrusted external telephony call (or an owner-number call that waits for the passphrase).
  */
 export const trustTierSchema = z.enum(["owner", "external_phone"]);
 export type TrustTier = z.infer<typeof trustTierSchema>;
@@ -15,9 +15,9 @@ export const DEFAULT_TRUST_TIER: TrustTier = "owner";
 /**
  * Authentication state machine for inbound/outbound telephony calls.
  *
- * - `external_public`: external caller (or owner-number live roleplay test bypass, or fail-closed when no passphrase is set).
- * - `owner_locked`: caller ID matched an enrolled owner number and a passphrase is configured; ZERO private tools/data until unlocked.
- * - `owner_unlocked`: spoken passphrase verified within rate/time limits; upgraded to full owner trust.
+ * - `external_public`: external caller, the owner-number live roleplay test bypass, Overseer's own call to its line, or no passphrase set while one is asked for.
+ * - `owner_locked`: an owner number called, the settings ask for the passphrase and one is configured; ZERO private tools/data until unlocked.
+ * - `owner_unlocked`: an owner number called and no passphrase is asked for, or it was spoken within the rate/time limits; full owner trust.
  */
 export const phoneAuthStateSchema = z.enum(["external_public", "owner_locked", "owner_unlocked"]);
 export type PhoneAuthState = z.infer<typeof phoneAuthStateSchema>;

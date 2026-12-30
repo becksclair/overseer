@@ -49,6 +49,8 @@ const errandStates: Partial<Record<PhoneErrandState, OpenWorkState>> = {
   awaiting_venue_callback: "waits",
   scheduled_retry: "waits",
   awaiting_owner_input: "waits_for_answer",
+  partial: "waits_for_answer",
+  uncertain: "waits_for_answer",
 };
 
 export function isVisualTask(task: Pick<TaskDispatch, "requiredLookup">) {

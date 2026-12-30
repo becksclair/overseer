@@ -22,9 +22,9 @@ final class CallAudioDevices implements SensorEventListener {
     private final AudioManager audio;
     private final SensorManager sensors;
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final AudioManager.OnAudioFocusChangeListener focusListener;
+    private AudioManager.OnAudioFocusChangeListener focusListener;
     private final CallAudioRouting routing = new CallAudioRouting();
-    private final Runnable stateChanged;
+    private Runnable stateChanged;
     private Map<String, String> routes = Map.of();
     private String selection = "";
     // The audio thread only reads the class of the active port. The UI groups both phone routes.
@@ -43,6 +43,11 @@ final class CallAudioDevices implements SensorEventListener {
     CallAudioDevices(Context context, AudioManager.OnAudioFocusChangeListener focus, Runnable stateChanged) {
         audio = context.getSystemService(AudioManager.class);
         sensors = context.getSystemService(SensorManager.class);
+        listen(focus, stateChanged);
+    }
+
+    /** Another owner can take the call over while its audio goes on. */
+    void listen(AudioManager.OnAudioFocusChangeListener focus, Runnable stateChanged) {
         focusListener = focus;
         this.stateChanged = stateChanged;
     }
@@ -53,7 +58,7 @@ final class CallAudioDevices implements SensorEventListener {
                 .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
             .setWillPauseWhenDucked(true)
-            .setOnAudioFocusChangeListener(focusListener, main).build();
+            .setOnAudioFocusChangeListener(change -> focusListener.onAudioFocusChange(change), main).build();
         int focus = audio.requestAudioFocus(focusRequest);
         if (focus != AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
             throw new IllegalStateException("Another app is using call audio");

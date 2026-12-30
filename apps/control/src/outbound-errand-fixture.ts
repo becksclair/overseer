@@ -52,6 +52,7 @@ export function makeSettings(
     kateSurname: DEFAULT_PHONE_LINE_SETTINGS.kateSurname,
     ownerPhoneNumbers: [OWNER_SYNTHETIC_NUMBER],
     ownerNumberTestBypass: false,
+    askOwnerPassphrase: false,
     paCalendarName: DEFAULT_PHONE_LINE_SETTINGS.paCalendarName,
     paCalendarId: null,
     answerRingDelay: DEFAULT_PHONE_LINE_SETTINGS.answerRingDelay,

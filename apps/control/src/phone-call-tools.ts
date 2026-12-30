@@ -127,6 +127,8 @@ export type BindPhoneCallToolsOptions = {
    * `evenIfWaiting` nobody judges that.
    */
   finishSpeech?: (evenIfWaiting?: boolean) => Promise<readonly string[] | undefined> | undefined;
+  /** The line stays open although speech has ended, because it could not be closed. */
+  onHangUpFailed?: () => void;
   onEvent?: (event: PhoneCallToolEvent) => void;
   /** The last time that the phone had the call on hold, when nobody on it hears anything. */
   hold?: () => PhoneHold | undefined;
@@ -219,6 +221,7 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
       const heldUp = () => {
         const hold = options.hold?.();
         if (evenIfWaiting || !hold || hold === before || !isOpen()) return;
+        options.onHangUpFailed?.();
         emit({ name: endPhoneCallToolName, outcome: "held", reason });
         return {
           ok: false as const,
@@ -298,6 +301,7 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
         try {
           await adapter.endCall({ sessionId, reason, callId });
         } catch {
+          options.onHangUpFailed?.();
           emit({
             name: endPhoneCallToolName,
             outcome: "denied",
