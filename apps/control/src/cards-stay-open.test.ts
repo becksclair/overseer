@@ -143,6 +143,22 @@ describe("the card of a helper's message stays open", () => {
   });
 });
 
+test("a picture can be seen until a restart, and goes out after it as well", async () => {
+  const its = await aside(script("Pictured the lamp"));
+  const sees = { ...CAN, approvalFilePreviews: 1 };
+  const before = await its.work.owner("mac", undefined, sees);
+  const lamp = { name: "lamp.png", size: 4 };
+  expect(argsOf(await before.card()).message!.attachments).toEqual([{ ...lamp, preview: "image" }]);
+  await its.work.kill();
+  const desk = await its.work.owner("mac", undefined, sees);
+  const card = await desk.card();
+  expect(argsOf(card).message!.attachments).toEqual([lamp]);
+  its.work.followInWorkers(repeatsApproved());
+  desk.approve(card);
+  await until(() => its.approved() === "done");
+  expect(its.sent()).toEqual(["send_message Pictured the lamp"]);
+});
+
 describe("a yes is used once", () => {
   test("two taps on one device", async () => {
     const its = await aside();

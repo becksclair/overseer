@@ -9,6 +9,15 @@ import { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import { PortableMcpPool } from "./portable-mcp-pool.ts";
 import { resolvePortableMcpTarget } from "./portable-mcp-target.ts";
 
+/** What is attached to a message that starts with "Pictured". */
+const PICTURE = {
+  name: "lamp.png",
+  mimeType: "image/png",
+  size: 4,
+  sha256: new Bun.CryptoHasher("sha256").update("lamp").digest("hex"),
+  data: btoa("lamp"),
+};
+
 /** A messaging plugin that takes a photo as base64, like the WhatsApp connector's drafts. */
 function startMessenger() {
   const received: string[] = [];
@@ -166,7 +175,7 @@ function startMessenger() {
                 service: "Messenger",
                 recipient: { kind: "person", name: "Nora", number: "+12025550101" },
                 text,
-                attachments: [],
+                attachments: text.startsWith("Pictured ") ? [PICTURE] : [],
                 disappearsAfterSeconds: 0,
                 complete: true,
               },

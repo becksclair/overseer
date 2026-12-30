@@ -1195,7 +1195,8 @@ export class PluginApprovals {
   }
 
   /** The card as it stands now, with when it was written. */
-  #cardOf({ shown, text }: OpenCard): ShownCard {
+  #cardOf(open: OpenCard): ShownCard {
+    const { shown, text } = open;
     const { card, versions, isStated, deliveries, knownAt } = text!;
     const tries = this.#before(shown);
     const wasDone = (other: OwnerCard) => other.since <= knownAt;
@@ -1203,7 +1204,15 @@ export class PluginApprovals {
       versions[versionOf(shown, tries, wasDone, { deliveries, isStated, sendsMessage: true })];
     const language = cardLanguage(this.ledger, shown.sessionId);
     const written = whenWritten(shown.at, this.timeZone?.())[language];
-    const { message } = card.args;
+    const message = card.args.message && {
+      ...card.args.message,
+      ...(mayAlreadyBeSent && { mayAlreadyBeSent }),
+      // After a restart there is nothing left to show of a file but its name.
+      attachments: card.args.message.attachments.map(({ preview, ...file }) => ({
+        ...file,
+        ...(preview && this.#openFiles.has(open) && { preview }),
+      })),
+    };
     return {
       card: {
         ...card,
@@ -1211,7 +1220,7 @@ export class PluginApprovals {
         reason: `${reason} ${written}`,
         args: {
           ...card.args,
-          ...(message && mayAlreadyBeSent && { message: { ...message, mayAlreadyBeSent } }),
+          ...(message && { message }),
         },
       },
       exact,
