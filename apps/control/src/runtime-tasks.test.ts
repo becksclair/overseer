@@ -5130,9 +5130,9 @@ describe("sending work back to the operator", () => {
       quietPrepTimeoutMs: 40,
       backgroundReads: {
         ...reads,
-        open(read) {
+        context(read) {
           signals.push(read.signal);
-          return reads.open(read);
+          return reads.context(read);
         },
       },
     });

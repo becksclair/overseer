@@ -233,7 +233,7 @@ async function androidVoiceFixture(
 
 const observation = (brief: string): WeatherObservation => ({ brief, observedAt: Date.now() });
 
-test("startup reads use isolated DeepSeek children and one scoped WhatsApp read without an operator thread", async () => {
+test("startup reads WhatsApp once and a passing remark never goes to the startup reader", async () => {
   const directory = mkdtempSync(join(tmpdir(), "brain-unread-"));
   runtimeTemporaryDirectories.push(directory);
   const key = join(directory, "fireworks.key");
@@ -282,10 +282,7 @@ test("startup reads use isolated DeepSeek children and one scoped WhatsApp read 
     },
     { unread: true, weather: false },
   );
-  const fixture = await localCallFixture(
-    { backgroundReads: reads, quietPrep: { brain, model } },
-    "brain",
-  );
+  const fixture = await localCallFixture({ backgroundReads: reads }, "brain");
   try {
     const call = await fixture.begin();
     expect((await call.signal("POST")).ok).toBeTrue();
@@ -299,17 +296,21 @@ test("startup reads use isolated DeepSeek children and one scoped WhatsApp read 
       },
     ]);
     expect(prompts[1]).toContain("private fixture");
+    const opened = spyOn(brain, "createEphemeral");
     await fixture.runtime.handleOpenAiFunctionCall({
       voiceSessionId: "voice-1",
       providerSessionId: "rtc_voice_1",
       providerCallId: "lookup",
       name: "prepare_context",
-      instruction: "Her: Check the picnic date.",
+      instruction: "Her: A sea story.\nAssistant: Seastone sounds lovely.",
     });
-    await until(() => seen.length === 3);
-    expect(seen).toEqual([[tool], [tool], []]);
-    expect(prompts[2]).not.toContain("private fixture");
-    expect(provider.requests.map((r) => r.model)).toEqual(Array(3).fill(FIREWORKS_BRAIN_MODEL));
+    expect(opened).not.toHaveBeenCalled();
+    expect(reads.context).toBeUndefined();
+    expect(seen).toEqual([[tool], [tool]]);
+    expect(fixture.gateway.backgrounds.map(({ brief }) => brief)).toEqual([
+      expect.stringContaining("One unread from Sam"),
+    ]);
+    expect(provider.requests.map((r) => r.model)).toEqual(Array(2).fill(FIREWORKS_BRAIN_MODEL));
     expect(fixture.manager.created).toEqual([]);
     expect(fixture.ledger.operatorBinding("voice-1")).toBeUndefined();
   } finally {

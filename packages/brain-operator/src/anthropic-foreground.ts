@@ -451,8 +451,7 @@ function assertNoAmbientSettings() {
 }
 
 /**
- * The foreground Brain on Anthropic's Messages API, billed to its own key file. Apart from the
- * toolless `quietPrep` children, which keep their narrower route.
+ * The foreground Brain on Anthropic's Messages API, billed to its own key file.
  */
 export function claudeBrainRoute(
   keyFile: string | undefined,

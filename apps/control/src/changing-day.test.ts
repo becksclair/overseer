@@ -264,9 +264,7 @@ async function startDay(
       return { chats: args.actionable || !messages.length ? [] : [{ ...chat, messages }] };
     },
     backgroundReads: {
-      unread: true,
-      weather: false,
-      open: async () => {
+      unread: async () => {
         throw new Error("Nothing here asks an operator");
       },
     },

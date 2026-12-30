@@ -394,7 +394,7 @@ OVERSEER_BRAIN_MODEL=claude-sonnet-5-6
 OVERSEER_ANTHROPIC_CREDENTIALS=/absolute/path/to/anthropic-credentials.json
 ```
 
-Use `claude-opus-5-6` for Opus. The key file is the one described [under quietPrep](#on-anthropic), and the same ambient settings stop startup. Everything above about pinning applies: a bound thread keeps its model until you save another one in Settings, and a new session or unused generation uses the new one. Keep `OVERSEER_FIREWORKS_KEY_FILE` set so earlier Fireworks sessions and the camera keep working.
+Use `claude-opus-5-6` for Opus. Store the key as `{"anthropic": {"type": "api_key", "key": "sk-ant-api..."}}` in a regular file owned by the daemon user, mode `0600` or stricter, with no links. Keep it separate from other providers' credentials. Ambient credentials, endpoint overrides and request logging can prevent startup. Everything above about pinning applies: a bound thread keeps its model until you save another one in Settings, and a new session or unused generation uses the new one. Keep `OVERSEER_FIREWORKS_KEY_FILE` set so earlier Fireworks sessions and the camera keep working.
 
 - **Effort** is `low`, `medium`, `high` (the default), `xhigh` or `max`. Claude's thinking cannot be turned off, and an answer with its thinking can use up to 32,000 output tokens.
 - **Files.** Text files, PDFs and images you attach are read as they are with Fireworks.
@@ -611,9 +611,7 @@ This example matches a new Brain session with the stock settings,
 `gpt-6.1-terra` at `low`. If your session uses another model or effort, the
 picker stays off. To match an existing session, set the default tandem in the
 file to that session's model and effort. Specify two or three distinct efforts
-on the same Codex model, including the default. You can define
-[`quietPrep`](#quiet-prep-subagent-opt-in) in the same file. Each picker sees
-only its own candidates.
+on the same Codex model, including the default.
 
 **What leaves the daemon.** For an eligible new text task from the current
 desktop owner, the daemon checks the brain credential, then sends the typed
@@ -651,105 +649,7 @@ The same live voices and Brain can use controlled public web results for `en-fol
 
 The JSON line measures time from the end of the question to the first matching answer words on the audio clock. It counts web calls, skipped parallel searches, repeated successful requests and repeated waiting phrases. App cost comes from the isolated call ledger and excludes the partner and any unmetered provider fees. Missing timings are null. Treat timing and phrase matches as heuristics and check the recording for unsupported details and conversational flow.
 
-### Quiet-prep subagent (opt-in)
-
-Brain runs `prepare_context` in a fresh, toolless child using the configured foreground model. A `subagents.quietPrep` section in `OVERSEER_SUBAGENTS_CONFIG` overrides the model for this check.
-
-```toml
-version = 1
-
-[tandems.quiet-fast]
-provider = "openai-codex"
-model = "gpt-6.1-terra"
-effort = "low"
-description = "Picks quotes from the conversation"
-
-[subagents.quietPrep]
-tandem = "quiet-fast"
-```
-
-- **What changes.** Opting in sends the most recent 4 KiB (UTF-8) of the conversation the voice model supplied to the tandem's model. A fresh brain thread with no tools picks exact quotes from it. The daemon keeps only quotes it finds in that excerpt and passes them to the voice model as untrusted background, labelled as coming from the conversation. The check no longer searches anything. If nothing qualifies, nothing is added.
-- **What stays.** Weather summaries and unread-message checks run independently in their own Brain contexts. The child never sees the operator's transcript, persona or tools. On `openai-codex` it shares the brain's credential (`OVERSEER_BRAIN_CREDENTIALS`); on Ollama Cloud or Anthropic it uses only that route's own key file, described below. Without its credential the check is skipped; it never falls back to T3, or to another provider unless you configure a [fallback](#static-fallback). Nothing about the child is stored, apart from a fallback's claims, described there.
-- **Strict.** The tandem's provider is `openai-codex`, `ollama-cloud` or `anthropic`, with one static tandem for `quietPrep`, or the candidates of a [picked](#picked-per-check) route. The model must be one that provider offers here, and the effort one that model takes. An unknown key or subagent type stops startup. Unset or empty (`OVERSEER_SUBAGENTS_CONFIG=`) keeps the default; a path that cannot be read stops startup.
-
-#### On Ollama Cloud
-
-With `provider = "ollama-cloud"`, the child runs on Ollama's direct endpoint (`https://ollama.com/v1/chat/completions`) instead of the brain's provider. The models are `gpt-oss:120b`, with effort `low`, `medium` or `high`, and `glm-5.3` and `deepseek-v4.1-flash`, with effort `low` or `high` only. Use these bare names, not the local daemon's `:cloud` tags:
-
-```toml
-[tandems.quiet-fast]
-provider = "ollama-cloud"
-model = "gpt-oss:120b"
-effort = "low"
-description = "Picks quotes from the conversation"
-```
-
-- **Only the efforts listed.** Ollama Cloud treats an effort name a model does not take as that model's default (`max` for `glm-5.3`), so startup refuses any other effort rather than send it.
-- **New recipient.** Opting in sends the same conversation excerpt to Ollama Cloud. The daemon says so on stdout at startup.
-- **Its own key only.** Put the key in a file named by `OVERSEER_OLLAMA_CREDENTIALS` as `{"ollama-cloud": {"type": "api_key", "key": "..."}}`. The file must be a regular file (not a link) owned by the daemon's user, mode `0600` or stricter, with no second name. Startup refuses the brain's credential file under any name. The daemon reads it before every child and never rewrites, repairs or refreshes it, so a file that fails these checks makes the check unavailable until you fix it, and removing it stops the next child.
-- **Fails closed.** Without a usable key, the check is skipped before anything is sent, unless you configured a [fallback](#static-fallback). It never uses `OLLAMA_API_KEY` or any other environment variable, the brain's credential or T3. Requests go only to the pinned endpoint and never follow a redirect. The foreground operator, routines and the brain are unchanged.
-
-#### On Anthropic
-
-With `provider = "anthropic"`, the child runs on Anthropic's Messages API (`https://api.anthropic.com/v1/messages`) instead of the brain's provider, billed to your Anthropic API key. The models are `claude-haiku-5-5` and `claude-sonnet-5-5`, with effort `low`, `medium` or `high`:
-
-```toml
-[tandems.quiet-fast]
-provider = "anthropic"
-model = "claude-haiku-5-5"
-effort = "low"
-description = "Picks quotes from the conversation"
-```
-
-- **New recipient.** Opting in sends the same conversation excerpt to Anthropic. The daemon says so on stdout at startup.
-- **An API key in its own file.** Put the key in a file named by `OVERSEER_ANTHROPIC_CREDENTIALS` as `{"anthropic": {"type": "api_key", "key": "sk-ant-api..."}}`, with the same file rules as Ollama Cloud's. Only an Anthropic API key is accepted; a Claude subscription token is refused. The variable is required, and startup checks the file and refuses the brain's or Ollama Cloud's credential file under any name. The daemon reads it again before every child, so removing it stops the next child.
-- **Fails closed.** Startup stops, and later children are refused, while `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_OAUTH_TOKEN`, federation settings, `ANTHROPIC_BASE_URL`, `ANTHROPIC_CUSTOM_HEADERS`, `ANTHROPIC_LOG`, `PI_CACHE_RETENTION` or `BUN_CONFIG_VERBOSE_FETCH` is set; the error names only the variable. Each child sends one request with no tools, betas, prompt caching or retries, up to 2,048 output tokens; an answer that calls a tool fails the check without another request. Requests go only to the pinned endpoint and never follow a redirect. An error response is reported by status alone.
-
-#### Picked per check
-
-OpenAI's Decisions API can pick from two to four model and effort combinations for each check. Choose one provider for the whole list (`openai-codex`, `ollama-cloud` or `anthropic`). Include the default `quietPrep.tandem` in the list. The daemon rejects mixed providers and combinations outside the selected provider's catalog.
-
-```toml
-version = 1
-
-[tandems.quiet-fast]
-provider = "openai-codex"
-model = "gpt-6.1-terra"
-effort = "low"
-description = "Quick quotes from a short exchange"
-
-[tandems.quiet-deep]
-provider = "openai-codex"
-model = "gpt-6.2-sol"
-effort = "high"
-description = "Careful quotes from a long, tangled exchange"
-
-[subagents.quietPrep]
-tandem = "quiet-fast"
-
-[subagents.quietPrep.adaptive]
-picker = "decisions"
-candidates = ["quiet-fast", "quiet-deep"]
-```
-
-- **Who receives the excerpt.** Even on Ollama Cloud or Anthropic, picking sends the bounded conversation excerpt to OpenAI's metered Decisions API as well as to the selected provider. Decisions also receives the candidate names and descriptions. The daemon announces the picker at startup. To skip this extra request and its charge to `OPENAI_API_KEY`, leave out the adaptive section and define only the default tandem for this check.
-- **Once per check.** The daemon checks the selected provider's credential before asking Decisions. If that check fails, it sends neither request. Anthropic also requires a usable key at startup. Only a [static route](#static-fallback) can specify a fallback.
-- **When the default runs.** If the pick fails, takes longer than 1.5 seconds, returns an unlisted name or lacks confidence, the check uses its default model and effort. If the call ends, gets replaced or changes owner during selection, the daemon ignores the result and starts no child.
-
-#### Static fallback
-
-A static tandem can name one `fallbackTandem` on a different provider. Define exactly the two tandems:
-
-```toml
-[subagents.quietPrep]
-tandem = "quiet-fast"
-fallbackTandem = "quiet-backup"
-```
-
-- **Only a refusal before sending.** The child moves to the fallback only when the first provider refuses it before sending anything because its credential is missing or expired. An invalid or unreachable credential never fails over: either can also mean a credential file that couldn't be read or written, and an invalid one a blocked environment variable. Once the first provider has the excerpt, a failure, timeout, quota error or cancellation ends the check. A hang-up or owner change does too. The fallback's own refusal ends it as well; there is no second hop or retry.
-- **Blocked settings stop both.** While an environment variable either API-key route refuses is set, such as `ANTHROPIC_API_KEY`, neither provider runs. This is checked before the first provider and again at its refusal.
-- **Once per request.** Each `prepare_context` request the voice model makes is claimed in the session ledger before either provider runs, keyed by the session and that request's id. A delivered-again request runs nowhere, whatever happened to the first, and a request with no usable id is skipped. A request the voice model makes again under a new id counts as new, within the usual five checks per call. The route change is recorded before the fallback is sent anything. Claims hold only ids, providers, the refusal reason and the outcome, never conversation text, and are removed with the session's history. Claims left open by a stopped daemon are closed at startup and never resent.
-- **Both recipients disclosed.** The fallback's provider and key are set up as if it were the main tandem, with the same key file and startup checks. At startup the daemon prints one line on stdout for each recipient. A fallback can't be combined with a [picked](#picked-per-check) route.
+**Upgrading an older configuration.** Remove `[subagents.quietPrep]`, its nested sections and any tandems used only there. If that was the only route, unset `OVERSEER_SUBAGENTS_CONFIG`. Unknown routes and unused tandems stop startup.
 
 ## Voice configuration
 
@@ -816,7 +716,7 @@ To check the path on an unlocked phone, ask Kate to open an HTTPS link. Then ask
 
 ### Read-only look-ups
 
-Each check runs in a disposable Brain context. Conversation preparation and weather summaries have no tools. The WhatsApp check requires the enabled `whatsapp-mcp` plugin, its read-only `whatsapp/get_unread_messages` tool and explicit opt-in. Brain can call it once with default arguments. Results are untrusted. A failed, cancelled or unsupported read supplies no brief. Voice self-tests disable the startup reads even when the parent environment enables them.
+A passing remark can bring up relevant owner context and memories. The call transcript is no longer quoted back to the voice as a lookup result. Weather summaries and unread-message checks each run in a disposable Brain context. The WhatsApp check requires the enabled `whatsapp-mcp` plugin, its read-only `whatsapp/get_unread_messages` tool and explicit opt-in. Brain can call it once with default arguments. Results are untrusted. A failed, cancelled or unsupported read supplies no brief. Voice self-tests disable the startup reads even when the parent environment enables them.
 
 ## Technology stack
 

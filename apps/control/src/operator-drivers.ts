@@ -3,7 +3,6 @@ import { readFileSync, statSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import {
   ANTHROPIC_PROVIDER,
-  AnthropicChildManager,
   anthropicAmbientSettings,
   BRAIN_PROVIDER,
   brainCatalog,
@@ -18,8 +17,6 @@ import {
   type BrainDiagnostic,
   type BrainTranscripts,
   type BrainUsageEvent,
-  OllamaCloudChildManager,
-  ollamaCloudAmbientSettings,
 } from "@overseer/brain-operator";
 import {
   chosenBrain,
@@ -349,9 +346,8 @@ export function fireworksKeyFromEnvironment(
 }
 
 /**
- * The key file for the foreground Claude models, checked before the ledger opens. It is the same
- * file the `quietPrep` children use. A stray file never switches providers: `OVERSEER_BRAIN_MODEL`
- * alone does. While another model is selected, sessions already on Claude can still resume.
+ * Check the foreground Claude key before opening the ledger. A stray file never switches
+ * providers. Only `OVERSEER_BRAIN_MODEL` does. Existing Claude sessions can still resume.
  */
 export function anthropicBrainKeyFromEnvironment(environment: NodeJS.ProcessEnv) {
   const file = environment.OVERSEER_ANTHROPIC_CREDENTIALS || undefined;
@@ -683,73 +679,6 @@ export function brainChoice({ provider, model }: BrainModel): BrainChoice {
     speeds: brainSpeeds(model),
     ...(note && { note }),
   };
-}
-
-/**
- * The Ollama Cloud manager for a `quietPrep` tandem that names it. Built only then: an unset or
- * Codex tandem constructs no Ollama provider. Its key comes only from `OVERSEER_OLLAMA_CREDENTIALS`,
- * which must not be the brain's credential file under any name; without it every child is refused
- * as unavailable and nothing is sent. It has no endpoint override.
- */
-export function ollamaCloudFromEnvironment(
-  environment: NodeJS.ProcessEnv,
-  onUsage?: (event: BrainUsageEvent) => void,
-): OllamaCloudChildManager {
-  const ambient = ollamaCloudAmbientSettings(environment);
-  if (ambient.length > 0) {
-    throw new Error(
-      `The Ollama Cloud quietPrep route cannot run while ${ambient.join(", ")} is set, since it would change or log what is sent`,
-    );
-  }
-  const credentialsFile = environment.OVERSEER_OLLAMA_CREDENTIALS || undefined;
-  const brainFile = environment.OVERSEER_BRAIN_CREDENTIALS || undefined;
-  if (credentialsFile && brainFile && sameFile(credentialsFile, brainFile)) {
-    throw new Error("OVERSEER_OLLAMA_CREDENTIALS must not be the brain's credential file");
-  }
-  return new OllamaCloudChildManager({
-    ...(credentialsFile && {
-      credentialsFile,
-      ...(brainFile && { excludedCredentialFiles: [brainFile] }),
-    }),
-    ...(onUsage && { onUsage }),
-  });
-}
-
-/**
- * The Anthropic manager for a `quietPrep` tandem that names it, built only then. Its key comes
- * only from `OVERSEER_ANTHROPIC_CREDENTIALS`, which is required and must not be the brain's or
- * Ollama Cloud's credential file under any name. Startup stops, naming only the variable, while an
- * ambient Anthropic credential or a setting that would change or log the request is set
- * (`anthropicAmbientSettings`, checked again before every child and send). It has
- * no endpoint override.
- */
-export function anthropicFromEnvironment(
-  environment: NodeJS.ProcessEnv,
-  onUsage?: (event: BrainUsageEvent) => void,
-): AnthropicChildManager {
-  const ambient = anthropicAmbientSettings(environment);
-  if (ambient.length > 0) {
-    throw new Error(
-      `The Anthropic quietPrep route cannot run while ${ambient.join(", ")} is set; it uses only OVERSEER_ANTHROPIC_CREDENTIALS and sends a fixed request`,
-    );
-  }
-  const credentialsFile = environment.OVERSEER_ANTHROPIC_CREDENTIALS || undefined;
-  if (!credentialsFile) {
-    throw new Error("The Anthropic quietPrep tandem needs OVERSEER_ANTHROPIC_CREDENTIALS");
-  }
-  const others = [
-    ["the brain's", environment.OVERSEER_BRAIN_CREDENTIALS],
-    ["Ollama Cloud's", environment.OVERSEER_OLLAMA_CREDENTIALS],
-  ].flatMap(([owner, file]) => (file ? [[owner!, file] as const] : []));
-  for (const [owner, file] of others) {
-    if (sameFile(credentialsFile, file))
-      throw new Error(`OVERSEER_ANTHROPIC_CREDENTIALS must not be ${owner} credential file`);
-  }
-  return new AnthropicChildManager({
-    credentialsFile,
-    excludedCredentialFiles: others.map(([, file]) => file),
-    ...(onUsage && { onUsage }),
-  });
 }
 
 /** The same path, or two names for one file. */

@@ -1274,7 +1274,7 @@ class ApiKeyChildManager {
 }
 
 /**
- * quietPrep children on Ollama Cloud, with their own key (`ollamaCloudAmbientSettings`), and,
+ * Isolated children on Ollama Cloud, with their own key (`ollamaCloudAmbientSettings`), and,
  * given a routine transcript, single-request toolless routine runs.
  */
 export class OllamaCloudChildManager extends ApiKeyChildManager {
@@ -1325,7 +1325,7 @@ export class OllamaCloudChildManager extends ApiKeyChildManager {
 }
 
 /**
- * quietPrep children on Anthropic's Messages API, billed to their own key file. Never a Claude
+ * Isolated children on Anthropic's Messages API, billed to their own key file. Never a Claude
  * subscription or the environment's key (`anthropicAmbientSettings`). Each request is capped,
  * uncached and sent once, and an answer that calls a tool fails (`anthropicStreamGuards`).
  */

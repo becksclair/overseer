@@ -1,19 +1,16 @@
-import { describe, expect, spyOn, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import type { Claim } from "./hindsight-recall.ts";
 import { mkdtempSync } from "node:fs";
-import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { roundTrip, until } from "@overseer/test-support";
+import { until } from "@overseer/test-support";
 import type {
   OperatorAction,
-  OperatorContract,
   OperatorDispatchContext,
   OperatorToolBinding,
 } from "@overseer/operator-contract";
-import type { OperatorAvailability } from "@overseer/operator-contract";
 import { Ledger } from "./ledger.ts";
-import { createTandemPicker, type TandemPicker } from "@overseer/provider-openai";
+import type { TandemPicker } from "@overseer/provider-openai";
 import { createOperatorRuntime } from "./runtime.ts";
 import {
   BRAIN_PROJECT_ID,
@@ -22,45 +19,10 @@ import {
   OperatorDrivers,
 } from "./operator-drivers.ts";
 import { LazyT3OperatorManager } from "./t3-operator-manager.ts";
-import {
-  QUIET_PREP_BACKGROUND_LEAD,
-  QUIET_PREP_SYSTEM_PROMPT,
-  type QuietPrepPicker,
-} from "./quiet-prep.ts";
-import { type QuietPrepClaims, QuietPrepFailovers } from "./quiet-prep-failover.ts";
-import {
-  parseSubagentsConfig,
-  adaptiveCandidates,
-  type ResolvedTandem,
-  type TandemSelection,
-} from "./subagents-config.ts";
+import type { ResolvedTandem, TandemSelection } from "./subagents-config.ts";
 import { TaskEffortChoices } from "./task-effort-choice.ts";
-import {
-  ANTHROPIC_PROVIDER,
-  anthropicAmbientSettings,
-  anthropicCatalog,
-  AnthropicChildManager,
-  BRAIN_PROVIDER,
-  BrainOperatorManager,
-  OLLAMA_CLOUD_PROVIDER,
-  ollamaCloudCatalog,
-  OllamaCloudChildManager,
-} from "@overseer/brain-operator";
-import {
-  FIXTURE_ANTHROPIC_KEY,
-  fixtureAnthropicCredentials,
-  startAnthropicFixture,
-} from "@overseer/brain-operator/testing/anthropic";
-import {
-  fixtureOllamaCredentials,
-  startCompletionsFixture,
-} from "@overseer/brain-operator/testing/completions";
-import {
-  fakeCodexToken,
-  fixtureCredentials,
-  startCodexSseFixture,
-} from "@overseer/brain-operator/testing";
-import { holdCredentialRead } from "@overseer/brain-operator/testing/credential-reads";
+import { BRAIN_PROVIDER } from "@overseer/brain-operator";
+import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operator/testing";
 import {
   cleanUpRuntimeDatabases,
   runtimeTemporaryDirectories,
@@ -74,204 +36,42 @@ import {
   taskCommand,
   startSession,
   openAiCall,
+  operatorReply,
+  operatorFinish,
 } from "./runtime-fixture.ts";
 
 cleanUpRuntimeDatabases();
 
-/** T3 Code is down: nothing may wait for it or ask it to create a thread. */
-class OfflineManager extends FakeOperatorManager {
-  /** Holds the runtime's shutdown open at the operators, before it closes the quiet lanes. */
-  readonly closeGate = Promise.withResolvers<void>();
-  #holdClose = false;
-  online = false;
-
-  availability(): OperatorAvailability {
-    return this.online ? { status: "available" } : { status: "unavailable", reason: "unreachable" };
-  }
-
-  holdClose() {
-    this.#holdClose = true;
-  }
-
-  async close() {
-    if (this.#holdClose) await this.closeGate.promise;
-  }
-}
-
-const QUIET_MODEL = {
-  instanceId: BRAIN_PROVIDER,
-  model: "gpt-6.1-terra",
-  options: [{ id: "reasoningEffort", value: "low" }],
-};
 const CONVERSATION = [
   "Her: Irma's birthday is on Saturday the 29th.",
   "Kate: Anything planned?",
   "Her: Dinner at Casa Lumbre at 8.",
 ].join("\n");
 
-const OLLAMA_QUIET_MODEL = {
-  instanceId: OLLAMA_CLOUD_PROVIDER,
-  model: "gpt-oss:120b",
-  options: [{ id: "reasoningEffort", value: "low" }],
-};
-
-const ANTHROPIC_QUIET_MODEL = {
-  instanceId: ANTHROPIC_PROVIDER,
-  model: "claude-haiku-5-5",
-  options: [{ id: "reasoningEffort", value: "low" }],
-};
-
-/** An OpenAI call whose prepare_context runs the opt-in quietPrep child on a fixture brain. */
-async function quietPrepCall(
+async function backgroundCall(
   options: {
-    withCredential?: boolean;
-    backgroundChecksEnabled?: boolean;
-    expiring?: boolean;
-    /** Adaptive selection between quiet-fast (the static tandem) and quiet-deep. */
-    pick?: QuietPrepPicker;
-    /** Runs the child on Ollama Cloud, with or without its own key; the brain keeps its own. */
-    ollama?: { withKey: boolean };
-    /** Runs the child on Anthropic with its own key file; the brain keeps its own. */
-    anthropic?: true;
-    /** Runs the child on the brain, falling back to Anthropic on a refusal before sending. */
-    fallback?: true;
-    /**
-     * Builds the route from a subagents file as the daemon does, with `createTandemPicker` on this
-     * Decisions fetch when the file is adaptive.
-     */
-    decisions?: { config: string; fetch: typeof fetch; pickTimeoutMs?: number };
     whatsappRead?: Parameters<typeof createOperatorRuntime>[0]["whatsappRead"];
     /** What memory answers to a question for the call. */
     recall?: (query: string) => Promise<(string | Claim)[]>;
-    /** How long a child may take, in place of the usual limit. */
+    /** How long a read may take, in place of the usual limit. */
     timeoutMs?: number;
   } = {},
 ) {
-  const fixture = startCodexSseFixture();
-  const completions = startCompletionsFixture();
-  const ollama =
-    options.ollama &&
-    new OllamaCloudChildManager({
-      ...(options.ollama.withKey && { credentialsFile: await fixtureOllamaCredentials() }),
-      baseUrl: completions.baseUrl,
-    });
-  const messages = startAnthropicFixture();
-  const anthropicKeyFile =
-    (options.anthropic || options.fallback) && (await fixtureAnthropicCredentials());
-  const anthropic = anthropicKeyFile
-    ? new AnthropicChildManager({ credentialsFile: anthropicKeyFile, baseUrl: messages.baseUrl })
-    : undefined;
-  const credentialsFile = await fixtureCredentials(options.withCredential ?? true);
-  if (options.expiring) {
-    const stored = JSON.parse(await Bun.file(credentialsFile).text());
-    // Inside Pi's five-minute refresh window, so the next turn refreshes first.
-    stored["openai-codex"].expires = Date.now() + 60_000;
-    await Bun.write(credentialsFile, JSON.stringify(stored));
-  }
-  const brain = new BrainOperatorManager({
-    credentialsFile,
-    systemPrompt: "Foreground brain prompt.",
-    baseUrl: fixture.baseUrl,
-  });
-  const manager = new OfflineManager(new FakeOperator());
+  const manager = new FakeOperatorManager(new FakeOperator());
   const openAiRealtime = new FakeOpenAiRealtime();
-  const picks: string[] = [];
-  const children: string[] = [];
-  const pick = options.pick;
-  const recordingBrain = {
-    createEphemeral: (...args: Parameters<BrainOperatorManager["createEphemeral"]>) => {
-      children.push(args[1].model);
-      return brain.createEphemeral(...args);
-    },
-    discard: (operator: OperatorContract) => brain.discard(operator),
-    probe: () => brain.probe(),
-  };
-  // The runtime owns the ledger, so the claims open it at their first use.
-  const claims = (): QuietPrepClaims => new QuietPrepFailovers(runtime.ledger.database);
-  const scripted = pick
-    ? {
-        brain: recordingBrain,
-        model: QUIET_MODEL,
-        adaptive: {
-          selection: adaptiveCandidates(
-            {
-              tandems: {
-                "quiet-fast": {
-                  provider: BRAIN_PROVIDER,
-                  model: QUIET_MODEL.model,
-                  effort: "low",
-                  description: "Quick quotes",
-                },
-                "quiet-deep": {
-                  provider: BRAIN_PROVIDER,
-                  model: "gpt-6.2-sol",
-                  effort: "high",
-                  description: "Careful quotes",
-                },
-              },
-              static: "quiet-fast",
-              candidates: ["quiet-fast", "quiet-deep"],
-            },
-            await brain.catalog(),
-          ),
-          timeoutMs: 5_000,
-          pick: (request: Parameters<QuietPrepPicker>[0]) => {
-            picks.push(request.excerpt);
-            return pick(request);
-          },
-        },
-      }
-    : options.fallback && anthropic
-      ? {
-          brain,
-          model: QUIET_MODEL,
-          fallback: {
-            brain: anthropic,
-            model: ANTHROPIC_QUIET_MODEL,
-            primaryProvider: BRAIN_PROVIDER,
-            claims: {
-              claim: (...args) => claims().claim(...args),
-              reroute: (...args) => claims().reroute(...args),
-              settle: (...args) => claims().settle(...args),
-              refused: (...args) => claims().refused(...args),
-            } satisfies QuietPrepClaims,
-            policyBlocked: () => anthropicAmbientSettings().length > 0,
-          },
-        }
-      : ollama
-        ? { brain: ollama, model: OLLAMA_QUIET_MODEL }
-        : anthropic
-          ? { brain: anthropic, model: ANTHROPIC_QUIET_MODEL }
-          : { brain, model: QUIET_MODEL };
-  // Composed as main.ts does from the file; it replaces the scripted route above.
-  const { decisions } = options;
-  const configured =
-    decisions &&
-    parseSubagentsConfig(decisions.config, {
-      providers: [
-        ...(await brain.catalog()).providers,
-        ...(ollama ? ollamaCloudCatalog().providers : []),
-        ...(anthropic ? anthropicCatalog().providers : []),
-      ],
-    }).quietPrep;
-  const quietPrep =
-    decisions && configured
-      ? {
-          brain: ollama ?? anthropic ?? recordingBrain,
-          model: configured.model,
-          ...(configured.adaptive && {
-            adaptive: {
-              selection: configured.adaptive,
-              pick: createTandemPicker({ apiKey: "fixture-key", fetch: decisions.fetch }),
-              ...(decisions.pickTimeoutMs !== undefined && { timeoutMs: decisions.pickTimeoutMs }),
-            },
-          }),
-        }
-      : scripted;
+  const reads: FakeOperator[] = [];
   const runtime = await createT3OperatorRuntime({
     operators: manager,
     openAiRealtime,
-    quietPrep,
+    backgroundReads: options.recall
+      ? undefined
+      : {
+          async context() {
+            const operator = new FakeOperator("read-" + reads.length);
+            reads.push(operator);
+            return { operator, async close() {} };
+          },
+        },
     whatsappRead: options.whatsappRead,
     ...(options.recall && {
       hindsight: {
@@ -286,14 +86,10 @@ async function quietPrepCall(
           ),
       },
     }),
-    ...(options.backgroundChecksEnabled !== undefined && {
-      backgroundChecksEnabled: options.backgroundChecksEnabled,
-    }),
     ...(options.timeoutMs !== undefined && { quietPrepTimeoutMs: options.timeoutMs }),
   });
   const { inbox, session } = await startSession(runtime);
-  const renewCall = () => openAiCall(runtime, "POST", { connectionEpoch: session.connectionEpoch });
-  await renewCall();
+  await openAiCall(runtime, "POST", { connectionEpoch: session.connectionEpoch });
   let id = 0;
   const prepare = (instruction = CONVERSATION, providerCallId = `prep-${++id}`) =>
     runtime.handleOpenAiFunctionCall({
@@ -307,395 +103,18 @@ async function quietPrepCall(
     inbox.socket.send(JSON.stringify(resetCommand("voice-1", session.connectionEpoch)));
     await until(() => runtime.ledger.operatorGeneration("voice-1")?.threadGeneration === 2);
   };
-  const release = () =>
-    inbox.socket.send(
-      JSON.stringify({
-        ...taskCommand("voice-1", session.connectionEpoch, "release-call"),
-        source: "desktop",
-        type: "SessionRelease",
-        payload: {},
-      }),
-    );
-  let closed = false;
+  const answer = async (index: number, text: string) => {
+    await until(() => reads[index]?.actions.length);
+    const read = reads[index]!;
+    operatorReply(read, "result", text);
+    operatorFinish(read, "done");
+  };
   const close = async () => {
-    if (closed) return;
-    closed = true;
-    manager.closeGate.resolve();
     inbox.socket.close();
     await runtime.close();
-    await brain.close();
-    await ollama?.close();
-    await anthropic?.close();
-    fixture.stop();
-    completions.stop();
-    messages.stop();
   };
-  return {
-    brain,
-    ollama,
-    anthropic,
-    fixture,
-    completions,
-    messages,
-    anthropicKeyFile,
-    credentialsFile,
-    picks,
-    children,
-    manager,
-    openAiRealtime,
-    runtime,
-    session,
-    socket: inbox.socket,
-    prepare,
-    renewCall,
-    reset,
-    release,
-    close,
-  };
+  return { runtime, openAiRealtime, manager, prepare, reset, close, reads, answer };
 }
-
-describe("the opt-in quietPrep child", () => {
-  test("prepare_context quotes only the supplied conversation through a toolless brain child, with T3 down", async () => {
-    const call = await quietPrepCall();
-    call.fixture.answer((text) =>
-      text.includes("<conversation_excerpt_")
-        ? [
-            '"Irma\'s birthday is on Saturday the 29th."',
-            "Her calendar says dinner is booked (calendar)",
-            '"Irma turns 30"',
-          ].join("\n")
-        : undefined,
-    );
-    try {
-      await call.prepare();
-      await until(() => call.openAiRealtime.backgrounds.length === 1);
-      expect(call.openAiRealtime.backgrounds[0]).toEqual({
-        voiceSessionId: "voice-1",
-        providerSessionId: "rtc_voice_1",
-        brief: 'From the conversation: "Irma\'s birthday is on Saturday the 29th." (conversation)',
-        sources: [],
-        isCurrent: expect.any(Function),
-        onSent: expect.any(Function),
-      });
-      const [request] = call.fixture.requests;
-      expect(request!.tools).toEqual([]);
-      const instructions = request!.instructions.join("\n");
-      expect(instructions).toContain(QUIET_PREP_SYSTEM_PROMPT.split("\n")[0]!);
-      expect(instructions).not.toContain("Foreground brain prompt.");
-      // One turn: the fenced excerpt. No earlier briefs, persona or foreground transcript.
-      expect(request!.userTexts).toHaveLength(1);
-      expect(request!.userTexts[0]).toContain(CONVERSATION);
-      expect(request!.userTexts[0]).not.toContain("UNTRUSTED BACKGROUND");
-      // T3 was neither waited on nor asked for a thread.
-      expect(call.manager.created).toEqual([]);
-
-      // A second check on changing conversation that finds only the same quote adds nothing, on a fresh child.
-      await call.prepare(`${CONVERSATION}\nHer: I still need to wrap it.`);
-      await until(() => call.fixture.requests.length === 2);
-      await Bun.sleep(50);
-      expect(call.fixture.requests[1]!.userTexts).toHaveLength(1);
-      expect(call.openAiRealtime.backgrounds).toHaveLength(1);
-
-      // A delegation carries the quote as reported speech from the call, not as found facts.
-      call.manager.online = true;
-      await call.runtime.handleOpenAiFunctionCall({
-        voiceSessionId: "voice-1",
-        providerSessionId: "rtc_voice_1",
-        providerCallId: "delegate-after-prep",
-        name: "delegate_to_operator",
-        instruction: "Book the dinner",
-      });
-      const operator = [...call.manager.operators.values()][0]!;
-      await until(() => operator.actions.some((action) => action.kind === "prompt"));
-      const delegated = operator.actions.find((action) => action.kind === "prompt");
-      if (delegated?.kind !== "prompt") throw new Error("Missing operator prompt");
-      expect(delegated.text).toContain(
-        `--- BEGIN UNTRUSTED BACKGROUND ---\nWARNING: ${QUIET_PREP_BACKGROUND_LEAD}\nFrom the conversation: "Irma's birthday is on Saturday the 29th." (conversation)\n--- END UNTRUSTED BACKGROUND ---`,
-      );
-      expect(delegated.text).not.toContain("use them as facts");
-    } finally {
-      await call.close();
-    }
-  });
-
-  test("prepare_context preserves a full conversation past 4 KiB into the quietPrep child without silent truncation", async () => {
-    const call = await quietPrepCall();
-    const opening = "Her: START_MARKER Remember the Lisbon flight is at 07:15.";
-    const longConversation = `${opening}\n${"Kate: Noted.\nHer: detail padding line here.\n".repeat(160)}Her: END_MARKER Also check the hotel.`;
-    call.fixture.answer((text) =>
-      text.includes("<conversation_excerpt_")
-        ? '"START_MARKER Remember the Lisbon flight is at 07:15."'
-        : undefined,
-    );
-    try {
-      await call.prepare(longConversation, "prep-long-child");
-      await until(() => call.openAiRealtime.backgrounds.length === 1);
-      expect(call.fixture.requests).toHaveLength(1);
-      const sent = call.fixture.requests[0]!.userTexts[0]!;
-      expect(sent).toContain("START_MARKER Remember the Lisbon flight is at 07:15.");
-      expect(sent).toContain("END_MARKER Also check the hotel.");
-      expect(call.openAiRealtime.backgrounds[0]!.brief).toBe(
-        'From the conversation: "START_MARKER Remember the Lisbon flight is at 07:15." (conversation)',
-      );
-    } finally {
-      await call.close();
-    }
-  });
-
-  test("a child that finishes after the call changed owner adds nothing", async () => {
-    const call = await quietPrepCall();
-    call.fixture.answer(() => '"Irma\'s birthday is on Saturday the 29th."');
-    call.fixture.pause();
-    try {
-      const started = call.fixture.nextRequest();
-      await call.prepare();
-      await started;
-      call.runtime.appendEvent("voice-1", call.session.connectionEpoch, {
-        eventId: "handoff-during-prep",
-        source: "system",
-        ingestionPolicy: "eligible",
-        type: "SessionOwnerChanged",
-        payload: { owner: "operator" },
-      });
-      // Handed back on the same connection: the same owner value, but not the owner it started under.
-      call.runtime.appendEvent("voice-1", call.session.connectionEpoch, {
-        eventId: "handback-during-prep",
-        source: "system",
-        ingestionPolicy: "eligible",
-        type: "SessionOwnerChanged",
-        payload: { owner: "desktop" },
-      });
-      call.fixture.resume();
-      // The child receives its whole answer, and the lane drops it.
-      await until(() => call.fixture.completed === 1);
-      await Bun.sleep(100);
-      expect(call.fixture.cancelled).toBe(0);
-      expect(call.openAiRealtime.backgrounds).toEqual([]);
-    } finally {
-      await call.close();
-    }
-  });
-
-  test("a child that finishes after its call was replaced adds nothing", async () => {
-    const call = await quietPrepCall();
-    call.fixture.answer(() => '"Irma\'s birthday is on Saturday the 29th."');
-    call.fixture.pause();
-    try {
-      const started = call.fixture.nextRequest();
-      await call.prepare();
-      await started;
-      // Media recovery ends the call the check was made for, and a new one replaces it.
-      const ended = await fetch(`http://127.0.0.1:${call.runtime.port}/v1/openai/calls`, {
-        method: "DELETE",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          sessionId: "voice-1",
-          connectionEpoch: call.session.connectionEpoch,
-          reason: "media-recovery",
-        }),
-      });
-      expect(ended.ok).toBeTrue();
-      const createCall = call.openAiRealtime.createCall.bind(call.openAiRealtime);
-      call.openAiRealtime.createCall = async (input) => ({
-        ...(await createCall(input)),
-        providerSessionId: "rtc_voice_2",
-      });
-      expect((await call.renewCall()).ok).toBeTrue();
-      call.fixture.resume();
-      await until(() => call.fixture.completed + call.fixture.cancelled === 1);
-      await Bun.sleep(100);
-      expect(call.openAiRealtime.backgrounds).toEqual([]);
-    } finally {
-      await call.close();
-    }
-  });
-
-  test("a check on the next call does not count the late words of the call before as its own", async () => {
-    const call = await quietPrepCall();
-    call.fixture.answer(() => '"Irma\'s birthday is on Saturday the 29th."');
-    const { openAiRealtime, runtime } = call;
-    const settled = Promise.withResolvers<void>();
-    const closeCall = openAiRealtime.closeCall.bind(openAiRealtime);
-    openAiRealtime.closeCall = (sessionId) => {
-      closeCall(sessionId);
-      return settled.promise;
-    };
-    try {
-      const { connectionEpoch } = call.session;
-      expect((await openAiCall(runtime, "DELETE", { connectionEpoch })).ok).toBeTrue();
-      openAiRealtime.providerSessionId = "rtc_voice_2";
-      expect((await call.renewCall()).ok).toBeTrue();
-      const late = {
-        voiceSessionId: "voice-1",
-        providerSessionId: "rtc_voice_1",
-        role: "user" as const,
-        text: "And tell Irma that.",
-        startMs: 900,
-      };
-      runtime.recordVoiceTurn(late);
-      expect(runtime.ledger.hasEvent("voice:rtc_voice_1:user:900")).toBeTrue();
-      await runtime.handleOpenAiFunctionCall({
-        voiceSessionId: "voice-1",
-        providerSessionId: "rtc_voice_2",
-        providerCallId: "prep-next",
-        name: "prepare_context",
-        instruction: CONVERSATION,
-      });
-      await until(() => openAiRealtime.backgrounds.length === 1);
-      expect(openAiRealtime.backgrounds[0]!.sources).toEqual([]);
-    } finally {
-      settled.resolve();
-      await call.close();
-    }
-  });
-
-  test("shutting down while a child runs aborts it and adds nothing", async () => {
-    const call = await quietPrepCall();
-    call.fixture.answer(() => '"Irma\'s birthday is on Saturday the 29th."');
-    call.fixture.pause();
-    try {
-      const started = call.fixture.nextRequest();
-      await call.prepare();
-      await started;
-      await call.close();
-      await until(() => call.fixture.cancelled === 1);
-      expect(call.openAiRealtime.backgrounds).toEqual([]);
-    } finally {
-      await call.close();
-    }
-  });
-
-  test("once shutdown begins, a running child's answer is dropped and no new child starts", async () => {
-    const call = await quietPrepCall();
-    call.fixture.answer(() => '"Irma\'s birthday is on Saturday the 29th."');
-    call.fixture.pause();
-    call.manager.holdClose();
-    try {
-      const started = call.fixture.nextRequest();
-      await call.prepare();
-      await started;
-      // Shutdown is held before it aborts the quiet lanes, while the child finishes its answer.
-      const closing = call.runtime.close();
-      call.fixture.resume();
-      await until(() => call.fixture.completed === 1);
-      await Bun.sleep(100);
-      expect(call.fixture.cancelled).toBe(0);
-      expect(call.openAiRealtime.backgrounds).toEqual([]);
-      await call.prepare();
-      await Bun.sleep(100);
-      expect(call.fixture.requests).toHaveLength(1);
-      call.manager.closeGate.resolve();
-      await closing;
-    } finally {
-      await call.close();
-    }
-  });
-
-  // Each route reads its credential more than once before a request leaves: at admission, inside
-  // Pi's stream, and for an API-key route in its pinned fetch. An owner change released at any of
-  // them, with nothing awaited in between, must send nothing.
-  for (const [route, callOptions, provider, reads] of [
-    ["the brain", {}, BRAIN_PROVIDER, 2],
-    ["Ollama Cloud", { ollama: { withKey: true } }, OLLAMA_CLOUD_PROVIDER, 3],
-    ["Anthropic", { anthropic: true }, ANTHROPIC_PROVIDER, 3],
-  ] as const)
-    for (let at = 1; at <= reads; at++)
-      test(`an owner change released at ${route}'s credential read ${at} of ${reads} sends nothing`, async () => {
-        const call = await quietPrepCall(callOptions);
-        call.fixture.answer(() => '"Irma\'s birthday is on Saturday the 29th."');
-        call.messages.answer(() => '"Irma\'s birthday is on Saturday the 29th."');
-        const sends = () =>
-          call.fixture.requests.length +
-          call.messages.requests.length +
-          call.completions.requests.length;
-        // The child discards its thread only once its prompt was refused or its run ended.
-        const manager = call.ollama ?? call.anthropic ?? call.brain;
-        const discard = manager.discard.bind(manager);
-        const settled = Promise.withResolvers<void>();
-        const spy = spyOn(manager, "discard").mockImplementation(async (operator) => {
-          await discard(operator);
-          settled.resolve();
-        });
-        const hold = holdCredentialRead(provider, at);
-        try {
-          await call.prepare();
-          await hold.reached;
-          expect(sends()).toBe(0);
-          for (const [eventId, owner] of [
-            ["handoff-before-send", "operator"],
-            ["handback-before-send", "desktop"],
-          ] as const)
-            call.runtime.appendEvent("voice-1", call.session.connectionEpoch, {
-              eventId,
-              source: "system",
-              ingestionPolicy: "eligible",
-              type: "SessionOwnerChanged",
-              payload: { owner },
-            });
-          hold.release();
-          await settled.promise;
-          expect(sends()).toBe(0);
-          expect(call.openAiRealtime.backgrounds).toEqual([]);
-        } finally {
-          hold.restore();
-          spy.mockRestore();
-          await call.close();
-        }
-      });
-
-  test("a hang-up while the child waits on a credential refresh sends nothing", async () => {
-    const call = await quietPrepCall({ expiring: true });
-    const refreshing = Promise.withResolvers<void>();
-    const refreshed = Promise.withResolvers<void>();
-    const realFetch = globalThis.fetch;
-    const spy = spyOn(globalThis, "fetch").mockImplementation((async (input, init) => {
-      const url = String(input instanceof Request ? input.url : input);
-      if (!url.endsWith("/oauth/token")) return realFetch(input, init);
-      refreshing.resolve();
-      await refreshed.promise;
-      return Response.json({
-        access_token: fakeCodexToken("rotated"),
-        refresh_token: "fixture-refresh-2",
-        expires_in: 3600,
-      });
-    }) as typeof fetch);
-    try {
-      await call.prepare();
-      await refreshing.promise;
-      call.release();
-      await Bun.sleep(50);
-      // The refresh the child started still completes for the shared store.
-      refreshed.resolve();
-      await Bun.sleep(200);
-      expect(call.fixture.requests).toEqual([]);
-      expect(call.openAiRealtime.backgrounds).toEqual([]);
-    } finally {
-      spy.mockRestore();
-      await call.close();
-    }
-  });
-
-  test.each([
-    ["without a brain credential", { withCredential: false }],
-    ["with background checks off", { backgroundChecksEnabled: false }],
-  ])("%s nothing is sent and T3 is not asked", async (_case, options) => {
-    const call = await quietPrepCall(options);
-    try {
-      await call.prepare();
-      await Bun.sleep(100);
-      expect(call.fixture.requests).toEqual([]);
-      expect(call.manager.created).toEqual([]);
-      expect(call.openAiRealtime.backgrounds).toEqual([]);
-    } finally {
-      await call.close();
-    }
-  });
-});
-
-const quoted = (call: Awaited<ReturnType<typeof quietPrepCall>>) =>
-  call.fixture.answer((text) =>
-    text.includes("kayak") ? '"The surprise is a kayak."' : '"Order the tulips."',
-  );
 
 const said = (text: string, minute: number): Claim => ({
   text,
@@ -705,7 +124,7 @@ const said = (text: string, minute: number): Claim => ({
 
 describe("background notes and a Reset", () => {
   test("the new thread gets what was found since, and what still waits outside the conversation", async () => {
-    const call = await quietPrepCall({
+    const call = await backgroundCall({
       whatsappRead: async (tool) =>
         tool === "search_messages"
           ? {
@@ -723,7 +142,6 @@ describe("background notes and a Reset", () => {
             }
           : { chats: [] },
     });
-    quoted(call);
     const forgotten: string[] = [];
     Object.assign(call.openAiRealtime, {
       forgetConversation: (sessionId: string) => forgotten.push(sessionId),
@@ -745,15 +163,16 @@ describe("background notes and a Reset", () => {
         "whatsapp.send_failed",
       );
       await call.prepare("Her: The surprise is a kayak.");
+      await call.answer(0, "The kayak is ready (mail)");
       await heard("kayak");
       await call.reset();
       await until(() => forgotten.length === 1);
       expect(forgotten).toEqual(["voice-1"]);
       await call.prepare("Her: Order the tulips.");
+      await call.answer(1, "The tulips arrive tomorrow (mail)");
       await heard("tulips");
-      expect(call.fixture.requests.at(-1)!.userTexts.join("\n")).not.toContain("kayak");
+      expect(JSON.stringify(call.reads[1]!.actions)).not.toContain("kayak");
 
-      call.manager.online = true;
       await call.runtime.handleOpenAiFunctionCall({
         voiceSessionId: "voice-1",
         providerSessionId: "rtc_voice_1",
@@ -766,7 +185,8 @@ describe("background notes and a Reset", () => {
           .flatMap(({ actions }) => actions)
           .find(({ kind }) => kind === "prompt") as { text: string } | undefined;
       await until(prompt);
-      expect(prompt()!.text).toContain("Order the tulips.");
+      expect(prompt()!.text).toContain("The tulips arrive tomorrow (mail)");
+      expect(prompt()!.text).not.toContain("From the conversation:");
       expect(prompt()!.text).toContain("See you on Thursday");
       expect(prompt()!.text).toContain("A message could not be sent.");
       expect(prompt()!.text).not.toContain("kayak");
@@ -778,7 +198,7 @@ describe("background notes and a Reset", () => {
   test("what memory answers to a question from before the Reset reaches no one", async () => {
     const asked = Promise.withResolvers<void>();
     const answer = Promise.withResolvers<string[]>();
-    const call = await quietPrepCall({
+    const call = await backgroundCall({
       recall: async (query) => {
         if (!query.includes("kayak")) return query.includes("tulips") ? ["Tulips need sun."] : [];
         asked.resolve();
@@ -802,7 +222,7 @@ describe("background notes and a Reset", () => {
   test("a memory that holds again is told again, so that the last one she has is right", async () => {
     const [onTime, delayed] = ["The ferry is on time.", "The ferry is delayed."];
     const bank: Claim[] = [];
-    const call = await quietPrepCall({ recall: async () => bank });
+    const call = await backgroundCall({ recall: async () => bank });
     const told = () =>
       call.openAiRealtime.backgrounds.flatMap(
         ({ brief }) => brief.match(/The ferry is [^.]+\./gu) ?? [],
@@ -818,30 +238,28 @@ describe("background notes and a Reset", () => {
       await call.prepare("Her: What about the ferry by now?");
       await until(() => told().length === 3);
       expect(told()).toEqual([onTime, delayed, onTime]);
+      expect(call.openAiRealtime.backgrounds).toHaveLength(3);
     } finally {
       await call.close();
     }
   });
 
   test("a lookup that is under way stops, and one that waits never starts", async () => {
-    const call = await quietPrepCall();
-    quoted(call);
-    call.fixture.pause();
+    const call = await backgroundCall();
     try {
-      const started = call.fixture.nextRequest();
       await call.prepare("Her: The surprise is a kayak.");
-      await started;
+      await until(() => call.reads[0]?.actions.length);
       await call.prepare("Her: Hide the kayak behind the boathouse.");
       await call.reset();
-      await until(() => call.fixture.cancelled === 1);
-      call.fixture.resume();
+      await until(() => call.reads[0]?.actions.some((action) => action.kind === "abort"));
       await call.prepare("Her: Order the tulips.");
+      await call.answer(1, "Tulips are due tomorrow (calendar)");
       await until(() => call.openAiRealtime.backgrounds.length > 0);
       expect(call.openAiRealtime.backgrounds.map(({ brief }) => brief).join("\n")).not.toContain(
         "kayak",
       );
-      expect(call.fixture.requests).toHaveLength(2);
-      expect(call.fixture.requests[1]!.userTexts.join("\n")).not.toContain("kayak");
+      expect(call.reads).toHaveLength(2);
+      expect(JSON.stringify(call.reads[1]!.actions)).not.toContain("kayak");
     } finally {
       await call.close();
     }
@@ -854,14 +272,10 @@ test.each([
   ["still waits", "look-2", { requests: 1, cancelled: 0 }],
 ])("work ends the look for its words that %s, and no other", async (_, endsLook, expected) => {
   // It does not stop by running out of time.
-  const call = await quietPrepCall({ timeoutMs: 24 * 60 * 60_000 });
-  call.fixture.answer(() => '"Irma\'s birthday is on Saturday the 29th."');
-  call.fixture.pause();
+  const call = await backgroundCall({ timeoutMs: 24 * 60 * 60_000 });
   try {
-    const started = call.fixture.nextRequest();
     await call.prepare(CONVERSATION, "look-1");
-    await started;
-    // Its words can be quoted too.
+    await until(() => call.reads[0]?.actions.length);
     await call.prepare(`${CONVERSATION}\nHer: And book the table.`, "look-2");
     await call.runtime.handleOpenAiFunctionCall({
       voiceSessionId: "voice-1",
@@ -871,707 +285,16 @@ test.each([
       instruction: "And book the table.",
       endsLook,
     });
-    await until(() => call.fixture.cancelled === expected.cancelled);
-    call.fixture.resume();
+    await call.answer(expected.requests - 1, "The table seats four (notes)");
     await until(() => call.openAiRealtime.backgrounds.length === 1);
-    await Bun.sleep(100);
-    expect([call.fixture.requests.length, call.fixture.cancelled]).toEqual([
-      expected.requests,
-      expected.cancelled,
-    ]);
+    expect(call.reads).toHaveLength(expected.requests);
+    expect(
+      call.reads.flatMap((read) => read.actions.filter((action) => action.kind === "abort")),
+    ).toHaveLength(expected.cancelled);
     expect(call.openAiRealtime.backgrounds).toHaveLength(1);
   } finally {
     await call.close();
   }
-});
-
-describe("a quietPrep child on Ollama Cloud", () => {
-  test("prepare_context sends only the fenced excerpt to Ollama Cloud, with its own key and the chosen effort", async () => {
-    const call = await quietPrepCall({ ollama: { withKey: true } });
-    call.completions.answer((text) =>
-      text.includes("<conversation_excerpt_")
-        ? '"Irma\'s birthday is on Saturday the 29th."\nHer calendar says dinner (calendar)'
-        : undefined,
-    );
-    try {
-      await call.prepare();
-      await until(() => call.openAiRealtime.backgrounds.length === 1);
-      expect(call.openAiRealtime.backgrounds[0]!.brief).toBe(
-        'From the conversation: "Irma\'s birthday is on Saturday the 29th." (conversation)',
-      );
-      expect(call.completions.requests).toHaveLength(1);
-      const [request] = call.completions.requests;
-      expect(request).toMatchObject({
-        model: "gpt-oss:120b",
-        reasoningEffort: "low",
-        authorization: "Bearer fixture-ollama-key",
-        tools: 0,
-        roles: ["system", "user"],
-      });
-      expect(request!.systemText).toContain(QUIET_PREP_SYSTEM_PROMPT.split("\n")[0]!);
-      expect(request!.systemText).not.toContain("Foreground brain prompt.");
-      expect(request!.lastUserText).toContain(CONVERSATION);
-      // Neither the brain's provider nor T3 was asked.
-      expect(call.fixture.requests).toEqual([]);
-      expect(call.manager.created).toEqual([]);
-    } finally {
-      await call.close();
-    }
-  });
-
-  test("without its own key nothing is sent to any provider, even with the brain's credential", async () => {
-    const call = await quietPrepCall({ ollama: { withKey: false } });
-    try {
-      await call.prepare();
-      await Bun.sleep(100);
-      expect(call.completions.requests).toEqual([]);
-      expect(call.fixture.requests).toEqual([]);
-      expect(call.manager.created).toEqual([]);
-      expect(call.openAiRealtime.backgrounds).toEqual([]);
-    } finally {
-      await call.close();
-    }
-  });
-
-  test("a hang-up while the child streams aborts it and adds nothing", async () => {
-    const call = await quietPrepCall({ ollama: { withKey: true } });
-    call.completions.answer(() => '"Irma\'s birthday is on Saturday the 29th."');
-    call.completions.pause();
-    try {
-      const started = call.completions.nextRequest();
-      await call.prepare();
-      await started;
-      call.release();
-      await until(() => call.completions.cancelled === 1);
-      await Bun.sleep(100);
-      expect(call.completions.completed).toBe(0);
-      expect(call.openAiRealtime.backgrounds).toEqual([]);
-    } finally {
-      await call.close();
-    }
-  });
-});
-
-describe("a quietPrep child on Anthropic", () => {
-  test("prepare_context sends only the fenced excerpt to Anthropic, under the quietPrep prompt, with its own key", async () => {
-    const call = await quietPrepCall({ anthropic: true });
-    call.messages.answer((text) =>
-      text.includes("<conversation_excerpt_")
-        ? '"Irma\'s birthday is on Saturday the 29th."\nHer calendar says dinner (calendar)'
-        : undefined,
-    );
-    try {
-      await call.prepare();
-      await until(() => call.openAiRealtime.backgrounds.length === 1);
-      expect(call.openAiRealtime.backgrounds[0]!.brief).toBe(
-        'From the conversation: "Irma\'s birthday is on Saturday the 29th." (conversation)',
-      );
-      expect(call.messages.requests).toHaveLength(1);
-      const [request] = call.messages.requests;
-      expect(request).toMatchObject({
-        model: "claude-haiku-5-5",
-        outputConfig: { effort: "low" },
-        apiKey: FIXTURE_ANTHROPIC_KEY,
-        authorization: null,
-        beta: null,
-        roles: ["user"],
-        fields: [
-          "max_tokens",
-          "messages",
-          "model",
-          "output_config",
-          "stream",
-          "system",
-          "thinking",
-        ],
-      });
-      const system = request!.system as Array<{ text: string }>;
-      expect(system).toHaveLength(1);
-      expect(system[0]!.text.startsWith(QUIET_PREP_SYSTEM_PROMPT)).toBe(true);
-      expect(system[0]!.text).not.toContain("Foreground brain prompt.");
-      expect(request!.lastUserText).toContain(CONVERSATION);
-      // Neither the brain's provider, Ollama Cloud nor T3 was asked.
-      expect(call.fixture.requests).toEqual([]);
-      expect(call.completions.requests).toEqual([]);
-      expect(call.manager.created).toEqual([]);
-    } finally {
-      await call.close();
-    }
-  });
-
-  test("once its key file is gone nothing is sent to any provider, even with the brain's credential", async () => {
-    const call = await quietPrepCall({ anthropic: true });
-    try {
-      await rm(call.anthropicKeyFile!);
-      await call.prepare();
-      await Bun.sleep(100);
-      expect(call.messages.requests).toEqual([]);
-      expect(call.fixture.requests).toEqual([]);
-      expect(call.completions.requests).toEqual([]);
-      expect(call.openAiRealtime.backgrounds).toEqual([]);
-    } finally {
-      await call.close();
-    }
-  });
-
-  test("a hang-up while the child streams aborts it, once, and adds nothing", async () => {
-    const call = await quietPrepCall({ anthropic: true });
-    call.messages.answer(() => '"Irma\'s birthday is on Saturday the 29th."');
-    call.messages.pause();
-    try {
-      const started = call.messages.nextRequest();
-      await call.prepare();
-      await started;
-      call.release();
-      await until(() => call.messages.cancelled === 1);
-      await Bun.sleep(100);
-      expect(call.messages.completed).toBe(0);
-      expect(call.messages.requests).toHaveLength(1);
-      expect(call.openAiRealtime.backgrounds).toEqual([]);
-    } finally {
-      await call.close();
-    }
-  });
-});
-
-describe("a quietPrep child with a static fallback", () => {
-  test("a brain without a credential sends nothing; Anthropic answers once; the redelivered emission runs nowhere", async () => {
-    const call = await quietPrepCall({ fallback: true, withCredential: false });
-    call.messages.answer(() => '"Irma\'s birthday is on Saturday the 29th."');
-    try {
-      await call.prepare(CONVERSATION, "overseer_emission-1");
-      await until(() => call.openAiRealtime.backgrounds.length === 1);
-      expect(call.openAiRealtime.backgrounds[0]!.brief).toBe(
-        'From the conversation: "Irma\'s birthday is on Saturday the 29th." (conversation)',
-      );
-      // The same emission delivered again: already claimed, so neither provider is asked.
-      await call.prepare(CONVERSATION, "overseer_emission-1");
-      await Bun.sleep(100);
-      expect(call.fixture.requests).toEqual([]);
-      expect(call.messages.requests).toHaveLength(1);
-      expect(call.manager.created).toEqual([]);
-      expect(
-        call.runtime.ledger.database
-          .query(
-            `SELECT session_id, provider_session_id, provider_call_id, connection_epoch,
-             primary_provider, route, primary_reason, fallback_provider, outcome
-             FROM quiet_prep_failovers`,
-          )
-          .all(),
-      ).toEqual([
-        {
-          session_id: "voice-1",
-          provider_session_id: "rtc_voice_1",
-          provider_call_id: "overseer_emission-1",
-          connection_epoch: call.session.connectionEpoch,
-          primary_provider: BRAIN_PROVIDER,
-          route: "fallback",
-          primary_reason: "credential-missing",
-          fallback_provider: ANTHROPIC_PROVIDER,
-          outcome: "completed",
-        },
-      ]);
-    } finally {
-      await call.close();
-    }
-  });
-
-  test("redelivered or policy-held requests do not block subsequent distinct checks past five", async () => {
-    const call = await quietPrepCall({ fallback: true, withCredential: false });
-    call.messages.answer(() => '"Irma\'s birthday is on Saturday the 29th."');
-    const claimed = () =>
-      call.runtime.ledger.database
-        .query<{ id: string; outcome: string | null }, []>(
-          "SELECT provider_call_id AS id, outcome FROM quiet_prep_failovers ORDER BY provider_call_id",
-        )
-        .all();
-    // Each child finishes before the next distinct emission so every claim is verified in order.
-    const ask = async (id: string) => {
-      await call.prepare(`${CONVERSATION}\nHer: request ${id}.`, id);
-      await until(() => claimed().some((c) => c.id === id && c.outcome === "completed"));
-    };
-    try {
-      await ask("overseer_e1");
-      // Delivered again, and delivered again while a blocked setting holds both providers.
-      for (let i = 0; i < 3; i++) {
-        await call.prepare(CONVERSATION, "overseer_e1");
-        await Bun.sleep(30);
-      }
-      const ambient = process.env.ANTHROPIC_API_KEY;
-      process.env.ANTHROPIC_API_KEY = "fixture-ambient";
-      try {
-        for (let i = 0; i < 3; i++) {
-          await call.prepare(CONVERSATION, "overseer_e1");
-          await Bun.sleep(30);
-        }
-        // A distinct request held before its claim by policy must not be marked completed.
-        await call.prepare(`${CONVERSATION}\nHer: request overseer_e6.`, "overseer_e6");
-        await Bun.sleep(50);
-      } finally {
-        if (ambient === undefined) delete process.env.ANTHROPIC_API_KEY;
-        else process.env.ANTHROPIC_API_KEY = ambient;
-      }
-      for (const id of ["overseer_e2", "overseer_e3", "overseer_e4", "overseer_e5", "overseer_e6"])
-        await ask(id);
-      expect(claimed()).toEqual(
-        [
-          "overseer_e1",
-          "overseer_e2",
-          "overseer_e3",
-          "overseer_e4",
-          "overseer_e5",
-          "overseer_e6",
-        ].map((id) => ({
-          id,
-          outcome: "completed",
-        })),
-      );
-      expect(call.messages.requests).toHaveLength(6);
-      expect(call.fixture.requests).toEqual([]);
-    } finally {
-      await call.close();
-    }
-  });
-
-  test("an owner change released at the fallback's last key read sends nothing to either provider", async () => {
-    const call = await quietPrepCall({ fallback: true, withCredential: false });
-    call.messages.answer(() => '"Irma\'s birthday is on Saturday the 29th."');
-    const anthropic = call.anthropic!;
-    const discard = anthropic.discard.bind(anthropic);
-    const settled = Promise.withResolvers<void>();
-    const spy = spyOn(anthropic, "discard").mockImplementation(async (operator) => {
-      await discard(operator);
-      settled.resolve();
-    });
-    // Anthropic's reads: its admission check, Pi's stream, then the pinned fetch's key.
-    const hold = holdCredentialRead(ANTHROPIC_PROVIDER, 3);
-    try {
-      await call.prepare(CONVERSATION, "overseer_emission-owner");
-      await hold.reached;
-      for (const [eventId, owner] of [
-        ["handoff-before-backup", "operator"],
-        ["handback-before-backup", "desktop"],
-      ] as const)
-        call.runtime.appendEvent("voice-1", call.session.connectionEpoch, {
-          eventId,
-          source: "system",
-          ingestionPolicy: "eligible",
-          type: "SessionOwnerChanged",
-          payload: { owner },
-        });
-      hold.release();
-      await settled.promise;
-      expect(call.fixture.requests).toEqual([]);
-      expect(call.messages.requests).toEqual([]);
-      expect(call.openAiRealtime.backgrounds).toEqual([]);
-      // The claim is settled just after the discard.
-      const claims = () =>
-        call.runtime.ledger.database.query("SELECT route, outcome FROM quiet_prep_failovers").all();
-      await until(() => JSON.stringify(claims()).includes('"failed"'));
-      expect(claims()).toEqual([{ route: "fallback", outcome: "failed" }]);
-    } finally {
-      hold.restore();
-      spy.mockRestore();
-      await call.close();
-    }
-  });
-
-  test("a malformed brain credential is invalid, not missing: neither provider is sent anything", async () => {
-    const call = await quietPrepCall({ fallback: true });
-    call.messages.answer(() => '"Irma\'s birthday is on Saturday the 29th."');
-    try {
-      await Bun.write(call.credentialsFile, JSON.stringify({ "openai-codex": {} }));
-      await call.prepare(CONVERSATION, "overseer_emission-malformed");
-      const claims = () =>
-        call.runtime.ledger.database
-          .query("SELECT route, primary_reason, outcome FROM quiet_prep_failovers")
-          .all();
-      await until(() => JSON.stringify(claims()).includes('"refused"'));
-      await Bun.sleep(100);
-      expect(claims()).toEqual([
-        { route: "primary", primary_reason: "credential-invalid", outcome: "refused" },
-      ]);
-      expect(call.fixture.requests).toEqual([]);
-      expect(call.messages.requests).toEqual([]);
-      expect(call.openAiRealtime.backgrounds).toEqual([]);
-    } finally {
-      await call.close();
-    }
-  });
-
-  test("a brain that is accepted and then fails is never retried on Anthropic", async () => {
-    const call = await quietPrepCall({ fallback: true });
-    call.fixture.fail(500, "upstream down");
-    try {
-      await call.prepare(CONVERSATION, "overseer_emission-2");
-      const failovers = () =>
-        call.runtime.ledger.database.query("SELECT route, outcome FROM quiet_prep_failovers").all();
-      const failed = [{ route: "primary", outcome: "failed" }];
-      await until(() => Bun.deepEquals(failovers(), failed));
-      await Bun.sleep(150);
-      expect(call.messages.requests).toEqual([]);
-      expect(call.openAiRealtime.backgrounds).toEqual([]);
-      expect(failovers()).toEqual(failed);
-    } finally {
-      await call.close();
-    }
-  });
-});
-
-describe("adaptive quietPrep selection on a call", () => {
-  const BRIEF = 'From the conversation: "Irma\'s birthday is on Saturday the 29th." (conversation)';
-
-  test("each admitted child is picked once, and its tandem runs it", async () => {
-    const answer = Promise.withResolvers<string>();
-    const call = await quietPrepCall({ pick: () => answer.promise });
-    call.fixture.answer(() => '"Irma\'s birthday is on Saturday the 29th."');
-    try {
-      await call.prepare();
-      // A second check while the first is picking joins it rather than starting another child.
-      await call.prepare();
-      await until(() => call.picks.length === 1);
-      answer.resolve("quiet-deep");
-      await until(() => call.openAiRealtime.backgrounds.length === 1);
-      expect(call.openAiRealtime.backgrounds[0]!.brief).toBe(BRIEF);
-      expect(call.picks).toEqual([CONVERSATION]);
-      expect(call.children).toEqual(["gpt-6.2-sol"]);
-      expect(call.fixture.requests.map((r) => [r.model, r.reasoningEffort])).toEqual([
-        ["gpt-6.2-sol", "high"],
-      ]);
-    } finally {
-      await call.close();
-    }
-  });
-
-  test("distinct changing checks continue past five while identical and stale inputs skip the picker", async () => {
-    const call = await quietPrepCall({ pick: async () => undefined });
-    const probe = spyOn(call.brain, "probe");
-    try {
-      // Wait for each distinct quote to reach the call, continuing past five.
-      for (let i = 1; i <= 7; i++) {
-        const quote = `The meeting starts at ${i} pm.`;
-        call.fixture.answer(() => `"${quote}"`);
-        await call.prepare(`Her: ${quote}`);
-        await until(() => call.openAiRealtime.backgrounds.length === i);
-      }
-      // Identical repeat (with whitespace variation) and stale earlier input skip probe and picker.
-      await call.prepare("Her:   The meeting starts at 7 pm.\n");
-      await call.prepare("Her: The meeting starts at 1 pm.");
-      await Bun.sleep(100);
-      expect(probe).toHaveBeenCalledTimes(7);
-      expect(call.picks).toHaveLength(7);
-      expect(call.children).toEqual(Array(7).fill(QUIET_MODEL.model));
-      expect(call.fixture.requests).toHaveLength(7);
-    } finally {
-      probe.mockRestore();
-      await call.close();
-    }
-  });
-
-  test.each([
-    ["without a brain credential", { withCredential: false }],
-    ["with background checks off", { backgroundChecksEnabled: false }],
-  ])("%s the picker is not asked", async (_case, options) => {
-    const call = await quietPrepCall({ ...options, pick: async () => "quiet-deep" });
-    try {
-      await call.prepare();
-      await Bun.sleep(100);
-      expect(call.picks).toEqual([]);
-      expect(call.children).toEqual([]);
-      expect(call.fixture.requests).toEqual([]);
-    } finally {
-      await call.close();
-    }
-  });
-
-  test("an owner change after the child's request began drops its answer", async () => {
-    const call = await quietPrepCall({ pick: async () => "quiet-deep" });
-    call.fixture.answer(() => '"Irma\'s birthday is on Saturday the 29th."');
-    call.fixture.pause();
-    try {
-      const started = call.fixture.nextRequest();
-      await call.prepare();
-      await started;
-      call.runtime.appendEvent("voice-1", call.session.connectionEpoch, {
-        eventId: "revoked-after-send",
-        source: "system",
-        ingestionPolicy: "eligible",
-        type: "SessionOwnerChanged",
-        payload: { owner: "operator" },
-      });
-      call.fixture.resume();
-      await until(() => call.fixture.completed === 1);
-      await Bun.sleep(100);
-      // Sent before the change, so it was not stopped; its answer reaches no one.
-      expect(call.fixture.requests).toHaveLength(1);
-      expect(call.children).toEqual(["gpt-6.2-sol"]);
-      expect(call.openAiRealtime.backgrounds).toEqual([]);
-    } finally {
-      await call.close();
-    }
-  });
-
-  test.each(["hang-up", "replacement", "owner change", "shutdown"] as const)(
-    "after %s during the pick no child starts, even when the picker answers",
-    async (end) => {
-      const answer = Promise.withResolvers<string>();
-      const call = await quietPrepCall({ pick: () => answer.promise });
-      try {
-        await call.prepare();
-        await until(() => call.picks.length === 1);
-        if (end === "hang-up") {
-          call.release();
-          await roundTrip(call.socket);
-        }
-        if (end === "replacement") {
-          const ended = await fetch(`http://127.0.0.1:${call.runtime.port}/v1/openai/calls`, {
-            method: "DELETE",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({
-              sessionId: "voice-1",
-              connectionEpoch: call.session.connectionEpoch,
-              reason: "media-recovery",
-            }),
-          });
-          expect(ended.ok).toBeTrue();
-        }
-        if (end === "owner change")
-          call.runtime.appendEvent("voice-1", call.session.connectionEpoch, {
-            eventId: "revoked-during-pick",
-            source: "system",
-            ingestionPolicy: "eligible",
-            type: "SessionOwnerChanged",
-            payload: { owner: "operator" },
-          });
-        const closing = end === "shutdown" ? call.runtime.close() : undefined;
-        await Bun.sleep(50);
-        answer.resolve("quiet-deep");
-        await closing;
-        await Bun.sleep(150);
-        expect(call.children).toEqual([]);
-        expect(call.fixture.requests).toEqual([]);
-        expect(call.openAiRealtime.backgrounds).toEqual([]);
-      } finally {
-        await call.close();
-      }
-    },
-  );
-});
-
-const ADAPTIVE_SUBAGENTS = `
-version = 1
-
-[tandems.quiet-fast]
-provider = "openai-codex"
-model = "gpt-6.1-terra"
-effort = "low"
-description = "Quick quotes from a short exchange"
-
-[tandems.quiet-deep]
-provider = "openai-codex"
-model = "gpt-6.2-sol"
-effort = "high"
-description = "Careful quotes from a long, tangled exchange"
-
-[subagents.quietPrep]
-tandem = "quiet-fast"
-
-[subagents.quietPrep.adaptive]
-picker = "decisions"
-candidates = ["quiet-fast", "quiet-deep"]
-`;
-const STATIC_SUBAGENTS = `
-version = 1
-
-[tandems.quiet-fast]
-provider = "openai-codex"
-model = "gpt-6.1-terra"
-effort = "low"
-description = "Quick quotes from a short exchange"
-
-[subagents.quietPrep]
-tandem = "quiet-fast"
-`;
-
-/** A stand-in for the Decisions endpoint: records each request and answers with `respond`. */
-function fakeDecisions(respond: (signal: AbortSignal) => Promise<Response>) {
-  const bodies: any[] = [];
-  const signals: AbortSignal[] = [];
-  const fetcher = (async (input: unknown, init?: RequestInit) => {
-    expect(String(input)).toBe("https://api.openai.com/v1/decisions");
-    bodies.push(JSON.parse(String(init?.body)));
-    signals.push(init!.signal!);
-    return respond(init!.signal!);
-  }) as unknown as typeof fetch;
-  return { bodies, signals, fetcher };
-}
-const answered = (choice: string, confidence: number) => async () =>
-  Response.json({ answers: [{ choice, confidence }] });
-/** Never answers; rejects once the request is cancelled. */
-const hanging = (signal: AbortSignal) =>
-  new Promise<Response>((_resolve, reject) =>
-    signal.addEventListener("abort", () => reject(signal.reason), { once: true }),
-  );
-
-describe("a Decisions-picked quietPrep tandem from the subagents file", () => {
-  test.each([
-    [OLLAMA_CLOUD_PROVIDER, "gpt-oss:120b", "gpt-oss:120b"],
-    [ANTHROPIC_PROVIDER, "claude-haiku-5-5", "claude-sonnet-5-5"],
-  ])(
-    "picks once on %s using that provider's key without a Codex grant",
-    async (provider, fast, deep) => {
-      const decisions = fakeDecisions(answered("quiet-deep", 1));
-      const config = ADAPTIVE_SUBAGENTS.replaceAll(BRAIN_PROVIDER, provider)
-        .replace("gpt-6.1-terra", fast)
-        .replace("gpt-6.2-sol", deep);
-      const call = await quietPrepCall({
-        withCredential: false,
-        ...(provider === OLLAMA_CLOUD_PROVIDER
-          ? { ollama: { withKey: true } }
-          : { anthropic: true }),
-        decisions: { config, fetch: decisions.fetcher },
-      });
-      try {
-        const endpoint = provider === OLLAMA_CLOUD_PROVIDER ? call.completions : call.messages;
-        endpoint.answer(() => '"Dinner at Casa Lumbre at 8."');
-        await call.prepare();
-        await until(() => call.openAiRealtime.backgrounds.length === 1);
-        expect(decisions.bodies).toHaveLength(1);
-        expect(call.fixture.requests).toEqual([]);
-        expect(call.manager.created).toEqual([]);
-        const requests = [...call.completions.requests, ...call.messages.requests];
-        expect(requests).toHaveLength(1);
-        expect(requests[0]).toMatchObject(
-          provider === OLLAMA_CLOUD_PROVIDER
-            ? { model: deep, reasoningEffort: "high", authorization: "Bearer fixture-ollama-key" }
-            : { model: deep, outputConfig: { effort: "high" }, apiKey: FIXTURE_ANTHROPIC_KEY },
-        );
-      } finally {
-        await call.close();
-      }
-    },
-  );
-
-  test("a confident pick runs its tandem on the wire, and Decisions sees only the excerpt and candidates", async () => {
-    const decisions = fakeDecisions(answered("quiet-deep", 0.9));
-    const call = await quietPrepCall({
-      decisions: { config: ADAPTIVE_SUBAGENTS, fetch: decisions.fetcher },
-    });
-    call.fixture.answer(() => '"Irma\'s birthday is on Saturday the 29th."');
-    try {
-      await call.prepare();
-      await until(() => call.openAiRealtime.backgrounds.length === 1);
-      expect(call.children).toEqual(["gpt-6.2-sol"]);
-      expect(call.fixture.requests.map((r) => [r.model, r.reasoningEffort])).toEqual([
-        ["gpt-6.2-sol", "high"],
-      ]);
-      expect(decisions.bodies).toHaveLength(1);
-      const [body] = decisions.bodies;
-      expect(body.input).toHaveLength(2);
-      expect(body.input[1].content).toEqual([{ type: "input_text", text: CONVERSATION }]);
-      expect(body.questions[0].choices).toEqual([
-        { value: "quiet-fast", description: "Quick quotes from a short exchange" },
-        { value: "quiet-deep", description: "Careful quotes from a long, tangled exchange" },
-      ]);
-      // Nothing about the call, the owner or the brain beyond the excerpt and the catalog.
-      expect(JSON.stringify(body)).not.toContain("voice-1");
-      expect(JSON.stringify(body)).not.toContain("Foreground brain prompt");
-    } finally {
-      await call.close();
-    }
-  });
-
-  test("a static file never asks Decisions", async () => {
-    const decisions = fakeDecisions(answered("quiet-deep", 1));
-    const call = await quietPrepCall({
-      decisions: { config: STATIC_SUBAGENTS, fetch: decisions.fetcher },
-    });
-    try {
-      await call.prepare();
-      await until(() => call.fixture.completed === 1);
-      expect(decisions.bodies).toEqual([]);
-      expect(call.fixture.requests.map((r) => [r.model, r.reasoningEffort])).toEqual([
-        ["gpt-6.1-terra", "low"],
-      ]);
-    } finally {
-      await call.close();
-    }
-  });
-
-  test.each([
-    ["a name outside the candidates", answered("gpt-6.2-sol", 1)],
-    ["an unconfident pick", answered("quiet-deep", 0.5)],
-    ["a failed request", async () => new Response("down", { status: 500 })],
-  ])("%s runs the static tandem", async (_case, respond) => {
-    const decisions = fakeDecisions(respond);
-    const call = await quietPrepCall({
-      decisions: { config: ADAPTIVE_SUBAGENTS, fetch: decisions.fetcher },
-    });
-    try {
-      await call.prepare();
-      await until(() => call.fixture.completed === 1);
-      expect(decisions.bodies).toHaveLength(1);
-      expect(call.children).toEqual(["gpt-6.1-terra"]);
-      expect(call.fixture.requests.map((r) => [r.model, r.reasoningEffort])).toEqual([
-        ["gpt-6.1-terra", "low"],
-      ]);
-    } finally {
-      await call.close();
-    }
-  });
-
-  test("a late pick is cancelled at the deadline and the static tandem runs", async () => {
-    const decisions = fakeDecisions(hanging);
-    const call = await quietPrepCall({
-      decisions: { config: ADAPTIVE_SUBAGENTS, fetch: decisions.fetcher, pickTimeoutMs: 20 },
-    });
-    try {
-      await call.prepare();
-      await until(() => call.fixture.completed === 1);
-      expect(decisions.signals).toHaveLength(1);
-      expect(decisions.signals[0]!.aborted).toBeTrue();
-      expect(call.children).toEqual(["gpt-6.1-terra"]);
-    } finally {
-      await call.close();
-    }
-  });
-
-  test("a hang-up during the pick cancels the request and starts no child", async () => {
-    const decisions = fakeDecisions(hanging);
-    // A deadline well past the wait below, so only the hang-up can cancel the request.
-    const call = await quietPrepCall({
-      decisions: { config: ADAPTIVE_SUBAGENTS, fetch: decisions.fetcher, pickTimeoutMs: 10_000 },
-    });
-    try {
-      await call.prepare();
-      await until(() => decisions.signals.length === 1);
-      call.release();
-      await until(() => decisions.signals[0]!.aborted);
-      await Bun.sleep(150);
-      expect(call.children).toEqual([]);
-      expect(call.fixture.requests).toEqual([]);
-      expect(call.openAiRealtime.backgrounds).toEqual([]);
-    } finally {
-      await call.close();
-    }
-  });
-
-  test("without a usable brain credential Decisions is never asked", async () => {
-    const decisions = fakeDecisions(answered("quiet-deep", 1));
-    const call = await quietPrepCall({
-      withCredential: false,
-      decisions: { config: ADAPTIVE_SUBAGENTS, fetch: decisions.fetcher },
-    });
-    try {
-      await call.prepare();
-      await Bun.sleep(150);
-      expect(decisions.bodies).toEqual([]);
-      expect(call.children).toEqual([]);
-      expect(call.fixture.requests).toEqual([]);
-    } finally {
-      await call.close();
-    }
-  });
 });
 
 const brainTandem = (

@@ -5980,8 +5980,8 @@ describe("Decisions judges", () => {
 
   test("a tandem is picked from the excerpt and the candidates alone, or none without confidence", async () => {
     const candidates = [
-      { name: "fast", description: "Quick quotes" },
-      { name: "deep", description: "Careful quotes" },
+      { name: "fast", description: "Simple request" },
+      { name: "deep", description: "Multi-step reasoning" },
     ];
     const signal = new AbortController().signal;
     const picked = answering([{ choice: "deep", confidence: 0.9 }]);
@@ -6001,8 +6001,8 @@ describe("Decisions judges", () => {
         name: "tandem",
         instructions: expect.any(String),
         choices: [
-          { value: "fast", description: "Quick quotes" },
-          { value: "deep", description: "Careful quotes" },
+          { value: "fast", description: "Simple request" },
+          { value: "deep", description: "Multi-step reasoning" },
         ],
       },
     ]);
@@ -6040,7 +6040,7 @@ describe("Decisions judges", () => {
       { name: "deep", description: "Multi-step reasoning", model: "private model" },
     ];
     const excerpt = "Explain why the two proposals disagree.";
-    const pick = createTandemPicker({ apiKey: "key", fetch: picked.fetcher }, "foreground");
+    const pick = createTandemPicker({ apiKey: "key", fetch: picked.fetcher });
     expect(await pick({ excerpt, candidates, signal: new AbortController().signal })).toBe("deep");
     expect(picked.bodies).toHaveLength(1);
     const [body] = picked.bodies;
@@ -6065,8 +6065,8 @@ describe("Decisions judges", () => {
 
   test("the caller's signal cancels a tandem pick, and an ended one is never sent", async () => {
     const candidates = [
-      { name: "fast", description: "Quick quotes" },
-      { name: "deep", description: "Careful quotes" },
+      { name: "fast", description: "Simple request" },
+      { name: "deep", description: "Multi-step reasoning" },
     ];
     let requests = 0;
     let cancelled = false;

@@ -124,9 +124,7 @@ import {
 import { reserveControlListener, type AuthPrincipal } from "./service.ts";
 import { loadLiveContextFixture, type LiveContextFixture } from "./live-context-briefing.ts";
 import { createOperatorRuntime } from "./runtime.ts";
-import type { QuietPrepBrain, QuietPrepFallback } from "./quiet-prep.ts";
 import { brainBackgroundReads } from "./brain-background-reads.ts";
-import { QuietPrepFailovers } from "./quiet-prep-failover.ts";
 import { describeSaves } from "./standing-instructions.ts";
 import { subagentsConfigFromEnvironment } from "./subagents-config.ts";
 import { OpenAiChecks } from "./openai-checks.ts";
@@ -158,14 +156,12 @@ import { overseerLedgerPath } from "./project-directory.ts";
 import { LazyT3OperatorManager } from "./t3-operator-manager.ts";
 import {
   anthropicBrainKeyFromEnvironment,
-  anthropicFromEnvironment,
   brainFromEnvironment,
   chatFromEnvironment,
   chatLaneFromEnvironment,
   fireworksKeyFromEnvironment,
   fireworksServiceTierFromEnvironment,
   OperatorDrivers,
-  ollamaCloudFromEnvironment,
 } from "./operator-drivers.ts";
 import { onLegChanged } from "./leg-changes.ts";
 import { LANES } from "./operator-lanes.ts";
@@ -185,20 +181,13 @@ import {
 } from "./handoff-push.ts";
 import { resolveControlToken } from "./control-token.ts";
 import {
-  ANTHROPIC_PROVIDER,
-  anthropicAmbientSettings,
-  anthropicCatalog,
   assertLoopback,
   BRAIN_PROVIDER,
   brainCatalog,
   type BrainUsageEvent,
-  OLLAMA_CLOUD_PROVIDER,
-  ollamaCloudAmbientSettings,
-  ollamaCloudCatalog,
   fireworksKeyReader,
 } from "@overseer/brain-operator";
 import type { OperatorLane, OperatorToolBinding } from "@overseer/operator-contract";
-import { OperatorUnavailableError } from "@overseer/operator-contract";
 import {
   canonicalEnrollmentOrigin,
   detectEnrollmentOrigin,
@@ -419,13 +408,9 @@ async function startDaemon(
     }
   }
   // Check all routes before T3 or any ledger migration that would prevent a rollback.
-  const subagents = await subagentsConfigFromEnvironment(process.env, async () => ({
-    providers: [
-      ...brainCatalog().providers,
-      ...ollamaCloudCatalog().providers,
-      ...anthropicCatalog().providers,
-    ],
-  })).catch((error: unknown) => {
+  const subagents = await subagentsConfigFromEnvironment(process.env, async () =>
+    brainCatalog(),
+  ).catch((error: unknown) => {
     throw new StartupError(errorMessage(error), { cause: error });
   });
   const allowFireworksPluginRoute = subagents?.plugin?.model.instanceId === "fireworks";
@@ -450,63 +435,6 @@ async function startDaemon(
       allowLoopback: eventsAllowLoopback,
     });
   } catch (error) {
-    throw new StartupError(errorMessage(error), { cause: error });
-  }
-
-  // Prepare each selected API-key manager once. Codex shares the transcript-backed brain below.
-  let recordBrainUsage: ((event: BrainUsageEvent) => void) | undefined;
-  const onBrainUsage = (event: BrainUsageEvent) => {
-    try {
-      recordBrainUsage?.(event);
-    } catch (error) {
-      console.error("Usage event could not be recorded", errorMessage(error));
-    }
-  };
-  const quietPrepRoutes: Array<{ close(): Promise<void> }> = [];
-  const prepareQuietPrep = async (provider: string, lead: string) => {
-    if (provider === OLLAMA_CLOUD_PROVIDER) {
-      const ollama = ollamaCloudFromEnvironment(process.env, onBrainUsage);
-      quietPrepRoutes.push(ollama);
-      console.log(`${lead} conversation excerpts to Ollama Cloud (ollama.com)`);
-      return ollama;
-    }
-    if (provider === ANTHROPIC_PROVIDER) {
-      // Selected deliberately, so its key file is required and checked now, and again at each send.
-      const anthropic = anthropicFromEnvironment(process.env, onBrainUsage);
-      quietPrepRoutes.push(anthropic);
-      await anthropic.probe().catch((error: unknown) => {
-        throw error instanceof OperatorUnavailableError
-          ? new Error(`OVERSEER_ANTHROPIC_CREDENTIALS is not usable (${error.reason})`)
-          : error;
-      });
-      console.log(
-        `${lead} conversation excerpts to Anthropic (api.anthropic.com), billed to the key in OVERSEER_ANTHROPIC_CREDENTIALS`,
-      );
-      return anthropic;
-    }
-    return undefined;
-  };
-  const closeQuietPrepRoutes = () =>
-    Promise.allSettled(quietPrepRoutes.splice(0).map((route) => route.close()));
-  const quietPrep = subagents?.quietPrep;
-  let primaryBrain: QuietPrepBrain | undefined;
-  let fallbackBrain: QuietPrepBrain | undefined;
-  try {
-    if (quietPrep) {
-      const { model, fallback } = quietPrep;
-      primaryBrain = await prepareQuietPrep(model.instanceId, "quietPrep sends");
-      if (fallback) {
-        // Both recipients are disclosed; the brain alone is otherwise not announced.
-        if (model.instanceId === BRAIN_PROVIDER)
-          console.log("quietPrep sends conversation excerpts to the brain");
-        const lead = "When its first provider refuses before sending, quietPrep sends";
-        if (fallback.model.instanceId === BRAIN_PROVIDER)
-          console.log(`${lead} conversation excerpts to the brain`);
-        fallbackBrain = await prepareQuietPrep(fallback.model.instanceId, lead);
-      }
-    }
-  } catch (error) {
-    await closeQuietPrepRoutes();
     throw new StartupError(errorMessage(error), { cause: error });
   }
 
@@ -559,7 +487,7 @@ async function startDaemon(
       reason,
       { sessionId },
     );
-  recordBrainUsage = (event) => {
+  const recordBrainUsage = (event: BrainUsageEvent) => {
     const voiceSessionId =
       event.usageCall?.voiceSessionId ??
       resolveUsageVoiceSessionId(
@@ -597,6 +525,14 @@ async function startDaemon(
       voice?.broadcastCallCostUpdated(voiceSessionId, event.usageCall?.logicalCallId);
     }
   };
+  const onBrainUsage = (event: BrainUsageEvent) => {
+    try {
+      recordBrainUsage(event);
+    } catch (error) {
+      console.error("Usage event could not be recorded", errorMessage(error));
+    }
+  };
+
   const appOwnsDaemon = macAppOwned && !!desktopInstance;
   // Without an app that started it, one that connects from this computer learns this by itself.
   const localDesktop =
@@ -1095,28 +1031,6 @@ async function startDaemon(
       .notifyChanged()
       .then(() => undefined)
       .catch(() => undefined);
-  let quietPrepFallback: Omit<QuietPrepFallback, "invocation"> | undefined;
-  if (quietPrep?.fallback) {
-    const { model, fallback } = quietPrep;
-    const providers = [model.instanceId, fallback.model.instanceId];
-    quietPrepFallback = {
-      brain: fallbackBrain ?? brain.manager,
-      model: fallback.model,
-      primaryProvider: model.instanceId,
-      claims: new QuietPrepFailovers(ledger.database),
-      // Read at each decision: a setting either API-key route would honour stops both.
-      policyBlocked: () =>
-        providers.some(
-          (provider) =>
-            (provider === ANTHROPIC_PROVIDER && anthropicAmbientSettings().length > 0) ||
-            (provider === OLLAMA_CLOUD_PROVIDER && ollamaCloudAmbientSettings().length > 0),
-        ),
-    };
-  }
-  // Claims a previous process left open are closed, never resent.
-  new QuietPrepFailovers(ledger.database).abandonUnsettled();
-  if (quietPrep?.adaptive)
-    console.log("quietPrep picks each child's tandem by sending its excerpt to the Decisions API");
   if (subagents?.foreground)
     console.log(
       "Foreground effort selection sends eligible typed Brain instructions to the metered OpenAI Decisions API",
@@ -2075,29 +1989,8 @@ async function startDaemon(
     taskEffort: subagents?.foreground && {
       selection: subagents.foreground,
       probe: (signal) => brain.manager.probe(signal),
-      pick: createTandemPicker(decisions, "foreground"),
+      pick: createTandemPicker(decisions),
     },
-    ...(quietPrep
-      ? {
-          quietPrep: {
-            brain: primaryBrain ?? brain.manager,
-            model: quietPrep.model,
-            // Once per child, after its credential check; any unusable answer keeps the static tandem.
-            ...(quietPrep.adaptive && {
-              adaptive: {
-                selection: quietPrep.adaptive,
-                pick: createTandemPicker(decisions),
-              },
-            }),
-            ...(quietPrepFallback && { fallback: quietPrepFallback }),
-          },
-        }
-      : {
-          quietPrep: {
-            brain: brain.manager,
-            model: defaultGeneralSubagentModel,
-          },
-        }),
     onError: (error) =>
       console.error("overseerd background operation failed:", errorMessage(error)),
   });
@@ -2242,8 +2135,6 @@ async function startDaemon(
               [...LANES.map((lane) => nodeRepls[lane]), helperRepl].map((pool) => pool.close()),
             );
             workGraph.close();
-            // The quiet lane only starts discarding its child; wait for it to settle.
-            await closeQuietPrepRoutes();
           } finally {
             flightRecorder.close();
             spatialTrace.clearAll();

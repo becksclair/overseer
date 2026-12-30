@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { chmod, link, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { arrival } from "@overseer/test-support";
@@ -14,10 +14,7 @@ import {
   OperatorUnavailableError,
 } from "@overseer/operator-contract";
 import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operator/testing";
-import {
-  fixtureOllamaCredentials,
-  startCompletionsFixture,
-} from "@overseer/brain-operator/testing/completions";
+import { startCompletionsFixture } from "@overseer/brain-operator/testing/completions";
 import {
   FIXTURE_ANTHROPIC_KEY,
   fixtureAnthropicCredentials,
@@ -41,7 +38,6 @@ import {
 import { PROCEDURE_DISCOVERY_PROMPT } from "./learning/discovery.ts";
 import { Ledger } from "./ledger.ts";
 import {
-  anthropicFromEnvironment,
   BRAIN_PROJECT_ID,
   brainCapabilitiesFor,
   brainEffortFor,
@@ -58,7 +54,6 @@ import {
   fireworksKeyFromEnvironment,
   fireworksServiceTierFromEnvironment,
   type GenerationDriver,
-  ollamaCloudFromEnvironment,
   OperatorDrivers,
 } from "./operator-drivers.ts";
 
@@ -1373,110 +1368,4 @@ test("on the owner's calls Kate does the work herself, and on nobody else's", ()
     expect(prompt).toStartWith("You are Overseer's operator brain.");
     expect(prompt).toContain(persona.raw.operator);
   }
-});
-
-describe("the Ollama Cloud quietPrep route", () => {
-  test("uses only its own key file, and refuses the brain's under any name", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "overseer-ollama-env-"));
-    try {
-      const brainFile = await fixtureCredentials();
-      const ollama = await fixtureOllamaCredentials();
-      const both = { OVERSEER_BRAIN_CREDENTIALS: brainFile, OVERSEER_OLLAMA_CREDENTIALS: ollama };
-      const manager = ollamaCloudFromEnvironment(both);
-      await manager.probe();
-      await manager.close();
-
-      // Unset: a manager that refuses every child, never the brain's credential.
-      const unset = ollamaCloudFromEnvironment({ OVERSEER_BRAIN_CREDENTIALS: brainFile });
-      await expect(unset.probe()).rejects.toMatchObject({ reason: "credential-missing" });
-      await unset.close();
-
-      // A setting the SDK or Bun would apply to the request stops startup, naming only the setting.
-      expect(() => ollamaCloudFromEnvironment({ ...both, OPENAI_LOG: "debug-secret" })).toThrow(
-        /cannot run while OPENAI_LOG is set/,
-      );
-      expect(() => ollamaCloudFromEnvironment({ ...both, OPENAI_LOG: "debug-secret" })).not.toThrow(
-        /debug-secret/,
-      );
-
-      const symlinked = join(dir, "symlinked.json");
-      await symlink(brainFile, symlinked);
-      const hardLinked = join(dir, "hard-linked.json");
-      await link(brainFile, hardLinked);
-      for (const alias of [
-        brainFile,
-        `${brainFile}/../${brainFile.split("/").at(-1)}`,
-        symlinked,
-        hardLinked,
-      ]) {
-        expect(() =>
-          ollamaCloudFromEnvironment({ ...both, OVERSEER_OLLAMA_CREDENTIALS: alias }),
-        ).toThrow("must not be the brain's credential file");
-      }
-    } finally {
-      await rm(dir, { recursive: true, force: true });
-    }
-  });
-});
-
-describe("the Anthropic quietPrep route", () => {
-  test("requires its own key file, refuses every other credential file under any name, and names only variables", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "overseer-anthropic-env-"));
-    const key = await fixtureAnthropicCredentials();
-    try {
-      const brainFile = join(dir, "brain.json");
-      const ollamaFile = join(dir, "ollama.json");
-      await Promise.all([brainFile, ollamaFile].map((file) => Bun.write(file, "{}")));
-      const all = {
-        OVERSEER_BRAIN_CREDENTIALS: brainFile,
-        OVERSEER_OLLAMA_CREDENTIALS: ollamaFile,
-        OVERSEER_ANTHROPIC_CREDENTIALS: key,
-      };
-      const manager = anthropicFromEnvironment(all);
-      await manager.probe();
-      await manager.close();
-
-      // Selected deliberately, so a missing key file stops startup instead of idling.
-      expect(() => anthropicFromEnvironment({ OVERSEER_BRAIN_CREDENTIALS: brainFile })).toThrow(
-        "needs OVERSEER_ANTHROPIC_CREDENTIALS",
-      );
-
-      for (const [name, value] of [
-        ["ANTHROPIC_API_KEY", "sk-ant-api03-ambient-secret-value-0000000"],
-        ["ANTHROPIC_AUTH_TOKEN", "ambient-secret-value"],
-        ["ANTHROPIC_OAUTH_TOKEN", "sk-ant-oat01-ambient-secret-value"],
-        ["ANTHROPIC_FEDERATION_RULE_ID", "ambient-secret-value"],
-        ["ANTHROPIC_IDENTITY_TOKEN_FILE", "/ambient-secret-value"],
-        ["ANTHROPIC_BASE_URL", "https://ambient-secret-value.example"],
-        ["ANTHROPIC_CUSTOM_HEADERS", "x-ambient-secret-value: 1"],
-        ["ANTHROPIC_LOG", "debug"],
-        ["PI_CACHE_RETENTION", "long"],
-        ["BUN_CONFIG_VERBOSE_FETCH", "curl"],
-      ] as const) {
-        const environment = { ...all, [name]: value };
-        expect(() => anthropicFromEnvironment(environment)).toThrow(
-          new RegExp(`cannot run while ${name} is set`),
-        );
-        expect(() => anthropicFromEnvironment(environment)).not.toThrow(/ambient-secret-value/);
-      }
-
-      const symlinked = join(dir, "symlinked.json");
-      await symlink(brainFile, symlinked);
-      const hardLinked = join(dir, "hard-linked.json");
-      await link(ollamaFile, hardLinked);
-      for (const [alias, owner] of [
-        [brainFile, "the brain's"],
-        [`${brainFile}/../${brainFile.split("/").at(-1)}`, "the brain's"],
-        [symlinked, "the brain's"],
-        [ollamaFile, "Ollama Cloud's"],
-        [hardLinked, "Ollama Cloud's"],
-      ] as const) {
-        expect(() =>
-          anthropicFromEnvironment({ ...all, OVERSEER_ANTHROPIC_CREDENTIALS: alias }),
-        ).toThrow(`must not be ${owner} credential file`);
-      }
-    } finally {
-      await rm(dir, { recursive: true, force: true });
-    }
-  });
 });
