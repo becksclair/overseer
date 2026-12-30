@@ -1586,6 +1586,7 @@ describe("phone trust gate", () => {
     for (const [locale, assistant] of [
       ["en", "sky"],
       ["es-ES", "marta"],
+      ["it-IT", "renata"],
     ] as const) {
       const locked = buildOwnerLockedVerificationPrompt({ locale });
       const update = buildOwnerUnlockedHotSwapPrompt({
@@ -1596,7 +1597,9 @@ describe("phone trust gate", () => {
       const { openAiLiveCallRules, phoneFarewellRule } = personaContracts(locale);
       for (const rules of [openAiLiveCallRules, phoneFarewellRule, liveStandingGuidance]) {
         expect(locked).toContain(rules);
-        expect(locked.indexOf(rules)).toBeLessThan(locked.indexOf("1. "));
+        expect(locked.indexOf(rules)).toBeLessThan(
+          locked.indexOf(locale === "it-IT" ? "Finché la linea è bloccata queste regole" : "1. "),
+        );
         expect(update).not.toContain(rules);
       }
       expect(locked).not.toMatch(/Bex|Rebecca/u);

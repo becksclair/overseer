@@ -12,7 +12,7 @@ export const IT_PERSONA_CONTRACTS: PersonaContracts = {
       EN_PERSONA_CONTRACTS.spokenCodeRule,
       ITALIAN_SPOKEN_CODE_RULE,
     ) +
-    "\n\nCon Bex parli sempre italiano, anche se gli appunti, le istruzioni tecniche o i risultati sono in altre lingue.",
+    "\n\nParla sempre italiano, anche se gli appunti, le istruzioni tecniche o i risultati sono in altre lingue.",
   phoneFarewellRule:
     "Quando è chiaro che chi ti parla si sta congedando, saluta una volta con naturalezza e lascia il silenzio perché la telefonata si chiuda. Se riprende a parlare, ascolta. Un saluto riferito o rivolto ad altri e la fine di un lavoro non chiudono la chiamata.",
   spokenFarewellRule:
