@@ -71,6 +71,33 @@ test("after a restart it still knows, and asks once whether that holds", async (
   expect(notices(topped)).toMatchObject([{ title: "Your assistant can speak again" }]);
 });
 
+test.each(["credit", "key"] as const)(
+  "a daemon that starts without a voice knows it before anybody rings (%s)",
+  async (trouble) => {
+    const line = await voiceLine({ refusal: trouble });
+    await isTold(line, 0);
+    expect(line.service.checked).toBe(1);
+    expect(notices(line)).toMatchObject([{ title: "Your assistant cannot speak" }]);
+  },
+);
+
+test("one failure of OpenAI at the start is not an outage", async () => {
+  const line = await voiceLine({ refusal: "outage" });
+  await isTold(line, RINGS);
+  expect(line.service.checked).toBe(1);
+  expect(line.checks.trouble).toBeUndefined();
+  expect(notices(line)).toEqual([]);
+});
+
+test("the daemon starts without waiting for that answer", async () => {
+  const answer = Promise.withResolvers<void>();
+  const line = await voiceLine({ refusal: "credit", hold: answer.promise });
+  await isTold(line, RINGS);
+  expect(line.service.checked).toBe(1);
+  answer.resolve();
+  await isTold(line, 0);
+});
+
 test("what goes wrong while the daemon is starting is told too", async () => {
   const line = await voiceLine({ refusal: "key", isAskedEarly: true });
   await isTold(line, 0);
@@ -104,7 +131,8 @@ test("a call that rings while there is a voice asks nothing", async () => {
   await isTold(line, RINGS);
   await line.cellular("ringing", "inbound");
   await line.cellular("ended", "inbound");
-  expect(line.service.checked).toBe(0);
+  // Only the one at the start.
+  expect(line.service.checked).toBe(1);
   expect(delays(line)).toEqual([RINGS]);
 });
 

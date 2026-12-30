@@ -42,6 +42,8 @@ type Setup = {
   /** What an earlier run of the daemon noticed. */
   known?: VoiceTrouble;
   refusal?: Refusal;
+  /** Holds the answers back from the start. */
+  hold?: Promise<void>;
 };
 
 /** The whole daemon side of the phone line, with a voice service that can turn calls down. */
@@ -51,6 +53,7 @@ export async function voiceLine({
   isAskedEarly,
   known,
   refusal,
+  hold,
 }: Setup = {}) {
   const cleanups: Array<() => unknown> = [];
   onTestFinished(async () => {
@@ -59,11 +62,12 @@ export async function voiceLine({
   const service = {
     refusal,
     /** Holds the next answer back. */
-    hold: undefined as Promise<void> | undefined,
+    hold,
     /** Requests for a voice. */
     asked: 0,
     /** Requests that only ask whether there could be one. */
     checked: 0,
+    asking: undefined as Promise<void> | undefined,
     sidebands: [] as FakeSocket[],
   };
   const ledger = new Ledger(":memory:");
@@ -85,7 +89,7 @@ export async function voiceLine({
   const checks: OpenAiChecks = new OpenAiChecks({
     log: () => {},
     database: ledger.database,
-    ask: () => ask(),
+    ask: () => (service.asking = ask()),
     now: () => Date.now() + clock.ahead,
   });
   const ask = createOpenAiCheck({
@@ -159,6 +163,8 @@ export async function voiceLine({
       body: JSON.stringify(body),
     });
   const phone = await connectPhone();
+  // What a test changes is not for the request that the daemon starts with.
+  if (!hold) await service.asking?.catch(() => undefined);
 
   /** The phone keeps its stream open and carries out what it is told. */
   async function connectPhone() {

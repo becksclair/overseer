@@ -64,11 +64,12 @@ export class OpenAiChecks {
 
   /** Asks once whether a trouble that is known still holds. Whoever asks meanwhile shares the answer. */
   async recheck(): Promise<VoiceTrouble | undefined> {
-    if (this.#trouble) await this.#ask();
+    if (this.#trouble) await this.ask();
     return this.#trouble;
   }
 
-  async #ask() {
+  /** Sends one small request, which counts like any other. */
+  async ask(): Promise<void> {
     this.#asking ??= Promise.resolve(this.options.ask?.())
       // The request has told what became of it.
       .then(
@@ -124,7 +125,7 @@ export class OpenAiChecks {
     // Without credit or a key, an answer that is missing says nothing new.
     if (this.#trouble || now - since < OUTAGE_AFTER_MS) return;
     // Some judges wait only a second for their answer. One request with more time decides.
-    void this.#ask().then(() => {
+    void this.ask().then(() => {
       if (this.#failing?.since === since) this.#set("outage");
     });
   }

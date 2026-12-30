@@ -101,8 +101,8 @@ export class VoiceWatch {
         }
       }),
     ];
-    // It can have been put right while the daemon was stopped.
-    void checks.recheck();
+    // Otherwise the first caller could be the one to find out. The daemon goes on starting meanwhile.
+    void checks.ask();
   }
 
   close(): void {
