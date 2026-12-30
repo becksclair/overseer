@@ -10,6 +10,7 @@ import type { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { openAiCall } from "./runtime-fixture.ts";
 import { startTypedWork } from "./typed-work-fixture.ts";
+import { ringsAbout } from "./outbound-errand-fixture.ts";
 
 useBrainDaemon();
 
@@ -314,7 +315,7 @@ const repair = (line: Awaited<ReturnType<typeof phoneLine>>) =>
 test.each(["hangUp", "hangUpWhileReconnecting", "hangUpAfterReconnectFailed"] as const)(
   "a call back that settles an errand is told by that errand alone (%s)",
   async (hangUp) => {
-    const line = await phoneLine(readsAs(REPORT));
+    const line = await phoneLine(readsAs(REPORT), { readCallBack: ringsAbout() });
     repair(line);
     const call = await line.ring({ number: SHOP });
     await call.say(...REPAIR);
