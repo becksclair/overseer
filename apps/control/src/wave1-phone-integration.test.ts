@@ -15,6 +15,7 @@ import type { CameraSessions } from "./camera-sessions.ts";
 import { clearRuntimeSecrets, sanitize as sanitizeDiagnostics } from "./diagnostic-sanitize.ts";
 import { bindOwnerEscalationTool } from "./phone-escalation-tool.ts";
 import { buildFallbackConstraints } from "./outbound-errand.ts";
+import { settlesOn } from "./outbound-errand-fixture.ts";
 import { Ledger } from "./ledger.ts";
 import { WITHOUT_VOICE } from "./main-conversation-fixture.ts";
 import { exchange, startSession } from "./main-conversation-fixture.ts";
@@ -637,6 +638,20 @@ function callFor(
   };
 }
 
+/** The caller's word on a time, without which no appointment is saved for them. */
+const callerAgrees = (
+  { runtime }: Wave1Fixture,
+  { providerSessionId }: { providerSessionId: string },
+  voiceSessionId: string,
+) =>
+  runtime.recordPhoneTurn({
+    voiceSessionId,
+    providerSessionId,
+    role: "user",
+    text: "Yes, that time suits me.",
+    startMs: 1_000,
+  });
+
 async function delegateToOperator(
   fixture: Awaited<ReturnType<typeof createWave1Fixture>>,
   session: {
@@ -705,7 +720,11 @@ function inspectOperatorBinding(
 
 describe("Wave 1 phone end-to-end integration", () => {
   test("external_public inbound call wires Track 1D/1C tools, enforces the allowlist, scrubs passphrases, and controls the call", async () => {
-    const fixture = await createWave1Fixture({ phoneLinePersona: "kate-public" });
+    const slot = { start: "2099-12-19T10:00:00+01:00", end: "2099-12-19T11:00:00+01:00" };
+    const fixture = await createWave1Fixture({
+      phoneLinePersona: "kate-public",
+      extraRuntime: { readAppointment: settlesOn(slot) },
+    });
     const sessionId = "wave1-inbound-public";
     try {
       await putPhoneLineSettings(fixture.runtime, {
@@ -902,12 +921,12 @@ describe("Wave 1 phone end-to-end integration", () => {
         expect(lockerData.answer).not.toContain(PASSPHRASE);
 
         // PA Calendar uses live phoneLineSettings dynamic name and ID.
+        await callerAgrees(fixture, session, sessionId);
         const calendarResult = await tools.invoke(
           paCalendarCreateEventToolName,
           {
             title: "Dentist appointment",
-            start: "2026-12-19T10:00:00+01:00",
-            end: "2026-12-19T11:00:00+01:00",
+            ...slot,
             timeZone: "Europe/Madrid",
           },
           { toolCallId: "create-pa-event" },
@@ -2539,7 +2558,11 @@ describe("Wave 1 phone end-to-end integration", () => {
   });
 
   test("phone_line paCalendarName/paCalendarId are read live from ledger settings on each phone dispatch", async () => {
-    const fixture = await createWave1Fixture({ phoneLinePersona: "marta-public" });
+    const slot = { start: "2099-12-20T12:00:00+01:00", end: "2099-12-20T13:00:00+01:00" };
+    const fixture = await createWave1Fixture({
+      phoneLinePersona: "marta-public",
+      extraRuntime: { readAppointment: settlesOn(slot) },
+    });
     const sessionId = "wave1-live-calendar-settings";
     try {
       await putPhoneLineSettings(fixture.runtime, {
@@ -2563,6 +2586,7 @@ describe("Wave 1 phone end-to-end integration", () => {
           paCalendarName: "Updated Live Bookings",
           paCalendarId: "updated-live-bookings@group.calendar.google.com",
         });
+        await callerAgrees(fixture, session, sessionId);
         const operator = await delegateToOperator(
           fixture,
           session,
@@ -2575,8 +2599,7 @@ describe("Wave 1 phone end-to-end integration", () => {
           paCalendarCreateEventToolName,
           {
             title: "Delivery booking",
-            start: "2026-12-20T12:00:00+01:00",
-            end: "2026-12-20T13:00:00+01:00",
+            ...slot,
           },
           { toolCallId: "create-live-pa-event" },
         );
