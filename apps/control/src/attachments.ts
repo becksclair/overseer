@@ -13,6 +13,7 @@ import {
   type DisplayAssetRoots,
 } from "./display-assets.ts";
 import { MAX_ATTACHMENT_BYTES, type AttachmentMetadata } from "@overseer/protocol";
+import { DisplayImages } from "./display-images.ts";
 import { isHeic } from "./heic.ts";
 import { photoCopy } from "./image-fit.ts";
 import type { AttachmentRecord, Ledger } from "./ledger.ts";
@@ -60,6 +61,7 @@ export class UnsupportedAttachmentError extends Error {}
 
 export class AttachmentStore {
   readonly root: string;
+  private readonly images = new DisplayImages();
   private initialized: Promise<void>;
   private readonly startupClean: Promise<void>;
 
@@ -177,6 +179,8 @@ export class AttachmentStore {
       registered = true;
       if (jpeg) renameSync(temporaryHeic, join(this.root, keptName(id, heic)));
       renameSync(temporaryPath, join(this.root, id));
+      if (mime === "image/png")
+        void this.images.prepare(id, sizeBytes, () => readFile(join(this.root, id)));
       return {
         id: metadata.id,
         filename: metadata.filename,
@@ -202,7 +206,7 @@ export class AttachmentStore {
   }
 
   importDisplayAsset(input: DisplayAssetImport) {
-    return importDisplayAsset(this.ledger, this.displayRoots, input);
+    return importDisplayAsset(this.ledger, this.displayRoots, input, this.images);
   }
 
   async assetResponse(
@@ -210,9 +214,18 @@ export class AttachmentStore {
     id: string,
     range: string | null,
     imageCache?: { ifNoneMatch: string | null },
+    webp = false,
   ) {
     await this.ready();
-    return sessionAssetResponse(this.ledger, this.root, sessionId, id, range, imageCache);
+    return sessionAssetResponse(
+      this.ledger,
+      this.root,
+      sessionId,
+      id,
+      range,
+      imageCache,
+      webp ? this.images : undefined,
+    );
   }
 
   async remove(id: string, sessionId: string, ownerId: string, epoch: number): Promise<void> {

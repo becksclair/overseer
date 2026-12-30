@@ -3993,6 +3993,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             request.headers.get("x-overseer-image-cache") === "memory"
               ? { ifNoneMatch: request.headers.get("if-none-match") }
               : undefined,
+            request.headers.get("x-overseer-display") === "webp",
           );
           // That can change while the file is looked for.
           assertMayOpen();

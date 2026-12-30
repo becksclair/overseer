@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
 import {
   chmodSync,
@@ -15,6 +15,8 @@ import {
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { DEFAULT_VOICE_SETTINGS } from "@overseer/protocol";
+import { DisplayImages } from "./display-images.ts";
+import { png } from "./png-fixture.ts";
 import { AttachmentStore } from "./attachments.ts";
 import { Ledger, type EventDraft } from "./ledger.ts";
 import { decodesHeic, HEIC_PHOTO, sharp } from "./photo-fixture.ts";
@@ -118,6 +120,8 @@ function peerScript(): string {
   writeFileSync(
     path,
     `
+import { DisplayImages } from "./display-images.ts";
+import { png } from "./png-fixture.ts";
 import { AttachmentStore } from ${JSON.stringify(join(import.meta.dir, "attachments.ts"))};
 import { Ledger } from ${JSON.stringify(join(import.meta.dir, "ledger.ts"))};
 const [database, spool] = process.argv.slice(2);
@@ -143,6 +147,49 @@ async function bindAndResolve(ledger: Ledger, store: AttachmentStore, epoch: num
   );
   return store.resolve(command.commandId);
 }
+
+test.skipIf(!sharp)(
+  "imported and uploaded pictures get display copies without changing the files",
+  async () => {
+    const { ledger, epoch, store } = setup();
+    const prepare = spyOn(DisplayImages.prototype, "prepare");
+    try {
+      const source = png(256, 256);
+      const sessionId = "session-1";
+      const imported = await store.importDisplayAsset({
+        sessionId,
+        threadId: "operator-1",
+        source: {
+          type: "bytes",
+          mime: "image/png",
+          base64: source.toString("base64"),
+          title: "Green",
+        },
+      });
+      const uploaded = await store.upload({
+        sessionId,
+        ownerId: "desktop-client",
+        epoch,
+        filename: "green.png",
+        body: body(source),
+      });
+      await bindAndResolve(ledger, store, epoch, uploaded.id);
+      expect(prepare).toHaveBeenCalledTimes(2);
+      await Promise.all(prepare.mock.results.map((result) => result.value));
+      for (const { id } of [imported, uploaded]) {
+        const shown = await store.assetResponse(sessionId, id, null, undefined, true);
+        expect(shown.headers.get("content-type")).toBe("image/webp");
+        expect((await shown.bytes()).length).toBeLessThan(source.length);
+        const saved = await store.assetResponse(sessionId, id, null);
+        expect(Buffer.from(await saved.bytes()).equals(source)).toBeTrue();
+      }
+    } finally {
+      prepare.mockRestore();
+      await store.close();
+      ledger.close();
+    }
+  },
+);
 
 describe("daemon attachment spool", () => {
   test.each(["alias", "shared"])(

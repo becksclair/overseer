@@ -19,6 +19,9 @@ export function registerChatAssets(
     const headers = new Headers({ Authorization: `Bearer ${credential}` });
     const range = request.headers.get("range");
     if (range) headers.set("range", range);
+    // Chromium advertises WebP on image loads. Save, share and copy use net.fetch.
+    else if (request.headers.get("accept")?.split(",").includes("image/webp"))
+      headers.set("X-Overseer-Display", "webp");
     const upstream = await fetch(
       new URL(
         `/v1/sessions/${encodeURIComponent(sessionId)}/assets/${encodeURIComponent(assetId)}`,
