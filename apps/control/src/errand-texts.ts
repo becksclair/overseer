@@ -5,6 +5,7 @@ import {
   type VoiceLocale,
 } from "@overseer/protocol";
 import type { ErrandBeyond } from "@overseer/provider-openai";
+import type { ModelRefusal } from "./worker-profiles.ts";
 
 /** What a venue was asked for and has not said. The next call is given these words as they are. */
 export type MissingAnswer =
@@ -143,7 +144,23 @@ const EN = {
     stillGoesOut: "It still goes out when the phone and the venue can both be reached.",
     stopped: "Overseer stopped before the call went out, so it was not placed.",
     planChanged: "The plan changed. Reassess the objective and dependencies before calling again.",
-    phoneRefused: "The phone could not place the call.",
+    phoneRefused: (error?: string) =>
+      ["The phone could not place the call.", error].filter(Boolean).join(" "),
+    noModel: (reason: string) =>
+      `No call was placed, because the model for business calls cannot run. ${reason} You can choose another model in Settings, under Worker models.`,
+    whyNoModel: {
+      "no-access": (model: string) => `Overseer has no access to ${model} now.`,
+      "no-effort": (model: string, effort = "") => `${model} has no "${effort}" effort.`,
+      "no-fast-tier": (model: string) => `${model} takes no request for the fast tier.`,
+      "credential-missing": (model: string) =>
+        `The credential for ${model} is missing. Signing in to its provider again, or replacing its key, would fix it.`,
+      "credential-expired": (model: string) =>
+        `The credential for ${model} has expired. Signing in to its provider again, or replacing its key, would fix it.`,
+      "credential-invalid": (model: string) =>
+        `The credential for ${model} is not valid. Signing in to its provider again, or replacing its key, would fix it.`,
+      unreachable: (model: string) =>
+        `The provider of ${model} did not answer, so trying again later may work.`,
+    } satisfies Record<ModelRefusal["why"], (model: string, effort?: string) => string>,
     neverConfirmed:
       "The phone never confirmed this call, so it may have been placed. Check before calling again.",
     preparingFailed: "Preparing the call failed, so it was not placed.",
@@ -224,6 +241,9 @@ const EN = {
     minimumOpen: "minimum unconfirmed",
     noticeNeeded: "advance ordering required, timing unconfirmed",
     noticeOpen: "advance notice unconfirmed",
+    reference: (code: string) => `ref ${code}`,
+    part: (number: string) => `part ${number}`,
+    each: (price: string) => `${price} per person`,
   },
 };
 
@@ -348,7 +368,23 @@ const ES: ErrandTexts = {
     stopped: "Overseer se detuvo antes de que saliera la llamada, así que no se hizo.",
     planChanged:
       "El plan ha cambiado. Hay que revisar el objetivo y de qué depende antes de volver a llamar.",
-    phoneRefused: "El teléfono no pudo hacer la llamada.",
+    phoneRefused: (error) =>
+      `El teléfono no pudo hacer la llamada.${error ? ` Respondió: «${error}».` : ""}`,
+    noModel: (reason) =>
+      `No se ha llamado porque el modelo para llamar a los negocios no puede usarse. ${reason} Puedes elegir otro en los ajustes, en «Worker models».`,
+    whyNoModel: {
+      "no-access": (model) => `Overseer no tiene acceso a ${model} ahora mismo.`,
+      "no-effort": (model, effort) => `${model} no tiene el nivel de esfuerzo «${effort}».`,
+      "no-fast-tier": (model) => `${model} no admite el modo rápido.`,
+      "credential-missing": (model) =>
+        `Falta la credencial de ${model}. Se arregla volviendo a iniciar sesión en su proveedor o cambiando la clave.`,
+      "credential-expired": (model) =>
+        `La credencial de ${model} ha caducado. Se arregla volviendo a iniciar sesión en su proveedor o cambiando la clave.`,
+      "credential-invalid": (model) =>
+        `La credencial de ${model} no es válida. Se arregla volviendo a iniciar sesión en su proveedor o cambiando la clave.`,
+      unreachable: (model) =>
+        `El proveedor de ${model} no respondió. Puede que funcione más tarde.`,
+    },
     neverConfirmed:
       "El teléfono no llegó a confirmar esta llamada, así que puede que se hiciera. Compruébalo antes de volver a llamar.",
     preparingFailed: "Falló la preparación de la llamada, así que no se hizo.",
@@ -430,6 +466,9 @@ const ES: ErrandTexts = {
     minimumOpen: "no pude confirmar el mínimo",
     noticeNeeded: "requiere encargo previo, pero no pude confirmar con cuánta antelación",
     noticeOpen: "no pude confirmar la antelación",
+    reference: (code) => `ref. ${code}`,
+    part: (number) => `pieza ${number}`,
+    each: (price) => `${price} por persona`,
   },
 };
 

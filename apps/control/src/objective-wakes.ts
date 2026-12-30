@@ -1,6 +1,7 @@
 import { goalCodingJobs } from "./coding-starts.ts";
 import type { Database } from "bun:sqlite";
-import { callNotice } from "./phone-errand-goal.ts";
+import { goalTexts, type GoalTexts } from "./goal-texts.ts";
+import { callNotice, callReceipt } from "./phone-errand-goal.ts";
 import { deletedBookingReport } from "./objective-bookings.ts";
 import {
   isObjectiveOpen,
@@ -10,6 +11,7 @@ import {
   type ObjectiveResult,
   type Sources,
   type TurnRef,
+  type VoiceLocale,
 } from "@overseer/protocol";
 import { z } from "zod";
 import {
@@ -42,6 +44,7 @@ import {
   type RoutineExecutor,
   type RoutineOutcome,
 } from "./routine-runs.ts";
+import { writtenTime } from "./owner-clock.ts";
 import { dialogueThrough } from "./said-elsewhere.ts";
 import { ownerLost, type RoutineOwner } from "./routine-transcripts.ts";
 
@@ -176,23 +179,25 @@ function receiptPost(
   });
 }
 
+const amountOf = ({ currency, total }: { currency: string; total: number }) =>
+  `${currency} ${total}`;
+
 function paymentNotice(
   payment: ReturnType<ObjectiveStore["purchases"]["updates"]>[number],
   pending: boolean,
-  alerted = false,
+  text: GoalTexts["payment"],
+  isAlerted = false,
 ) {
-  const amount = `${payment.currency} ${payment.total}`;
-  if (!pending && payment.state === "bought")
-    return `Your booking and the ${amount} payment are confirmed.`;
-  if (!pending && payment.state === "failed")
-    return `No ${amount} charge was made. The reservation was confirmed, but it may depend on the deposit.`;
+  const amount = amountOf(payment);
+  if (!pending && payment.state === "bought") return text.withBooking(amount);
+  if (!pending && payment.state === "failed") return text.bookedUncharged(amount);
   switch (payment.state) {
     case "checking":
-      return `${pending ? "" : "The reservation was confirmed. "}The ${amount} payment or guarantee may have gone through. ${alerted ? "" : "Check for a bank prompt now. "}Payment verification continues.`;
+      return text.checking(amount, { isBooked: !pending, isAlerted });
     case "bought":
-      return `The ${amount} payment is confirmed. The reservation is still unverified.`;
+      return `${text.confirmed(amount)} ${text.unverifiedBooking}`;
     case "failed":
-      return `No ${amount} charge was made. The reservation is still unverified.`;
+      return `${text.uncharged(amount)} ${text.unverifiedBooking}`;
   }
 }
 
@@ -261,6 +266,8 @@ export class ObjectiveWakes {
   readonly #owner: RoutineOwner;
   readonly #now: () => number;
   readonly #onArmed: () => void;
+  readonly #ownerLanguage: (sessionId?: string) => VoiceLocale;
+  readonly #ownerTimeZone?: () => string | undefined;
   readonly #onError?: (error: unknown) => void;
   readonly #open = new Map<string, OpenRun>();
   readonly #routing = new AbortController();
@@ -281,6 +288,12 @@ export class ObjectiveWakes {
       /** The clock has to look at its next due time again. */
       onArmed: () => void;
       now?: () => number;
+      /**
+       * What Overseer writes to the owner itself is in the language of the conversation that it goes
+       * to, by their clock.
+       */
+      ownerLanguage?: (sessionId?: string) => VoiceLocale;
+      ownerTimeZone?: () => string | undefined;
       onError?: (error: unknown) => void;
     },
   ) {
@@ -290,7 +303,18 @@ export class ObjectiveWakes {
     this.#owner = options.owner;
     this.#now = options.now ?? Date.now;
     this.#onArmed = options.onArmed;
+    this.#ownerLanguage = options.ownerLanguage ?? (() => "en");
+    this.#ownerTimeZone = options.ownerTimeZone;
     this.#onError = options.onError;
+  }
+
+  /** How the owner reads a notice of this goal. A deleted conversation no longer says where it goes. */
+  #ownWords({ isUnconfirmed, origin }: Objective) {
+    const locale = this.#ownerLanguage(isUnconfirmed ? undefined : origin?.sessionId);
+    return {
+      words: goalTexts(locale),
+      written: (at: string) => writtenTime(at, this.#ownerTimeZone?.(), locale),
+    };
   }
 
   isChecking(id: string) {
@@ -520,7 +544,7 @@ export class ObjectiveWakes {
           continue;
         const at = this.#isoNow();
         const runId = `${payment.attempt}:checking:${crypto.randomUUID()}`;
-        const text = `Check for a bank prompt now. I haven't verified the ${payment.currency} ${payment.total} payment or guarantee yet.`;
+        const text = this.#ownWords(stopped).words.payment.bankPrompt(amountOf(payment));
         const notify = this.#database
           .transaction(() => {
             bookings.paymentReported(payment);
@@ -548,7 +572,13 @@ export class ObjectiveWakes {
       const current = this.#store.readable(id);
       if (!current || (isObjectiveOpen(current) && !isHeld(current))) return;
       const { evidenceId, chatId, explain } = receipt;
-      const notice = deletedBookingReport(receipt.receiptId, warning);
+      const { words, written } = this.#ownWords(current);
+      const deleted = (text: GoalTexts) =>
+        current.isUnconfirmed
+          ? deletedBookingReport(receipt.receiptId, text.deleted, warning)
+          : undefined;
+      // The writer reads the receipt in English, whatever language the owner's own notice is in.
+      const notice = deleted(goalTexts());
       const original = current.isUnconfirmed
         ? notice
           ? { text: notice, at: this.#isoNow(), sources: [] }
@@ -568,7 +598,9 @@ export class ObjectiveWakes {
               )
           : undefined;
       const pending = payment && this.#store.bookings.pendingPayment(id, payment.attempt);
-      const paymentText = payment && paymentNotice(payment, !!pending, !!explainStop);
+      const paid = (text: GoalTexts) =>
+        payment && paymentNotice(payment, !!pending, text.payment, !!explainStop);
+      const paymentText = paid(goalTexts());
       const fact =
         original && paymentText
           ? { ...original, text: `${original.text}\n${paymentText}` }
@@ -602,12 +634,18 @@ export class ObjectiveWakes {
           this.#store.received(id, evidenceId);
           if (!fact || chatId) return;
           this.#store.bookings.delivered(id, receipt.receiptId, payment);
+          const { bookings } = this.#store;
           const message =
             (ready ? report.message : undefined) ??
             (explain
-              ? callNotice(this.#store.bookings, receipt.receiptId, fact.sources, paymentText)
-              : undefined) ??
-            (pending ? fact.text : paymentText);
+              ? callNotice(bookings, receipt.receiptId, fact.sources, words.call, paid(words))
+              : callReceipt(
+                  bookings,
+                  { receiptId: receipt.receiptId, given: fact.text },
+                  words.call,
+                  written,
+                )) ??
+            (pending ? `${original!.text}\n${paid(words)}` : (paid(words) ?? deleted(words)));
           return receiptPost(deliver, current, `receipt-${evidenceId}`, fact, message);
         })
         .immediate();
@@ -700,6 +738,7 @@ export class ObjectiveWakes {
         }
         const at = this.#isoNow();
         const sources: Sources[] = [];
+        const { words, written } = this.#ownWords(objective);
         // The bank settles the payment, even if the owner has already heard about the table.
         const reservations =
           objective.isUnconfirmed || decision?.message
@@ -709,33 +748,35 @@ export class ObjectiveWakes {
           (objective.isUnconfirmed ? undefined : decision?.message) ??
           updates
             .map((payment) => {
-              const { attempt, state, total, currency, quantity, submittedAt } = payment;
+              const { attempt, state, quantity, submittedAt } = payment;
+              const amount = amountOf(payment);
               const order = objective.isUnconfirmed
-                ? `The ${currency} ${total} payment at ${submittedAt}`
-                : `${objective.title} (${quantity} items, ${currency} ${total} total)`;
-              if (state === "checking" && objective.isUnconfirmed)
-                return `${order} may have gone through. Checks have stopped because the original conversation was removed. Please check the shop or bank, or tell me in chat or on a call to resume checking this order.`;
+                ? words.order.unnamed(amount, written(submittedAt))
+                : words.order.named(objective.title, quantity, amount);
               if (state === "checking")
-                return `${order} may have gone through. Check for a bank prompt now. Order verification is still in progress.`;
+                return objective.isUnconfirmed
+                  ? words.order.unchecked(order)
+                  : words.order.checking(order);
               const reservation = reservations.find((row) => row.payment === attempt);
               if (reservation?.state === "checking" || reservation?.state === "working")
-                return paymentNotice(payment, true);
+                return paymentNotice(payment, true, words.payment);
               if (reservation?.state === "cancelled" || reservation?.state === "absent")
                 return state === "bought"
-                  ? `The ${currency} ${total} payment is confirmed.`
-                  : `No ${currency} ${total} charge was made.`;
+                  ? words.payment.confirmed(amount)
+                  : words.payment.uncharged(amount);
               if (!reservation)
                 return state === "bought"
-                  ? `Purchase confirmed: ${order}.`
-                  : `No order or charge was made for ${order}.`;
-              const notice = paymentNotice(payment, false);
+                  ? words.order.confirmed(order)
+                  : words.order.notMade(order);
+              const notice = paymentNotice(payment, false, words.payment);
               const booking = this.#store.bookings.confirmation(objective, attempt);
               if (!booking) return notice;
               const origin = booking.fact.sources ?? [];
               sources.push(origin);
               this.#store.received(id, booking.fact.id);
               this.#store.bookings.delivered(id, booking.notice);
-              return callNotice(this.#store.bookings, booking.notice, origin, notice) ?? notice;
+              const { bookings } = this.#store;
+              return callNotice(bookings, booking.notice, origin, words.call, notice) ?? notice;
             })
             .join("\n");
         const check: CheckRecord = result?.check ?? {

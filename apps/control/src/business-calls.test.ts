@@ -14,6 +14,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { deleteSession } from "./brain-driver-fixture.ts";
+import { errandTexts } from "./errand-texts.ts";
 import { BusinessCallModels, businessCallRecords } from "./business-calls.ts";
 import { Ledger } from "./ledger.ts";
 import { BRAIN_PROJECT_ID, DEFAULT_BRAIN_MODEL, OperatorDrivers } from "./operator-drivers.ts";
@@ -322,15 +323,27 @@ test("a call on a Fireworks model keeps the speed it was placed with", async () 
 test("a call whose model cannot run is refused before anything is dialed", async () => {
   const t = await boot();
   t.ledger.startSessionConnection(OWNER, "openai", "desktop");
-  for (const [change, reason] of [
-    [{ terra: false }, "no access to gpt-6.1-terra"],
-    [{ unavailable: "credential-invalid" }, "Signing in to its provider again"],
+  for (const [change, reason, told] of [
+    [
+      { terra: false },
+      "no access to gpt-6.1-terra",
+      "Overseer no tiene acceso a gpt-6.1-terra ahora mismo.",
+    ],
+    [
+      { unavailable: "credential-invalid" },
+      "Signing in to its provider again",
+      "La credencial de gpt-6.1-terra no es válida. Se arregla volviendo a iniciar sesión en su proveedor o cambiando la clave.",
+    ],
   ] as const) {
     Object.assign(t.state, { terra: true, unavailable: undefined }, change);
     const refused = await t.dial();
     expect(refused).toMatchObject({ status: "unavailable" });
     expect((refused as { reason: string }).reason).toContain(reason);
     expect((refused as { reason: string }).reason).toContain("No call was placed");
+    const chosen = await t.calls.resolve();
+    if (!("refused" in chosen)) throw new Error("The model can run");
+    const { model, why } = chosen.because;
+    expect(errandTexts("es-ES").inbox.whyNoModel[why](model)).toBe(told);
     // A call for later is refused as well, before anyone is told that it will happen.
     const closed = { timezone: "UTC", openMinuteOfDay: 0, closeMinuteOfDay: 1, daysOfWeek: [1] };
     expect(

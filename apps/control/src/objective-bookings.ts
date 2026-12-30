@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { isObjectiveOpen, type Objective, type ObjectiveDestination } from "@overseer/protocol";
 import { z } from "zod";
+import { goalTexts, type GoalTexts } from "./goal-texts.ts";
 import { inOneTransaction } from "./leg-reads.ts";
 import type { ObjectiveStore } from "./objective-store.ts";
 import type { ObjectiveToolOffer } from "./objective-authority.ts";
@@ -61,16 +62,15 @@ const result = z.strictObject({
 });
 const denied = (reason: string) => ({ kind: "denied" as const, reason });
 
-const deletedBookingNotice =
-  "A reservation may have gone through before the conversation was deleted. Check for confirmation before trying again.";
-
 /** Never reveal the title or any details from a deleted conversation. */
-export function deletedBookingReport(receiptId: string, warning?: string) {
-  if (receiptId.startsWith("booking:") && receiptId.endsWith(":booked"))
-    return "A booking was agreed. Check the confirmation before making other plans.";
-  if (receiptId.startsWith("booking:") && receiptId.endsWith(":cancelled"))
-    return "A reservation was cancelled. Check the confirmation for details.";
-  if (receiptId === warning) return deletedBookingNotice;
+export function deletedBookingReport(
+  receiptId: string,
+  text: GoalTexts["deleted"],
+  warning?: string,
+) {
+  if (receiptId.startsWith("booking:") && receiptId.endsWith(":booked")) return text.booked;
+  if (receiptId.startsWith("booking:") && receiptId.endsWith(":cancelled")) return text.cancelled;
+  if (receiptId === warning) return text.mayExist;
 }
 
 function pageWarning(destination: string, offer?: string | null) {
@@ -129,7 +129,7 @@ export class ObjectiveBookings {
     const row = this.history(id).find((r) => r.state === "checking" && r.reported !== r.state);
     if (!row) return;
     const receiptId = "booking-deleted:" + row.attempt;
-    this.store.recordReceipt(id, { receiptId, text: deletedBookingNotice, sources: [] });
+    this.store.recordReceipt(id, { receiptId, text: goalTexts().deleted.mayExist, sources: [] });
     return receiptId;
   }
 

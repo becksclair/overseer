@@ -110,7 +110,11 @@ export class BusinessCallModels {
     const chosen = this.profiles.businessCall();
     if ("refused" in chosen) return chosen;
     const reason = await this.unavailable(chosen.model);
-    return reason ? { refused: notPlaced(modelUnavailable(chosen.model, reason)) } : chosen;
+    if (!reason) return chosen;
+    return {
+      refused: notPlaced(modelUnavailable(chosen.model, reason)),
+      because: { model: chosen.model.model, why: reason },
+    };
   }
 
   /** Keeps the model of a call that is about to ring, so it survives a restart before it connects. */

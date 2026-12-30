@@ -37,6 +37,7 @@ import type { CallSummarizer } from "./call-summary.ts";
 import { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
 import { createOperatorRuntime } from "./runtime.ts";
 import { makeSettings, OWNER_SYNTHETIC_NUMBER } from "./outbound-errand-fixture.ts";
+import type { BusinessCallChoice } from "./worker-profiles.ts";
 
 // Strictly synthetic RFC / fictional numbers (zero real phone numbers).
 const REPAIR_SHOP_NUMBER = "+34900111222";
@@ -1442,12 +1443,13 @@ describe("Autonomous guardrails: business hours, retry cap, alternate venues + s
       control.inProgress = when === "busy line";
       const now = new Date(when === "busy line" ? "2026-12-23T11:00:00Z" : "2026-12-23T08:00:00Z");
       const refused = "No call was placed. Synthetic reason.";
+      const because = { model: "gpt-6.1-terra", why: "unreachable" } as const;
       const orch = new OutboundErrandOrchestrator({
         getPhoneLineSettings: () => makeSettings(),
         phoneLineControl: control,
         schedulerIntervalMs: 0,
         now: () => now,
-        businessCallModel: async () => ({ refused }),
+        businessCallModel: async () => ({ refused, because }),
       });
       cleanups.push(() => orch.close());
       orch.store.createErrand({
@@ -1490,8 +1492,9 @@ describe("Autonomous guardrails: business hours, retry cap, alternate venues + s
   test("a scheduled call whose model cannot run is not dialed and tells the owner why", async () => {
     const control = new FakePhoneLineControl();
     const refused = "No call was placed. Synthetic reason.";
+    const because = { model: "gpt-6.1-terra", why: "unreachable" } as const;
     const model = { instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] };
-    let choice: { model: typeof model } | { refused: string } = { model };
+    let choice: BusinessCallChoice = { model };
     let now = new Date("2026-12-21T09:05:00.000Z");
     const orch = new OutboundErrandOrchestrator({
       getPhoneLineSettings: () => makeSettings(),
@@ -1511,7 +1514,7 @@ describe("Autonomous guardrails: business hours, retry cap, alternate venues + s
     await orch.handlePhoneCallEnded({ errandId: first.errandId, connected: false });
     expect(orch.getErrand(first.errandId)?.state).toBe("scheduled_retry");
 
-    choice = { refused };
+    choice = { refused, because };
     now = new Date("2026-12-21T09:25:00.000Z");
     expect((await orch.processScheduledWork(now)).retriedErrandIds).toEqual([]);
     expect(control.placeCalls).toEqual([REPAIR_SHOP_NUMBER]);
@@ -1523,7 +1526,10 @@ describe("Autonomous guardrails: business hours, retry cap, alternate venues + s
       retryCount: 0,
     });
     expect(orch.store.listInboxItems({ nowIso: now.toISOString() })).toContainEqual(
-      expect.objectContaining({ title: "Taller Norte — Not called", summary: refused }),
+      expect.objectContaining({
+        title: "Taller Norte — Not called",
+        summary: expect.stringContaining("The provider of gpt-6.1-terra did not answer"),
+      }),
     );
     // It waits for the owner and does not dial by itself once the model is back.
     choice = { model };
