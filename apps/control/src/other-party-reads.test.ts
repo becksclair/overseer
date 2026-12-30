@@ -110,7 +110,7 @@ test("a source that carries secrets is not read, and one cannot take the name of
     source: "daemon",
     data: { ...given, notListed: ["ferries"] },
   }));
-  const names = { details_of: ["onepassword", "ferries", "Fastmail-MCP"] };
+  const names = { details_of: ["onepassword", "ferries", " Fastmail-MCP "] };
   expect(await reads(plugins).invoke("list_plugins", names, call)).toMatchObject({
     data: { plugins: [given.plugins[0]], notListed: ["onepassword", "ferries"] },
   });

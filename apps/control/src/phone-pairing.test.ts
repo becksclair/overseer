@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import type { PhoneLineSettings } from "@overseer/protocol";
+import type { PhoneLineSettings, PhonesForCalls, PhonesForCallsUpdate } from "@overseer/protocol";
 import { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
 import { Ledger } from "./ledger.ts";
 import { PhoneLineControlBridge } from "./phone-line-control.ts";
@@ -82,12 +82,22 @@ function fixture(environmentId?: string, phoneLinePassphrase?: PhoneLinePassphra
       headers: { authorization },
       body: JSON.stringify(body),
     });
+  const forCalls = async (authorization: string, update?: Partial<PhonesForCallsUpdate>) => {
+    const response = await fetch(`${base}/phone-line/phones`, {
+      method: update ? "POST" : "GET",
+      headers: { authorization },
+      body:
+        update &&
+        JSON.stringify({ expectedRevision: ledger.phoneLineSettings().revision, ...update }),
+    });
+    return { status: response.status, body: (await response.json()) as PhonesForCalls };
+  };
   const remove = (deviceId: string) =>
     fetch(`${base}/android/devices/${deviceId}`, {
       method: "DELETE",
       headers: { authorization: "admin" },
     });
-  return { ledger, bridge, send, settings, enroll, revoked, report, remove };
+  return { ledger, bridge, send, settings, enroll, revoked, report, remove, forCalls };
 }
 
 test("only a calling phone can set up outbound calls automatically", async () => {
@@ -513,5 +523,82 @@ test("a settings save publishes the current phone after a re-pair during its sna
   expect(await response.json()).toMatchObject({
     outboundCompanionDeviceId: next.deviceId,
     answerRingDelay: 6,
+  });
+});
+
+test("a phone offers and withdraws only itself for outgoing calls", async () => {
+  const atHome = crypto.randomUUID();
+  const { bridge, enroll, forCalls, ledger } = fixture(atHome);
+  await enroll("Phone at home", { canCall: true, deviceId: atHome });
+  const own = await enroll("Travel phone", { canCall: true });
+  const other = await enroll("Old phone", { canCall: true });
+  const tablet = await enroll("Tablet", { canCall: false });
+
+  expect((await forCalls(own.credential, { callsFromHere: true })).body).toMatchObject({
+    usual: "outbound_companion",
+    phones: [
+      { role: "full_line", isThisPhone: false },
+      { role: "outbound_companion", name: "Travel phone", isThisPhone: true },
+    ],
+  });
+  expect(bridge.outboundCompanionDeviceId()).toBe(own.deviceId);
+
+  // Another phone cannot take it out, and one that cannot call cannot come in.
+  await forCalls(other.credential, { callsFromHere: false });
+  expect(bridge.outboundCompanionDeviceId()).toBe(own.deviceId);
+  expect((await forCalls(tablet.credential, { callsFromHere: true })).status).toBe(403);
+  expect((await forCalls("admin", { callsFromHere: true })).status).toBe(403);
+  expect((await forCalls(own.credential, { expectedRevision: 1, usual: "auto" })).status).toBe(409);
+
+  expect((await forCalls(own.credential, { callsFromHere: false })).body.usual).toBe("full_line");
+  expect(bridge.outboundCompanionDeviceId()).toBeNull();
+  expect(bridge.fullLineDeviceId()).toBe(atHome);
+  expect(ledger.phoneLineSettings().fullLineDeviceId).toBeNull();
+});
+
+test("any phone picks the usual one among those that have a role", async () => {
+  const atHome = crypto.randomUUID();
+  const { bridge, enroll, forCalls } = fixture(atHome);
+  const line = await enroll("Phone at home", { canCall: true, deviceId: atHome });
+  const own = await enroll("Travel phone", { canCall: true });
+  expect((await forCalls(line.credential, { usual: "outbound_companion" })).status).toBe(403);
+
+  await forCalls(own.credential, { callsFromHere: true });
+  expect((await forCalls(own.credential, { usual: "full_line" })).body.usual).toBe("full_line");
+  expect((await forCalls(line.credential, { usual: "outbound_companion" })).status).toBe(200);
+  expect(bridge.defaultOutboundDeviceRole()).toBe("outbound_companion");
+
+  // The phone at home is picked there, and keeps the line.
+  expect((await forCalls(line.credential, { callsFromHere: true })).body.usual).toBe("full_line");
+  expect(bridge.fullLineDeviceId()).toBe(atHome);
+  expect(bridge.outboundCompanionDeviceId()).toBe(own.deviceId);
+});
+
+test("a phone that was removed is no longer offered, chosen or fallen back on", async () => {
+  const atHome = crypto.randomUUID();
+  const { enroll, forCalls, remove } = fixture(atHome);
+  await enroll("Phone at home", { canCall: true, deviceId: atHome });
+  const own = await enroll("Travel phone", { canCall: true });
+  const tablet = await enroll("Tablet", { canCall: false });
+  await forCalls(own.credential, { callsFromHere: true });
+
+  await remove(atHome);
+  expect((await forCalls(own.credential)).body).toMatchObject({
+    canCall: true,
+    phones: [{ role: "outbound_companion", isThisPhone: true }],
+  });
+  expect((await forCalls(own.credential, { usual: "full_line" })).status).toBe(403);
+  // Nothing is left that calls could go out from, and no phone is named for it.
+  expect((await forCalls(own.credential, { callsFromHere: false })).body).toMatchObject({
+    usual: "auto",
+    phones: [],
+  });
+  expect((await forCalls(tablet.credential)).body.canCall).toBe(false);
+
+  await forCalls(own.credential, { callsFromHere: true });
+  await remove(own.deviceId);
+  expect((await forCalls(tablet.credential)).body).toMatchObject({
+    usual: "outbound_companion",
+    phones: [],
   });
 });

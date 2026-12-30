@@ -2,6 +2,7 @@
 import { z } from "zod";
 import { reminderInput } from "./reminder-input.ts";
 import { wallClock, type ReminderClock } from "./reminders.ts";
+import { spokenTime } from "./spoken-clock.ts";
 
 const saveReminderInput = reminderInput.extend({
   asksFor: z
@@ -49,11 +50,6 @@ export function offsetFault(dueAt: string, timezone: string) {
   if (!dueAt.startsWith(local))
     return `${dueAt} is ${local} in ${timezone}. Give the offset that applies there at that time.`;
 }
-
-export const spokenTime = (instant: number, timeZone: string, locale = "en-GB") =>
-  new Intl.DateTimeFormat(locale, { timeZone, dateStyle: "full", timeStyle: "short" }).format(
-    instant,
-  );
 
 /** Local readings can be skipped or occur twice on the day the clocks change. */
 function readings(instant: number, timeZone: string, now: number) {

@@ -31,7 +31,15 @@ import type {
 import { spokenFailureReason } from "./brain-failure.ts";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import { note } from "./diagnostic-note.ts";
-import { NODE_REPL_GUIDANCE, type NodeReplSessions } from "./node-repl-worker.ts";
+import { hoursGuidance } from "./device-tools.ts";
+import { combineOperatorToolBindings } from "./external-phone-policy.ts";
+import {
+  NODE_REPL_GUIDANCE,
+  NODE_REPL_JS_TOOL_NAME,
+  type NodeReplSessions,
+} from "./node-repl-worker.ts";
+import { places } from "./objective-lookups.ts";
+import type { NamedPlaceSearch } from "./phone-places.ts";
 import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
 import { onLegChanged } from "./leg-changes.ts";
 import { MainConversation, linkWork } from "./main-conversation.ts";
@@ -438,7 +446,7 @@ const goesBy = ({ name, displayName }: PluginNames, asked: readonly string[] = [
   asked.some((one) => [name, displayName].some((own) => own.toLowerCase() === one.toLowerCase()));
 /** What was asked about and is none of these plugins, as a field of the result. */
 export const notListedOf = (plugins: readonly PluginNames[], asked: readonly string[]) => {
-  const notListed = [...new Set(asked)].filter(
+  const notListed = [...new Set(asked.map((one) => one.trim()))].filter(
     (one) => !plugins.some((plugin) => goesBy(plugin, [one])),
   );
   return notListed.length > 0 && { notListed };
@@ -523,6 +531,8 @@ export type BrainSubagentCoordinatorOptions = {
   isOwnerIn?: (voiceSessionId: string) => boolean;
   /** Gives each worker a JavaScript session of its own. */
   nodeRepl?: NodeReplSessions;
+  /** Lets a general worker look places and their opening hours up. */
+  placeSearch?: NamedPlaceSearch;
   /** What the main Brain has not heard about the cards on the owner's screen. */
   ownerCardNews?: (voiceSessionId: string, threadGeneration: number) => OwnerCardNews | undefined;
   /** The cards of a worker that wait on after its call, with those whose message is yet to go out. */
@@ -1454,15 +1464,33 @@ export class BrainSubagentCoordinator {
     return ["", OWNER_NAME, ...reads, WORKER_REPORT_RULE].join("\n\n");
   }
 
-  /** A general worker of the owner's private session reads files. A plugin worker has its plugins. */
-  #reads(live: LiveSubagent) {
+  /**
+   * A plugin worker has its plugins. A general one looks places up, which are public, and reads files
+   * where `files` says that its turn has them.
+   */
+  #reads(live: LiveSubagent, files: boolean) {
     if (live.pluginRuntime) return live.pluginRuntime.binding;
-    return workerFiles(
+    const { placeSearch } = this.#options;
+    const search = placeSearch && places(placeSearch);
+    if (!files) return search;
+    const reads = workerFiles(
       () => !live.closing && this.#options.allowResults?.(live.voiceSessionId) === true,
       this.#closedPlaces,
       this.#options.notesFolder,
       this.#noteUse(live),
     );
+    return combineOperatorToolBindings([reads, search]);
+  }
+
+  /** What a general worker is told of opening hours, by what it can look them up with. */
+  #hoursRule(live: Pick<LiveSubagent, "agentType" | "readsOnly" | "look">) {
+    if (live.agentType !== "general") return "";
+    const tools = [
+      ...(this.#options.placeSearch ? [{ name: "find_nearby_place" }] : []),
+      ...(this.#hasSession(live) ? [{ name: NODE_REPL_JS_TOOL_NAME }] : []),
+    ];
+    const guidance = hoursGuidance(tools);
+    return guidance && `\n\n${guidance}`;
   }
 
   /** One that may only look has no session: a script could change anything. */
@@ -3520,6 +3548,7 @@ export class BrainSubagentCoordinator {
         systemPrompt = pluginRuntime.systemPrompt;
       }
       if (this.#hasSession({ readsOnly, look })) systemPrompt += `\n\n${NODE_REPL_GUIDANCE}`;
+      systemPrompt += this.#hoursRule({ agentType, readsOnly, look });
       if (files) systemPrompt += this.#ownerRules(agentType);
       if (handed.length) systemPrompt += `\n\n${handedFilesRule(handed)}`;
 
@@ -3817,7 +3846,9 @@ export class BrainSubagentCoordinator {
           leftInApps(live) +
           (mayDoMore ? `\n\n${MAY_DO_MORE}` : "") +
           // Its prompt was written while it had no such session.
-          (mayDoMore && this.#hasSession(live) ? `\n\n${NODE_REPL_GUIDANCE}` : ""),
+          (mayDoMore && this.#hasSession(live)
+            ? `\n\n${NODE_REPL_GUIDANCE}${this.#hoursRule(live)}`
+            : ""),
         {
           ...(project &&
             input.source_revision && { source: { project, revision: input.source_revision } }),
@@ -4023,6 +4054,7 @@ export class BrainSubagentCoordinator {
       }
       const files = this.#filesResults(sessionId) && !phoneCallOnlyPlugins.size;
       if (this.#hasSession({ readsOnly })) systemPrompt += `\n\n${NODE_REPL_GUIDANCE}`;
+      systemPrompt += this.#hoursRule({ agentType: record.agentType, readsOnly });
       if (files) systemPrompt += this.#ownerRules(record.agentType);
 
       // Pi restores the subagent's whole transcript from brain_subagent_entries.
@@ -4230,7 +4262,7 @@ export class BrainSubagentCoordinator {
     live.isRepeat = repeats !== undefined;
     const theirs = this.#withSession(
       live,
-      runId === undefined ? live.pluginRuntime?.binding : this.#reads(live),
+      this.#reads(live, runId !== undefined),
       () => live.activeAbort === abort && !live.closing,
     );
     const own = repeats ? this.#withApprovedCall(live, theirs, repeats) : theirs;

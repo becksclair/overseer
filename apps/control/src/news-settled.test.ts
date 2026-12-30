@@ -202,11 +202,12 @@ const SITES: { what: string; pattern: RegExp; within?: RegExp; sites: Site[] }[]
       ),
       site(
         "job-alerts",
-        13,
+        15,
         ["read", "over", "kept"],
         "`#check` after its reading, also of the call where they answered its question, with the " +
           "entry unless all was heard; `#checkItem` in the inbox; both without an alert if the " +
-          "owner had called off what it was for",
+          "owner had called off what it was for; `ofIncomingCall`, whose caller runs it as it " +
+          "saves the report of the call",
       ),
       site("runtime", 1, "kept", "another `settle`, of how much effort a task takes"),
       site("live-context-briefing", 1, "kept", "another `settle`, of a source that loads"),

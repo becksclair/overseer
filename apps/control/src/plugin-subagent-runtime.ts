@@ -43,6 +43,7 @@ import {
   readPortablePluginSkillContent,
   type DiscoveredPortablePluginPackage,
 } from "./portable-plugins.ts";
+import { scriptClock } from "./script-clock.ts";
 import type { SessionChannelContext } from "./session-channel.ts";
 import type { SkillModelEffortOverride } from "./skill-model-effort.ts";
 import { isSlowerThan } from "./time-limit.ts";
@@ -267,37 +268,6 @@ export function bindCameraCommand(tool: string, args: unknown, call?: { share?: 
 
 /** How long an interruption waits for a message that is being sent. */
 const SEND_GRACE_MS = 15_000;
-
-/** A script's time limit. It stands still while the owner decides on a card. */
-function scriptClock(limitMs: number) {
-  const expired = new AbortController();
-  const expire = () =>
-    expired.abort(new DOMException("The script ran out of time.", "TimeoutError"));
-  let left = limitMs;
-  let since = performance.now();
-  let timer = setTimeout(expire, left);
-  let holds = 0;
-  let stopped = false;
-  return {
-    signal: expired.signal,
-    /** Stops the clock until the returned function is called. */
-    hold(): () => void {
-      if (holds++ === 0) {
-        clearTimeout(timer);
-        left -= performance.now() - since;
-      }
-      return () => {
-        if (--holds > 0 || stopped) return;
-        since = performance.now();
-        timer = setTimeout(expire, Math.max(0, left));
-      };
-    },
-    stop() {
-      stopped = true;
-      clearTimeout(timer);
-    },
-  };
-}
 
 export type PluginSubagentRuntimeOptions = SessionChannelContext & {
   agentId: string;

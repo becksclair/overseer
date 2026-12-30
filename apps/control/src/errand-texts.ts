@@ -85,6 +85,18 @@ const EN = {
         "The network says that this number cannot be reached. It may be wrong or no longer in use.",
       followup: "The number cannot be reached",
     },
+    by_owner: {
+      label: "You ended the call",
+      notes:
+        "You ended the call before anybody picked up. I will not ring again unless you ask me to.",
+      followup: "You ended the call before anybody picked up",
+    },
+    no_sound: {
+      label: "Hung up, no sound",
+      notes:
+        "The phone hung up before the call was picked up, because I had no sound on it. Somebody may have picked up at that moment and heard nothing. Look at that phone before the next call from it.",
+      followup: "The phone hung up because I had no sound on the call",
+    },
     hung_up: {
       label: "Hung up before anybody picked up",
       notes: "The call was hung up on this side before anybody picked up.",
@@ -114,6 +126,8 @@ const EN = {
     assistant: "I hung up.",
     other_side: "They hung up.",
     network: "The network ended the call.",
+    owner: "You ended the call. I will not ring again unless you ask me to.",
+    overseer: "The call was ended from Overseer.",
     this_phone: "It was hung up on the phone that it went out from.",
     voice: "My voice connection failed during the call. That was on our side, not theirs.",
     unknown: "The phone did not say who ended the call.",
@@ -320,8 +334,8 @@ const EN = {
     unheard:
       "Somebody came on the line, but I said nothing to them, so they heard nothing from me.",
     voicemail: "Reached voicemail; no live confirmation.",
-    menu: (keys: number) =>
-      `I only reached a phone menu or a recording, and nobody came on the line.${keys ? ` I pressed ${keys === 1 ? "one key" : `${keys} keys`}.` : ""}`,
+    menu: (keys: number, notTaken: number) =>
+      `I only reached a phone menu or a recording, and nobody came on the line.${keys ? ` I pressed ${keys === 1 ? "one key" : `${keys} keys`}.` : ""}${notTaken ? ` The menu did not accept what I pressed${notTaken > 1 ? ", and trying again did not help" : ""}.` : ""}`,
     lastHeard: (words: string) => `The last I heard: “${words}”`,
     endedWaiting: "The call ended while waiting for your decision.",
     promisedCallback: (words: string) => `Venue promised callback: ${words}`,
@@ -433,6 +447,18 @@ const ES: ErrandTexts = {
         "La red dice que no se puede llamar a este número. Puede que esté mal o que ya no exista.",
       followup: "No se puede llamar a ese número",
     },
+    by_owner: {
+      label: "Terminaste tú la llamada",
+      notes:
+        "Terminaste la llamada antes de que nadie contestara. No volveré a llamar si no me lo pides.",
+      followup: "Terminaste la llamada antes de que contestaran",
+    },
+    no_sound: {
+      label: "Se colgó por falta de sonido",
+      notes:
+        "El teléfono colgó antes de que contestaran, porque yo no tenía sonido en la llamada. Puede que alguien contestara justo entonces y no oyera nada. Mira ese teléfono antes de la próxima llamada desde él.",
+      followup: "El teléfono colgó porque yo no tenía sonido en la llamada",
+    },
     hung_up: {
       label: "Se colgó antes de que contestaran",
       notes: "La llamada se colgó desde este lado antes de que nadie contestara.",
@@ -461,6 +487,8 @@ const ES: ErrandTexts = {
     assistant: "Colgué yo.",
     other_side: "Colgaron ellos.",
     network: "La red cortó la llamada.",
+    owner: "Terminaste tú la llamada. No volveré a llamar si no me lo pides.",
+    overseer: "La llamada se terminó desde Overseer.",
     this_phone: "Se colgó en el teléfono desde el que salió.",
     voice: "Mi conexión de voz falló durante la llamada. Fue por nuestra parte, no por la suya.",
     unknown: "El teléfono no dijo quién terminó la llamada.",
@@ -664,8 +692,8 @@ const ES: ErrandTexts = {
     mute: "Contestaron, pero no pude hablar, así que no oyeron nada de mí.",
     unheard: "Se puso alguien, pero no le dije nada, así que no oyó nada de mí.",
     voicemail: "Saltó el buzón de voz. Nadie lo confirmó en persona.",
-    menu: (keys) =>
-      `Solo llegué a un menú telefónico o una grabación, y no se puso nadie.${keys ? ` Pulsé ${keys === 1 ? "una tecla" : `${keys} teclas`}.` : ""}`,
+    menu: (keys, notTaken) =>
+      `Solo llegué a un menú telefónico o una grabación, y no se puso nadie.${keys ? ` Pulsé ${keys === 1 ? "una tecla" : `${keys} teclas`}.` : ""}${notTaken ? ` El menú no aceptó lo que pulsé${notTaken > 1 ? ", y volver a intentarlo no sirvió" : ""}.` : ""}`,
     lastHeard: (words) => `Lo último que oí: «${words}»`,
     endedWaiting: "La llamada terminó mientras se esperaba tu decisión.",
     promisedCallback: (words) => `El local dijo que llamaría: ${words}`,

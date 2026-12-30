@@ -11,7 +11,15 @@ import type {
   MessageApprovalScreen,
   PluginApprovalChange,
 } from "../plugin-approvals.ts";
-import { spokenTime } from "../voice-reminders.ts";
+import { spokenTime } from "../spoken-clock.ts";
+
+/** The way to opening hours that a request has: Google's places, a browser of its own, or neither. */
+export type HoursFrom =
+  | "places"
+  | "places, then browser"
+  | "browser"
+  | "browser, not places"
+  | "web";
 
 export interface ControlPrompts {
   readonly noDeviceBrain: string;
@@ -39,7 +47,9 @@ export interface ControlPrompts {
   readonly directionsDefault: string;
   readonly phoneFallback: string;
   readonly nearbyPlaces: string;
-  readonly visitHours: (hasMaps: boolean) => string;
+  readonly visitHours: (from: HoursFrom) => string;
+  /** Goes with it on a call with somebody else. */
+  readonly hoursOnTheLine: string;
   readonly androidIntents: string;
   readonly desktopOpenConfirm: string;
   readonly locationBrief: (localityJson: string, observedAt: string) => string;
@@ -113,6 +123,10 @@ export interface ControlPrompts {
   readonly workDoneBrief: (done: DoneThing) => string;
   /** What was done, once the request has ended, as something that they are to hear. */
   readonly doneFact: (done: Exclude<DoneThing, { did: "refused" }>) => string;
+  /** The phone that carries this call put it on hold. */
+  readonly phoneOnHold: string;
+  /** It is back after so many seconds. What was said meanwhile is lost, and she is not to guess it. */
+  readonly phoneOffHold: (seconds: number) => string;
   /** Takes the place of such a brief if what became of the thing since is private. */
   readonly doneNoLongerHolds: string;
   /** What the message on a waiting card says. Each part is on one line, behind its label. */
@@ -503,8 +517,10 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     " What the device surely could not open goes to their paired phone by itself, and the result says so.",
   nearbyPlaces:
     " For the nearest business or a place near me, use Overseer’s find_nearby_place without a center so the device supplies a fresh fix. Use a center when the user names a different search area. For directions to a search result, call walk_to_place with its placeId. For another way of travelling, or to show a place on the map, call open_map.",
-  visitHours: (hasMaps) =>
-    `If you suggest going in at a particular time, she counts on the place being open. Check that day's hours first${hasMaps ? " on Google Maps (find_nearby_place with includeHours)" : " on the web if available"}. If unconfirmed or sources disagree, say so briefly in your reply. No check or caveat for a place without hours or just a map link. For the link alone, the public name and town suffice for a Google Maps search URL in chat.`,
+  visitHours: (from) =>
+    `Opening hours come from Google Maps. When they are the question or matter for your answer, first look up that exact place for every date you name, ${{ places: "with find_nearby_place and includeHours", "places, then browser": "with find_nearby_place and includeHours. Its Google Maps page in a browser of your own (js) is much slower, so open that only when the search fails, does not find it or does not confirm the date", browser: "on its Google Maps page in a browser of your own (js)", "browser, not places": "on its Google Maps page in a browser of your own (js), as find_nearby_place has no hours here", web: "on the web, as Maps is out of reach here" }[from]}. Do it too before you ring a place to ask about them, and if she asked you to ring, ring even when Maps has the answer. If you suggest going in at a particular time, she counts on the place being open. A holiday or a day next to one often has hours of its own. If Maps does not confirm that date or sources disagree, say so plainly and do not assume the usual hours. No check or caveat for a place without hours or just a map link. For the link alone, the public name and town suffice for a Google Maps search URL.`,
+  hoursOnTheLine:
+    "If you are on the line with the place itself, what it says of its own hours counts, and there is nothing to look up.",
   androidIntents:
     " For another Android app, ask the operator to discover its actions with find_android_intents and use run_android_intent with a matching candidate.",
   desktopOpenConfirm: " Report an open only when the device confirms it.",
@@ -704,6 +720,10 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     ),
   doneFact: (done) =>
     withQuotedNames(["", nameOfDone(done)], (_, name) => `Done: ${doneInWords(done, name)}.`),
+  phoneOnHold:
+    "This call is on hold at the phone that carries it, as happens while another call is taken there. Until it is back, nobody on it hears you, and nothing that they say reaches you. The silence does not mean that the call is over. You are told here when it is back.",
+  phoneOffHold: (seconds) =>
+    `This call is back. It was on hold at the phone for ${spelledDuration("en", seconds)}. Nobody on it heard you during that time. Whatever they said then did not reach you and is recorded nowhere, so you do not know whether they said anything.`,
   doneNoLongerHolds:
     "One of the things that you were told on this call as already done has been changed or removed since. What became of it belongs to something private, so you are not told which one it is or how it stands. Before you say how any of them stands, have it looked up, or say that it may have changed.",
   approvalCardText: ({ plugin, to }, message) =>
