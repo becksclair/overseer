@@ -189,6 +189,7 @@ function stripMarkdownImagesAndEmbeds(input: string): string {
 
 export type NowFollowupOptions = {
   now?: () => Date;
+  /** Read for every entry, so it can follow the owner. */
   timeZone?: string;
   extraSecrets?: PersonalDataScrubOptions["extraSecrets"];
   extraScrubber?: PersonalDataScrubOptions["extraScrubber"];
@@ -446,9 +447,9 @@ export function resolveTrackedBulletInMarkdown(
     if (tagPos !== -1) {
       const beforeTag = checkedLine.slice(0, tagPos).trimEnd();
       const afterTag = checkedLine.slice(tagPos);
-      checkedLine = `${beforeTag} — Resolved: ${cleanNote} ${afterTag}`;
+      checkedLine = `${beforeTag} — ${cleanNote} ${afterTag}`;
     } else {
-      checkedLine = `${checkedLine} — Resolved: ${cleanNote}`;
+      checkedLine = `${checkedLine} — ${cleanNote}`;
     }
   }
 

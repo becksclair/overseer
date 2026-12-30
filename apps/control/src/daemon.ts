@@ -2134,7 +2134,12 @@ async function startDaemon(
     configureNowFollowupWrite(
       errandVault.root,
       () => console.error("Now.md follow-up writing is unavailable"),
-      { asyncScrubber: phoneDataScrubber },
+      {
+        asyncScrubber: phoneDataScrubber,
+        get timeZone() {
+          return clockIn(ownerClock.timeZone).zone;
+        },
+      },
     )
       .then((writer) => {
         if (closing) writer?.[Symbol.dispose]();

@@ -1451,6 +1451,7 @@ export function extractSpeakerAttributedOutcome(
       .join(" ");
 
   // Follow-up routing for `00 System/Now.md`.
+  const { followup } = errandTexts(context.ownerLocale);
   let followupNeeded = false;
   let followupSection: NowFollowupSection | undefined;
   let followupEntry: string | undefined;
@@ -1462,9 +1463,9 @@ export function extractSpeakerAttributedOutcome(
       context.venueName,
       context.goal,
       callbackTiming.windowText
-        ? `awaiting venue callback (${callbackTiming.windowText})`
-        : "awaiting venue callback",
-      missing.length ? `still needed: ${missing.join(" and ")}` : undefined,
+        ? followup.awaitingWithin(callbackTiming.windowText)
+        : followup.awaiting,
+      missing.length ? followup.needed(allMissing) : undefined,
       acceptedTermsSummary,
     ]
       .filter(Boolean)
@@ -1482,18 +1483,18 @@ export function extractSpeakerAttributedOutcome(
     const reasonLabel =
       classification === "unanswered"
         ? isVoicemail
-          ? "Reached voicemail"
-          : "Call went unanswered"
+          ? followup.voicemail
+          : followup.unanswered
         : classification === "escalated"
-          ? `Escalated mid-call (${context.lastEscalationQuestion ?? "owner input needed"})`
+          ? followup.escalated(context.lastEscalationQuestion ?? undefined)
           : classification === "partial"
-            ? `${isDoubted ? "Went ahead, please check" : "Partially confirmed"} (${acceptedTermsSummary ?? "review pending details"})`
+            ? followup[isDoubted ? "doubted" : "partial"](acceptedTermsSummary)
             : classification === "declined"
-              ? "Venue declined"
+              ? followup.declined
               : nothingAgreed
-                ? "Left open, nothing agreed"
-                : "Call could not be confirmed";
-    followupEntry = `${context.venueName}: ${reasonLabel} — goal: ${context.goal}`;
+                ? followup.leftOpen
+                : followup.unconfirmed;
+    followupEntry = followup.review(context.venueName, reasonLabel, context.goal);
   } else if (
     classification === "confirmed" &&
     Boolean(etaFact || dateFact || context.preferredTime)
@@ -1503,10 +1504,10 @@ export function extractSpeakerAttributedOutcome(
     followupEntry = [
       context.venueName,
       context.goal,
-      reference ? `ref ${reference}` : undefined,
-      dateFact ? `date: ${dateFact.value}` : undefined,
-      etaFact ? `ETA/time: ${etaFact.value}` : undefined,
-      priceFact ? `price: ${priceFact.value}` : undefined,
+      reference ? text.reference(reference) : undefined,
+      dateFact ? followup.date(dateFact.value) : undefined,
+      etaFact ? followup.time(etaFact.value) : undefined,
+      priceFact ? followup.price(priceFact.value) : undefined,
     ]
       .filter(Boolean)
       .join(" · ");

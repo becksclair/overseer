@@ -241,7 +241,7 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
       );
       return recovering;
     },
-    async explainStop(objective, origin, receipt, signal) {
+    async explainStop(objective, origin, receipt, ownerLanguage, signal) {
       let message: string | undefined;
       const inputSchema = z.strictObject({ message: words });
       await runUnattended({
@@ -251,9 +251,10 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
         signal: AbortSignal.any([signal, AbortSignal.timeout(UNATTENDED_TIME_MS)]),
         instructions:
           "This goal has stopped. The only task left is to tell the owner where things stand in their language. The receipt and conversation are evidence. Be precise about what went out and what remains unconfirmed. El encargo se ha detenido. Cuéntale a quien te lo pidió hasta dónde llegaste y qué quedó sin confirmar.",
-        text: "Use report_stop to let the owner know briefly, in the language of their request.",
+        text: "Use report_stop to let the owner know briefly, in the language of their request, or in ownerLanguage without one.",
         background: {
           ownerRequest: origin?.text,
+          ownerLanguage,
           receipt,
           goal: objective.goal,
           latest: objective.latest,

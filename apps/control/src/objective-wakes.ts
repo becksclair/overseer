@@ -1,5 +1,6 @@
 import { goalCodingJobs } from "./coding-starts.ts";
 import type { Database } from "bun:sqlite";
+import { receiptFor } from "./goal-receipts.ts";
 import { goalTexts, type GoalTexts } from "./goal-texts.ts";
 import { callNotice, callReceipt } from "./phone-errand-goal.ts";
 import { deletedBookingReport } from "./objective-bookings.ts";
@@ -133,6 +134,7 @@ export type ObjectiveRunner = {
     objective: Objective,
     origin: ObjectiveOrigin | null,
     receipt: string,
+    ownerLanguage: VoiceLocale,
     signal: AbortSignal,
   ) => Promise<string | undefined>;
   passReply?: (objective: Objective, receipt: NonNullable<PreparedObjectiveRun["receipt"]>) => void;
@@ -312,6 +314,7 @@ export class ObjectiveWakes {
   #ownWords({ isUnconfirmed, origin }: Objective) {
     const locale = this.#ownerLanguage(isUnconfirmed ? undefined : origin?.sessionId);
     return {
+      locale,
       words: goalTexts(locale),
       written: (at: string) => writtenTime(at, this.#ownerTimeZone?.(), locale),
     };
@@ -572,7 +575,7 @@ export class ObjectiveWakes {
       const current = this.#store.readable(id);
       if (!current || (isObjectiveOpen(current) && !isHeld(current))) return;
       const { evidenceId, chatId, explain } = receipt;
-      const { words, written } = this.#ownWords(current);
+      const { locale, words, written } = this.#ownWords(current);
       const deleted = (text: GoalTexts) =>
         current.isUnconfirmed
           ? deletedBookingReport(receipt.receiptId, text.deleted, warning)
@@ -615,6 +618,7 @@ export class ObjectiveWakes {
           seenByOthers(current),
           this.#store.origin(current),
           fact.text,
+          locale,
           controller.signal,
         )
           .catch(() => undefined)
@@ -635,6 +639,8 @@ export class ObjectiveWakes {
           if (!fact || chatId) return;
           this.#store.bookings.delivered(id, receipt.receiptId, payment);
           const { bookings } = this.#store;
+          const own =
+            deleted(words) ?? receiptFor(this.#database, receipt.receiptId, original!.text, words);
           const message =
             (ready ? report.message : undefined) ??
             (explain
@@ -645,7 +651,7 @@ export class ObjectiveWakes {
                   words.call,
                   written,
                 )) ??
-            (pending ? `${original!.text}\n${paid(words)}` : (paid(words) ?? deleted(words)));
+            (pending ? `${own}\n${paid(words)}` : (paid(words) ?? own));
           return receiptPost(deliver, current, `receipt-${evidenceId}`, fact, message);
         })
         .immediate();

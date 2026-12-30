@@ -3858,12 +3858,12 @@ export class OutboundErrandOrchestrator {
         completedAt: nowIso,
         updatedAt: nowIso,
       });
+      const text = this.#texts(errand);
       await this.#closeNowFollowupIdempotent(
         errand,
         `owner-cancel:${decisionKey}`,
-        "Cancelled by owner",
+        text.followup.cancelled,
       );
-      const text = this.#texts(errand);
       await this.#upsertInboxItemIdempotent(errand, `owner-cancel:${errandId}`, {
         kind: "errand_update",
         priority: "normal",
@@ -5159,14 +5159,14 @@ export class OutboundErrandOrchestrator {
         createdAt: nowIso,
         updatedAt: nowIso,
       });
+      const text = this.#texts(scheduledErrand);
+      const at = this.#when(scheduledErrand, nextRetryAt);
       await this.#upsertNowFollowupIdempotent(
         scheduledErrand,
         `scheduled-initial:${errandId}`,
         "Waiting",
-        `${brief.venueName} · ${brief.goal} · scheduled for business hours (${nextRetryAt})`,
+        [brief.venueName, brief.goal, text.followup.scheduled(at)].join(" · "),
       );
-      const text = this.#texts(scheduledErrand);
-      const at = this.#when(scheduledErrand, nextRetryAt);
       await this.#upsertInboxItemIdempotent(scheduledErrand, `scheduled-initial:${errandId}`, {
         kind: "errand_update",
         priority: "normal",
@@ -6129,7 +6129,7 @@ export class OutboundErrandOrchestrator {
         const closed = await this.#closeNowFollowupIdempotent(
           persistedErrand,
           attemptKey,
-          outcome.acceptedTermsSummary ?? "Confirmed",
+          outcome.acceptedTermsSummary ?? this.#texts(active).followup.closed,
         );
         if (!closed.complete) allEffectsComplete = false;
       }
@@ -6865,10 +6865,11 @@ export class OutboundErrandOrchestrator {
       let nowFollowupClosed = false;
       let nowFollowupUpdated = false;
       if (isResolved) {
+        const { followup } = this.#texts(matchedErrand);
         const resolutionNote =
           outcome.classification === "confirmed"
-            ? (outcome.acceptedTermsSummary ?? "Confirmed on callback")
-            : `Declined on callback (${outcome.notes})`;
+            ? (outcome.acceptedTermsSummary ?? followup.closedOnCallback)
+            : followup.declinedOnCallback(outcome.notes);
         const closed = await this.#closeNowFollowupIdempotent(
           updatedErrand,
           effectSuffix,
@@ -7156,13 +7157,14 @@ export class OutboundErrandOrchestrator {
         callbackExpectedUntil: null,
         updatedAt: nowIso,
       })!;
+      const text = this.#texts(errand);
+      const { followup } = text;
       await this.#upsertNowFollowupIdempotent(
         escalated,
         `missed-callback:${errand.errandId}`,
         "Needs review",
-        `${errand.venueName}: No confirmed answer by the deadline — goal: ${errand.goal}`,
+        followup.review(errand.venueName, followup.noAnswerInTime, errand.goal),
       );
-      const text = this.#texts(errand);
       const { isHers } = await this.#tellInChat(escalated, `missed-callback:${errand.errandId}`, {
         text: [
           text.inbox.noConfirmedAnswerHeading(errand.venueName),
@@ -7215,13 +7217,14 @@ export class OutboundErrandOrchestrator {
           pendingQuestion: `Retry limit (${maxRetries}) reached without connecting to ${errand.venueName}.`,
           updatedAt: nowIso,
         })!;
+        const text = this.#texts(errand);
+        const { followup } = text;
         await this.#upsertNowFollowupIdempotent(
           exhausted,
           `retry-exhausted:${errand.errandId}`,
           "Needs review",
-          `${errand.venueName}: Retry limit reached — goal: ${errand.goal}`,
+          followup.review(errand.venueName, followup.retriesUsed, errand.goal),
         );
-        const text = this.#texts(errand);
         await this.#upsertInboxItemIdempotent(exhausted, `retry-exhausted:${errand.errandId}`, {
           kind: "errand_update",
           priority: alternateReported ? "normal" : "high",
@@ -7808,7 +7811,9 @@ export class OutboundErrandOrchestrator {
     try {
       const res = await writer.resolveFollowup({
         trackingId,
-        ...(resolutionNote ? { resolutionNote: truncateChars(resolutionNote, 320) } : {}),
+        ...(resolutionNote && {
+          resolutionNote: this.#texts(errand).followup.resolved(truncateChars(resolutionNote, 320)),
+        }),
         targetMode: "check_off",
       });
       if (res.ok) {
