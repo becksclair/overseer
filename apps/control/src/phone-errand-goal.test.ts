@@ -40,6 +40,7 @@ import {
   WITHDRAW_GOAL_CALL,
 } from "./phone-errand-goal.ts";
 import { bindOwnerEscalationTool, escalateToOwnerToolName } from "./phone-escalation-tool.ts";
+import { ringsAbout } from "./outbound-errand-fixture.ts";
 
 const cleanup: (() => void)[] = [];
 afterEach(() => {
@@ -118,6 +119,9 @@ function setup(terms = grant, paid = false, bridge?: PhoneLineControlBridge) {
     review: { verdict: "agreed", evidence: 0, commitment: "made" } as ErrandReview,
     beforeDial: () => {},
     onCallback: () => {},
+    /** What happens while it is read whose call back an ended call was. */
+    onRead: () => {},
+    isTheirs: true,
     cannotHangUp: false,
     retained: 0,
     calendar: 0,
@@ -152,6 +156,10 @@ function setup(terms = grant, paid = false, bridge?: PhoneLineControlBridge) {
       now: () => sim.now,
       getPhoneLineSettings: () => ledger.phoneLineSettings(),
       judgeErrand: async () => sim.review,
+      readCallBack: async (...call) => {
+        sim.onRead();
+        return sim.isTheirs ? ringsAbout()(...call) : null;
+      },
       judgeCallback: async () => {
         sim.onCallback();
         return sim.review;
@@ -787,7 +795,7 @@ test("deleting the owner session reports an interrupted call immediately", async
   expect(f.hungUp).toEqual(["line-1"]);
 });
 
-test.each(["active", "reviewing"] as const)(
+test.each(["active", "read", "reviewing"] as const)(
   "stop during callback (%s) keeps the confirmation",
   async (phase) => {
     const f = setup();
@@ -810,7 +818,7 @@ test.each(["active", "reviewing"] as const)(
       await Promise.resolve();
       expect(f.hungUp).toEqual(["return-line"]);
       expect(f.closed).toEqual(["return"]);
-    } else f.sim.onCallback = f.stop;
+    } else f.sim[phase === "read" ? "onRead" : "onCallback"] = f.stop;
     f.sim.review = { verdict: "agreed", evidence: 0, commitment: "made" };
     await f.calls.handleInboundCallEnded({
       ...callback,
@@ -1145,6 +1153,24 @@ test("a stop while a call back without a number is read still ends the errand", 
     ],
   });
   expect(result?.outcome.classification).toBe("pending_callback");
+  expect(f.calls.getErrand(id)?.state).toBe("cancelled");
+  expect(f.goals.waiting()).toEqual([]);
+});
+
+test("a stop while a call is read that was no call back still ends the errand", async () => {
+  const f = setup();
+  await f.dial();
+  const id = f.connect()!.errandId;
+  f.sim.review = { verdict: "callback", evidence: 0 };
+  await f.end("I will call back in 30 minutes.");
+  const call = { callerNumber: null, phoneSessionId: "stranger" };
+  f.calls.matchInboundCallbackContext({ ...call, locale: "en" });
+  f.sim.isTheirs = false;
+  f.sim.onRead = f.stop;
+  const said = { eventId: "said", type: "UserTurnFinal", payload: { text: "Wrong number." } };
+  expect(
+    await f.calls.handleInboundCallEnded({ ...call, events: [said as EventEnvelope] }),
+  ).toBeUndefined();
   expect(f.calls.getErrand(id)?.state).toBe("cancelled");
   expect(f.goals.waiting()).toEqual([]);
 });

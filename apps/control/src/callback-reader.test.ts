@@ -27,8 +27,12 @@ test("the reader gets the open errands and what was said, and names one of them"
   expect(JSON.parse(asked[0]![1]!)).toEqual(call);
 });
 
-test.each([['{"errand":null}'], [undefined]])("no errand comes of %p", async (reply) => {
-  expect(await readerThatHears(reply).read(call, "phone")).toBeUndefined();
+test.each([
+  ["none of them", '{"errand":null}', null],
+  ["several", '{"errand":"several"}', "several"],
+  ["no answer", undefined, undefined],
+] as const)("%s is told apart from an errand", async (_, reply, reading) => {
+  expect(await readerThatHears(reply).read(call, "phone")).toBe(reading);
 });
 
 test.each(["The lamp.", '{"errand":"lamp"}', '{"errand":1.5}', "{}"])(

@@ -151,7 +151,7 @@ const incomingPrompt = ({ assistant, afterCall }: IncomingCall, locale: VoiceLoc
           `${afterCall.hasAssistantHungUp ? `${assistant} hung up, which she mostly does after the goodbyes` : "The caller hung up, or the line dropped"}. If the call shows that the caller still waited for an answer as it ended, say so, because the owner may want to ring back. Nobody waits for something that was only left to be saved or passed on, so say nothing of the kind then.`,
           ...(afterCall.isStillAtWork
             ? [
-                `${assistant} is still at some of the work. The owner reads that right below your text, so do not say that all is done.`,
+                `${assistant} is still at some of the work. The owner reads that right below your text and is told what comes of it, so of whatever no finding has yet, say neither that it is done nor that it is missing.`,
               ]
             : []),
         ]
