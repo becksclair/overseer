@@ -173,9 +173,12 @@ const PROMISES = {
 } as const;
 /** What she offers a caller to pass on. */
 const RELAYS = {
-  en: ["take a message for Rebecca", "take what they offer along for her"],
-  "es-ES": ["tomar un recado para Rebecca", "apunta lo que ofrecen y pásaselo"],
-  "it-IT": ["prendere un messaggio per Rebecca", "prendi nota di quello che offrono e riferiscilo"],
+  en: ["take a message for Rebecca", "what they have offered along for her"],
+  "es-ES": ["tomar un recado para Rebecca", "Apunta eso y lo que ha ofrecido y pásaselo"],
+  "it-IT": [
+    "prendere un messaggio per Rebecca",
+    "Prendi nota di questo e di quello che ha offerto e riferiscilo",
+  ],
 } as const;
 /** What the voice was told as the last call began. */
 const liveRulesOf = ({ voice }: Awaited<ReturnType<typeof phoneLine>>) =>
