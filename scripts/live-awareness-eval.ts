@@ -1981,7 +1981,10 @@ export async function run(
   };
   const reader =
     line === "rehearsal"
-      ? createReader(apiKey, undefined, meter.limitUsd === undefined ? undefined : askForVoices)
+      ? createReader(apiKey, undefined, {
+          usd: 0,
+          hold: meter.limitUsd === undefined ? undefined : askForVoices,
+        })
       : undefined;
   const rehearsal = reader && (await stage.openLine(reader.read));
   const cost = (seconds: number) => (reader ? reader.spent.usd : liveUsd(2, seconds));

@@ -112,7 +112,7 @@ if (!values.price) {
   const apiKey = projectOpenAiKey({ usd: most });
   if (!apiKey) throw new Error("OPENAI_API_KEY is needed");
   const meter = meterCalls({ limitUsd: Number(values.limit) });
-  const reader = createReader(apiKey, REHEARSAL_MODEL, meter.openai.hold);
+  const reader = createReader(apiKey, REHEARSAL_MODEL, meter.openai);
   let handedOver = 0;
   for (const { name, lines, instructions } of scenes) {
     console.log(`\n${name}`);
@@ -125,9 +125,7 @@ if (!values.price) {
         });
       history.push({ role: "user", content: said });
 
-      const before = reader.spent.usd;
       const { say, hand_over: isHandedOver } = await reader.read(instructions, history);
-      meter.add("openai", reader.spent.usd - before);
       history.push({ role: "assistant", content: say });
 
       if (isHandedOver) handedOver++;

@@ -120,9 +120,8 @@ export async function askModel(
   }
 }
 
-/** The words come from a text model. Its cost is added up as the calls are made. */
-export function createReader(apiKey: string, model = REHEARSAL_MODEL, hold?: Purse["hold"]) {
-  const spent: Purse = { usd: 0, hold };
+/** The words come from a text model. What each request cost is booked before the next one goes out. */
+export function createReader(apiKey: string, model = REHEARSAL_MODEL, spent: Purse = { usd: 0 }) {
   const underWay = new Set<Promise<unknown>>();
   const ask = (instructions: string, history: readonly Message[]) => {
     const asked = askModel(
