@@ -1058,6 +1058,23 @@ describe("PhoneLineControlBridge asPhoneCallControlAdapter", () => {
     ).rejects.toThrow("Invalid DTMF digit sequence.");
   });
 
+  test("knows that a call is over from what the phone says last", () => {
+    const { bridge } = makeBridge();
+    const adapter = bridge.asPhoneCallControlAdapter();
+    const isOver = () => adapter.isOver!(SESSION_ID);
+    expect(isOver()).toBe(false);
+    for (const [state, over] of [
+      ["dialing", false],
+      ["active", false],
+      ["ended", true],
+      ["active", false],
+      ["idle", true],
+    ] as const) {
+      bridge.recordCallState(callState({ state, callId: "theirs" }), DEVICE_ID);
+      expect(isOver()).toBe(over);
+    }
+  });
+
   test.each([
     ["is another call", "theirs", "next", { ended: true }, []],
     ["is not known any more", "theirs", undefined, { ended: true }, ["theirs"]],
