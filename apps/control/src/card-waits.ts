@@ -1,10 +1,13 @@
 import type { Database } from "bun:sqlite";
 import { tableExists } from "./main-conversation.ts";
+import { type CardClosed, ownWorker } from "./open-cards.ts";
+import type { OwnCards } from "./plugin-approvals.ts";
 
 /*
- * A request that waits with `wait_agent` for the owner's answer to the card of a message has more to
- * do once that is there. The answer can take longer than its run, which a restart ends as well. So
- * the wait is kept here, and the request goes on in its thread when the card is settled.
+ * A request that waits with `wait_agent` for the owner's answer to a helper's card has more to do
+ * once that is there, and so has one that asks on a card itself. The answer can take longer than its
+ * run, which a restart ends as well. So the wait is kept here, and the request goes on in its thread
+ * when the card is settled.
  */
 
 /**
@@ -14,34 +17,45 @@ import { tableExists } from "./main-conversation.ts";
 type WaitState = "waiting" | "parked" | "over";
 export type CardWait = {
   state: WaitState;
+  /** The helpers, `ownWorker` for cards of the request itself, and maybe `UNASKED`. */
   agentIds: readonly string[];
   /** The prompt that last brought the request back, if nothing else has since. */
   prompt: string | undefined;
 };
 
 /**
- * Created without a new ledger schema version, so an earlier build can still open the ledger. That
- * knows nothing of these rows and takes a parked request for one that was never sent. It must not
- * send it, as the thread has it already. So a parked request also has the row of an action with its
- * own ID, which makes such a build end it as not sent.
+ * Beside the helpers of a wait: Overseer went on by itself, and the owner had said nothing since. A
+ * request that comes back goes on like that, unless they have added something.
  */
+export const UNASKED = "unasked";
+
+// A release that knows only helper waits must never ask a helper for a request's own answer.
+const tables = ["card_waits", "own_card_waits"] as const;
+export const allCardWaits = "(SELECT * FROM card_waits UNION ALL SELECT * FROM own_card_waits)";
+const tableFor = (commandId: string, agentIds: readonly string[]) =>
+  agentIds.includes(ownWorker(commandId)) || agentIds.includes(UNASKED)
+    ? "own_card_waits"
+    : "card_waits";
+
+/** The completed action in parkCardWait keeps earlier releases from sending a request twice. */
 export function createCardWaits(database: Database): void {
-  database.exec(`
-    CREATE TABLE IF NOT EXISTS card_waits (
-      command_id TEXT PRIMARY KEY REFERENCES command_receipts(command_id) ON DELETE CASCADE,
-      voice_session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
-      agents TEXT NOT NULL,
-      state TEXT NOT NULL,
-      prompt TEXT
-    ) STRICT;
-    CREATE INDEX IF NOT EXISTS card_waits_session ON card_waits (voice_session_id);
-  `);
+  for (const table of tables)
+    database.exec(`
+      CREATE TABLE IF NOT EXISTS ${table} (
+        command_id TEXT PRIMARY KEY REFERENCES command_receipts(command_id) ON DELETE CASCADE,
+        voice_session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+        agents TEXT NOT NULL,
+        state TEXT NOT NULL,
+        prompt TEXT
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS ${table}_session ON ${table} (voice_session_id);
+    `);
 }
 
 export function cardWaitOf(database: Database, commandId: string): CardWait | undefined {
   const row = database
     .query<{ agents: string; state: WaitState; prompt: string | null }, [string]>(
-      "SELECT agents, state, prompt FROM card_waits WHERE command_id = ?",
+      `SELECT agents, state, prompt FROM ${allCardWaits} WHERE command_id = ?`,
     )
     .get(commandId);
   return row
@@ -55,13 +69,19 @@ export function cardWaitOf(database: Database, commandId: string): CardWait | un
 
 /** Whether a request waits in the queue for the owner's answer to a card. Safe before the table exists. */
 export const waitsOnCard = (database: Database, commandId: string) =>
-  tableExists(database, "card_waits") && cardWaitOf(database, commandId)?.state === "parked";
+  tables.some(
+    (table) =>
+      tableExists(database, table) &&
+      database
+        .query(`SELECT 1 FROM ${table} WHERE command_id = ? AND state = 'parked'`)
+        .get(commandId) !== null,
+  );
 
 /** The tasks that wait in the queue for the owner's answers to cards, of one session or of all. */
 export const tasksOnCards = (database: Database, sessionId?: string): string[] =>
   database
     .query<{ task_id: string }, [string | null]>(`
-      SELECT task.task_id FROM card_waits wait JOIN task_dispatches task USING (command_id)
+      SELECT task.task_id FROM ${allCardWaits} wait JOIN task_dispatches task USING (command_id)
       WHERE wait.state = 'parked' AND task.state = 'queued'
         AND wait.voice_session_id = ifnull(?, wait.voice_session_id)
     `)
@@ -73,27 +93,52 @@ export function beginCardWait(
   { commandId, sessionId }: { commandId: string; sessionId: string },
   agentIds: readonly string[],
 ): void {
+  // Helpers may join or leave a wait. Carry the in-flight prompt across that change, even
+  // when this is the first card of the request itself.
+  const table = tableFor(commandId, agentIds);
   database
-    .query(`
-      INSERT INTO card_waits (command_id, voice_session_id, agents, state) VALUES (?, ?, ?, 'waiting')
-      ON CONFLICT (command_id) DO UPDATE SET agents = excluded.agents, state = 'waiting'
-    `)
-    .run(commandId, sessionId, JSON.stringify(agentIds));
+    .transaction(() => {
+      const other = table === "card_waits" ? "own_card_waits" : "card_waits";
+      const previous = database
+        .query<{ prompt: string | null }, [string]>(
+          `DELETE FROM ${other} WHERE command_id = ? RETURNING prompt`,
+        )
+        .get(commandId);
+      database
+        .query(`
+          INSERT INTO ${table} (command_id, voice_session_id, agents, state, prompt)
+          VALUES (?, ?, ?, 'waiting', ?)
+          ON CONFLICT (command_id) DO UPDATE SET agents = excluded.agents, state = 'waiting'
+        `)
+        .run(commandId, sessionId, JSON.stringify(agentIds), previous?.prompt ?? null);
+    })
+    .immediate();
+}
+
+/** The owner has said something, so what the request does from here on is no longer unasked. */
+export function noteOwnerSpoke(database: Database, commandId: string): void {
+  const wait = cardWaitOf(database, commandId);
+  if (!wait?.agentIds.includes(UNASKED)) return;
+  database
+    .query("UPDATE own_card_waits SET agents = ? WHERE command_id = ?")
+    .run(JSON.stringify(wait.agentIds.filter((id) => id !== UNASKED)), commandId);
 }
 
 /** The run has what it waited for, or was given something else to go by. */
 export function endCardWait(database: Database, commandId: string): void {
-  database
-    .query("UPDATE card_waits SET state = 'over' WHERE command_id = ? AND state = 'waiting'")
-    .run(commandId);
+  for (const table of tables)
+    database
+      .query(`UPDATE ${table} SET state = 'over' WHERE command_id = ? AND state = 'waiting'`)
+      .run(commandId);
 }
 
 /** Beside the move of the request into the queue. */
 export function parkCardWait(database: Database, commandId: string): void {
   const now = new Date().toISOString();
-  database
-    .query("UPDATE card_waits SET state = 'parked', prompt = NULL WHERE command_id = ?")
-    .run(commandId);
+  for (const table of tables)
+    database
+      .query(`UPDATE ${table} SET state = 'parked', prompt = NULL WHERE command_id = ?`)
+      .run(commandId);
   database
     .query(`
       INSERT OR IGNORE INTO operator_actions (command_id, session_id, task_id, kind, state, created_at,
@@ -112,11 +157,20 @@ export function parkCardWait(database: Database, commandId: string): void {
 export function resumeCardWait(database: Database, commandId: string): string | undefined {
   if (cardWaitOf(database, commandId)?.state !== "parked") return;
   const prompt = `resumed:${crypto.randomUUID()}`;
-  database
-    .query("UPDATE card_waits SET state = 'over', prompt = ? WHERE command_id = ?")
-    .run(prompt, commandId);
+  for (const table of tables)
+    database
+      .query(`UPDATE ${table} SET state = 'over', prompt = ? WHERE command_id = ?`)
+      .run(prompt, commandId);
   database.query("DELETE FROM operator_actions WHERE command_id = ?").run(commandId);
   return prompt;
+}
+
+/** The question decides when to come back. Its answer must carry any cards of the request too. */
+export function waitWithQuestion(database: Database, commandId: string): void {
+  const wait = cardWaitOf(database, commandId);
+  if (wait?.state === "waiting" && wait.agentIds.includes(ownWorker(commandId)))
+    database.query("UPDATE own_card_waits SET prompt = NULL WHERE command_id = ?").run(commandId);
+  else forgetCardWait(database, commandId);
 }
 
 /** The request is over, or goes on with something else. */
@@ -125,12 +179,60 @@ export function forgetCardWait(database: Database, commandId: string): void {
   if (!wait) return;
   if (wait.state === "parked")
     database.query("DELETE FROM operator_actions WHERE command_id = ?").run(commandId);
-  database.query("DELETE FROM card_waits WHERE command_id = ?").run(commandId);
+  for (const table of tables)
+    database.query(`DELETE FROM ${table} WHERE command_id = ?`).run(commandId);
 }
 
 export function purgeCardWaits(database: Database, sessionId: string): void {
-  database.query("DELETE FROM card_waits WHERE voice_session_id = ?").run(sessionId);
+  for (const table of tables)
+    database.query(`DELETE FROM ${table} WHERE voice_session_id = ?`).run(sessionId);
 }
+
+/** Why a card of the request's own closed without a yes that it can act on, for the request. */
+const OWN_CLOSED: Record<CardClosed, string> = {
+  declined: "the owner declined it, and that stands until they ask for it again",
+  withdrawn: "it was closed because the owner had said something more or the request had changed",
+  replaced: "a newer card asks for the same",
+  sent: "exactly this was done another way meanwhile",
+  changed: "what would have been done was not what they had approved",
+  account: "it could not be made with what they had approved any more",
+  unrepeatable: "it could not be kept open",
+  file: "a file that it needs is not there any more",
+  unused: "they approved it, and the call was not made",
+};
+
+/** Closed cards as a request that put them up itself is told of them. Nothing was done on them. */
+const closedCards = (closed: OwnCards["closed"]) =>
+  closed.map(({ approvalId, tool, because }) => `${tool} (${approvalId}): ${OWN_CLOSED[because]}`);
+
+/** Beside what the owner adds to a request that waits with cards of its own. */
+export const ownCardsWithdrawn = ({ closed }: OwnCards) =>
+  `Cards of this request are closed, and nothing was done on them: ${closedCards(closed).join("; ")}. Go by what the owner says now.`;
+
+/** What a request reads that asked on cards itself. No person wrote it. */
+export const ownResumedPrompt = (
+  request: string,
+  { approved, closed }: OwnCards,
+  /** Helpers whose cards are settled as well. */
+  settled: readonly string[],
+  { hasAdded, waitsOn }: { hasAdded: boolean; waitsOn: boolean },
+) =>
+  [
+    `${hasAdded ? "The owner has added something to a request of theirs that waited for their answer to a card" : "A card that this request waited for is answered or closed"}. No person wrote this message.`,
+    approved.length &&
+      `The owner approved ${approved.length === 1 ? "this call. Make it" : "these calls. Make each"} once now, with exactly these arguments, and it runs on that approval: ${approved
+        .map(({ tool, args }) => `${tool} ${JSON.stringify(args)}`)
+        .join("; ")}.`,
+    closed.length && `Closed, with nothing done: ${closedCards(closed).join("; ")}.`,
+    settled.length &&
+      `wait_agent on ${settled.join(", ")} returns at once what came of the card of that worker.`,
+    waitsOn &&
+      "Another card of this request is still open. You are called back again once that is answered.",
+    hasAdded && "Read what they added beside this, and go by that.",
+    `Then go on with what is left of the request that it was part of: ${JSON.stringify(request)}. Do nothing again that is done already. Your reply to this is what the owner reads as the result of the request.`,
+  ]
+    .filter(Boolean)
+    .join(" ");
 
 /** What the request reads when it comes back. No person wrote it. */
 export const resumedPrompt = (request: string, agentIds: readonly string[], isSettled: boolean) =>

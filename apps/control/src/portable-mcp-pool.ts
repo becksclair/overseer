@@ -489,6 +489,11 @@ export type PortableMcpCallAuthorization = ((invocation: {
   /** Overseer's own tool. Its card leaves out credentials alone, and no other long data. */
   isOwnTool?: boolean;
   /**
+   * What the request passed to a tool of Overseer's own. Its card can then stay open without the
+   * call, and after a late yes the request is told to make just this call again.
+   */
+  ownArgs?: Record<string, unknown>;
+  /**
    * Overseer's own question before the last click of a purchase. An approval is good for one click,
    * which Overseer cannot see, and only for whose it is: `worker` is a helper, or else the operator.
    * `isChanged` says that who asks calls it another order than the last one.

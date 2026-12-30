@@ -32,7 +32,10 @@ import {
   RISKS,
   statedRepeat,
   unknownRecipient,
+  whatDiffers,
+  whyClosed,
 } from "./card-reasons.ts";
+import { notSent } from "./open-cards.ts";
 
 const NOTEBOOKS = {
   items: "2 × Blue notebook",
@@ -286,6 +289,34 @@ test("the note names each of Overseer's own cards in the owner's language", () =
     expect(ownTitle(args, "es-ES")).toStartWith("¿");
   }
   expect(ownTitle({ plugin: "calendar", mcpTool: "js" }, "es-ES")).toBeUndefined();
+});
+
+test("a closed card speaks of a message only if it was one", () => {
+  for (const closed of ["changed", "unused", "withdrawn", "replaced"] as const)
+    for (const language of ["en", "es-ES"] as const) {
+      const about = /message|draft|sent|mensaje|borrador|envi/;
+      expect(whyClosed(closed, true)[language]).toMatch(about);
+      expect(whyClosed(closed, false)[language]).not.toMatch(about);
+      if (closed === "withdrawn") continue;
+      const asked = notSent(language, { closed, sendsMessage: false });
+      expect(asked).toContain(language === "en" ? "nothing was done" : "no se hizo nada");
+      expect(asked).not.toMatch(about);
+    }
+});
+
+test("a card says in what another action differs from the one that was approved", () => {
+  const now = notAsApproved("Entry: Dentist\nWhen: Friday", "Entry: Dentist\nWhen: Monday");
+  expect(now.en).toContain("What is different: the details (before: When: Friday). This is how");
+  expect(now["es-ES"]).toContain("Lo que ha cambiado: los detalles (antes: When: Friday). Así");
+  expect(now["it-IT"]).toContain("Cosa è cambiato: i dettagli (prima: When: Friday)");
+  const differs = whatDiffers("When: Friday", "When: Monday");
+  expect(notSent("it-IT", { closed: "changed", sendsMessage: false, differs })).toContain(
+    "non è stato fatto nulla. Cosa è cambiato: i dettagli (prima: When: Friday). Serve una nuova scheda",
+  );
+  expect(whyClosed("changed", false)["it-IT"]).toContain("L’azione");
+  expect(whyClosed("changed", true)["it-IT"]).toContain("Il messaggio");
+  expect(notAsApproved(undefined, "Entry: Dentist").en).not.toContain("What is different");
+  expect(notAsApproved("Same", "Same\nand more").en).toContain("nothing that was on the card");
 });
 
 test("a card says in what a message differs from the one that was approved", () => {

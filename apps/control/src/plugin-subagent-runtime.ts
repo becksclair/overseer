@@ -1011,7 +1011,7 @@ export async function createPluginSubagentRuntime(
                     ...invocation,
                     by: agentId,
                     onQueued: (card) => waits("queued", card),
-                    ...(invocation.message && {
+                    ...(asks && {
                       noteCall: (approvalId) =>
                         store.noteCall(agentId, {
                           approvalId,

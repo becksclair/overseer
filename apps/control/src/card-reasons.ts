@@ -717,8 +717,37 @@ function partsOf(message: OutgoingMessage) {
   };
 }
 
+/** A message, or what the card of another action says of it. */
+type Shown = OutgoingMessage | string;
+
+/** In what an action would differ now: each line that the owner approved and that is not there any more. */
+function changedLines(approved: string, now: string): Reason[] {
+  const lines = new Set(now.split("\n"));
+  const earlier = approved.split("\n").filter((line) => !lines.has(line));
+  if (!earlier.length)
+    return [
+      reason(
+        "nothing that the approved card showed",
+        "nothing that was on the card you approved",
+        "nada de lo que decía la tarjeta que aprobaste",
+        "nessun dettaglio visibile sulla scheda che hai approvato",
+      ),
+    ];
+  const before = earlier.map((line) => line.trim()).join("; ");
+  return [
+    reason(
+      `the details, which were ${quotedLabel(before)}`,
+      `the details (before: ${before})`,
+      `los detalles (antes: ${before})`,
+      `i dettagli (prima: ${before})`,
+    ),
+  ];
+}
+
 /** In what the message that would go out now differs from the one that the owner approved. */
-function differences(approved: OutgoingMessage, now: OutgoingMessage): Reason[] {
+function differences(approved: Shown, now: Shown): Reason[] {
+  if (typeof approved === "string" || typeof now === "string")
+    return changedLines(String(approved), String(now));
   const [before, after] = [partsOf(approved), partsOf(now)];
   const isOther = (part: keyof typeof before) => !Bun.deepEquals(before[part], after[part]);
   const earlier = comma.format(recipients(approved));
@@ -754,32 +783,112 @@ function differences(approved: OutgoingMessage, now: OutgoingMessage): Reason[] 
       ];
 }
 
+/** The same for whoever tells the owner of it, who does not see the card. */
+export function whatDiffers(approved: Shown, now: Shown): Words {
+  const parts = differences(approved, now);
+  return {
+    en: comma.format(parts.map(({ exact }) => exact)),
+    "es-ES": comma.format(parts.map((part) => part["es-ES"])),
+    "it-IT": comma.format(parts.map((part) => part["it-IT"])),
+  };
+}
+
 /** After a restart nobody knows any more what the approved card said. */
-export function notAsApproved(approved: OutgoingMessage | undefined, now: OutgoingMessage): Reason {
-  const [exact, en, es] = [
-    "What would be sent now is not what you approved, so nothing was sent on that approval.",
-    "What would go out now is not what you approved, so nothing was sent.",
-    "Lo que saldría ahora no es lo que aprobaste, así que no se envió nada.",
-  ];
+export function notAsApproved(approved: Shown | undefined, now: Shown): Reason {
+  const isAction = typeof now === "string";
+  const [exact, en, es] = isAction
+    ? [
+        "What would be done now is not what you approved, so nothing was done on that approval.",
+        "What would be done now is not what you approved, so nothing was done.",
+        "Lo que se haría ahora no es lo que aprobaste, así que no se hizo nada.",
+      ]
+    : [
+        "What would be sent now is not what you approved, so nothing was sent on that approval.",
+        "What would go out now is not what you approved, so nothing was sent.",
+        "Lo que saldría ahora no es lo que aprobaste, así que no se envió nada.",
+      ];
   const parts = approved && differences(approved, now);
   const list = (label: string, part: keyof Reason) =>
     parts ? `${label}: ${comma.format(parts.map((one) => one[part]))}. ` : "";
   return reason(
-    `${exact} ${list("What is different", "exact")}This is the message as it stands now.`,
-    `${en} ${list("What is different", "en")}This is the message as it is now.`,
-    `${es} ${list("Lo que ha cambiado", "es-ES")}Este es el mensaje tal como está ahora.`,
-    `Il messaggio è diverso da quello approvato, quindi non è partito nulla. ${list("Cosa è cambiato", "it-IT")}Ecco il messaggio com’è adesso.`,
+    `${exact} ${list("What is different", "exact")}This is the ${isAction ? "action" : "message"} as it stands now.`,
+    `${en} ${list("What is different", "en")}This is ${isAction ? "how" : "the message as"} it is now.`,
+    `${es} ${list("Lo que ha cambiado", "es-ES")}${isAction ? "Así queda" : "Este es el mensaje tal como está"} ahora.`,
+    isAction
+      ? `L’azione è diversa da quella approvata, quindi non è stato fatto nulla. ${list("Cosa è cambiato", "it-IT")}Ecco come sarebbe adesso.`
+      : `Il messaggio è diverso da quello approvato, quindi non è partito nulla. ${list("Cosa è cambiato", "it-IT")}Ecco il messaggio com’è adesso.`,
   );
 }
 export const otherAccount = reason(
-  "The plugin's sign-in or settings are not those that you approved the message with, so nothing was sent on that approval.",
-  "The app's sign-in or settings are not the ones you approved this with, so nothing was sent. Please check it once more.",
-  "La cuenta o los ajustes de la aplicación no son los de cuando lo aprobaste, así que no se envió nada. Revísalo otra vez.",
-  "L’account o le impostazioni dell’app sono cambiati dopo la tua approvazione. Non è partito nulla. Controlla di nuovo.",
+  "The plugin's sign-in or settings are not those that you approved this with, so nothing was sent or done on that approval.",
+  "The app's sign-in or settings are not the ones you approved this with, so nothing was done. Please check it once more.",
+  "La cuenta o los ajustes de la aplicación no son los de cuando lo aprobaste, así que no se hizo nada. Revísalo otra vez.",
+  "L’account o le impostazioni dell’app sono cambiati dopo la tua approvazione. Non è stato fatto nulla. Controlla di nuovo.",
 );
 
 /** Why a card is not open any more, for the owner who taps it or looks for it. */
-export const CARD_CLOSED: Readonly<Record<CardClosed, Words>> = {
+export const whyClosed = (closed: CardClosed, sendsMessage: boolean): Words =>
+  (sendsMessage ? MESSAGE_CLOSED : ACTION_CLOSED)[closed];
+
+const ACTION_CLOSED: Readonly<Record<CardClosed, Words>> = {
+  declined: {
+    en: "You declined this. Nothing was done.",
+    "es-ES": "Lo rechazaste. No se hizo nada.",
+    "it-IT": "Hai rifiutato. Non è stato fatto nulla.",
+  },
+  withdrawn: {
+    en: "The request for this was changed or stopped, so this card is closed. Nothing was done on it.",
+    "es-ES":
+      "La solicitud de esto se cambió o se detuvo, así que esta tarjeta está cerrada. No se hizo nada con ella.",
+    "it-IT":
+      "La richiesta è cambiata o è stata interrotta. La scheda è chiusa e non è stato fatto nulla.",
+  },
+  replaced: {
+    en: "A newer card for the same took its place. Nothing was done on this one.",
+    "es-ES": "Una tarjeta más reciente de lo mismo la sustituye. No se hizo nada con esta.",
+    "it-IT":
+      "Una scheda più recente sostituisce questa. Non è stato fatto nulla con questa scheda.",
+  },
+  sent: {
+    en: "This was already done another way, so this card is closed.",
+    "es-ES": "Esto ya se hizo por otra vía, así que esta tarjeta está cerrada.",
+    "it-IT": "L’azione è già stata eseguita in un altro modo. La scheda è chiusa.",
+  },
+  changed: {
+    en: "What would have been done was not what you approved, so nothing was done.",
+    "es-ES": "Lo que se habría hecho no era lo que aprobaste, así que no se hizo nada.",
+    "it-IT": "L’azione era diversa da quella che avevi approvato. Non è stato fatto nulla.",
+  },
+  account: {
+    en: "The app's sign-in or settings are no longer the ones you approved this with, so nothing was done.",
+    "es-ES":
+      "La cuenta o los ajustes de la aplicación ya no son los de cuando lo aprobaste, así que no se hizo nada.",
+    "it-IT":
+      "L’account o le impostazioni dell’app sono cambiati dopo la tua approvazione. Non è stato fatto nulla.",
+  },
+  unrepeatable: {
+    en: "This card could not be kept open. Nothing was done, and it has to be asked for again.",
+    "es-ES":
+      "Esta tarjeta no se pudo mantener abierta. No se hizo nada, y hay que volver a pedirlo.",
+    "it-IT":
+      "Non è stato possibile tenere aperta la scheda. Non è stato fatto nulla e serve una nuova richiesta.",
+  },
+  file: {
+    en: "You approved this, but a file that it needs is not there any more or cannot be opened, so nothing was done. It has to be asked for again.",
+    "es-ES":
+      "Lo aprobaste, pero un archivo que hace falta ya no está o no se puede abrir, así que no se hizo nada. Hay que volver a pedirlo.",
+    "it-IT":
+      "Hai dato il tuo consenso, ma un file necessario manca o non si apre. Non è stato fatto nulla e serve una nuova richiesta.",
+  },
+  unused: {
+    en: "You approved this, but it was not done. It has to be asked for again.",
+    "es-ES": "Lo aprobaste, pero no se hizo. Hay que volver a pedirlo.",
+    "it-IT":
+      "Hai dato il tuo consenso, ma l’azione non è stata eseguita. Serve una nuova richiesta.",
+  },
+};
+
+const MESSAGE_CLOSED: Readonly<Record<CardClosed, Words>> = {
   declined: {
     en: "You declined this. Nothing was sent.",
     "es-ES": "Lo rechazaste. No se envió nada.",

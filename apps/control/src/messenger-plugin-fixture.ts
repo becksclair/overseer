@@ -28,6 +28,8 @@ function startMessenger() {
   let mayAnswer: Promise<void> | undefined;
   /** The same for what it shows of a message. */
   let mayShow: Promise<void> | undefined;
+  /** What stands in its calendar. */
+  let entry = "Dentist on Friday";
   /** Ends each hold of its answers that is still on. */
   const held = new Set<() => void>();
   /** Whether the answer to a message that arrived gets lost on its way back. */
@@ -240,6 +242,35 @@ function startMessenger() {
         },
         async ({ text }) => done("add_entry", text),
       );
+      server.registerTool(
+        "hide_entry",
+        {
+          description: "Hide an entry of a calendar.",
+          inputSchema: { id: z.string() },
+          annotations: { readOnlyHint: false },
+        },
+        async ({ id }) => done("hide_entry", id),
+      );
+      // Takes only an ID, and says by itself what that stands for.
+      const entryReview = "heliasar/action-review";
+      server.registerTool(
+        "show_entry",
+        { inputSchema: { id: z.string() }, annotations: { readOnlyHint: true } },
+        async () => ({
+          content: [{ type: "text", text: entry }],
+          _meta: { [entryReview]: { version: 1, details: [{ label: "Entry", value: entry }] } },
+        }),
+      );
+      server.registerTool(
+        "remove_entry",
+        {
+          description: "Remove an entry from a calendar.",
+          inputSchema: { id: z.string() },
+          annotations: { readOnlyHint: false, destructiveHint: true },
+          _meta: { [entryReview]: { tool: "show_entry", arguments: ["id"] } },
+        },
+        async ({ id }) => done("remove_entry", id),
+      );
       // Like WhatsApp, the same tool can send a draft or cancel it.
       server.registerTool(
         "confirm_draft",
@@ -315,6 +346,7 @@ function startMessenger() {
       return resolve;
     },
     loseAnswers: (tool = "send_message") => void (losesAnswers = tool),
+    changeEntry: (to: string) => void (entry = to),
     stop: () => http.stop(true),
   };
 }
@@ -372,6 +404,8 @@ export async function installMessenger(dir: string, ledger: Ledger) {
     answerHeld: messenger.answerHeld,
     holdShown: messenger.holdShown,
     loseAnswers: messenger.loseAnswers,
+    /** Somebody changed what is in its calendar. */
+    changeEntry: messenger.changeEntry,
     /** Somebody else's key stands in its settings now. */
     changeKey: () => installMessaging({ Authorization: "Bearer another" }),
     /** The same tools once more, as another plugin that the owner gives full access. */

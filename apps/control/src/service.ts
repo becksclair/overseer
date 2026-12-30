@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { deviceCalendar, type DeviceCalendar } from "./device-calendar.ts";
 import {
   chosenBrain,
@@ -315,6 +316,8 @@ import {
   type CardOnCall,
   type MessageApprovalScreen,
   type ApprovedAside,
+  type OwnCards,
+  type OwnRequest,
   type PluginApprovalChange,
   type PluginApprovalScreen,
   type ShownCall,
@@ -1140,6 +1143,8 @@ export type ControlServiceOptions = {
   onOwnWritingChanged?: () => void;
   /** A card appeared, was answered or is gone. */
   onCardsChanged?: (sessionId: string) => void;
+  /** The daemon stops. Its cards stay, although that ends the calls that put them up. */
+  isClosing?: () => boolean;
   onSettingsChanged?: (affectedSessionIds?: readonly string[]) => void | Promise<void>;
   onAndroidDeviceRevoked?: (
     deviceId: string,
@@ -1979,6 +1984,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
     () => ownerClock.timeZone,
     {
       isKept: isCardKept,
+      endedAs: (dispatchId) => {
+        const state = ledger.taskDispatchForCommand(dispatchId)?.state;
+        if (state === "cancelled") return "withdrawn";
+        if (state === "completed" || state === "failed") return "unused";
+      },
+      isStopping: () => options.isClosing?.() === true,
       onChanged: cardsChanged,
       onApproved: repeatApproved,
     },
@@ -3700,6 +3711,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     }
     conversationFeed?.event(event);
     if (MOVES_CARDS.has(event.type)) cardsMoved(event.sessionId);
+    if (ENDS_TASK.has(event.type)) pluginApprovals.reviewOpen();
     try {
       const batch = ledger.voiceUpdateProjectionForEvent(event);
       if (!batch) return;
@@ -8824,6 +8836,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         requestChanges?: RequestChanges | undefined;
         /** For what was asked for on a call. Tells whether the request can wait for an answer. */
         askOwner?: ((question: string) => boolean) | undefined;
+        /** Given while the request can wait for a card that it puts up itself. */
+        ownRequest?: () => OwnRequest | undefined;
         /** For what the owner typed while they are on a call that a device shares its calendar with. */
         callCalendar?: CallCalendarRead | undefined;
         /** Present only for an eligible typed owner dispatch. */
@@ -9430,6 +9444,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               !isTaskStopped(ledger.database, sessionId, expected.taskId),
             turn: (signal, onQueued) => turnForCard(expected, signal, onQueued),
             progress,
+            ...(bindOptions?.ownRequest && { ownRequest: bindOptions.ownRequest }),
             ...more,
             onDecision({ plugin, mayChange, approved }) {
               if (approved && mayChange && plugin !== SCENE_PLUGIN)
@@ -10051,6 +10066,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
               allowUpdates: !ephemeralReplay,
             })
           : undefined;
+      /** Whether the owner approved just this call after its card had outlived it. */
+      const isApprovedOwn = (tool: string, args: unknown) => {
+        const own = bindOptions?.ownRequest?.();
+        return own !== undefined && pluginApprovals.ownApproval(own, tool, args) !== undefined;
+      };
+      /** What an errand was asked for with, which its card does not show as it was. */
+      const errandArgs = new AsyncLocalStorage<unknown>();
       const openMattersBinding =
         !lookup && !ephemeralReplay && ownerRequest && isPrivate
           ? openMatters(ledger, { sessionId, lane: ledger.laneOf(dispatchId) }, { readOnly: true })
@@ -10065,11 +10087,21 @@ export function createControlService(options: ControlServiceOptions = {}) {
               sessionId,
               taskId: expected.taskId,
               isCurrent: stillBound,
-              progress,
+              // The owner may have added something since they approved it, and the yes still counts.
+              ...(progress && {
+                progress: () => {
+                  const now = progress();
+                  const args = errandArgs.getStore();
+                  const asks =
+                    now.isOwnerSilent || isApprovedOwn(placeOutboundPhoneErrandToolName, args);
+                  return { ...now, isOwnerSilent: asks };
+                },
+              }),
               refusedOnCard: (details, signal) =>
                 refusedOnCard(approve, {
                   tool: placeOutboundPhoneErrandToolName,
                   args: { details },
+                  given: errandArgs.getStore(),
                   details: { details, covers: ["details"] },
                   signal,
                 }),
@@ -10216,7 +10248,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (!(await admissionAccepted) || call.signal?.aborted || !runs()) return denied;
           const refusal = refusedAddress(name, args);
           if (refusal) return { kind: "denied", reason: refusal };
-          const rule = progress?.().isOwnerSilent ? ruleOf(name) : "free";
+          const isSilent = progress?.().isOwnerSilent === true;
+          const rule = isSilent || isApprovedOwn(name, args) ? ruleOf(name) : "free";
           if (rule === "refused") return { kind: "denied", reason: NEEDS_OWNERS_WORDS };
           const asks = rule === "card" || rule === "destroys";
           // Before a card, because a change that is refused in any case is not worth a question.
@@ -10511,7 +10544,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (outboundErrandBinding?.tools.some((tool) => tool.name === name)) {
             if (!stillBound()) return denied;
             if (readPhoneContext && isSandboxedPhoneContext(readPhoneContext())) return denied;
-            const result = await outboundErrandBinding.invoke(name, args, call);
+            const result = await errandArgs.run(args, () =>
+              outboundErrandBinding.invoke(name, args, call),
+            );
             return call.signal?.aborted || !stillBound() ? denied : result;
           }
           if (openMattersBinding?.tools.some((tool) => tool.name === name)) {
@@ -10584,6 +10619,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
         const whatWasDone = watchForDone(records, name, args);
         const result = Promise.resolve(invoke(name, args, call));
         ended.resolve(ownOutcome(result, call.signal));
+        if (!isPortable(name))
+          void ended.promise.then((outcome) => {
+            if (outcome === "done")
+              pluginApprovals.doneWithoutCard(sessionId, name, args, bindOptions?.ownRequest?.());
+          });
         const told = result.catch((error: unknown) => {
           throw isPortable(name) ? error : brokenOff(name, error);
         });
@@ -10961,6 +11001,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
     withdrawCardsOf: (agentId: string) => pluginApprovals.withdrawOf(agentId),
     hasCardToKeep: (agentId: string) => pluginApprovals.outlivesCall(agentId),
     awaitsOwner: (agentId: string) => pluginApprovals.awaitsOwner(agentId),
+    /** The cards that a request put up itself and has yet to act on or to hear of. */
+    ownCards: (agentId: string) => pluginApprovals.ownCards(agentId),
+    ownCardsTold: (cards: OwnCards) => pluginApprovals.ownCardsTold(cards),
+    tellOwnAgain: (agentId: string) => pluginApprovals.tellOwnAgain(agentId),
+    withdrawOwnCards: (agentId: string) => pluginApprovals.withdrawOwn(agentId),
     retellWaitingCards: (sessionId: string) => pluginApprovals.retellWaiting(sessionId),
     cardSince: (card: { sessionId: string; approvalId: string }) => pluginApprovals.cardSince(card),
     /** The sessions in which a card or a question waits for the owner. */

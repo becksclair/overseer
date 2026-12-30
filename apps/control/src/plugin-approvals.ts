@@ -24,7 +24,6 @@ import {
   approvedRepeat,
   askedBut,
   boughtBefore,
-  CARD_CLOSED,
   declinedBefore,
   doneBefore,
   DOUBTS,
@@ -44,6 +43,8 @@ import {
   statedRepeat,
   together,
   type Words,
+  whatDiffers,
+  whyClosed,
   whenWritten,
 } from "./card-reasons.ts";
 import { note } from "./diagnostic-note.ts";
@@ -82,6 +83,7 @@ import {
   cardCall,
   type CardClosed,
   type CardVersions,
+  isOwnCard,
   notSent,
   type OpenCard,
   OpenCardStore,
@@ -140,7 +142,7 @@ const refusals: Record<Exclude<PluginApprovalOutcome, "approved">, string> = {
   unanswered: "The owner was shown an approval card and it closed with no answer.",
   away: "The owner was away from the app. An approval card waited for them and expired with no answer, and they may never have seen it. Nothing was done.",
   aside:
-    "The owner has not answered yet. The card with this exact message stays open for them, for as long as they need, and nothing was sent. This call is over, so do not wait for it. Leave the draft as it is, make no other call for this message, and report that it waits for their answer on the card. Once they approve it you are told, and make this same call again then.",
+    "The owner has not answered yet. The card with exactly this stays open for them, for as long as they need, and nothing was sent or done. This call is over, so do not wait for it. Leave a draft for it as it is, make no other call for the same, and report that it waits for their answer on the card. Once they approve it you are told, and make this same call again then.",
   withdrawn:
     "The approval card was withdrawn before the owner answered: the request it belonged to ended or changed, or another card replaced it.",
   over: "The request this call belonged to is over.",
@@ -153,13 +155,18 @@ const refusals: Record<Exclude<PluginApprovalOutcome, "approved">, string> = {
   busy: "The owner was not asked: another approval card is already waiting for an answer.",
 };
 const APPROVED_ALREADY =
-  "Nothing was done, and the owner was not asked: they have already approved a card with this message, and its helper is sending it. Look at what became of that before trying again.";
+  "Nothing was done, and the owner was not asked: they have already approved a card with exactly this, and that is being seen to. Look at what became of that before trying again.";
 const ONLY_THIS_CALL =
-  "Nothing was done, and the owner was not asked. This turn is only for the one message that they approved. Report what else is left to do.";
+  "Nothing was done, and the owner was not asked. This turn is only for the one call that they approved. Report what else is left to do.";
 const SENT_MEANWHILE =
-  "Nothing was done now: this message already went out another way after the owner had approved it. It is not to be sent again.";
+  "Nothing was done now: exactly this was already sent or done another way after the owner had approved it. It is not to be made again.";
+/** The same for a request that asked itself, with a tool of Overseer's own. */
+const ownAside = (approvalId: string) =>
+  `The owner has not answered yet. The card with exactly this (${approvalId}) stays open for them, for as long as they need, and nothing was done. This request stays open with it. Do what else can be done now and end your turn. You are called back here once they have answered, with what they said, and finish the rest then. They have the card on their screen, so there is nothing that you need to say about it meanwhile.`;
+/** The sign-in of a tool of Overseer's own, which has none. */
+const OWN_ACCOUNT = "overseer";
 const NOT_KEPT =
-  "The owner was not asked: Overseer could not save a card that waits for them. Nothing was sent. Report that this still has to be done.";
+  "The owner was not asked: Overseer could not save a card that waits for them. Nothing was sent or done. Report that this still has to be done.";
 const BEING_CHECKED =
   "Nothing was done, and the owner was not asked: another call for the same thing that they asked for is being checked right now. Look at what became of that one first. If this one is still needed then, it can be tried again.";
 
@@ -264,6 +271,8 @@ export type OwnerCard = Omit<
   isUntracked?: true;
   /** Nothing was sent on the owner's yes, and a new card is up for the message. */
   isAskedAnew?: true;
+  /** In what the message was not the approved one any more, as the new card says it. */
+  differs?: Words;
 };
 
 /** What has moved on about the cards that were open when a text was written. */
@@ -509,7 +518,7 @@ export function ownerCardBrief(
     const went = state === "not_run" ? "needed no card" : "was sent off without a card";
     return `On ${time} ${what} ${went}, as the owner had asked for exactly it. ${became}${cameToNothing(state) ? " They have not been shown that." : ""}`;
   }
-  const kept = state === "not_run" && notSent("en", { ...open?.shown, closed: open?.closed });
+  const kept = state === "not_run" && open && notSent("en", { ...open.shown, closed: open.closed });
   if (kept) return `On ${time} the owner approved ${what}. ${kept}.`;
   const unseen = cameToNothing(state)
     ? " The card closed and did not show them that. If they say that they tapped it, it may be this same tap and not another try."
@@ -534,6 +543,32 @@ type CutOff = Pick<OwnerCard, "sessionId" | "threadGeneration" | "taskId"> & {
 export type OwnerCardNews = { text: string; taskIds: string[]; accepted: (by: string) => void };
 
 type AskedFor = Pick<OwnerCard, "plugin" | "tool" | "matches">;
+
+/** A request that can go on after its run, for the cards that it puts up itself. */
+export type OwnRequest = {
+  id: string;
+  /** Calls in this prompt, even if another request has since done one of them. */
+  approved: OwnCards["approved"];
+  /** Saves that it waits, beside the card. */
+  begins: () => void;
+  /** Its card was answered or closed while the call that asked was still there. */
+  ends: () => void;
+};
+
+/** What has become of the cards that a request put up itself, as far as it has not heard of it. */
+export type OwnCards = {
+  /** The owner said yes, and the request has yet to make these calls. */
+  approved: readonly { approvalId: string; tool: string; args: Record<string, unknown> }[];
+  closed: readonly { approvalId: string; tool: string; because: CardClosed }[];
+};
+
+/** Without an outcome to wait for elsewhere, the operator makes the call itself and sees it. */
+const seenByOperator = (outcome: Promise<OwnCallOutcome> | undefined, at: number) =>
+  ({
+    isOwnTool: true,
+    ...(!outcome && { isUntracked: true }),
+    told: { state: "approved", at },
+  }) as const;
 
 /** Whether two cards ask for the same. */
 const isSame = (one: AskedFor, other: AskedFor) =>
@@ -747,7 +782,10 @@ const reported = ({
 });
 
 /** A card that the owner approved after the call that asked was over, and whose helper that was. */
-export type ApprovedAside = Pick<OwnerCard, "approvalId" | "sessionId" | "taskId"> & {
+export type ApprovedAside = Pick<
+  OwnerCard,
+  "approvalId" | "sessionId" | "taskId" | "sendsMessage"
+> & {
   agentId: string;
   scope: DaemonToolScope;
 };
@@ -848,6 +886,15 @@ type Pending = ShownCard & {
   ): void;
 };
 
+/** A turn that repeats a call can ask anew about what it was for. Everything else waits for another. */
+const isNewVersion = (
+  approved: OwnerCard | undefined,
+  now: Pick<OwnerCard, "plugin" | "tool" | "sendsMessage">,
+) =>
+  approved !== undefined &&
+  approved.sendsMessage === now.sendsMessage &&
+  (now.sendsMessage || (approved.plugin === now.plugin && approved.tool === now.tool));
+
 /** Writes out what a reader cannot see, so that nothing of it goes unnoticed. */
 const visible = (text: string, unseen = HIDDEN_CONTROL_CHARS) =>
   text.replace(unseen, (hidden) =>
@@ -915,7 +962,7 @@ export class PluginApprovals {
   #approvedAt = 0;
   readonly #store: ApprovedCardStore;
   readonly #openStore: OpenCardStore;
-  /** The cards of helpers' messages that go on without the call that asked, or can. */
+  /** The cards of helpers that go on without the call that asked, or can. */
   readonly #open = new Map<string, OpenCard>();
   /** What each card that was put aside says of the tries before it, as the apps have it. */
   readonly #asideAs = new WeakMap<OpenCard, keyof CardVersions>();
@@ -934,6 +981,10 @@ export class PluginApprovals {
     private readonly asides: {
       /** Whether the request of a card that was put aside is still the owner's and not stopped. */
       isKept?: (scope: DaemonToolScope) => boolean;
+      /** Whether the request itself is over. */
+      endedAs?: (dispatchId: string) => "withdrawn" | "unused" | undefined;
+      /** The daemon stops, which takes the call of a card and not the card. */
+      isStopping?: () => boolean;
       /** The owner approved a card whose call is over, so its helper has to make it again. */
       onApproved?: (approved: ApprovedAside) => void;
       /** The cards of a session changed without a call that would say so. */
@@ -969,13 +1020,13 @@ export class PluginApprovals {
     for (const card of this.#openStore.all()) {
       const { shown, state } = card;
       if (!this.ledger.isCurrentGeneration(shown.sessionId, shown.threadGeneration)) {
-        this.#openStore.forget(shown.approvalId);
+        this.#openStore.forget(card);
         continue;
       }
       if (state === "closed") continue;
       if (state === "used") {
         // The approved cards have it from here on, as one that nobody knows the outcome of.
-        this.#openStore.forget(shown.approvalId);
+        this.#openStore.forget(card);
         continue;
       }
       if (shown.told?.by) this.#inherited.add(Object.assign(shown.told, { isInDoubt: true }));
@@ -989,21 +1040,29 @@ export class PluginApprovals {
   /** Goes on, once the daemon runs, with what an earlier process left of these cards. */
   resumeOpen(): void {
     for (const card of this.#open.values())
-      if (card.state === "approved") this.asides.onApproved?.(this.#toRepeat(card));
+      if (card.state === "approved") this.#passOnYes(card);
       else if (card.state === "up" && !card.call) this.#closeOpen(card, "unrepeatable");
     this.reviewOpen();
     // The device that has the conversation may be off, and the others show them as well.
     this.#reviewWaiting();
   }
 
-  #toRepeat({ scope, agentId, shown }: OpenCard): ApprovedAside {
-    const { approvalId, sessionId, taskId } = shown;
-    return { approvalId, sessionId, taskId, agentId, scope };
+  /** Has the helper make the call. A request that asked itself comes back by itself. */
+  #passOnYes(card: OpenCard): void {
+    if (isOwnCard(card)) return;
+    const { scope, agentId, shown } = card;
+    const { approvalId, sessionId, taskId, sendsMessage } = shown;
+    this.asides.onApproved?.({ approvalId, sessionId, taskId, agentId, scope, sendsMessage });
   }
 
-  #isKept = ({ scope, shown }: OpenCard) =>
-    this.ledger.isCurrentGeneration(shown.sessionId, shown.threadGeneration) &&
-    this.asides.isKept?.(scope) !== false;
+  #isKept = (card: OpenCard) =>
+    this.ledger.isCurrentGeneration(card.shown.sessionId, card.shown.threadGeneration) &&
+    this.asides.isKept?.(card.scope) !== false &&
+    !this.#endedAs(card);
+
+  /** A helper can make its call after the request is over. Nobody else makes one of the request's. */
+  #endedAs = (card: OpenCard) =>
+    isOwnCard(card) ? this.asides.endedAs?.(card.scope.dispatchId) : undefined;
 
   /** Those that wait for this owner although nothing here does, oldest first. */
   #asideFor(owner: DaemonToolOwner): OpenCard[] {
@@ -1021,7 +1080,7 @@ export class PluginApprovals {
     return this.#open.get(approvalId)?.state === "aside";
   }
 
-  /** Whether its message is approved and has yet to go out. */
+  /** Whether its call is approved and has yet to be made. */
   isToRepeat(approvalId: string): boolean {
     const card = this.#open.get(approvalId);
     return card?.state === "approved" && this.#isKept(card);
@@ -1029,24 +1088,28 @@ export class PluginApprovals {
 
   /** Why a card is closed, for the owner who still has it before them. */
   closedBecause(approvalId: string): Words | undefined {
-    const closed = this.#openStore.get(approvalId)?.closed;
-    return closed && CARD_CLOSED[closed];
+    const card = this.#openStore.get(approvalId);
+    return card?.closed && whyClosed(card.closed, card.shown.sendsMessage);
   }
 
-  /** Those of a helper that the owner has yet to answer, or whose message is yet to go out. */
+  /** Those of a helper that the owner has yet to answer, or whose call is yet to be made again. */
   openOf(agentId: string): readonly OwnerCard[] {
     return [...this.#open.values()].flatMap(({ agentId: by, state, shown }) =>
       by === agentId && (state === "aside" || state === "approved") ? shown : [],
     );
   }
 
-  /** Whether the owner has yet to answer a card of this helper, or it has yet to act on their yes. */
+  /**
+   * Whether the owner has yet to answer a card of this helper, or it has yet to act on their yes. For
+   * a request that asked itself, only the first: the yes is what it comes back for.
+   */
   awaitsOwner(agentId: string): boolean {
     return [...this.#open.values()].some(
       (card) =>
         card.agentId === agentId &&
         (card.state === "up" ||
-          ((card.state === "aside" || card.state === "approved") && this.#isKept(card))),
+          ((card.state === "aside" || (card.state === "approved" && !isOwnCard(card))) &&
+            this.#isKept(card))),
     );
   }
 
@@ -1070,7 +1133,92 @@ export class PluginApprovals {
   /** Closes those whose request the owner has stopped or left since. */
   reviewOpen(): void {
     for (const card of this.#open.values())
-      if (card.state !== "up" && !this.#isKept(card)) this.#closeOpen(card, "withdrawn");
+      if (card.state !== "up" && !this.#isKept(card))
+        this.#closeOpen(
+          card,
+          card.state === "approved" ? (this.#endedAs(card) ?? "withdrawn") : "withdrawn",
+        );
+  }
+
+  /** Those of a request's own that it has yet to act on or to hear of. */
+  ownCards(agentId: string): OwnCards {
+    const cards = this.#openStore.untold(agentId);
+    return {
+      approved: cards.flatMap(({ state, shown: { approvalId, tool }, asked: { args } }) =>
+        state === "approved" && args ? { approvalId, tool, args } : [],
+      ),
+      closed: cards.flatMap(({ closed: because, shown: { approvalId, tool } }) =>
+        because ? { approvalId, tool, because } : [],
+      ),
+    };
+  }
+
+  /** The request is told of these now. */
+  ownCardsTold({ approved, closed }: OwnCards): void {
+    for (const { approvalId } of [...approved, ...closed]) this.#openStore.noteTold(approvalId);
+  }
+
+  /** Whether the owner approved something that the request has yet to do itself. */
+  hasOwnToMake(agentId: string): boolean {
+    return [...this.#open.values()].some((card) => this.#isToMake(agentId, card));
+  }
+
+  #isToMake = (agentId: string, card: OpenCard) =>
+    card.agentId === agentId && card.state === "approved" && this.#isKept(card);
+
+  /** The request was cut off, and is told again of what it has yet to do. False if that is nothing. */
+  tellOwnAgain(agentId: string): boolean {
+    if (!this.hasOwnToMake(agentId)) return false;
+    this.#openStore.tellAgain(agentId);
+    return true;
+  }
+
+  /**
+   * The owner has added something to a request, so what it had asked them before that is closed. What
+   * they have approved still stands.
+   */
+  withdrawOwn(agentId: string): void {
+    const asides = [...this.#open.values()].filter(
+      (card) => card.agentId === agentId && card.state === "aside",
+    );
+    for (const card of asides) this.#closeOpen(card, "withdrawn");
+  }
+
+  /** Keep the link to a call made elsewhere while this prompt was in flight. Its closed
+   * card refuses a duplicate even if an addition has lifted the silent-owner rule. */
+  ownApproval(request: OwnRequest, tool: string, args: unknown): string | undefined {
+    const open = this.#ownLike(tool, args).find((card) => this.#isToMake(request.id, card));
+    if (open) return open.shown.approvalId;
+    return request.approved.find(
+      (call) =>
+        call.tool === tool &&
+        fingerprint(call.args) === fingerprint(args) &&
+        this.#openStore.get(call.approvalId)?.closed === "sent",
+    )?.approvalId;
+  }
+
+  /** The open cards that a request put up itself for just this call. */
+  #ownLike(tool: string, args: unknown): OpenCard[] {
+    return [...this.#open.values()].filter(
+      ({ state, shown, asked }) =>
+        state !== "up" &&
+        shown.tool === tool &&
+        asked.args !== undefined &&
+        fingerprint(asked.args) === fingerprint(args),
+    );
+  }
+
+  /** The owner's own words were enough for this call, so no card has to ask about it any more. */
+  doneWithoutCard(sessionId: string, tool: string, args: unknown, request?: OwnRequest): void {
+    for (const card of this.#ownLike(tool, args)) {
+      if (!this.#isTogether(sessionId, card.shown.sessionId)) continue;
+      this.#closeOpen(card, "sent");
+      // This request has the tool result already. Other requests still need the news.
+      if (request && card.agentId === request.id) {
+        this.#openStore.noteTold(card.shown.approvalId);
+        request.ends();
+      }
+    }
   }
 
   /** The end of a card that nobody can send any more. `keepAnswer` writes the receipt of a no. */
@@ -1104,7 +1252,7 @@ export class PluginApprovals {
       const closed: ClosedCard = { threadGeneration, state, since, upAt };
       this.#closed.set(sessionId, [...(this.#closed.get(sessionId) ?? []), closed]);
     }
-    this.#noteForHelper(agentId, shown, state, because);
+    if (!isOwnCard(card)) this.#noteForHelper(agentId, shown, state, because);
     this.#reviewWaiting();
     this.#report({ ...reported(shown), state });
     this.asides.onChanged?.(sessionId);
@@ -1170,27 +1318,32 @@ export class PluginApprovals {
       .transaction(() => {
         keepAnswer?.();
         this.#openStore.move(card, "closed", because);
+        if (isOwnCard(card)) this.#openStore.noteTold(card.shown.approvalId);
       })
       .immediate();
     card.state = "closed";
     this.#open.delete(card.shown.approvalId);
   }
 
-  /** The helper makes the call that the owner approved. From here on that yes is used up. */
+  /** The call that the owner approved is made. From here on that yes is used up. */
   #useOpen(
     card: OpenCard,
     message: OutgoingMessage | undefined,
     outcome: Promise<AllowedCallOutcome> | undefined,
+    ownOutcome: Promise<OwnCallOutcome> | undefined,
   ): Reason | undefined {
     const { shown, scope, asked } = card;
-    const unkept = this.#keep(shown, () => {
+    const seen = outcome ? {} : seenByOperator(ownOutcome, Date.now());
+    const unkept = this.#keep({ ...shown, ...seen }, () => {
       if (!this.#openStore.move(card, "used")) return DOUBTS.unrecorded;
       const refusal = message && this.#claim(scope, message, asked, false, outcome);
       return refusal === DOUBTS.unrecorded ? refusal : undefined;
     });
     if (unkept) return unkept;
     card.state = "used";
+    Object.assign(shown, seen);
     this.#open.delete(shown.approvalId);
+    this.#followOwn(shown, ownOutcome);
     this.#follow(shown, outcome, (state) => this.#report({ ...reported(shown), state }));
     return undefined;
   }
@@ -1201,7 +1354,8 @@ export class PluginApprovals {
     state: WorkerCard["state"],
     closed?: CardClosed,
   ) {
-    const { approvalId: id, sessionId, plugin, tool, to, isAskedAnew } = shown;
+    const { approvalId: id, sessionId, plugin, tool, sendsMessage, to } = shown;
+    const { isAskedAnew, differs } = shown;
     const at = new Date().toISOString();
     this.ledger.subagents.noteOwnerCard(agentId, sessionId, {
       id,
@@ -1209,12 +1363,21 @@ export class PluginApprovals {
       tool,
       at,
       state,
-      sendsMessage: true,
-      saysWhatSentMeans: true,
+      sendsMessage,
+      ...(sendsMessage && { saysWhatSentMeans: true }),
       ...(to && { to }),
       ...(closed && { closed }),
       ...(isAskedAnew && { isAskedAnew }),
+      ...(differs && { differs }),
     });
+  }
+
+  /** The request learned from the answer to its call that an earlier card of it is closed. */
+  #heardOwn({ shown }: OpenCard) {
+    this.#openStore.noteTold(shown.approvalId);
+    if (shown.state !== "not_run") return;
+    shown.told = { state: shown.state, at: Date.now() };
+    this.#save(shown);
   }
 
   /** A new card has taken the place of one that was approved. Whoever is told of that hears it. */
@@ -1223,14 +1386,14 @@ export class PluginApprovals {
     if (card?.state !== "closed") return;
     card.shown.isAskedAnew = true;
     this.#openStore.note(card);
-    this.#noteForHelper(card.agentId, card.shown, "not_run", card.closed);
+    if (!isOwnCard(card)) this.#noteForHelper(card.agentId, card.shown, "not_run", card.closed);
   }
 
   /** What an open card has to say by now of the tries before it. */
   #versionOf({ shown, text }: OpenCard) {
     const { isStated, deliveries, knownAt } = text!;
     const wasDone = (other: OwnerCard) => other.since <= knownAt;
-    const about = { deliveries, isStated, sendsMessage: true };
+    const about = { deliveries, isStated, sendsMessage: shown.sendsMessage };
     return versionOf(shown, this.#before(shown), wasDone, about);
   }
 
@@ -1309,18 +1472,18 @@ export class PluginApprovals {
       state: "approved",
       since: now,
       text: undefined,
-      approved: text?.card.args.message,
+      approved: text?.card.args.message ?? text?.card.args.summary,
     });
     this.#report({ ...reported(shown), state: "approved" });
     this.#reviewWaiting();
     this.asides.onChanged?.(shown.sessionId);
-    this.asides.onApproved?.(this.#toRepeat(card));
+    this.#passOnYes(card);
   }
 
   /**
-   * The same message can have been on its way in the moment in which the owner approved this card,
-   * as they can ask for it in their own words as well. Their yes then counts for neither a message
-   * that has gone out nor one of which nobody knows, because the card did not say so.
+   * The same can have been under way in the moment in which the owner approved this card, as they can
+   * ask for it in their own words as well. Their yes then counts for neither what has gone out or was
+   * done nor what nobody knows of, because the card did not say so.
    */
   async #settleTwins(approvalId: string, signal: AbortSignal): Promise<void> {
     const shown = this.#open.get(approvalId)?.shown;
@@ -1331,6 +1494,7 @@ export class PluginApprovals {
           other !== shown &&
           !this.#open.has(other.approvalId) &&
           other.plugin === shown.plugin &&
+          (shown.sendsMessage || other.tool === shown.tool) &&
           other.matches.includes(shown.matches.at(-1)!),
       );
     for (const twin of twins())
@@ -1341,13 +1505,16 @@ export class PluginApprovals {
     else if (since.some(isUnclear)) this.closeAside(approvalId, "replaced");
   }
 
-  /** The open cards that ask about this message or this draft, on any device of the owner's. */
+  /**
+   * The open cards that ask about the same, or about this draft, on any device of the owner's. A
+   * message is the same whichever tool sends it, but two actions can have the same arguments.
+   */
   #openLike(session: string, asked: AskedFor): OpenCard[] {
     return [...this.#open.values()].filter(
       ({ state, shown }) =>
         state !== "up" &&
         this.#isTogether(session, shown.sessionId) &&
-        (isSame(shown, asked) || shareOne(shown.matches, asked.matches)),
+        (isSame(shown, asked) || (shown.sendsMessage && shareOne(shown.matches, asked.matches))),
     );
   }
 
@@ -1529,13 +1696,19 @@ export class PluginApprovals {
    */
   cutOff({ sessionId, threadGeneration, taskId, since, cause }: CutOff) {
     for (const card of this.cards(sessionId, threadGeneration)) {
-      if (card.taskId !== taskId || card.at < since) continue;
+      if (card.taskId !== taskId || card.at < since || this.#isOwnYes(card)) continue;
       // It had ended for another reason, and the daemon only stopped before that was over.
       card.cutOff = cause === "stop" ? (card.cutOff ?? cause) : cause;
       delete card.told;
       this.#save(card);
     }
     this.#reviewWaiting();
+  }
+
+  /** The owner's yes for a call that the request has yet to make. It hears of that as it comes back. */
+  #isOwnYes({ approvalId }: OwnerCard): boolean {
+    const open = this.#open.get(approvalId);
+    return open?.state === "approved" && isOwnCard(open);
   }
 
   #brief(card: OwnerCard, clock: Clock) {
@@ -1557,7 +1730,8 @@ export class PluginApprovals {
     const cards = all.filter(
       (card) =>
         (card.state !== "done" || card.cutOff || updates.has(card)) &&
-        card.state !== card.told?.state,
+        card.state !== card.told?.state &&
+        !this.#isOwnYes(card),
     );
     if (!cards.length) return;
     const states = cards.map(({ state }) => state);
@@ -1667,12 +1841,7 @@ export class PluginApprovals {
       Object.assign(card, { state, since: Date.now() });
       this.#save(card);
       report(state);
-      if (state === "done")
-        for (const open of this.#openLike(card.sessionId, {
-          ...card,
-          matches: card.matches.slice(-1),
-        }))
-          if (open.shown !== card) this.#closeOpen(open, "sent");
+      if (state === "done") this.#closeTwins(card);
       for (const up of this.#pending.values())
         if (isSame(up.shown, card) && this.#everywhere(up.shown.sessionId).includes(card))
           this.#report(up.waiting());
@@ -1686,6 +1855,27 @@ export class PluginApprovals {
           this.#report(this.#answerable(open).waiting());
       this.#reviewWaiting();
     });
+  }
+
+  /** The same for a tool of Overseer's own, whose end the operator sees itself. */
+  #followOwn(card: OwnerCard, outcome: Promise<OwnCallOutcome> | undefined) {
+    void outcome?.then((state) => {
+      card.state = state;
+      card.since = Date.now();
+      if (card.told) card.told = { state, at: card.since };
+      this.#save(card);
+      if (state === "done") this.#closeTwins(card);
+      this.#reviewWaiting();
+    });
+  }
+
+  /** This was done, so no other card needs to ask about it. */
+  #closeTwins(card: OwnerCard) {
+    for (const open of this.#openLike(card.sessionId, {
+      ...card,
+      matches: card.matches.slice(-1),
+    }))
+      if (open.shown !== card) this.#closeOpen(open, "sent");
   }
 
   /**
@@ -1859,6 +2049,8 @@ export class PluginApprovals {
        * conversation shows no cards either, and does not end the wait.
        */
       ownerReturns?: () => boolean;
+      /** Given while the request can go on after its run, once the owner has answered a card. */
+      ownRequest?: () => OwnRequest | undefined;
       /** Whether what needs no card goes on although the turn is over. */
       goesOn?: () => boolean;
       /** Waits until no other request has a card up. If one has, it says so first. */
@@ -2002,12 +2194,13 @@ export class PluginApprovals {
       files,
       details,
       isOwnTool,
+      ownArgs,
       isOneOfSeveral,
       purchase,
       subject,
       refuse,
       withdrawDraft,
-      account,
+      account: signIn,
       noteCall,
       answered,
       goesAsAsked,
@@ -2038,6 +2231,8 @@ export class PluginApprovals {
         tool: tool.name,
         arguments: toolArgs,
         files: attached.map(({ content }) => content),
+        // What the plugin says that the call is about, as an ID in it can stand for something else by now.
+        ...(details && { details: details.details }),
       };
       const unclearBefore = () => (purchase || isOwnTool ? undefined : mayPayTwice(thisCall));
       /**
@@ -2197,21 +2392,32 @@ export class PluginApprovals {
       const withClaims = () => [...freeClaims().map(({ id }) => id), ...matches];
       /** The card tells the owner for whom this person was taken, and nothing else is in doubt. */
       let settlesRecipient = false;
-      const whyNot = (outcome: Exclude<PluginApprovalOutcome, "approved">) => {
+      const whyNot = (
+        outcome: Exclude<PluginApprovalOutcome, "approved">,
+        approvalId: string | undefined,
+      ) => {
+        if (request && outcome === "aside") return ownAside(approvalId!);
         if (!purchase || !hasBought()) return refusals[outcome];
         const ended = outcome === "declined" && !acted.some(holds) ? NO_APPROVAL_HOLDS : "";
         return `${refusals[outcome]}${ended} ${BOUGHT_BEFORE}`;
       };
       const draft = subject && { session, plugin: asksFor.plugin, fingerprint: matches[0]! };
       using _ = { [Symbol.dispose]: () => draft && this.#queuedDrafts.delete(draft) };
-      const repeatedCard = () =>
-        options.repeats ? this.#openStore.get(options.repeats) : undefined;
+      const shownAction = () =>
+        details
+          ? describeAction(details, toolArgs, isOwnTool)
+          : shownArguments(toolArgs, isOwnTool);
+      const request = ownArgs && options.ownRequest?.();
+      const account = request ? OWN_ACCOUNT : signIn;
+      /** The card that the owner approved after its call was over, if this may be that call again. */
+      const repeats = options.repeats ?? (request && this.ownApproval(request, tool.name, ownArgs));
+      const repeatedCard = () => (repeats ? this.#openStore.get(repeats) : undefined);
       const wasClosed = repeatedCard()?.closed;
       const settle = (
         outcome: PluginApprovalOutcome,
         card?: Pick<PluginMcpApproval, "approvalId">,
         isAsked?: true,
-        why = outcome === "approved" ? "" : whyNot(outcome),
+        why = outcome === "approved" ? "" : whyNot(outcome, card?.approvalId),
       ) => {
         const approved = outcome === "approved";
         // Only the call that this happened to is told so, and not what the worker tries after it.
@@ -2273,31 +2479,42 @@ export class PluginApprovals {
       };
       /** What the owner approved and this run is to send, or why it is not that. */
       let instead: Reason | undefined;
-      if (options.repeats && message) {
-        await this.#settleTwins(options.repeats, signal);
+      if (repeats) {
+        await this.#settleTwins(repeats, signal);
         if (!valid()) return settle("over");
-        if (this.#openStore.get(options.repeats)?.closed === "sent")
+        if (repeatedCard()?.closed === "sent")
           return settle("over", undefined, undefined, SENT_MEANWHILE);
       }
-      const repeated = options.repeats ? this.#open.get(options.repeats) : undefined;
+      /** Whether it is another version of what they approved, and not something else. */
+      const isAnew =
+        repeats !== undefined &&
+        isNewVersion(repeatedCard()?.shown, { ...asksFor, sendsMessage: withMessage });
+      const repeated = repeats ? this.#open.get(repeats) : undefined;
       if (repeated?.state === "approved" && valid()) {
         const { agentId, salt, shown, call } = repeated;
-        const isCall = by === agentId && call === cardCall(salt, exactCall);
+        const isCall = (request?.id ?? by) === agentId && call === cardCall(salt, exactCall);
         const isAccount = account !== undefined && cardAccount(salt, account) === repeated.account;
-        const isMessage = withMessage && matches.at(-1) === shown.matches.at(-1);
-        if (isCall && isAccount && isMessage) {
-          const unkept = this.#useOpen(repeated, message, callOutcome);
+        const isSaid = matches.at(-1) === shown.matches.at(-1);
+        if (isCall && isAccount && isSaid) {
+          const unkept = this.#useOpen(repeated, message, callOutcome, ownOutcome);
           if (unkept) return settle("over", undefined, undefined, unkept.exact);
           record("approved");
           return settle("approved", shown);
         }
-        // Whatever else needs their tap is not what they said yes to.
-        if (message) {
-          instead = isAccount ? notAsApproved(repeated.approved, message) : otherAccount;
+        if (isAnew) {
+          const now = message ?? shownAction();
+          instead = !isAccount
+            ? otherAccount
+            : now === undefined
+              ? undefined
+              : notAsApproved(repeated.approved, now);
+          if (isAccount && repeated.approved !== undefined && now !== undefined)
+            shown.differs = whatDiffers(repeated.approved, now);
           this.#closeOpen(repeated, isAccount ? "changed" : "account");
+          if (request) this.#heardOwn(repeated);
         }
       }
-      if (options.repeats && decision === "require_approval" && !message)
+      if (options.repeats && decision === "require_approval" && !isAnew)
         return settle("over", undefined, undefined, ONLY_THIS_CALL);
       // Two jobs of one request can come to the same order at once. One card answers both.
       for (const open of purchase ? this.#openOrders : []) {
@@ -2345,7 +2562,7 @@ export class PluginApprovals {
           if (mustShow) click.compared++;
           const why =
             state === "declined"
-              ? whyNot(state)
+              ? whyNot(state, undefined)
               : isTheirs
                 ? APPROVED_BEFORE + (used || STILL_STANDS)
                 : NOT_YOUR_CLICK + used + (click.handed ? WAS_HANDED : used ? "" : CAN_BE_HANDED);
@@ -2497,11 +2714,7 @@ export class PluginApprovals {
           }
         }
       }
-      const summary = message
-        ? "(shown as a message)"
-        : details
-          ? describeAction(details, toolArgs, isOwnTool)
-          : shownArguments(toolArgs, isOwnTool);
+      const summary = message ? "(shown as a message)" : shownAction();
       const display: ShownCall = { summary: summary ?? "", ...(message && { message }) };
       const look = (): PluginApprovalScreen => {
         const now = screen(display);
@@ -2517,18 +2730,24 @@ export class PluginApprovals {
           onQueued?.(toAnswer);
         });
       // This one is put aside at once, so it does not take the place of another card.
-      const isAgain = options.repeats !== undefined;
+      const isAgain = repeats !== undefined;
       const ready = this.#pending.has(session) && !isAgain ? "busy" : look();
       // A job that goes on after a hang-up learns that the owner has no screen, not that it is over.
       if (!signal.aborted && ready !== "ready") return settle(ready);
       if (!valid())
         return settle("over", undefined, undefined, unclearBefore() ? AFTER_PURCHASE : undefined);
 
-      const waitingAlike = message ? this.#openLike(session, asksFor) : [];
-      if (waitingAlike.some(({ state }) => state === "approved"))
+      const waitingAlike = new Set([
+        ...this.#openLike(session, asksFor),
+        // What the card says can come out otherwise for the same call.
+        ...(ownArgs ? this.#ownLike(tool.name, ownArgs) : []).filter(({ shown: other }) =>
+          this.#isTogether(session, other.sessionId),
+        ),
+      ]);
+      if ([...waitingAlike].some(({ state }) => state === "approved"))
         return settle("busy", undefined, undefined, APPROVED_ALREADY);
 
-      /** How long this call waits. The card of a helper's message goes on without it. */
+      /** How long this call waits. The card of a helper goes on without it, unless it is of a purchase. */
       const waitsUntil =
         Date.now() +
         (options.ownerReturns?.()
@@ -2536,8 +2755,11 @@ export class PluginApprovals {
           : message || display.summary.length > SHORT_APPROVAL_SUMMARY
             ? LONG_APPROVAL_TTL_MS
             : APPROVAL_TTL_MS);
-      const canStay =
-        message && by && account && noteCall && !options.fromOwnerLine && options.ownerReturns?.();
+      /** Whose card it is, and what lets the call be made again, if that can be. */
+      const keeper = request
+        ? { agentId: request.id, noteCall: request.begins }
+        : by && noteCall && { agentId: by, noteCall: () => noteCall(approvalId) };
+      const canStay = keeper && account && !options.fromOwnerLine && options.ownerReturns?.();
       const candidate: PluginMcpApproval = {
         state: "pending",
         taskId: scope.taskId,
@@ -2555,9 +2777,9 @@ export class PluginApprovals {
       };
       const language = cardLanguage(this.ledger, session);
       const reasons: Reason[] = [];
-      if (instead) reasons.push(instead);
-      else if (message && doubt) reasons.push(doubt);
-      else {
+      const foremost = instead ?? (message && doubt);
+      if (foremost) reasons.push(foremost);
+      if (!message || !foremost) {
         const bought = purchases.filter(({ what }) => what.state === "approved");
         if (bought.length)
           reasons.push(boughtBefore(bought.map(({ what }) => shownPurchase(what.purchase!.order))));
@@ -2638,7 +2860,7 @@ export class PluginApprovals {
         ? this.#addOpen(
             {
               scope,
-              agentId: by,
+              agentId: keeper.agentId,
               server,
               shown,
               text: {
@@ -2650,10 +2872,10 @@ export class PluginApprovals {
                 ...(settlesRecipient && stated && { remembers: toRemember(stated) }),
               },
               account,
-              asked: askedAs,
+              asked: { ...askedAs, ...(request && { args: ownArgs }) },
             },
             exactCall,
-            () => noteCall(approvalId),
+            keeper.noteCall,
           )
         : undefined;
       if (open && files) this.#openFiles.set(open, files);
@@ -2664,7 +2886,10 @@ export class PluginApprovals {
         if (open) this.#dropOpen(open, "unrepeatable");
         return settle("over", undefined, undefined, NOT_KEPT);
       }
-      for (const other of waitingAlike) this.#closeOpen(other, "replaced");
+      for (const other of waitingAlike) {
+        this.#closeOpen(other, "replaced");
+        if (other.agentId === request?.id) this.#heardOwn(other);
+      }
       const version = () => {
         const kind = { deliveries, sendsMessage: withMessage, isStated };
         return cards[versionOf(shown, this.#before(shown), (other) => wasDone.has(other), kind)];
@@ -2701,7 +2926,7 @@ export class PluginApprovals {
         refresh();
         report("waiting");
         // Only the first card of the turn is for what they had approved.
-        if (!wasClosed) this.#noteAskedAnew(options.repeats!);
+        if (!wasClosed) this.#noteAskedAnew(repeats);
         return settle("aside", candidate);
       }
       const answer = Promise.withResolvers<PluginApprovalOutcome>();
@@ -2717,10 +2942,10 @@ export class PluginApprovals {
             this.#approvedAt = Math.max(now, this.#approvedAt + 1);
             Object.assign(yes, { state: result, at: this.#approvedAt, since: now });
             // Without an outcome to wait for, the operator makes the call itself and sees it.
-            const isOwn = !callOutcome;
-            if (isOwn) yes.isOwnTool = true;
-            if (isOwn && !ownOutcome) yes.isUntracked = true;
-            if (isOwn && !shown.cutOff) yes.told = { state: result, at: now };
+            if (!callOutcome) {
+              const { told, ...seen } = seenByOperator(ownOutcome, now);
+              Object.assign(yes, seen, !shown.cutOff && { told });
+            }
             // Before the call can start, so that a stop from here on cannot lose it.
             const unkept = this.#keep({ ...shown, ...yes }, () => {
               keepAnswer?.();
@@ -2786,17 +3011,14 @@ export class PluginApprovals {
           report(result);
           if (result !== "approved") return;
           this.#reviewWaiting();
-          void ownOutcome?.then((state) => {
-            shown.state = state;
-            shown.since = Date.now();
-            if (shown.told) shown.told = { state, at: shown.since };
-            this.#save(shown);
-            this.#reviewWaiting();
-          });
+          this.#followOwn(shown, ownOutcome);
           this.#follow(shown, callOutcome, report);
         };
         const withdraw = () => {
-          const isStopping = this.#shutdown.signal.aborted || signal.reason === RESTARTING;
+          const isStopping =
+            this.#shutdown.signal.aborted ||
+            signal.reason === RESTARTING ||
+            this.asides.isStopping?.() === true;
           finish(open?.call && isStopping ? "aside" : "withdrawn");
         };
         const timer = setInterval(() => {
@@ -2828,6 +3050,7 @@ export class PluginApprovals {
         report("waiting");
       });
       const isApproved = settle(outcome, candidate);
+      if (outcome !== "aside") request?.ends();
       if (openOrder) this.#openOrders.delete(openOrder);
       answer.resolve(outcome);
       return isApproved;

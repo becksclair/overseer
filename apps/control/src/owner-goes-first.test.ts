@@ -46,11 +46,16 @@ const STOPPED_HERE = "started the last check of your reply by itself";
 const STOPPED_ELSEWHERE = "while Overseer, by itself, had you check your last reply";
 const DONE = "The plugin answered it without an error.";
 const LIST: Call = ["list_reminders"];
-/** She waits for the worker that she started last. */
+/**
+ * She waits for the worker that she started last. Its call ends once its card is up, so without this
+ * the check of a reply can be over before the owner has answered.
+ */
 const WAITS: Step = (request) => [
   "wait_agent",
   { targets: [[...request.matchAll(/agentId\W+(ag_\w+)/gu)].at(-1)![1]] },
 ];
+
+const CUT_OFF = "spawn_agent (had ended), wait_agent (was cut off).";
 
 /** The provider names each call. */
 class Calls extends FakePhoneRealtime {
@@ -89,6 +94,32 @@ async function conversation(
     },
   });
   enrollPhone(work.ledger, "phone");
+  /**
+   * A worker's card is up before the call that started the worker has ended. Until she waits for it,
+   * what the owner does next could still take the step that is meant for that wait.
+   */
+  const sheWaits = () =>
+    until(() => {
+      const asked = work.requests.filter(({ tools }) => !tools.includes("report_result"));
+      const begun = ["mac", "pocket"]
+        .flatMap((session) => work.ledger.replay(session, 0).events)
+        .filter((event) => event.type === "TaskProgress" && event.payload.message === "wait_agent");
+      return (
+        !asked.at(-1)?.got.includes("spawn_agent {") &&
+        begun.length >= asked.filter(({ got }) => got.includes("wait_agent {")).length
+      );
+    }, "her wait for the worker");
+  const screen = (...of: Parameters<typeof cardScreen>) => {
+    const shown = cardScreen(...of);
+    return {
+      ...shown,
+      async sees() {
+        const card = await shown.sees();
+        await sheWaits();
+        return card;
+      },
+    };
+  };
   const connectBoth = async () => {
     const desk = await work.owner("mac", undefined, CARDS);
     const pocket = await work.owner("pocket", "phone", CARDS);
@@ -96,8 +127,8 @@ async function conversation(
       desk,
       pocket,
       /** The cards of the Mac as the phone shows them, and those of the phone on the Mac. */
-      onPhone: cardScreen(pocket.socket, "pocket", "android"),
-      onMac: cardScreen(desk.socket, "mac", "desktop"),
+      onPhone: screen(pocket.socket, "pocket", "android"),
+      onMac: screen(desk.socket, "mac", "desktop"),
     };
   };
   const both = await connectBoth();
@@ -133,6 +164,7 @@ async function conversation(
     },
     sends: sends.mac,
     sendsFrom: sends,
+    sheWaits,
     letSend,
     /** What the model was asked since the first message, oldest first. */
     asked: () => work.requests.slice(before).map(({ text }) => text),
@@ -236,7 +268,7 @@ describe("a message of the owner while the check waits at a card", () => {
   ] as const)("runs at once, and one message goes out (%s, then %s)", async (from, answers) => {
     const at = await conversation();
     at.letSend();
-    at.ask([at.sendsFrom[from], at.sendsFrom[answers], "answers"], [], from);
+    at.ask([at.sendsFrom[from], WAITS, at.sendsFrom[answers], WAITS, "answers"], [], from);
     const other = from === "mac" ? at.onPhone : at.onMac;
     const { cardId } = await other.sees();
     expect(at.received).toEqual([]);
@@ -246,23 +278,25 @@ describe("a message of the owner while the check waits at a card", () => {
     expect(at.received).toEqual([FILE]);
     // It was withdrawn, and nobody declined it.
     await other.noneOpen();
-    expect(other.shown().decided).toEqual([{ sessionId: from, cardId, outcome: "closed" }]);
+    const reason = expect.stringContaining("Nothing was done on it.");
+    expect(other.shown().decided).toEqual([{ sessionId: from, cardId, outcome: "closed", reason }]);
     // The reply stands, and she was asked nothing else for that request.
     expect(at.results(from).filter(([, taskId]) => taskId === "task-ask")).toEqual([
       ["TaskCompleted", "task-ask", ASKS.says],
     ]);
-    const [, check, yes] = at.asked();
+    const check = at.asked()[1];
+    const yes = at.asked().find((text) => text.includes("Yes, send it"));
     expect(check).toContain(CHECK);
     expect(yes).toContain("Yes, send it");
     expect(yes).toContain(ASKS.says);
     expect(yes!.split(answers === from ? STOPPED_HERE : STOPPED_ELSEWHERE)).toHaveLength(2);
-    if (answers !== from) expect(yes).toContain("spawn_agent (was cut off).");
+    if (answers !== from) expect(yes).toContain(CUT_OFF);
   });
 
   test("does not say that it waits for an approval", async () => {
     const at = await conversation();
     at.letSend();
-    at.ask([at.sends]);
+    at.ask([at.sends, WAITS]);
     await at.onPhone.sees();
     at.write("next", "What is the weather like?");
     await at.ends("next");
@@ -275,7 +309,7 @@ describe("a message of the owner while the check waits at a card", () => {
   ])("is told to a call with %s", async (_, isKept) => {
     const at = await conversation();
     at.letSend();
-    at.ask([at.sends]);
+    at.ask([at.sends, WAITS]);
     await at.onPhone.sees();
     await at.onCall.start();
     if (isKept) {
@@ -292,7 +326,7 @@ describe("a message of the owner while the check waits at a card", () => {
 test("a wish that waits for work the owner has stopped is not told that a card holds it", async () => {
   const stop = holdStops();
   const at = await conversation();
-  at.follow([at.sends, "answers"]);
+  at.follow([at.sends, WAITS, "answers"]);
   at.write("ask", "Send the menu to Ana");
   await at.onPhone.sees();
   await at.onCall.start();
@@ -363,7 +397,7 @@ test("a send that they approved for the check is not made again, and its outcome
   const at = await conversation();
   at.letSend();
   const answer = at.holdAnswers();
-  at.ask([at.sends]);
+  at.ask([at.sends, WAITS]);
   at.onPhone.elsewhere(at.onPhone.approval(await at.onPhone.sees()));
   await until(() => at.received.length === 1);
   at.write("next", "Did it go out?");
@@ -380,7 +414,7 @@ test("a send that they approved for the check is not made again, and its outcome
 const busyAfter = async (at: Awaited<ReturnType<typeof conversation>>, steps: Step[]) => {
   let release: (() => void) | undefined;
   at.ask([
-    ...steps,
+    ...steps.flatMap((step) => (step === at.sends ? [step, WAITS] : [step])),
     () => {
       release = at.keepBusy();
       return LIST;
@@ -434,11 +468,12 @@ describe("what the owner had approved in the check", () => {
     const at = await conversation();
     at.letSend();
     const [name, args] = at.sends;
-    at.ask([at.sends, [name, { ...args, message: "Ben" }]]);
+    at.ask([at.sends, WAITS, [name, { ...args, message: "Ben" }], WAITS]);
     const first = await at.onPhone.sees();
     at.onPhone.elsewhere(at.onPhone.approval(first));
     await until(() => at.received.length === 1);
     await until(() => at.onPhone.shown().open.some(({ cardId }) => cardId !== first.cardId));
+    await at.sheWaits();
     at.write("next", "Yes, send it");
     expect(await at.ends("next")).toBe("completed");
     await at.onPhone.noneOpen();
@@ -492,12 +527,13 @@ describe("what the owner had approved in the check", () => {
     const cutOff = spyOn(PluginApprovals.prototype, "cutOff");
     onCleanup(() => cutOff.mockRestore());
     const [name, args] = at.sends;
-    at.ask([at.sends, [name, { ...args, message: "Ben" }]]);
+    at.ask([at.sends, WAITS, [name, { ...args, message: "Ben" }], WAITS]);
     const first = await at.onPhone.sees();
     at.onPhone.elsewhere(at.onPhone.approval(first));
     // The second card is up only once the first message has its answer.
     const second = () => at.onPhone.shown().open.find(({ cardId }) => cardId !== first.cardId);
     await until(() => second() !== undefined);
+    await at.sheWaits();
     const answer = at.holdAnswers();
     at.onPhone.elsewhere(at.onPhone.approval(second()!));
     await until(() => at.received.length === 2);
@@ -584,7 +620,7 @@ describe("what the owner had approved, once the daemon has ended", () => {
       const at = await conversation();
       at.letSend();
       const answer = at.holdAnswers();
-      at.ask([at.sends]);
+      at.ask([at.sends, WAITS]);
       at.onPhone.elsewhere(at.onPhone.approval(await at.onPhone.sees()));
       await until(() => at.received.length === 1);
       at.desk.cancel("ask");
@@ -603,7 +639,7 @@ describe("what the owner had approved, once the daemon has ended", () => {
   test("reaches the work that goes on by itself after a kill", async () => {
     const at = await conversation();
     const answer = at.holdAnswers();
-    at.follow([at.sends]);
+    at.follow([at.sends, WAITS]);
     at.write("send", "Send Ana the menu");
     at.onPhone.elsewhere(at.onPhone.approval(await at.onPhone.sees()));
     await until(() => at.received.length === 1);
@@ -653,7 +689,7 @@ describe("what the owner had approved, once the daemon has ended", () => {
     const desktopAttemptId = crypto.randomUUID();
     expect((await call({ desktopAttemptId })).ok).toBe(true);
     const answer = at.holdAnswers();
-    at.follow([at.sends]);
+    at.follow([at.sends, WAITS]);
     at.write("send", "Send Ana the menu again");
     at.onPhone.elsewhere(at.onPhone.approval(await at.onPhone.sees()));
     await until(() => at.received.length === 2);
@@ -681,7 +717,7 @@ describe("what the owner had approved, once the daemon has ended", () => {
     async (how) => {
       const at = await conversation();
       const answer = at.holdAnswers();
-      at.follow([at.sends]);
+      at.follow([at.sends, WAITS]);
       at.write("send", "Send Ana the menu");
       at.onPhone.elsewhere(at.onPhone.approval(await at.onPhone.sees()));
       await until(() => at.received.length === 1);
@@ -712,7 +748,7 @@ describe("what the owner had approved, once the daemon has ended", () => {
         return LIST;
       };
       const ends: Step[] = how === "fails" ? ["fails", "fails"] : [isBusy];
-      at.ask([["delete_reminder", { reminderId: id, revision }], at.sends, ...ends]);
+      at.ask([["delete_reminder", { reminderId: id, revision }], at.sends, WAITS, ...ends]);
       const first = await at.onPhone.sees();
       at.onPhone.elsewhere(at.onPhone.approval(first));
       const second = () => at.onPhone.shown().open.find(({ cardId }) => cardId !== first.cardId);
@@ -982,7 +1018,7 @@ test.each([
   ["another try after a reply that asked something", [{ ...ASKS, call: LIST }, "fails"]],
 ] as [string, Step[]][])("%s keeps its card, and the next message waits", async (_, first) => {
   const at = await conversation();
-  at.follow([...first, at.sends, "answers", "answers"]);
+  at.follow([...first, at.sends, WAITS, "answers", "answers"]);
   at.write("ask", "Send the menu to Ana");
   const card = await at.onPhone.sees();
   at.write("next", "What is the weather like?");
@@ -1000,7 +1036,7 @@ test("another device hears of the last check, and of every approval", async () =
   at.letSend();
   const checks = 4;
   for (let n = 0; n < checks; n++) {
-    at.follow([ASKS, at.sends]);
+    at.follow([ASKS, at.sends, WAITS]);
     at.write(`ask-${n}`, "Show me the message for Ana");
     const card = await at.onPhone.sees();
     if (n % 2) {
@@ -1021,7 +1057,7 @@ test("another device hears of the last check, and of every approval", async () =
   expect(await at.ends("late")).toBe("completed");
   expect(at.latest().split(STOPPED_ELSEWHERE)).toHaveLength(2);
   expect(at.latest()).toContain(
-    "Tool calls of that check, whose results are not shown here: spawn_agent (was cut off).",
+    `Tool calls of that check, whose results are not shown here: ${CUT_OFF}`,
   );
   expect(at.latest().match(/the owner approved the /gu)).toHaveLength(2);
 });
@@ -1030,12 +1066,12 @@ test("another device hears once what the check had done", async () => {
   const at = await conversation();
   at.letSend();
   const answer = at.holdAnswers();
-  at.ask([LIST, at.sends]);
+  at.ask([LIST, at.sends, WAITS]);
   at.onPhone.elsewhere(at.onPhone.approval(await at.onPhone.sees()));
   await until(() => at.received.length === 1);
   at.write("next", "Did it go out?", "pocket");
   expect(await at.ends("next")).toBe("completed");
-  expect(at.latest()).toContain("list_reminders (had ended), spawn_agent (was cut off).");
+  expect(at.latest()).toContain(`list_reminders (had ended), ${CUT_OFF}`);
   expect(at.latest()).toMatch(
     /the owner approved the .{0,40}attach.{0,5}\. The call is under way\./u,
   );
@@ -1052,7 +1088,7 @@ test.each([
 ])("another device hears of the check if its session %s", async (_, isTold) => {
   const at = await conversation();
   at.letSend();
-  at.ask([at.sends]);
+  at.ask([at.sends, WAITS]);
   await at.onPhone.sees();
   at.write("next", "Never mind");
   expect(await at.ends("next")).toBe("completed");
@@ -1134,7 +1170,7 @@ test.each([
     },
   });
   at.letSend();
-  at.ask([{ says: "One more thing.", call: at.sends }]);
+  at.ask([{ says: "One more thing.", call: at.sends }, WAITS]);
   await at.onPhone.sees();
   await until(() => isJudging);
   at.write("next", "What is the weather like?");
@@ -1149,7 +1185,7 @@ test("a check waits for the work of a coordinator, and so does the message", asy
   const isOpen = spyOn(at.ledger, "hasOutstandingCoordinatorWork").mockReturnValue(false);
   onCleanup(() => isOpen.mockRestore());
   at.letSend();
-  at.ask([at.sends]);
+  at.ask([at.sends, WAITS]);
   const card = await at.onPhone.sees();
   isOpen.mockReturnValue(true).mockClear();
   at.write("next", "What is the weather like?");
@@ -1167,7 +1203,7 @@ test.each([
 ] as const)("%s told what becomes of a card", async (_, sessionChannel, isTold) => {
   const at = await conversation();
   at.letSend();
-  at.ask([at.sends]);
+  at.ask([at.sends, WAITS]);
   await at.onPhone.sees();
   await openCall(at.runtime, "mac", at.desk.socket.epoch, { sessionChannel });
   // A caller on the session ends the check for the card by itself.
@@ -1213,7 +1249,7 @@ describe("the owner stops it themself", () => {
   test("Cancel", async () => {
     const at = await conversation();
     at.letSend();
-    at.ask([at.sends]);
+    at.ask([at.sends, WAITS]);
     await at.onPhone.sees();
     at.desk.cancel("ask");
     expect(await at.ends("ask")).toBe("cancelled");
@@ -1227,7 +1263,7 @@ describe("the owner stops it themself", () => {
     const at = await conversation();
     at.letSend();
     const answer = at.holdAnswers();
-    at.ask([at.sends]);
+    at.ask([at.sends, WAITS]);
     at.onPhone.elsewhere(at.onPhone.approval(await at.onPhone.sees()));
     await until(() => at.received.length === 1);
     at.write("next", "Did it go out?");
@@ -1297,7 +1333,7 @@ describe("on a call", () => {
     const at = await conversation();
     at.letSend();
     await at.onCall.start();
-    at.follow([ASKS, at.sends, at.sends, "answers"]);
+    at.follow([ASKS, at.sends, WAITS, at.sends, WAITS, "answers"]);
     await at.onCall.say("delegate_to_operator", "Show me the message for Ana");
     await at.onPhone.sees();
     await at.onCall.say("delegate_to_operator", "Yes, send it");
