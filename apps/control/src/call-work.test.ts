@@ -412,6 +412,19 @@ test("a restart takes nothing of it", async () => {
   expect(ofCallers()).toEqual([expect.stringContaining("The lamp is lit")]);
 });
 
+test("a restart leaves the codes and accounts in it, and nothing of a card", async () => {
+  const { work, rings, ofCallers } = await setup();
+  const call = await rings("inbound");
+  const kept = "Verification code: QF-3085, and IBAN ES91 2100 0418 4502 0005 1332 by Thursday";
+  // The daemon ends before their words are saved. The request still has them.
+  await call.ask(`They say: ${kept}. Card PIN: 4802.`, [has("remember The lamp is lit")]);
+  await until(() => areDone(work));
+  await work.kill();
+  await until(() => ofCallers().length > 0);
+  expect(ofCallers()).toEqual([expect.stringContaining(kept)]);
+  expect(ofCallers()[0]).not.toContain("4802");
+});
+
 /** Sums up every call as the same, and keeps what it was given to do so. */
 function incomingReader() {
   const given: IncomingCall[] = [];
@@ -659,6 +672,7 @@ test("the report of a call does not wait for the passphrase, and what nobody cou
   await putPhoneLineSettings(work.runtime, {
     ownerPhoneNumbers: [OWNER_NUMBER],
     ownerNumberTestBypass: false,
+    askOwnerPassphrase: true,
     ownerPassphrase: "quiet harbour lantern",
   });
   const release = work.holdWorkers();
@@ -709,6 +723,7 @@ test("a line that waits for the passphrase gets nothing of an earlier call, and 
   await putPhoneLineSettings(work.runtime, {
     ownerPhoneNumbers: [OWNER_NUMBER],
     ownerNumberTestBypass: false,
+    askOwnerPassphrase: true,
     ownerPassphrase: "quiet harbour lantern",
   });
   const stranger = await rings("inbound");
@@ -833,6 +848,7 @@ async function calledBy(
   await putPhoneLineSettings(line.work.runtime, {
     ownerPhoneNumbers: [OWNER_NUMBER],
     ownerNumberTestBypass: false,
+    askOwnerPassphrase: true,
     ownerPassphrase: "quiet harbour lantern",
   });
   const call = await line.rings("inbound", from);
@@ -2532,6 +2548,101 @@ for (const way of ["placed", "made back to her"])
     await until(() => summed.length > 1);
     expect(summed[1]!.foundOnCall).toEqual(summed[0]!.foundOnCall);
   });
+
+for (const way of ["placed", "made back to her"])
+  test.each([
+    ["en", "Your verification code: 4471. Bring it on Thursday at five."],
+    ["es-ES", "Código de seguridad: 447. Tráelo el jueves, que caducidad 12/06."],
+    ["es-ES", "La clave: 4471, y el código de verificación: KMTVQR. El jueves a las cinco."],
+    ["it-IT", "PIN: 4471. OTP: 480216, valido fino a giovedì."],
+    ["en", "Verification code: QF-3085, for booking 5582 and DNI 12345678Z. Thursday."],
+    ["en", "Verification code: 4471 and account ES91 2100 0418 4502 0005 1332 for parcel EP-552."],
+  ] as const)(
+    `the owner reads all that the place said on a call ${way} in %s: %s`,
+    async (language, said) => {
+      const isBack = way === "made back to her";
+      // It sums up what it was given to read.
+      const options: Partial<OperatorRuntimeOptions> = {
+        summarizeCall: async ({ turns }) =>
+          turns.findLast(({ speaker }) => speaker === "venue")?.text,
+      };
+      const line = isBack
+        ? await callsOff(options)
+        : { ...(await setup(options)), back: undefined };
+      if (!isBack) await line.places(language, { mandate: { action: "information" } });
+      const call = line.back ?? (await line.rings("outbound"));
+      call.says("user", said, 2_000);
+      await call.hangUp();
+
+      const reports = isBack ? line.ofBacks : line.reports;
+      await until(() => reports().length > 0);
+      expect(reports()).toEqual([expect.stringContaining(said)]);
+      const items = line.work.ledger.phoneErrands.listInboxItems({ limit: 50 });
+      const spoken = items.flatMap(({ scrubbedTranscript = [] }) => scrubbedTranscript);
+      expect(spoken.map(({ text }) => text)).toContain(said);
+    },
+  );
+
+test("card details and passwords of a call stay out of its report, and take nothing else with them", async () => {
+  const card = "It is 4111 1111 1111 1111, expires 12/27.";
+  const summary = "They gave the wifi password: harbour7, and they open on Thursday at nine.";
+  const read: string[] = [];
+  const line = await setup({
+    summarizeCall: async ({ turns, record }) => {
+      read.push(JSON.stringify([turns, record]));
+      return summary;
+    },
+  });
+  await line.places("en", { mandate: { action: "information" } });
+  const call = await line.rings("outbound");
+  call.says("user", card, 1_000);
+  // Which of them it is shows only in what was said before.
+  call.says("user", "Verification code: 739. PIN: 4802. We open on Thursday.", 2_000);
+  await call.hangUp();
+  await until(() => line.reports().length > 0);
+
+  expect(line.reports()).toEqual([
+    expect.stringContaining("wifi password: [REDACTED], and they open on Thursday at nine."),
+  ]);
+  const items = line.work.ledger.phoneErrands.listInboxItems({ limit: 50 });
+  // Not all of an item, since a random ID can have the same figures.
+  const stored = items
+    .flatMap((item) =>
+      [item.title, item.summary, item.lockScreenSummary].concat(
+        item.openItems ?? [],
+        (item.scrubbedTranscript ?? []).map(({ text }) => text),
+      ),
+    )
+    .join("\n");
+  expect(read).toHaveLength(1);
+  for (const text of [stored, read[0]!]) {
+    expect(text).toContain("We open on Thursday.");
+    for (const secret of ["4111", "12/27", "739", "4802", "harbour7"])
+      expect(text).not.toContain(secret);
+  }
+});
+
+test("a card that was only looked up during a call stays out of its report too", async () => {
+  const read: string[] = [];
+  const line = await setup({
+    summarizeCall: async ({ foundOnCall }) => {
+      read.push(JSON.stringify(foundOnCall));
+      return foundOnCall?.[0]?.text;
+    },
+  });
+  await line.places("en", { mandate: { action: "information" } });
+  const call = await line.rings("outbound");
+  call.says("user", "We open on Thursday.", 1_000);
+  await call.ask("They ask how it was paid.", [
+    { says: "Paid by card. Card PIN: 4802, expires 12/27. Booking 5582." },
+  ]);
+  await call.hangUp();
+  await until(() => line.reports().length > 0);
+
+  expect(read).toEqual([expect.stringContaining("Booking 5582.")]);
+  expect(line.reports()).toEqual([expect.stringContaining("Booking 5582.")]);
+  for (const text of [...read, ...line.reports()]) expect(text).not.toMatch(/4802|12\/27/u);
+});
 
 const doubtsCodes = async () =>
   ({

@@ -76,9 +76,9 @@ Judges are in _italics_. The date is that of the commit that added the part.
 | **Result while the owner talks** | _Heard_ judge, `unheardQuietMs` 8 s, _Answer picker_, _Reply_, cues to try again                                                                                              | Results drowned out, or told twice (26 Dec)                             | Waits until it is her turn. What was played is recorded.                  |
 | **Hanging up with open work**    | _Hangup_ (0.7), _Last words_, `routeAfterHangUp`, the note left in the app                                                                                                    | Last words lost, goodbyes misread (24 and 26 Dec)                       | The words are read like any others. The app shows the entry.              |
 | **Restart**                      | `recover`, `recoverTaskDispatches`, `carryOver`, `restateTakenIn`                                                                                                             | Work done twice or forgotten                                            | The list is on disk. Only facts of the work are settled again.            |
-| **Phone line**                   | _Code_ judge. Before the passphrase nothing counts. Words said in one breath with it are held in memory (PR 915).                                                             | Strangers on the line                                                   | Stays. The held words go to the first reading after the right passphrase. |
+| **Phone line**                   | _Code_ judge. On a call that asks for the passphrase nothing counts before it. Words said in one breath with it are held in memory (PR 915).                                  | Strangers on the line                                                   | Stays. The held words go to the first reading after the right passphrase. |
 
-**Facts and safety stay in code:** the passphrase, what the caller's line may do, card taps, what was bought or sent, spending limits, "nothing twice", source labels and forgetting.
+**Facts and safety stay in code:** the caller's number, the passphrase, what the caller's line may do, card taps, what was bought or sent, spending limits, "nothing twice", source labels and forgetting.
 
 ## Decision
 

@@ -10,6 +10,7 @@ import { phoneContactsTool } from "./phone-contacts.ts";
 import { findPhoneFilesTool, openPhoneFileTool, saveToPhone } from "./phone-files.ts";
 import { phoneTextsTool, WHAT_TEXTS_ARE } from "./phone-texts.ts";
 import { ambientKinds, pluginSources } from "./source-labels.ts";
+import { NOTHING_TO_ADD } from "./voice-note.ts";
 
 /** The tool that looks through each source. One that only counts or opens a known path does not. */
 const READERS = {
@@ -165,6 +166,8 @@ export const HEARD = `The owner said this on a call and speech recognition wrote
 export const HEARD_TOO = "This was said on the call too.";
 export const STOPPED_MAC =
   "These same words already stopped further work on the Mac. The owner may have meant only that. Use the conversation and what is saved to judge whether they also wanted anything else changed.";
+/** For what was said on a call that has ended by the time the work gets it. */
+export const CALL_OVER = `The call on which the owner said this has ended, or is just ending. That settles all that they or the voice assistant said there about hanging up or ending it: it needs no tool, and there is nothing to tell them about it. Whatever else they asked for still stands. If there is nothing else to do or to tell, answer with only ${NOTHING_TO_ADD}, and they get no message.`;
 /** For what the owner typed in the chat and the thread there passed on. */
 export const TYPED_TOO =
   "The owner typed this in the chat while you were at work, and it is passed on to you word for word. The thread of the chat answers there what in it is not about this work.";

@@ -145,6 +145,8 @@ export type TurnIntentRequest = {
   allowVisual?: boolean;
   /** True on standard voice calls where the gateway can end the voice call directly. */
   allowHangup?: boolean;
+  /** The call has ended after this turn, and with that a wish to end it is met. */
+  isCallOver?: boolean;
   /** The user's camera is on. `visual` then means a question about what it shows. */
   cameraOn?: boolean;
   /** The user has offered what is on her phone screen, and no turn has used it yet. */
@@ -1068,6 +1070,10 @@ const DESKTOP_HANGUP_CHOICE: Choice = {
     "Asks the assistant to hang up or end this voice call itself now, or, given the conversation, clearly takes leave of the assistant to end the call (says goodbye while leaving or heading off, confirms they are done, or returns the assistant's goodbye). Excludes a passing goodbye-like word with no sign the caller is leaving, questions about hanging up, quoted speech, farewells to someone else, cancelling a Mac task, and requests that also ask for work first (choose other_work or desktop for those).",
 };
 
+/** For a judge that reads words from a call which nobody can end any more. */
+const CALL_OVER =
+  "The call has ended since, so all that was said about hanging up or ending the call is done and is no work. Only what else was asked for or promised can be left to do, such as calling back later.";
+
 const ANALYSIS_CHOICE: Choice = {
   value: "analysis",
   description:
@@ -1513,6 +1519,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       stoppable,
       allowVisual,
       allowHangup,
+      isCallOver,
       cameraOn,
       screenOffered,
       saidSinceOffer = 1,
@@ -1690,6 +1697,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         role: "developer",
         text: "Judge only what the user asks now. Earlier edits are already with the running job. Choose cancel when the user gives up work, even part of it. Requests already called off are no longer running. Stopping work in progress leaves saved arrangements alone unless the user asks to change them too. Acknowledging an edit does not ask for it again.",
       });
+    if (isCallOver) heard.splice(-1, 0, { role: "developer", text: CALL_OVER });
     // Said where it happened, because what she points at is often what she has just shared.
     if (askShown)
       heard.splice(-saidSinceOffer, 0, {
@@ -2501,6 +2509,10 @@ export type PromiseJudge = (
     askedEarlier: readonly string[];
     /** The same of what is done by now. She can still take on something new about it. */
     done?: readonly string[];
+    /** The call has ended, or is about to. If she said that she would end it, that is done. */
+    isCallOver?: boolean;
+    /** The same was read as a promise already. Only that nothing is left after the call undoes it. */
+    isPromised?: boolean;
   },
   owner?: UsageOwner,
 ) => Promise<boolean>;
@@ -2529,19 +2541,39 @@ const PROMISE_CHOICES = [
 ];
 const PROMISE_MIN_CONFIDENCE = 0.6;
 
+/** Asked beside it once the call is over. A job that is lost costs more than one that is not there. */
+const LEFT_AFTER_CALL: Question = {
+  name: "left",
+  instructions:
+    "The call is over, so whatever the two said about ending it is done. Is anything else left for the assistant to do?",
+  choices: [
+    {
+      value: "nothing",
+      description:
+        "No. All that the user asked for here and all that the assistant took on was to hang up, close or end the call, beside goodbyes, talk and work that had been asked for earlier",
+    },
+    {
+      value: "more",
+      description:
+        "Yes. The user asked for something besides, or the assistant took it on: to note, change, book, send or look something up, to remind the user, to tell somebody something, or to call somebody or the user again",
+    },
+  ],
+};
+const NOTHING_LEFT_MIN_CONFIDENCE = 0.75;
+
 /**
  * Reads what she said to words that were taken for talk. Nothing was started for those, so if she
  * takes something on there, nobody does it.
  */
 export function createPromiseJudge(options: DecisionsOptions): PromiseJudge {
-  return async ({ said, reply, askedEarlier, done = [] }, owner) => {
+  return async ({ said, reply, askedEarlier, done = [], isCallOver, isPromised }, owner) => {
     const earlier = [
       askedEarlier.length > 0 &&
         `Work that the user had asked for earlier: ${JSON.stringify(askedEarlier)}`,
       done.length > 0 &&
         `Work that the user had asked for earlier and that is done by now: ${JSON.stringify(done)}`,
     ].filter(Boolean);
-    const [answer] = await decideWithConfidence(
+    const [answer, left] = await decideWithConfidence(
       { ...options, owner },
       [
         {
@@ -2558,9 +2590,12 @@ export function createPromiseJudge(options: DecisionsOptions): PromiseJudge {
           instructions: "What does the assistant's reply do about what the user said?",
           choices: PROMISE_CHOICES,
         },
+        ...(isCallOver ? [LEFT_AFTER_CALL] : []),
       ],
     );
     if (!answer) throw new Error("The promise judge gave no answer");
+    if (left?.choice === "nothing" && left.confidence >= NOTHING_LEFT_MIN_CONFIDENCE) return false;
+    if (isPromised) return true;
     return answer.choice === "takes_on" && answer.confidence >= PROMISE_MIN_CONFIDENCE;
   };
 }
@@ -3514,7 +3549,7 @@ const LAST_WORDS_CHOICES = [
   {
     value: "nothing",
     description:
-      "It leaves nothing to do: a goodbye, thanks, chat, a feeling, or repeating or agreeing with what the assistant already has right",
+      "It leaves nothing to do: a goodbye, thanks, chat, a feeling, asking only that the assistant hang up, which has happened, or repeating or agreeing with what the assistant already has right",
   },
 ];
 /** In English and Spanish calls, open requests scored 0.64 and more, goodbyes and chat 0.22 and less. */
@@ -3529,7 +3564,7 @@ export function createLastWordsJudge(options: DecisionsOptions): LastWordsJudge 
         [
           {
             role: "developer",
-            text: "A voice call between a user and her assistant. The user hung up right after their last turn, so nobody answered it.",
+            text: `A voice call between a user and her assistant. The user hung up right after their last turn, so nobody answered it. ${CALL_OVER}`,
           },
           ...dialogue,
         ],

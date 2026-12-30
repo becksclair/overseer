@@ -38,6 +38,7 @@ type PhoneLineSettingsRow = {
   kate_surname: string;
   owner_phone_numbers_json: string;
   owner_number_test_bypass: number;
+  verify_owner_number: number;
   pa_calendar_name: string;
   pa_calendar_id: string | null;
   answer_ring_delay: number;
@@ -82,6 +83,11 @@ export function migratePhoneLineSettings(database: Database): void {
     .query<{ name: string }, []>(`PRAGMA table_info(phone_line_settings)`)
     .all();
   const hasColumn = (name: string) => existingColumns.some((column) => column.name === name);
+  if (!hasColumn("verify_owner_number")) {
+    database.exec(
+      `ALTER TABLE phone_line_settings ADD COLUMN verify_owner_number INTEGER NOT NULL DEFAULT 0 CHECK (verify_owner_number IN (0, 1))`,
+    );
+  }
   if (!hasColumn("audio_backend")) {
     database.exec(
       `ALTER TABLE phone_line_settings ADD COLUMN audio_backend TEXT NOT NULL DEFAULT 'auto' CHECK (audio_backend IN ('auto', 'native', 'vocalis'))`,
@@ -165,6 +171,7 @@ export function readPhoneLineSettings(database: Database): PhoneLineSettingsReco
         kate_surname,
         owner_phone_numbers_json,
         owner_number_test_bypass,
+        verify_owner_number,
         pa_calendar_name,
         pa_calendar_id,
         answer_ring_delay,
@@ -190,6 +197,7 @@ export function readPhoneLineSettings(database: Database): PhoneLineSettingsReco
     kateSurname: row.kate_surname,
     ownerPhoneNumbers: JSON.parse(row.owner_phone_numbers_json),
     ownerNumberTestBypass: row.owner_number_test_bypass === 1,
+    askOwnerPassphrase: row.verify_owner_number === 1,
     paCalendarName: row.pa_calendar_name,
     paCalendarId: row.pa_calendar_id,
     answerRingDelay: row.answer_ring_delay,
@@ -222,6 +230,7 @@ export function writePhoneLineSettings(
     );
   }
   const dedupedNumbers = [...new Set(next.ownerPhoneNumbers)];
+  const nextAskOwnerPassphrase = next.askOwnerPassphrase ?? current.askOwnerPassphrase;
   const nextAudioBackend = next.audioBackend ?? current.audioBackend;
   const nextFullLineDeviceId =
     next.fullLineDeviceId !== undefined ? next.fullLineDeviceId : current.fullLineDeviceId;
@@ -246,6 +255,7 @@ export function writePhoneLineSettings(
            kate_surname = ?,
            owner_phone_numbers_json = ?,
            owner_number_test_bypass = ?,
+           verify_owner_number = ?,
            pa_calendar_name = ?,
            pa_calendar_id = ?,
            answer_ring_delay = ?,
@@ -268,6 +278,7 @@ export function writePhoneLineSettings(
       next.kateSurname,
       JSON.stringify(dedupedNumbers),
       next.ownerNumberTestBypass ? 1 : 0,
+      nextAskOwnerPassphrase ? 1 : 0,
       next.paCalendarName,
       next.paCalendarId,
       next.answerRingDelay,
@@ -287,6 +298,7 @@ export function writePhoneLineSettings(
   }
   return {
     ...next,
+    askOwnerPassphrase: nextAskOwnerPassphrase,
     audioBackend: nextAudioBackend,
     fullLineDeviceId: nextFullLineDeviceId,
     outboundCompanionDeviceId: nextOutboundCompanionDeviceId,
@@ -319,6 +331,7 @@ export function restorePhoneLineSettings(
            kate_surname = ?,
            owner_phone_numbers_json = ?,
            owner_number_test_bypass = ?,
+           verify_owner_number = ?,
            pa_calendar_name = ?,
            pa_calendar_id = ?,
            answer_ring_delay = ?,
@@ -341,6 +354,7 @@ export function restorePhoneLineSettings(
       previous.kateSurname,
       JSON.stringify(previous.ownerPhoneNumbers),
       previous.ownerNumberTestBypass ? 1 : 0,
+      previous.askOwnerPassphrase ? 1 : 0,
       previous.paCalendarName,
       previous.paCalendarId,
       previous.answerRingDelay,

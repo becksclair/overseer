@@ -38,6 +38,7 @@ export type AndroidPhoneLineDraft = {
   kateSurname: string;
   ownerPhoneNumbers: string[];
   ownerNumberTestBypass: boolean;
+  askOwnerPassphrase?: boolean;
   paCalendarName: string;
   paCalendarId: string | null;
   answerRingDelay: number;
@@ -107,6 +108,7 @@ export function buildAndroidPhoneLineUpdate(
     kateSurname: draft.kateSurname,
     ownerPhoneNumbers: draft.ownerPhoneNumbers,
     ownerNumberTestBypass: draft.ownerNumberTestBypass,
+    askOwnerPassphrase: draft.askOwnerPassphrase,
     paCalendarName: draft.paCalendarName,
     paCalendarId: draft.paCalendarId,
     answerRingDelay: draft.answerRingDelay,
@@ -405,6 +407,22 @@ export async function renderAndroidPhoneLineSettings(options: {
     passphraseRow.append(passphraseInput, clearButton);
     passphraseGroup.append(passphraseLabel, passphraseRow);
 
+    const askPassphraseInput = document.createElement("input");
+    askPassphraseInput.id = "android-phone-ask-passphrase";
+    askPassphraseInput.checked = !!current.askOwnerPassphrase;
+    const askPassphrase = document.createElement("div");
+    askPassphrase.className = "phone-line-toggle-group";
+    const askPassphraseHint = document.createElement("small");
+    askPassphraseHint.id = "android-phone-ask-passphrase-hint";
+    askPassphraseHint.className = "settings-note";
+    askPassphraseHint.textContent =
+      "Off: a call from your own number is yours from the first word. On: from the next call, it stays locked until you say your passphrase, or counts as anyone's if none is saved.";
+    askPassphraseInput.setAttribute("aria-describedby", askPassphraseHint.id);
+    askPassphrase.append(
+      toggleRow("Ask for the passphrase when I call from my own number", askPassphraseInput),
+      askPassphraseHint,
+    );
+
     const bypassInput = document.createElement("input");
     bypassInput.checked = current.ownerNumberTestBypass;
 
@@ -488,6 +506,7 @@ export async function renderAndroidPhoneLineSettings(options: {
         kateSurname: kateSurname.value,
         ownerPhoneNumbers: [...ownerNumbers],
         ownerNumberTestBypass: bypassInput.checked,
+        askOwnerPassphrase: askPassphraseInput.checked,
         paCalendarName: paCalendarName.value,
         paCalendarId: current.paCalendarId,
         answerRingDelay: Number.isNaN(parsedDelay) ? -1 : parsedDelay,
@@ -513,6 +532,7 @@ export async function renderAndroidPhoneLineSettings(options: {
         addButton,
         passphraseInput,
         clearButton,
+        askPassphraseInput,
         bypassInput,
         paCalendarName,
         ringDelay,
@@ -535,10 +555,13 @@ export async function renderAndroidPhoneLineSettings(options: {
         payload = buildAndroidPhoneLineUpdate(current.revision, readDraft(), { clearPassphrase });
         // A phone choice can skip revisions. Preserve edits made elsewhere to untouched fields.
         if (initial !== current) {
+          // The service leaves this switch out while it is off.
+          const opened = { ...initial, askOwnerPassphrase: !!initial.askOwnerPassphrase };
+          const latest = { ...current, askOwnerPassphrase: !!current.askOwnerPassphrase };
           for (const key of Object.keys(payload) as (keyof PhoneLineSettingsUpdate)[]) {
             if (key === "expectedRevision" || key === "ownerPassphrase") continue;
-            const before = JSON.stringify(initial[key]);
-            const saved = JSON.stringify(current[key]);
+            const before = JSON.stringify(opened[key]);
+            const saved = JSON.stringify(latest[key]);
             const draft = JSON.stringify(payload[key]);
             if (before === saved || draft === saved) continue;
             if (draft !== before) {
@@ -548,7 +571,7 @@ export async function renderAndroidPhoneLineSettings(options: {
               );
               return;
             }
-            Object.assign(payload, { [key]: current[key] });
+            Object.assign(payload, { [key]: latest[key] });
           }
         }
       } catch (error) {
@@ -636,6 +659,7 @@ export async function renderAndroidPhoneLineSettings(options: {
         "android-phone-security-title",
         "Owner verification & testing",
         numbersGroup,
+        askPassphrase,
         passphraseGroup,
         toggleRow("Treat owner number as external caller (test mode)", bypassInput),
       ),

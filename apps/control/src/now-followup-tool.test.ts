@@ -165,8 +165,7 @@ test("sanitizes newline, markdown, comment and token injection in formatted bull
   expect(bullet).not.toContain("```");
   expect(bullet).not.toContain("<!--");
   expect(bullet).not.toContain("-->");
-  expect(bullet).not.toContain("ES91");
-  expect(bullet).not.toContain("12345678Z");
+  expect(bullet).toContain("ES91 2100 0418 4502 0005 1332 12345678Z");
   expect(bullet).not.toContain("op://");
   expect(bullet).not.toContain("hunter2");
   expect(bullet).toContain("[REDACTED]");
@@ -205,21 +204,23 @@ test("appends scrubbed sanitized bullets to Now.md while keeping the caller phon
     source: "now_followup",
     data: { path: NOW_FOLLOWUP_NOTE_PATH, section: "Needs review" },
   });
-  const bullet = (result as { data: { bullet: string } }).data.bullet;
-  expect(bullet).not.toContain("\n");
+  // The owner's note keeps their numbers. What goes back to the call has none of them.
+  const returned = (result as { data: { bullet: string } }).data.bullet;
+  expect(returned).toContain("(Marta, +34 912 345 678)");
+  expect(returned).not.toMatch(/ES91|12345678Z|hunter2/u);
+
+  const file = local.read(NOW_FOLLOWUP_NOTE_PATH);
+  const bullet = file.split("\n").at(-2)!;
   expect(bullet).toContain("(Marta, +34 912 345 678)");
   expect(bullet).toContain("[REDACTED]");
   expect(bullet).not.toContain("```");
   expect(bullet).not.toContain("<!--");
-  expect(bullet).not.toContain("ES91");
-  expect(bullet).not.toContain("12345678Z");
+  expect(bullet).toContain("ES91 2100 0418 4502 0005 1332 12345678Z");
   expect(bullet).not.toContain("op://");
   expect(bullet).not.toContain("hunter2");
 
-  const file = local.read(NOW_FOLLOWUP_NOTE_PATH);
   expect(file).toBe(`# Now\n\n## Needs review\n- existing\n${bullet}\n`);
   expect(file).not.toContain("\n## Banking");
-  expect(file).not.toContain("ES91 2100");
   expect(file).not.toContain("hunter2");
   expect(file).not.toContain("op://");
 });
@@ -681,7 +682,7 @@ test("resolveFollowup checks off exact tracked bullet, hides it from summarizeNo
   const trackingId = "errand_bike_99";
   await writer!.upsertFollowup({
     section: "Waiting",
-    entry: "Taller Norte · awaiting quote callback",
+    entry: "Taller Norte · awaiting quote callback. Código de verificación: 4471, el jueves",
     caller: "Taller Norte",
     phoneNumber: "+34900111222",
     trackingId,
@@ -690,17 +691,21 @@ test("resolveFollowup checks off exact tracked bullet, hides it from summarizeNo
   // Before resolution, summarizeNowFollowups lists BOTH manual item and tracked errand.
   const openBefore = summarizeNowFollowups(local.read(NOW_FOLLOWUP_NOTE_PATH));
   expect(openBefore.some((line) => line.includes("Taller Norte"))).toBe(true);
+  // A briefing for a call is made from these.
+  expect(openBefore.join()).not.toContain("4471");
   expect(openBefore.some((line) => line.includes("manual waiting item"))).toBe(true);
 
   const resolved = await writer!.resolveFollowup({
     trackingId,
-    resolutionNote: "Confirmed 52,50 € ready at 18:00 (secret password: hunter2)",
+    resolutionNote:
+      "Confirmed 52,50 € ready at 18:00. PIN: 5582, at the gate (secret password: hunter2)",
     targetMode: "check_off",
   });
   expect(resolved).toMatchObject({ ok: true, alreadyResolved: false });
   const afterResolve = local.read(NOW_FOLLOWUP_NOTE_PATH);
   expect(afterResolve).toContain("- [x] [2026-12-18 09:05]");
-  expect(afterResolve).toContain("Confirmed 52,50 € ready at 18:00");
+  expect(afterResolve).toContain("Código de verificación: 4471, el jueves");
+  expect(afterResolve).toContain("Confirmed 52,50 € ready at 18:00. PIN: 5582, at the gate");
   expect(afterResolve).not.toContain("hunter2");
   expect(afterResolve).toContain("- manual waiting item");
   expect(afterResolve).toContain("- manual unrelated note");

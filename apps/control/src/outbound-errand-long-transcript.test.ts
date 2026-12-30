@@ -18,6 +18,7 @@ import { makeSettings } from "./outbound-errand-fixture.ts";
 
 const REPAIR_SHOP_NUMBER = "+34900111222";
 const SYNTHETIC_IBAN = "ES91 2100 0418 4502 0005 1332";
+const SYNTHETIC_CARD = "4111 1111 1111 1111";
 const LONG_TURN_ID = "evt-long-turn";
 const NOW = "2026-12-19T10:30:00.000Z";
 const EARLY_WRONG_REF = "REF-OLD1";
@@ -106,7 +107,7 @@ function buildLongCallEvents(): { events: EventEnvelope[]; longTurnText: string 
 
   let longTurnText = "INICIO-LARGO ";
   while (longTurnText.length < 7975) longTurnText += "🚲 café ";
-  longTurnText += "FINAL-LARGO IBAN " + SYNTHETIC_IBAN + " COLA-FINAL-LARGO password: hunter2";
+  longTurnText += `FINAL-LARGO CARD ${SYNTHETIC_CARD} COLA-FINAL-LARGO ${SYNTHETIC_IBAN} password: hunter2`;
   push("UserTurnFinal", longTurnText, LONG_TURN_ID);
 
   for (let turn = 0; turn < 210; turn += 1) {
@@ -211,15 +212,15 @@ describe("outbound errand long transcript preservation with SQLite", () => {
     const longChunksText = longChunks.map((entry) => entry.text).join("");
     expect(longChunksText).toContain("INICIO-LARGO");
     expect(longChunksText).toContain("FINAL-LARGO");
-    expect(longChunksText).toContain("COLA-FINAL-LARGO");
+    expect(longChunksText).toContain(`COLA-FINAL-LARGO ${SYNTHETIC_IBAN}`);
     expect(longChunksText.length).toBeGreaterThan(8_000);
-    const secretStart = longTurnText.indexOf(SYNTHETIC_IBAN);
+    const secretStart = longTurnText.indexOf(SYNTHETIC_CARD);
     expect(secretStart).toBeGreaterThan(0);
     expect(secretStart).toBeLessThan(8_000);
-    expect(secretStart + SYNTHETIC_IBAN.length).toBeGreaterThan(8_000);
+    expect(secretStart + SYNTHETIC_CARD.length).toBeGreaterThan(8_000);
 
     const transcriptSerialized = JSON.stringify(entries);
-    for (const forbidden of ["ES91", "2100 0418", "0005 1332", "hunter2"]) {
+    for (const forbidden of ["4111", "1111 1111", "hunter2"]) {
       expect(transcriptSerialized).not.toContain(forbidden);
     }
     expect(transcriptSerialized).toContain("[REDACTED]");

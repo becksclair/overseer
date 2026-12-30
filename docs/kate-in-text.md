@@ -105,7 +105,7 @@ All of it is saved in one transaction with the new binding (`continued-thread.ts
 
 **The chat's own choice in Settings** changes only the `chat` thread. An unfinished request keeps the model and effort it began with, and what was typed behind it begins on the new model, also after a restart. Only the chat's own helpers, waiting cards and phone errands hold its thread. A call and the work in the other lane do not.
 
-**A request from a call runs on the Brain's model in either lane.** The owner's unlocked phone line can use the free chat lane while work for a call on another device holds `work`. The `chat` thread of that session then begins on the Brain's model and effort, or changes to them, and goes back with the next typed request. If something of the chat holds its thread, the request takes the `work` lane and is held up there as usual.
+**A request from a call runs on the Brain's model in either lane.** The owner's own call to the phone line can use the free chat lane while work for a call on another device holds `work`. The `chat` thread of that session then begins on the Brain's model and effort, or changes to them, and goes back with the next typed request. If something of the chat holds its thread, the request takes the `work` lane and is held up there as usual.
 
 **What it costs.** The new model has nothing cached, so its first request writes the whole history to its cache.
 

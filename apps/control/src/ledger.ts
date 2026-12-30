@@ -3271,6 +3271,14 @@ export class Ledger {
     return this.session(sessionId).last_event_sequence;
   }
 
+  sessionCreatedAt(sessionId: string): string | undefined {
+    return this.database
+      .query<{ created_at: string }, [string]>(
+        "SELECT created_at FROM sessions WHERE session_id = ?",
+      )
+      .get(sessionId)?.created_at;
+  }
+
   /** When the event at `sequence` in a session was recorded, if it exists. */
   eventCreatedAt(sessionId: string, sequence: number): string | undefined {
     return (
