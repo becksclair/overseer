@@ -993,13 +993,13 @@ const OPERATES_SCREEN: Question = {
 
 /** Work for it would come back with words that she has to say herself, long after she could have. */
 const BY_SPEAKING =
-  "a request that the assistant meets just by speaking on this call, to the user or to somebody who is there with them, out of what it knows and hears, such as advice, a recipe, how to do something, a hello or a translation of what is being said. Something for somebody who is not there, such as a message, is no such request";
+  "a request that the assistant meets just by speaking on this call, to the user or to somebody who is there with them, out of what it knows and hears, such as advice, a recipe, how to do something, a hello or a translation of what is being said";
 const ACTIVE_CHOICES = [
   { value: "cancel", description: "Stop, abandon, or forget the work that is running" },
   {
     value: "steer",
     description:
-      "Add to, change, correct, or follow up on the running work, or ask for something else that needs the computer",
+      "Add to, change, correct, or follow up on the running work, or ask for something else that needs the computer, such as a message to somebody who is not there",
   },
   {
     value: "none",
@@ -1020,7 +1020,7 @@ const IDLE_CHOICES = [
   },
   {
     value: "none",
-    description: `Small talk, a backchannel, an unfinished thought, an opinion, a feeling, a question solely about the kind or name of the device this call comes from, a general-knowledge question the assistant can answer from what it knows, or a question about what was just said. Or ${BY_SPEAKING}`,
+    description: `Small talk, a backchannel, an unfinished thought, an opinion, a feeling, a question solely about the kind or name of the device this call comes from, a general-knowledge question the assistant can answer from what it knows, or a question about what was just said. Or ${BY_SPEAKING}. Something for somebody who is not there, such as a message, is no such request`,
   },
 ];
 
