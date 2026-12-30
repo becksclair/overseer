@@ -600,3 +600,11 @@ describe("phone line desktop wiring", () => {
     expect(forcedBlock).toContain(".phone-number-item");
   });
 });
+
+test("forwards the phone recording switch in either direction", () => {
+  for (const recordPhoneCalls of [true, false]) {
+    expect(buildPhoneLineUpdatePayload(2, baseDraft({ recordPhoneCalls })).recordPhoneCalls).toBe(
+      recordPhoneCalls,
+    );
+  }
+});

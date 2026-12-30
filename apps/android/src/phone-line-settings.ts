@@ -46,6 +46,7 @@ export type AndroidPhoneLineDraft = {
   fullLineDeviceId?: string | null;
   outboundCompanionDeviceId?: string | null;
   defaultOutboundDeviceRole?: PhoneLineOutboundDeviceRole;
+  recordPhoneCalls?: boolean;
   allowBluetoothListenIn?: boolean;
   passphraseInput: string;
 };
@@ -119,6 +120,7 @@ export function buildAndroidPhoneLineUpdate(
     ...(draft.defaultOutboundDeviceRole !== undefined
       ? { defaultOutboundDeviceRole: draft.defaultOutboundDeviceRole }
       : {}),
+    ...(draft.recordPhoneCalls !== undefined && { recordPhoneCalls: draft.recordPhoneCalls }),
     ...(draft.allowBluetoothListenIn !== undefined
       ? { allowBluetoothListenIn: draft.allowBluetoothListenIn }
       : {}),
@@ -451,6 +453,21 @@ export async function renderAndroidPhoneLineSettings(options: {
       );
     }
 
+    const record = document.createElement("input");
+    record.id = "android-phone-record";
+    record.checked = !current.recordingUnavailable && !!current.recordPhoneCalls;
+    record.disabled = !!current.recordingUnavailable;
+    const recording = document.createElement("div");
+    recording.className = "phone-line-toggle-group";
+    const note = document.createElement("small");
+    note.id = "android-phone-record-note";
+    note.className = "settings-note";
+    note.textContent = current.recordingUnavailable
+      ? "Recording is unavailable with Zero Data Retention."
+      : "Starting with your next call, save both voices until you delete the recording.";
+    record.setAttribute("aria-describedby", note.id);
+    recording.append(toggleRow("Record phone calls", record), note);
+
     const bluetoothListenInInput = document.createElement("input");
     bluetoothListenInInput.id = "android-phone-allow-bluetooth-listen-in";
     bluetoothListenInInput.checked = current.allowBluetoothListenIn;
@@ -497,6 +514,7 @@ export async function renderAndroidPhoneLineSettings(options: {
         fullLineDeviceId: current.fullLineDeviceId,
         outboundCompanionDeviceId: current.outboundCompanionDeviceId,
         defaultOutboundDeviceRole: current.defaultOutboundDeviceRole,
+        ...(!current.recordingUnavailable && { recordPhoneCalls: record.checked }),
         allowBluetoothListenIn: bluetoothListenInInput.checked,
         passphraseInput: passphraseInput.value,
       };
@@ -519,6 +537,7 @@ export async function renderAndroidPhoneLineSettings(options: {
         paCalendarName,
         ringDelay,
         audioBackendSelect,
+        ...(!current.recordingUnavailable ? [record] : []),
         bluetoothListenInInput,
         saveButton,
       ]) {
@@ -620,6 +639,7 @@ export async function renderAndroidPhoneLineSettings(options: {
         "android-phone-audio-title",
         "Call audio",
         labelledControl("Sound of calls", audioBackendSelect),
+        recording,
         bluetoothListenIn,
       ),
       settingsCard(

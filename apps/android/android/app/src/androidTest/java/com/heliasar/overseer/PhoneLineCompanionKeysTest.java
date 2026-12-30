@@ -54,7 +54,7 @@ public class PhoneLineCompanionKeysTest {
         PhoneLineCallController line = companionPhone();
         shell("appops set " + context.getPackageName() + " MANAGE_ONGOING_CALLS allow");
 
-        String token = line.companionCall.arm("companion-test", System.currentTimeMillis());
+        String token = line.companionCall.arm("companion-test");
         telecom.placeCall(Uri.fromParts("tel", NUMBER, null), PhoneLineCompanionCall.dialExtras(token));
         until(() -> stateIs(line, Call.STATE_ACTIVE));
         assertFalse(line.hasBoundCall());
@@ -99,7 +99,7 @@ public class PhoneLineCompanionKeysTest {
     public void onlyTheAssistantsCallIsHungUpWhileTheOwnerSpeaksOnAnotherOne() throws Exception {
         PhoneLineCallController line = companionPhone();
         shell("appops set " + context.getPackageName() + " MANAGE_ONGOING_CALLS allow");
-        String token = line.companionCall.arm("companion-test", System.currentTimeMillis());
+        String token = line.companionCall.arm("companion-test");
         telecom.placeCall(Uri.fromParts("tel", NUMBER, null), PhoneLineCompanionCall.dialExtras(token));
         until(() -> stateIs(line, Call.STATE_ACTIVE));
 
@@ -131,7 +131,7 @@ public class PhoneLineCompanionKeysTest {
             // It begins with the last state, which can be the end of the call before.
             until(() -> radio.last != null);
             assertTrue(guard.armOutboundCall("companion-test", "+15550100", System.currentTimeMillis()));
-            String token = line.companionCall.arm("companion-test", System.currentTimeMillis());
+            String token = line.companionCall.arm("companion-test");
             telecom.placeCall(Uri.fromParts("tel", NUMBER, null), PhoneLineCompanionCall.dialExtras(token));
             until(() -> guard.isOverseerOwnedActive() && stateIs(line, Call.STATE_ACTIVE));
             assertTrue(hasLine.getAsBoolean());
@@ -163,7 +163,7 @@ public class PhoneLineCompanionKeysTest {
         shell("appops set " + context.getPackageName() + " MANAGE_ONGOING_CALLS allow");
 
         // A dial request that never became a call is still waiting for its token.
-        line.companionCall.arm("companion-unused", System.currentTimeMillis());
+        line.companionCall.arm("companion-unused");
         telecom.placeCall(Uri.fromParts("tel", NUMBER, null), new Bundle());
         until(() -> shell("dumpsys telecom").contains(PhoneLineCompanionInCallService.class.getSimpleName()));
         until(telecom::isInCall);
@@ -171,6 +171,30 @@ public class PhoneLineCompanionKeysTest {
 
         assertNull(line.companionKeys);
         assertNull(line.companionCallStatus());
+    }
+
+    /**
+     * Telecom offers its calls only to the services it bound for the first one, until about 2 s after
+     * the last. The owner's call is still there, so that no such delay decides the result.
+     */
+    @Test
+    public void theAssistantsCallIsHandedOverWhenTheOwnersCameFirst() throws Exception {
+        PhoneLineCallController line = companionPhone();
+        shell("appops set " + context.getPackageName() + " MANAGE_ONGOING_CALLS allow");
+        // Otherwise the binding or the dial request of another test could stand in for this one.
+        line.companionCall.disarm();
+        until(() -> !isServiceBound());
+
+        telecom.placeCall(Uri.fromParts("tel", OWNERS_NUMBER, null), new Bundle());
+        // Telecom refuses a second call while this one is still dialling.
+        until(() -> shell("dumpsys telecom").contains("state=ACTIVE"));
+
+        String token = line.companionCall.arm("companion-test");
+        telecom.placeCall(Uri.fromParts("tel", NUMBER, null), PhoneLineCompanionCall.dialExtras(token));
+        until(() -> stateIs(line, Call.STATE_ACTIVE));
+
+        assertTrue(line.endCall("companion-test", "test", true).ok());
+        until(() -> stateIs(line, Call.STATE_DISCONNECTED));
     }
 
     /** Needs a running Shizuku that has granted its permission to this app. */
@@ -228,6 +252,11 @@ public class PhoneLineCompanionKeysTest {
         return context.getSystemService(AppOpsManager.class).unsafeCheckOpNoThrow(
             "android:manage_ongoing_calls", Process.myUid(), context.getPackageName()
         ) == AppOpsManager.MODE_ALLOWED;
+    }
+
+    private boolean isServiceBound() {
+        String service = context.getPackageName() + "/" + PhoneLineCompanionInCallService.class.getName();
+        return shell("dumpsys activity services " + service).contains("ServiceRecord{");
     }
 
     private static boolean stateIs(PhoneLineCallController line, int state) {

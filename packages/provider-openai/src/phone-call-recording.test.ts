@@ -49,6 +49,8 @@ type GatewayOptions = ConstructorParameters<typeof OpenAiLiveGateway>[0];
 
 type TestCallOptions = {
   recordCalls?: boolean;
+  standardStorage?: boolean;
+  phoneHooks?: Pick<GatewayOptions, "onPhoneRecordingClosed" | "onPhoneRecordingStarted">;
   allowPhoneCallRecording?: boolean;
   sessionChannel?: "standard" | "phone_call";
   callDirection?: "inbound" | "outbound";
@@ -82,7 +84,8 @@ async function setupCall(options: TestCallOptions = {}) {
 
   const gateway = new OpenAiLiveGateway({
     apiKey: "test-key",
-    recordCalls: options.recordCalls,
+    recordCalls: options.standardStorage ?? options.recordCalls,
+    ...options.phoneHooks,
     allowPhoneCallRecording: options.allowPhoneCallRecording,
     timing: {
       recordingPollMs: 2,
@@ -156,6 +159,7 @@ async function setupCall(options: TestCallOptions = {}) {
   });
 
   await gateway.createCall({
+    recordCalls: options.recordCalls,
     voiceSessionId: "sess-phone",
     sdp: "v=0\r\n",
     ...(options.sessionChannel ? { sessionChannel: options.sessionChannel } : {}),
@@ -205,6 +209,30 @@ describe("phone call recording policy", () => {
       expect(contentRequest?.url).toBe(
         "https://api.openai.com/v1/live/sessions/live_phone_1/content",
       );
+    } finally {
+      ctx.gateway.closeAll();
+    }
+  });
+
+  test("a phone recording needs no standard storage and enables no owner forks", async () => {
+    const events: string[] = [];
+    const ctx = await setupCall({
+      recordCalls: true,
+      standardStorage: false,
+      phoneHooks: {
+        onPhoneRecordingStarted: (session, provider) => events.push(session, provider),
+        onPhoneRecordingClosed: (provider) => events.push(provider),
+      },
+      sessionChannel: "phone_call",
+      allowPhoneCallRecording: true,
+    });
+    try {
+      expect(ctx.gateway.recordCallsEnabled).toBe(false);
+      const post = ctx.requests.find((r) => r.url.endsWith("/v1/live/sessions"));
+      expect(post?.body?.session).toMatchObject({ store: true });
+      ctx.gateway.closeCall("sess-phone");
+      expect(events).toEqual(["sess-phone", "live_phone_1", "live_phone_1"]);
+      expect(ctx.recordings).toHaveLength(0);
     } finally {
       ctx.gateway.closeAll();
     }

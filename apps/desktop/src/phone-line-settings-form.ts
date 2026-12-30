@@ -41,6 +41,7 @@ export type PhoneLineDraft = {
   fullLineDeviceId?: string | null;
   outboundCompanionDeviceId?: string | null;
   defaultOutboundDeviceRole?: PhoneLineOutboundDeviceRole;
+  recordPhoneCalls?: boolean;
   allowBluetoothListenIn?: boolean;
   passphraseInput: string;
 };
@@ -158,6 +159,7 @@ export function buildPhoneLineUpdatePayload(
     ...(draft.defaultOutboundDeviceRole !== undefined
       ? { defaultOutboundDeviceRole: draft.defaultOutboundDeviceRole }
       : {}),
+    ...(draft.recordPhoneCalls !== undefined && { recordPhoneCalls: draft.recordPhoneCalls }),
     ...(draft.allowBluetoothListenIn !== undefined
       ? { allowBluetoothListenIn: draft.allowBluetoothListenIn }
       : {}),

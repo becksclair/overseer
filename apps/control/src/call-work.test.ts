@@ -131,6 +131,15 @@ async function setup({
             return outcomes(work.ledger, "line").some(({ taskId }) => taskId === own?.taskId);
           });
         },
+        /** Hands over more while she is at work for the call. */
+        adds: (instruction: string) =>
+          runtime.handleOpenAiFunctionCall({
+            voiceSessionId: "line",
+            providerSessionId,
+            providerCallId: instruction,
+            name: "steer_operator",
+            instruction,
+          }),
         says(role: "user" | "assistant", text: string, startMs: number) {
           runtime.recordVoiceTurn({
             voiceSessionId: "line",
@@ -143,6 +152,11 @@ async function setup({
         hangUp: async () => {
           const ended = { sessionId: "line", connectionEpoch: socket.epoch };
           expect((await openAiCall(runtime, "DELETE", ended)).ok).toBe(true);
+        },
+        /** The phone lets go of the line. */
+        async leaves() {
+          socket.close();
+          await socket.closed;
         },
       };
     },
@@ -931,6 +945,27 @@ for (const direction of ["inbound", "outbound"] as const)
     if (direction === "outbound") expect(messages()).toEqual(reports());
   });
 
+test("a hang-up counts as done when the phone lets go of the line before it confirms it", async () => {
+  let hangsUp: () => Promise<void>;
+  const { work, places, rings, reports } = await setup({
+    phoneCallControl: { endCall: () => hangsUp(), async sendDtmf() {} },
+  });
+  await places();
+  const call = await rings("outbound");
+  hangsUp = async () => {
+    // Somebody is still speaking, and that reaches the work as it hangs up.
+    void call.adds("They say it is a pleasure.");
+    await call.hangUp();
+    await call.leaves();
+  };
+  await call.ask("They can lift it at nine.", [HANG_UP, { says: FOUND }]);
+  await until(() => reports().some((text) => text.includes(FOUND)));
+  const read = work.exchange().join("\n");
+  expect(read).toContain(AFTER_CALL_WITH_OTHERS);
+  expect(read).not.toContain("no longer active");
+  expect(read).toContain("a pleasure");
+});
+
 test("the report of a call does not wait for good, and what it lacks is told after it", async () => {
   const { work, places, rings, reports, told } = await setup({ callWorkWaitMs: 1 });
   await places();
@@ -1245,6 +1280,7 @@ test("what comes late of one call has nothing of another call in the same sessio
   await until(() => told().length > 0);
   expect(told()).toEqual(["Done: The tide is high at six"]);
   const late = given.at(-1)!;
+  expect(late.actions).toBeUndefined();
   expect([late.place, late.goal, late.toldAlready]).toEqual([undefined, undefined, undefined]);
 });
 
@@ -1277,6 +1313,7 @@ test("the report of a call has nothing of a later call in its session that ended
   expect(told()).toEqual(["Done: The tide is high at six"]);
   // Nor does the other call pass for the one that the errand was about.
   const late = given.find(({ isPartOfReport }) => !isPartOfReport)!;
+  expect(late.actions).toBeUndefined();
   expect([late.place, late.goal, late.toldAlready]).toEqual([undefined, undefined, undefined]);
 });
 
@@ -1324,6 +1361,7 @@ test("what comes late waits until the report has reached the inbox, and goes by 
   const [report] = phoneErrands.listInboxItems({ kind: "call_summary" });
   expect(late()).toHaveLength(1);
   expect(late()[0]!.toldAlready).toContain(report!.summary);
+  expect(late()[0]!.actions?.endedBy).toBe("assistant");
 });
 
 test.each([
@@ -1564,6 +1602,7 @@ for (const who of ["she", "the yard"])
     const exchange = work.exchange().join("\n");
     expect(exchange).toContain("nobody is on the line any more");
     expect(exchange).toContain("Venue: Friday at five is booked for you.");
+    if (who === "she") expect(exchange.replaceAll("\\", "")).toContain('"endedBy":"assistant"');
     // It has what the work of the call had, and neither the line nor the owner's computer.
     expect(exchange.split("There is no such tool here")).toHaveLength(3);
   });
@@ -1626,6 +1665,7 @@ test("whoever writes the report knows which finding is the last look at the cale
   work.follow([{ says: SAVED }]);
   await call.hangUp();
   await until(() => reports().length > 0);
+  expect(given[0]!.actions?.endedBy).toBe("assistant");
   expect(given[0]!.findings).toEqual([
     OWN_ANSWER,
     { outcome: "unrecorded", text: SAVED, isLastLook: true },
@@ -1661,6 +1701,11 @@ test("a call that is still being summed up as the daemon ends is told once, summ
       asked.length > 1 ? RESULT : new Promise(() => {})
     ),
   });
+  await work.runtime.invokePhoneCallTool({
+    sessionId: "line",
+    name: "send_dtmf",
+    arguments: { digits: "76w83", purpose: "number" },
+  });
   work.follow([{ says: SAVED }]);
   await call.hangUp();
   await until(() => asked.length > 0);
@@ -1671,6 +1716,10 @@ test("a call that is still being summed up as the daemon ends is told once, summ
   expect(reports()).toEqual([expect.stringContaining(RESULT)]);
   // The next one knows the same of the call.
   expect(asked).toHaveLength(2);
+  expect(asked[0]!.actions?.keypad).toEqual([
+    { count: 4, purpose: "number", result: "sent", sentAs: "unknown" },
+  ]);
+  expect(asked[1]!.actions).toEqual(asked[0]!.actions);
   expect(asked[1]!.turns).toEqual(asked[0]!.turns);
   expect(asked[1]!.callClock).toBe(asked[0]!.callClock);
 });
@@ -2651,4 +2700,69 @@ test("what an earlier caller said matches no later caller to an open errand", as
   const other = await rings("inbound", "+34600555666");
   other.says("user", "Is anybody there?", 2_000);
   await matches(other, false);
+});
+
+test("the review and the report share the phone's results even on a silent call, without private keys", async () => {
+  const judged: unknown[] = [];
+  const summed: SummarizedCall[] = [];
+  let attempts = 0;
+  const { work, rings, reports } = await setup({
+    phoneCallControl: {
+      async endCall() {},
+      async sendDtmf() {
+        if (++attempts === 1) throw new Error("Send failed");
+        return { sentAs: attempts === 2 ? "network_key" : "audio_tone" };
+      },
+    },
+    judgeErrand: async (call) => {
+      judged.push(call);
+      return { verdict: "performed", commitment: "none" };
+    },
+    summarizeCall: async (call) => {
+      summed.push(call);
+      return "I tested both methods and hung up.";
+    },
+  });
+  const { runtime, ledger } = work;
+  const errand = await runtime.outboundErrands.executeOutboundErrand("mac", {
+    goal: "Test both ways to send the extension, then hang up.",
+    venueName: "Pier office",
+    phoneNumber: NUMBER,
+    mandate: { action: "information" },
+  });
+  expect(errand.status).toBe("dialing");
+  await rings("outbound");
+  await runtime.invokePhoneCallTool({
+    sessionId: "line",
+    name: "send_dtmf",
+    arguments: { digits: "invalid" },
+  });
+  for (const sendAs of [undefined, undefined, "audio_tone"])
+    await runtime.invokePhoneCallTool({
+      sessionId: "line",
+      name: "send_dtmf",
+      arguments: { digits: "84w29", purpose: "number", sendAs },
+    });
+  await runtime.invokePhoneCallTool({
+    sessionId: "line",
+    name: "end_phone_call",
+    arguments: { reason: "Test 8429 finished" },
+  });
+  await until(() => reports().length > 0);
+  const keypad = [
+    { count: 4, purpose: "number", result: "failed" },
+    { count: 4, purpose: "number", result: "sent", sentAs: "network_key" },
+    { count: 4, purpose: "number", result: "sent", sentAs: "audio_tone" },
+  ];
+  const actions = { endedBy: "assistant", hangup: "completed", keypad };
+  const ending = ledger.phoneErrands.callEnding("line");
+  expect(ending).toMatchObject({ by: "assistant", keysPressed: 8, keypad });
+  expect(judged).toMatchObject([{ turns: [], keysPressed: 8, actions }]);
+  expect(summed).toMatchObject([{ turns: [], actions }]);
+  expect(JSON.stringify({ judged, summed, ending })).not.toMatch(/84w?29/u);
+  expect(ledger.phoneErrands.getErrand(errand.errandId)).toMatchObject({
+    state: "confirmed",
+    pendingQuestion: null,
+  });
+  expect(reports()[0]).toContain("I tested both methods and hung up.");
 });

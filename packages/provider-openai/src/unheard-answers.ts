@@ -271,6 +271,8 @@ export type UnheardAnswer = {
   isLeftToHer?: true | undefined;
   /** Only its arrival over their words is noted on this kind of call. Then it is let go. */
   isPassing?: boolean;
+  /** It was given to her as hers to know, since a machine was on the line. */
+  isKnowledge?: boolean;
   /** On some connection of the call she was told that it is open. */
   wasNoted?: true;
   /** Learns what is known of it, each time that changes, so that it can outlive this process. */

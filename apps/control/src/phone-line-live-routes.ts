@@ -612,6 +612,7 @@ export type RuntimePhoneLineLiveDeps = {
   getActiveRecord: () => ActivePhoneCallRuntimeRecord | undefined;
   getAuthState: (sessionId: string) => PhoneLineAuthState | undefined;
   getPersona: (sessionId: string) => { id: string; displayName: string } | undefined;
+  recording?: (sessionId: string) => boolean;
   getPhoneLineSettings: () => {
     martaSurname: string;
     kateSurname: string;
@@ -680,7 +681,7 @@ export function createRuntimePhoneLineLiveEndpoint(
         vocalis: vocalisHealth,
         ...(nativeAudio !== undefined ? { nativeAudio } : {}),
         ...(settings.audioBackend !== undefined ? { audioBackend: settings.audioBackend } : {}),
-        recordCalls: false,
+        recordCalls: deps.recording?.(active.sessionId) ?? false,
       });
     },
 

@@ -9,7 +9,10 @@ import {
  * Non-secret Phone Line settings persisted in SQLite.
  * The owner spoken passphrase is NEVER stored here — it lives encrypted in `PhoneLinePassphraseStore`.
  */
-export type PhoneLineSettingsRecord = Omit<PhoneLineSettings, "hasOwnerPassphrase" | "routing">;
+export type PhoneLineSettingsRecord = Omit<
+  PhoneLineSettings,
+  "hasOwnerPassphrase" | "routing" | "recordingUnavailable"
+>;
 export type PhoneLineSettingsWrite = Omit<
   PhoneLineSettingsRecord,
   | "revision"
@@ -45,12 +48,17 @@ type PhoneLineSettingsRow = {
   full_line_device_id: string | null;
   outbound_companion_device_id: string | null;
   default_outbound_device_role: string;
+  record_phone_calls: number;
   allow_bluetooth_listen_in: number;
   revision: number;
 };
 
 export function migratePhoneLineSettings(database: Database): void {
   database.exec(`
+    CREATE TABLE IF NOT EXISTS phone_recording_choices (
+      session_id TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE,
+      enabled INTEGER NOT NULL CHECK (enabled IN (0,1))
+    ) STRICT;
     CREATE TABLE IF NOT EXISTS phone_line_settings (
       singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
       inbound_persona_id TEXT NOT NULL,
@@ -96,6 +104,11 @@ export function migratePhoneLineSettings(database: Database): void {
   if (!hasColumn("default_outbound_device_role")) {
     database.exec(
       `ALTER TABLE phone_line_settings ADD COLUMN default_outbound_device_role TEXT NOT NULL DEFAULT 'auto' CHECK (default_outbound_device_role IN ('auto', 'full_line', 'outbound_companion'))`,
+    );
+  }
+  if (!hasColumn("record_phone_calls")) {
+    database.exec(
+      "ALTER TABLE phone_line_settings ADD COLUMN record_phone_calls INTEGER NOT NULL DEFAULT 0 CHECK (record_phone_calls IN (0, 1))",
     );
   }
   if (!hasColumn("allow_bluetooth_listen_in")) {
@@ -168,6 +181,7 @@ export function readPhoneLineSettings(database: Database): PhoneLineSettingsReco
         full_line_device_id,
         outbound_companion_device_id,
         default_outbound_device_role,
+        record_phone_calls,
         allow_bluetooth_listen_in,
         revision
       FROM phone_line_settings
@@ -193,6 +207,7 @@ export function readPhoneLineSettings(database: Database): PhoneLineSettingsReco
     fullLineDeviceId: row.full_line_device_id,
     outboundCompanionDeviceId: row.outbound_companion_device_id,
     defaultOutboundDeviceRole: row.default_outbound_device_role,
+    recordPhoneCalls: row.record_phone_calls === 1,
     allowBluetoothListenIn: row.allow_bluetooth_listen_in === 1,
     hasOwnerPassphrase: false,
   });
@@ -250,6 +265,7 @@ export function writePhoneLineSettings(
            full_line_device_id = ?,
            outbound_companion_device_id = ?,
            default_outbound_device_role = ?,
+           record_phone_calls = ?,
            allow_bluetooth_listen_in = ?,
            revision = revision + 1,
            updated_at = ?
@@ -272,6 +288,7 @@ export function writePhoneLineSettings(
       nextFullLineDeviceId,
       nextOutboundCompanionDeviceId,
       nextDefaultOutboundDeviceRole,
+      (next.recordPhoneCalls ?? current.recordPhoneCalls) ? 1 : 0,
       nextAllowBluetoothListenIn ? 1 : 0,
       new Date().toISOString(),
       expectedRevision,
@@ -288,6 +305,7 @@ export function writePhoneLineSettings(
     fullLineDeviceId: nextFullLineDeviceId,
     outboundCompanionDeviceId: nextOutboundCompanionDeviceId,
     defaultOutboundDeviceRole: nextDefaultOutboundDeviceRole,
+    recordPhoneCalls: next.recordPhoneCalls ?? current.recordPhoneCalls ?? false,
     allowBluetoothListenIn: nextAllowBluetoothListenIn,
     ownerPhoneNumbers: dedupedNumbers,
     revision: expectedRevision + 1,
@@ -323,6 +341,7 @@ export function restorePhoneLineSettings(
            full_line_device_id = ?,
            outbound_companion_device_id = ?,
            default_outbound_device_role = ?,
+           record_phone_calls = ?,
            allow_bluetooth_listen_in = ?,
            revision = revision + 1,
            updated_at = ?
@@ -345,6 +364,7 @@ export function restorePhoneLineSettings(
       previous.fullLineDeviceId ?? DEFAULT_PHONE_LINE_SETTINGS.fullLineDeviceId,
       previous.outboundCompanionDeviceId ?? DEFAULT_PHONE_LINE_SETTINGS.outboundCompanionDeviceId,
       previous.defaultOutboundDeviceRole ?? DEFAULT_PHONE_LINE_SETTINGS.defaultOutboundDeviceRole,
+      previous.recordPhoneCalls ? 1 : 0,
       (previous.allowBluetoothListenIn ?? DEFAULT_PHONE_LINE_SETTINGS.allowBluetoothListenIn)
         ? 1
         : 0,
