@@ -12,6 +12,7 @@ import { z } from "zod";
 import {
   Closed,
   ClosedPlaces,
+  NotNow,
   Refused,
   type ClosedPlacesOptions,
   type OpenedFile,
@@ -106,7 +107,7 @@ async function withinLimit<T>(
   const timer = setTimeout(
     () =>
       stuck.reject(
-        new Refused(
+        new NotNow(
           "It took too long. The system may be asking the owner on that computer's screen whether Overseer may open this.",
         ),
       ),
@@ -118,8 +119,7 @@ async function withinLimit<T>(
       stuck.promise,
     ]);
   } catch (error) {
-    if (limit.aborted && !(error instanceof Refused))
-      throw new Refused("It took too long to read.");
+    if (limit.aborted && !(error instanceof Refused)) throw new NotNow("It took too long to read.");
     throw error;
   } finally {
     clearTimeout(timer);
@@ -339,6 +339,8 @@ async function read(input: z.infer<typeof readSchema>, signal: AbortSignal, clos
 /** A file Kate gave a plugin worker. The worker holds only the reference, never the bytes. */
 export type HandedFile = {
   ref: string;
+  /** As it was named when it was handed over, so that it can be read again. */
+  from: string;
   name: string;
   /** Where the file comes from, as the owner reads it on an approval card. */
   location: string;
@@ -355,6 +357,9 @@ export type HandedFile = {
   /** Why a picture that needs such a copy has none. */
   noPhoto?: string;
 };
+
+/** What it takes to hand a worker the same file again. */
+export type NamedFile = Pick<HandedFile, "ref" | "from">;
 
 const SCHEME = "overseer-file:";
 /** A reference as a whole argument, or as the content of a data URI, perhaps copied from a result. */
@@ -409,14 +414,17 @@ async function handLocal(
   };
 }
 
-/** Reads the files Kate names for a plugin worker, or says why one cannot be handed over. */
+/**
+ * Reads the files Kate names for a plugin worker, or says why one cannot be handed over. `isForNow`:
+ * it can work later, such as once a phone is on again.
+ */
 export async function handFiles(
   requested: readonly string[],
   closed: ClosedPlacesOptions,
   signal?: AbortSignal,
   readUpload?: ReadUpload,
   readPhoneFile?: ReadPhoneFile,
-): Promise<{ files: HandedFile[] } | { refused: string }> {
+): Promise<{ files: HandedFile[] } | { refused: string; isForNow?: true }> {
   const files: HandedFile[] = [];
   let left = MAX_FILE_BYTES;
   for (const [index, named] of requested.entries()) {
@@ -432,13 +440,15 @@ export async function handFiles(
         ));
       files.push({
         ref: upload ? named : `${SCHEME}${index + 1}`,
+        from: named,
         ...file,
         bytes: bytes.length,
         base64: bytes.toString("base64"),
       });
       left -= bytes.length;
     } catch (error) {
-      return { refused: `"${named}" could not be handed over. ${explain(error)}` };
+      const refused = `"${named}" could not be handed over. ${explain(error)}`;
+      return { refused, ...(error instanceof NotNow && { isForNow: true }) };
     }
   }
   return { files };
@@ -468,6 +478,7 @@ export async function withPhotoCopies(files: readonly HandedFile[]): Promise<Han
     const { bytes, mime, ...size } = copy;
     all.push({
       ref: `${file.ref}-photo`,
+      from: file.from,
       name: file.name,
       location: `${file.location}, copy to send as a photo`,
       mime,
@@ -478,6 +489,10 @@ export async function withPhotoCopies(files: readonly HandedFile[]): Promise<Han
   }
   return all;
 }
+
+/** Whether the worker still has all of these. */
+export const holdsFiles = (files: readonly HandedFile[], named: readonly NamedFile[]) =>
+  named.every(({ ref }) => files.some((file) => file.ref === ref));
 
 const describeFile = ({ ref, name, mime, bytes, photo, noPhoto }: HandedFile) => {
   // Quoted, because a file can carry any text in its name.
@@ -522,8 +537,13 @@ function mapStrings<T>(value: T, map: (text: string) => string): T {
 /**
  * The arguments a plugin receives, with each file in place of its reference, and the ones the owner
  * reads, with its path. A reference to nothing is refused, so that it never goes out as a file.
+ * `used` has each file that the arguments name.
  */
-export function withHandedFiles<T>(value: T, files: readonly HandedFile[]): { sent: T; shown: T } {
+export function withHandedFiles<T>(
+  value: T,
+  files: readonly HandedFile[],
+): { sent: T; shown: T; used: HandedFile[] } {
+  const used = new Set<HandedFile>();
   const fill = (content: (file: HandedFile, prefix: string) => string) =>
     mapStrings(value, (text) => {
       const [, prefix = "", ref] = REFERENCE.exec(text) ?? [];
@@ -533,12 +553,14 @@ export function withHandedFiles<T>(value: T, files: readonly HandedFile[]): { se
         throw new Refused(
           `"${ref}" is not a file you hold. Files are handed over when a worker starts and are gone after a restart, so a new worker needs to be given it.`,
         );
+      used.add(file);
       return content(file, prefix);
     });
   return {
     sent: fill(({ base64 }, prefix) => prefix + base64),
     // Without the prefix, because the card leaves out the content of a data URI.
     shown: fill(({ location }) => location),
+    used: [...used],
   };
 }
 

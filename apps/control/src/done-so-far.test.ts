@@ -745,19 +745,19 @@ describe("a card that waits for what was asked for on the call", () => {
       expect(await next()).toHaveLength(2);
     });
 
-    test("is not followed if it had expired", async () => {
+    test("is known to the call a day later, and is not followed", async () => {
       const { work, starts, voice } = await cardIsUp();
       onTestFinished(() => void setSystemTime());
       setSystemTime(new Date(Date.now() + 25 * 60 * 60_000));
-      // Its worker goes on only once the card has closed.
+      // Its worker goes on once the card is put aside.
       const { database } = work.ledger;
       await until(
         () => !!database.query("SELECT 1 FROM brain_subagents WHERE status = 'completed'").get(),
       );
       await starts();
       await until(() => voice.created.length === 2);
+      await until(() => voice.noted.some(({ brief }) => brief.startsWith("Waiting")));
       expect(voice.cards).toEqual([]);
-      expect(voice.noted.filter(({ brief }) => brief.startsWith("Waiting"))).toEqual([]);
     });
 
     test("is followed as well if another one was up before it", async () => {
@@ -875,6 +875,13 @@ describe("a card that waits for what was asked for on the call", () => {
     );
     expect(controlPrompts("es-ES").approvalCardBrief({ ...change, openUntil })).toContain(
       ` Si no le da, sigue abierta hasta el ${openUntil} y luego se cierra sola, sin que se haya ${hecho} nada con ella.`,
+    );
+    const lasting = { ...change, staysOpen: true as const };
+    expect(controlPrompts("en").approvalCardBrief(lasting)).toContain(
+      " It stays open until they answer it, however long that takes.",
+    );
+    expect(controlPrompts("es-ES").approvalCardBrief(lasting)).toContain(
+      " Sigue abierta hasta que responda, tarde lo que tarde.",
     );
   });
 });

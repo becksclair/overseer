@@ -767,10 +767,15 @@ export class AskedByOwner {
   }
 
   /** The owner has approved a message on a card that told them for whom this person was taken. */
-  approved({ asked, unproven }: Match, plugin: string): void {
-    if (asked && unproven) this.known.add(plugin, nameKey(asked.to), unproven);
+  approved(match: Match, plugin: string): void {
+    const remembered = toRemember(match);
+    if (remembered) this.known.add(plugin, ...remembered);
   }
 }
+
+/** The name and who was taken to be meant, if only the owner's yes settles that. */
+export const toRemember = ({ asked, unproven }: Match): [string, Recipient] | undefined =>
+  asked && unproven && [nameKey(asked.to), unproven];
 
 /** For the worker that gets the job. The skills of a plugin tell it to ask the user first. */
 export const askedRule = ({ messages, actions }: OwnerAsked) =>
