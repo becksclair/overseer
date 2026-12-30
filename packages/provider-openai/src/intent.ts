@@ -5834,6 +5834,8 @@ export type ErrandReview = {
 /** Only observed results. Keypad sequences can contain private codes. */
 export type CallActions = Readonly<{
   endedBy: string;
+  /** Older calls kept only the total, without a breakdown by attempt. */
+  keysPressed?: number;
   hangup?: "completed" | "denied" | "held" | undefined;
   keypad?:
     | readonly {
@@ -6577,6 +6579,11 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
         task.confidence >= 0.75 &&
         performed &&
         performed.confidence >= 0.5 &&
+        !(
+          task.choice === "navigate" &&
+          performed.choice === "no" &&
+          ["menu", "voicemail"].includes(outcome)
+        ) &&
         certain &&
         standing.choice === "none" &&
         !(

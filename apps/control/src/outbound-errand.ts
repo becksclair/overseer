@@ -142,7 +142,14 @@ import type {
 import type { CallBackReader } from "./callback-reader.ts";
 import type { LaterCall } from "./fresh-call-notes.ts";
 import { callClock } from "./call-clock.ts";
-import { type CallEnding, endedBy, isPhoneStuck, type NoPickup, noPickup } from "./call-end.ts";
+import {
+  actionsOf,
+  type CallEnding,
+  endedBy,
+  isPhoneStuck,
+  type NoPickup,
+  noPickup,
+} from "./call-end.ts";
 import type { PhoneCallToolEvent } from "./phone-call-tools.ts";
 import type { CallNews, CallPhone, CallPhones } from "./call-phones.ts";
 import { zonedIso } from "./reminders.ts";
@@ -5193,10 +5200,11 @@ export class OutboundErrandOrchestrator {
     const active = this.#endingOrActive().find((call) => call.phoneSessionId === sessionId);
     if (!active || outcome === "idempotent") return;
     if (name === "end_phone_call") {
-      if (!active.isEndedByOwner) active.hangup = outcome;
+      if (event.reason && !active.isEndedByOwner) active.hangup = outcome;
       return;
     }
-    const count = digits?.replaceAll(/[,wW]/gu, "").length ?? 0;
+    if (!digits) return;
+    const count = digits.replaceAll(/[,wW]/gu, "").length;
     const result = outcome === "completed" ? "sent" : outcome === "held" ? "held" : "failed";
     if (result === "sent") active.keysPressed = (active.keysPressed ?? 0) + count;
     active.keypad = [
@@ -6801,11 +6809,8 @@ export class OutboundErrandOrchestrator {
       const { voiceTrouble = input.voiceTrouble } = active;
       const lineEnd = endedBy(active.callEnd);
       const hangup =
-        savedEnding?.hangup ??
-        active.hangup ??
-        (input.isEndedByHer && !active.isEndedByOwner ? "completed" : undefined);
+        active.hangup ?? (input.isEndedByHer && !active.isEndedByOwner ? "completed" : undefined);
       const by = (): CallEnding["by"] => {
-        if (savedEnding) return savedEnding.by;
         if (active.isEndedByOwner) return "owner";
         if (hangup === "completed")
           return lineEnd === "overseer" || lineEnd === "this_phone" || lineEnd === "unknown"
@@ -6820,9 +6825,28 @@ export class OutboundErrandOrchestrator {
           return "voice";
         return lineEnd;
       };
-      const actions = connected
-        ? { endedBy: by(), keypad: savedEnding?.keypad ?? active.keypad, hangup }
-        : undefined;
+      const ending: CallEnding | undefined =
+        savedEnding ??
+        (connected
+          ? {
+              by: by(),
+              voiceClosedBy: input.isEndedByHer
+                ? "assistant"
+                : input.isVoiceMissing
+                  ? "never_started"
+                  : input.voiceLostAtMs === undefined
+                    ? "phone"
+                    : "provider",
+              spokenTurns,
+              keysPressed,
+              keypad: active.keypad,
+              hangup,
+              firstSoundMs: active.firstSoundMs,
+              silentMs: input.voiceLostAtMs && nowDate.getTime() - input.voiceLostAtMs,
+              phoneSaid: active.callEnd,
+            }
+          : undefined);
+      const actions = ending && actionsOf(ending);
       const locale = this.#ownerLocale(active);
       const { label, lockScreen, title } = errandTexts(locale);
       const pendingOutcome = this.#store.pendingOutcome(active.phoneSessionId);
@@ -6904,30 +6928,11 @@ export class OutboundErrandOrchestrator {
         why,
         workAnswersOf(recorded),
       );
-      const ending: CallEnding | undefined = actions
-        ? {
-            by: actions.endedBy,
-            voiceClosedBy: input.isEndedByHer
-              ? "assistant"
-              : input.isVoiceMissing
-                ? "never_started"
-                : input.voiceLostAtMs === undefined
-                  ? "phone"
-                  : "provider",
-            spokenTurns,
-            keysPressed,
-            keypad: actions.keypad,
-            hangup,
-            firstSoundMs: active.firstSoundMs,
-            silentMs: input.voiceLostAtMs && nowDate.getTime() - input.voiceLostAtMs,
-            phoneSaid: active.callEnd,
-          }
-        : undefined;
       note("outbound_errand.call_ended", {
         errandId: active.errandId,
         phoneSessionId: active.phoneSessionId,
         connected,
-        ...(savedEnding ?? ending ?? { noPickup: why, phoneSaid: active.callEnd }),
+        ...(ending ?? { noPickup: why, phoneSaid: active.callEnd }),
       });
       // They may not want this call any more, so it takes their word to ring again.
       const isEndedHere =
@@ -7691,6 +7696,7 @@ export class OutboundErrandOrchestrator {
   ): Promise<string | undefined> {
     if (
       !call.actions?.keypad &&
+      !call.actions?.keysPressed &&
       !call.actions?.hangup &&
       !call.turns.some(({ speaker }) => speaker === "venue")
     )

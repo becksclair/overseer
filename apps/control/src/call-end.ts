@@ -96,6 +96,13 @@ export type CallEnding = {
   phoneSaid?: PhoneLineCallEnd | undefined;
 };
 
+export const actionsOf = ({ by, keypad, keysPressed, hangup }: CallEnding): CallActions => ({
+  endedBy: by,
+  hangup,
+  keypad,
+  ...(!keypad && keysPressed > 0 && { keysPressed }),
+});
+
 export function endedBy(end: PhoneLineCallEnd | undefined): EndedBy {
   if (!end) return "unknown";
   const { cause, disconnectCause } = end;

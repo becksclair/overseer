@@ -1242,6 +1242,7 @@ test("what comes late of one call has nothing of another call in the same sessio
   await until(() => told().length > 0);
   expect(told()).toEqual(["Done: The tide is high at six"]);
   const late = given.at(-1)!;
+  expect(late.actions).toBeUndefined();
   expect([late.place, late.goal, late.toldAlready]).toEqual([undefined, undefined, undefined]);
 });
 
@@ -1274,6 +1275,7 @@ test("the report of a call has nothing of a later call in its session that ended
   expect(told()).toEqual(["Done: The tide is high at six"]);
   // Nor does the other call pass for the one that the errand was about.
   const late = given.find(({ isPartOfReport }) => !isPartOfReport)!;
+  expect(late.actions).toBeUndefined();
   expect([late.place, late.goal, late.toldAlready]).toEqual([undefined, undefined, undefined]);
 });
 
@@ -1321,6 +1323,7 @@ test("what comes late waits until the report has reached the inbox, and goes by 
   const [report] = phoneErrands.listInboxItems({ kind: "call_summary" });
   expect(late()).toHaveLength(1);
   expect(late()[0]!.toldAlready).toContain(report!.summary);
+  expect(late()[0]!.actions?.endedBy).toBe("assistant");
 });
 
 test.each([
@@ -2691,6 +2694,11 @@ test("the review and the report share the phone's results even on a silent call,
   });
   expect(errand.status).toBe("dialing");
   await rings("outbound");
+  await runtime.invokePhoneCallTool({
+    sessionId: "line",
+    name: "send_dtmf",
+    arguments: { digits: "invalid" },
+  });
   for (const sendAs of [undefined, undefined, "audio_tone"])
     await runtime.invokePhoneCallTool({
       sessionId: "line",
