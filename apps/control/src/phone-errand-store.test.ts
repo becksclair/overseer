@@ -2,7 +2,11 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PHONE_INBOX_POST_REVIEW_TTL_MS, type PhoneInboxItem } from "@overseer/protocol";
+import {
+  phoneDecisionCardSchema,
+  PHONE_INBOX_POST_REVIEW_TTL_MS,
+  type PhoneInboxItem,
+} from "@overseer/protocol";
 import { Ledger, SCHEMA_VERSION } from "./ledger.ts";
 import {
   ownerPhoneThrottleScope,
@@ -63,6 +67,7 @@ const askOwner = (store: PhoneErrandStore, question = "Is 95 € fine?", created
       dedupeKey: `phone-inbox:decision:${card.cardId}`,
       createdAt,
       updatedAt: createdAt,
+      expiresAt: new Date(Date.parse(createdAt) + 72 * 60 * 60 * 1000).toISOString(),
     }),
   );
   return card;
@@ -405,6 +410,92 @@ describe("PhoneErrandStore durable operations and v68 schema", () => {
         expect(store.listInboxItems({ includeExpired: true })).toEqual([]);
       } finally {
         close();
+      }
+    });
+
+    test("stays although the daemon was off for a month", () => {
+      const { store, card, close } = asked();
+      try {
+        live(store, 30, 30);
+        const { items, pendingDecisions } = store.getInboxSnapshot(after(30));
+        expect(items).toMatchObject([{ decisionCardId: card.cardId }]);
+        expect(pendingDecisions).toMatchObject([{ cardId: card.cardId, state: "pending" }]);
+        expect(pendingDecisions[0]!.expiresAt > after(36)).toBe(true);
+      } finally {
+        close();
+      }
+    });
+
+    test("does not come back if it had run out before questions stayed", () => {
+      const { store, database, card, close } = asked();
+      try {
+        // Asked by an earlier release, which gave the card a day and its item three.
+        database.run("UPDATE phone_decision_cards SET expires_at = ?", [after(1)]);
+        database.run("UPDATE phone_inbox_items SET expires_at = ?", [after(3)]);
+        live(store, 4, 4);
+        expect(store.getInboxSnapshot(after(4))).toMatchObject({ items: [], pendingDecisions: [] });
+        expect(store.getDecisionCard(card.cardId)?.state).toBe("expired");
+      } finally {
+        close();
+      }
+    });
+
+    test("can still be read by the release before, whatever date it is about", () => {
+      const { store, database, close } = asked();
+      try {
+        const { cardId } = store.createDecisionCard({
+          ...askOwner(store),
+          cardId: "dated",
+          options: [{ id: "yes", label: "Yes", kind: "yes" }],
+          usefulUntil: after(9),
+        });
+        expect(store.decisionUsefulUntil(cardId)).toBe(after(9));
+        // How v19.16.2 reads a row. It refuses fields that it does not know.
+        const row = database
+          .query<Record<string, string>, [string]>(
+            "SELECT * FROM phone_decision_cards WHERE card_id = ?",
+          )
+          .get(cardId)!;
+        const read = phoneDecisionCardSchema.safeParse({
+          ...JSON.parse(row.payload_json!),
+          cardId: row.card_id,
+          errandId: row.errand_id,
+          sessionId: row.session_id,
+          revision: row.revision,
+          state: row.state,
+          singleUseNonce: row.single_use_nonce,
+          createdAt: row.created_at,
+          expiresAt: row.expires_at,
+        });
+        expect(read.error).toBeUndefined();
+      } finally {
+        close();
+      }
+    });
+
+    test("can have a date also in a ledger from the release before", () => {
+      const dir = mkdtempSync(join(tmpdir(), "overseer-errand-store-"));
+      try {
+        const file = join(dir, "ledger.sqlite");
+        const before = new Ledger(file);
+        before.database.run("ALTER TABLE phone_decision_cards DROP COLUMN useful_until");
+        before.close();
+
+        const ledger = new Ledger(file);
+        const { cardId } = ledger.phoneErrands.createDecisionCard({
+          sessionId: "owner-1",
+          title: "Decision needed",
+          question: "Is Friday fine?",
+          lockScreenPrompt: "Decision needed",
+          urgency: "normal",
+          options: [{ id: "yes", label: "Yes", kind: "yes" }],
+          allowFreeText: false,
+          usefulUntil: after(9),
+        });
+        expect(ledger.phoneErrands.decisionUsefulUntil(cardId)).toBe(after(9));
+        ledger.close();
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
       }
     });
 

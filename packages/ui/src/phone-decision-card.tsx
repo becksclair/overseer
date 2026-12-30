@@ -306,7 +306,11 @@ export function PhoneDecisionCard({
         </div>
         <span className="phone-decision-card__state" data-state={card.state}>
           {card.state === "pending"
-            ? "Pending"
+            ? !lockedOutcome
+              ? "Pending"
+              : lockedOutcome.tone === "status"
+                ? "Answered"
+                : "Closed"
             : card.state === "answered"
               ? "Answered"
               : card.state === "expired"

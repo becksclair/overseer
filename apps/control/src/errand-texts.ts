@@ -171,6 +171,17 @@ const EN = {
     cutOffOnDial:
       "Overseer restarted while placing this call, so it is unknown whether the venue was reached. Check with them before repeating the errand.",
   },
+  /** What the owner reads who has answered the question of a venue. */
+  answered: {
+    calling: (venue: string) => `I have your answer and am calling ${venue} now.`,
+    callsAt: (venue: string, at: string) => `I have your answer and will call ${venue} at ${at}.`,
+    callsWhenFree: (venue: string) =>
+      `I have your answer and will call ${venue} as soon as the phone is free.`,
+    unclear: "I have your answer, but it is not certain that the call went out.",
+    title: "Call planned",
+    lockScreen: "A call for your phone errand is planned",
+    followup: (at: string) => `call planned (${at})`,
+  },
   /** What the owner reads who answers a question after it closed. */
   late: {
     answered: (answer: string) => `You had already answered this: ${answer}.`,
@@ -440,6 +451,16 @@ const ES: ErrandTexts = {
       "Overseer se reinició durante esta llamada, así que no se sabe cómo acabó. Puede que el local ya haya hecho algo. Pregúntales antes de repetir el encargo.",
     cutOffOnDial:
       "Overseer se reinició mientras hacía esta llamada, así que no se sabe si llegó a contactar con el local. Pregúntales antes de repetir el encargo.",
+  },
+  answered: {
+    calling: (venue) => `Tengo tu respuesta y estoy llamando a ${venue}.`,
+    callsAt: (venue, at) => `Tengo tu respuesta y llamaré a ${venue} el ${at}.`,
+    callsWhenFree: (venue) =>
+      `Tengo tu respuesta y llamaré a ${venue} en cuanto el teléfono esté libre.`,
+    unclear: "Tengo tu respuesta, pero no es seguro que la llamada haya salido.",
+    title: "Llamada programada",
+    lockScreen: "Hay una llamada programada para tu encargo telefónico",
+    followup: (at) => `llamada programada (${at})`,
   },
   late: {
     answered: (answer) => `Ya habías respondido a esto: ${answer}.`,

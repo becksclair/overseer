@@ -163,7 +163,7 @@ export function nextBusinessHoursOpenIso(
 const minuteOfDay = ({ hour, minute }: { hour: number; minute: number }) => hour * 60 + minute;
 
 /** By day, for a venue whose hours nobody knows. */
-const DAYTIME = { openMinuteOfDay: 10 * 60, closeMinuteOfDay: 21 * 60 };
+export const DAYTIME = { openMinuteOfDay: 10 * 60, closeMinuteOfDay: 21 * 60 };
 
 /**
  * When a venue can be called if that is not now. If its hours are not known, that is by day, or
@@ -172,12 +172,12 @@ const DAYTIME = { openMinuteOfDay: 10 * 60, closeMinuteOfDay: 21 * 60 };
 export function callableFrom(
   now: Date,
   hours: PhoneErrandBusinessHoursWindow | null | undefined,
-  spokeAt: Date,
+  spokeAt: Date | undefined,
   timeZone: string,
 ): string | undefined {
   const window = hours ?? { ...DAYTIME, timezone: timeZone };
   if (isWithinBusinessHours(now, window)) return undefined;
-  if (!hours) {
+  if (!hours && spokeAt) {
     const minutes = [now, spokeAt].map((at) => minuteOfDay(zonedClockParts(at, timeZone)));
     const apart = Math.abs(minutes[0]! - minutes[1]!);
     if (Math.min(apart, 24 * 60 - apart) <= 60) return undefined;
@@ -185,9 +185,16 @@ export function callableFrom(
   return nextBusinessHoursOpenIso(now, window);
 }
 
-/** The moment of a time as a model writes it, on the clock of `timeZone` unless it has an offset. */
+/**
+ * The moment of a time as a model writes it, on the clock of `timeZone` unless it has an offset.
+ * A day without a time lasts until its end.
+ */
 export function momentOf(written: string | undefined, timeZone: string): string | undefined {
-  const time = z.iso.datetime({ local: true, offset: true }).safeParse(written?.trim()).data;
+  const day = z.iso.date().safeParse(written?.trim()).data;
+  const time =
+    day !== undefined
+      ? `${day}T23:59`
+      : z.iso.datetime({ local: true, offset: true }).safeParse(written?.trim()).data;
   if (!time) return undefined;
   if (z.iso.datetime({ offset: true }).safeParse(time).success) return new Date(time).toISOString();
   const clock = zonedClockParts(new Date(`${time}Z`));

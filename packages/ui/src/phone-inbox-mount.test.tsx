@@ -752,6 +752,41 @@ describe("mountPhoneInbox controller", () => {
     controller.dispose();
   });
 
+  test("keeps an answered decision until the drawer closes, with what became of the answer", async () => {
+    roots.reset();
+    const note = "There is a newer question about this errand, so this answer was not used.";
+    const harness = createMountHarness();
+    const controller = mountPhoneInbox({} as HTMLElement, harness.api);
+    controller.open();
+    await settle();
+    const screen = mountScreen();
+    const look = () => {
+      screen.setProps(lastDrawerProps());
+      return screen.markup();
+    };
+    const option = screen.elements("phone-decision-card__radio")[0]!;
+    screen.fire(option, "onChange");
+    // The daemon takes it off the list before its response arrives.
+    harness.setSnapshot(makeSnapshot({ pendingDecisions: [] }));
+    harness.reply.mockImplementationOnce(async () => {
+      await controller.refresh();
+      return { ok: true, status: "stale", note };
+    });
+    screen.fire("phone-decision-card__form", "onSubmit", { preventDefault() {} });
+    await settle();
+    expect(look()).toContain(note);
+    expect(look()).toContain("Your answer");
+    expect(look()).not.toContain("Choose a reply");
+    await controller.refresh();
+    expect(look()).toContain(note);
+
+    controller.close();
+    controller.open();
+    await settle();
+    expect(look()).not.toContain(note);
+    controller.dispose();
+  });
+
   test("propagates failures and refreshes only after successful review/remove", async () => {
     roots.reset();
     const harness = createMountHarness();

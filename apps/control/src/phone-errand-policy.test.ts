@@ -38,6 +38,7 @@ test.each([
   ["2026-07-25T21:15:30", "2026-07-25T19:15:00.000Z"],
   ["2026-12-25T21:15:00-05:00", "2026-12-26T02:15:00.000Z"],
   ["2026-12-25T21:15:00Z", "2026-12-25T21:15:00.000Z"],
+  ["2026-12-25", "2026-12-25T22:59:00.000Z"],
   ["Friday at nine", undefined],
   [undefined, undefined],
 ])("reads %s as the moment that it is at the venue", (written, moment) => {

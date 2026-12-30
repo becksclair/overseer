@@ -6,6 +6,7 @@ import {
   inboxRef,
   isCodingQuestion,
   isUnreadEntry,
+  type PhoneDecisionCard as PhoneDecisionCardData,
   type PhoneDecisionReplyRequest,
   type PhoneDecisionReplyResponse,
   type PhoneInboxAction,
@@ -930,6 +931,8 @@ export type PhoneInboxController = {
 
 export type PhoneInboxDrawerProps = {
   snapshot: PhoneInboxSnapshot | null;
+  /** Answered here since the drawer opened. Each stays to show what became of the answer. */
+  answeredCards?: readonly PhoneDecisionCardData[];
   open: boolean;
   loading: boolean;
   error: string | null;
@@ -965,6 +968,7 @@ function describeDrawerFailure(failure: unknown, fallback: string): string {
 
 export function PhoneInboxDrawer({
   snapshot,
+  answeredCards = [],
   open,
   loading,
   error,
@@ -1009,6 +1013,10 @@ export function PhoneInboxDrawer({
   const unreadCount = snapshot?.unreadCount ?? 0;
   const pendingCards = snapshot?.pendingDecisions.filter((card) => card.state === "pending") ?? [];
   const pendingCount = pendingCards.length;
+  const shownCards = [
+    ...pendingCards,
+    ...answeredCards.filter(({ cardId }) => !pendingCards.some((card) => card.cardId === cardId)),
+  ].toSorted((a, b) => b.createdAt.localeCompare(a.createdAt));
   const unreadWhatsApp: PhoneInboxItem[] = [];
   const history: InboxEntry[] = [];
   for (const entry of inboxEntries(snapshot?.items ?? [])) {
@@ -1229,16 +1237,16 @@ export function PhoneInboxDrawer({
 
           {snapshot && (
             <>
-              {pendingCards.length > 0 && (
+              {shownCards.length > 0 && (
                 <section
                   className="phone-inbox-drawer__decisions"
                   aria-labelledby={decisionsLabelId}
                 >
                   <p id={decisionsLabelId} className="phone-inbox__section-label">
-                    Pending decisions ({pendingCount})
+                    {pendingCount > 0 ? `Pending decisions (${pendingCount})` : "Your answer"}
                   </p>
                   <div className="phone-inbox-drawer__decision-list">
-                    {pendingCards.map((card) => (
+                    {shownCards.map((card) => (
                       <PhoneDecisionCard
                         key={`${card.cardId}:${card.revision}`}
                         draft={
@@ -1468,12 +1476,16 @@ export function mountPhoneInbox(
     { waiting: WaitingQuestion; form: QuestionForm; isSent?: boolean }
   >();
 
+  /** The decisions that they have answered in it since it was opened. */
+  const answered = new Map<string, PhoneDecisionCardData>();
+
   const render = () => {
     if (disposed || !rootInstance) return;
     const elsewhere = state.open ? waitingElsewhere() : undefined;
     rootInstance.render(
       <PhoneInboxDrawer
         snapshot={state.snapshot}
+        answeredCards={[...answered.values()]}
         open={state.open}
         loading={state.loading}
         error={state.error}
@@ -1602,6 +1614,7 @@ export function mountPhoneInbox(
     state = { ...state, open: false, loading: false };
     for (const cardId of questions.keys())
       if (!chat?.waitingQuestion?.(cardId)) questions.delete(cardId);
+    answered.clear();
     render();
   };
 
@@ -1639,9 +1652,11 @@ export function mountPhoneInbox(
   };
 
   async function handleReply(
-    _card: Parameters<PhoneDecisionReplyHandler>[0],
+    card: Parameters<PhoneDecisionReplyHandler>[0],
     request: PhoneDecisionReplyRequest,
   ): Promise<PhoneDecisionReplyResponse> {
+    // The list can lose it before the response is here.
+    answered.set(card.cardId, card);
     const response = await api.reply(request);
     if (!disposed && response.status !== "invalid") {
       await refresh();
