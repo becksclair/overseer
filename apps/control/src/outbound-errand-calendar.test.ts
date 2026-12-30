@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { ownClock } from "@overseer/test-support/clock";
 import type { ErrandReview } from "@overseer/provider-openai";
 import {
@@ -162,6 +162,28 @@ async function bookingCall(
   );
   const { errandId } = placed;
   return {
+    /** The scheduled work runs at that time. Returns what the call it places knows, if there is one. */
+    async nextCall(time: string) {
+      at = time;
+      await errands.processScheduledWork();
+      return errands.pendingCalls().at(-1)?.brief.renderedPrompt;
+    },
+    /** That call ends, answered or not. */
+    async nextEnds(lines: string[]) {
+      phoneSessionId = `phone-${at}`;
+      const isAnswered = lines.length > 0;
+      if (isAnswered)
+        errands.claimPendingOutboundCall({
+          phoneSessionId,
+          dialedNumber: phoneNumber,
+          callDirection: "outbound",
+        });
+      messages.length = 0;
+      options.lines = lines;
+      if (isAnswered) return this.hangUp();
+      await errands.handlePhoneCallEnded({ errandId, connected: false, events: [] });
+      return messages.join("\n");
+    },
     sent,
     read,
     summed,
@@ -312,6 +334,96 @@ test("there is no last turn where nothing was booked, and the report claims noth
   expect(await working.hangUp()).toContain("Nobody has looked at it since the call ended.");
   const withoutApp = await bookingCall({ lastTurn: () => undefined });
   expect(await withoutApp.hangUp()).toContain(missing);
+});
+
+describe("when what was booked does not suit the owner after all", () => {
+  const WRONG =
+    "Mañana a las ocho tiene teatro. A partir del viernes le viene bien cualquier noche.";
+  /** The last turn has the venue rung again each time, and keeps what it was answered. */
+  const ringsAgain = async (options: Parameters<typeof bookingCall>[0] = {}) => {
+    const answers: unknown[] = [];
+    const call = await bookingCall({
+      ...options,
+      lastTurn: ({ ringAgain }) => answers.push(ringAgain!(WRONG)) > 0,
+    });
+    return { ...call, answers, errand: () => call.ledger.phoneErrands.getErrand(call.errandId)! };
+  };
+
+  test("the matter stays open, and the venue is rung again by day to change it", async () => {
+    const call = await ringsAgain();
+    const report = await call.hangUp();
+    expect(report).toContain(`${venueName} (Still open)`);
+    expect(report).toContain("ringing them again to change it (Wed, 23 Dec 2026, 19:00");
+    expect(call.errand()).toMatchObject({ state: "scheduled_retry", completedAt: null });
+
+    const prompt = await call.nextCall("2026-12-23T18:01:00.000Z");
+    expect(prompt).toContain(WRONG);
+    expect(prompt).toContain("not to add a second one");
+    // It is no mere question of how things stand.
+    expect(prompt).not.toContain("Verify the existing request only");
+    expect(call.errand()).toMatchObject({ state: "dialing", retryCount: 1 });
+  });
+
+  test("nobody is rung at night", async () => {
+    const call = await ringsAgain();
+    await call.hangUp();
+    // The line was away until then.
+    expect(await call.nextCall("2026-12-24T01:30:00.000Z")).toBeUndefined();
+    expect(call.errand().state).toBe("scheduled_retry");
+    expect(await call.nextCall("2026-12-24T12:00:00.000Z")).toContain(WRONG);
+  });
+
+  test("it is over once they have changed it", async () => {
+    let isWrong = true;
+    const call = await bookingCall({
+      lastTurn: ({ ringAgain }) => {
+        if (isWrong) ringAgain!(WRONG);
+        return true;
+      },
+    });
+    await call.hangUp();
+    await call.nextCall("2026-12-23T18:01:00.000Z");
+    isWrong = false;
+    expect(await call.nextEnds(["Cambiada al viernes a las ocho."])).toContain("(Confirmed)");
+    const { state, brief } = call.ledger.phoneErrands.getErrand(call.errandId)!;
+    expect([state, brief?.toPutRight]).toEqual(["confirmed", undefined]);
+  });
+
+  test("a call that nobody answers is tried again, still to change it", async () => {
+    const call = await ringsAgain();
+    await call.hangUp();
+    await call.nextCall("2026-12-23T18:01:00.000Z");
+    expect(await call.nextEnds([])).toContain("What was agreed before still stands there:");
+    expect(await call.nextCall("2026-12-23T18:30:00.000Z")).toContain(WRONG);
+  });
+
+  test("it does not go on for ever, and then the owner decides", async () => {
+    const call = await ringsAgain();
+    await call.hangUp();
+    for (const time of ["2026-12-23T18:01:00.000Z", "2026-12-23T18:10:00.000Z"]) {
+      expect(await call.nextCall(time)).toContain(WRONG);
+      await call.nextEnds(["Queda como estaba, mañana a las ocho."]);
+    }
+    expect(call.answers).toEqual([
+      { ringsAt: expect.any(String) },
+      { ringsAt: expect.any(String) },
+      { refused: expect.stringContaining("the owner's to decide") },
+    ]);
+    expect(call.errand().state).toBe("confirmed");
+  });
+
+  test("an errand that was called off meanwhile stays called off", async () => {
+    const answers: unknown[] = [];
+    const call = await bookingCall({
+      lastTurn: ({ ringAgain }) => {
+        call.cancel();
+        return answers.push(ringAgain!(WRONG)) > 0;
+      },
+    });
+    await call.hangUp();
+    expect(answers).toEqual([{ refused: "This errand is over." }]);
+    expect(call.ledger.phoneErrands.getErrand(call.errandId)!.state).toBe("cancelled");
+  });
 });
 
 test("a save the hang-up interrupts is finished, not repeated", async () => {

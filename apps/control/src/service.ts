@@ -7,6 +7,8 @@ import {
   standingInstructionChangeSchema,
   workerProfileSettingsSchema,
 } from "@overseer/protocol";
+import type { RingAgain } from "./after-call-turn.ts";
+import { ringVenueAgain } from "./ring-venue-again-tool.ts";
 import { bindStandingTools, type RuleWord, standingTools } from "./standing-instructions.ts";
 import {
   PUBLIC_WEB_FETCH_TOOL_NAME,
@@ -8340,6 +8342,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ownerHolds(): boolean;
           /** The job itself is still running too. */
           jobRuns(): boolean;
+          /** Only the last turn of a call that she placed can have it made once more. */
+          ringAgain?: RingAgain | undefined;
         };
       },
     ): OperatorToolBinding | undefined {
@@ -8540,6 +8544,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 openMatters(ledger, { sessionId, lane: ledger.laneOf(dispatchId) }),
                 options.placeSearch && places(options.placeSearch),
                 ownerReads(options, ledger, { sessionId, isCurrent: goesOn }),
+                bindOptions?.afterCall?.ringAgain &&
+                  ringVenueAgain(bindOptions.afterCall.ringAgain),
                 workers,
               ]),
               web: configuredPublicWeb,
