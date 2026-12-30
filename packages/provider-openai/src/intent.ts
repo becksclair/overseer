@@ -3235,6 +3235,11 @@ export type PhoneMenuJudge = (heard: {
   before: readonly string[];
   /** The same since then. */
   now: readonly string[];
+  /**
+   * The last key, if one of these readings chose it. Of one that her work chose nobody has judged
+   * whether it commits her to something.
+   */
+  pressed?: string | undefined;
   owner?: UsageOwner | undefined;
 }) => Promise<PhoneMenuVerdict | undefined>;
 
@@ -3363,6 +3368,11 @@ const PHONE_MENU_QUESTIONS: readonly Question[] = [
  * them from 0.5 to 0.6.
  */
 const MENU_CONFIDENCE = { key: 0.6, holds: 0.4, menu: 0.5, next: 0.7, effect: 0.7, line: 0.6 };
+/**
+ * For the key that the other end just turned down. Pressing it again opens nothing that it did not
+ * before. With two open questions the menu offers a key for each, and `key` is torn between them.
+ */
+const RETRY_CONFIDENCE = { key: 0.2, commits: 0.2 };
 
 /**
  * Tells which key of a phone menu to press now, asked while the menu is still talking. It names one
@@ -3371,7 +3381,7 @@ const MENU_CONFIDENCE = { key: 0.6, holds: 0.4, menu: 0.5, next: 0.7, effect: 0.
  * or cancel something. Her work knows what was asked for, and may press those.
  */
 export function createPhoneMenuJudge(options: DecisionsOptions): PhoneMenuJudge {
-  return async ({ errand, language, before, now, owner }) => {
+  return async ({ errand, language, before, now, pressed, owner }) => {
     const [key, fit, effect, menu, line, next] = await decideWithConfidence(
       { ...options, owner, timeoutMs: options.timeoutMs ?? 2_000 },
       [
@@ -3381,7 +3391,7 @@ export function createPhoneMenuJudge(options: DecisionsOptions): PhoneMenuJudge 
       before.length ? [...PHONE_MENU_QUESTIONS, PHONE_MENU_NEXT] : PHONE_MENU_QUESTIONS,
     );
     if (!key || !fit || !effect || !menu || !line) return;
-    const { another = 0, refused = 0 } = next?.probabilities ?? {};
+    const { another = 0, refused = 0, repeat = 0 } = next?.probabilities ?? {};
     const best = MENU_KEYS.find((value) => value === key.choice);
     const isMachine = line.choice === "machine" && line.confidence >= MENU_CONFIDENCE.line;
     // Whatever this asks for holds of every reading that a key goes out on.
@@ -3401,11 +3411,29 @@ export function createPhoneMenuJudge(options: DecisionsOptions): PhoneMenuJudge 
       key.confidence >= MENU_CONFIDENCE.key &&
       menu.choice === "waits" &&
       menu.confidence >= MENU_CONFIDENCE.menu;
+    const retry = MENU_KEYS.find((value) => value === pressed);
+    const isRetry =
+      retry !== undefined &&
+      isMachine &&
+      refused >= MENU_CONFIDENCE.next &&
+      (key.probabilities[retry] ?? 0) >= RETRY_CONFIDENCE.key &&
+      (effect.probabilities.commits ?? 0) <= RETRY_CONFIDENCE.commits &&
+      // A clear one for something else speaks against it.
+      (key.choice === retry || key.confidence < MENU_CONFIDENCE.key) &&
+      menu.choice === "waits" &&
+      menu.confidence >= MENU_CONFIDENCE.menu;
     return {
-      press: isClear ? best : undefined,
-      holds: isHolding ? best : undefined,
+      press: isRetry ? retry : isClear ? best : undefined,
+      holds: isRetry ? retry : isHolding ? best : undefined,
       isRefused: refused > another,
-      next: isMachine && next && next.confidence >= MENU_CONFIDENCE.next ? next.choice : undefined,
+      next: !isMachine
+        ? undefined
+        : next && next.confidence >= MENU_CONFIDENCE.next
+          ? next.choice
+          : // The menu begins again either way, and only what it said of the key is open.
+            refused + repeat >= MENU_CONFIDENCE.next
+            ? "repeat"
+            : undefined,
       key: key.choice,
       confidence: key.confidence,
       line: line.choice as PhoneMenuVerdict["line"],

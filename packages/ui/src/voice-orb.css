@@ -288,12 +288,12 @@
   }
 }
 
-.voice-stage:is([data-persona="sky"], [data-persona="kate-public"]) .voice-orb {
+.voice-stage[data-persona]:where(:not([data-persona="base"])) .voice-orb {
   --voice-orb-bleed: 1.94;
   --voice-orb-subdued: 1;
   isolation: isolate;
 }
-.voice-stage:is([data-persona="sky"], [data-persona="kate-public"])
+.voice-stage[data-persona]:where(:not([data-persona="base"]))
   .voice-orb
   :is(.voice-orb__canvas, .voice-orb__effect) {
   filter: blur(2.1px);
@@ -306,7 +306,7 @@
     transparent 98%
   );
 }
-.voice-stage:is([data-persona="sky"], [data-persona="kate-public"]) .voice-orb::after {
+.voice-stage[data-persona]:where(:not([data-persona="base"])) .voice-orb::after {
   content: "";
   position: absolute;
   inset: 9%;
@@ -323,7 +323,7 @@
   );
   pointer-events: none;
 }
-.voice-stage:is([data-persona="sky"], [data-persona="kate-public"]) .voice-orb::before {
+.voice-stage[data-persona]:where(:not([data-persona="base"])) .voice-orb::before {
   content: "";
   position: absolute;
   z-index: 1;
@@ -337,7 +337,7 @@
   );
   pointer-events: none;
 }
-.voice-stage:is([data-persona="sky"], [data-persona="kate-public"])
+.voice-stage[data-persona]:where(:not([data-persona="base"]))
   .voice-orb[data-analysis-mode="true"]::before {
   opacity: 0;
 }

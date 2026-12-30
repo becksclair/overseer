@@ -50,7 +50,7 @@ export function SessionSummary({ active, session, next }: SettingsScope & { acti
     <aside className="settings-summary" aria-label="Who you talk to">
       <div className="settings-person">
         <div className="settings-portrait" data-persona={personaId} aria-hidden="true">
-          {personaId !== "sky" && personaId !== "kate-public" && <AudioLines />}
+          {personaId === "base" && <AudioLines />}
         </div>
         <div>
           <div className="settings-kicker">

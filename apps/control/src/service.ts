@@ -49,6 +49,8 @@ import {
   desktopSpeechSchema,
   ownerSpeechSchema,
   type OwnerSpeech,
+  phoneHoldSchema,
+  type PhoneHold,
   ownerMessageEventId,
   type CallConnectLatencySample,
   type CallConnectLatencySummary,
@@ -108,7 +110,7 @@ import { followAddresses, toolsOnCall } from "./other-party-reads.ts";
 import { holdsPrivate, mayOpenUngiven, OWNERS_READING, sourcesRead } from "./private-reads.ts";
 import { openMatters } from "./open-matters.ts";
 import { places } from "./objective-lookups.ts";
-import type { PlaceSearch } from "./phone-places.ts";
+import type { NamedPlaceSearch } from "./phone-places.ts";
 import { recalledSources } from "./hindsight-recall.ts";
 import { InboxRows } from "./inbox-rows.ts";
 import { fastmailReadToolName, type FastmailReadBinding } from "./fastmail-read.ts";
@@ -282,6 +284,7 @@ import { brainThreadId } from "./brain-transcript-store.ts";
 import { onlyThere } from "./only-there.ts";
 import { TOOL_SEARCH_TOOL_NAME, type DeferredToolRegistry } from "./brain-tool-search.ts";
 import { nodeReplToolNames } from "./node-repl-worker.ts";
+import { SessionTools } from "./session-tools.ts";
 import { type NodeRepls, ScriptSessions } from "./script-sessions.ts";
 import type { WorkGraphApprovalInput, WorkGraphProjector } from "./work-graph.ts";
 import { PluginManagerError, type PluginManager } from "./plugin-manager.ts";
@@ -803,6 +806,7 @@ export type ControlServiceOptions = {
   /** Whether a voice call is up on this session for a camera owned by `owner` to join. */
   canStartCamera?: (sessionId: string, owner: "desktop" | "android") => boolean;
   onOwnerSpeech?: (report: OwnerSpeech) => void;
+  onPhoneHold?: (report: PhoneHold) => void;
   onDesktopEdge?: (owner: DesktopOwner, phase: "start" | "end") => void;
   port?: number;
   hostname?: string;
@@ -944,8 +948,8 @@ export type ControlServiceOptions = {
    * that the public web gave for the requests after it.
    */
   ownerWeb?: (voiceSessionId: string | undefined, addresses: WebAddresses) => OperatorToolBinding;
-  /** Finds places and businesses on a call with somebody else, near a point that she names. */
-  placeSearch?: PlaceSearch;
+  /** Finds places and businesses on a call with somebody else. */
+  placeSearch?: NamedPlaceSearch;
   /** The public web on a call with somebody else. It keeps the addresses that it gave. */
   publicWebVerify?:
     | OperatorToolBinding
@@ -1881,6 +1885,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
   const ownsLedger = options.ledger === undefined;
   const ledger = options.ledger ?? new Ledger(options.ledgerPath ?? ":memory:");
   const scripts = new ScriptSessions(options.nodeRepl);
+  const sessionTools = new SessionTools();
   const previewVoice =
     options.generateVoicePreview && createVoicePreviewer(options.generateVoicePreview);
   const readings = options.generateReadAloud && createReadings(options.generateReadAloud);
@@ -7194,6 +7199,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 connectionEpoch: epoch,
                 // Older clients strictly validate this frame. Only acknowledge advertised capabilities.
                 ...(value.ownerSpeech === 1 && { ownerSpeech: 1 }),
+                ...(value.phoneHold === 1 && { phoneHold: 1 }),
                 ...(data.callCalendar && {
                   callCalendar: 1,
                   // Only then does the device send the owner's answers and what they declined.
@@ -7312,6 +7318,17 @@ export function createControlService(options: ControlServiceOptions = {}) {
               ownsControlSession(data)
             )
               options.onOwnerSpeech?.(report.data);
+            return;
+          }
+          if (value?.type === "client.phone-hold") {
+            const report = phoneHoldSchema.safeParse(value);
+            if (
+              report.success &&
+              report.data.sessionId === data.sessionId &&
+              report.data.connectionEpoch === data.epoch &&
+              ownsControlSession(data)
+            )
+              options.onPhoneHold?.(report.data);
             return;
           }
           if (value?.type === "client.desktop-speech") {
@@ -8672,9 +8689,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const result = await combined.invoke(name, args, call);
             // What became of an event that was sent stays true when the call ends.
             if (saves && !isDeniedToolResult(result)) return result;
-            if (call.signal?.aborted || !(isOwn || sameOwner())) return over;
-            // `end_phone_call` closes the live provider call synchronously, so `isCallActive()`
-            // inside `isCurrent()` is legitimately false after a successful hangup.
+            // So does that the line was closed. The phone can let go of it before it confirms that, and
+            // then nothing holds the session any more.
             if (
               name === "end_phone_call" &&
               result &&
@@ -8684,6 +8700,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             ) {
               return result;
             }
+            if (call.signal?.aborted || !(isOwn || sameOwner())) return over;
             return lives() ? result : denied;
           },
         };
@@ -8699,7 +8716,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             ? options.phoneCallbackMatchTool(sessionId, isCurrent)
             : undefined;
         if (!configuredCallbackMatch) {
-          return policyWrapped;
+          return sessionTools.wrap(policyWrapped);
         }
         const guardedCallbackMatch: OperatorToolBinding = {
           get tools() {
@@ -8721,7 +8738,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return !isCurrent() ? denied : result;
           },
         };
-        return combineOperatorToolBindings([policyWrapped, guardedCallbackMatch]);
+        return sessionTools.wrap(
+          combineOperatorToolBindings([policyWrapped, guardedCallbackMatch]),
+        );
       }
       const initialTrustTier: TrustTier = initialPhoneContext?.trustTier ?? "owner";
       const ownerTrusted = () => !readPhoneContext || !isSandboxedPhoneContext(readPhoneContext());
@@ -10179,11 +10198,35 @@ export function createControlService(options: ControlServiceOptions = {}) {
         if (heldByAsker(expected) || bindOptions.afterCall?.ownerHolds()) return "held";
         return sameOwner() ? "suspended" : "over";
       });
+      /** Notes what a tool gives before the next one can begin, also between two calls of a script. */
+      const noted =
+        (use: OperatorToolBinding["invoke"]): OperatorToolBinding["invoke"] =>
+        async (name, args, call) => {
+          const { untrustedSources = [] } = call;
+          for (const source of untrustedSources) readFrom.add(source);
+          hasReadBefore ??= untrustedSources.some((source) => !COMES_WITH_REQUEST.has(source));
+          if (hasReadPrivate()) webAddresses.wrote(args);
+          const result = await use(name, args, call);
+          if (isUntrustedToolResult(result)) {
+            noteRead(name);
+            readSources = joinSources([readSources, sourcesRead(result)]);
+          }
+          return result;
+        };
+      // Even when phoneTrust starts as owner, wrap with dynamic enforcement so a downgrade
+      // to external_phone / owner_locked immediately denies all owner tools.
+      const onThisLine = (tools: OperatorToolBinding) =>
+        readPhoneContext ? externalPhoneToolPolicy.wrapBinding(tools, readPhoneContext) : tools;
       // A selected lookup is personal, so nothing from its turn is evidence for a procedure.
-      const finalBinding =
+      const ownBinding =
         procedures && !lookup
           ? bindBrainEvidence(ledger.database, expected, registry, ownerBrainCurrent)
           : registry;
+      const inScript = onThisLine({ tools: ownBinding.tools, invoke: noted(ownBinding.invoke) });
+      const finalBinding = sessionTools.wrap(ownBinding, (name, args, call, kept) => {
+        readSources = joinSources([readSources, kept]);
+        return inScript.invoke(name, args, call);
+      });
       const wrappedBinding =
         options.deferredTools && !ephemeralReplay && !lookup && !bindOptions?.skipDeferredWrap
           ? options.deferredTools.wrap(finalBinding, {
@@ -10250,24 +10293,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
         ...(wrappedBinding.getSkillOverride
           ? { getSkillOverride: () => wrappedBinding.getSkillOverride?.() }
           : {}),
-        async invoke(name, args, call) {
-          const { untrustedSources = [] } = call;
-          for (const source of untrustedSources) readFrom.add(source);
-          hasReadBefore ??= untrustedSources.some((source) => !COMES_WITH_REQUEST.has(source));
-          if (hasReadPrivate()) webAddresses.wrote(args);
-          const result = await wrappedBinding.invoke(name, args, call);
-          if (isUntrustedToolResult(result)) {
-            noteRead(name);
-            readSources = joinSources([readSources, sourcesRead(result)]);
-          }
-          return result;
-        },
+        invoke: noted((name, args, call) => wrappedBinding.invoke(name, args, call)),
       };
-      // Even when phoneTrust starts as owner, wrap with dynamic enforcement so a downgrade
-      // to external_phone / owner_locked immediately denies all owner tools.
-      return readPhoneContext
-        ? externalPhoneToolPolicy.wrapBinding(taintTrackingBinding, readPhoneContext)
-        : taintTrackingBinding;
+      return onThisLine(taintTrackingBinding);
     },
     hasDesktopSnapshotCapability(sessionId: string): boolean {
       const current = ledger.currentSessionConnection(sessionId);
@@ -10978,6 +11006,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       bookmarks.clearAll();
       server.stop(true);
       await attachments.close();
+      await sessionTools.close();
       // What the voice cost still goes into the ledger.
       await lastReadings;
       if (ownsLedger) ledger.close();

@@ -7,7 +7,7 @@ export const ringVenueAgainToolName = "ring_venue_again";
 const tool = {
   name: ringVenueAgainToolName,
   description:
-    "Has the venue of this errand rung once more, to put right what was agreed on the call that just ended. The voice assistant makes that call and has the owner's request, but knows of this one only what you write here. Used again, it changes what that call knows and places no second one. The owner then reads that the matter is still open, and gets the report of the new call. The answer says when it will ring, or why it cannot.",
+    "Has the venue of this errand rung once more, to put right what was agreed on the call that just ended. The voice assistant makes that call. It has the owner's request and a fresh look at their calendar, but knows of this one only what you write here. Used again, it changes what that call knows and places no second one. The owner then reads that the matter is still open, and gets the report of the new call. The answer says when it will ring, or why it cannot.",
   inputSchema: z.strictObject({
     what_is_wrong: z
       .string()

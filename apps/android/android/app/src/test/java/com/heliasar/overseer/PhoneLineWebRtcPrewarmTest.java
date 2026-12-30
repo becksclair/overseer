@@ -5,6 +5,7 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
+import java.util.concurrent.atomic.AtomicInteger;
 import org.json.JSONObject;
 import org.junit.Test;
 
@@ -276,5 +277,90 @@ public final class PhoneLineWebRtcPrewarmTest {
             assertEquals("Iteration " + i + " must submit OpenAI call exactly once", 1, submittedCount.get());
             assertTrue("Iteration " + i + " must mark openAiCallSubmitted=true", gate.openAiCallSubmitted());
         }
+    }
+
+    @Test
+    public void nothingPassesInEitherDirectionWhileTheCallIsOnHold() throws Exception {
+        var gate = new PhoneLineNativeWebRtcSession.MediaGate();
+        assertTrue(gate.openMediaOnActive(1_000L));
+        assertFalse(gate.setOnHold(false));
+
+        assertTrue(gate.setOnHold(true));
+        assertFalse(gate.setOnHold(true));
+        assertFalse(gate.isMediaGateOpen());
+        assertFalse(gate.allowCaptureToModel());
+        assertFalse(gate.allowPlaybackToTelephony());
+        assertEquals(0L, gate.forwardedCaptureFrames());
+
+        assertTrue(gate.setOnHold(false));
+        assertTrue(gate.isMediaGateOpen());
+        assertTrue(gate.allowCaptureToModel());
+        assertTrue(gate.allowPlaybackToTelephony());
+
+        // Media that is ready during a hold still waits for its end.
+        var late = new PhoneLineNativeWebRtcSession.MediaGate();
+        late.setOnHold(true);
+        assertTrue(late.openMediaOnActive(1_000L));
+        assertFalse(late.allowCaptureToModel());
+        late.setOnHold(false);
+        assertTrue(late.allowCaptureToModel());
+
+        JSONObject held = PhoneLineNativeWebRtcSession.buildPhoneHold("phone-line-native-abc", 3, true);
+        assertEquals("client.phone-hold", held.getString("type"));
+        assertEquals("phone-line-native-abc", held.getString("sessionId"));
+        assertEquals(3, held.getInt("connectionEpoch"));
+        assertTrue(held.getBoolean("onHold"));
+    }
+
+    @Test
+    public void whatWasOpenDuringAHoldIsNotUsedAfterIt() {
+        var gate = new PhoneLineNativeWebRtcSession.MediaGate();
+        gate.openMediaOnActive(1_000L);
+        int opened = gate.holdChanges();
+        assertTrue(gate.hasHadLineSince(opened));
+
+        // Swapped there and back before anybody could put the pipes away.
+        gate.setOnHold(true);
+        int openedDuringHold = gate.holdChanges();
+        assertFalse(gate.hasHadLineSince(opened));
+        assertFalse(gate.hasHadLineSince(openedDuringHold));
+        gate.setOnHold(false);
+        assertFalse(gate.hasHadLineSince(opened));
+        assertFalse(gate.hasHadLineSince(openedDuringHold));
+        assertTrue(gate.hasHadLineSince(gate.holdChanges()));
+    }
+
+    @Test
+    public void aHoldIsToldAsSoonAsSheListensAndOnlyOnce() {
+        var news = new PhoneLineNativeWebRtcSession.HoldNews();
+        assertFalse("it begins while her session is being made", news.isNews(true, false));
+        assertTrue(news.isNews(true, true));
+        assertFalse(news.isNews(true, true));
+        assertTrue(news.isNews(false, true));
+        assertFalse(news.isNews(false, true));
+
+        var missed = new PhoneLineNativeWebRtcSession.HoldNews();
+        assertFalse(missed.isNews(true, false));
+        assertFalse("over before she took part", missed.isNews(false, true));
+    }
+
+    @Test
+    public void theOwnersMicrophoneIsUnmutedWheneverTheAudioServiceDoesNotConfirmIt() {
+        var microphone = new PhoneLineNativeWebRtcSession.BorrowedMicrophone();
+        var unmuted = new AtomicInteger();
+        microphone.giveBack(false, unmuted::incrementAndGet);
+        assertEquals("it was never muted", 0, unmuted.get());
+
+        microphone.take();
+        microphone.giveBack(true, unmuted::incrementAndGet);
+        microphone.giveBack(false, unmuted::incrementAndGet);
+        assertEquals("the service dies after it gave it back", 0, unmuted.get());
+
+        microphone.take();
+        assertTrue(microphone.isTaken());
+        microphone.giveBack(false, unmuted::incrementAndGet);
+        microphone.giveBack(false, unmuted::incrementAndGet);
+        assertEquals(1, unmuted.get());
+        assertFalse(microphone.isTaken());
     }
 }

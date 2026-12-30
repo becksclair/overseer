@@ -5,6 +5,11 @@ export type SpokenLocalDateTime = {
   resolvedZone?: string;
 };
 
+export const spokenTime = (instant: number, timeZone: string, locale = "en-GB") =>
+  new Intl.DateTimeFormat(locale, { timeZone, dateStyle: "full", timeStyle: "short" }).format(
+    instant,
+  );
+
 function resolveHostTimeZone(): string | undefined {
   try {
     return Intl.DateTimeFormat().resolvedOptions().timeZone || undefined;

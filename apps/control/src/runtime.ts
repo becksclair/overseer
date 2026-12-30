@@ -1177,6 +1177,7 @@ export type OperatorRuntimeOptions = Omit<
   | "onDeletionPreviewCreated"
   | "desktopAccess"
   | "onOwnerSpeech"
+  | "onPhoneHold"
   | "onDesktopEdge"
   | "onOwnWritingChanged"
   | "onCardsChanged"
@@ -1644,6 +1645,7 @@ export type OperatorRuntimeOptions = Omit<
   judgeCallEnd?: import("@overseer/provider-openai").CallEndJudge;
   readBooking?: import("./booking-reader.ts").BookingReader;
   readCallBack?: import("./callback-reader.ts").CallBackReader;
+  readAppointment?: import("./booking-reader.ts").AppointmentReader;
   summarizeCall?: import("./call-summary.ts").CallSummarizer;
   readIncomingCall?: import("./call-summary.ts").IncomingCallReader;
   writeCallWork?: import("./call-summary.ts").CallWorkWriter;
@@ -2968,6 +2970,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     givenThrough?: number;
     /** The call came in, and the owner gets a report of it. */
     incomingCallId?: string;
+    /** Settles when the appointments that waited to be read at its end were dealt with. */
+    appointmentsSaved?: Promise<void> | undefined;
     state: "ready" | "provider-ended" | "closed";
     startedAtIso?: string;
     lastTurnAtMs?: number;
@@ -3049,6 +3053,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     /** Direct live/bridge phone-call tool binding, shared with runtime.invokePhoneCallTool. */
     phoneCallTools?: OperatorToolBinding;
     phoneObservation?: PhoneCallObservation;
+    /** Since when the phone has had this call on hold. */
+    onHoldSinceMs?: number | undefined;
     pendingMediaReplacement?: boolean;
     /** Runs from when the media dropped until the call ends or can no longer recover. */
     recovery?: ReturnType<typeof setTimeout>;
@@ -4342,6 +4348,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const key = callId ?? phoneSessionId;
     if (callbackWrapUps.has(key)) return;
     const callerNumber = phoneCallMeta.get(phoneSessionId)?.callerNumber;
+    const record = connection?.incomingCallId
+      ? incomingCalls.record(connection.incomingCallId)
+      : undefined;
     // Looked up while the call is still known. That can fail, but the hang-up must go on.
     const done = Promise.try(phoneAssistant, phoneSessionId)
       .then(async (assistant) => {
@@ -4350,6 +4359,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           phoneSessionId,
           callerNumber,
           assistant,
+          record,
           askAfter: connection && askAfterCall(phoneSessionId, connection),
           ...(callId && { events: eventsOfCall(ledger, phoneSessionId, callId) }),
         });
@@ -4362,6 +4372,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       .finally(() => callbackWrapUps.delete(key));
     callbackWrapUps.set(key, done);
   };
+  /** Before an errand takes the call, and only once, as she can hang up before the line goes. */
+  const saveAppointments = (sessionId: string, connection: OpenAiConnection) =>
+    (connection.appointmentsSaved ??= outboundErrands?.saveAfterCall(sessionId, async () => {
+      await allSaved(sessionId).catch(() => undefined);
+      return eventsOfCall(ledger, sessionId, callIdForUsage(connection));
+    }));
   const incomingCalls = new IncomingCallReports({
     ledger,
     read: options.readIncomingCall,
@@ -4373,6 +4389,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       jobAlerts.ofIncomingCall(sessionId, voiceCall, waitMs),
     workWaitMs: options.callWorkWaitMs,
     onSettled: (sessionId) => jobChanged(sessionId),
+    saveAppointments: (sessionId, voiceCall, record) =>
+      outboundErrands?.saveAfterRestart(sessionId, record, async () =>
+        eventsOfCall(ledger, sessionId, voiceCall),
+      ),
     onError: options.onError,
     isClosing: () => closing,
   });
@@ -4394,13 +4414,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     );
   /** A phone call will not go on. An errand takes what it answered, or the owner gets a report. */
   const phoneCallOver = (sessionId: string, connection: OpenAiConnection) => {
+    const callId = callIdForUsage(connection);
+    const appointmentsSaved = saveAppointments(sessionId, connection);
     if (!outboundErrands?.activeCallForSession(sessionId)) wrapUpCallback(sessionId);
     if (!connection.incomingCallId) return;
-    const wrapUp = callbackWrapUps.get(callIdForUsage(connection));
+    const wrapUp = callbackWrapUps.get(callId);
     void incomingCalls
       .ended(
         connection.incomingCallId,
-        Promise.all([allSaved(sessionId), allTaken(sessionId), wrapUp]),
+        Promise.all([allSaved(sessionId), allTaken(sessionId), wrapUp, appointmentsSaved]),
         connection.voiceTrouble,
       )
       .catch((error: unknown) => options.onError?.(error));
@@ -4463,6 +4485,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           )
           .catch((error: unknown) => options.onError?.(error));
       } else {
+        if (over) saveAppointments(event.sessionId, over);
         wrapUpCallback(event.sessionId);
       }
     }
@@ -9478,20 +9501,20 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 };
               const delegated = ledger.delegationForTask(claimed.sessionId, claimed.taskId);
               const isOutsideCaller = currentTrustTier === "external_phone";
+              const has = isOutsideCaller ? new Set(binding?.tools.map(({ name }) => name)) : bound;
               const facts =
                 driverOf(operator.target) === "brain" && !lookup
-                  ? turnSourceFacts(
-                      claimed,
-                      isOutsideCaller ? new Set(binding?.tools.map(({ name }) => name)) : bound,
-                      effectiveTrigger,
-                    )
+                  ? turnSourceFacts(claimed, has, effectiveTrigger)
                   : undefined;
               // Only what was spoken has a delegation. What the owner types during a call has none.
               const heard = delegated && (isPrivateTask(claimed) ? HEARD : HEARD_IN_PUBLIC);
+              const prompts = controlPrompts(sessionLocale(claimed.sessionId));
+              const theirHours = isOutsideCaller && hoursFrom(has);
               const known =
                 driverOf(operator.target) === "brain" && !lookup
                   ? [
                       facts?.text,
+                      theirHours && `${prompts.visitHours(theirHours)} ${prompts.hoursOnTheLine}`,
                       heard,
                       delegated &&
                         !isOutsideCaller &&
@@ -9515,8 +9538,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       .join("\n\n")
                   : "";
               const hours = isTold ? hoursFrom(bound) : undefined;
-              const visitHours =
-                hours && controlPrompts(sessionLocale(claimed.sessionId)).visitHours(hours);
+              const visitHours = hours && prompts.visitHours(hours);
               const action =
                 (known || visitHours || facts?.apps) && cued.kind === "prompt"
                   ? {
@@ -12237,6 +12259,26 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         if (call?.state === "ready" && call.connectionEpoch === report.connectionEpoch)
           options.openAiRealtime?.ownerSpeech?.(report, call.providerSessionId);
       },
+      onPhoneHold({ sessionId, connectionEpoch, onHold }) {
+        const call = openAiConnections.get(sessionId);
+        if (call?.state !== "ready" || call.connectionEpoch !== connectionEpoch) return;
+        const { onHoldSinceMs } = call;
+        if (onHold === (onHoldSinceMs !== undefined)) return;
+        call.onHoldSinceMs = onHold ? Date.now() : undefined;
+        const prompts = controlPrompts(sessionLocale(sessionId));
+        options.openAiRealtime?.noteWatch?.({
+          voiceSessionId: sessionId,
+          providerSessionId: call.providerSessionId,
+          key: "phone-hold",
+          brief:
+            onHoldSinceMs === undefined
+              ? prompts.phoneOnHold
+              : prompts.phoneOffHold(Math.max(1, Math.round((Date.now() - onHoldSinceMs) / 1_000))),
+          sources: [],
+          restsOn: NOTHING,
+          bare: true,
+        });
+      },
       onDesktopEdge(owner, phase) {
         const c = openAiConnections.get(owner.sessionId);
         if (
@@ -12571,6 +12613,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           }
           finishPhoneObservation(conn, "transferred");
           isOwnersCall(sessionId);
+          outboundErrands?.markTakenOver(sessionId);
           // Drop Marta's Realtime session while keeping the cellular call alive on the phone.
           closeOpenAiConnection(sessionId, conn, false);
           activePhoneCalls.delete(sessionId);
@@ -14437,6 +14480,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       preCallResearch: options.preCallResearch,
       readBooking: options.readBooking,
       readCallBack: options.readCallBack,
+      readAppointment: options.readAppointment,
+      incomingCall: (sessionId) => {
+        const callId = openAiConnections.get(sessionId)?.incomingCallId;
+        return callId === undefined ? undefined : incomingCalls.record(callId);
+      },
       summarizeCall: options.summarizeCall,
       writeCallWork: options.writeCallWork,
       ownerLocale: sessionLocale,
