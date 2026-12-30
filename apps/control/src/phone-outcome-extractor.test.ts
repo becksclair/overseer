@@ -2055,27 +2055,41 @@ describe("codes given on the call", () => {
     );
   });
 
-  test("are not to be checked with them if the assistant gave them", () => {
-    const hers = turn("AssistantTurnFinal", "The serial is S for Sierra, N for November, 55027.");
-    const readBack = turn("UserTurnFinal", "Serial SN-55027. Your order is 300055866.");
-    const codes = [doubtful("SN55027"), doubtful("55027")];
-    expect(report([hers, readBack], order, ...codes).notes).toStartWith(
-      "Codes they gave: 300055866. ",
+  const listed = (
+    lines: EventEnvelope[],
+    code: string,
+    known: Pick<PhoneOutcomeExtractionContext, "mandate" | "workAnswers">,
+  ) =>
+    extractSpeakerAttributedOutcome(lines, true, {
+      ...baseContext,
+      ...known,
+      goal,
+      language: "en",
+      review: { verdict: "answered", evidence: 0, codes: [doubtful(code), doubtful("55027")] },
+    }).notes.match(/^Codes to check with them: (.*?)\./u)?.[1];
+
+  test("are not to be checked with them if the assistant had them first", () => {
+    const asks = turn("UserTurnFinal", "Which serial number does it have?");
+    const says = turn("AssistantTurnFinal", "It is S for Sierra, N for November, 55027.");
+    const agrees = turn("UserTurnFinal", "Yes, SN-55027.");
+    const call = [asks, says, agrees];
+    const text = "The papers say SN-55027.";
+    const errand = { mandate: { action: "information" as const, codes: ["SN-55027"] } };
+
+    expect(listed(call, "SN55027", errand)).toBeUndefined();
+    expect(listed(call, "SN55027", { workAnswers: [{ text, turnIndex: 1 }] })).toBeUndefined();
+    // Theirs may not have been understood, and then her read-back is all there is of it.
+    expect(listed(call, "SN55027", {})).toBe("SN-55027");
+    expect(listed([says], "SN55027", {})).toBe("SN55027");
+    // She said it before her work did, or they said it before her.
+    expect(listed(call, "SN55027", { workAnswers: [{ text, turnIndex: 2 }] })).toBe("SN-55027");
+    const garbled = turn("UserTurnFinal", "It is tea and fifty-five, or two seven.");
+    expect(listed([garbled, says], "SN55027", { workAnswers: [{ text, turnIndex: 1 }] })).toBe(
+      "SN55027",
     );
-    expect(report([hers, readBack], order, ...codes).notes).not.toContain("Codes to check");
     // They wrote down another one.
-    expect(
-      report([hers, turn("UserTurnFinal", "Serial SN-55072.")], doubtful("SN55072")).notes,
-    ).toStartWith("Codes to check with them: SN-55072.");
-    // This one is theirs, although only she was understood.
-    const theirs = turn("UserTurnFinal", "The code is tea vee fifty-five, or eight.");
-    const heard = turn(
-      "AssistantTurnFinal",
-      "T for Tango, V for Victor, dash five five zero eight.",
-    );
-    expect(report([theirs, heard], doubtful("TV5508")).notes).toStartWith(
-      "Codes to check with them: TV-5508.",
-    );
+    const other = turn("UserTurnFinal", "Yes, SN-55072.");
+    expect(listed([asks, says, other], "SN55072", errand)).toBe("SN-55072");
   });
 
   test("are the ones the owner knew, with or without a hyphen", () => {

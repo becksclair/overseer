@@ -45,6 +45,8 @@ export type PhoneOutcomeExtractionContext = Readonly<{
   keysPressed?: number | undefined;
   /** null means the post-call review failed. Never infer success in that case. */
   review?: ErrandReview | null;
+  /** What her work on the call told the assistant, before the turn with this index. */
+  workAnswers?: readonly Readonly<{ text: string; turnIndex: number }>[];
   /** Previously accepted answers from this same errand, never from model tool arguments. */
   previousTerms?: PhoneErrandAcceptedTerms | null;
   /** Which appointment the whole finished call settled. */
@@ -857,8 +859,7 @@ const ownersCodes = ({ goal, orderOrDetails }: KnownCodes) =>
 /**
  * Every code said on the call, except the ones the owner already had. A reference from an earlier
  * call is among them, because this call may correct it. `endings` are earlier codes with the digits
- * said later as their ending. `hers` are those that the assistant gave, and `forms` has the hyphens,
- * which nothing is compared by.
+ * said later as their ending. `forms` has the hyphens, which nothing is compared by.
  */
 function spokenCodes(
   turns: readonly Pick<TranscriptTurn, "speaker" | "text">[],
@@ -868,10 +869,7 @@ function spokenCodes(
   const earlier = plainCode(known.previousTerms?.confirmationReference);
   const codes = new Set<string>();
   const corrected = new Set<string>();
-  const hers = new Set<string>();
   const forms = codesAsWritten(known.previousTerms?.confirmationReference ?? "");
-  /** Every two digits in a row that the venue said. */
-  const theirs = new Set<string>();
   let latest = earlier ? [earlier] : [];
   let dictated = "";
   let aside = true;
@@ -885,9 +883,6 @@ function spokenCodes(
     };
     const said = [...read(text)];
     if (speaker === "assistant") {
-      // What she reads back has digits that they said. Theirs may be written down badly.
-      for (const code of said)
-        if (!digitPairs(code).some((pair) => theirs.has(pair))) hers.add(code);
       const heard = writtenCodes(dictated, 1).at(-1);
       const group = writtenCodes(text, 1);
       const echo = group.length > 0 && group.every((code) => heard?.endsWith(code));
@@ -896,8 +891,6 @@ function spokenCodes(
       // A code can be dictated over several turns, with only an "uh-huh" in between.
       dictated = aside ? `${dictated.replace(/[.,;]\s*$/u, "")} ${text}` : text;
       said.push(...read(dictated));
-      for (const group of writtenCodes(dictated, 1))
-        for (const pair of digitPairs(group)) theirs.add(pair);
       aside = true;
     }
     // "It ends in 866, not 826" can be all that is said of a corrected code. When another code was
@@ -916,13 +909,49 @@ function spokenCodes(
   if (earlier && codes.size + corrected.size > 0) codes.add(earlier);
   const others = (set: Set<string>) =>
     [...set].filter((code) => code === earlier || !owners.has(code));
-  return { codes: others(codes), endings: others(corrected), hers: [...hers], forms };
+  return { codes: others(codes), endings: others(corrected), forms };
 }
 
 const digitPairs = (code: string) => {
   const digits = code.replaceAll(/\D/gu, "");
   return Array.from(digits.slice(1), (digit, index) => digits[index]! + digit);
 };
+
+/**
+ * The codes that the assistant gave: she had them from the errand or from her work before she said
+ * them, and nothing like them had come from the venue. Any other may be one that she reads back
+ * after the transcript missed theirs.
+ */
+function herCodes(
+  turns: readonly TranscriptTurn[],
+  { mandate, workAnswers = [] }: PhoneOutcomeExtractionContext,
+) {
+  const errandCodes = (mandate?.codes ?? []).map(plainCode);
+  const found = workAnswers.map(({ text, turnIndex }) => ({
+    turnIndex,
+    codes: writtenCodes(text),
+  }));
+  /** Every two digits in a row that the venue said. Theirs may be written down badly. */
+  const theirs = new Set<string>();
+  const hers = new Set<string>();
+  for (const { speaker, text, turnIndex } of turns) {
+    if (speaker === "venue") {
+      for (const group of writtenCodes(text, 1))
+        for (const pair of digitPairs(group)) theirs.add(pair);
+      continue;
+    }
+    const had = errandCodes.concat(
+      ...found.filter((answer) => answer.turnIndex <= turnIndex).map(({ codes }) => codes),
+    );
+    for (const code of writtenCodes(text))
+      if (
+        had.some((one) => one.includes(code)) &&
+        !digitPairs(code).some((pair) => theirs.has(pair))
+      )
+        hers.add(code);
+  }
+  return [...hers];
+}
 
 /**
  * The codes to ask the reviewer about. None on an Italian call: "sei" is six and "you are", so "tre
@@ -947,7 +976,8 @@ function reviewedCodes(
   context: PhoneOutcomeExtractionContext,
 ) {
   const owners = ownersCodes(context);
-  const { codes: spoken, hers, forms } = spokenCodes(turns, context);
+  const hers = herCodes(turns, context);
+  const { codes: spoken, forms } = spokenCodes(turns, context);
   const sure = reviewed.flatMap((one) => (one.sure ? [one.code] : []));
   const takenBack = reviewed.flatMap(({ code, corrected }) =>
     corrected && spoken.includes(code) ? [code] : [],

@@ -2131,6 +2131,31 @@ for (const way of ["placed", "made back to her"])
     expect(summed[1]!.foundOnCall).toEqual(summed[0]!.foundOnCall);
   });
 
+const doubtsCodes = async () =>
+  ({
+    verdict: "answered",
+    evidence: 0,
+    codes: ["SN55027", "QF3085"].map((code) => ({ code, sure: false })),
+  }) as const;
+
+for (const way of ["placed", "made back to her"])
+  test(`a number that she looked up on a call ${way} is not for the owner to check`, async () => {
+    const isBack = way === "made back to her";
+    const options = { judgeErrand: doubtsCodes, judgeCallback: doubtsCodes };
+    const line = isBack ? await callsOff(options) : { ...(await setup(options)), back: undefined };
+    if (!isBack) await line.places("en", { mandate: { action: "information" } });
+    const call = line.back ?? (await line.rings("outbound"));
+    call.says("user", "Which serial number does it have?", 2_000);
+    await call.ask("They want the serial number.", [{ says: "The papers say SN-55027." }]);
+    call.says("assistant", "It is SN-55027. Is my reference QF-3085?", 3_000);
+    call.says("user", "Yes, SN-55027. That is right.", 4_000);
+    await call.hangUp();
+
+    const reports = isBack ? line.ofBacks : line.reports;
+    await until(() => reports().length > 0);
+    expect(reports()).toEqual([expect.stringContaining("Codes to check with them: QF-3085.")]);
+  });
+
 test("work that failed stays out of a report if nothing says which call it was for", async () => {
   const summed: SummarizedCall[] = [];
   const line = await setup({

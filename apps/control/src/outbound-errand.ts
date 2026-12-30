@@ -117,6 +117,7 @@ import {
   mergeAcceptedTerms,
   statedFields,
   type PhoneOutcomeExtraction,
+  type PhoneOutcomeExtractionContext,
 } from "./phone-outcome-extractor.ts";
 import { type AskAfterCall, calendarTurn, dialogueOf } from "./after-call-turn.ts";
 import type { BookingCall, BookingReader, BookingReading } from "./booking-reader.ts";
@@ -1547,9 +1548,11 @@ function extractStructuredOutcomeFromTranscript(
   reading: BookingReading | undefined,
   zone: string | undefined,
   why: NoPickup | undefined,
+  workAnswers: PhoneOutcomeExtractionContext["workAnswers"],
 ): { outcome: OutboundCallOutcome; extraction: PhoneOutcomeExtraction } {
   const extraction = extractSpeakerAttributedOutcome(events, connected, {
     review,
+    workAnswers,
     reading,
     zone,
     noPickup: why,
@@ -2026,9 +2029,11 @@ function callbackAnswers(
   language = matchedErrand.brief?.targetLanguage,
   reading?: BookingReading,
   zone?: string,
+  workAnswers?: PhoneOutcomeExtractionContext["workAnswers"],
 ) {
   const extraction = extractSpeakerAttributedOutcome(events, true, {
     review,
+    workAnswers,
     reading,
     zone,
     errandId: matchedErrand.errandId,
@@ -2079,6 +2084,15 @@ function outcomeOfWork(event: EventEnvelope): string {
       return "";
   }
 }
+
+/** What the work behind a call told the assistant, by the turn that came next. */
+const workAnswersOf = (recorded: readonly EventEnvelope[]) =>
+  recorded.flatMap((event, index) => {
+    const text = outcomeOfWork(event);
+    if (!text) return [];
+    const said = extractTranscriptTurns(spokenOnCall(recorded.slice(0, index)), event.createdAt);
+    return [{ text, turnIndex: said.length }];
+  });
 
 /** What the work behind the call came to while it went on, which is newer than its brief. */
 const readOnCall = async (
@@ -5933,6 +5947,7 @@ export class OutboundErrandOrchestrator {
         reading,
         this.#zoneOf(reading, active.connectedAt),
         why,
+        workAnswersOf(recorded),
       );
       const { voiceTrouble = input.voiceTrouble } = active;
       const ending: CallEnding | undefined = connected
@@ -6868,6 +6883,7 @@ export class OutboundErrandOrchestrator {
         language,
         reading,
         this.#zoneOf(reading, startedAt),
+        workAnswersOf(recorded),
       );
       // Nobody could tell what the venue answered, so the call goes to its report, which has all that
       // was said and does not claim to have settled anything. A goal reads the call itself.
