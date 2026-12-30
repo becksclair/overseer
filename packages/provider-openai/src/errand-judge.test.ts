@@ -305,6 +305,7 @@ const reviewBooking = async (
   more: Partial<
     Record<"time" | "cost" | "extra" | "subject" | "permission" | "readback", [string, number]>
   > = {},
+  authority: "transaction" | "information" | "status" = "transaction",
 ) =>
   createErrandJudge({
     apiKey: "fixture",
@@ -334,7 +335,7 @@ const reviewBooking = async (
   })({
     callDate: "Wednesday 23 December 2026 at 19:00",
     goal: "Reserva una mesa para dos",
-    authority: "transaction",
+    authority,
     turns: [
       { speaker: "assistant", text: "¿Hay mesa?" },
       { speaker: "venue", text: "No puedo guardaros la mesa." },
@@ -523,6 +524,19 @@ test("a likely refusal or offer counts once the venue surely committed to nothin
   ] as [[string, number], [string, number], string?][])
     expect((await reviewBooking(outcome, commitment, source))?.verdict).toBe("unverified");
 });
+
+test.each(["information", "status"] as const)(
+  "a likely answer counts on a call for %s if surely nothing was agreed",
+  async (authority) => {
+    const verdict = async (sure: number, commitment: [string, number], source?: string) =>
+      (await reviewBooking(["answered", sure], commitment, source, {}, authority))?.verdict;
+    expect(await verdict(0.5, ["none", 0.99])).toBe("answered");
+    expect(await verdict(0.49, ["none", 0.99])).toBe("unverified");
+    expect(await verdict(0.7, ["none", 0.6])).toBe("unverified");
+    expect(await verdict(0.7, ["unclear", 0.9])).toBe("unverified");
+    expect(await verdict(0.7, ["none", 0.99], "turn_0")).toBe("unverified");
+  },
+);
 
 test("an offer the owner accepted is judged as part of the goal", async () => {
   const requests: { input: { content: { text: string }[] }[]; questions: { name: string }[] }[] =
@@ -786,4 +800,30 @@ test("the wait for a call back is chosen by the review, and only where it is ask
   expect(asked).toBe(false);
   expect(result).not.toHaveProperty("callbackWithin");
   expect(result?.codes).toEqual([{ code: "4702", sure: true }]);
+});
+
+test("what was looked up on the call is told apart from what was known before it", async () => {
+  const asked: string[] = [];
+  const judge = createErrandJudge({
+    apiKey: "fixture",
+    fetch: (async (_url, opts) => {
+      asked.push(String(opts?.body));
+      return Response.json({
+        answers: [
+          { choice: "answered", confidence: 1 },
+          { choice: "turn_0", confidence: 1 },
+        ],
+      });
+    }) as typeof fetch,
+  });
+  const call = {
+    goal: "Move the parcel",
+    details: "The code is 7164.",
+    turns: [{ speaker: "venue" as const, text: "It is moved to Thursday." }],
+  };
+  const foundOnCall = [{ at: "Wednesday at 19:01", text: "The new code is 5930." }];
+  await judge(call);
+  await judge({ ...call, foundOnCall });
+  expect(asked.map((body) => body.includes("foundOnCall"))).toEqual([false, true]);
+  expect(asked[1]).toContain("The new code is 5930.");
 });

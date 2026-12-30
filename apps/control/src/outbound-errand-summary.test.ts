@@ -47,7 +47,7 @@ async function finish(call: {
   const messages: string[] = [];
   const dialed: string[] = [];
   const hers: string[] = [];
-  const asked: Pick<Parameters<ErrandJudge>[0], "callDate" | "turns">[] = [];
+  const asked: Pick<Parameters<ErrandJudge>[0], "callDate" | "foundOnCall" | "turns">[] = [];
   const now = "2026-12-23T18:00:00.000Z";
   const errands = new OutboundErrandOrchestrator({
     calendarSaveWaitMs: 5,
@@ -199,6 +199,7 @@ async function finish(call: {
     agreements: inbox.agreements,
     saves,
     reviewed: asked[0]!.turns,
+    found: asked[0]!.foundOnCall,
     errand,
     /** What a later chat reads of the call, at once and the next day. */
     remembered: [0, 24].map(
@@ -338,17 +339,20 @@ test("a confirmed booking gives the saved time and exactly one event", async () 
   );
 });
 
-test("only what was said on the line is reviewed, not what her work wrote for her", async () => {
+test("only what was said on the line is reviewed as said, and what her work wrote for her as found", async () => {
   const written = "W La reserva es para dos, mañana a las nueve y media.";
   const review = { verdict: "agreed", evidence: 2, commitment: "made" } as const;
   const [first, ...rest] = booked;
-  const { reviewed, message } = await finish({
+  const { reviewed, found, message } = await finish({
     goal: booking,
     mandate: transaction,
     turns: [first!, written, ...rest],
     review,
   });
   expect(reviewed.map(({ text }) => text)).toEqual(booked.map((line) => line.slice(2)));
+  expect(found).toEqual([
+    { at: expect.stringContaining("23 December 2026"), text: written.slice(2) },
+  ]);
   expect(message).not.toContain(written.slice(2));
 });
 

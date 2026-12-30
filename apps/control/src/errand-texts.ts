@@ -78,17 +78,18 @@ const EN = {
   title: {
     outcome: {
       confirmed: "confirmed",
-      partial: "partial",
-      pending_callback: "pending_callback",
+      partial: "partly settled",
+      pending_callback: "they will call back",
       declined: "declined",
       unanswered: "unanswered",
-      escalated: "escalated",
-      uncertain: "uncertain",
+      escalated: "needs your decision",
+      uncertain: "please check",
       failed: "failed",
     } satisfies Record<PhoneErrandOutcomeClassification, string> as Record<
       PhoneErrandOutcomeClassification,
       string
     >,
+    received: "information received",
     doubted: "went ahead, please check",
     calledBack: (venue: string) => `${venue} called back`,
     cancelled: "Cancelled",
@@ -369,6 +370,7 @@ const ES: ErrandTexts = {
       uncertain: "por comprobar",
       failed: "no salió bien",
     },
+    received: "información recibida",
     doubted: "salió adelante, compruébalo",
     calledBack: (venue) => `${venue} ha devuelto la llamada`,
     cancelled: "Cancelado",

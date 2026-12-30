@@ -1724,9 +1724,16 @@ function agreedTerms(outcome: OutboundCallOutcome): string | undefined {
   return outcome.classification === "declined" ? undefined : outcome.acceptedTermsSummary;
 }
 
-/** What the venue's next call may do. A status check keeps the request but not its authority. */
+/** A status check keeps the request, but not its authority or the terms that it asked for. */
+const statusMandate = (mandate: PhoneErrandMandate | undefined): PhoneErrandMandate => ({
+  ...mandate,
+  action: "status",
+  requested: undefined,
+});
+
+/** What the venue's next call may do. */
 const callbackMandate = (brief: PhoneErrandRecord["brief"]) =>
-  brief?.checkStatusFirst ? { ...brief.mandate, action: "status" as const } : brief?.mandate;
+  brief?.checkStatusFirst ? statusMandate(brief.mandate) : brief?.mandate;
 
 /** What the errand's calls may have left standing, now that another one has ended. */
 function standingAfterCall(
@@ -2306,6 +2313,28 @@ function spokenOnCall(events: readonly EventEnvelope[]) {
       !!voiceTurnLeg(event.payload.turnId),
   );
 }
+
+/** What the work behind the call came to while it went on, which is newer than its brief. */
+const foundOnCall = async (
+  recorded: readonly EventEnvelope[],
+  timeZone: string | undefined,
+  scrub: (text: string) => Promise<string>,
+) => {
+  const spoken = new Set(spokenOnCall(recorded));
+  const found = await Promise.all(
+    recorded.flatMap((event) =>
+      event.type === "AssistantTurnFinal" && !spoken.has(event) && event.payload.text.trim()
+        ? [
+            scrub(collapseWhitespace(event.payload.text)).then((text) => ({
+              at: callClock(event.createdAt, timeZone),
+              text,
+            })),
+          ]
+        : [],
+    ),
+  );
+  return found.length ? { foundOnCall: found } : {};
+};
 
 function callerTurns(events: readonly EventEnvelope[]): string[] {
   return events
@@ -5944,6 +5973,9 @@ export class OutboundErrandOrchestrator {
             })),
           )
         : [];
+      const found = await foundOnCall(recorded, this.#options.timeZone, (text) =>
+        scrubStrict(text, scrubOpts),
+      );
       if (judge && !pendingOutcome && turns.length) {
         // Use only this errand’s brief, scrubbed decision history and spoken exchange.
         snapshot = privateObjective(
@@ -5963,6 +5995,7 @@ export class OutboundErrandOrchestrator {
             onlyQuoted: active.brief.targetLanguage === "it-IT",
             privateObjective: await scrubObjective(snapshot, scrubOpts),
             details: active.brief.orderOrDetails,
+            ...found,
             constraints: active.brief.fallbackConstraints,
             hasLimits: hasPolicyLimits(
               this.#store.getErrand(active.errandId)?.policy ?? active.policy,
@@ -6225,6 +6258,7 @@ export class OutboundErrandOrchestrator {
             caller: active.brief.personaDisplayName,
             goal: active.brief.goal,
             details: active.brief.orderOrDetails,
+            ...found,
             ownerDecisions: persistedErrand.brief?.ownerInstructions,
             venueName: active.brief.venueName,
             turns,
@@ -6305,20 +6339,24 @@ export class OutboundErrandOrchestrator {
           }),
         nowIso,
       );
+      const isAnswer = outcome.classification === "confirmed" && outcome.informationOnly;
+      const heading =
+        outcome.agreement === "doubted"
+          ? title.doubted
+          : isAnswer
+            ? title.received
+            : title.outcome[outcome.classification];
       const inboxResult = await this.#upsertInboxItemIdempotent(persistedErrand, attemptKey, {
         kind: outcome.classification === "escalated" ? "owner_decision" : "call_summary",
         priority,
         isHers: chat.isHers,
         callSessionId: active.phoneSessionId,
-        title: truncateChars(
-          `${outcome.venueName} — ${outcome.agreement === "doubted" ? title.doubted : title.outcome[outcome.classification]}`,
-          160,
-        ),
+        title: truncateChars(`${outcome.venueName} — ${heading}`, 160),
         summary: withinInbox(inboxSummary, locale),
         lockScreenSummary:
           outcome.classification === "pending_callback"
             ? lockScreen.waiting
-            : outcome.classification === "confirmed"
+            : outcome.classification === "confirmed" && !isAnswer
               ? lockScreen.confirmed
               : lockScreen.update,
         agreements: agreed ? [agreed] : [],
@@ -6438,6 +6476,9 @@ export class OutboundErrandOrchestrator {
     const locale = this.#ownerLocale({ originatingSessionId }) ?? "en";
     const stands = () => this.#stillStands(outcome.errandId, connectedAt);
     const asksAfter = askAfter && outcome.calendar?.status === "unseen" && stands();
+    const asked = this.#store.getPendingDecisionCardForErrand(outcome.errandId) && {
+      isAsked: true,
+    };
     // A goal is told what its calls came to by the attempt itself, and nobody reads a report of one.
     const summing =
       outcome.isWritten || isGoalCall(outcome.errandId)
@@ -6445,6 +6486,8 @@ export class OutboundErrandOrchestrator {
         : this.#summarize(
             {
               ...call,
+              officialName: EXTERNAL_OFFICIAL_CLIENT_FULL_NAME,
+              ...asked,
               record: {
                 result: outcomeLabel(outcome, locale),
                 terms: agreedTerms(outcome),
@@ -6529,6 +6572,7 @@ export class OutboundErrandOrchestrator {
           .filter(Boolean)
           .join("\n"),
         isPartOfReport: true,
+        ...asked,
         findings,
       },
       locale,
@@ -6776,6 +6820,9 @@ export class OutboundErrandOrchestrator {
       let review: import("@overseer/provider-openai").ErrandReview | undefined;
       let turns: BookingCall["turns"] = [];
       const savedOutcome = this.#store.pendingOutcome(input.phoneSessionId);
+      const found = await foundOnCall(recorded, this.#options.timeZone, (text) =>
+        scrubStrict(text, scrubOpts),
+      );
       if (judge || isGoalCall(id)) {
         turns = await scrubbedTurns(events);
         if (judge && !savedOutcome && turns.length)
@@ -6784,6 +6831,7 @@ export class OutboundErrandOrchestrator {
             goal: matchedErrand.goal,
             privateObjective: await scrubObjective(snapshot, scrubOpts),
             details: matchedErrand.brief?.orderOrDetails,
+            ...found,
             hasLimits: hasPolicyLimits(matchedErrand.policy),
             ownerDecisions: matchedErrand.brief?.ownerInstructions,
             acceptedOffer: this.#agreedSince(matchedErrand.errandId, "the owner"),
@@ -7006,6 +7054,7 @@ export class OutboundErrandOrchestrator {
             isCallBack: true,
             goal: matchedErrand.goal,
             details: matchedErrand.brief?.orderOrDetails,
+            ...found,
             ownerDecisions: matchedErrand.brief?.ownerInstructions,
             venueName: matchedErrand.venueName,
             turns,
@@ -8253,7 +8302,7 @@ export class OutboundErrandOrchestrator {
         originatingGeneration: errand.brief?.originatingGeneration,
         planDigest: errand.brief?.planDigest,
         mandate: options.checkStatusFirst
-          ? { ...errand.brief?.mandate, action: "status" }
+          ? statusMandate(errand.brief?.mandate)
           : errand.brief?.mandate,
         goal: options.checkStatusFirst
           ? "Check existing status only; no new commitments."

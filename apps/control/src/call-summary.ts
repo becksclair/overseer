@@ -10,8 +10,15 @@ export type SummarizedCall = Readonly<{
   /** The venue rang back and `caller` answered. */
   isCallBack?: boolean;
   goal: string;
+  /** What was known before the call. */
   details?: string;
+  /** What the assistant looked up or did while the call went on. */
+  foundOnCall?: readonly { at: string; text: string }[];
   ownerDecisions?: readonly string[];
+  /** The owner's name in official and medical matters. */
+  officialName?: string;
+  /** They were asked to decide something. Their yes has the venue rung again. */
+  isAsked?: boolean;
   venueName: string;
   turns: readonly { speaker: "assistant" | "venue"; text: string }[];
   /** What is on record of the call, in the words that the owner reads where nobody sums it up. */
@@ -70,6 +77,8 @@ export type CallFindings = Readonly<{
   dialogue?: string | undefined;
   /** What the owner was sent about this call. */
   toldAlready?: string | undefined;
+  /** They were asked to decide something. Their yes has the place rung again. */
+  isAsked?: boolean;
   /** The text becomes a part of that, instead of a message of its own. */
   isPartOfReport?: boolean;
   findings: readonly CallFinding[];
@@ -97,11 +106,17 @@ const VALUES =
 const RECOGNITION =
   'Speech recognition wrote the words down and can have misheard or cut some. In Italian "sei" is both "six" and "you are". Where a value that matters was not clearly settled, say so and what was heard, and never choose one yourself.';
 
+const ASKED =
+  "The owner has already been asked for the decision that this waits for. If they say yes, their assistant rings the place again, so they need not ring themselves.";
+
 const SUMMARY = '{"report":"..."}';
 const UNCHECKED =
   "Nobody checked who they were or whether it is true, so give it as what they said.";
 
-const systemPrompt = ({ caller, isCallBack }: SummarizedCall, locale: VoiceLocale) =>
+const systemPrompt = (
+  { caller, isCallBack, foundOnCall, isAsked, officialName }: SummarizedCall,
+  locale: VoiceLocale,
+) =>
   [
     `${isCallBack ? `A venue rang back about something that the owner had asked it for. ${caller} answered, and the call` : `A phone call that ${caller} made for the owner`} has ended. Tell the owner what came of it. They read this in place of the transcript, which they can open below it.`,
     `Your whole answer is one JSON object, with nothing before or after it: ${SUMMARY}. What follows is about the text of that report.`,
@@ -112,21 +127,41 @@ const systemPrompt = ({ caller, isCallBack }: SummarizedCall, locale: VoiceLocal
     `Say only what the call and "record" show. Keep what the venue confirmed apart from what ${caller} only said or asked, and what was offered or explained apart from what was agreed. A yes answers the question before it.`,
     ...(isCallBack ? [UNCHECKED] : []),
     RECOGNITION,
+    ...(foundOnCall
+      ? [
+          `"details" was written before the call. "foundOnCall" is what ${caller} looked up while it went on, so where the two differ, it counts.`,
+        ]
+      : []),
+    ...(officialName
+      ? [
+          '"officialName" is the owner too. Official and medical matters go under it, so that is no mistake.',
+        ]
+      : []),
+    ...(isAsked ? [ASKED] : []),
     '"record" is what the review of the whole call came to. Your text takes the place of "notes" and agrees with the record. "earlierTerms" were agreed on an earlier call about the same matter: what of them still holds belongs in the report too, and so does what this call changed. The owner reads "open" and "calendar" right below it, so leave out what they say. If something may not be as the owner asked for it, say what differs, as far as the call shows it.',
     `Answer with the JSON object alone: ${SUMMARY}`,
   ].join("\n");
 const summarySchema = z.object({ report: z.string().trim().min(1) });
+const reportIn = (reply: string | undefined) =>
+  reply ? summarySchema.parse(replyJson(reply)).report : undefined;
 
 export const createCallSummarizer =
   (reader: CallReader): CallSummarizer =>
   async (call, locale, phoneSessionId) => {
     const prompt = systemPrompt(call, locale);
-    const ask = async () => {
-      const reply = await readCall(reader, "call-summary", prompt, call, phoneSessionId);
-      return reply ? summarySchema.parse(replyJson(reply)).report : undefined;
-    };
-    // Now and then the text stands alone, and then it cannot be told from a refusal.
-    return ask().catch(ask);
+    const ask = (system: string) => readCall(reader, "call-summary", system, call, phoneSessionId);
+
+    const reply = await ask(prompt);
+    try {
+      return reportIn(reply);
+    } catch {
+      // Now and then the text stands alone, and then it cannot be told from a refusal.
+      return reportIn(
+        await ask(
+          `${prompt}\nYou have answered this once already, but without the JSON object, so nobody could read it: ${JSON.stringify(reply)}. If that is the report, give it again inside the object.`,
+        ),
+      );
+    }
   };
 
 const incomingPrompt = (assistant: string, locale: VoiceLocale) =>
@@ -163,7 +198,7 @@ const tellsCalendar = ({ isPartOfReport, findings }: CallFindings) =>
   !!isPartOfReport && findings.some(({ isLastLook }) => isLastLook);
 
 const workPrompt = (work: CallFindings, locale: VoiceLocale) => {
-  const { isPlaced, toldAlready, isPartOfReport, findings } = work;
+  const { isPlaced, toldAlready, isPartOfReport, isAsked, findings } = work;
   const answer = tellsCalendar(work) ? '{"calendar":"...","report":"..."}' : '{"report":"..."}';
   return [
     `${isPlaced ? "A phone call that you made for the owner" : "A phone call that you answered for the owner"} has ended. "findings" is what your work for it came to and nobody on the call was told. Write the owner a report of it.`,
@@ -182,6 +217,7 @@ const workPrompt = (work: CallFindings, locale: VoiceLocale) => {
         ]
       : []),
     "Keep what is confirmed apart from what was only asked, offered, planned or tried. Say that something was booked, sent or saved only if a finding says that it was, and say it of nothing that is open. If something is open or was not done, say so.",
+    ...(isAsked ? [ASKED] : []),
     ...(toldAlready
       ? [
           '"toldAlready" is what they were sent about this call. Say what "findings" adds to it or changes, without the rest of it. If a finding is in there already, one short sentence with its result is enough.',

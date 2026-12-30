@@ -370,6 +370,7 @@ test("the goal gets final terms beyond the reviewer's excerpt and keeps the spea
         type: "AssistantTurnFinal",
         eventId: "draft",
         payload: { turnId: "operator", text: "A draft the venue never heard." },
+        createdAt: "2026-12-29T12:00:00.000Z",
       } as EventEnvelope,
       ...lines.map(
         ([type, text], index) =>
@@ -819,6 +820,7 @@ test.each(["active", "reviewing"] as const)(
           eventId: "draft",
           type: "AssistantTurnFinal",
           payload: { turnId: "operator", text: "An unheard alternative on Saturday." },
+          createdAt: "2026-12-29T12:00:00.000Z",
         } as EventEnvelope,
         {
           eventId: "voice:leg:assistant:1",
