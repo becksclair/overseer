@@ -1,3 +1,5 @@
+import { promisify } from "node:util";
+import { gzip } from "node:zlib";
 import { CONVERSATION_PAGE_DEFAULT_LIMIT, CONVERSATION_PAGE_MAX_LIMIT } from "@overseer/protocol";
 import {
   PositionError,
@@ -11,6 +13,29 @@ const respond = (value: object, status = 200) =>
   Response.json(value, { status, headers: { "cache-control": "private, no-store" } });
 const refuse = (code: string, message: string, status: number) =>
   respond({ error: { code, message } }, status);
+
+const compress = promisify(gzip);
+async function sendHistory(request: Request, value: object) {
+  const headers = new Headers({
+    "cache-control": "private, no-store",
+    "content-type": "application/json;charset=utf-8",
+    vary: "Accept-Encoding",
+  });
+  const body = Buffer.from(JSON.stringify(value));
+  const acceptsGzip = request.headers
+    .get("accept-encoding")
+    ?.toLowerCase()
+    .split(",")
+    .some((coding) => coding.trim() === "gzip");
+  if (acceptsGzip && body.length >= 1024) {
+    const encoded = await compress(body, { level: 1 });
+    if (encoded.length < body.length) {
+      headers.set("content-encoding", "gzip");
+      return new Response(encoded, { headers });
+    }
+  }
+  return new Response(body, { headers });
+}
 
 const PATHS = new Map([
   ["/v1/conversation", "page"],
@@ -44,7 +69,7 @@ function readLimit(value: string | undefined): number {
 }
 
 /** The owner's one conversation, for the desktop and each phone that is still enrolled. */
-export function handleConversationRoute({
+export async function handleConversationRoute({
   request,
   match,
   reader,
@@ -54,7 +79,7 @@ export function handleConversationRoute({
   match: "page" | "updates";
   reader: Reader;
   conversation: ConversationReader | undefined;
-}): Response {
+}): Promise<Response> {
   if (request.method !== "GET")
     return refuse("method_not_allowed", "The conversation is only read here", 405);
   if (!conversation?.isAvailable)
@@ -66,10 +91,10 @@ export function handleConversationRoute({
     if (match === "updates") {
       const { after } = readParameters(url, ["after"]);
       if (!after) throw new RequestError("after is missing");
-      return respond(conversation.updates(reader, after));
+      return sendHistory(request, conversation.updates(reader, after));
     }
     const { before, limit } = readParameters(url, ["before", "limit"]);
-    return respond(conversation.page(reader, { before, limit: readLimit(limit) }));
+    return sendHistory(request, conversation.page(reader, { before, limit: readLimit(limit) }));
   } catch (error) {
     if (busy(error)) return refuse("unavailable", "The ledger is busy; retry the request", 503);
     // The device reads the newest page again, as it does on a `conversation.reload`.
