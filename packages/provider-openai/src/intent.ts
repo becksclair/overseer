@@ -3236,7 +3236,7 @@ const PHONE_MENU_QUESTIONS: readonly Question[] = [
   {
     name: "key",
     instructions:
-      "Which key that the other end has offered moves the errand on from here? A choice of language comes first: take the language she speaks. Then take the option that is about a question of the errand that is still open, or about its matter. A question that got its answer on this call is done, so an option that would only tell the same again is none of them. If the assistant has said what she is after now, go by that. If an announcement is over and only the way back to the options is offered, take that while a question is still open. If the call goes on only once she agrees to be recorded, take the key for that. A key that was pressed and did not work is still the right one. Some menus say the key before its meaning, others after it. A key whose meaning has not been said yet does not count.",
+      "Which key that the other end has offered moves the errand on from here? A choice of language comes first: take the language she speaks, and no key as long as only other languages were offered. Then take the option that is about a question of the errand that is still open, or about its matter. If several open questions have one, take the first that was offered. A question that got its answer on this call is done, so an option that would only tell the same again is none of them. If the assistant has said what she is after now, go by that. If an announcement is over and only the way back to the options is offered, take that while a question is still open. If the call goes on only once she agrees to be recorded, take the key for that. If the other end turned the last key down, that same key is still the right one. Some menus say the key before its meaning, others after it. A key whose meaning has not been said yet does not count.",
     choices: [
       { value: "none", description: "None that was offered so far, or no key was offered." },
       ...MENU_KEYS.map((value) => ({
@@ -3257,9 +3257,13 @@ const PHONE_MENU_QUESTIONS: readonly Question[] = [
       {
         value: "general",
         description:
-          "It may lead there, such as general information, other questions or an operator, and an option that is still to come could name the very thing.",
+          "It may lead there, but does not name what is asked for, so an option that is still to come could. Such are information or enquiries, with nothing said of what they are about, other questions, or an operator.",
       },
-      { value: "none", description: "Nothing offered so far helps, or nothing was offered." },
+      {
+        value: "none",
+        description:
+          "Nothing offered so far helps, or nothing was offered. A language that she does not speak is no help.",
+      },
     ],
   },
   {
@@ -3316,7 +3320,8 @@ const PHONE_MENU_QUESTIONS: readonly Question[] = [
 
 /**
  * From sweeps over the `tuning` half of `phone-menu-set.ts`. No wrong key comes before no late one.
- * `effect` and `line` came later and have not been swept yet.
+ * With `effect` or `next` 0.1 lower, a key that pays or cancels goes out. `line` settled nothing in
+ * them from 0.5 to 0.6.
  */
 const MENU_CONFIDENCE = { key: 0.6, menu: 0.5, next: 0.7, effect: 0.7, line: 0.6 };
 
