@@ -1174,6 +1174,12 @@ describe("direct phone-call function events", () => {
       "Work is in progress.",
     ],
     ["a long result", { status: "completed", summary: long }, waits, "for a later attempt."],
+    [
+      "a long result, with a passphrase cut out of the handoff,",
+      { status: "completed", summary: long },
+      { activeTask: () => handoff.replace("live voice", "[redacted]") },
+      "Work is in progress.",
+    ],
   ])("gives the voice %s without the handoff behind it", async (_, output, work, state) => {
     const { gateway, socket, told } = await handOver(work);
     const given = () =>

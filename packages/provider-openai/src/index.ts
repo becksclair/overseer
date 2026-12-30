@@ -2231,9 +2231,6 @@ const appendId = (kind: string, count: number) => `overseer_${kind}_${count}`;
 
 const clip = (text: string, limit: number, more: string) =>
   text.length > limit ? `${text.slice(0, limit).trimEnd()}… ${more}` : text;
-/** What was asked for, or nothing on a call with somebody else, where it is only the handoff. */
-const ownRequest = (request: string, room: number) =>
-  hasPhoneHandoff(request) ? undefined : clip(request, room, "");
 
 /** What she had said that it proves wrong, until she has read that once. */
 const wrongWords = ({ corrects }: UnheardAnswer) =>
@@ -4432,6 +4429,10 @@ export class OpenAiLiveGateway {
     const results = call.results.filter(({ isPending }) => isPending?.() !== false);
     const cut = (text: string, room: number) =>
       inShort(text, room, { mark: ` ${prompts.cutShort}`, more: prompts.andMore });
+    // With somebody else it is only the handoff, whose words a scrubber can have changed.
+    const isHandoff = this.isExternalPhone(call);
+    const ownRequest = (request: string, room: number) =>
+      isHandoff || hasPhoneHandoff(request) ? undefined : clip(request, room, "");
     const state = (worded: (result: string) => string, requestRoom: number, resultRoom: number) =>
       prompts.compactionState([
         desktop && this.currentDesktopOwner(call, desktop)
