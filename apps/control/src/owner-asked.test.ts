@@ -680,8 +680,9 @@ test.each([false, true])(
       expect(send?.args.message.mayAlreadyBeSent).toBe(true);
     }
     at.answer(send!.approvalId, "approve");
+    // The wait for the worker can end with the second card, before the message has gone.
+    await until(() => at.chat.sent.length === (repeat ? 2 : 1), "the message");
     await sending;
-    expect(at.chat.sent).toHaveLength(repeat ? 2 : 1);
     // Only the one before was checked, when a clear message could still go without a tap.
     expect(at.state.judged).toHaveLength(repeat ? 1 : 0);
   },
