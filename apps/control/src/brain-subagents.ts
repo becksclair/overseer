@@ -1980,7 +1980,8 @@ export class BrainSubagentCoordinator {
           const recorded = cards.filter(
             (card) =>
               unreported.includes(card) ||
-              ((card.sendsMessage || card.isPurchase) && cameToNothing(card.state)),
+              ((card.sendsMessage || card.isPurchase || taken.length > 0) &&
+                cameToNothing(card.state)),
           );
           const said = this.results.saidOnCall(voiceSessionId, agentId, task);
           const toldAt = received ?? undefined;

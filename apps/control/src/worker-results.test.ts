@@ -915,6 +915,34 @@ const pageIn = ({ coordinator }: Pick<ReturnType<typeof workers>, "coordinator">
 };
 
 describe("the workers of one job", () => {
+  test.each([
+    ["refused", "came back with an error", "not_done"],
+    ["unknown", "Nobody knows whether", "uncertain"],
+  ] as const)(
+    "an action that ended as %s is still told if a change took another card away",
+    async (state, says, outcome) => {
+      using clock = stoppedClock();
+      const work = reused();
+      const { data } = await hand(work, "calendar", "Add the appointment");
+      await until(() => work.turns.length === 1);
+      for (const more of [{ state }, { state: "withdrawn", replacedBy: "change" }] as const) {
+        work.ledger.subagents.noteOwnerCard(data.agentId, SESSION, {
+          id: more.state,
+          plugin: "calendar",
+          tool: "create_event",
+          sendsMessage: false,
+          at: new Date().toISOString(),
+          ...more,
+        });
+        await clock.pass(1);
+      }
+      await work.turns[0]!({ ...answered, decision: "It waits for the card" });
+      expect(work.job("calendar")).toMatchObject([
+        { text: expect.stringContaining(says), failed: true, outcome },
+      ]);
+    },
+  );
+
   test.each(["refused", "not_run"] as const)(
     "a successful retry filed after a %s action is not reported as a failure",
     async (first) => {
