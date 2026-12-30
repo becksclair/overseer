@@ -35,10 +35,12 @@ export function watchServiceHealth(
   }
 
   let heard = false;
+  let needsProbe = false;
   function poll() {
-    const skip = heard && healthyControl();
+    const skip = heard && !needsProbe && healthyControl();
     heard = false;
     if (!active || pending || skip) return;
+    needsProbe = false;
     pending = check().finally(() => {
       pending = undefined;
     });
@@ -48,6 +50,10 @@ export function watchServiceHealth(
   return {
     heardFromService() {
       heard = true;
+    },
+    conversationReadFailed() {
+      // New HTTP connections can fail while an established socket keeps delivering replies.
+      needsProbe = true;
     },
     stop() {
       active = false;

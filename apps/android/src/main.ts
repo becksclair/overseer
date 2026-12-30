@@ -1444,6 +1444,7 @@ async function readConversation<T>(read: Promise<unknown>, schema: { parse(input
   } catch (error) {
     const code = (error as { code?: unknown } | null)?.code;
     if (code === "HTTP_401" || code === "HTTP_403") removed(enrolment);
+    else if (enrolment === androidDeviceId) healthPolling?.conversationReadFailed();
     throw error;
   }
 }

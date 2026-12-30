@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { createLegConnection } from "@overseer/ui/leg-connection";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { watchServiceHealth } from "./service-health.ts";
 
@@ -71,4 +72,51 @@ test("signing out waits for the bounded native request and discards late results
   delayed.resolve(ok);
   await pending;
   expect(results).toEqual([false]);
+});
+
+test("a queued message wakes on HTTP recovery even with uninterrupted control replies", async () => {
+  using clock = stoppedClock();
+  let http = true;
+  let online = false;
+  const connection = {};
+  const leg = createLegConnection({
+    async next() {
+      if (!http) {
+        watch.conversationReadFailed();
+        throw new Error("offline");
+      }
+      return { sessionId: "one", provider: "openai", mode: "resume", afterSequence: 0 };
+    },
+    connect: async () => {},
+    current: () => "one",
+    connection: () => connection,
+    named: () => "one",
+    held: () => undefined,
+    isAllowed: () => true,
+  });
+  const watch = watchServiceHealth(
+    origin,
+    (up) => {
+      if (up && !online) leg.wake();
+      online = up;
+    },
+    () => online,
+    async () => {
+      if (!http) throw new Error("offline");
+      return ok;
+    },
+  );
+  const traffic = setInterval(() => watch.heardFromService(), 1000);
+  await clock.pass(1001);
+  http = false;
+  let sent = 0;
+  const pending = leg.send(async () => ++sent);
+  await clock.pass(33_000);
+  expect(sent).toBe(0);
+  http = true;
+  await clock.pass(2000);
+  expect(sent).toBe(1);
+  await pending;
+  clearInterval(traffic);
+  await watch.stop();
 });
