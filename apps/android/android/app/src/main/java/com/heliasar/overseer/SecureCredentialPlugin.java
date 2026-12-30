@@ -1804,6 +1804,13 @@ public class SecureCredentialPlugin extends Plugin {
         return null;
     }
 
+    static String objectiveListPath(JSONObject request) {
+        String watch = request.optString("watch", "");
+        long read = request.optLong("read", 0);
+        return "/v1/objectives" + (watch.isEmpty() || read <= 0 ? "" :
+            "?watch=" + encodePathComponent(watch) + "&read=" + read);
+    }
+
     @PluginMethod
     public void objectives(PluginCall call) {
         String action = call.getString("action");
@@ -1814,6 +1821,7 @@ public class SecureCredentialPlugin extends Plugin {
             call.reject("Invalid objective request", "INVALID_ARGUMENT");
             return;
         }
+        if ("list".equals(action)) path = objectiveListPath(call.getData());
         if (read) runHttp(call, path, "GET", null);
         else runRevisionHttp(call, path, "update".equals(action) ? "PATCH" : "POST", body);
     }
@@ -2607,7 +2615,7 @@ public class SecureCredentialPlugin extends Plugin {
                         }
                         try {
                             JSONObject value = new JSONObject(text);
-                            JSONObject deferred = ControlResume.deferReminders(foreground, value);
+                            JSONObject deferred = ControlResume.deferList(foreground, value);
                             if (deferred != null) {
                                 socket.send(deferred.toString());
                                 return;
