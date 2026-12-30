@@ -14,15 +14,17 @@ export type ScriptAccess = {
   /** What its tools read. The session adds what earlier scripts left in its variables. */
   reads: ContextSources;
   /** The session that it runs in, for what is only known after its result. */
-  session?: object;
+  session?: { readonly isAlive: boolean };
   /**
    * Waits until what it began has ended, also what that began in turn, or until the owner stops it.
-   * Then its use of the tools is over. `ask` asks the session, or gives null if it is gone.
+   * Then its use of the tools is over. `ask` asks the session, or gives null if it is gone. `atEnd`
+   * is what came with the result of a script that ran to its last line.
    */
-  settled: (ask?: () => Promise<CallsLeft | null>) => Promise<void>;
+  settled: (ask?: () => Promise<CallsLeft | null>, atEnd?: AtEnd) => Promise<void>;
 };
 /** The calls that a script did not wait for: those open at its end, and all from `count` on. */
-export type CallsLeft = { open: number[]; count: number; isQuiet: boolean };
+export type AtEnd = { open: number[]; count: number };
+export type CallsLeft = AtEnd & { isQuiet: boolean };
 export const accessOf = new WeakMap<object, ScriptAccess>();
 
 /** About as much as she needs to see how a value is built. Asking for all of it is one word. */
@@ -429,7 +431,11 @@ var __declared;
       recent = written.length;
       access.enterWith(now = { ...at, count: 0, open: new Set() });
     };
-    const end = () => { now.end ??= { open: [...now.open], count: now.count }; };
+    const end = () => {
+      now.end ??= { open: [...now.open], count: now.count };
+      // An error that nothing caught can end the session before anyone asks.
+      nodeRepl.setResponseMeta({ atEnd: now.end });
+    };
     const left = async (key) => {
       // A script with a mistake in its syntax never began.
       if (now?.key !== key) return { open: [], count: 0, isQuiet: true };

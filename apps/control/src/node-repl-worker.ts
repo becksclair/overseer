@@ -20,6 +20,7 @@ import { fitPicture } from "./image-fit.ts";
 import { scriptClock } from "./script-clock.ts";
 import {
   accessOf,
+  type AtEnd,
   type CallsLeft,
   callsLeft,
   IS_SET_UP,
@@ -1213,7 +1214,7 @@ export class NodeReplWorkerPool {
         }
         const signals = [options.signal, clock?.signal].filter((one) => one !== undefined);
         const signal = signals.length ? AbortSignal.any(signals) : undefined;
-        const raw = await kernel.sendRequest(
+        const raw = (await kernel.sendRequest(
           "tools/call",
           {
             name: NODE_REPL_JS_TOOL_NAME,
@@ -1227,13 +1228,18 @@ export class NodeReplWorkerPool {
             _meta: { session_id: sessionId, turn_id: turnId },
           },
           { timeoutMs: access ? 0 : timeoutMs + HOST_TIMEOUT_GRACE_MS, signal },
-        );
+        )) as McpToolCallResult;
+        const { atEnd, ...meta } = raw["_meta"] ?? {};
         if (access) {
-          clock?.stop();
+          // What goes on after its last line is still the script, and takes its time.
           await access.settled(
-            async () =>
-              JSON.parse((await this.ask(kernel, callsLeft(access))) ?? "null") as CallsLeft | null,
+            async () => {
+              const left = await this.ask(kernel, callsLeft(access), signal);
+              return JSON.parse(left ?? "null") as CallsLeft | null;
+            },
+            atEnd as AtEnd | undefined,
           );
+          raw["_meta"] = Object.keys(meta).length ? meta : undefined;
         }
         const formatted = await this.formatMcpResult(raw, options.getSecrets);
         const prevTurns = this.statuses.get(sessionId)?.turnCount ?? 0;
