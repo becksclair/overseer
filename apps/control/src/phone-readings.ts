@@ -60,7 +60,7 @@ const days = z.strictObject({ from: z.iso.date().optional(), to: z.iso.date().op
 export const phoneTools = {
   calendar: tool(
     "calendar",
-    "Read the owner's shared phone calendars, including responses and availability. For any date, past or to come, pass from and to: the first and the last day, in the phone's time zone. One of them alone means that day. The phone itself is asked, which can take some seconds. Without them it answers from the copy that the phone keeps here, from two days before observedAt to three days after. A day that no reading covers is unknown, not free. If leftOutFrom is there, events that start on that day or later are left out, so ask again from it. With from and to, an event with entry is one that you saved.",
+    "Read the owner's shared phone calendars, including responses and availability. For any date, past or to come, pass from and to: the first and the last day, in the phone's time zone. One of them alone means that day. The phone itself is asked, which can take some seconds. Without them it answers from the copy that the phone keeps here, from two days before observedAt to three days after. A day that no reading covers is unknown, not free. If leftOutFrom is there, events that start on that day or later are left out, so ask again from it.",
     days,
   ),
   location: tool(
@@ -85,8 +85,27 @@ export function covered({
   return { from: moved(day, -2), to: moved(day, 3) };
 }
 
+type Event = Calendar["events"][number];
+/** Of what an event says, only the owner's own requests get more. */
+const withoutDetails = ({
+  title,
+  start,
+  endExclusive,
+  allDay,
+  responseStatus,
+  availability,
+}: Event) => ({
+  title,
+  start,
+  endExclusive,
+  allDay,
+  ...(responseStatus && { responseStatus }),
+  ...(availability && { availability }),
+});
+const withoutNotes = ({ notes, ...rest }: Event) => ({ ...rest, ...(notes && { hasNotes: true }) });
+
 /** Its events of these days, in whole days and as many as fit in one answer. */
-function eventsOf({ events, timeZone }: Calendar, { from, to }: Days) {
+function eventsOf({ events, timeZone }: Calendar, { from, to }: Days, isForOwner: boolean) {
   const date = dayIn(timeZone);
   const byDay = new Map<string, Calendar["events"]>();
   for (const event of events) {
@@ -98,10 +117,20 @@ function eventsOf({ events, timeZone }: Calendar, { from, to }: Days) {
     else byDay.set(day, [event]);
   }
   const all = [...byDay].toSorted(([a], [b]) => (a < b ? -1 : 1));
-  const shown = [...fitting(all)];
+  const fit = <T>(told: (event: Event) => T) => {
+    const whole = all.map(([day, ofDay]) => [day, ofDay.map(told)] as const);
+    const shown = [...fitting(whole)];
+    return {
+      events: shown.flatMap(([, ofDay]) => ofDay),
+      ...(shown.length < whole.length && { leftOutFrom: whole[shown.length]![0] }),
+    };
+  };
+  if (!isForOwner) return fit(withoutDetails);
+  const whole = fit((event) => event);
   return {
-    events: shown.flatMap(([, ofDay]) => ofDay),
-    ...(shown.length < all.length && { leftOutFrom: all[shown.length]![0] }),
+    // More days are worth more than their notes.
+    ...("leftOutFrom" in whole ? fit(withoutNotes) : whole),
+    ...(events.length > 0 && !events.some(({ event }) => event) && { cannotChange: OLDER_APP }),
   };
 }
 
@@ -113,6 +142,9 @@ const UNANSWERED = {
     "The Overseer app on this phone is from before it could read other days. An update helps.",
   unread: "The phone answered that it could not read its calendar just now.",
 };
+/** What the owner has to do before a phone can change its calendar. */
+export const OLDER_APP =
+  "The Overseer app on the phone is too old to change the calendar. The owner has to open it there and tap Update when it offers that.";
 type Answer = Calendar | keyof typeof UNANSWERED;
 type Asked = { device: string; days: Days; answer: (answer: Answer) => void };
 
@@ -250,7 +282,7 @@ export class PhoneReadings {
   }
 
   /** What each phone has on these days, or why that is unknown. */
-  async #days(wanted: Days, signal?: AbortSignal) {
+  async #days(wanted: Days, isForOwner: boolean, signal?: AbortSignal) {
     const answers = new Map(
       await Promise.all(
         this.#phones("calendar").map(
@@ -263,7 +295,7 @@ export class PhoneReadings {
       observedAt: reading.observedAt,
       ...age,
       timeZone: reading.timeZone,
-      ...eventsOf(reading, wanted),
+      ...eventsOf(reading, wanted, isForOwner),
     });
     const known = (phone: Device, answer: Answer) => {
       if (typeof answer === "object") return told(answer);
@@ -303,7 +335,8 @@ export class PhoneReadings {
     if (recent(this.now() - Date.parse(at))) return { latitude, longitude };
   }
 
-  bind(): OperatorToolBinding {
+  /** Somebody else can be on the line of what is not `isForOwner`. */
+  bind(isForOwner = false): OperatorToolBinding {
     // Do not load calendar payloads or push tokens just to list the available tools.
     const kinds = [
       ...new Set(
@@ -327,7 +360,7 @@ export class PhoneReadings {
         const wanted = { from: from ?? to, to: to ?? from } as Days;
         if (wanted.from > wanted.to)
           return { kind: "denied", reason: "Invalid phone read. from is later than to." };
-        const read = from || to ? this.#days(wanted, signal) : this.#latest(kind);
+        const read = from || to ? this.#days(wanted, isForOwner, signal) : this.#latest(kind);
         let readings;
         try {
           readings = await (signal ? untilAborted(read, signal) : read);

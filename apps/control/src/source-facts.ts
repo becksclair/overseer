@@ -319,7 +319,7 @@ export function sourceFacts(turn: TurnSources): string | undefined {
 
   if (!connected.calendar && unseen.includes("calendar"))
     facts.push(
-      "No Google Calendar is connected to Overseer. A paired Android phone can share its calendar through the app’s calendar setting. An iPad can share its calendar during a private call.",
+      "No Google Calendar is connected to Overseer. A paired Android phone can share its calendar and take changes to it through the app’s calendar setting. An iPad can share its calendar during a private call.",
     );
   // The voice knows only the days around the call, so where the rest can be read still counts.
   const elsewhere = unseen.filter((source) => connected[source]);
