@@ -16262,7 +16262,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     exceptLane?: OperatorLane,
     fromOwnerLine = false,
   ): OpenWork[] | undefined {
-    if (!isOwnersSession(sessionId)) return undefined;
+    if (hasClosed || !isOwnersSession(sessionId)) return undefined;
     const timeZone = options.ownerClock?.timeZone;
     return openWork(sessionId, {
       isToday: (atMs) => localDay(atMs, timeZone) === localDay(Date.now(), timeZone),
@@ -19365,6 +19365,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
 
   const handleOpenAiFunctionCall = async (handedOver: FunctionCall): Promise<void> => {
+    // A judge can answer after the wait of the stop is over.
+    if (hasClosed) return;
     // If the call does not know when they said it, that is when it got here, before any waiting.
     const request = { ...handedOver, beganAt: handedOver.beganAt ?? Date.now() };
     const task = meantTask(request.voiceSessionId, request.taskId);
@@ -19931,6 +19933,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       callerRequests.delete(preparing);
       behindLook.delete(call);
     });
+    if (hasClosed) return;
     if (asking.length > 0 && isActedOn(call)) return;
     // A new request replaces whatever was offered to be held, or is still being offered.
     endOffer(connection);
@@ -20628,7 +20631,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     activeWork,
     openWork: workFor,
     doneWork: (sessionId: string, leg: string): string[] =>
-      isOwnersSession(sessionId) ? doneWork({ ledger, service }, sessionId, leg) : [],
+      !hasClosed && isOwnersSession(sessionId) ? doneWork({ ledger, service }, sessionId, leg) : [],
     finishedWork: finishedOn,
     savedForCall,
     // The correction judge already knew rules and reminders on any owner session.
@@ -21195,6 +21198,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       sources?: Sources;
       whileLocked?: true;
     }) {
+      // Words that were judged too late are not recorded.
+      if (hasClosed) return;
       const connection = openAiConnections.get(turn.voiceSessionId);
       if (connection) connection.lastTurnAtMs = Date.now();
       // Never write unscrubbed text for any phone session (registered gate or a call that began on

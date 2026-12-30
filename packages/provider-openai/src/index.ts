@@ -3075,6 +3075,8 @@ export class OpenAiLiveGateway {
   >();
   /** Last words of calls the provider ended. An app closes its media before it reports the hang-up. */
   private readonly lastWords = new Map<string, LastWords>();
+  /** What the owner's hang-ups left to do, until it is handed over. */
+  private readonly passing = new Set<Promise<void>>();
   private readonly pendingHangups = new Map<
     string,
     { voiceSessionId: string; retry(): Promise<void> }
@@ -14893,7 +14895,7 @@ export class OpenAiLiveGateway {
   ): Promise<void> {
     call.endings++;
     try {
-      if (hungUp) await this.routeAfterHangUp(call, unrouted);
+      if (hungUp) await this.passOn(call, unrouted);
       await this.settleLastWords(call, unrouted);
     } catch (error) {
       this.opts.onError?.(error);
@@ -14932,6 +14934,18 @@ export class OpenAiLiveGateway {
     clearTimeout(ended?.timer);
     this.lastWords.delete(voiceSessionId);
     return ended;
+  }
+
+  /** Resolves once it is known what there is to do. A stop waits until that is handed over. */
+  private passOn(call: ActiveCall, unrouted: readonly UnroutedTurn[]): Promise<void> {
+    const routed = this.routeAfterHangUp(call, unrouted);
+    const passed = routed
+      .then(() => call.passing)
+      // Whoever waits for `routed` reports it.
+      .catch(() => {})
+      .finally(() => this.passing.delete(passed));
+    this.passing.add(passed);
+    return routed;
   }
 
   /** Acts on requests that the hang-up overtook. Nothing can be said about them any more. */
@@ -15227,11 +15241,11 @@ export class OpenAiLiveGateway {
     // closeCall starts its own attempt for any hangup it queues.
     const queued = [...this.pendingHangups.values()];
     const ids = new Set([...this.creating.keys(), ...this.calls.keys()]);
-    const settling = [...ids].flatMap((id) => this.closeCall(id) ?? []);
+    const settling = [...this.passing, ...[...ids].flatMap((id) => this.closeCall(id) ?? [])];
     // Nobody here is left to see whether the owner comes back, and no other process knows of it.
     for (const [id, ended] of this.lastWords) {
       this.takeLastWords(id);
-      settling.push(this.passPromises(ended));
+      if (ended.call.held.size) settling.push(this.passPromises(ended));
     }
     for (const socket of this.closeDrains.keys()) this.finishCloseDrain(socket);
     for (const pending of queued) void pending.retry().catch((error) => this.opts.onError?.(error));

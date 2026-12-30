@@ -1797,7 +1797,10 @@ export function describePromise(
   { mayTell, timeZone }: { mayTell: boolean; timeZone: string | undefined },
 ): string {
   const clock = clockIn(timeZone);
-  const time = (at: number) => clock.time(new Date(at).toISOString());
+  const now = Date.now();
+  const dates = [now, ...promised.map(({ at }) => at)].map((at) => new Date(at).toISOString());
+  const isOneDay = new Set(dates.map(clock.day)).size === 1;
+  const time = (at: number) => clock[isOneDay ? "time" : "dayAndTime"](new Date(at).toISOString());
   const since = new Date(Math.min(...promised.map(({ at }) => at))).toISOString();
   const conversationId = conversationOf(database, readerId);
   const isMoreHidden =
@@ -1812,7 +1815,7 @@ export function describePromise(
         ? `That was at ${time(at)}.`
         : `At ${time(at)} it answered: ${JSON.stringify(withoutCredentials(reply))}${isDropped ? " After that the line dropped." : ""}`,
     ),
-    `It is ${time(Date.now())} now. What the owner has asked for since, and how that stands, is in this thread and in what was said elsewhere.`,
+    `It is ${time(now)} now. What the owner has asked for since, and how that stands, is in this thread and in what was said elsewhere.`,
     ...(isMoreHidden
       ? ["They have also said or asked for something on another device that is not shown to you."]
       : []),

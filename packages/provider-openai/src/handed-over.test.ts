@@ -1642,6 +1642,44 @@ describe("what she promises to words that were taken for talk", () => {
     },
   );
 
+  test.each([
+    ["a promise, and the owner has just hung up", TALK, PROMISE, "hangs up"],
+    ["a request that the hang-up overtook", verdict("delegate", 0.9), "Mm-hm.", "hangs up"],
+    ["a promise, and nobody came back in time", TALK, PROMISE, "gives up"],
+  ] as const)("is waited for at a stop: %s", async (_, intent, reply, end) => {
+    const calls: FunctionCall[] = [];
+    const c = await call(intent, {
+      judgePromise: async () => {
+        await Bun.sleep(500);
+        return true;
+      },
+      onFunctionCall: async (request) => {
+        await Bun.sleep(1_000);
+        calls.push(request);
+      },
+    });
+    c.says(CORRECTION);
+    c.sheSays(reply);
+    if (end === "hangs up") c.hangsUp();
+    else {
+      c.drops();
+      await Bun.sleep(60_001);
+    }
+    expect(calls).toEqual([]);
+    await c.stops();
+    expect(calls).toMatchObject([{ instruction: CORRECTION, afterHangUp: true }]);
+  });
+
+  test("does not hold up a stop once a Reset has cleared it", async () => {
+    const c = await call(TALK, promises());
+    c.says(CORRECTION);
+    c.sheSays(PROMISE);
+    c.drops();
+    await Bun.sleep(1_000);
+    c.resets();
+    expect(c.stops()).toBeUndefined();
+  });
+
   test("that was none leaves nothing to a stop", async () => {
     let reads = 0;
     const c = await promised({ openWork: () => (reads++, []), judgePromise: async () => false });

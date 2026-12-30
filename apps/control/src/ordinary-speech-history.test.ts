@@ -11,6 +11,7 @@ import { buildOwnerUncheckedAttemptPrompt } from "./phone-call-prompt.ts";
 import { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
 import { ControlSocket } from "./phone-runtime-fixture.ts";
 import { recordedSources } from "./source-labels.ts";
+import { FakeOperator } from "./runtime-fixture.ts";
 import { conversation } from "./spoken-conversation-fixture.ts";
 
 const texts = (turns: readonly { text: string }[]) => turns.map(({ text }) => text);
@@ -1081,6 +1082,40 @@ test.each([
     } finally {
       await host.close();
     }
+  },
+);
+
+test.each(["what they are about", "whether she promised it"])(
+  "a judge that tells %s only after the stop finds the ledger closed, and nothing reads it",
+  async (what) => {
+    using timers = stoppedClock();
+    const late = Promise.withResolvers<void>();
+    const errors: unknown[] = [];
+    const judged = async <T>(verdict: T, isLate: boolean) => {
+      if (isLate) await late.promise;
+      return verdict;
+    };
+    const { call, say, close, runtime, ids } = await conversation({
+      operator: new FakeOperator(),
+      judgeScreen: () => judged("ordinary", what === "what they are about"),
+      judgePromise: () => judged(true, what === "whether she promised it"),
+      classify: async () => "none",
+      onError: (error) => void errors.push(error),
+    });
+    expect((await timers.through(call("POST"))).ok).toBe(true);
+    // Other work of the call still runs then.
+    await runtime.handleOpenAiFunctionCall({
+      ...ids(),
+      providerCallId: "asked",
+      name: "delegate_to_operator",
+      instruction: "Count the crates",
+    });
+    say("input", "What does COBALT cost by the crate?", 100);
+    say("output", "I'll look that up for you.", 200);
+    await timers.over(close());
+    late.resolve();
+    await timers.pass(80);
+    expect(errors).toEqual([]);
   },
 );
 

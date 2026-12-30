@@ -106,6 +106,7 @@ export async function conversation({
     judgePromise: judgePromise ?? (async () => false),
     ...(judgeHeard && { judgeHeard }),
     onTurn: (turn) => runtime.recordVoiceTurn(turn),
+    ...(onError && { onError }),
     fetch: async (_url, init) => {
       created.push(String(init?.body));
       await answer?.();
