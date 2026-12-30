@@ -765,7 +765,7 @@ function leftInApps({ pluginRuntime }: LiveSubagent) {
   const { drafts, unanswered } = pluginRuntime?.leftInApps() ?? { drafts: [], unanswered: [] };
   return [
     drafts.length &&
-      `\n\nYou have saved these drafts, and as far as is known here they are still in the app, not sent: ${JSON.stringify(drafts)}. takesBack is the call that withdraws one. With mayBeGone, somebody has tried to send or withdraw it since, and it is not clear what came of that. If a draft that you save now replaces one of them, withdraw that one, or the owner finds both.`,
+      `\n\nYou have saved these drafts, and as far as is known here they are still in the app, not sent: ${JSON.stringify(drafts)}. withdraw_draft takes back one with canWithdraw. With mayBeGone, somebody has tried to send or withdraw it since, and it is not clear what came of that. If a draft that you save now replaces one of them, withdraw that one, or the owner finds both.`,
     unanswered.length &&
       `\n\nThese calls of yours were cut off before the app answered: ${JSON.stringify(unanswered)}. Each may have done its work all the same, so a draft may have been saved. Look in the app before you make another one.`,
   ]
@@ -3603,6 +3603,7 @@ export class BrainSubagentCoordinator {
           noteUse: this.#notePluginUse(() => liveRef),
           noteDraft: this.#noteDraft(() => liveRef),
           noteStop: () => this.#noteStop(liveRef),
+          isReopened: true,
           initialLoadedSkills: record.loadedSkills,
           initialScratchpad: this.#options.store.getScratchpad(agentId),
           readsOnly: () => liveRef?.readsOnly ?? readsOnly,

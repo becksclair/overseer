@@ -164,6 +164,19 @@ export function draftSubject(
 }
 
 /**
+ * What a call or an answer has in the argument whose digest a send binds a draft with. Together with
+ * the other fields, which it needs to count, that sends or withdraws the draft.
+ */
+export function draftKeyIn(
+  meta: Record<string, unknown> | undefined,
+  values: unknown,
+): string | undefined {
+  if (!draftSubject(meta, values)) return;
+  const { digest } = reviewedSend.parse(meta?.[META_KEY]);
+  return (values as Record<string, string>)[digest];
+}
+
+/**
  * What a send tool, or the tool it names for the review, does here. Plugins describe the view that
  * other apps show for them, and a worker that believes it reports a card that nobody sees.
  */

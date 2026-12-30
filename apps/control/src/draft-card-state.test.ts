@@ -169,10 +169,7 @@ const cancelling = (text: string) => ({
 });
 
 /** A draft as the worker that saved it is told of it. */
-const listed = (text: string) => ({
-  id: text,
-  takesBack: { tool: "messenger__confirm_draft", arguments: cancelling(text).arguments },
-});
+const listed = (text: string) => ({ app: "messenger", id: text, canWithdraw: true });
 
 const saveFirst = `await tools.messenger.save_draft({ text: ${JSON.stringify(saved)} });`;
 const sendFirst = `await tools.messenger.send_message({text: ${JSON.stringify(saved)}, proof: "v1"});`;
@@ -315,7 +312,7 @@ test("a change that interrupts a helper as it saves leaves the draft on the list
   // The app has it, and has not said so yet. Without a word of it the helper saves a second one.
   const call = JSON.stringify([{ tool: "messenger__save_draft", arguments: { text: saved } }]);
   expect(given).toContain(call);
-  expect(given).not.toContain("takesBack");
+  expect(given).not.toContain("canWithdraw");
   release();
   await until(() => drafts(work.ledger).some((made) => "message" in made));
   const first = { kind: "task", id: "task-first", sessionId: "desk" } as const;
