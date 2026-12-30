@@ -1384,8 +1384,7 @@ const sceneActivity = deviceSceneActivity(
     covered: !!document.documentElement.dataset.panel,
     onCall: voiceCall.phase === "active",
   }),
-  async (watch) =>
-    (await Native.sendControl({ message: JSON.stringify({ type: "scene.here", watch }) })).sent,
+  async (watch) => (await sendControl({ type: "scene.here", watch })).sent,
 );
 function checkView() {
   sceneActivity.update();
