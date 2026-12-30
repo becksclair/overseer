@@ -8670,9 +8670,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const result = await combined.invoke(name, args, call);
             // What became of an event that was sent stays true when the call ends.
             if (saves && !isDeniedToolResult(result)) return result;
-            if (call.signal?.aborted || !(isOwn || sameOwner())) return over;
-            // `end_phone_call` closes the live provider call synchronously, so `isCallActive()`
-            // inside `isCurrent()` is legitimately false after a successful hangup.
+            // So does that the line was closed. The phone can let go of it before it confirms that, and
+            // then nothing holds the session any more.
             if (
               name === "end_phone_call" &&
               result &&
@@ -8682,6 +8681,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             ) {
               return result;
             }
+            if (call.signal?.aborted || !(isOwn || sameOwner())) return over;
             return lives() ? result : denied;
           },
         };

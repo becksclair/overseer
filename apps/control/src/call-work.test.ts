@@ -144,6 +144,11 @@ async function setup({
           const ended = { sessionId: "line", connectionEpoch: socket.epoch };
           expect((await openAiCall(runtime, "DELETE", ended)).ok).toBe(true);
         },
+        /** The phone lets go of the line. */
+        async leaves() {
+          socket.close();
+          await socket.closed;
+        },
       };
     },
     /** What the owner reads of the work of calls. */
@@ -927,6 +932,24 @@ for (const direction of ["inbound", "outbound"] as const)
     expect(messages().filter((text) => text.includes(FOUND))).toHaveLength(1);
     if (direction === "outbound") expect(messages()).toEqual(reports());
   });
+
+test("a hang-up counts as done when the phone lets go of the line before it confirms it", async () => {
+  let hangsUp: () => Promise<void>;
+  const { work, places, rings, reports } = await setup({
+    phoneCallControl: { endCall: () => hangsUp(), async sendDtmf() {} },
+  });
+  await places();
+  const call = await rings("outbound");
+  hangsUp = async () => {
+    await call.hangUp();
+    await call.leaves();
+  };
+  await call.ask("They can lift it at nine.", [HANG_UP, { says: FOUND }]);
+  await until(() => reports().some((text) => text.includes(FOUND)));
+  const read = work.exchange().join("\n");
+  expect(read).toContain(AFTER_CALL_WITH_OTHERS);
+  expect(read).not.toContain("no longer active");
+});
 
 test("the report of a call does not wait for good, and what it lacks is told after it", async () => {
   const { work, places, rings, reports, told } = await setup({ callWorkWaitMs: 1 });
