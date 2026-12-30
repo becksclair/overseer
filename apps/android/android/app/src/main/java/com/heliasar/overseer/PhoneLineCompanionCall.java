@@ -10,8 +10,8 @@ import java.util.UUID;
  * The assistant's own call on a phone where another app is the phone app, as Telecom reports it.
  *
  * Every dial request carries a new random token, which Telecom hands back with the call. That token
- * alone tells the assistant's call from the owner's, so nothing else of a call has to be read. A
- * token that never comes back expires, and none survives the process.
+ * alone tells the assistant's call from the owner's, so nothing else of a call has to be read. No
+ * token survives the process.
  */
 final class PhoneLineCompanionCall {
     private static final String EXTRA_TOKEN = "com.heliasar.overseer.extra.COMPANION_CALL_TOKEN";
@@ -40,16 +40,14 @@ final class PhoneLineCompanionCall {
 
     private String armedCallId;
     private String armedToken;
-    private long armedUntilMs;
     private Status status;
     private boolean live;
     private boolean inConference;
 
     /** Returns the token for the dial request of this call. */
-    synchronized String arm(String callId, long nowMs) {
+    synchronized String arm(String callId) {
         armedCallId = callId;
         armedToken = UUID.randomUUID().toString();
-        armedUntilMs = nowMs + PhoneLineCompanionGuard.DEFAULT_ARM_WINDOW_MS;
         status = null;
         live = false;
         inConference = false;
@@ -59,11 +57,6 @@ final class PhoneLineCompanionCall {
     synchronized void disarm() {
         armedCallId = null;
         armedToken = null;
-    }
-
-    /** False while there is only the owner's own use of the phone, which this app leaves alone. */
-    synchronized boolean isExpectedOrLive(long nowMs) {
-        return (armedToken != null && nowMs <= armedUntilMs) || live;
     }
 
     /** Returns the id of the call that this token was made for, once, and null for any other call. */
