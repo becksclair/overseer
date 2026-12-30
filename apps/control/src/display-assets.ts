@@ -280,6 +280,7 @@ export async function sessionAssetResponse(
   sessionId: string,
   id: string,
   range: string | null,
+  imageCache?: { ifNoneMatch: string | null },
 ): Promise<Response> {
   const generated = ledger.database
     .query<{ mime: string; size: number; html: Uint8Array | null }, [string, string]>(
@@ -300,6 +301,22 @@ export async function sessionAssetResponse(
     metadata = { mime: record.mime, size: record.sizeBytes };
   }
   const { mime } = metadata;
+  // Imported images are addressed by a digest of session, MIME and bytes. Uploaded
+  // files have a separate lifetime and HTML can be themed differently on each read.
+  const validator =
+    imageCache &&
+    range === null &&
+    generated &&
+    mime.startsWith("image/") &&
+    /^[a-f0-9]{64}$/.test(id)
+      ? {
+          ETag: `"${id}"`,
+          "Cache-Control": "private, no-cache, must-revalidate",
+          Vary: "X-Overseer-Image-Cache",
+        }
+      : undefined;
+  if (validator && imageCache?.ifNoneMatch === validator.ETag)
+    return new Response(null, { status: 304, headers: validator });
   const size = file?.size ?? metadata.size;
   const interval = range === null ? ([0, size] as const) : byteRange(range, size);
   if (!interval)
@@ -320,6 +337,7 @@ export async function sessionAssetResponse(
       "Content-Length": String(end - start),
       "Accept-Ranges": "bytes",
       "Cache-Control": "private, no-store",
+      ...validator,
       "X-Content-Type-Options": "nosniff",
       "Content-Disposition": assetKind(mime) === "file" ? "attachment" : "inline",
       ...(mime === "text/html"

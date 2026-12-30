@@ -29,6 +29,7 @@ import {
 } from "./voice-scenes.ts";
 import { z } from "zod";
 import {
+  isPrivatePersona,
   personaLanguage,
   personaReadingStyle,
   resolvePersonaVoice,
@@ -63,6 +64,7 @@ import {
   type VoiceLocale,
   VOICE_TROUBLE_STATUS,
   voiceTroubleText,
+  personaLanguageField,
 } from "@overseer/protocol";
 import {
   LiveCreditsExhausted,
@@ -78,6 +80,7 @@ import { clockIn, localClock, OwnerClock } from "./owner-clock.ts";
 import { controlPrompts } from "./prompts/index.ts";
 import type { DesktopAccess, DesktopOwner } from "./desktop-access.ts";
 import { note, protectText } from "./diagnostic-note.ts";
+import { ledgerHint } from "./ledger-hint.ts";
 import { latestSessionOwner } from "./ledger-projections.ts";
 import {
   Ledger,
@@ -96,6 +99,7 @@ import {
 } from "./restaurant-rehearsal.ts";
 import { PhoneLineControlBridge, handlePhoneLineControlRoute } from "./phone-line-control.ts";
 import {
+  decidePhoneErrandToolName,
   phonesForCallsToolName,
   placeOutboundPhoneErrandToolName,
   type OutboundErrandToolBindingFactory,
@@ -108,7 +112,7 @@ import { hindsightToolNames, type HindsightIntegration } from "./hindsight-captu
 import { ownerReads } from "./owner-reads.ts";
 import { followAddresses, toolsOnCall } from "./other-party-reads.ts";
 import { holdsPrivate, mayOpenUngiven, OWNERS_READING, sourcesRead } from "./private-reads.ts";
-import { openMatters } from "./open-matters.ts";
+import { openMatters, readOpenMattersToolName } from "./open-matters.ts";
 import { places } from "./objective-lookups.ts";
 import type { NamedPlaceSearch } from "./phone-places.ts";
 import { recalledSources } from "./hindsight-recall.ts";
@@ -151,7 +155,7 @@ import { SQLiteError } from "bun:sqlite";
 import { askOwnerTool, bindAskOwner } from "./ask-owner.ts";
 import { bindRequestTools, type RequestChanges } from "./request-tools.ts";
 import { PhoneActions, parseCallMotion } from "./phone-actions.ts";
-import { phoneReadNames, phoneUpdate, type PhoneReadings } from "./phone-readings.ts";
+import { calendarDays, phoneReadNames, phoneUpdate, type PhoneReadings } from "./phone-readings.ts";
 import { contactsUpdate, phoneContactsTool, type PhoneContacts } from "./phone-contacts.ts";
 import {
   filesAnswer,
@@ -576,6 +580,8 @@ type PhoneUnlockOffer = {
   approve: () => Promise<boolean>;
 };
 type SocketData = {
+  phoneCallAlerts?: boolean;
+  pendingCallAlert?: () => boolean;
   phoneUnlock?: PhoneUnlockOffer;
   callDevice?: CallDevice;
   useOpenAiNegotiatedChannel: boolean;
@@ -585,6 +591,7 @@ type SocketData = {
   principal: AuthPrincipal;
   actionProvider?: VoiceProvider;
   callLocality?: boolean;
+  reminderWatch?: { id: string; read: number; seen?: string };
   callCalendar?: CallCalendarInbox;
   intentActions?: boolean;
   desktopSnapshotActions?: boolean;
@@ -2246,6 +2253,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
   const reminders = new ReminderClock(ledger.reminders, {
     routineTandems: options.routineTandems,
     onFired: () => {
+      remindersChanged();
       inboxDelivery.wake();
       try {
         refreshOpenPointers(ledger);
@@ -2255,10 +2263,69 @@ export function createControlService(options: ControlServiceOptions = {}) {
     },
     onSettled: () => {
       routines.drain();
+      remindersChanged();
       options.onRemindersMoved?.();
     },
     onError: options.onError,
   });
+  // Only the fired strip and paused list are visible here. Compare what the phone actually
+  // read, including edits from another ledger connection. Never cache authority or contents.
+  const reminderFingerprint = ({
+    items,
+    pausedReminders,
+  }: Pick<ReturnType<typeof reminders.list>, "items" | "pausedReminders">) =>
+    new Bun.CryptoHasher("sha256").update(JSON.stringify([items, pausedReminders])).digest("hex");
+  const reminderVersion = ledgerHint(ledger.database, () =>
+    reminderFingerprint({
+      items: ledger.reminders.unacknowledged(),
+      pausedReminders: ledger.reminders.paused(),
+    }),
+  );
+  let reminderTimer: ReturnType<typeof setInterval> | undefined;
+  // The list belongs to the enrolled owner device. Deleting its chat history can
+  // remove a session while the same socket and the right to read reminders survive.
+  function canWatchReminders(data: SocketData) {
+    return (
+      !closed &&
+      data.principal.kind === "device" &&
+      data.sessionChannel !== "phone_call" &&
+      isOwnersDevice(data.principal.deviceId)
+    );
+  }
+  // Most changes are known here. The five-second backstop also covers another writer
+  // and a lost notification. Coalesce changes made in one turn before reading the ledger.
+  let checkingReminders = false;
+  function remindersChanged() {
+    if (!reminderTimer || checkingReminders) return;
+    checkingReminders = true;
+    queueMicrotask(() => {
+      checkingReminders = false;
+      if (!closed) checkReminderWatches();
+    });
+  }
+  function checkReminderWatches() {
+    let watching = false;
+    let version: string | undefined;
+    for (const [socket, data] of clients) {
+      const watch = data.reminderWatch;
+      if (!watch?.seen || socket.readyState !== 1) continue;
+      watching = true;
+      try {
+        version ??= reminderVersion();
+        if (version !== watch.seen && canWatchReminders(data))
+          socket.send(
+            JSON.stringify({ type: "reminders.changed", watch: watch.id, read: watch.read }),
+          );
+      } catch {
+        // A busy ledger or a lost hint retries until this socket's next successful read.
+      }
+    }
+    if (!watching) {
+      clearInterval(reminderTimer);
+      reminderTimer = undefined;
+    }
+  }
+
   function targetFor(session: ReturnType<Ledger["actionSession"]>, requireActionProvider = true) {
     if (!session) return;
     for (const [socket, data] of clients) {
@@ -3687,10 +3754,19 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const url = new URL(request.url);
       if (url.pathname === "/health" && request.method === "GET") {
         const operator = options.operatorAvailability?.();
-        return json({
+        const health = {
           ok: true,
           ...(operator ? { operator: operatorAvailabilitySchema.parse(operator) } : {}),
-        });
+        };
+        if (url.searchParams.get("authenticated") !== "1") return json(health);
+        if (!principal(await authenticate(request)))
+          return errorResponse("unauthorized", "Unauthorized", 401);
+        // Desktop previously verified both the token and a successful settings read.
+        ledger.defaultSettings();
+        return Response.json(
+          { ok: true, authenticated: true },
+          { headers: { "cache-control": "no-store" } },
+        );
       }
       if (url.pathname === "/v1/android/enroll" && request.method === "POST") {
         if (!options.exchangeAndroidEnrollment)
@@ -3802,7 +3878,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         });
       const conversationRoute = matchConversationRoute(url.pathname);
       if (conversationRoute)
-        return handleConversationRoute({
+        return await handleConversationRoute({
           request,
           match: conversationRoute,
           reader: readerOf(authenticated),
@@ -3826,6 +3902,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
             sessionId,
             assetId,
             request.headers.get("range"),
+            request.headers.get("x-overseer-image-cache") === "memory"
+              ? { ifNoneMatch: request.headers.get("if-none-match") }
+              : undefined,
           );
           // That can change while the file is looked for.
           assertMayOpen();
@@ -4884,6 +4963,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (reminderAckMatch && request.method === "POST") {
             if (!reminders.acknowledge(reminderAckMatch[1]!))
               return errorResponse("not_found", "Reminder item unavailable", 404);
+            remindersChanged();
             // Takes the notification down on a locked phone.
             inboxDelivery.wake();
             return new Response(null, { status: 204 });
@@ -4905,8 +4985,27 @@ export function createControlService(options: ControlServiceOptions = {}) {
               return reminderFailure(error);
             }
           }
-          if (reminderMatch && !reminderMatch[1] && request.method === "GET")
-            return json(reminders.list());
+          if (reminderMatch && !reminderMatch[1] && request.method === "GET") {
+            const list = reminders.list();
+            const watch = url.searchParams.get("watch");
+            if (watch && authenticated.kind === "device") {
+              for (const [socket, data] of clients) {
+                if (
+                  socket.readyState !== 1 ||
+                  data.reminderWatch?.id !== watch ||
+                  data.principal.kind !== "device" ||
+                  data.principal.deviceId !== authenticated.deviceId ||
+                  !canWatchReminders(data)
+                )
+                  continue;
+                data.reminderWatch.read++;
+                data.reminderWatch.seen = reminderFingerprint(list);
+                reminderTimer ??= setInterval(checkReminderWatches, 5000).unref();
+                return json({ ...list, watch });
+              }
+            }
+            return json(list);
+          }
           if (reminderMatch && !reminderMatch[1] && request.method === "POST") {
             try {
               const body = JSON.parse(await readBoundedRequestBody(request, 8_192)) as Record<
@@ -5172,9 +5271,28 @@ export function createControlService(options: ControlServiceOptions = {}) {
         }
         if (
           !handoffs.active(authenticated.deviceId) ||
-          !options.phoneReadings.accept(authenticated.deviceId, update)
+          !options.phoneReadings.accept(
+            authenticated.deviceId,
+            update,
+            url.searchParams.has("days"),
+          )
         )
           return errorResponse("forbidden", "Active owner device required", 403);
+        // An app from before it could answer for given days does not say that it can.
+        if (update.kind !== "calendar" || !url.searchParams.has("days"))
+          return new Response(null, { status: 204 });
+        return json({ asked: options.phoneReadings.asked(authenticated.deviceId) });
+      }
+      if (
+        request.method === "POST" &&
+        url.pathname === "/v1/android/devices/self/calendar-days" &&
+        options.phoneReadings
+      ) {
+        if (authenticated.kind !== "device" || !handoffs.active(authenticated.deviceId))
+          return errorResponse("forbidden", "Active Android device authorization required", 403);
+        const answer = calendarDays.safeParse(await request.json().catch(() => undefined));
+        if (!answer.success) return errorResponse("invalid_request", "Invalid calendar", 400);
+        options.phoneReadings.answer(authenticated.deviceId, answer.data);
         return new Response(null, { status: 204 });
       }
       const textsMatch = /^\/v1\/android\/devices\/self\/texts(\/answer)?$/.exec(url.pathname);
@@ -7084,6 +7202,22 @@ export function createControlService(options: ControlServiceOptions = {}) {
               else holders.delete(init.sessionId);
             }
             data.owner = init.owner;
+            data.phoneCallAlerts =
+              value.phoneCallAlerts === 1 &&
+              !!options.phoneLineLive &&
+              !phoneCall &&
+              init.owner === "android" &&
+              data.principal.kind === "device" &&
+              !init.visit;
+            if (
+              value.reminderWatch === 1 &&
+              init.owner === "android" &&
+              !phoneCall &&
+              !init.visit &&
+              data.principal.kind === "device" &&
+              isOwnersDevice(data.principal.deviceId)
+            )
+              data.reminderWatch = { id: crypto.randomUUID(), read: 0 };
             data.callDevice = readCallDevice(
               value.callDevice,
               init.owner,
@@ -7187,7 +7321,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               init.owner === "android" &&
               init.provider === "openai" &&
               !requestsPhoneCall &&
-              (persona.id === "sky" || persona.id === "marta") &&
+              isPrivatePersona(persona.id) &&
               !options.isPhoneCallSession?.(init.sessionId) &&
               options.sessionTrustTier?.(init.sessionId) === "owner";
             if (acceptsCalendar)
@@ -7205,8 +7339,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 sessionId: init.sessionId,
                 connectionEpoch: epoch,
                 // Older clients strictly validate this frame. Only acknowledge advertised capabilities.
+                ...(data.phoneCallAlerts && { phoneCallAlerts: 1 }),
                 ...(value.ownerSpeech === 1 && { ownerSpeech: 1 }),
                 ...(value.phoneHold === 1 && { phoneHold: 1 }),
+                ...(data.reminderWatch && { reminderWatch: data.reminderWatch.id }),
                 ...(data.callCalendar && {
                   callCalendar: 1,
                   // Only then does the device send the owner's answers and what they declined.
@@ -7221,7 +7357,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   id: persona.id,
                   revision: persona.revision,
                   displayName: persona.displayName,
-                  ...(persona.language ? { language: persona.language } : {}),
+                  ...personaLanguageField(persona.language),
                 },
                 ...(init.provider === "openai" && data.useOpenAiNegotiatedChannel
                   ? { openaiDataChannelId: OPENAI_WEBRTC_DATA_CHANNEL_ID }
@@ -7336,6 +7472,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
               ownsControlSession(data)
             )
               options.onPhoneHold?.(report.data);
+            return;
+          }
+          if (value?.type === "reminders.hidden") {
+            // Foreground return reads the list again. A delayed deferral must not
+            // silence that newer read, including on the very same socket.
+            const watch = data.reminderWatch;
+            if (watch && watch.id === value.watch && watch.read === value.read) delete watch.seen;
             return;
           }
           if (value?.type === "client.desktop-speech") {
@@ -7927,6 +8070,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
             }
             return;
           }
+          if (data.phoneCallAlerts && value.type === "control.check") {
+            socket.send(JSON.stringify({ type: "control.alive" }));
+            return;
+          }
           if (isPhoneLineLiveWsMessage(value)) {
             await handlePhoneLineLiveWsMessage({
               endpoint: options.phoneLineLive,
@@ -7953,6 +8100,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 if (!current || current.connectionEpoch !== data.epoch) {
                   throw new Error("Control session is stale");
                 }
+                // A panel read on this very socket acknowledges the start hint.
+                if (value.type === "phone_line.active_call.get") delete data.pendingCallAlert;
               },
               send: (event) => {
                 if (closed || !clients.has(socket)) return false;
@@ -8349,6 +8498,40 @@ export function createControlService(options: ControlServiceOptions = {}) {
     return isDesktopApp || !!inboxAccess(data);
   }
 
+  function alertPhone(socket: ServerWebSocket<SocketData>, data: SocketData, delay = 1000) {
+    const pending = data.pendingCallAlert;
+    if (!pending || !pending()) return;
+    if (
+      closed ||
+      data.isReleased ||
+      !data.sessionId ||
+      data.principal.kind !== "device" ||
+      socket.readyState !== 1
+    )
+      return;
+    try {
+      const { deviceId } = data.principal;
+      if (
+        !ledger
+          .androidDevices()
+          .some((device) => device.deviceId === deviceId && device.status === "active")
+      )
+        return;
+      ledger.assertSessionAuthorized(data.sessionId, deviceId);
+      if (ledger.currentSessionConnection(data.sessionId)?.connectionEpoch !== data.epoch) return;
+      socket.send(JSON.stringify({ type: "phone_line.active_call.started" }));
+    } catch (error) {
+      if (!busy(error)) {
+        options.onError?.(error);
+        return;
+      }
+    }
+    // Even a successful send can be lost at the native bridge. Back off for a hidden page.
+    setTimeout(() => {
+      if (data.pendingCallAlert === pending) alertPhone(socket, data, Math.min(20_000, delay * 2));
+    }, delay).unref();
+  }
+
   const stopInboxChanges = ledger.phoneErrands.onInboxChange(() => {
     conversationFeed?.inboxMoved();
     for (const [socket, data] of clients) {
@@ -8423,6 +8606,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
    */
   const ownerChatLanguage = (input: OwnerChat) =>
     cardLanguage(ledger, ownerChatTarget(input).target?.sessionId ?? input.sessionId);
+
+  const escalationLanguage = (sessionId: string) =>
+    ownerChatLanguage({ sessionId: chatAskedFrom(ledger, sessionId), offFullLine: true });
 
   return {
     server,
@@ -8659,10 +8845,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             ? bindOwnerEscalationTool({
                 sessionId,
                 isAuthorized: isCurrent,
-                ownerLanguage: ownerChatLanguage({
-                  sessionId: chatAskedFrom(ledger, sessionId),
-                  offFullLine: true,
-                }),
+                ownerLanguage: escalationLanguage(sessionId),
                 onEscalate: options.onOwnerEscalation,
                 saidOnCall: () => options.saidOnPhoneCall?.(sessionId) ?? "",
                 asyncScrubber: options.phoneDataScrubber,
@@ -9375,7 +9558,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
           name === "end_phone_call" ||
           name === "send_dtmf" ||
           name === placeOutboundPhoneErrandToolName ||
+          name === decidePhoneErrandToolName ||
           name === phonesForCallsToolName ||
+          name === readOpenMattersToolName ||
           name === endVoiceCallToolName,
       )
         ? undefined
@@ -9733,6 +9918,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
               allowUpdates: !ephemeralReplay,
             })
           : undefined;
+      const openMattersBinding =
+        !lookup && !ephemeralReplay && ownerRequest && isPrivate
+          ? openMatters(ledger, { sessionId, lane: ledger.laneOf(dispatchId) }, { readOnly: true })
+          : undefined;
       const outboundErrandBinding =
         !lookup &&
         !ephemeralReplay &&
@@ -9875,6 +10064,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...(connectorEventBinding?.tools ?? []),
           ...(onlyThere("It acts on the phone call that is up.", phoneCallBinding)?.tools ?? []),
           ...(outboundErrandBinding?.tools ?? []),
+          ...(openMattersBinding?.tools ?? []),
           ...(onlyThere("It acts on the call in the app that is up.", voiceCallBinding)?.tools ??
             []),
           ...(nodeReplBinding?.tools ?? []),
@@ -10177,6 +10367,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (readPhoneContext && isSandboxedPhoneContext(readPhoneContext())) return denied;
             const result = await outboundErrandBinding.invoke(name, args, call);
             return call.signal?.aborted || !stillBound() ? denied : result;
+          }
+          if (openMattersBinding?.tools.some((tool) => tool.name === name)) {
+            if (!stillBound()) return denied;
+            const result = await openMattersBinding.invoke(name, args, call);
+            if (call.signal?.aborted || !stillBound()) return denied;
+            if (isUntrustedToolResult(result)) turnTainted = true;
+            return result;
           }
           if (voiceCallBinding?.tools.some((tool) => tool.name === name)) {
             if (!isCurrent() && !outlivesCall(name)) return denied;
@@ -10820,6 +11017,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       };
     },
     ownerChatLanguage,
+    escalationLanguage,
     /** Tell the connected owner when the daemon or provider ends a call. */
     broadcastVoiceCallEnded(
       sessionId: string,
@@ -10994,6 +11192,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
     },
     phoneLineControl,
     callPhones,
+    phoneCallStarted(stillActive: () => boolean) {
+      for (const [socket, data] of clients) {
+        if (!data.phoneCallAlerts) continue;
+        data.pendingCallAlert = stillActive;
+        alertPhone(socket, data);
+      }
+    },
     /** Whether results and reminders can alert the owner's phone after a call. */
     reachesPhone: () => inboxDelivery.reachesPhone,
     async close() {
@@ -11013,6 +11218,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       options.camera?.closeAll();
       pluginApprovals.close();
       notifyDecisionWaiters();
+      clearInterval(reminderTimer);
       reminders.stop();
       objectiveWakes?.stop();
       await routines.stop();

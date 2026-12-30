@@ -5,7 +5,7 @@
  * the thread of the work has. The people, places and calls are invented.
  *
  * Usage: OVERSEER_VOICE_PURPOSE="…" OVERSEER_ANTHROPIC_CREDENTIALS=<file>
- *   bun scripts/own-message-language-eval.ts [--chat en|es-ES] [--call es-ES|it-IT|en]
+ *   bun scripts/own-message-language-eval.ts [--chat en|es-ES|it-IT] [--call es-ES|it-IT|en]
  *   [--report "summed up"|quoted] [--runs 10] [--at-once 10] [--model claude-sonnet-5-6]
  *   [--effort medium] [--limit 1] [--books <file>] [--verbose]
  *

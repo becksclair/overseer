@@ -79,6 +79,7 @@ import {
   voiceCallEndedControlMessageSchema,
   OPENAI_OUT_OF_CREDITS,
   voiceTroubleText,
+  personaSummaryLanguage,
   sessionCallControlMessageSchema,
   waitingTasksControlMessageSchema,
 } from "@overseer/protocol";
@@ -947,14 +948,10 @@ function setSettingsStatus(text: string) {
   settingsStatus.textContent = text;
   settingsStatus.hidden = text.length === 0;
 }
-function assistantNameForPersona(personaId?: string, displayName?: string): string {
-  if (personaId === "base") return "Overseer";
-  return displayName?.trim() || "Kate";
-}
 function defaultPersonaName() {
   const personaId = voiceDefaults.view()?.saved.settings.persona_id;
   const persona = settingsPersonas.find((item) => item.id === personaId);
-  return assistantNameForPersona(persona?.id, persona?.displayName);
+  return persona?.displayName?.trim() || "Kate";
 }
 function showDefaultPersona() {
   const name = defaultPersonaName();
@@ -963,7 +960,7 @@ function showDefaultPersona() {
   if (id) rememberPersona({ id, name });
 }
 function setActiveAssistantName(displayName?: string, personaId?: string) {
-  const name = assistantNameForPersona(personaId, displayName);
+  const name = displayName?.trim() || defaultPersonaName();
   chatTimeline.setAssistantName(name);
   taskInput.placeholder = `Message ${name}…`;
   taskInput.setAttribute("aria-label", `Message ${name}`);
@@ -3576,7 +3573,10 @@ function handleRealtime(raw: string) {
 function interruptSpeech() {
   if (!eventChannel || eventChannel.channel.readyState !== "open" || activity === "standby") return;
   eventChannel.send(
-    liveAppendEvent("instructions", liveInterruptInstruction(identity?.persona.language)),
+    liveAppendEvent(
+      "instructions",
+      liveInterruptInstruction(personaSummaryLanguage(identity?.persona)),
+    ),
   );
   setActivity("listening");
 }
@@ -4441,7 +4441,7 @@ function showError(error: unknown) {
 
 function endForCredits() {
   if (!running || callLifetime.signal.aborted) return;
-  entry("error", voiceTroubleText("credit", identity?.persona.language));
+  entry("error", voiceTroubleText("credit", personaSummaryLanguage(identity?.persona)));
   void queueSessionStop();
 }
 

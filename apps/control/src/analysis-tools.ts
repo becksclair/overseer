@@ -605,12 +605,12 @@ export function formatAnalysisLocalTime(
   locale?: VoiceLocale | null,
 ): string {
   const isSpanish = locale === "es-ES";
-  const intlLocale = isSpanish ? "es-ES" : "en-US";
+  const intlLocale = isSpanish || locale === "it-IT" ? locale : "en-US";
   const clock = new Intl.DateTimeFormat(intlLocale, {
     timeZone,
-    hour: isSpanish ? "2-digit" : "numeric",
+    hour: isSpanish || locale === "it-IT" ? "2-digit" : "numeric",
     minute: "2-digit",
-    hour12: !isSpanish,
+    hour12: !isSpanish && locale !== "it-IT",
   }).format(new Date(ms));
 
   const eventDay = localDayKey(ms, timeZone);
@@ -619,7 +619,8 @@ export function formatAnalysisLocalTime(
 
   const [year, month, day] = today.split("-").map(Number) as [number, number, number];
   const yesterday = new Date(Date.UTC(year, month - 1, day - 1)).toISOString().slice(0, 10);
-  if (eventDay === yesterday) return `${isSpanish ? "ayer" : "yesterday"}, ${clock}`;
+  if (eventDay === yesterday)
+    return `${locale === "it-IT" ? "ieri" : isSpanish ? "ayer" : "yesterday"}, ${clock}`;
 
   const dateLabel = new Intl.DateTimeFormat(intlLocale, {
     timeZone,
@@ -648,6 +649,14 @@ export function formatAnalysisDuration(seconds: number, locale?: VoiceLocale | n
   const minutes = Math.floor((total % 3600) / 60);
   const secs = total % 60;
   const isSpanish = locale === "es-ES";
+  if (locale === "it-IT") {
+    const parts = [
+      hours && `${hours} ${hours === 1 ? "ora" : "ore"}`,
+      minutes && `${minutes} ${minutes === 1 ? "minuto" : "minuti"}`,
+      (secs || !total) && `${secs} ${secs === 1 ? "secondo" : "secondi"}`,
+    ].filter((part): part is string => typeof part === "string");
+    return new Intl.ListFormat(locale).format(parts);
+  }
   const unit = (count: number, enOne: string, enMany: string, esOne: string, esMany: string) =>
     `${count} ${isSpanish ? (count === 1 ? esOne : esMany) : count === 1 ? enOne : enMany}`;
   const parts: string[] = [];
@@ -662,6 +671,15 @@ export function formatAnalysisDuration(seconds: number, locale?: VoiceLocale | n
 
 export function formatAnalysisCost(usd: number, locale?: VoiceLocale | null): string {
   const isSpanish = locale === "es-ES";
+  if (locale === "it-IT") {
+    if (!Number.isFinite(usd) || usd <= 0) return "0 centesimi";
+    if (usd < 0.005) return "meno di 1 centesimo";
+    const cents = Math.round(usd * 100);
+    if (cents < 100) return cents === 1 ? "1 centesimo" : `${cents} centesimi`;
+    return cents === 100
+      ? "1 dollaro"
+      : `${(cents / 100).toLocaleString(locale, { minimumFractionDigits: cents % 100 ? 2 : 0 })} dollari`;
+  }
   if (!Number.isFinite(usd) || usd <= 0) return isSpanish ? "0 céntimos" : "0 cents";
   if (usd < 0.005) return isSpanish ? "menos de 1 céntimo" : "under 1 cent";
   const cents = Math.round(usd * 100);

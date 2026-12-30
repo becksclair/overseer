@@ -159,6 +159,8 @@ const draft = (text: string, stands: boolean) => ({
   plugin: "messenger",
   id: text,
   stands,
+  // The ones that are gone here were sent.
+  ...(!stands && { wasSent: true }),
   message: expect.objectContaining({ recipient: expect.anything(), text }),
 });
 
@@ -439,7 +441,13 @@ test.each(["sent", "cancelled", "unanswered"] as const)(
       expect(given[2]).toContain("Kinder.");
       expect(given[2]).not.toContain(saved);
     }
-    expect(drafts(work.ledger)).toMatchObject([{ id: saved, stands: fate === "unanswered" }]);
+    const [came] = drafts(work.ledger);
+    expect(came).toMatchObject({
+      id: saved,
+      stands: fate === "unanswered",
+      ...(fate === "sent" && { wasSent: true }),
+    });
+    if (fate === "cancelled") expect(came).not.toHaveProperty("wasSent");
     expect(JSON.stringify(work.exchange())).not.toContain(unsent);
     answerNext();
   },

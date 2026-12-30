@@ -4,6 +4,7 @@ import static org.junit.Assert.*;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
 import okhttp3.Protocol;
@@ -22,6 +23,9 @@ public class HandoffDeliveryTest {
     private final SecureCredentialPlugin.DeviceConfig device = new SecureCredentialPlugin.DeviceConfig(
         "https://paired.example", "phone", "Phone", "fixture");
     private String response;
+    private static final HandoffWorker.CalendarDays UNASKED = asked -> {
+        throw new AssertionError("No days were asked for");
+    };
     private final OkHttpClient client = new OkHttpClient.Builder().addInterceptor(chain -> {
         Request request = chain.request();
         assertEquals("paired.example", request.url().host());
@@ -54,8 +58,37 @@ public class HandoffDeliveryTest {
         JSONObject reading = PhoneReading.update("calendar", 1, true, true,
             new JSONObject().put("events", new org.json.JSONArray()).put("timeZone", "UTC")
                 .put("observedAt", "2026-03-01T10:00:00Z"));
-        HandoffWorker.share(client, device, reading);
-        assertEquals(List.of("PUT /v1/android/devices/self/reading " + reading), events);
+        HandoffWorker.share(client, device, reading, UNASKED, () -> true);
+        assertEquals(List.of("PUT /v1/android/devices/self/reading?days=1 " + reading), events);
+        events.clear();
+        JSONObject location = PhoneReading.update("location", 2, true, true, null);
+        HandoffWorker.share(client, device, location, UNASKED, () -> true);
+        assertEquals(List.of("PUT /v1/android/devices/self/reading " + location), events);
+    }
+
+    @Test public void anUploadOfTheCalendarAnswersEveryoneWhoAskedForDays() throws Exception {
+        response = "{\"asked\":[{\"id\":\"one\",\"from\":\"2026-03-15\",\"to\":\"2026-03-15\"},"
+            + "{\"id\":\"two\",\"from\":\"2026-04-20\",\"to\":\"2026-04-26\"}]}";
+        HandoffWorker.share(client, device, PhoneReading.update("calendar", 1, true, true, null),
+            asked -> new JSONObject().put("id", asked.getString("id")), () -> true);
+        assertEquals(List.of("POST /v1/android/devices/self/calendar-days {\"id\":\"one\"}",
+            "POST /v1/android/devices/self/calendar-days {\"id\":\"two\"}"), events.subList(1, events.size()));
+    }
+
+    @Test public void daysReadWhileSharingEndsAreNotSent() throws Exception {
+        response = "{\"asked\":[{\"id\":\"one\"},{\"id\":\"two\"},{\"id\":\"three\"}]}";
+        AtomicBoolean shared = new AtomicBoolean(true);
+        List<String> read = new ArrayList<>();
+        assertEquals(HandoffWorker.Result.success(), HandoffWorker.share(client, device,
+            PhoneReading.update("calendar", 1, true, true, null), asked -> {
+                read.add(asked.getString("id"));
+                // The owner turns the switch off, or other work replaces this, while the calendar is read.
+                if (read.size() == 2) shared.set(false);
+                return new JSONObject().put("id", asked.getString("id"));
+            }, shared::get));
+        assertEquals(List.of("one", "two"), read);
+        assertEquals(List.of("POST /v1/android/devices/self/calendar-days {\"id\":\"one\"}"),
+            events.subList(1, events.size()));
     }
 
     @Test public void aWithdrawalKeepsRetryingUntilTheDaemonAcknowledgesIt() throws Exception {
@@ -70,13 +103,14 @@ public class HandoffDeliveryTest {
             for (int attempt = 1; attempt <= 20; attempt++) {
                 JSONObject withdrawal = PhoneReading.update(kind, attempt, false, false, null);
                 assertEquals(HandoffWorker.Result.retry(), HandoffWorker.share(
-                    attempt % 2 == 0 ? offline : unavailable, device, withdrawal));
+                    attempt % 2 == 0 ? offline : unavailable, device, withdrawal, UNASKED, () -> true));
             }
             assertEquals(HandoffWorker.Result.success(),
-                HandoffWorker.share(client, device, PhoneReading.update(kind, 21, false, false, null)));
+                HandoffWorker.share(client, device, PhoneReading.update(kind, 21, false, false, null),
+                    UNASKED, () -> true));
             // A missing fix or query is not a withdrawal and follows ordinary retry handling.
             assertThrows(java.io.IOException.class, () -> HandoffWorker.share(offline, device,
-                PhoneReading.update(kind, 22, true, true, null)));
+                PhoneReading.update(kind, 22, true, true, null), UNASKED, () -> true));
         }
     }
 
@@ -89,7 +123,7 @@ public class HandoffDeliveryTest {
                     .build()).build();
             assertEquals(code == 408 || code == 429 || code >= 500
                 ? HandoffWorker.Result.retry() : HandoffWorker.Result.success(),
-                HandoffWorker.share(refusing, device, withdrawal));
+                HandoffWorker.share(refusing, device, withdrawal, UNASKED, () -> true));
         }
     }
 

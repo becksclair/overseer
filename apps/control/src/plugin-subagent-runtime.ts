@@ -294,7 +294,7 @@ export type PluginSubagentRuntimeOptions = SessionChannelContext & {
   /** Asked as a call to a plugin starts, for who is to hear whether it brought an answer. */
   noteUse?: () => (plugin: string, worked: boolean) => void;
   /** The same, for whose request a draft in an app was saved, or is no longer there. */
-  noteDraft?: () => (draft: NotedDraft, state: "saved" | "changed" | "gone") => void;
+  noteDraft?: () => (draft: NotedDraft, state: "saved" | "changed" | "sent" | "gone") => void;
   /** Something became of this draft, or a job has news of it. */
   draftsChanged?: (key: string) => void;
   /** Whether this turn is there to make a call again that the owner has approved. */
@@ -924,6 +924,8 @@ export async function createPluginSubagentRuntime(
               else news.add(key);
             };
             const noteDraft = options.noteDraft?.();
+            /** The request has the draft on record, so this call says nothing more of it. */
+            let savedDraft: true | undefined;
             const noted = ({ id, message }: StandingDraft): NotedDraft => ({
               plugin: pkg.name,
               id,
@@ -933,11 +935,13 @@ export async function createPluginSubagentRuntime(
               const { key } = draft;
               // Another job can be the one that tells of it.
               if (isToldOf) draftHasNews(key);
-              if (state === "saved" || state === "read" || state === "ended")
+              if (state === "saved" || state === "read" || state === "ended") {
                 noteDraft?.(noted(draft), "saved");
+                savedDraft = true;
+              }
               if (state === "changed") noteDraft?.(noted(draft), state);
-              if (state === "gone" || state === "ended") {
-                noteDraft?.(noted(draft), "gone");
+              if (state === "sent" || state === "gone" || state === "ended") {
+                noteDraft?.(noted(draft), state === "sent" || draft.wasSent ? "sent" : "gone");
                 drafts.delete(key);
                 return;
               }
@@ -1198,6 +1202,7 @@ export async function createPluginSubagentRuntime(
               tool: matched.name,
               ...mayChange,
               ...(isBegun && { isBegun }),
+              ...(savedDraft && { savedDraft }),
               argKeys:
                 args && typeof args === "object" && !Array.isArray(args)
                   ? Object.keys(args as Record<string, unknown>)

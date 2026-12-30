@@ -94,13 +94,16 @@ export function fcmPhoneFiles(projectId: string): PhoneFilesPush {
     send(token, "phoneFiles", crypto.randomUUID(), { ttlSeconds: 20, urgent: true });
 }
 
-/** A silent, collapsible request. The answer travels over the paired device connection. */
+/**
+ * A silent request, collapsible unless it is urgent. The answer travels over the paired device
+ * connection, and what is asked for is only told there.
+ */
 export function fcmPhoneRefresh(projectId: string): PhoneRefresh {
   const send = phonePush(projectId);
-  return (token, kind) =>
+  return (token, kind, urgent = false) =>
     send(token, kind === "location" ? "phoneLocation" : "phoneCalendar", crypto.randomUUID(), {
       ttlSeconds: 15,
-      urgent: false,
+      urgent,
     });
 }
 

@@ -12,6 +12,7 @@ import type { HindsightIntegration } from "./hindsight-capture.ts";
 import { HindsightSpeech } from "./hindsight-live.ts";
 import { HindsightReceipts, hindsightRetainRequest } from "./hindsight-receipts.ts";
 import { Ledger } from "./ledger.ts";
+import { choosePersona } from "./phone-runtime-fixture.ts";
 import type { LiveContextFixture } from "./live-context-briefing.ts";
 import { BRAIN_PROJECT_ID } from "./operator-drivers.ts";
 import type { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
@@ -30,6 +31,7 @@ export const NO_GOODBYE: EntryJudges = {
 
 /** A call through the real gateway, runtime and ledger, with made-up verdicts. */
 export async function conversation({
+  personaId,
   judgeScreen,
   classify = async () => "unsure",
   camera,
@@ -49,6 +51,7 @@ export async function conversation({
   judgeHeard,
   judgePromise,
 }: {
+  personaId?: string;
   judgeScreen: NonNullable<LiveGatewayOptions["judgeScreen"]>;
   classify?: LiveGatewayOptions["classify"];
   camera?: { on: boolean };
@@ -85,6 +88,7 @@ export async function conversation({
   judgePromise?: PromiseJudge;
 }) {
   const ledger = goesOn?.ledger ?? new Ledger(":memory:");
+  if (personaId) choosePersona(ledger, personaId);
   const created = goesOn?.created ?? [];
   /** What went to the provider on the sockets of the calls. */
   const sent: string[] = [];

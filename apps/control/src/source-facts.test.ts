@@ -33,7 +33,8 @@ import {
 import { nodeReplToolNames } from "./node-repl-worker.ts";
 import { onePasswordToolNames } from "./onepassword-secrets.ts";
 import { endPhoneCallToolName, sendDtmfToolName } from "./phone-call-tools.ts";
-import { placeOutboundPhoneErrandToolName } from "./outbound-errand.ts";
+import { readOpenMattersToolName } from "./open-matters.ts";
+import { decidePhoneErrandToolName, placeOutboundPhoneErrandToolName } from "./outbound-errand.ts";
 import { controlPrompts } from "./prompts/index.ts";
 import { createPublicWebVerifyBinding } from "./public-web-verify.ts";
 import { PUBLIC_WEB_TOOL_NAMES } from "./public-web-verify.ts";
@@ -377,6 +378,8 @@ test("it is known of every tool whether it searches something of the owner's", (
     sendDtmfToolName,
     endVoiceCallToolName,
     placeOutboundPhoneErrandToolName,
+    decidePhoneErrandToolName,
+    readOpenMattersToolName,
   ];
   expect(names.filter((name) => placeOf(name) === name)).toEqual([]);
   expect(new Set(names.flatMap((name) => placeOf(name) ?? []))).toEqual(

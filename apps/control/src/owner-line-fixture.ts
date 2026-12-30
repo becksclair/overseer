@@ -7,6 +7,7 @@ import { liveContextFixtureSchema } from "./live-context-briefing.ts";
 import {
   FakePhoneRealtime,
   openCall,
+  choosePersona,
   putPhoneLineSettings,
   settledTurn,
 } from "./phone-runtime-fixture.ts";
@@ -38,6 +39,7 @@ export function dayWith(title: string) {
 
 /** The owner's call on their phone line, or with `onApp` the same call from their desktop app. */
 export async function setup({
+  personaId,
   onApp = false,
   asks = true,
   unlock = asks && !onApp,
@@ -48,6 +50,7 @@ export async function setup({
   extra,
   before,
 }: {
+  personaId?: string;
   onApp?: boolean;
   /** The owner's number is not enough, so that the line waits for the passphrase. */
   asks?: boolean;
@@ -77,6 +80,7 @@ export async function setup({
     { isOn: true },
   );
   const { runtime, ledger } = work;
+  if (personaId) choosePersona(ledger, personaId);
   enrollPhone(ledger, "pocket");
   const { socket } = await work.owner("chat", "pocket", {
     draftCards: 1,
@@ -192,12 +196,13 @@ export async function incoming(
   onApp = false,
   from?: string,
   live: Partial<LiveGatewayOptions> & {
+    personaId?: string;
     /** What the service does with an append. */
     onAppend?: (append: LiveAppend, answer: (isTaken: boolean) => void) => void;
     asks?: boolean;
   } = {},
 ) {
-  const { onAppend, asks, ...options } = live;
+  const { onAppend, personaId, asks, ...options } = live;
   let receive!: (data: string) => void;
   let created = 0;
   let runtime!: Awaited<ReturnType<typeof startTypedWork>>["runtime"];
@@ -239,7 +244,7 @@ export async function incoming(
     onError: (error) => errors.push(error),
     ...options,
   });
-  const result = await setup({ onApp, asks, unlock: false, from, gateway, extra });
+  const result = await setup({ onApp, asks, unlock: false, from, gateway, extra, personaId });
   runtime = result.work.runtime;
   const emit = (event: object) =>
     receive(JSON.stringify({ event_id: crypto.randomUUID(), ...event }));

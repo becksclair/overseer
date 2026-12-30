@@ -4,7 +4,11 @@ import type { Ledger } from "./ledger.ts";
 import { newestOwnerSession } from "./owner-sessions.ts";
 
 /** What a prompt calls a language of the owner. */
-export const LANGUAGE_NAMES: Record<VoiceLocale, string> = { en: "English", "es-ES": "Spanish" };
+export const LANGUAGE_NAMES: Record<VoiceLocale, string> = {
+  en: "English",
+  "es-ES": "Spanish",
+  "it-IT": "Italian",
+};
 
 /**
  * Tells her what she speaks with the owner. A turn that nobody wrote to begins with the work alone,

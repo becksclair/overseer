@@ -211,3 +211,41 @@ export function createAndroidPhoneCallLiveClient(
     },
   };
 }
+
+/** One idle snapshot is enough on a connection that reports the start of every call. */
+export function watchPhoneCalls(
+  client: Pick<PhoneCallPanelApi, "getActiveCall">,
+  show: (snapshot: ActivePhoneCallSnapshot) => void,
+) {
+  let timer: ReturnType<typeof setInterval> | undefined;
+  let generation = 0;
+
+  function stop() {
+    generation++;
+    clearInterval(timer);
+    timer = undefined;
+  }
+
+  return (session: { phoneCallAlerts?: 1 } | undefined) => {
+    stop();
+    if (!session) return;
+    const started = generation;
+    let busy = false;
+    async function read() {
+      if (busy || started !== generation) return;
+      busy = true;
+      try {
+        const snapshot = await client.getActiveCall();
+        if (started !== generation) return;
+        show(snapshot);
+        if (session?.phoneCallAlerts && !snapshot.active && snapshot.phase === "idle") stop();
+      } catch {
+        // Keep the last snapshot visible and retry at the next tick.
+      } finally {
+        busy = false;
+      }
+    }
+    timer = setInterval(read, 2_000);
+    void read();
+  };
+}

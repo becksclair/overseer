@@ -44,6 +44,7 @@ import { HindsightSpeech } from "./hindsight-live.ts";
 import { FakePhoneRealtime, openCall, toolDefinition } from "./phone-runtime-fixture.ts";
 import { markCorrectionToolName } from "./learning/brain-learning-tools.ts";
 import { procedureDiscovery } from "./learning/discovery.ts";
+import { spokenWithOwner } from "./card-language.ts";
 import { Ledger } from "./ledger.ts";
 import { excludeTask } from "./main-conversation-fixture.ts";
 import { configureObsidianRead, obsidianReadNoteToolName } from "./obsidian-read.ts";
@@ -287,7 +288,7 @@ describe("brain driver", () => {
         const defaults = ledger.defaultSettings();
         ledger.updateDefaultSettings(defaults.revision, {
           ...defaults.settings,
-          persona_id: defaults.settings.persona_id === "sky" ? "base" : "sky",
+          persona_id: defaults.settings.persona_id === "sky" ? "marta" : "sky",
         });
       }
       const { runtime, t3 } = await start(ledger, undefined, true, undefined, undefined, {
@@ -2795,10 +2796,10 @@ describe("brain driver", () => {
     },
   );
 
-  test.each(["sky", "marta", "kate-public", "marta-public"])(
+  test.each(["sky", "marta", "renata", "kate-public", "marta-public", "renata-public"])(
     "only a private persona recalls memories, and is remembered (%s)",
     async (persona_id) => {
-      const isPrivate = persona_id === "sky" || persona_id === "marta";
+      const isPrivate = persona_id === "sky" || persona_id === "marta" || persona_id === "renata";
       const { fixture, openLedger, start } = await daemonParts(() => ({ kind: "admin" }));
       const ledger = openLedger("brain");
       ledger.startSessionConnection("typed", "openai", "desktop", { ...SETTINGS, persona_id });
@@ -2915,7 +2916,48 @@ describe("brain driver", () => {
     }
   });
 
-  test.each(["sky", "marta", "base"])(
+  test("Kate, Renata, Marta and Kate again share one conversation in their own languages", async () => {
+    const { fixture, openLedger, start } = await daemonParts(() => ({ kind: "admin" }));
+    fixture.answer(() => "OK.");
+    const ledger = openLedger("brain");
+    const { runtime } = await start(ledger);
+    const fact = "I left my blue notebook at the pottery studio.";
+    try {
+      for (const [session, persona_id, locale] of [
+        ["first", "sky", "en"],
+        ["second", "renata", "it-IT"],
+        ["third", "marta", "es-ES"],
+        ["fourth", "sky", "en"],
+      ] as const) {
+        const { revision, settings } = ledger.defaultSettings();
+        ledger.updateDefaultSettings(revision, { ...settings, persona_id });
+        const owner = await connect(runtime.port!, session, { type: "start", owner: "desktop" });
+        try {
+          expect(ledger.conversation.has(session)).toBe(true);
+          owner.send(
+            task(
+              session,
+              owner.epoch,
+              session,
+              session === "first" ? fact : "Where did I leave it?",
+            ),
+          );
+          await until(() => outcomes(ledger, session).length > 0);
+          const request = fixture.requests.at(-1)!;
+          expect(request.instructions.join("\n")).toStartWith(kateTextPrompt(locale));
+          expect(JSON.stringify(request)).toContain(spokenWithOwner(locale));
+          expect(JSON.stringify(request).includes(fact)).toBe(true);
+        } finally {
+          owner.close();
+        }
+      }
+    } finally {
+      await runtime.close();
+      ledger.close();
+    }
+  });
+
+  test.each(["sky", "marta", "renata", "base"])(
     "she writes for the chat outside a call, and for her voice otherwise (%s)",
     async (persona_id) => {
       const { fixture, openLedger, start } = await daemonParts(() => ({ kind: "admin" }));
@@ -2955,12 +2997,9 @@ describe("brain driver", () => {
       };
       const typed = (id: string) =>
         promptOf(() => owner.send(task(sessionId, owner.epoch, id, "Say done")));
-      // Base is a neutral voice with no one behind it, so it has the brain's own prompt everywhere.
-      const operator = "You are Overseer's operator brain.";
-      const isKate = persona_id !== "base";
-      const language = persona_id === "marta" ? "es-ES" : "en";
-      const inChat = isKate ? kateTextPrompt(language) : operator;
-      const forCall = isKate ? kateOnCallPrompt(language) : operator;
+      const language = persona_id === "renata" ? "it-IT" : persona_id === "marta" ? "es-ES" : "en";
+      const inChat = kateTextPrompt(language);
+      const forCall = kateOnCallPrompt(language);
       try {
         expect(await typed("before")).toStartWith(inChat);
         await signal("POST");
@@ -2975,7 +3014,7 @@ describe("brain driver", () => {
           }),
         );
         expect(spoken).toStartWith(forCall);
-        expect(spoken.includes("You are Kate")).toBe(isKate);
+        expect(spoken.includes("You are Kate")).toBe(persona_id !== "renata");
         await signal("DELETE");
         expect(await typed("after")).toStartWith(inChat);
       } finally {

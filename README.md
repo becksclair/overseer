@@ -803,7 +803,7 @@ To enable hands-free playback, open **Settings → Hands-free music playback** i
 
 On first launch, the Android app requests precise location while the app is in use. Android also offers approximate access. After a foreground grant, the app offers **Allow all the time** once. With it the phone can answer a location request while the app is closed. Without it, the paired computer can use the last fix sent while the app was open. **Share my location with my assistant** controls both uses. The computer keeps the coordinates, fix time and accuracy when available. When a GPT-Live call starts, Kate and the foreground operator receive the device’s locality and the time of the fix as soon as available. A nearby-business search can still take its own fresh fix. On a Mac, automatic locality uses an existing location grant.
 
-With background checks enabled, the daemon requests current conditions from Open-Meteo using coordinates rounded to a tenth of a degree. Kate receives the timestamped weather silently. With the WhatsApp plugin enabled, [WhatsApp awareness](docs/connector-events.md#whatsapp-during-a-call) silently supplies unread and potentially actionable DMs and owner mentions to Kate and the foreground operator at call startup. Set `OVERSEER_WHATSAPP_UNREAD=0` to skip this startup check without disabling live events. The call can start and continue while any startup lookup is pending or unavailable. Set `OVERSEER_BACKGROUND_CHECKS=0` to disable background checks, including weather and startup unread WhatsApp lookups. [Weather data by Open-Meteo](https://open-meteo.com/)
+With background checks enabled, the daemon requests current conditions from Open-Meteo using coordinates rounded to a tenth of a degree. Kate receives the timestamped weather silently. With a Google Places key, a plan to visit a place that is told in passing on a call is quietly held against its opening hours, and Kate speaks up only if they change the plan. With the WhatsApp plugin enabled, [WhatsApp awareness](docs/connector-events.md#whatsapp-during-a-call) silently supplies unread and potentially actionable DMs and owner mentions to Kate and the foreground operator at call startup. Set `OVERSEER_WHATSAPP_UNREAD=0` to skip this startup check without disabling live events. The call can start and continue while any startup lookup is pending or unavailable. Set `OVERSEER_BACKGROUND_CHECKS=0` to disable background checks, including weather and startup unread WhatsApp lookups. [Weather data by Open-Meteo](https://open-meteo.com/)
 
 Nearby business search uses Photon’s public OpenStreetMap service by default. A lookup sends the search location and a business name or category to the search provider. The operator gets named candidates, addresses, coordinates and straight-line distances, and can reuse the selected result ID for walking navigation. For Google Places Text Search instead, set `OVERSEER_GOOGLE_PLACES_API_KEY` on the daemon to a key restricted to Places API (New). Google bills those searches to the key’s project. Either one finds a business by name anywhere in the world, with or without the device’s location. OpenStreetMap looks for a category only within 10 km of the search location. Opening hours from Google come with the time at the place and until when it is open or closed. Google Maps navigation works with either provider.
 
@@ -1307,9 +1307,17 @@ push. It uses the same Firebase setup and token as inbox alerts. Android can del
 The daemon waits up to five seconds and gives Kate the last observation with its age if a fresh
 answer has not arrived. She can tell you when it was taken. An unknown day is never an empty day.
 
+For any other date, such as a day next month, Kate asks the phone itself, in the chat and on calls.
+An urgent push wakes the phone, also with the app closed, and it sends the events of the days that
+she named. She waits up to 15 seconds. If the phone cannot answer or its app is too old for this,
+she says that these days are unknown. If the events do not all fit in one answer, she gets whole
+days and is told where the rest begins. Nothing is sent without such a question, and the answer is
+kept only with the conversation that asked.
+
 Calendar changes cost a short job and an upload, with no GPS use. Location sharing reuses fixes
 the app already takes. Only a request for a fresh location starts an extra fix, for up to four
-seconds, with background permission. Concurrent requests for the same source share one push.
+seconds, with background permission. Concurrent requests for the latest copy
+of a source share one push. A request for dates sends its own.
 
 Ask in Analysis mode what she knew at any earlier turn. `inspect_context_at_turn` keeps a record
 for each answer that later deliveries never change:

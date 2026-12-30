@@ -6,9 +6,21 @@ import org.junit.Test;
 public class ControlResumeTest {
     private final ControlResume call = new ControlResume("thread", "openai", "service", 11);
 
+    @Test public void aBackgroundCallDefersOnlyTheWatchedReadUntilForegroundReturn() throws Exception {
+        var hint = new org.json.JSONObject().put("type", "reminders.changed").put("watch", "socket").put("read", 4);
+        assertNull(ControlResume.deferReminders(true, hint));
+        var deferred = ControlResume.deferReminders(false, hint);
+        assertEquals("reminders.hidden", deferred.getString("type"));
+        assertEquals("socket", deferred.getString("watch"));
+        assertEquals(4, deferred.getLong("read"));
+        assertNull(ControlResume.deferReminders(false, hint.put("type", "event")));
+    }
+
     @Test public void speechNeedsAnAcknowledgementOnEachConnection() throws Exception {
         var request = call.bootstrap("start", "phone", null);
         assertEquals(1, request.getInt("ownerSpeech"));
+        assertEquals(1, request.getInt("phoneCallAlerts"));
+        assertEquals(1, request.getInt("reminderWatch"));
         assertTrue(call.session(request.put("connectionEpoch", 1), null));
         assertTrue(call.ownerSpeech);
         call.beginAttempt();

@@ -51,8 +51,10 @@ final class ControlResume {
             .put("messageApprovalReasons", 1)
             .put("longApprovalCards", 1).put("approvalFilePreviews", 2).put("draftCards", 1).put("conversationCards", 1)
             .put("phoneActions", 1).put("intentActions", 1).put("callLocality", 1);
+        if (!visit) message.put("reminderWatch", 1);
         message.put("ownerSpeech", 1);
         if (visit) message.put("visit", true);
+        else message.put("phoneCallAlerts", 1);
         // The phone can join for text and actions while the same call still uses wrist audio.
         if (voiceCallId == null && wrist != null && wrist.session().equals(sessionId))
             return message.put("voiceCallId", wrist.call());
@@ -67,6 +69,13 @@ final class ControlResume {
             message.put("callCalendar", 1).put("callCalendarAnswers", 1);
         if (voiceCallId != null) message.put("voiceCallId", voiceCallId);
         return message;
+    }
+
+    /** Background calls retain control but cannot read the private reminder list. */
+    static JSONObject deferReminders(boolean foreground, JSONObject hint) throws JSONException {
+        if (foreground || !"reminders.changed".equals(hint.optString("type"))) return null;
+        return new JSONObject().put("type", "reminders.hidden").put("watch", hint.getString("watch"))
+            .put("read", hint.getLong("read"));
     }
 
     boolean session(JSONObject frame, String recipient) {

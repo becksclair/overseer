@@ -443,6 +443,8 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
     "No has pasado estas palabras. Si ahí pedía también algo que hay que mirar o hacer, pásalas ahora y no se retendrán. No digas que te ocupas de ello sin hacerlo.",
   notAsked:
     "No se ha entendido como una petición, así que no se ha iniciado nada para ello. Reacciona como lo haría una amiga y, si viene al caso, ofrécele ayuda en una frase, con tu propia voz. Si dice que sí, eso es una petición.",
+  visitToldOf:
+    "No se ha entendido como una petición, sino como un plan que te cuenta. Ya se está mirando con discreción si el sitio abre a esa hora, y te enterarás de lo que salga, cambie el plan o no. Reacciona como lo haría una amiga, con tu propia voz.",
   noRequestCameThrough: "No ha llegado ninguna petición. Pídele que lo repita.",
   clipMore: "(El resultado completo está en el chat.)",
   cutShort: "(cortado)",

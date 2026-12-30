@@ -81,6 +81,16 @@ const VISION_LANE_COPY = defineLocaleCatalog({
     inspectFailed: "No he podido revisar esa captura ahora mismo.",
     nothingUseful: "No he podido sacar nada útil de esa captura.",
   },
+  "it-IT": {
+    instructions: [
+      SYSTEM_INSTRUCTIONS,
+      "Rispondi sempre in italiano naturale, in modo conciso e diretto.",
+    ].join("\n"),
+    unavailable: "Al momento non posso esaminare le immagini.",
+    noCapture: "Non ci sono schermate o selezioni attive da esaminare.",
+    inspectFailed: "Non sono riuscita a esaminare la schermata in questo momento.",
+    nothingUseful: "Non ho ricavato nulla di utile dalla schermata.",
+  },
 });
 
 function fenceUntrusted(tag: string, value: string): string {

@@ -3966,8 +3966,9 @@ describe("what may no longer hold", () => {
       await c.result(WAITING, 500, { changedSince: () => APPROVED });
       c.owner(1_000, 1_900, "to know more.");
       await turnEnds();
-      expect(c.contents("thinking").join()).toContain("while they were still talking");
-      expect(c.contents("thinking").join()).not.toContain(APPROVED);
+      const said = [...c.contents("thinking"), ...c.contents("commentary")].join();
+      expect(said.split(WAITING)).toHaveLength(2);
+      expect(said).not.toContain(APPROVED);
     });
   });
 

@@ -102,9 +102,11 @@ async function bookingCall(
   const read: BookingCall[] = [];
   const summed: SummarizedCall[] = [];
   const written: CallFindings[] = [];
+  const judgedBack: Parameters<import("@overseer/provider-openai").ErrandJudge>[0][] = [];
   const messages: string[] = [];
   /** What became of the errand's line in the owner's note. */
   const noted: ("open" | "closed")[] = [];
+  const dialedNumbers: string[] = [];
   let phoneSessionId = "phone-booking";
   let live = true;
   let at = now;
@@ -151,7 +153,10 @@ async function bookingCall(
       calendarSaveWaitMs: options.calendarSaveWaitMs,
       getPhoneLineSettings: () => ledger.phoneLineSettings(),
       judgeErrand: async () => review && { ...review, ...(plans && { objectiveResolved: true }) },
-      judgeCallback: async () => backReview,
+      judgeCallback: async (input) => {
+        judgedBack.push(input);
+        return backReview;
+      },
       readCallBack: options.finds ?? ringsAbout(),
       lookAgain: options.look,
       summarizeCall: async (call) => {
@@ -206,8 +211,9 @@ async function bookingCall(
         snapshot: () => ({ connected: true, deviceId: "line", callState: null, updatedAt: null }),
         isCellularCallInProgress: () => false,
         onCallStateChange: () => () => {},
-        placeCall: async () => {
+        placeCall: async (number) => {
           dials.push(at);
+          dialedNumbers.push(number);
           if (options.losesDial?.()) throw new Error("The phone did not answer.");
           return { ok: true, commandId: "simulated", timestamp: now };
         },
@@ -275,9 +281,11 @@ async function bookingCall(
     },
     noted,
     dials,
+    dialedNumbers,
     sent,
     read,
     summed,
+    judgedBack,
     messages,
     inbox: () => ledger.phoneErrands.listInboxItems({ includeExpired: true }),
     /** What the shared plan says of an item, which is the errand itself unless named. */
@@ -297,11 +305,12 @@ async function bookingCall(
     reads: (next: BookingReading) => void (options.reading = next),
     /** The same for what the venue says when it rings back. */
     judgeBack: (next: ErrandReview) => void (backReview = next),
-    resume: (decision: "resume" | "cancel" | "status") =>
-      errands.resumeErrandWithOwnerAnswer(errandId, "Solo pregunta cómo está.", {
+    resume: (decision: "resume" | "cancel" | "status", answer = "Solo pregunta cómo está.") =>
+      errands.resumeErrandWithOwnerAnswer(errandId, answer, {
         source: "owner_chat",
         decision,
       }),
+    pending: () => errands.pendingCalls().at(-1),
     restart() {
       errands.close();
       errands = start();
@@ -402,6 +411,11 @@ async function bookingCall(
     },
   };
 }
+
+test("Renata reports the calendar date in Italian after a booking", async () => {
+  const call = await bookingCall({ ownerLocale: "it-IT" });
+  expect(await call.hangUp()).toContain("giovedì 24 dicembre 2026, 20:00–21:30");
+});
 
 test("a booking is saved once when the call ends before the save", async () => {
   const call = await bookingCall();
@@ -937,15 +951,70 @@ describe("when what was booked does not suit the owner after all", () => {
     expectToChange(await call.nextCall("2026-12-23T18:03:00.000Z"));
   });
 
+  test("an explicit status-only request on a change reports back without ringing to change it", async () => {
+    const call = await secondCall({ asks: true, review: UNCLEAR });
+    expect(await call.resume("status", "Solo comprueba cómo está.")).toMatchObject({
+      action: "dialing",
+    });
+    await call.nextCall(AGAIN);
+    call.join();
+    call.judge(OPEN);
+    const report = await call.hangUp();
+    expect(report).not.toContain(RINGS);
+    expect(call.errand()).toMatchObject({ state: "partial", completedAt: null });
+    expect(await call.nextCall("2026-12-23T18:03:00.000Z")).toBeUndefined();
+  });
+
+  test("an explicit status check that confirms a booking keeps status-only through reporting so ringAgain cannot auto-change it", async () => {
+    let isLeftToOwner = true;
+    const call = await ringsAgain({
+      isLeftToOwner: () => isLeftToOwner,
+      review: UNCLEAR,
+    });
+    await call.hangUp();
+    expect(await call.resume("status", "Solo pregunta si la tienen apuntada.")).toMatchObject({
+      action: "dialing",
+    });
+    await call.nextCall(AGAIN);
+    call.join();
+    isLeftToOwner = false;
+    call.judge({
+      verdict: "answered",
+      commitment: "none",
+      venueHolds: "yes",
+      evidence: 0,
+    });
+    const report = await call.hangUp();
+    expect(report).not.toContain(RINGS);
+    expect(call.answers.at(-1)).toMatchObject({
+      refused: expect.stringContaining("only to ask how things stand"),
+    });
+    expect(call.errand()).toMatchObject({ state: "confirmed" });
+  });
+
   test.each<[string, ErrandReview]>([
     ["nobody could tell what they said", UNCLEAR],
     ["it could not be told whether they agreed something", { verdict: "answered", evidence: 0 }],
+    [
+      "the venue was unsure whether anything stood",
+      { verdict: "answered", commitment: "none", venueHolds: "unclear", evidence: 0 },
+    ],
     ["they told only a part of it", { verdict: "partial", commitment: "none", evidence: 0 }],
   ])("it stays in doubt if %s when they were asked", async (_what, answered) => {
     const call = await statusCall(answered);
     expect(call.report).not.toContain(RINGS);
     expect(await call.resume("resume")).toMatchObject({ action: "dialing" });
     expectToAskFirst(await call.nextCall("2026-12-23T18:03:00.000Z"));
+  });
+
+  test("a call back that says the venue is unsure keeps doubt on a change", async () => {
+    const call = await secondCall({ asks: true, review: BACK, saves: true });
+    expect(call.errand().brief).toMatchObject({ toPutRight: WRONG, checkStatusFirst: true });
+    call.judgeBack({ verdict: "answered", commitment: "none", venueHolds: "unclear", evidence: 0 });
+    expect(await call.ringsBack()).toMatchObject({ nowFollowupClosed: false });
+    expect(call.errand().brief).toMatchObject({ toPutRight: WRONG, checkStatusFirst: true });
+    await call.answer("yes");
+    expectToAskFirst(await call.nextCall(AGAIN));
   });
 
   test("a call back can say how it stands as well, and leaves it to be changed", async () => {
@@ -1490,6 +1559,13 @@ const calls = [
 /** Whatever language the call was in. */
 const owners = [
   {
+    ownerLocale: "it-IT",
+    settled: "- Data: giovedì 7 gennaio\n- Ora: 17:00",
+    confirmedAs: "(Confermato)",
+    open: "- Ora: 5, non è chiaro se di mattina o di sera",
+    hour: "Ora:",
+  },
+  {
     ownerLocale: "en",
     settled: "- Date: Thursday 7 January\n- ETA / Time: 17:00",
     confirmedAs: "(Confirmed)",
@@ -1817,4 +1893,483 @@ test("an hour the call left open names the zone too", async () => {
   expect(await call.hangUp()).toContain(
     "- ETA / Time: 5 (Europe/Madrid), morning or afternoon not clear",
   );
+});
+
+describe("an ordinary errand after take-over, an unclear call, or a status check", () => {
+  const ALT = "+34910000199";
+  const withAlt = {
+    allowAlternateVenues: true,
+    alternateVenues: [{ venueName: "Casa Norte", phoneNumber: ALT, priority: 1 }],
+  };
+  const UNCLEAR: ErrandReview = { verdict: "unverified", commitment: "possible" };
+  const DECLINED: ErrandReview = { verdict: "declined", commitment: "none", evidence: 0 };
+
+  test("taking over a first call that was declined does not auto-ring an alternate venue and keeps doubt", async () => {
+    const call = await bookingCall({ review: DECLINED, policy: withAlt });
+    call.takeOver();
+    await call.hangUp();
+    expect(call.dialedNumbers).toEqual([phoneNumber]);
+    const record = call.ledger.phoneErrands.getErrand(call.errandId)!;
+    expect(record).toMatchObject({
+      state: "uncertain",
+      commitmentLocked: true,
+      brief: { checkStatusFirst: true, earlierCommitment: "possible" },
+    });
+
+    expect(await call.resume("resume", "Sí, resérvala a las ocho.")).toMatchObject({
+      action: "dialing",
+    });
+    expect(call.pending()?.checkStatusFirst).toBe(true);
+    expect(call.dialedNumbers).toEqual([phoneNumber, phoneNumber]);
+  });
+
+  test("taking over a first call keeps the errand open and asks first on a later yes", async () => {
+    const call = await bookingCall({
+      review: { verdict: "answered", commitment: "none", evidence: 0 },
+    });
+    call.takeOver();
+    await call.hangUp();
+    const record = call.ledger.phoneErrands.getErrand(call.errandId)!;
+    expect(record).toMatchObject({
+      state: "uncertain",
+      brief: { checkStatusFirst: true, earlierCommitment: "possible" },
+    });
+    expect(await call.resume("resume", "Adelante con las ocho.")).toMatchObject({
+      action: "dialing",
+    });
+    expect(call.pending()?.checkStatusFirst).toBe(true);
+  });
+
+  test("after an unclear call, a status check that proves nothing stands ends doubt, keeps Now open, and lets a chat yes book", async () => {
+    const call = await bookingCall({ review: UNCLEAR });
+    await call.hangUp();
+    expect(call.ledger.phoneErrands.getErrand(call.errandId)).toMatchObject({
+      state: "uncertain",
+      commitmentLocked: true,
+      brief: { checkStatusFirst: true },
+    });
+
+    expect(await call.resume("resume", "Sí, sigue adelante.")).toMatchObject({ action: "dialing" });
+    expect(call.pending()?.checkStatusFirst).toBe(true);
+
+    call.judge({
+      verdict: "answered",
+      commitment: "none",
+      venueHolds: "no",
+      evidence: 0,
+    });
+    call.ledger.phoneErrands.updateErrand(call.errandId, {
+      nowFollowupId: "nf-status-no",
+      nowFollowupSection: "Needs review",
+      updatedAt: "2026-12-23T18:01:00.000Z",
+    });
+    call.noted.length = 0;
+    const report = await call.nextEnds(["No tenemos ninguna reserva apuntada a ese nombre."]);
+    expect(call.noted).not.toContain("closed");
+    expect(report).not.toContain("(Confirmed)");
+    expect(call.ledger.phoneErrands.getErrand(call.errandId)).toMatchObject({
+      state: "partial",
+      commitmentLocked: false,
+      completedAt: null,
+      brief: { earlierCommitment: "none" },
+    });
+    expect(call.ledger.phoneErrands.getErrand(call.errandId)?.brief?.checkStatusFirst).toBeFalsy();
+
+    expect(await call.resume("resume", "Vale, resérvala para el jueves a las seis.")).toMatchObject(
+      { action: "dialing" },
+    );
+    expect(call.pending()?.checkStatusFirst).toBe(false);
+    expect(call.pending()?.brief.mandate?.action).toBe("transaction");
+  });
+
+  test("after an unclear call, a resume under doubt switches to the alternate venue once the venue proves nothing stands and declines", async () => {
+    const call = await bookingCall({ review: UNCLEAR, policy: withAlt });
+    await call.hangUp();
+    expect(call.dialedNumbers).toEqual([phoneNumber]);
+
+    expect(await call.resume("resume", "Sigue adelante y consíguelo.")).toMatchObject({
+      action: "dialing",
+    });
+    expect(call.pending()?.checkStatusFirst).toBe(true);
+
+    call.judge({
+      verdict: "declined",
+      commitment: "none",
+      venueHolds: "no",
+      evidence: 0,
+    });
+    await call.nextEnds(["No hay ninguna reserva y estamos completos."]);
+    expect(call.dialedNumbers).toEqual([phoneNumber, phoneNumber, ALT]);
+    expect(call.ledger.phoneErrands.getErrand(call.errandId)?.venueName).toBe("Casa Norte");
+  });
+
+  test("after an unclear call, an explicit status request reports back and does not switch to an alternate venue", async () => {
+    const call = await bookingCall({ review: UNCLEAR, policy: withAlt });
+    await call.hangUp();
+    expect(call.dialedNumbers).toEqual([phoneNumber]);
+
+    expect(await call.resume("status", "Comprueba solo cómo está.")).toMatchObject({
+      action: "dialing",
+    });
+    expect(call.pending()?.checkStatusFirst).toBe(true);
+
+    call.judge({
+      verdict: "declined",
+      commitment: "none",
+      venueHolds: "no",
+      evidence: 0,
+    });
+    await call.nextEnds(["No hay ninguna reserva y estamos completos."]);
+    expect(call.dialedNumbers).toEqual([phoneNumber, phoneNumber]);
+    expect(call.ledger.phoneErrands.getErrand(call.errandId)?.venueName).toBe(venueName);
+  });
+
+  test("after an unclear call, a status check confirming the venue holds a booking reports it as confirmed", async () => {
+    const call = await bookingCall({ review: UNCLEAR });
+    await call.hangUp();
+    expect(await call.resume("status", "Comprueba si la apuntaron.")).toMatchObject({
+      action: "dialing",
+    });
+
+    call.judge({
+      verdict: "answered",
+      commitment: "none",
+      venueHolds: "yes",
+      evidence: 0,
+    });
+    const report = await call.nextEnds(["Sí, tenemos su mesa confirmada para mañana a las ocho."]);
+    expect(report).toContain("(Confirmed)");
+    expect(call.ledger.phoneErrands.getErrand(call.errandId)).toMatchObject({
+      state: "confirmed",
+      brief: { earlierCommitment: "made" },
+    });
+  });
+
+  test("after an unclear call, a status check that stays unclear keeps doubt and leaves Now open", async () => {
+    const call = await bookingCall({ review: UNCLEAR });
+    await call.hangUp();
+    expect(await call.resume("status", "Pregunta cómo está.")).toMatchObject({ action: "dialing" });
+
+    call.judge({
+      verdict: "answered",
+      commitment: "none",
+      venueHolds: "unclear",
+      evidence: 0,
+    });
+    call.ledger.phoneErrands.updateErrand(call.errandId, {
+      nowFollowupId: "nf-status-unclear",
+      nowFollowupSection: "Needs review",
+      updatedAt: "2026-12-23T18:01:00.000Z",
+    });
+    call.noted.length = 0;
+    const report = await call.nextEnds(["Ahora mismo no puedo mirarlo en el libro."]);
+    expect(call.noted).not.toContain("closed");
+    expect(report).not.toContain("(Confirmed)");
+    expect(call.ledger.phoneErrands.getErrand(call.errandId)).toMatchObject({
+      state: "uncertain",
+      commitmentLocked: true,
+      completedAt: null,
+      brief: { checkStatusFirst: true },
+    });
+
+    expect(await call.resume("resume", "Inténtalo otra vez.")).toMatchObject({ action: "dialing" });
+    expect(call.pending()?.checkStatusFirst).toBe(true);
+  });
+
+  test("taking over after pre-takeover confirmation keeps the errand uncertain and leaves Now open", async () => {
+    const call = await bookingCall({
+      review: { verdict: "agreed", commitment: "made", evidence: 0 },
+    });
+    // Seed an existing open Now follow-up to prove hang-up does not close it after take-over.
+    call.ledger.phoneErrands.updateErrand(call.errandId, {
+      nowFollowupId: "nf-takeover-confirm",
+      nowFollowupSection: "Waiting",
+      updatedAt: "2026-12-23T18:00:01.000Z",
+    });
+    call.takeOver();
+    call.noted.length = 0;
+    const report = await call.hangUp();
+    expect(call.noted).not.toContain("closed");
+    expect(report).not.toContain("(Confirmed)");
+    expect(call.ledger.phoneErrands.getErrand(call.errandId)).toMatchObject({
+      state: "uncertain",
+      brief: { checkStatusFirst: true },
+    });
+  });
+
+  test.each(["chat", "card"] as const)(
+    "pending escalation card surviving owner take-over still requires a status check on %s yes",
+    async (via) => {
+      const call = await bookingCall({
+        review: { verdict: "changed", commitment: "none", evidence: 0 },
+      });
+      await call.ask();
+      call.takeOver();
+      await call.hangUp();
+      expect(call.ledger.phoneErrands.getErrand(call.errandId)?.brief).toMatchObject({
+        checkStatusFirst: true,
+        earlierCommitment: "possible",
+      });
+
+      if (via === "chat") {
+        expect(await call.resume("resume", "Sí, adelante.")).toMatchObject({ action: "dialing" });
+      } else {
+        await call.answer("yes");
+      }
+      expect(call.pending()?.checkStatusFirst).toBe(true);
+      expect(call.pending()?.brief.mandate?.action).toBe("status");
+    },
+  );
+
+  test.each<
+    [
+      string,
+      {
+        language?: "en" | "es-ES" | "it-IT";
+        judged?: ErrandReview;
+        finds?: () => Promise<number | "several" | null | undefined>;
+        isTakenOver?: boolean;
+      },
+    ]
+  >([
+    ["taken over before transcript (finds: null)", { finds: async () => null, isTakenOver: true }],
+    ["unreadable callback match (finds: undefined)", { finds: async () => undefined }],
+    ["English unsure callback with possible commitment", { language: "en", judged: UNCLEAR }],
+    ["Spanish unsure callback with possible commitment", { language: "es-ES", judged: UNCLEAR }],
+    ["Italian unsure callback with possible commitment", { language: "it-IT", judged: UNCLEAR }],
+  ])(
+    "ordinary errand waiting for callback keeps status-only doubt after %s",
+    async (_what, back) => {
+      const call = await bookingCall({
+        language: back.language,
+        review: { verdict: "callback", commitment: "none", evidence: 0 },
+        finds: back.finds,
+      });
+      await call.ask();
+      await call.hangUp();
+      if (back.judged) call.judgeBack(back.judged);
+      call.picksUp(back.isTakenOver);
+      await call.ringsBack();
+
+      expect(call.ledger.phoneErrands.getErrand(call.errandId)).toMatchObject({
+        commitmentLocked: true,
+        brief: { checkStatusFirst: true },
+      });
+      expect(await call.resume("resume", "Sí, sigue adelante.")).toMatchObject({
+        action: "dialing",
+      });
+      expect(call.pending()?.checkStatusFirst).toBe(true);
+      expect(call.pending()?.brief.mandate?.action).toBe("status");
+    },
+  );
+
+  test.each<["en" | "es-ES" | "it-IT", ErrandReview]>([
+    ["en", { verdict: "changed", commitment: "none", evidence: 0 }],
+    ["es-ES", { verdict: "changed", commitment: "none", evidence: 0 }],
+    ["it-IT", { verdict: "unverified", commitment: "none" }],
+  ])(
+    "ordinary errand waiting for callback keeps owner Yes authority when %s callback clearly settled nothing",
+    async (language, judged) => {
+      const call = await bookingCall({
+        language,
+        review: { verdict: "callback", commitment: "none", evidence: 0 },
+      });
+      await call.ask();
+      await call.hangUp();
+      call.judgeBack(judged);
+      call.picksUp(false);
+      await call.ringsBack();
+
+      expect(
+        call.ledger.phoneErrands.getErrand(call.errandId)?.brief?.checkStatusFirst,
+      ).toBeFalsy();
+      expect(await call.resume("resume", "Yes, go ahead.")).toMatchObject({
+        action: "dialing",
+      });
+      expect(call.pending()?.checkStatusFirst).toBe(false);
+      expect(call.pending()?.brief.mandate?.action).toBe("transaction");
+    },
+  );
+
+  test("ordinary errand keeps status-only doubt after restart interrupts an active or being-read callback", async () => {
+    const reading = Promise.withResolvers<null>();
+    const call = await bookingCall({
+      review: { verdict: "callback", commitment: "none", evidence: 0 },
+      finds: () => reading.promise,
+    });
+    await call.ask();
+    await call.hangUp();
+    call.picksUp(false);
+    const ended = call.ringsBack();
+    call.restart();
+    reading.resolve(null);
+    await ended;
+
+    expect(call.ledger.phoneErrands.getErrand(call.errandId)).toMatchObject({
+      commitmentLocked: true,
+      brief: { checkStatusFirst: true },
+    });
+    expect(await call.resume("resume", "Sí, adelante.")).toMatchObject({ action: "dialing" });
+    expect(call.pending()?.checkStatusFirst).toBe(true);
+    expect(call.pending()?.brief.mandate?.action).toBe("status");
+  });
+
+  test("a chat yes on a partial ordinary errand with no standing commitment keeps booking authority", async () => {
+    const call = await bookingCall({
+      review: { verdict: "partial", commitment: "none", evidence: 0 },
+    });
+    await call.hangUp();
+    expect(call.ledger.phoneErrands.getErrand(call.errandId)).toMatchObject({
+      state: "partial",
+      brief: { earlierCommitment: "none" },
+    });
+    expect(await call.resume("resume", "Sí, resérvala para las nueve.")).toMatchObject({
+      action: "dialing",
+    });
+    expect(call.pending()?.checkStatusFirst).toBe(false);
+    expect(call.pending()?.brief.mandate?.action).toBe("transaction");
+  });
+
+  test("an inbound call back to an errand in doubt passes the status goal and clears doubt when the venue answers plainly", async () => {
+    for (const [venueHolds, expectedState] of [
+      ["yes", "confirmed"],
+      ["no", "partial"],
+      ["unclear", "uncertain"],
+    ] as const) {
+      const call = await bookingCall({
+        review: { verdict: "callback", commitment: "possible", evidence: 0 },
+      });
+      await call.hangUp();
+      const before = call.ledger.phoneErrands.getErrand(call.errandId)!;
+      call.ledger.phoneErrands.updateErrand(call.errandId, {
+        brief: { ...before.brief!, checkStatusFirst: true, earlierCommitment: "possible" },
+        commitmentLocked: true,
+        updatedAt: "2026-12-23T18:01:00.000Z",
+      });
+
+      call.judgeBack({
+        verdict: "answered",
+        commitment: "none",
+        venueHolds,
+        evidence: 0,
+      });
+      call.picksUp(false);
+      await call.ringsBack();
+
+      expect(call.judgedBack.at(-1)).toMatchObject({
+        goal: "Check existing status only; no new commitments.",
+        authority: "status",
+        details: expect.stringContaining("Verify the existing request only."),
+      });
+      expect(call.judgedBack.at(-1)?.details).toContain("Reserva una mesa para dos");
+
+      const after = call.ledger.phoneErrands.getErrand(call.errandId)!;
+      expect(after.state).toBe(expectedState);
+      if (venueHolds === "unclear") {
+        expect(after.brief?.checkStatusFirst).toBe(true);
+        expect(after.commitmentLocked).toBe(true);
+        expect(after.brief?.earlierCommitment).toBe("possible");
+      } else {
+        expect(after.brief?.checkStatusFirst).toBeFalsy();
+        if (venueHolds === "no") {
+          expect(after.commitmentLocked).toBe(false);
+          expect(after.brief?.earlierCommitment).toBe("none");
+          expect(await call.resume("resume", "Vale, resérvala entonces.")).toMatchObject({
+            action: "dialing",
+          });
+          expect(call.pending()?.checkStatusFirst).toBe(false);
+          expect(call.pending()?.brief.mandate?.action).toBe("transaction");
+        } else {
+          expect(after.brief?.earlierCommitment).toBe("made");
+          expect(call.pending()).toBeUndefined();
+        }
+      }
+    }
+  });
+
+  test("an Italian inbound call back in doubt disables venueRangBack and passes status goal, while non-doubt callbacks keep venueRangBack", async () => {
+    for (const inDoubt of [true, false]) {
+      const call = await bookingCall({
+        review: { verdict: "callback", commitment: inDoubt ? "possible" : "none", evidence: 0 },
+      });
+      await call.hangUp();
+      const before = call.ledger.phoneErrands.getErrand(call.errandId)!;
+      call.ledger.phoneErrands.updateErrand(call.errandId, {
+        brief: {
+          ...before.brief!,
+          targetLanguage: "it-IT",
+          ...(inDoubt ? { checkStatusFirst: true, earlierCommitment: "possible" } : {}),
+        },
+        commitmentLocked: inDoubt,
+        updatedAt: "2026-12-23T18:01:00.000Z",
+      });
+
+      call.judgeBack(
+        inDoubt
+          ? { verdict: "answered", commitment: "none", venueHolds: "yes", evidence: 0 }
+          : { verdict: "agreed", commitment: "made", evidence: 0 },
+      );
+      call.picksUp(false);
+      await call.ringsBack();
+
+      expect(call.judgedBack.at(-1)).toMatchObject({
+        goal: inDoubt ? "Check existing status only; no new commitments." : before.goal,
+        authority: inDoubt ? "status" : "transaction",
+        onlyQuoted: true,
+        venueRangBack: !inDoubt,
+      });
+      const after = call.ledger.phoneErrands.getErrand(call.errandId)!;
+      expect(after.state).toBe("confirmed");
+      expect(after.brief?.checkStatusFirst).toBeFalsy();
+    }
+  });
+
+  test("an inbound call back to a toPutRight errand in doubt clears doubt on plain answer and keeps doubt on unclear", async () => {
+    for (const [venueHolds, expectedDoubt] of [
+      ["yes", undefined],
+      ["no", undefined],
+      ["unclear", true],
+    ] as const) {
+      const call = await bookingCall({
+        review: { verdict: "callback", commitment: "possible", evidence: 0 },
+      });
+      await call.hangUp();
+      const before = call.ledger.phoneErrands.getErrand(call.errandId)!;
+      call.ledger.phoneErrands.updateErrand(call.errandId, {
+        brief: {
+          ...before.brief!,
+          toPutRight: "Cambiar la mesa a las 21:00",
+          checkStatusFirst: true,
+          earlierCommitment: "possible",
+        },
+        commitmentLocked: true,
+        updatedAt: "2026-12-23T18:01:00.000Z",
+      });
+
+      call.judgeBack({
+        verdict: "answered",
+        commitment: "none",
+        venueHolds,
+        evidence: 0,
+      });
+      call.picksUp(false);
+      await call.ringsBack();
+
+      expect(call.judgedBack.at(-1)).toMatchObject({
+        goal: "Check existing status only; no new commitments.",
+        authority: "status",
+      });
+      const after = call.ledger.phoneErrands.getErrand(call.errandId)!;
+      expect(after.state).toBe("partial");
+      expect(after.brief?.toPutRight).toBe("Cambiar la mesa a las 21:00");
+      expect(after.brief?.checkStatusFirst).toBe(expectedDoubt);
+      if (!expectedDoubt) {
+        expect(await call.resume("resume", "Sí, cámbiala a las 21:00.")).toMatchObject({
+          action: "dialing",
+        });
+        expect(call.pending()?.checkStatusFirst).toBe(false);
+        expect(call.pending()?.brief.mandate?.action).toBe("transaction");
+      }
+    }
+  });
 });

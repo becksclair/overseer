@@ -123,7 +123,7 @@ export const goesOnAlone = ({ kind, id }: Work): string => {
     case "objective":
       return `It is the goal ${id}, which is changed and ended with objectives.`;
     case "errand":
-      return "A phone call is being made for it. It takes nothing from here, and what it asks the owner is answered on its card.";
+      return `It is the phone errand ${id}. Carry the owner's decision into it with decide_phone_errand, or inspect it with read_open_matters.`;
     case "watch":
       return "It is a thread in T3 Code that is watched for them. How long, is changed with watch_t3_thread.";
     case "watch_rule":
@@ -276,6 +276,18 @@ export type ListedRequest = Pick<OpenWork, "what" | "sources" | "question"> & {
   askedOn?: AskedOn | undefined;
   /** The call with somebody else that it is for. The owner did not ask for it themselves. */
   onCall?: string | undefined;
+  /** Details of an open phone errand so the model knows its id and what it waits for. */
+  errand?:
+    | {
+        id: string;
+        venue: string;
+        state: string;
+        waitingFor?: string | undefined;
+        toPutRight?: string | undefined;
+        asksStatusFirst?: true | undefined;
+        openCardQuestion?: string | undefined;
+      }
+    | undefined;
   takesChanges: boolean;
 };
 
@@ -288,8 +300,19 @@ export function describeRequests(requests: readonly ListedRequest[]): LateBackgr
     ),
   );
   const lines = requests.map((listed) => {
-    const { id, what, by, state, question, questionId, call, askedOn, onCall, takesChanges } =
-      listed;
+    const {
+      id,
+      what,
+      by,
+      state,
+      question,
+      questionId,
+      call,
+      askedOn,
+      onCall,
+      errand,
+      takesChanges,
+    } = listed;
     return JSON.stringify({
       request_id: id,
       request: what ?? "not shown here",
@@ -299,6 +322,15 @@ export function describeRequests(requests: readonly ListedRequest[]): LateBackgr
       state: state === "held" ? "not_begun" : state,
       ...(what !== undefined && question && { question, question_id: questionId }),
       ...(by && { done_by: by }),
+      ...(errand && {
+        errand_id: errand.id,
+        venue: errand.venue,
+        errand_state: errand.state,
+        ...(errand.waitingFor && { waiting_for: errand.waitingFor }),
+        ...(errand.toPutRight && { to_put_right: errand.toPutRight }),
+        ...(errand.asksStatusFirst && { asks_status_first: true }),
+        ...(errand.openCardQuestion && { open_card_question: errand.openCardQuestion }),
+      }),
       takes_changes: takesChanges,
     });
   });

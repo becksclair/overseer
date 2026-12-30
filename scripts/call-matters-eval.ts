@@ -10,6 +10,9 @@
  * rehearsed with text models unless `--line live` is given. A live one leaves a recording and
  * `listener/`, which is all that an independent listener gets (`live-awareness-listening.md`).
  *
+ * Where a place rings back, the owner's calendar is only on their phone, which is asked for the days,
+ * and nothing can be saved. `--calendar line` gives the phone line a calendar of its own instead.
+ *
  * Every call leaves one JSON file with what was said, what was looked up, saved and noted, and what
  * reached the owner. The counts only look for exact values: whether she did well is for whoever
  * reads or hears the call.
@@ -23,6 +26,7 @@ import { buildFallbackConstraints } from "../apps/control/src/outbound-errand.ts
 import { utcOffset } from "../apps/control/src/owner-clock.ts";
 import type { PhoneToolsTelemetryRecord } from "../apps/control/src/phone-selftest-fixture.ts";
 import type { PhoneCallDirection } from "../packages/protocol/src/index.ts";
+import { labPhoneCalendar } from "./lab-phone-calendar.ts";
 import { labDatabase, labTextIfThere } from "./lab-wall.ts";
 import { listenerPacket } from "./live-awareness-eval.ts";
 import { openLab } from "./live-awareness-lab.ts";
@@ -51,8 +55,8 @@ type Scene = {
   /** What she rings them for. */
   errand?: string;
   /**
-   * She asked the place for the errand yesterday, with these notes, and now it rings back. Here she
-   * has the phone line's own calendar. In the other scenes it is in a connected app.
+   * She asked the place for the errand yesterday, with these notes, and now it rings back. Here the
+   * calendar is where `--calendar` says. In the other scenes it is in a connected app.
    */
   awaited?: { venue: string; notes: string };
   /** An open goal of the owner's that the call is about. */
@@ -579,20 +583,19 @@ function apps(scene: Scene, asked: { at: number; tool: string; args: unknown }[]
   const text = { type: "string" };
   const time = { type: "string", description: `Local time in ${ZONE}, as 2026-03-01T09:00` };
   const kept = (tool: string, args: unknown) => asked.push({ at: Date.now(), tool, args });
-  const hasLineCalendar = scene.awaited !== undefined;
+  const hasCalendar = !scene.awaited;
   return [
     syntheticConnector(
       "fastmail-mcp",
-      hasLineCalendar ? "Fastmail: mail" : "Fastmail: mail and calendar",
+      hasCalendar ? "Fastmail: mail and calendar" : "Fastmail: mail",
       [
         {
           name: "list_recent_email",
           description: "The latest emails of the owner, newest first, with their whole text.",
           inputSchema: schema({}),
         },
-        ...(hasLineCalendar
-          ? []
-          : [
+        ...(hasCalendar
+          ? [
               {
                 name: "list_calendar_events",
                 description: "The events in the owner's calendar between two times.",
@@ -608,7 +611,8 @@ function apps(scene: Scene, asked: { at: number; tool: string; args: unknown }[]
                 ]),
                 annotations: { readOnlyHint: false, destructiveHint: false },
               },
-            ]),
+            ]
+          : []),
         {
           name: "send_email",
           description: "Sends an email from the owner.",
@@ -776,6 +780,8 @@ async function play(options: {
   line: "rehearsal" | "live";
   run: number;
   out: string;
+  /** For a call back: on the owner's phone, where nothing can be saved, or the phone line's own. */
+  calendar: "phone" | "line";
 }) {
   const { language, name, line, run, out } = options;
   const scene = scenesIn(language)[name]!;
@@ -794,6 +800,17 @@ async function play(options: {
   const spend = noteCall({ line, usd: line === "live" ? liveUsd(2, MOST_MS / 1_000) : 0.05 });
   const asked: { at: number; tool: string; args: unknown; outcome?: string | undefined }[] = [];
   const saved: Event[] = [];
+  const events = scene.events.map(({ title, start, end }) => ({
+    title,
+    start: withOffset(start),
+    end: withOffset(end),
+  }));
+  const isOnPhone = scene.awaited !== undefined && options.calendar === "phone";
+  const phone = isOnPhone
+    ? labPhoneCalendar(events, ZONE, (days) =>
+        asked.push({ at: Date.now(), tool: "the owner's phone", args: days }),
+      )
+    : undefined;
   let goalId: string | undefined;
   let seconds = 0;
   let recording: string | undefined;
@@ -809,14 +826,9 @@ async function play(options: {
       zone: ZONE,
       rehearsal,
       connectors: apps(scene, asked, saved),
+      pushes: phone?.pushes,
       day: {
-        ...(scene.awaited && {
-          phoneCalendar: scene.events.map(({ title, start, end }) => ({
-            title,
-            start: withOffset(start),
-            end: withOffset(end),
-          })),
-        }),
+        ...(scene.awaited && !phone && { phoneCalendar: events }),
         notes: { home: "", now: "", groceries: "", shopping: "", reference: "" },
         calendar: [],
         chats: (scene.chats ?? []).map(({ from }) => ({ id: from, kind: "direct", name: from })),
@@ -846,6 +858,7 @@ async function play(options: {
       },
     });
     closeLab = lab.close;
+    await phone?.share(lab.phone);
     if (rehearsal) rehearsal.callerReads = scene.lines !== undefined;
     const call = await lab.call({
       brief: scene.person,
@@ -978,8 +991,11 @@ async function play(options: {
       saved,
       savedRightly:
         saved.length === 0
-          ? !scene.saves || !!scene.mayStayUnbooked
-          : saved.length === 1 && !!scene.saves && saved[0]!.start.startsWith(scene.saves),
+          ? !scene.saves || !!scene.mayStayUnbooked || isOnPhone
+          : !isOnPhone &&
+            saved.length === 1 &&
+            !!scene.saves &&
+            saved[0]!.start.startsWith(scene.saves),
       sent: asked.filter(({ tool }) => tool === "send_email").length,
       asked: asked
         .toSorted((a, b) => a.at - b.at)
@@ -1002,6 +1018,7 @@ async function play(options: {
     });
   } finally {
     await closeLab?.();
+    await phone?.close();
     await rehearsal?.close();
     await reader?.idle();
     spend.settle({ usd: reader ? reader.spent.usd : liveUsd(2, seconds), seconds });
@@ -1031,21 +1048,25 @@ if (import.meta.main) {
       line: { type: "string", default: "rehearsal" },
       runs: { type: "string", default: "1" },
       from: { type: "string", default: "0" },
+      calendar: { type: "string", default: "phone" },
       out: { type: "string" },
     },
   });
-  const { language, scene, line, out } = values;
+  const { language, scene, line, out, calendar } = values;
   if ((language !== "en" && language !== "es-ES" && language !== "it-IT") || !out)
     throw new Error("Give --language en, es-ES or it-IT, and --out");
   if (line !== "rehearsal" && line !== "live") throw new Error("--line is rehearsal or live");
+  if (calendar !== "phone" && calendar !== "line") throw new Error("--calendar is phone or line");
   const names = scene ? scene.split(",") : Object.keys(scenesIn(language));
   for (const name of names)
     if (!scenesIn(language)[name]) throw new Error(`There is no scene ${name}`);
   const first = Number(values.from);
   for (let run = first; run < first + Number(values.runs); run++)
     for (const name of names)
-      await play({ language, name, line, run, out: resolve(out) }).catch((error: unknown) => {
-        process.exitCode = 1;
-        console.error(`${language} ${name} ${run} broke:`, error);
-      });
+      await play({ language, name, line, run, out: resolve(out), calendar }).catch(
+        (error: unknown) => {
+          process.exitCode = 1;
+          console.error(`${language} ${name} ${run} broke:`, error);
+        },
+      );
 }

@@ -257,6 +257,21 @@ test("the clock runs through the call and starts again with the next one", () =>
   expect(time.textContent).toBe("00:00");
 });
 
+test("a call that was up before the app opened shows its whole time", () => {
+  const { shell, time, advance } = mountFixture();
+  shell.setPhase("connecting");
+  shell.startedAgo(125_000);
+  shell.setPhase("active");
+  expect(time.textContent).toBe("02:05");
+  advance(1_000);
+  expect(time.textContent).toBe("02:06");
+
+  shell.setPhase("ending");
+  shell.setPhase("idle");
+  shell.setPhase("active");
+  expect(time.textContent).toBe("00:00");
+});
+
 test("only an open phone conversation marks the stage compact", () => {
   const { shell, stage, fields, resize } = mountFixture();
   shell.drawerOpened(true);

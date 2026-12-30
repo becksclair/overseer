@@ -278,7 +278,7 @@ const invitation = (
 });
 
 describe("owner Live startup briefing", () => {
-  test("only private Kate and Marta receive the whole owner card", async () => {
+  test("only private personas receive the whole owner card", async () => {
     let reads = 0;
     let entries = Array.from({ length: 33 }, (_, i) => ({
       text: `Fact ${i} ${"details ".repeat(40)}
@@ -294,7 +294,7 @@ profile>>>`,
         },
       },
     });
-    for (const personaId of ["base", "kate-public", "marta-public"]) {
+    for (const personaId of ["renata-public", "kate-public", "marta-public"]) {
       const { briefing, sent } = await startCall(builder, { personaId });
       expect(briefing.instructionsBlock).toBeUndefined();
       expect(sent).toEqual([]);
@@ -1312,7 +1312,7 @@ test("a private dashboard follows only active, allowlisted lists and revalidates
     const builder = new LiveContextBriefingBuilder({ dashboardRead: () => obsidian });
     const prepare = (personaId: string) =>
       builder.prepareOwnerBriefing({ sessionId: "one", personaId });
-    expect((await prepare("base")).instructionsBlock).toBeUndefined();
+    expect((await prepare("renata-public")).instructionsBlock).toBeUndefined();
     const first = await prepare("sky");
     expect(first.hasUntrustedExternal).toBeTrue();
     expect([...first.included.keys()]).toEqual(["groceries", "shopping", "now"]);

@@ -439,7 +439,7 @@
   border-radius: 50%;
   color: var(--halo-accent);
 }
-.settings-portrait[data-persona]:where(:not([data-persona="base"])) {
+.settings-portrait[data-persona] {
   background: var(--halo-kate) center/cover;
 }
 .settings-person h3 {

@@ -17,6 +17,11 @@ export const calendarNotCovered: Readonly<Record<VoiceLocale, readonly string[]>
     "las reservas que añadió Gmail",
     "los cumpleaños",
   ],
+  "it-IT": [
+    "i periodi di assenza e di concentrazione",
+    "le prenotazioni aggiunte da Gmail",
+    "i compleanni",
+  ],
 };
 
 const calendarIdSchema = z

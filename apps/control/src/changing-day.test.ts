@@ -16,6 +16,7 @@ import { IdleOperatorManager, openSocket } from "./live-context-test-support.ts"
 import { configureObsidianRead } from "./obsidian-read.ts";
 import { calendarCoverage } from "./personal-read-fixture.ts";
 import { createOperatorRuntime } from "./runtime.ts";
+import { FakeOperator, operatorFinish, operatorReply } from "./runtime-fixture.ts";
 
 type Frame = { type: string; content?: string };
 type Chat = { id: string; text: string; at: string };
@@ -66,6 +67,8 @@ async function startDay(
     calendarLookup?: boolean;
     /** Her phone also answers the phone line, so a caller can come up on her session. */
     isPhoneLine?: boolean;
+    /** What a look into the opening hours for a plan of hers replies. */
+    visitReply?: () => string;
   } = {},
 ) {
   const { persona = "sky", calendarShared = true, isPhoneLine = false } = options;
@@ -266,8 +269,19 @@ async function startDay(
     backgroundReads: {
       unread: true,
       weather: false,
-      open: async () => {
-        throw new Error("Nothing here asks an operator");
+      visits: !!options.visitReply,
+      open: async ({ kind }) => {
+        if (kind !== "visit") throw new Error("Nothing here asks an operator");
+        const operator = new FakeOperator();
+        const { dispatch } = operator;
+        operator.dispatch = (action) => {
+          queueMicrotask(() => {
+            operatorReply(operator, "reply", options.visitReply!());
+            operatorFinish(operator, "done");
+          });
+          return dispatch.call(operator, action);
+        };
+        return { operator, close: async () => {} };
       },
     },
     hindsight: {
@@ -440,6 +454,12 @@ async function startDay(
       });
       await settled(60);
     },
+    /** The voice model hands over, so notes wait until it has begun to answer. */
+    handsOver: () =>
+      leg().receive({
+        type: "session.delegation.created",
+        delegation: { id: `item_${++checks}`, type: "delegation", target: "client" },
+      }),
     compact() {
       for (const usage_ratio of [0.92, 0.31])
         leg().receive({
@@ -499,6 +519,13 @@ async function startDay(
       await until(() => asked.length > 0);
       return asked.splice(0).join("\n");
     },
+    /** A plan she tells of is held against the opening hours of the place, until the look is over. */
+    looksInto: (conversation: string) =>
+      runtime.handleOpenAiVisit({
+        voiceSessionId: sessionId,
+        providerSessionId: leg().id,
+        conversation: () => conversation,
+      }),
     /** The voice model has a quiet look taken at what the conversation is about. */
     async wonder(instruction: string) {
       await runtime.handleOpenAiFunctionCall({
@@ -1878,4 +1905,40 @@ test("what her phone showed last is what the next call is compared with", async 
   await day.call();
   await day.settled();
   expect(words(day.take())).toMatch(/Cancelled or taken off the calendar: .*Pottery class/u);
+});
+
+const visitAt = (time: string) => `Her: I'll drop by Fernhollow Books at ${time}.`;
+const countOf = (frames: Frame[], text: string) =>
+  frames.filter(({ content }) => content?.includes(text)).length;
+
+describe("what came of looks into opening hours", () => {
+  test.each(["Plan holds: Open from 9 to 8.", "Not known: It was not found."])(
+    "is given to her for each look, also in the same words: %p",
+    async (reply) => {
+      const day = await startDay({ visitReply: () => reply });
+      await day.call();
+      await day.settled();
+      day.take();
+      for (const time of ["eleven", "noon"]) {
+        await day.looksInto(visitAt(time));
+        await day.settled();
+        expect(countOf(day.take(), reply.split(": ")[1]!)).toBe(1);
+      }
+    },
+  );
+
+  test("is only the last of them if she could not be given the others", async () => {
+    let hours = "9 to 8";
+    const day = await startDay({ visitReply: () => `Plan holds: Open from ${hours}.` });
+    await day.call();
+    await day.settled();
+    day.take();
+    day.handsOver();
+    await day.looksInto(visitAt("eleven"));
+    hours = "10 to 6";
+    await day.looksInto(visitAt("noon"));
+    expect(countOf(day.take(), "Open from")).toBe(0);
+    await day.told("Open from 10 to 6");
+    expect(day.given()).not.toContain("Open from 9 to 8");
+  });
 });

@@ -33,9 +33,9 @@ const drawsWaves = (personaId: string) =>
     ),
   );
 
-test("every persona has the portrait, and only the plain one draws the waves", () => {
+test("every persona has the portrait without the waves", () => {
   const personas = ["sky", "marta", "renata", "marta-public", "base"];
-  expect(personas.filter(drawsWaves)).toEqual(["base"]);
+  expect(personas.filter(drawsWaves)).toEqual([]);
 });
 
 test("active persona stays distinct from a new default without inventing a current voice", () => {

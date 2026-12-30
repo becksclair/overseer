@@ -49,14 +49,12 @@ export function SessionSummary({ active, session, next }: SettingsScope & { acti
   return (
     <aside className="settings-summary" aria-label="Who you talk to">
       <div className="settings-person">
-        <div className="settings-portrait" data-persona={personaId} aria-hidden="true">
-          {personaId === "base" && <AudioLines />}
-        </div>
+        <div className="settings-portrait" data-persona={personaId} aria-hidden="true" />
         <div>
           <div className="settings-kicker">
             {session ? (active ? "In this call" : "Right now") : "Next time you talk"}
           </div>
-          <SummaryValue as="h3">{personaId === "base" ? "Overseer" : personaName}</SummaryValue>
+          <SummaryValue as="h3">{personaName}</SummaryValue>
           {identity.voice && <SummaryValue as="p">{identity.voice}</SummaryValue>}
         </div>
       </div>
@@ -67,9 +65,7 @@ export function SessionSummary({ active, session, next }: SettingsScope & { acti
             {session && (
               <>
                 <dt>Persona</dt>
-                <SummaryValue>
-                  {next.personaId === "base" ? "Overseer" : next.personaName}
-                </SummaryValue>
+                <SummaryValue>{next.personaName}</SummaryValue>
                 <dt>Voice</dt>
                 <SummaryValue>{next.voice ?? "Persona default"}</SummaryValue>
               </>

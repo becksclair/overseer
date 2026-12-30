@@ -49,6 +49,8 @@ export type PhoneOutcomeExtractionContext = Readonly<{
   review?: ErrandReview | null;
   /** What her work on the call told the assistant, before the turn with this index. */
   workAnswers?: readonly Readonly<{ text: string; turnIndex: number }>[];
+  /** What was said, turn by turn, as a report may tell it. */
+  scrubbedTurns?: readonly Readonly<{ text: string }>[];
   /** Previously accepted answers from this same errand, never from model tool arguments. */
   previousTerms?: PhoneErrandAcceptedTerms | null;
   /** Which appointment the whole finished call settled. */
@@ -86,6 +88,10 @@ export type PhoneOutcomeExtraction = Readonly<{
   referenceTakenBack?: boolean;
   /** An appointment was made on this call, but nobody can tell from it for when exactly. */
   isHourOpen?: boolean;
+  /** The time that they gave stands in their words, and no earlier one holds any more. */
+  isTimeQuoted?: boolean;
+  /** They settled a day. An earlier one ends, and so does its time. */
+  isDaySettled?: boolean;
   etaOrTime?: string;
   date?: string;
   price?: string;
@@ -137,6 +143,10 @@ function collapseWhitespace(value: string): string {
     .replace(/\s+/g, " ")
     .trim();
 }
+
+/** What the saved terms hold of a time and of a day. */
+const MAX_TIME_CHARS = 160;
+const MAX_DATE_CHARS = 120;
 
 function truncateChars(value: string, maxChars: number): string {
   if (value.length <= maxChars) return value;
@@ -270,6 +280,7 @@ const englishHours = "one two three four five six seven eight nine ten eleven tw
 const timeWords = {
   en: { locale: "en-GB", on: "", open: ", morning or afternoon not clear" },
   "es-ES": { locale: "es-ES", on: "el ", open: ", mañana o tarde sin aclarar" },
+  "it-IT": { locale: "it-IT", on: "", open: ", non è chiaro se di mattina o di sera" },
 } as const satisfies Record<VoiceLocale, unknown>;
 
 type Appointment = Pick<PhoneOutcomeExtractionContext, "ownerLocale" | "zone">;
@@ -438,7 +449,8 @@ function groupPriceNotes(
       }
     }
   }
-  if (portions && isInSpanish) clauses.push("mínimo " + portions + " raciones");
+  if (portions && context.ownerLocale === "it-IT") clauses.push(`minimo ${portions} porzioni`);
+  else if (portions && isInSpanish) clauses.push("mínimo " + portions + " raciones");
   else if (minimumText && minimum !== notice)
     clauses.push(minimumText.replace(/^mínimo (?:son|de|es de|para) /iu, "mínimo "));
   else if (!minimum && context.mandate?.requested?.includes("minimum"))
@@ -770,21 +782,21 @@ export function quoteCandidates(
   return prices;
 }
 
-/** The requested facts the review has to find itself. Patterns find them in Spanish and English. */
+/**
+ * The requested facts the review has to find itself. Patterns find most of them in Spanish and
+ * English. No pattern tells whether a time was given, which can be "entre las diez y las doce" too,
+ * or whether a day was, as it can be a delivery's, which is no appointment of the owner's.
+ */
 export const statedFields = (
   mandate?: PhoneErrandMandate,
   language?: CallLanguage,
 ): StatedField[] =>
-  language === "it-IT"
-    ? (mandate?.requested ?? []).filter(
-        (field) =>
-          field === "date" ||
-          field === "etaOrTime" ||
-          field === "partNumber" ||
-          field === "price" ||
-          field === "confirmationReference",
-      )
-    : [];
+  (mandate?.requested ?? []).filter(
+    (field): field is StatedField =>
+      field === "date" ||
+      field === "etaOrTime" ||
+      (language === "it-IT" && field !== "minimum" && field !== "notice"),
+  );
 
 const conditionKinds = ["minimum", "notice"] as const;
 const conditionPattern = {
@@ -1144,10 +1156,6 @@ export function extractSpeakerAttributedOutcome(
     verdict === "callback";
   const settlesNothing = statesNothing || verdict === "declined" || verdict === "callback";
   const isHourOpen = reading?.appointment === "unclear" && !settlesNothing;
-  const previousTerms =
-    context.previousTerms && isHourOpen
-      ? withoutTime(context.previousTerms)
-      : context.previousTerms;
   const lastPositiveVenueTurn =
     (verdict === "answered" || verdict === "agreed") && evidence ? evidence.turnIndex : -1;
   for (const turn of turns) {
@@ -1340,8 +1348,50 @@ export function extractSpeakerAttributedOutcome(
   const reference =
     latestAccepted("confirmation_ref")?.value ??
     (referenceTakenBack && codes.length === 1 ? asWritten(codes[0]!) : undefined);
+  /** Facts that the review found in the venue's words. They are quoted, not rewritten as fields. */
+  const stated = review && review.verdict !== "unverified" ? review.stated : undefined;
+  const timeTurn = turns[stated?.etaOrTime ?? -1];
+  // The review looked for the time. What a pattern takes for one in another turn is something else,
+  // or was corrected since. An appointment has a reading of its own, also if only its time is asked.
+  const isReviewed = !!stated && (reading ? reading.appointment === "none" : !appointment);
+  const isTimeReviewed = isReviewed && requested.includes("etaOrTime");
+  if (isTimeReviewed)
+    for (const fact of facts)
+      if (fact.field === "eta_or_time" && fact.turnIndex !== timeTurn?.turnIndex)
+        fact.acceptedByVenue = false;
   const etaFact = latestAccepted("eta_or_time");
+  const dayTurn = turns[stated?.date ?? -1];
+  // Once the review has found the day, a date in another turn is something else too.
+  if (dayTurn && isReviewed)
+    for (const fact of facts)
+      if (fact.field === "date" && fact.turnIndex !== dayTurn.turnIndex)
+        fact.acceptedByVenue = false;
   const dateFact = latestAccepted("date");
+  // What no pattern finds is kept in the venue's words, unless it was only offered. It is saved
+  // beside the report, so it comes from what was scrubbed for it. What is too long to be saved
+  // stands in the notes alone, and what was known earlier still gives way to it.
+  const isQuotable =
+    isReviewed &&
+    !isItalian &&
+    (verdict === "agreed" || (verdict === "answered" && !transactional));
+  const isDaySettled = isQuotable && !!dayTurn;
+  const isDayQuoted = isDaySettled && !dateFact;
+  // A sentence with the day and the time is kept whole, as the time.
+  const isOneSentence = isDayQuoted && dayTurn === timeTurn;
+  const isTimeQuoted = isQuotable && isTimeReviewed && !!timeTurn && (!etaFact || isOneSentence);
+  const quoteOf = (said: (typeof turns)[number], maxChars: number) => {
+    const scrubbed = context.scrubbedTurns?.[said.turnIndex]?.text;
+    const quote = scrubbed && text.quotes([scrubbed]);
+    return quote && quote.length <= maxChars ? quote : undefined;
+  };
+  const etaOrTime = (isTimeQuoted && quoteOf(timeTurn, MAX_TIME_CHARS)) || etaFact?.value;
+  const date =
+    dateFact?.value ??
+    (isDayQuoted && !isOneSentence ? quoteOf(dayTurn, MAX_DATE_CHARS) : undefined);
+  const previousTerms =
+    context.previousTerms && (isHourOpen || isDaySettled)
+      ? withoutTime(context.previousTerms)
+      : context.previousTerms;
   const priceFact = latestAccepted("price");
   const perPerson = groupEnquiry
     ? facts.findLast((f) => f.field === "price" && f.acceptedByVenue && unitPrice.test(f.value))
@@ -1373,25 +1423,23 @@ export function extractSpeakerAttributedOutcome(
 
   const venueAcceptedFacts = facts.filter((f) => f.acceptedByVenue);
   const answers = {
-    date: dateFact?.value,
+    date,
     price: priceFact?.value,
-    etaOrTime: etaFact?.value,
+    etaOrTime,
     confirmationReference: reference ?? codes[0],
     partNumber: partNumberFact?.value,
   };
-  /** Facts that the review found in the venue's words. They are quoted, not rewritten as fields. */
-  const stated = review && review.verdict !== "unverified" ? review.stated : undefined;
+  const isGiven = (key: AnswerKey) => (!!stated && Object.hasOwn(stated, key)) || !!answers[key];
   const missing: MissingAnswer[] = requested
     .filter(
       (key) =>
-        !answers[key] &&
-        !(stated && Object.hasOwn(stated, key)) &&
+        !isGiven(key) &&
         (!previousTerms?.[key] || (referenceTakenBack && key === "confirmationReference")),
     )
     .map((key) => answerLabel(key, appointment));
   if (isHourOpen)
     for (const answer of ["appointment date", "appointment time"] as const)
-      if (!(answer === "appointment date" && dateFact) && !missing.includes(answer))
+      if (!(answer === "appointment date" && date) && !missing.includes(answer))
         missing.push(answer);
   if (fields.includes("minimum") && !minimum) missing.push("minimum");
   if (fields.includes("notice") && !notice) missing.push("advance notice");
@@ -1461,8 +1509,8 @@ export function extractSpeakerAttributedOutcome(
   // Rule 4: Concise natural readback summary built strictly from venue-accepted facts.
   const summaryParts: string[] = [];
   if (reference) summaryParts.push(text.reference(reference));
-  if (dateFact) summaryParts.push(dateFact.value);
-  if (etaFact) summaryParts.push(etaFact.value);
+  if (date) summaryParts.push(date);
+  if (etaOrTime) summaryParts.push(etaOrTime);
   if (priceFact)
     summaryParts.push(
       groupEnquiry || unitPrice.test(priceFact.value)
@@ -1577,7 +1625,7 @@ export function extractSpeakerAttributedOutcome(
     followupEntry = followup.review(context.venueName, reasonLabel, context.goal);
   } else if (
     classification === "confirmed" &&
-    Boolean(etaFact || dateFact || context.preferredTime)
+    Boolean(etaOrTime || date || context.preferredTime)
   ) {
     followupNeeded = true;
     followupSection = "Waiting";
@@ -1585,8 +1633,8 @@ export function extractSpeakerAttributedOutcome(
       context.venueName,
       context.goal,
       reference ? text.reference(reference) : undefined,
-      dateFact ? followup.date(dateFact.value) : undefined,
-      etaFact ? followup.time(etaFact.value) : undefined,
+      date ? followup.date(date) : undefined,
+      etaOrTime ? followup.time(etaOrTime) : undefined,
       priceFact ? followup.price(priceFact.value) : undefined,
     ]
       .filter(Boolean)
@@ -1690,6 +1738,12 @@ export function extractSpeakerAttributedOutcome(
     notesParts.push(text.finished);
   }
 
+  // The owner reads the time in the venue's words. A pattern may have taken another one from them.
+  // So with a day that has no other source.
+  for (const said of [dateFact ? undefined : dayTurn, timeTurn])
+    if (said && !notesParts.some((part) => part.includes(said.text)))
+      notesParts.push(`${text.venue}: ${text.quotes([said.text])}`);
+
   const listed = (all: string[]) => all.map(asWritten).join(" · ");
   const unsureCodes = [
     doubtful.length && `${text.codesToCheck}: ${listed(doubtful)}.`,
@@ -1744,8 +1798,8 @@ export function extractSpeakerAttributedOutcome(
 
   const acceptedTerms: PhoneErrandAcceptedTerms = {
     ...(reference ? { confirmationReference: reference } : {}),
-    ...(etaFact ? { etaOrTime: etaFact.value } : {}),
-    ...(dateFact ? { date: dateFact.value } : {}),
+    ...(etaOrTime ? { etaOrTime } : {}),
+    ...(date ? { date } : {}),
     ...(priceFact ? { price: priceFact.value } : {}),
     ...(terms ? { terms } : {}),
     ...(minimum && !isItalian ? { minimum } : {}),
@@ -1780,8 +1834,10 @@ export function extractSpeakerAttributedOutcome(
     ...(reference ? { confirmationReference: reference } : {}),
     ...(referenceTakenBack ? { referenceTakenBack } : {}),
     ...(isHourOpen ? { isHourOpen } : {}),
-    ...(etaFact ? { etaOrTime: etaFact.value } : {}),
-    ...(dateFact ? { date: dateFact.value } : {}),
+    ...(isTimeQuoted ? { isTimeQuoted } : {}),
+    ...(isDaySettled ? { isDaySettled } : {}),
+    ...(etaOrTime ? { etaOrTime } : {}),
+    ...(date ? { date } : {}),
     ...(priceFact ? { price: priceFact.value } : {}),
     ...(terms ? { terms } : {}),
     ...(addressFact ? { address: addressFact.value } : {}),
@@ -1824,7 +1880,7 @@ export function mergeAcceptedTerms(
   const existing: typeof earlier =
     language === "it-IT" && spoke
       ? { facts: earlier?.facts }
-      : earlier && incoming.isHourOpen
+      : earlier && (incoming.isHourOpen || incoming.isDaySettled)
         ? withoutTime(earlier)
         : earlier;
   const prevFacts = existing?.facts ?? [];
@@ -1842,13 +1898,12 @@ export function mergeAcceptedTerms(
     incoming.confirmationReference ??
     (incoming.referenceTakenBack ? undefined : existing?.confirmationReference);
   const price = incoming.price ?? carriedPrice(existing?.price, language, ownerLocale);
+  const etaOrTime = incoming.etaOrTime ?? (incoming.isTimeQuoted ? undefined : existing?.etaOrTime);
   const merged: PhoneErrandAcceptedTerms = {
     ...(minimum ? { minimum } : {}),
     ...(notice ? { notice } : {}),
     ...(confirmationReference ? { confirmationReference } : {}),
-    ...(existing?.etaOrTime || incoming.etaOrTime
-      ? { etaOrTime: incoming.etaOrTime ?? existing?.etaOrTime }
-      : {}),
+    ...(etaOrTime ? { etaOrTime } : {}),
     ...(existing?.date || incoming.date ? { date: incoming.date ?? existing?.date } : {}),
     ...(price ? { price } : {}),
     ...(conditions ? { terms: conditions } : {}),

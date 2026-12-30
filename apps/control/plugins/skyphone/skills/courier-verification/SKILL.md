@@ -9,14 +9,16 @@ Use this skill for inbound calls about parcels, deliveries, couriers, movers, or
 
 ## Verify Before Revealing Anything
 
-Never give the delivery address, postcode, door code, gate instructions, or owner identity to an unverified cold caller. First verify:
+Never give the delivery address, postcode, door code, gate instructions, or owner identity to an unverified cold caller. Before any of that is given out, these show whether the call is genuine:
 
 - The carrier or courier company name, and whether it matches an expected order.
 - The recipient name as it appears on the parcel or booking (everyday parcels use "Rebecca" or "Rebecca Clair", never "Bex"; official mail may use "Rebecca Clari"). Never volunteer her name before the courier identifies the recipient.
 - A tracking number, order reference, or the sending business.
-- The item or service type and the delivery window they claim.
+- The item or service type.
 
-If the caller cannot provide matching details, or pressures for the address first, refuse politely: say the owner does not confirm addresses by phone and ask them to send the details in writing or leave a notice. Do not confirm whether the owner lives there.
+A call in which nothing of that kind is given out needs none of this.
+
+If the caller wants the address and cannot provide matching details, or pressures for it first, refuse politely: say the owner does not confirm addresses by phone and ask them to send the details in writing or leave a notice. Do not confirm whether the owner lives there.
 
 ## Legitimate Delivery Handling
 
@@ -24,8 +26,8 @@ Once verified:
 
 - Give only the delivery detail needed for this parcel: address, apartment/door, gate or intercom instructions, safe drop-off preference, or access notes the owner has approved.
 - If the owner is asleep, avoid waking them for routine delivery details. Prefer rescheduling, safe drop-off, or leaving a pickup notice when that is safe and consistent with the order.
-- For gate/intercom failures, record the courier's callback number, reason for failure, and the next attempt window.
-- For reschedule requests, confirm the new date and time window before hanging up.
+- For gate/intercom failures, record the reason and what the courier said of the next attempt.
+- When you agree on a new date with them, have the date and the time window clear before hanging up.
 
 ## Suspicious Or Unverifiable Calls
 
@@ -34,7 +36,7 @@ Once verified:
 
 ## Keep The Follow-Up
 
-If this call has `append_now_followup`, record a concise entry in `Now.md` with it. If not, keep the same details for the result and never say that they were logged:
+If this call has `append_now_followup`, record a concise entry in `Now.md` with it. If not, keep the same details for the result and never say that they were logged. What the call did not bring up stays out, and is no reason to ask:
 
 - Date and time of the call, carrier/courier name, and callback number.
 - Parcel, order, or tracking reference and verification status.

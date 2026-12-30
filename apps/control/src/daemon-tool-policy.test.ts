@@ -74,7 +74,7 @@ test("the session voice read is offered only through its own binding, for an act
       await new DaemonToolPolicy(ledger).bindSessionVoiceRead("absent").invoke(name, {}, call),
     ).toEqual(unavailable);
 
-    // A session from before persona snapshots keeps the Base voices its migration froze.
+    // A session from before persona snapshots uses the chosen default without rewriting its old snapshot.
     ledger.operatorDriver = "t3";
     const epoch = startBoundSession(ledger, "legacy", "openai", "desktop", {
       voiceSessionId: "legacy",
@@ -104,13 +104,13 @@ test("the session voice read is offered only through its own binding, for an act
     ledger.database.exec("DROP TABLE session_persona_snapshots; PRAGMA user_version = 21");
     ledger.close();
     ledger = new Ledger(path);
-    expect(ledger.personaSnapshot("legacy")).toMatchObject({ id: "base", revision: 1 });
+    expect(ledger.personaSnapshot("legacy").id).toBe("sky");
     const read = new DaemonToolPolicy(ledger).bindSessionVoiceRead("legacy");
     expect(read.tools.map((tool) => tool.name)).toEqual([name]);
     expect(await read.invoke(name, {}, call)).toEqual({
       kind: "untrusted",
       source: "session-voice",
-      data: { provider: "openai", voice: "marin" },
+      data: { provider: "openai", voice: ledger.personaPackage("sky").voices.openai },
     });
     for (const args of [{ sessionId: "other" }, { provider: "openai" }, undefined, []])
       expect(await read.invoke(name, args, call)).toMatchObject({ kind: "denied" });

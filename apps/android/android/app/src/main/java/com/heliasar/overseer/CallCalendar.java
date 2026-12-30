@@ -34,6 +34,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -66,8 +67,11 @@ final class CallCalendar {
     // CalendarContract stores all-day dates at midnight UTC, independent of the device zone.
     record Window(long start, long end, long dateStart, long dateEnd) {
         static Window around(LocalDate today, ZoneId zone) {
-            LocalDate first = today.minusDays(2);
-            LocalDate after = today.plusDays(4);
+            return of(today.minusDays(2), today.plusDays(3), zone);
+        }
+
+        static Window of(LocalDate first, LocalDate last, ZoneId zone) {
+            LocalDate after = last.plusDays(1);
             return new Window(first.atStartOfDay(zone).toInstant().toEpochMilli(),
                 after.atStartOfDay(zone).toInstant().toEpochMilli(),
                 first.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli(),
@@ -151,10 +155,21 @@ final class CallCalendar {
         return rows;
     }
 
+    /** The days around today. */
     static JSONObject read(Context app, boolean answers) throws JSONException {
         ZoneId zone = ZoneId.systemDefault();
+        return read(app, zone, answers, () -> Window.around(LocalDate.now(zone), zone));
+    }
+
+    static JSONObject read(Context app, LocalDate first, LocalDate last) throws JSONException {
+        ZoneId zone = ZoneId.systemDefault();
+        return read(app, zone, true, () -> Window.of(first, last, zone));
+    }
+
+    private static JSONObject read(Context app, ZoneId zone, boolean answers, Supplier<Window> window)
+            throws JSONException {
         String device = Settings.Secure.getString(app.getContentResolver(), Settings.Secure.ANDROID_ID);
-        return read(device, zone, () -> visible(app), () -> events(app, zone, answers));
+        return read(device, zone, () -> visible(app), () -> events(app, window.get(), answers));
     }
 
     private static List<Long> visible(Context app) {
@@ -166,8 +181,7 @@ final class CallCalendar {
         return calendars;
     }
 
-    private static JSONArray events(Context app, ZoneId zone, boolean answers) throws JSONException {
-        Window window = Window.around(LocalDate.now(zone), zone);
+    private static JSONArray events(Context app, Window window, boolean answers) throws JSONException {
         var uri = Instances.CONTENT_URI.buildUpon();
         ContentUris.appendId(uri, Math.min(window.start, window.dateStart));
         ContentUris.appendId(uri, Math.max(window.end, window.dateEnd));

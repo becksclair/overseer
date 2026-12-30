@@ -154,6 +154,8 @@ A Mac or Linux app that hosts the daemon also waits while a restart would end wo
 
 The stable feeds are `stable/mac-arm64.json` on Apple silicon, `stable/linux-x64.json` on Linux x64, and `stable/android.json` on Android. Each download URL contains its immutable version under `releases/vX.Y.Z/`. The update host remains a read-only HTTPS origin for clients.
 
+Android releases include an `.apk.blocks` index alongside the signed APK. The feed carries its SHA-256 in `blocksV1`. When a new version is available, Android copies matching blocks from the installed APK and fetches missing ranges in order. Interrupted transfers keep their prefix. Older feeds or unavailable indexes use the ordinary APK transfer. The whole-file digest, package identity and signer must still match before installation. No previous release is needed on Vesper.
+
 Once a release is live, the publisher deletes the older ones from the update host. It keeps the two before `stable` and the release that has the current Mac build. To get an older version again, build it from its tag.
 
 ## iPad Wi-Fi auto-updater

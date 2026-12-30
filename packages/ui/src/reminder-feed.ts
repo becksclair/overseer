@@ -2,7 +2,7 @@ import { reminderListResponseSchema, type ReminderItem } from "@overseer/protoco
 
 export type ReminderTransport = {
   /** Resolves with the body of `GET /v1/reminders`. */
-  load(): Promise<unknown>;
+  load(watch?: string): Promise<unknown>;
   /** Resolves once the daemon has cleared the item for every client, including an unknown ID. */
   acknowledge(itemId: string): Promise<void>;
 };
@@ -29,9 +29,41 @@ export class ReminderFeed {
   #loading?: Promise<void>;
   #queued?: Promise<void>;
   #acknowledgements = 0;
+  #watch?: string;
+  #poll?: (needed: boolean) => void;
 
   constructor(transport: ReminderTransport) {
     this.#transport = transport;
+  }
+
+  /** A watched read must be confirmed by this connection before polling can stop. */
+  reconcile(visible: () => boolean, intervalMs: number) {
+    let timer: ReturnType<typeof setInterval> | undefined;
+    const refresh = () => {
+      if (visible()) void this.refresh();
+    };
+    this.#poll = (needed) => {
+      if (needed) timer ??= setInterval(refresh, intervalMs);
+      else {
+        clearInterval(timer);
+        timer = undefined;
+      }
+    };
+    this.#poll(true);
+    return {
+      refresh,
+      watch: (id?: string) => {
+        if (id === this.#watch) return;
+        this.#watch = id;
+        this.#poll?.(true);
+        if (id) refresh();
+      },
+      changed: (id: string) => {
+        // A foreground app can still have a covered page. Native defers background
+        // hints on the socket until the next foreground read.
+        if (id && id === this.#watch) void this.refresh();
+      },
+    };
   }
 
   get state(): ReminderFeedState {
@@ -57,9 +89,14 @@ export class ReminderFeed {
   async #load() {
     const acknowledgements = this.#acknowledgements;
     let items: ReminderItem[];
+    const watch = this.#watch;
     try {
-      items = reminderListResponseSchema.parse(await this.#transport.load()).items;
+      const body = await this.#transport.load(watch);
+      items = reminderListResponseSchema.parse(body).items;
+      if (watch && watch === this.#watch)
+        this.#poll?.((body as { watch?: unknown }).watch !== watch);
     } catch {
+      if (watch && watch === this.#watch) this.#poll?.(true);
       return;
     }
     if (acknowledgements !== this.#acknowledgements) return;

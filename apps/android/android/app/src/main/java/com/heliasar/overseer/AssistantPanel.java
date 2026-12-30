@@ -1,13 +1,24 @@
 package com.heliasar.overseer;
 
 import android.content.Context;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Outline;
 import android.graphics.Rect;
+import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.os.SystemClock;
+import android.text.TextUtils;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewConfiguration;
+import android.view.ViewOutlineProvider;
 import android.widget.Button;
+import android.widget.Chronometer;
 import android.widget.FrameLayout;
+import android.widget.ImageButton;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import java.util.ArrayList;
@@ -18,11 +29,23 @@ import org.json.JSONObject;
 
 /** Only the painted panel participates in touch dispatch. Coordinates sent to other hosts are screen pixels. */
 final class AssistantPanel extends FrameLayout {
+    private static final int SURFACE = Color.rgb(27, 31, 40);
+    private static final int QUIET = Color.rgb(196, 201, 212);
+
     final LinearLayout panel;
     final LinearLayout items;
     final TextView label;
     final Button move;
     final Button end;
+    /** What stays of the window when the owner hides it during a call: a way back and a way to hang up. */
+    private final LinearLayout pill;
+    private final ImageView face;
+    private final ImageView pillFace;
+    private final TextView name;
+    private final Chronometer time;
+    private Runnable open = () -> {};
+    private boolean isSmall;
+    private boolean drawn;
     private final int gap;
     private boolean bottom;
     private boolean manuallyMoved;
@@ -36,7 +59,7 @@ final class AssistantPanel extends FrameLayout {
         panel = new LinearLayout(context);
         panel.setOrientation(LinearLayout.VERTICAL);
         GradientDrawable surface = new GradientDrawable();
-        surface.setColor(Color.rgb(27, 31, 40));
+        surface.setColor(SURFACE);
         surface.setCornerRadius(gap * 1.5f);
         panel.setBackground(surface);
         panel.setPadding(gap, gap / 2, gap, gap / 2);
@@ -46,14 +69,37 @@ final class AssistantPanel extends FrameLayout {
         addView(panel, placement);
         var header = new LinearLayout(context);
         header.setGravity(Gravity.CENTER_VERTICAL);
+        face = portrait(gap * 3);
+        header.addView(face);
+        var words = new LinearLayout(context);
+        words.setOrientation(LinearLayout.VERTICAL);
+        words.setPadding(gap * 3 / 4, 0, 0, 0);
+        var who = new LinearLayout(context);
+        who.setGravity(Gravity.CENTER_VERTICAL);
+        name = new TextView(context);
+        name.setTextColor(Color.WHITE);
+        name.setTextSize(16);
+        name.setTypeface(Typeface.DEFAULT_BOLD);
+        name.setMaxLines(1);
+        name.setEllipsize(TextUtils.TruncateAt.END);
+        who.addView(name);
+        time = new Chronometer(context);
+        time.setTextColor(QUIET);
+        time.setTextSize(13);
+        time.setPadding(gap / 2, 0, 0, 0);
+        time.setVisibility(GONE);
+        who.addView(time);
+        words.addView(who);
         label = new TextView(context);
-        label.setTextColor(Color.WHITE);
-        label.setTextSize(16);
-        header.addView(label, weighted());
+        label.setTextColor(QUIET);
+        label.setTextSize(13);
+        words.addView(label);
+        header.addView(words, weighted());
         move = button("Move");
         move.setOnClickListener(v -> move());
         header.addView(move);
         end = button("End");
+        end.setTextColor(Color.rgb(255, 180, 171));
         end.setOnClickListener(v -> hangup.run());
         header.addView(end);
         Button hide = button("Hide");
@@ -62,11 +108,140 @@ final class AssistantPanel extends FrameLayout {
         panel.addView(header);
         items = new LinearLayout(context);
         panel.addView(items);
+
+        pill = new LinearLayout(context);
+        pill.setGravity(Gravity.CENTER_VERTICAL);
+        GradientDrawable round = new GradientDrawable();
+        round.setColor(SURFACE);
+        round.setCornerRadius(gap * 3);
+        pill.setBackground(round);
+        pill.setPadding(gap / 2, gap / 2, gap / 2, gap / 2);
+        pillFace = portrait(gap * 4);
+        pillFace.setOnClickListener(v -> open.run());
+        pillFace.setOnTouchListener(new Drag());
+        pill.addView(pillFace);
+        ImageButton stop = new ImageButton(context);
+        stop.setImageResource(R.drawable.ic_end_call);
+        stop.setContentDescription("End call");
+        GradientDrawable red = new GradientDrawable();
+        red.setShape(GradientDrawable.OVAL);
+        red.setColor(Color.rgb(186, 26, 26));
+        stop.setBackground(red);
+        stop.setOnClickListener(v -> hangup.run());
+        LinearLayout.LayoutParams beside = new LinearLayout.LayoutParams(gap * 4, gap * 4);
+        beside.setMarginStart(gap / 2);
+        pill.addView(stop, beside);
+        pill.setVisibility(GONE);
+        // The middle of the right edge covers the least: titles are above and shutters below.
+        FrameLayout.LayoutParams corner = new FrameLayout.LayoutParams(LayoutParams.WRAP_CONTENT,
+            LayoutParams.WRAP_CONTENT, Gravity.END | Gravity.CENTER_VERTICAL);
+        corner.setMargins(gap, gap, gap, gap);
+        addView(pill, corner);
         setOnApplyWindowInsetsListener((view, insets) -> {
             setPadding(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
                 insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom());
             return insets;
         });
+    }
+
+    private ImageView portrait(int size) {
+        ImageView view = new ImageView(getContext());
+        view.setLayoutParams(new LinearLayout.LayoutParams(size, size));
+        view.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        view.setOutlineProvider(new ViewOutlineProvider() {
+            @Override public void getOutline(View shown, Outline outline) {
+                outline.setOval(0, 0, shown.getWidth(), shown.getHeight());
+            }
+        });
+        view.setClipToOutline(true);
+        return view;
+    }
+
+    void setOnOpen(Runnable next) { open = next; }
+
+    /** Who is on the call, and since when. The time is 0 until the voice has answered. */
+    void persona(CallPersona persona, long connectedAt, boolean muted) {
+        name.setText(persona.name());
+        for (ImageView view : new ImageView[] {face, pillFace}) {
+            if (persona.hasPortrait()) view.setImageBitmap(CallPersona.portrait(getContext()));
+            else view.setImageResource(R.drawable.ic_voice_call);
+        }
+        pillFace.setContentDescription("Show the call with " + persona.name());
+        time.setVisibility(connectedAt == 0 ? GONE : VISIBLE);
+        time.setFormat(muted ? "%s · Muted" : null);
+        if (connectedAt == 0) time.stop();
+        else {
+            time.setBase(SystemClock.elapsedRealtime() - (System.currentTimeMillis() - connectedAt));
+            time.start();
+        }
+    }
+
+    void setSmall(boolean small) {
+        isSmall = small;
+        panel.setVisibility(small ? GONE : VISIBLE);
+        pill.setVisibility(small ? VISIBLE : GONE);
+    }
+
+    /** The part that takes touches. Everything else belongs to the app below. */
+    View painted() { return isSmall ? pill : panel; }
+
+    void watchDrawing() {
+        drawn = false;
+        invalidate();
+    }
+
+    boolean isDrawn() { return drawn && painted().isShown() && painted().getHeight() > 0; }
+
+    @Override protected void dispatchDraw(Canvas canvas) {
+        super.dispatchDraw(canvas);
+        drawn = true;
+    }
+
+    /** Moves the small window out of the way. A touch that does not move opens it. */
+    private final class Drag implements OnTouchListener {
+        private final int slop = ViewConfiguration.get(getContext()).getScaledTouchSlop();
+        private float fromX, fromY, startX, startY;
+        private boolean moved;
+
+        @Override public boolean onTouch(View view, MotionEvent event) {
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN -> {
+                    fromX = event.getRawX();
+                    fromY = event.getRawY();
+                    startX = pill.getTranslationX();
+                    startY = pill.getTranslationY();
+                    moved = false;
+                }
+                case MotionEvent.ACTION_MOVE -> {
+                    float x = event.getRawX() - fromX, y = event.getRawY() - fromY;
+                    if (Math.hypot(x, y) > slop) moved = true;
+                    if (moved) place(startX + x, startY + y);
+                }
+                case MotionEvent.ACTION_UP -> {
+                    if (!moved) view.performClick();
+                }
+                default -> {}
+            }
+            return true;
+        }
+    }
+
+    private void place(float x, float y) {
+        pill.setTranslationX(x);
+        pill.setTranslationY(y);
+        keepInside();
+        // The part of the screen that takes touches moves along.
+        requestLayout();
+    }
+
+    private void keepInside() {
+        float x = pill.getTranslationX(), y = pill.getTranslationY();
+        pill.setTranslationX(within(x, getPaddingLeft() + gap, getWidth() - getPaddingRight() - gap, pill.getLeft(), pill.getWidth()));
+        pill.setTranslationY(within(y, getPaddingTop() + gap, getHeight() - getPaddingBottom() - gap, pill.getTop(), pill.getHeight()));
+    }
+
+    private static float within(float moved, int first, int last, int at, int size) {
+        return Math.max(first - at, Math.min(Math.max(first, last - size) - at, moved));
     }
 
     private Button button(String text) {
@@ -173,6 +348,8 @@ final class AssistantPanel extends FrameLayout {
         checkControls();
         if (!manuallyMoved && !controls.isEmpty()) bottom = overlap(lower) < overlap(top);
         if (bottom) panel.offsetTopAndBottom(lower - top);
+        // A rotation must not leave the small window outside the screen.
+        if (isSmall) keepInside();
     }
 
     JSONArray visibleItems() {

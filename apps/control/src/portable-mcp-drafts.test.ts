@@ -59,7 +59,7 @@ test("a draft that is sent while its text is read does not stand again", async (
   await at.send();
   show();
   await saving;
-  expect(heard).toEqual(["saved", "read", "gone"]);
+  expect(heard).toEqual(["saved", "read", "sent"]);
   expect(at.standing()).toBeUndefined();
 });
 
