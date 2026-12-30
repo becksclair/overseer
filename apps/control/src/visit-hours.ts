@@ -52,12 +52,15 @@ export function visitHoursTools(
 ) {
   const binding = places(search);
   let hasFound = false;
+  const unwanted = { kind: "denied", reason: "The check is no longer wanted" };
   const tools: OperatorToolBinding = {
     ...binding,
     async invoke(name, args, call) {
-      if (!admit() || call.signal?.aborted)
-        return { kind: "denied", reason: "The check is no longer wanted" };
+      const isWanted = () => admit() && !call.signal?.aborted;
+      if (!isWanted()) return unwanted;
       const result = (await binding.invoke(name, args, call)) as { data: object };
+      // After a Reset the conversation is another one.
+      if (!isWanted()) return unwanted;
       hasFound = true;
       return { ...result, data: { ...result.data, conversationNow: conversation() } };
     },

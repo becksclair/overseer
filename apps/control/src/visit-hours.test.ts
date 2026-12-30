@@ -80,6 +80,15 @@ async function call({
     helpers,
     kinds,
     hangsUp,
+    entersAnalysis: () =>
+      runtime.recordVoiceAnalysisMode({
+        voiceSessionId: "voice-1",
+        providerSessionId: "rtc_voice_1",
+        eventId: "enter",
+        active: true,
+        forget: false,
+        source: "voice",
+      }),
     keepsHelpers: (held: Promise<void>) => void (putAway = held),
     resets: () => inbox.socket.send(JSON.stringify(resetCommand("voice-1", connectionEpoch))),
     generation: () => runtime.ledger.operatorGeneration("voice-1")?.threadGeneration,
@@ -171,6 +180,17 @@ test("the look ends with the call", async () => {
   expect(c.told()).toEqual([]);
 });
 
+test("the look ends as the call goes into Analysis Mode", async () => {
+  const c = await call();
+  const looked = c.tells(PLAN);
+  await until(() => c.helpers[0]?.helper.actions.length === 1);
+  c.entersAnalysis();
+  expect(c.helpers[0]!.signal.aborted).toBe(true);
+  await c.finds(0, CLOSED);
+  await looked;
+  expect(c.told()).toEqual([]);
+});
+
 test("what was looked up before a Reset can be looked up after it, though its reader was slow to go", async () => {
   const c = await call();
   const { promise, resolve } = Promise.withResolvers<void>();
@@ -237,6 +257,34 @@ test("the search ends with the check, brings the talk as it is, and nothing is t
   });
   expect(hasEvidence()).toBe(true);
 });
+
+test.each(["a Reset", "a newer look"])(
+  "a search that is overtaken by %s reads nothing of what is said since",
+  async (what) => {
+    const out = Promise.withResolvers<[]>();
+    const look = new AbortController();
+    let isWanted = true;
+    let hasRead = false;
+    const { tools, hasEvidence } = visitHoursTools(
+      () => out.promise,
+      () => isWanted,
+      () => {
+        hasRead = true;
+        return PLAN;
+      },
+    );
+    const found = tools.invoke(
+      "find_nearby_place",
+      { query: "Fernhollow Books" },
+      { toolCallId: "one", signal: look.signal },
+    );
+    if (what === "a Reset") isWanted = false;
+    else look.abort();
+    out.resolve([]);
+    expect(await found).toMatchObject({ kind: "denied" });
+    expect([hasRead, hasEvidence()]).toEqual([false, false]);
+  },
+);
 
 const readsVisits = (visits?: NamedPlaceSearch) =>
   brainBackgroundReads(

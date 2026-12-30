@@ -21320,6 +21320,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     },
     /** Lifecycle sync when Analysis Mode enters or exits via voice phrase or UI toggle. */
     recordVoiceAnalysisMode(change: LiveAnalysisModeChange) {
+      // A plan was told in the conversation before, and what is said from here on is none of it.
+      quietLanes.get(change.voiceSessionId)?.talk.visit?.abort();
       if (sessionTrustTier(change.voiceSessionId) !== "owner") return;
       const connection = openAiConnections.get(change.voiceSessionId);
       if (!connection || connection.providerSessionId !== change.providerSessionId) return;
