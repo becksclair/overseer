@@ -736,7 +736,12 @@ describe("control service", () => {
       ],
     });
     try {
-      expect((await fetch(`http://127.0.0.1:${service.port}/health`)).status).toBe(200);
+      const health = `http://127.0.0.1:${service.port}/health`;
+      expect(await (await fetch(health)).json()).toEqual({ ok: true });
+      expect((await fetch(health + "?authenticated=1")).status).toBe(401);
+      const authenticated = await fetch(health + "?authenticated=1&token=test");
+      expect(authenticated.headers.get("cache-control")).toBe("no-store");
+      expect(await authenticated.json()).toEqual({ ok: true, authenticated: true });
       expect((await fetch(`http://127.0.0.1:${service.port}/v1/control`)).status).toBe(401);
       const inbox = await SocketInbox.open(`ws://127.0.0.1:${service.port}/v1/control?token=test`);
       inbox.socket.send(

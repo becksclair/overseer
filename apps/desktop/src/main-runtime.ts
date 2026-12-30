@@ -107,6 +107,7 @@ import { bootstrapFrame, readBootstrap } from "./control-bootstrap.ts";
 import { attachmentSelectionError, attachmentUploadHeaders } from "./attachment-policy.ts";
 import {
   controlHttpBaseUrl as routedControlHttpBaseUrl,
+  desktopServiceOnline,
   type DesktopControlRoute,
   BoundedResponseTooLargeError,
   readBoundedResponseText,
@@ -646,22 +647,10 @@ function controlHttpBaseUrl() {
 }
 
 async function controlHealth() {
-  try {
-    const response = await fetch(new URL("/health", controlHttpBaseUrl()), {
-      redirect: "error",
-      signal: AbortSignal.timeout(2_000),
-    });
-    if (!response.ok) return { online: false };
-    const body = await response.json();
-    if (body?.ok !== true) return { online: false };
-    // /health is public; online also means this app's token is still accepted.
-    const authorized = await controlHttpRequest("/v1/settings/defaults", {
-      signal: AbortSignal.timeout(2_000),
-    });
-    return { online: authorized.available };
-  } catch {
-    return { online: false };
-  }
+  const online = await desktopServiceOnline((endpoint) =>
+    controlHttpRequest(endpoint, { signal: AbortSignal.timeout(2_000) }),
+  );
+  return { online };
 }
 
 async function controlHttpRequest(
