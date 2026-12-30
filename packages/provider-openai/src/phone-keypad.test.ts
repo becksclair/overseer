@@ -9,6 +9,7 @@ import {
   type PhoneMenuJudge,
   phoneHandoffDialogue,
 } from "./index.ts";
+import { NO_MORE_WORDS_MS } from "./phone-keypad.ts";
 
 ownClock();
 
@@ -21,6 +22,7 @@ const verdict = (
   isRefused = false,
 ): Verdict => ({
   press,
+  holds: press,
   isRefused,
   key: press ?? "none",
   confidence: 0.9,
@@ -199,9 +201,10 @@ test("a menu that she talks over is still read as one", async () => {
     call.say(hers, "output");
   }
   await until(() => call.sent.length > 0);
+  // It is still speaking, so it comes last. Else it would seem to be over.
   expect(callOf(call.asked.at(-1)!)).toEqual([
-    "other end: Per i biglietti, uno. Per gli orari, due.",
     "assistant: Buongiorno! Chiamo",
+    "other end: Per i biglietti, uno. Per gli orari, due.",
   ]);
 });
 
@@ -334,6 +337,64 @@ test("a key of her work counts as a try though it was not stated to be a menu's"
   }
 });
 
+test("a key waits for the word that can make its option another one", async () => {
+  using call = await ring(async ({ now }) => {
+    if (now.at(-1)!.endsWith("informazioni")) return verdict("1");
+    // It takes longer than what is left of the wait.
+    await Bun.sleep(300);
+    return verdict(now.at(-1)!.endsWith("tre.") ? "3" : undefined);
+  });
+  call.say("Prema uno per informazioni");
+  await until(() => call.asked.length === 1);
+  await Bun.sleep(NO_MORE_WORDS_MS - 100);
+  call.say(" generali.");
+  await Bun.sleep(3_000);
+  expect(call.sent).toEqual([]);
+
+  // Nothing more comes after this one, or the next reading only holds to it.
+  call.say(" Per i prezzi, prema tre.");
+  await until(() => call.sent.length > 0);
+  expect(call.sent).toEqual(["3"]);
+
+  using sure = await ring(async ({ now }) =>
+    now.at(-1)!.endsWith("tre.") ? verdict("3") : { ...verdict(), holds: "3" },
+  );
+  sure.say("Per i prezzi, prema tre.");
+  await until(() => sure.asked.length === 1);
+  expect(sure.sent).toEqual([]);
+  const from = Date.now();
+  sure.say(" Per");
+  await until(() => sure.sent.length > 0);
+  expect(sure.sent).toEqual(["3"]);
+  expect(Date.now() - from).toBeLessThan(NO_MORE_WORDS_MS / 2);
+});
+
+test("a key that was only likely does not outlast one that went out meanwhile", async () => {
+  using call = await ring(async ({ before }) =>
+    before.length ? { ...verdict(), holds: "2" } : verdict("2"),
+  );
+  call.say("Per gli orari, due.");
+  await until(() => call.asked.length === 1);
+  call.press("2");
+  call.say(" Per i gruppi, uno.");
+  await Bun.sleep(3_000);
+  expect(call.asked.length).toBeGreaterThan(1);
+  expect(call.sent).toEqual(["2"]);
+});
+
+test("another key than the one that a menu turned down is left to her work", async () => {
+  using call = await ring(async ({ before }) =>
+    verdict(before.length ? "3" : undefined, "machine", true),
+  );
+  call.say("Per gli orari, due. Per i prezzi, tre.");
+  await until(() => call.asked.length === 1);
+  call.press("2");
+  call.say(" Scelta non corretta. Per gli orari, due. Per i prezzi, tre.");
+  await Bun.sleep(3_000);
+  expect(call.asked.length).toBeGreaterThan(1);
+  expect(call.sent).toEqual(["2"]);
+});
+
 test("no key goes into a call that the owner is taking over, unless that fails", async () => {
   const answer = Promise.withResolvers<Verdict>();
   using call = await ring(() => answer.promise);
@@ -411,6 +472,25 @@ test("a person is read only once they have finished, in case a menu comes back",
   expect(callOf(call.asked[1]!)).toEqual(["other end: Buongiorno, sono Tullio. Mi dica."]);
 });
 
+test("a recording that greets like a person is read on while it speaks", async () => {
+  using call = await ring(async ({ now }) =>
+    now[0]!.endsWith("due.") ? verdict("2") : verdict(undefined, "person"),
+  );
+  call.say("Piscina Esempio, buongiorno.");
+  await until(() => call.asked.length === 1);
+  for (const word of " Se cerca gli orari di apertura, prema il due.".match(/ \S+/gu)!) {
+    await Bun.sleep(400);
+    call.say(word);
+  }
+  // It has not stopped speaking yet.
+  await Bun.sleep(100);
+  expect(call.asked.at(-1)!.now[0]).toContain("orari");
+  await until(() => call.sent.length > 0);
+  expect(call.sent).toEqual(["2"]);
+  // Not for each word of somebody who may be a person.
+  expect(call.asked.length).toBeLessThan(5);
+});
+
 test("only a call to somebody else that has an errand is read", async () => {
   for (const options of [{ errand: "" }, { isExternal: false }]) {
     using call = await ring(async () => verdict("2"), options);
@@ -463,9 +543,9 @@ test("a key for a menu that somebody has followed meanwhile does not go out", as
 
 test("a menu that only went on talking meanwhile gets its key", async () => {
   const answer = Promise.withResolvers<Verdict>();
-  let reads = 0;
-  // Only the first reading is ever answered.
-  using call = await ring(() => (reads++ ? new Promise<undefined>(() => {}) : answer.promise));
+  // Only the first two readings are ever answered.
+  const answers = [answer.promise, Promise.resolve({ ...verdict(), holds: "2" as const })];
+  using call = await ring(() => answers.shift() ?? new Promise<undefined>(() => {}));
   call.say("Per gli orari, due.");
   call.say(" Per il");
   answer.resolve(verdict("2"));
