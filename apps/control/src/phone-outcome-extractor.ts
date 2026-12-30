@@ -1352,7 +1352,24 @@ export function extractSpeakerAttributedOutcome(
   const reference =
     latestAccepted("confirmation_ref")?.value ??
     (referenceTakenBack && codes.length === 1 ? asWritten(codes[0]!) : undefined);
+  /** Facts that the review found in the venue's words. They are quoted, not rewritten as fields. */
+  const stated = review && review.verdict !== "unverified" ? review.stated : undefined;
+  const timeTurn = turns[stated?.etaOrTime ?? -1];
+  // The review looked for the time. What a pattern takes for one in another turn is something else,
+  // or was corrected since. An appointment has a reading of its own.
+  const isTimeReviewed = !!stated && requested.includes("etaOrTime") && !appointment;
+  if (isTimeReviewed)
+    for (const fact of facts)
+      if (fact.field === "eta_or_time" && fact.turnIndex !== timeTurn?.turnIndex)
+        fact.acceptedByVenue = false;
   const etaFact = latestAccepted("eta_or_time");
+  // One that no pattern finds is kept in the venue's words, unless it was only offered.
+  const isTimeSettled = verdict === "agreed" || (verdict === "answered" && !transactional);
+  const etaOrTime =
+    etaFact?.value ??
+    (timeTurn && isTimeReviewed && isTimeSettled && !isItalian
+      ? text.quotes([truncateChars(timeTurn.text, 150)])
+      : undefined);
   const dateFact = latestAccepted("date");
   const priceFact = latestAccepted("price");
   const perPerson = groupEnquiry
@@ -1387,18 +1404,11 @@ export function extractSpeakerAttributedOutcome(
   const answers = {
     date: dateFact?.value,
     price: priceFact?.value,
-    etaOrTime: etaFact?.value,
+    etaOrTime,
     confirmationReference: reference ?? codes[0],
     partNumber: partNumberFact?.value,
   };
-  /** Facts that the review found in the venue's words. They are quoted, not rewritten as fields. */
-  const stated = review && review.verdict !== "unverified" ? review.stated : undefined;
-  const isGiven = (key: AnswerKey) => {
-    if (stated && Object.hasOwn(stated, key)) return true;
-    // The review looked for a time and found none. What a pattern takes for one is something else.
-    if (stated && key === "etaOrTime" && !appointment) return false;
-    return !!answers[key];
-  };
+  const isGiven = (key: AnswerKey) => (!!stated && Object.hasOwn(stated, key)) || !!answers[key];
   const missing: MissingAnswer[] = requested
     .filter(
       (key) =>
@@ -1479,7 +1489,7 @@ export function extractSpeakerAttributedOutcome(
   const summaryParts: string[] = [];
   if (reference) summaryParts.push(text.reference(reference));
   if (dateFact) summaryParts.push(dateFact.value);
-  if (etaFact) summaryParts.push(etaFact.value);
+  if (etaOrTime) summaryParts.push(etaOrTime);
   if (priceFact)
     summaryParts.push(
       groupEnquiry || unitPrice.test(priceFact.value)
@@ -1594,7 +1604,7 @@ export function extractSpeakerAttributedOutcome(
     followupEntry = followup.review(context.venueName, reasonLabel, context.goal);
   } else if (
     classification === "confirmed" &&
-    Boolean(etaFact || dateFact || context.preferredTime)
+    Boolean(etaOrTime || dateFact || context.preferredTime)
   ) {
     followupNeeded = true;
     followupSection = "Waiting";
@@ -1603,7 +1613,7 @@ export function extractSpeakerAttributedOutcome(
       context.goal,
       reference ? text.reference(reference) : undefined,
       dateFact ? followup.date(dateFact.value) : undefined,
-      etaFact ? followup.time(etaFact.value) : undefined,
+      etaOrTime ? followup.time(etaOrTime) : undefined,
       priceFact ? followup.price(priceFact.value) : undefined,
     ]
       .filter(Boolean)
@@ -1708,8 +1718,7 @@ export function extractSpeakerAttributedOutcome(
   }
 
   // A time that no pattern finds reaches the owner in the venue's words.
-  const timeTurn = etaFact ? undefined : turns[stated?.etaOrTime ?? -1];
-  if (timeTurn && !notesParts.some((part) => part.includes(timeTurn.text)))
+  if (timeTurn && !etaFact && !notesParts.some((part) => part.includes(timeTurn.text)))
     notesParts.push(`${text.venue}: ${text.quotes([timeTurn.text])}`);
 
   const listed = (all: string[]) => all.map(asWritten).join(" · ");
@@ -1766,7 +1775,7 @@ export function extractSpeakerAttributedOutcome(
 
   const acceptedTerms: PhoneErrandAcceptedTerms = {
     ...(reference ? { confirmationReference: reference } : {}),
-    ...(etaFact ? { etaOrTime: etaFact.value } : {}),
+    ...(etaOrTime ? { etaOrTime } : {}),
     ...(dateFact ? { date: dateFact.value } : {}),
     ...(priceFact ? { price: priceFact.value } : {}),
     ...(terms ? { terms } : {}),
@@ -1802,7 +1811,7 @@ export function extractSpeakerAttributedOutcome(
     ...(reference ? { confirmationReference: reference } : {}),
     ...(referenceTakenBack ? { referenceTakenBack } : {}),
     ...(isHourOpen ? { isHourOpen } : {}),
-    ...(etaFact ? { etaOrTime: etaFact.value } : {}),
+    ...(etaOrTime ? { etaOrTime } : {}),
     ...(dateFact ? { date: dateFact.value } : {}),
     ...(priceFact ? { price: priceFact.value } : {}),
     ...(terms ? { terms } : {}),
