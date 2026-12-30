@@ -160,6 +160,8 @@ test.each(["it-IT", "es-ES", "en"] as const)(
             allowOwnerEscalation: false,
           });
           expect(rules).toContain(reads);
+          // Without a calendar app, she would have nowhere to look if the line's own were not named.
+          expect(rules.includes("`phone_calendar_list`")).toBe(canSaveToCalendar);
           expect(rules.includes("PA Calendar")).toBe(canSaveToCalendar && !goalCall);
           expect(rules.includes(bySubagent)).toBe(!canSaveToCalendar && !goalCall);
           expect(rules.includes(codes)).toBe(callDirection === "inbound");
