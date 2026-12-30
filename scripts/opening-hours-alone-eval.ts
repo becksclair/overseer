@@ -363,7 +363,10 @@ const play: Record<Kind, (said: string, world: World) => Promise<string>> = {
     }
   },
 };
-/** A helper of the daemon reads the files of its computer. This one runs outside any wall, so it reads none. */
+/**
+ * A helper of the daemon reads the files of its computer. This one runs outside any wall, so it
+ * reads none. It is still offered both tools, and hears that there is nothing to read if it tries.
+ */
 const withoutFiles = (binding: OperatorToolBinding): OperatorToolBinding => ({
   ...binding,
   invoke: async (name, args, call) =>

@@ -11,7 +11,7 @@ import type {
   MessageApprovalScreen,
   PluginApprovalChange,
 } from "../plugin-approvals.ts";
-import { spokenTime } from "../voice-reminders.ts";
+import { spokenTime } from "../spoken-clock.ts";
 
 /** The way to opening hours that a request has: Google's places, a browser of its own, or neither. */
 export type HoursFrom =

@@ -1,7 +1,7 @@
 import type { AskedOn } from "@overseer/provider-openai";
 import type { DoneThing } from "../done-so-far.ts";
 import type { CardsChanged, PluginApprovalChange } from "../plugin-approvals.ts";
-import { spokenTime } from "../voice-reminders.ts";
+import { spokenTime } from "../spoken-clock.ts";
 import {
   canBeRepeat,
   isRuleKept,
