@@ -33,6 +33,7 @@ import org.junit.runner.RunWith;
 @RunWith(AndroidJUnit4.class)
 public class PhoneLineCompanionKeysTest {
     private static final String NUMBER = "5550100";
+    private static final String OWNERS_NUMBER = "5550101";
     private final Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
     private final TelecomManager telecom = context.getSystemService(TelecomManager.class);
 
@@ -65,6 +66,27 @@ public class PhoneLineCompanionKeysTest {
         assertNotNull(cause);
         assertEquals(DisconnectCause.LOCAL, cause.getCode());
         until(() -> line.companionKeys == null);
+    }
+
+    @Test
+    public void onlyTheAssistantsCallIsHungUpWhileTheOwnerSpeaksOnAnotherOne() throws Exception {
+        PhoneLineCallController line = companionPhone();
+        shell("appops set " + context.getPackageName() + " MANAGE_ONGOING_CALLS allow");
+        String token = line.companionCall.arm("companion-test", System.currentTimeMillis());
+        telecom.placeCall(Uri.fromParts("tel", NUMBER, null), PhoneLineCompanionCall.dialExtras(token));
+        until(() -> stateIs(line, Call.STATE_ACTIVE));
+
+        telecom.placeCall(Uri.fromParts("tel", OWNERS_NUMBER, null), new Bundle());
+        until(() -> stateIs(line, Call.STATE_HOLDING));
+
+        assertTrue(line.endCall("companion-test", "test", true).ok());
+        until(() -> stateIs(line, Call.STATE_DISCONNECTED));
+        assertEquals(
+            DisconnectCause.LOCAL,
+            line.companionCallStatus().disconnectCause().getCode()
+        );
+        InstrumentationRegistry.getInstrumentation().waitForIdleSync();
+        assertTrue(telecom.isInCall());
     }
 
     @Test
