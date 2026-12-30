@@ -129,7 +129,7 @@ import type {
   SummarizedCall,
 } from "./call-summary.ts";
 import type { CallBackReader } from "./callback-reader.ts";
-import type { FreshCallNotes, LaterCall } from "./fresh-call-notes.ts";
+import type { LaterCall } from "./fresh-call-notes.ts";
 import { callClock } from "./call-clock.ts";
 import { zonedIso } from "./reminders.ts";
 import { callEndedBeforeSave, paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
@@ -551,7 +551,7 @@ export type OutboundErrandOrchestratorOptions = {
   onBusinessCallDialOver?: (errandId: string) => void;
   getPhoneLineSettings: () => PhoneLineSettingsRecord;
   /** Brings the notes of a call that goes out later than it was asked for up to date. */
-  lookAgain?: (call: LaterCall, signal: AbortSignal) => Promise<FreshCallNotes | undefined>;
+  lookAgain?: (call: LaterCall, signal: AbortSignal) => Promise<string | undefined>;
   phoneLineControl?: Pick<
     PhoneLineControlBridge,
     "placeCall" | "snapshot" | "isCellularCallInProgress" | "onCallStateChange"
@@ -658,7 +658,7 @@ type Look = {
   asked: string;
   stop: AbortController;
   isOver: boolean;
-  fresh?: FreshCallNotes | undefined;
+  notes?: string | undefined;
 };
 
 /** Calls that were promised for later, which use up no retry. */
@@ -8275,7 +8275,8 @@ export class OutboundErrandOrchestrator {
   }
 
   #asked(errand: PhoneErrandRecord) {
-    return JSON.stringify([errand.state, errand.nextRetryAt, this.#laterCall(errand)]);
+    const { state, nextRetryAt, normalizedPhone } = errand;
+    return JSON.stringify([state, nextRetryAt, normalizedPhone, this.#laterCall(errand)]);
   }
 
   /** The look for this call. One for a call that was called off or changed since then ends here. */
@@ -8299,8 +8300,8 @@ export class OutboundErrandOrchestrator {
     this.#looks.set(errand.errandId, look);
     const signal = AbortSignal.any([this.#closing.signal, look.stop.signal]);
     const now = callClock(this.#now(), this.#ownerZone());
-    void this.#options.lookAgain!({ now, ...this.#laterCall(errand) }, signal)
-      .then((fresh) => void (look.fresh = fresh))
+    void Promise.try(this.#options.lookAgain!, { now, ...this.#laterCall(errand) }, signal)
+      .then((notes) => void (look.notes = notes))
       .catch((error: unknown) => {
         if (!signal.aborted) this.#options.onError?.(error);
       })
@@ -8338,11 +8339,19 @@ export class OutboundErrandOrchestrator {
     if (this.#isVoiceAway(errandId) || this.#isLineTaken()) return busy();
 
     const nowIso = this.#now().toISOString();
-    const isWaiting = ["scheduled_retry", "awaiting_venue_callback"].includes(errand.state);
-    /** The errand as one that waits for its next call. */
-    const dueAt = (nextRetryAt: string) => ({
+    // The owner can answer while the errand waits for something else, such as the venue to ring back.
+    const isItsTurn =
+      errand.state === "scheduled_retry"
+        ? !!errand.nextRetryAt &&
+          errand.nextRetryAt <= nowIso &&
+          (errand.brief?.pendingDialReason ?? "retry") === options.dialReason &&
+          (options.checkStatusFirst || !errand.brief?.checkStatusFirst)
+        : errand.state === "awaiting_venue_callback" && options.dialReason === "missed_callback";
+    /** The errand as one whose next call is this one. */
+    const dueNow = {
       state: "scheduled_retry" as const,
-      nextRetryAt,
+      nextRetryAt: nowIso,
+      callbackExpectedUntil: null,
       pendingQuestion: null,
       completedAt: null,
       outcomeClassification: null,
@@ -8350,12 +8359,12 @@ export class OutboundErrandOrchestrator {
         ? {
             ...errand.brief,
             pendingDialReason: options.dialReason,
-            ...(options.checkStatusFirst && { checkStatusFirst: true }),
+            checkStatusFirst: options.checkStatusFirst || undefined,
           }
         : null,
-    });
+    };
 
-    let fresh: FreshCallNotes | undefined;
+    let freshNotes: string | undefined;
     if (this.#options.lookAgain && !options.checkStatusFirst && !isGoalCall(errandId)) {
       const look = this.#lookFor(errandId);
       if (!look) {
@@ -8363,15 +8372,15 @@ export class OutboundErrandOrchestrator {
         if (current?.state !== errand.state || current.updatedAt !== errand.updatedAt)
           return "superseded";
         this.#startLook(
-          isWaiting
+          isItsTurn
             ? errand
-            : this.#store.updateErrand(errandId, { ...dueAt(nowIso), updatedAt: nowIso })!,
+            : this.#store.updateErrand(errandId, { ...dueNow, updatedAt: nowIso })!,
         );
         return "looking";
       }
       if (!look.isOver) return "looking";
       this.#looks.delete(errandId);
-      ({ fresh } = look);
+      freshNotes = look.notes;
     }
 
     const claim = this.#store.claimEffect(
@@ -8418,7 +8427,7 @@ export class OutboundErrandOrchestrator {
               ...ownerNotes.map((instruction) => text.reference + instruction),
             ]
           : [
-              fresh?.notes ?? baseOrderOrDetails,
+              freshNotes ?? baseOrderOrDetails,
               terms?.summary && text.evidence + terms.summary,
               outstanding.length && text.unresolved + outstanding.join(", "),
             ];
@@ -8500,9 +8509,7 @@ export class OutboundErrandOrchestrator {
             { ...briefBase, goal: onTheCall.goal, orderOrDetails: onTheCall.details },
             "errand",
             {
-              askedAt: fresh?.isAllCurrent
-                ? undefined
-                : callClock(errand.createdAt, this.#ownerZone(), target.targetLanguage),
+              askedAt: callClock(errand.createdAt, this.#ownerZone(), target.targetLanguage),
               ownerSaid: onTheCall.ownerSaid,
             },
           ),
@@ -8630,7 +8637,7 @@ export class OutboundErrandOrchestrator {
             );
           },
           isOpen: () => !this.#venueCallableFrom(errand, !!answer),
-          before: isWaiting ? errand : { ...errand, ...dueAt(nowIso) },
+          before: isItsTurn ? errand : { ...errand, ...dueNow },
         },
       );
       if (result.status === "stopped") {
