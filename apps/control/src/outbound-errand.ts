@@ -8859,22 +8859,39 @@ export class OutboundErrandOrchestrator {
       );
       if (judge || isGoalCall(id)) {
         turns = await this.#scrubbedTurns(events);
+        const callbackAuthority = callbackMandate(matchedErrand.brief)?.action;
+        const isStatusCallback =
+          matchedErrand.brief?.checkStatusFirst === true && callbackAuthority === "status";
+        const statusOnRecord = isStatusCallback
+          ? forLaterCall(matchedErrand, "en", { checkStatusFirst: true })
+          : undefined;
+        const callbackDetails = statusOnRecord
+          ? [
+              statusOnRecord.details,
+              matchedErrand.goal,
+              matchedErrand.brief?.orderOrDetails !== matchedErrand.goal
+                ? matchedErrand.brief?.orderOrDetails
+                : undefined,
+            ]
+              .filter(Boolean)
+              .join(" — ")
+          : matchedErrand.brief?.orderOrDetails;
         if (judge && !savedOutcome && turns.length)
           review = await judge({
             callDate: callClock(startedAt, this.#options.timeZone),
-            goal: matchedErrand.goal,
+            goal: statusOnRecord ? statusOnRecord.goal : matchedErrand.goal,
             privateObjective: await scrubObjective(snapshot, scrubOpts),
-            details: matchedErrand.brief?.orderOrDetails,
+            details: callbackDetails,
             ...found,
             hasLimits: hasPolicyLimits(matchedErrand.policy),
             ownerDecisions: matchedErrand.brief?.ownerInstructions,
             acceptedOffer: this.#agreedSince(matchedErrand.errandId, "the owner"),
-            authority: callbackMandate(matchedErrand.brief)?.action,
+            authority: callbackAuthority,
             partySize: matchedErrand.brief?.mandate?.partySize,
             noticeRequested: matchedErrand.brief?.mandate?.requested?.includes("notice"),
             statedFields: statedFields(matchedErrand.brief?.mandate, language),
             onlyQuoted: isItalian,
-            venueRangBack: isItalian,
+            venueRangBack: isItalian && !isStatusCallback,
             previousTerms: matchedErrand.acceptedTerms?.summary,
             turns,
             prices: quoteCandidates(turns, matchedErrand.brief?.mandate, language),

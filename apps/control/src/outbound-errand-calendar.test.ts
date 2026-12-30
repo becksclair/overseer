@@ -102,6 +102,7 @@ async function bookingCall(
   const read: BookingCall[] = [];
   const summed: SummarizedCall[] = [];
   const written: CallFindings[] = [];
+  const judgedBack: Parameters<import("@overseer/provider-openai").ErrandJudge>[0][] = [];
   const messages: string[] = [];
   /** What became of the errand's line in the owner's note. */
   const noted: ("open" | "closed")[] = [];
@@ -152,7 +153,10 @@ async function bookingCall(
       calendarSaveWaitMs: options.calendarSaveWaitMs,
       getPhoneLineSettings: () => ledger.phoneLineSettings(),
       judgeErrand: async () => review && { ...review, ...(plans && { objectiveResolved: true }) },
-      judgeCallback: async () => backReview,
+      judgeCallback: async (input) => {
+        judgedBack.push(input);
+        return backReview;
+      },
       readCallBack: options.finds ?? ringsAbout(),
       lookAgain: options.look,
       summarizeCall: async (call) => {
@@ -281,6 +285,7 @@ async function bookingCall(
     sent,
     read,
     summed,
+    judgedBack,
     messages,
     inbox: () => ledger.phoneErrands.listInboxItems({ includeExpired: true }),
     /** What the shared plan says of an item, which is the errand itself unless named. */
@@ -2211,5 +2216,148 @@ describe("an ordinary errand after take-over, an unclear call, or a status check
     });
     expect(call.pending()?.checkStatusFirst).toBe(false);
     expect(call.pending()?.brief.mandate?.action).toBe("transaction");
+  });
+
+  test("an inbound call back to an errand in doubt passes the status goal and clears doubt when the venue answers plainly", async () => {
+    for (const [venueHolds, expectedState] of [
+      ["yes", "confirmed"],
+      ["no", "partial"],
+      ["unclear", "uncertain"],
+    ] as const) {
+      const call = await bookingCall({
+        review: { verdict: "callback", commitment: "possible", evidence: 0 },
+      });
+      await call.hangUp();
+      const before = call.ledger.phoneErrands.getErrand(call.errandId)!;
+      call.ledger.phoneErrands.updateErrand(call.errandId, {
+        brief: { ...before.brief!, checkStatusFirst: true, earlierCommitment: "possible" },
+        commitmentLocked: true,
+        updatedAt: "2026-12-23T18:01:00.000Z",
+      });
+
+      call.judgeBack({
+        verdict: "answered",
+        commitment: "none",
+        venueHolds,
+        evidence: 0,
+      });
+      call.picksUp(false);
+      await call.ringsBack();
+
+      expect(call.judgedBack.at(-1)).toMatchObject({
+        goal: "Check existing status only; no new commitments.",
+        authority: "status",
+        details: expect.stringContaining("Verify the existing request only."),
+      });
+      expect(call.judgedBack.at(-1)?.details).toContain("Reserva una mesa para dos");
+
+      const after = call.ledger.phoneErrands.getErrand(call.errandId)!;
+      expect(after.state).toBe(expectedState);
+      if (venueHolds === "unclear") {
+        expect(after.brief?.checkStatusFirst).toBe(true);
+        expect(after.commitmentLocked).toBe(true);
+        expect(after.brief?.earlierCommitment).toBe("possible");
+      } else {
+        expect(after.brief?.checkStatusFirst).toBeFalsy();
+        if (venueHolds === "no") {
+          expect(after.commitmentLocked).toBe(false);
+          expect(after.brief?.earlierCommitment).toBe("none");
+          expect(await call.resume("resume", "Vale, resérvala entonces.")).toMatchObject({
+            action: "dialing",
+          });
+          expect(call.pending()?.checkStatusFirst).toBe(false);
+          expect(call.pending()?.brief.mandate?.action).toBe("transaction");
+        } else {
+          expect(after.brief?.earlierCommitment).toBe("made");
+          expect(call.pending()).toBeUndefined();
+        }
+      }
+    }
+  });
+
+  test("an Italian inbound call back in doubt disables venueRangBack and passes status goal, while non-doubt callbacks keep venueRangBack", async () => {
+    for (const inDoubt of [true, false]) {
+      const call = await bookingCall({
+        review: { verdict: "callback", commitment: inDoubt ? "possible" : "none", evidence: 0 },
+      });
+      await call.hangUp();
+      const before = call.ledger.phoneErrands.getErrand(call.errandId)!;
+      call.ledger.phoneErrands.updateErrand(call.errandId, {
+        brief: {
+          ...before.brief!,
+          targetLanguage: "it-IT",
+          ...(inDoubt ? { checkStatusFirst: true, earlierCommitment: "possible" } : {}),
+        },
+        commitmentLocked: inDoubt,
+        updatedAt: "2026-12-23T18:01:00.000Z",
+      });
+
+      call.judgeBack(
+        inDoubt
+          ? { verdict: "answered", commitment: "none", venueHolds: "yes", evidence: 0 }
+          : { verdict: "agreed", commitment: "made", evidence: 0 },
+      );
+      call.picksUp(false);
+      await call.ringsBack();
+
+      expect(call.judgedBack.at(-1)).toMatchObject({
+        goal: inDoubt ? "Check existing status only; no new commitments." : before.goal,
+        authority: inDoubt ? "status" : "transaction",
+        onlyQuoted: true,
+        venueRangBack: !inDoubt,
+      });
+      const after = call.ledger.phoneErrands.getErrand(call.errandId)!;
+      expect(after.state).toBe("confirmed");
+      expect(after.brief?.checkStatusFirst).toBeFalsy();
+    }
+  });
+
+  test("an inbound call back to a toPutRight errand in doubt clears doubt on plain answer and keeps doubt on unclear", async () => {
+    for (const [venueHolds, expectedDoubt] of [
+      ["yes", undefined],
+      ["no", undefined],
+      ["unclear", true],
+    ] as const) {
+      const call = await bookingCall({
+        review: { verdict: "callback", commitment: "possible", evidence: 0 },
+      });
+      await call.hangUp();
+      const before = call.ledger.phoneErrands.getErrand(call.errandId)!;
+      call.ledger.phoneErrands.updateErrand(call.errandId, {
+        brief: {
+          ...before.brief!,
+          toPutRight: "Cambiar la mesa a las 21:00",
+          checkStatusFirst: true,
+          earlierCommitment: "possible",
+        },
+        commitmentLocked: true,
+        updatedAt: "2026-12-23T18:01:00.000Z",
+      });
+
+      call.judgeBack({
+        verdict: "answered",
+        commitment: "none",
+        venueHolds,
+        evidence: 0,
+      });
+      call.picksUp(false);
+      await call.ringsBack();
+
+      expect(call.judgedBack.at(-1)).toMatchObject({
+        goal: "Check existing status only; no new commitments.",
+        authority: "status",
+      });
+      const after = call.ledger.phoneErrands.getErrand(call.errandId)!;
+      expect(after.state).toBe("partial");
+      expect(after.brief?.toPutRight).toBe("Cambiar la mesa a las 21:00");
+      expect(after.brief?.checkStatusFirst).toBe(expectedDoubt);
+      if (!expectedDoubt) {
+        expect(await call.resume("resume", "Sí, cámbiala a las 21:00.")).toMatchObject({
+          action: "dialing",
+        });
+        expect(call.pending()?.checkStatusFirst).toBe(false);
+        expect(call.pending()?.brief.mandate?.action).toBe("transaction");
+      }
+    }
   });
 });
