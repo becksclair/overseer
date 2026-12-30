@@ -41,6 +41,14 @@ export type IncomingCall = Readonly<{
   assistant: string;
   number: string | null;
   turns: readonly { speaker: "assistant" | "caller"; text: string }[];
+  /** What the assistant did for the call and nobody on it was told. */
+  afterCall?: Readonly<{
+    findings: readonly CallFinding[];
+    /** She is still at some of it. The owner reads that below the report. */
+    isStillAtWork: boolean;
+    /** Otherwise the caller hung up, or the line dropped. */
+    hasAssistantHungUp: boolean;
+  }>;
 }>;
 
 /** What somebody who rang wanted. An unwanted call takes no more than a sentence. */
@@ -129,14 +137,26 @@ export const createCallSummarizer =
     return ask().catch(ask);
   };
 
-const incomingPrompt = (assistant: string, locale: VoiceLocale) =>
+const incomingPrompt = ({ assistant, afterCall }: IncomingCall, locale: VoiceLocale) =>
   [
     `Somebody rang the owner's phone line, ${assistant} answered for the owner, and the call has ended. Tell the owner about it. They read this in place of the transcript, which they can open below it.`,
     EVIDENCE,
     `${writeIn(locale)} Start with who rang, as far as they said, and what they wanted. Then every message they left, what they expect of the owner and by when, and what ${assistant} told or promised them. If the call broke off, say so.`,
     VALUES,
-    `Say only what the call shows. ${UNCHECKED}`,
+    `Say only what the call${afterCall ? ' and "afterCall"' : ""} show${afterCall ? "" : "s"}. ${UNCHECKED}`,
     RECOGNITION,
+    ...(afterCall
+      ? [
+          `"afterCall" is what ${assistant} did for the call by the time you read this, and nobody on the call was told of it. It belongs into the same report: what was saved or done, what failed or was not done, and whatever else in it the owner needs to know. Say each thing once. A finding says what was done or looked up, and the call says what the caller agreed to. Say that something was saved, sent or booked only if a finding says so.`,
+          `${afterCall.hasAssistantHungUp ? `${assistant} hung up, which she mostly does after the goodbyes` : "The caller hung up, or the line dropped"}. If the call shows that the caller still waited for an answer as it ended, say so, because the owner may want to ring back. Nobody waits for something that was only left to be saved or passed on, so say nothing of the kind then.`,
+          ...(afterCall.isStillAtWork
+            ? [
+                `${assistant} is still at some of the work. The owner reads that right below your text, so do not say that all is done.`,
+              ]
+            : []),
+        ]
+      : []),
+    "End with what is still open for the owner. If nothing is, say plainly that they need do nothing and need not ring back.",
     'Return strict JSON only: {"isSpam":false,"report":"..."}',
     "isSpam is true only for a call that was plainly unwanted advertising, a scam or a recording. Its report is one short sentence. If in doubt, it is false.",
   ].join("\n");
@@ -146,17 +166,26 @@ const incomingSchema = z.object({
   report: phoneInboxItemSchema.shape.summary,
 });
 
+const incomingIn = (reply: string | undefined) =>
+  reply ? incomingSchema.parse(replyJson(reply)) : undefined;
+
 export const createIncomingCallReader =
   (reader: CallReader): IncomingCallReader =>
   async (call, locale, phoneSessionId) => {
-    const reply = await readCall(
-      reader,
-      "incoming-call",
-      incomingPrompt(call.assistant, locale),
-      call,
-      phoneSessionId,
-    );
-    return reply ? incomingSchema.parse(replyJson(reply)) : undefined;
+    const prompt = incomingPrompt(call, locale);
+    const ask = (system: string) => readCall(reader, "incoming-call", system, call, phoneSessionId);
+
+    const reply = await ask(prompt);
+    try {
+      return incomingIn(reply);
+    } catch {
+      // Now and then the text stands alone, and then it cannot be told from a refusal.
+      return incomingIn(
+        await ask(
+          `${prompt}\nYou have answered this once already, but without the JSON object, so nobody could read it: ${JSON.stringify(reply)}. If that is the report, give it again inside the object.`,
+        ),
+      );
+    }
   };
 
 const tellsCalendar = ({ isPartOfReport, findings }: CallFindings) =>

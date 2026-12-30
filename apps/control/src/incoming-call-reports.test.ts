@@ -579,12 +579,7 @@ test("the owner reads it in the language of their conversation", async () => {
 
 test("the reader is asked in the owner's language and answers in JSON", async () => {
   const asked: string[] = [];
-  const answers = [
-    '```json\n{"isSpam":false,"report":" Ready. "}\n```',
-    "Ready.",
-    '{"isSpam":false,"report":"\\u0000"}',
-    undefined,
-  ];
+  const answers: (string | undefined)[] = ['```json\n{"isSpam":false,"report":" Ready. "}\n```'];
   const read = createIncomingCallReader({
     ask: async (system, prompt) => {
       asked.push(system, prompt);
@@ -596,8 +591,42 @@ test("the reader is asked in the owner's language and answers in JSON", async ()
   expect(asked[0]).toContain("Spanish");
   expect(asked[0]).toContain("Renata Valli answered");
   expect(JSON.parse(asked[1]!)).toEqual(call);
-  // An answer in another form is no summary, so the call itself is shown.
-  await expect(read(call, "en", "phone")).rejects.toThrow();
-  await expect(read(call, "en", "phone")).rejects.toThrow();
+
+  // An answer in another form is asked for once more, with its own words.
+  answers.push("It is ready.", '{"isSpam":false,"report":"It is ready."}');
+  expect(await read(call, "en", "phone")).toEqual({ isSpam: false, report: "It is ready." });
+  expect(asked[2]).not.toContain("It is ready.");
+  expect(asked[4]).toContain('"It is ready."');
+  // After that there is no summary, and the call itself is shown.
+  for (const reply of ["Ready.", '{"isSpam":false,"report":"\\u0000"}']) {
+    answers.push(reply, reply, '{"isSpam":false,"report":"Too late."}');
+    await expect(read(call, "en", "phone")).rejects.toThrow();
+    answers.pop();
+  }
   expect(await read(call, "en", "phone")).toBeUndefined();
+});
+
+test("the reader knows what came of the work for a call, and who hung up", async () => {
+  const asked: string[] = [];
+  const read = createIncomingCallReader({
+    ask: async (system) => {
+      asked.push(system);
+      return '{"isSpam":false,"report":"Saved."}';
+    },
+  });
+  const call = { callClock: "now", assistant: "Renata Valli", number: null, turns: [] };
+  const findings = [{ outcome: "answered", text: "The visit is saved." }] as const;
+  const afterCall = { findings, isStillAtWork: false, hasAssistantHungUp: true };
+  await read(call, "en", "phone");
+  await read({ ...call, afterCall }, "en", "phone");
+  await read(
+    { ...call, afterCall: { ...afterCall, isStillAtWork: true, hasAssistantHungUp: false } },
+    "en",
+    "phone",
+  );
+  const says = (words: string) => asked.map((system) => system.includes(words));
+  expect(says('"afterCall"')).toEqual([false, true, true]);
+  expect(says("Renata Valli hung up")).toEqual([false, true, false]);
+  expect(says("The caller hung up, or the line dropped")).toEqual([false, false, true]);
+  expect(says("still at some of the work")).toEqual([false, false, true]);
 });
