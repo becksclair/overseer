@@ -3681,6 +3681,17 @@ describe("OpenAiLiveGateway", () => {
     ]);
   });
 
+  test("a call with somebody else gets no line on the tone of her talk with the owner", async () => {
+    const live = harness({
+      sessionChannel: "phone_call",
+      registers: [{ register: "flirting", confidence: 0.9 }],
+    });
+    await live.start();
+    live.say("Have a lovely day, bye!");
+    await Bun.sleep(60);
+    expect(live.appends("instructions")).toEqual([]);
+  });
+
   test("an unsure register verdict switches only when the next one agrees", async () => {
     const live = harness({
       registers: [
@@ -6949,9 +6960,9 @@ test.each(["inbound", "outbound"] as const)(
         providerCallId: "external-task",
         output: { status: "completed", summary: "It opens at nine." },
       });
-      expect(
-        live.appends("commentary").some((frame) => String(frame.content).includes("nine")),
-      ).toBe(true);
+      const has = (kind: "commentary" | "thinking") =>
+        live.appends(kind).some((frame) => String(frame.content).includes("nine"));
+      expect([has("thinking"), has("commentary")]).toEqual([true, false]);
     } finally {
       live.gateway.closeAll();
     }
