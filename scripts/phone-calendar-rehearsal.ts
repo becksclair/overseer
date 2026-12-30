@@ -5,6 +5,9 @@
  * and what is in the calendar then beside what was true, for a reader to judge.
  *
  *   OVERSEER_VOICE_PURPOSE=<name> bun scripts/phone-calendar-rehearsal.ts [en|es|it] [--only id,id]
+ *
+ * The owner's typed chat runs on Claude. `OVERSEER_ANTHROPIC_CREDENTIALS=<file>` has it answer here
+ * too. Without it the model of the calls answers. With `--only`, they are asked in that order.
  */
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -203,15 +206,17 @@ const lab = await openLab({
 try {
   await phone.share(lab.phone);
   const only = values.only?.split(",");
+  const asked = only ? only.flatMap((id) => scenes.filter((scene) => scene.id === id)) : scenes;
   const chat = await lab.chat();
-  for (const { id, asks, truth, isOff, isReadOnly } of scenes) {
-    if (only && !only.includes(id)) continue;
+  for (const { id, asks, truth, isOff, isReadOnly } of asked) {
     phone.turn(!isOff);
     phone.allow(!isReadOnly);
     days.length = 0;
     const { outcome, askedAt } = await chat.send({ text: asks });
     const seconds = ((Date.now() - askedAt) / 1000).toFixed(1);
-    console.log(`\n## ${id} (${outcome}, ${seconds} s)\nAsked:  ${asks}\nTruth:  ${truth}`);
+    const models = lab.modelsUsed(chat.sessionId, askedAt).join(", ");
+    console.log(`\n## ${id} (${outcome}, ${seconds} s, ${models})`);
+    console.log(`Asked:  ${asks}\nTruth:  ${truth}`);
     for (const { at, text } of lab.forTheOwner().messages)
       if (at >= askedAt) console.log(`Answer: ${text}`);
     for (const { name, input } of lab.callsSince(askedAt)) console.log(`  · ${name} ${input}`);
