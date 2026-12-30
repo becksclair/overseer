@@ -521,3 +521,27 @@ test("latency telemetry reports the first audible sample once", async () => {
     await media.close();
   }
 });
+
+test("media that already runs is adopted without an offer and ends like any other", async () => {
+  const { media, native, hooks, event, state } = harness(4, "from-the-button");
+  const adopt = mock(async () => {});
+  Object.assign(native, { adopt });
+  await media.adopt(false);
+  expect(adopt).toHaveBeenCalledWith({ id: "call" });
+  expect(native.offer).not.toHaveBeenCalled();
+  expect(hooks.signal).not.toHaveBeenCalled();
+  expect(media.negotiated).toBeTrue();
+  expect(hooks.event).toHaveBeenCalledWith({ type: "session.started" });
+
+  event({ id: "call", message: '{"type":"input.transcript"}' });
+  expect(hooks.event).toHaveBeenLastCalledWith({ type: "input.transcript" });
+  await media.setOutputEnabled(false);
+  expect(native.setAudio).toHaveBeenLastCalledWith({
+    id: "call",
+    inputEnabled: false,
+    outputEnabled: false,
+  });
+
+  state({ id: "call", state: "failed" });
+  expect(hooks.disconnected).toHaveBeenCalledTimes(1);
+});

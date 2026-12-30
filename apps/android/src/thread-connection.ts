@@ -13,6 +13,7 @@ export class AndroidThreadConnection {
   sequence = 0;
   ready = false;
   #epoch = 0;
+  #waiting?: ReturnType<typeof Promise.withResolvers<OwningClientSession>>;
   #pending?: {
     resolve(session: OwningClientSession): void;
     reject(error: Error): void;
@@ -59,6 +60,12 @@ export class AndroidThreadConnection {
     }
   }
 
+  /** The connection to this thread, however many tries it takes. Rejects if the thread is given up. */
+  whenReady(): Promise<OwningClientSession> {
+    if (this.ready && this.identity) return Promise.resolve(this.identity);
+    return (this.#waiting ??= Promise.withResolvers()).promise;
+  }
+
   acceptSession(session: OwningClientSession) {
     if (
       !this.#pending ||
@@ -86,6 +93,8 @@ export class AndroidThreadConnection {
       this.ready = true;
       this.#pending.resolve(this.identity);
       this.#pending = undefined;
+      this.#waiting?.resolve(this.identity);
+      this.#waiting = undefined;
       this.hooks.onReady?.(this.identity);
     }
     return true;
@@ -101,6 +110,8 @@ export class AndroidThreadConnection {
 
   forget() {
     this.disconnect();
+    this.#waiting?.reject(new Error("The conversation was closed"));
+    this.#waiting = undefined;
     this.target = undefined;
     this.sequence = 0;
   }

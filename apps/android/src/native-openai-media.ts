@@ -60,6 +60,8 @@ export interface NativeOpenAiBridge {
     },
   ): Promise<{ sdp: string }>;
   answer(options: CallId & { sdp: string }): Promise<void>;
+  /** Rejects if the media that already ran has ended since. */
+  adopt?(options: CallId): Promise<void>;
   send(options: CallId & { message: string }): Promise<void>;
   setAudio(options: CallId & { inputEnabled: boolean; outputEnabled: boolean }): Promise<void>;
   setVideoEnabled?(options: CallId & { enabled: boolean }): Promise<void>;
@@ -269,6 +271,19 @@ export class AndroidOpenAiMedia {
       clearTimeout(timeout);
     }
     this.#scheduleLatencyEmit();
+  }
+
+  /** Goes on with media that already runs, as if this object had started it. */
+  async adopt(inputEnabled: boolean) {
+    this.#inputEnabled = inputEnabled;
+    // From here on this object is what ends the call.
+    this.signalingStarted = true;
+    await Promise.all(this.#listeners);
+    await this.native.adopt?.({ id: this.id });
+    this.assertCurrent();
+    this.#open = this.#started = this.#negotiated = true;
+    this.#resolveReady();
+    this.hooks.event({ type: "session.started" });
   }
 
   #scheduleLatencyEmit() {
