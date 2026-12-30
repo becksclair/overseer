@@ -13,8 +13,8 @@ import {
   type PhoneLineCallStateEvent,
   voiceTurnId,
 } from "@overseer/protocol";
-import type { ErrandJudge } from "@overseer/provider-openai";
-import type { AppointmentReader } from "./booking-reader.ts";
+import { createErrandJudge, type ErrandJudge } from "@overseer/provider-openai";
+import type { AppointmentReader, BookingReading } from "./booking-reader.ts";
 import type { CallBack, CallBackReader } from "./callback-reader.ts";
 import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
 import { renderPointerIndex } from "./context-pointers.ts";
@@ -2639,13 +2639,6 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
       ["the reader names an errand that is not there", { readCallBack: async () => 4 }],
       ["it is about none of them", { readCallBack: async () => null }],
       ["it could be about several", { readCallBack: async () => "several" }],
-      ["the review fails", { judgeCallback: () => Promise.reject(new Error("No review")) }],
-      ["the review is not sure", { judgeCallback: async () => ({ verdict: "unverified" }) }],
-      [
-        "the review goes by what the assistant said",
-        { judgeCallback: async () => ({ verdict: "answered", evidence: 0 }) },
-      ],
-      ["nobody reviews it", { judgeCallback: undefined }],
     ])("settles nothing and is left to the report of the call if %s", async (_, options) => {
       const { orch, chats, items, ring } = civetta(options);
       const ids = ["civetta", "lamp"];
@@ -2654,6 +2647,32 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
       expect(ids.map((id) => orch.getErrand(id))).toEqual(waiting);
       expect(chats).toEqual([]);
       expect(items()).toEqual([]);
+    });
+
+    test.each<[string, Partial<OutboundErrandOrchestratorOptions>]>([
+      ["the review fails", { judgeCallback: () => Promise.reject(new Error("No review")) }],
+      ["the review is not sure", { judgeCallback: async () => ({ verdict: "unverified" }) }],
+      [
+        "the review goes by what the assistant said",
+        { judgeCallback: async () => ({ verdict: "answered", evidence: 0 }) },
+      ],
+      ["nobody reviews it", { judgeCallback: undefined }],
+    ])("stays open and tells the owner what was said if %s", async (_, options) => {
+      const { orch, chats, items, ring } = civetta({
+        summarizeCall: async () => {
+          throw new Error("No summary");
+        },
+        ...options,
+      });
+      const lamp = orch.getErrand("lamp");
+      expect(await ring()).toMatchObject({ outcome: { classification: "pending_callback" } });
+      expect(orch.getErrand("civetta")?.state).toBe("awaiting_venue_callback");
+      expect(orch.getErrand("lamp")).toEqual(lamp);
+      expect([chats.length, items().length]).toEqual([1, 1]);
+      for (const text of [chats[0]!.text, items()[0]!.summary]) {
+        expect(text).toContain("Anzi, scusi, alle nove. Il tavolo è vostro, codice K7.");
+        expect(text).not.toContain(errandTexts("en").outcome.confirmed);
+      }
     });
 
     test("is told once, also if what follows the message fails", async () => {
@@ -2768,6 +2787,187 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
       answer.resolve();
       expect(await over).toBeUndefined();
       expect(chats).toEqual([]);
+    });
+  });
+
+  describe("a call back whose review was not sure", () => {
+    const calls = {
+      "it-IT": {
+        phone: "+390550000001",
+        goal: "Prenota un controllo della vista per Marta martedì mattina. Se non si può, prendi un altro orario della settimana.",
+        turns: [
+          "assistant: Pronto? Sono Renata, mi dica.",
+          "venue: Buongiorno, sono Dani di Ottica Esempio. Ieri ci avete chiesto un controllo della vista.",
+          "assistant: Mi dice la data, l'ora e il prezzo?",
+          "venue: Giovedì 7 gennaio alle cinque del pomeriggio, e costa 45 euro.",
+          "assistant: Mi conferma allora giovedì 7 gennaio alle cinque del pomeriggio, a 45 euro?",
+          "venue: Sì, confermo: giovedì 7 gennaio alle cinque del pomeriggio, a 45 euro.",
+          "assistant: Confermo. Il salvataggio in agenda è stato avviato.",
+          "venue: Perfetto. Mi avvisa appena è completato?",
+        ],
+      },
+      "es-ES": {
+        phone: REPAIR_SHOP_NUMBER,
+        goal: "Reserva una revisión de la vista para Marta el martes por la mañana. Si no se puede, coge otra hora de esa semana.",
+        turns: [
+          "assistant: ¿Hola? Dígame.",
+          "venue: Buenos días, soy Dani, de Óptica Ejemplo. Ayer nos pidieron una revisión de la vista.",
+          "assistant: ¿Me dice la fecha, la hora y el precio?",
+          "venue: El jueves 7 de enero a las cinco de la tarde, y cuesta 45 euros.",
+          "assistant: ¿Me confirma entonces el jueves 7 de enero a las cinco de la tarde, por 45 euros?",
+          "venue: Sí, confirmado: el jueves 7 de enero a las cinco de la tarde, por 45 euros.",
+          "assistant: De acuerdo. Lo estoy guardando en la agenda.",
+          "venue: Perfecto. ¿Me avisa cuando esté?",
+        ],
+      },
+      en: {
+        phone: "+442079460001",
+        goal: "Book an eye test for Marta on Tuesday morning. If that is not possible, take another time that week.",
+        turns: [
+          "assistant: Hello?",
+          "venue: Good morning, it's Dani from Example Opticians. You asked us for an eye test yesterday.",
+          "assistant: Could you tell me the date, the time and the price?",
+          "venue: Thursday 7 January at five in the afternoon, and it costs 45 euros.",
+          "assistant: So that is Thursday 7 January at five in the afternoon, for 45 euros?",
+          "venue: Yes, confirmed: Thursday 7 January at five in the afternoon, for 45 euros.",
+          "assistant: Fine. I am saving it in the calendar.",
+          "venue: Perfect. Will you tell me once it is saved?",
+        ],
+      },
+    } as const;
+    type Answers = Record<string, readonly [string, number]>;
+    /**
+     * What the review answered on a rehearsed Italian call that settled an appointment. The numbers
+     * of the turns are those of the shorter calls here.
+     */
+    const recorded: Answers = {
+      outcome: ["changed", 0.24],
+      evidence: ["turn_5", 0.43],
+      readback: ["no", 0.4],
+      stated_date: ["turn_3", 0.94],
+      stated_etaOrTime: ["turn_3", 0.94],
+      stated_price: ["turn_3", 0.83],
+      commitment: ["none", 0.63],
+      beyond_time: ["open", 0.31],
+      beyond_cost: ["no", 0.92],
+      beyond_extra: ["no", 1],
+      beyond_subject: ["no", 0.72],
+      beyond_permission: ["no", 1],
+    };
+    const settled = {
+      appointment: "settled",
+      event: {
+        title: "Eye test",
+        start: "2027-01-07T17:00:00+01:00",
+        end: "2027-01-07T17:30:00+01:00",
+      },
+    } as const;
+
+    async function ring(
+      language: keyof typeof calls,
+      answers: Answers = {},
+      reading: BookingReading = settled,
+    ) {
+      const { phone, goal, turns } = calls[language];
+      const chats: OwnerChatDeliveryInput[] = [];
+      const orch = new OutboundErrandOrchestrator({
+        now: () => new Date("2026-12-30T13:22:00Z"),
+        timeZone: "Europe/Madrid",
+        readSessionEvents: () =>
+          turns.map((line) => {
+            const [role, text] = line.split(/: (.*)/su) as [string, string];
+            return makeTurnEvent(
+              role === "venue" ? "UserTurnFinal" : "AssistantTurnFinal",
+              text,
+              "2026-12-30T13:20:00.000Z",
+            );
+          }),
+        judgeCallback: createErrandJudge({
+          apiKey: "fixture",
+          fetch: (async (_, request) => {
+            const { questions } = JSON.parse(String(request?.body)) as {
+              questions: { name: string; choices: { value: string }[] }[];
+            };
+            return Response.json({
+              answers: questions.map(({ name, choices }) => {
+                // Here the price is one that a pattern found, which the recorded call has no question for.
+                const found = name === "quote" && choices.find(({ value }) => value !== "none");
+                const [choice, confidence] = answers[name] ??
+                  recorded[name] ?? [found ? found.value : "none", 1];
+                return { choice, confidence };
+              }),
+            });
+          }) as typeof fetch,
+        }),
+        readCallBack: async () => 1,
+        readBooking: async () => reading,
+        getPhoneLineSettings: () => makeSettings(),
+        deliverOwnerChat: async (input) => {
+          chats.push(input);
+          return deliveredChat();
+        },
+        schedulerIntervalMs: 0,
+      });
+      cleanups.push(() => orch.close());
+      orch.store.createErrand({
+        errandId: "eyes",
+        originatingSessionId: "owner",
+        venueName: "Example Opticians",
+        normalizedPhone: phone,
+        goal,
+        state: "awaiting_venue_callback",
+        brief: {
+          targetLanguage: language,
+          personaId: "renata-public",
+          personaDisplayName: "Renata Valli",
+          goal,
+          venueName: "Example Opticians",
+          phoneNumber: phone,
+          orderOrDetails: "Marta is free on Tuesday at 11:00.",
+          clientNameForExternalParty: "Marta",
+          mandate: { action: "transaction", requested: ["date", "etaOrTime", "price"] },
+          officialBusiness: false,
+        },
+        createdAt: "2026-12-29T12:00:00.000Z",
+      });
+      const call = { phoneSessionId: "eyes-back", callerNumber: phone, assistant: "Renata" };
+      orch.matchInboundCallbackContext({ ...call, locale: language });
+      const result = await orch.handleInboundCallEnded(call);
+      return { outcome: result?.outcome, state: orch.getErrand("eyes")?.state, chats };
+    }
+    const languages = Object.keys(calls) as (keyof typeof calls)[];
+
+    test.each(languages)("settles its errand if the reading is sure, in %s", async (language) => {
+      const { outcome, state, chats } = await ring(language);
+      expect(outcome).toMatchObject({ classification: "confirmed", etaOrTime: "17:00" });
+      expect(state).toBe("confirmed");
+      expect(chats).toHaveLength(1);
+    });
+
+    test.each(languages)("leaves it open if nothing else is sure, in %s", async (language) => {
+      for (const reading of [{ appointment: "unclear" }, { appointment: "none" }] as const) {
+        const { outcome, state } = await ring(language, {}, reading);
+        expect(outcome?.classification).toBe("pending_callback");
+        expect(state).toBe("awaiting_venue_callback");
+      }
+    });
+
+    test.each(languages)("keeps a doubt about the owner's limits, in %s", async (language) => {
+      const { outcome, state } = await ring(language, { beyond_time: ["ruled_out", 0.5] });
+      expect(outcome).toMatchObject({
+        classification: "partial",
+        openQuestion: expect.stringContaining(errandTexts("en").outcome.doubts.time),
+      });
+      expect(state).toBe("partial");
+    });
+
+    test.each<[string, Answers]>([
+      ["it is sure that nothing was booked", { commitment: ["none", 0.9] }],
+      ["it leans to an offer that waits for the owner", { outcome: ["changed", 0.6] }],
+      ["it leans to another call back", { outcome: ["callback", 0.6] }],
+    ])("goes by the review and not by the reading if %s", async (_, answers) => {
+      for (const language of languages)
+        expect((await ring(language, answers)).state).toBe("awaiting_venue_callback");
     });
   });
 
