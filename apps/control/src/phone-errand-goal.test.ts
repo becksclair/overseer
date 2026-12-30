@@ -117,7 +117,7 @@ function setup(terms = grant, paid = false, bridge?: PhoneLineControlBridge) {
   const sim = {
     busy: false,
     review: { verdict: "agreed", evidence: 0, commitment: "made" } as ErrandReview,
-    beforeDial: () => {},
+    beforeDial: (): void | Promise<void> => {},
     onCallback: () => {},
     /** What happens while it is read whose call back an ended call was. */
     onRead: () => {},
@@ -181,7 +181,7 @@ function setup(terms = grant, paid = false, bridge?: PhoneLineControlBridge) {
         return "You have a table.";
       },
       asyncScrubber: async (value) => {
-        sim.beforeDial();
+        await sim.beforeDial();
         return value;
       },
       deliverOwnerChat: async (msg) => {
@@ -2372,12 +2372,20 @@ describe.each(["its number", "another number"] as const)("a call back from %s", 
     await add(f, "Only the terrace.");
     expect(f.updates).toEqual([]);
     expect(await toldOnCallBack(f, from)).toContain("Only the terrace.");
+    const first = Promise.withResolvers<void>();
+    f.sim.beforeDial = () => first.promise;
     await add(f, "Not next to the kitchen.");
+    f.sim.beforeDial = () => {};
+    await add(f, "Leave my card 4111 1111 1111 1111 out of it.");
+    first.resolve();
+    await Bun.sleep(0);
     expect(f.updates).toEqual([expect.stringContaining("Not next to the kitchen.")]);
+    expect(f.updates[0]).toContain("out of it.");
+    expect(f.updates[0]).not.toContain("4111");
   });
 });
 
-/** The owner changes the goal: what they said is added to its limits. */
+/** The owner changes the goal, and what comes of that has reached the call. */
 const add = (f: ReturnType<typeof setup>, text: string) => {
   const { id, revision } = f.read();
   ok(
@@ -2387,7 +2395,7 @@ const add = (f: ReturnType<typeof setup>, text: string) => {
       { by: "user" },
     ),
   );
-  return Promise.resolve();
+  return Bun.sleep(0);
 };
 const alsoWaitsFor = (f: ReturnType<typeof setup>, goal: string) =>
   f.ledger.phoneErrands.createErrand({
@@ -2406,11 +2414,13 @@ test("a call back hears once it is connected what the owner changed before that"
   await callBack(f);
   await toldOnCallBack(f, "its number");
   f.calls.refreshGoalCall("return");
+  await Bun.sleep(0);
   expect(f.updates).toEqual([]);
   f.sim.isConnected = false;
   await add(f, "Only the terrace.");
   f.sim.isConnected = true;
   f.calls.refreshGoalCall("return");
+  await Bun.sleep(0);
   expect(f.updates).toEqual([expect.stringContaining("Only the terrace.")]);
   const { id, revision, limits } = f.read();
   const added = limits.find(({ text }) => text === "Only the terrace.")!;
@@ -2421,7 +2431,7 @@ test("a call back hears once it is connected what the owner changed before that"
       { by: "user" },
     ),
   );
-  await Promise.resolve();
+  await Bun.sleep(0);
   expect(f.updates.slice(1)).toEqual([expect.not.stringContaining("Only the terrace.")]);
 });
 
@@ -2437,7 +2447,7 @@ test("a call back about one of two matters hears what the owner changes and stop
   await add(f, "Only the terrace.");
   expect(f.updates).toEqual([expect.stringContaining("Only the terrace.")]);
   f.stop();
-  await Promise.resolve();
+  await Bun.sleep(0);
   expect(f.updates.slice(1)).toEqual([
     `${input.goal}\nThe owner asked for information only and has not asked for anything to be agreed.`,
   ]);

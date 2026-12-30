@@ -3000,8 +3000,8 @@ type InboundCallbackSessionState = CalendarSaves & {
   callerNumberNormalized?: string;
   matchMode: Exclude<CallbackMatchMode, "none">;
   candidateErrandIds: string[];
-  /** What she was told on this call that she may agree to, for each matter. */
-  told: Map<string, { language: OutboundTargetLanguage; terms: string }>;
+  /** What her prompt says that she may agree to, for each matter, and the last `change` to that. */
+  told: Map<string, { language: OutboundTargetLanguage; terms: string; change?: string }>;
   /** The last reading of who rings, by what the caller had `said`. What it finds late counts for nobody. */
   reading?: { said: string; found: Promise<FoundCallBack>; stop: AbortController };
   /** What the caller was last matched to on the line. A check that came to nothing leaves it. */
@@ -3277,19 +3277,21 @@ export class OutboundErrandOrchestrator {
 
   /** Several matters can wait for one number, so what changed comes with the matter it is about. */
   #updateCallBack({ phoneSessionId, told }: InboundCallbackSessionState, id: string) {
-    const earlier = told.get(id);
-    const errand = earlier && this.#store.getErrand(id);
+    const about = told.get(id);
+    const errand = about && this.#store.getErrand(id);
     if (!errand) return;
-    const terms = this.#allowedOnCallBack(errand, earlier.language).terms.join("\n");
-    if (terms === earlier.terms) return;
-    // Her prompt is out of date from here on, also if the voice has to connect again.
-    earlier.terms = "";
-    this.#options.injectLiveCallContext?.({
-      phoneSessionId,
-      brief: `${errand.goal}\n${terms}`,
-      trust: "daemon",
-      withdraws: true,
-    });
+    const change = this.#allowedOnCallBack(errand, about.language).terms.join("\n");
+    if (change === about.terms && !about.change) return;
+    about.change = change;
+    void scrubStrict(`${errand.goal}\n${change}`, this.#options).then((brief) => {
+      if (about.change === change)
+        this.#options.injectLiveCallContext?.({
+          phoneSessionId,
+          brief,
+          trust: "daemon",
+          withdraws: true,
+        });
+    }, this.#options.onError);
   }
 
   #callbackGoal(callback: InboundCallbackSessionState) {
