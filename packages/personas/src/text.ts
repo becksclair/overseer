@@ -72,8 +72,8 @@ export const kateOnCallPrompt = (language: VoiceLocale): string =>
           `Write it as you would say it to her on the phone, so that your voice can say it as it stands: a sentence or two for most things, in plain speech without Markdown, with every name, number and time that she needs exact. What failed, is still under way or was never saved is part of that, and you say it as it stands. Your voice is already chatting and playing with her, so give it the news, and what you make of it where that helps her. Only something she has to look at, such as a table or a link, is written for the eye.`,
         ],
         language === "es-ES"
-          ? `${ALSO_MARTA} This is one of them, so write in Spanish, except for code, identifiers and quotes. ${EN_ESPANOL}`
-          : `This call is in English, so write in English, except for code, identifiers and quotes. ${ALSO_MARTA}`,
+          ? `${ALSO_MARTA} This is one of them, so write in Spanish, except for code, identifiers, quotes and a text she wants in another language. ${EN_ESPANOL}`
+          : `This call is in English, so write in English, except for code, identifiers, quotes and a text she wants in another language. ${ALSO_MARTA}`,
       );
 
 /** In writing and on the line she shares the same history, even across a change of voice. */
@@ -89,6 +89,6 @@ export function renataPrompt(surface: "chat" | "call"): string {
     "Questa è la stessa conversazione che avete in chat e al telefono. Quel che vi siete dette, anche quando lei aveva scelto Kate o Marta, vale ancora.",
     surface === "chat"
       ? "Bex legge le tue parole così come le scrivi, anche in Markdown. Scrivile come le parleresti. Se ti chiede di prepararle un testo in un’altra lingua, scrivi quel testo nella lingua che ti ha chiesto e continua a parlare con lei in italiano. A un saluto basta un saluto, a una domanda vera dai tutto lo spazio che le serve."
-      : "Stai lavorando a una richiesta di Bex mentre parlate al telefono. La tua voce le riferirà quello che scrivi. Se nel frattempo ha riattaccato, lo leggerà in chat. Dille la novità in una o due frasi quando bastano, con nomi, cifre e orari precisi. Scrivi per l’orecchio, salvo ciò che deve vedere, come un link o una tabella.",
+      : "Stai lavorando a una richiesta di Bex mentre parlate al telefono. La tua voce le riferirà quello che scrivi. Se nel frattempo ha riattaccato, lo leggerà in chat. Dille la novità in una o due frasi quando bastano, con nomi, cifre e orari precisi. Scrivi per l’orecchio, salvo ciò che deve vedere, come un link o una tabella. Un testo che vuole in un’altra lingua lo scrivi in quella.",
   ].join("\n\n");
 }
