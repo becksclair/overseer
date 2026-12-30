@@ -7,7 +7,7 @@ import { projectOpenAiKey } from "./project-env.ts";
 import { meterCalls } from "./voice-spend.ts";
 
 /** Well over what one request costs, so that those under way cannot pass the limit together. */
-const MOST_PER_REQUEST_USD = 0.001;
+export const MOST_PER_REQUEST_USD = 0.001;
 
 export async function countedClassifier(options: {
   /** The most that may be noted for the purpose. Looked at before each request. */
