@@ -1,4 +1,5 @@
-import { describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,7 +15,11 @@ import {
   SqlitePhoneAuthThrottleStore,
   type PhoneAuthSecurityAlert,
 } from "./phone-auth-throttle.ts";
-import { PhoneErrandStore, purgePhoneErrandsForSession } from "./phone-errand-store.ts";
+import {
+  addQuestionColumns,
+  PhoneErrandStore,
+  purgePhoneErrandsForSession,
+} from "./phone-errand-store.ts";
 
 const T0 = "2026-12-19T10:00:00.000Z";
 const T1 = "2026-12-19T12:00:00.000Z";
@@ -440,6 +445,40 @@ describe("PhoneErrandStore durable operations and v68 schema", () => {
       }
     });
 
+    test("leaves no item that stays if it had run out, whatever arrives before the first round", () => {
+      const { store, database, card, close } = asked();
+      try {
+        database.run("UPDATE phone_decision_cards SET expires_at = ?", [after(1)]);
+        database.run("UPDATE phone_inbox_items SET expires_at = ?", [after(3)]);
+        const other = { itemId: "other", dedupeKey: "other", updatedAt: after(2) };
+        store.upsertInboxItem(makeInboxItem(other));
+        expect(store.getDecisionCard(card.cardId)?.state).toBe("expired");
+        live(store, 2, 4);
+        const { items, pendingDecisions } = store.getInboxSnapshot(after(4));
+        expect(items.map(({ decisionCardId }) => decisionCardId)).not.toContain(card.cardId);
+        expect(pendingDecisions).toEqual([]);
+      } finally {
+        close();
+      }
+    });
+
+    test("can be kept by a store that makes its own tables", () => {
+      const database = new Database(":memory:", { strict: true });
+      const store = new PhoneErrandStore(database, { ensureSchema: true });
+      const { cardId } = store.createDecisionCard({
+        sessionId: "owner-1",
+        title: "Decision needed",
+        question: "Is Friday fine?",
+        lockScreenPrompt: "Decision needed",
+        urgency: "normal",
+        options: [{ id: "yes", label: "Yes", kind: "yes" }],
+        allowFreeText: false,
+        usefulUntil: after(9),
+      });
+      expect(store.decisionUsefulUntil(cardId)).toBe(after(9));
+      database.close();
+    });
+
     test("can still be read by the release before, whatever date it is about", () => {
       const { store, database, close } = asked();
       try {
@@ -478,8 +517,25 @@ describe("PhoneErrandStore durable operations and v68 schema", () => {
       try {
         const file = join(dir, "ledger.sqlite");
         const before = new Ledger(file);
-        before.database.run("ALTER TABLE phone_decision_cards DROP COLUMN useful_until");
+        for (const [table, column] of [
+          ["phone_decision_cards", "useful_until"],
+          ["phone_errands", "answered_card_id"],
+        ])
+          before.database.run(`ALTER TABLE ${table} DROP COLUMN ${column}`);
         before.close();
+
+        // Two that start at once. The other one tries as the first is about to add the column.
+        const first = new Database(file, { strict: true });
+        const other = new Database(file, { strict: true });
+        const alter = first.run.bind(first);
+        spyOn(first, "run").mockImplementation((...args: Parameters<typeof alter>) => {
+          expect(() => addQuestionColumns(other)).toThrow("database is locked");
+          return alter(...args);
+        });
+        addQuestionColumns(first);
+        addQuestionColumns(other);
+        first.close();
+        other.close();
 
         const ledger = new Ledger(file);
         const { cardId } = ledger.phoneErrands.createDecisionCard({

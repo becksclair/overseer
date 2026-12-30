@@ -202,6 +202,7 @@ type PhoneDecisionCardRow = {
   created_at: string;
   expires_at: string;
   answered_at: string | null;
+  useful_until: string | null;
 };
 
 const phoneInboxSchema = `
@@ -417,13 +418,29 @@ export function migrateSkyPhoneErrands(database: Database): void {
 }
 
 /**
- * When what a card asks about has passed. It is not in the payload, because an earlier release
- * refuses that with a field it does not know, and then the whole inbox.
+ * When what a card asks about has passed, and the card whose answer the next call of an errand takes
+ * to the venue. Neither is in the saved JSON, because an earlier release refuses that with a field it
+ * does not know, and then the whole inbox.
  */
-export function addUsefulUntil(database: Database): void {
-  const has = "SELECT 1 FROM pragma_table_info('phone_decision_cards') WHERE name = 'useful_until'";
-  if (!database.query(has).get())
-    database.run("ALTER TABLE phone_decision_cards ADD COLUMN useful_until TEXT");
+const QUESTION_COLUMNS = [
+  ["phone_decision_cards", "useful_until"],
+  ["phone_errands", "answered_card_id"],
+] as const;
+
+export function addQuestionColumns(database: Database): void {
+  const missing = () =>
+    QUESTION_COLUMNS.filter(
+      ([table, column]) =>
+        !database.query("SELECT 1 FROM pragma_table_info(?) WHERE name = ?").get(table, column),
+    );
+  if (!missing().length) return;
+  // Another process that starts on this ledger may add them first.
+  database
+    .transaction(() => {
+      for (const [table, column] of missing())
+        database.run(`ALTER TABLE ${table} ADD COLUMN ${column} TEXT`);
+    })
+    .immediate();
 }
 
 /**
@@ -788,6 +805,7 @@ export class PhoneErrandStore {
     );
     if (options?.ensureSchema) {
       migrateSkyPhoneErrands(database);
+      addQuestionColumns(database);
     }
   }
 
@@ -806,7 +824,7 @@ export class PhoneErrandStore {
     const database = new Database(":memory:", { create: true, strict: true });
     database.exec("PRAGMA foreign_keys = ON");
     migrateSkyPhoneErrands(database);
-    addUsefulUntil(database);
+    addQuestionColumns(database);
     const store = new PhoneErrandStore(database);
     return {
       store,
@@ -1710,14 +1728,26 @@ export class PhoneErrandStore {
       : undefined;
   }
 
-  /** What the owner last answered, and until when a yes to it helps. */
-  lastAnswer(errandId: string) {
-    const { card, answer } = this.#lastDecision(errandId);
-    if (!card?.answeredAt) return undefined;
-    return {
-      answeredAt: card.answeredAt,
-      usefulUntil: answer?.kind === "yes" ? this.decisionUsefulUntil(card.cardId) : undefined,
-    };
+  /** What the next call is for: the answer on this card, or an order of the owner without one. */
+  setAnswerToTake(errandId: string, cardId: string | null): void {
+    this.#database.run("UPDATE phone_errands SET answered_card_id = ? WHERE errand_id = ?", [
+      cardId,
+      errandId,
+    ]);
+  }
+
+  /** The answer that the next call takes to the venue, and until when a yes helps. */
+  answerToTake(errandId: string): { usefulUntil?: string | undefined } | undefined {
+    const row = this.#database
+      .query<PhoneDecisionCardRow, [string]>(
+        `SELECT * FROM phone_decision_cards
+         WHERE card_id = (SELECT answered_card_id FROM phone_errands WHERE errand_id = ?)`,
+      )
+      .get(errandId);
+    if (!row) return undefined;
+    const { options, selectedOptionId } = rowToDecisionCard(row);
+    const isYes = options.some(({ id, kind }) => id === selectedOptionId && kind === "yes");
+    return { usefulUntil: (isYes && row.useful_until) || undefined };
   }
 
   /** Whether the owner's last word since then was no. An older no was about another call. */
@@ -2041,13 +2071,20 @@ export class PhoneErrandStore {
     const after = (ms: number) => new Date(Date.parse(nowIso) + ms).toISOString();
     const until = after(PHONE_QUESTION_RENEWED_FOR_MS);
     const renewal = after(QUESTION_RENEWED_BEFORE_MS);
+    // First, so that its item is not taken for one of an open question.
+    const lapsed = this.#database
+      .query(
+        `UPDATE phone_decision_cards SET state = 'expired'
+         WHERE state = 'pending' AND ${ranOutBefore("created_at")}`,
+      )
+      .run(nowIso).changes;
     return (
+      lapsed +
       this.#database
         .query(
-          `UPDATE phone_decision_cards SET expires_at = ?
-           WHERE state = 'pending' AND expires_at <= ? AND NOT ${ranOutBefore("created_at")}`,
+          "UPDATE phone_decision_cards SET expires_at = ? WHERE state = 'pending' AND expires_at <= ?",
         )
-        .run(until, renewal, nowIso).changes +
+        .run(until, renewal).changes +
       this.#database
         .query(
           `UPDATE phone_inbox_items SET expires_at = ?
@@ -2324,14 +2361,8 @@ export class PhoneErrandStore {
   purgeExpiredInboxItems(nowIso = new Date().toISOString()): { purgedInboxCount: number } {
     const canonicalNow = toCanonicalUtcIso(nowIso);
     return this.#runTx(() => {
-      const lapsed = this.#database
-        .query(
-          `UPDATE phone_decision_cards SET state = 'expired'
-           WHERE state = 'pending' AND ${ranOutBefore("created_at")}`,
-        )
-        .run(canonicalNow).changes;
       // The apps go by the time that they were given last.
-      if (this.#renewQuestions(canonicalNow) || lapsed) this.#inboxChanged();
+      if (this.#renewQuestions(canonicalNow)) this.#inboxChanged();
       const inboxDeleted = this.#database
         .query("DELETE FROM phone_inbox_items WHERE expires_at <= ? OR state = 'expired'")
         .run(canonicalNow);

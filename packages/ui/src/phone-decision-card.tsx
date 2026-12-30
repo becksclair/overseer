@@ -75,7 +75,7 @@ function optionKindLabel(option: PhoneDecisionOption): string {
   }
 }
 
-function interpretReplyResponse(response: PhoneDecisionReplyResponse | void): {
+export function interpretReplyResponse(response: PhoneDecisionReplyResponse | void): {
   outcome?: LockedOutcome;
   error?: string;
 } {

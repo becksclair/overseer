@@ -787,6 +787,33 @@ describe("mountPhoneInbox controller", () => {
     controller.dispose();
   });
 
+  test.each<[string, () => Promise<PhoneDecisionReplyResponse>]>([
+    ["fails", () => Promise.reject(new Error("Network disconnected"))],
+    ["is refused", async () => ({ ok: false, status: "invalid", note: "Retry later." })],
+    ["is not confirmed", async () => ({ ok: false, status: "accepted" })],
+  ])("drops a decision closed elsewhere after a reply that %s", async (_name, reply) => {
+    roots.reset();
+    const harness = createMountHarness();
+    const controller = mountPhoneInbox({} as HTMLElement, harness.api);
+    controller.open();
+    await settle();
+    const screen = mountScreen();
+    const look = () => {
+      screen.setProps(lastDrawerProps());
+      return screen.markup();
+    };
+    harness.reply.mockImplementationOnce(reply);
+    const request = { cardId: "card-1", revision: 2, clientRequestId: "client-1" };
+    await Promise.allSettled([lastDrawerProps().onReply(fixtureCard, request)]);
+    expect(look()).toContain("Choose a reply");
+
+    harness.setSnapshot(makeSnapshot({ pendingDecisions: [] }));
+    await controller.refresh();
+    expect(look()).not.toContain("Choose a reply");
+    expect(look()).not.toContain("Your answer");
+    controller.dispose();
+  });
+
   test("propagates failures and refreshes only after successful review/remove", async () => {
     roots.reset();
     const harness = createMountHarness();

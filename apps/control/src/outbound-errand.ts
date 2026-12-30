@@ -3870,18 +3870,15 @@ export class OutboundErrandOrchestrator {
   #venueCallableFrom(errand: PhoneErrandRecord, answersCallQuestion: boolean, now = this.#now()) {
     const hours = errand.policy?.businessHoursWindow;
     if (!hours && !answersCallQuestion) return undefined;
-    const spoke = this.#venueCalls(errand).findLast(({ connected }) => connected);
-    return callableFrom(now, hours, spoke && new Date(spoke.startedAt), this.#timeZone());
-  }
-
-  /** The calls with the venue. The errand also has those to the owner about it. */
-  #venueCalls({ errandId, normalizedPhone }: PhoneErrandRecord) {
-    return this.#store
-      .listAttempts(errandId)
-      .filter(
-        ({ direction, callerNumberNormalized }) =>
-          direction === "inbound" || callerNumberNormalized === normalizedPhone,
+    // The errand also has the calls to the owner about it.
+    const spoke = this.#store
+      .listAttempts(errand.errandId)
+      .findLast(
+        ({ connected, direction, callerNumberNormalized }) =>
+          connected &&
+          (direction === "inbound" || callerNumberNormalized === errand.normalizedPhone),
       );
+    return callableFrom(now, hours, spoke && new Date(spoke.startedAt), this.#timeZone());
   }
 
   /** Why a call would come too late for what the question was about, if it would. */
@@ -3894,15 +3891,6 @@ export class OutboundErrandOrchestrator {
     return opens && until > nowIso
       ? late.passesFirst(errand.venueName, at, this.#when(errand, opens))
       : late.passed(errand.venueName, at);
-  }
-
-  /** The answer that no call has taken to the venue yet. Without one, the owner told it to call. */
-  #answerToTake(errand: PhoneErrandRecord) {
-    const answer = this.#store.lastAnswer(errand.errandId);
-    const last = this.#venueCalls(errand).findLast(({ direction }) => direction === "outbound");
-    return answer && (!last || answer.answeredAt >= (last.endedAt ?? last.startedAt))
-      ? answer
-      : undefined;
   }
 
   /** Tells the owner when the call after their answer goes out, if that is not now. */
@@ -3998,6 +3986,7 @@ export class OutboundErrandOrchestrator {
       earlierCommitment: earlier ?? "possible",
     });
     if (!updatedErrand) return { resumed: false, action: "ignored" };
+    this.#store.setAnswerToTake(errandId, answersCallQuestion ? decisionKey : null);
 
     // Respect business-hours window before redialing.
     const opens = this.#venueCallableFrom(updatedErrand, answersCallQuestion);
@@ -4053,7 +4042,7 @@ export class OutboundErrandOrchestrator {
 
     if (dialStatus !== "busy") {
       const waiting = reached?.state === "awaiting_owner_input" ? reached.pendingQuestion : null;
-      const until = this.#store.lastAnswer(errandId)?.usefulUntil;
+      const until = this.#store.answerToTake(errandId)?.usefulUntil;
       const tooLate = reached?.state === "cancelled" && this.#tooLate(errand, until);
       return {
         resumed: false,
@@ -7515,7 +7504,9 @@ export class OutboundErrandOrchestrator {
     if (isCheckingBack && !mayDial) return errand;
 
     const answer =
-      errand.brief?.pendingDialReason === "owner_resume" ? this.#answerToTake(errand) : undefined;
+      errand.brief?.pendingDialReason === "owner_resume"
+        ? this.#store.answerToTake(errandId)
+        : undefined;
     const tooLate = answer && this.#tooLate(errand, answer.usefulUntil, now);
     if (tooLate) {
       await this.#cancelErrand(errand, `too-late:${errandId}`, tooLate, tooLate);
@@ -8440,7 +8431,8 @@ export class OutboundErrandOrchestrator {
         return "superseded";
       }
       const isWaiting = ["scheduled_retry", "awaiting_venue_callback"].includes(errand.state);
-      const answer = options.dialReason === "owner_resume" && this.#answerToTake(errand);
+      const answer =
+        options.dialReason === "owner_resume" && this.#store.answerToTake(errand.errandId);
       let tooLate: string | undefined;
       const result = await this.#sendDial(
         dial,

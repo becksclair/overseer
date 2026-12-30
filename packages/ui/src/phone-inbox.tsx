@@ -50,7 +50,11 @@ import { ChatMarkdown } from "./chat/timeline.tsx";
 import { WhatsAppAudioPlayer, WhatsAppClips, type LoadWhatsAppClip } from "./whatsapp-audio.tsx";
 import { TRANSCRIPT_ROLE_LABELS } from "./outside-calls.ts";
 import { when } from "./objective-words.ts";
-import { PhoneDecisionCard, type PhoneDecisionReplyHandler } from "./phone-decision-card.tsx";
+import {
+  interpretReplyResponse,
+  PhoneDecisionCard,
+  type PhoneDecisionReplyHandler,
+} from "./phone-decision-card.tsx";
 import {
   EMPTY_FORM,
   QuestionCard,
@@ -1657,11 +1661,16 @@ export function mountPhoneInbox(
   ): Promise<PhoneDecisionReplyResponse> {
     // The list can lose it before the response is here.
     answered.set(card.cardId, card);
-    const response = await api.reply(request);
-    if (!disposed && response.status !== "invalid") {
-      await refresh();
+    let isFinal = false;
+    try {
+      const response = await api.reply(request);
+      isFinal = !!interpretReplyResponse(response).outcome;
+      if (!disposed && response.status !== "invalid") await refresh();
+      return response;
+    } finally {
+      // Without a final answer it stays only as long as it is on the list.
+      if (!isFinal && answered.delete(card.cardId)) render();
     }
-    return response;
   }
 
   function questionOf(cardId: string): InboxQuestion | undefined {

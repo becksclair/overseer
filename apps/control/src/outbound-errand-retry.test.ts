@@ -11,6 +11,7 @@ import { OutboundErrandOrchestrator } from "./outbound-errand.ts";
 import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
 import { zonedClockParts } from "./phone-errand-policy.ts";
 import { PhoneLineControlBridge, PhoneLineControlError } from "./phone-line-control.ts";
+import type { BusinessCallChoice } from "./worker-profiles.ts";
 
 ownClock();
 
@@ -44,7 +45,7 @@ function start(
     ownerLocale?: () => "es-ES";
     review?: () => ErrandReview | undefined;
     placeCall?: () => Promise<{ ok: true; commandId: string; timestamp: string }>;
-    prepare?: () => Promise<never>;
+    prepare?: () => Promise<BusinessCallChoice>;
     line?: PhoneLineControlBridge;
   } = {},
 ) {
@@ -265,6 +266,12 @@ const recordCall = (
 
 const inMadrid = (usefulUntil?: string) =>
   questionLeft(undefined, usefulUntil, { timeZone: "Europe/Madrid" });
+
+const order = ({ errands, errandId }: Awaited<ReturnType<typeof questionLeft>>) =>
+  errands.resumeErrandWithOwnerAnswer(errandId, "Call them now.", {
+    source: "owner_chat",
+    decision: "resume",
+  });
 
 describe("a Yes to the question a call left behind", () => {
   const changed = { verdict: "changed", evidence: 0 } as const;
@@ -517,23 +524,49 @@ describe("a Yes to the question a call left behind", () => {
         expect(line.state().nextRetryAt).toBe(morning);
       });
 
-      test("still goes out at any hour when the owner says so themselves", async () => {
-        const line = await inMadrid();
-        await line.at("2027-01-20T14:00:00.000Z");
-        await line.tap();
-        line.answerCall("second");
-        await line.at("2027-01-20T14:05:00.000Z");
-        await line.hangUp("second", "V Eso no lo sé, tengo que mirarlo.", "A De acuerdo.");
-        line.ledger.phoneErrands.updateErrand(line.errandId, { state: "partial" });
-        line.phone.away = true;
-        await line.at("2027-01-20T22:00:00.000Z");
-        await line.errands.resumeErrandWithOwnerAnswer(line.errandId, "Call them now.", {
-          source: "owner_chat",
-          decision: "resume",
+      describe("still goes out at any hour when the owner orders it", () => {
+        test.each([
+          ["was about nothing with a date", undefined],
+          ["was about a date that has passed", "2027-01-20T18:00"],
+        ])("also if a yes that no call took to the venue %s", async (_name, usefulUntil) => {
+          let isRefused = false;
+          const line = await questionLeft(undefined, usefulUntil, {
+            timeZone: "Europe/Madrid",
+            prepare: async (): Promise<BusinessCallChoice> =>
+              isRefused
+                ? {
+                    refused: "No model can speak.",
+                    because: { model: "voice", why: "unreachable" },
+                  }
+                : { model: { instanceId: "openai-codex", model: "voice", options: [] } },
+          });
+          await line.at("2027-01-20T13:00:00.000Z");
+          isRefused = true;
+          await line.tap();
+          expect(line.dialed).toHaveLength(1);
+          expect(line.state().state).toBe("awaiting_owner_input");
+
+          isRefused = false;
+          await line.at("2027-01-20T21:00:00.000Z");
+          expect(await order(line)).toMatchObject({ resumed: true, action: "dialing" });
+          expect(line.dialed).toHaveLength(2);
         });
-        line.phone.away = false;
-        await line.at("2027-01-20T22:01:00.000Z");
-        expect(line.dialed).toHaveLength(3);
+
+        test("also when it has to wait for the phone", async () => {
+          const line = await inMadrid("2027-01-20T18:00");
+          await line.at("2027-01-20T14:00:00.000Z");
+          await line.tap();
+          line.answerCall("second");
+          await line.hangUp("second", "V Eso no lo sé, tengo que mirarlo.", "A De acuerdo.");
+          line.ledger.phoneErrands.updateErrand(line.errandId, { state: "partial" });
+          line.phone.away = true;
+          await line.at("2027-01-20T22:00:00.000Z");
+          await order(line);
+          expect(line.dialed).toHaveLength(2);
+          line.phone.away = false;
+          await line.at("2027-01-20T22:01:00.000Z");
+          expect(line.dialed).toHaveLength(3);
+        });
       });
     });
 
