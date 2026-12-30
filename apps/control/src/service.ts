@@ -226,7 +226,7 @@ import {
   ownerGaveFullName,
   statementKey,
   type AskedCheck,
-  type JobAsked,
+  type OwnerAsked,
   earlierToJudge,
   sentToJudge,
   type EarlierSaid,
@@ -9374,7 +9374,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
        * cannot have put it there, but it can have asked for one more.
        */
       const statedFirst = new Map<string, { additions: number | undefined; times: number }>();
-      const ownerAsks = (asked: JobAsked): AskedCheck => {
+      const ownerAsks = (asked: OwnerAsked): AskedCheck => {
         const { additions } = progress?.() ?? {};
         const { messages = [] } = asked;
         const carried = ledger.transcriptTailNow(dispatchId)?.sources ?? [];
