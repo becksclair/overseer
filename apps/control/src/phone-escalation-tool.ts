@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
-import { PHONE_ERRAND_COMMITMENT_ACTIONS } from "@overseer/protocol";
+import { PHONE_ERRAND_COMMITMENT_ACTIONS, type VoiceLocale } from "@overseer/protocol";
 import { z } from "zod";
+import { LANGUAGE_NAMES } from "./card-language.ts";
 import { OUTBOUND_OWNER_ESCALATION_TOOL_NAME } from "./external-phone-policy.ts";
 import {
   applyAsyncScrubber,
@@ -147,6 +148,8 @@ export type OwnerPhoneEscalationHandler = (
 export type BindOwnerEscalationToolOptions = {
   sessionId: string;
   isAuthorized: () => boolean;
+  /** What the owner reads. The call can be in another language. */
+  ownerLanguage: VoiceLocale;
   onEscalate: OwnerPhoneEscalationHandler;
   /** All that both sides have said so far. */
   saidOnCall?: () => string;
@@ -230,6 +233,7 @@ export function bindOwnerEscalationTool(
           "During an outbound errand call, escalate to Bex a concrete decision or a critical detail that is in none of the places you can look " +
           "(for example an unexpected fee, a deposit, a time beyond what Bex left open, or a preference that is written nowhere). " +
           "Provide a concise summary of what happened and the specific question for Bex. " +
+          `Bex reads all of it in ${LANGUAGE_NAMES[options.ownerLanguage]}, whatever language the call is in. ` +
           "When the venue makes an offer, also submit it as a complete structured proposal. Bex's standing " +
           "policy may authorize it immediately. State every term in the summary and question too. For a goal booking include booking. / Para una reserva de un objetivo incluye booking con la oferta completa y si encaja en el encargo.",
         inputSchema: escalateToOwnerArgsSchema,

@@ -25,6 +25,7 @@ async function escalate(
     sessionId: "phone-1",
     isAuthorized: () => true,
     saidOnCall: () => said,
+    ownerLanguage: "en",
     onEscalate: (escalation) => {
       received.push(escalation);
       return delivery;
@@ -44,6 +45,19 @@ const read = async (delivery: OwnerPhoneEscalationResult) => {
   const { data } = result as { data: { decision?: string; guidance: string; note?: string } };
   return data;
 };
+
+test.each([
+  ["en", "English"],
+  ["es-ES", "Spanish"],
+] as const)("the work behind the call knows that the owner reads %s", (ownerLanguage, language) => {
+  const { tools } = bindOwnerEscalationTool({
+    sessionId: "phone-1",
+    isAuthorized: () => true,
+    ownerLanguage,
+    onEscalate: () => undefined,
+  });
+  expect(tools[0]!.description).toContain(`Bex reads all of it in ${language}`);
+});
 
 describe("what the work behind the call reads after a question", () => {
   const onTheLine = "The venue still waits on the line and has heard none of this.";
