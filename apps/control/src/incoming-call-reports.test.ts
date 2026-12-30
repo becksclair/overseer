@@ -2,9 +2,15 @@ import { expect, spyOn, test } from "bun:test";
 import { loadBundledPersonas } from "@overseer/personas";
 import { PHONE_INBOX_SUMMARY_MAX, type PhoneInboxItem } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
+import { z } from "zod";
+import type { AppointmentReading } from "./booking-reader.ts";
 import { connect, enrollPhone, onCleanup, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { isInCallersReport } from "./caller-messages.ts";
-import { createIncomingCallReader, type IncomingCallReader } from "./call-summary.ts";
+import {
+  createIncomingCallReader,
+  type IncomingCall,
+  type IncomingCallReader,
+} from "./call-summary.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { buildPhoneCallContextBlock } from "./phone-call-prompt.ts";
 import type { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
@@ -363,6 +369,93 @@ test.each([
       if (isEndEstimated) for (const part of [says, end]) expect(text).toContain(part);
       else expect(text).not.toContain("estimate");
     }
+  },
+);
+
+const VISIT = { start: "2099-01-07T17:00:00Z", end: "2099-01-07T18:30:00Z" };
+test.each<[string, object, AppointmentReading | undefined, string]>([
+  [
+    "sky",
+    { kind: "untrusted", data: { eventId: "event-1", ...VISIT } },
+    undefined,
+    "7 January 2099 at 17:00–18:30 is in your calendar. It was not checked against what was said on the call.",
+  ],
+  [
+    "marta",
+    { kind: "untrusted", data: { eventId: "event-1", ...VISIT } },
+    undefined,
+    "está en tu calendario. No se ha comprobado con lo que se dijo en la llamada.",
+  ],
+  [
+    "sky",
+    { kind: "unavailable", unconfirmed: true },
+    undefined,
+    "the calendar has not confirmed it, so please check whether it is there. It was not checked",
+  ],
+  ["sky", { kind: "unavailable" }, undefined, "could not be saved to your calendar. It was not"],
+  [
+    "sky",
+    {},
+    { appointment: "none" },
+    "was not saved to your calendar, because what was said on the call does not settle it.",
+  ],
+])(
+  "an appointment that nobody had read by the end of the call is in the report (%s, %j, %j)",
+  async (persona, answer, afterCall, words) => {
+    const asked = Promise.withResolvers<void>();
+    const isOver = Promise.withResolvers<void>();
+    let readings = 0;
+    const saves: unknown[] = [];
+    const read: IncomingCall[] = [];
+    const line = await phoneLine(
+      async (call) => {
+        read.push(call);
+        return { report: REPORT, isSpam: true };
+      },
+      {
+        persona,
+        phoneTimeZone: "UTC",
+        phoneCalendar: () => ({
+          tools: [
+            {
+              name: paCalendarCreateEventToolName,
+              description: "Save it",
+              inputSchema: z.looseObject({}),
+            },
+          ],
+          invoke: async (_name, args) => {
+            saves.push(args);
+            return answer;
+          },
+        }),
+        async readAppointment() {
+          if (++readings > 1) return afterCall;
+          asked.resolve();
+          await isOver.promise;
+          return undefined;
+        },
+      },
+    );
+    const call = await line.ring();
+    await call.say(...SAID);
+    line.voice.active.add("phone-line-1");
+    line.follow([[paCalendarCreateEventToolName, { title: "Visit", ...VISIT }], "answers"]);
+    await line.runtime.handleOpenAiFunctionCall({
+      voiceSessionId: "phone-line-1",
+      providerSessionId: "rtc_phone-line-1",
+      providerCallId: "ask",
+      name: "delegate_to_operator",
+      instruction: "Save the visit",
+    });
+    await asked.promise;
+    await call.hangUp();
+    isOver.resolve();
+    await isReported(line);
+    expect(saves).toMatchObject(afterCall ? [] : [VISIT]);
+    // It alerts them although the reader takes the call for spam.
+    expect(line.items()).toMatchObject([{ priority: "high" }]);
+    for (const text of [line.items()[0]!.summary, line.told()[0]!]) expect(text).toContain(words);
+    expect(read[0]!.lateSaves).toMatchObject([expect.stringContaining(words)]);
   },
 );
 

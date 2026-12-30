@@ -31,7 +31,11 @@ import {
 import type { IncomingCallWork } from "./job-alerts.ts";
 import { isAfterCall, type Ledger } from "./ledger.ts";
 import { inOneTransaction } from "./leg-reads.ts";
-import { buildScrubbedTranscriptEntries, CALL_WORK_WAIT_MS } from "./outbound-errand.ts";
+import {
+  buildScrubbedTranscriptEntries,
+  CALL_WORK_WAIT_MS,
+  type LateSave,
+} from "./outbound-errand.ts";
 import { callOf, recordSources } from "./source-labels.ts";
 import { voiceReason } from "./voice-watch.ts";
 
@@ -66,6 +70,8 @@ export function createIncomingCalls(database: Database): void {
     "ended_at",
     // The end of an appointment that was saved on the call, if nobody had said when it is over.
     "estimated_end",
+    // Appointments that could not be read in time, each as a `LateSave`, by their times.
+    "late_saves",
   ])
     if (!columns.some(({ name }) => name === column))
       database.exec(`ALTER TABLE incoming_calls ADD COLUMN ${column} TEXT`);
@@ -83,6 +89,7 @@ type IncomingCall = {
   endedBy: "assistant" | null;
   endedAt: string | null;
   estimatedEnd: string | null;
+  lateSaves: string | null;
 };
 
 const openCalls = (database: Database, callId?: string) =>
@@ -91,7 +98,7 @@ const openCalls = (database: Database, callId?: string) =>
       SELECT call_id AS callId, session_id AS sessionId, voice_call AS voiceCall, number, assistant,
         is_locked AS isLocked, started_at AS startedAt, after_sequence AS after,
         ended_by AS endedBy, ended_at AS endedAt,
-        estimated_end AS estimatedEnd
+        estimated_end AS estimatedEnd, late_saves AS lateSaves
       FROM incoming_calls WHERE reported IS NULL AND (?1 IS NULL OR call_id = ?1)
       ORDER BY started_at
     `)
@@ -165,6 +172,15 @@ const TEXTS = {
     atWork: "I am still working on something from this call and will tell you what comes of it.",
     endEstimated: (end: string) =>
       `Nobody on the call said when the appointment ends, so the end in your calendar, ${end}, is an estimate.`,
+    lateSave: {
+      saved: (at: string) => `The appointment on ${at} is in your calendar.`,
+      unconfirmed: (at: string) =>
+        `The appointment on ${at} was sent to your calendar, but the calendar has not confirmed it, so please check whether it is there.`,
+      failed: (at: string) => `The appointment on ${at} could not be saved to your calendar.`,
+      unsettled: (at: string) =>
+        `An appointment on ${at} was not saved to your calendar, because what was said on the call does not settle it.`,
+    },
+    unchecked: "It was not checked against what was said on the call.",
     due: "You are still waiting for an answer from this number. The inbox says which. This call has not settled it.",
     errand: (venue: string, goal: string) =>
       `The number belongs to ${venue}, and an answer from there is still due. This call has not settled it. You wanted: “${goal}”`,
@@ -193,6 +209,15 @@ const TEXTS = {
     atWork: "Sigo ocupándome de algo de esta llamada y te diré en qué queda.",
     endEstimated: (end: string) =>
       `En la llamada nadie dijo cuándo termina la cita, así que la hora de fin de tu calendario, las ${end}, es una estimación.`,
+    lateSave: {
+      saved: (at: string) => `La cita del ${at} está en tu calendario.`,
+      unconfirmed: (at: string) =>
+        `La cita del ${at} se envió a tu calendario, pero el calendario no lo ha confirmado, así que comprueba si está.`,
+      failed: (at: string) => `La cita del ${at} no se ha podido guardar en tu calendario.`,
+      unsettled: (at: string) =>
+        `No se ha guardado en tu calendario una cita del ${at}, porque lo que se dijo en la llamada no la deja cerrada.`,
+    },
+    unchecked: "No se ha comprobado con lo que se dijo en la llamada.",
     due: "Sigues esperando una respuesta de este número. En la bandeja pone cuál. Esta llamada no lo ha cerrado.",
     errand: (venue: string, goal: string) =>
       `El número es de ${venue}, y sigue pendiente su respuesta. Esta llamada no lo ha cerrado. Querías: «${goal}»`,
@@ -246,7 +271,7 @@ export class IncomingCallReports {
     startedAt,
   }: Omit<
     IncomingCall,
-    "callId" | "isLocked" | "after" | "endedBy" | "endedAt" | "estimatedEnd"
+    "callId" | "isLocked" | "after" | "endedBy" | "endedAt" | "estimatedEnd" | "lateSaves"
   > & {
     isLocked: boolean;
   }): string {
@@ -282,6 +307,16 @@ export class IncomingCallReports {
     this.#database
       .query("UPDATE incoming_calls SET estimated_end = ? WHERE call_id = ?")
       .run(end, callId);
+  }
+
+  /** What came of an appointment that could not be read in time. The last word on each counts. */
+  lateSave(callId: string, save: LateSave): void {
+    this.#database
+      .query(`
+        UPDATE incoming_calls SET late_saves = json_set(COALESCE(late_saves, '{}'), ?, json(?))
+        WHERE call_id = ?
+      `)
+      .run(`$."${save.start}/${save.end}"`, JSON.stringify(save), callId);
   }
 
   /** She hung up, and not the caller. */
@@ -357,7 +392,8 @@ export class IncomingCallReports {
     // The next daemon goes on with it.
     if (!done || isClosing()) return;
     const { work, isOpen } = done;
-    const { endedBy, endedAt, estimatedEnd } = openCalls(this.#database, callId)[0] ?? call;
+    const { endedBy, endedAt, estimatedEnd, lateSaves } =
+      openCalls(this.#database, callId)[0] ?? call;
     const spoken = saidOnCall(ledger, sessionId, voiceCall, after);
     const transcript = isLocked
       ? []
@@ -374,6 +410,20 @@ export class IncomingCallReports {
 
     const reader = newestOwnerSession(this.#database);
     const locale = (reader && this.options.localeOf(reader)) || "en";
+    const text = TEXTS[locale];
+    const { timeZone } = this.options;
+    const clock = (time: string, style: Intl.DateTimeFormatOptions) =>
+      new Intl.DateTimeFormat(locale === "en" ? "en-GB" : locale, {
+        ...style,
+        timeStyle: "short",
+        timeZone,
+      }).format(new Date(time));
+    const late = Object.values(JSON.parse(lateSaves ?? "{}") as Record<string, LateSave>).map(
+      ({ start, end, state, isUnchecked }) => {
+        const at = `${clock(start, { dateStyle: "full" })}–${clock(end, {})}`;
+        return [text.lateSave[state](at), isUnchecked && text.unchecked].filter(Boolean).join(" ");
+      },
+    );
     const reading = isHeard
       ? await this.options
           .read?.(
@@ -393,6 +443,7 @@ export class IncomingCallReports {
                 },
               }),
               ...((saved.length || due.length) && { hasOpenErrand: true }),
+              ...(late.length && { lateSaves: late }),
             },
             locale,
             sessionId,
@@ -402,14 +453,6 @@ export class IncomingCallReports {
     // Meanwhile the daemon began to close, or the history of the call was deleted.
     if (isClosing() || !openCalls(this.#database, callId).length) return;
 
-    const text = TEXTS[locale];
-    const { timeZone } = this.options;
-    const clock = (time: string, style: Intl.DateTimeFormatOptions) =>
-      new Intl.DateTimeFormat(locale === "en" ? "en-GB" : locale, {
-        ...style,
-        timeStyle: "short",
-        timeZone,
-      }).format(new Date(time));
     const at = clock(startedAt, { dateStyle: "full" });
     const dialogue = transcript.map(({ role, text: words }) =>
       quoted(`${role === "caller" ? text.caller : text.assistant}: ${words}`),
@@ -440,7 +483,10 @@ export class IncomingCallReports {
       isQuoted,
       // Without a reader they get it as it is.
       found: work && !isRead ? [text.found, quoted(work.text)].join("\n\n") : undefined,
-      endEstimated: estimatedEnd ? text.endEstimated(clock(estimatedEnd, {})) : undefined,
+      appointments: [
+        ...late,
+        ...(estimatedEnd ? [text.endEstimated(clock(estimatedEnd, {}))] : []),
+      ],
       errands,
       dues: [
         ...(saved.some(({ isConfirmed }) => isConfirmed) ? [text.savedDue] : []),
@@ -452,7 +498,11 @@ export class IncomingCallReports {
       // The owner waits for a call from the number of an open errand, whatever came of it.
       isQuiet:
         isLocked === 1 ||
-        (!isUnspoken && !errands.length && !isOpen && (isHeard ? reading?.isSpam === true : !work)),
+        (!isUnspoken &&
+          !errands.length &&
+          !late.length &&
+          !isOpen &&
+          (isHeard ? reading?.isSpam === true : !work)),
       legs: new Set(spoken.flatMap((event) => legOf(event) ?? [])),
     });
   }
@@ -465,7 +515,7 @@ export class IncomingCallReports {
     outcome,
     isQuoted,
     found,
-    endEstimated,
+    appointments,
     errands,
     dues,
     transcript,
@@ -482,7 +532,8 @@ export class IncomingCallReports {
     isQuoted: boolean;
     /** What came of the work for the call, where the outcome does not have it. */
     found: string | undefined;
-    endEstimated: string | undefined;
+    /** What the owner has to know of the appointments that she saved. */
+    appointments: readonly string[];
     done: IncomingCallWork;
     /**
      * What the owner has asked for goes to the inbox alone. The conversation is also on the phone
@@ -504,7 +555,7 @@ export class IncomingCallReports {
     const at = now.toISOString();
     const text = TEXTS[locale];
     // The inbox can cut a conversation short, so nothing else stands behind one.
-    const below = [...(endEstimated ? [endEstimated] : []), ...(done.isOpen ? [text.atWork] : [])];
+    const below = [...appointments, ...(done.isOpen ? [text.atWork] : [])];
     const body = [
       ...(found ? [found] : []),
       ...(found || isQuoted ? [...below, outcome] : [outcome, ...below]),

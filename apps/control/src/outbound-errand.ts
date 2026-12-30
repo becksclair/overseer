@@ -408,6 +408,22 @@ type SavedCalendarEvent = Readonly<{
   isEndEstimated?: boolean;
 }>;
 
+/** What became of an appointment that nobody could read in time, or not until the call was over. */
+export type LateSave = Readonly<{
+  start: string;
+  end: string;
+  /** `unsettled` was read after the call, and what was said does not settle it. */
+  state: "saved" | "unconfirmed" | "failed" | "unsettled";
+  /** Nobody could read whether the call settled it, so it was sent as she gave it. */
+  isUnchecked: boolean;
+}>;
+
+type IncomingCallNotes = {
+  /** Nobody on the call said when an appointment ends. */
+  endEstimated: (end: string) => void;
+  lateSave: (save: LateSave) => void;
+};
+
 /** What a call did with the one calendar event of its errand. */
 type CalendarSaves = {
   savedEvent?: SavedCalendarEvent;
@@ -415,6 +431,8 @@ type CalendarSaves = {
   savesFor?: Set<string>;
   /** An event was sent, and the calendar never said whether it kept it. */
   saveUnconfirmed?: boolean;
+  /** One was sent as she gave it, because nobody could read whether the call had settled it. */
+  isUnchecked?: boolean;
   /** Settles when all saves in progress have been recorded, whatever became of the call. */
   savingEvent?: Promise<unknown>;
 };
@@ -479,6 +497,8 @@ export type OutboundCallOutcome = Readonly<{
   leftToOwner?: true;
   /** What reached the calendar. Absent when the call settled nothing that belongs there. */
   calendar?: SavedCalendarEvent & {
+    /** It was sent as she gave it, and nobody could compare it with what was said. */
+    isUnchecked?: boolean;
     /**
      * With `unseen`, a helper on the call may have saved it with another app. With `looking` the
      * work of the call has a last turn to look. With `told` its answer has what that found, and an
@@ -630,10 +650,10 @@ export type OutboundErrandOrchestratorOptions = {
   /** Tells which appointment a call that came in has settled so far. */
   readAppointment?: AppointmentReader;
   /**
-   * Notes for the report of the call that is going on that nobody said when an appointment ends. The
-   * call can be over before the calendar has answered.
+   * Notes for the report of the call that is going on. It is asked for before a save, as the call can
+   * be over before the calendar has answered.
    */
-  endEstimates?: (phoneSessionId: string) => ((end: string) => void) | undefined;
+  incomingCall?: (phoneSessionId: string) => IncomingCallNotes | undefined;
   /** How long somebody on the line waits for it. */
   callBackWaitMs?: number;
   /** Tells the owner in their language what came of an Italian call. */
@@ -1742,7 +1762,9 @@ function calendarNews(
   const { report, calendar: text } = errandTexts(locale);
   // Without words of its own, the work for the call says it.
   if (status === "told") return words && `${report.calendar}: ${words}`;
-  if (status !== "saved" && status !== "earlier") return `${report.calendar}: ${text[status]}`;
+  const unchecked = calendar.isUnchecked ? text.unchecked : "";
+  if (status !== "saved" && status !== "earlier")
+    return [`${report.calendar}: ${text[status]}`, unchecked].filter(Boolean).join(" ");
   const start = calendarParts(calendar.start, locale);
   const end = calendarParts(calendar.end, locale);
   const until = end && (end.day === start?.day ? end.time : `${end.day}, ${end.time}`);
@@ -1756,7 +1778,7 @@ function calendarNews(
       : text.savedFor(`${start.day}, ${start.time}${until ? `–${until}` : ""}${zone}`);
   const check = !agreed ? text.unconfirmed : isEarlier ? text.checkTime : "";
   const estimate = calendar.isEndEstimated ? text.endEstimated : "";
-  return [`${report.calendar}: ${news}`, estimate, check].filter(Boolean).join(" ");
+  return [`${report.calendar}: ${news}`, unchecked, estimate, check].filter(Boolean).join(" ");
 }
 
 /** Dates and prices heard in a refusal are not the terms of anything. */
@@ -2269,11 +2291,15 @@ const callBackLanguage = (errand: PhoneErrandRecord, callerNumber?: string | nul
     ? "it-IT"
     : errand.brief?.targetLanguage;
 
+const slotSchema = z.object({
+  start: z.iso.datetime({ offset: true }),
+  end: z.iso.datetime({ offset: true }),
+});
+type Slot = z.infer<typeof slotSchema>;
+
 /** Whether these are the times that were settled. She chooses the end where nobody named one. */
-function isSlot(args: unknown, settled: SettledAppointment): boolean {
-  const slot = z.object({ start: z.string(), end: z.string() }).safeParse(args);
-  if (!slot.success) return false;
-  const [start, end] = [Date.parse(slot.data.start), Date.parse(slot.data.end)];
+function isSlot(slot: Slot, settled: SettledAppointment): boolean {
+  const [start, end] = [Date.parse(slot.start), Date.parse(slot.end)];
   return (
     start === Date.parse(settled.start) &&
     (settled.isEndEstimated ? end > start : end === Date.parse(settled.end))
@@ -2538,7 +2564,13 @@ type SettledAppointment = Extract<AppointmentReading, { appointment: "settled" }
 const NOT_CHECKED = {
   kind: "denied",
   reason:
-    "Nothing was saved, because what was agreed could not be read in time. That says nothing about the caller. Try again, or go on without it: the owner gets a report of the call with what was agreed.",
+    "Nothing is saved yet, because what was agreed could not be read in time. That says nothing about the caller. Ask to save it once more, at the time that you both mean. If it still cannot be read then, or once the call is over, it is saved as you gave it, and the owner reads that it was not checked.",
+} as const;
+
+const READ_AFTER_CALL = {
+  kind: "denied",
+  reason:
+    "The call ended before what was agreed could be read, so nothing is saved yet. It is read once more now, and the owner's report says whether the appointment was saved.",
 } as const;
 
 /** What is missing can repeat what the caller said. */
@@ -2549,6 +2581,13 @@ const notSaved = (data: { missing: string } | { settled: object; note: string })
     data: { saved: false, ...data },
   }) as const;
 
+const isUnconfirmed = (result: unknown) =>
+  !!result && typeof result === "object" && "unconfirmed" in result;
+
+/** The errand has its event already, so nothing was sent. */
+const isDeduplicated = (result: unknown) =>
+  z.object({ data: z.object({ deduplicated: z.literal(true) }) }).safeParse(result).success;
+
 /** When the event ends that the calendar says it has saved. */
 const savedEnd = (result: unknown): string | undefined =>
   z
@@ -2557,6 +2596,26 @@ const savedEnd = (result: unknown): string | undefined =>
       data: z.object({ eventId: z.string().min(1), end: z.string() }),
     })
     .safeParse(result).data?.data.end;
+
+/** An appointment that she asked to save while somebody who rang was on the line. */
+type AppointmentAsk = {
+  args: unknown;
+  slot: Slot;
+  /** Nobody could read what was agreed when it was last asked for. */
+  hasFailed: boolean;
+};
+
+/** What was read of an appointment and of the errand it is for. */
+type ReadAppointment = {
+  /** Undefined if nobody could read it. */
+  settled: SettledAppointment | undefined;
+  errand: PhoneErrandRecord | undefined;
+  /** One of the two could not be read. */
+  isUnread: boolean;
+};
+type JudgedAppointment =
+  | ReadAppointment
+  | { refused: Awaited<ReturnType<OperatorToolBinding["invoke"]>> };
 
 type InboundCallbackSessionState = CalendarSaves & {
   phoneSessionId: string;
@@ -2567,6 +2626,8 @@ type InboundCallbackSessionState = CalendarSaves & {
   reading?: { said: string; found: Promise<FoundCallBack>; stop: AbortController };
   /** What the caller was last matched to on the line. A check that came to nothing leaves it. */
   matchedErrandId?: string | undefined;
+  /** Settles when an appointment that nobody had read by the end of the call was dealt with. */
+  lateSave?: Promise<void> | undefined;
   startedAt: string;
 };
 
@@ -2590,6 +2651,8 @@ export class OutboundErrandOrchestrator {
   readonly #pendingByErrandId = new Map<string, PendingOutboundCallContext>();
   readonly #activeByPhoneSessionId = new Map<string, ActiveOutboundErrandSession>();
   readonly #inboundCallbacksBySessionId = new Map<string, InboundCallbackSessionState>();
+  /** What nobody has read so far on each call that came in. */
+  readonly #appointmentAsks = new Map<string, AppointmentAsk>();
   readonly #callbackQueues = new Map<string, Promise<void>>();
   /** Calls that have ended and may each be the call back of any errand that waits for one. */
   readonly #endedCallsBeingRead = new Set<string>();
@@ -2944,6 +3007,7 @@ export class OutboundErrandOrchestrator {
     this.#pendingByErrandId.clear();
     this.#activeByPhoneSessionId.clear();
     this.#inboundCallbacksBySessionId.clear();
+    this.#appointmentAsks.clear();
     this.#inFlightInboundSessions.clear();
     this.#inFlightOutboundSessions.clear();
     this.#completedAttemptKeys.clear();
@@ -2968,6 +3032,7 @@ export class OutboundErrandOrchestrator {
     }
     this.#activeByPhoneSessionId.delete(sessionId);
     this.#inboundCallbacksBySessionId.delete(sessionId);
+    this.#appointmentAsks.delete(sessionId);
     for (const [phoneSessionId, active] of Array.from(this.#activeByPhoneSessionId.entries())) {
       if (active.originatingSessionId === sessionId) {
         this.#activeByPhoneSessionId.delete(phoneSessionId);
@@ -3143,38 +3208,163 @@ export class OutboundErrandOrchestrator {
           !!call.signal?.aborted ||
           !!ended() ||
           inbound !== this.#inboundCallbacksBySessionId.get(phoneSessionId);
+        const slot = slotSchema.safeParse(args).data;
+        if (!slot)
+          return notSaved({ missing: "A start and an end, each with the UTC offset of that day." });
+        if (Date.parse(slot.start) <= this.#now().getTime())
+          return notSaved({ missing: `A time that is still to come. ${slot.start} is over.` });
+        const asks = this.#appointmentAsks;
+        const hasFailed = asks.get(phoneSessionId)?.hasFailed ?? false;
+        const ask: AppointmentAsk = { args, slot, hasFailed };
+        asks.set(phoneSessionId, ask);
+        const forget = () => {
+          if (asks.get(phoneSessionId) === ask) asks.delete(phoneSessionId);
+        };
         const read = await this.#appointmentOnCall(phoneSessionId, {
           inbound,
           isOver,
           pendingTurns: live?.pendingTurns,
           signal: call.signal,
+          slot,
         });
-        if (isOver()) return callEndedBeforeSave;
+        if (isOver()) {
+          // Once the call has ended, `saveAfterCall` has it.
+          if (!call.signal?.aborted && this.#options.bookingCalendar) return READ_AFTER_CALL;
+          forget();
+          return callEndedBeforeSave;
+        }
+        if ("isUnread" in read && read.isUnread && !hasFailed) {
+          ask.hasFailed = true;
+          return NOT_CHECKED;
+        }
+        forget();
         if ("refused" in read) return read.refused;
-        const { settled, errand } = read;
-        if (!isSlot(args, settled))
-          return notSaved({
-            settled: { start: settled.start, end: settled.end },
-            note: "They settled on this time and not on the one that you gave. Save this one if it is what you both meant, or clear it up with the caller.",
-          });
 
+        const { errand } = read;
         if (errand && inbound) inbound.matchedErrandId = errand.errandId;
         // What they say from now on is after the appointment, like any later change to it.
         calendarStillAuthorized = () =>
           !isOver() &&
           (!errand || this.#store.getErrand(errand.errandId)?.state === "awaiting_venue_callback");
-        const save = (guard?: { calendarEventId: string }) =>
-          binding.invoke(name, args, { ...call, ...guard, calendarStillAuthorized });
-        const { isEndEstimated } = settled;
-        const noteEnd = isEndEstimated && this.#options.endEstimates?.(phoneSessionId);
-        const result = errand
-          ? await this.#saveEvent(errand.errandId, inbound, args, save, isEndEstimated)
-          : await save();
-        const end = noteEnd && savedEnd(result);
-        if (end) noteEnd(end);
-        return result;
+        return this.#saveAppointment(ask, {
+          read,
+          inbound,
+          notes: this.#options.incomingCall?.(phoneSessionId),
+          isLate: false,
+          save: (guard) =>
+            binding.invoke(name, args, { ...call, ...guard, calendarStillAuthorized }),
+        });
       },
     };
+  }
+
+  /** Saves what a call that came in settled, or what she gave if nobody could read that. */
+  async #saveAppointment(
+    { args, slot }: AppointmentAsk,
+    {
+      read: { settled, errand },
+      inbound,
+      notes,
+      isLate,
+      save,
+    }: {
+      read: ReadAppointment;
+      inbound: InboundCallbackSessionState | undefined;
+      notes: IncomingCallNotes | undefined;
+      /** The call is over, so only the report can say what came of it. */
+      isLate: boolean;
+      save: (guard?: { calendarEventId: string }) => ReturnType<OperatorToolBinding["invoke"]>;
+    },
+  ) {
+    const isUnchecked = !settled;
+    const tell = (state: LateSave["state"]) => {
+      if (isUnchecked || isLate) notes?.lateSave({ ...slot, state, isUnchecked });
+    };
+    if (isUnchecked && errand && inbound) inbound.isUnchecked = true;
+    try {
+      const result = errand
+        ? await this.#saveEvent(errand.errandId, inbound, args, save, settled?.isEndEstimated)
+        : await save();
+      const end = savedEnd(result);
+      if (end) {
+        if (settled?.isEndEstimated) notes?.endEstimated(end);
+        tell("saved");
+      } else if (!isDeduplicated(result)) tell(isUnconfirmed(result) ? "unconfirmed" : "failed");
+      return result;
+    } catch (error) {
+      tell("unconfirmed");
+      throw error;
+    }
+  }
+
+  /**
+   * An appointment that she asked for on a call which ended before anybody had read what was agreed.
+   * That is read once more over the whole call. If it still cannot be, the appointment is saved as she
+   * gave it. Called as the call ends, while it is still known.
+   */
+  saveAfterCall(
+    phoneSessionId: string,
+    eventsOfCall: () => Promise<readonly EventEnvelope[]>,
+  ): Promise<void> | undefined {
+    const ask = this.#appointmentAsks.get(phoneSessionId);
+    this.#appointmentAsks.delete(phoneSessionId);
+    if (!ask) return;
+    const inbound = this.#inboundCallbacksBySessionId.get(phoneSessionId);
+    const notes = this.#options.incomingCall?.(phoneSessionId);
+    let errandId: string | undefined;
+    const binding = this.#options.bookingCalendar?.(
+      phoneSessionId,
+      () =>
+        !this.#closed &&
+        (!errandId || this.#store.getErrand(errandId)?.state === "awaiting_venue_callback"),
+    );
+    if (!binding) return;
+
+    const done = (async () => {
+      const events = await eventsOfCall();
+      const turns = await this.#appointmentTurns(events);
+      const wait = this.#readingTime();
+      const [reading, found] = await Promise.all([
+        wait.for(this.#readAppointment(turns, phoneSessionId, wait.signal)),
+        inbound
+          ? wait.for(
+              this.#readCallBack(
+                inbound.callerNumberNormalized,
+                inbound.startedAt,
+                spokenOnCall(events),
+                phoneSessionId,
+                wait.signal,
+              ),
+            )
+          : null,
+      ]);
+      wait.end();
+      if (this.#closed) return;
+      // Nobody can be asked any more which of several errands it is for.
+      const read = this.#judgeAppointment([reading, found === "several" ? null : found], {
+        turns,
+        inbound,
+        slot: ask.slot,
+      });
+      if ("refused" in read)
+        return notes?.lateSave({ ...ask.slot, state: "unsettled", isUnchecked: false });
+
+      errandId = read.errand?.errandId;
+      if (errandId && inbound) inbound.matchedErrandId = errandId;
+      await this.#saveAppointment(ask, {
+        read,
+        inbound,
+        notes,
+        isLate: true,
+        save: (guard) =>
+          binding.invoke(paCalendarCreateEventToolName, ask.args, {
+            toolCallId: `after-call:${phoneSessionId}`,
+            ...guard,
+          }),
+      });
+    })().catch((error: unknown) => this.#options.onError?.(error));
+    if (inbound) inbound.lateSave = done;
+    return done;
   }
 
   /**
@@ -3188,57 +3378,87 @@ export class OutboundErrandOrchestrator {
       isOver,
       pendingTurns,
       signal,
+      slot,
     }: {
       inbound: InboundCallbackSessionState | undefined;
       isOver: () => boolean;
       pendingTurns: (() => Promise<unknown> | undefined) | undefined;
       signal: AbortSignal | undefined;
+      slot: Slot;
     },
-  ): Promise<
-    | { settled: SettledAppointment; errand: PhoneErrandRecord | undefined }
-    | { refused: Awaited<ReturnType<OperatorToolBinding["invoke"]>> }
-  > {
+  ): Promise<JudgedAppointment> {
     /** What is on record once the last words have been checked for the passphrase. */
     const heard = async () => {
       for (let last; last !== pendingTurns?.();) await (last = pendingTurns?.());
       return this.#options.readSessionEvents?.(phoneSessionId, "current") ?? [];
     };
+    const wait = this.#readingTime();
+    const stop = signal ? AbortSignal.any([signal, wait.signal]) : wait.signal;
+
+    let turns: AppointmentCall["turns"] = [];
+    let read: [AppointmentReading | undefined, FoundCallBack] = [undefined, undefined];
+    let events = await heard();
+    for (let said = -1; said !== callerTurns(events).length; events = await heard()) {
+      said = callerTurns(events).length;
+      turns = await this.#appointmentTurns(events);
+      read = await Promise.all([
+        wait.for(this.#readAppointment(turns, phoneSessionId, stop)),
+        inbound ? wait.for(this.#findOnCall(inbound, events)) : null,
+      ]);
+      if (wait.signal.aborted || isOver()) break;
+    }
+    wait.end();
+    return this.#judgeAppointment(read, { turns, inbound, slot });
+  }
+
+  /** How long somebody waits for what is read of a call. */
+  #readingTime() {
     const tooLong = new AbortController();
-    const { promise: noAnswer, resolve } = Promise.withResolvers<undefined>();
+    const { promise: isOver, resolve } = Promise.withResolvers<undefined>();
     const timer = setTimeout(() => {
       tooLong.abort();
       resolve(undefined);
     }, this.#options.callBackWaitMs ?? CALL_BACK_WAIT_MS);
-    const stop = signal ? AbortSignal.any([signal, tooLong.signal]) : tooLong.signal;
+    return {
+      signal: tooLong.signal,
+      for: <T>(answer: Promise<T>) => Promise.race([answer, isOver]),
+      end: () => clearTimeout(timer),
+    };
+  }
 
-    let turns: AppointmentCall["turns"] = [];
-    let read: [AppointmentReading | undefined, FoundCallBack] | undefined;
-    let events = await heard();
-    for (let said = -1; said !== callerTurns(events).length; events = await heard()) {
-      said = callerTurns(events).length;
-      turns = (await this.#scrubbedTurns(events)).map(({ speaker, text }, index) => ({
-        turn: index + 1,
-        speaker: speaker === "assistant" ? speaker : "caller",
-        text,
-      }));
-      read = await Promise.race([
-        Promise.all([
-          this.#readAppointment(turns, phoneSessionId, stop),
-          inbound ? this.#findOnCall(inbound, events) : null,
-        ]),
-        noAnswer,
-      ]);
-      if (!read || isOver()) break;
-    }
-    clearTimeout(timer);
-    const [reading, errand] = read ?? [];
-    if (!reading || errand === undefined) return { refused: NOT_CHECKED };
-    if (errand === "several")
+  async #appointmentTurns(events: readonly EventEnvelope[]): Promise<AppointmentCall["turns"]> {
+    return (await this.#scrubbedTurns(events)).map(({ speaker, text }, index) => ({
+      turn: index + 1,
+      speaker: speaker === "assistant" ? speaker : "caller",
+      text,
+    }));
+  }
+
+  /** Compares what was read with what the daemon knows itself. */
+  #judgeAppointment(
+    [reading, found]: [AppointmentReading | undefined, FoundCallBack],
+    {
+      turns,
+      inbound,
+      slot,
+    }: {
+      turns: AppointmentCall["turns"];
+      inbound: InboundCallbackSessionState | undefined;
+      /** The times that she wants to save. */
+      slot: Slot;
+    },
+  ): JudgedAppointment {
+    // Without a reading it is saved as she gave it, for no errand in that case.
+    if (found === "several" && reading)
       return {
         refused: notSaved({
           missing: "Which of several open matters they ring about. Ask without naming any.",
         }),
       };
+    // If nobody can tell now, what was found earlier on the call stands.
+    const earlier = inbound?.matchedErrandId && this.#store.getErrand(inbound.matchedErrandId);
+    const standing = earlier && earlier.state === "awaiting_venue_callback" ? earlier : undefined;
+    const errand = found === undefined ? standing : found === "several" ? undefined : found;
     if (errand && callbackMandate(errand.brief)?.action !== "transaction")
       return {
         refused: {
@@ -3247,6 +3467,7 @@ export class OutboundErrandOrchestrator {
             "This is about something that the owner only wanted to ask, so no appointment may be saved for it. Tell the caller that you will pass it on.",
         },
       };
+    if (!reading) return { settled: undefined, errand: errand ?? undefined, isUnread: true };
     if (reading.appointment === "none")
       return { refused: notSaved({ missing: "No appointment has been made on this call." }) };
     if (reading.appointment === "unclear")
@@ -3255,11 +3476,14 @@ export class OutboundErrandOrchestrator {
       return {
         refused: notSaved({ missing: "A clear word of the caller's on the day and time." }),
       };
-    if (Date.parse(reading.start) <= this.#now().getTime())
+    if (!isSlot(slot, reading))
       return {
-        refused: notSaved({ missing: `A time that is still to come. ${reading.start} is over.` }),
+        refused: notSaved({
+          settled: { start: reading.start, end: reading.end },
+          note: "They settled on this time and not on the one that you gave. Save this one if it is what you both meant, or clear it up with the caller.",
+        }),
       };
-    return { settled: reading, errand: errand ?? undefined };
+    return { settled: reading, errand: errand ?? undefined, isUnread: found === undefined };
   }
 
   async #readAppointment(
@@ -3357,8 +3581,7 @@ export class OutboundErrandOrchestrator {
           updatedAt: completedAt,
         });
       } else {
-        if (session && result && typeof result === "object" && "unconfirmed" in result)
-          session.saveUnconfirmed = true;
+        if (session && isUnconfirmed(result)) session.saveUnconfirmed = true;
         this.#store.failEffect(effectKey);
       }
       return result;
@@ -3519,15 +3742,16 @@ export class OutboundErrandOrchestrator {
   #calendarResult(errandId: string, session?: CalendarSaves): OutboundCallOutcome["calendar"] {
     const effect = this.#store.getEffect(`calendar_upsert:${errandId}`);
     if (!effect) return undefined;
+    const unchecked = session?.isUnchecked && { isUnchecked: true };
     // Only one event is created per errand, so a later call may find an earlier one.
     if (effect.status === "completed")
       return session?.savedEvent
-        ? { status: "saved", ...session.savedEvent }
+        ? { status: "saved", ...session.savedEvent, ...unchecked }
         : { status: "earlier" };
     // Only the call that was turned down knows that nothing is there. A restart forgets it.
     const refused =
       effect.status === "failed" && session?.savesFor?.has(errandId) && !session.saveUnconfirmed;
-    return { status: refused ? "failed" : "unknown" };
+    return refused ? { status: "failed" } : { status: "unknown", ...unchecked };
   }
 
   /** Queued owner callbacks waiting for an active cellular call to hang up before dialing Bex. */
@@ -7168,6 +7392,7 @@ export class OutboundErrandOrchestrator {
           events,
           input.phoneSessionId,
         );
+        await inboundState?.lateSave;
         await this.#savesRecorded(inboundState);
         const foundOnCall = inboundState?.matchedErrandId;
         if (found && found !== "several") matchedErrand = found;

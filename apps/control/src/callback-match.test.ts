@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, mock, test } from "bun:test";
+import type { OperatorToolBinding } from "@overseer/operator-contract";
 import {
   type EventEnvelope,
   type PhoneErrandBriefSnapshot,
@@ -11,6 +12,7 @@ import type { AppointmentCall, AppointmentReading } from "./booking-reader.ts";
 import type { CallBack, CallBackReader, CallBackReading } from "./callback-reader.ts";
 import { makeSettings, ringsAbout, settlesOn } from "./outbound-errand-fixture.ts";
 import {
+  type LateSave,
   matchPendingCallbackToolName,
   OutboundErrandOrchestrator,
   type OutboundErrandOrchestratorOptions,
@@ -89,9 +91,21 @@ function ring(
   const read: CallBack[] = [];
   const errors: unknown[] = [];
   const saved: unknown[] = [];
+  const late: LateSave[] = [];
+  const estimates: string[] = [];
   let calendarAnswers: Promise<void> | undefined;
   let mayStillSave: (() => boolean) | undefined;
   const { readCallBack } = options;
+  const calendarOf = (isAuthorized?: () => boolean): OperatorToolBinding => ({
+    tools: [],
+    invoke: async (_name, args, { calendarStillAuthorized = isAuthorized }) => {
+      saved.push(args);
+      mayStillSave = calendarStillAuthorized;
+      await calendarAnswers;
+      const { start, end } = args as typeof SLOT;
+      return { kind: "untrusted", source: "pa_calendar", data: { eventId: "saved", start, end } };
+    },
+  });
   const orch = new OutboundErrandOrchestrator({
     getPhoneLineSettings: () => makeSettings(),
     readSessionEvents: () => events,
@@ -102,6 +116,11 @@ function ring(
       verdict: "answered",
       evidence: turns.findLastIndex(({ speaker }) => speaker === "venue"),
       commitment: "none",
+    }),
+    bookingCalendar: (_id, isAuthorized) => calendarOf(isAuthorized),
+    incomingCall: () => ({
+      endEstimated: (end) => estimates.push(end),
+      lateSave: (save) => late.push(save),
     }),
     ...options,
     ...(readCallBack && {
@@ -136,21 +155,19 @@ function ring(
   const call = { phoneSessionId: "line", callerNumber: number };
   orch.matchInboundCallbackContext({ ...call, locale });
   const tool = orch.bindPendingCallbackTool({ sessionId: "line", isCurrent: () => true })!;
-  const calendar = orch.wrapPhoneCalendarBinding("line", {
-    tools: [],
-    invoke: async (_name, args, { calendarStillAuthorized }) => {
-      saved.push(args);
-      mayStillSave = calendarStillAuthorized;
-      await calendarAnswers;
-      const { start, end } = args as typeof SLOT;
-      return { kind: "untrusted", source: "pa_calendar", data: { eventId: "saved", start, end } };
-    },
+  let isLineUp = true;
+  const calendar = orch.wrapPhoneCalendarBinding("line", calendarOf(), {
+    isCurrent: () => isLineUp,
+    pendingTurns: () => undefined,
   });
   return {
     orch,
     read,
     errors,
     saved,
+    /** What the report hears of appointments that were not read in time, and of ends she chose. */
+    late,
+    estimates,
     /** Whether a save that is under way may still reach the calendar. */
     mayStillSave: () => mayStillSave?.(),
     /** The calendar keeps its answer back until the returned function runs. */
@@ -162,13 +179,23 @@ function ring(
     says: (line: string) => void events.push(turn(line)),
     match: (args: object = { topic: "their call" }) =>
       tool.invoke(matchPendingCallbackToolName, args, { toolCallId: "match" }),
-    save: (slot = { start: "2027-01-07T16:00:00Z", end: "2027-01-07T16:30:00Z" }) =>
+    save: (
+      slot = { start: "2027-01-07T16:00:00Z", end: "2027-01-07T16:30:00Z" },
+      signal?: AbortSignal,
+    ) =>
       calendar.invoke(
         paCalendarCreateEventToolName,
         { title: "Visit", ...slot },
-        { toolCallId: "save" },
+        { toolCallId: "save", ...(signal && { signal }) },
       ),
-    end: () => orch.handleInboundCallEnded({ ...call, events }),
+    /** The errand takes what the call answered, once a save that was left has been dealt with. */
+    async end() {
+      isLineUp = false;
+      const left = orch.saveAfterCall("line", async () => events);
+      const settled = await orch.handleInboundCallEnded({ ...call, events });
+      await left;
+      return settled;
+    },
   };
 }
 
@@ -773,11 +800,6 @@ describe("an appointment that a caller wants saved", () => {
     ["she named the time herself", { readAppointment: evidence({ callerTurn: 1 }) }, "clear word"],
     ["nobody said that", { readAppointment: evidence({ callerTurn: 9 }) }, "clear word"],
     ["the offer came later", { readAppointment: evidence({ offerTurn: 3 }) }, "clear word"],
-    [
-      "that time is over",
-      { readAppointment: evidence({ start: "2026-12-29T17:00:00Z", end: "2026-12-29T18:00:00Z" }) },
-      "is over",
-    ],
     ["it could be several errands", { readCallBack: async () => "several" }, "Which of several"],
     [
       "nobody could tell the errand",
@@ -823,6 +845,220 @@ describe("an appointment that a caller wants saved", () => {
     });
     expect(await line.save(SLOT)).toMatchObject({ kind: "denied" });
     expect(line.saved).toEqual([]);
+  });
+
+  test("is not saved at a time that is over, or without one, and nobody has to read that", async () => {
+    const readAppointment = mock(settled);
+    const line = ring(["optician"], { readCallBack: ringsAbout(), readAppointment }, OFFER);
+    line.says("C: Yes.");
+    for (const slot of [
+      { start: "2026-12-29T17:00:00Z", end: "2026-12-29T18:00:00Z" },
+      { start: "tomorrow at five", end: "" },
+    ])
+      expect(await line.save(slot)).toMatchObject({ data: { saved: false } });
+    await line.end();
+    expect(readAppointment).not.toHaveBeenCalled();
+    expect([line.saved, line.late]).toEqual([[], []]);
+  });
+
+  describe("that nobody can read", () => {
+    type Readers = Partial<OutboundErrandOrchestratorOptions>;
+    const matched = { readCallBack: ringsAbout(), readAppointment: settled };
+    const DOWN: [string, Readers][] = [
+      ["the reader has no answer", { readAppointment: async () => undefined }],
+      ["the reader fails", { readAppointment: () => Promise.reject(new Error("Down")) }],
+      ["there is no reader", { readAppointment: undefined }],
+    ];
+    const UNCHECKED = "It was not checked against what was said on the call.";
+    const reportOf = ({ orch }: ReturnType<typeof ring>) =>
+      orch.store.listInboxItems({ nowIso: NOW.toISOString() })[0]?.summary;
+
+    test.each(DOWN)("is saved as she gave it when she asks again and %s", async (_what, down) => {
+      const line = ring(["optician"], { ...matched, ...down }, OFFER, "C: Yes.");
+      expect(await line.save(SLOT)).toMatchObject({ kind: "denied" });
+      expect([line.saved, line.late]).toEqual([[], []]);
+      expect(await line.save(SLOT)).toMatchObject({ data: { eventId: "saved" } });
+      expect(line.late).toEqual([{ ...SLOT, state: "saved", isUnchecked: true }]);
+      expect(line.orch.getErrand("optician")?.calendarEventId).toBe("saved");
+      expect(await line.end()).toMatchObject({ errandId: "optician" });
+      expect(line.saved).toHaveLength(1);
+      expect(reportOf(line)).toContain(UNCHECKED);
+    });
+
+    test("is saved as she gave it when the reader takes too long twice", async () => {
+      const clock = stoppedClock();
+      cleanups.push(() => clock[Symbol.dispose]());
+      let asked = 0;
+      const readAppointment = () => {
+        asked++;
+        return new Promise<never>(() => {});
+      };
+      const line = ring(
+        ["optician"],
+        { ...matched, callBackWaitMs: 1, readAppointment },
+        OFFER,
+        "C: Yes.",
+      );
+      const answers: unknown[] = [];
+      for (const ask of [1, 2]) {
+        const saving = line.save(SLOT);
+        await until(() => asked === ask);
+        await clock.pass(1);
+        answers.push(await saving);
+      }
+      expect(answers).toMatchObject([{ kind: "denied" }, { data: { eventId: "saved" } }]);
+      expect(line.late).toEqual([{ ...SLOT, state: "saved", isUnchecked: true }]);
+    });
+
+    test.each(DOWN)("is saved once the call is over if %s", async (_what, down) => {
+      const line = ring(["optician"], { ...matched, ...down }, OFFER, "C: Yes.");
+      await line.save(SLOT);
+      expect(await line.end()).toMatchObject({ errandId: "optician" });
+      expect(line.saved).toMatchObject([SLOT]);
+      expect(line.late).toEqual([{ ...SLOT, state: "saved", isUnchecked: true }]);
+      expect(reportOf(line)).toContain(UNCHECKED);
+    });
+
+    test.each([
+      ["she asks again", true],
+      ["the call is over", false],
+    ])("is saved for somebody who rings about no errand when %s", async (_when, asksAgain) => {
+      const line = ring([], { readAppointment: async () => undefined }, OFFER, "C: Yes.");
+      await line.save(SLOT);
+      if (asksAgain) await line.save(SLOT);
+      await line.end();
+      expect(line.saved).toMatchObject([SLOT]);
+      expect(line.late).toEqual([{ ...SLOT, state: "saved", isUnchecked: true }]);
+    });
+
+    test("is saved for no errand if only that cannot be told, and what was agreed still counts", async () => {
+      const line = ring(
+        ["optician"],
+        { ...matched, readCallBack: async () => undefined },
+        OFFER,
+        "C: Yes.",
+      );
+      const later = { ...SLOT, end: new Date(2026, 11, 31, 18, 30).toISOString() };
+      expect(await line.save(later)).toMatchObject({ data: { saved: false, settled: SLOT } });
+      expect(await line.save(SLOT)).toMatchObject({ kind: "denied" });
+      expect(await line.save(SLOT)).toMatchObject({ data: { eventId: "saved" } });
+      expect(line.late).toEqual([]);
+      expect(line.orch.getErrand("optician")?.calendarEventId).toBeFalsy();
+    });
+
+    const readings = (...answers: (AppointmentReading | undefined)[]) => ({
+      ...matched,
+      readAppointment: async () => answers.shift(),
+    });
+    const NONE = { appointment: "none" } as const;
+    const YES = { appointment: "settled", ...SLOT, isEndEstimated: false, callerTurn: 2 } as const;
+
+    test("is still refused as soon as it is read that nobody agreed", async () => {
+      const line = ring(["optician"], readings(undefined, NONE, undefined), OFFER, "C: No.");
+      await line.save(SLOT);
+      expect(await line.save(SLOT)).toMatchObject({ data: { saved: false } });
+      // That was the answer, so the next failure is a first one again.
+      expect(await line.save(SLOT)).toMatchObject({ kind: "denied" });
+      expect(line.saved).toEqual([]);
+    });
+
+    test.each<[string, AppointmentReading, LateSave["state"], number]>([
+      ["was settled", YES, "saved", 1],
+      ["was not", NONE, "unsettled", 0],
+      ["was for another time", { ...YES, end: YES.start }, "unsettled", 0],
+    ])(
+      "is read once more after the call, and that it %s counts",
+      async (_, reading, state, saves) => {
+        const line = ring(["optician"], readings(undefined, reading), OFFER, "C: Yes.");
+        await line.save(SLOT);
+        await line.end();
+        expect(line.saved).toHaveLength(saves);
+        expect(line.late).toEqual([{ ...SLOT, state, isUnchecked: false }]);
+      },
+    );
+
+    test("is not saved for an errand that only asks something", async () => {
+      const line = ring(["optician"], readings(), OFFER, "C: Yes.");
+      const { brief } = line.orch.getErrand("optician")!;
+      line.orch.store.updateErrand("optician", {
+        brief: { ...brief!, mandate: { action: "information" } },
+        updatedAt: NOW.toISOString(),
+      });
+      for (let ask = 0; ask < 2; ask++) await line.save(SLOT);
+      await line.end();
+      expect(line.saved).toEqual([]);
+    });
+
+    test("is saved for no errand if it could be several and nobody can be asked any more", async () => {
+      const readCallBack = async () => "several" as const;
+      for (const reading of [undefined, YES]) {
+        const line = ring(["optician"], { ...readings(undefined, reading), readCallBack }, OFFER);
+        line.says("C: Yes.");
+        await line.save(SLOT);
+        await line.end();
+        expect(line.saved).toMatchObject([SLOT]);
+        expect(line.late).toEqual([{ ...SLOT, state: "saved", isUnchecked: !reading }]);
+        expect(line.orch.getErrand("optician")?.calendarEventId).toBeFalsy();
+      }
+    });
+
+    test("is not lost if the call ends while it is being read", async () => {
+      const first = Promise.withResolvers<undefined>();
+      const asked: number[] = [];
+      const line = ring(
+        ["optician"],
+        {
+          ...matched,
+          readAppointment: async ({ turns }) => {
+            if (asked.push(turns.length) === 1) return first.promise;
+            return undefined;
+          },
+        },
+        OFFER,
+        "C: Yes.",
+      );
+      const saving = line.save(SLOT);
+      await until(() => asked.length === 1);
+      const ended = line.end();
+      first.resolve(undefined);
+      expect(await saving).toMatchObject({
+        kind: "denied",
+        reason: expect.stringContaining("report"),
+      });
+      await ended;
+      expect(line.saved).toMatchObject([SLOT]);
+      expect(line.late).toEqual([{ ...SLOT, state: "saved", isUnchecked: true }]);
+    });
+
+    test("is not saved after the call if the request was cancelled", async () => {
+      const cancel = new AbortController();
+      const line = ring([], { readAppointment: async () => void cancel.abort() }, OFFER);
+      expect(await line.save(SLOT, cancel.signal)).toMatchObject({ kind: "denied" });
+      await line.end();
+      expect([line.saved, line.late]).toEqual([[], []]);
+    });
+
+    test("leaves nothing to save once it is saved or refused", async () => {
+      for (const reading of [YES, NONE]) {
+        const line = ring(["optician"], readings(reading), OFFER, "C: Yes.");
+        await line.save(SLOT);
+        const before = line.saved.length;
+        await line.end();
+        expect(line.saved).toHaveLength(before);
+        expect(line.late).toEqual([]);
+      }
+    });
+
+    test.each([
+      ["failed", { kind: "unavailable", reason: "Down" }],
+      ["unconfirmed", { kind: "unavailable", reason: "Sent", unconfirmed: true }],
+    ] as const)("tells the owner if the calendar's answer is %s", async (state, answer) => {
+      const bookingCalendar = () => ({ tools: [], invoke: async () => answer });
+      const line = ring([], { readAppointment: async () => undefined, bookingCalendar }, OFFER);
+      await line.save(SLOT);
+      await line.end();
+      expect(line.late).toEqual([{ ...SLOT, state, isUnchecked: true }]);
+    });
   });
 
   test("an error of the reader is told to the daemon and saves nothing", async () => {
@@ -889,13 +1125,11 @@ describe("an appointment that a caller wants saved", () => {
   });
 
   test("an end that nobody named is hers to choose, and the owner is told that it is an estimate", async () => {
-    const estimates: unknown[] = [];
     const line = ring(
       ["optician"],
       {
         readCallBack: ringsAbout(),
         readAppointment: settlesOn({ ...SLOT, end: SLOT.start }, true),
-        endEstimates: (sessionId) => (end) => estimates.push([sessionId, end]),
       },
       OFFER,
       "C: Yes.",
@@ -904,7 +1138,7 @@ describe("an appointment that a caller wants saved", () => {
       data: { saved: false },
     });
     expect(await line.save(SLOT)).toMatchObject({ data: { eventId: "saved" } });
-    expect(estimates).toEqual([["line", SLOT.end]]);
+    expect(line.estimates).toEqual([SLOT.end]);
     await line.end();
     const report = line.orch.store.listInboxItems({ nowIso: NOW.toISOString() })[0];
     expect(report?.summary).toContain("Nobody said when it ends, so the end is an estimate.");

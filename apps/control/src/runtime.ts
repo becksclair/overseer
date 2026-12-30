@@ -4373,13 +4373,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     );
   /** A phone call will not go on. An errand takes what it answered, or the owner gets a report. */
   const phoneCallOver = (sessionId: string, connection: OpenAiConnection) => {
+    const callId = callIdForUsage(connection);
+    const lateSave = outboundErrands?.saveAfterCall(sessionId, async () => {
+      await allSaved(sessionId).catch(() => undefined);
+      return eventsOfCall(ledger, sessionId, callId);
+    });
     if (!outboundErrands?.activeCallForSession(sessionId)) wrapUpCallback(sessionId);
     if (!connection.incomingCallId) return;
-    const wrapUp = callbackWrapUps.get(callIdForUsage(connection));
+    const wrapUp = callbackWrapUps.get(callId);
     void incomingCalls
       .ended(
         connection.incomingCallId,
-        Promise.all([allSaved(sessionId), allTaken(sessionId), wrapUp]),
+        Promise.all([allSaved(sessionId), allTaken(sessionId), wrapUp, lateSave]),
         connection.voiceTrouble,
       )
       .catch((error: unknown) => options.onError?.(error));
@@ -14359,9 +14364,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       readBooking: options.readBooking,
       readCallBack: options.readCallBack,
       readAppointment: options.readAppointment,
-      endEstimates: (sessionId) => {
+      incomingCall: (sessionId) => {
         const callId = openAiConnections.get(sessionId)?.incomingCallId;
-        return callId === undefined ? undefined : (end) => incomingCalls.endEstimated(callId, end);
+        if (callId === undefined) return;
+        return {
+          endEstimated: (end) => incomingCalls.endEstimated(callId, end),
+          lateSave: (save) => incomingCalls.lateSave(callId, save),
+        };
       },
       summarizeCall: options.summarizeCall,
       writeCallWork: options.writeCallWork,

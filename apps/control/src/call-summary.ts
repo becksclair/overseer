@@ -63,6 +63,8 @@ export type IncomingCall = Readonly<{
    * that it did not settle. They read that below the report.
    */
   hasOpenErrand?: boolean;
+  /** What became of an appointment that she asked to save. The owner reads it below the report. */
+  lateSaves?: readonly string[];
 }>;
 
 /** What somebody who rang wanted. An unwanted call takes no more than a sentence. */
@@ -192,7 +194,7 @@ export const createCallSummarizer =
     );
 
 const incomingPrompt = (
-  { assistant, afterCall, hasOpenErrand }: IncomingCall,
+  { assistant, afterCall, hasOpenErrand, lateSaves }: IncomingCall,
   locale: VoiceLocale,
 ) =>
   [
@@ -216,6 +218,11 @@ const incomingPrompt = (
     ...(hasOpenErrand
       ? [
           "The owner still waits for an answer about something that they had asked for, and reads that right below your text.",
+        ]
+      : []),
+    ...(lateSaves
+      ? [
+          `"lateSaves" is what became of an appointment after everything else here. The owner reads it right below your text, so do not repeat it, and say nothing that it contradicts.`,
         ]
       : []),
     `End with what is still open for the owner.${afterCall?.isStillAtWork || hasOpenErrand ? "" : " If nothing is, say plainly that they need do nothing and need not ring back."}`,

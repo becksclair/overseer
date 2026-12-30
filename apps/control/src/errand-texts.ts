@@ -132,6 +132,7 @@ const EN = {
     unconfirmed: "The booking itself is not confirmed, so check whether the event should stay.",
     checkTime: "Check that its time still matches.",
     endEstimated: "Nobody said when it ends, so the end is an estimate.",
+    unchecked: "It was not checked against what was said on the call.",
   },
   title: {
     outcome: {
@@ -480,6 +481,7 @@ const ES: ErrandTexts = {
     unconfirmed: "La reserva en sí no está confirmada, así que mira si el evento debe quedarse.",
     checkTime: "Comprueba que la hora sigue siendo la misma.",
     endEstimated: "Nadie dijo cuándo termina, así que la hora de fin es una estimación.",
+    unchecked: "No se ha comprobado con lo que se dijo en la llamada.",
   },
   title: {
     outcome: {
