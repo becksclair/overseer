@@ -272,14 +272,12 @@ function callbackAndBrief(input: {
   const lines: string[] = [];
   const trimmedCallbackHint = input.inboundCallbackHint?.trim();
   if (input.callDirection === "inbound" && trimmedCallbackHint) {
-    lines.push("", "### Pending Callback Handling (Non-Disclosing)", trimmedCallbackHint);
-    // An Italian call back is read only after it, and its hint says what to do instead.
-    if (input.locale !== "it-IT")
-      lines.push(
-        input.locale === "es-ES"
-          ? "- Si te devuelven una llamada, delega match_pending_callback solo con lo que te haya dicho quien llama. Una búsqueda en los recuerdos no lo sustituye. Una vez encontrada la gestión, reúne todas las respuestas que falten. Si algo no queda claro, pregunta por separado la fecha exacta con el mes, la hora y el código que se haya pedido. Repite con naturalidad los datos finales y la referencia del encargo, para que te corrijan si hace falta, antes de despedirte. Al colgar, el sistema actualiza el seguimiento que ya existe: no crees otra nota ni otra reserva solo para dejarlo anotado."
-          : "- For a return call, delegate match_pending_callback using only what the caller supplied. Do not substitute a memory search. Once matched, collect every missing answer. Ask for an exact date including month, time and any requested code separately if unclear. Read the final details and job reference back naturally for correction before saying goodbye. The host updates the existing follow-up after hangup; do not create another note or booking just to record an update.",
-      );
+    lines.push(
+      "",
+      "### Pending Callback Handling (Non-Disclosing)",
+      trimmedCallbackHint,
+      ON_A_CALL_BACK[input.locale],
+    );
   }
   const trimmedBrief = input.outboundBrief?.trim();
   if (trimmedBrief) {
@@ -287,6 +285,14 @@ function callbackAndBrief(input: {
   }
   return lines;
 }
+
+const ON_A_CALL_BACK: CallLanguageCatalog<string> = {
+  en: "- For a return call, delegate match_pending_callback using only what the caller supplied. Do not substitute a memory search. Once matched, collect every missing answer. Ask for an exact date including month, time and any requested code separately if unclear. Read the final details and job reference back naturally for correction before saying goodbye. The host updates the existing follow-up after hangup; do not create another note or booking just to record an update.",
+  "es-ES":
+    "- Si te devuelven una llamada, delega match_pending_callback solo con lo que te haya dicho quien llama. Una búsqueda en los recuerdos no lo sustituye. Una vez encontrada la gestión, reúne todas las respuestas que falten. Si algo no queda claro, pregunta por separado la fecha exacta con el mes, la hora y el código que se haya pedido. Repite con naturalidad los datos finales y la referencia del encargo, para que te corrijan si hace falta, antes de despedirte. Al colgar, el sistema actualiza el seguimiento que ya existe: no crees otra nota ni otra reserva solo para dejarlo anotado.",
+  "it-IT":
+    "- Se è un locale che richiama, delega match_pending_callback solo con quello che ti ha detto chi chiama. Una ricerca nei ricordi non lo sostituisce. Una volta trovata la commissione, fatti dare tutte le risposte che mancano. Se qualcosa non è chiaro, chiedi separatamente la data esatta con il mese, l'ora e il codice che serve. Prima di salutare ripeti con naturalezza i dati definitivi e il riferimento della commissione, così ti possono correggere. A telefonata finita il sistema aggiorna la commissione già aperta: non creare un altro appunto né un'altra prenotazione solo per tenerne traccia.",
+};
 
 const CALL_CONTROLS: CallLanguageCatalog<string> = {
   en: "- Phone call controls available: `end_phone_call` (to hang up cleanly when done or refusing spam/scam) and `send_dtmf` (to press IVR menu digits).",

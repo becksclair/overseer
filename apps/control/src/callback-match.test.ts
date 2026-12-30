@@ -83,6 +83,7 @@ function ring(
   const read: CallBack[] = [];
   const errors: unknown[] = [];
   const saved: unknown[] = [];
+  let calendarAnswers: Promise<void> | undefined;
   const { readCallBack } = options;
   const orch = new OutboundErrandOrchestrator({
     getPhoneLineSettings: () => makeSettings(),
@@ -132,6 +133,7 @@ function ring(
     tools: [],
     invoke: async (_name, args) => {
       saved.push(args);
+      await calendarAnswers;
       return { kind: "untrusted", source: "pa_calendar", data: { eventId: "saved" } };
     },
   });
@@ -140,6 +142,12 @@ function ring(
     read,
     errors,
     saved,
+    /** The calendar keeps its answer back until the returned function runs. */
+    holdCalendar() {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      calendarAnswers = promise;
+      return resolve;
+    },
     says: (line: string) => void events.push(turn(line)),
     match: (args: object = { topic: "their call" }) =>
       tool.invoke(matchPendingCallbackToolName, args, { toolCallId: "match" }),
@@ -153,6 +161,11 @@ function ring(
   };
 }
 
+/** Tomorrow from 17:00 to 17:30. */
+const SLOT = {
+  start: new Date(2026, 11, 31, 17).toISOString(),
+  end: new Date(2026, 11, 31, 17, 30).toISOString(),
+};
 const HELLO = "A: Hello, who's calling?";
 const EYE_TEST = "C: It's Dan from Harbour Lane Opticians, ringing back about the eye test.";
 
@@ -217,15 +230,35 @@ describe("a caller whose words show which errand they ring about", () => {
     expect(line.read).toHaveLength(2);
   });
 
-  test("agrees to nothing in Italian, where the answer is only read after the call", async () => {
-    const line = ring(
-      ["sarta"],
-      { locale: "it-IT", readCallBack: ringsAbout() },
-      "C: Per il cappotto sono trentacinque euro.",
+  test("may be told in any language what the owner still wants to know, and nothing else", async () => {
+    const cues = await Promise.all(
+      (["optician", "cerrajero", "sarta"] as const).map(async (venue) => {
+        const locale = ({ optician: "en", cerrajero: "es-ES", sarta: "it-IT" } as const)[venue];
+        const line = ring(
+          [venue],
+          { locale, readCallBack: ringsAbout() },
+          "C: About your request.",
+        );
+        line.orch.store.updateErrand(venue, {
+          acceptedTerms: { price: "35 euros" },
+          brief: {
+            ...line.orch.getErrand(venue)!.brief!,
+            mandate: {
+              action: "transaction",
+              requested: ["price", "date", "etaOrTime", "confirmationReference"],
+            },
+          },
+        });
+        const { data } = (await line.match()) as { data: { safePendingQuestion: string } };
+        return data.safePendingQuestion;
+      }),
     );
-    expect(await line.match()).toMatchObject({
-      data: { matched: true, safePendingQuestion: expect.stringContaining("Agree to nothing") },
-    });
+    expect(new Set(cues).size).toBe(1);
+    expect(cues[0]).toContain(
+      "the appointment date and the appointment time and the confirmation code.",
+    );
+    // An earlier call had that.
+    expect(cues[0]).not.toMatch(/price|35/u);
   });
 });
 
@@ -376,11 +409,6 @@ test("a later question that nobody could answer does not lose what was found bef
 describe("a reading that comes after its time", () => {
   const WRONG_NUMBER = "C: Oh, sorry, I have the wrong number.";
   const PIANO = "C: No, it's Pemberton Pianos, about tuning the upright.";
-  const SLOT = {
-    start: new Date(2026, 11, 31, 17).toISOString(),
-    end: new Date(2026, 11, 31, 17, 30).toISOString(),
-  };
-
   /**
    * Each reading waits until the test answers it with a venue, or with whatever a reader gives. The
    * time to wait for one goes by only in `tooLate`.
@@ -435,6 +463,25 @@ describe("a reading that comes after its time", () => {
       });
   };
 
+  /** The optician is matched and confirms the appointment. */
+  const matchesEyeTest = async (line: ReturnType<typeof answersByHand>) => {
+    const confirmed = "C: Yes, tomorrow from 17:00 to 17:30 it is.";
+    line.says(confirmed);
+    const matched = line.match({
+      topic: "their call",
+      confirmedAppointmentStatement: confirmed.slice(3),
+    });
+    await line.answer(0, "optician");
+    expect(await matched).toMatchObject({ data: { matched: true } });
+  };
+  /** The clock of these calls stands still. */
+  const DURING = [NOW.toISOString(), NOW.toISOString()] as const;
+  const savesEyeTest = async (line: ReturnType<typeof answersByHand>) => {
+    await matchesEyeTest(line);
+    expect(await line.save(SLOT)).toMatchObject({ data: { eventId: "saved" } });
+    expect(line.orch.getErrand("optician")?.calendarEventId).toBe("saved");
+  };
+
   test("does not make a wrong number the call back if nobody can read the whole call", async () => {
     const line = answersByHand(EYE_TEST);
     await line.tooLate();
@@ -464,16 +511,7 @@ describe("a reading that comes after its time", () => {
     ["and nobody can read the whole call", undefined, "optician"],
   ])("leaves the match from before it, %s", async (_, after, settled) => {
     const line = answersByHand(EYE_TEST, "C: Shall we say tomorrow from 17:00 to 17:30?");
-    const confirmed = "C: Yes, tomorrow from 17:00 to 17:30 it is.";
-    line.says(confirmed);
-    const matched = line.match({
-      topic: "their call",
-      confirmedAppointmentStatement: confirmed.slice(3),
-    });
-    await line.answer(0, "optician");
-    expect(await matched).toMatchObject({ data: { matched: true } });
-    expect(await line.save(SLOT)).toMatchObject({ data: { eventId: "saved" } });
-    expect(line.orch.getErrand("optician")?.calendarEventId).toBe("saved");
+    await savesEyeTest(line);
 
     line.says(PIANO);
     await line.tooLate();
@@ -482,6 +520,51 @@ describe("a reading that comes after its time", () => {
     expect((await ended)?.errandId).toBe(settled);
     isWaiting(line, "tuner");
     if (!settled) isWaiting(line, "optician");
+  });
+
+  test.each<Venue | undefined>(["tuner", undefined])(
+    "leaves both errands open if an appointment was saved for the one before (whole call: %s)",
+    async (after) => {
+      const line = answersByHand(EYE_TEST);
+      await savesEyeTest(line);
+
+      line.says(PIANO);
+      const other = line.match();
+      await line.answer(1, "tuner");
+      expect(await other).toMatchObject({ data: { matched: true } });
+      const ended = line.end();
+      await line.answer(2, after);
+      // The call is reported by itself then, and the report names the appointment.
+      expect(await ended).toBeUndefined();
+      isWaiting(line, "optician", "tuner");
+      expect(line.orch.store.openWithEventFrom(...DURING)).toMatchObject([
+        { errandId: "optician" },
+      ]);
+    },
+  );
+
+  test("waits for an appointment that is still being saved for the one before", async () => {
+    const line = answersByHand(EYE_TEST);
+    const release = line.holdCalendar();
+    await matchesEyeTest(line);
+    const saving = line.save(SLOT);
+    await until(() => !!line.saved.length);
+
+    line.says(PIANO);
+    const other = line.match();
+    await line.answer(1, "tuner");
+    await other;
+    const ended = line.end();
+    // What the report of the call can name, which is written then.
+    const named = ended.then(() => line.orch.store.openWithEventFrom(...DURING));
+    await line.answer(2, "tuner");
+    await Bun.sleep(0);
+    release();
+    expect(await ended).toBeUndefined();
+    expect(await named).toMatchObject([{ errandId: "optician" }]);
+    await saving;
+    isWaiting(line, "optician", "tuner");
+    expect(line.orch.getErrand("tuner")?.brief?.earlierCommitment).toBeUndefined();
   });
 
   test("counts for nobody once they have said more, and is stopped then", async () => {
@@ -503,6 +586,22 @@ describe("a reading that comes after its time", () => {
 });
 
 describe("an appointment that a caller wants saved", () => {
+  test.each([
+    ["en", "optician", "Yes, tomorrow from 17:00 to 17:30."],
+    ["es-ES", "cerrajero", "Sí, mañana de 17:00 a 17:30."],
+    ["it-IT", "sarta", "Sì, domani dalle 17:00 alle 17:30."],
+  ] as const)("is saved for the errand they ring about, in %s", async (locale, venue, said) => {
+    const line = ring([venue], { locale, readCallBack: ringsAbout() }, `C: ${said}`);
+    const args = { topic: "their call", confirmedAppointmentStatement: said };
+    expect(await line.match(args)).toMatchObject({ data: { matched: true } });
+    // Only at the time that they said.
+    expect(
+      await line.save({ ...SLOT, end: new Date(2026, 11, 31, 19).toISOString() }),
+    ).toMatchObject({ kind: "denied" });
+    expect(await line.save(SLOT)).toMatchObject({ data: { eventId: "saved" } });
+    expect(line.orch.getErrand(venue)?.calendarEventId).toBe("saved");
+  });
+
   test.each([STRANGE_NUMBER, "+390550000009"])(
     "is saved like any other if they ring about no errand (%s)",
     async (number) => {
