@@ -32,7 +32,7 @@ import {
   sendReviewOf,
   type ReviewedFiles,
 } from "./message-review.ts";
-import type { AskedByOwner, JobAsked } from "./owner-asked.ts";
+import type { AskedByOwner, OwnerAsked } from "./owner-asked.ts";
 import {
   containsOnePasswordReference,
   OnePasswordError,
@@ -548,7 +548,7 @@ export type PortableMcpCallAuthorization = ((invocation: {
    * The same for a worker that starts now. It works for this run also once Overseer asks for the
    * rest of the request, so that alone never makes a call of it a repeat.
    */
-  forThisRun?: ((asked?: JobAsked) => PortableMcpCallAuthorization) | undefined;
+  forThisRun?: ((asked?: OwnerAsked) => PortableMcpCallAuthorization) | undefined;
   /** Tells that a worker has taken the job that this is for, and which plugins it may use. */
   jobBegan?: ((plugins: readonly string[]) => void) | undefined;
   /** Whether what the owner asked for themselves can go without a card, if a worker is told so. */

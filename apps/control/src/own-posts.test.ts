@@ -168,10 +168,6 @@ async function bothReady() {
   return { ...both, goOn };
 }
 
-/** The messages of hers that this request shows as unread. */
-const unreadIn = (request: string) =>
-  [...lastBlock(request).matchAll(/\\"messageId\\":\\"([^\\]+)\\"/gu)].map(([, id]) => id!);
-
 describe("a worker that finishes while the owner is away", () => {
   test("reaches the chat once in her own words, with an alert", async () => {
     const { work, finish, leaves, posts, items, open, turns } = await asked();
@@ -210,55 +206,6 @@ describe("a worker that finishes while the owner is away", () => {
     expect(request.text).not.toContain("BEGIN WORKER RESULTS");
     expect(request.text).toContain(rule);
     expect(request.text).not.toContain("already_known");
-  });
-
-  describe("while an earlier message of hers is unread", () => {
-    const EARLIER = "I cannot tell yet when the bakery opens. It is in Rose Street.";
-    const NEWS = "The bakery in Rose Street opens at nine.";
-    /** She wrote to them, they did not read it, and something else has ended since. */
-    async function wroteBefore(...steps: Step[]) {
-      const { work, finish, leaves, ...rest } = await asked();
-      await leaves();
-      work.follow([writes(EARLIER)]);
-      finish();
-      await until(() => rest.posts().length > 0 && rest.open().length === 0);
-      const goOn = work.holdWorkers();
-      const desk = await work.owner("mac", undefined, CARDS);
-      await desk.say("again", "Look again", [], [looksUp("Note it once more"), { says: "Yes." }]);
-      desk.socket.close();
-      await until(() => !work.runtime.appConnected("mac"));
-      work.follow(steps);
-      goOn();
-      await until(() => rest.open().length === 0);
-      const states = () =>
-        Object.fromEntries(rest.items().map(({ summary, state }) => [summary, state]));
-      return { ...rest, states };
-    }
-    const replacing =
-      (ids: (request: string) => string[]): Step =>
-      (request) =>
-        (writes(NEWS, { replaces: ids(request) }) as (request: string) => Call)(request);
-
-    test("the one that hers makes out of date is unread no more, and stays in the chat", async () => {
-      const { turns, posts, states } = await wroteBefore(replacing(unreadIn));
-      expect(lastBlock(turns().at(-1)!.text)).toContain(EARLIER);
-      expect(states()).toEqual({ [NEWS]: "unread", [EARLIER]: "read" });
-      expect(posts()).toEqual([EARLIER, NEWS]);
-    });
-
-    test("one that she does not name stays unread", async () => {
-      const { states } = await wroteBefore(writes(NEWS));
-      expect(states()).toEqual({ [NEWS]: "unread", [EARLIER]: "unread" });
-    });
-
-    test("she can replace nothing that she was not shown", async () => {
-      const { posts, states } = await wroteBefore(
-        replacing(() => ["another"]),
-        replacing(unreadIn),
-      );
-      expect(posts()).toEqual([EARLIER, NEWS]);
-      expect(states()).toEqual({ [NEWS]: "unread", [EARLIER]: "read" });
-    });
   });
 
   test("is known on their other devices, and ends nothing that memory may keep", async () => {
