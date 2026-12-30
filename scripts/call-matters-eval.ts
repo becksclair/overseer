@@ -797,7 +797,7 @@ async function play(options: {
   await mkdir(evidence, { mode: 0o700 });
   const reader = line === "rehearsal" ? createReader(apiKey) : undefined;
   const rehearsal = reader && (await RehearsalLine.open(reader.read));
-  const spend = noteCall({ line, usd: line === "live" ? liveUsd(2, MOST_MS / 1_000) : 0.05 });
+  const spend = noteCall({ line, usd: line === "live" ? liveUsd(2, MOST_MS / 1_000) : 0.01 });
   const asked: { at: number; tool: string; args: unknown; outcome?: string | undefined }[] = [];
   const saved: Event[] = [];
   const events = scene.events.map(({ title, start, end }) => ({

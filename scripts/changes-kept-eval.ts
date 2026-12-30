@@ -6,9 +6,7 @@
  * words. Costs a few cents a run.
  *
  * Usage: bun scripts/changes-kept-eval.ts [--group tuning|held]
- *   [--only corrections|wishes|unsaved|promises|rules] [--verbose] [--books <file>]
- *
- * `--books` notes the cost in another file than the one that all scripts share.
+ *   [--only corrections|wishes|unsaved|promises|rules] [--verbose]
  */
 import { parseArgs } from "node:util";
 import {
@@ -37,13 +35,12 @@ const { values } = parseArgs({
     group: { type: "string" },
     only: { type: "string" },
     verbose: { type: "boolean" },
-    books: { type: "string" },
   },
 });
 const apiKey = projectOpenAiKey();
 if (!apiKey) throw new Error("OPENAI_API_KEY is needed");
 
-const meter = meterCalls(values.books === undefined ? {} : { path: values.books });
+const meter = meterCalls();
 const options = {
   apiKey,
   timeoutMs: 20_000,

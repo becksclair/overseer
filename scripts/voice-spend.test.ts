@@ -1,9 +1,10 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { askModel } from "./voice-rehearsal.ts";
+import { setSharedLimit } from "./voice-spend-fixture.ts";
 import { LimitReached, liveUsd, meterCalls, noteCall, spendByDay } from "./voice-spend.ts";
 
 const directories: string[] = [];
@@ -15,7 +16,7 @@ afterEach(() => {
 function record() {
   const directory = mkdtempSync(join(tmpdir(), "voice-spend-"));
   directories.push(directory);
-  return join(directory, "spend.sqlite");
+  return setSharedLimit(join(directory, "spend.sqlite"));
 }
 
 const now = new Date("2026-12-24T12:00:00");
@@ -30,8 +31,8 @@ test("a live minute costs five cents for each session, and a session at least 15
 
 test("a finished call counts for what it cost, and a run that died keeps its estimate", () => {
   const path = record();
-  noteCall(call(0.9), { path, now }).settle({ usd: 0.1, seconds: 60 });
   noteCall(call(0.8), { path, now });
+  noteCall(call(0.9), { path, now }).settle({ usd: 0.1, seconds: 60 });
   const [day] = spendByDay({ path });
   expect(day).toMatchObject({ calls: 2, minutes: 1 });
   expect(day!.usd).toBeCloseTo(0.9);
@@ -53,13 +54,13 @@ test("days and lines are listed apart", () => {
 test("a call is filed under its thread and purpose, with what it spent besides the voices", () => {
   const path = record();
   const env = { T3CODE_THREAD_ID: "codes", OVERSEER_VOICE_PURPOSE: "final proof" };
+  noteCall(call(1), { path, now, env: {} });
   noteCall(call(1), { path, now, env }).settle({
     usd: 0.3,
     seconds: 180,
     openaiUsd: 0.04,
     otherUsd: 0.01,
   });
-  noteCall(call(1), { path, now, env: {} });
   const [unnoted, codes] = spendByDay({ path, by: "thread" });
   expect(unnoted).toMatchObject({ of: "(not noted)", usd: 1 });
   expect(codes).toMatchObject({ of: "codes", voices: 0.3, openai: 0.04, other: 0.01 });
@@ -241,7 +242,7 @@ test("the awareness eval starts no conversation once its purpose has spent the l
   const home = mkdtempSync(join(tmpdir(), "voice-spend-"));
   directories.push(home);
   noteCall(call(0.5), {
-    path: join(home, ".overseer", "voice-tests.sqlite"),
+    path: setSharedLimit(join(home, ".overseer", "voice-tests.sqlite")),
     env: { OVERSEER_VOICE_PURPOSE: "baseline" },
   });
   const started = Bun.spawn(
@@ -356,15 +357,16 @@ test("a run that found somebody in the record stops waiting for the disk once an
   older.close();
 });
 
-/** Another run, in a process of its own. `meter` and `say` are at hand. */
-const ownProcess = (path: string, limitUsd: number, does: string) =>
+/** Another run, in a process of its own. `meter`, `path` and `say` are at hand. */
+const ownProcess = (path: string, limitUsd: number | undefined, does: string) =>
   Bun.spawn(
     [
       process.execPath,
       "--no-env-file",
       "--eval",
-      `import { meterCalls } from ${JSON.stringify(join(import.meta.dir, "voice-spend.ts"))};
-       const meter = meterCalls({ limitUsd: ${limitUsd}, path: ${JSON.stringify(path)} });
+      `import { holdRun, meterCalls, noteCall } from ${JSON.stringify(join(import.meta.dir, "voice-spend.ts"))};
+       const path = ${JSON.stringify(path)};
+       const meter = meterCalls({ limitUsd: ${limitUsd}, path });
        const say = (what) => process.stdout.write(what + "\\n");
        ${does}`,
     ],
@@ -391,15 +393,17 @@ test("a run that is killed leaves in the books all that it had booked", async ()
   expect(spentIn(path)).toBeCloseTo(0.5 + 0.2 + 0.3, 8);
 });
 
-test("runs that book at the same moment cannot pass the limit together", async () => {
-  const { path, older } = olderRecord();
+/** Six runs that each try `does` at the same moment, and which of them got in. */
+async function atOnce(path: string, limitUsd: number | undefined, does: string) {
   const runs = Array.from({ length: 6 }, () =>
     ownProcess(
       path,
-      1.5,
+      limitUsd,
       `say("ready");
        for await (const _ of console) break;
-       say((await meter.hold(0.3, 0.3)) ? "in" : "out");`,
+       say((${does}) ? "in" : "out");
+       // Killed, so that what it holds stays.
+       process.kill(process.pid, "SIGKILL");`,
     ),
   );
   const outputs = runs.map((run) => run.stdout.pipeThrough(new TextDecoderStream()).getReader());
@@ -409,9 +413,135 @@ test("runs that book at the same moment cannot pass the limit together", async (
     void stdin.end();
   }
   const answers = await Promise.all(outputs.map(async (output) => (await output.read()).value));
-  // $1 is left of the limit.
-  expect(answers.toSorted()).toEqual(["in\n", "in\n", "in\n", "out\n", "out\n", "out\n"]);
   await Promise.all(runs.map(({ exited }) => exited));
+  return answers.map((answer) => answer!.trim()).toSorted();
+}
+const HALF_GOT_IN = ["in", "in", "in", "out", "out", "out"];
+
+test("runs that book at the same moment cannot pass the limit together", async () => {
+  const { path, older } = olderRecord();
+  // $1 is left of the limit.
+  expect(await atOnce(path, 1.5, "await meter.hold(0.3, 0.3)")).toEqual(HALF_GOT_IN);
   expect(spentIn(path)).toBeCloseTo(0.5 + 0.9, 8);
   older.close();
+});
+
+test("runs that start at the same moment cannot take the last room of the shared limit twice", async () => {
+  const { path, older } = olderRecord();
+  setSharedLimit(path, 1.5);
+  const start = `(() => {
+    try { return noteCall({ line: "live", usd: 0.3 }, { path }); } catch {}
+  })()`;
+  expect(await atOnce(path, undefined, start)).toEqual(HALF_GOT_IN);
+  expect(spentIn(path)).toBeCloseTo(0.5 + 0.9, 8);
+  older.close();
+});
+
+test("without a limit for all runs, or with one that says nothing clear, no run starts", () => {
+  const path = record();
+  const file = join(dirname(path), "voice-tests-limit.json");
+  for (const text of ["", "null", "5", '{"usd": 5}', '{"usd": "5", "since": "2026-12-24"}']) {
+    writeFileSync(file, text);
+    expect(() => noteCall(call(0.1), { path, now })).toThrow("does not say");
+  }
+  rmSync(file);
+  expect(() => noteCall(call(0.1), { path, now })).toThrow("No paid test run starts without");
+  expect(() => meterCalls({ usd: 0.1, path, env: {} })).toThrow(LimitReached);
+  // One that was made before it was known what it costs starts no call either.
+  expect(meterCalls({ path, env: {} }).refusal()).toContain("No paid test run starts without");
+  expect(spendByDay({ path })).toEqual([]);
+});
+
+test("what was spent before the limit's start does not count against it", () => {
+  const path = record();
+  noteCall(call(5), { path, now });
+  setSharedLimit(path, 1, new Date(now.getTime() + 60_000).toISOString());
+  noteCall(call(0.6), { path, now: new Date(now.getTime() + 60_000) });
+  expect(() => noteCall(call(0.6), { path, now: new Date(now.getTime() + 120_000) })).toThrow(
+    "$0.600 is spent and held by all test runs",
+  );
+});
+
+test("a run that is under way starts no further call once all runs have spent the limit", async () => {
+  const path = setSharedLimit(record(), 1);
+  // It sets no limit of its own.
+  const meter = meterCalls({ harness: "probe", usd: 0.4, path, env: {} });
+  const release = await meter.hold(0.1, 0.1);
+  meter.add("openai", 0.1);
+  release!();
+  // Another run that has cost more than it held.
+  noteCall({ ...call(0.5), harness: "another" }, { path, env: {} }).settle({
+    usd: 0.85,
+    seconds: 60,
+  });
+
+  expect(meter.left()).toBeCloseTo(0.05, 8);
+  expect(await meter.hold(0.1, 0.1)).toBeUndefined();
+  expect(meter.refusal(0.1)).toContain("$0.950 is spent and held by all test runs");
+  await expect(meter.openai.hold(0.1)).rejects.toThrow(LimitReached);
+  expect(await meter.hold(0.04, 0.04)).toBeFunction();
+  meter.add("openai", 0.05);
+  expect(meter.reached()).toContain("at or over the $1.00 shared limit");
+});
+
+test("a run holds what the dearest of its kind have cost, and its script's guess only at first", () => {
+  const path = record();
+  const usd = () => spentIn(path);
+  const first = noteCall(call(0.05), { path, now });
+  expect(usd()).toBeCloseTo(0.05);
+  first.settle({ usd: 0.3, seconds: 60, openaiUsd: 0.15 });
+  noteCall({ ...call(0.05), line: "rehearsal" }, { path, now }).settle({ usd: 9, seconds: 60 });
+  noteCall({ ...call(0.05), harness: "another" }, { path, now }).settle({ usd: 9, seconds: 60 });
+
+  noteCall(call(0.05), { path, now }).settle({ usd: 0, seconds: 0 });
+  const before = usd();
+  // It never settles, and says nothing of what such runs cost.
+  noteCall(call(0.05), { path, now });
+  expect(usd() - before).toBeCloseTo(0.45);
+  // One that broke off before it cost anything tells nothing.
+  noteCall({ ...call(0.05), harness: "new" }, { path, now }).settle({ usd: 0, seconds: 0 });
+  noteCall({ ...call(0.05), harness: "new" }, { path, now });
+  expect(usd() - before).toBeCloseTo(0.5);
+  // The script knows that this one cannot cost more.
+  noteCall({ ...call(0.02), isMost: true }, { path, now });
+  expect(usd() - before).toBeCloseTo(0.52);
+});
+
+test("model calls draw on what their run holds, which is free again only once it ends by itself", async () => {
+  const path = record();
+  const does = `const run = meterCalls({ usd: 0.4, path });
+    run.add("openai", 0.1);
+    say("noted");
+    for await (const _ of console) break;`;
+  const seen = async (end: string) => {
+    const run = ownProcess(path, undefined, does + end);
+    const output = run.stdout.pipeThrough(new TextDecoderStream()).getReader();
+    expect((await output.read()).value).toBe("noted\n");
+    const during = spentIn(path);
+    run.stdin.write("go\n");
+    void run.stdin.end();
+    await run.exited;
+    return [during, spentIn(path)];
+  };
+
+  const [heldByKilled, afterKilled] = await seen(`process.kill(process.pid, "SIGKILL");`);
+  expect(heldByKilled).toBeCloseTo(0.4, 8);
+  expect(afterKilled).toBeCloseTo(0.4, 8);
+  const [heldByEnded, afterEnded] = await seen("process.exit(1);");
+  expect(heldByEnded).toBeCloseTo(0.8, 8);
+  expect(afterEnded).toBeCloseTo(0.5, 8);
+});
+
+test("a run's first line takes the place of what it held as it took the key", async () => {
+  const path = record();
+  const run = ownProcess(
+    path,
+    undefined,
+    `holdRun({ usd: 0.4 }, { path });
+     holdRun({ usd: 0.4 }, { path });
+     noteCall({ line: "live", usd: 0.7 }, { path });
+     holdRun({ usd: 0.4 }, { path });`,
+  );
+  expect(await run.exited).toBe(0);
+  expect(spentIn(path)).toBeCloseTo(0.7, 8);
 });

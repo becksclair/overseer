@@ -1952,7 +1952,13 @@ export async function run(
   // Looked at and booked at once, so that two runs cannot both find room.
   const { over, note } = meter.alone(() => {
     const why = capped ? meter.refusal(reserved + BESIDE_VOICES_USD) : undefined;
-    return { over: why, note: why ? undefined : stage.noteCall({ line, usd: reserved }) };
+    if (why) return { over: why };
+    try {
+      return { note: stage.noteCall({ line, usd: reserved, isMost: capped }) };
+    } catch (error) {
+      if (!(error instanceof LimitReached)) throw error;
+      return { over: error.message };
+    }
   });
   if (!note) {
     console.error(`${id}: not started. ${over}`);
@@ -2116,8 +2122,7 @@ export async function run(
   let closedAt: number | undefined;
   // Set once a run that got through has said what its voices cost.
   let voicesNoted = false;
-  if (reader && meter.limitUsd !== undefined && !cut.why)
-    watching = setInterval(watch, BOOK_EVERY_MS);
+  if (reader && !cut.why) watching = setInterval(watch, BOOK_EVERY_MS);
   /** Her calls are read from the lab's ledger first, which goes with the lab. */
   const closeLab = async () => {
     try {

@@ -155,7 +155,7 @@ import {
   spawnWalled,
   type Walled,
 } from "./lab-wall.ts";
-import { NO_PURPOSE, opensKeys, projectOpenAiKey } from "./project-env.ts";
+import { NO_PURPOSE, openPaidRun, opensKeys, projectOpenAiKey } from "./project-env.ts";
 import { beatsSeconds, parseBeats, withBeats } from "./scene-beats.ts";
 import { createSceneJudge, followScene } from "./scene-end.ts";
 import { readAloud } from "./script-voice.ts";
@@ -931,6 +931,7 @@ export async function loadSelftestBrainEnv(
     if (typeof existing === "string" && existing.length > 0) continue;
     if (parsed.value.length > 0) loaded[parsed.key] = parsed.value;
   }
+  if (opensKeys()) openPaidRun();
   const model = currentEnv.OVERSEER_BRAIN_MODEL || loaded.OVERSEER_BRAIN_MODEL;
   if (isCodexBrainModel(model)) {
     delete loaded.OVERSEER_FIREWORKS_KEY_FILE;

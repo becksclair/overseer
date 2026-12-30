@@ -238,7 +238,7 @@ async function play(
     }),
   ];
 
-  const meter = meterCalls({ path: join(root, "spend.sqlite"), limitUsd });
+  const meter = meterCalls({ limitUsd });
   const desk =
     limitUsd === undefined
       ? undefined

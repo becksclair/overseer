@@ -10,7 +10,7 @@
  *
  * Usage: OVERSEER_VOICE_PURPOSE="…" OVERSEER_ANTHROPIC_CREDENTIALS=<file>
  *   bun scripts/opening-hours-alone-eval.ts [--on goal]... [--no-google] [--limit 1]
- *   [--model claude-sonnet-5-6] [--effort medium] [--books <file>] [--out <file>]
+ *   [--model claude-sonnet-5-6] [--effort medium] [--out <file>]
  */
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -43,7 +43,7 @@ import {
   reachAnthropicAlone,
 } from "./opening-hours-eval.ts";
 import { ASKED_AT, TIME_ZONE, VENUES } from "./opening-hours-set.ts";
-import { NO_PURPOSE, opensKeys } from "./project-env.ts";
+import { openPaidRun } from "./project-env.ts";
 import { meterCalls } from "./voice-spend.ts";
 
 type Kind = "goal" | "wake" | "helper";
@@ -159,11 +159,10 @@ const { values } = parseArgs({
     model: { type: "string", default: "claude-sonnet-5-6" },
     effort: { type: "string", default: "medium" },
     limit: { type: "string", default: "1" },
-    books: { type: "string" },
     out: { type: "string" },
   },
 });
-if (!opensKeys()) throw new Error(NO_PURPOSE);
+openPaidRun();
 const anthropicKeyFile = process.env.OVERSEER_ANTHROPIC_CREDENTIALS;
 if (!anthropicKeyFile) throw new Error("OVERSEER_ANTHROPIC_CREDENTIALS names the key file");
 const hasGoogle = !values["no-google"];
@@ -174,7 +173,6 @@ shiftClock(ASKED_AT - Date.now());
 
 const meter = meterCalls({
   limitUsd: Number(values.limit),
-  ...(values.books && { path: values.books }),
 });
 const selection = {
   instanceId: ANTHROPIC_PROVIDER,

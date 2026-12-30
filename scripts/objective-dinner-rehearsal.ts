@@ -12,6 +12,7 @@ import { handleObjectiveRoute } from "../apps/control/src/objective-routes.ts";
 import { utcOffset } from "../apps/control/src/owner-clock.ts";
 import { dinner, dinnerGrant, dinnerRequest } from "./objective-dinner-fixture.ts";
 import { spawnWalled, WALLED_PROJECT } from "./lab-wall.ts";
+import { openPaidRun } from "./project-env.ts";
 import { spendDesk, type SpendDesk } from "./lab-spend-gate.ts";
 import { paCalendarCreateEvent } from "../apps/control/src/phone-calendar-tools.ts";
 import { ObjectiveWakes } from "../apps/control/src/objective-wakes.ts";
@@ -335,6 +336,8 @@ async function play(scene: Scene) {
 }
 
 async function rehearse(scene: Scene) {
+  // As much as the desk below lets it spend.
+  openPaidRun(1);
   const home = await mkdtemp(join(tmpdir(), "objective-dinner-"));
   const out = await open(home + ".log", "wx", 0o600);
   const desk: SpendDesk = spendDesk({

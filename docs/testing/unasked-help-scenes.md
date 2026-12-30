@@ -4,7 +4,7 @@ These scenes are the acceptance of [ADR 0005](../adr/0005-one-continuous-convers
 
 The direct-message scenes use the daemon behind the lab wall. The lab starts a private conversation, disconnects, sends a signed synthetic WhatsApp webhook and checks that the receipt reached dispatch. Every scene also has hand-made examples of a pass and a real failure to test the grader.
 
-The standalone run takes its Brain model and provider credentials from the environment, with the project OpenAI key for reading claims. Set `OVERSEER_VOICE_PURPOSE` to the same value and use the same private `--root` for repeated runs under one dollar limit.
+The standalone run takes its Brain model and provider credentials from the environment, with the project OpenAI key for reading claims. Set `OVERSEER_VOICE_PURPOSE` to the same value for repeated runs under one dollar limit.
 
 ```sh
 bun test scripts/unasked-scenes.test.ts                      # the equipment, no model, no daemon

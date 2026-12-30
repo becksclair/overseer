@@ -9,6 +9,9 @@
  * shell's key. Bun reads a checkout's `.env` into the environment by itself, so to any other run its
  * key is one more in the shell, and it is taken out.
  *
+ * It also needs room under the limit that all paid runs share (`voice-spend.ts`), and holds what it may
+ * cost as it takes a key. Whatever hands out a key of this project asks `openPaidRun` first.
+ *
  * A test opens no file: its key is one it invented, so that nothing it runs can reach a paid service.
  * A shell that only sets `NODE_ENV=test` gets no key at all, its own could be another project's.
  * A run with a home of its own, as a smoke run has, opens no checkout's `.env` either.
@@ -17,6 +20,7 @@ import { readFileSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { parseEnv } from "node:util";
+import { holdRun, LimitReached } from "./voice-spend.ts";
 
 const projectRoot = resolve(import.meta.dir, "..");
 
@@ -31,6 +35,18 @@ export const NO_PURPOSE =
 /** Whether this run may open a key file of this machine, or keep a key it was started with. */
 export const opensKeys = (env: NodeJS.ProcessEnv = process.env) =>
   env.NODE_ENV !== "test" && Boolean(env.OVERSEER_VOICE_PURPOSE);
+
+/** Ends this run where it may not spend. `usd` is what it may cost where no run of it is in the books. */
+export function openPaidRun(usd?: number) {
+  if (!opensKeys()) throw new Error(NO_PURPOSE);
+  try {
+    holdRun({ usd });
+  } catch (error) {
+    if (!(error instanceof LimitReached)) throw error;
+    console.error(error.message);
+    process.exit(2);
+  }
+}
 
 // Under the test runner, which drops the shell's keys, one here is one that a test put there.
 if (!process.env.OVERSEER_TEST_RUN && !opensKeys()) delete process.env.OPENAI_API_KEY;
@@ -60,10 +76,17 @@ export function projectEnv(
 }
 
 export function projectOpenAiKey({
+  usd,
   project = projectEnv(),
   daemon = opensKeys() ? join(homedir(), ".overseer", "daemon.env") : undefined,
   // The test preload marks its runs, having dropped the shell's keys from them.
   shell = process.env.OVERSEER_TEST_RUN || opensKeys() ? process.env.OPENAI_API_KEY : undefined,
+}: {
+  /** What this run may cost, for the first one of its script. */
+  usd?: number;
+  project?: NodeJS.Dict<string>;
+  daemon?: string | undefined;
+  shell?: string | undefined;
 } = {}): string | undefined {
   const key = project.OPENAI_API_KEY || (daemon && read(daemon).OPENAI_API_KEY) || shell;
   // Loud, because a run that quietly had no key can look like one that needed none.
@@ -71,6 +94,7 @@ export function projectOpenAiKey({
     throw new Error(
       "NODE_ENV=test, so no key file of this machine is opened. In a test, give it an invented key: set process.env.OPENAI_API_KEY, or hand one to the code it runs. For a real run, unset NODE_ENV.",
     );
+  if (key && opensKeys()) openPaidRun(usd);
   if (!key && !opensKeys()) console.warn(NO_PURPOSE);
   return key || undefined;
 }

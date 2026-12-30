@@ -30,6 +30,7 @@ import {
 } from "../packages/brain-operator/src/index.ts";
 import { OwnersManager } from "../packages/brain-operator/src/testing/owners-manager.ts";
 import { spawnWalled, WALLED_PROJECT } from "./lab-wall.ts";
+import { openPaidRun } from "./project-env.ts";
 import { chunk } from "./trial-brain-vision.ts";
 
 type Colour = readonly [number, number, number];
@@ -258,6 +259,7 @@ async function inside(runs: number, isChat: boolean) {
 
 async function outside() {
   if (!process.env.OVERSEER_BRAIN_MODEL) throw new Error("OVERSEER_BRAIN_MODEL names the model");
+  openPaidRun();
   const root = await mkdtemp(join(tmpdir(), "computer-models-"));
   const home = join(root, "lab");
   await mkdir(home);

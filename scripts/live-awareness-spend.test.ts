@@ -10,6 +10,7 @@ import { until } from "../packages/test-support/src/index.ts";
 import { walledSignIn } from "./lab-wall.ts";
 import { assess, assessTyped, run } from "./live-awareness-eval.ts";
 import { callerRole, CANARY, type Step } from "./live-awareness-scenarios.ts";
+import { setSharedLimit } from "./voice-spend-fixture.ts";
 import { liveUsd, meterCalls, noteCall, spendByDay } from "./voice-spend.ts";
 
 /** Each answers one request to a judge. */
@@ -85,7 +86,7 @@ async function sitting(
     "CREATE TABLE usage_events (id, provider, billing_mode, cost_usd REAL, reported_cost_usd REAL)",
   );
   ledger.run("INSERT INTO usage_events VALUES (1, 'fireworks', 'api', 0.25, NULL)");
-  const path = join(home, "spend.sqlite");
+  const path = setSharedLimit(join(home, "spend.sqlite"));
   const lab = {
     home,
     chat: async () => ({ sessionId: "typed", send, close: async () => {} }),
@@ -296,7 +297,7 @@ async function capped(
   } = {},
 ) {
   const home = await freshTestDirectory("awareness-capped-");
-  const path = join(home, "spend.sqlite");
+  const path = setSharedLimit(join(home, "spend.sqlite"));
   const env = { OVERSEER_VOICE_PURPOSE: "one call" };
   noteCall({ line: "live", usd: spentUsd, harness: "earlier" }, { path, env });
   using ledger = new Database(join(home, "ledger.sqlite"));

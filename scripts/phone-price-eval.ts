@@ -1399,13 +1399,13 @@ if (import.meta.main) {
   // The shell can carry a key that belongs to another project. A replay needs none.
   const apiKey = metered ? projectOpenAiKey() : undefined;
   if (metered && !apiKey) throw Error("OPENAI_API_KEY required for post-call review");
-  const meter = meterCalls();
+  const meter = metered ? meterCalls() : undefined;
   const judge = rehearsalReview(
     () => join(dir!, "report.json"),
-    metered ? createErrandJudge({ apiKey: apiKey!, onUsage: meter.observe }) : undefined,
+    metered ? createErrandJudge({ apiKey: apiKey!, onUsage: meter!.observe }) : undefined,
   );
 
-  const reader = metered ? labReader(apiKey!, meter.observe) : undefined;
+  const reader = metered ? labReader(apiKey!, meter!.observe) : undefined;
   const readBooking = rehearsalBooking(
     () => join(dir!, "report.json"),
     reader && createBookingReader(reader),

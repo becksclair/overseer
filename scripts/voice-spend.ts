@@ -12,9 +12,13 @@
  * Model calls outside a voice call, such as judges and probes, are noted through `meterCalls`,
  * which can also hold everything run for one purpose to a limit. Judges are noted this way also
  * when they grade a call, so what a call's line says for the voices is the voices alone.
+ *
+ * All runs share one limit, which only the coordinator sets, in `voice-tests-limit.json` beside the
+ * record: `{"usd": 5, "since": "2026-12-30T20:00"}`. What was spent and is held since then counts,
+ * and without the file or without room no run gets the project's key.
  */
 import { Database } from "bun:sqlite";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { parseArgs } from "node:util";
@@ -133,65 +137,187 @@ function currentBranch() {
   return (success && stdout.toString().trim()) || null;
 }
 
+const VOICES = "coalesce(usd, reserved_usd)";
+const TOTAL = `(${VOICES} + coalesce(openai_usd, 0) + coalesce(other_usd, 0))`;
+
+/** No call was started, because the limit leaves no room for one. */
+export class LimitReached extends Error {}
+
+/** How much there is, what of it is gone but for the line `mine`, and how to say so. */
+type Limit = { usd: number; gone: number; spent(usd: number): string; name: string };
+
+/** The limit of all runs, or why there is none to spend under. */
+function sharedLimit(path: string, mine?: string): Limit | { why: string } {
+  const file = join(dirname(path), "voice-tests-limit.json");
+  const form = '{"usd": <dollars>, "since": "<date and time>"}';
+  let text: string;
+  try {
+    text = readFileSync(file, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return { why: `No paid test run starts without ${file}, where the coordinator puts ${form}` };
+  }
+  let set: { usd?: unknown; since?: unknown } | null = null;
+  try {
+    set = JSON.parse(text);
+  } catch {}
+  const since = new Date(typeof set?.since === "string" ? set.since : Number.NaN);
+  if (typeof set?.usd !== "number" || !(set.usd >= 0) || Number.isNaN(since.getTime()))
+    return { why: `No paid test run starts, because ${file} does not say ${form}` };
+  const { gone } = openRecord(path)
+    .query<{ gone: number }, [string, string]>(
+      `SELECT coalesce(sum(${TOTAL}), 0) AS gone FROM calls WHERE started_at >= ? AND id <> ?`,
+    )
+    .get(since.toISOString(), mine ?? "")!;
+  return {
+    usd: set.usd,
+    gone,
+    spent: (usd) => `$${usd.toFixed(3)} is spent and held by all test runs since ${set.since}`,
+    name: "shared limit",
+  };
+}
+
+// A sum of floats can miss the limit by a hair, which is no money.
+const HAIR_USD = 1e-9;
+
+/** Why something that can cost `needs` does not start, or nothing. */
+function refusalUnder(limit: Limit | { why: string }, needs: number, of: "run" | "call") {
+  if ("why" in limit) return limit.why;
+  const { usd, gone, spent, name } = limit;
+  if (gone >= usd)
+    return `${spent(gone)}, at or over the $${usd.toFixed(2)} ${name}, so no further ${of} starts`;
+  if (needs <= usd - gone + HAIR_USD) return;
+  const most = needs.toFixed(needs < 0.01 ? 4 : 2);
+  return `${spent(gone)}, and this ${of} can cost $${most}, which passes the $${usd.toFixed(2)} ${name}, so it does not start`;
+}
+
+const LINES = ["text", "rehearsal", "live"] as const;
+type Line = (typeof LINES)[number];
+
+/**
+ * The dearest of the last runs of a harness that said what they cost. One that cost nothing, because
+ * it broke off or was refused, does not tell what the next one takes.
+ */
+const dearest = (path: string, harness: string, line: Line) =>
+  openRecord(path)
+    .query<{ usd: number | null }, [string, Line]>(
+      `SELECT max(usd) AS usd FROM (SELECT ${TOTAL} AS usd FROM calls
+         WHERE harness = ? AND line = ? AND calls.usd IS NOT NULL ORDER BY started_at DESC LIMIT 20) WHERE usd > 0`,
+    )
+    .get(harness, line)?.usd ?? undefined;
+
+const thisHarness = () => basename(Bun.main, ".ts");
+
+/**
+ * What this process held as it took the key. Its first own line takes the place of it, and in a run
+ * that notes none it stays in the books.
+ */
+let taken: { id: string; path: string; usd: number } | undefined;
+let hasBooked = false;
+
+type Where = { path?: string; now?: Date; env?: NodeJS.ProcessEnv };
+type Entry = { harness: string; line: Line; usd: number };
+
+/** Books a line. With `spent`, the money is gone already, and nothing is asked about the limit. */
+function book({ harness, line, usd }: Entry, { path, now, env }: Required<Where>, spent = false) {
+  const id = crypto.randomUUID();
+  const branch = currentBranch();
+  const database = openRecord(path);
+  // Looked at and booked at once, so that two runs cannot both take the last room.
+  const why = database
+    .transaction(() => {
+      if (taken?.path === path) {
+        database.run("DELETE FROM calls WHERE id = ?", [taken.id]);
+        taken = undefined;
+      }
+      const refused = spent ? undefined : refusalUnder(sharedLimit(path), usd, "run");
+      if (refused) return refused;
+      database.run(
+        `INSERT INTO calls (id, day, started_at, harness, line, reserved_usd, thread, branch, purpose)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          id,
+          dayOf(now),
+          now.toISOString(),
+          harness,
+          line,
+          usd,
+          env.T3CODE_THREAD_ID || null,
+          branch,
+          env.OVERSEER_VOICE_PURPOSE || null,
+        ],
+      );
+    })
+    .immediate();
+  if (why) throw new LimitReached(`${harness}: ${why}`);
+  hasBooked = true;
+  return id;
+}
+
+/**
+ * Holds what this run may cost as it takes the project's key, or throws `LimitReached`. That is what
+ * runs of its harness have cost, or else what the script or `OVERSEER_VOICE_USD` says. Of a harness
+ * with several lines it is the cheapest, and the line it then notes holds its own.
+ */
+export function holdRun(
+  { usd }: { usd?: number | undefined } = {},
+  { path = defaultPath(), now = new Date(), env = process.env }: Where = {},
+) {
+  if (hasBooked) return;
+  const harness = thisHarness();
+  const known = LINES.map((line) => dearest(path, harness, line)).filter((of) => of !== undefined);
+  const said = env.OVERSEER_VOICE_USD ? Number(env.OVERSEER_VOICE_USD) : undefined;
+  const most = known.length ? Math.min(...known) : (usd ?? said);
+  if (most === undefined || !(most >= 0))
+    throw new LimitReached(
+      `${harness}: no run of it is in the books, so say what this one can cost in dollars: set OVERSEER_VOICE_USD`,
+    );
+  taken = { id: book({ harness, line: "text", usd: most }, { path, now, env }), path, usd: most };
+}
+
 /** `usd` is the voices. The rest is the text, transcription and clips the call also paid for. */
 export type CallCost = { usd: number; seconds: number; openaiUsd?: number; otherUsd?: number };
 export type CallNote = { settle(actual: CallCost): void };
 
+/**
+ * Notes a call before it dials, or throws `LimitReached`. It holds what such calls have cost, and
+ * `usd` where none is in the books or where the script knows that it is the most.
+ */
 export function noteCall(
   /** `text` is a script's model calls with no voice call around them. */
-  call: { harness?: string; line: CallLine | "text"; usd: number },
-  { path = defaultPath(), now = new Date(), env = process.env } = {},
+  call: { harness?: string; line: Line; usd: number; isMost?: boolean },
+  { path = defaultPath(), now = new Date(), env = process.env }: Where = {},
 ): CallNote {
-  const id = crypto.randomUUID();
-  const harness = call.harness ?? basename(Bun.main, ".ts");
-  const day = dayOf(now);
-  const database = openRecord(path);
-  const { spent } = database
+  const { harness = thisHarness(), line } = call;
+  const usd = (call.isMost ? undefined : dearest(path, harness, line)) ?? call.usd;
+  const { spent } = openRecord(path)
     .query<{ spent: number }, [string]>(
       `SELECT coalesce(sum(${TOTAL}), 0) AS spent FROM calls WHERE day = ?`,
     )
-    .get(day)!;
-  database.run(
-    `INSERT INTO calls (id, day, started_at, harness, line, reserved_usd, thread, branch, purpose)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [
-      id,
-      day,
-      now.toISOString(),
-      harness,
-      call.line,
-      call.usd,
-      env.T3CODE_THREAD_ID || null,
-      currentBranch(),
-      env.OVERSEER_VOICE_PURPOSE || null,
-    ],
-  );
-  // For information. Nothing is refused over it.
-  if (call.line === "live")
+    .get(dayOf(now))!;
+  const id = book({ harness, line, usd }, { path, now, env });
+  if (line === "live")
     console.error(
-      `${harness}: up to $${call.usd.toFixed(2)} for the voices. Test calls today: $${spent.toFixed(2)}`,
+      `${harness}: up to $${usd.toFixed(2)} for the voices. Test calls today: $${spent.toFixed(2)}`,
     );
   return {
-    settle({ usd, seconds, openaiUsd, otherUsd }) {
+    settle({ usd: voices, seconds, openaiUsd, otherUsd }) {
       openRecord(path).run(
         "UPDATE calls SET usd = ?, seconds = ?, openai_usd = ?, other_usd = ? WHERE id = ?",
-        [usd, seconds, openaiUsd ?? null, otherUsd ?? null, id],
+        [voices, seconds, openaiUsd ?? null, otherUsd ?? null, id],
       );
     },
   };
 }
 
-const VOICES = "coalesce(usd, reserved_usd)";
-const TOTAL = `(${VOICES} + coalesce(openai_usd, 0) + coalesce(other_usd, 0))`;
-
-/** Everything noted for one purpose, with the estimates of calls still running. */
-function spentFor(purpose: string, path: string) {
+/** Everything noted for one purpose but for the line `mine`, with what runs under way hold. */
+function spentFor(purpose: string, path: string, mine?: string) {
   const database = openRecord(path);
   return database
-    .query<{ usd: number }, [string]>(
-      `SELECT coalesce(sum(${TOTAL}), 0) AS usd FROM calls WHERE purpose = ?`,
+    .query<{ usd: number }, [string, string]>(
+      `SELECT coalesce(sum(${TOTAL}), 0) AS usd FROM calls WHERE purpose = ? AND id <> ?`,
     )
-    .get(purpose)!.usd;
+    .get(purpose, mine ?? "")!.usd;
 }
 
 /**
@@ -200,24 +326,38 @@ function spentFor(purpose: string, path: string) {
  */
 export type Purse = { usd: number; hold?(usd: number): Promise<(unanswered?: boolean) => void> };
 
-/** No call was started, because the limit leaves no room for one. */
-export class LimitReached extends Error {}
+/** Meters whose run is not over. One that ends by itself says so, and one that is killed cannot. */
+const running = new Set<{ end(): void }>();
+function endAll() {
+  for (const meter of running)
+    try {
+      meter.end();
+    } catch {
+      // Unsettled, so what it held stays counted.
+    }
+}
 
 /**
  * Notes a script's model calls as their answers report what they used. With a limit, `refusal` says
  * why no further call may start once the purpose has spent it, or this run alone without a purpose.
- * Calls made side by side `hold` what each may cost while under way, so that they cannot pass the
+ * The limit of all runs counts beside it, and by itself where a script sets none.
+ *
+ * Calls made side by side `hold` what each may cost while under way, so that they cannot pass a
  * limit together. A judge holds the most it can cost, and starts only if that fits beside what is
  * spent and under way. What runs on by itself, such as a rehearsed call, asks `reached` as it goes
  * and stops there.
+ *
+ * Until it ends, the run holds what such runs have cost, or `usd` where none is in the books.
  */
 export function meterCalls({
   limitUsd,
-  harness,
+  usd: guess,
+  harness = thisHarness(),
   path = defaultPath(),
   env = process.env,
 }: {
-  limitUsd?: number;
+  limitUsd?: number | undefined;
+  usd?: number;
   harness?: string;
   path?: string;
   env?: NodeJS.ProcessEnv;
@@ -228,18 +368,53 @@ export function meterCalls({
   const holds = new Set<{ usd: number }>();
   const held = () => [...holds].reduce((sum, { usd }) => sum + usd, 0);
   let released = Promise.withResolvers<void>();
-  let note: CallNote | undefined;
+  /** Its line in the record. */
+  let id: string | undefined;
+  /** What the run holds from its start. It is its own to spend, so it counts against others only. */
+  let ahead = 0;
+
+  const ownLimit = (): Limit | undefined => {
+    if (limitUsd === undefined) return;
+    const purpose = env.OVERSEER_VOICE_PURPOSE;
+    return {
+      usd: limitUsd,
+      gone: meter.usd + held() + (purpose ? spentFor(purpose, path, id) : 0),
+      spent: (usd) => `$${usd.toFixed(3)} is spent ${purpose ? `for "${purpose}"` : "by this run"}`,
+      name: "limit",
+    };
+  };
+  const limits = () => {
+    const own = ownLimit();
+    const shared = sharedLimit(path, id);
+    if (!("why" in shared)) shared.gone += meter.usd + held();
+    return own ? [own, shared] : [shared];
+  };
+
+  const start = (usd: number, isSpent = false) => {
+    if (!running.size) process.once("exit", endAll);
+    const line = book({ harness, line: "text", usd }, { path, now: new Date(), env }, isSpent);
+    running.add(meter);
+    return line;
+  };
   /** What is held is noted with what is spent: other runs count it, and a run that dies keeps it. */
   const write = () => {
-    note ??= noteCall({ harness, line: "text", usd: 0 }, { path, env });
-    note.settle({ usd: 0, seconds: 0, ...spent, otherUsd: spent.otherUsd + held() });
-  };
-  const spentSoFar = (usd: number) => {
-    const purpose = env.OVERSEER_VOICE_PURPOSE;
-    return `$${usd.toFixed(3)} is spent ${purpose ? `for "${purpose}"` : "by this run"}`;
+    id ??= start(0, true);
+    openRecord(path).run(
+      "UPDATE calls SET reserved_usd = ?, openai_usd = ?, other_usd = ? WHERE id = ?",
+      [Math.max(held(), ahead - meter.usd), spent.openaiUsd, spent.otherUsd, id],
+    );
   };
   const meter = {
     limitUsd,
+    /** The run is over, and has cost what it noted. What is still under way counts in full. */
+    end() {
+      running.delete(meter);
+      if (!id) return;
+      openRecord(path).run("UPDATE calls SET usd = 0, seconds = 0, other_usd = ? WHERE id = ?", [
+        spent.otherUsd + held(),
+        id,
+      ]);
+    },
     /**
      * Runs `look` while no other run can write the record, so that what it finds left is still left
      * when it books what it takes of it.
@@ -278,30 +453,24 @@ export function meterCalls({
         released = Promise.withResolvers();
       };
     },
-    /** What may still be spent under the limit. */
-    left() {
-      if (limitUsd === undefined) return Infinity;
-      const purpose = env.OVERSEER_VOICE_PURPOSE;
-      return limitUsd - (purpose ? spentFor(purpose, path) : meter.usd + held());
-    },
-    /** What is spent against the limit, once that leaves no more than `margin`. */
+    /** What may still be spent under the limits. */
+    left: () => Math.min(...limits().map((limit) => ("why" in limit ? 0 : limit.usd - limit.gone))),
+    /** What is spent against a limit, once that leaves no more than `margin`. */
     reached(margin = 0) {
-      if (limitUsd === undefined) return;
-      const left = meter.left();
-      if (left > margin) return;
-      const where = left > 0 ? "too near" : "at or over";
-      return `${spentSoFar(limitUsd - left)}, ${where} the $${limitUsd.toFixed(2)} limit`;
+      for (const limit of limits()) {
+        if ("why" in limit) return limit.why;
+        const left = limit.usd - limit.gone;
+        if (left > margin) continue;
+        const where = left > 0 ? "too near" : "at or over";
+        return `${limit.spent(limit.gone)}, ${where} the $${limit.usd.toFixed(2)} ${limit.name}`;
+      }
     },
     /** Why no call starts, one that can cost up to `needs` included. */
     refusal(needs = 0) {
-      if (limitUsd === undefined) return;
-      const reached = meter.reached();
-      if (reached) return `${reached}, so no further call starts`;
-      const left = meter.left();
-      // A sum of floats can miss the limit by a hair, which is no money.
-      if (needs <= left + 1e-9) return;
-      const most = needs.toFixed(needs < 0.01 ? 4 : 2);
-      return `${spentSoFar(limitUsd - left)}, and this call can cost $${most}, which passes the $${limitUsd.toFixed(2)} limit, so it does not start`;
+      for (const limit of limits()) {
+        const refused = refusalUnder(limit, needs, "call");
+        if (refused) return refused;
+      }
     },
     allow() {
       const refused = meter.refusal();
@@ -325,6 +494,14 @@ export function meterCalls({
       },
     } satisfies Purse,
   };
+
+  const known = dearest(path, harness, "text") ?? guess ?? taken?.usd;
+  if (known !== undefined) {
+    // Its own limit can leave it less than such runs have cost.
+    const own = ownLimit();
+    ahead = own ? Math.max(0, Math.min(known, own.usd - own.gone)) : known;
+    id = start(ahead);
+  }
   return meter;
 }
 
