@@ -109,14 +109,14 @@ the same answers under `ownerApprovals` in the result of its run.
 When the owner changes a request, the operator can tell the worker to go on with the change, which takes
 away a card that they had not answered. The event of that card then names in `replacedBy` the task that
 the change came with, and the worker is told that nothing was sent or done by the stopped call. The
-earlier request has no news of such a card or of what was still to do for it: the later request tells
-how it went. The answer to the earlier request is told no further. It can say more than what was on the
-card, so it stays unread in the inbox until the owner reads it or a message of Kate's names it in
-`replaces`. Anything else that the worker did for the earlier request is still told, as is a card that
-the owner answered just before, whether for a message or another action, and why the worker had failed,
-if that is on record. A call that only saved a draft (`savedDraft` on its `mcp_call`) is not told as such work, because the draft is on record with
-the request. If the change was passed on to the request and Kate's answer to it was given after the
-worker's result had reached her, that answer has told it.
+later request tells how the card went. The answer to the earlier request is told no further. It can
+say more than what was on the card, so it stays unread in the inbox until the owner reads it or a
+message of Kate's names it in `replaces`. Whatever else the worker left for the earlier request is
+still told: what it found, what is not done yet, why it had failed, a card that the owner answered just
+before. What it filed can also say that it waits for the card. So the model that reads what still
+holds of a result is told that a later request goes on with that card (`takenOver`), and only a result
+that says nothing else is saved as read. A worker that was stopped before it filed anything has nothing
+to tell, and a draft that it saved (`savedDraft` on its `mcp_call`) is on record with the request.
 
 A call that can do more than read and needs no card is noted before it goes out (`mcp_begun`), and its
 end by the `mcp_call` with the same ID. If the daemon is killed in between, the next start finds a

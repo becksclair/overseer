@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import type { PluginMcpApproval } from "@overseer/protocol";
 import { FIREWORKS_GLM_MODEL } from "@overseer/operator-contract";
+import type { EntryJudges } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -12,6 +13,7 @@ import { NotNow, Refused } from "./closed-places.ts";
 import { addDiagnosticSink } from "./diagnostic-note.ts";
 import { noteBrain } from "./diagnostic-sources.ts";
 import type { PhoneFiles } from "./phone-files.ts";
+import { NO_GOODBYE } from "./spoken-conversation-fixture.ts";
 import {
   type Call,
   type Card,
@@ -25,6 +27,7 @@ import {
   startTypedWork,
   type Step,
 } from "./typed-work-fixture.ts";
+import { NOTHING_TO_ADD } from "./voice-note.ts";
 import { WorkerResultStore, workerResultText } from "./worker-results.ts";
 
 useBrainDaemon();
@@ -62,6 +65,16 @@ const sharing = (handOver: PhoneFiles["handOver"]) =>
 
 type TypedWork = Awaited<ReturnType<typeof startTypedWork>>;
 
+/** Reads as a model would that what a result says of a card is over once another request has it. */
+const READS_CARDS: EntryJudges = {
+  ...NO_GOODBYE,
+  lines: async ({ lines, records }) => {
+    const isOver = records.some((record) => record.includes("later request of theirs goes on"));
+    const gone = lines.flatMap((line, at) => (isOver && /card|Nora|suits/u.test(line) ? [at] : []));
+    return { gone, unfinished: [], polite: [] };
+  },
+};
+
 /** A helper has put up the card for a message to Nora, and the request for it is over. */
 async function waiting(
   call = PLAIN,
@@ -84,6 +97,7 @@ async function waiting(
     // What a restart leaves to be told is told at once.
     {
       jobAlertTiming: { startDelayMs: 0, ...timing },
+      judgeEntry: READS_CARDS,
       ...(handOver && { phoneFiles: sharing(handOver) }),
     },
     undefined,
@@ -914,6 +928,34 @@ describe("a request goes on with a change, which took its card away", () => {
     expect(unread(its).join()).toContain(says);
   });
 
+  test.each<[string, Record<string, string>, string | undefined, string]>([
+    [
+      "what was found, if the first answer said nothing",
+      { decision: "The museum is closed" },
+      NOTHING_TO_ADD,
+      "The museum is closed",
+    ],
+    [
+      "what is not done, if the first answer left that out",
+      { decision: "It is written", undone: "Book the museum" },
+      undefined,
+      "Book the museum",
+    ],
+  ])("and still tells %s", async (_, found, says, left) => {
+    const files: Step = [
+      "report_result",
+      { outcome: "answered", reference: "The page of the museum", ...found },
+    ];
+    const its = await waiting(PLAIN, undefined, { first: [files], ...(says && { says }) });
+    const { work, desk } = its;
+    work.followInWorkers([script("See you at nine"), "answers"]);
+    const steps = [passesOn(), { says: "It is on a new card." }, tellsInPlace(left)];
+    await desk.say("nine", "Make it nine", [], steps);
+    await until(() => unread(its).includes(left), "what is left of the first request");
+    const told = work.requests.find(({ tools }) => tools.includes("write_to_owner"));
+    expect(told!.text).toContain(left);
+  });
+
   test("and leaves it to the answer to the change if that was given what came of it", async () => {
     const its = await waiting(PLAIN, undefined, { first: [FILES] });
     const { work, desk } = its;
@@ -932,6 +974,7 @@ describe("a request goes on with a change, which took its card away", () => {
     const { items } = work.ledger.phoneErrands.getInboxSnapshot();
     const first = items.filter(({ dedupeKey }) => dedupeKey.startsWith("job:task-nora:"));
     // They have not read the first answer, and it is told no further than that.
-    expect(first.map(({ summary }) => summary)).toEqual(["It waits for you."]);
+    const waits = first.filter(({ state }) => state === "unread");
+    expect(waits.map(({ summary }) => summary)).toEqual(["It waits for you."]);
   });
 });

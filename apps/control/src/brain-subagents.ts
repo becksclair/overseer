@@ -913,6 +913,10 @@ function leftInApps({ pluginRuntime }: LiveSubagent) {
     .join("");
 }
 
+/** For the model that reads what still holds of a result. */
+const goesOnElsewhere = (cards: readonly Parameters<typeof askedOn>[0][]) =>
+  `The card for ${cards.map(askedOn).join(" and ")} was taken away before they answered it, because they asked for a change. A later request of theirs goes on with it, and tells them how it went. So this one waits for nothing on that card any more.`;
+
 /** The last words of a worker that ended its turn without any. */
 const NO_WORDS = "(no text summary)";
 
@@ -1925,24 +1929,23 @@ export class BrainSubagentCoordinator {
             ? (turn.filedAt ?? turn.until ?? record.updatedAt)
             : (this.results.finishedAt(agentId) ?? record.updatedAt);
           const shown = result.isHidden ? [] : this.results.cardsOfTurn(agentId, turn);
-          const isTakenOver = shown.some(({ replacedBy }) => replacedBy);
+          const taken = shown.filter(({ replacedBy }) => replacedBy);
           // Of another action it tells by itself, unless it was given something else to go on with.
           const cards = shown.filter(
-            ({ replacedBy, sendsMessage }) => !replacedBy && (sendsMessage || isTakenOver),
+            ({ replacedBy, sendsMessage }) => !replacedBy && (sendsMessage || taken.length > 0),
           );
           const received = turn ? turn.receivedAt : this.results.toldAt(result);
-          // The worker goes on with this for whoever changed it, so that request tells the rest. What
-          // it left without filing it counts as read by nobody, unless there is nothing in it.
+          // The worker goes on with the card for whoever changed it, and that request tells the rest.
           const leftNothing =
             result.error === STOPPED ||
             (result.outcome === "unfiled" && (!summary || summary === NO_WORDS));
           if (
-            isTakenOver &&
+            taken.length &&
+            leftNothing &&
             !cards.length &&
             !result.cutOff &&
             (result.doneBefore ?? []).every(({ savedDraft }) => savedDraft) &&
-            !purchases &&
-            (received || leftNothing)
+            !purchases
           )
             return [];
           // The card's own record tells it. What the worker filed before does not have it, and one
@@ -1990,6 +1993,7 @@ export class BrainSubagentCoordinator {
             isUndone: result.undone !== undefined,
             wentOn: !settlesJob(result) && this.results.wentOnAfter(agentId, task, tasks),
             isOwed: purchases !== undefined,
+            takenOver: taken.length ? goesOnElsewhere(taken) : undefined,
             toldAt: hasNews ? undefined : toldAt,
             said: later.length && said === "yes" ? "partly" : said,
             text: text.filter(Boolean).join("\n"),

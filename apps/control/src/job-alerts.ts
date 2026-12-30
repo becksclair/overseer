@@ -148,6 +148,8 @@ export type JobWorkers = {
     wentOn?: boolean;
     /** They are told of it although they called the job off, as something is still open for them. */
     isOwed?: boolean;
+    /** A later request went on with its card. What that settles, for whoever reads the result now. */
+    takenOver?: string | undefined;
     /** When the job itself received this result, if it did. */
     toldAt?: string;
     /** Whether the owner has heard it on a call. */
@@ -1840,7 +1842,10 @@ export class JobAlerts {
     const others = this.options
       .remindersNow?.(row.session_id, row.created_at, Object.keys(savedOf(row)))
       .filter(({ id }) => !saved.some((part) => part.saved && idOf(part.saved) === id));
-    const records = [...saved, ...(others ?? [])].map(({ text }) => text);
+    const records = [
+      ...[...saved, ...(others ?? [])].map(({ text }) => text),
+      ...new Set(parts.flatMap(({ of }) => of?.takenOver ?? [])),
+    ];
     // Where nothing came of any of them, no answer from before is out of date yet.
     const changes = lines.some(({ part }) => part.of?.message !== undefined)
       ? messages.map(({ task, told }) => ({
