@@ -3008,6 +3008,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     externalPhone?: AskedBy["externalPhone"];
     /** The provider ended this phone call, and the line has not hung up yet. */
     isLineDead?: boolean;
+    /** When the provider ended it, before anybody here closed it. */
+    voiceLostAtMs?: number;
     /** Why the voice was turned down in the middle of the call. */
     voiceTrouble?: VoiceTrouble;
     /** Direct live/bridge phone-call tool binding, shared with runtime.invokePhoneCallTool. */
@@ -3491,6 +3493,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (connection?.providerSessionId !== providerSessionId) return;
     clearAnalysis(sessionId);
     if (connection.isPhoneCall) {
+      // At the end of a call the phone leaves first, and that closes the voice as well.
+      if (
+        connection.state !== "closed" &&
+        service.appConnected(sessionId) &&
+        !isCellularCallOver(sessionId)
+      )
+        connection.voiceLostAtMs ??= Date.now();
       connection.isLineDead = true;
       if (code === "out_of_credits") {
         connection.voiceTrouble = "credit";
@@ -4390,6 +4399,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             outboundErrands?.handlePhoneCallEnded({
               phoneSessionId: event.sessionId,
               connected: true,
+              isEndedByHer: true,
               ...(over && {
                 events: saidOnCall(ledger, event.sessionId, callIdForUsage(over)),
                 askAfter: askAfterCall(event.sessionId, over),
@@ -4401,6 +4411,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         wrapUpCallback(event.sessionId);
       }
     }
+    if (event.name === sendDtmfToolName && event.outcome === "completed")
+      outboundErrands?.keysPressed(event.sessionId, event.digits ?? "");
     try {
       options.onPhoneCallToolEvent?.(event);
     } catch (error) {
@@ -8506,6 +8518,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       !closing &&
       (connection.isPhoneCall ? !!unlockedLine(sessionId) : isPrivateConversation(sessionId));
     if (hungUp) keepHungUpCall(sessionId, connection);
+    // Closing the voice here marks the line as dead too, so what counts is how it was before.
+    const { voiceLostAtMs } = connection;
+    if (connection.isPhoneCall)
+      note("phone_call.voice_closed", {
+        sessionId,
+        by: voiceLostAtMs === undefined ? "service" : "provider",
+        isLineUp: !isCellularCallOver(sessionId),
+      });
     const settled = options.openAiRealtime!.closeCall(sessionId, { hungUp });
     if (!recovering) endCallCard(sessionId, connection, wasOwnerStandardCall && !closing);
     const record = () => {
@@ -8544,7 +8564,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           outboundErrands?.handlePhoneCallEnded({
             phoneSessionId: endedPhoneErrandSession,
             connected: true,
-            isVoiceLost: connection.isLineDead === true,
+            voiceLostAtMs,
             voiceTrouble: connection.voiceTrouble,
             events: saidOnCall(ledger, endedPhoneErrandSession, callIdForUsage(connection)),
             askAfter: askAfterCall(endedPhoneErrandSession, connection),
@@ -14244,6 +14264,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       store: ledger.phoneErrands,
       getPhoneLineSettings: () => ledger.phoneLineSettings(),
       phoneLineControl: options.phoneLineControl ?? service.phoneLineControl,
+      callPhones: service.callPhones,
       researchSources: options.outboundResearchSources,
       preCallResearch: options.preCallResearch,
       readBooking: options.readBooking,
