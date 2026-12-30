@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import type { VoiceLocale } from "@overseer/protocol";
 import { ownClock } from "@overseer/test-support/clock";
 import { OpenAiLiveGateway, type LiveTurn, type Register, type TurnIntent } from "./index.ts";
 import type { TurnIntentRequest } from "./intent.ts";
@@ -14,7 +15,7 @@ import { budget } from "./gateway-fixture.ts";
 
 ownClock();
 
-test.each(["en", "es-ES"] as const)(
+test.each(["en", "es-ES", "it-IT"] as const)(
   "%s greetings and conversation cues leave pitch open",
   (locale) => {
     const { greetingStyles, registerLines } = openAiPrompts(locale);
@@ -99,7 +100,7 @@ function harness(options: GatewayOptions = {}) {
     input: {
       voiceSessionId?: string;
       voice?: string;
-      language?: "en" | "es-ES";
+      language?: VoiceLocale;
       assistantName?: string;
       contextSnapshot?: unknown;
     } = {},

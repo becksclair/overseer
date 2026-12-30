@@ -5,6 +5,7 @@ import {
   type ContextSnapshot,
   type OpenAiSpeechEagerness,
   RULES_NOTE_BYTES,
+  type VoiceLocale,
 } from "@overseer/protocol";
 import {
   AcknowledgementFailed,
@@ -63,7 +64,7 @@ const stillWorkingCue = expect.stringMatching(
 
 function harness(
   options: {
-    language?: "en" | "es-ES";
+    language?: VoiceLocale;
     onContextDropped?: LiveGatewayOptions["onContextDropped"];
     onContextCompacted?: LiveGatewayOptions["onContextCompacted"];
     judgeHeard?: LiveGatewayOptions["judgeHeard"];
@@ -931,7 +932,7 @@ const restatedUpdates = async (
     isMinor?: boolean;
     isPassing?: boolean;
   }>,
-  language: "en" | "es-ES" = "en",
+  language: VoiceLocale = "en",
 ) => {
   const live = harness({ language });
   await live.start();
@@ -2736,13 +2737,16 @@ describe("OpenAiLiveGateway", () => {
     expect(updates).not.toMatch(/cut short|left out/u);
   });
 
-  for (const language of ["en", "es-ES"] as const)
+  for (const language of ["en", "es-ES", "it-IT"] as const)
     test(`updates that do not fit one append are cut or counted, the oldest first (${language})`, async () => {
       const names = Array.from({ length: 9 }, (_, index) => `Card ${index + 1}`);
       const updates = [...names.map(aCard), someNews("News 1"), someNews("News 2")];
       const text = (await restatedUpdates(updates, language))[1]!;
-      const [cut, leftOut] =
-        language === "en" ? ["cut short", /(\d+) more/u] : ["cortado", /(\d+) más/u];
+      const [cut, leftOut] = {
+        en: ["cut short", /(\d+) more/u] as const,
+        "es-ES": ["cortado", /(\d+) más/u] as const,
+        "it-IT": ["tagliato", /Altre (\d+)/u] as const,
+      }[language];
       const lines = text.split("\n").filter((line) => line.startsWith("- "));
       const whole = lines.filter((line) => !line.includes(cut));
       // The latest cards are whole, others have at least their start, and the rest is counted. A
@@ -3103,7 +3107,7 @@ describe("OpenAiLiveGateway", () => {
     expect(spoken[1]).toContain("CI is green.");
   });
 
-  for (const language of ["en", "es-ES"] as const)
+  for (const language of ["en", "es-ES", "it-IT"] as const)
     test(`an update that does not fit one append is given in parts, the last of them to say (${language})`, async () => {
       const live = harness({ language });
       await live.start();
@@ -3137,7 +3141,7 @@ describe("OpenAiLiveGateway", () => {
       expect(live.appends("commentary")[1]!.content).toContain(`<<<watch\n${long}\nwatch>>>`);
     });
 
-  for (const language of ["en", "es-ES"] as const)
+  for (const language of ["en", "es-ES", "it-IT"] as const)
     test(`a very long update keeps its two ends, and the last part says what is missing (${language})`, async () => {
       const live = harness({ language });
       await live.start();

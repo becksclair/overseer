@@ -29,8 +29,14 @@ const WORDS = {
     nothing: "Con esta tarjeta no se ha enviado nada",
     once: /dos veces|visto bueno/u,
   },
+  "it-IT": {
+    before: "Prima può essere già partito un messaggio molto simile",
+    repeat: "quindi questa scheda può essere un doppione",
+    nothing: "Con questa scheda non è stato mandato niente",
+    once: /due volte|via libera/u,
+  },
 };
-const LOCALES = ["en", "es-ES"] as const;
+const LOCALES = ["en", "es-ES", "it-IT"] as const;
 
 /** Each note is true next to the others, whatever state its card is in. */
 function saysOfBefore(change: PluginApprovalChange, of: Note[1]) {

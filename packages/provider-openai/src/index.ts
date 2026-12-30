@@ -129,7 +129,6 @@ import {
   type ReconnectUpdate,
 } from "./prompts/index.ts";
 import {
-  DONE_TOGETHER_IT,
   JUST_READ,
   ON_THE_LINE_NOW,
   RESULT_FOR_HER,
@@ -13713,7 +13712,6 @@ export class OpenAiLiveGateway {
       end === "dropped"
         ? { confirmed: folded, unconfirmed: folded }
         : { confirmed: foldedInto[end], unconfirmed: additionOpen };
-    if (end === "completed" && call.language === "it-IT") notes.confirmed = DONE_TOGETHER_IT;
     for (const id of work.folded) {
       const took = work.took.get(call.handedOver?.get(id) ?? id);
       this.tell(call, id, took ? notes[took] : folded);

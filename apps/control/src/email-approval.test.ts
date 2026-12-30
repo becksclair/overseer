@@ -2050,18 +2050,22 @@ test("a file that is not the one the draft names is never shown or sent", async 
 const REPEATS = {
   en: /Only a new card could send it again, not a tap on this card\./u,
   "es-ES": /Solo otra tarjeta podría enviarlo otra vez, no otro toque en esta\./u,
+  "it-IT": /Solo un’altra scheda potrebbe mandarlo di nuovo, non un altro tocco su questa\./u,
 };
 /** What was before a card is one of these. On one that waits, that it can be a repeat is news. */
 const MAY_BE_DONE = {
   en: /Earlier (?:in this request )?(?:another message (?:much like it|with a recipient in common) may have gone out|something much like it may have been done|they approved another purchase)/u,
   "es-ES":
     /Antes(?:, en esta misma petición,)? (?:puede haber salido otro mensaje (?:muy parecido|con algún destinatario en común)|puede haberse hecho algo muy parecido|ya aprobó otra compra)/u,
+  "it-IT":
+    /Prima(?:, per la stessa richiesta,)? (?:può essere già partito un (?:messaggio molto simile|altro messaggio a uno degli stessi destinatari)|può essere già stato fatto qualcosa di molto simile|ha già approvato un altro acquisto)/u,
 };
 const CAN_REPEAT = {
   en: /, so let them know that this one can be a repeat\./u,
   "es-ES": /, así que esta tarjeta puede ser una repetición: avísale\./u,
+  "it-IT": /, quindi questa scheda può essere un doppione: avvisala\./u,
 };
-const RISK = { en: "and its risk", "es-ES": "y su riesgo" };
+const RISK = { en: "and its risk", "es-ES": "y su riesgo", "it-IT": "cosa si rischia" };
 /** What else can be known of the cards before one that waits. */
 const BEFORE: Pick<PluginApprovalChange, "last" | "mayRepeat">[] = [
   { last: "unanswered" },
@@ -2076,7 +2080,7 @@ const fitsAppend = (note: string) => {
   return Buffer.byteLength(names) <= roomWithin(note.replaceAll(name, ""));
 };
 
-for (const locale of ["en", "es-ES"] as const) {
+for (const locale of ["en", "es-ES", "it-IT"] as const) {
   const told = controlPrompts(locale).approvalCardBrief;
   const card = {
     sessionId: "voice-1",
@@ -2089,18 +2093,23 @@ for (const locale of ["en", "es-ES"] as const) {
   };
 
   test(`a tap on an approved card is known to count once, for that card (${locale})`, () => {
-    const [tappedSend, tappedIt, oneTap] =
-      locale === "en"
-        ? [
-            "tapped Send, it may be this same tap",
-            "tapped it, it may be this same tap",
-            "another tap on this card does nothing",
-          ]
-        : [
-            "dado a Enviar, puede que sea esta misma vez",
-            "dado a aprobar, puede que sea esta misma vez",
-            "otro toque en esta no hace nada",
-          ];
+    const [tappedSend, tappedIt, oneTap] = {
+      en: [
+        "tapped Send, it may be this same tap",
+        "tapped it, it may be this same tap",
+        "another tap on this card does nothing",
+      ],
+      "es-ES": [
+        "dado a Enviar, puede que sea esta misma vez",
+        "dado a aprobar, puede que sea esta misma vez",
+        "otro toque en esta no hace nada",
+      ],
+      "it-IT": [
+        "toccato Invia, può essere proprio quella volta",
+        "toccato Approva, può essere proprio quella volta",
+        "toccarla ancora non fa niente",
+      ],
+    }[locale] as [string, string, string];
     for (const state of ["approved", "done"] as const) {
       const message = told({ ...card, state, to: "Nora" });
       expect(message).toContain(oneTap);
@@ -2110,10 +2119,14 @@ for (const locale of ["en", "es-ES"] as const) {
   });
 
   test(`what a plugin said is told apart from a request that has its answer (${locale})`, () => {
-    const [inResult, byItself] =
-      locale === "en"
-        ? ["is in the task's result", "comes by itself, on this call or in the chat"]
-        : ["está en el resultado de la tarea", "llega por sí solo, en esta llamada o en el chat"];
+    const [inResult, byItself] = {
+      en: ["is in the task's result", "comes by itself, on this call or in the chat"],
+      "es-ES": [
+        "está en el resultado de la tarea",
+        "llega por sí solo, en esta llamada o en el chat",
+      ],
+      "it-IT": ["è nel risultato del lavoro", "arriva da solo, in questa telefonata o nella chat"],
+    }[locale] as [string, string];
     for (const state of ["done", "refused"] as const) {
       expect(told({ ...card, state })).toContain(inResult);
       const later = told({ ...card, state, hasEnded: true });
@@ -2123,27 +2136,30 @@ for (const locale of ["en", "es-ES"] as const) {
   });
 
   test(`that they say they tapped Send is no approval, which would have come in (${locale})`, () => {
-    const [open, over] =
-      locale === "en"
-        ? [
-            "You hear of an answer at once. Until then nothing is known to be sent, even if they say that they tapped Send.",
-            "An approval would have reached you as a note like this one, and none has, even if they say that they tapped Send.",
-          ]
-        : [
-            "Si responde a esta, lo sabrás al momento. Hasta entonces no consta que se haya enviado nada, aunque diga que le ha dado a Enviar.",
-            "Una aprobación te habría llegado en una nota como esta, y no ha llegado ninguna, aunque diga que le ha dado a Enviar.",
-          ];
+    const [open, over, another] = {
+      en: [
+        "You hear of an answer at once. Until then nothing is known to be sent, even if they say that they tapped Send.",
+        "An approval would have reached you as a note like this one, and none has, even if they say that they tapped Send.",
+        ", so a tap they speak of was not on this one.",
+      ],
+      "es-ES": [
+        "Si responde a esta, lo sabrás al momento. Hasta entonces no consta que se haya enviado nada, aunque diga que le ha dado a Enviar.",
+        "Una aprobación te habría llegado en una nota como esta, y no ha llegado ninguna, aunque diga que le ha dado a Enviar.",
+        "; si dice que ya le dio, no fue a esta.",
+      ],
+      "it-IT": [
+        "Se risponde lo sai subito. Fino ad allora non risulta mandato niente, anche se dice di aver toccato Invia.",
+        "Se avesse approvato, l’avresti saputo da una nota come questa, e non ne è arrivata nessuna, anche se dice di aver toccato Invia.",
+        ", quindi un tocco di cui ti parla non era su questa.",
+      ],
+    }[locale] as [string, string, string];
     expect(told({ ...card, state: "waiting", to: "Nora" })).toEndWith(open);
     for (const state of ["withdrawn", "unanswered"] as const)
       expect(told({ ...card, state, to: "Nora" })).toEndWith(over);
     // Another one can have sent it, and the tap can then have been on that.
     const later = told({ ...card, state: "waiting", to: "Nora", mayRepeat: "alike" });
     expect(later).not.toContain(open.slice(-40));
-    expect(later).toEndWith(
-      locale === "en"
-        ? ", so a tap they speak of was not on this one."
-        : "; si dice que ya le dio, no fue a esta.",
-    );
+    expect(later).toEndWith(another);
   });
 
   test(`what a card came to fits one append, whoever it is for (${locale})`, () => {
@@ -2235,11 +2251,11 @@ const messageTo = (...addresses: string[]) => ({
 /** All that is said of the cards before this one is what may have been done, or nothing at all. */
 function claimsNoYes(card: PluginApprovalChange, mayRepeat?: PluginApprovalChange["mayRepeat"]) {
   expect(card.mayRepeat).toBe(mayRepeat);
-  for (const locale of ["en", "es-ES"] as const) {
+  for (const locale of ["en", "es-ES", "it-IT"] as const) {
     const { approvalCardBrief, cardStillWaits } = controlPrompts(locale);
     for (const told of [approvalCardBrief(card), cardStillWaits(card)]) {
       expect(MAY_BE_DONE[locale].test(told)).toBe(mayRepeat !== undefined);
-      expect(told).not.toMatch(/go-ahead|twice|visto bueno|dos veces/iu);
+      expect(told).not.toMatch(/go-ahead|twice|visto bueno|dos veces|via libera|due volte/iu);
     }
   }
 }
@@ -2441,7 +2457,7 @@ describe("what a call knows of the cards before a new one", () => {
     const change = mail.changes.at(-1)!;
     expect(change).toMatchObject({ state: "unknown" });
     claimsNoYes(change, "alike");
-    for (const locale of ["en", "es-ES"] as const)
+    for (const locale of ["en", "es-ES", "it-IT"] as const)
       expect(controlPrompts(locale).approvalCardBrief(change)).toMatch(REPEATS[locale]);
   });
 
@@ -2574,7 +2590,7 @@ describe("what a card is about is told before what came before it", () => {
   const histories = [{ mayRepeat: true }, { mayRepeat: "alike" }, { last: "declined" }] as const;
 
   test.each(
-    (["en", "es-ES"] as const).flatMap((locale) => [
+    (["en", "es-ES", "it-IT"] as const).flatMap((locale) => [
       [locale, "a shop", { sendsMessage: false, isPurchase: true as const, to: shop }] as const,
       [locale, "many people", { sendsMessage: true, to: people }] as const,
       [locale, "a name with just enough room", { sendsMessage: true, to: tight }] as const,
@@ -2593,7 +2609,7 @@ describe("what a card is about is told before what came before it", () => {
     }
   });
 
-  test.each(["en", "es-ES"] as const)(
+  test.each(["en", "es-ES", "it-IT"] as const)(
     "that it can be a repeat is told however long the names are, and costs none in usual lists (%s)",
     (locale) => {
       const { approvalCardBrief, cardStillWaits } = controlPrompts(locale);
@@ -2621,6 +2637,7 @@ describe("what a card is about is told before what came before it", () => {
   test.each([
     ["en", ["much like it", "a recipient in common", "another card than"]],
     ["es-ES", ["muy parecido", "destinatario en común", "No es la tarjeta de antes"]],
+    ["it-IT", ["molto simile", "degli stessi destinatari", "Non è la scheda di prima"]],
   ] as const)("it is one sentence, the one that matters most (%s)", (locale, all) => {
     const { approvalCardBrief } = controlPrompts(locale);
     const about = { ...card, sendsMessage: true, to: "Nora" };
@@ -2633,7 +2650,7 @@ describe("what a card is about is told before what came before it", () => {
     expect(told({})).toEqual([]);
   });
 
-  test.each(["en", "es-ES"] as const)(
+  test.each(["en", "es-ES", "it-IT"] as const)(
     "an approval says neither that something was done nor that it still goes on (%s)",
     (locale) => {
       const { approvalCardBrief, cardStillWaits } = controlPrompts(locale);
@@ -2641,9 +2658,13 @@ describe("what a card is about is told before what came before it", () => {
       for (const tell of [approvalCardBrief, cardStillWaits]) {
         const told = tell({ ...card, ...buys, isPurchase: true, mayRepeat: true });
         expect(told).toContain(
-          locale === "en" ? "approved another purchase" : "aprobó otra compra",
+          {
+            en: "approved another purchase",
+            "es-ES": "aprobó otra compra",
+            "it-IT": "approvato un altro acquisto",
+          }[locale],
         );
-        expect(told).not.toMatch(/under ?way|en marcha|answered|respondió/u);
+        expect(told).not.toMatch(/under ?way|en marcha|answered|respondió|in corso|ha risposto/u);
       }
     },
   );

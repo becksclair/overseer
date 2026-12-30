@@ -1708,7 +1708,7 @@ test("a job for a worker that is already there can carry one", async () => {
   expect(at.shown()).toBe(0);
 });
 
-test.each(["en", "es-ES"] as const)("a call hears what became of it, in %s", (locale) => {
+test.each(["en", "es-ES", "it-IT"] as const)("a call hears what became of it, in %s", (locale) => {
   const { approvalCardBrief, blockedSendNote } = controlPrompts(locale);
   const change = {
     sessionId: "s",
@@ -1728,7 +1728,7 @@ test.each(["en", "es-ES"] as const)("a call hears what became of it, in %s", (lo
   for (const brief of told) {
     expect(brief).toContain("Ilse");
     // They approved nothing and saw no card.
-    expect(brief).not.toMatch(/approved|aprobado/u);
+    expect(brief).not.toMatch(/approved|aprobado|approvat/u);
   }
   const senders = [{ name: "chat", draftsFreely: true }];
   expect(blockedSendNote(senders, "later", true)).not.toBe(
