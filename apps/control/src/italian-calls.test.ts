@@ -168,7 +168,7 @@ test.each(["it-IT", "es-ES", "en"] as const)(
 );
 
 test.each(Object.values(ITALIAN_CALLBACK_HINTS))(
-  "she finds out which errand an Italian venue rings back about, and is told nothing against it: %#",
+  "she finds out which errand an Italian venue rings back about, and is told so in Italian only: %#",
   (inboundCallbackHint) => {
     const { instructions } = buildExternalPublicPhoneInstructions({
       persona: personas.get("renata-public"),
@@ -183,6 +183,8 @@ test.each(Object.values(ITALIAN_CALLBACK_HINTS))(
     expect(instructions).toContain(inboundCallbackHint);
     expect(instructions).not.toContain("do not create another note");
     expect(instructions).not.toContain("prendi il messaggio e riferisci");
+    // The host keeps the errand up to date, so a second booking would only be a duplicate.
+    expect(instructions).toContain("non creare un altro appunto né un'altra prenotazione");
   },
 );
 
