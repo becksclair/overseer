@@ -6893,9 +6893,14 @@ describe("which turn settles a result", () => {
         const { verdicts } = await settled(about, { ...over, mustBeHeard: [must, false] });
         expect(verdicts[0]).toBe(must ? "likely_told" : "told");
         // Also where one of them is asked about by itself.
-        const results = [{ text: TULIPS, hasDate: true as const }, { text: ROSES }];
-        const apart = await settled(about, { ...over, results, mustBeHeard: [must, false] });
-        expect(apart.verdicts[0]).toBe(must ? "likely_told" : "told");
+        const results = [{ text: ROSES }, { text: TULIPS, hasDate: true as const }];
+        const apart = await settled(about, {
+          ...over,
+          results,
+          unread: [[], [1, 3]],
+          mustBeHeard: [false, must],
+        });
+        expect(apart.verdicts[1]).toBe(must ? "likely_told" : "told");
       }
     });
 
