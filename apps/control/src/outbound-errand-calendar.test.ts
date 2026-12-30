@@ -92,6 +92,9 @@ async function bookingCall(
     losesDial?: () => boolean;
     /** Brings the notes of a later call up to date. */
     look?: NonNullable<OutboundErrandOrchestratorOptions["lookAgain"]>;
+    /** Finds the errand that somebody rings back about. */
+    finds?: NonNullable<OutboundErrandOrchestratorOptions["readCallBack"]>;
+    policy?: Parameters<OutboundErrandOrchestrator["executeOutboundErrand"]>[1]["policy"];
   } = {},
 ) {
   const ledger = new Ledger(":memory:");
@@ -147,7 +150,7 @@ async function bookingCall(
       getPhoneLineSettings: () => ledger.phoneLineSettings(),
       judgeErrand: async () => review && { ...review, ...(plans && { objectiveResolved: true }) },
       judgeCallback: async () => backReview,
-      readCallBack: ringsAbout(),
+      readCallBack: options.finds ?? ringsAbout(),
       lookAgain: options.look,
       summarizeCall: async (call) => {
         summed.push(call);
@@ -211,6 +214,7 @@ async function bookingCall(
       ...(plans && { planItemId: "dinner" }),
     },
     contextNotes: options.contextNotes,
+    policy: options.policy,
     targetLanguage: options.language ?? "es-ES",
   });
   if (placed.status !== "dialing") throw new Error(JSON.stringify(placed));
@@ -286,8 +290,14 @@ async function bookingCall(
       errands.close();
       errands = start();
     },
-    /** The venue rings back with its answer. */
-    ringsBack: (askAfter: AskAfterCall) =>
+    /** The venue rings back, and the owner may go on with it themselves. */
+    picksUp(isTakenOver = false) {
+      const call = { callerNumber: phoneNumber, phoneSessionId: "phone-back" };
+      errands.matchInboundCallbackContext({ ...call, locale: "en" });
+      if (isTakenOver) errands.markTakenOver(call.phoneSessionId);
+    },
+    /** What it said is read once it has hung up. */
+    ringsBack: (askAfter: AskAfterCall = async () => true) =>
       errands.handleInboundCallEnded({
         phoneSessionId: "phone-back",
         callerNumber: phoneNumber,
@@ -641,8 +651,10 @@ describe("when what was booked does not suit the owner after all", () => {
     expect(prompt).toContain(`no para añadir otra reserva ni otro pedido: ${WRONG}`);
     expect(prompt).not.toContain("Comprueba solo la petición");
   };
-  const expectToAskFirst = (prompt: string | undefined) => {
-    expect(prompt).toContain("Comprueba solo la petición");
+  const expectToAskFirst = (prompt: string | undefined, language?: "it-IT") => {
+    expect(prompt).toContain(
+      language ? "Verifica solo la richiesta" : "Comprueba solo la petición",
+    );
     expect(prompt).not.toContain(WRONG);
   };
 
@@ -684,7 +696,7 @@ describe("when what was booked does not suit the owner after all", () => {
     const call = await secondCall({ review: BACK });
     expect(call.errand().state).toBe("awaiting_venue_callback");
     call.judgeBack(OPEN);
-    expect(await call.ringsBack(async () => true)).toMatchObject({ errandId: call.errandId });
+    expect(await call.ringsBack()).toMatchObject({ errandId: call.errandId });
     expect(await call.resume("resume")).toMatchObject({ action: "dialing" });
     expectToChange(await call.nextCall(AGAIN));
   });
@@ -748,6 +760,112 @@ describe("when what was booked does not suit the owner after all", () => {
     await call.answer("yes");
     expectToAskFirst(await call.nextCall("2026-12-23T18:35:00.000Z"));
   });
+
+  test("a call that may not have gone out, and that nobody answered, has changed nothing", async () => {
+    let isLost = false;
+    const call = await secondCall({ asks: true, review: VOICEMAIL }, { losesDial: () => isLost });
+    isLost = true;
+    await call.nextCall("2026-12-23T18:30:00.000Z");
+    expect(call.errand().brief?.checkStatusFirst).toBe(true);
+    isLost = false;
+
+    expect(await call.nextEnds([])).toContain("What was agreed before still stands there:");
+    await call.answer("yes");
+    expectToChange(await call.nextCall("2026-12-23T18:31:00.000Z"));
+  });
+
+  type Back = {
+    language?: "it-IT";
+    judged?: ErrandReview;
+    /** Whom the reader takes it to be about. */
+    finds?: () => Promise<number | "several" | null | undefined>;
+    isTakenOver?: boolean;
+  };
+  /** That call was put off with a question to the owner, and the venue rings back about it. */
+  const callBack = async ({ language, judged = OPEN, finds, isTakenOver }: Back) => {
+    const call = await secondCall({ asks: true, review: BACK }, { language, finds });
+    call.judgeBack(judged);
+    call.picksUp(isTakenOver);
+    return call;
+  };
+
+  test.each<[string, Back]>([
+    ["nobody could tell what it said", { language: "it-IT", judged: UNCLEAR }],
+    ["the owner took the call over", { isTakenOver: true }],
+    ["nobody could tell what an Italian owner settled", { language: "it-IT", isTakenOver: true }],
+    ["nobody could read whom it rang about", { finds: async () => undefined }],
+    ["it may have been about several errands", { finds: async () => "several" }],
+    [
+      "the owner took over a call that had been about nothing",
+      { finds: async () => null, isTakenOver: true },
+    ],
+  ])("their yes has the venue asked first after a call back when %s", async (_what, back) => {
+    const call = await callBack(back);
+    await call.ringsBack();
+    await call.answer("yes");
+    expectToAskFirst(await call.nextCall(AGAIN), back.language);
+  });
+
+  test("a call from there that was about something else puts nothing in doubt", async () => {
+    const call = await callBack({ finds: async () => null });
+    expect(await call.ringsBack()).toBeUndefined();
+    await call.answer("yes");
+    expectToChange(await call.nextCall(AGAIN));
+  });
+
+  test.each(["still up", "being read"])(
+    "their yes has the venue asked first after a restart with its call back %s",
+    async (when) => {
+      const reading = Promise.withResolvers<null>();
+      const call = await callBack({ finds: () => reading.promise });
+      const ended = when === "being read" ? call.ringsBack() : undefined;
+      call.restart();
+      reading.resolve(null);
+      await ended;
+      await call.answer("yes");
+      expectToAskFirst(await call.nextCall(AGAIN));
+    },
+  );
+
+  test.each<[string, Ends]>([
+    ["the owner took it over", { isTakenOver: true }],
+    ["she saved an event", { saves: true }],
+  ])("nobody claims to know what stands there after a menu when %s", async (_what, ends) => {
+    const { report } = await secondCall({ review: { ...VOICEMAIL, verdict: "menu" }, ...ends });
+    expect(report).not.toContain("What was agreed before still stands there:");
+  });
+
+  test("nobody rings by itself once the owner has taken a call over", async () => {
+    const policy = { maxRetryAttempts: 3 };
+    const menu: ErrandReview = { verdict: "menu", commitment: "none", evidence: 0 };
+    const call = await secondCall({ review: menu, isTakenOver: true }, { policy });
+    expect(call.errand()).toMatchObject({ nextRetryAt: null });
+    expect(await call.nextCall("2026-12-23T19:30:00.000Z")).toBeUndefined();
+    expect(call.dials).toEqual([now, LATER]);
+  });
+
+  test.each(["first call", "call back"])(
+    "nor is the venue rung to change what the owner settled on a %s",
+    async (which) => {
+      const isBack = which === "call back";
+      const answers: unknown[] = [];
+      const call = await bookingCall({
+        ...(isBack && { review: BACK }),
+        lastTurn: ({ ringAgain }) => answers.push(ringAgain!(WRONG)) > 0,
+      });
+      if (isBack) {
+        await call.hangUp();
+        call.picksUp(true);
+        await call.ringsBack(async ({ ringAgain }) => answers.push(ringAgain!(WRONG)) > 0);
+      } else {
+        call.takeOver();
+        await call.hangUp();
+      }
+      expect(answers.at(-1)).toEqual({ refused: expect.stringContaining("took that call over") });
+      await call.nextCall(LATER);
+      expect(call.dials).toEqual([now]);
+    },
+  );
 
   test("it is over once they have changed it", async () => {
     let isWrong = true;

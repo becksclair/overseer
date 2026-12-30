@@ -1724,9 +1724,24 @@ const stillToPutRight = (
     ? brief?.toPutRight
     : undefined;
 
+/**
+ * What the errand knew when this call was dialed. Meanwhile it may have been unclear whether the call
+ * went out at all.
+ */
+const asDialed = (
+  brief: PhoneErrandRecord["brief"],
+  { checkStatusFirst }: Pick<ActiveOutboundErrandSession, "checkStatusFirst">,
+) => brief && { ...brief, checkStatusFirst: checkStatusFirst || undefined };
+
 /** The venue may have been on the phone unseen, so it is asked how things stand before a change. */
 const inDoubt = (brief: PhoneErrandRecord["brief"]) =>
   brief?.toPutRight ? { ...brief, checkStatusFirst: true } : brief;
+
+/** The errands that a call back was matched to, or saved an event for, while it was up. */
+const foundDuring = (call: InboundCallbackSessionState | undefined): string[] => [
+  ...(call?.matchedErrandId ? [call.matchedErrandId] : []),
+  ...(call?.savesFor ?? []),
+];
 
 /** In place of the session of a chat message, for an outcome that she writes about herself. */
 const OWN_POST = "own-post";
@@ -2516,6 +2531,8 @@ export class OutboundErrandOrchestrator {
   readonly #callbackQueues = new Map<string, Promise<void>>();
   /** Calls that have ended and may each be the call back of any errand that waits for one. */
   readonly #endedCallsBeingRead = new Set<string>();
+  /** The errands that each of those may have settled something for, until its outcome is on record. */
+  readonly #mayHaveSettled = new Map<string, readonly string[]>();
   readonly #inFlightInboundSessions = new Set<string>();
   readonly #inFlightOutboundSessions = new Set<string>();
   readonly #completedAttemptKeys = new Set<string>();
@@ -2855,6 +2872,14 @@ export class OutboundErrandOrchestrator {
     this.#stopVoiceNews?.();
     this.#stopCallNews?.();
     for (const goOn of this.#endingCalls.values()) goOn();
+    // Nobody reads the calls that are up, or were being read, after a restart.
+    for (const call of this.#inboundCallbacksBySessionId.values())
+      this.#leaveInDoubt([
+        ...(call.matchMode === "no_number_match" ? [] : call.candidateErrandIds),
+        ...foundDuring(call),
+      ]);
+    for (const errandIds of this.#mayHaveSettled.values()) this.#leaveInDoubt(errandIds);
+    this.#mayHaveSettled.clear();
     this.#unsubscribeCallState?.();
     this.#unsubscribeCallState = undefined;
     for (const waiters of this.#replyWaitersBySessionId.values()) {
@@ -3003,6 +3028,18 @@ export class OutboundErrandOrchestrator {
       digest === brief?.planDigest &&
       (!digest || generation === brief?.originatingGeneration)
     );
+  }
+
+  /** The venue rang back, and nothing tells what came of it. */
+  #leaveInDoubt(errandIds: readonly string[]) {
+    for (const errandId of errandIds) {
+      const brief = this.#store.getErrand(errandId)?.brief;
+      if (brief?.toPutRight)
+        this.#store.updateErrand(errandId, {
+          brief: inDoubt(brief),
+          updatedAt: this.#now().toISOString(),
+        });
+    }
   }
 
   /** Releases in-memory inbound callback tracking if call signaling fails before connect. */
@@ -4288,8 +4325,7 @@ export class OutboundErrandOrchestrator {
         outcomeClassification: null,
         completedAt: null,
         activePhoneSessionId: input.phoneSessionId,
-        // It was not known whether this call went out, and here it is.
-        brief: brief && { ...brief, checkStatusFirst: active.checkStatusFirst || undefined },
+        brief: asDialed(brief, active),
         updatedAt: connectedAt,
       });
     }
@@ -6082,7 +6118,8 @@ export class OutboundErrandOrchestrator {
         ...(ending ?? { noPickup: why, phoneSaid: active.callEnd }),
       });
       // They may not want this call any more, so it takes their word to ring again.
-      const isEndedHere = why === "by_owner" || why === "hung_up" || ending?.by === "owner";
+      const isEndedHere =
+        why === "by_owner" || why === "hung_up" || ending?.by === "owner" || active.isTakenOver;
       const noPerson = !connected
         ? (why ?? "unknown")
         : review?.verdict === "menu" && extraction.classification === "unanswered"
@@ -6149,9 +6186,15 @@ export class OutboundErrandOrchestrator {
               maySave: !active.checkStatusFirst,
             })
           : undefined;
-      const unchanged = errand && this.#unchanged(errand);
-      // A menu or a voicemail picks up as well.
-      const wasHeard = connected && !["unanswered", "failed"].includes(extraction.classification);
+      // A menu or a voicemail picks up as well. Yet an event may be saved, or the owner go on alone.
+      const isAsBefore =
+        (!connected || ["unanswered", "failed"].includes(extraction.classification)) &&
+        !active.savesFor?.size &&
+        !active.isTakenOver;
+      const unchanged =
+        errand &&
+        isAsBefore &&
+        this.#unchanged({ ...errand, brief: asDialed(errand.brief, active) });
       const reached: OutboundCallOutcome = pendingOutcome ?? {
         ...rawOutcome,
         // No report of a goal's call goes to the chat, so what was not said is told by itself.
@@ -6165,10 +6208,9 @@ export class OutboundErrandOrchestrator {
         ...(scrubbedSummary ? { acceptedTermsSummary: scrubbedSummary } : {}),
         ...(scrubbedOpenQuestion ? { openQuestion: scrubbedOpenQuestion } : {}),
         // Nobody heard that it is to be changed, and this report does not tell of the call before.
-        ...(!wasHeard &&
-          unchanged && {
-            openQuestion: [scrubbedOpenQuestion, unchanged].filter(Boolean).join(" "),
-          }),
+        ...(unchanged && {
+          openQuestion: [scrubbedOpenQuestion, unchanged].filter(Boolean).join(" "),
+        }),
         ...(scrubbedUnsureCodes ? { unsureCodes: scrubbedUnsureCodes } : {}),
         notes: scrubbedNotes,
         ...(noPerson && { noPerson }),
@@ -6226,13 +6268,13 @@ export class OutboundErrandOrchestrator {
         active.checkStatusFirst ? undefined : review,
         !!active.savesFor?.size,
       );
-      const toPutRight =
-        wasHeard || active.savesFor?.size || active.isTakenOver
-          ? stillToPutRight(existingErrand, extraction, active)
-          : existingErrand.brief?.toPutRight;
-      const nextBriefSnapshot = existingErrand.brief
+      const brief = isAsBefore ? asDialed(existingErrand.brief, active) : existingErrand.brief;
+      const toPutRight = isAsBefore
+        ? brief?.toPutRight
+        : stillToPutRight(existingErrand, extraction, active);
+      const nextBriefSnapshot = brief
         ? {
-            ...existingErrand.brief,
+            ...brief,
             pendingDialReason: undefined,
             toPutRight,
             earlierCommitment,
@@ -6543,6 +6585,7 @@ export class OutboundErrandOrchestrator {
       earlierTerms,
       askAfter,
       closedObjective,
+      isTakenOver,
     }: {
       phoneSessionId: string;
       originatingSessionId: string;
@@ -6552,6 +6595,7 @@ export class OutboundErrandOrchestrator {
       earlierTerms: string | undefined;
       askAfter: AskAfterCall | undefined;
       closedObjective: SessionPlanItem | undefined;
+      isTakenOver?: boolean | undefined;
     },
     isLater: boolean,
   ): Promise<OutboundCallOutcome | undefined> {
@@ -6598,6 +6642,7 @@ export class OutboundErrandOrchestrator {
         stands,
         isDecided,
         closedObjective,
+        isTakenOver,
       });
       const isAgreed = ["confirmed", "partial"].includes(outcome.classification);
       if ("refused" in answer && isAgreed && !isDecided && stands()) {
@@ -6720,6 +6765,7 @@ export class OutboundErrandOrchestrator {
       isDecided: boolean;
       /** What the call settled in the shared plan, which is open again with this. */
       closedObjective: SessionPlanItem | undefined;
+      isTakenOver: boolean | undefined;
     },
   ): ReturnType<RingAgain> {
     const errand = this.#store.getErrand(errandId);
@@ -6743,6 +6789,10 @@ export class OutboundErrandOrchestrator {
       this.#store.updateErrand(errandId, { brief: { ...brief, toPutRight }, updatedAt });
       return { ringsAt };
     }
+    if (call.isTakenOver)
+      return notRung(
+        "The owner took that call over, and what they settled with the venue is not known here.",
+      );
     if (call.isDecided)
       return notRung("The report of this call is written already, so nobody rings by itself now.");
     const isUnclear =
@@ -7013,6 +7063,14 @@ export class OutboundErrandOrchestrator {
       // authorize changing an errand, including when the tool suggested a unique match.
       if (!matchedErrand) {
         this.#endedCallsBeingRead.add(input.phoneSessionId);
+        const { numberMatched: fromThere, allOpenCallbackErrands: open } =
+          this.#store.findPendingCallbackCandidates(effectiveCaller, nowIso);
+        const mayHaveSettled = (errands: readonly PhoneErrandRecord[]) =>
+          this.#mayHaveSettled.set(input.phoneSessionId, [
+            ...errands.map(({ errandId }) => errandId),
+            ...foundDuring(inboundState),
+          ]);
+        mayHaveSettled(fromThere);
         const found = await this.#readCallBack(
           effectiveCaller,
           startedAt,
@@ -7020,6 +7078,10 @@ export class OutboundErrandOrchestrator {
           input.phoneSessionId,
         );
         await this.#savesRecorded(inboundState);
+        if (found === "several") mayHaveSettled(fromThere.length ? fromThere : open);
+        else if (found) mayHaveSettled([found]);
+        // It was about something else, as far as anybody heard.
+        else if (found === null && !inboundState?.isTakenOver) mayHaveSettled([]);
         const foundOnCall = inboundState?.matchedErrandId;
         if (found && found !== "several") matchedErrand = found;
         // Nobody could read the whole call, so what was found during it stands.
@@ -7305,6 +7367,7 @@ export class OutboundErrandOrchestrator {
           updatedAt: nowIso,
         },
       );
+      this.#mayHaveSettled.delete(input.phoneSessionId);
 
       const closedObjective = isReconcilingReplay
         ? undefined
@@ -7331,6 +7394,7 @@ export class OutboundErrandOrchestrator {
           earlierTerms: matchedErrand.acceptedTerms?.summary,
           askAfter: input.askAfter,
           closedObjective,
+          isTakenOver: inboundState?.isTakenOver,
         },
         savedOutcome !== undefined,
       );
@@ -7508,6 +7572,8 @@ export class OutboundErrandOrchestrator {
       }
       return wrapUp;
     } finally {
+      if (!this.#closed) this.#leaveInDoubt(this.#mayHaveSettled.get(input.phoneSessionId) ?? []);
+      this.#mayHaveSettled.delete(input.phoneSessionId);
       this.#endedCallsBeingRead.delete(input.phoneSessionId);
       finishCallback?.();
       this.#inFlightInboundSessions.delete(input.phoneSessionId);
