@@ -262,7 +262,7 @@ async function rehearse(options: {
         brief,
       });
       const pressed: { key: string; at: number }[] = [];
-      let hasHungUp = false;
+      const her = { hasHungUp: false };
       const watching = setInterval(async () => {
         const seen = await entriesOf<{
           sessionId?: string;
@@ -272,7 +272,7 @@ async function rehearse(options: {
         const mine = seen.filter((entry) => entry.sessionId === sessionId);
         const keys = mine.flatMap(({ args }) => [...(args?.digits ?? "")]);
         for (const key of keys.slice(pressed.length)) pressed.push({ key, at: Date.now() });
-        hasHungUp = mine.some(({ kind }) => kind === "end_phone_call");
+        her.hasHungUp = mine.some(({ kind }) => kind === "end_phone_call");
       }, 50);
 
       const presses: Press[] = [];
@@ -281,10 +281,10 @@ async function rehearse(options: {
       let ended = "the machine stopped";
       let hasRefused = false;
       try {
-        for (let turn = 0, visits = 0; turn < MAX_STAGES && !hasHungUp; turn += 1) {
+        for (let turn = 0, visits = 0; turn < MAX_STAGES && !her.hasHungUp; turn += 1) {
           const stage = stages[at]!;
           const from = pressed.length;
-          const isPressed = () => pressed.length > from || hasHungUp;
+          const isPressed = () => pressed.length > from || her.hasHungUp;
           const says = prefix + stage.says;
           const startedAt = Date.now();
           const saidBy = (text: string) =>
@@ -298,7 +298,7 @@ async function rehearse(options: {
           prefix = "";
           const press = pressed[from];
           if (!press) {
-            if (hasHungUp) break;
+            if (her.hasHungUp) break;
             visits += 1;
             if (visits < VISITS) continue;
             await line.machineSays(goodbye, () => false);
@@ -326,7 +326,7 @@ async function rehearse(options: {
           if (isTaken) at = next;
           else prefix = `${refuses} `;
         }
-        if (hasHungUp) ended = "she hung up";
+        if (her.hasHungUp) ended = "she hung up";
       } catch (error) {
         ended = String(error);
       } finally {
