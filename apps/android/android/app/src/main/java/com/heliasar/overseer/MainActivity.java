@@ -34,6 +34,8 @@ public class MainActivity extends BridgeActivity {
     private SplashScreenViewProvider activeSplashExit;
     private View launchFadeCover;
     private boolean creatingFromSavedState;
+    /** Android may stop an activity only after the one that replaces it is on the screen. */
+    private static MainActivity shown;
     private boolean deferredBackground;
     private final AssistantLaunchState assistantLaunch = new AssistantLaunchState();
     private volatile Intent pendingPhoneInboxAction;
@@ -99,6 +101,7 @@ public class MainActivity extends BridgeActivity {
             }
         });
         getOnBackPressedDispatcher().addCallback(this, viewBack);
+        CallAudioPlugin.pageGoes(null);
         registerPlugin(SecureCredentialPlugin.class);
         registerPlugin(AssistantScreenPlugin.class);
         registerPlugin(CallAudioPlugin.class);
@@ -339,6 +342,7 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onStart() {
         super.onStart();
+        shown = this;
         CallWindow.appShown(true);
     }
 
@@ -383,11 +387,15 @@ public class MainActivity extends BridgeActivity {
         LiveCameraPlugin.stopFromSystem("backgrounded");
         phoneActions.stopped();
         assistantLaunch.clear();
+        boolean hidesApp = shown == this;
         if (deferredBackground) {
             deferredBackground = false;
-            SecureCredentialPlugin.foregroundChanged(false);
+            if (hidesApp) SecureCredentialPlugin.foregroundChanged(false);
         }
-        CallWindow.appShown(false);
+        if (hidesApp) {
+            shown = null;
+            CallWindow.appShown(false);
+        }
         super.onStop();
     }
 
@@ -402,7 +410,7 @@ public class MainActivity extends BridgeActivity {
         }
         phoneActions.destroy();
         // Before the bridge takes the media and the connection down with it.
-        CallAudioPlugin.giveBack();
+        CallAudioPlugin.pageGoes(this);
         super.onDestroy();
     }
 }

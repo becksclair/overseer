@@ -25,6 +25,7 @@ final class OverseerVoiceInteractionSession extends VoiceInteractionSession {
     private String ticket;
     private boolean waiting;
     private int shows;
+    private boolean closing;
     private long shownAt;
 
     OverseerVoiceInteractionSession(Context context) { super(context); }
@@ -76,6 +77,7 @@ final class OverseerVoiceInteractionSession extends VoiceInteractionSession {
         if (!returns && ticket != null && CallWindow.renew(this)) return;
         boolean pressed = args != null && args.getBoolean(CallWindow.PRESSED);
         showing = true;
+        closing = false;
         shows++;
         shownAt = CallWindow.now();
         dressWindow();
@@ -89,6 +91,11 @@ final class OverseerVoiceInteractionSession extends VoiceInteractionSession {
         renderPersona();
         if (returns) {
             follow();
+            return;
+        }
+        String call = args == null ? null : args.getString(CallWindow.CALL);
+        if (call != null && !call.equals(AssistantVoice.runningCall())) {
+            callEnded();
             return;
         }
 
@@ -109,6 +116,11 @@ final class OverseerVoiceInteractionSession extends VoiceInteractionSession {
     /** Shows the call that runs. */
     void follow() {
         if (showing) AssistantVoice.watch(getContext(), status());
+    }
+
+    /** Nothing runs any more. Whoever ended it may not know of this window. */
+    void callEnded() {
+        if (showing && !closing) status().accept(AssistantVoice.ENDED);
     }
 
     private void dressWindow() {
@@ -136,6 +148,7 @@ final class OverseerVoiceInteractionSession extends VoiceInteractionSession {
                 scenes = null;
                 content.items.removeAllViews();
                 content.setSmall(false);
+                closing = true;
                 main.postDelayed(this::finish, LAST_WORDS_MS);
             }
         };

@@ -57,6 +57,12 @@ public final class CallAudioPlugin extends Plugin {
         CallAudioPlugin owner = current;
         return owner != null && owner.service != null;
     }
+
+    static String runningCall() {
+        CallAudioPlugin owner = current;
+        return owner == null || owner.service == null ? null : owner.callId;
+    }
+
     static boolean callInProgress() {
         CallAudioPlugin owner = current;
         return AssistantVoice.hasCall() || (owner != null && (owner.callId != null || owner.awaitingRendererStop != null));
@@ -112,7 +118,8 @@ public final class CallAudioPlugin extends Plugin {
                     call.reject(reason, AssistantVoice.ENDED.equals(reason) ? "CALL_ENDED" : "CALL_FAILED");
                 }
             };
-            if (callId != null || awaitingRendererStop != null) {
+            // An activity that is gone would take the call from the one that follows it.
+            if (current != this || callId != null || awaitingRendererStop != null) {
                 call.reject("Another call is active", "CALL_FAILED");
                 return;
             }
@@ -137,6 +144,18 @@ public final class CallAudioPlugin extends Plugin {
 
     private void listen(CallAudioDevices target, String id) {
         target.listen(change -> { if (id.equals(callId)) focusChanged(change); }, this::emitState);
+    }
+
+    /**
+     * The page of this activity goes, or with null, whichever page is there makes room for a new one.
+     * Android may destroy an activity only after the next one runs the call.
+     */
+    static void pageGoes(MainActivity activity) {
+        CallAudioPlugin owner = current;
+        if (owner == null || (activity != null && owner.getActivity() != activity)) return;
+        if (owner.takingOver != null) AssistantVoice.keep(owner.takingOver);
+        owner.takingOver = null;
+        giveBack();
     }
 
     /** True if the call that this page ran came from the assistant button and goes on without the page. */
@@ -374,8 +393,6 @@ public final class CallAudioPlugin extends Plugin {
 
     @Override protected void handleOnDestroy() {
         awaitingRendererStop = null;
-        if (takingOver != null) AssistantVoice.keep(takingOver);
-        giveBack();
         release("Activity destroyed");
         if (current == this) current = null;
     }

@@ -20,9 +20,9 @@ A call that began in the app shows in the same ways while the owner is in anothe
 
 `OverseerVoiceInteractionSession` draws the window. Android gives it to the active assistant, so it needs no permission to draw over other apps. Android also takes it away: on Home, for recent apps, and for its own dialogs. `CallWindow` puts it back for as long as the call runs. Something that closes the window four times in a row, each time within 1.5 seconds, wins, and the notification comes up instead. The same happens if the window was asked for and nothing was drawn within 1.5 seconds. That is a check of what the owner sees, since Android reports a window as shown before it is.
 
-The window takes no focus. Back, the keyboard and the system bars belong to the app below, and only the painted part takes touches. It is part of screenshots, because a protected window would black out every screenshot that the owner takes during a call.
+The window takes no focus. **End** ends whatever call runs on the phone, also while there is no connection to the server. Back, the keyboard and the system bars belong to the app below, and only the painted part takes touches. It is part of screenshots, because a protected window would black out every screenshot that the owner takes during a call.
 
-A second press shows the same call again and offers the text of the new screen. In Overseer itself the window leaves again after a moment. See [screen context](android-assistant-screen-context.md).
+A second press shows the same call again and offers the text of the new screen. In Overseer itself the window leaves again after a moment. A press for a call that ends in the same moment shows the end and does not start another call. See [screen context](android-assistant-screen-context.md).
 
 ## One call, two owners
 
@@ -30,7 +30,7 @@ A second press shows the same call again and offers the text of the new screen. 
 
 - **The app opens during a call.** The page asks for the call with `takeOver` and gets it when the call is up and the app is in front. A call that is still connecting stays with `AssistantVoice` until then. The window stays until the page listens to the media (`adopt`), so there is always a button that ends the call. If the call ends before that, the native side ends it and tells the page.
 - **The app goes to the background.** The page keeps the call, and the window shows it.
-- **The app is swiped away or its activity is destroyed.** `giveBack` returns a call that came from the button, and it goes on. A call that began in the app ends, as it always did.
+- **The app is swiped away or its activity is destroyed.** `giveBack` returns a call that came from the button, and it goes on. A call that began in the app ends, as it always did. Android can stop and destroy the old activity after a new one is on the screen, so the call goes back before the new page loads, and an activity that is no longer the current one changes nothing.
 - **Android ends the process.** The microphone and the media end with it, so no call is left that nobody shows.
 
 The owner's mute goes with the call, and the window says "Muted". A screen capture belongs to one connection and is withdrawn when the call changes hands.

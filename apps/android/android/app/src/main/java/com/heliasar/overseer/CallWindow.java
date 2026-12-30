@@ -16,6 +16,8 @@ final class CallWindow {
     /** The arguments of a window that comes back by itself, and of one for a second press of the button. */
     static final String RETURNS = "com.heliasar.overseer.CALL_WINDOW_RETURNS";
     static final String PRESSED = "com.heliasar.overseer.ASSISTANT_PRESSED";
+    /** The call that a second press was for. It must not start another one if that call ends meanwhile. */
+    static final String CALL = "com.heliasar.overseer.CALL";
 
     private static final long DRAWN_WITHIN_MS = 1_500;
     private static final int MOST_LOSSES = 4;
@@ -61,6 +63,10 @@ final class CallWindow {
 
     static void shown(OverseerVoiceInteractionSession session) {
         window = latest = session;
+        checkSoon();
+    }
+
+    private static void checkSoon() {
         MAIN.removeCallbacks(CHECK);
         MAIN.postDelayed(CHECK, DRAWN_WITHIN_MS);
     }
@@ -86,6 +92,7 @@ final class CallWindow {
         session.finish();
         Bundle args = new Bundle();
         args.putBoolean(PRESSED, true);
+        args.putString(CALL, AssistantVoice.runningCall());
         return show(args, VoiceInteractionSession.SHOW_WITH_ASSIST);
     }
 
@@ -103,6 +110,7 @@ final class CallWindow {
         if (!isCallRunning()) {
             small = false;
             losses = 0;
+            if (window != null) window.callEnded();
             return;
         }
         if (isInApp()) {
@@ -117,16 +125,14 @@ final class CallWindow {
         }
         Bundle args = new Bundle();
         args.putBoolean(RETURNS, true);
-        if (show(args, 0)) {
-            MAIN.removeCallbacks(CHECK);
-            MAIN.postDelayed(CHECK, DRAWN_WITHIN_MS);
-        }
+        show(args, 0);
     }
 
     private static boolean show(Bundle args, int flags) {
         try {
             if (latest != null) latest.show(args, flags);
             else service.showSession(args, flags);
+            checkSoon();
             return true;
         } catch (RuntimeException refused) {
             VoiceCallService.alert(true);

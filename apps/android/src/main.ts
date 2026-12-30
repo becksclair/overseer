@@ -2904,7 +2904,7 @@ async function joinAssistantCall(call: AssistantCall) {
           connectionEpoch: running.connectionEpoch,
         };
         try {
-          const current = await connectToCall(call);
+          const current = await connectToCall(call, generation);
           voiceCall.assertCurrent(generation);
           await runCall(current, generation, call.id, { assistant: true }, running);
         } catch (error) {
@@ -2923,13 +2923,18 @@ async function joinAssistantCall(call: AssistantCall) {
 }
 
 /** The call goes on without this connection, so a try that fails is not the end of it. */
-async function connectToCall({ id, sessionId }: AssistantCall) {
+async function connectToCall({ id, sessionId }: AssistantCall, generation: number) {
   const named = await chat.next().catch(() => undefined);
+  // After a hang-up meanwhile, the connection would be one to a call that is over.
+  voiceCall.assertCurrent(generation);
   const leg: ConversationLeg =
     named?.sessionId === sessionId
       ? { ...named, mode: "resume" }
       : { sessionId, provider: "openai", mode: "resume", afterSequence: 0 };
-  return connectThread(leg, id).catch(() => thread.whenReady());
+  return connectThread(leg, id).catch(() => {
+    voiceCall.assertCurrent(generation);
+    return thread.whenReady();
+  });
 }
 
 /** Whether there is a call outside the app, which the app then shows. */

@@ -330,6 +330,12 @@ final class AssistantVoice {
         return peer != null && !peer.inputEnabled;
     }
 
+    /** The call that runs, in the app or without it. Null if there is none. */
+    static String runningCall() {
+        AssistantVoice owner = current;
+        return owner != null ? owner.callId : CallAudioPlugin.runningCall();
+    }
+
     static boolean isCall(String id) {
         AssistantVoice owner = current;
         return owner != null && owner.callId.equals(id);
@@ -347,13 +353,9 @@ final class AssistantVoice {
     static void end() {
         onMain(() -> {
             AssistantVoice owner = current;
-            if (owner != null) {
-                owner.finish(ENDED);
-            } else if (reused != null) {
-                String id = reused.id();
-                CallAudioPlugin.endFromAssistant(id);
-                warmEnded(id);
-            }
+            if (owner != null) owner.finish(ENDED);
+            // Also while the app has no connection to the server. The microphone is on all the same.
+            else CallAudioPlugin.endFromAssistant(CallAudioPlugin.runningCall());
         });
     }
 
