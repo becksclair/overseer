@@ -10903,8 +10903,15 @@ export class OpenAiLiveGateway {
   }
 
   /** A phone-call handoff for the sandboxed Brain operator, with everything said on the call. */
-  private buildPhoneCallDelegationInstruction(call: ActiveCall, latestCallerText?: string): string {
-    return phoneHandoff(this.phoneLines(call, latestCallerText), call.phoneMenu?.handOver());
+  private buildPhoneCallDelegationInstruction(
+    call: ActiveCall,
+    delegationId: string,
+    latestCallerText?: string,
+  ): string {
+    return phoneHandoff(
+      this.phoneLines(call, latestCallerText),
+      call.phoneMenu?.handOver(delegationId),
+    );
   }
 
   /** Presses the keys of a phone menu while it talks, since her own handover of it mostly comes late. */
@@ -10947,6 +10954,14 @@ export class OpenAiLiveGateway {
     press: KeyPress,
   ): readonly string[] | undefined {
     return this.phoneMenuOf(of)?.pressing(press);
+  }
+
+  /** Until the phone has pressed a key that another asker sends, or could not. */
+  async keysSettled(
+    of: { voiceSessionId: string; providerSessionId: string },
+    toolCallId: string,
+  ): Promise<void> {
+    await this.phoneMenuOf(of)?.settled(toolCallId);
   }
 
   /** The phone could not press them. */
@@ -11006,7 +11021,11 @@ export class OpenAiLiveGateway {
       }
       return;
     }
-    const phoneInstruction = this.buildPhoneCallDelegationInstruction(call, latestCallerText);
+    const phoneInstruction = this.buildPhoneCallDelegationInstruction(
+      call,
+      delegationId,
+      latestCallerText,
+    );
     if (this.opts.activeTask?.(call.voiceSessionId) !== undefined) {
       for (const id of folded) this.fold(call, id);
       call.work?.folded.push(delegationId);
@@ -11145,6 +11164,7 @@ export class OpenAiLiveGateway {
     if (name === "delegate_to_operator") call.starting = sent.then(noop, noop);
     try {
       await sent;
+      if (name === "delegate_to_operator") call.phoneMenu?.beganWork(providerCallId);
     } catch (error) {
       sink?.({ type: "status", status: "failed" });
       this.diagnose(call, "request.failed", { name, providerCallId, error });
@@ -14559,6 +14579,7 @@ export class OpenAiLiveGateway {
 
   /** Gracefully disconnect the outgoing provider session during an atomic Analysis Mode hot-swap. */
   private retireSwappedCall(call: ActiveCall): void {
+    call.phoneMenu?.close();
     this.clearPrivateExit(call);
     this.diagnose(call, "call.end", { providerEnded: !!call.providerEnded, analysisSwap: true });
     if (call.desktopSpeech || call.desktopWork) this.endDesktopSpeech(call, "cancel");
@@ -14568,7 +14589,6 @@ export class OpenAiLiveGateway {
     call.reflectedAudio.clear();
     call.spokenAudio.clear();
     call.closed = true;
-    call.phoneMenu?.close();
     call.pendingSwap = undefined;
     if (call.pendingSwapTimer) {
       clearTimeout(call.pendingSwapTimer);
@@ -14798,6 +14818,7 @@ export class OpenAiLiveGateway {
 
   /** Shared local cleanup for failed/aborted startup calls and teardown paths. */
   private teardownCallTimersAndHandles(call: ActiveCall): void {
+    call.phoneMenu?.close();
     this.clearPrivateExit(call);
     if (call.desktopSpeech || call.desktopWork) this.endDesktopSpeech(call, "cancel");
     call.desktopRequest = undefined;
@@ -14806,7 +14827,6 @@ export class OpenAiLiveGateway {
     call.reflectedAudio.clear();
     call.spokenAudio.clear();
     call.closed = true;
-    call.phoneMenu?.close();
     call.pendingSwap = undefined;
     if (call.pendingSwapTimer) {
       clearTimeout(call.pendingSwapTimer);
@@ -14859,6 +14879,7 @@ export class OpenAiLiveGateway {
       if (ended.call.held.size) this.keepLastWords({ ...ended, unrouted: [] });
       return ended.settled;
     }
+    call.phoneMenu?.close();
     // A pause can have shown meanwhile that she had told all of it.
     this.reportLooks(call);
     this.calls.delete(voiceSessionId);
@@ -14928,7 +14949,6 @@ export class OpenAiLiveGateway {
       this.keepLastWords({ call, unrouted: isEnded ? routable : [], settled });
     if (!hungUp && settled) this.memoryObserver?.lastWords(call, settled);
     call.closed = true;
-    call.phoneMenu?.close();
     call.pendingSwap = undefined;
     if (call.pendingSwapTimer) {
       clearTimeout(call.pendingSwapTimer);

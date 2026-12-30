@@ -33,12 +33,17 @@ export class PhoneMenuReader {
   /** Something came in while the judge was asked. */
   private isBehind = false;
   private isPerson = false;
-  /** What the judge said is about a menu that is over once keys went out. */
-  private presses = 0;
-  /** The key that the phone presses for it now, and how many had gone out when that was decided. */
-  private own: { toolCallId: string; presses: number } | undefined;
-  /** Its last keys that the work for this call was not told of. */
+  /**
+   * Goes up with every key and with every turn that the other end begins. What the judge said about
+   * an earlier one can be about a menu that is over, with a person or another menu there by now.
+   */
+  private moment = 0;
+  /** The key that the phone presses for it now, and when that was decided. */
+  private own: { toolCallId: string; moment: number; settled: Promise<void> } | undefined;
+  /** Its keys that the work for this call was not told of when it began. */
   private untold: Line[] = [];
+  /** The keys that a handover names, until it is known whether it began any work. */
+  private readonly named = new Map<string, readonly Line[]>();
   private closed = false;
 
   constructor(
@@ -65,14 +70,21 @@ export class PhoneMenuReader {
       const begun = { who, text: delta.trimStart() };
       this.lines.push(begun);
       this.open.set(who, begun);
+      if (who === "other end") this.moment += 1;
     }
     if (who === "other end" && delta.trim() && !this.isPerson) void this.read();
   }
 
   /** A side has finished what it said. A person at the other end may have given way to a menu. */
   finished(who: Side): void {
+    if (this.closed) return;
     this.open.delete(who);
     if (who === "other end" && this.isPerson) void this.read();
+  }
+
+  /** Until the phone has pressed a key for the reader, or could not. Its own key waits for none. */
+  async settled(toolCallId: string): Promise<void> {
+    while (this.own && this.own.toolCallId !== toolCallId) await this.own.settled;
   }
 
   /**
@@ -82,7 +94,7 @@ export class PhoneMenuReader {
   pressing(press: KeyPress): readonly string[] | undefined {
     const { toolCallId, menuKeys, isNumber, isTone } = press;
     const isOwn = toolCallId === this.own?.toolCallId;
-    if (isOwn && this.own?.presses !== this.presses) return [];
+    if (isOwn && this.own?.moment !== this.moment) return [];
     if (!isOwn && !isNumber && this.untold.length > 0)
       return this.untold.splice(0).map((line) => this.told(line));
 
@@ -93,7 +105,7 @@ export class PhoneMenuReader {
         ? `The assistant pressed ${menuKeys}${isTone ? ", as a tone in the call" : ""}.`
         : "The assistant entered something on the keypad.",
     };
-    this.presses += 1;
+    this.moment += 1;
     this.lines.push(line);
     // What comes after a key is told apart from what led to it.
     this.open.clear();
@@ -109,14 +121,33 @@ export class PhoneMenuReader {
     this.untold = this.untold.filter((one) => one !== line);
   }
 
-  /** The keys pressed so far, for the work that goes on from here. It knows of them from then on. */
-  handOver(): string[] {
-    this.untold = [];
-    return this.lines.filter(({ who }) => who === "note").map((line) => this.told(line));
+  /** The keys pressed so far, for the handover with this ID. */
+  handOver(id: string): string[] {
+    const notes = this.lines.filter(({ who }) => who === "note");
+    // One that is still going out can fail, so the work does not count as told of it yet.
+    this.named.set(
+      id,
+      notes.filter((line) => !this.isGoingOut(line)),
+    );
+    return notes.map((line) => this.told(line));
+  }
+
+  /**
+   * That handover began new work, which so knows of these keys. Work that runs already can be about
+   * to press one when it is added to it.
+   */
+  beganWork(id: string): void {
+    const known = this.named.get(id) ?? [];
+    this.named.delete(id);
+    this.untold = this.untold.filter((line) => !known.includes(line));
   }
 
   close(): void {
     this.closed = true;
+  }
+
+  private isGoingOut({ press }: Line): boolean {
+    return press !== undefined && press.toolCallId === this.own?.toolCallId;
   }
 
   /** With what was said right before, since the work has only the order of what was said. */
@@ -124,7 +155,10 @@ export class PhoneMenuReader {
     const before = this.lines
       .slice(0, this.lines.indexOf(note))
       .findLast(({ who }) => who === "other end");
-    return before ? `${note.text} It was right after: "${before.text.trim()}"` : note.text;
+    const text = this.isGoingOut(note)
+      ? `${note.text} The phone has not confirmed it yet.`
+      : note.text;
+    return before ? `${text} It was right after: "${before.text.trim()}"` : text;
   }
 
   private async read(): Promise<void> {
@@ -146,7 +180,7 @@ export class PhoneMenuReader {
 
   private async ask(): Promise<void> {
     const { errand, language, judge, onVerdict } = this.options;
-    const { presses } = this;
+    const { moment } = this;
     const startedAt = Date.now();
     const wanted = errand();
     if (!wanted) return;
@@ -158,7 +192,7 @@ export class PhoneMenuReader {
       before: said.slice(0, lastKey),
       now: said.slice(lastKey),
     });
-    if (!verdict || this.closed || presses !== this.presses) return;
+    if (!verdict || this.closed || moment !== this.moment) return;
 
     this.isPerson = verdict.line === "person" && verdict.lineConfidence >= PERSON_CONFIDENCE;
     onVerdict({ ...verdict, latencyMs: Date.now() - startedAt });
@@ -177,7 +211,8 @@ export class PhoneMenuReader {
 
   private async press(key: MenuKey, isTone: boolean): Promise<void> {
     const { press, onPressed, onError } = this.options;
-    const own = { toolCallId: `menu_${crypto.randomUUID()}`, presses: this.presses };
+    const { promise: settled, resolve } = Promise.withResolvers<void>();
+    const own = { toolCallId: `menu_${crypto.randomUUID()}`, moment: this.moment, settled };
     this.own = own;
     try {
       await press(key, own.toolCallId, isTone);
@@ -187,6 +222,7 @@ export class PhoneMenuReader {
       if (!this.closed) onError(error);
     } finally {
       this.own = undefined;
+      resolve();
     }
     // What was said meanwhile can want a key already.
     if (!this.closed && this.lines.at(-1)?.who !== "note") void this.read();

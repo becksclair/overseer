@@ -37,6 +37,10 @@ async function ring(
     failsToPress = false,
     /** Until the phone has said that it pressed a key. */
     taken = Promise.resolve(),
+    /** The work that runs already, which a handover is then added to. */
+    activeTask = undefined as string | undefined,
+    /** The runtime takes no new work. */
+    failsToBegin = false,
   } = {},
 ) {
   const line = { voiceSessionId: "line", providerSessionId: "leg" };
@@ -52,10 +56,6 @@ async function ring(
     const wants = { toolCallId, isNumber, isTone, ...(!isNumber && { menuKeys: keys }) };
     const pressed = gateway.pressingKeys(line, wants);
     if (pressed) return pressed;
-    if (failsToPress) {
-      gateway.keysFailed(line, wants);
-      throw new Error("The phone did not answer.");
-    }
     sent.push(isTone ? `${keys} as a tone` : keys);
   };
 
@@ -63,6 +63,7 @@ async function ring(
     apiKey: "test-key",
     isExternalPhoneSession: () => isExternal,
     classify: async () => "none",
+    activeTask: () => activeTask,
     judgePhoneMenu: (heard) => {
       asked.push(heard);
       return judge(heard);
@@ -71,7 +72,12 @@ async function ring(
       if (call.name === "send_dtmf") {
         press(call.digits!, call.providerCallId, false, call.sendAs === "audio_tone");
         await taken;
-      } else handedOver.push(phoneHandoffDialogue(call.instruction!)!);
+        if (!failsToPress) return;
+        gateway.keysFailed(line, { toolCallId: call.providerCallId, menuKeys: call.digits! });
+        throw new Error("The phone did not answer.");
+      }
+      if (failsToBegin) throw new Error("It could not begin.");
+      handedOver.push(phoneHandoffDialogue(call.instruction!)!);
     },
     onDiagnostic: (event) => log.push(event),
     onError: (error) => errors.push(error),
@@ -109,6 +115,7 @@ async function ring(
     errors,
     log,
     press,
+    settled: () => gateway.keysSettled(line, "work"),
     say,
     handOver: () =>
       socket.emit({
@@ -348,4 +355,104 @@ test("only a call to somebody else that has an errand is read", async () => {
     expect(call.asked).toEqual([]);
     expect(call.sent).toEqual([]);
   }
+});
+
+test("a key that work under way was not told of in time holds back its own", async () => {
+  using call = await ring(heardAll("Per gli orari, due."), { activeTask: "work" });
+  call.say("Per gli orari, due.");
+  await until(() => call.sent.length > 0);
+  // Added to work that can be about to press for the same menu.
+  call.handOver();
+  await until(() => call.handedOver.length > 0);
+  expect(call.handedOver[0]).toContain("Keypad: The assistant pressed 2.");
+  expect(call.press("2")).toEqual([
+    'The assistant pressed 2. It was right after: "Per gli orari, due."',
+  ]);
+  expect(call.sent).toEqual(["2"]);
+});
+
+test("a handover that began no work told nobody", async () => {
+  using call = await ring(heardAll("Per gli orari, due."), { failsToBegin: true });
+  call.say("Per gli orari, due.");
+  await until(() => call.sent.length > 0);
+  call.handOver();
+  await until(() => call.errors.length > 0);
+  expect(call.press("2")).toHaveLength(1);
+});
+
+test("a key for a menu that somebody has followed meanwhile does not go out", async () => {
+  const answers = [Promise.withResolvers<Verdict>(), Promise.withResolvers<Verdict>()];
+  using call = await ring(({ now }) => answers[now.length - 1]!.promise);
+  call.say("Per gli orari, due.");
+  await until(() => call.log.some(({ type }) => type === "turn"));
+  call.say("Buongiorno, sono Tullio.");
+  answers[0]!.resolve(verdict("2"));
+  await until(() => call.asked.length === 2);
+  expect(call.asked[1]!.now).toEqual([
+    "other end: Per gli orari, due.",
+    "other end: Buongiorno, sono Tullio.",
+  ]);
+  answers[1]!.resolve(verdict(undefined, "person"));
+  await until(() => call.log.some(({ type }) => type === "phone_menu"));
+  expect(call.sent).toEqual([]);
+});
+
+test("a menu that only went on talking meanwhile gets its key", async () => {
+  const answer = Promise.withResolvers<Verdict>();
+  let reads = 0;
+  // Only the first reading is ever answered.
+  using call = await ring(() => (reads++ ? new Promise<undefined>(() => {}) : answer.promise));
+  call.say("Per gli orari, due.");
+  call.say(" Per il");
+  answer.resolve(verdict("2"));
+  await until(() => call.sent.length > 0);
+  expect(call.sent).toEqual(["2"]);
+});
+
+test("a key counts as pressed only once the phone has confirmed it", async () => {
+  const taken = Promise.withResolvers<void>();
+  using call = await ring(heardAll("Per gli orari, due."), {
+    taken: taken.promise,
+    failsToPress: true,
+  });
+  call.say("Per gli orari, due.");
+  await until(() => call.sent.length > 0);
+  call.handOver();
+  await until(() => call.handedOver.length > 0);
+  expect(call.handedOver[0]).toContain(
+    "Keypad: The assistant pressed 2. The phone has not confirmed it yet.",
+  );
+
+  let isSettled = false;
+  const settled = call.settled().then(() => (isSettled = true));
+  await Bun.sleep(100);
+  expect(isSettled).toBe(false);
+  taken.resolve();
+  await settled;
+  // The phone turned it down, so the work presses it.
+  expect(call.press("2")).toBeUndefined();
+});
+
+test("work that heard of a key before the phone confirmed it learns that it went out", async () => {
+  const taken = Promise.withResolvers<void>();
+  using call = await ring(heardAll("Per gli orari, due."), { taken: taken.promise });
+  call.say("Per gli orari, due.");
+  await until(() => call.sent.length > 0);
+  call.handOver();
+  await until(() => call.handedOver.length > 0);
+  taken.resolve();
+  await call.settled();
+  expect(call.press("2")).toEqual([
+    'The assistant pressed 2. It was right after: "Per gli orari, due."',
+  ]);
+});
+
+test("the end of the call asks nothing more", async () => {
+  using call = await ring(async () => verdict(undefined, "person"));
+  call.say("Buongiorno,");
+  await until(() => call.log.some(({ type }) => type === "phone_menu"));
+  call.say(" sono Tullio.");
+  call.gateway.closeCall("line");
+  await Bun.sleep(3_000);
+  expect(call.asked).toHaveLength(1);
 });

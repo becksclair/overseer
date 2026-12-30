@@ -42,6 +42,7 @@ type Other =
   | "isCallActive"
   | "isPrivateHandoff"
   | "keysFailed"
+  | "keysSettled"
   | "lastHiddenReply"
   | "leaveWork"
   | "noteVideoTransmitting"

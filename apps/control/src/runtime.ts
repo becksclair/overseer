@@ -1342,6 +1342,11 @@ export type OperatorRuntimeOptions = Omit<
       input: { voiceSessionId: string; providerSessionId: string },
       timeoutMs?: number,
     ): Promise<void>;
+    /** Until the phone has pressed a key that another asker sends, or could not. */
+    keysSettled?(
+      of: { voiceSessionId: string; providerSessionId: string },
+      toolCallId: string,
+    ): Promise<void>;
     /** Asked right before keys go to the phone. They do not if this returns what was pressed meanwhile. */
     pressingKeys?(
       of: { voiceSessionId: string; providerSessionId: string },
@@ -4468,6 +4473,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           return connection.state === "ready" ? afterCallNote(sessionId) : undefined;
         },
         keypad: {
+          settled: async (toolCallId) =>
+            options.openAiRealtime?.keysSettled?.(
+              { voiceSessionId: sessionId, providerSessionId: connection.providerSessionId },
+              toolCallId,
+            ),
           pressing: (press) =>
             options.openAiRealtime?.pressingKeys?.(
               { voiceSessionId: sessionId, providerSessionId: connection.providerSessionId },

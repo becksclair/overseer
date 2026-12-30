@@ -361,18 +361,23 @@ test("the log shows a key only where it was stated to be the choice from a menu"
   await press({ digits: "2", purpose: "menu" });
   await press({ digits: "4711", purpose: "number" });
   await press({ digits: "0815" });
+  await press({ digits: "9182", purpose: "menu" });
 
   const logged = events.map((event) => JSON.stringify(sanitize(event)));
   expect(logged[0]).toContain('"menuKeys":"2"');
   expect(logged[1]).not.toContain("4711");
   expect(logged[2]).not.toContain("0815");
+  // More than one key can be a code, whatever it was stated to be.
+  expect(logged[3]).not.toContain("9182");
 });
 
 test("keys do not go out where the menu had its key meanwhile, and the asker learns which", async () => {
   const asked: unknown[] = [];
   const failed: unknown[] = [];
   let pressed: string[] | undefined = ["The assistant pressed 2."];
+  const waited: string[] = [];
   const keypad = {
+    settled: async (toolCallId: string) => void waited.push(toolCallId),
     pressing: (press: unknown) => (asked.push(press), pressed),
     failed: (press: unknown) => void failed.push(press),
   };
@@ -400,4 +405,5 @@ test("keys do not go out where the menu had its key meanwhile, and the asker lea
   const broken = fixture({ keypad, fail: "sendDtmf" });
   await broken.binding.invoke(sendDtmfToolName, { digits: "3" }, { toolCallId: "other" });
   expect(failed).toEqual([{ toolCallId: "other", isNumber: false, isTone: false }]);
+  expect(waited).toEqual(["key", "key", "other"]);
 });
