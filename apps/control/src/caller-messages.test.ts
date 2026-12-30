@@ -955,17 +955,19 @@ async function busyLine(
   endCall = () => {},
   options: Partial<OperatorRuntimeOptions> = {},
   /** Which call the phone has. */
-  callId?: () => string,
+  callId?: () => string | undefined,
 ) {
   const ended: string[] = [];
+  const endedOnLine: unknown[] = [];
   const line = await phoneLine({
     ...options,
     judgeCallEnd,
     phoneCallControl: {
       callId,
-      endCall({ sessionId }) {
+      endCall(input) {
         endCall();
-        ended.push(sessionId);
+        ended.push(input.sessionId);
+        endedOnLine.push(input.callId);
       },
       sendDtmf() {},
     },
@@ -977,6 +979,8 @@ async function busyLine(
   return {
     ...line,
     ended,
+    /** What the phone is to end. */
+    endedOnLine,
     free,
     caller: await line.ring("caller"),
     /** All that was said on the call once the goodbye is over, and what its last words leave open. */
@@ -1054,8 +1058,12 @@ describe("a call that its assistant wants to end while other work runs", () => {
     },
   );
 
-  test("leaves the call alone that took the line during the goodbye", async () => {
-    let onLine = "theirs";
+  test.each([
+    ["leaves the call alone that took the line", "theirs", "next", []],
+    ["leaves a call alone that nobody can tell from theirs", undefined, "next", []],
+    ["ends theirs if the phone does not say any more what it has", "theirs", undefined, ["theirs"]],
+  ])("%s during the goodbye", async (_, theirs, then, ended) => {
+    let onLine: string | undefined = theirs;
     const line = await busyLine(
       async () => true,
       undefined,
@@ -1063,11 +1071,11 @@ describe("a call that its assistant wants to end while other work runs", () => {
       () => onLine,
     );
     line.voice.finishPhoneSpeech = async () => {
-      onLine = "next";
+      onLine = then;
       return undefined;
     };
     await line.caller.ask(...CALLER);
-    expect(line.ended).toEqual([]);
+    expect(line.endedOnLine).toEqual(ended);
   });
 
   test("leaves its message if the caller hangs up during the goodbye", async () => {

@@ -14222,6 +14222,8 @@ export class OpenAiLiveGateway {
     providerSessionId: string;
     /** Whoever still speaks when the wait is over has not finished either. */
     isIncoming?: boolean;
+    /** The call ends whatever they still want, so nobody judges that. */
+    evenIfWaiting?: boolean | undefined;
   }): Promise<string[] | undefined> {
     const call = this.calls.get(target.voiceSessionId);
     if (
@@ -14233,7 +14235,7 @@ export class OpenAiLiveGateway {
     const deadline = Date.now() + this.timing.callEndMaxWaitMs;
     for (;;) {
       await this.drainPhoneSpeech(call, deadline);
-      if (call.closed || !this.opts.judgeHangup) return;
+      if (call.closed || target.evenIfWaiting || !this.opts.judgeHangup) return;
       const judgedAt = call.lastPhoneWords;
       // Words still being transcribed are often the ones that matter: "one second", "sure".
       const unfinished = (["user", "assistant"] as const)

@@ -42,8 +42,11 @@ export type PhoneCallPredicate = boolean | (() => boolean);
 export type PhoneCallEndInput = {
   sessionId: string;
   reason: string;
-  /** The call that is meant. The line can have another one once speech has ended. */
-  callId?: string;
+  /**
+   * The call that is meant, or null if nobody could name it when this began. The line can have
+   * another one once speech has ended.
+   */
+  callId?: string | null;
 };
 
 /** Starts the ID of a hang-up that waits for no speech: the owner asked for it, or it has waited. */
@@ -85,8 +88,13 @@ export type BindPhoneCallToolsOptions = {
   isPhoneCallSession: PhoneCallPredicate;
   isCallActive: PhoneCallPredicate;
   adapter: PhoneCallControlAdapter;
-  /** Lets speech end. Returns the last words if the other party is still waiting for something. */
-  finishSpeech?: () => Promise<readonly string[] | undefined> | undefined;
+  /** The call to end. Read before speech ends, after which the line can have another one. */
+  callId?: () => string | undefined;
+  /**
+   * Lets speech end. Returns the last words if the other party is still waiting for something. With
+   * `evenIfWaiting` nobody judges that.
+   */
+  finishSpeech?: (evenIfWaiting?: boolean) => Promise<readonly string[] | undefined> | undefined;
   onEvent?: (event: PhoneCallToolEvent) => void;
   /** What an answer that is written once the line is closed is for. Read before that. */
   afterCall?: () => string | undefined;
@@ -159,7 +167,7 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
         return denied("Invalid end_phone_call arguments.");
       }
       const { reason, evenIfWaiting } = parsed.data;
-      const callId = adapter.callId?.(sessionId);
+      const callId = options.callId && (options.callId() ?? null);
       // Wait outside the shared hangup promise so a manual hangup can preempt speech.
       if (
         !ended &&
@@ -167,7 +175,7 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
         !call.toolCallId.startsWith(HANGS_UP_AT_ONCE) &&
         readPredicate(options.isCallActive)
       ) {
-        const pending = options.finishSpeech?.();
+        const pending = options.finishSpeech?.(evenIfWaiting);
         const lastWords = pending && (await pending);
         if (
           lastWords?.length &&
@@ -228,7 +236,7 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
       const attempt = (async () => {
         afterCall = options.afterCall?.();
         try {
-          await adapter.endCall({ sessionId, reason, ...(callId && { callId }) });
+          await adapter.endCall({ sessionId, reason, callId });
         } catch {
           emit({
             name: endPhoneCallToolName,

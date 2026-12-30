@@ -1276,13 +1276,18 @@ export class PhoneLineControlBridge {
         if (current && (current.state === "idle" || current.state === "ended")) {
           return;
         }
-        // Theirs has ended, and somebody else is on the line.
-        if (callId && current && current.callId !== callId) return;
+        const onLine = current?.callId;
+        if (onLine && callId !== undefined && onLine !== callId) {
+          // It has turned up since, and may be another call.
+          if (callId === null) throw new Error("Nobody can tell which call this is.");
+          // Theirs has ended, and somebody else is on the line.
+          return;
+        }
         if (strict && !current && (!targetDeviceId || !this.#subscribers.has(targetDeviceId))) {
           throw phoneOffline();
         }
         const ack = await this.endCallCommand({
-          callId: current?.callId ?? undefined,
+          callId: callId ?? onLine ?? undefined,
           reason,
           ...(targetDeviceId ? { targetDeviceId } : {}),
         });

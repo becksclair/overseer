@@ -6132,6 +6132,10 @@ describe("Decisions judges", () => {
       "Assistant: Genial, un momentito.",
     ]);
     expect(heard[0]!.at(-1)).toEqual({ role: "assistant", text: "Genial, un momentito." });
+    // Nobody is asked if that makes no difference.
+    const evenIfWaiting = { ...target, evenIfWaiting: true };
+    expect(await live.gateway.finishPhoneSpeech(evenIfWaiting)).toBeUndefined();
+    expect(heard).toHaveLength(1);
     waiting = false;
     expect(await live.gateway.finishPhoneSpeech(target)).toBeUndefined();
     live.gateway.closeCall(target.voiceSessionId);

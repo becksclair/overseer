@@ -1333,6 +1333,7 @@ export type OperatorRuntimeOptions = Omit<
       voiceSessionId: string;
       providerSessionId: string;
       isIncoming?: boolean;
+      evenIfWaiting?: boolean | undefined;
     }): Promise<string[] | undefined>;
     phoneRequest?(input: {
       voiceSessionId: string;
@@ -2979,6 +2980,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     callers?: CallerNews | undefined;
     /** What an answer after the call is for, as it was when that ended. */
     afterCall?: { note: string | undefined };
+    /** The call that the line had when a hang-up began, for an app that does not name its own. */
+    callOnLine?: string | undefined;
     /** The line of a call with somebody else that has ended, to check their last words with. */
     endedLine?: RegisteredPhoneTrustSession | undefined;
     /** What its work goes by, if it was one with somebody else. Kept as it ends. */
@@ -4378,6 +4381,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     }
     note("phone_call.tool", event);
   };
+  /** The call that the phone has for this session, never one that came to the line after it. */
+  const cellularCall = (sessionId: string, connection: OpenAiConnection) =>
+    phoneCallMeta.get(sessionId)?.nativeCall?.callId ??
+    (connection.callOnLine ??= options.phoneCallControl?.callId?.(sessionId));
   const phoneCallBindingForConnection = (
     sessionId: string,
     connection: OpenAiConnection,
@@ -4403,12 +4410,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           }) ??
             true),
         adapter: options.phoneCallControl,
-        finishSpeech: async () => {
+        ...(options.phoneCallControl.callId && {
+          callId: () => cellularCall(sessionId, connection),
+        }),
+        finishSpeech: async (evenIfWaiting) => {
           // The owner asks for it themselves, and nobody else waits.
           if (isOwnersSession(sessionId)) return;
           const lastWords = await options.openAiRealtime?.finishPhoneSpeech?.({
             voiceSessionId: sessionId,
             providerSessionId: connection.providerSessionId,
+            evenIfWaiting,
           });
           const gate = phoneTrustSessions.get(sessionId)?.gate;
           return gate && lastWords
@@ -19413,8 +19424,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const dialogue = phoneHandoffDialogue(instruction);
     const usage = usageForLeg(voiceSessionId, providerSessionId);
     if (!dialogue || !(await options.judgeCallEnd?.(dialogue, usage))) return goesOn;
-    const callOnLine = () => options.phoneCallControl?.callId?.(voiceSessionId);
-    const theirs = callOnLine();
+    const theirs = cellularCall(voiceSessionId, connection);
     // Her goodbye plays out first, and whoever called may answer it. They may still want something.
     const target = { voiceSessionId, providerSessionId };
     const unanswered = await options.openAiRealtime?.finishPhoneSpeech?.({
@@ -19427,9 +19437,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       connection.leaveBy ??= Date.now() + LEAVE_MS;
       if (Date.now() < connection.leaveBy) return { ...goesOn, leaveBy: connection.leaveBy };
     }
-    // Theirs has ended, and somebody else is on the line.
-    const nowOnLine = callOnLine();
-    if (theirs && nowOnLine && nowOnLine !== theirs) return goesOn;
+    // Another call has the line, or may have it.
+    if ((options.phoneCallControl?.callId?.(voiceSessionId) ?? theirs) !== theirs) return goesOn;
     // This also refuses if the caller hung up meanwhile. It does not wait again.
     const args = { reason: "The assistant ended the call" };
     const result = await invokePhoneCallToolFor(
