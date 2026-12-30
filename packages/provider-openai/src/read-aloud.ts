@@ -49,6 +49,7 @@ export type ReadAloudInput = {
   apiKey: string;
   /** A built-in voice name or a custom `voice_...` id. */
   voice: string;
+  style: string;
   text: string;
   signal?: AbortSignal;
   /** Mono PCM16LE at 24 kHz, in order, as soon as it is spoken. */
@@ -127,10 +128,10 @@ class Speech {
   }
 }
 
-function sessionConfig(voice: string) {
+function sessionConfig(voice: string, style: string) {
   return {
     model: OPENAI_LIVE_MODEL,
-    instructions: INSTRUCTIONS,
+    instructions: `${style}\n\n${INSTRUCTIONS}`,
     audio: {
       format: { type: "audio/pcm", rate: SAMPLE_RATE_HZ },
       output: { voice: formatOpenAiLiveVoice(voice) },
@@ -170,6 +171,7 @@ function speak(
   {
     apiKey,
     voice,
+    style,
     text,
     signal,
     onSession,
@@ -305,7 +307,7 @@ function speak(
 
   socket.addEventListener("open", () => {
     if (settled) return socket.close();
-    socket.send(JSON.stringify({ type: "session.start", session: sessionConfig(voice) }));
+    socket.send(JSON.stringify({ type: "session.start", session: sessionConfig(voice, style) }));
   });
   socket.addEventListener("message", ({ data }) => {
     let event: Record<string, any> | null;

@@ -80,7 +80,7 @@ test("two devices share one MP3 and its waveform without changing voice defaults
   const phone = { ...request, personaId: "kate-public" };
   expect(await (await api.preview(phone)).json()).toEqual({ ...sample, ...phone });
   expect(generate).toHaveBeenCalledTimes(1);
-  expect(generate).toHaveBeenCalledWith("gleam", "en");
+  expect(generate).toHaveBeenCalledWith("gleam", "en", expect.stringContaining("American"));
   expect(await api.defaults()).toEqual(before);
 });
 
@@ -100,6 +100,14 @@ test("failed, silent and incomplete requests never poison retries or return upst
     expect(await res.text()).not.toContain("sensitive");
   }
   expect((await api.preview(input)).status).toBe(200);
-  expect(generate).toHaveBeenCalledWith("senda", "es-ES");
+  expect(generate).toHaveBeenCalledWith("senda", "es-ES", expect.stringContaining("peninsular"));
   expect(attempts).toBe(4);
+});
+
+test("an Italian phone voice has its own sample even though the app has no Italian locale", async () => {
+  const generate = mock(async () => tone());
+  await using api = fixture(generate);
+  const voice = "voice_6b3305bc96b48191b9e3161f76fea45b";
+  expect((await api.preview({ ...request, personaId: "renata-public", voice })).status).toBe(200);
+  expect(generate).toHaveBeenCalledWith(voice, "it-IT", expect.stringContaining("Toscana"));
 });

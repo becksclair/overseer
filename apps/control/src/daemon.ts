@@ -1603,11 +1603,12 @@ async function startDaemon(
     onStopDelayed,
     ownerClock,
     phoneCallLearning,
-    generateVoicePreview: (voiceId, language) =>
+    generateVoicePreview: (voiceId, language, style) =>
       generateOpenAiVoicePreview({
         apiKey: openAiApiKey,
         voice: voiceId,
         language,
+        style,
         signal: shutdown.signal,
       }),
     generateReadAloud: ({ signal, ...input }) =>

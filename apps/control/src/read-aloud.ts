@@ -6,6 +6,7 @@ import { amplified } from "./voice-preview.ts";
 
 export type GenerateReadAloud = (input: {
   voice: string;
+  style: string;
   text: string;
   signal: AbortSignal;
   /** Mono PCM16LE at 24 kHz, as soon as it is spoken. */
@@ -14,7 +15,7 @@ export type GenerateReadAloud = (input: {
   onOpen: (closed: Promise<void>) => void;
 }) => Promise<void>;
 
-export type ReadAloudVoice = { voice: string; outputGainDb: number };
+export type ReadAloudVoice = { voice: string; style: string; outputGainDb: number };
 
 const RATE = 24_000;
 const KBPS = 96;
@@ -58,7 +59,7 @@ class Clip {
 
   constructor(
     generate: GenerateReadAloud,
-    { voice, outputGainDb }: ReadAloudVoice,
+    { voice, style, outputGainDb }: ReadAloudVoice,
     text: string,
     onOpen: (closed: Promise<void>) => void,
   ) {
@@ -70,6 +71,7 @@ class Clip {
     const { signal } = this.ended;
     void generate({
       voice,
+      style,
       text,
       signal,
       onOpen,
@@ -184,7 +186,7 @@ export function createReadings(generate: GenerateReadAloud) {
 
   /** Begins to listen, to a clip that is here already if it is good. */
   function begin(voice: ReadAloudVoice, text: string): Clip {
-    const key = JSON.stringify([voice.voice, voice.outputGainDb, text]);
+    const key = JSON.stringify([voice.voice, voice.style, voice.outputGainDb, text]);
     const kept = clips.get(key);
     if (kept && kept.error === undefined && !kept.isExpired) return kept;
     tidy();

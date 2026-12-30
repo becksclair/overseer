@@ -28,6 +28,7 @@ import {
 import { z } from "zod";
 import {
   personaLanguage,
+  personaReadingStyle,
   resolvePersonaVoice,
   resolvePersonaVoiceOutputGainDb,
 } from "@overseer/personas";
@@ -5605,11 +5606,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
       }
       if (url.pathname === "/v1/settings/voice-preview" && request.method === "POST") {
         if (!previewVoice) return errorResponse("unavailable", "Voice previews unavailable", 503);
-        let input;
+        let input, persona;
         try {
           input = voicePreviewRequestSchema.parse(
             JSON.parse(await readBoundedRequestBody(request, 4096)),
           );
+          persona = ledger.personaPackage(input.personaId);
         } catch (error) {
           return errorResponse(
             "invalid_request",
@@ -5618,7 +5620,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           );
         }
         try {
-          const sample = await previewVoice(input, ledger.personaCatalog());
+          const sample = await previewVoice(input, persona);
           if (!sample)
             return errorResponse("invalid_request", "Voice unavailable for this persona");
           return privateJson(sample);
@@ -5652,8 +5654,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
         try {
           const id = openAiVoiceOf(input.sessionId);
           const persona = ledger.personaSnapshot(input.sessionId);
+          // Older sessions froze their voice and gain before personas had reading instructions.
+          const delivery = persona.readingStyle
+            ? persona
+            : ledger.personaSnapshot(input.sessionId, persona.id);
           voice = {
             voice: id,
+            style: personaReadingStyle(delivery, id),
             outputGainDb: resolvePersonaVoiceOutputGainDb(persona, "openai", id),
           };
         } catch (error) {

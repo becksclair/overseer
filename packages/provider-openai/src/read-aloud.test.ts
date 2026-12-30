@@ -86,6 +86,7 @@ function read(url: string, input: Partial<ReadAloudInput> = {}) {
     {
       apiKey: API_KEY,
       voice: "senda",
+      style: "Keep a gentle Valencian accent.",
       text: TEXT,
       onAudio: (chunk) => heard.push(chunk),
       onSession: (session) => billed.push(session),
@@ -194,6 +195,8 @@ test("tries again when a session says nothing, and gives up after three", async 
   );
   await read(recovers.url).done;
   expect(recovers.texts()).toEqual([TEXT, TEXT]);
+  for (const events of recovers.received)
+    expect(events[0]!.session.instructions).toContain("Keep a gentle Valencian accent.");
   // The same words again would likely leave her silent again.
   const [first, second] = recovers.received.map(
     (events) => events.find(({ type }) => type === "session.instructions.append")!.content,
@@ -341,6 +344,8 @@ test("a long message is read to its end, in order, split after sentences", async
     .texts()
     .toSorted((a, b) => sentences.join(" ").indexOf(a!) - sentences.join(" ").indexOf(b!));
   expect(pieces.length).toBeGreaterThan(2);
+  for (const events of live.received)
+    expect(events[0]!.session.instructions).toContain("Keep a gentle Valencian accent.");
   expect(pieces.join(" ")).toBe(sentences.join(" "));
   for (const piece of pieces) expect(piece).toEndWith(".");
   expect(heard()).toEqual(
