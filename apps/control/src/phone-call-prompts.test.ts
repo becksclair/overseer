@@ -126,11 +126,16 @@ test("the wording is what was last read, and one for each language", async () =>
   const withTools = { ...RINGS_IN, courierCheckAvailable: true, canSaveToCalendar: true };
   const facts = [withTools, ...CASES.map(([, , each]) => each)];
   const nobody = { live: "-", operator: "-" };
-  const rules = speakers.map((persona) =>
-    facts.map((each) => JSON.stringify(told({ ...persona, raw: nobody }, each))),
-  );
+  const rules = speakers.map((persona) => ({
+    byCall: facts.map((each) => JSON.stringify(told({ ...persona, raw: nobody }, each))),
+    ofTheWork: brainForegroundPrompt(persona, undefined, true, true, false, {
+      trustTier: "external_phone",
+      externalPhoneContext: { operatorPromptOverride: nobody.operator },
+    }),
+  }));
   const languages = new Set(speakers.map(personaCallLanguage));
-  expect(new Set(rules.map((each) => each.join()))).toHaveProperty("size", languages.size);
+  const different = new Set(rules.map((each) => JSON.stringify(each)));
+  expect(different).toHaveProperty("size", languages.size);
 
   const given = await Promise.all(CASES.map(([kind]) => callOf(kind)));
   const ofTheLine = /^(end_phone_call|send_dtmf|escalate_to_owner|match_pending_callback)$/u;
@@ -138,7 +143,7 @@ test("the wording is what was last read, and one for each language", async () =>
   expect(new Set(tools.map(({ name }) => name))).toHaveProperty("size", 4);
 
   const wording = new Set([
-    ...rules.flat(),
+    ...rules.flatMap(({ byCall }) => byCall),
     ...given.flatMap(({ work, note }) => [work, note]),
     ...tools.map(({ name, description }) => `${name}: ${description}`),
   ]);
