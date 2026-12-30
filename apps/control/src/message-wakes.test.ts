@@ -5,6 +5,7 @@ import { until } from "@overseer/test-support";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { z } from "zod";
 import { task } from "./brain-driver-fixture.ts";
+import { ownerLanguage } from "./caller-messages.ts";
 import { addDiagnosticSink } from "./diagnostic-note.ts";
 import { Ledger } from "./ledger.ts";
 import { exchange, startSession } from "./main-conversation-fixture.ts";
@@ -299,6 +300,51 @@ test("no app is needed, only reads are offered, and the next wake sees her own w
     await f.close();
   }
 });
+
+test.each([
+  ["the one used last", { change: undefined, goesTo: "owner", language: "en" }],
+  [
+    "also one from the archive",
+    { change: "kind = 'archived_session'", goesTo: "owner", language: "en" },
+  ],
+  [
+    "the next one if that left memory",
+    { change: "withheld = 1", goesTo: "opened later", language: "es-ES" },
+  ],
+] as const)(
+  "her own post goes to the conversation whose language notices have: %s",
+  async (_, { change, goesTo, language }) => {
+    using clock = stoppedClock();
+    const f = await setup();
+    const { ledger } = f;
+    try {
+      startSession(ledger, "opened later", { persona: "marta" });
+      exchange(ledger, "opened later", "¿Limones?", "Dos.");
+      await clock.pass(1000);
+      exchange(ledger, "owner", "Lemons?", "Two.");
+      if (change)
+        ledger.database.run(`UPDATE conversation_legs SET ${change} WHERE session_id = 'owner'`);
+      expect(ownerLanguage(ledger)).toBe(language);
+
+      await f.receive();
+      await clock.pass(5000);
+      await until(() => f.turns[0]);
+      const text = "Try Tollan Market.";
+      await f.finish(0, text);
+      await until(() => f.posts().length);
+      const holders = ["owner", "opened later"].filter((id) =>
+        ledger
+          .replay(id, 0)
+          .events.some(
+            (event) => event.type === "AssistantTurnFinal" && event.payload.text === text,
+          ),
+      );
+      expect(holders).toEqual([goesTo]);
+    } finally {
+      await f.close();
+    }
+  },
+);
 
 test("switch off, own messages, self chats, excluded delivery and group mentions make no model request", async () => {
   using clock = stoppedClock();

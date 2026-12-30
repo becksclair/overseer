@@ -122,9 +122,11 @@ export function QuestionCard({
 
   const answers = questions.map((_, index) => {
     const words = typed[index]?.trim();
-    return [...(picked[index] ?? []), ...(words ? [words] : [])];
+    return [...new Set([...(picked[index] ?? []), ...(words ? [words] : [])])];
   });
-  const isComplete = answers.every((given) => given.length);
+  const isComplete = answers.every(
+    (given, index) => given.length >= (questions[index]!.atLeast ?? 1),
+  );
   const replace = <T,>(all: readonly T[], index: number, value: T) =>
     questions.map((_, other) => (other === index ? value : all[other]!));
 
@@ -143,7 +145,7 @@ export function QuestionCard({
           else void own.run(() => answer(answers));
         }}
       >
-        {questions.map(({ header, question, options, multiple, custom }, index) => {
+        {questions.map(({ header, question, options, multiple, atLeast = 1, custom }, index) => {
           const chosen = picked[index] ?? [];
           return (
             <fieldset key={index} aria-label={question} disabled={busy || decided !== undefined}>
@@ -152,6 +154,7 @@ export function QuestionCard({
               {header && header !== question && header !== prompt && (
                 <small dir="auto">{header}</small>
               )}
+              {multiple && atLeast > 1 && <small>Choose at least {atLeast}.</small>}
               {options.map(({ label, description }) => (
                 <label key={label}>
                   <input

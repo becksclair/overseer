@@ -221,6 +221,7 @@ async function shop(
   return {
     id,
     store,
+    runner,
     provider,
     ledger,
     lane,
@@ -267,6 +268,22 @@ test("a check works in its own JavaScript session, and sees its picture", async 
   const after = JSON.stringify(w.provider.requests.at(-2));
   expect(after).toContain(`42 from ${w.id}`);
   expect(after).toContain(PICTURE.data);
+});
+
+test.each(["with", "without"])("the end is explained %s the owner's request", async (mode) => {
+  const w = await shop([
+    { calls: [{ name: "report_stop", args: { message: "La reserva se canceló." } }] },
+    { text: "Submitted." },
+  ]);
+  const { signal } = new AbortController();
+  const origin = mode === "with" ? w.store.origin(w.read()) : null;
+  const receipt = "A reservation was cancelled.";
+  const message = await w.runner.explainStop!(w.read(), origin, receipt, "es-ES", signal);
+  expect(message).toBe("La reserva se canceló.");
+  const [asked] = w.provider.requests.map((request) => JSON.stringify(request));
+  expect(asked).toContain(receipt);
+  expect(asked).toMatch(/ownerLanguage\W+es-ES/u);
+  expect(asked!.includes("Every two hours, please.")).toBe(mode === "with");
 });
 
 test("a check that was cut off keeps what a script said, and not its picture", async () => {

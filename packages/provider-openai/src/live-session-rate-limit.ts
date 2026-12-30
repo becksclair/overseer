@@ -1,4 +1,4 @@
-import { OPENAI_OUT_OF_CREDITS } from "@overseer/protocol";
+import { OPENAI_OUT_OF_CREDITS, type VoiceTrouble } from "@overseer/protocol";
 
 const BODY_WAIT_MS = 1_000;
 const MAX_BODY_CHARS = 16_384;
@@ -22,6 +22,28 @@ export class LiveCreditsExhausted extends Error {
   constructor() {
     super(OPENAI_OUT_OF_CREDITS);
   }
+}
+
+/** OpenAI refuses the key, or gives no usable answer at all. */
+export class LiveVoiceUnavailable extends Error {
+  constructor(
+    readonly trouble: Exclude<VoiceTrouble, "credit">,
+    message: string,
+    options?: ErrorOptions,
+  ) {
+    super(message, options);
+  }
+}
+
+/** Why no voice could start, if that is up to the account or to OpenAI and not to this call. */
+export function voiceTroubleOf(error: unknown): VoiceTrouble | undefined {
+  if (error instanceof LiveCreditsExhausted) return "credit";
+  return error instanceof LiveVoiceUnavailable ? error.trouble : undefined;
+}
+
+export function troubleOfStatus(status: number): LiveVoiceUnavailable["trouble"] | undefined {
+  if (status === 401) return "key";
+  return status >= 500 ? "outage" : undefined;
 }
 
 export function isOutOfCredits(error: unknown): boolean {

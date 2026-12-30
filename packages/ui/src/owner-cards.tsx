@@ -1,4 +1,5 @@
 import {
+  ANSWER_NOT_TAKEN,
   conversationCardsMessageSchema,
   parseCommandEnvelope,
   type CardDecision,
@@ -168,6 +169,8 @@ export function mountOwnerCards(
   let isAway = false;
   let parts: Snapshot[] = [];
   let open: ConversationCard[] = [];
+  /** Questions of coding jobs, which only the inbox shows. */
+  let inInbox: ConversationCard[] = [];
   let withheld: WithheldCard[] = [];
   /** Since when each of them is here. */
   let withheldSince = new Map<string, number>();
@@ -407,6 +410,7 @@ export function mountOwnerCards(
         openings.set(cardId, openingOf(cardId) + 1);
     }
     open = next;
+    inInbox = frames.flatMap((frame) => frame.inbox ?? []);
     withheld = frames.flatMap((frame) => frame.withheld);
     withheldSince = new Map(
       withheld.map(({ cardId }) => [cardId, withheldSince.get(cardId) ?? Date.now()]),
@@ -416,9 +420,9 @@ export function mountOwnerCards(
   }
 
   return {
-    /** A question that waits, to be answered in the inbox as well. */
+    /** A question that waits, to be answered in the inbox, there alone or as well. */
     question(cardId: string): WaitingQuestion | undefined {
-      const card = open.find((one) => one.cardId === cardId);
+      const card = [...open, ...inInbox].find((one) => one.cardId === cardId);
       if (card?.kind !== "question") return;
       const opening = openingOf(cardId);
       return {
@@ -474,8 +478,10 @@ export function mountOwnerCards(
       if (!waiting || (raw.type !== "command" && raw.type !== "error")) return false;
       if (raw.type === "command") waiting.settle();
       else {
-        const { message } = (raw.error ?? {}) as { message?: string };
-        waiting.settle(new Error(waiting.isLookup ? NOT_ARRIVED : (message ?? NOT_ARRIVED)));
+        const { code, message } = (raw.error ?? {}) as { code?: string; message?: string };
+        // A lookup that finds nothing is refused, unless the daemon can say what became of it.
+        const isKnown = !waiting.isLookup || code === ANSWER_NOT_TAKEN;
+        waiting.settle(new Error((isKnown && message) || NOT_ARRIVED));
       }
       return true;
     },
@@ -523,7 +529,7 @@ export function mountOwnerCards(
     /** This app belongs to nobody or to another Overseer now. */
     reset() {
       for (const { settle } of awaited.values()) settle(new Error(AWAY));
-      ({ open, withheld, parts } = { open: [], withheld: [], parts: [] });
+      ({ open, inInbox, withheld, parts } = { open: [], inInbox: [], withheld: [], parts: [] });
       withheldSince = new Map();
       closed = new Map();
       ownCards = new Map();

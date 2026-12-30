@@ -249,6 +249,15 @@ export const alertedCard = ({
 }: Pick<PhoneInboxItem, "kind" | "dedupeKey">): string | undefined =>
   kind === "job_result" ? CARD_ITEM.exec(dedupeKey)?.[1] : undefined;
 
+/** The key of what a coding job asks, which is also the ID of its card. `id` is that of the request. */
+export const codingQuestionKey = (jobId: string, id: string) => `coding:${jobId}:question-${id}`;
+/** Whether an item is what a coding job asked. Its words are an agent's, and are shown as text. */
+export const isCodingQuestion = ({ dedupeKey }: Pick<PhoneInboxItem, "dedupeKey">): boolean =>
+  /^coding:[^:]+:question-/.test(dedupeKey);
+/** The card that an item asks to be answered, in the conversation or in the inbox alone. */
+export const askedCard = (item: Pick<PhoneInboxItem, "kind" | "dedupeKey">): string | undefined =>
+  item.kind === "job_result" && isCodingQuestion(item) ? item.dedupeKey : alertedCard(item);
+
 export const PHONE_DECISION_CARD_STATES = ["pending", "answered", "expired", "superseded"] as const;
 export const phoneDecisionCardStateSchema = z.enum(PHONE_DECISION_CARD_STATES);
 export type PhoneDecisionCardState = z.infer<typeof phoneDecisionCardStateSchema>;

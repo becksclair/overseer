@@ -648,6 +648,24 @@ test("tracked follow-ups deduplicate in place, move cleanly across sections, and
   expect(afterMove).toContain("- keep me untouched");
 });
 
+test("an entry has the time of the zone that the owner is in when it is written", async () => {
+  using local = fixture();
+  local.system();
+  let zone = "Europe/Madrid";
+  using writer = await configureNowFollowupWrite(local.root, () => {}, {
+    now: fixedNow,
+    get timeZone() {
+      return zone;
+    },
+  });
+  await writer!.upsertFollowup({ section: "Waiting", entry: "Bike" });
+  zone = "Asia/Tokyo";
+  await writer!.upsertFollowup({ section: "Waiting", entry: "Lens" });
+  const note = local.read(NOW_FOLLOWUP_NOTE_PATH);
+  expect(note).toContain("- [2026-12-18 10:05] Bike");
+  expect(note).toContain("- [2026-12-18 18:05] Lens");
+});
+
 test("resolveFollowup checks off exact tracked bullet, hides it from summarizeNowFollowups, scrubs notes, and is idempotent", async () => {
   using local = fixture();
   local.system();

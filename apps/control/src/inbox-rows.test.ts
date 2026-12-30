@@ -659,7 +659,7 @@ describe("the inbox", () => {
       { status: "failed" },
     ]);
     expect(entries()).toEqual([["Which color?", expect.stringContaining("The build broke.")]]);
-    closeCodingQuestions(ledger, id);
+    closeCodingQuestions(ledger, id, "stopped");
     clock(9);
     saveCodingEnd(ledger, job, { status: "completed", latest: "It is blue now.", runId: "2" });
     const [row, ...others] = shown();
@@ -668,6 +668,24 @@ describe("the inbox", () => {
     expect(row!.summary).toContain("It is blue now.");
     expect(row!.summary).toContain("The build broke.");
     expect(row!.summary).not.toContain("Which color?");
+  });
+
+  test("keeps one that was answered as an entry of its own, which says what the answer was", () => {
+    const { ask, code, ledger, database, finish, entries } = inbox();
+    const task = ask();
+    const { id } = code("codes", task);
+    finish(task, "I passed it on");
+    const job = database
+      .query<Parameters<typeof saveCodingEnd>[1], []>("SELECT * FROM coding_worker_jobs")
+      .get()!;
+    saveCodingEnd(ledger, job, { status: "completed", latest: "It is blue now.", runId: "1" });
+    clock(5);
+    saveCodingQuestion(ledger, job, { requestId: "color", prompt: "Which color?" });
+    closeCodingQuestions(ledger, id, { by: "owner", answer: "Blue" });
+    expect(entries().toSorted()).toEqual([
+      [expect.stringContaining("It is blue now.")],
+      ["Your answer: Blue\n\nWhich color?"],
+    ]);
   });
 
   test("gives each question of a request an answer of its own", () => {

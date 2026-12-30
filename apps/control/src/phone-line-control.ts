@@ -165,6 +165,9 @@ function formatPing(now: Date): string {
   return formatSseEvent("command", ping, commandId);
 }
 
+/** The ring delay with which the phone leaves a call to its owner. */
+const NEVER_PICKS_UP = 0;
+
 function callStatePriority(state: string | undefined): number {
   if (state === "active") return 3;
   if (state === "dialing") return 2;
@@ -264,6 +267,7 @@ export class PhoneLineControlBridge {
   #defaultOutboundDeviceRole: PhoneLineOutboundDeviceRole;
   #wakeDevice: PhoneLineWakeDeviceFn | null;
   #liveSettingsProvider: (() => PhoneLineLiveSettingsPayload | null) | null;
+  #picksUp = true;
   #vocalisHealthProvider: (() => VocalisHealthSummary | null) | null;
   #vocalisHealth: VocalisHealthSummary | null = null;
   #vocalisGatewayHealthy = false;
@@ -357,6 +361,16 @@ export class PhoneLineControlBridge {
     this.#reachChanged();
   }
 
+  /**
+   * Without a voice nobody would speak on the line, so it lets calls ring. The owner's own setting
+   * stays as it is. Each call tells the phones again.
+   */
+  setPicksUp(picksUp: boolean): void {
+    this.#picksUp = picksUp;
+    const settings = this.#liveSettingsProvider?.();
+    if (settings) this.notifySettingsUpdated(settings);
+  }
+
   /** Broadcasts updated phone-line settings (including per-device role and BT listen-in) to all subscribers. */
   notifySettingsUpdated(settings: PhoneLineLiveSettingsPayload): void {
     if (this.#closed) return;
@@ -387,7 +401,7 @@ export class PhoneLineControlBridge {
       subscriber.send(
         formatSseEvent("settings_updated", {
           revision: settings.revision,
-          answerRingDelay: settings.answerRingDelay,
+          answerRingDelay: this.#picksUp ? settings.answerRingDelay : NEVER_PICKS_UP,
           audioBackend: settings.audioBackend,
           allowBluetoothListenIn: settings.allowBluetoothListenIn ?? false,
           vocalisGatewayHealthy,
@@ -764,7 +778,7 @@ export class PhoneLineControlBridge {
               subscriber.send(
                 formatSseEvent("settings_updated", {
                   revision: liveSettings.revision,
-                  answerRingDelay: liveSettings.answerRingDelay,
+                  answerRingDelay: this.#picksUp ? liveSettings.answerRingDelay : NEVER_PICKS_UP,
                   audioBackend: liveSettings.audioBackend,
                   allowBluetoothListenIn: liveSettings.allowBluetoothListenIn ?? false,
                   vocalisGatewayHealthy:

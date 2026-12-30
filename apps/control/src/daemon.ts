@@ -21,6 +21,7 @@ import {
   createTandemPicker,
   createPurchaseJudge,
   createRuleChangeJudge,
+  createOpenAiCheck,
   createToolIntentJudge,
   createBackgroundJudge,
   createCodeEar,
@@ -127,7 +128,7 @@ import { brainBackgroundReads } from "./brain-background-reads.ts";
 import { QuietPrepFailovers } from "./quiet-prep-failover.ts";
 import { describeSaves } from "./standing-instructions.ts";
 import { subagentsConfigFromEnvironment } from "./subagents-config.ts";
-import { openAiChecks } from "./openai-checks.ts";
+import { OpenAiChecks } from "./openai-checks.ts";
 import { createVisionLane } from "./vision-lane.ts";
 import { CameraSessions, createCameraExaminer } from "./camera-sessions.ts";
 import { LookRayPlacesResolver } from "./look-ray-places.ts";
@@ -1212,7 +1213,16 @@ async function startDaemon(
       console.error("Usage event could not be recorded", errorMessage(error));
     }
   };
-  const checks = openAiChecks((line) => console.error(line));
+  const checks: OpenAiChecks = new OpenAiChecks({
+    log: (line) => console.error(line),
+    database: ledger.database,
+    ask: () =>
+      createOpenAiCheck({
+        apiKey: openAiApiKey,
+        fetch: checks.wrap(),
+        onUsage: onAuxiliaryUsage,
+      })(),
+  });
   const decisions = {
     onUsage: onAuxiliaryUsage,
     apiKey: openAiApiKey,
@@ -1306,6 +1316,7 @@ async function startDaemon(
     judgeScreen: createScreenJudge(liveDecisions),
     judgeOpenTurn: createOpenTurnJudge(liveDecisions),
     apiKey: openAiApiKey,
+    fetch: checks.wrap(fetch, { isSession: true }),
     audioControlFlags: resolveLiveAudioControlFlags(process.env),
     async onFunctionCall(call) {
       if (!voice) throw new Error("Operator runtime is not ready");
@@ -1751,6 +1762,7 @@ async function startDaemon(
     onePassword,
     phoneLinePassphrase,
     phoneLineControl,
+    openAiChecks: checks,
     courierReceiptMail: phoneToolsFixture ? undefined : fastmailRead,
     phoneDataScrubber,
     preCallResearch: () => ({
@@ -2135,7 +2147,12 @@ async function startDaemon(
     configureNowFollowupWrite(
       errandVault.root,
       () => console.error("Now.md follow-up writing is unavailable"),
-      { asyncScrubber: phoneDataScrubber },
+      {
+        asyncScrubber: phoneDataScrubber,
+        get timeZone() {
+          return clockIn(ownerClock.timeZone).zone;
+        },
+      },
     )
       .then((writer) => {
         if (closing) writer?.[Symbol.dispose]();

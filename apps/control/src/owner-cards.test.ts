@@ -45,6 +45,7 @@ test("an older app gets the card of a chat message without the warning that it w
       connection: {},
       showsLongCards: true,
       showsRepeats,
+      readsInbox: () => false,
       send: (sent: string) => void (shown[sessionId] = JSON.parse(sent).open[0].card.args.message),
     });
     const cards = new OwnerCards({
@@ -71,6 +72,7 @@ test("an owner app may answer only the particular card lent by the line", () => 
       connection: {},
       showsLongCards: true,
       showsRepeats: true,
+      readsInbox: () => false,
       send() {},
     };
     const cards = new OwnerCards({
@@ -86,6 +88,45 @@ test("an owner app may answer only the particular card lent by the line", () => 
     expect(cards.mayAnswerIn(reader, "bridge", "mine")).toBe(true);
     expect(cards.mayAnswerIn(reader, "bridge", "another")).toBe(false);
     expect(cards.mayAnswerIn(reader, "bridge")).toBe(false);
+  } finally {
+    ledger.close();
+  }
+});
+
+test("a card of another leg that is over by now goes with what became of it", () => {
+  const ledger = new Ledger(":memory:");
+  try {
+    for (const session of ["mac", "phone"])
+      ledger.startSessionConnection(session, "openai", "desktop");
+    const shown: { open: object[]; decided: object[] }[] = [];
+    const listener = {
+      sessionId: "phone",
+      connection: {},
+      showsLongCards: true,
+      showsRepeats: true,
+      readsInbox: () => false,
+      send: (sent: string) => void shown.push(JSON.parse(sent)),
+    };
+    const waiting = { sessionId: "mac", cardId: "draft", taskId: "task-1", kind: "draft" };
+    let isExpired = false;
+    const cards = new OwnerCards({
+      ledger,
+      conversation: { showsTask: () => true, isHolder: () => true, devices: () => [] } as never,
+      read: (session) =>
+        session === "mac" && !isExpired ? [waiting as unknown as ConversationCard] : [],
+      isConnected: () => true,
+      listeners: () => [listener],
+      onChange() {},
+    });
+    cards.tell(new Set(["mac"]));
+    expect(shown.at(-1)).toMatchObject({ open: [waiting], decided: [] });
+    // Nothing says that it expired. The news is of the other leg.
+    isExpired = true;
+    cards.tell(new Set(["phone"]));
+    expect(shown.at(-1)).toMatchObject({
+      open: [],
+      decided: [{ sessionId: "mac", cardId: "draft", outcome: "closed" }],
+    });
   } finally {
     ledger.close();
   }

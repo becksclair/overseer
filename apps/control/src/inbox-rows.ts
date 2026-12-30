@@ -260,6 +260,8 @@ export class InboxRows {
           ? "over"
           : "open"
         : codingQuestionOf(database, dedupeKey);
+      // It says what was answered, which nothing else in the row does.
+      if (!isCard && asks === "over" && !item.job) continue;
       request[asks ?? "results"].push(item);
       found.set(id, request);
     }

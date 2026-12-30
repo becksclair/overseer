@@ -5,6 +5,7 @@ import {
   type VoiceLocale,
 } from "@overseer/protocol";
 import type { ErrandBeyond } from "@overseer/provider-openai";
+import type { ModelRefusal } from "./worker-profiles.ts";
 
 /** What a venue was asked for and has not said. The next call is given these words as they are. */
 export type MissingAnswer =
@@ -39,7 +40,7 @@ const EN = {
     notes: "Notes",
     saidYes: (offer: string) => `You said yes to: ${offer}`,
     /** Nobody on the call heard it, so it must not read like something said or agreed there. */
-    unsaid: "Not said on the call, from the assistant's work on it:",
+    unsaid: "Not said on the call. I looked this up or did it myself:",
     looked: "What it says of the calendar comes from looking at it after the call.",
     restInChat: "The rest is in the chat, in the report of this call.",
     /** Stands in place of a report that a cut could turn into its opposite. */
@@ -141,9 +142,27 @@ const EN = {
     notInTime: "The phone could not place it in time.",
     plannedFor: (at: string) => `The call was planned for ${at}.`,
     stillGoesOut: "It still goes out when the phone and the venue can both be reached.",
+    noVoice: (reason: string) => `I cannot speak at the moment. ${reason}`,
+    goesOutWithVoice: "It still goes out once I can speak again and the venue can be reached.",
     stopped: "Overseer stopped before the call went out, so it was not placed.",
     planChanged: "The plan changed. Reassess the objective and dependencies before calling again.",
-    phoneRefused: "The phone could not place the call.",
+    phoneRefused: (error?: string) =>
+      ["The phone could not place the call.", error].filter(Boolean).join(" "),
+    noModel: (reason: string) =>
+      `No call was placed, because the model for business calls cannot run. ${reason} You can choose another model in Settings, under Worker models.`,
+    whyNoModel: {
+      "no-access": (model: string) => `Overseer has no access to ${model} now.`,
+      "no-effort": (model: string, effort = "") => `${model} has no "${effort}" effort.`,
+      "no-fast-tier": (model: string) => `${model} takes no request for the fast tier.`,
+      "credential-missing": (model: string) =>
+        `The credential for ${model} is missing. Signing in to its provider again, or replacing its key, would fix it.`,
+      "credential-expired": (model: string) =>
+        `The credential for ${model} has expired. Signing in to its provider again, or replacing its key, would fix it.`,
+      "credential-invalid": (model: string) =>
+        `The credential for ${model} is not valid. Signing in to its provider again, or replacing its key, would fix it.`,
+      unreachable: (model: string) =>
+        `The provider of ${model} did not answer, so trying again later may work.`,
+    } satisfies Record<ModelRefusal["why"], (model: string, effort?: string) => string>,
     neverConfirmed:
       "The phone never confirmed this call, so it may have been placed. Check before calling again.",
     preparingFailed: "Preparing the call failed, so it was not placed.",
@@ -187,8 +206,12 @@ const EN = {
       time: "the day or time may be one that you had ruled out",
       cost: "a price, a deposit, a charge or a card guarantee may go beyond what you agreed to",
       extra: "something else that you did not ask for may have been booked or ordered too",
+      subject:
+        "it may be for somebody else, for another number of people, or not the thing that you asked for",
+      permission: "it may be something that you had not allowed or wanted to be asked about first",
+      standing: "it is not clear that they have really booked or ordered it",
+      other: "something about it may not be as you asked for it",
     } satisfies Record<ErrandBeyond, string> as Record<ErrandBeyond, string>,
-    someDoubt: "this may not be quite what you asked for",
     outside:
       "The venue believes a commitment was made outside your instructions. Check before taking further action.",
     beyond:
@@ -207,6 +230,7 @@ const EN = {
     quotes: (words: readonly string[]) => `“${words.join("” · “")}”`,
     nothingTranscribed: "Nothing the venue said was transcribed.",
     noTranscript: "The call connected, but there was no usable transcript to confirm the result.",
+    mute: "They picked up, but I could not speak, so they heard nothing from me.",
     voicemail: "Reached voicemail; no live confirmation.",
     unanswered: "The call did not connect or went unanswered.",
     endedWaiting: "The call ended while waiting for your decision.",
@@ -220,6 +244,36 @@ const EN = {
     minimumOpen: "minimum unconfirmed",
     noticeNeeded: "advance ordering required, timing unconfirmed",
     noticeOpen: "advance notice unconfirmed",
+    reference: (code: string) => `ref ${code}`,
+    part: (number: string) => `part ${number}`,
+    each: (price: string) => `${price} per person`,
+  },
+  /** Its entry in the owner's Now.md. The headings there stay as they are. */
+  followup: {
+    awaiting: "awaiting venue callback",
+    awaitingWithin: (window: string) => `awaiting venue callback (${window})`,
+    needed: (missing: string) => `still needed: ${missing}`,
+    date: (date: string) => `date: ${date}`,
+    time: (time: string) => `ETA/time: ${time}`,
+    price: (price: string) => `price: ${price}`,
+    review: (venue: string, reason: string, goal: string) => `${venue}: ${reason} — goal: ${goal}`,
+    voicemail: "Reached voicemail",
+    unanswered: "Call went unanswered",
+    escalated: (question = "owner input needed") => `Escalated mid-call (${question})`,
+    doubted: (terms = "review pending details") => `Went ahead, please check (${terms})`,
+    partial: (terms = "review pending details") => `Partially confirmed (${terms})`,
+    declined: "Venue declined",
+    leftOpen: "Left open, nothing agreed",
+    mute: "I could not speak on the call",
+    unconfirmed: "Call could not be confirmed",
+    noAnswerInTime: "No confirmed answer by the deadline",
+    retriesUsed: "Retry limit reached",
+    scheduled: (at: string) => `scheduled for business hours (${at})`,
+    resolved: (note: string) => `Resolved: ${note}`,
+    cancelled: "Cancelled by owner",
+    closed: "Confirmed",
+    closedOnCallback: "Confirmed on callback",
+    declinedOnCallback: (notes: string) => `Declined on callback (${notes})`,
   },
 };
 
@@ -241,7 +295,7 @@ const ES: ErrandTexts = {
     open: "Pendiente",
     notes: "Notas",
     saidYes: (offer) => `Dijiste que sí a: ${offer}`,
-    unsaid: "No se dijo en la llamada, viene del trabajo que se hizo para ella:",
+    unsaid: "No se dijo en la llamada. Lo miré o lo hice yo:",
     looked: "Lo que dice del calendario viene de haberlo mirado después de la llamada.",
     restInChat: "El resto está en el chat, en el informe de esta llamada.",
     wholeInInbox:
@@ -341,10 +395,28 @@ const ES: ErrandTexts = {
     notInTime: "El teléfono no pudo hacer la llamada a tiempo.",
     plannedFor: (at) => `La llamada estaba prevista para el ${at}.`,
     stillGoesOut: "Se hará cuando el teléfono esté disponible y el local abierto.",
+    noVoice: (reason) => `Ahora mismo no puedo hablar. ${reason}`,
+    goesOutWithVoice: "Se hará cuando pueda volver a hablar y el local esté abierto.",
     stopped: "Overseer se detuvo antes de que saliera la llamada, así que no se hizo.",
     planChanged:
       "El plan ha cambiado. Hay que revisar el objetivo y de qué depende antes de volver a llamar.",
-    phoneRefused: "El teléfono no pudo hacer la llamada.",
+    phoneRefused: (error) =>
+      `El teléfono no pudo hacer la llamada.${error ? ` Respondió: «${error}».` : ""}`,
+    noModel: (reason) =>
+      `No se ha llamado porque el modelo para llamar a los negocios no puede usarse. ${reason} Puedes elegir otro en los ajustes, en «Worker models».`,
+    whyNoModel: {
+      "no-access": (model) => `Overseer no tiene acceso a ${model} ahora mismo.`,
+      "no-effort": (model, effort) => `${model} no tiene el nivel de esfuerzo «${effort}».`,
+      "no-fast-tier": (model) => `${model} no admite el modo rápido.`,
+      "credential-missing": (model) =>
+        `Falta la credencial de ${model}. Se arregla volviendo a iniciar sesión en su proveedor o cambiando la clave.`,
+      "credential-expired": (model) =>
+        `La credencial de ${model} ha caducado. Se arregla volviendo a iniciar sesión en su proveedor o cambiando la clave.`,
+      "credential-invalid": (model) =>
+        `La credencial de ${model} no es válida. Se arregla volviendo a iniciar sesión en su proveedor o cambiando la clave.`,
+      unreachable: (model) =>
+        `El proveedor de ${model} no respondió. Puede que funcione más tarde.`,
+    },
     neverConfirmed:
       "El teléfono no llegó a confirmar esta llamada, así que puede que se hiciera. Compruébalo antes de volver a llamar.",
     preparingFailed: "Falló la preparación de la llamada, así que no se hizo.",
@@ -386,8 +458,13 @@ const ES: ErrandTexts = {
       time: "puede que el día o la hora sean de los que habías descartado",
       cost: "puede que un precio, una señal, un cargo o una garantía con tarjeta vaya más allá de lo que aceptaste",
       extra: "puede que también se haya reservado o pedido algo que no habías encargado",
+      subject:
+        "puede que sea para otra persona, para otro número de personas o que no sea lo que pediste",
+      permission:
+        "puede que sea algo que no habías permitido o que querías que te consultara antes",
+      standing: "no está claro que de verdad lo hayan reservado o pedido",
+      other: "puede que algo no sea como lo pediste",
     },
-    someDoubt: "puede que no sea exactamente lo que pediste",
     outside:
       "El local cree que se acordó algo fuera de tus instrucciones. Compruébalo antes de hacer nada más.",
     beyond:
@@ -408,6 +485,7 @@ const ES: ErrandTexts = {
     nothingTranscribed: "No se transcribió nada de lo que dijo el local.",
     noTranscript:
       "La llamada se estableció, pero no hay una transcripción que sirva para confirmar el resultado.",
+    mute: "Contestaron, pero no pude hablar, así que no oyeron nada de mí.",
     voicemail: "Saltó el buzón de voz. Nadie lo confirmó en persona.",
     unanswered: "La llamada no llegó a establecerse o nadie contestó.",
     endedWaiting: "La llamada terminó mientras se esperaba tu decisión.",
@@ -421,6 +499,36 @@ const ES: ErrandTexts = {
     minimumOpen: "no pude confirmar el mínimo",
     noticeNeeded: "requiere encargo previo, pero no pude confirmar con cuánta antelación",
     noticeOpen: "no pude confirmar la antelación",
+    reference: (code) => `ref. ${code}`,
+    part: (number) => `pieza ${number}`,
+    each: (price) => `${price} por persona`,
+  },
+  followup: {
+    awaiting: "a la espera de que el local llame",
+    awaitingWithin: (window) => `a la espera de que el local llame (${window})`,
+    needed: (missing) => `falta saber ${missing}`,
+    date: (date) => `fecha: ${date}`,
+    time: (time) => `hora: ${time}`,
+    price: (price) => `precio: ${price}`,
+    review: (venue, reason, goal) => `${venue}: ${reason} — objetivo: ${goal}`,
+    voicemail: "Saltó el buzón de voz",
+    unanswered: "Nadie contestó",
+    escalated: (question = "hace falta tu decisión") =>
+      `Quedó pendiente durante la llamada (${question})`,
+    doubted: (terms = "revisa los detalles") => `Salió adelante, compruébalo (${terms})`,
+    partial: (terms = "revisa lo que falta") => `Confirmado en parte (${terms})`,
+    declined: "El local dijo que no",
+    leftOpen: "Quedó abierto, sin nada acordado",
+    mute: "No pude hablar en la llamada",
+    unconfirmed: "No se pudo confirmar el resultado de la llamada",
+    noAnswerInTime: "Sin respuesta confirmada en el plazo esperado",
+    retriesUsed: "No quedan más reintentos",
+    scheduled: (at) => `llamada programada para el horario de apertura (${at})`,
+    resolved: (note) => `Cerrado: ${note}`,
+    cancelled: "Cancelado como pediste",
+    closed: "Confirmado",
+    closedOnCallback: "Confirmado cuando llamaron",
+    declinedOnCallback: (notes) => `Dijeron que no cuando llamaron (${notes})`,
   },
 };
 

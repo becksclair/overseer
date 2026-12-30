@@ -74,8 +74,11 @@ export function createConversationFeed({
   const cards = new Set<string>();
   /** The legs because of which devices have to read again. */
   const reloads = new Map<string, Again>();
-  const isWaiting = () => legs.size + events.size + calls.size + reloads.size + cards.size > 0;
+  let hasInboxMoved = false;
+  const isWaiting = () =>
+    hasInboxMoved || legs.size + events.size + calls.size + reloads.size + cards.size > 0;
   function forget() {
+    hasInboxMoved = false;
     for (const queue of [legs, events, calls, reloads, cards]) queue.clear();
   }
 
@@ -152,8 +155,9 @@ export function createConversationFeed({
       tellCall(sessionId, callId, elsewhere(sessionId));
       calls.delete(key);
     }
-    if (cards.size) tellCards?.(cards);
+    if (cards.size || hasInboxMoved) tellCards?.(cards);
     cards.clear();
+    hasInboxMoved = false;
   }
 
   /**
@@ -237,6 +241,11 @@ export function createConversationFeed({
     /** These are not part of the history, and a device that reads again gets none of them there. */
     cards(sessionId: string): void {
       cards.add(sessionId);
+      schedule();
+    },
+    /** Questions of coding jobs are answered in the inbox, and belong to no leg. */
+    inboxMoved(): void {
+      hasInboxMoved = true;
       schedule();
     },
     close(): void {

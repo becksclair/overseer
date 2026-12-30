@@ -75,7 +75,7 @@ export function createConversationIpc<Result extends Outcome>(
       if (message.type === "conversation.event") legs.add(message.event.sessionId);
       else if (message.type === "conversation.call") legs.add(message.sessionId);
       else if (message.type === "conversation.cards")
-        for (const leg of sessionIds(message.open)) legs.add(leg);
+        for (const leg of sessionIds([...message.open, ...(message.inbox ?? [])])) legs.add(leg);
     },
 
     async page(options: unknown) {

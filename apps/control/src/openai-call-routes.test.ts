@@ -1,6 +1,6 @@
 import { FakeOperator, managerFor } from "./runtime-fixture.ts";
 import { t3Ledger } from "./test-support.ts";
-import { openAiChecks } from "./openai-checks.ts";
+import { OpenAiChecks } from "./openai-checks.ts";
 import { FakeSocket } from "@overseer/provider-openai/testing";
 import { voiceCallEndedControlMessageSchema } from "@overseer/protocol";
 import { createVisionLane } from "./vision-lane.ts";
@@ -768,7 +768,7 @@ for (const [owner, event, code] of [
 test("the gateway reports the first credit failure even before a background check", async () => {
   const local = localOpenAi();
   const lines: string[] = [];
-  const checks = openAiChecks((line) => lines.push(line));
+  const checks = new OpenAiChecks({ log: (line) => lines.push(line), ask: async () => {} });
   const liveErrors: unknown[] = [];
   const report = checks.report((error) => liveErrors.push(error));
   const refused = new LiveCreditsExhausted();
@@ -796,7 +796,7 @@ test("a refusal of background checks fails closed and logs once until a check su
   local.answer("credit_balance_exhausted");
   const lines: string[] = [];
   const log = (error: unknown) => lines.push(String(error));
-  const checks = openAiChecks(log);
+  const checks = new OpenAiChecks({ log, ask: async () => {} });
   const options = {
     apiKey: "fixture",
     fetch: checks.wrap(local.fetch),

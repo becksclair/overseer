@@ -69,7 +69,16 @@ export type ResolvedProfile = {
 };
 
 /** The model for one call to a business, or why that call is not placed. */
-export type BusinessCallChoice = { model: OperatorModelSelection } | { refused: string };
+export type BusinessCallChoice =
+  | { model: OperatorModelSelection }
+  | { refused: string; because: ModelRefusal };
+
+/** `refused` is for a model. The owner is told the same in their language, from this. */
+export type ModelRefusal = {
+  model: string;
+  why: "no-access" | "no-effort" | "no-fast-tier" | OperatorUnavailableReason;
+  effort?: string;
+};
 
 export const notPlaced = (reason: string) =>
   `No call was placed, because the model for business calls cannot run. ${reason} The owner can choose another model in Settings, under Worker models.`;
@@ -90,7 +99,7 @@ const fixes: Record<OperatorUnavailableReason, string> = {
 export const modelUnavailable = (
   { model }: OperatorModelSelection,
   reason: OperatorUnavailableReason,
-) => `${model} is unavailable (${reason}). ${fixes[reason]}`;
+) => refusalText({ model, why: reason });
 
 function modelChoice({ provider, model, model_label, effort, speeds }: BrainChoice) {
   return {
@@ -209,8 +218,8 @@ export class WorkerProfileSettingsStore {
    */
   businessCall(): BusinessCallChoice {
     const profile = this.settings().profiles.find(({ id }) => id === "business-calls")!;
-    const refused = unavailable(profile, this.choices());
-    if (refused) return { refused: notPlaced(refused) };
+    const because = refusal(profile, this.choices());
+    if (because) return { refused: notPlaced(refusalText(because)), because };
     const { provider, model, effort, fast } = profile;
     const speed =
       provider === BRAIN_PROVIDER
@@ -271,10 +280,25 @@ function find(
   return choices.find((choice) => choice.provider === provider && choice.model === model);
 }
 
-function unavailable(profile: WorkerProfile, choices: readonly WorkerModelChoice[]) {
+function refusal(
+  profile: WorkerProfile,
+  choices: readonly WorkerModelChoice[],
+): ModelRefusal | undefined {
   const { model, effort, fast } = profile;
   const choice = find(profile, choices);
-  if (!choice) return `This daemon has no access to ${model} now.`;
-  if (!choice.efforts.includes(effort)) return `${choice.label} has no "${effort}" effort.`;
-  if (fast && !choice.fast) return `${choice.label} takes no request for the fast tier.`;
+  if (!choice) return { model, why: "no-access" };
+  if (!choice.efforts.includes(effort)) return { model: choice.label, why: "no-effort", effort };
+  if (fast && !choice.fast) return { model: choice.label, why: "no-fast-tier" };
+}
+
+function refusalText({ model, why, effort }: ModelRefusal) {
+  if (why === "no-access") return `This daemon has no access to ${model} now.`;
+  if (why === "no-effort") return `${model} has no "${effort}" effort.`;
+  if (why === "no-fast-tier") return `${model} takes no request for the fast tier.`;
+  return `${model} is unavailable (${why}). ${fixes[why]}`;
+}
+
+function unavailable(profile: WorkerProfile, choices: readonly WorkerModelChoice[]) {
+  const because = refusal(profile, choices);
+  return because && refusalText(because);
 }

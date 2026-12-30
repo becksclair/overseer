@@ -1368,6 +1368,137 @@ test("a callback resolves only the missing terms of the same offer", () => {
   expect(finish("El nuevo precio son 25 euros por persona.").missingAnswers).toContain("minimum");
 });
 
+describe.each([
+  { ownerLocale: "en", other: "es-ES", summary: "ref TK-402 · total 45 €", each: "per person" },
+  { ownerLocale: "es-ES", other: "en", summary: "ref. TK-402 · total 45 €", each: "por persona" },
+] as const)(
+  "terms for an owner who reads $ownerLocale",
+  ({ ownerLocale, other, summary, each }) => {
+    const part = ownerLocale === "en" ? "part 98-A" : "pieza 98-A";
+    const quote = (
+      text: string,
+      value: string,
+      context: Omit<Partial<PhoneOutcomeExtractionContext>, "review"> = {},
+      priceBasis?: "each",
+    ) =>
+      extractSpeakerAttributedOutcome([turn("UserTurnFinal", text)], true, {
+        ...baseContext,
+        ownerLocale,
+        ...context,
+        review: { verdict: "answered", evidence: 0, price: { turn: 0, value }, priceBasis },
+      });
+
+    test.each(["en", "es-ES"] as const)("name their parts in it, on a call in %s", (language) => {
+      const { acceptedTerms } = quote("Son 45 €. Referencia TK-402. SKU 98-A.", "45 €", {
+        language,
+      });
+      expect(acceptedTerms.summary).toBe(`${summary} · ${part}`);
+      const again = quote("Son 45 €.", "45 €");
+      const merged = mergeAcceptedTerms(acceptedTerms, again, language, ownerLocale);
+      expect(merged.summary).toBe(`${summary} · ${part}`);
+    });
+
+    test("say in it that a price is for each guest, and keep what was agreed with it", () => {
+      const forGuests = { mandate: priceMandate, language: other };
+      const each45 = (locale: "en" | "es-ES") =>
+        quote("Son 45 €.", "45 €", { ...forGuests, ownerLocale: locale }, "each");
+      expect(each45(ownerLocale).acceptedTerms.price).toBe(`45 € ${each}`);
+      // The owner read another language when the first of these was saved.
+      const earlier = { ...each45(other).acceptedTerms, minimum: "mínimo dos" };
+      expect(earlier.price).not.toBe(`45 € ${each}`);
+      expect(mergeAcceptedTerms(earlier, each45(ownerLocale), other, ownerLocale)).toMatchObject({
+        price: `45 € ${each}`,
+        minimum: "mínimo dos",
+      });
+      // The same price in the other wording is no new quote, so its minimum still holds.
+      const again = { ...forGuests, previousTerms: earlier };
+      const { acceptedTerms } = quote("Son 45 €.", "45 €", again, "each");
+      expect(acceptedTerms).toMatchObject({ price: `45 € ${each}`, minimum: "mínimo dos" });
+      expect(quote("Son 50 €.", "50 €", again, "each").acceptedTerms.minimum).toBeUndefined();
+      // A later call that does not repeat the price keeps it. Only a unit that nobody on the call can
+      // have said is put into the owner's language.
+      const silent = extractSpeakerAttributedOutcome([turn("UserTurnFinal", "Muy bien.")], true, {
+        ...baseContext,
+        ownerLocale,
+      });
+      const kept = mergeAcceptedTerms(earlier, silent, ownerLocale, ownerLocale);
+      expect(kept.price).toBe(`45 € ${each}`);
+      expect(kept.summary).toContain(`45 € ${each}`);
+      expect(mergeAcceptedTerms(earlier, silent, other, ownerLocale).price).toBe(earlier.price);
+      const dearer = quote("Son 50 €.", "50 €", forGuests, "each");
+      expect(mergeAcceptedTerms(earlier, dearer, other, ownerLocale).minimum).toBeUndefined();
+    });
+  },
+);
+
+describe.each([
+  {
+    ownerLocale: "en",
+    open: "Taller Norte · Check bike brake replacement quote and ready time · awaiting venue callback · still needed: price and pickup time",
+    declined:
+      "Taller Norte: Venue declined — goal: Check bike brake replacement quote and ready time",
+    unconfirmed:
+      "Taller Norte: Call could not be confirmed — goal: Check bike brake replacement quote and ready time",
+    unanswered:
+      "Taller Norte: Call went unanswered — goal: Check bike brake replacement quote and ready time",
+    partial:
+      "Taller Norte: Partially confirmed (total 45 €) — goal: Check bike brake replacement quote and ready time",
+    confirmed:
+      "Taller Norte · Check bike brake replacement quote and ready time · ref TK-402 · ETA/time: listo a las 18:00 · price: 45 €",
+  },
+  {
+    ownerLocale: "es-ES",
+    open: "Taller Norte · Check bike brake replacement quote and ready time · a la espera de que el local llame · falta saber el precio y la hora de recogida",
+    declined:
+      "Taller Norte: El local dijo que no — objetivo: Check bike brake replacement quote and ready time",
+    unconfirmed:
+      "Taller Norte: No se pudo confirmar el resultado de la llamada — objetivo: Check bike brake replacement quote and ready time",
+    unanswered:
+      "Taller Norte: Nadie contestó — objetivo: Check bike brake replacement quote and ready time",
+    partial:
+      "Taller Norte: Confirmado en parte (total 45 €) — objetivo: Check bike brake replacement quote and ready time",
+    confirmed:
+      "Taller Norte · Check bike brake replacement quote and ready time · ref. TK-402 · hora: listo a las 18:00 · precio: 45 €",
+  },
+] as const)(
+  "the entry in Now.md of an owner who reads $ownerLocale",
+  ({ ownerLocale, ...told }) => {
+    const entry = (
+      said: string,
+      review: PhoneOutcomeExtractionContext["review"],
+      connected = true,
+    ) =>
+      extractSpeakerAttributedOutcome(connected ? [turn("UserTurnFinal", said)] : [], connected, {
+        ...baseContext,
+        ownerLocale,
+        review,
+      });
+    const price = { turn: 0, value: "45 €" };
+
+    test.each([
+      ["open", "Waiting", "Luego les llamo.", { verdict: "callback", evidence: 0 }],
+      ["declined", "Needs review", "No podemos.", { verdict: "declined", evidence: 0 }],
+      ["unconfirmed", "Needs review", "Un momento.", { verdict: "unverified" }],
+      ["partial", "Needs review", "Son 45 €.", { verdict: "partial", evidence: 0, price }],
+      [
+        "confirmed",
+        "Waiting",
+        "Son 45 €, listo a las 18:00. Referencia TK-402.",
+        { verdict: "answered", evidence: 0, price },
+      ],
+    ] as const)("says in it how the call ended (%s)", (outcome, section, said, review) => {
+      expect(entry(said, review)).toMatchObject({
+        followupSection: section,
+        followupEntry: told[outcome],
+      });
+    });
+
+    test("says in it that nobody answered", () => {
+      expect(entry("", undefined, false).followupEntry).toBe(told.unanswered);
+    });
+  },
+);
+
 test("the corrected offer retains its next sentence about notice", () => {
   const lines = [
     "Mira, la tengo a veintidós euros por persona",

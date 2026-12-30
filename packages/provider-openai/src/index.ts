@@ -131,8 +131,10 @@ import { OpenAiLiveForkClient, LiveForkError } from "./live-fork.ts";
 import {
   LiveCreditsExhausted,
   LiveSessionRateLimit,
+  LiveVoiceUnavailable,
   liveSessionRefusal,
   isOutOfCredits,
+  troubleOfStatus,
 } from "./live-session-rate-limit.ts";
 import { type CodeEar, codesIn } from "./code-ear.ts";
 import { readableSigns } from "./italian-signs.ts";
@@ -143,6 +145,7 @@ export { withMarkedCodes, withSpokenCodes };
 export { partsOf, sentencesOf };
 export type { Arrival, CallWorkFailure, HeardState, LookKind, NoteToHer, StoredAnswer };
 export { LiveCreditsExhausted, LiveSessionRateLimit, liveSessionRefusal, isOutOfCredits };
+export { LiveVoiceUnavailable, voiceTroubleOf } from "./live-session-rate-limit.ts";
 export {
   evaluateForkEligibility,
   DEFAULT_DROP_RECOVERY_MAX_AGE_MS,
@@ -156,6 +159,7 @@ export {
   createBackgroundJudge,
   type BackgroundJudge,
   createDecisionsClassifier,
+  createOpenAiCheck,
   createCheckJudge,
   createHeardJudge,
   createLastWordsJudge,
@@ -2179,11 +2183,17 @@ async function postLiveOffer(
       headers: { Authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
       body,
       signal: transport.signal,
+    }).catch((error: unknown) => {
+      if (signal.aborted || error instanceof LiveCreditsExhausted) throw error;
+      const message = error instanceof Error ? error.message : "OpenAI could not be reached";
+      throw new LiveVoiceUnavailable("outage", message, { cause: error });
     });
     if (!response.ok) {
       if (response.status === 429) throw await liveSessionRefusal(response);
       await response.body?.cancel().catch(() => {});
-      throw new Error(`Live session creation HTTP ${response.status}`);
+      const message = `Live session creation HTTP ${response.status}`;
+      const trouble = troubleOfStatus(response.status);
+      throw trouble ? new LiveVoiceUnavailable(trouble, message) : new Error(message);
     }
     readingAnswer = true;
     return (await response.json()) as {
@@ -3353,7 +3363,7 @@ export class OpenAiLiveGateway {
       }
     }
     const timeout = setTimeout(
-      () => creation.abort(new Error("Live call startup timed out")),
+      () => creation.abort(new LiveVoiceUnavailable("outage", "Live call startup timed out")),
       this.timing.startupMs,
     );
     let providerId: string | undefined;

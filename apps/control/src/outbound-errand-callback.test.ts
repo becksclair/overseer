@@ -17,6 +17,7 @@ import type { ErrandJudge } from "@overseer/provider-openai";
 import type { CallBack } from "./callback-reader.ts";
 import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
 import { renderPointerIndex } from "./context-pointers.ts";
+import { errandTexts } from "./errand-texts.ts";
 import { Ledger } from "./ledger.ts";
 import { summarizeNowFollowups } from "./live-context-briefing.ts";
 import {
@@ -36,6 +37,7 @@ import type { CallSummarizer } from "./call-summary.ts";
 import { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
 import { createOperatorRuntime } from "./runtime.ts";
 import { makeSettings, OWNER_SYNTHETIC_NUMBER } from "./outbound-errand-fixture.ts";
+import type { BusinessCallChoice } from "./worker-profiles.ts";
 
 // Strictly synthetic RFC / fictional numbers (zero real phone numbers).
 const REPAIR_SHOP_NUMBER = "+34900111222";
@@ -954,6 +956,124 @@ describe("Inbound callback edge cases: ambiguous switchboard, unrelated caller, 
   });
 });
 
+test.each([
+  {
+    language: "en",
+    scheduled: "scheduled for business hours (Tue, 22 Dec 2026, 09:00 (UTC))",
+    overdue: "Óptica Sur: No confirmed answer by the deadline — goal: Lens order status",
+    retried: "Clínica Este: Retry limit reached — goal: Book a visit",
+    cancelled: "— Resolved: Cancelled by owner [id:",
+    declined: "— Resolved: Declined on callback (",
+  },
+  {
+    language: "es-ES",
+    scheduled:
+      "llamada programada para el horario de apertura (martes, 22 de diciembre de 2026, 9:00 (UTC))",
+    overdue:
+      "Óptica Sur: Sin respuesta confirmada en el plazo esperado — objetivo: Lens order status",
+    retried: "Clínica Este: No quedan más reintentos — objetivo: Book a visit",
+    cancelled: "— Cerrado: Cancelado como pediste [id:",
+    declined: "— Cerrado: Dijeron que no cuando llamaron (",
+  },
+] as const)("Now.md is kept in $language for its owner", async ({ language, ...told }) => {
+  const vault = await createIsolatedVault("# Now\n\n## Needs review\n\n## Waiting\n");
+  const now = new Date("2026-12-21T20:00:00.000Z");
+  const orch = new OutboundErrandOrchestrator({
+    getPhoneLineSettings: () => makeSettings(),
+    phoneLineControl: new FakePhoneLineControl(),
+    schedulerIntervalMs: 0,
+    nowFollowup: () => vault.writer,
+    ownerLocale: () => language,
+    ownerTimeZone: () => "UTC",
+    judgeCallback: async () => ({ verdict: "declined", evidence: 0 }),
+    now: () => now,
+  });
+  cleanups.push(() => orch.close());
+
+  const planned = await orch.executeOutboundErrand("owner-1", {
+    goal: "Order bike tube",
+    venueName: "Taller Norte",
+    phoneNumber: REPAIR_SHOP_NUMBER,
+    policy: { businessHoursWindow: OFFICE_HOURS },
+  });
+  expect(vault.readNow()).toContain(`Taller Norte · Order bike tube · ${told.scheduled}`);
+
+  const earlier = {
+    originatingSessionId: "owner-1",
+    retryCount: 1,
+    policy: { maxRetryAttempts: 1 },
+    createdAt: "2026-12-21T10:00:00.000Z",
+  };
+  orch.store.createErrand({
+    ...earlier,
+    errandId: "overdue",
+    venueName: "Óptica Sur",
+    normalizedPhone: ALT_VENUE_NUMBER,
+    goal: "Lens order status",
+    state: "awaiting_venue_callback",
+    callbackExpectedUntil: "2026-12-21T12:00:00.000Z",
+  });
+  orch.store.createErrand({
+    ...earlier,
+    errandId: "retried",
+    venueName: "Clínica Este",
+    normalizedPhone: ALT_VENUE_NUMBER,
+    goal: "Book a visit",
+    state: "scheduled_retry",
+    nextRetryAt: "2026-12-21T12:00:00.000Z",
+  });
+  await orch.processScheduledWork(now);
+  expect(vault.readNow()).toContain(told.overdue);
+  expect(vault.readNow()).toContain(told.retried);
+
+  const card = orch.store.createDecisionCard({
+    errandId: planned.errandId,
+    sessionId: "owner-1",
+    title: "Order",
+    question: "Proceed?",
+    lockScreenPrompt: "Review",
+    urgency: "normal",
+    options: [{ id: "no", label: "No", kind: "no" }],
+    allowFreeText: false,
+    createdAt: now.toISOString(),
+  });
+  await orch.answerDecisionCard({
+    cardId: card.cardId,
+    revision: card.revision,
+    singleUseNonce: card.singleUseNonce,
+    selectedOptionId: "no",
+    clientRequestId: "cancel",
+  });
+  expect(vault.readNow()).toContain(told.cancelled);
+
+  orch.store.createErrand({
+    ...earlier,
+    errandId: "declined",
+    venueName: "Taller Ciclos Norte",
+    normalizedPhone: REPAIR_SHOP_ALT_LINE,
+    goal: "Bike brake repair quote",
+    state: "awaiting_venue_callback",
+    callbackExpectedUntil: "2026-12-22T12:00:00.000Z",
+    nowFollowupId: "declined",
+  });
+  await vault.writer.upsertFollowup({
+    section: "Waiting",
+    entry: "Taller Ciclos Norte",
+    trackingId: "declined",
+  });
+  await orch.handleInboundCallEnded({
+    phoneSessionId: "calls-back",
+    callerNumber: REPAIR_SHOP_ALT_LINE,
+    events: [
+      makeTurnEvent(
+        "UserTurnFinal",
+        "Hola, soy de Taller Ciclos Norte, por los frenos de la bicicleta. No podemos repararlos.",
+      ),
+    ],
+  });
+  expect(vault.readNow()).toContain(told.declined);
+});
+
 describe("Owner mid-call & post-disconnect resume (chat, decision card, owner phone callback)", () => {
   test("a pending card cannot cancel or restart a completed errand", async () => {
     const control = new FakePhoneLineControl();
@@ -1441,12 +1561,13 @@ describe("Autonomous guardrails: business hours, retry cap, alternate venues + s
       control.inProgress = when === "busy line";
       const now = new Date(when === "busy line" ? "2026-12-23T11:00:00Z" : "2026-12-23T08:00:00Z");
       const refused = "No call was placed. Synthetic reason.";
+      const because = { model: "gpt-6.1-terra", why: "unreachable" } as const;
       const orch = new OutboundErrandOrchestrator({
         getPhoneLineSettings: () => makeSettings(),
         phoneLineControl: control,
         schedulerIntervalMs: 0,
         now: () => now,
-        businessCallModel: async () => ({ refused }),
+        businessCallModel: async () => ({ refused, because }),
       });
       cleanups.push(() => orch.close());
       orch.store.createErrand({
@@ -1489,8 +1610,9 @@ describe("Autonomous guardrails: business hours, retry cap, alternate venues + s
   test("a scheduled call whose model cannot run is not dialed and tells the owner why", async () => {
     const control = new FakePhoneLineControl();
     const refused = "No call was placed. Synthetic reason.";
+    const because = { model: "gpt-6.1-terra", why: "unreachable" } as const;
     const model = { instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] };
-    let choice: { model: typeof model } | { refused: string } = { model };
+    let choice: BusinessCallChoice = { model };
     let now = new Date("2026-12-21T09:05:00.000Z");
     const orch = new OutboundErrandOrchestrator({
       getPhoneLineSettings: () => makeSettings(),
@@ -1510,7 +1632,7 @@ describe("Autonomous guardrails: business hours, retry cap, alternate venues + s
     await orch.handlePhoneCallEnded({ errandId: first.errandId, connected: false });
     expect(orch.getErrand(first.errandId)?.state).toBe("scheduled_retry");
 
-    choice = { refused };
+    choice = { refused, because };
     now = new Date("2026-12-21T09:25:00.000Z");
     expect((await orch.processScheduledWork(now)).retriedErrandIds).toEqual([]);
     expect(control.placeCalls).toEqual([REPAIR_SHOP_NUMBER]);
@@ -1522,7 +1644,10 @@ describe("Autonomous guardrails: business hours, retry cap, alternate venues + s
       retryCount: 0,
     });
     expect(orch.store.listInboxItems({ nowIso: now.toISOString() })).toContainEqual(
-      expect.objectContaining({ title: "Taller Norte — Not called", summary: refused }),
+      expect.objectContaining({
+        title: "Taller Norte — Not called",
+        summary: expect.stringContaining("The provider of gpt-6.1-terra did not answer"),
+      }),
     );
     // It waits for the owner and does not dial by itself once the model is back.
     choice = { model };
@@ -2569,7 +2694,7 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
       expect(told).toEqual([expect.stringContaining("Osteria della Civetta")]);
     });
 
-    test.each(["readCallBack", "summarizeCall", "readBooking"] as const)(
+    test.each(["readCallBack", "readBooking"] as const)(
       "does not bring back an errand that the owner ends during %s",
       async (step) => {
         const [asked, answer] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
@@ -2577,15 +2702,11 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
           asked.resolve();
           await answer.promise;
         };
-        const steps: Pick<
-          OutboundErrandOrchestratorOptions,
-          "readCallBack" | "summarizeCall" | "readBooking"
-        > = {
+        const steps: Pick<OutboundErrandOrchestratorOptions, "readCallBack" | "readBooking"> = {
           readCallBack: async ({ errands }) => (
             await wait(),
             errands.find(({ venueName }) => venueName === "Osteria della Civetta")?.errand
           ),
-          summarizeCall: async () => (await wait(), "The table is yours."),
           readBooking: async () => (await wait(), { appointment: "unclear" }),
         };
         const { orch, chats, ring } = civetta({ [step]: steps[step] });
@@ -2613,6 +2734,44 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
         expect(chats).toEqual([]);
       },
     );
+
+    test("is on record before it is summed up, and stays ended if the owner ends it then", async () => {
+      const [asked, answer] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+      const { orch, chats, ring } = civetta({
+        summarizeCall: async () => {
+          asked.resolve();
+          await answer.promise;
+          return "The table is yours.";
+        },
+      });
+      const over = ring();
+      await asked.promise;
+      expect(orch.getErrand("civetta")?.state).toBe("confirmed");
+      const [attempt] = orch.store.listAttempts("civetta");
+      expect(attempt).toMatchObject({ outcomeClassification: "confirmed" });
+      orch.store.updateErrand("civetta", { state: "cancelled" });
+      answer.resolve();
+      await over;
+      expect(orch.getErrand("civetta")?.state).toBe("cancelled");
+      expect(chats).toMatchObject([{ text: expect.stringContaining("The table is yours.") }]);
+    });
+
+    test("is left to the next daemon if this one closes while it is summed up", async () => {
+      const [asked, answer] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+      const { orch, chats, ring } = civetta({
+        summarizeCall: async () => {
+          asked.resolve();
+          await answer.promise;
+          return "The table is yours.";
+        },
+      });
+      const over = ring();
+      await asked.promise;
+      orch.close();
+      answer.resolve();
+      expect(await over).toBeUndefined();
+      expect(chats).toEqual([]);
+    });
   });
 
   test("an Italian errand still makes a call back ambiguous", async () => {
@@ -2861,13 +3020,14 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
   );
 
   test.each([
-    ["is told in the owner's language, with the call below it", "+390550000000", "written"],
-    ["is quoted if nobody could sum it up", "+390550000000", "failed"],
-    ["in Spanish is reported as before", "+34910000333", "written"],
-  ])("what came of a call %s", async (_, phoneNumber, writer) => {
+    ["to Italy is told in the owner's language, with the call below it", "Renata Valli", "written"],
+    ["to Italy is quoted if nobody could sum it up", "Renata Valli", "failed"],
+    ["to Spain is told in the owner's language too", "Marta Serrano", "written"],
+    ["to Spain is quoted if nobody could sum it up", "Marta Serrano", "failed"],
+  ])("what came of a call %s", async (_, caller, writer) => {
+    const phoneNumber = caller === "Marta Serrano" ? "+34910000333" : "+390550000000";
     const said = "Il codice è 4720. Anzi no, scusi: 4702.";
     const summary = "The code of the front door is 4702.";
-    const isItalian = phoneNumber.startsWith("+39");
     const asked: Parameters<CallSummarizer>[] = [];
     const messages: string[] = [];
     const orch = new OutboundErrandOrchestrator({
@@ -2903,24 +3063,54 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
       connected: true,
       events: [makeTurnEvent("UserTurnFinal", said)],
     });
-    expect(asked).toMatchObject(
-      isItalian
-        ? [
-            [
-              { caller: "Renata Valli", turns: [{ speaker: "venue", text: said }] },
-              "es-ES",
-              "locanda",
-            ],
-          ]
-        : [],
-    );
+    expect(asked).toMatchObject([
+      [{ caller, turns: [{ speaker: "venue", text: said }] }, "es-ES", "locanda"],
+    ]);
     const [item] = orch.store.listInboxItems({ nowIso: new Date().toISOString() });
-    const isSummed = isItalian && writer === "written";
+    const isSummed = writer === "written";
     for (const text of [item?.summary, messages.join(" ")]) {
       expect(text?.includes(summary)).toBe(isSummed);
       expect(text?.includes("4720")).toBe(!isSummed);
     }
     expect(JSON.stringify(item?.scrubbedTranscript)).toContain(said);
+  });
+
+  test("a long summary of a call back is on record whole, or not at all", async () => {
+    const correction = "In the end it is ready on Friday.";
+    const pointers: string[] = [];
+    const orch = new OutboundErrandOrchestrator({
+      judgeCallback: reviewUpdate,
+      summarizeCall: async () =>
+        `North Bike has your bike ready. ${"They talked about the brakes. ".repeat(40)}${correction}`,
+      onWrapUpComplete: (_, { summary }) => pointers.push(summary),
+      getPhoneLineSettings: () => makeSettings(),
+      schedulerIntervalMs: 0,
+    });
+    cleanups.push(() => orch.close());
+    orch.store.createErrand({
+      errandId: "bike",
+      originatingSessionId: "owner",
+      venueName: "North Bike",
+      normalizedPhone: REPAIR_SHOP_NUMBER,
+      goal: "Ask for bike brake price ticket BK-4821",
+      state: "awaiting_venue_callback",
+      createdAt: new Date().toISOString(),
+    });
+    await orch.handleInboundCallEnded({
+      phoneSessionId: "bike-back",
+      callerNumber: REPAIR_SHOP_NUMBER,
+      events: [
+        makeTurnEvent("UserTurnFinal", "North Bike about ticket BK-4821. The brakes are 80 euros."),
+      ],
+    });
+    const [item] = orch.store.listInboxItems({ nowIso: new Date().toISOString() });
+    expect(item?.summary).toContain(correction);
+    const [attempt] = orch.store.listAttempts("bike");
+    for (const text of [attempt?.scrubbedSummary, ...pointers]) {
+      expect(text).toContain(errandTexts("en").report.wholeInInbox);
+      expect(text).not.toContain("They talked about");
+    }
+    expect(pointers).toHaveLength(1);
   });
 
   test("a delayed outbound delivery cannot reopen a resolved callback", async () => {

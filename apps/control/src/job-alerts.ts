@@ -174,6 +174,9 @@ const POST = "post:";
 /** An outcome that waits in the inbox, by its key there, until she has written to them about it. */
 const ITEM = "item:";
 export const itemAlert = (dedupeKey: string) => `${ITEM}${dedupeKey}`;
+/** The key of the item that an alert is about. */
+export const itemOfAlert = (id: string): string | undefined =>
+  id.startsWith(ITEM) ? id.slice(ITEM.length) : undefined;
 
 const statusOf = (errand: PhoneErrandRecord | undefined): EndedWork["status"] =>
   errand?.pendingQuestion
@@ -1952,8 +1955,8 @@ export class JobAlerts {
         : errand
           ? outcome
           : `${title}: ${outcome}`,
-      // An Italian call is told in the venue's own words, and its end can correct its start.
-      onlyWhole: errand?.brief?.targetLanguage === "it-IT",
+      // The end of a call can correct its start.
+      onlyWhole: errand !== undefined,
       ...(sources && sources !== "kept-out" && { sources }),
       isUntold: () => {
         const current = store.unreadInboxItem(dedupeKey);
