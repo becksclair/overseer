@@ -79,6 +79,16 @@ final class PhoneLineCompanionGuard {
     private boolean otherCallSeen;
     /** Two calls were open at once, so the one in front can be either from then on. */
     private boolean twoCallsSeen;
+    private boolean isRadioInSight = true;
+    /** What Telecom said last of the assistant's call, as a {@code Call.STATE_*}. */
+    private Integer telecomSaid;
+    /** Telecom knows of the hold that the radio shows, so its word is not from before it. */
+    private boolean isHoldKnown;
+    /** A call left the front beside a held one, and Telecom has not spoken since. */
+    private boolean isFrontUnclear;
+    /** Counts what the radio and Telecom say, and the last count that nothing followed for a while. */
+    private int words;
+    private int settledWord = -1;
 
     PhoneLineCompanionGuard() {
         this(DEFAULT_ARM_WINDOW_MS);
@@ -158,13 +168,16 @@ final class PhoneLineCompanionGuard {
      * hold, and what is spoken on this phone is none of her business. {@code telecomState} is what
      * Telecom says of exactly her call, or null without its word. The radio cannot tell two calls
      * apart, so without Telecom she stays away from the phone's sound once there were two.
+     *
+     * The two report in any order. She has the line only if they agree, or if the radio did not take
+     * up Telecom's word for a while, see {@link #settleLine}.
      */
     synchronized boolean hasLine(Integer telecomState) {
         if (telecomState == null) {
             return !twoCallsSeen && !isLive(lastBackground) && lastForeground != PRECISE_HOLDING;
         }
         return switch (telecomState) {
-            case PhoneLineCallState.TELECOM_STATE_ACTIVE -> true;
+            case PhoneLineCallState.TELECOM_STATE_ACTIVE -> !isRadioAtOdds() || settledWord == words;
             case PhoneLineCallState.TELECOM_STATE_HOLDING,
                  PhoneLineCallState.TELECOM_STATE_DISCONNECTING,
                  PhoneLineCallState.TELECOM_STATE_DISCONNECTED -> false;
@@ -173,9 +186,55 @@ final class PhoneLineCompanionGuard {
         };
     }
 
+    /** The radio shows something else than the assistant's call alone in front. */
+    private boolean isRadioAtOdds() {
+        if (!isRadioInSight) return false;
+        boolean isFrontHers = lastForeground == PRECISE_ACTIVE && isHoldKnown;
+        return isFrontUnclear || (isLive(lastBackground) && !isFrontHers);
+    }
+
+    /** What Telecom says of exactly the assistant's call. */
+    synchronized void onTelecomState(int telecomState) {
+        if (phase == Phase.IDLE || Integer.valueOf(telecomState).equals(telecomSaid)) return;
+        telecomSaid = telecomState;
+        words++;
+        isFrontUnclear = false;
+        noteWhetherHoldIsKnown();
+    }
+
+    private void noteWhetherHoldIsKnown() {
+        boolean isHeld = telecomSaid != null && telecomSaid == PhoneLineCallState.TELECOM_STATE_HOLDING;
+        isHoldKnown = isHeld || (isHoldKnown && isLive(lastBackground));
+    }
+
+    /**
+     * The number of the last word, if she is only kept from the line because the radio does not agree
+     * with Telecom. Null otherwise.
+     */
+    synchronized Integer wordToSettle(Integer telecomState) {
+        boolean isWaiting = telecomState != null
+            && telecomState == PhoneLineCallState.TELECOM_STATE_ACTIVE
+            && !hasLine(telecomState);
+        return isWaiting ? words : null;
+    }
+
+    /**
+     * Nothing more came after this word for a while. Then Telecom is right, because only Telecom
+     * knows whose call it is, and a radio that has gone quiet must not keep her on hold. Returns
+     * whether that was still the last word.
+     */
+    synchronized boolean settleLine(int word) {
+        if (word != words) return false;
+        settledWord = word;
+        return true;
+    }
+
     /** Nobody sees the radio for a while, and the owner can begin or take a call meanwhile. */
     synchronized void noteRadioOutOfSight() {
-        if (phase != Phase.IDLE) otherCallSeen = true;
+        isRadioInSight = false;
+        if (phase == Phase.IDLE) return;
+        otherCallSeen = true;
+        twoCallsSeen = true;
     }
 
     /**
@@ -221,6 +280,7 @@ final class PhoneLineCompanionGuard {
         this.lastRinging = PRECISE_IDLE;
         this.lastForeground = PRECISE_IDLE;
         this.lastBackground = PRECISE_IDLE;
+        this.isRadioInSight = false;
     }
 
     /**
@@ -305,9 +365,17 @@ final class PhoneLineCompanionGuard {
         int backgroundState,
         long nowMs
     ) {
+        boolean isNews =
+            !isRadioInSight || foregroundState != lastForeground || backgroundState != lastBackground;
+        this.isRadioInSight = true;
         this.lastRinging = ringingState;
         this.lastForeground = foregroundState;
         this.lastBackground = backgroundState;
+        noteWhetherHoldIsKnown();
+        if (isNews) {
+            words++;
+            if (isLive(backgroundState) && foregroundState != PRECISE_ACTIVE) isFrontUnclear = true;
+        }
         noteOtherCall(ringingState, backgroundState);
         if (phase != Phase.IDLE && isLive(foregroundState) && isLive(backgroundState)) {
             twoCallsSeen = true;
@@ -441,6 +509,9 @@ final class PhoneLineCompanionGuard {
         this.armExpiresAtMs = 0L;
         this.otherCallSeen = false;
         this.twoCallsSeen = false;
+        this.telecomSaid = null;
+        this.isHoldKnown = false;
+        this.isFrontUnclear = false;
     }
 
     private static boolean isAllIdleOrDisconnected(int ringingState, int foregroundState, int backgroundState) {

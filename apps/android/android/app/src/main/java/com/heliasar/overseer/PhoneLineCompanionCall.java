@@ -43,6 +43,7 @@ final class PhoneLineCompanionCall {
     private long armedUntilMs;
     private Status status;
     private boolean live;
+    private boolean inConference;
 
     /** Returns the token for the dial request of this call. */
     synchronized String arm(String callId, long nowMs) {
@@ -51,6 +52,7 @@ final class PhoneLineCompanionCall {
         armedUntilMs = nowMs + PhoneLineCompanionGuard.DEFAULT_ARM_WINDOW_MS;
         status = null;
         live = false;
+        inConference = false;
         return armedToken;
     }
 
@@ -83,6 +85,15 @@ final class PhoneLineCompanionCall {
         status = new Status(callId, telecomState, ended ? cause : null);
         if (ended) live = false;
         return status;
+    }
+
+    /** The owner merged it with another call, or split them again. */
+    synchronized void setInConference(String callId, boolean nextInConference) {
+        if (status != null && status.callId().equals(callId)) inConference = nextInConference;
+    }
+
+    synchronized boolean isInConference(String callId) {
+        return inConference && status.callId().equals(callId);
     }
 
     /** Telecom took the call back. What it said last stays readable. */

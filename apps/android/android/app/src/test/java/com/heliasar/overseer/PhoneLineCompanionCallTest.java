@@ -99,4 +99,18 @@ public class PhoneLineCompanionCallTest {
         call.release();
         assertEquals(Integer.valueOf(DISCONNECTED), call.stateOf("companion-2"));
     }
+
+    @Test
+    public void aConferenceBelongsToTheCallThatWasMerged() {
+        call.setInConference("companion-1", true);
+        assertFalse(call.isInConference("companion-1"));
+
+        call.claim(call.arm("companion-1", 0), ACTIVE, null);
+        call.setInConference("companion-1", true);
+        assertTrue(call.isInConference("companion-1"));
+        assertFalse(call.isInConference("companion-2"));
+
+        call.arm("companion-2", 0);
+        assertFalse(call.isInConference("companion-1"));
+    }
 }
