@@ -7,6 +7,7 @@ import { googleCalendarReadToolName } from "./google-calendar-read.ts";
 import { errandNotes } from "./live-context-briefing.ts";
 import { obsidianFindNotesToolName } from "./obsidian-read.ts";
 import { phoneContactsTool } from "./phone-contacts.ts";
+import { removeAppointment, saveAppointment } from "./phone-appointments.ts";
 import { findPhoneFilesTool, openPhoneFileTool, saveToPhone } from "./phone-files.ts";
 import { phoneTextsTool, WHAT_TEXTS_ARE } from "./phone-texts.ts";
 import { ambientKinds, pluginSources } from "./source-labels.ts";
@@ -124,9 +125,11 @@ const NO_PLACES: ReadonlySet<string> = new Set([
   "decide_phone_errand",
   // How the owner's phones are. No source says it.
   "phones_for_calls",
+  removeAppointment.name,
   "remove_watch_rule",
   "run_android_intent",
   "save_procedure",
+  saveAppointment.name,
   saveToPhone.name,
   "save_reminder",
   "send_dtmf",

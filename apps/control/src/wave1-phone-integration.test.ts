@@ -1386,7 +1386,7 @@ describe("Wave 1 phone end-to-end integration", () => {
           const { operator } = fixture.runtime.operatorPersonaSnapshot(renataSessionId).effective;
           for (const rules of [persona.effectiveLiveInstructions, operator]) {
             expect(rules).toContain("Cosa puoi consultare");
-            expect(rules).toContain("delega il salvataggio in PA Calendar");
+            expect(rules).toContain("Lo fa `pa_calendar_create_event`");
             expect(rules.includes("I codici usa e getta")).toBe(callDirection === "inbound");
             expect(rules).not.toContain(PASSPHRASE);
           }

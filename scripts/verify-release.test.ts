@@ -412,6 +412,9 @@ test("reads the calendar setting only after the page has Android's answer", () =
   expect(setting(true, "Android calendar permission · allowed")).toBe(
     "sharing on, permission allowed",
   );
+  expect(setting(true, "Android calendar permission · reading only")).toBe(
+    "sharing on, permission reading only",
+  );
   expect(setting(false, "Calendar permission")).toBeUndefined();
   expect(calendarState(undefined)).toBeUndefined();
   expect(setting(true, "Android calendar permission · off", true)).toBeUndefined();
