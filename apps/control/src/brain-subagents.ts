@@ -77,7 +77,7 @@ import {
   type SessionChannel,
   type SessionChannelContext,
 } from "./session-channel.ts";
-import { scrubOwnerPointerText } from "./context-pointers.ts";
+import { clipAtWordBoundary, scrubOwnerPointerText } from "./context-pointers.ts";
 import {
   areOnly,
   contributedSources,
@@ -230,6 +230,12 @@ const GENERAL_SUBAGENT_SYSTEM_PROMPT = [
 
 const listPluginsArgsSchema = z.strictObject({
   include_disabled: z.boolean().optional(),
+  details_of: z
+    .array(z.string().trim().min(1))
+    .optional()
+    .describe(
+      "Plugins of which you want the whole description of each skill, when its beginning is not enough to choose or to answer.",
+    ),
 });
 const listActionsArgsSchema = listPluginsArgsSchema.extend({
   actions_of: z
@@ -420,6 +426,64 @@ export type PluginCatalogSummary = {
   mcpServers: { name: string; transport: string; oauthStatus: PortableMcpOAuthStatus }[];
   activeAgents: { agentId: string; taskName: string; status: string }[];
 };
+
+type PluginNames = Pick<PluginCatalogSummary, "name" | "displayName">;
+/** Whether these words name the plugin. The list shows both of its names side by side. */
+const goesBy = ({ name, displayName }: PluginNames, asked: readonly string[] = []) =>
+  asked.some((one) => [name, displayName].some((own) => own.toLowerCase() === one.toLowerCase()));
+/** What was asked about and is none of these plugins, as a field of the result. */
+export const notListedOf = (plugins: readonly PluginNames[], asked: readonly string[]) => {
+  const notListed = [...new Set(asked)].filter(
+    (one) => !plugins.some((plugin) => goesBy(plugin, [one])),
+  );
+  return notListed.length > 0 && { notListed };
+};
+
+/**
+ * The plugins as the main Brain reads them, often right before it starts a worker. Only what is out
+ * of the ordinary is said of each, and of one skill among several how its description begins.
+ */
+export const pluginListing = (
+  plugins: readonly PluginCatalogSummary[],
+  detailsOf: readonly string[] = [],
+) =>
+  plugins.map(({ name, displayName, description, enabled, permissionTier, ...plugin }) => {
+    const { oauthStatus, skills, mcpServers, activeAgents } = plugin;
+    const isWhole = skills.length === 1 || goesBy({ name, displayName }, detailsOf);
+    return {
+      name,
+      displayName,
+      description,
+      permissionTier,
+      ...(!enabled && { enabled }),
+      ...(needsSignIn(oauthStatus) && { oauthStatus }),
+      ...(mcpServers.length > 1 && {
+        mcpServers: mcpServers.map((server) =>
+          needsSignIn(server.oauthStatus)
+            ? { name: server.name, oauthStatus: server.oauthStatus }
+            : { name: server.name },
+        ),
+      }),
+      ...(skills.length && {
+        skills: Object.fromEntries(
+          skills.map(({ name: skill, description: about = "" }) => [
+            skill,
+            isWhole ? about : clipAtWordBoundary(about, OPENING_CHARS),
+          ]),
+        ),
+      }),
+      ...(activeAgents.length && { activeAgents }),
+    };
+  });
+
+/** Enough to tell which skill fits. Names alone were not: "home-tv" also has the radio. */
+const OPENING_CHARS = 90;
+
+const needsSignIn = (status: PortableMcpOAuthStatus) =>
+  status === "disconnected" || status === "expired";
+
+const SHOWING_A_MESSAGE =
+  "Only the worker's send call can show the owner a message, on a card. A draft, even a pending one, shows them nothing.";
 
 export type SubagentIntrospectionResult = {
   agent: BrainSubagentRecord;
@@ -2710,7 +2774,7 @@ export class BrainSubagentCoordinator {
       {
         name: LIST_PLUGINS_TOOL_NAME,
         description:
-          "List the installed plugins: whether each is on and signed in, its permission tier, skills and servers, and the subagents of this session that have it. Always check this before you take an external capability for unavailable.",
+          "List the installed plugins with their permission tier and their skills. A description that ends in … goes on: details_of gives all of it. Each is on and signed in unless it says otherwise, and names the subagents of this session that have it. Always check this before you take an external capability for unavailable.",
         inputSchema: takesAsked ? listActionsArgsSchema : listPluginsArgsSchema,
         validateRawArguments: true as const,
       },
@@ -2806,11 +2870,13 @@ export class BrainSubagentCoordinator {
             includeDisabled: parsed.data.include_disabled ?? true,
             ...sessionContext,
           });
-          const { actions_of: actionsOf } = parsed.data as z.infer<typeof listActionsArgsSchema>;
+          const { actions_of: actionsOf, details_of: detailsOf } = parsed.data as z.infer<
+            typeof listActionsArgsSchema
+          >;
           const actions =
             actionsOf &&
             (await this.#actionsThatAsk(
-              plugins.filter((plugin) => actionsOf.includes(plugin.name)),
+              plugins.filter((plugin) => goesBy(plugin, actionsOf)),
               call.signal,
             ));
           return {
@@ -2818,11 +2884,12 @@ export class BrainSubagentCoordinator {
             source: "portable-mcp",
             sourceLabels: [],
             data: {
-              plugins,
+              plugins: pluginListing(plugins, detailsOf),
+              ...notListedOf(plugins, [...(detailsOf ?? []), ...(actionsOf ?? [])]),
               ...(actions && { actions }),
               // Read right before a worker is briefed, and "let me see it first" is easily taken
               // for "only draft it", which shows the owner nothing.
-              showingAMessageToTheOwner: sending.trim(),
+              showingAMessageToTheOwner: SHOWING_A_MESSAGE,
             },
           };
         }

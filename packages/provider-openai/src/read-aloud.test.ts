@@ -86,6 +86,7 @@ function read(url: string, input: Partial<ReadAloudInput> = {}) {
     {
       apiKey: API_KEY,
       voice: "senda",
+      style: "Keep a gentle Valencian accent.",
       text: TEXT,
       onAudio: (chunk) => heard.push(chunk),
       onSession: (session) => billed.push(session),
@@ -134,6 +135,16 @@ test.each([
   expect(live.received[0]!.at(-1)).toEqual({ type: "session.close" });
   expect(JSON.stringify(live.received)).not.toContain(API_KEY);
   expect(heard()).toEqual(Buffer.concat([pcm(400, 3_000)]));
+});
+
+test("without persona guidance the original reading request is unchanged", async () => {
+  const live = provider((session) => say(session, session.text));
+  await read(live.url, { style: "" }).done;
+  const events = live.received[0]!;
+  expect(events[0]!.session.instructions).toStartWith("You read a written message aloud.");
+  expect(events.find(({ type }) => type === "session.instructions.append")!.content).toBe(
+    `Immediately read the following aloud, exactly and in full, without an introduction or explanation: <say>${TEXT}</say>`,
+  );
 });
 
 test("a session only ever hears silence", async () => {
@@ -194,11 +205,15 @@ test("tries again when a session says nothing, and gives up after three", async 
   );
   await read(recovers.url).done;
   expect(recovers.texts()).toEqual([TEXT, TEXT]);
+  for (const events of recovers.received)
+    expect(events[0]!.session.instructions).toContain("Keep a gentle Valencian accent.");
   // The same words again would likely leave her silent again.
   const [first, second] = recovers.received.map(
     (events) => events.find(({ type }) => type === "session.instructions.append")!.content,
   );
   expect(second).not.toBe(first);
+  for (const instruction of [first, second])
+    expect(instruction).toContain("Keep a gentle Valencian accent.");
 
   const never = provider(silent);
   const error = await failure(read(never.url).done);
@@ -341,6 +356,11 @@ test("a long message is read to its end, in order, split after sentences", async
     .texts()
     .toSorted((a, b) => sentences.join(" ").indexOf(a!) - sentences.join(" ").indexOf(b!));
   expect(pieces.length).toBeGreaterThan(2);
+  for (const events of live.received) {
+    expect(events[0]!.session.instructions).toContain("Keep a gentle Valencian accent.");
+    const request = events.find(({ type }) => type === "session.instructions.append");
+    expect(request!.content).toContain("Keep a gentle Valencian accent.");
+  }
   expect(pieces.join(" ")).toBe(sentences.join(" "));
   for (const piece of pieces) expect(piece).toEndWith(".");
   expect(heard()).toEqual(
