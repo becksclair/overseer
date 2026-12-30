@@ -1404,10 +1404,10 @@ describe("Wave 1 phone end-to-end integration", () => {
   });
 
   test.each([
-    ["kate-public", PUBLIC_CALLER_NUMBER, "Internal hint (DO NOT DISCLOSE TO CALLER)"],
-    ["marta-public", "+12025550174", "Nota interna (PROHIBIDO REVELAR AL INTERLOCUTOR)"],
-    ["renata-public", PUBLIC_CALLER_NUMBER, "Nota interna (DA NON RIVELARE A CHI CHIAMA)"],
-    ["kate-public", "+390550000000", "Nota interna (DA NON RIVELARE A CHI CHIAMA)"],
+    ["kate-public", PUBLIC_CALLER_NUMBER, "Private note: the number that rings"],
+    ["marta-public", "+12025550174", "Nota privada: el número que llama"],
+    ["renata-public", PUBLIC_CALLER_NUMBER, "Nota privata: il numero che chiama"],
+    ["kate-public", "+390550000000", "Nota privata: il numero che chiama"],
   ])(
     "%s, called from %s, reads the note on a possible call back in the language of whoever answers",
     async (phoneLinePersona, callerNumber, note) => {
