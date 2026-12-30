@@ -1711,7 +1711,12 @@ test("a caller does not wait for a card that has to wait for another one either"
 
 test("another look that waits for its turn does not come before the caller", async () => {
   const line = await looks(
-    { readCallBack: CALLED_OFF.readCallBack, judgeCallback: CALLED_OFF.judgeCallback },
+    {
+      readCallBack: CALLED_OFF.readCallBack,
+      judgeCallback: CALLED_OFF.judgeCallback,
+      // The report waits for the look, however long the calls of this test take.
+      callWorkWaitMs: 24 * 60 * 60_000,
+    },
     [{ says: SAVED }, { says: "High at noon." }, { says: TAKEN_OUT }],
     async ({ work }) => expectBack(work),
   );

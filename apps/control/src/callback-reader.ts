@@ -27,8 +27,12 @@ export type CallBack = Readonly<{
  * answer it is undefined.
  */
 export type CallBackReading = number | "several" | null | undefined;
-/** The same for a call that is going on and for one that has ended. */
-export type CallBackReader = (call: CallBack, phoneSessionId: string) => Promise<CallBackReading>;
+/** The same for a call that is going on and for one that has ended. `signal`: nobody waits any more. */
+export type CallBackReader = (
+  call: CallBack,
+  phoneSessionId: string,
+  signal?: AbortSignal,
+) => Promise<CallBackReading>;
 
 const SYSTEM_PROMPT = [
   "Somebody rang the owner's phone line and an assistant answered. The call may still be going on. The owner has errands that wait for a venue to ring back. Tell which one of them this call is about, if any.",
@@ -43,8 +47,8 @@ const SYSTEM_PROMPT = [
 
 export const createCallBackReader =
   (reader: CallReader): CallBackReader =>
-  async (call, phoneSessionId) => {
-    const reply = await readCall(reader, "call-back", SYSTEM_PROMPT, call, phoneSessionId);
+  async (call, phoneSessionId, signal) => {
+    const reply = await readCall(reader, "call-back", SYSTEM_PROMPT, call, phoneSessionId, signal);
     if (!reply) return undefined;
     return z
       .object({ errand: z.union([z.int(), z.literal("several"), z.null()]) })

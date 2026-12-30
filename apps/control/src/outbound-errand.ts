@@ -2223,8 +2223,10 @@ type InboundCallbackSessionState = CalendarSaves & {
   callerNumberNormalized?: string;
   matchMode: Exclude<CallbackMatchMode, "none">;
   candidateErrandIds: string[];
-  /** The last reading of who rings, and the errand it found. It holds for what the caller had `said`. */
-  reading?: { said: string; found: Promise<FoundCallBack>; errandId?: string };
+  /** The last reading of who rings, by what the caller had `said`. What it finds late counts for nobody. */
+  reading?: { said: string; found: Promise<FoundCallBack>; stop: AbortController };
+  /** What the caller was last matched to on the line. A check that came to nothing leaves it. */
+  matchedErrandId?: string | undefined;
   confirmedAppointmentStatement?: string;
   attemptedMatch?: boolean;
   startedAt: string;
@@ -2456,7 +2458,7 @@ export class OutboundErrandOrchestrator {
 
   #callbackGoal(callback: InboundCallbackSessionState) {
     return (
-      callback.reading?.errandId ??
+      callback.matchedErrandId ??
       (callback.matchMode === "single_exact" ? callback.candidateErrandIds[0] : undefined)
     );
   }
@@ -2704,6 +2706,7 @@ export class OutboundErrandOrchestrator {
   releaseInboundCallbackSession(phoneSessionId: string): void {
     const callback = this.#inboundCallbacksBySessionId.get(phoneSessionId);
     this.#inboundCallbacksBySessionId.delete(phoneSessionId);
+    callback?.reading?.stop.abort();
     if (callback) this.#finishStoppedCallback(this.#callbackGoal(callback));
   }
 
@@ -2790,6 +2793,7 @@ export class OutboundErrandOrchestrator {
             if (
               !found ||
               found === "several" ||
+              found.errandId !== inbound.matchedErrandId ||
               !canReadByPattern(found, inbound.callerNumberNormalized) ||
               callbackMandate(found.brief)?.action !== "transaction" ||
               !inbound.confirmedAppointmentStatement ||
@@ -3170,6 +3174,7 @@ export class OutboundErrandOrchestrator {
             "not_checked",
             "It could not be checked in time whether this is a call back that is waited for, which says nothing about the caller. Do not reveal any private context. Go on with the call and find out who is calling, why and their full answer. The owner gets a report of the call after it ends. You can check again later in the call.",
           );
+        state.matchedErrandId = matched && matched !== "several" ? matched.errandId : undefined;
         if (matched === "several")
           return notMatched(
             "ambiguous",
@@ -6164,35 +6169,41 @@ export class OutboundErrandOrchestrator {
 
   /**
    * The errand the caller rings about, going by what they have said so far. It is read again only
-   * once they have said more. Undefined if nobody could tell while they wait.
+   * once they have said more. Undefined if nobody could tell while they wait, or if they have said
+   * more meanwhile and that is being read.
    */
-  #findOnCall(
+  async #findOnCall(
     state: InboundCallbackSessionState,
     events: readonly EventEnvelope[],
   ): Promise<FoundCallBack> {
     const said = callerTurns(events).join("\n");
-    const earlier = state.reading;
-    if (earlier?.said !== said) {
-      const reading: NonNullable<typeof earlier> = {
-        said,
-        found: this.#readCallBack(
-          state.callerNumberNormalized,
-          state.startedAt,
-          spokenOnCall(events),
-          state.phoneSessionId,
-        ).then((found) => {
-          if (found && found !== "several") reading.errandId = found.errandId;
-          // Whoever asks next gets another try.
-          if (found === undefined && state.reading === reading) state.reading = earlier;
-          return found;
-        }),
-      };
-      state.reading = reading;
+    if (state.reading?.said !== said) {
+      state.reading?.stop.abort();
+      const stop = new AbortController();
+      const found = this.#readCallBack(
+        state.callerNumberNormalized,
+        state.startedAt,
+        spokenOnCall(events),
+        state.phoneSessionId,
+        stop.signal,
+      );
+      const started = { said, found, stop };
+      state.reading = started;
+      // Whoever asks next gets another try if it failed, and the answer if it is only slow.
+      void found.then((answer) => {
+        if (answer === undefined && state.reading === started) delete state.reading;
+      });
     }
-    return Promise.race([
-      state.reading!.found,
-      Bun.sleep(this.#options.callBackWaitMs ?? CALL_BACK_WAIT_MS).then(() => undefined),
-    ]);
+
+    const { reading } = state;
+    const late = Promise.withResolvers<undefined>();
+    const timer = setTimeout(
+      () => late.resolve(undefined),
+      this.#options.callBackWaitMs ?? CALL_BACK_WAIT_MS,
+    );
+    const found = await Promise.race([reading.found, late.promise]);
+    clearTimeout(timer);
+    return state.reading === reading ? found : undefined;
   }
 
   /** The errand that somebody rings back about, going by what they said themselves. */
@@ -6201,6 +6212,7 @@ export class OutboundErrandOrchestrator {
     startedAt: string,
     events: readonly EventEnvelope[],
     phoneSessionId: string,
+    signal?: AbortSignal,
   ): Promise<FoundCallBack> {
     const { allOpenCallbackErrands: open, numberMatched } =
       this.#store.findPendingCallbackCandidates(callerNumber, this.#now().toISOString());
@@ -6225,10 +6237,11 @@ export class OutboundErrandOrchestrator {
           turns: await this.#scrubbedTurns(events),
         },
         phoneSessionId,
+        signal,
       );
       return typeof answer === "number" ? open[answer - 1] : answer;
     } catch (error) {
-      this.#options.onError?.(error);
+      if (!signal?.aborted) this.#options.onError?.(error);
       return undefined;
     }
   }
@@ -6263,6 +6276,7 @@ export class OutboundErrandOrchestrator {
 
     const inboundState = this.#inboundCallbacksBySessionId.get(input.phoneSessionId);
     this.#inboundCallbacksBySessionId.delete(input.phoneSessionId);
+    inboundState?.reading?.stop.abort();
 
     try {
       const nowDate = this.#now();
@@ -6323,8 +6337,8 @@ export class OutboundErrandOrchestrator {
           startedAt,
           events,
           input.phoneSessionId,
-        ).finally(() => this.#endedCallsBeingRead.delete(input.phoneSessionId));
-        const foundOnCall = inboundState?.reading?.errandId;
+        );
+        const foundOnCall = inboundState?.matchedErrandId;
         if (found && found !== "several") matchedErrand = found;
         // Nobody could read the whole call, so what was found during it stands.
         else if (found === undefined && foundOnCall)
@@ -6354,6 +6368,7 @@ export class OutboundErrandOrchestrator {
         release = resolve;
       });
       this.#callbackQueues.set(id, gate);
+      this.#endedCallsBeingRead.delete(input.phoneSessionId);
       finishCallback = () => {
         if (this.#callbackQueues.get(id) === gate) this.#callbackQueues.delete(id);
         release();
@@ -6799,6 +6814,7 @@ export class OutboundErrandOrchestrator {
       }
       return wrapUp;
     } finally {
+      this.#endedCallsBeingRead.delete(input.phoneSessionId);
       finishCallback?.();
       this.#inFlightInboundSessions.delete(input.phoneSessionId);
       this.#options.callWork?.reported(input.phoneSessionId);

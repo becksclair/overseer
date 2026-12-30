@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { type EventEnvelope, voiceTurnId } from "@overseer/protocol";
+import { until } from "@overseer/test-support";
+import { stoppedClock } from "@overseer/test-support/clock";
 import type { CallBack, CallBackReader, CallBackReading } from "./callback-reader.ts";
 import { makeSettings, ringsAbout } from "./outbound-errand-fixture.ts";
 import {
@@ -95,9 +97,9 @@ function ring(
     }),
     ...options,
     ...(readCallBack && {
-      readCallBack: (call, id) => {
+      readCallBack: (call, ...rest) => {
         read.push(call);
-        return readCallBack(call, id);
+        return readCallBack(call, ...rest);
       },
     }),
   });
@@ -108,6 +110,18 @@ function ring(
       errandId: venue,
       originatingSessionId: "owner",
       state: "awaiting_venue_callback",
+      brief: {
+        goal: VENUES[venue].goal,
+        venueName: VENUES[venue].venueName,
+        phoneNumber: VENUES[venue].normalizedPhone,
+        targetLanguage: locale,
+        personaId: "kate-public",
+        personaDisplayName: "Kate",
+        orderOrDetails: VENUES[venue].goal,
+        officialBusiness: false,
+        clientNameForExternalParty: "Alex",
+        mandate: { action: "transaction" },
+      },
       acceptedTerms: { confirmationReference: `REF-${venue}`, summary: "They will ring back" },
       createdAt: NOW.toISOString(),
     });
@@ -129,10 +143,10 @@ function ring(
     says: (line: string) => void events.push(turn(line)),
     match: (args: object = { topic: "their call" }) =>
       tool.invoke(matchPendingCallbackToolName, args, { toolCallId: "match" }),
-    save: () =>
+    save: (slot = { start: "2027-01-07T16:00:00Z", end: "2027-01-07T16:30:00Z" }) =>
       calendar.invoke(
         paCalendarCreateEventToolName,
-        { title: "Visit", start: "2027-01-07T16:00:00Z", end: "2027-01-07T16:30:00Z" },
+        { title: "Visit", ...slot },
         { toolCallId: "save" },
       ),
     end: () => orch.handleInboundCallEnded({ ...call, events }),
@@ -357,6 +371,135 @@ test("a later question that nobody could answer does not lose what was found bef
   line.says("C: We have Thursday at five.");
   expect(await line.match()).toMatchObject({ data: { matchStatus: "not_checked" } });
   expect(await line.end()).toMatchObject({ errandId: "optician" });
+});
+
+describe("a reading that comes after its time", () => {
+  const WRONG_NUMBER = "C: Oh, sorry, I have the wrong number.";
+  const PIANO = "C: No, it's Pemberton Pianos, about tuning the upright.";
+  const SLOT = {
+    start: new Date(2026, 11, 31, 17).toISOString(),
+    end: new Date(2026, 11, 31, 17, 30).toISOString(),
+  };
+
+  /**
+   * Each reading waits until the test answers it with a venue, or with whatever a reader gives. The
+   * time to wait for one goes by only in `tooLate`.
+   */
+  function answersByHand(...said: string[]) {
+    const clock = stoppedClock();
+    cleanups.push(() => clock[Symbol.dispose]());
+    const asked: ((answer: Venue | null | undefined) => Promise<unknown>)[] = [];
+    const signals: (AbortSignal | undefined)[] = [];
+    const line = ring(
+      ["optician", "tuner"],
+      {
+        callBackWaitMs: 1,
+        readCallBack: ({ errands }, _id, signal) => {
+          const reading = Promise.withResolvers<CallBackReading>();
+          signals.push(signal);
+          asked.push((answer) => {
+            const venue = answer && VENUES[answer].venueName;
+            const found = errands.find(({ venueName }) => venueName === venue)?.errand;
+            reading.resolve(venue ? found : (answer as null | undefined));
+            return reading.promise;
+          });
+          return reading.promise;
+        },
+      },
+      ...said,
+    );
+    const nth = async (index: number) => {
+      await until(() => asked.length > index);
+      return asked[index]!;
+    };
+    return {
+      ...line,
+      signals,
+      /** Has the match tool look, and lets the caller wait for it in vain. */
+      tooLate: async () => {
+        const next = asked.length;
+        const matched = line.match();
+        await nth(next);
+        await clock.pass(1);
+        expect(await matched).toMatchObject({ data: { matchStatus: "not_checked" } });
+      },
+      answer: async (index: number, answer: Venue | null | undefined) => (await nth(index))(answer),
+      isAsked: (index: number) => nth(index),
+    };
+  }
+  const isWaiting = ({ orch }: ReturnType<typeof answersByHand>, ...venues: Venue[]) => {
+    for (const venue of venues)
+      expect(orch.getErrand(venue)).toMatchObject({
+        state: "awaiting_venue_callback",
+        alternatePhones: [],
+      });
+  };
+
+  test("does not make a wrong number the call back if nobody can read the whole call", async () => {
+    const line = answersByHand(EYE_TEST);
+    await line.tooLate();
+    line.says(WRONG_NUMBER);
+    const ended = line.end();
+    await line.isAsked(1);
+    await line.answer(0, "optician");
+    await line.answer(1, undefined);
+    expect(await ended).toBeUndefined();
+    isWaiting(line, "optician", "tuner");
+  });
+
+  test("does not speak against what the whole call shows", async () => {
+    const line = answersByHand(EYE_TEST);
+    await line.tooLate();
+    line.says(PIANO);
+    const ended = line.end();
+    await line.isAsked(1);
+    await line.answer(0, "optician");
+    await line.answer(1, "tuner");
+    expect(await ended).toMatchObject({ errandId: "tuner" });
+    isWaiting(line, "optician");
+  });
+
+  test.each<[string, Venue | undefined, Venue | undefined]>([
+    ["and the whole call shows another errand", "tuner", undefined],
+    ["and nobody can read the whole call", undefined, "optician"],
+  ])("leaves the match from before it, %s", async (_, after, settled) => {
+    const line = answersByHand(EYE_TEST, "C: Shall we say tomorrow from 17:00 to 17:30?");
+    const confirmed = "C: Yes, tomorrow from 17:00 to 17:30 it is.";
+    line.says(confirmed);
+    const matched = line.match({
+      topic: "their call",
+      confirmedAppointmentStatement: confirmed.slice(3),
+    });
+    await line.answer(0, "optician");
+    expect(await matched).toMatchObject({ data: { matched: true } });
+    expect(await line.save(SLOT)).toMatchObject({ data: { eventId: "saved" } });
+    expect(line.orch.getErrand("optician")?.calendarEventId).toBe("saved");
+
+    line.says(PIANO);
+    await line.tooLate();
+    const ended = line.end();
+    await line.answer(2, after);
+    expect((await ended)?.errandId).toBe(settled);
+    isWaiting(line, "tuner");
+    if (!settled) isWaiting(line, "optician");
+  });
+
+  test("counts for nobody once they have said more, and is stopped then", async () => {
+    const line = answersByHand(EYE_TEST);
+    const first = line.match();
+    await line.isAsked(0);
+    line.says(PIANO);
+    const second = line.match();
+    await line.answer(1, "tuner");
+    await line.answer(0, "optician");
+    expect(await second).toMatchObject({ data: { matched: true } });
+    expect(await first).toMatchObject({ data: { matchStatus: "not_checked" } });
+    expect(line.signals.map((signal) => signal?.aborted)).toEqual([true, false]);
+    const ended = line.end();
+    expect(line.signals[1]?.aborted).toBe(true);
+    await line.answer(2, undefined);
+    expect(await ended).toMatchObject({ errandId: "tuner" });
+  });
 });
 
 describe("an appointment that a caller wants saved", () => {

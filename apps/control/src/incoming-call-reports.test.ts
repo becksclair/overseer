@@ -328,6 +328,40 @@ test.each(["hangUp", "hangUpWhileReconnecting", "hangUpAfterReconnectFailed"] as
   },
 );
 
+test.each([
+  ["during it", NUMBER],
+  ["during it", null],
+  ["before it", NUMBER],
+] as const)(
+  "an appointment saved %s for an errand that the call did not settle (%s)",
+  async (when, number) => {
+    const line = await phoneLine(readsAs(REPORT, true), { readCallBack: async () => null });
+    const { phoneErrands } = line.ledger;
+    repair(line);
+    const save = (at: string) => {
+      phoneErrands.claimEffect("calendar_upsert:repair", "repair", "calendar_upsert", "visit", at);
+      phoneErrands.completeEffect("calendar_upsert:repair", "event-1", at);
+    };
+    if (when === "before it") save(new Date(Date.now() - 60_000).toISOString());
+    const call = await line.ring({ number });
+    await call.say(...SAID);
+    if (when === "during it") save(new Date().toISOString());
+    await call.hangUp();
+    await isReported(line);
+
+    const isSaved = when === "during it";
+    const [report] = line.items();
+    expect(
+      report!.summary.includes("saved to your calendar on this call for Talleres Quebrada"),
+    ).toBe(isSaved);
+    expect(line.told()[0]!.includes("An appointment was saved to your calendar")).toBe(isSaved);
+    expect(line.told()[0]).not.toContain("Quebrada");
+    // It alerts them, also if the call itself was unwanted.
+    expect(report!.priority === "high").toBe(isSaved);
+    expect(phoneErrands.getErrand("repair")?.state).toBe("awaiting_venue_callback");
+  },
+);
+
 test("an Italian call back is told by the errand it settles, once it has been read", async () => {
   const [reading, release] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
   const line = await phoneLine(readsAs(REPORT), {
