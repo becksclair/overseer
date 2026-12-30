@@ -2558,7 +2558,7 @@ final class PhoneLineCallController {
             return CommandOutcome.busy("Cannot place companion outbound call while a cellular call is active or taken over");
         }
 
-        String companionToken = companionCall.arm(callId, now);
+        String companionToken = companionCall.arm(callId);
         boolean dialed = false;
         String dialError = null;
         if (appContext.checkSelfPermission(Manifest.permission.CALL_PHONE)
@@ -3137,10 +3137,6 @@ final class PhoneLineCallController {
         } catch (Throwable err) {
             Log.w(TAG, "No access to ongoing calls: " + err.getMessage());
         }
-    }
-
-    boolean isCompanionCallExpectedOrLive() {
-        return companionCall.isExpectedOrLive(System.currentTimeMillis());
     }
 
     String claimCompanionCall(
