@@ -194,7 +194,8 @@ async function installPlugin(
     JSON.stringify({
       $schema: `${schemas}/plugin.schema.json`,
       name: plugin,
-      description: "Fixture connector",
+      description: "All that this fixture is for",
+      extensions: { "com.openai": { interface: { shortDescription: "Fixture connector" } } },
     }),
   );
   writeFileSync(

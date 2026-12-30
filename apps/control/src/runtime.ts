@@ -5443,10 +5443,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const accepted = () => void lastTools.set(thread, { generation, hadNone: !tools.size });
     if (!isPrivateTask(task)) {
       const apps =
-        tools.has(LIST_CONNECTED_READS) &&
-        options.brainSubagents &&
-        appsOnCall(options.brainSubagents.connectedApps());
-      return { text: [toolFacts(hasTools), apps].filter(Boolean).join(" "), accepted };
+        tools.has(LIST_CONNECTED_READS) && options.brainSubagents
+          ? appsOnCall(options.brainSubagents.connectedApps())
+          : undefined;
+      return { text: toolFacts(hasTools), apps, accepted };
     }
     const text = sourceFacts({
       ...hasTools,
@@ -9365,13 +9365,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     )
                   : undefined;
               const action =
-                (known || visitHours) && cued.kind === "prompt"
+                (known || visitHours || facts?.apps) && cued.kind === "prompt"
                   ? {
                       ...cued,
+                      ...(facts?.apps && { hostData: facts.apps }),
                       // The context of the owner's device is not for an outside caller.
                       ...(isOutsideCaller
-                        ? { hostNote: known }
-                        : {
+                        ? known && { hostNote: known }
+                        : (known || visitHours) && {
                             deviceContext: [cued.deviceContext, visitHours, known]
                               .filter(Boolean)
                               .join("\n\n"),
@@ -9966,8 +9967,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             ...action,
             ...(followupTrustTier === "external_phone"
               ? { deviceContext: undefined, background: undefined }
-              : facts?.text && {
-                  deviceContext: [action.deviceContext, facts.text].filter(Boolean).join("\n\n"),
+              : {
+                  ...(facts?.text && {
+                    deviceContext: [action.deviceContext, facts.text].filter(Boolean).join("\n\n"),
+                  }),
+                  ...(facts?.apps && { hostData: facts.apps }),
                 }),
             // Where nothing is said of the owner's sources, because others may be listening.
             ...(!tools &&

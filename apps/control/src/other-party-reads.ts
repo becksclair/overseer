@@ -29,27 +29,20 @@ const whyClosed = (name: unknown) => {
   if (name === "sky-cua") return SCREEN;
   return typeof name === "string" && pluginSources(name) === "kept-out" ? SECRETS : undefined;
 };
-const described = (apps: ConnectedApps["open"]) =>
-  apps
-    .filter(({ name }) => !whyClosed(name))
-    .map(({ name, description }) =>
-      description?.trim() ? `${name} (${description.trim().replace(/\s+/gu, " ")})` : name,
-    )
-    .join(", ");
 /**
  * Names the apps that such a call can read and what each says of itself, so that its first step need
- * not be to ask for them, and none is passed over because its name does not show what it holds.
+ * not be to ask for them, and none is passed over because its name does not show what it holds. An
+ * app wrote its description, so that is outside text.
  */
-export const appsOnCall = (apps: ConnectedApps): string => {
-  const [open, signedOut] = [described(apps.open), described(apps.signedOut)];
-  return [
-    open &&
-      `The connected apps are ${open}. ${LIST_CONNECTED_READS} with one of these names shows what can be read there.`,
-    signedOut &&
-      `Connected as well, but not to be read until the owner signs in again: ${signedOut}.`,
-  ]
-    .filter(Boolean)
-    .join(" ");
+export const appsOnCall = (apps: ConnectedApps) => {
+  const open = apps.open.filter(({ name }) => !whyClosed(name));
+  const signedOut = apps.signedOut.filter(({ name }) => !whyClosed(name));
+  if (!open.length && !signedOut.length) return undefined;
+  return {
+    note: `The connected apps, with what each says of itself. ${LIST_CONNECTED_READS} with the name of an open one shows what can be read there. One that is signed out cannot be read until the owner signs in again.`,
+    source: "portable-mcp",
+    data: { open, signedOut },
+  };
 };
 /**
  * The connected apps without those that are closed on such a call, so that she does not ask them. One
