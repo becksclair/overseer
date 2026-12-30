@@ -331,10 +331,22 @@ test("a card says in what a message differs from the one that was approved", () 
   };
   const chatNow = (change: Partial<OutgoingChat>) =>
     notAsApproved(toNora, { ...toNora, ...change });
-  const moved = chatNow({ recipient: { ...nora, number: "+12025550102" } });
+  const recipient = { ...nora, number: "+12025550102" };
+  const moved = chatNow({ recipient });
   expect(moved.en).toContain("What is different: who it goes to (before: Nora, +12025550101).");
   expect(moved["es-ES"]).toContain("Lo que ha cambiado: a quién va (antes: Nora, +12025550101).");
-  expect(moved.exact).toContain('the recipient, which was "Nora, +12025550101".');
+  const differs = whatDiffers(toNora, { ...toNora, recipient });
+  for (const locale of ["en", "es-ES", "it-IT"] as const) {
+    const record = notSent(locale, {
+      closed: "changed",
+      sendsMessage: true,
+      isAskedAnew: true,
+      differs,
+    });
+    expect(record).toContain('"Nora, +12025550101"');
+    expect(record).toContain('"Nora, +12025550102"');
+  }
+  expect(moved.exact).toContain('the recipient, from "Nora, +12025550101" to "Nora, +12025550102"');
   expect(chatNow({ text: "See you at nine", attachments: [] }).en).toContain(
     "What is different: the words, the attachments.",
   );

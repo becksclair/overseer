@@ -745,19 +745,26 @@ function changedLines(approved: string, now: string): Reason[] {
 }
 
 /** In what the message that would go out now differs from the one that the owner approved. */
-function differences(approved: Shown, now: Shown): Reason[] {
+function differences(approved: Shown, now: Shown, forWhom: "card" | "record"): Reason[] {
   if (typeof approved === "string" || typeof now === "string")
     return changedLines(String(approved), String(now));
   const [before, after] = [partsOf(approved), partsOf(now)];
   const isOther = (part: keyof typeof before) => !Bun.deepEquals(before[part], after[part]);
+  // The card itself shows the current recipient. The record has to carry both.
   const earlier = comma.format(recipients(approved));
+  const from = quotedLabel(earlier);
+  const to = quotedLabel(comma.format(recipients(now)));
   const found = [
     isOther("to") &&
       reason(
-        `the recipient, which was ${quotedLabel(earlier)}`,
+        `the recipient, from ${from} to ${to}`,
         `who it goes to (before: ${earlier})`,
-        `a quién va (antes: ${earlier})`,
-        `i destinatari (prima: ${earlier})`,
+        forWhom === "record"
+          ? `el destinatario, de ${from} a ${to}`
+          : `a quién va (antes: ${earlier})`,
+        forWhom === "record"
+          ? `i destinatari, da ${from} a ${to}`
+          : `i destinatari (prima: ${earlier})`,
       ),
     isOther("words") && reason("the words", "the words", "el texto", "il testo"),
     isOther("files") &&
@@ -785,7 +792,7 @@ function differences(approved: Shown, now: Shown): Reason[] {
 
 /** The same for whoever tells the owner of it, who does not see the card. */
 export function whatDiffers(approved: Shown, now: Shown): Words {
-  const parts = differences(approved, now);
+  const parts = differences(approved, now, "record");
   return {
     en: comma.format(parts.map(({ exact }) => exact)),
     "es-ES": comma.format(parts.map((part) => part["es-ES"])),
@@ -807,7 +814,7 @@ export function notAsApproved(approved: Shown | undefined, now: Shown): Reason {
         "What would go out now is not what you approved, so nothing was sent.",
         "Lo que saldría ahora no es lo que aprobaste, así que no se envió nada.",
       ];
-  const parts = approved && differences(approved, now);
+  const parts = approved && differences(approved, now, "card");
   const list = (label: string, part: keyof Reason) =>
     parts ? `${label}: ${comma.format(parts.map((one) => one[part]))}. ` : "";
   return reason(
