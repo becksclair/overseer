@@ -6458,6 +6458,7 @@ export class OutboundErrandOrchestrator {
       } else if (
         outcome.classification === "confirmed" &&
         !isLeftOpen(outcome) &&
+        !persistedErrand.brief?.toPutRight &&
         persistedErrand.nowFollowupId
       ) {
         const closed = await this.#closeNowFollowupIdempotent(
@@ -6816,7 +6817,9 @@ export class OutboundErrandOrchestrator {
     const isUnclear =
       state === "uncertain" || brief.earlierCommitment === "possible" || brief.checkStatusFirst;
     const isAgreed = state === "confirmed" || state === "partial";
-    if ((isUnclear || !isAgreed) && this.#store.getPendingDecisionCardForErrand(errandId))
+    // While something is to be changed, the last call has not agreed it.
+    const isOpen = isUnclear || !isAgreed || brief.toPutRight;
+    if (isOpen && this.#store.getPendingDecisionCardForErrand(errandId))
       return {
         refused:
           "The owner has the question that was asked on that call, and their answer decides whether the venue is rung again. Nobody rings before that.",

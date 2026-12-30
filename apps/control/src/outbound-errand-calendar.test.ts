@@ -103,6 +103,8 @@ async function bookingCall(
   const summed: SummarizedCall[] = [];
   const written: CallFindings[] = [];
   const messages: string[] = [];
+  /** What became of the errand's line in the owner's note. */
+  const noted: ("open" | "closed")[] = [];
   let phoneSessionId = "phone-booking";
   let live = true;
   let at = now;
@@ -185,6 +187,17 @@ async function bookingCall(
           reported() {},
         },
       }),
+      nowFollowup: () => ({
+        bind: () => undefined,
+        upsertFollowup: async ({ section, entry }) => {
+          noted.push("open");
+          return { ok: true, path: "00 System/Now.md", section, bullet: entry };
+        },
+        resolveFollowup: async () => {
+          noted.push("closed");
+          return { ok: true, path: "00 System/Now.md", alreadyResolved: false };
+        },
+      }),
       deliverOwnerChat: async ({ text }) => {
         messages.push(text);
         return { delivered: true, persisted: true, liveClients: 1, pushSent: false };
@@ -260,6 +273,7 @@ async function bookingCall(
       await errands.handlePhoneCallEnded({ errandId, connected: false, events: [] });
       return messages.join("\n");
     },
+    noted,
     dials,
     sent,
     read,
@@ -279,6 +293,8 @@ async function bookingCall(
       }),
     /** What the review of the next calls says. */
     judge: (next: ErrandReview) => void (review = next),
+    /** What the reader finds in the next calls. */
+    reads: (next: BookingReading) => void (options.reading = next),
     /** The same for what the venue says when it rings back. */
     judgeBack: (next: ErrandReview) => void (backReview = next),
     resume: (decision: "resume" | "cancel" | "status") =>
@@ -940,6 +956,32 @@ describe("when what was booked does not suit the owner after all", () => {
     expect(call.errand()).toMatchObject({ state: "partial", completedAt: null });
     await call.answer("yes");
     expectToChange(await call.nextCall(AGAIN));
+  });
+
+  test("while the owner has a question, she has nothing changed by herself", async () => {
+    const call = await secondCall({ asks: true, review: BACK, isTakenOver: true });
+    call.judgeBack(OPEN);
+    const answers: unknown[] = [];
+    await call.ringsBack(async ({ ringAgain }) => answers.push(ringAgain!(WRONG)) > 0);
+    expect(answers).toEqual([{ refused: expect.stringContaining("their answer decides") }]);
+    expect(await call.nextCall(AGAIN)).toBeUndefined();
+  });
+
+  test("the owner's note has it open until it is changed", async () => {
+    let isLeftToOwner = false;
+    const options = { isLeftToOwner: () => isLeftToOwner };
+    const call = await secondCall({ asks: true, review: UNCLEAR }, options);
+    await call.answer("yes");
+    await call.nextCall(AGAIN);
+    call.join();
+    // They say that it stands, and name no time.
+    call.judge(OPEN);
+    call.reads({ appointment: "none" });
+    isLeftToOwner = true;
+    call.noted.length = 0;
+    await call.nextEnds(["Sí, está todo como estaba."]);
+    expect(call.errand().state).toBe("partial");
+    expect(call.noted).not.toContain("closed");
   });
 
   test("it is over once they have changed it", async () => {
