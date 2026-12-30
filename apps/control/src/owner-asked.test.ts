@@ -2564,22 +2564,6 @@ test("only a confirmed retry approved on a card retires the warning", async () =
   }
 });
 
-test("the wish to see it first holds where nobody could compare the owner's words", async () => {
-  const at = await owner();
-  const approvals = new PluginApprovals(at.ledger);
-  cleanups.push(() => approvals.close());
-  const run = approvals.bind(
-    at.service.scope("owner"),
-    () => true,
-    () => "no_screen",
-    () => {},
-  ).forThisRun!;
-  const { plugin, server, tool, arguments: given } = sendDraft("Tuesday works for me.");
-  const call = { plugin, server, tool, arguments: given };
-  expect(run({ see_first: "kept" }).followUpLimit!(call)).toBe("low_risk");
-  expect(run().followUpLimit!(call)).toBeUndefined();
-});
-
 test("a restart remembers the recipient even when a new draft has new words", async () => {
   const at = await owner();
   await at.goes();

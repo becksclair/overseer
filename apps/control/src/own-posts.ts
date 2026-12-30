@@ -67,9 +67,6 @@ export type EndedWork = {
   settle: (as: "told" | "inbox" | "alert") => void;
 };
 
-/** A message of hers that waits in the inbox to be read. */
-export type UnreadPost = { id: string; writtenAt: string; text: string };
-
 /** Whether she may write now. `wait` ends by itself, and `no` says why she never will. */
 export type MayWrite = "yes" | "wait" | { no: string };
 
@@ -92,10 +89,6 @@ type OwnPostsOptions = {
   context: (sessionId: string) => Pick<OperatorDispatchContext, "isChat" | "standingInstructions">;
   /** What she answered since the interruption, as much as history can still show her. */
   answersSince: (sessionId: string, after: number) => { texts: string[]; sources: Sources };
-  /** What she wrote unasked and they have not read yet, as much as history can still show her. */
-  unread?: (sessionId: string) => { messages: UnreadPost[]; sources: Sources };
-  /** Takes these out of their unread ones. They stay in the chat. */
-  replace?: (sessionId: string, ids: readonly string[]) => void;
   /** Runs all of it or nothing. */
   transaction: (work: () => void) => void;
   /** From when to when the calls went on that were up at this time and are over. */
@@ -144,8 +137,6 @@ type Turn = {
   works?: EndedWork[];
   /** Only the reports actually included this time count as newly given. */
   given?: (() => void)[];
-  /** The unread messages of hers that she was shown. */
-  unread?: readonly UnreadPost[];
   operator?: OperatorContract;
   /** Something the owner did ended it. What it has not posted stays untold. */
   isStopped: boolean;
@@ -186,8 +177,6 @@ const DELIVERY = `Nobody has written to you now. Something ended that the owner 
 
 You can write to the owner with ${WRITE}. It appears in your conversation as a message from you and reaches them on the device they use. How you say it is up to you, and so is what matters in it, what belongs in one message, and whether something is worth a message at all. You may know from this conversation that they have heard it already. What has changed for them, given what they already know and the time now?
 
-Messages of yours that they have not read yet come after the results. If yours makes one of them out of date, name it in replaces, so that they do not read both as true.
-
 This turn is only for telling them. That something has ended allows no next step: write to nobody else, buy and book nothing and start nothing. If it needs a decision, the owner can answer your message. They see nothing that you write outside of the tool.
 
 Your response for this turn must be a call to ${WRITE}, even when you have nothing new to tell the owner. Account for every ID. Use message with covers for news, just {"already_known":["<id>"]} for what they already know, or just {"not_worth_a_message":["<id>"]} for a quiet inbox item. Any ID left out triggers an alert with the raw result.`;
@@ -215,12 +204,6 @@ const writeSchema = z.strictObject({
     .array(z.string())
     .default([])
     .describe("The IDs of work that you leave in their inbox without a message."),
-  replaces: z
-    .array(z.string())
-    .default([])
-    .describe(
-      "The messageIds of your own unread messages that your message makes out of date. They leave the owner's unread messages, so say again what still matters in them.",
-    ),
 });
 
 const questionSchema = writeSchema.extend({ answerCodingQuestion: answerSchema.optional() });
@@ -562,9 +545,6 @@ export class OwnPosts {
     if (!works.length) return;
     const given = turn.given;
     const allSources = works.map(({ sources = "unknown" }) => sources);
-    const unread = this.options.unread?.(turn.sessionId);
-    turn.unread = unread?.messages ?? [];
-    if (unread?.messages.length) allSources.push(unread.sources);
     // Each line is JSON, so no text in it can end the block.
     const lines = works.map((work) => {
       const { id, about, status, outcome, stillOpen, heardBefore, forThread } = work;
@@ -602,13 +582,8 @@ export class OwnPosts {
         answersSince: answers?.texts.length ? answers.texts : undefined,
       });
     });
-    const blocks = [`--- BEGIN ENDED WORK ---\n${lines.join("\n")}\n--- END ENDED WORK ---`];
-    if (turn.unread.length)
-      blocks.push(
-        `--- BEGIN YOUR UNREAD MESSAGES ---\n${turn.unread.map(({ id: messageId, ...post }) => JSON.stringify({ messageId, ...post })).join("\n")}\n--- END YOUR UNREAD MESSAGES ---`,
-      );
     return {
-      text: blocks.join("\n\n"),
+      text: `--- BEGIN ENDED WORK ---\n${lines.join("\n")}\n--- END ENDED WORK ---`,
       sources: joinSources(allSources),
     };
   }
@@ -671,7 +646,7 @@ export class OwnPosts {
   }
 
   #write(turn: Turn, input: z.output<typeof writeSchema>, sources: Sources) {
-    const { message, covers, already_known: known, not_worth_a_message: quiet, replaces } = input;
+    const { message, covers, already_known: known, not_worth_a_message: quiet } = input;
     const named = [...covers, ...known, ...quiet];
     const open = new Map(turn.works?.map((work) => [work.id, work]));
     const unknown = named.filter((id) => !open.has(id));
@@ -679,12 +654,6 @@ export class OwnPosts {
       return this.#refuse(turn, "Name each piece of work once, and only work that is still open.");
     if (!named.length || !message !== !covers.length)
       return this.#refuse(turn, "A message names the work that it covers.");
-    const isShown = (id: string) => turn.unread?.some((post) => post.id === id);
-    if (replaces.length && (!message || !replaces.every(isShown)))
-      return this.#refuse(
-        turn,
-        "A message replaces only your own unread messages, by the messageIds that you were given.",
-      );
     if (this.options.mayWrite(turn.sessionId) !== "yes")
       return this.#refuse(turn, "You may not write to the owner now.");
 
@@ -730,7 +699,6 @@ export class OwnPosts {
       }
       const works = covers.map((id) => open.get(id)!);
       if (message) alert = this.options.post(turn.sessionId, message, sources, works);
-      if (replaces.length) this.options.replace?.(turn.sessionId, replaces);
       for (const id of covers) open.get(id)!.settle("told");
       for (const id of [...known, ...quiet])
         open.get(id)!.settle(alerted.includes(id) ? "alert" : "inbox");
@@ -744,7 +712,6 @@ export class OwnPosts {
       known,
       quiet,
       alerted,
-      replaced: replaces,
     });
     alert?.();
     return { written: message !== undefined, open: openIn(turn) };
