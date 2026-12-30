@@ -1,5 +1,9 @@
 import { afterEach, expect, jest, test } from "bun:test";
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { temporaryDirectories, until } from "@overseer/test-support";
+import { stoppedClock } from "@overseer/test-support/clock";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import type { Sources } from "@overseer/protocol";
 import { z } from "zod";
@@ -12,10 +16,12 @@ import {
 import { png } from "./png-fixture.ts";
 import { SessionTools } from "./session-tools.ts";
 
+const directories = temporaryDirectories("overseer-session-loop-");
 const closing: (() => Promise<unknown>)[] = [];
 afterEach(async () => {
   jest.useRealTimers();
   for (const close of closing.splice(0)) await close();
+  directories.clean();
 });
 
 const tool = (name: string, shape: z.ZodRawShape = {}) => ({
@@ -302,29 +308,71 @@ inRealSession("a chain that nobody waits for has no more time than the script", 
   expect((await run("nodeRepl.write(42)")).data.text).toBe("42");
 });
 
-inRealSession("the owner can stop what goes on after the last line at once", async () => {
+async function stopContinuation(parallel: boolean) {
   // No time limit of ours can end it.
-  jest.useFakeTimers();
+  using _ = stoppedClock();
   const stop = new AbortController();
-  const run = session({ find: () => ({ ok: true }) }, undefined, {
+  const started = join(directories.make(), "started");
+  const found = Promise.withResolvers<unknown>();
+  let running = false;
+  const run = session({ find: () => found.promise, open: () => new Promise(() => {}) }, undefined, {
+    onStatusChange: (status) => {
+      running = status.running;
+    },
     spawnProcess: (binary, args, options) => {
       const child = spawn(binary, args, { ...options, stdio: "pipe" });
-      const { stdin } = child;
+      const { stdin, stdout } = child;
       const write = stdin.write.bind(stdin) as (text: string) => boolean;
-      let asked = 0;
       stdin.write = ((text: string) => {
-        if (text.includes("__overseer.left(") && ++asked === 1) queueMicrotask(() => stop.abort());
+        if (!stop.signal.aborted && text.includes("__overseer.left(")) {
+          if (parallel) {
+            // The host has the reply and waits for both calls to finish.
+            stdout.once("data", () => found.resolve({ ok: true }));
+          } else {
+            // The REPL has answered, but the reply is still in transit.
+            stdout.pause();
+            stdout.once("readable", () => found.resolve({ ok: true }));
+            stop.signal.addEventListener("abort", () => stdout.resume(), { once: true });
+          }
+        }
         return write(text);
       }) as typeof stdin.write;
       return child;
     },
   });
-  const { data } = await run('tools.find({ what: "a" }).then(() => { for (;;); });', {
-    signal: stop.signal,
+  const script = run(
+    `const fs = await import("node:fs");
+     ${parallel ? "tools.open({ id: 1 });" : ""}
+     tools.find({ what: "a" }).then(() => {
+       fs.writeFileSync(${JSON.stringify(started)}, "");
+       for (;;);
+     });`,
+    { signal: stop.signal },
+  );
+  await until(() => existsSync(started), "the continuation to start");
+  stop.abort();
+  const { data } = await script;
+  expect(data).toMatchObject({
+    isError: true,
+    text: expect.stringContaining("cut off"),
+    callsAlreadyMade: expect.arrayContaining([
+      expect.objectContaining({ tool: "find", outcome: "done" }),
+    ]),
   });
-  expect(data).toMatchObject({ isError: true, text: expect.stringContaining("cut off") });
+  if (parallel)
+    expect(data.callsAlreadyMade).toContainEqual(
+      expect.objectContaining({ tool: "open", outcome: "unknown" }),
+    );
+  expect(running).toBe(false);
   expect((await run("nodeRepl.write(42)")).data.text).toBe("42");
-});
+}
+
+inRealSession("the owner can stop what goes on after the last line at once", () =>
+  stopContinuation(false),
+);
+inRealSession("the owner can stop a loop while another tool is pending", () =>
+  stopContinuation(true),
+);
 
 inRealSession(
   "a call that comes too late does not run, and she is told with the next result",
