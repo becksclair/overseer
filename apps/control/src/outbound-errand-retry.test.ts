@@ -16,6 +16,7 @@ import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
 import { zonedClockParts } from "./phone-errand-policy.ts";
 import { PhoneLineControlBridge, PhoneLineControlError } from "./phone-line-control.ts";
 import type { BusinessCallChoice } from "./worker-profiles.ts";
+import { ringsAbout } from "./outbound-errand-fixture.ts";
 
 ownClock();
 
@@ -74,6 +75,7 @@ function start(
       reviewed.push(input);
       return options.review?.();
     },
+    readCallBack: ringsAbout(),
     judgeCallback: async (input) => {
       reviewed.push(input);
       return options.review?.();

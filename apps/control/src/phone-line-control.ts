@@ -922,8 +922,8 @@ export class PhoneLineControlBridge {
       singleAttempt?: boolean;
       /** Whether this command is still wanted. Asked right before every send, also after a wait. */
       beforeSend?: () => boolean;
-      /** From here on the phone may have it. */
-      onSent?: () => void;
+      /** From here on this phone may have it. */
+      onSent?: (deviceId: string) => void;
       targetDeviceRole?: PhoneLineOutboundDeviceRole;
       targetDeviceId?: string;
     } = {},
@@ -1055,7 +1055,7 @@ export class PhoneLineControlBridge {
     subscriber: Subscriber,
     command: PhoneLineCallCommand,
     timeoutMs: number,
-    onSent?: () => void,
+    onSent?: (deviceId: string) => void,
     mayMove?: (next: Subscriber) => boolean,
   ): Promise<PhoneLineCallCommandAck> {
     const commandId = command.commandId;
@@ -1090,13 +1090,13 @@ export class PhoneLineControlBridge {
           pending.timer = startTimer();
           // A refusal now cannot undo the first send. An app that restarted knows nothing of it.
           pending.resolve = (ack) => (ack.ok ? resolve(ack) : rejectUnconfirmed());
-          onSent?.();
+          onSent?.(next.deviceId);
         },
       };
       this.#pendingCommands.set(commandId, pending);
 
       const sent = subscriber.send(event);
-      if (sent) onSent?.();
+      if (sent) onSent?.(subscriber.deviceId);
       else {
         clearTimeout(pending.timer);
         this.#pendingCommands.delete(commandId);
@@ -1106,8 +1106,8 @@ export class PhoneLineControlBridge {
   }
 
   /** Wakes the phone that would place a call. Tells whether it is connected before the wait ends. */
-  async wakeLine(): Promise<boolean> {
-    const targets = () => this.#resolvePlaceCallTargetIds(this.#defaultOutboundDeviceRole);
+  async wakeLine(role?: PhoneLineOutboundDeviceRole): Promise<boolean> {
+    const targets = () => this.#resolvePlaceCallTargetIds(role ?? this.#defaultOutboundDeviceRole);
     const find = () =>
       targets()
         .map((id) => this.#reachable(id))
@@ -1174,8 +1174,8 @@ export class PhoneLineControlBridge {
       singleAttempt?: boolean;
       /** Whether this command is still wanted. Asked right before every send, also after a wait. */
       beforeSend?: () => boolean;
-      /** From here on the phone may have it. */
-      onSent?: () => void;
+      /** From here on this phone may have it. */
+      onSent?: (deviceId: string) => void;
       targetDeviceRole?: PhoneLineOutboundDeviceRole;
       targetDeviceId?: string;
     } = {},
@@ -1541,9 +1541,22 @@ export class PhoneLineControlBridge {
   }
 }
 
+const PHONE_REPORTS = {
+  "/v1/phone-line/device-health": "reported",
+  "/v1/phone-line/alerts": "alerted",
+  "/v1/phone-line/call-metrics": "measured",
+} as const;
+type PhoneReport = (typeof PHONE_REPORTS)[keyof typeof PHONE_REPORTS];
+const phoneReport = (path: string): PhoneReport | undefined =>
+  Object.hasOwn(PHONE_REPORTS, path)
+    ? PHONE_REPORTS[path as keyof typeof PHONE_REPORTS]
+    : undefined;
+
 export type PhoneLineControlRouteOptions = {
   principal: PhoneLinePrincipal;
   disableRequestTimeout?: () => void;
+  /** Takes what a phone says of itself and of its calls. */
+  phones?: { [part in PhoneReport]: (deviceId: string, body: unknown) => void };
 };
 
 const jsonResponse = (value: unknown, status = 200) => Response.json(value, { status });
@@ -1569,7 +1582,8 @@ export async function handlePhoneLineControlRoute(
     path !== "/v1/phone-line/call-state" &&
     path !== "/v1/phone-line/commands/stream" &&
     path !== "/v1/phone-line/commands/ack" &&
-    path !== "/v1/phone-line/commands"
+    path !== "/v1/phone-line/commands" &&
+    !phoneReport(path)
   ) {
     return undefined;
   }
@@ -1618,6 +1632,19 @@ export async function handlePhoneLineControlRoute(
       const body = await readBoundedJson(request, MAX_PHONE_LINE_BODY_BYTES);
       const ack = bridge.recordCommandAck(body, options.principal);
       return jsonResponse({ ok: true, ack });
+    }
+
+    const report = phoneReport(path);
+    if (report) {
+      if (request.method !== "POST")
+        return errorResponse("method_not_allowed", "Unsupported phone report.", 405);
+      const { principal, phones } = options;
+      bridge.assertDeviceAuthorized(principal);
+      if (principal.kind !== "device" || !phones)
+        return errorResponse("forbidden", "Only a phone reports how it is.", 403);
+      const body = await readBoundedJson(request, MAX_PHONE_LINE_BODY_BYTES);
+      phones[report](principal.deviceId, body);
+      return jsonResponse({ ok: true });
     }
 
     if (path === "/v1/phone-line/commands") {
