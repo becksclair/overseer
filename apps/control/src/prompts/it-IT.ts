@@ -563,7 +563,6 @@ export const IT_CONTROL_PROMPTS: ControlPrompts = {
   visualNoDesktopConnection:
     "Al momento non c’è un collegamento attivo con lo schermo del computer.",
   visualDesktopChanged: "Il collegamento con lo schermo è cambiato prima che finissi di guardare.",
-  visualNoSelection: "Non sono riuscita a leggere il testo selezionato.",
   visualCaptureFailed: "Non sono riuscita a catturare la finestra attiva.",
   visualNoActiveCapture: "Al momento non c’è una schermata da esaminare.",
 };

@@ -238,7 +238,6 @@ export interface ControlPrompts {
   readonly visualDesktopRequired: string;
   readonly visualNoDesktopConnection: string;
   readonly visualDesktopChanged: string;
-  readonly visualNoSelection: string;
   readonly visualCaptureFailed: string;
   readonly visualNoActiveCapture: string;
 }
@@ -980,7 +979,6 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     "I need Sky CUA and a Brain model on this computer to look at your screen.",
   visualNoDesktopConnection: "There is no active desktop screen connection right now.",
   visualDesktopChanged: "The desktop screen connection changed before I could finish looking.",
-  visualNoSelection: "I couldn't read any highlighted text right now.",
   visualCaptureFailed: "I couldn't capture the active window right now.",
   visualNoActiveCapture: "There is no active screen capture to look at right now.",
 };
