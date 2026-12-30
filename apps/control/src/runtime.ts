@@ -208,6 +208,7 @@ import {
   readTypedElsewhere,
   describePromise,
   signedOnly,
+  type ToldPromise,
   wasSent,
 } from "./said-elsewhere.ts";
 import { SessionPlanStore } from "./session-plan-store.ts";
@@ -2026,7 +2027,7 @@ type AskedFor = Pick<TaskDispatch, "sessionId" | "taskId" | "commandId" | "inges
 type DispatchStart = {
   background?: LabelledText;
   /** What the voice had told the owner that gets done, for a call that asked for it. */
-  promised?: FunctionCall["promised"];
+  promised?: readonly ToldPromise[] | undefined;
   stoppedMac?: true;
   /** It was to have the tools of a call that no longer has any right to them. */
   lacksCallTools?: boolean;
@@ -5490,13 +5491,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     voiceSessionId,
     providerSessionId,
   }: Pick<FunctionCall, "voiceSessionId" | "providerSessionId">) => {
+    // Whoever waited for the operator can get here once the ledger is closed.
+    if (hasClosed) return;
     const ended = hungUpCalls.get(providerSessionId);
     if (ended?.sessionId !== voiceSessionId || (ended.connection.isPhoneCall && !ended.line))
       return;
     const connection = ended.connection;
     const current = ledger.currentSessionConnection(voiceSessionId);
     if (
-      closing ||
       !current ||
       !connection ||
       !isPrivateConversation(voiceSessionId) ||
@@ -7324,7 +7326,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         generation.contextEpoch === scope.contextEpoch
       );
     };
+    const at = ledger.heardOnCall(commandId)?.promisedAt;
     return {
+      promised: at === undefined ? undefined : [{ at }],
       foregroundTools: {
         scope,
         trigger: "read-only",
@@ -19329,6 +19333,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (last?.providerSessionId === call.providerSessionId && unendedCallId(call.voiceSessionId))
       keepHungUpCall(call.voiceSessionId, last);
     while (occupied()) await Bun.sleep(100);
+    // A daemon that stops can only save a request, and the next one does it.
+    if (closing && call.name !== "delegate_to_operator") return;
     const connection = resumeHungUpCall(call);
     if (!connection) return;
     let failure: unknown;
@@ -19349,7 +19355,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
 
   /** She asked for something on her screen as she hung up. That ended with the call. */
   const handleLastWordsDropped: NonNullable<LiveGatewayOptions["onRequestDropped"]> = (request) => {
-    if (resumeHungUpCall(request))
+    if (!closing && resumeHungUpCall(request))
       alertLastRequest(
         request.voiceSessionId,
         request.providerSessionId,
@@ -19366,7 +19372,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // What another call adds, or has promised, is a request of its own and comes after that work.
     // So does a wish, of which nothing would be left if they do not say again that they want it.
     const comesAfter =
-      (request.promised !== undefined && asked?.providerSessionId !== request.providerSessionId) ||
+      (request.promised !== undefined &&
+        (closing || asked?.providerSessionId !== request.providerSessionId)) ||
       (request.name === "steer_operator" &&
         sessionTrustTier(request.voiceSessionId) === "owner" &&
         task !== undefined &&
@@ -19888,7 +19895,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const externalPhone = externalPhoneSession
       ? externalPhoneOperatorContext(voiceSessionId)
       : undefined;
-    const asking = externalPhoneSession ? [] : mayAnswer(call);
+    // A daemon that stops asks no judge. The next one has the question on record with the request.
+    const asking = externalPhoneSession || closing ? [] : mayAnswer(call);
     if (!asking) return;
     const answers = asking.length
       ? await answersOf(connection, call, asking, () => sanitized(words))
@@ -20000,6 +20008,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // is asked for along with an answer takes its turn after the work that gets the answer.
     const isHeld =
       answers !== undefined ||
+      (closing && !externalPhoneSession) ||
       (!line.slot.free && !isBehindEarlierCall && (comesAfter || isEndingStopped || isAfterCard));
     const runningNow = comesAfter && !holder && !isEndingStopped ? line.slot.task : undefined;
     const isCardElsewhere =

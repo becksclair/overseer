@@ -181,6 +181,8 @@ async function call(
     /** The line drops. The app comes back for the same call with `reconnects`. */
     drops: (code?: "out_of_credits") => gateway.closeCall("session", { ...(code && { code }) }),
     reconnects: () => connect(true),
+    /** Overseer itself stops. */
+    stops: () => gateway.closeAll(),
     /** Goes to Analysis Mode and back, each time on another connection. */
     async visitsAnalysis() {
       gateway.setAnalysisMode("session", true);
@@ -1607,6 +1609,49 @@ describe("what she promises to words that were taken for talk", () => {
       }),
     ]);
     expect(c.questions).toHaveLength(asked);
+  });
+
+  test.each([
+    ["after the line dropped", true],
+    ["during the call", false],
+  ])(
+    "is handed over before Overseer stops %s, and nothing happens after that",
+    async (_, isLost) => {
+      const calls: FunctionCall[] = [];
+      let reads = 0;
+      const c = await promised({
+        openWork: () => (reads++, []),
+        judgePromise: async () => true,
+        onFunctionCall: async (request) => {
+          await Bun.sleep(1_000);
+          calls.push(request);
+        },
+      });
+      await Bun.sleep(1_000);
+      c.says("Good, thanks.");
+      await Bun.sleep(8_000);
+      if (isLost) c.drops();
+      await c.stops();
+      const read = reads;
+      expect(calls).toMatchObject([
+        { name: "delegate_to_operator", promised: [{ reply: PROMISE }], afterHangUp: true },
+      ]);
+      await Bun.sleep(130_000);
+      expect(calls).toHaveLength(1);
+      expect(reads).toBe(read);
+    },
+  );
+
+  test("that was none leaves nothing to a stop", async () => {
+    let reads = 0;
+    const c = await promised({ openWork: () => (reads++, []), judgePromise: async () => false });
+    await Bun.sleep(1_000);
+    c.drops();
+    await c.stops();
+    const read = reads;
+    await Bun.sleep(130_000);
+    expect(c.calls).toEqual([]);
+    expect(reads).toBe(read);
   });
 
   /** As before, nobody starts what was only said when the line dropped. */

@@ -49,6 +49,7 @@ async function droppedCall({
   said = HOTEL,
   reply = PROMISE,
   before,
+  isUp = false,
   ...options
 }: {
   judge?: () => Promise<boolean>;
@@ -56,6 +57,8 @@ async function droppedCall({
   reply?: string;
   /** Happens before anything is said. */
   before?: (ledger: Ledger) => void;
+  /** The line holds, and nobody acts on what she said yet. */
+  isUp?: boolean;
 } & Pick<
   OperatorRuntimeOptions,
   "judgeRuleChange" | "isSessionExcludedFromHindsight" | "lastWordsWaitMs"
@@ -81,35 +84,42 @@ async function droppedCall({
   let receive!: (data: string) => void;
   let connections = 0;
   const handedOver: Promise<void>[] = [];
-  const gateway: OpenAiLiveGateway = new OpenAiLiveGateway({
-    apiKey: "synthetic",
-    onFunctionCall: (call) => {
-      const taken = work.runtime.handleOpenAiFunctionCall(call);
-      handedOver.push(taken);
-      return taken;
-    },
-    onTurn: (turn) => work.runtime.recordVoiceTurn(turn),
-    activeTask: (session) => work.runtime.activeTaskInstruction(session),
-    openWork: (session) => work.runtime.openWork(session),
-    doneWork: (session, leg) => work.runtime.doneWork(session, leg),
-    classify: createDecisionsClassifier(decisions),
-    judgePromise: async (...input) => (await promise(...input)) && judge(),
-    fetch: async () =>
-      Response.json({
-        session: { id: `live-${++connections}` },
-        transport: { sdp: "v=0\r\nanswer" },
-      }),
-    socketFactory: async () => ({
-      on(event, callback) {
-        if (event === "open") queueMicrotask(callback);
-        if (event === "message") receive = callback;
+  const liveGateway = (): OpenAiLiveGateway =>
+    new OpenAiLiveGateway({
+      apiKey: "synthetic",
+      onFunctionCall: (call) => {
+        const taken = work.runtime.handleOpenAiFunctionCall(call);
+        handedOver.push(taken);
+        return taken;
       },
-      send() {},
-      close() {},
-    }),
-    timing: { userTurnGapMs: 20, assistantTurnGapMs: 20, lateHangUpMs: LATE_MS },
-  });
-  const work = await startTypedWork({ ...options, openAiRealtime: gateway }, { isOn: true });
+      onTurn: (turn) => work.runtime.recordVoiceTurn(turn),
+      activeTask: (session) => work.runtime.activeTaskInstruction(session),
+      openWork: (session) => work.runtime.openWork(session),
+      doneWork: (session, leg) => work.runtime.doneWork(session, leg),
+      classify: createDecisionsClassifier(decisions),
+      judgePromise: async (...input) => (await promise(...input)) && judge(),
+      fetch: async () =>
+        Response.json({
+          session: { id: `live-${++connections}` },
+          transport: { sdp: "v=0\r\nanswer" },
+        }),
+      socketFactory: async () => ({
+        on(event, callback) {
+          if (event === "open") queueMicrotask(callback);
+          if (event === "message") receive = callback;
+        },
+        send() {},
+        close() {},
+      }),
+      timing: {
+        userTurnGapMs: 20,
+        assistantTurnGapMs: 20,
+        lateHangUpMs: LATE_MS,
+        ...(isUp && { missedDelegationMs: LATE_MS }),
+      },
+    });
+  const parts = { ...options, openAiRealtime: liveGateway() };
+  const work = await startTypedWork(parts, { isOn: true });
   enrollPhone(work.ledger, "handset");
   const mac = await work.owner(MAC);
   const phone = await work.owner(PHONE, "handset");
@@ -139,7 +149,7 @@ async function droppedCall({
   say("output", reply, 3_000);
   await until(() => spoken() === 2);
   const timers = spyOn(globalThis, "setTimeout");
-  expect((await call("DELETE", { reason: "media-recovery" })).status).toBe(200);
+  if (!isUp) expect((await call("DELETE", { reason: "media-recovery" })).status).toBe(200);
   const waits = timers.mock.calls.filter(([, ms]) => ms === 60_000 || ms === LATE_MS);
   timers.mockRestore();
   const judgedBefore = judged.length;
@@ -153,6 +163,8 @@ async function droppedCall({
     },
     hangUp: () => call("DELETE", {}),
     comesBack: connects,
+    /** The daemon stops as for an update, and the next one knows nothing but its ledger. */
+    restart: () => work.restart(() => void (parts.openAiRealtime = liveGateway())),
     startOver: async () => {
       mac.socket.send(reset(MAC, mac.socket.epoch, "reset", 1));
       await until(() => work.ledger.operatorGeneration(MAC)?.threadGeneration === 2);
@@ -249,6 +261,61 @@ test("a promise that nothing came after is kept once", async () => {
   expect(on.accepted()).toBe(1);
   expect(on.reminders()).toEqual(["Book the hotel"]);
   expect(on.requests[0]!.text).toContain(DROPPED);
+});
+
+test.each([
+  ["after the line dropped", false],
+  ["while the call is up", true],
+])("a promise is kept if the daemon stops %s", async (_, isUp) => {
+  const on = await droppedCall({ isUp });
+  on.follow([saves("Book the hotel"), { says: "Saved." }]);
+  await on.restart();
+  await until(() => on.done(MAC) === 1);
+  expect(on.accepted()).toBe(1);
+  expect(on.reminders()).toEqual(["Book the hotel"]);
+  for (const fact of ["told the owner on the call", "must not be done again", HOTEL, PROMISE])
+    expect(on.requests[0]!.text).toContain(fact);
+});
+
+test("a promise kept over a restart comes with what was typed since", async () => {
+  const on = await droppedCall();
+  on.follow([
+    saves("Book the hotel"),
+    { says: "It is set for tomorrow at six." },
+    { says: "Nothing is left to do." },
+  ]);
+  on.type(HOTEL);
+  await until(() => on.done(PHONE) === 1);
+  await on.restart();
+  await until(() => on.done(MAC) === 1);
+  for (const fact of ["must not be done again", "You: It is set for tomorrow at six."])
+    expect(on.requests[2]!.text).toContain(fact);
+  expect(on.reminders()).toEqual(["Book the hotel"]);
+});
+
+test("a promise is no addition to work of the same call that ends with the daemon", async () => {
+  const on = await droppedCall({ isUp: true });
+  const finish = on.keepBusy();
+  on.follow([{ says: "The flowers are ordered." }]);
+  await on.runtime.handleOpenAiFunctionCall({
+    voiceSessionId: MAC,
+    providerSessionId: "live-1",
+    providerCallId: "flowers",
+    name: "delegate_to_operator",
+    instruction: "Order the flowers",
+  });
+  await until(() => on.requests.length === 1);
+  on.follow([saves("Book the hotel"), { says: "Saved." }]);
+  await on.restart();
+  finish();
+  await until(() => on.reminders().length === 1);
+  expect(on.accepted()).toBe(2);
+});
+
+test("nothing is saved at a stop if she promised nothing", async () => {
+  const on = await droppedCall({ judge: async () => false });
+  await on.restart();
+  expect(on.accepted()).toBe(0);
 });
 
 test("of work whose words are kept from the thread, only that it exists is told", async () => {

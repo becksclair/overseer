@@ -1783,6 +1783,9 @@ function ownersWordsSince(database: Database, conversationId: string, since: str
     .all(since, conversationId);
 }
 
+/** After a restart only the time is still known. Her answer is in the conversation itself. */
+export type ToldPromise = Pick<KeptPromise, "at"> & Partial<KeptPromise>;
+
 /**
  * For words that the voice took for talk and promised to see to. The owner may have asked for the
  * same since. `mayTell`: the thread is told what was said elsewhere, except what is kept from it.
@@ -1790,7 +1793,7 @@ function ownersWordsSince(database: Database, conversationId: string, since: str
 export function describePromise(
   database: Database,
   readerId: string,
-  promised: readonly KeptPromise[],
+  promised: readonly ToldPromise[],
   { mayTell, timeZone }: { mayTell: boolean; timeZone: string | undefined },
 ): string {
   const clock = clockIn(timeZone);
@@ -1804,9 +1807,10 @@ export function describePromise(
     );
   return [
     "The voice assistant told the owner on the call that this gets done, but nothing was started for it then. The owner has not asked for it again here.",
-    ...promised.map(
-      ({ reply, at, isDropped }) =>
-        `At ${time(at)} it answered: ${JSON.stringify(withoutCredentials(reply))}${isDropped ? " After that the line dropped." : ""}`,
+    ...promised.map(({ reply, at, isDropped }) =>
+      reply === undefined
+        ? `That was at ${time(at)}.`
+        : `At ${time(at)} it answered: ${JSON.stringify(withoutCredentials(reply))}${isDropped ? " After that the line dropped." : ""}`,
     ),
     `It is ${time(Date.now())} now. What the owner has asked for since, and how that stands, is in this thread and in what was said elsewhere.`,
     ...(isMoreHidden

@@ -1608,6 +1608,8 @@ type ActiveCall = {
   endings: number;
   /** The line was lost, and nobody has hung up. */
   isDropped?: true;
+  /** What it left to do is being handed over. */
+  passing?: Promise<void>;
   /** Her answers to words that are not on record yet. */
   heldAnswers: Set<DialogueTurn>;
   voiceSessionId: string;
@@ -15151,7 +15153,7 @@ export class OpenAiLiveGateway {
         ...questionsFor(wanted, instruction),
       });
     };
-    if (instruction !== undefined) void pass();
+    if (instruction !== undefined) call.passing = pass();
   }
 
   /** Arm only after successful non-swap activation. Analysis and untrusted background
@@ -15215,6 +15217,11 @@ export class OpenAiLiveGateway {
     const queued = [...this.pendingHangups.values()];
     const ids = new Set([...this.creating.keys(), ...this.calls.keys()]);
     const settling = [...ids].flatMap((id) => this.closeCall(id) ?? []);
+    // Nobody here is left to see whether the owner comes back, and no other process knows of it.
+    for (const [id, { call }] of this.lastWords) {
+      this.takeLastWords(id);
+      if (call.held.size) settling.push(this.finishCall(call, [], true).then(() => call.passing));
+    }
     for (const socket of this.closeDrains.keys()) this.finishCloseDrain(socket);
     for (const pending of queued) void pending.retry().catch((error) => this.opts.onError?.(error));
     this.pendingHangups.clear();
