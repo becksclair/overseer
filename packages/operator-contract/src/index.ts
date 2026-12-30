@@ -669,8 +669,8 @@ export type AskedBy = {
   trustTier: TrustTier;
   /** The persona on the phone line they asked on. If they asked on none, the session's own counts. */
   personaId: string | undefined;
-  /** What a call with somebody else goes by. */
-  externalPhone?: { operatorPromptOverride?: string; extraGuidance?: string };
+  /** What the work of a call with somebody else goes by, instead of the persona. */
+  externalPhone?: string;
 };
 
 /** The owner asked for it in the app, where the session's own persona answers. */

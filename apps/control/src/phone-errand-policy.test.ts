@@ -1,13 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import type { PhoneErrandPolicy } from "@overseer/protocol";
 import { buildFallbackConstraints } from "./outbound-errand.ts";
-import { buildPhoneCallContextBlock } from "./phone-call-prompt.ts";
 import {
   authorizeProposalByStandingPolicy,
   callableFrom,
+  CONTACT_RULE,
   formatPolicyPromptConstraints,
   momentOf,
   openingEnds,
+  ORDINARY_CHARGES,
 } from "./phone-errand-policy.ts";
 import type { PhoneErrandProposal } from "./phone-escalation-tool.ts";
 
@@ -129,7 +130,7 @@ describe("standing errand policy", () => {
 
   test("permission to book is no limit, while a purchase, an amount or a preference is", () => {
     const booking: PhoneErrandPolicy = { permittedActions: ["booking"] };
-    expect(formatPolicyPromptConstraints(booking, "en")).toEqual([]);
+    expect(formatPolicyPromptConstraints(booking, "en")).toEqual([ORDINARY_CHARGES.en]);
     for (const limit of [
       { permittedActions: ["purchase"] },
       { maxBudgetEur: 0 },
@@ -138,7 +139,9 @@ describe("standing errand policy", () => {
       { approvedSubstitutions: ["organic pads"] },
       { allowSubstitutions: false },
     ] satisfies PhoneErrandPolicy[])
-      expect(formatPolicyPromptConstraints({ ...booking, ...limit }, "en")).toHaveLength(1);
+      expect(formatPolicyPromptConstraints({ ...booking, ...limit }, "en")).toEqual([
+        expect.stringContaining("before accepting a price"),
+      ]);
   });
 
   test.each([
@@ -151,6 +154,7 @@ describe("standing errand policy", () => {
         "card guarantee",
         "cancellation charge",
         "unexpected fee",
+        "in none of the places you can look",
       ],
     ],
     [
@@ -162,6 +166,7 @@ describe("standing errand policy", () => {
         "tarjeta como garantía",
         "cargo por cancelar",
         "recargo inesperado",
+        "no está en ningún sitio donde puedas mirar",
       ],
     ],
     [
@@ -173,12 +178,13 @@ describe("standing errand policy", () => {
         "carta a garanzia",
         "penale",
         "supplemento inatteso",
+        "non è in nessuno dei posti dove puoi guardare",
       ],
     ],
   ] as const)("the rule in %s names what goes to the owner first", (language, named) => {
     // It has to stand with limits as well, where the text on ordinary charges is left out.
     for (const limits of [{}, { maxBudgetEur: 40 }]) {
-      const rules = buildFallbackConstraints(language, false, {
+      const rules = buildFallbackConstraints(language, {
         goal: "Book an eye test",
         policy: { permittedActions: ["booking"], ...limits },
       });
@@ -193,24 +199,32 @@ describe("standing errand policy", () => {
     ["en", "ring the venue again", "promises to call back"],
     ["es-ES", "vuelves a llamar tú", "prometas volver a llamar"],
     ["it-IT", "richiami tu", "promettere di richiamare"],
-  ] as const)("in %s only a call that settles something rings again", (locale, again, promise) => {
-    const told = (options: Partial<Parameters<typeof buildFallbackConstraints>[2]>) => {
-      const rules = buildFallbackConstraints(locale, false, { goal: "An eye test", ...options });
-      const outboundBrief = rules.join("\n");
-      const call = { locale, outboundBrief, allowOwnerEscalation: true } as const;
-      return buildPhoneCallContextBlock({ ...call, callDirection: "outbound" });
-    };
-    for (const options of [
-      { mandate: { action: "information" } },
-      { mandate: { action: "status" } },
-      { checkStatusFirst: true },
-    ] as const) {
-      expect(told(options)).toContain(promise);
-      expect(told(options)).not.toContain(again);
-    }
-    expect(told({ mandate: { action: "transaction" } })).toContain(again);
-    expect(told({ mandate: { action: "transaction" } })).not.toContain(promise);
-  });
+  ] as const)(
+    "in %s only a call that settles something accepts charges and rings again",
+    (locale, again, promise) => {
+      const told = (options: Partial<Parameters<typeof buildFallbackConstraints>[1]>) =>
+        buildFallbackConstraints(locale, { goal: "An eye test", ...options }).join("\n");
+      const [charges, contact] = [ORDINARY_CHARGES[locale], CONTACT_RULE[locale]];
+      for (const options of [
+        { mandate: { action: "information" } },
+        { mandate: { action: "status" } },
+        { checkStatusFirst: true },
+      ] as const) {
+        expect(told(options)).toContain(promise);
+        expect(told(options)).not.toContain(again);
+        expect(told(options)).not.toContain(charges);
+      }
+      expect(told({ mandate: { action: "information" } })).not.toContain(contact);
+      const mandate = { action: "transaction" } as const;
+      for (const maxBudgetEur of [undefined, 30]) {
+        const settles = told({ mandate, policy: { maxBudgetEur } });
+        expect(settles).toContain(again);
+        expect(settles).not.toContain(promise);
+        expect(settles).toContain(contact);
+        expect(settles.includes(charges)).toBe(!maxBudgetEur);
+      }
+    },
+  );
 
   test("only a transaction errand can commit", () => {
     for (const action of ["information", "status"] as const)

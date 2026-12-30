@@ -16,7 +16,7 @@ import {
   type IncomingCallReader,
 } from "./call-summary.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
-import { buildPhoneCallContextBlock } from "./phone-call-prompt.ts";
+import { PHONE_VOICE } from "./phone-call-rules.ts";
 import type { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { openAiCall } from "./runtime-fixture.ts";
@@ -166,20 +166,6 @@ async function phoneLine(
         .map(({ reported }) => reported),
   });
 }
-const PROMISES = {
-  en: "- After this call Rebecca gets a report",
-  "es-ES": "- Después de esta llamada, Rebecca recibe un informe",
-  "it-IT": "- Dopo questa telefonata Rebecca riceve un resoconto",
-} as const;
-/** What she offers a caller to pass on. */
-const RELAYS = {
-  en: ["take a message for Rebecca", "what they have offered along for her"],
-  "es-ES": ["tomar un recado para Rebecca", "Apunta eso y lo que ha ofrecido y pásaselo"],
-  "it-IT": [
-    "prendere un messaggio per Rebecca",
-    "Prendi nota di questo e di quello che ha offerto e riferiscilo",
-  ],
-} as const;
 /** What the voice was told as the last call began. */
 const liveRulesOf = ({ voice }: Awaited<ReturnType<typeof phoneLine>>) =>
   voice.created.at(-1)!.persona.effectiveLiveInstructions;
@@ -885,10 +871,8 @@ test.each(["while they can try", "while no more tries are taken"])(
       count === 1 ? "owner_passphrase_required" : "owner_auth_cooldown",
     );
     // Neither the report nor the errand that waits on this number is a reason to take a message.
-    expect(liveRulesOf(line)).not.toMatch(
-      /gets a report|recibe un informe|riceve un resoconto|Pending Callback/iu,
-    );
-    for (const relay of RELAYS["it-IT"]) expect(liveRulesOf(line)).not.toContain(relay);
+    expect(liveRulesOf(line)).not.toContain(PHONE_VOICE.reported["it-IT"]);
+    expect(liveRulesOf(line)).not.toContain("Ask when the lamp is ready.");
     await call.say("caller: Is it the purple teapot?");
     await call.hangUp();
     await isReported(line, count);
@@ -904,29 +888,8 @@ test.each(["while they can try", "while no more tries are taken"])(
 test("she knows that the owner hears of the call of a stranger", async () => {
   const line = await phoneLine(readsAs(REPORT));
   await line.ring();
-  expect(liveRulesOf(line)).toContain(PROMISES["it-IT"]);
+  expect(liveRulesOf(line)).toContain(PHONE_VOICE.reported["it-IT"]);
 });
-
-test.each(["en", "es-ES", "it-IT"] as const)(
-  "she promises to pass things on only if the report has them (%s)",
-  (locale) => {
-    const rules = (isWithheld: boolean, callDirection: "inbound" | "outbound" = "inbound") =>
-      buildPhoneCallContextBlock({
-        callDirection,
-        locale,
-        allowOwnerEscalation: false,
-        isWithheld,
-      });
-    const promise = PROMISES[locale];
-    expect(rules(false)).toContain(promise);
-    expect(rules(true)).not.toContain(promise);
-    expect(rules(false, "outbound")).not.toContain(promise);
-    for (const relay of RELAYS[locale]) {
-      expect(rules(false)).toContain(relay);
-      expect(rules(true)).not.toContain(relay);
-    }
-  },
-);
 
 test.each(["before the call", "while it is summed up"])(
   "the inbox has it if the owner's conversation is deleted %s",

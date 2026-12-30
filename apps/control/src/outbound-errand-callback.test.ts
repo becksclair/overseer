@@ -2215,11 +2215,8 @@ describe("Autonomous guardrails: business hours, retry cap, alternate venues + s
     const fullInstructions = createdCalls[0]!.instructions;
     expect(fullInstructions).toContain("match_pending_callback");
     expect(fullInstructions).toContain("Check bike repair for Rebecca");
-    expect(fullInstructions).toContain("Taller Ciclos Norte");
-    const hintSection = fullInstructions.slice(
-      fullInstructions.indexOf("### Pending Callback Handling"),
-      fullInstructions.indexOf("## SkyPhone Call Playbooks"),
-    );
+    const hintSection = fullInstructions.slice(fullInstructions.indexOf("- Nota privada:"));
+    expect(hintSection).toContain("Taller Ciclos Norte");
     expect(hintSection).not.toMatch(/\bBex\b/iu);
     expect(runtime.outboundErrands.hasInboundCallbackSession("phone-in-rt-1")).toBe(true);
 

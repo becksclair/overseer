@@ -17,6 +17,7 @@ import {
   useBrainDaemon,
 } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
+import { askOwnerTool } from "./ask-owner.ts";
 import { callClock } from "./call-clock.ts";
 import { callerMessageTurnId, describeCallerMessages } from "./caller-messages.ts";
 import { addDiagnosticSink, type DiagnosticFields } from "./diagnostic-note.ts";
@@ -542,6 +543,35 @@ async function phoneLine(options: Partial<OperatorRuntimeOptions> = {}) {
 }
 
 const CALLER = ["Assistant: Hello, who is this?", `Caller: ${MESSAGE}`];
+
+test("what the caller answers reaches the work that lacked it, with what it had said", async () => {
+  const { ring, follow, requests } = await phoneLine();
+  const caller = await ring("caller");
+  follow([{ says: "Two growers fit. It takes the name of theirs." }, { says: "It is Marlow." }]);
+  await caller.ask(...CALLER);
+  await caller.ended();
+  await caller.ask("Assistant: Which grower are you with?", "Caller: Marlow Nurseries.");
+  await caller.ended(2);
+  expect(requests).toHaveLength(2);
+  const [before, now] = requests.map(
+    ({ text }) => JSON.parse(text) as { role: string; content: unknown }[],
+  );
+  // It is the same thread, which goes on after its own words with theirs.
+  expect(now!.slice(0, before!.length)).toEqual(before!);
+  const added = now!.slice(before!.length);
+  expect(added.map(({ role, content }) => [role, JSON.stringify(content)])).toEqual([
+    ["assistant", expect.stringContaining("It takes the name of theirs.")],
+    // On a line of its own right after her question, and not quoted in something else that was said.
+    [
+      "user",
+      expect.stringMatching(
+        /\\+nAssistant: Which grower are you with\?\\+nCaller: Marlow Nurseries\./u,
+      ),
+    ],
+  ]);
+  // The caller answers aloud. A formal question would go to the owner.
+  for (const { tools } of requests) expect(tools).not.toContain(askOwnerTool.name);
+});
 
 test.each([
   ["cannot be reached", "untouched"],

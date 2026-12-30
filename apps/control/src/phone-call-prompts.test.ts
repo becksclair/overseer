@@ -1,79 +1,64 @@
-import { isPublicPersona, type PersonaSnapshot, personaCallLanguage } from "@overseer/personas";
+import { callSpokenCodeRule, isPublicPersona, personaCallLanguage } from "@overseer/personas";
+import { CALL_LANGUAGES } from "@overseer/protocol";
 import { withSpokenCodes } from "@overseer/provider-openai";
 import { createHash } from "node:crypto";
 import { afterAll, beforeAll, expect, setSystemTime, test } from "bun:test";
-import { brainForegroundPrompt } from "./operator-drivers.ts";
-import { type Call, openPhoneCall, personas, TIME_ZONE } from "./phone-call-prompts-fixture.ts";
+import { callClock } from "./call-clock.ts";
 import {
+  EXTERNAL_PUBLIC_BASE_ALLOWED_TOOL_NAMES,
+  OUTBOUND_OWNER_ESCALATION_TOOL_NAME,
+} from "./external-phone-policy.ts";
+import { brainForegroundPrompt } from "./operator-drivers.ts";
+import { CALLBACK_HINTS, matchPendingCallbackToolName } from "./outbound-errand.ts";
+import {
+  applyPhonePersonaSurname,
   buildExternalPublicPhoneInstructions,
-  buildPhoneCallContextBlock,
-  formatSkyphoneSkillsPrompt,
-  loadSkyphoneSkills,
 } from "./phone-call-prompt.ts";
+import { type Call, openPhoneCall, personas, TIME_ZONE } from "./phone-call-prompts-fixture.ts";
+import { answerIn, PHONE_CLOCK, PHONE_VOICE, PHONE_WORK } from "./phone-call-rules.ts";
+import { formatPolicyPromptConstraints } from "./phone-errand-policy.ts";
 import { ownerQuestionGuidance } from "./phone-escalation-tool.ts";
 import { HEARD_IN_PUBLIC } from "./source-facts.ts";
 import { VOICE_SPEAKS_WITH_THEM } from "./voice-note.ts";
 
-type Facts = Omit<Parameters<typeof buildPhoneCallContextBlock>[0], "locale" | "isForVoice">;
-
 beforeAll(() => void setSystemTime(new Date("2026-12-30T12:00:00Z")));
 afterAll(() => void setSystemTime());
 
-const skyphoneSkills = await loadSkyphoneSkills();
-const speakers = personas.all().filter(isPublicPersona);
-
-/** What a call with these facts takes. */
-function told(persona: PersonaSnapshot, facts: Facts) {
-  const phoneLine = { kateSurname: "", martaSurname: "" };
-  const line = { ...facts, timeZone: TIME_ZONE };
-  const { instructions } = buildExternalPublicPhoneInstructions({
-    persona,
-    phoneLine,
-    skyphoneSkills,
-    ...line,
-  });
-  const extraGuidance = [
-    buildPhoneCallContextBlock({ locale: personaCallLanguage(persona), ...line }),
-    formatSkyphoneSkillsPrompt(skyphoneSkills),
-  ].join("\n\n");
-  return {
-    voice: instructions,
-    work: { operatorPromptOverride: persona.raw.operator, extraGuidance },
-  };
-}
+const phoneLine = { kateSurname: "", martaSurname: "" };
 
 /** Stands for what the call is about, which both read. */
 const BRIEF = "<brief>";
-const RINGS_IN = { callDirection: "inbound", allowOwnerEscalation: false } as const;
-const PLACED = {
-  callDirection: "outbound",
-  allowOwnerEscalation: true,
-  outboundBrief: BRIEF,
-} as const;
+type Piece = Exclude<keyof typeof PHONE_WORK, "role">;
 /**
- * Written by hand and kept so: which call has which facts, and what the owner asked for on it. The
- * voices take turns, as nothing here may depend on them, and nobody has prepared anything for Lola.
+ * Written by hand and kept so: what is told on which call besides the core and the role, and what
+ * the owner asked for. The voices take turns, as nothing here may depend on them, and nobody has
+ * prepared anything for Lola.
  */
-const CASES: [Call, string, Facts, string[]][] = [
-  ["incoming", "kate-public", RINGS_IN, []],
-  ["withheld", "lola-public", { ...RINGS_IN, isWithheld: true }, []],
+const CASES: [Call, string, Piece[], string[]][] = [
+  ["incoming", "kate-public", ["incoming", "reported", "time"], []],
+  ["withheld", "lola-public", ["incoming", "time"], []],
   [
     "callback",
     "renata-public",
-    { ...RINGS_IN, inboundCallbackHint: BRIEF },
+    ["incoming", "reported", "callback", "time"],
     [
       "Ritirare la lampada L-20 da martedì, oppure venerdì.",
       "Lavare a secco il cappotto C-7, fino a 30 euro.",
     ],
   ],
-  ["errand", "marta-public", PLACED, ["Reserva una mesa para dos el viernes a las ocho."]],
   [
-    "goal",
-    "renata-public",
-    { ...PLACED, goalCall: true },
-    ["Prenota un tavolo per due venerdì alle otto."],
+    "errand",
+    "marta-public",
+    ["placed", "time"],
+    ["Reserva una mesa para dos el viernes a las ocho."],
   ],
-  ["information", "kate-public", PLACED, ["Ask what the set menu on Friday costs for two."]],
+  ["goal", "renata-public", ["placed"], ["Prenota un tavolo per due venerdì alle otto."]],
+  [
+    "information",
+    "kate-public",
+    ["placed", "time"],
+    ["Ask what the set menu on Friday costs for two."],
+  ],
 ];
 
 /** What stands where the brief goes, if all the rest is as it should be. */
@@ -96,22 +81,39 @@ function callOf(kind: Call) {
 
 test.each(CASES)(
   "%s: both are told what this call takes and no more",
-  async (kind, id, facts, asked) => {
+  async (kind, id, pieces, asked) => {
     const persona = personas.get(id);
+    const language = personaCallLanguage(persona);
     const call = await callOf(kind);
-    const expected = told(persona, facts);
+    const now = callClock(new Date(), TIME_ZONE);
+    const about = asked.length ? [BRIEF] : [];
 
-    const work = brainForegroundPrompt(persona, undefined, true, true, false, {
-      trustTier: "external_phone",
-      externalPhoneContext: expected.work,
-    });
-    const brief = briefIn(call.work, work);
+    const { role, time, ...fixed } = PHONE_WORK;
+    const work = [
+      role,
+      ...pieces.map((piece) => (piece === "time" ? time(false) : fixed[piece])),
+      PHONE_CLOCK.en(now),
+      ...about,
+    ].join("\n\n");
+    const options = { trustTier: "external_phone", externalPhoneContext: work } as const;
+    const brief = briefIn(
+      call.work,
+      brainForegroundPrompt(persona, undefined, true, true, false, options),
+    );
     for (const goal of asked) expect(brief).toContain(goal);
-    const spoken = withSpokenCodes(brief, personaCallLanguage(persona));
-    expect(briefIn(call.voice, expected.voice)).toBe(spoken);
 
-    const asksOwner = facts.allowOwnerEscalation ? [ownerQuestionGuidance("en")] : [];
-    const note = [...asksOwner, HEARD_IN_PUBLIC, VOICE_SPEAKS_WITH_THEM];
+    const voice = [
+      applyPhonePersonaSurname(persona, phoneLine).livePrompt,
+      callSpokenCodeRule(language),
+      PHONE_VOICE.core[language],
+      PHONE_CLOCK[language](now),
+      ...pieces.flatMap((piece) => (piece === "callback" ? [] : PHONE_VOICE[piece][language])),
+      ...about,
+    ].join("\n\n");
+    expect(briefIn(call.voice, voice)).toBe(withSpokenCodes(brief, language));
+
+    const asksOwner = pieces.includes("placed") ? [ownerQuestionGuidance("en")] : [];
+    const note = [...asksOwner, HEARD_IN_PUBLIC, answerIn(language), VOICE_SPEAKS_WITH_THEM];
     expect(call.note).toBe(note.join("\n\n"));
   },
 );
@@ -123,27 +125,45 @@ test.each(CASES)(
  * runtime, with the brief that the voice has too.
  */
 test("the wording is what was last read, and one for each language", async () => {
-  const withTools = { ...RINGS_IN, courierCheckAvailable: true, canSaveToCalendar: true };
-  const facts = [withTools, ...CASES.map(([, , each]) => each)];
-  const nobody = { live: "-", operator: "-" };
-  const rules = speakers.map((persona) => ({
-    byCall: facts.map((each) => JSON.stringify(told({ ...persona, raw: nobody }, each))),
-    ofTheWork: brainForegroundPrompt(persona, undefined, true, true, false, {
-      trustTier: "external_phone",
-      externalPhoneContext: { operatorPromptOverride: nobody.operator },
-    }),
+  const facts = Array.from({ length: 16 }, (_, bits) => ({
+    callDirection: bits & 1 ? ("inbound" as const) : ("outbound" as const),
+    allowOwnerEscalation: !!(bits & 2),
+    goalCall: !!(bits & 4),
+    isWithheld: !!(bits & 8),
   }));
+  const speakers = personas.all().filter(isPublicPersona);
+  const rules = speakers.map((persona) => [
+    ...facts.map(
+      (each) =>
+        buildExternalPublicPhoneInstructions({
+          persona: { ...persona, raw: { live: "-", operator: "-" } },
+          phoneLine,
+          timeZone: TIME_ZONE,
+          ...each,
+        }).instructions,
+    ),
+    brainForegroundPrompt(persona, undefined, true, true, false, { trustTier: "external_phone" }),
+  ]);
   const languages = new Set(speakers.map(personaCallLanguage));
-  const different = new Set(rules.map((each) => JSON.stringify(each)));
-  expect(different).toHaveProperty("size", languages.size);
+  expect(new Set(rules.map((each) => each.join()))).toHaveProperty("size", languages.size);
 
   const given = await Promise.all(CASES.map(([kind]) => callOf(kind)));
-  const ofTheLine = /^(end_phone_call|send_dtmf|escalate_to_owner|match_pending_callback)$/u;
-  const tools = given.flatMap((call) => call.tools.filter(({ name }) => ofTheLine.test(name)));
-  expect(new Set(tools.map(({ name }) => name))).toHaveProperty("size", 4);
+  // What only calls have. The rest is in the chat too and has its words from there.
+  const ofCalls = new Set<string>([
+    ...EXTERNAL_PUBLIC_BASE_ALLOWED_TOOL_NAMES,
+    OUTBOUND_OWNER_ESCALATION_TOOL_NAME,
+    matchPendingCallbackToolName,
+  ]);
+  const tools = given.flatMap((call) => call.tools.filter(({ name }) => ofCalls.has(name)));
+  expect(new Set(tools.map(({ name }) => name))).toHaveProperty("size", 6);
 
   const wording = new Set([
-    ...rules.flatMap(({ byCall }) => byCall),
+    ...rules.flat(),
+    PHONE_WORK.time(true),
+    JSON.stringify(CALLBACK_HINTS),
+    ...[null, { maxBudgetEur: 1 }].flatMap((policy) =>
+      CALL_LANGUAGES.flatMap((language) => formatPolicyPromptConstraints(policy, language)),
+    ),
     ...given.flatMap(({ work, note }) => [work, note]),
     ...tools.map(({ name, description }) => `${name}: ${description}`),
   ]);
@@ -151,5 +171,5 @@ test("the wording is what was last read, and one for each language", async () =>
     .toSorted()
     .join("\n")
     .replace(/\d+:\d\d/gu, "<time>");
-  expect(createHash("sha256").update(text).digest("hex").slice(0, 16)).toBe("59acc624489b84c3");
+  expect(createHash("sha256").update(text).digest("hex").slice(0, 16)).toBe("68140ec7feac7602");
 });
