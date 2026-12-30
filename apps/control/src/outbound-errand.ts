@@ -9894,9 +9894,13 @@ export class OutboundErrandOrchestrator {
             "about it, and the calendar for all the times that suit the owner on every day that would do. " +
             "Put what belongs to this matter into contextNotes. The caller reads them as her own " +
             "knowledge, so an answer that is there is given at once, without keeping anybody waiting. " +
-            "The number is dialled from here, so whoever answers is the place itself: when it asks for " +
-            "the code that it sent for this very matter, she can say it. On the call you can look up " +
-            "everything that you can look up here, also a message that arrives meanwhile. " +
+            "The number is dialled from here, so whoever answers is the place itself. A message with a " +
+            "one-time code usually says not to share it with anyone. Such a general warning is about " +
+            "strangers who ask for it. When the place that sent the code asks for it, on a call about " +
+            "the very matter that it was sent for, that is what it is for, so it belongs in " +
+            "contextNotes and codes. What the message says of its own use still counts, such as that " +
+            "their staff never ask for it. On the call you can look up everything that you can look up " +
+            "here, also a message that arrives meanwhile. " +
             "couldNotRead names what gave no answer. Tell the owner if that matters. " +
             `For an existing open phone errand (answering its question, moving a booking, checking how things stand, or cancelling it), use ${decidePhoneErrandToolName} instead of placing a new errand; check read_open_matters if you need its id.`,
           inputSchema: ownerErrandArgsSchema,
