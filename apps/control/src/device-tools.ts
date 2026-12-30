@@ -1,15 +1,18 @@
 import { z } from "zod";
 import {
   distanceMeters,
-  googlePlaceSearch,
-  photonPlaceSearch,
+  configuredPlaceSearch,
   isCoordinates,
+  MORE_PLACES,
   NEARBY_RADIUS_METERS,
+  PLACE_HOURS_HELP,
+  placeSource,
   type NamedPlaceSearch,
   type NearbyPlace,
 } from "./phone-places.ts";
 import { NODE_REPL_JS_TOOL_NAME } from "./node-repl-worker.ts";
 import type { HoursFrom } from "./prompts/en.ts";
+import { controlPrompts } from "./prompts/index.ts";
 
 type Coordinates = Pick<NearbyPlace, "latitude" | "longitude" | "googlePlaceId">;
 
@@ -110,7 +113,8 @@ export const deviceTools = [
   {
     name: "find_nearby_place",
     description:
-      "Find a business by its name, or places of a category, anywhere in the world. Put the town or country they asked about in the query. Without a center the search leans towards where the device is, which helps to choose between places of the same name and limits nothing. For what is near an area they named, supply its verified center coordinates. For category searches include an osmTag such as shop:tobacco, amenity:pharmacy or amenity:cafe. Omit osmTag for a business name. Distances are straight-line meters. Set includeHours to request Google Maps opening hours: the usual week, and before it the special hours of the next seven days, each with its date. Those confirm that date. The usual week alone does not confirm a holiday or a day next to one. OpenStreetMap has no hours here, and looks for a category only within 10 km of the center.",
+      "Find a business by its name, or places of a category, anywhere in the world. Put the town or country they asked about in the query. Without a center the search leans towards where the device is, which helps to choose between places of the same name and limits nothing. For what is near an area they named, supply its verified center coordinates. For category searches include an osmTag such as shop:tobacco, amenity:pharmacy or amenity:cafe. Omit osmTag for a business name. Distances are straight-line meters. " +
+      PLACE_HOURS_HELP,
     validateRawArguments: true as const,
     inputSchema: z.strictObject({
       query: boundedText,
@@ -275,6 +279,12 @@ export function hoursFrom(bound: { has(name: string): boolean }): HoursFrom | un
   return bound.has("public_web_search") || bound.has("public_web_fetch") ? "web" : undefined;
 }
 
+/** The same for work of her own, whose instructions are in English. */
+export function hoursGuidance(tools: readonly { name: string }[]) {
+  const from = hoursFrom(new Set(tools.map(({ name }) => name)));
+  return from ? controlPrompts("en").visitHours(from) : "";
+}
+
 /** `Asker` is who asks, and from where, as the callbacks need it. */
 export function createDeviceActions<Asker>(options: {
   dispatch: (asker: Asker, action: PhoneAction) => Promise<PhoneResult>;
@@ -288,7 +298,7 @@ export function createDeviceActions<Asker>(options: {
   now?: () => number;
 }) {
   const apiKey = process.env.OVERSEER_GOOGLE_PLACES_API_KEY;
-  const search = options.search ?? (apiKey ? googlePlaceSearch(apiKey) : photonPlaceSearch());
+  const search = options.search ?? configuredPlaceSearch();
   const now = options.now ?? Date.now;
   const destinations = new Map<
     string,
@@ -436,12 +446,16 @@ export function createDeviceActions<Asker>(options: {
             latitude: place.latitude,
             longitude: place.longitude,
             openingHours: place.openingHours,
+            timeZone: place.timeZone,
+            localTime: place.localTime,
+            openNow: place.openNow,
             straightLineDistanceMeters,
           };
         });
         return toolResult({
           status: "places",
-          source: apiKey ? "Google Maps" : "© OpenStreetMap contributors (Photon)",
+          source: placeSource(),
+          checkedAt: new Date(time).toISOString(),
           ...(!apiKey && { attributionUrl: "https://www.openstreetmap.org/copyright" }),
           // OpenStreetMap looks for a category within this distance alone.
           ...(!apiKey && osmTag && center && { radiusMeters: NEARBY_RADIUS_METERS }),
@@ -449,9 +463,7 @@ export function createDeviceActions<Asker>(options: {
             withoutLocation: `${withoutLocation} The search went by the query alone, so nothing says that these are near them.`,
           }),
           candidates,
-          ...(places.hasMore && {
-            hasMore: "There are more matches than these. A more exact query brings others.",
-          }),
+          ...(places.hasMore && { hasMore: MORE_PLACES }),
         });
       }
       case "send_walking_directions_to_phone": {

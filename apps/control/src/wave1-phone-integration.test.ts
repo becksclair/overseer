@@ -1087,6 +1087,8 @@ describe("Wave 1 phone end-to-end integration", () => {
           "list_standing_instructions",
           "portable_owner_read",
         ]);
+        const js = tools.tools.find(({ name }) => name === "js")!;
+        expect(js.description).toContain("await tools.<name>");
         expect(
           await tools.invoke("js", { code: "6 * 7" }, { toolCallId: "her-session" }),
         ).toMatchObject({ kind: "result" });

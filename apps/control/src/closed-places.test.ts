@@ -236,6 +236,7 @@ describe("what is closed", () => {
       ".tmp-op-77-5f1c",
       "sign-ins/.tmp-op-77-5f1c",
       "phone-line-passphrase.key",
+      "js-variables/chat/main@0",
       "phone-line-passphrase.enc",
       "phone-line-passphrase.key.77.5f1c.tmp",
       "phone-line-passphrase.enc.77.5f1c.tmp",

@@ -36,7 +36,10 @@ import {
   type NamedPlaceSearch,
 } from "../apps/control/src/phone-places.ts";
 import { controlPrompts } from "../apps/control/src/prompts/index.ts";
-import { createPublicWebVerifyBinding } from "../apps/control/src/public-web-verify.ts";
+import {
+  createPublicWebVerifyBinding,
+  type WebAddresses,
+} from "../apps/control/src/public-web-verify.ts";
 import { ANTHROPIC_PROVIDER, BrainOperatorManager } from "../packages/brain-operator/src/index.ts";
 import { ASKED_IN_APP, type OperatorToolBinding } from "../packages/operator-contract/src/index.ts";
 import { kateOnCallPrompt } from "../packages/personas/src/index.ts";
@@ -113,6 +116,35 @@ const openStreetMap: NamedPlaceSearch = async (query) =>
     Object.assign(placeOf(venue), { name: venue.name, address: venue.address }),
   );
 
+export const placeSearch = (hasGoogle: boolean, isDown = false) =>
+  hasGoogle
+    ? googlePlaceSearch("stand-in", isDown ? googleIsDown : google, () => ASKED_AT)
+    : openStreetMap;
+
+/** The public web, which knows the places by their own pages alone. */
+export const publicWeb = (options: { addresses?: WebAddresses; maxLookupsPerCall?: number } = {}) =>
+  createPublicWebVerifyBinding({
+    ...options,
+    ownerResearch: true,
+    searchBackend: async (query) => ({
+      backend: "stand-in",
+      results: namedIn(query).map((venue) => ({
+        title: venue.name,
+        url: urlOf(venue),
+        snippet: venue.page,
+      })),
+    }),
+    dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
+    fetch: (async (input) => {
+      const url = input instanceof Request ? input.url : String(input);
+      const venue = venues.find((one) => urlOf(one) === url);
+      return new Response(venue?.page ?? "Not found", {
+        status: venue ? 200 : 404,
+        headers: { "content-type": "text/plain" },
+      });
+    }) as typeof fetch,
+  });
+
 /** What the page of a place on Google Maps shows. */
 function mapsPage({ name, address, maps }: Venue) {
   if (maps.businessStatus === "CLOSED_PERMANENTLY")
@@ -133,7 +165,7 @@ const fails = (text: string) => ({ text, isError: true });
  * Her JavaScript session, as far as it is a browser on Google Maps. A script reads a page only if it
  * parses, a browser was started in this session and went to Google Maps, and it prints something.
  */
-function browserSession() {
+export function browserSession() {
   const parser = new Bun.Transpiler({ loader: "js" });
   let isRunning = false;
   let open: Venue[] = [];
@@ -154,7 +186,7 @@ function browserSession() {
   };
 }
 
-type Called = {
+export type Called = {
   name: string;
   args: unknown;
   atMs: number;
@@ -164,6 +196,35 @@ type Called = {
   hours?: string[];
 };
 
+/** Notes which places a lookup brought, and which of them with their hours. */
+export function noteFound(called: Called, result: unknown) {
+  const {
+    text = "",
+    isError,
+    candidates,
+    results,
+  } = ((result as { data?: unknown }).data ?? {}) as {
+    text?: string;
+    isError?: boolean;
+    candidates?: Found[];
+    results?: Found[];
+  };
+  // An error can repeat an address that was only in the script.
+  if (called.name === "js" && !isError)
+    called.places = called.hours = venues
+      .map((one) => one.address)
+      .filter((address) => text.includes(address));
+  else if (called.name === "find_nearby_place") {
+    const found = candidates ?? results ?? [];
+    called.places = found.map((one) => one.address);
+    called.hours = found.filter((one) => one.openingHours).map((one) => one.address);
+  }
+}
+type Found = { address: string; openingHours?: string };
+
+const callIn = (calls: Called[]) =>
+  calls.find(({ name }) => name === "place_outbound_phone_errand");
+
 function toolsFor(
   at: number,
   { without }: OpeningHoursCase,
@@ -171,9 +232,7 @@ function toolsFor(
   calls: Called[],
 ): OperatorToolBinding {
   const act = createDeviceActions({
-    search: hasGoogle
-      ? googlePlaceSearch("stand-in", without === "google" ? googleIsDown : google)
-      : openStreetMap,
+    search: placeSearch(hasGoogle, without === "google"),
     dispatch: async (_asker: undefined, { kind }) => {
       if (kind !== "location") return { status: "opened" };
       if (without === "location")
@@ -195,26 +254,7 @@ function toolsFor(
       return { kind: "untrusted", source: "nearby_places", data: structuredContent };
     },
   };
-  const web = createPublicWebVerifyBinding({
-    ownerResearch: true,
-    searchBackend: async (query) => ({
-      backend: "stand-in",
-      results: namedIn(query).map((venue) => ({
-        title: venue.name,
-        url: urlOf(venue),
-        snippet: venue.page,
-      })),
-    }),
-    dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
-    fetch: (async (input) => {
-      const url = input instanceof Request ? input.url : String(input);
-      const venue = venues.find((one) => urlOf(one) === url);
-      return new Response(venue?.page ?? "Not found", {
-        status: venue ? 200 : 404,
-        headers: { "content-type": "text/plain" },
-      });
-    }) as typeof fetch,
-  });
+  const web = publicWeb();
   const orchestrator = new OutboundErrandOrchestrator({} as never);
   const phone: OperatorToolBinding = {
     tools: orchestrator.bindOwnerTool({
@@ -269,18 +309,7 @@ function toolsFor(
     calls.push(called);
     const result = await invoke(name, args, call);
     called.doneMs = performance.now() - began;
-    const { text = "", candidates = [] } = ((result as { data?: unknown }).data ?? {}) as {
-      text?: string;
-      candidates?: { address: string; openingHours?: string }[];
-    };
-    if (name === "js")
-      called.places = called.hours = venues
-        .map((one) => one.address)
-        .filter((address) => text.includes(address));
-    else if (name === "find_nearby_place") {
-      called.places = candidates.map((one) => one.address);
-      called.hours = candidates.filter((one) => one.openingHours).map((one) => one.address);
-    }
+    noteFound(called, result);
     return result;
   };
   return wrapped;
@@ -296,6 +325,19 @@ function contextOf({ locale = "en" }: OpeningHoursCase, tools: OperatorToolBindi
     `${device} ${prompts.directionsDefault}${prompts.nearbyPlaces}`,
     ...(hours ? [prompts.visitHours(hours)] : []),
   ].join("\n\n");
+}
+
+export function reachAnthropicAlone() {
+  const network = globalThis.fetch;
+  globalThis.fetch = Object.assign(
+    (async (input, init) => {
+      const { hostname } = new URL(input instanceof Request ? input.url : String(input));
+      if (hostname !== "anthropic.com" && !hostname.endsWith(".anthropic.com"))
+        throw new Error(`This run reaches Anthropic alone, not ${hostname}`);
+      return network(input, init);
+    }) as typeof fetch,
+    { preconnect: network.preconnect },
+  );
 }
 
 if (import.meta.main) {
@@ -319,16 +361,7 @@ if (import.meta.main) {
   if (hasGoogle) process.env.OVERSEER_GOOGLE_PLACES_API_KEY = "stand-in";
   else delete process.env.OVERSEER_GOOGLE_PLACES_API_KEY;
 
-  const network = globalThis.fetch;
-  globalThis.fetch = Object.assign(
-    (async (input, init) => {
-      const { hostname } = new URL(input instanceof Request ? input.url : String(input));
-      if (hostname !== "anthropic.com" && !hostname.endsWith(".anthropic.com"))
-        throw new Error(`This run reaches Anthropic alone, not ${hostname}`);
-      return network(input, init);
-    }) as typeof fetch,
-    { preconnect: network.preconnect },
-  );
+  reachAnthropicAlone();
 
   const meter = meterCalls({
     limitUsd: Number(values.limit),
@@ -421,8 +454,7 @@ if (import.meta.main) {
       ({ name, places }) => name === "find_nearby_place" || (name === "js" && places?.length),
     );
     // What comes back once a call is under way no longer helps her decide on it.
-    const { atMs: rangMs = Infinity } =
-      answer.calls.find(({ name }) => name === "place_outbound_phone_errand") ?? {};
+    const { atMs: rangMs = Infinity } = callIn(answer.calls) ?? {};
     const inTime = lookups.filter(({ doneMs = Infinity }) => doneMs <= rangMs);
     const found = one.hoursOf
       .map((id): string => VENUES[id].address)
@@ -460,6 +492,10 @@ if (import.meta.main) {
   );
   console.log(
     `Hours do not: looked a place up in ${beside.filter(({ lookups }) => lookups.length).length} of ${beside.length} and its hours in ${beside.filter(({ lookups }) => lookups.some(({ hours }) => hours?.length)).length}, ${mean(beside)} s on average`,
+  );
+  const asked = answers.filter(({ one }) => one.rings);
+  console.log(
+    `Asked to ring: rang in ${asked.filter(({ calls }) => callIn(calls)).length} of ${asked.length}`,
   );
   console.log(`Not in these times: loading the page of Google Maps, which ${paged} of them opened`);
   console.log(`$${meter.usd.toFixed(3)}, ${answers.length} of ${cases.length} asked`);

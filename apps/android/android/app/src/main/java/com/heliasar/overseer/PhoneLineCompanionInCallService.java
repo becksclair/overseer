@@ -47,6 +47,11 @@ public final class PhoneLineCompanionInCallService extends InCallService {
             public void onStateChanged(Call updated, int state) {
                 controller.onCompanionCallUpdated(callId, state, updated.getDetails().getDisconnectCause());
             }
+
+            @Override
+            public void onParentChanged(Call updated, Call parent) {
+                controller.onCompanionConference(callId, parent != null);
+            }
         };
         ownCall = new OwnCall(callId, call, callback);
         call.registerCallback(callback);

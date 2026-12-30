@@ -15,7 +15,12 @@ import type { Ledger } from "./ledger.ts";
 import { isHeld } from "./objective-changes.ts";
 import { workerLaneToolNames, type createCodingWorkerLane } from "./worker-lane.ts";
 import type { ObjectiveToolOffer } from "./objective-authority.ts";
-import type { PlaceSearch } from "./phone-places.ts";
+import {
+  MORE_PLACES,
+  type NamedPlaceSearch,
+  PLACE_HOURS_HELP,
+  placeSource,
+} from "./phone-places.ts";
 import { PUBLIC_WEB_TOOL_NAMES, WebAddresses } from "./public-web-verify.ts";
 import { nodeReplToolNames, type NodeReplSessions } from "./node-repl-worker.ts";
 
@@ -23,32 +28,40 @@ export const OBJECTIVE_LOOKUPS = 24;
 
 const place = z.strictObject({
   query: z.string().trim().min(1),
-  center: z.strictObject({
-    latitude: z.number().min(-90).max(90),
-    longitude: z.number().min(-180).max(180),
-  }),
+  center: z
+    .strictObject({
+      latitude: z.number().min(-90).max(90),
+      longitude: z.number().min(-180).max(180),
+    })
+    .optional(),
   osmTag: z.string().optional(),
   includeHours: z.boolean().optional(),
 });
 
-export function places(search: PlaceSearch): OperatorToolBinding {
+export function places(search: NamedPlaceSearch): OperatorToolBinding {
   return {
     tools: [
       {
         name: "find_nearby_place",
         description:
-          "Find a business or category near verified coordinates. Request includeHours only when hours matter. Check the exact branch and date. Missing hours prove nothing.",
+          "Find a business by its name, or places of a category, anywhere in the world. Put the town or country in the query, or give the verified coordinates of a center for what is near it. Include an osmTag such as amenity:pharmacy for a category, and none for a business name. Request hours only when they matter, for the exact branch and date. Missing hours prove nothing. " +
+          PLACE_HOURS_HELP,
         inputSchema: place,
         validateRawArguments: true,
       },
     ],
     async invoke(_name, args, { signal }) {
       const { query, center, osmTag, includeHours } = place.parse(args);
-      const results = await search(query, center, osmTag, signal, includeHours);
+      const results = await search(query, center, osmTag, signal, includeHours, !osmTag);
       return {
         kind: "untrusted",
         source: "nearby_places",
-        data: { results, checkedAt: new Date().toISOString() },
+        data: {
+          source: placeSource(),
+          results: [...results],
+          ...(results.hasMore && { hasMore: MORE_PLACES }),
+          checkedAt: new Date().toISOString(),
+        },
       };
     },
   };
@@ -127,7 +140,7 @@ export function goalCoding(
  */
 export function objectiveLookups(options: {
   web: (addresses: WebAddresses, maxLookups: number) => OperatorToolBinding;
-  search?: PlaceSearch;
+  search?: NamedPlaceSearch;
   /** Gives the run a JavaScript session under its ID. Who runs it closes the session afterwards. */
   nodeRepl?: NodeReplSessions;
   browse?: Browse | undefined;

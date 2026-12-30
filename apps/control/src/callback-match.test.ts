@@ -10,6 +10,7 @@ import { until } from "@overseer/test-support";
 import { stoppedClock } from "@overseer/test-support/clock";
 import type { AppointmentCall, AppointmentReading } from "./booking-reader.ts";
 import type { CallBack, CallBackReader, CallBackReading } from "./callback-reader.ts";
+import { Ledger } from "./ledger.ts";
 import { formatPolicyPromptConstraints, keepLimitsPrivate } from "./phone-errand-policy.ts";
 import { makeSettings, ringsAbout, settlesOn } from "./outbound-errand-fixture.ts";
 import {
@@ -212,6 +213,19 @@ function ring(
     },
   };
 }
+
+/**
+ * What was agreed with the optician and the tuner is to be changed. The function it returns tells for
+ * whom that is in doubt.
+ */
+const toChange = ({ orch: { store } }: Pick<ReturnType<typeof ring>, "orch">) => {
+  const venues: Venue[] = ["optician", "tuner"];
+  for (const venue of venues)
+    store.updateErrand(venue, {
+      brief: { ...store.getErrand(venue)!.brief!, toPutRight: "That day does not suit her." },
+    });
+  return () => venues.filter((venue) => store.getErrand(venue)?.brief?.checkStatusFirst);
+};
 
 /** Tomorrow from 17:00 to 17:30. */
 const SLOT = {
@@ -545,7 +559,7 @@ describe("a reading that comes after its time", () => {
   function answersByHand(...said: string[]) {
     const clock = stoppedClock();
     cleanups.push(() => clock[Symbol.dispose]());
-    const asked: ((answer: Venue | null | undefined) => Promise<unknown>)[] = [];
+    const asked: ((answer: Venue | "several" | null | undefined) => Promise<unknown>)[] = [];
     const signals: (AbortSignal | undefined)[] = [];
     const line = ring(
       ["optician", "tuner"],
@@ -556,9 +570,11 @@ describe("a reading that comes after its time", () => {
           const reading = Promise.withResolvers<CallBackReading>();
           signals.push(signal);
           asked.push((answer) => {
-            const venue = answer && VENUES[answer].venueName;
-            const found = errands.find(({ venueName }) => venueName === venue)?.errand;
-            reading.resolve(venue ? found : (answer as null | undefined));
+            if (!answer || answer === "several") reading.resolve(answer);
+            else {
+              const { venueName } = VENUES[answer];
+              reading.resolve(errands.find((errand) => errand.venueName === venueName)?.errand);
+            }
             return reading.promise;
           });
           return reading.promise;
@@ -581,7 +597,8 @@ describe("a reading that comes after its time", () => {
         await clock.pass(1);
         expect(await matched).toMatchObject({ data: { matchStatus: "not_checked" } });
       },
-      answer: async (index: number, answer: Venue | null | undefined) => (await nth(index))(answer),
+      answer: async (index: number, answer: Venue | "several" | null | undefined) =>
+        (await nth(index))(answer),
       isAsked: (index: number) => nth(index),
     };
   }
@@ -691,6 +708,52 @@ describe("a reading that comes after its time", () => {
     await saving;
     isWaiting(line, "optician", "tuner");
     expect(line.orch.getErrand("tuner")?.brief?.earlierCommitment).toBeUndefined();
+  });
+
+  test.each<[string, Venue | null | "several", Venue[]]>([
+    ["is about nothing after all", null, ["optician"]],
+    ["may be about any of them", "several", ["optician", "tuner"]],
+  ])("leaves in doubt what it may have changed if the whole call %s", async (_, whole, left) => {
+    const line = answersByHand(EYE_TEST);
+    const doubted = toChange(line);
+    await matchesEyeTest(line);
+    line.says(PIANO);
+    const ended = line.end();
+    await line.answer(1, whole);
+    expect(await ended).toBeUndefined();
+    expect(doubted()).toEqual(left);
+  });
+
+  test("leaves in doubt what an appointment was saved for as well", async () => {
+    const line = answersByHand(EYE_TEST);
+    const doubted = toChange(line);
+    await savesEyeTest(line);
+    line.says(PIANO);
+    const other = line.match();
+    await line.answer(1, "tuner");
+    await other;
+    const ended = line.end();
+    await line.answer(2, "tuner");
+    await ended;
+    expect(doubted()).toEqual(["optician", "tuner"]);
+  });
+
+  test.each<[string, Venue[]]>([
+    ["was matched to", ["optician"]],
+    ["has not been matched to", []],
+  ])("leaves in doubt what it %s if Overseer stops meanwhile", async (_, left) => {
+    const ledger = new Ledger(":memory:");
+    cleanups.push(() => ledger.close());
+    const readCallBack = ringsAbout(VENUES.optician.venueName);
+    const line = ring(
+      ["optician", "tuner"],
+      { store: ledger.phoneErrands, readCallBack },
+      EYE_TEST,
+    );
+    const doubted = toChange(line);
+    if (left.length) await line.match();
+    line.orch.close();
+    expect(doubted()).toEqual(left);
   });
 
   test("counts for nobody once they have said more, and is stopped then", async () => {
