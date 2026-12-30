@@ -26,7 +26,6 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -88,7 +87,6 @@ public final class PhoneLineInCallService extends InCallService {
     private final Map<Call, String> callToId = new LinkedHashMap<>();
     private final Map<String, Call> idToCall = new LinkedHashMap<>();
     private final Map<Call, Call.Callback> callCallbacks = new HashMap<>();
-    private final ConcurrentHashMap<String, Object> dtmfLocks = new ConcurrentHashMap<>();
     private final AtomicReference<Map<String, CallEndpoint>> endpointsById =
         new AtomicReference<>(Map.of());
     private final ExecutorService routeExecutor = Executors.newSingleThreadExecutor(r -> {
@@ -143,7 +141,6 @@ public final class PhoneLineInCallService extends InCallService {
                 // Best-effort cleanup on unbind/destroy.
             }
         }
-        dtmfLocks.clear();
         endpointsById.set(Map.of());
     }
 
@@ -210,7 +207,6 @@ public final class PhoneLineInCallService extends InCallService {
             call.unregisterCallback(callback);
         }
         if (callId == null) return;
-        dtmfLocks.remove(callId);
         Log.i(TAG, "Call removed id=" + callId);
         controller().onInCallRemoved(callId, remaining);
         if (remaining) {
@@ -288,12 +284,7 @@ public final class PhoneLineInCallService extends InCallService {
         if (target == null) {
             return PhoneLineDtmfPlayer.Result.failure("", "No active cellular call available for DTMF");
         }
-        String callId = target.getKey();
-        Call call = target.getValue();
-        Object callLock = dtmfLocks.computeIfAbsent(callId, key -> new Object());
-        synchronized (callLock) {
-            return pressKeys(call, digits, toneDurationMs, pauseMs, cancelled);
-        }
+        return pressKeys(target.getValue(), digits, toneDurationMs, pauseMs, cancelled);
     }
 
     /** Presses keys through Telecom, which the network carries apart from the call audio. */

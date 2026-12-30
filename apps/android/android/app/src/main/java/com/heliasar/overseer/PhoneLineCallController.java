@@ -464,11 +464,19 @@ final class PhoneLineCallController {
         return t;
     });
     // Dedicated DTMF executor so urgent end_call/answer/route commands never block behind DTMF sleeps.
-    private final ExecutorService dtmfExecutor = Executors.newCachedThreadPool(r -> {
+    // One thread for every way that keys can take, so two sequences never mix.
+    private final ExecutorService dtmfExecutor = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "overseer-phone-line-dtmf");
         t.setDaemon(true);
         return t;
     });
+    // A phone can take seconds to refuse the access, and a call has to end meanwhile.
+    private final ExecutorService companionAccessExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "overseer-phone-line-access");
+        t.setDaemon(true);
+        return t;
+    });
+    private final AtomicBoolean companionAccessPending = new AtomicBoolean(false);
     private final ConcurrentHashMap<String, Set<CancellableDtmfTask>> activeDtmfTasks =
         new ConcurrentHashMap<>();
     private final AtomicInteger fallbackCallSeq = new AtomicInteger(0);
@@ -509,6 +517,7 @@ final class PhoneLineCallController {
     private volatile PhoneLineDuplexMonitor.LatencyMetricsSnapshot lastCallLatencyMetrics;
 
     private final Object standbyLock = new Object();
+    private final Object companionBindLock = new Object();
     private final Object companionObserverLock = new Object();
     private IPhoneLineNativeAudioService companionShizukuService;
     private Shizuku.UserServiceArgs companionShizukuArgs;
@@ -682,7 +691,6 @@ final class PhoneLineCallController {
                     task.deliverOnce(PhoneLineDtmfPlayer.Result.failure("", "Call or pairing ended"));
                     return;
                 }
-                // Both playback paths can wait for an earlier sequence after this check.
                 task.deliverOnce(sendDtmf(callId, digits, pauseMs, asTone, task::isCancelled));
             } finally {
                 bucket.remove(task);
@@ -2455,7 +2463,7 @@ final class PhoneLineCallController {
         }
 
         clearManualFallbackState();
-        allowCompanionKeys(pairing);
+        allowCompanionKeysAsync(pairing);
 
         String callId = "companion-" + companionCallSeq.incrementAndGet();
         long now = System.currentTimeMillis();
@@ -2605,7 +2613,7 @@ final class PhoneLineCallController {
         controlExecutor.execute(() -> {
             if (daemonTransport.current(pairing) && isOutboundCompanionActive()) {
                 ensureCompanionPreciseCallObserver(pairing);
-                allowCompanionKeys(pairing);
+                allowCompanionKeysAsync(pairing);
             }
         });
     }
@@ -2669,7 +2677,14 @@ final class PhoneLineCallController {
         }
     }
 
+    /** One thread at a time, because a second one would take the binding of the first for a dead one. */
     private IPhoneLineNativeAudioService bindCompanionShizukuService() throws Exception {
+        synchronized (companionBindLock) {
+            return bindCompanionShizukuServiceLocked();
+        }
+    }
+
+    private IPhoneLineNativeAudioService bindCompanionShizukuServiceLocked() throws Exception {
         Shizuku.UserServiceArgs staleArgs = null;
         ServiceConnection staleConn = null;
         synchronized (companionObserverLock) {
@@ -2812,6 +2827,17 @@ final class PhoneLineCallController {
         }
     }
 
+    private void allowCompanionKeysAsync(String pairing) {
+        if (!companionAccessPending.compareAndSet(false, true)) return;
+        companionAccessExecutor.execute(() -> {
+            try {
+                allowCompanionKeys(pairing);
+            } finally {
+                companionAccessPending.set(false);
+            }
+        });
+    }
+
     /**
      * Lets Telecom bind {@link PhoneLineCompanionInCallService}. A phone that refuses still dials,
      * and its keys go out as tones in the call audio.
@@ -2837,9 +2863,13 @@ final class PhoneLineCallController {
         return companionCall.isExpectedOrLive(System.currentTimeMillis());
     }
 
-    String claimCompanionCall(PhoneLineCompanionInCallService service, String token, int telecomState) {
-        String callId = companionCall.claim(token, telecomState);
-        if (callId != null) companionKeys = service;
+    String claimCompanionCall(
+        PhoneLineCompanionInCallService service, String token, int telecomState, DisconnectCause cause
+    ) {
+        String callId = companionCall.claim(token, telecomState, cause);
+        if (callId == null) return null;
+        companionKeys = service;
+        logCompanionCallEnd(companionCall.status());
         return callId;
     }
 
@@ -2850,10 +2880,12 @@ final class PhoneLineCallController {
     }
 
     void onCompanionCallUpdated(String callId, int telecomState, DisconnectCause cause) {
-        PhoneLineCompanionCall.Status status = companionCall.update(callId, telecomState, cause);
-        if (status != null && status.ended()) {
-            Log.i(TAG, "Companion call " + callId + " ended, cause=" + cause);
-        }
+        logCompanionCallEnd(companionCall.update(callId, telecomState, cause));
+    }
+
+    private static void logCompanionCallEnd(PhoneLineCompanionCall.Status status) {
+        if (status == null || !status.ended()) return;
+        Log.i(TAG, "Companion call " + status.callId() + " ended, cause=" + status.disconnectCause());
     }
 
     /**
@@ -2907,7 +2939,30 @@ final class PhoneLineCallController {
         return activeCallId != null && requestedCallId.equals(activeCallId);
     }
 
-    /** {@code asTone} is a wish: a call whose audio does not run through Overseer gets key presses. */
+    enum KeyPath { DIALER, COMPANION, TONE, WRONG_CALL, NONE }
+
+    /**
+     * {@code asTone} is a wish: while Overseer carries no audio of the call, it gets key presses.
+     *
+     * @param nativeCallId the call whose audio runs through Overseer or soon will, or null
+     * @param canSendTones whether that audio already runs
+     */
+    static KeyPath planKeyPath(
+        String callId,
+        boolean asTone,
+        boolean isDialerBound,
+        String nativeCallId,
+        boolean canSendTones,
+        boolean companionHoldsCall
+    ) {
+        boolean isNativeCall = nativeCallId != null && matchesNativeCallId(callId, nativeCallId);
+        boolean pressesKeys = !(asTone && isNativeCall && canSendTones);
+        if (isDialerBound && pressesKeys) return KeyPath.DIALER;
+        if (nativeCallId == null) return KeyPath.NONE;
+        if (!isNativeCall) return KeyPath.WRONG_CALL;
+        return companionHoldsCall && pressesKeys ? KeyPath.COMPANION : KeyPath.TONE;
+    }
+
     private PhoneLineDtmfPlayer.Result sendDtmf(
         String callId, String digits, int pauseMs, boolean asTone, BooleanSupplier cancelled
     ) {
@@ -2924,32 +2979,42 @@ final class PhoneLineCallController {
             nativeCallId = activeNativeCallId;
         }
         PhoneLineInCallService service = boundService;
-        if (service != null && !(asTone && nativeSession != null)) {
-            return service.playDtmf(
+        PhoneLineCompanionInCallService keys = companionKeys;
+
+        KeyPath path = planKeyPath(
+            callId,
+            asTone,
+            service != null,
+            nativeSession != null ? nativeCallId : null,
+            nativeSession != null && nativeSession.canSendTones(),
+            keys != null && keys.holds(nativeCallId)
+        );
+        return switch (path) {
+            case DIALER -> service.playDtmf(
                 callId, digits, PhoneLineDtmfPlayer.DEFAULT_TONE_DURATION_MS, pauseMs, cancelled
             );
-        }
-        if (nativeSession != null) {
-            if (!matchesNativeCallId(callId, nativeCallId)) {
-                return PhoneLineDtmfPlayer.Result.failure(
-                    "",
-                    "Requested callId does not match the active native cellular call"
-                );
+            case COMPANION -> {
+                PhoneLineDtmfPlayer.Result pressed = keys.playDtmf(nativeCallId, digits, pauseMs, cancelled);
+                // Null if Telecom took the call back just now.
+                yield pressed != null ? pressed : sendTones(nativeSession, digits, pauseMs, cancelled);
             }
-            PhoneLineCompanionInCallService keys = companionKeys;
-            if (!asTone && keys != null && keys.holds(nativeCallId)) {
-                return keys.playDtmf(nativeCallId, digits, pauseMs, cancelled);
-            }
-            return nativeSession.sendInBandDtmf(
-                digits,
-                PhoneLineInBandDtmfSynthesizer.DEFAULT_TONE_DURATION_MS,
-                pauseMs,
-                cancelled
+            case TONE -> sendTones(nativeSession, digits, pauseMs, cancelled);
+            case WRONG_CALL -> PhoneLineDtmfPlayer.Result.failure(
+                "",
+                "Requested callId does not match the active native cellular call"
             );
-        }
-        return PhoneLineDtmfPlayer.Result.failure(
-            "",
-            "Active InCallService or native cellular duplex session is required for mid-call DTMF"
+            case NONE -> PhoneLineDtmfPlayer.Result.failure(
+                "",
+                "Active InCallService or native cellular duplex session is required for mid-call DTMF"
+            );
+        };
+    }
+
+    private static PhoneLineDtmfPlayer.Result sendTones(
+        PhoneLineNativeWebRtcSession session, String digits, int pauseMs, BooleanSupplier cancelled
+    ) {
+        return session.sendInBandDtmf(
+            digits, PhoneLineInBandDtmfSynthesizer.DEFAULT_TONE_DURATION_MS, pauseMs, cancelled
         );
     }
 

@@ -57,6 +57,8 @@ public class PhoneLineCompanionKeysTest {
         assertEquals("12#", keys.digitsSent());
         assertEquals(PhoneLineDtmfPlayer.SENT_AS_NETWORK_KEY, keys.sentAs());
 
+        assertNull(line.companionKeys.playDtmf("companion-other", "1", 100, () -> false));
+
         endCall();
         until(() -> stateIs(line, Call.STATE_DISCONNECTED));
         DisconnectCause cause = line.companionCallStatus().disconnectCause();

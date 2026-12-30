@@ -4,6 +4,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import java.util.ArrayList;
@@ -446,15 +447,103 @@ public final class PhoneLineOutboundCompanionTest {
         );
     }
 
+    private static long waitAfterMs(long writtenMs, long elapsedNs) {
+        int rate = PhoneLineInBandDtmfSynthesizer.DEFAULT_SAMPLE_RATE;
+        return PhoneLineInBandDtmfSynthesizer.waitNs(writtenMs * rate / 1000 * 2, rate, elapsedNs);
+    }
+
     @Test
     public void tonesStayAheadOfThePlayerWithoutRunningAway() {
         // The first silence goes out at once, so a late frame inside a key still finds sound to play.
-        assertEquals(0L, PhoneLineInBandDtmfSynthesizer.waitNs(10, 0L));
-        assertEquals(0L, PhoneLineInBandDtmfSynthesizer.waitNs(100, 0L));
-        assertEquals(10_000_000L, PhoneLineInBandDtmfSynthesizer.waitNs(110, 0L));
-        assertEquals(4_000_000L, PhoneLineInBandDtmfSynthesizer.waitNs(200, 96_000_000L));
+        assertEquals(0L, waitAfterMs(10, 0L));
+        assertEquals(0L, waitAfterMs(100, 0L));
+        assertEquals(10_000_000L, waitAfterMs(110, 0L));
+        assertEquals(4_000_000L, waitAfterMs(200, 96_000_000L));
         // After a stall it catches up instead of waiting.
-        assertEquals(0L, PhoneLineInBandDtmfSynthesizer.waitNs(200, 150_000_000L));
+        assertEquals(0L, waitAfterMs(200, 150_000_000L));
+        // A pause of 51 ms ends in a frame of 1 ms, which counts as no more than that.
+        assertEquals(1_000_000L, waitAfterMs(101, 0L));
+    }
+
+    @Test
+    public void keysTakeTheWayThatTheCallHas() {
+        // The phone app presses keys itself.
+        assertKeyPath("DIALER", "call-1", false, true, null, false, false);
+        assertKeyPath("DIALER", "call-1", false, true, "call-1", true, false);
+        // Next to another phone app, Telecom presses them if it handed the call over.
+        assertKeyPath("COMPANION", "call-1", false, false, "call-1", true, true);
+        assertKeyPath("TONE", "call-1", false, false, "call-1", true, false);
+        // A command that names no call means the one there is.
+        assertKeyPath("COMPANION", null, false, false, "call-1", true, true);
+
+        assertKeyPath("WRONG_CALL", "call-2", false, false, "call-1", true, true);
+        assertKeyPath("NONE", "call-1", false, false, null, false, false);
+    }
+
+    @Test
+    public void aWishForTonesHoldsOnlyWhereTheyCanBeSent() {
+        assertKeyPath("TONE", "call-1", true, true, "call-1", true, false);
+        assertKeyPath("TONE", "call-1", true, false, "call-1", true, true);
+        // The audio is only being prepared, or it is that of another call, or there is none.
+        assertKeyPath("DIALER", "call-1", true, true, "call-1", false, false);
+        assertKeyPath("DIALER", "call-2", true, true, "call-1", true, false);
+        assertKeyPath("DIALER", "call-1", true, true, null, false, false);
+        assertKeyPath("COMPANION", "call-1", true, false, "call-1", false, true);
+    }
+
+    private static void assertKeyPath(
+        String expected,
+        String callId,
+        boolean asTone,
+        boolean isDialerBound,
+        String nativeCallId,
+        boolean canSendTones,
+        boolean companionHoldsCall
+    ) {
+        assertEquals(expected, PhoneLineCallController.planKeyPath(
+            callId, asTone, isDialerBound, nativeCallId, canSendTones, companionHoldsCall
+        ).name());
+    }
+
+    @Test
+    public void anOlderServiceStillLearnsThatTheKeysWentOut() throws Exception {
+        JSONObject ack = PhoneLineDaemonTransport.buildDtmfAck(
+            "cmd-1", PhoneLineDtmfPlayer.Result.success("2").via(PhoneLineDtmfPlayer.SENT_AS_NETWORK_KEY)
+        );
+        List<JSONObject> posted = new ArrayList<>();
+        PhoneLineDaemonTransport.postAck(ack, body -> {
+            posted.add(body);
+            if (body.has("dtmfSentAs")) throw new SecureCredentialPlugin.HttpStatusException(400);
+            return new JSONObject();
+        });
+        assertEquals(2, posted.size());
+        assertEquals("cmd-1", posted.get(1).getString("commandId"));
+        assertEquals("2", posted.get(1).getString("dtmfDigitsSent"));
+        assertTrue(ack.has("dtmfSentAs"));
+    }
+
+    @Test
+    public void anAnswerIsRepeatedOnlyWhenTheFieldCanBeTheReason() {
+        JSONObject plain = PhoneLineDaemonTransport.buildDtmfAck(
+            "cmd-1", PhoneLineDtmfPlayer.Result.failure("", "no call")
+        );
+        JSONObject withWay = PhoneLineDaemonTransport.buildDtmfAck(
+            "cmd-2", PhoneLineDtmfPlayer.Result.success("2").via(PhoneLineDtmfPlayer.SENT_AS_AUDIO_TONE)
+        );
+        assertEquals(1, postsUntilGivingUp(plain, 400));
+        assertEquals(1, postsUntilGivingUp(withWay, 503));
+        assertEquals(2, postsUntilGivingUp(withWay, 400));
+    }
+
+    private static int postsUntilGivingUp(JSONObject ack, int status) {
+        AtomicInteger posts = new AtomicInteger();
+        assertThrows(SecureCredentialPlugin.HttpStatusException.class, () ->
+            PhoneLineDaemonTransport.postAck(ack, body -> {
+                posts.incrementAndGet();
+                throw new SecureCredentialPlugin.HttpStatusException(status);
+            })
+        );
+        return posts.get();
     }
 
     @Test
