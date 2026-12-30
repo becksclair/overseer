@@ -79,6 +79,7 @@ import {
   voiceCallEndedControlMessageSchema,
   OPENAI_OUT_OF_CREDITS,
   voiceTroubleText,
+  personaSummaryLanguage,
   sessionCallControlMessageSchema,
   waitingTasksControlMessageSchema,
 } from "@overseer/protocol";
@@ -569,6 +570,7 @@ const phoneNumberProblem = element<HTMLElement>("#settings-phone-number-problem"
 const phoneOwnerNumberAddButton = element<HTMLButtonElement>("#settings-phone-owner-number-add");
 const phonePassphraseInput = element<HTMLInputElement>("#settings-phone-passphrase");
 const phonePassphraseClearButton = element<HTMLButtonElement>("#settings-phone-passphrase-clear");
+const phoneAskPassphraseInput = element<HTMLInputElement>("#settings-phone-ask-passphrase");
 const phoneTestBypassInput = element<HTMLInputElement>("#settings-phone-test-bypass");
 const phonePaCalendarNameInput = element<HTMLInputElement>("#settings-phone-pa-calendar-name");
 const phoneRingDelayInput = element<HTMLInputElement>("#settings-phone-ring-delay");
@@ -580,6 +582,8 @@ const phoneOutboundCompanionDeviceSelect = element<HTMLSelectElement>(
 const phoneDefaultOutboundRoleSelect = element<HTMLSelectElement>(
   "#settings-phone-default-outbound-role",
 );
+const phoneRecordInput = element<HTMLInputElement>("#settings-phone-record");
+let recordingUnavailable = false;
 const phoneAllowBluetoothListenInInput = element<HTMLInputElement>(
   "#settings-phone-allow-bluetooth-listen-in",
 );
@@ -944,14 +948,10 @@ function setSettingsStatus(text: string) {
   settingsStatus.textContent = text;
   settingsStatus.hidden = text.length === 0;
 }
-function assistantNameForPersona(personaId?: string, displayName?: string): string {
-  if (personaId === "base") return "Overseer";
-  return displayName?.trim() || "Kate";
-}
 function defaultPersonaName() {
   const personaId = voiceDefaults.view()?.saved.settings.persona_id;
   const persona = settingsPersonas.find((item) => item.id === personaId);
-  return assistantNameForPersona(persona?.id, persona?.displayName);
+  return persona?.displayName?.trim() || "Kate";
 }
 function showDefaultPersona() {
   const name = defaultPersonaName();
@@ -960,7 +960,7 @@ function showDefaultPersona() {
   if (id) rememberPersona({ id, name });
 }
 function setActiveAssistantName(displayName?: string, personaId?: string) {
-  const name = assistantNameForPersona(personaId, displayName);
+  const name = displayName?.trim() || defaultPersonaName();
   chatTimeline.setAssistantName(name);
   taskInput.placeholder = `Message ${name}…`;
   taskInput.setAttribute("aria-label", `Message ${name}`);
@@ -1089,6 +1089,7 @@ function readPhoneLineDraft(): PhoneLineDraft {
     kateSurname: phoneKateSurnameInput.value,
     ownerPhoneNumbers: [...phoneLineOwnerNumbers],
     ownerNumberTestBypass: phoneTestBypassInput.checked,
+    askOwnerPassphrase: phoneAskPassphraseInput.checked,
     paCalendarName: phonePaCalendarNameInput.value,
     paCalendarId: phoneLinePaCalendarId,
     answerRingDelay: Number.isNaN(parsedDelay) ? -1 : parsedDelay,
@@ -1099,6 +1100,7 @@ function readPhoneLineDraft(): PhoneLineDraft {
     fullLineDeviceId: phoneFullLineDeviceSelect.value.trim() || null,
     outboundCompanionDeviceId: phoneOutboundCompanionDeviceSelect.value.trim() || null,
     defaultOutboundDeviceRole,
+    ...(!recordingUnavailable && { recordPhoneCalls: phoneRecordInput.checked }),
     allowBluetoothListenIn: phoneAllowBluetoothListenInInput.checked,
     passphraseInput: phonePassphraseInput.value,
   };
@@ -1172,6 +1174,7 @@ function setPhoneLineBusy(busy: boolean) {
     phoneOwnerNumberAddButton,
     phonePassphraseInput,
     phonePassphraseClearButton,
+    phoneAskPassphraseInput,
     phoneTestBypassInput,
     phonePaCalendarNameInput,
     phoneRingDelayInput,
@@ -1179,6 +1182,7 @@ function setPhoneLineBusy(busy: boolean) {
     phoneFullLineDeviceSelect,
     phoneOutboundCompanionDeviceSelect,
     phoneDefaultOutboundRoleSelect,
+    ...(!recordingUnavailable ? [phoneRecordInput] : []),
     phoneAllowBluetoothListenInInput,
     phoneLineSaveButton,
     phoneLineDiscard,
@@ -1224,6 +1228,7 @@ const phoneLineSettings = phoneLineSettingsForm({
     );
     phoneMartaSurnameInput.value = setting.martaSurname;
     phoneKateSurnameInput.value = setting.kateSurname;
+    phoneAskPassphraseInput.checked = !!setting.askOwnerPassphrase;
     phoneTestBypassInput.checked = setting.ownerNumberTestBypass;
     phonePaCalendarNameInput.value = setting.paCalendarName;
     phoneRingDelayInput.value = String(setting.answerRingDelay);
@@ -1248,6 +1253,12 @@ const phoneLineSettings = phoneLineSettingsForm({
     });
     phoneDefaultOutboundRoleSelect.value = setting.defaultOutboundDeviceRole;
     refreshEnhancedSelect(phoneDefaultOutboundRoleSelect);
+    recordingUnavailable = !!setting.recordingUnavailable;
+    phoneRecordInput.checked = !recordingUnavailable && !!setting.recordPhoneCalls;
+    phoneRecordInput.disabled = recordingUnavailable;
+    element("#settings-phone-record-note").textContent = recordingUnavailable
+      ? "Recording is unavailable with Zero Data Retention."
+      : "Starting with your next call, save both voices until you delete the recording.";
     phoneAllowBluetoothListenInInput.checked = setting.allowBluetoothListenIn;
     phonePassphraseInput.placeholder = view.passphrasePlaceholder;
     phonePassphraseClearButton.hidden = !view.showClearPassphrase;
@@ -1732,6 +1743,7 @@ const chatTimeline = mountChatTimeline(timeline, {
     chatTimeline.jumpToLatest();
     if (!identity) void ensureComposerControl().catch(() => {});
   },
+  recording: desktopPhoneInboxApi.recording,
   onRetryBrief: async (callId, sessionId) => {
     await ensureComposerControl();
     const { sent, reason } = await window.overseer.control.send({
@@ -3561,7 +3573,10 @@ function handleRealtime(raw: string) {
 function interruptSpeech() {
   if (!eventChannel || eventChannel.channel.readyState !== "open" || activity === "standby") return;
   eventChannel.send(
-    liveAppendEvent("instructions", liveInterruptInstruction(identity?.persona.language)),
+    liveAppendEvent(
+      "instructions",
+      liveInterruptInstruction(personaSummaryLanguage(identity?.persona)),
+    ),
   );
   setActivity("listening");
 }
@@ -4426,7 +4441,7 @@ function showError(error: unknown) {
 
 function endForCredits() {
   if (!running || callLifetime.signal.aborted) return;
-  entry("error", voiceTroubleText("credit", identity?.persona.language));
+  entry("error", voiceTroubleText("credit", personaSummaryLanguage(identity?.persona)));
   void queueSessionStop();
 }
 

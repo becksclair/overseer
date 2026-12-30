@@ -106,6 +106,18 @@ had asked for exactly it, and when an approved call came to nothing. If the daem
 approved call, nobody knows whether it went through, and the record says so. The worker itself reads
 the same answers under `ownerApprovals` in the result of its run.
 
+When the owner changes a request, the operator can tell the worker to go on with the change, which takes
+away a card that they had not answered. The event of that card then names in `replacedBy` the task that
+the change came with, and the worker is told that nothing was sent or done by the stopped call. The
+later request tells how the card went. The answer to the earlier request is told no further. It can
+say more than what was on the card, so it stays unread in the inbox until the owner reads it or a
+message of Kate's names it in `replaces`. Whatever else the worker left for the earlier request is
+still told: what it found, what is not done yet, why it had failed, a card that the owner answered just
+before. What it filed can also say that it waits for the card. So the model that reads what still
+holds of a result is told that a later request goes on with that card (`takenOver`), and only a result
+that says nothing else is saved as read. A worker that was stopped before it filed anything has nothing
+to tell, and a draft that it saved (`savedDraft` on its `mcp_call`) is on record with the request.
+
 A call that can do more than read and needs no card is noted before it goes out (`mcp_begun`), and its
 end by the `mcp_call` with the same ID. If the daemon is killed in between, the next start finds a
 beginning without an end. An ordinary restart cuts the call off itself. The line then says `Stopped
@@ -688,7 +700,7 @@ is told the home folder and where the notes are (`OVERSEER_AMBIENT_VAULT_ROOT`, 
 - **macOS asks once** before Overseer may open Desktop, Documents or Downloads. Until the owner
   allows it, the worker reports that the system refused.
 - Phone calls, public personas and anyone but the owner get no file tools, as with results. The phone
-  line has them once the owner has unlocked it. A plugin worker keeps to its plugins.
+  line has them on the owner's own call. A plugin worker keeps to its plugins.
 
 ## Files a plugin worker passes on
 
@@ -904,7 +916,7 @@ an item that says so. A call that is only lost starts nothing.
 
 Phone calls, public personas, excluded sessions and anyone but the owner receive none of this. Their
 workers answer in plain text, as they did before. On the phone line, the owner's workers file results
-once it is unlocked, and what comes of them after the call goes to the inbox.
+on the owner's own call, and what comes of them after the call goes to the inbox.
 
 ## What she writes by herself
 
@@ -922,6 +934,12 @@ does, and so does an errand or a coding job that ended. Kate writes those to the
 - **One turn, no task.** Once the thread of the work is free and the chat answers nothing, she gets
   everything of that conversation that is untold at that moment, so jobs that end close together
   share a turn. No waiting time decides that.
+  The work can have been done in another language, as a call abroad is, so she is told which one she
+  speaks with the owner in that conversation: that of its persona. Goals, incoming messages and
+  helpers are told the same. `card-language.ts` alone decides which chat a text belongs to, also for
+  cards and fixed texts: the chat itself, for a call the chat that asked for it, otherwise the one
+  that the owner used last. A question or report from an errand goes at once to another chat if only
+  that one is open, and is then in the language of that one.
   Her only tool is `write_to_owner`. A waiting coding question has its own receipt. She can
   answer it directly through this tool from what she knows or ask the owner in chat with an
   alert. The owner can also [answer it in the inbox](#answer-a-coding-job-in-the-inbox).
@@ -941,9 +959,11 @@ does, and so does an errand or a coding job that ended. Kate writes those to the
   counts there also if nobody said a word after it, and typed work once she has spoken on one since.
   What they have probably heard does not come to her, unless it is longer than an inbox item can be:
   then she gets it to tell.
-  She is also given those of her own messages in this conversation that the owner has not read yet.
-  If her new one makes one of them out of date, she names it in `replaces`, and its inbox item counts
-  as read from then on. It stays in the chat. What she does not name stays unread.
+  She is also given those of her own messages in this conversation that the owner has not read yet,
+  her answers to requests among them, and also an entry that has such an answer together with what
+  workers found. If her new one makes one of them out of date, she names it in `replaces`, and its
+  inbox item counts as read from then on. It stays in the chat or the inbox. What she does not name
+  stays unread.
   What she writes outside the tool is not shown.
   The other tools of the conversation are withdrawn for this turn. The next request brings them back
   by name (`tools-again.ts`), so a report does not add all of their definitions to the conversation

@@ -11,12 +11,33 @@ import { cardLanguage } from "./card-language.ts";
 import { beginningOf, isAside, isPageAmong, LOCK_SCREEN } from "./job-items.ts";
 import type { Ledger } from "./ledger.ts";
 import { asItIsNow, cameOfCard, settledCards } from "./made-now.ts";
+import { addressesOf } from "./owner-asked.ts";
 import { controlPrompts } from "./prompts/index.ts";
 import type { AppNames, MadeNow } from "./requests.ts";
 import type { RequestState } from "./request-work.ts";
-import { spokenTime } from "./voice-reminders.ts";
+import { spokenTime } from "./spoken-clock.ts";
 import { codingQuestionOf } from "./worker-jobs.ts";
 import { draftLeft } from "./worker-results.ts";
+
+/**
+ * Leaves out a draft that gave way to a later one to the same address, which says how it is now.
+ * The same name can be another person's.
+ */
+const isNotReplaced = (one: MadeNow, index: number, made: readonly MadeNow[]) => {
+  if (one.kind !== "draft" || one.stands || one.wasSent) return true;
+  const to = one.message ? addressesOf(one.message) : [];
+  if (!to.length) return true;
+  return !made
+    .slice(index + 1)
+    .some(
+      (later) =>
+        later.kind === "draft" &&
+        later.plugin === one.plugin &&
+        (later.stands || later.wasSent) &&
+        later.message &&
+        Bun.deepEquals(addressesOf(later.message), to),
+    );
+};
 
 /** A row of the inbox, and the items that it stands for. */
 export type InboxRow = { row: PhoneInboxItem; items: readonly PhoneInboxItem[] };
@@ -159,7 +180,7 @@ export class InboxRows {
 
     // What was written about it can say how it was before, so that comes below and with its time. So
     // does what stands below a question, which can be newer or older.
-    const made = isShown ? ledger.requests.made(id) : [];
+    const made = isShown ? ledger.requests.made(id).filter(isNotReplaced) : [];
     const cards = isShown ? settledCards(ledger.requests.cards([id]), state) : [];
     // That all of it went out is what the answers say. Whatever else came of a card, they may not.
     const came = cards.every(({ state: end }) => end === "done")

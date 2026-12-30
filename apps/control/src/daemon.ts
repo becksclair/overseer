@@ -1,4 +1,5 @@
 import { whatsappServer, startWhatsAppSubscriptions } from "./whatsapp-awareness.ts";
+import { PhoneRecordings } from "./phone-recordings.ts";
 import { WhatsAppAudioReader } from "./whatsapp-audio.ts";
 import { readdirSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
@@ -62,7 +63,7 @@ import { priceVoiceUsage } from "./usage-pricing.ts";
 import { resolveUsageVoiceSessionId } from "./usage-store.ts";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
-import { createBookingReader } from "./booking-reader.ts";
+import { createAppointmentReader, createBookingReader } from "./booking-reader.ts";
 import type { CallReader } from "./brain-reply.ts";
 import {
   createCallSummarizer,
@@ -87,6 +88,7 @@ import { PhoneLineControlBridge } from "./phone-line-control.ts";
 import { createDaemonPreCallSources } from "./outbound-errand.ts";
 import { configureObsidianBusinessStore, type ObsidianBusinessStore } from "./obsidian-business.ts";
 import { configurePersonalReferenceRead } from "./personal-reference-tool.ts";
+import { cardLanguage } from "./card-language.ts";
 import { configureNowFollowupWrite } from "./now-followup-tool.ts";
 import {
   createBrainPersonalLookupRunner,
@@ -133,7 +135,7 @@ import { OpenAiChecks } from "./openai-checks.ts";
 import { createVisionLane } from "./vision-lane.ts";
 import { CameraSessions, createCameraExaminer } from "./camera-sessions.ts";
 import { LookRayPlacesResolver } from "./look-ray-places.ts";
-import { googlePlaceSearch, photonPlaceSearch } from "./phone-places.ts";
+import { configuredPlaceSearch } from "./phone-places.ts";
 import { isWithheldFromMemory } from "./private-memory.ts";
 import { SpatialTraceRing } from "./analysis-spatial-trace.ts";
 import { SessionFlightRecorder } from "./analysis-flight-recorder.ts";
@@ -167,6 +169,7 @@ import {
   OperatorDrivers,
   ollamaCloudFromEnvironment,
 } from "./operator-drivers.ts";
+import { onLegChanged } from "./leg-changes.ts";
 import { LANES } from "./operator-lanes.ts";
 import { canComeBack, conversationOf } from "./script-sessions.ts";
 import { brainPointerIndex, refreshOpenPointers } from "./context-pointer-sources.ts";
@@ -845,12 +848,20 @@ async function startDaemon(
         };
       }),
   });
-  const newNodeRepl = () =>
+  const newNodeRepl = (lane: OperatorLane) =>
     new NodeReplWorkerPool({
       staysOpen: (key) => canComeBack(ledger, key),
+      savedIn: join(dirname(ledgerPath), "js-variables", lane),
+      resetAt: (key) => ledger.conversation.clearedThrough(key),
       onStatusChange: (status) => workGraph.markDirty(conversationOf(status.sessionId)),
     });
-  const nodeRepls = { work: newNodeRepl(), chat: newNodeRepl() };
+  const nodeRepls = { work: newNodeRepl("work"), chat: newNodeRepl("chat") };
+  const deleteUnusedVariables = () => LANES.forEach((lane) => nodeRepls[lane].deleteUnused());
+  deleteUnusedVariables();
+  onLegChanged(ledger.database, (_, change) => {
+    // It is told inside of the change, which may yet be undone.
+    if (change === "removed") queueMicrotask(deleteUnusedVariables);
+  });
   /** For her workers, and for the runs that she starts by herself. */
   const helperRepl = new NodeReplWorkerPool();
   nodeRepl = nodeRepls;
@@ -986,6 +997,7 @@ async function startDaemon(
   const brainSubagents = new BrainSubagentCoordinator({
     ...(helperRepl.available && { nodeRepl: helperRepl }),
     brain: brain.manager,
+    ...(!phoneToolsFixture && { placeSearch: configuredPlaceSearch() }),
     store: ledger.subagents,
     stateStore: ledger.plugins,
     pool: pluginMcpPool,
@@ -1006,6 +1018,7 @@ async function startDaemon(
     ...(brain.speed && { brainSpeed: brain.speed }),
     timeZone: () => ownerClock.timeZone,
     allowResults: (voiceSessionId) => voice?.canHoldWorkerResults(voiceSessionId) === true,
+    ownerLanguage: (voiceSessionId) => cardLanguage(ledger, voiceSessionId),
     isOwnerIn: (voiceSessionId) => voice?.isOwnerIn(voiceSessionId) === true,
     ownerCardNews: (voiceSessionId, generation) => voice?.ownerCardNews(voiceSessionId, generation),
     openCards: {
@@ -1015,6 +1028,7 @@ async function startDaemon(
     },
     waitsWithCards: (...wait) => voice?.waitsWithCards(...wait) === true,
     cardWaitEnded: (...wait) => voice?.cardWaitEnded(...wait),
+    takenOver: (...request) => voice?.requestTakenOver(...request),
     readUpload: async (voiceSessionId, id) => voice?.readUpload(voiceSessionId, id),
     readPhoneFile: phoneFiles.handOver,
     notesFolder:
@@ -1144,6 +1158,11 @@ async function startDaemon(
     savedOperatorOptions,
   );
   void operators.probe().catch(() => undefined);
+  // Only Google Maps knows opening hours, so without a key for it no visit is looked into.
+  const visits =
+    !phoneToolsFixture && process.env.OVERSEER_GOOGLE_PLACES_API_KEY
+      ? configuredPlaceSearch()
+      : undefined;
   // The gateway and the runtime need each other; the runtime is bound once it exists.
   let voice:
     | Pick<
@@ -1152,6 +1171,8 @@ async function startDaemon(
         | "handleOpenAiFunctionCall"
         | "handleLastWordsDropped"
         | "handleOpenAiMemoryRecall"
+        | "handleOpenAiVisit"
+        | "handleOpenAiContextDropped"
         | "handleOpenAiContextCompacted"
         | "handleOpenAiSidebandReconnected"
         | "handleOwnerBack"
@@ -1202,6 +1223,7 @@ async function startDaemon(
         | "hasCardToKeep"
         | "waitsWithCards"
         | "cardWaitEnded"
+        | "requestTakenOver"
         | "workerResultsChanged"
         | "codingJobEnded"
       >
@@ -1266,9 +1288,7 @@ async function startDaemon(
   const cameraKeyFile = cameraEnabledByEnv ? validatedFireworksKeyFile : undefined;
   const lookRayPlaces = cameraEnabledByEnv
     ? new LookRayPlacesResolver({
-        search: process.env.OVERSEER_GOOGLE_PLACES_API_KEY
-          ? googlePlaceSearch(process.env.OVERSEER_GOOGLE_PLACES_API_KEY)
-          : photonPlaceSearch(),
+        search: configuredPlaceSearch(),
         onError: (message) => console.log(message),
       })
     : undefined;
@@ -1325,6 +1345,20 @@ async function startDaemon(
     },
     log: (message) => console.log(message),
   });
+  const phoneRecordings: PhoneRecordings = new PhoneRecordings(
+    ledger.database,
+    join(dirname(ledgerPath), "phone-recordings"),
+    (id, signal) => openAiRealtime.downloadRecording(id, signal),
+    (error) => console.error("Phone recording failed", errorMessage(error)),
+    recordingsDirectory && process.env.OVERSEER_VOICE_SELFTEST_ALLOW_PHONE_RECORDING === "1"
+      ? async (part, wav) => {
+          await mkdir(recordingsDirectory, { recursive: true, mode: 0o700 });
+          await writeFile(join(recordingsDirectory, `${part.session}-${part.started}.wav`), wav, {
+            mode: 0o600,
+          });
+        }
+      : undefined,
+  );
   const openAiRealtime = new OpenAiLiveGateway({
     classify: withoutCredentialsListed(classifier),
     judgeScreen: createScreenJudge(liveDecisions),
@@ -1399,6 +1433,7 @@ async function startDaemon(
       : {
           judgeBackground: createBackgroundJudge(decisions),
           onMemoryRecall: (input) => voice?.handleOpenAiMemoryRecall(input),
+          ...(visits && { onVisit: (input) => voice?.handleOpenAiVisit(input) }),
         }),
     // On unless OVERSEER_CODE_EAR=0: listens to codes she says aloud, so she can put a slip right.
     ...(process.env.OVERSEER_CODE_EAR === "0"
@@ -1459,6 +1494,7 @@ async function startDaemon(
         }
       }
     },
+    onContextDropped: (call) => voice?.handleOpenAiContextDropped(call),
     onContextCompacted({ voiceSessionId: session, providerSessionId, before, after }) {
       voice?.handleOpenAiContextCompacted({ voiceSessionId: session, providerSessionId });
       note("call.compacted", { session, before, after });
@@ -1510,11 +1546,13 @@ async function startDaemon(
       }
     },
     // Opt-in, for tests and demos: OpenAI stores a recorded call for 30 days.
-    // Hard retention policy (#20): production `phone_call` sessions NEVER record audio; only
-    // isolated voice-selftest evals opt in explicitly via OVERSEER_VOICE_SELFTEST_ALLOW_PHONE_RECORDING=1.
     recordCalls: Boolean(recordingsDirectory) && !zdr,
     allowAnalysisRecording: process.env.OVERSEER_VOICE_SELFTEST_ALLOW_ANALYSIS_RECORDING === "1",
-    allowPhoneCallRecording: process.env.OVERSEER_VOICE_SELFTEST_ALLOW_PHONE_RECORDING === "1",
+    allowPhoneCallRecording: !zdr,
+    onPhoneRecordingStarted: (session, provider, started) =>
+      phoneRecordings.start(session, provider, started),
+    onPhoneRecordingClosed: (id) =>
+      void phoneRecordings.finish(id).catch((error) => console.error(errorMessage(error))),
     onRecording({ voiceSessionId, startedAt, wav }) {
       const path = join(recordingsDirectory!, `${voiceSessionId}-${startedAt}.wav`);
       void mkdir(recordingsDirectory!, { recursive: true, mode: 0o700 })
@@ -1533,6 +1571,7 @@ async function startDaemon(
       noteLive(event);
     },
   });
+  void phoneRecordings.resume(zdr).catch((error) => console.error(errorMessage(error)));
   const { token, publish: publishControlToken } = await resolveControlToken({
     environmentToken: process.env.OVERSEER_CONTROL_TOKEN,
     port,
@@ -1611,9 +1650,7 @@ async function startDaemon(
     web: (addresses, limit) => ownerWeb(undefined, addresses, limit),
     nodeRepl: helperRepl,
     ...(!phoneToolsFixture && {
-      search: process.env.OVERSEER_GOOGLE_PLACES_API_KEY
-        ? googlePlaceSearch(process.env.OVERSEER_GOOGLE_PLACES_API_KEY)
-        : photonPlaceSearch(),
+      search: configuredPlaceSearch(),
     }),
   };
   const runtime = await createOperatorRuntime({
@@ -1713,6 +1750,7 @@ async function startDaemon(
     judgeCallEnd: createCallEndJudge(decisions),
     readBooking: createBookingReader(callReader),
     readCallBack: createCallBackReader(callReader),
+    readAppointment: createAppointmentReader(callReader),
     summarizeCall: createCallSummarizer(callReader),
     readIncomingCall: createIncomingCallReader(callReader),
     writeCallWork: createCallWorkWriter(callReader),
@@ -1775,6 +1813,8 @@ async function startDaemon(
       if (result.isError) throw new Error("WhatsApp read failed");
       return result.data;
     },
+    phoneRecordings,
+    recordingUnavailable: zdr,
     readWhatsAppAudio: (itemId) => whatsappAudio.read(itemId),
     connectorEvents,
     onePassword,
@@ -1791,9 +1831,7 @@ async function startDaemon(
               hindsight,
               fastmailRead,
               googlePlacesApiKey: process.env.OVERSEER_GOOGLE_PLACES_API_KEY,
-              placeSearch: process.env.OVERSEER_GOOGLE_PLACES_API_KEY
-                ? googlePlaceSearch(process.env.OVERSEER_GOOGLE_PLACES_API_KEY)
-                : photonPlaceSearch(),
+              placeSearch: configuredPlaceSearch(),
             }
           : {}),
         ...(phoneToolsFixture
@@ -2051,7 +2089,10 @@ async function startDaemon(
     exchangeAndroidEnrollment: (request, environmentId) =>
       ledger.enrollAndroidDevice(request, Date.now(), environmentId),
     listAndroidDevices: () => ledger.androidDevices(),
-    revokeAndroidDevice: (deviceId) => ledger.revokeAndroidDevice(deviceId),
+    revokeAndroidDevice(deviceId) {
+      queueMicrotask(deleteUnusedVariables);
+      return ledger.revokeAndroidDevice(deviceId);
+    },
     backgroundChecksEnabled: process.env.OVERSEER_BACKGROUND_CHECKS !== "0",
     backgroundReads: brainBackgroundReads(
       brain.manager,
@@ -2062,6 +2103,7 @@ async function startDaemon(
           process.env.OVERSEER_WHATSAPP_UNREAD !== "0" &&
           !process.env.OVERSEER_SELFTEST_LIVE_CONTEXT_FIXTURE,
         weather: process.env.OVERSEER_WEATHER_SUMMARY === "1",
+        ...(visits && { visits }),
       },
     ),
     taskEffort: subagents?.foreground && {
@@ -2240,6 +2282,7 @@ async function startDaemon(
             flightRecorder.close();
             spatialTrace.clearAll();
             lookRayPlaces?.clearAll();
+            phoneRecordings.close();
             ledger.close();
             await diagnostics?.close();
           }

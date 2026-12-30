@@ -32,17 +32,26 @@ import {
   RISKS,
   statedRepeat,
   unknownRecipient,
+  whatDiffers,
   whyClosed,
 } from "./card-reasons.ts";
 import { notSent } from "./open-cards.ts";
 
 const NOTEBOOKS = {
   items: "2 × Blue notebook",
-  price: { en: "EUR 23.40 at Paper & Twine", "es-ES": "EUR 23.40 en Paper & Twine" },
+  price: {
+    en: "EUR 23.40 at Paper & Twine",
+    "es-ES": "EUR 23.40 en Paper & Twine",
+    "it-IT": "EUR 23.40 da Paper & Twine",
+  },
 };
 const PENS = {
   items: "1 × Pen",
-  price: { en: "EUR 4.00 at Pens & Co", "es-ES": "EUR 4.00 en Pens & Co" },
+  price: {
+    en: "EUR 4.00 at Pens & Co",
+    "es-ES": "EUR 4.00 en Pens & Co",
+    "it-IT": "EUR 4.00 da Pens & Co",
+  },
 };
 
 const chat = (recipient: OutgoingChat["recipient"]): OutgoingChat => ({
@@ -298,6 +307,13 @@ test("a card says in what another action differs from the one that was approved"
   const now = notAsApproved("Entry: Dentist\nWhen: Friday", "Entry: Dentist\nWhen: Monday");
   expect(now.en).toContain("What is different: the details (before: When: Friday). This is how");
   expect(now["es-ES"]).toContain("Lo que ha cambiado: los detalles (antes: When: Friday). Así");
+  expect(now["it-IT"]).toContain("Cosa è cambiato: i dettagli (prima: When: Friday)");
+  const differs = whatDiffers("When: Friday", "When: Monday");
+  expect(notSent("it-IT", { closed: "changed", sendsMessage: false, differs })).toContain(
+    "non è stato fatto nulla. Cosa è cambiato: i dettagli (prima: When: Friday). Serve una nuova scheda",
+  );
+  expect(whyClosed("changed", false)["it-IT"]).toContain("L’azione");
+  expect(whyClosed("changed", true)["it-IT"]).toContain("Il messaggio");
   expect(notAsApproved(undefined, "Entry: Dentist").en).not.toContain("What is different");
   expect(notAsApproved("Same", "Same\nand more").en).toContain("nothing that was on the card");
 });

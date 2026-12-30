@@ -46,6 +46,17 @@ function setup(select?: (id: string, route: string) => Promise<CallAudioState>) 
         id = request.id;
         return state(false);
       },
+      async takeOver(request) {
+        if (request.id === "gone") throw new Error("Voice call ended.");
+        id = request.id;
+        return {
+          ...state(false),
+          mediaId: "media",
+          inputEnabled: false,
+          connectionEpoch: 1,
+          connectedForMs: 42_000,
+        };
+      },
       async selectRoute(request) {
         if (!select) throw new Error("Unexpected route selection");
         return select(request.id, request.route);
@@ -172,4 +183,20 @@ test("assistant-launched calls can show controls without prompting for notificat
   expect(controls.hidden).toBe(false);
   expect(notifications).toEqual([]);
   await audio.stop();
+});
+
+test("a call that already runs keeps the owner's mute, and one that ended meanwhile is left alone", async () => {
+  const { audio, mute, nativeInput, stops } = setup();
+  await expect(audio.takeOver("gone")).rejects.toThrow("Voice call ended.");
+  expect(stops).toEqual([]);
+
+  const running = await audio.takeOver("from-the-button");
+  expect(running).toMatchObject({ mediaId: "media", connectedForMs: 42_000 });
+  expect(audio.inputEnabled).toBe(false);
+  expect(nativeInput).not.toContain(true);
+  mute.dispatchEvent(new Event("click"));
+  expect(audio.inputEnabled).toBe(true);
+
+  await audio.stop();
+  expect(stops).toEqual(["from-the-button"]);
 });

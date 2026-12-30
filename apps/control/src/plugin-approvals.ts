@@ -492,6 +492,7 @@ const purchaseName = ({ shop, price }: { shop: string; price: string }) => `${pr
 const shownPurchase = (order: PurchaseOrder): Words => ({
   en: shownLine(purchaseName(order), "a purchase"),
   "es-ES": shownLine(`${order.price} en ${order.shop}`, "una compra"),
+  "it-IT": shownLine(`${order.price} da ${order.shop}`, "un acquisto"),
 });
 
 /** What the card for a call asks, in the words the operator hears it in. */
@@ -1381,9 +1382,16 @@ export class PluginApprovals {
   }
 
   /** The owner's own words were enough for this call, so no card has to ask about it any more. */
-  doneWithoutCard(sessionId: string, tool: string, args: unknown): void {
-    for (const card of this.#ownLike(tool, args))
-      if (this.#isTogether(sessionId, card.shown.sessionId)) this.#closeOpen(card, "sent");
+  doneWithoutCard(sessionId: string, tool: string, args: unknown, request?: OwnRequest): void {
+    for (const card of this.#ownLike(tool, args)) {
+      if (!this.#isTogether(sessionId, card.shown.sessionId)) continue;
+      this.#closeOpen(card, "sent");
+      // This request has the tool result already. Other requests still need the news.
+      if (request && card.agentId === request.id) {
+        this.#openStore.noteTold(card.shown.approvalId);
+        request.ends();
+      }
+    }
   }
 
   /** The end of a card that nobody can send any more. `keepAnswer` writes the receipt of a no. */

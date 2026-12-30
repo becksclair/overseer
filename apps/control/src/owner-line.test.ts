@@ -29,11 +29,19 @@ import {
   line,
   lineSession as sessionId,
   passphrase,
+  RULE,
+  saveRule,
   setup,
 } from "./owner-line-fixture.ts";
 import { codingLane, startTypedWork, type Step, write } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
+
+/** An open line is the same line, whichever way it was opened. */
+const OPENED = [
+  ["by the passphrase", true],
+  ["by the owner's number", false],
+] as const;
 
 function resultOf(work: Awaited<ReturnType<typeof startTypedWork>>, tool: string) {
   const index = work.requests.findIndex(({ got }) => got.startsWith(tool + " "));
@@ -49,32 +57,35 @@ function resultOf(work: Awaited<ReturnType<typeof startTypedWork>>, tool: string
   throw new Error(`No result for ${tool}`);
 }
 
-test("the verified owner reads shared pointers without adding the phone line to chat", async () => {
-  const { work, ledger, ask, finished } = await setup();
-  expect(ledger.conversation.has("chat")).toBe(true);
-  expect(ledger.conversation.has(sessionId)).toBe(false);
-  const { pointerId } = ledger.contextPointers.upsertPointer({
-    kind: "episode",
-    parentSessionId: "chat",
-    refId: "trip",
-    title: "Rail tickets",
-    summary: "Trip to Violet Harbour",
-    state: "completed",
-  });
-  await ask("What was the harbour called?", [
-    ["search_pointers", { query: "Harbour" }],
-    ["peek_context", { pointerId }],
-  ]);
-  await until(() => finished() === 1);
-  expect(work.requests[1]!.text).toContain("Violet Harbour");
-  expect(JSON.parse(work.requests[2]!.text).at(-1).content).toContain("Violet Harbour");
-  ledger.conversation.withhold("chat");
-  await ask("Look again.", [["peek_context", { pointerId }]]);
-  await until(() => finished() === 2);
-  expect(JSON.parse(work.requests.at(-1)!.text).at(-1).content).not.toContain("Violet Harbour");
-  expect(ledger.contextPointers.getVisiblePointer(sessionId, pointerId)).toBeUndefined();
-  expect(ledger.conversation.has(sessionId)).toBe(false);
-});
+test.each(OPENED)(
+  "on a line opened %s, the owner reads shared pointers without adding the line to chat",
+  async (_how, asks) => {
+    const { work, ledger, ask, finished } = await setup({ asks });
+    expect(ledger.conversation.has("chat")).toBe(true);
+    expect(ledger.conversation.has(sessionId)).toBe(false);
+    const { pointerId } = ledger.contextPointers.upsertPointer({
+      kind: "episode",
+      parentSessionId: "chat",
+      refId: "trip",
+      title: "Rail tickets",
+      summary: "Trip to Violet Harbour",
+      state: "completed",
+    });
+    await ask("What was the harbour called?", [
+      ["search_pointers", { query: "Harbour" }],
+      ["peek_context", { pointerId }],
+    ]);
+    await until(() => finished() === 1);
+    expect(work.requests[1]!.text).toContain("Violet Harbour");
+    expect(JSON.parse(work.requests[2]!.text).at(-1).content).toContain("Violet Harbour");
+    ledger.conversation.withhold("chat");
+    await ask("Look again.", [["peek_context", { pointerId }]]);
+    await until(() => finished() === 2);
+    expect(JSON.parse(work.requests.at(-1)!.text).at(-1).content).not.toContain("Violet Harbour");
+    expect(ledger.contextPointers.getVisiblePointer(sessionId, pointerId)).toBeUndefined();
+    expect(ledger.conversation.has(sessionId)).toBe(false);
+  },
+);
 
 for (const left of [false, true])
   test(`the verified owner can stop work only while its device belongs to the conversation (left: ${left})`, async () => {
@@ -139,8 +150,8 @@ for (const decision of ["approve", "deny"] as const)
     },
   );
 
-test("the app can answer after the line has hung up", async () => {
-  const { work, screen, ask, hang, finished, phone } = await setup();
+test.each(OPENED)("the app can answer after a line opened %s has hung up", async (_how, asks) => {
+  const { work, screen, ask, hang, finished, phone } = await setup({ asks });
   await ask("Send the directions and check the plan.", [
     write("Take the ferry"),
     ["session_plan_read", {}],
@@ -318,17 +329,23 @@ test("a question from an unlocked line job goes to the owner's chat after hang-u
 });
 
 for (const hangBeforeWork of [false, true]) {
-  test(`an unlocked call starts coding without a card (ended: ${hangBeforeWork})`, async () => {
-    const jobs: string[] = [];
-    const { ask, screen, finished } = await setup({
-      hangBeforeWork,
-      extra: (ledger) => ({ codingWorkers: codingLane(ledger, jobs) }),
-    });
-    await ask("Look into the window issue.", [["delegate_coding", { task: "Check the window." }]]);
-    await until(() => finished() === 1 || screen.shown().open.length > 0);
-    expect(screen.shown().open).toEqual([]);
-    expect(jobs).toEqual(["Check the window."]);
-  });
+  test.each(OPENED)(
+    `a call opened %s starts coding without a card (ended: ${hangBeforeWork})`,
+    async (_how, asks) => {
+      const jobs: string[] = [];
+      const { ask, screen, finished } = await setup({
+        asks,
+        hangBeforeWork,
+        extra: (ledger) => ({ codingWorkers: codingLane(ledger, jobs) }),
+      });
+      await ask("Look into the window issue.", [
+        ["delegate_coding", { task: "Check the window." }],
+      ]);
+      await until(() => finished() === 1 || screen.shown().open.length > 0);
+      expect(screen.shown().open).toEqual([]);
+      expect(jobs).toEqual(["Check the window."]);
+    },
+  );
   test(`the owner's app can approve a draft from a call (ended: ${hangBeforeWork})`, async () => {
     const jobs: string[] = [];
     const { ask, phone, screen, finished } = await setup({
@@ -834,26 +851,35 @@ test("the bridge cannot answer the line's card directly or fetch its attachment"
   expect(await screen.reply(decline)).toMatchObject({ type: "command" });
 });
 
-test("a request handed over at hang-up shows its card only in the owner's app", async () => {
-  const { work, say, hear, hang, finished, screen, phone, errors } = await incoming();
-  await say(passphrase);
-  work.follow([[PURCHASE_CARD_TOOL, order]]);
-  hear("Buy a poster.", 2000);
-  await hang();
-  const shownOnBridge = () =>
-    phone.messages.some((m) => m.type === "action.approval" && m.approval);
-  await until(
-    () => screen.shown().open.length > 0 || shownOnBridge() || finished() > 0 || errors.length > 0,
-  );
-  expect(errors).toEqual([]);
-  const card = screen.shown().open[0]!;
-  expect(card?.sessionId).toBe(sessionId);
-  expect(shownOnBridge()).toBe(false);
-  const answer = screen.approval(card);
-  screen.elsewhere(answer);
-  expect(await screen.reply(answer)).toMatchObject({ type: "command" });
-  await until(() => finished() === 1);
-});
+test.each(OPENED)(
+  "a request handed over as a line opened %s hangs up shows its card only in the owner's app",
+  async (_how, asks) => {
+    const { work, say, hear, hang, finished, screen, phone, errors } = await incoming(
+      undefined,
+      false,
+      undefined,
+      { asks },
+    );
+    if (asks) await say(passphrase);
+    work.follow([[PURCHASE_CARD_TOOL, order]]);
+    hear("Buy a poster.", 2000);
+    await hang();
+    const shownOnBridge = () =>
+      phone.messages.some((m) => m.type === "action.approval" && m.approval);
+    await until(
+      () =>
+        screen.shown().open.length > 0 || shownOnBridge() || finished() > 0 || errors.length > 0,
+    );
+    expect(errors).toEqual([]);
+    const card = screen.shown().open[0]!;
+    expect(card?.sessionId).toBe(sessionId);
+    expect(shownOnBridge()).toBe(false);
+    const answer = screen.approval(card);
+    screen.elsewhere(answer);
+    expect(await screen.reply(answer)).toMatchObject({ type: "command" });
+    await until(() => finished() === 1);
+  },
+);
 
 test("only a currently unlocked phone line qualifies to read shared context", async () => {
   const { work, say } = await setup({ unlock: false });
@@ -863,20 +889,6 @@ test("only a currently unlocked phone line qualifies to read shared context", as
   expect(work.runtime.canPeekContext(sessionId)).toBe(false);
 });
 
-const RULE = "Read out ferry times by the hour of departure.";
-/** Changes the owner's standing rules in Settings, as the first of them if there is one. */
-async function saveRule(
-  { runtime, ledger }: Awaited<ReturnType<typeof startTypedWork>>,
-  text: string,
-) {
-  const [old] = ledger.standingInstructions.list();
-  const change = old
-    ? { action: "update", id: old.id, revision: old.revision, text }
-    : { action: "add", text };
-  const url = `http://127.0.0.1:${runtime.port}/v1/settings/standing-instructions`;
-  const saved = await fetch(url, { method: "PUT", body: JSON.stringify(change) });
-  expect(saved.ok).toBe(true);
-}
 /** All that a call was given so far, one after the other. */
 function listenTo({ calls }: Pick<Awaited<ReturnType<typeof setup>>, "calls">) {
   type Given = { sources?: unknown; heldTo?: string };
@@ -961,27 +973,33 @@ test.each([
     expect(given()).not.toContain(text);
 });
 
-test("as the line opens, she hears whether a screen can show the card of a message", async () => {
-  const { noted, say, work } = await setup({
-    unlock: false,
-    extra: {
-      plugins: {
-        approvedSenders: async () => [{ name: "WhatsApp", draftsFreely: false }],
-        enabledVoiceBrief: async () => ({ hasEnabled: true, brief: "WhatsApp is enabled" }),
-        onChange: () => () => {},
-      } as unknown as PluginManager,
-    },
-  });
-  expect(noted).toEqual([]);
-  await say(passphrase);
-  await until(() => noted.length > 0, "the note");
-  expect(noted).toMatchObject([{ brief: expect.stringContaining("WhatsApp") }]);
-  expect(work.runtime.sessionAuthState(sessionId)).toBe("owner_unlocked");
-});
+test.each(OPENED)(
+  "as the line is opened %s, she hears whether a screen can show the card of a message",
+  async (_how, asks) => {
+    const { noted, say, work } = await setup({
+      asks,
+      unlock: false,
+      extra: {
+        plugins: {
+          approvedSenders: async () => [{ name: "WhatsApp", draftsFreely: false }],
+          enabledVoiceBrief: async () => ({ hasEnabled: true, brief: "WhatsApp is enabled" }),
+          onChange: () => () => {},
+        } as unknown as PluginManager,
+      },
+    });
+    if (asks) {
+      expect(noted).toEqual([]);
+      await say(passphrase);
+    }
+    await until(() => noted.length > 0, "the note");
+    expect(noted).toMatchObject([{ brief: expect.stringContaining("WhatsApp") }]);
+    expect(work.runtime.sessionAuthState(sessionId)).toBe("owner_unlocked");
+  },
+);
 
 test("as the line opens, the owner's day reaches the call, and so does each change of it", async () => {
   const { day, extra } = dayWith("Choir rehearsal");
-  const at = await setup({ unlock: false, extra });
+  const at = await setup({ unlock: false, extra, personaId: "marta" });
   const { calls, work, say, phone, sessionId: id } = at;
   const covered: string[][] = [];
   Object.assign(calls, {

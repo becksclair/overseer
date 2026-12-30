@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   BoundedResponseTooLargeError,
   controlHttpBaseUrl,
+  desktopServiceOnline,
   readBoundedResponseText,
   DEFAULT_CONTROL_URL,
   resolveDesktopControlRoute,
@@ -119,4 +120,26 @@ describe("desktop control routing", () => {
     await expect(readBoundedResponseText(response, bytes.byteLength)).resolves.toBe(value);
     expect(response.body?.locked).toBeFalse();
   });
+});
+
+test("one request per desktop health check, with a token check on older daemons", async () => {
+  const paths: string[] = [];
+  let body: unknown = { ok: true, authenticated: true };
+  let valid = true;
+  const check = () =>
+    desktopServiceOnline(async (path) => {
+      paths.push(path);
+      if (path === "/v1/settings/defaults") return { available: valid };
+      return { available: body !== undefined, body };
+    });
+  for (let i = 0; i < 15; i++) expect(await check()).toBe(true);
+  expect(paths).toEqual(Array(15).fill("/health?authenticated=1"));
+  body = { ok: true };
+  expect(await check()).toBe(true);
+  valid = false;
+  expect(await check()).toBe(false);
+  expect(paths.slice(-2)).toEqual(["/health?authenticated=1", "/v1/settings/defaults"]);
+  for (body of [undefined, null, {}, { ok: false }, { ok: true, authenticated: false }])
+    expect(await check()).toBe(false);
+  expect(paths).toHaveLength(24);
 });

@@ -107,6 +107,18 @@ const OWNER_IDENTITY_PROMPTS_BY_LOCALE = defineLocaleCatalog<OwnerIdentityPrompt
     unidentified: (faceCount) =>
       `Hay ${faceCount} personas en el encuadre. No está claro cuál es la usuaria (Bex); no adivines.`,
   },
+  "it-IT": {
+    solo: "L’unico volto in questa inquadratura corrisponde al profilo registrato della proprietaria (Bex).",
+    guidance:
+      "Usa questa informazione senza dirlo. Solo se te lo chiedono puoi dire che c’è stata una corrispondenza in questa inquadratura. Non dedurne l’identità nelle immagini successive. Non è un’autenticazione, non prova chi stia parlando e non dà alcuna autorizzazione.",
+    lost: "La corrispondenza precedente con il volto di Bex non è più valida. Questo non significa che Bex sia andata via. Tienilo per te.",
+    located: (faceCount, label) =>
+      `Ci sono ${faceCount} persone nell’inquadratura. Il profilo registrato di Bex corrisponde alla persona ${label === "center" ? "al centro" : label === "left" ? "a sinistra" : "a destra"}.`,
+    matchedNoPosition: (faceCount) =>
+      `Ci sono ${faceCount} persone nell’inquadratura. Un volto corrisponde al profilo registrato di Bex in questa immagine, ma non se ne conosce la posizione.`,
+    unidentified: (faceCount) =>
+      `Ci sono ${faceCount} persone nell’inquadratura. Non è chiaro quale sia Bex. Non tirare a indovinare.`,
+  },
 });
 
 function clamp01(value: number): number {

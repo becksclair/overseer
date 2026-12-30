@@ -6,11 +6,20 @@ import {
 } from "@overseer/protocol";
 import { errandTexts } from "./errand-texts.ts";
 
-/** What a goal's stopped call leaves in its errand, for the model that reads the goal. */
-export const CALLS_STOPPED = "Further calls stopped. Check anything already agreed.";
+/** What is left open in the errand of a call that did not run its course, for whichever model reads it. */
+export const LEFT_OPEN = {
+  stopped: "Further calls stopped. Check anything already agreed.",
+  callCutOff:
+    "Daemon restarted while call was in progress; verify current status with the venue before taking any action — DO NOT place a duplicate order.",
+  dialCutOff:
+    "Previous dial or commitment was interrupted before completion; CHECK STATUS FIRST — DO NOT PLACE A DUPLICATE ORDER.",
+  dialUnconfirmed: "Dial acknowledgement lost; check call status before retrying.",
+  planChanged: "The plan changed. Reassess the objective and dependencies before calling again.",
+};
 
 /** What Overseer itself tells the owner of a goal's calls and payments when nobody writes it. */
 const EN = {
+  checksFailed: "Several checks couldn’t finish. They’ll retry automatically.",
   call: {
     state: (state: PhoneErrandState) => state.replaceAll("_", " "),
     booked: "A booking was agreed on the call. Check the confirmation for details.",
@@ -18,7 +27,16 @@ const EN = {
     answerSaved: "The answer is saved in the goal.",
     declined: "The venue declined the request.",
     noBooking: "The call ended without a confirmed booking.",
-    stopped: CALLS_STOPPED,
+    /** The same for the owner. */
+    leftOpen: {
+      stopped: LEFT_OPEN.stopped,
+      callCutOff:
+        "A restart cut the call off. Check with them what was agreed before ordering again.",
+      dialCutOff:
+        "A restart came as I was calling. Check with them whether anything was agreed before ordering again.",
+      dialUnconfirmed: "The phone didn’t confirm the call. Check whether it went out.",
+      planChanged: "The plan changed before the call, so I didn’t place it.",
+    },
     notHungUp: "Could not confirm the phone hung up. Check what was agreed.",
     retry: (at: string) => `Retry at ${at}`,
     callback: (at: string) => `Checking on the callback at ${at}`,
@@ -111,6 +129,7 @@ const ES_STATES: Record<PhoneErrandState, string> = {
 const toContact = (recipient: string) => (recipient ? `a ${recipient}` : "al contacto");
 
 const ES: GoalTexts = {
+  checksFailed: "Varias comprobaciones no han podido terminar. Se repetirán solas.",
   call: {
     state: (state) => ES_STATES[state],
     booked: "En la llamada se acordó una reserva. Mira los detalles en la confirmación.",
@@ -118,7 +137,15 @@ const ES: GoalTexts = {
     answerSaved: "La respuesta está guardada en el objetivo.",
     declined: "El local dijo que no.",
     noBooking: "La llamada terminó sin una reserva confirmada.",
-    stopped: "No se harán más llamadas. Comprueba lo que ya estuviera acordado.",
+    leftOpen: {
+      stopped: "No se harán más llamadas. Comprueba lo que ya estuviera acordado.",
+      callCutOff:
+        "Un reinicio cortó la llamada. Comprueba con ellos lo que se acordó antes de volver a pedir nada.",
+      dialCutOff:
+        "Hubo un reinicio justo al llamar. Comprueba con ellos si se acordó algo antes de volver a pedir nada.",
+      dialUnconfirmed: "El teléfono no confirmó la llamada. Comprueba si llegó a salir.",
+      planChanged: "El plan cambió antes de la llamada, así que no la hice.",
+    },
     notHungUp: "No se pudo confirmar que el teléfono colgara. Comprueba qué se acordó.",
     retry: (at) => `Próximo intento: ${at}`,
     callback: (at) => `Si no llaman, lo compruebo el ${at}`,
@@ -190,7 +217,111 @@ const ES: GoalTexts = {
   },
 };
 
-const GOAL_TEXTS = defineLocaleCatalog<GoalTexts>({ en: EN, "es-ES": ES });
+const IT_STATES: Record<PhoneErrandState, string> = {
+  ...errandTexts("it-IT").title.outcome,
+  pending_dial: "chiamata in attesa",
+  dialing: "chiamata in uscita",
+  active: "al telefono",
+  awaiting_venue_callback: "in attesa che richiamino",
+  awaiting_owner_input: "serve una tua decisione",
+  scheduled_retry: "chiamata programmata",
+  cancelled: "annullato",
+};
+
+const alContatto = (recipient: string) => (recipient ? `a ${recipient}` : "al contatto");
+
+const IT: GoalTexts = {
+  checksFailed: "Non sono riuscita a completare diversi controlli. Riproverò in automatico.",
+  call: {
+    state: (state) => IT_STATES[state],
+    booked: "Al telefono è stata concordata una prenotazione. Trovi i dettagli nella conferma.",
+    mayExist: "Potrebbe esserci una prenotazione. Chiedi al locale prima di prenotare di nuovo.",
+    answerSaved: "La risposta è salvata nell’obiettivo.",
+    declined: "Il locale ha detto di no.",
+    noBooking: "La chiamata è finita senza una prenotazione confermata.",
+    leftOpen: {
+      stopped: "Non farò altre chiamate. Controlla gli accordi già presi.",
+      callCutOff:
+        "Un riavvio ha interrotto la telefonata. Prima di rifare l’ordine, verifica con loro cosa avete concordato.",
+      dialCutOff:
+        "C’è stato un riavvio proprio mentre chiamavo. Prima di rifare l’ordine, verifica con loro se avete preso accordi.",
+      dialUnconfirmed: "Il telefono non ha confermato la chiamata. Controlla se è partita.",
+      planChanged: "Il piano è cambiato prima della chiamata, quindi non ho più chiamato.",
+    },
+    notHungUp:
+      "Non ho potuto verificare che il telefono abbia riagganciato. Controlla cosa è stato concordato.",
+    retry: (at) => `Prossimo tentativo: ${at}`,
+    callback: (at) => `Se non richiamano, controllo ${at}`,
+    paymentAsked:
+      "Hanno chiesto un pagamento o una garanzia. Dalla sola telefonata non si capisce se sia andato a buon fine.",
+    notPlaced: "La chiamata in attesa non è partita.",
+    interrupted: "La chiamata si è interrotta prima che ne fosse registrato l’esito.",
+  },
+  deleted: {
+    booked:
+      "È stata concordata una prenotazione. Controlla la conferma prima di fare altri programmi.",
+    cancelled: "Una prenotazione è stata annullata. Trovi i dettagli nella conferma.",
+    mayExist:
+      "Una prenotazione potrebbe essere andata a buon fine prima che la conversazione fosse eliminata. Cerca la conferma prima di riprovare.",
+  },
+  booking: {
+    booked: (evidence) => `Prenotazione confermata: ${evidence}`,
+    absent: (evidence) => `Nessuna prenotazione: ${evidence}`,
+    cancelled: (evidence) => `Prenotazione annullata: ${evidence}`,
+    onPage: (site, offer) =>
+      `La prenotazione su ${site} potrebbe essere andata a buon fine. ${offer ? offer + " " : ""}Controlla la pagina aperta o cerca una conferma prima di riprovare.`,
+    requested: (recipient) =>
+      `Mi sono fermata. La richiesta di prenotazione a ${recipient} era già partita. Non ho potuto verificarne l’esito. Controlla la risposta prima di fare altri programmi.`,
+    perhapsRequested: (recipient) =>
+      `Mi sono fermata. La richiesta di prenotazione a ${recipient} potrebbe essere partita. Controlla la conversazione prima di riprovare.`,
+    requestedLate: (recipient) =>
+      `Una richiesta di prenotazione che sembrava non essere partita è arrivata a ${recipient}. Verifica con il locale sia quella richiesta sia eventuali sostituzioni.`,
+    notWithdrawn: (recipient) =>
+      `Il messaggio per ritirare la richiesta non è arrivato a ${recipient}. Verifica con il locale sia la richiesta originale sia eventuali sostituzioni.`,
+  },
+  message: {
+    sent: (recipient, body) =>
+      `Messaggio ${alContatto(recipient)} (inviato): ${body || "(eliminato)"}`,
+    failed: (recipient, body) =>
+      `Messaggio ${alContatto(recipient)} (non inviato): ${body || "(eliminato)"}`,
+    checking: (recipient, body) =>
+      `Messaggio ${alContatto(recipient)} (da verificare): ${body || "(eliminato)"}`,
+    undelivered: (recipient) =>
+      `WhatsApp non ha potuto consegnare il messaggio${recipient && ` a ${recipient}`}.`,
+  },
+  stoppedMessage: {
+    sent: (recipient, body) =>
+      `Mi sono fermata. Questo messaggio ${alContatto(recipient)} era già partito: «${body || "(eliminato)"}». Da solo non conferma alcuna prenotazione. Non invierò altro per questo obiettivo.`,
+    failed: (recipient) =>
+      `Mi sono fermata prima che partisse il messaggio ${alContatto(recipient)}. Non lo invierò.`,
+    checking: (recipient, body) =>
+      `Mi sono fermata mentre inviavo questo messaggio ${alContatto(recipient)}: «${body || "(eliminato)"}». Non ho potuto verificare se sia partito. Non lo invierò di nuovo.`,
+  },
+  payment: {
+    bankPrompt: (amount) =>
+      `Controlla subito se la banca ti chiede conferma. Non ho ancora potuto verificare il pagamento o la garanzia di ${amount}.`,
+    withBooking: (amount) => `La prenotazione e il pagamento di ${amount} sono confermati.`,
+    bookedUncharged: (amount) =>
+      `Non c’è stato alcun addebito di ${amount}. La prenotazione è confermata, ma potrebbe dipendere dalla caparra.`,
+    checking: (amount, { isBooked, isAlerted }) =>
+      `${isBooked ? "La prenotazione è confermata. " : ""}Il pagamento o la garanzia di ${amount} potrebbero essere andati a buon fine. ${isAlerted ? "" : "Controlla subito se la banca ti chiede conferma. "}Continuo a verificare il pagamento.`,
+    unverifiedBooking: "La prenotazione è ancora da verificare.",
+    confirmed: (amount) => `Il pagamento di ${amount} è confermato.`,
+    uncharged: (amount) => `Nessun addebito di ${amount}.`,
+  },
+  order: {
+    named: (title, quantity, amount) => `${title} (quantità: ${quantity}, totale: ${amount})`,
+    unnamed: (amount, at) => `pagamento di ${amount} di ${at}`,
+    unchecked: (order) =>
+      `L’ordine potrebbe essere andato a buon fine: ${order}. Ho smesso di controllare perché la conversazione originale è stata eliminata. Verifica con il negozio o la banca, oppure chiedimi in chat o al telefono di continuare a controllare questo ordine.`,
+    checking: (order) =>
+      `L’ordine potrebbe essere andato a buon fine: ${order}. Controlla subito se la banca ti chiede conferma. Continuo a verificare l’ordine.`,
+    confirmed: (order) => `Acquisto confermato: ${order}.`,
+    notMade: (order) => `Nessun ordine e nessun addebito: ${order}.`,
+  },
+};
+
+const GOAL_TEXTS = defineLocaleCatalog<GoalTexts>({ en: EN, "es-ES": ES, "it-IT": IT });
 
 /** By the owner's language. Whatever a model reads of a goal stays in English. */
 export const goalTexts = (locale?: VoiceLocale | null): GoalTexts => forLocale(GOAL_TEXTS, locale);

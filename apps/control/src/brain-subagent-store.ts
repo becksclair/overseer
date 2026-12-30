@@ -56,8 +56,11 @@ export type BrainSubagentEventType =
   | "interrupted"
   | "rehydrated";
 
-/** An action of a worker, by the plugin and the tool it called. */
-export type WorkerAction = { plugin: string; tool: string };
+/**
+ * An action of a worker, by the plugin and the tool it called.
+ * `savedDraft`: it only saved a draft, which is on record with the request.
+ */
+export type WorkerAction = { plugin: string; tool: string; savedDraft?: true };
 /** `isOff`: it was not made after all, so what is noted under its ID from then on is another try. */
 type BegunAction = WorkerAction & { id: string; isOff?: true };
 
@@ -113,12 +116,17 @@ export type WorkerCard = {
   isAskedAnew?: true;
   /** In what the message was not the approved one any more, as the new card says it. */
   differs?: Words;
+  /** The task whose instruction to the worker took the card away unanswered. That one goes on with it. */
+  replacedBy?: string;
 };
 
 /** A card that has no answer yet: it is up, or first waits for the answer to another one. */
 export type UnansweredCard = Omit<WorkerCard, "state"> & { state: "waiting" | "queued" };
 export const isUnanswered = (card: WorkerCard | UnansweredCard): card is UnansweredCard =>
   card.state === "waiting" || card.state === "queued";
+
+/** How a card stands that its worker was stopped at. */
+const TAKEN_AWAY: ReadonlySet<WorkerCard["state"]> = new Set(["withdrawn", "away", "over"]);
 
 const NOTED_CALL = "noted_call";
 /** A call that waits for the owner's yes, by the name that the helper calls the tool. */
@@ -778,6 +786,43 @@ export class BrainSubagentStore {
   /** Noted again as its state changes. The last one counts. */
   noteOwnerCard(agentId: string, voiceSessionId: string, card: WorkerCard | UnansweredCard): void {
     this.appendEvent(agentId, voiceSessionId, "owner_card", card);
+  }
+
+  /** Every card that this helper has put up, as it stands now. */
+  #ownerCards(agentId: string): (WorkerCard | UnansweredCard)[] {
+    const cards = new Map<string, WorkerCard | UnansweredCard>();
+    for (const { detail } of this.#ready()
+      .query<{ detail: string }, [string]>(
+        `SELECT detail_json AS detail FROM brain_subagent_events
+         WHERE agent_id = ? AND event_type = 'owner_card' ORDER BY seq`,
+      )
+      .all(agentId)) {
+      const card = JSON.parse(detail) as WorkerCard | UnansweredCard;
+      cards.set(card.id, card);
+    }
+    return [...cards.values()];
+  }
+
+  /** The cards of this helper that wait for an answer. */
+  unansweredCards(agentId: string): string[] {
+    return this.#ownerCards(agentId).flatMap((card) => (isUnanswered(card) ? [card.id] : []));
+  }
+
+  /**
+   * Notes which of these cards an instruction has taken away, and returns whether that is all of
+   * them. One that the owner answered in the meantime keeps what they said.
+   */
+  noteReplaced(
+    agentId: string,
+    voiceSessionId: string,
+    ids: readonly string[],
+    replacedBy: string,
+  ): boolean {
+    const taken = this.#ownerCards(agentId).flatMap((card) =>
+      !ids.includes(card.id) || isUnanswered(card) || !TAKEN_AWAY.has(card.state) ? [] : [card],
+    );
+    for (const card of taken) this.noteOwnerCard(agentId, voiceSessionId, { ...card, replacedBy });
+    return taken.length === ids.length;
   }
 
   /**

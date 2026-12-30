@@ -13,7 +13,7 @@ import {
   outcomes,
   useBrainDaemon,
 } from "./brain-driver-daemon.ts";
-import { openCall, putPhoneLineSettings } from "./phone-runtime-fixture.ts";
+import { choosePersona, openCall, putPhoneLineSettings } from "./phone-runtime-fixture.ts";
 import { openAiCall } from "./runtime-fixture.ts";
 import { CARDS, startTypedWork } from "./typed-work-fixture.ts";
 
@@ -124,10 +124,12 @@ async function lockedCall() {
     },
     { isOn: true },
   );
+  choosePersona(work.ledger, "marta");
   enrollPhone(work.ledger, "pocket");
   await putPhoneLineSettings(work.runtime, {
     ownerPhoneNumbers: [line.callerNumber],
     ownerNumberTestBypass: false,
+    askOwnerPassphrase: true,
     ownerPassphrase: PASSPHRASE,
   });
   const phone = await connect(work.runtime.port!, sessionId, {
@@ -280,7 +282,7 @@ for (const { goesOn, isTold } of [
     const { noRequestCameThrough } = openAiPrompts("es-ES");
     expect(call.sent.filter((frame) => frame.includes(noRequestCameThrough))).toHaveLength(1);
     const notices = call.work.ledger.phoneErrands.listInboxItems({ kind: "job_result" });
-    expect(notices.some(({ summary }) => summary.includes("say it again"))).toBe(isTold);
+    expect(notices.some(({ summary }) => summary.includes("dilo otra vez"))).toBe(isTold);
     expect(Object.keys(call.read)).toContain("classify");
     expect(call.tracesOf("ferry")).toContain("ledger");
     expect(call.tracesOf("you are in")).toEqual(
@@ -305,6 +307,6 @@ test("words that ended while the passphrase was still being checked are asked fo
   await clock.until(() => turns().length === 2, "both turns");
   expect(call.isOpen()).toBe(true);
   const notices = call.work.ledger.phoneErrands.listInboxItems({ kind: "job_result" });
-  expect(notices.map(({ summary }) => summary)).toEqual([expect.stringContaining("say it again")]);
+  expect(notices.map(({ summary }) => summary)).toEqual([expect.stringContaining("dilo otra vez")]);
   expect(call.tracesOf("maple", "juniper")).toEqual([]);
 });

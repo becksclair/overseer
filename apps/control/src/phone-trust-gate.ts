@@ -31,6 +31,7 @@ export const OWNER_VERIFICATION_SPOKEN_PHRASES: Readonly<Record<VoiceLocale, str
   Object.freeze({
     en: "Owner mode verified.",
     "es-ES": "Modo propietario verificado.",
+    "it-IT": "Identità della proprietaria verificata.",
   });
 
 export type PhoneAuthUnlockMethod = "passphrase" | "enrolled_device";
@@ -70,6 +71,8 @@ export interface PassphraseVerifier {
 
 export type PhoneTrustRouteReason =
   | "external_caller"
+  | "own_call"
+  | "owner_number"
   | "owner_test_bypass"
   | "passphrase_not_configured"
   | "owner_auth_cooldown"
@@ -105,6 +108,10 @@ export type PhoneTrustGateConfig = {
   ownerPhoneNumbers: readonly string[];
   /** When true, an enrolled owner number enters live external roleplay (`external_public`). */
   ownerNumberTestBypass?: boolean;
+  /** The owner's setting. Unless it is on, an enrolled number is the owner from the first word. */
+  askOwnerPassphrase?: boolean;
+  /** Overseer rang its own line from a phone of the owner's, so nobody on it is the owner. */
+  isOwnCall?: boolean;
   verifier?: PassphraseVerifier;
   /** Optional cross-call rolling failed-attempt throttle and cooldown manager. */
   throttle?: PhoneAuthThrottle;
@@ -266,12 +273,7 @@ function constantTimeEquals(a: string, b: string): boolean {
   return timingSafeEqual(left, right);
 }
 
-/**
- * Checks whether a caller ID matches an enrolled owner number.
- *
- * SECURITY INVARIANT: Caller ID is a routing hint ONLY and NEVER standalone authentication,
- * because PSTN/SIP Caller ID is trivially spoofable.
- */
+/** Checks whether a caller ID matches an enrolled owner number. */
 export function isEnrolledOwnerNumber(
   callerId: string | null | undefined,
   ownerPhoneNumbers: readonly string[],
@@ -399,7 +401,10 @@ const reporting = (
  * Inbound call routing:
  * 1. Non-owner caller ID -> `external_public` / `external_phone`.
  * 2. Enrolled owner caller ID + `ownerNumberTestBypass: true` -> `external_public` / `external_phone`.
- * 3. Enrolled owner caller ID + `ownerNumberTestBypass: false`:
+ * 3. Overseer calling its own line from the owner's phone -> `external_public` / `external_phone`.
+ * 4. Enrolled owner caller ID, unless `askOwnerPassphrase` -> `owner_unlocked` / `owner`. A caller ID
+ *    can be faked. The owner knows and decided that their number is enough.
+ * 5. Enrolled owner caller ID + `askOwnerPassphrase: true`:
  *    - No passphrase configured -> fail closed to `external_public` / `external_phone`.
  *    - Passphrase configured -> `owner_locked` / `external_phone` (ZERO private tools/data) until
  *      verified within `maxAttempts` (default 3) and `verificationWindowMs` (default 60_000ms).
@@ -490,6 +495,11 @@ export class PhoneTrustGate {
       if (config.ownerNumberTestBypass === true) {
         authState = "external_public";
         routeReason = "owner_test_bypass";
+      } else if (config.isOwnCall) {
+        routeReason = "own_call";
+      } else if (!config.askOwnerPassphrase) {
+        authState = "owner_unlocked";
+        routeReason = "owner_number";
       } else {
         const hasPassphrase = verifier ? await verifier.hasPassphrase().catch(() => false) : false;
         if (!hasPassphrase) {

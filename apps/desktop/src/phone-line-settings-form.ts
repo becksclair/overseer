@@ -33,6 +33,7 @@ export type PhoneLineDraft = {
   kateSurname: string;
   ownerPhoneNumbers: string[];
   ownerNumberTestBypass: boolean;
+  askOwnerPassphrase?: boolean;
   paCalendarName: string;
   paCalendarId: string | null;
   answerRingDelay: number;
@@ -40,6 +41,7 @@ export type PhoneLineDraft = {
   fullLineDeviceId?: string | null;
   outboundCompanionDeviceId?: string | null;
   defaultOutboundDeviceRole?: PhoneLineOutboundDeviceRole;
+  recordPhoneCalls?: boolean;
   allowBluetoothListenIn?: boolean;
   passphraseInput: string;
 };
@@ -145,6 +147,7 @@ export function buildPhoneLineUpdatePayload(
     kateSurname: draft.kateSurname,
     ownerPhoneNumbers: draft.ownerPhoneNumbers,
     ownerNumberTestBypass: draft.ownerNumberTestBypass,
+    askOwnerPassphrase: draft.askOwnerPassphrase,
     paCalendarName: draft.paCalendarName,
     paCalendarId: draft.paCalendarId,
     answerRingDelay: draft.answerRingDelay,
@@ -156,6 +159,7 @@ export function buildPhoneLineUpdatePayload(
     ...(draft.defaultOutboundDeviceRole !== undefined
       ? { defaultOutboundDeviceRole: draft.defaultOutboundDeviceRole }
       : {}),
+    ...(draft.recordPhoneCalls !== undefined && { recordPhoneCalls: draft.recordPhoneCalls }),
     ...(draft.allowBluetoothListenIn !== undefined
       ? { allowBluetoothListenIn: draft.allowBluetoothListenIn }
       : {}),

@@ -1,5 +1,5 @@
 import { PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS, type VoiceLocale } from "@overseer/protocol";
-import { ownerLanguage } from "./caller-messages.ts";
+import { ownerLanguage } from "./card-language.ts";
 import type { Ledger } from "./ledger.ts";
 import type { PhoneLineControlBridge } from "./phone-line-control.ts";
 
@@ -32,6 +32,19 @@ const TEXTS = {
       title: "La línea de teléfono no funciona",
       summary:
         "No se puede conectar con el móvil que tiene tu línea de teléfono, así que tu asistente no puede recibir ni hacer llamadas con él. Comprueba que está encendido y conectado a internet y abre Overseer en él.",
+      lockScreen: undefined,
+    },
+  },
+  "it-IT": {
+    [BACK]: {
+      title: "La linea telefonica funziona di nuovo",
+      summary: "Il cellulare con la tua linea telefonica è di nuovo raggiungibile.",
+      lockScreen: "La linea telefonica funziona di nuovo.",
+    },
+    [DOWN]: {
+      title: "La linea telefonica non funziona",
+      summary:
+        "Il cellulare con la tua linea telefonica non è raggiungibile. La tua assistente non può usarlo per ricevere o fare chiamate. Controlla che sia acceso e collegato a Internet e apri Overseer sul telefono.",
       lockScreen: undefined,
     },
   },

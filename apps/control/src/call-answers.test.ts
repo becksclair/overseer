@@ -1,9 +1,10 @@
-import { expect, spyOn, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import type { SessionCall } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { CallRecords } from "./call-records.ts";
 import { toldOn } from "./conversation-fixture.ts";
+import { addDiagnosticSink, type DiagnosticFields } from "./diagnostic-note.ts";
 import { BRAIN_PROJECT_ID } from "./operator-drivers.ts";
 import {
   createT3OperatorRuntime,
@@ -180,6 +181,92 @@ test("a failure the voice was told about is no answer", async () => {
     await live.stop();
   }
 });
+
+/** What the log says of the parts of a result. */
+function partsLogged() {
+  const parts: [string, DiagnosticFields][] = [];
+  const stop = addDiagnosticSink({
+    record: (type, fields) => void (type.startsWith("part.") && parts.push([type, fields])),
+    protect() {},
+  });
+  return { parts, [Symbol.dispose]: stop };
+}
+/** What it has of the one that was due first, second and so on. */
+const logged = (nth: number, outcome: string): [string, DiagnosticFields][] => {
+  const part = { session: "voice-1", task: expect.any(String), part: nth };
+  return [
+    ["part.due", part],
+    ["part.outcome", { ...part, outcome }],
+  ];
+};
+
+describe("the log has each time that a part was due and what became of it, without its words:", () => {
+  test("told", async () => {
+    using log = partsLogged();
+    const live = await call({ partialReplyDelayMs: 0 });
+    try {
+      operatorReply(live.operator, "one", "It opens at nine.");
+      await until(() => log.parts.length === 2);
+      operatorReply(live.operator, "two", "It closes at five.");
+      await until(() => log.parts.length === 4);
+      expect(log.parts).toEqual([...logged(1, "told"), ...logged(2, "told")]);
+    } finally {
+      await live.stop();
+    }
+  });
+
+  test("left to the end, as the work was over by then", async () => {
+    using log = partsLogged();
+    const isWhole = Promise.withResolvers<"complete">();
+    const live = await call({ partialReplyDelayMs: 0, judgeReply: () => isWhole.promise });
+    try {
+      operatorReply(live.operator, "one", "It opens at nine.");
+      operatorFinish(live.operator, "run-1:completed");
+      await until(() => log.parts.length === 2);
+      expect(live.outputs).toEqual([]);
+      isWhole.resolve("complete");
+      await until(() => live.outputs.length === 1);
+      expect(log.parts).toEqual(logged(1, "work_over"));
+    } finally {
+      await live.stop();
+    }
+  });
+});
+
+test.each(["its check finds more to do", "they add something"])(
+  "a part that was left to the end is told at once if the work goes on, as %s",
+  async (why) => {
+    using log = partsLogged();
+    const verdict = Promise.withResolvers<"complete" | "partial">();
+    const live = await call({ partialReplyDelayMs: 0, judgeReply: () => verdict.promise });
+    const parts = () =>
+      live.outputs.flatMap(({ output }) => {
+        const { status, summary } = output as { status: string; summary?: string };
+        return status === "partial" ? [summary] : [];
+      });
+    try {
+      operatorReply(live.operator, "one", "It opens at nine.");
+      operatorFinish(live.operator, "run-1:completed");
+      await until(() => log.parts.length === 2);
+      expect(parts()).toEqual([]);
+      if (why === "they add something")
+        await live.runtime.handleOpenAiFunctionCall({
+          ...live.voiceCall,
+          providerCallId: "more",
+          name: "steer_operator",
+          instruction: "And when does it close?",
+        });
+      else verdict.resolve("partial");
+      await until(() => log.parts.length === 4);
+      expect(parts()).toEqual(["It opens at nine."]);
+      expect(log.parts).toEqual([...logged(1, "work_over"), ...logged(2, "told")]);
+      expect(live.types()).not.toContain("TaskCompleted");
+    } finally {
+      verdict.resolve("complete");
+      await live.stop();
+    }
+  },
+);
 
 test("a result given in parts is one answer, once all of it was given", async () => {
   const live = await call({ partialReplyDelayMs: 30, judgeNarration: async () => false });

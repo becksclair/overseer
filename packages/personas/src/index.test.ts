@@ -68,7 +68,7 @@ describe("persona packages", () => {
 
   test("reading guidance belongs to the persona and respects the selected accent", () => {
     const registry = loadBundledPersonas();
-    for (const id of ["sky", "kate-public"]) {
+    for (const id of ["sky", "kate-public", "renata"]) {
       const persona = registry.get(id);
       expect(persona.readingStyle).toBeTruthy();
       for (const voice of persona.voiceOptions?.openai ?? []) {
@@ -91,7 +91,8 @@ describe("persona packages", () => {
       "base:7": "73bca91ae7624d8ef6316f01f3d0fb0a31585aa3f649fe216dab1184e4fff17d",
       "kate-public:12": "c5be1b39e69ba9787f3b1458cd21598643e1afa9f5ce7acb03b537a4daa5747d",
       "marta:10": "537ad5de6fca118dc23ff8a64de54668c9713ddc5cee1f208e51590a4b91d058",
-      "marta-public:16": "515c30770f5536c53eee5db47de77ea7ce7530f19bd8d6e1288904686cead170",
+      "marta-public:17": "a055f8137732a2845da8a6b2d652c93c2908a2dbd8a17261c56571341448c44e",
+      "renata:1": "c23e090dbae710fcf03b6c389eef070304489c2c33d8ab623deed999566819c3",
       "renata-public:3": "b8a82b165d8fca135ade7ccb0023d74891901787369a8b767769b88c1dd83e7d",
       "sky:22": "23d52e730778e6c1a6ab0baea4534a63babe8bc359b58fb8417343d98201773c",
     };
@@ -114,7 +115,6 @@ describe("persona packages", () => {
       const { id, name } = OWNER_PERSONA_FOR[persona.id]!;
       const own = registry.get(id);
       expect(isPublicPersona(own)).toBe(false);
-      // There is no private Renata, so Kate reports in the owner's own language.
       expect(personaLanguage(own)).toBe(personaLanguage(persona));
       expect(own.displayName).toBe(name);
     }
@@ -125,7 +125,8 @@ describe("persona packages", () => {
       "base:7": "14bf633e0f4303f40aabc9bd91918527e37e30d554e7b4ea70095731a8c87b70",
       "kate-public:12": "122bf9aef7ba37e7c27e3dc2e0ffc1a8495e54ac64a6b1f11577b917b5be6406",
       "marta:10": "00c1b07f3a3bf40271e69af5010a593a69a145f94e0824401438e7fc51a93a77",
-      "marta-public:16": "57f7e42d871b241d688d0eaf1356a7fd82a22ad5e633f28b21079b198e510bf5",
+      "marta-public:17": "c48194e6159ddb7183cc5c6b07170cbe25ac22295bd88f4183a86e7bed983e90",
+      "renata:1": "a538b862bb738211b14c1ca802149d5e6ab47753fcd389e0148bd65b6514911d",
       "renata-public:3": "a8d7ed4db622e7342ec6c7b9ba6133d9833d9b9e10caafe4fed89f8506e322ed",
       "sky:22": "3a6e81aa03735af27321446f16e79d7ab4cf4498463ac1902daf3909be0f7146",
     };
@@ -139,7 +140,7 @@ describe("persona packages", () => {
   });
 
   test("Kate is the same person in writing, without what only makes sense out loud", () => {
-    const text = kateTextPrompt();
+    const text = kateTextPrompt("en");
     const { live } = loadBundledPersonas().get("sky").raw;
     const shared = text.split("\n\n").filter((part) => live.includes(part));
     // Her character, judgement, honesty and manner are the very words of her voice prompt.
@@ -148,24 +149,42 @@ describe("persona packages", () => {
     expect(text).not.toMatch(/\{\{|How you sound|hands are full|on the call\b|hum a few notes/u);
   });
 
+  test("a chat is written in the language of its voice, whatever the owner writes in", () => {
+    const [english, spanish, notes] = [
+      kateTextPrompt("en"),
+      kateTextPrompt("es-ES"),
+      kateTextPrompt(),
+    ];
+    expect(english).toContain("you write to her in English here, also when she writes in Spanish");
+    expect(spanish).toContain("you write to her in Spanish here, also when she writes in English");
+    // The notes of a call keep the language that they have.
+    expect(notes).not.toContain("you write to her in");
+    for (const text of [english, spanish, notes]) expect(text).not.toContain("she writes in.");
+  });
+
   test("Kate at work on a call is the same person too, in the language of the call", () => {
     const { live } = loadBundledPersonas().get("sky").raw;
     for (const language of ["en", "es-ES"] as const) {
       const text = kateOnCallPrompt(language);
-      const inChat = kateTextPrompt().split("\n\n");
+      const inChat = kateTextPrompt(language).split("\n\n");
       const [ofHers, ofTheCall] = [true, false].map((shared) =>
         text.split("\n\n").filter((part) => inChat.includes(part) === shared),
       );
       expect(text).toStartWith(live.slice(0, live.indexOf("\n")));
       expect(ofHers!.length).toBeGreaterThan(10);
       // The place, the way to write for it, and the language.
+      // Marta introduces herself by her Spanish name in chat.
+      if (language === "es-ES") {
+        expect(inChat[0]).toStartWith("Eres Marta.");
+        expect(ofTheCall!.shift()).toStartWith("You are Kate.");
+      }
       expect(ofTheCall).toHaveLength(3);
       expect(text).not.toMatch(/\{\{|Markdown included|hum a few notes/u);
-      expect(text.includes("write in Spanish")).toBe(language === "es-ES");
+      expect(text).toContain(`write in ${language === "es-ES" ? "Spanish" : "English"}, except`);
     }
   });
 
-  test("loads the selectable Base, Kate, Marta, and public phone packages with distinct hashes", () => {
+  test("loads the legacy Base, Kate, Marta, Renata, and public phone packages with distinct hashes", () => {
     const registry = loadBundledPersonas();
     expect(
       registry
@@ -178,7 +197,8 @@ describe("persona packages", () => {
       { id: "base", revision: 7 },
       { id: "kate-public", revision: 12, audience: "public" },
       { id: "marta", revision: 10 },
-      { id: "marta-public", revision: 16, audience: "public" },
+      { id: "marta-public", revision: 17, audience: "public" },
+      { id: "renata", revision: 1 },
       { id: "renata-public", revision: 3, audience: "public" },
       { id: "sky", revision: 22 },
     ]);

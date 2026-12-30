@@ -325,6 +325,7 @@ test("Renata answers a stranger with an Italian number, never the owner with one
       putPhoneLineSettings(runtime, {
         ownerPhoneNumbers: [ownNumber],
         ownerNumberTestBypass,
+        askOwnerPassphrase: true,
         ownerPassphrase: PASSPHRASE,
       }),
     );
@@ -346,6 +347,7 @@ async function verified(named: object = {}) {
     putPhoneLineSettings(runtime, {
       ownerPhoneNumbers: [OWNER_NUMBER],
       ownerNumberTestBypass: false,
+      askOwnerPassphrase: true,
       ownerPassphrase: PASSPHRASE,
     }),
   );

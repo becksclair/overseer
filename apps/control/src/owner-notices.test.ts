@@ -1,6 +1,6 @@
-import { expect, spyOn, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { DEFAULT_VOICE_SETTINGS, type VoiceLocale } from "@overseer/protocol";
-import { ownerLanguage } from "./caller-messages.ts";
+import { cardLanguage, ownerLanguage } from "./card-language.ts";
 import type { Ledger } from "./ledger.ts";
 import { epochOf, startSession, WITHOUT_VOICE } from "./main-conversation-fixture.ts";
 import { type PhoneAuthSecurityAlert, SECURITY_ALERT } from "./phone-auth-throttle.ts";
@@ -12,7 +12,7 @@ import { saveCodingEnd, saveCodingQuestion } from "./worker-jobs.ts";
 
 useRequests();
 
-const PERSONA: Record<VoiceLocale, string> = { en: "sky", "es-ES": "marta" };
+const PERSONA: Record<VoiceLocale, string> = { en: "sky", "es-ES": "marta", "it-IT": "renata" };
 
 /** The owner last used a conversation in this language. */
 function used(language: VoiceLocale) {
@@ -46,6 +46,60 @@ test("what belongs to one is in its language for as long as it can go there", ()
   expect(ownerLanguage(ledger, "never seen")).toBe("es-ES");
   ledger.database.run("UPDATE conversation_legs SET withheld = 1 WHERE session_id = ?", [SESSION]);
   expect(ownerLanguage(ledger, SESSION)).toBe("es-ES");
+});
+
+/** The owner used the English chat after the Spanish one, and a call is under way. */
+function onCall(originatingSessionId: string) {
+  const made = used("es-ES");
+  const { ledger } = made;
+  startSession(ledger, "call", { persona: "marta-public", phoneCall: true });
+  ledger.conversation.leave("call");
+  say(made, SESSION, 10);
+  const errand = ledger.phoneErrands.createErrand({
+    errandId: "errand",
+    originatingSessionId,
+    venueName: "Óptica Sur",
+    normalizedPhone: "+34960000000",
+    goal: "Glasses",
+    state: "active",
+    activePhoneSessionId: "call",
+  });
+  return { ledger, errand };
+}
+
+describe("what is read in a chat is in its language", () => {
+  test("although they have used another one since, and also once it left memory", () => {
+    const { ledger } = onCall("chat");
+    expect(ownerLanguage(ledger)).toBe("en");
+    expect(cardLanguage(ledger, "chat")).toBe("es-ES");
+    expect(cardLanguage(ledger, SESSION)).toBe("en");
+    ledger.conversation.withhold("chat");
+    expect(cardLanguage(ledger, "chat")).toBe("es-ES");
+  });
+
+  test("and so is what a call asks or reports to the chat that wanted it", () => {
+    expect(cardLanguage(onCall("chat").ledger, "call")).toBe("es-ES");
+    expect(cardLanguage(onCall(SESSION).ledger, "call")).toBe("en");
+  });
+
+  test("while any other call belongs to the chat that they used last, whatever is spoken on it", () => {
+    const { ledger, errand } = onCall("chat");
+    ledger.phoneErrands.updateErrand(errand.errandId, {
+      state: "confirmed",
+      activePhoneSessionId: null,
+      updatedAt: new Date().toISOString(),
+    });
+    expect(cardLanguage(ledger, "call")).toBe("en");
+    say({ ledger }, "chat", 15);
+    expect(cardLanguage(ledger, "call")).toBe("es-ES");
+  });
+
+  test("and what a deleted chat asked for is in that of the one that is left", () => {
+    const { ledger } = onCall("chat");
+    ledger.conversation.leave("chat");
+    expect(cardLanguage(ledger, "chat")).toBe("en");
+    expect(cardLanguage(ledger, "call")).toBe("en");
+  });
 });
 
 test("one that left memory tells it only if there is no other", () => {

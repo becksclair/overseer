@@ -481,6 +481,7 @@ test("a check that never ends does not keep the session or the passphrase from o
   const talk = await conversation({
     judgeScreen: async () => "ordinary",
     onError: (error) => errors.push(error),
+    personaId: "marta",
     phoneLinePassphrase,
   });
   onTestFinished(async () => {
@@ -493,6 +494,7 @@ test("a check that never ends does not keep the session or the passphrase from o
   ledger.setPhoneLineSettings(revision, {
     ...settings,
     ownerPhoneNumbers: [ownerCall.callerNumber],
+    askOwnerPassphrase: true,
   });
   expect((await timers.through(call("POST", ownerCall))).ok).toBe(true);
   const { callId } = runtime.phoneTrustGate(sessionId)!;
@@ -588,6 +590,7 @@ describe("the passphrase that was said last on a phone call", () => {
     ledger.setPhoneLineSettings(revision, {
       ...settings,
       ownerPhoneNumbers: [ownerCall.callerNumber],
+      askOwnerPassphrase: true,
     });
     const { voiceSessionId: sessionId } = ids();
     const start = async (extra: object = {}) => {

@@ -116,6 +116,7 @@ export const DEFAULT_PHONE_LINE_SETTINGS = {
   kateSurname: "Vance",
   ownerPhoneNumbers: [DEFAULT_OWNER_PHONE_NUMBER],
   ownerNumberTestBypass: false,
+  askOwnerPassphrase: false,
   paCalendarName: "PA Calendar",
   paCalendarId: null,
   answerRingDelay: 2,
@@ -123,6 +124,7 @@ export const DEFAULT_PHONE_LINE_SETTINGS = {
   fullLineDeviceId: null,
   outboundCompanionDeviceId: null,
   defaultOutboundDeviceRole: "auto",
+  recordPhoneCalls: false,
   allowBluetoothListenIn: false,
 } as const;
 
@@ -151,6 +153,11 @@ export const phoneLineSettingsSchema = z
       ...DEFAULT_PHONE_LINE_SETTINGS.ownerPhoneNumbers,
     ]),
     ownerNumberTestBypass: z.boolean().default(DEFAULT_PHONE_LINE_SETTINGS.ownerNumberTestBypass),
+    /**
+     * Off: a call from an owner number is the owner's from its first word. The service leaves it out
+     * then, as an app from before this setting refuses an answer that has it.
+     */
+    askOwnerPassphrase: z.boolean().optional(),
     paCalendarName: phoneLinePaCalendarNameSchema.default(
       DEFAULT_PHONE_LINE_SETTINGS.paCalendarName,
     ),
@@ -173,6 +180,8 @@ export const phoneLineSettingsSchema = z
     defaultOutboundDeviceRole: phoneLineOutboundDeviceRoleSchema.default(
       DEFAULT_PHONE_LINE_SETTINGS.defaultOutboundDeviceRole,
     ),
+    recordPhoneCalls: z.boolean().optional(),
+    recordingUnavailable: z.boolean().optional(),
     allowBluetoothListenIn: z.boolean().default(DEFAULT_PHONE_LINE_SETTINGS.allowBluetoothListenIn),
     hasOwnerPassphrase: z.boolean(),
     routing: z
@@ -218,6 +227,7 @@ export const phoneLineSettingsUpdateSchema = z
     kateSurname: phoneLineSurnameSchema,
     ownerPhoneNumbers: ownerPhoneNumbersSchema,
     ownerNumberTestBypass: z.boolean(),
+    askOwnerPassphrase: z.boolean().optional(),
     paCalendarName: phoneLinePaCalendarNameSchema,
     paCalendarId: phoneLinePaCalendarIdSchema.nullable(),
     answerRingDelay: z
@@ -229,6 +239,7 @@ export const phoneLineSettingsUpdateSchema = z
     fullLineDeviceId: phoneLineDeviceIdSchema.nullable().optional(),
     outboundCompanionDeviceId: phoneLineDeviceIdSchema.nullable().optional(),
     defaultOutboundDeviceRole: phoneLineOutboundDeviceRoleSchema.optional(),
+    recordPhoneCalls: z.boolean().optional(),
     allowBluetoothListenIn: z.boolean().optional(),
     ownerPassphrase: z.union([phoneLinePassphraseInputSchema, z.null()]).optional(),
   })
@@ -276,7 +287,7 @@ export type VocalisHealthSummary = z.infer<typeof vocalisHealthSummarySchema>;
 /**
  * Live phone-call monitoring snapshot returned by `GET /v1/phone-line/active-call` and the
  * `phone_line.active_call.snapshot` control-socket response.
- * Transcript entries are already passphrase-scrubbed by `overseerd`, and `recordCalls` is always `false`.
+ * Transcript entries are already passphrase-scrubbed by `overseerd`, and `recordCalls` reflects this call’s initial setting.
  */
 export const activePhoneCallSnapshotSchema = z
   .object({
@@ -293,7 +304,7 @@ export const activePhoneCallSnapshotSchema = z
     vocalis: vocalisHealthSummarySchema,
     nativeAudio: phoneLineNativeAudioStatusSchema.nullable().optional(),
     audioBackend: phoneLineAudioBackendSchema.optional(),
-    recordCalls: z.literal(false),
+    recordCalls: z.boolean(),
   })
   .strict();
 export type ActivePhoneCallSnapshot = z.infer<typeof activePhoneCallSnapshotSchema>;

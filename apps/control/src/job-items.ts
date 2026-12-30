@@ -25,6 +25,12 @@ export const LOCK_SCREEN: Record<VoiceLocale, Record<JobStatus | "update", strin
     finished: "Un trabajo ha terminado.",
     update: "Abre Overseer para ver esta novedad.",
   },
+  "it-IT": {
+    needs_decision: "Per un lavoro serve una tua decisione.",
+    failed: "Non è stato possibile finire un lavoro.",
+    finished: "Un lavoro è finito.",
+    update: "Apri Overseer per vedere la novità.",
+  },
 };
 
 /** Kept only to look it up: found out of date, or of a request that they called off. */
@@ -159,6 +165,10 @@ const REST: Record<VoiceLocale, Record<"conversation" | "T3 Code", string>> = {
   "es-ES": {
     conversation: "Esto es solo el principio. El resto está en la conversación.",
     "T3 Code": "Esto es solo el principio. El resto está en T3 Code.",
+  },
+  "it-IT": {
+    conversation: "Questo è solo l’inizio. Il resto è nella conversazione.",
+    "T3 Code": "Questo è solo l’inizio. Il resto è su T3 Code.",
   },
 };
 

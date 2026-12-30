@@ -24,7 +24,7 @@ function written(texts: object, path = ""): [string, string][] {
     const at = path + key;
     if (typeof text === "string") return [[at, text]];
     if (typeof text !== "function") return written(text, `${at}.`);
-    const isOfList = at === "outcome.and" || at === "outcome.quotes";
+    const isOfList = at === "outcome.and" || at === "outcome.quotes" || at === "question.confirm";
     if (isOfList) return [[at, text(["uno", "dos", "tres"])]];
     if (at === "payment.checking")
       return [true, false].map((isBooked) => [`${at} ${isBooked}`, text("uno", { isBooked })]);
@@ -71,14 +71,17 @@ test("names what is open one after the other", () => {
 /** One errand of a Spanish and one of an English owner in the same Overseer. */
 function owners(
   errand: Partial<Parameters<Ledger["phoneErrands"]["createErrand"]>[0]>,
-  zones: Pick<OutboundErrandOrchestratorOptions, "timeZone" | "ownerTimeZone"> = {},
+  options: Pick<
+    OutboundErrandOrchestratorOptions,
+    "timeZone" | "ownerTimeZone" | "phoneLineControl"
+  > = {},
 ) {
   const ledger = new Ledger(":memory:");
   const chats: { sessionId?: string | undefined; text: string }[] = [];
   const errands = new OutboundErrandOrchestrator({
     store: ledger.phoneErrands,
     now: () => now,
-    ...zones,
+    ...options,
     schedulerIntervalMs: 0,
     getPhoneLineSettings: () => ledger.phoneLineSettings(),
     ownerLocale: (sessionId) => (sessionId === "spanish" ? "es-ES" : "en"),
@@ -138,8 +141,15 @@ describe("each owner reads in their own language", () => {
   });
 
   test("that a restart cut off a call", () => {
-    const { errands, item } = owners({ state: "active", activePhoneSessionId: "phone" });
+    const { errands, chats, item } = owners({ state: "active", activePhoneSessionId: "phone" });
     errands.recoverOnStartup();
+    expect(chats).toContainEqual({
+      sessionId: "spanish",
+      text: `Óptica Sur — Llamada interrumpida
+- Objetivo: Preguntar por las gafas
+- Número: ${phone}
+- Notas: ${errandTexts("es-ES").inbox.cutOffOnCall}`,
+    });
     expect(item("spanish")).toMatchObject({
       title: "Óptica Sur — Llamada interrumpida",
       summary: errandTexts("es-ES").inbox.cutOffOnCall,
@@ -151,6 +161,82 @@ describe("each owner reads in their own language", () => {
       summary: errandTexts("en").inbox.cutOffOnCall,
       actions: [{ id: "open", label: "Open" }],
     });
+  });
+
+  test("what a call asks them, with nothing around it that is meant for the models", async () => {
+    const { errands, chats } = owners(
+      { state: "confirmed" },
+      {
+        phoneLineControl: {
+          snapshot: () => ({
+            connected: true,
+            deviceId: "line",
+            callState: null,
+            updatedAt: null,
+          }),
+          isCellularCallInProgress: () => false,
+          onCallStateChange: () => () => {},
+          placeCall: async () => ({ ok: true, commandId: "call", timestamp: now.toISOString() }),
+        },
+      },
+    );
+    const placed = await errands.executeOutboundErrand("spanish", {
+      goal: "Reservar una mesa",
+      venueName: "Taberna del Mar",
+      phoneNumber: "+34960000001",
+    });
+    expect(placed.status).toBe("dialing");
+    errands.claimPendingOutboundCall({
+      phoneSessionId: "call",
+      dialedNumber: "+34960000001",
+      callDirection: "outbound",
+    });
+    for (const [summary, question] of [
+      ["Solo queda la terraza.", "¿Te vale la terraza?"],
+      ["¿Te vale la terraza?", "¿Te vale la terraza?"],
+      ["", ""],
+    ] as const)
+      await errands.handleOwnerEscalation({
+        escalationId: crypto.randomUUID(),
+        sessionId: "call",
+        summary,
+        question,
+        urgency: summary ? "high" : "normal",
+        createdAt: now.toISOString(),
+      });
+    expect(chats).toEqual([
+      {
+        sessionId: "spanish",
+        text: "Pregunta urgente sobre la llamada a Taberna del Mar:\nSolo queda la terraza.\n¿Te vale la terraza?",
+      },
+      {
+        sessionId: "spanish",
+        text: "Pregunta urgente sobre la llamada a Taberna del Mar:\n¿Te vale la terraza?",
+      },
+      {
+        sessionId: "spanish",
+        text: "Pregunta sobre la llamada a Taberna del Mar:\nEsto necesita tu decisión.\nDime cómo sigo.",
+      },
+    ]);
+  });
+
+  test("what is missing before a call", async () => {
+    const { errands, chats } = owners({ state: "confirmed" });
+    for (const sessionId of ["spanish", "english"])
+      await errands.executeOutboundErrand(sessionId, {
+        goal: "Reservar una mesa",
+        venueName: "Taberna del Mar",
+      });
+    expect(chats).toEqual([
+      {
+        sessionId: "spanish",
+        text: "Pregunta sobre la llamada a Taberna del Mar:\nAntes de llamar a Taberna del Mar (Reservar una mesa): no he podido averiguar todo lo que necesito.\n¿Me confirmas el teléfono de Taberna del Mar para que pueda llamar?",
+      },
+      {
+        sessionId: "english",
+        text: "Question about the call to Taberna del Mar:\nBefore calling Taberna del Mar (Reservar una mesa), I could not find out everything I need.\nCould you confirm the phone number for Taberna del Mar so I can place the call?",
+      },
+    ]);
   });
 
   test("that they called it off, in the words that they tapped", async () => {
@@ -253,4 +339,21 @@ describe("each owner reads in their own language", () => {
       "Outside business hours; scheduled to dial at Wed, 23 Dec 2026, 03:00 (America/New_York).",
     );
   });
+});
+
+test("Italian reports use a weekday naturally even when it is Sunday", () => {
+  const day = "domenica 3 gennaio";
+  const texts = errandTexts("it-IT");
+  expect(texts.appointment.saved(day)).toBe(
+    "L’appuntamento di domenica 3 gennaio è nel tuo calendario.",
+  );
+  expect(texts.answered.callsAt("Da Gino", day)).toBe(
+    "Ho la tua risposta e chiamerò Da Gino domenica 3 gennaio.",
+  );
+  expect(texts.inbox.lineAway(day)).toBe(
+    "La linea telefonica non è disponibile da domenica 3 gennaio.",
+  );
+  expect(goalTexts("it-IT").call.callback(day)).toBe(
+    "Se non richiamano, controllo domenica 3 gennaio",
+  );
 });

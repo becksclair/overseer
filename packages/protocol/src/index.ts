@@ -135,6 +135,7 @@ export {
   desktopSpeechSchema,
 } from "./desktop-speech.ts";
 export { OWNER_SPEECH_INTERVAL_MS, ownerSpeechSchema, type OwnerSpeech } from "./owner-speech.ts";
+export { phoneHoldSchema, type PhoneHold } from "./phone-hold.ts";
 
 export {
   actionApprovalControlMessageSchema,
@@ -742,6 +743,11 @@ export {
   cardItemKey,
   ownerMessageEventId,
   phoneInboxSnapshotSchema,
+  recordingRequestSchema,
+  recordingResultSchema,
+  type RecordingApi,
+  type RecordingRequest,
+  type RecordingResult,
   phoneInboxWsRequestSchema,
   phoneInboxWsResponseSchema,
   deviceHealthReportSchema,
@@ -1340,7 +1346,7 @@ export const OWNER_PERSONA_FOR: Readonly<Record<string, { id: string; name: stri
   {
     "kate-public": { id: "sky", name: "Kate" },
     "marta-public": { id: "marta", name: "Marta" },
-    "renata-public": { id: "sky", name: "Kate" },
+    "renata-public": { id: "renata", name: "Renata" },
   };
 
 export const SETTINGS_CAPABILITIES_BASE = {
@@ -1820,6 +1826,19 @@ export const personaSummarySchema = z
   })
   .strict();
 export type PersonaSummary = z.infer<typeof personaSummarySchema>;
+
+/** Installed apps reject a whole settings catalog, history page or session over an
+ * unknown optional language tag. The persona ID is enough to recover Italian. */
+export function personaLanguageField(language?: PersonaSummary["language"]) {
+  return language && language !== "it-IT" ? { language } : {};
+}
+
+export function personaSummaryLanguage(persona?: PersonaSummary) {
+  return (
+    persona?.language ??
+    (persona?.id === "renata" || persona?.id === "renata-public" ? "it-IT" : undefined)
+  );
+}
 
 /** What each voice provider needs to start a call as the session's persona. */
 export const livePersonaConfigurationSchema = z.discriminatedUnion("provider", [
@@ -2476,6 +2495,8 @@ const eventPayloadSchemas = {
   TaskCompleted: z.object({
     summary: z.string().optional(),
     forVoice: z.string().min(1).optional(),
+    /** The work answered that it has nothing to tell the owner, so they get no word of its end. */
+    isSilent: z.literal(true).optional(),
   }),
   TaskFailed: z.object({
     code: z.string().min(1),
@@ -3171,6 +3192,8 @@ export const owningClientSessionSchema = z
     callCalendar: z.literal(1).optional(),
     callCalendarAnswers: z.literal(1).optional(),
     ownerSpeech: z.literal(1).optional(),
+    phoneHold: z.literal(1).optional(),
+    phoneCallAlerts: z.literal(1).optional(),
   })
   .strict();
 

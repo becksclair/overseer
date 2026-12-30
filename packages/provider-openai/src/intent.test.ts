@@ -1449,6 +1449,38 @@ test("what changes something that is saved for the owner is work, however it was
   expect(JSON.stringify(bodies)).toContain("Order the Heron on Fridays.");
 });
 
+// On calls a plan moved in passing, and a bare "Ah", started work at 0.35 to 0.43.
+test.each([
+  ["none", {}],
+  ["offer", {}],
+  ["acknowledge", { desktopMode: "on" }],
+  ["hangup", { allowHangup: true }],
+] as const)(
+  "a doubt whether something saved changes makes no work of what is taken for talk, as %s",
+  async (choice, on) => {
+    const input = { kept: [], ...on };
+    const talk = await judgeChangesKept(choice, { choice: "no", confidence: 0.9 }, input).verdict;
+    const at = (confidence: number) =>
+      judgeChangesKept(choice, { choice: "yes", confidence }, input).verdict;
+    expect(await at(0.43)).toBe(talk);
+    expect(await at(0.52)).toBe("delegate");
+  },
+);
+
+test("the same doubt still counts beside what is taken for a stop", async () => {
+  let isLasting = false;
+  const { verdict } = judgeChangesKept(
+    "cancel",
+    { choice: "yes", confidence: 0.35 },
+    {
+      kept: ["Order the Heron on Fridays."],
+      activeTask: "Send Nora the letter",
+      onLasting: () => (isLasting = true),
+    },
+  );
+  expect([await verdict, isLasting]).toEqual(["steer", true]);
+});
+
 /** All that the judge is sent with a turn. */
 const sentWith = async (input: Partial<TurnIntentRequest>) => {
   const { verdict, bodies } = judgeChangesKept("none", { choice: "no", confidence: 0.9 }, input);
@@ -2046,6 +2078,24 @@ test("a promise is judged beside what runs and what is done", async () => {
   const done = await promiseQuestion({ askedEarlier: [], done: ["Water at six"] });
   expect(done).toContain("done by now");
   for (const text of [both, done]) expect(text).not.toContain(NONE);
+});
+
+/** What it makes of her word that something gets done, once the call is over. */
+async function afterTheCall(left: { choice: string; confidence: number }) {
+  const { bodies, fetcher } = answering([{ choice: "takes_on", confidence: 0.9 }, left]);
+  const isPromised = await createPromiseJudge({ apiKey: "dummy-key", fetch: fetcher })({
+    said: "Hang up now.",
+    reply: "I'll hang up.",
+    askedEarlier: [],
+    isCallOver: true,
+  });
+  expect(bodies).toMatchObject([{ questions: [{ name: "takes_on" }, { name: "left" }] }]);
+  return isPromised;
+}
+test("once the call is over, a promise to end it is met, and in doubt a job is not lost", async () => {
+  expect(await afterTheCall({ choice: "nothing", confidence: 0.9 })).toBe(false);
+  expect(await afterTheCall({ choice: "nothing", confidence: 0.6 })).toBe(true);
+  expect(await afterTheCall({ choice: "more", confidence: 0.9 })).toBe(true);
 });
 
 test("only a rule that the owner wants themselves is changed, and a failure is not taken for a no", async () => {

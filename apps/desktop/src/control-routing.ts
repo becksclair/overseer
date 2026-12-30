@@ -101,3 +101,14 @@ export function controlHttpBaseUrl(route: DesktopControlRoute): URL {
   url.pathname = "/";
   return url;
 }
+
+export async function desktopServiceOnline(
+  get: (path: string) => Promise<{ available: boolean; body?: unknown }>,
+): Promise<boolean> {
+  const health = await get("/health?authenticated=1");
+  const body = health.body as { ok?: unknown; authenticated?: unknown } | undefined;
+  if (!health.available || body?.ok !== true) return false;
+  // Older daemons ignore the query and return public health even for a rejected token.
+  if (body.authenticated === undefined) return (await get("/v1/settings/defaults")).available;
+  return body.authenticated === true;
+}

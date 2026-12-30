@@ -9,7 +9,7 @@ import {
   type PhonesForCalls,
   type VoiceLocale,
 } from "@overseer/protocol";
-import { ownerLanguage } from "./caller-messages.ts";
+import { ownerLanguage } from "./card-language.ts";
 import { note } from "./diagnostic-note.ts";
 import type { Ledger } from "./ledger.ts";
 import { canPlaceCalls, isPaired } from "./phone-pairing.ts";
@@ -68,6 +68,31 @@ const MISSING = {
     no_sim: "No tiene ninguna SIM ni eSIM activa.",
     airplane_mode: "Está en modo avión.",
   },
+  "it-IT": {
+    unreachable:
+      "Non riesco a collegarmi al telefono né a riattivarlo da qui. Apri Overseer su quel telefono.",
+    companion_mode_off:
+      "Le chiamate dell’assistente sono disattivate. Apri Overseer su quel telefono e attivale nelle impostazioni della linea telefonica.",
+    call_permission_missing:
+      "Overseer non ha il permesso di telefonare. Apri Overseer su quel telefono e autorizza le chiamate.",
+    shizuku_not_running:
+      "Shizuku è fermo, come dopo ogni riavvio del telefono. Apri Shizuku su quel telefono e avvialo.",
+    shizuku_permission_required:
+      "Overseer non ha ancora il permesso di usare Shizuku. Apri Overseer su quel telefono e autorizzalo.",
+    native_audio_unavailable:
+      "L’assistente non ha accesso all’audio delle chiamate. Apri Overseer su quel telefono e controlla le impostazioni della linea telefonica.",
+    precise_call_observer_unavailable:
+      "Non riesco a capire quando rispondono. Apri Shizuku su quel telefono e controlla che sia in esecuzione e che Overseer abbia il permesso di usarlo.",
+    role_dialer_not_held:
+      "Overseer non è l’app predefinita per le chiamate. Impostala come predefinita su quel telefono.",
+    role_conflict:
+      "Overseer è l’app predefinita per le chiamate, anche se l’avevi scelta solo per chiamare. Ripristina l’app predefinita di quel telefono.",
+    vocalis_headset_disconnected: "Le cuffie per l’audio delle chiamate non sono collegate.",
+    vocalis_gateway_unhealthy: "Il servizio audio delle cuffie non è attivo.",
+    no_viable_audio_path: "L’assistente non ha accesso all’audio delle chiamate.",
+    no_sim: "Non ci sono SIM o eSIM attive.",
+    airplane_mode: "È in modalità aereo.",
+  },
 } satisfies Record<VoiceLocale, Record<string, string>>;
 
 /** The service knows better whether it is connected, and Android binds the call service on a call. */
@@ -106,6 +131,18 @@ const NOTICES = {
       `Contestaron la llamada en ${phone}, pero tu asistente no tenía sonido, así que no oyeron nada. Puede que la llamada siga abierta en ese teléfono: habla desde allí o cuelga.`,
     soundLost: (phone: string) =>
       `Tu asistente perdió el sonido de la llamada en ${phone}. Puede que la llamada siga abierta en ese teléfono: sigue tú desde allí o cuelga.`,
+  },
+  "it-IT": {
+    lineName: "il telefono con la tua linea",
+    ownName: "il tuo telefono",
+    skippedTitle: (phone: string) => `Chiamata persa su ${phone}`,
+    skipped: (phone: string) =>
+      `Hanno chiamato su ${phone} e la tua assistente non ha potuto rispondere.`,
+    silentTitle: (phone: string) => `Chiamata senza audio su ${phone}`,
+    neverHeard: (phone: string) =>
+      `La chiamata su ${phone} ha avuto risposta, ma la tua assistente era senza audio e dall’altra parte non hanno sentito niente. La linea potrebbe essere ancora aperta. Parla da quel telefono o riaggancia.`,
+    soundLost: (phone: string) =>
+      `La tua assistente ha perso l’audio della chiamata su ${phone}. La linea potrebbe essere ancora aperta. Continua tu da quel telefono o riaggancia.`,
   },
 } satisfies Record<VoiceLocale, unknown>;
 

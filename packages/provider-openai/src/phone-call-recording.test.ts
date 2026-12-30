@@ -14,6 +14,7 @@ import {
   type LiveDiagnostic,
 } from "./index.ts";
 import type { WorkState } from "./prompts/index.ts";
+import { RESULT_IS_IN } from "./prompts/phone-line.ts";
 
 ownClock();
 
@@ -49,6 +50,8 @@ type GatewayOptions = ConstructorParameters<typeof OpenAiLiveGateway>[0];
 
 type TestCallOptions = {
   recordCalls?: boolean;
+  standardStorage?: boolean;
+  phoneHooks?: Pick<GatewayOptions, "onPhoneRecordingClosed" | "onPhoneRecordingStarted">;
   allowPhoneCallRecording?: boolean;
   sessionChannel?: "standard" | "phone_call";
   callDirection?: "inbound" | "outbound";
@@ -82,7 +85,8 @@ async function setupCall(options: TestCallOptions = {}) {
 
   const gateway = new OpenAiLiveGateway({
     apiKey: "test-key",
-    recordCalls: options.recordCalls,
+    recordCalls: options.standardStorage ?? options.recordCalls,
+    ...options.phoneHooks,
     allowPhoneCallRecording: options.allowPhoneCallRecording,
     timing: {
       recordingPollMs: 2,
@@ -156,6 +160,7 @@ async function setupCall(options: TestCallOptions = {}) {
   });
 
   await gateway.createCall({
+    recordCalls: options.recordCalls,
     voiceSessionId: "sess-phone",
     sdp: "v=0\r\n",
     ...(options.sessionChannel ? { sessionChannel: options.sessionChannel } : {}),
@@ -205,6 +210,30 @@ describe("phone call recording policy", () => {
       expect(contentRequest?.url).toBe(
         "https://api.openai.com/v1/live/sessions/live_phone_1/content",
       );
+    } finally {
+      ctx.gateway.closeAll();
+    }
+  });
+
+  test("a phone recording needs no standard storage and enables no owner forks", async () => {
+    const events: string[] = [];
+    const ctx = await setupCall({
+      recordCalls: true,
+      standardStorage: false,
+      phoneHooks: {
+        onPhoneRecordingStarted: (session, provider) => events.push(session, provider),
+        onPhoneRecordingClosed: (provider) => events.push(provider),
+      },
+      sessionChannel: "phone_call",
+      allowPhoneCallRecording: true,
+    });
+    try {
+      expect(ctx.gateway.recordCallsEnabled).toBe(false);
+      const post = ctx.requests.find((r) => r.url.endsWith("/v1/live/sessions"));
+      expect(post?.body?.session).toMatchObject({ store: true });
+      ctx.gateway.closeCall("sess-phone");
+      expect(events).toEqual(["sess-phone", "live_phone_1", "live_phone_1"]);
+      expect(ctx.recordings).toHaveLength(0);
     } finally {
       ctx.gateway.closeAll();
     }
@@ -808,6 +837,22 @@ describe("direct phone-call function events", () => {
     }
   });
 
+  test("greets the owner as in their app when the line is theirs from the start", async () => {
+    const ctx = await setupCall({
+      sessionChannel: "phone_call",
+      callDirection: "inbound",
+      isExternalPhoneSession: () => false,
+    });
+    try {
+      const offer = ctx.requests.find((entry) => entry.url.endsWith("/v1/live/sessions"));
+      const input = JSON.stringify(offer?.body);
+      expect(input).toContain("for someone you know");
+      expect(input).not.toContain(openAiPrompts("en").phoneCallConnectGreeting);
+    } finally {
+      ctx.gateway.closeAll();
+    }
+  });
+
   test("dispatches unlocked phone_call delegations to operator without owner-chat classifier holdback", async () => {
     let classifyCalls = 0;
     const ctx = await setupCall({
@@ -1192,8 +1237,9 @@ describe("direct phone-call function events", () => {
           output,
           request: `Tuesday at eleven is taken.\n${handoff}`,
         });
-        // What makes her speak is the end of the result itself.
-        expect(told().at(-1)).toContain(String(output.summary).slice(-11));
+        // All of it is hers to know, and none of it is given to her to say.
+        expect(given().join("\n")).toContain(String(output.summary).slice(-11));
+        expect(told().at(-1)).toBe(RESULT_IS_IN.en);
         const before = given().length;
         for (const usage_ratio of [0.92, 0.31])
           socket.emit({

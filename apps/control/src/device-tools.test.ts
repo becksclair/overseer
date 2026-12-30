@@ -5,7 +5,12 @@ import {
   type PhoneAction,
   type PhoneResult,
 } from "./device-tools.ts";
-import { googlePlaceHours, googlePlaceSearch, photonPlaceSearch } from "./phone-places.ts";
+import {
+  googlePlaceClock,
+  googlePlaceHours,
+  googlePlaceSearch,
+  photonPlaceSearch,
+} from "./phone-places.ts";
 
 const session = "caller";
 const coords = { latitude: 40.421, longitude: -3.701 };
@@ -454,6 +459,70 @@ describe("operator phone tools", () => {
         }),
       ).toBe(`Next seven days, Monday: ${hours}; Monday: 9 AM – 6 PM`);
     }
+  });
+
+  test("what is open now goes by the clock of the place, also past midnight there", async () => {
+    // Last night's special hours, until 3, are no longer in the week that begins today.
+    const bar = {
+      displayName: { text: "Loom Bar" },
+      location: coords,
+      timeZone: { id: "Pacific/Auckland" },
+      regularOpeningHours: { weekdayDescriptions: ["Friday: 6:00 PM – 1:00 AM"] },
+      currentOpeningHours: { openNow: true, nextCloseTime: "2026-12-31T14:00:00Z" },
+    };
+    const shut = { openNow: false, nextOpenTime: "2027-01-02T05:00:00Z" };
+    const search = googlePlaceSearch(
+      "fixture",
+      (async () =>
+        Response.json({
+          places: [bar, { ...bar, currentOpeningHours: shut }],
+        })) as unknown as typeof fetch,
+      () => Date.parse("2026-12-31T12:30:00Z"),
+    );
+    const there = { timeZone: "Pacific/Auckland", localTime: "Friday 2027-01-01 01:30 UTC+13:00" };
+    expect(await search("Loom Bar", undefined, undefined, undefined, true)).toMatchObject([
+      { ...there, openNow: "Open until Friday 2027-01-01 03:00 UTC+13:00" },
+      { ...there, openNow: "Closed until Saturday 2027-01-02 18:00 UTC+13:00" },
+    ]);
+  });
+
+  test.each([
+    ["back", "2026-10-25T00:30:00Z", "02:30 UTC+02:00", "2026-10-25T01:30:00Z", "02:30 UTC+01:00"],
+    ["ahead", "2026-03-29T00:30:00Z", "01:30 UTC+01:00", "2026-03-29T01:30:00Z", "03:30 UTC+02:00"],
+  ])("an hour is an hour on the night the clocks go %s", (_, at, now, closes, until) => {
+    const day = `Sunday ${at.slice(0, 10)}`;
+    const bar = {
+      timeZone: { id: "Europe/Madrid" },
+      currentOpeningHours: { openNow: true, nextCloseTime: closes },
+    };
+    expect(googlePlaceClock(bar, Date.parse(at))).toEqual({
+      timeZone: "Europe/Madrid",
+      localTime: `${day} ${now}`,
+      openNow: `Open until ${day} ${until}`,
+    });
+  });
+
+  test("a place is still found when its clock cannot be read", async () => {
+    const place = { displayName: { text: "Loom Bar" }, location: coords };
+    const places = [
+      {
+        ...place,
+        timeZone: { id: "Mars/Olympus" },
+        currentOpeningHours: { openNow: true, nextCloseTime: "2026-12-31T14:00:00Z" },
+      },
+      {
+        ...place,
+        timeZone: { id: "Europe/Madrid" },
+        currentOpeningHours: { openNow: false, nextOpenTime: "soon" },
+      },
+    ];
+    const search = googlePlaceSearch("fixture", (async () =>
+      Response.json({ places })) as unknown as typeof fetch);
+    const [unknown, malformed] = await search("Loom Bar", undefined, undefined, undefined, true);
+    expect(unknown).toMatchObject({ name: "Loom Bar", openNow: "Open" });
+    expect(unknown).not.toHaveProperty("timeZone");
+    expect(unknown).not.toHaveProperty("localTime");
+    expect(malformed).toMatchObject({ timeZone: "Europe/Madrid", openNow: "Closed" });
   });
 
   test("a special date without listed hours is not an ordinary Monday", () => {

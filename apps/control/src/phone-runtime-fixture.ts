@@ -172,6 +172,7 @@ export class FakePhoneRealtime implements Realtime {
 
   readonly active = new Set<string>();
   finishPhoneSpeech?: Realtime["finishPhoneSpeech"];
+  hangUpFailed?: Realtime["hangUpFailed"];
   phoneRequest?: Realtime["phoneRequest"];
   analysisModeCalls = 0;
 
@@ -285,6 +286,11 @@ export function toolDefinition(name: string) {
     description: `Fixture tool ${name}`,
     inputSchema: z.strictObject({}),
   };
+}
+
+export function choosePersona(ledger: Ledger, persona_id: string) {
+  const { revision, settings } = ledger.defaultSettings();
+  ledger.updateDefaultSettings(revision, { ...settings, persona_id });
 }
 
 export async function putPhoneLineSettings(

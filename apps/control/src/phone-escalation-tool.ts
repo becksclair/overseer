@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
-import { PHONE_ERRAND_COMMITMENT_ACTIONS } from "@overseer/protocol";
+import { PHONE_ERRAND_COMMITMENT_ACTIONS, type VoiceLocale } from "@overseer/protocol";
 import { z } from "zod";
+import { LANGUAGE_NAMES } from "./card-language.ts";
 import { OUTBOUND_OWNER_ESCALATION_TOOL_NAME } from "./external-phone-policy.ts";
 import {
   applyAsyncScrubber,
+  cardsIn,
   scrubPersonalData,
   type AsyncPersonalDataScrubber,
   type PersonalDataScrubOptions,
@@ -104,6 +106,10 @@ export const phoneErrandProposalSchema = z
   );
 export type PhoneErrandProposal = z.infer<typeof phoneErrandProposalSchema>;
 
+/** The venue and the owner may be speaking different languages on this turn. */
+export const ownerQuestionGuidance = (language: VoiceLocale) =>
+  `Write both summary and question in escalate_to_owner in ${LANGUAGE_NAMES[language]}. The owner reads these fields directly. Keep speaking the language of the call with the venue.`;
+
 export const escalateToOwnerArgsSchema = z.strictObject({
   summary: boundedText(500),
   question: boundedText(500),
@@ -146,7 +152,11 @@ export type OwnerPhoneEscalationHandler = (
 export type BindOwnerEscalationToolOptions = {
   sessionId: string;
   isAuthorized: () => boolean;
+  /** What the owner reads. The call can be in another language. */
+  ownerLanguage: VoiceLocale;
   onEscalate: OwnerPhoneEscalationHandler;
+  /** All that both sides have said so far. */
+  saidOnCall?: () => string;
   extraSecrets?: PersonalDataScrubOptions["extraSecrets"];
   extraScrubber?: PersonalDataScrubOptions["extraScrubber"];
   asyncScrubber?: AsyncPersonalDataScrubber;
@@ -173,9 +183,11 @@ const unavailable = {
 
 async function cleanField(
   raw: string,
+  reportOf: PersonalDataScrubOptions["reportOf"],
   options: Pick<BindOwnerEscalationToolOptions, "extraSecrets" | "extraScrubber" | "asyncScrubber">,
 ): Promise<string> {
   const syncScrubbed = scrubPersonalData(raw, {
+    reportOf,
     extraSecrets: options.extraSecrets,
     extraScrubber: options.extraScrubber,
   });
@@ -225,6 +237,7 @@ export function bindOwnerEscalationTool(
           "During an outbound errand call, escalate to Bex a concrete decision or a critical detail that is in none of the places you can look " +
           "(for example an unexpected fee, a deposit, a time beyond what Bex left open, or a preference that is written nowhere). " +
           "Provide a concise summary of what happened and the specific question for Bex. " +
+          `Bex reads all of it in ${LANGUAGE_NAMES[options.ownerLanguage]}, whatever language the call is in. ` +
           "When the venue makes an offer, also submit it as a complete structured proposal. Bex's standing " +
           "policy may authorize it immediately. State every term in the summary and question too. For a goal booking include booking. / Para una reserva de un objetivo incluye booking con la oferta completa y si encaja en el encargo.",
         inputSchema: escalateToOwnerArgsSchema,
@@ -238,11 +251,12 @@ export function bindOwnerEscalationTool(
       const parsed = escalateToOwnerArgsSchema.safeParse(rawArgs);
       if (!parsed.success) return invalid;
 
-      const summary = await cleanField(parsed.data.summary, options);
-      const question = await cleanField(parsed.data.question, options);
-      const proposal =
-        parsed.data.proposal &&
-        (await cleanProposal(parsed.data.proposal, (raw) => cleanField(raw, options)));
+      // The owner reads all that the place said, codes too.
+      const cards = cardsIn(`${options.saidOnCall?.() ?? ""} ${JSON.stringify(parsed.data)}`);
+      const clean = (raw: string) => cleanField(raw, cards, options);
+      const summary = await clean(parsed.data.summary);
+      const question = await clean(parsed.data.question);
+      const proposal = parsed.data.proposal && (await cleanProposal(parsed.data.proposal, clean));
       if (!current()) return stale;
       if (!summary || !question) return invalid;
 

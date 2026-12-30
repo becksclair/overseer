@@ -7,6 +7,7 @@ import { liveContextFixtureSchema } from "./live-context-briefing.ts";
 import {
   FakePhoneRealtime,
   openCall,
+  choosePersona,
   putPhoneLineSettings,
   settledTurn,
 } from "./phone-runtime-fixture.ts";
@@ -38,8 +39,10 @@ export function dayWith(title: string) {
 
 /** The owner's call on their phone line, or with `onApp` the same call from their desktop app. */
 export async function setup({
+  personaId,
   onApp = false,
-  unlock = !onApp,
+  asks = true,
+  unlock = asks && !onApp,
   hangBeforeWork = false,
   from = line.callerNumber,
   device,
@@ -47,7 +50,10 @@ export async function setup({
   extra,
   before,
 }: {
+  personaId?: string;
   onApp?: boolean;
+  /** The owner's number is not enough, so that the line waits for the passphrase. */
+  asks?: boolean;
   unlock?: boolean;
   hangBeforeWork?: boolean;
   /** The number that calls. The line stays locked for any but the owner's. */
@@ -74,6 +80,7 @@ export async function setup({
     { isOn: true },
   );
   const { runtime, ledger } = work;
+  if (personaId) choosePersona(ledger, personaId);
   enrollPhone(ledger, "pocket");
   const { socket } = await work.owner("chat", "pocket", {
     draftCards: 1,
@@ -88,7 +95,8 @@ export async function setup({
   await putPhoneLineSettings(runtime, {
     ownerPhoneNumbers: [line.callerNumber],
     ownerNumberTestBypass: false,
-    ownerPassphrase: passphrase,
+    askOwnerPassphrase: asks,
+    ownerPassphrase: asks ? passphrase : null,
   });
   const sessionId = onApp ? "mac" : lineSession;
   const clientId = device && phoneClient(device);
@@ -165,6 +173,21 @@ export async function setup({
   };
 }
 
+export const RULE = "Read out ferry times by the hour of departure.";
+/** Changes the owner's standing rules in Settings, as the first of them if there is one. */
+export async function saveRule(
+  { runtime, ledger }: Awaited<ReturnType<typeof startTypedWork>>,
+  text: string,
+) {
+  const [old] = ledger.standingInstructions.list();
+  const change = old
+    ? { action: "update", id: old.id, revision: old.revision, text }
+    : { action: "add", text };
+  const url = `http://127.0.0.1:${runtime.port}/v1/settings/standing-instructions`;
+  const saved = await fetch(url, { method: "PUT", body: JSON.stringify(change) });
+  expect(saved.ok).toBe(true);
+}
+
 export type LiveAppend = { type: string; event_id: string; content: string };
 
 /** The same with the real gateway, which hears what they and she say. */
@@ -173,11 +196,13 @@ export async function incoming(
   onApp = false,
   from?: string,
   live: Partial<LiveGatewayOptions> & {
+    personaId?: string;
     /** What the service does with an append. */
     onAppend?: (append: LiveAppend, answer: (isTaken: boolean) => void) => void;
+    asks?: boolean;
   } = {},
 ) {
-  const { onAppend, ...options } = live;
+  const { onAppend, personaId, asks, ...options } = live;
   let receive!: (data: string) => void;
   let created = 0;
   let runtime!: Awaited<ReturnType<typeof startTypedWork>>["runtime"];
@@ -219,7 +244,7 @@ export async function incoming(
     onError: (error) => errors.push(error),
     ...options,
   });
-  const result = await setup({ onApp, unlock: false, from, gateway, extra });
+  const result = await setup({ onApp, asks, unlock: false, from, gateway, extra, personaId });
   runtime = result.work.runtime;
   const emit = (event: object) =>
     receive(JSON.stringify({ event_id: crypto.randomUUID(), ...event }));

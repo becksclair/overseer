@@ -454,6 +454,8 @@ test.each([
   "<nothing-to-add>",
   "**<nothing-to-add></nothing-to-add>**",
   "</nothing-to-add>",
+  "<\u200bnothing-to-add/>",
+  "**<nothing\u2060-to-\u00adadd\u200d /\ufeff></ nothing-to-add\u200b>**",
 ])("nothing of the mark reaches the owner (%j)", (mark) => {
   expect(addsNothing(mark)).toBe(true);
   expect(withoutMark(mark)).toBe("");

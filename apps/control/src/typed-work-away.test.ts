@@ -304,11 +304,18 @@ test("a card that a restart of the daemon ends sends nothing, and they are told 
 
 describe("what still ends typed work or its card while the owner is away", () => {
   test("Cancel, after they return", async () => {
-    const away = await leftWithCard();
+    // The file card can outlive the request. Keep the request waiting so there is work to cancel.
+    const away = await leftWithCard([waitsAgain]);
+    await until(
+      () => away.requests.some(({ got }) => got.startsWith("wait_agent ")),
+      "the second wait",
+    );
     const back = await away.open();
+    expect(away.state("send")).toBe("active");
     back.cancel("send");
-    await until(() => away.state("send") === "cancelled");
-    await until(() => away.waiting() === undefined);
+    await until(() => away.state("send") === "cancelled", "the request to be cancelled");
+    await until(() => away.waiting() === undefined, "the card to be withdrawn");
+    expect(back.socket.errors).toEqual([]);
     expect(
       away.ledger.replay(away.sessionId, 0).events.find(({ type }) => type === "TaskCancelled")
         ?.payload,

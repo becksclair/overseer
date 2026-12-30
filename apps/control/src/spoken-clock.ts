@@ -5,6 +5,11 @@ export type SpokenLocalDateTime = {
   resolvedZone?: string;
 };
 
+export const spokenTime = (instant: number, timeZone: string, locale = "en-GB") =>
+  new Intl.DateTimeFormat(locale, { timeZone, dateStyle: "full", timeStyle: "short" }).format(
+    instant,
+  );
+
 function resolveHostTimeZone(): string | undefined {
   try {
     return Intl.DateTimeFormat().resolvedOptions().timeZone || undefined;
@@ -27,6 +32,12 @@ export function formatNaturalSpokenTime(
   const hour12 = hour % 12 || 12;
   const clock = min === 0 ? String(hour12) : `${hour12}:${String(min).padStart(2, "0")}`;
 
+  if (locale === "it-IT") {
+    if (!min && !hour) return "mezzanotte";
+    if (!min && hour === 12) return "mezzogiorno";
+    const hourName = hour === 1 ? "l’una" : hour === 0 ? "mezzanotte" : `le ${hour}`;
+    return min ? `${hourName} e ${min}` : hourName;
+  }
   if (locale === "es-ES") {
     if (hour === 0 && min === 0) return "medianoche";
     const article = hour12 === 1 ? "la" : "las";
@@ -73,7 +84,7 @@ export function formatSpokenLocalDateTime(
   } = {},
 ): SpokenLocalDateTime {
   const locale: VoiceLocale = options.locale ?? "en";
-  const dateLocale = locale === "es-ES" ? "es-ES" : "en-US";
+  const dateLocale = locale === "en" ? "en-US" : locale;
   const hostZone = resolveHostTimeZone();
   const preferredZone = options.timeZone || hostZone;
   const safeMs = Number.isFinite(nowMs) ? nowMs : Date.now();

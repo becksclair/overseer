@@ -7,8 +7,14 @@ import {
   type OperatorResult,
   type OperatorToolBinding,
 } from "@overseer/operator-contract";
-import { joinSources, type PhoneInboxItem, type Sources } from "@overseer/protocol";
+import {
+  joinSources,
+  type PhoneInboxItem,
+  type Sources,
+  type VoiceLocale,
+} from "@overseer/protocol";
 import { z } from "zod";
+import { spokenWithOwner } from "./card-language.ts";
 import { note } from "./diagnostic-note.ts";
 import type { Heard } from "./heard-on-call.ts";
 
@@ -90,6 +96,8 @@ type OwnPostsOptions = {
   ) => Promise<OperatorContract>;
   /** What each run is given besides: how she writes and the owner's rules. */
   context: (sessionId: string) => Pick<OperatorDispatchContext, "isChat" | "standingInstructions">;
+  /** What she speaks with the owner in this session. */
+  language: (sessionId: string) => VoiceLocale;
   /** What she answered since the interruption, as much as history can still show her. */
   answersSince: (sessionId: string, after: number) => { texts: string[]; sources: Sources };
   /** What she wrote unasked and they have not read yet, as much as history can still show her. */
@@ -533,7 +541,11 @@ export class OwnPosts {
       {
         ...context,
         standingInstructions: () =>
-          [questions ? QUESTIONS : DELIVERY, context.standingInstructions?.()]
+          [
+            questions ? QUESTIONS : DELIVERY,
+            spokenWithOwner(this.options.language(sessionId)),
+            context.standingInstructions?.(),
+          ]
             .filter(Boolean)
             .join("\n\n"),
         // Read when the turn begins, so it covers everything that has ended by then.
@@ -563,8 +575,11 @@ export class OwnPosts {
     const given = turn.given;
     const allSources = works.map(({ sources = "unknown" }) => sources);
     const unread = this.options.unread?.(turn.sessionId);
-    turn.unread = unread?.messages ?? [];
-    if (unread?.messages.length) allSources.push(unread.sources);
+    // The answer of a work that she is given here comes with it.
+    turn.unread = (unread?.messages ?? []).filter(
+      ({ id }) => !works.some((work) => work.id === id),
+    );
+    if (turn.unread.length) allSources.push(unread!.sources);
     // Each line is JSON, so no text in it can end the block.
     const lines = works.map((work) => {
       const { id, about, status, outcome, stillOpen, heardBefore, forThread } = work;

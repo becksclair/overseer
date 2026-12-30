@@ -6,7 +6,7 @@ import {
   type VoiceLocale,
   type WhatsAppAudio,
 } from "@overseer/protocol";
-import { ownerLanguage } from "./caller-messages.ts";
+import { ownerLanguage } from "./card-language.ts";
 import type { Ledger } from "./ledger.ts";
 import { ledgerHint } from "./ledger-hint.ts";
 import { type Clock, clockIn } from "./owner-clock.ts";
@@ -362,6 +362,11 @@ const TEXTS = {
     title: "WhatsApp · No se ha podido enviar",
     summary: "No se ha podido enviar un mensaje. Revisa el borrador antes de volver a intentarlo.",
     lockScreen: "Abre Overseer para ver una novedad de WhatsApp.",
+  },
+  "it-IT": {
+    title: "WhatsApp · Invio non riuscito",
+    summary: "Non è stato possibile inviare un messaggio. Controlla la bozza prima di riprovare.",
+    lockScreen: "Apri Overseer per vedere una novità su WhatsApp.",
   },
 } satisfies Record<VoiceLocale, unknown>;
 
