@@ -6183,10 +6183,13 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
     const earlier = (key: EarlierTerm) =>
       previousTerms?.[key]
         ? [
-            { value: "unchanged", description: "Earlier term still applies" },
+            {
+              value: "unchanged",
+              description: "Earlier term still applies, including when repeated",
+            },
             {
               value: "withdrawn",
-              description: "Earlier term no longer applies, even without replacement",
+              description: "Earlier term dropped without a replacement",
             },
           ]
         : [];
@@ -6216,7 +6219,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
       const venueTurns = turns.flatMap((t, i) => (t.speaker === "venue" ? [i] : []));
       const citations = venueTurns.map((index) => ({
         value: "turn_" + index,
-        description: "venue turn " + index,
+        description: "New or changed value in venue turn " + index,
       }));
       const handoffTurns = venueTurns.length > 1 ? venueTurns : [];
       // Bind the basis to the exact candidate in one choice. Independent
@@ -6619,15 +6622,14 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
         const p = answer?.probabilities;
         const known = previousTerms?.[field] !== undefined;
         // An unmentioned term and an unchanged one have the same effect.
+        const unchanged = (p?.none ?? 0) + (p?.unchanged ?? 0);
         const keep =
           known &&
           (answer?.choice === "none" || answer?.choice === "unchanged") &&
-          (p?.none ?? 0) + (p?.unchanged ?? 0) >= 0.75;
-        // Multiple turns can give the same answer. Replacing an existing one needs stronger evidence.
-        const cited =
-          answer?.choice.startsWith("turn_") &&
-          (p?.none ?? 1 - confidence) + (p?.withdrawn ?? 0) + (p?.unchanged ?? 0) <=
-            (known ? 0.25 : 0.5);
+          unchanged >= 0.75;
+        // Multiple turns can give the same answer. Withdrawal and replacement both end the old term.
+        const changed = p?.none === undefined ? confidence + (p?.withdrawn ?? 0) : 1 - unchanged;
+        const cited = answer?.choice.startsWith("turn_") && changed >= (known ? 0.75 : 0.5);
         if (confidence < 0.75 && !keep && !cited) {
           checkTerms.push(field);
           return false;

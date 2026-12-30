@@ -113,20 +113,22 @@ export type PhoneOutcomeExtraction = Readonly<{
 }>;
 
 // Only fixed field labels can cross the public callback boundary.
-const answerLabels = {
-  price: "price",
-  etaOrTime: "pickup time",
-  date: "appointment date",
-  confirmationReference: "reference number",
-  partNumber: "part number",
-} as const satisfies Record<string, MissingAnswer>;
-type AnswerKey = keyof typeof answerLabels;
+const answerFields = {
+  price: { field: "price", label: "price" },
+  etaOrTime: { field: "eta_or_time", label: "pickup time" },
+  date: { field: "date", label: "appointment date" },
+  confirmationReference: { field: "confirmation_ref", label: "reference number" },
+  partNumber: { field: "part_number", label: "part number" },
+} as const satisfies Record<string, { field: SpeakerAttributedFactField; label: MissingAnswer }>;
+type AnswerKey = keyof typeof answerFields;
+const answerKeys = Object.keys(answerFields) as AnswerKey[];
+const isAnswerKey = (key: string): key is AnswerKey => Object.hasOwn(answerFields, key);
 
 /** How an answer is called: a venue that is asked for a date is asked for an appointment. */
 const answerLabel = (key: AnswerKey, isAppointment: boolean): MissingAnswer => {
   if (isAppointment && key === "etaOrTime") return "appointment time";
   if (isAppointment && key === "confirmationReference") return "confirmation code";
-  return answerLabels[key];
+  return answerFields[key].label;
 };
 
 const DEFAULT_CALLBACK_WINDOW_MS = 4 * 60 * 60 * 1000;
@@ -276,12 +278,18 @@ const timeWords = {
 type Appointment = Pick<PhoneOutcomeExtractionContext, "ownerLocale" | "zone">;
 const inZone = (hour: string, { zone }: Appointment) => (zone ? `${hour} (${zone})` : hour);
 
-// A time the review could cite but the clock reader could not render is evidence for the
-// next call only. The sentence can include other terms that have since changed.
-const quotedTime = (terms?: PhoneErrandAcceptedTerms | null) =>
-  terms?.facts?.find(
-    (f) => f.field === "eta_or_time" && f.provenance.sourceLabel === "quoted_time",
-  );
+// A citation answers a question for the plan and the next review. Never use the full
+// sentence as a current term in a report. It may also mention a price that has changed.
+export function answeredTerms(terms?: PhoneErrandAcceptedTerms | null) {
+  const answers = { ...terms };
+  for (const key of answerKeys) {
+    const quote = terms?.facts?.find(
+      (f) => f.field === answerFields[key].field && f.provenance.sourceLabel === "quoted_answer",
+    );
+    if (quote) answers[key] ??= quote.value;
+  }
+  return answers;
+}
 
 /** Apply the same withdrawals when counting answers and when saving them. */
 function remainingTerms(
@@ -294,9 +302,11 @@ function remainingTerms(
   const kept = { ...earlier };
   // Older summaries repeat the two conditions as a single string.
   if (kept.terms === [kept.minimum, kept.notice].filter(Boolean).join(" · ")) delete kept.terms;
-  for (const field of withdrawnTerms ?? []) delete kept[field];
-  if (withdrawnTerms?.includes("etaOrTime"))
-    kept.facts = kept.facts?.filter((f) => f.field !== "eta_or_time");
+  for (const key of withdrawnTerms ?? []) {
+    delete kept[key];
+    if (isAnswerKey(key) && kept.facts)
+      kept.facts = kept.facts.filter((f) => f.field !== answerFields[key].field);
+  }
   if (price ? !isSamePrice(price, earlier.price) : withdrawnTerms?.includes("price")) {
     for (const kind of conditionKinds) if (!unchanged?.includes(kind)) delete kept[kind];
   }
@@ -831,9 +841,7 @@ export function reviewEvidence(
     facts: _facts,
     summary: _summary,
     ...previousTerms
-  } = remainingTerms(context.previousTerms) ?? {};
-  const time = quotedTime(context.previousTerms);
-  if (time) previousTerms.etaOrTime = time.value;
+  } = answeredTerms(remainingTerms(context.previousTerms));
   const fields = new Set([...(mandate?.requested ?? []), ...Object.keys(previousTerms)]) as Set<
     keyof typeof previousTerms
   >;
@@ -920,7 +928,7 @@ export function extractSpeakerAttributedOutcome(
   const turns = extractTranscriptTurns(events, observedAt);
 
   const fields = context.mandate?.requested ?? [];
-  const requested = fields.filter((key): key is AnswerKey => Object.hasOwn(answerLabels, key));
+  const requested = fields.filter(isAnswerKey);
   const appointment = requested.includes("date");
   const transactional = context.mandate?.action === "transaction";
   const venueLanguage = context.review?.venueLanguage;
@@ -1293,11 +1301,10 @@ export function extractSpeakerAttributedOutcome(
     partNumber: partNumberFact?.value,
   };
   const quoted = cited.some((key) => !answers[key as AnswerKey]);
-  if (!answers.etaOrTime) answers.etaOrTime = quotedTime(previousTerms)?.value;
+  const prior = answeredTerms(previousTerms);
   const missing: MissingAnswer[] = requested
     .filter(
-      (key) =>
-        !answers[key] && !previousTerms?.[key] && turns[stated?.[key] ?? -1]?.speaker !== "venue",
+      (key) => !answers[key] && !prior[key] && turns[stated?.[key] ?? -1]?.speaker !== "venue",
     )
     .map((key) => answerLabel(key, appointment));
   if (isHourOpen)
@@ -1633,28 +1640,30 @@ export function extractSpeakerAttributedOutcome(
     return none && !concern && verdict !== "callback" ? "none" : "possible";
   })();
 
-  if (
-    timeTurn?.speaker === "venue" &&
-    !etaOrTime &&
-    isReviewed &&
-    (classification === "pending_callback" || classification === "partial")
-  ) {
-    const sourceId = `${sessionTag}:turn:${timeTurn.turnIndex}`;
-    const quote = context.scrubbedTurns?.[timeTurn.turnIndex]?.text;
-    // A longer turn stays in full in the original report. Keep its citation in the bounded fact.
-    venueAcceptedFacts.push({
-      field: "eta_or_time",
-      value: quote && quote.length <= 400 ? quote : sourceId,
-      speaker: "venue",
-      turnIndex: timeTurn.turnIndex,
-      acceptedByVenue: true,
-      provenance: {
-        sourceKind: "external_claim",
-        sourceId,
-        sourceLabel: "quoted_time",
-        observedAt: timeTurn.observedAt,
-      },
-    });
+  if (classification === "pending_callback" || classification === "partial") {
+    for (const key of answerKeys) {
+      const turn = turns[stated?.[key] ?? -1];
+      if (turn?.speaker !== "venue" || answers[key]) continue;
+      if ((key === "date" || key === "etaOrTime") && !isReviewed) continue;
+      if (key === "price" && conflictingOffer) continue;
+      if (key === "confirmationReference" && (doubtful.length || takenBack.length)) continue;
+      const sourceId = `${sessionTag}:turn:${turn.turnIndex}`;
+      const quote = context.scrubbedTurns?.[turn.turnIndex]?.text;
+      // A longer turn stays in full in the original report. Keep its citation in the bounded fact.
+      venueAcceptedFacts.push({
+        field: answerFields[key].field,
+        value: quote && quote.length <= 400 ? quote : sourceId,
+        speaker: "venue",
+        turnIndex: turn.turnIndex,
+        acceptedByVenue: true,
+        provenance: {
+          sourceKind: "external_claim",
+          sourceId,
+          sourceLabel: "quoted_answer",
+          observedAt: turn.observedAt,
+        },
+      });
+    }
   }
   const acceptedTerms: PhoneErrandAcceptedTerms = {
     ...(reference ? { confirmationReference: reference } : {}),
@@ -1744,11 +1753,7 @@ export function mergeAcceptedTerms(
   const current = {
     confirmation_ref: merged.confirmationReference,
     date: merged.date,
-    eta_or_time:
-      merged.etaOrTime ??
-      (incoming.classification === "confirmed" || incoming.classification === "declined"
-        ? undefined
-        : quotedTime(existing)?.value),
+    eta_or_time: merged.etaOrTime,
     price: merged.price,
     part_number: merged.partNumber,
     address: merged.address,
@@ -1758,9 +1763,13 @@ export function mergeAcceptedTerms(
     decline_reason: undefined,
   };
   const prevFacts =
-    existing?.facts?.filter(
-      ({ field, value }) =>
-        current[field] === value || (field === "terms" && (minimum === value || notice === value)),
+    existing?.facts?.filter(({ field, value, provenance }) =>
+      provenance.sourceLabel === "quoted_answer"
+        ? !current[field] &&
+          incoming.classification !== "confirmed" &&
+          incoming.classification !== "declined"
+        : current[field] === value ||
+          (field === "terms" && (minimum === value || notice === value)),
     ) ?? [];
   const mergedFacts = [...prevFacts, ...(incoming.acceptedTerms.facts ?? [])].slice(-64);
   const text = errandTexts(ownerLocale).outcome;

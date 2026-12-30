@@ -19,6 +19,7 @@ import type { CallBack, CallBackReader } from "./callback-reader.ts";
 import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
 import { renderPointerIndex } from "./context-pointers.ts";
 import { errandTexts } from "./errand-texts.ts";
+import { remainingFacts } from "./phone-errand-plan.ts";
 import { Ledger } from "./ledger.ts";
 import { summarizeNowFollowups } from "./live-context-briefing.ts";
 import {
@@ -4993,47 +4994,64 @@ describe("an answer belongs to its call", () => {
     },
   );
 
+  const longDay = "Friday works. " + "We are waiting for the part. ".repeat(13) + "Call Sam.";
   test.each([
-    ["en", "It is ready at 5 pm. I will ring with the price.", "It is £45."],
-    ["en", "It is ready at half past five.", "It is £45."],
-    ["es-ES", "Está lista mañana por la tarde.", "Son 45 euros."],
-    ["es-ES", "Está lista a las cinco y media.", "Son 45 euros."],
-    ["it-IT", "È pronta alle 17:30.", "Sono 45 euro."],
-    ["en", "It should be £35, ready at 5 pm, I'll check the price.", "Actually, it is £45."],
+    ["en", "etaOrTime", "It is ready at 5 pm. I will ring with the price.", "It is £45.", false],
+    ["en", "etaOrTime", "It is ready at half past five.", "It is £45.", false],
+    ["es-ES", "etaOrTime", "Está lista mañana por la tarde.", "Son 45 euros.", false],
+    ["es-ES", "etaOrTime", "Está lista a las cinco y media.", "Son 45 euros.", false],
+    ["it-IT", "etaOrTime", "È pronta alle 17:30.", "Sono 45 euro.", false],
+    [
+      "en",
+      "etaOrTime",
+      "It should be £35, ready at 5 pm, I'll check the price.",
+      "Actually, it is £45.",
+      false,
+    ],
+    ["en", "date", "It will be ready on Friday.", "It is £45.", false],
+    ["es-ES", "date", "Estará lista el viernes.", "Son 45 euros.", false],
+    ["it-IT", "date", "Sarà pronta venerdì.", "Sono 45 euro.", false],
+    ["en", "etaOrTime", "Ready at 5 pm.", "It is £45 but 5 pm is off.", true],
+    ["en", "date", longDay, "It is £45.", false],
+    ["en", "date", longDay + " Thanks.", "It is £45.", false],
   ] as const)(
-    "a time given in %s still counts on the call with the price (%#)",
-    async (language, one, two) => {
-      const { orch, ring, chats } = callbackFixture(
-        ["etaOrTime", "price"],
-        { one, two },
-        async (input) => {
-          if (input.turns[0]?.text === one)
-            return reviewed(language, "answered", { stated_etaOrTime: ["turn_0", 0.55] })(input);
-          expect(input.previousTerms?.etaOrTime).toContain(one);
-          return reviewed(language, "answered", {
-            quote: ["price_0", 1],
-            stated_etaOrTime: ["none", 0.6, { none: 0.6, unchanged: 0.4 }],
-          })(input);
-        },
-      );
+    "an answer in %s to %s counts until withdrawn (%#)",
+    async (language, key, one, two, withdrawal) => {
+      const field = "stated_" + key;
+      const { orch, ring, chats } = callbackFixture([key, "price"], { one, two }, async (input) => {
+        if (input.turns[0]?.text === one)
+          return reviewed(language, "answered", { [field]: ["turn_0", 0.55] })(input);
+        expect(input.previousTerms?.[key]).toContain(one.length > 400 ? "one:turn:0" : one);
+        return reviewed(language, "answered", {
+          quote: ["price_0", 1],
+          [field]: withdrawal ? ["withdrawn", 1] : ["none", 0.6, { none: 0.6, unchanged: 0.4 }],
+        })(input);
+      });
       await ring("one", language);
-      expect(orch.getErrand("job")?.state).toBe("awaiting_venue_callback");
+      const pending = orch.getErrand("job")!;
+      expect(pending.state).toBe("awaiting_venue_callback");
+      expect(remainingFacts(pending)).toEqual(["price"]);
       expect(chats[0]?.text).toContain(one);
       await ring("two", language);
-      const job = orch.getErrand("job");
-      expect(job?.state).toBe("confirmed");
-      expect(JSON.stringify(job?.acceptedTerms)).not.toContain(one);
+      const job = orch.getErrand("job")!;
+      expect(job.state).toBe(withdrawal ? "awaiting_venue_callback" : "confirmed");
+      if (withdrawal) expect(remainingFacts(job)).toEqual([key]);
+      expect(JSON.stringify(job.acceptedTerms)).not.toContain(one);
       expect(chats[1]?.text).toContain(two);
       expect(chats[1]?.text).not.toContain(one);
       expect(chats[1]?.text).not.toContain("£35");
     },
   );
 
-  test.each(["withdrawn", "unchanged"])("an unsure %s leaves the time to check", async (choice) => {
+  test.each([
+    ["withdrawn", 0.51, { withdrawn: 0.51, none: 0.49 }],
+    ["unchanged", 0.51, { unchanged: 0.51, withdrawn: 0.49 }],
+    ["turn_0", 0.7, { turn_0: 0.7, none: 0.3 }],
+  ] as const)("an unsure %s leaves the time to check", async (choice, confidence, split) => {
     const { orch, ring, chats } = callbackFixture(
       ["etaOrTime"],
       { one: "That might still work." },
-      reviewed("en", "answered", { stated_etaOrTime: [choice, 0.51] }),
+      reviewed("en", "answered", { stated_etaOrTime: [choice, confidence, split] }),
     );
     orch.store.updateErrand("job", { acceptedTerms: { etaOrTime: "17:00" } });
     await ring("one");
@@ -5067,15 +5085,15 @@ describe("an answer belongs to its call", () => {
         commitment: ["none", 1],
         venue_language: ["en", 1],
         stated_price: ["unchanged", 0.6, { unchanged: 0.6, none: 0.4 }],
-        stated_confirmationReference: ["none", 0.6, { none: 0.6, unchanged: 0.4 }],
-        stated_etaOrTime: ["turn_0", 1],
+        stated_confirmationReference: ["unchanged", 0.6, { none: 0.4, unchanged: 0.6 }],
+        stated_etaOrTime: ["turn_0", 0.7, { turn_0: 0.7, withdrawn: 0.3 }],
       },
       asked,
     );
-    const line = "Example Cycles here. Same price as before and pickup at 17:30.";
+    const line = "Example Cycles here about TK-402. Same price as before. Pickup at 17:30 instead.";
     const { orch, ring, chats } = callbackFixture(["price", "etaOrTime"], { one: line }, judge);
     orch.store.updateErrand("job", {
-      acceptedTerms: { price: "45 euros", confirmationReference: "TK-402" },
+      acceptedTerms: { price: "45 euros", confirmationReference: "TK-402", etaOrTime: "16:00" },
     });
     await ring("one", "es-ES");
     expect(
@@ -5092,6 +5110,7 @@ describe("an answer belongs to its call", () => {
       acceptedTerms: { price: "45 euros", confirmationReference: "TK-402" },
     });
     expect(chats[0]?.text).toContain("17:30");
+    expect(chats[0]?.text).not.toMatch(/16:00|Please check/u);
     expect(chats[0]?.text).toContain("45 euros");
   });
   test("an unreviewed correction is reported without the earlier time as a current term", async () => {
