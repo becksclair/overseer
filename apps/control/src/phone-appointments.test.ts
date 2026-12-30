@@ -252,6 +252,46 @@ test.each(["she waits", "she has gone on"])(
   },
 );
 
+test("what the phone has not taken or not been allowed to do is dropped with the sharing", async () => {
+  await using f = fixture(() => ({ kind: "notAllowed" }));
+  await f.upload();
+  await f.appointments.save(optician);
+  f.phone.isOn = false;
+  await f.appointments.save({ ...optician, title: "Dentist" });
+  // The phone sends its calendar again after a change, while something else has come up.
+  f.phone.app = "?days=1&saves=later";
+  await f.upload();
+  expect(f.phone.asked).toMatchObject([{ appointment: optician }]);
+  await f.upload(false);
+  expect(f.told.filter((_, index) => index % 3 === 0)).toEqual([
+    '"Optician" could not be saved to your calendar after all.',
+    '"Dentist" could not be saved to your calendar after all.',
+  ]);
+  expect(f.appointments.open(f.device)).toEqual([]);
+});
+
+test("one that comes up while the phone sends its calendar again can still be stopped", async () => {
+  await using f = fixture();
+  await f.upload();
+  f.phone.app = "?days=1&saves=later";
+  const refreshed = Promise.withResolvers<void>();
+  const phones = () => [{ id: f.device, token: "fixture", displayName: "Fixture" }];
+  const appointments = new PhoneAppointments(
+    f.ledger.database,
+    phones,
+    async () => f.upload().then(refreshed.resolve, refreshed.reject),
+    () => new AbortController().signal,
+  );
+  const stopped = new AbortController();
+  const saving = appointments.save(optician, stopped.signal);
+  await refreshed.promise;
+  stopped.abort();
+  await saving;
+  f.phone.app = "?days=1&saves=1";
+  await f.upload();
+  expect(f.phone.asked).toEqual([]);
+});
+
 test("sharing that ends takes along what still waits", async () => {
   await using f = fixture();
   await f.upload();

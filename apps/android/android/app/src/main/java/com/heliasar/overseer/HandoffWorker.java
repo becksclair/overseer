@@ -50,6 +50,8 @@ public final class HandoffWorker extends Worker {
     private static final String SHOWS_CARDS = "?cards=1";
     /** This app can read the calendar for the days that the computer asks for, and save appointments in it. */
     private static final String ANSWERS = "?days=1&saves=1";
+    /** The same app, which takes no more appointments with this upload. */
+    private static final String ANSWERS_DAYS = "?days=1&saves=later";
     /** With exponential backoff from 30 seconds, about four hours of a network that cannot reach Overseer. */
     private static final int INBOX_ATTEMPTS = 10;
     /** Room for as many entries as the inbox can hold, with the full title of every due reminder. */
@@ -249,7 +251,7 @@ public final class HandoffWorker extends Worker {
                 done.add(appointments.answer(toSave.getJSONObject(i)));
             // The calendar can be looked at as soon as it is said to have changed.
             if (!done.isEmpty() && mayAnswer.getAsBoolean())
-                work = request(client, device, DEVICE + "/reading" + ANSWERS, "PUT", changed.read());
+                work = request(client, device, DEVICE + "/reading" + ANSWERS_DAYS, "PUT", changed.read());
             // What was done is true whatever changed meanwhile.
             for (JSONObject outcome : done) request(client, device, DEVICE + "/appointment", "POST", outcome);
             JSONArray asked = work.optJSONArray("asked");

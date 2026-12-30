@@ -5206,14 +5206,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
         const { deviceId } = authenticated;
         const { phoneAppointments } = options;
         // An app from before it could do one of these does not say that it can.
-        const saves = url.searchParams.has("saves");
+        const saves = url.searchParams.get("saves");
         const isShared = update.reading !== null;
         if (accepted.isLatest && !isShared) phoneAppointments?.withdrawn(deviceId);
         if (accepted.isLatest && isShared && !saves) phoneAppointments?.olderApp(deviceId);
         if (!url.searchParams.has("days")) return new Response(null, { status: 204 });
         return json({
           asked: options.phoneReadings.asked(deviceId),
-          ...(saves && {
+          // With "later" it can save them but takes none now, so none counts as sent.
+          ...(saves === "1" && {
             appointments:
               (accepted.isLatest && isShared && phoneAppointments?.open(deviceId)) || [],
           }),

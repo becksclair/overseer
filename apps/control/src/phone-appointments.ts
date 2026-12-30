@@ -225,6 +225,12 @@ export class PhoneAppointments {
 
   answer(device: string, { id, revision, outcome }: z.infer<typeof appointmentAnswer>) {
     if (outcome.kind !== "notAllowed") return this.#settle(device, id, revision, outcome);
+    // It has not done it, so it is as if it had not heard of it yet.
+    this.database
+      .query(
+        "UPDATE phone_appointments SET state = 'waiting' WHERE id = ? AND device_id = ? AND revision = ? AND state = 'sent'",
+      )
+      .run(id, device, revision);
     const waiting = this.#waiting.get(id);
     if (waiting?.device === device && waiting.revision === revision) waiting.answer("notAllowed");
   }
@@ -301,9 +307,9 @@ export class PhoneAppointments {
       // still has to do what was kept before.
       this.database
         .query(
-          "UPDATE phone_appointments SET change = ? WHERE id = ? AND revision = ? AND state = 'waiting'",
+          "UPDATE phone_appointments SET change = ?, state = ? WHERE id = ? AND revision = ? AND state = 'waiting'",
         )
-        .run(before?.change ?? null, id, revision);
+        .run(before?.change ?? null, before?.state ?? "waiting", id, revision);
       throw error;
     } finally {
       if (this.#waiting.get(id) === waiting) this.#waiting.delete(id);

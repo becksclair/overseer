@@ -90,7 +90,7 @@ public class HandoffDeliveryTest {
             return asked;
         });
         assertEquals(List.of("save", "read"), order);
-        assertEquals(List.of("PUT /v1/android/devices/self/reading?days=1&saves=1 " + changed,
+        assertEquals(List.of("PUT /v1/android/devices/self/reading?days=1&saves=later " + changed,
             "POST /v1/android/devices/self/appointment {\"id\":\"one\"}",
             "POST /v1/android/devices/self/calendar-days {\"id\":\"day\"}"), events.subList(1, events.size()));
     }
