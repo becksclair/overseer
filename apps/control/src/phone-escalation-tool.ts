@@ -109,6 +109,13 @@ export const escalateToOwnerArgsSchema = z.strictObject({
   question: boundedText(500),
   proposal: phoneErrandProposalSchema.optional(),
   urgency: escalateToOwnerUrgencySchema.optional(),
+  usefulUntil: z
+    .string()
+    .max(40)
+    .optional()
+    .describe(
+      "Bex may answer days later. When a yes would come too late, as local time of the venue (YYYY-MM-DDTHH:mm): the start of the table or appointment, or the end of the day if there is no hour. Omit if the question is not about a date.",
+    ),
 });
 
 export type OwnerPhoneEscalation = Readonly<{
@@ -118,6 +125,8 @@ export type OwnerPhoneEscalation = Readonly<{
   question: string;
   proposal?: PhoneErrandProposal;
   urgency: EscalateToOwnerUrgency;
+  /** As the model wrote it. */
+  usefulUntil?: string | undefined;
   createdAt: string;
 }>;
 
@@ -238,6 +247,7 @@ export function bindOwnerEscalationTool(
         question,
         ...(proposal ? { proposal } : {}),
         urgency,
+        usefulUntil: parsed.data.usefulUntil,
         createdAt: now().toISOString(),
       };
 

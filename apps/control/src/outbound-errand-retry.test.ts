@@ -9,6 +9,7 @@ import type { EventEnvelope, PhoneErrandPolicy } from "@overseer/protocol";
 import { Ledger } from "./ledger.ts";
 import { OutboundErrandOrchestrator } from "./outbound-errand.ts";
 import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
+import { zonedClockParts } from "./phone-errand-policy.ts";
 import { PhoneLineControlBridge, PhoneLineControlError } from "./phone-line-control.ts";
 
 ownClock();
@@ -106,13 +107,18 @@ function start(
       dialedNumber,
       callDirection: "outbound",
     });
-  const askOwner = (phoneSessionId: string, question = "¿Aceptas la mesa de las 21:15?") =>
+  const askOwner = (
+    phoneSessionId: string,
+    question = "¿Aceptas la mesa de las 21:15?",
+    usefulUntil?: string,
+  ) =>
     errands.handleOwnerEscalation({
       escalationId: `ask-${phoneSessionId}`,
       sessionId: phoneSessionId,
       summary: question,
       question,
       urgency: "normal",
+      usefulUntil,
       createdAt: clock.now,
     });
   const turns = (phoneSessionId: string, lines: string[]) =>
@@ -189,7 +195,33 @@ const noCommitment = (): ErrandReview => ({
 const untilMorning = {
   businessHoursWindow: { openMinuteOfDay: 540, closeMinuteOfDay: 1200, timezone: "Europe/Madrid" },
 };
+/** Of the machine, which stands in for the line's. */
+const LOCAL = Intl.DateTimeFormat().resolvedOptions().timeZone;
 const offer = ["V Solo me queda a las 21:15.", "A Lo consulto y os digo."];
+
+/** They were called on 23 December at 19:00, and only wrote down the question. */
+async function questionLeft(policy?: object, usefulUntil?: string) {
+  const line = start({ review: noCommitment });
+  const errandId = await line.place(policy);
+  line.answerCall("first");
+  await line.askOwner("first", undefined, usefulUntil);
+  await line.hangUp("first", ...offer);
+  const card = line.ledger.phoneErrands.getPendingDecisionCardForErrand(errandId)!;
+  const tap = (selectedOptionId = "yes", clientRequestId = "tap") =>
+    line.errands.answerDecisionCard({
+      cardId: card.cardId,
+      revision: card.revision,
+      singleUseNonce: card.singleUseNonce,
+      clientRequestId,
+      selectedOptionId,
+    });
+  const at = async (now: string) => {
+    line.clock.now = now;
+    await line.errands.processScheduledWork();
+  };
+  const state = () => line.ledger.phoneErrands.getErrand(errandId)!;
+  return { ...line, errandId, card, tap, at, state };
+}
 
 describe("a Yes to the question a call left behind", () => {
   const changed = { verdict: "changed", evidence: 0 } as const;
@@ -244,6 +276,117 @@ describe("a Yes to the question a call left behind", () => {
     expect(checkStatusFirst).toBe(expected === "status");
     expect(brief.mandate?.action).toBe(expected === "status" ? "status" : "transaction");
     expect(brief.renderedPrompt).toContain("¿Aceptas la mesa de las 21:15?");
+  });
+
+  describe("that comes days later", () => {
+    test("calls back like an early one, with the day the offer was made", async () => {
+      const line = await questionLeft();
+      await line.at("2027-01-20T11:00:00.000Z");
+      expect(line.ledger.phoneErrands.listPendingDecisionCards()).toHaveLength(1);
+      expect(await line.tap()).toMatchObject({ status: "accepted", resumed: true });
+      expect(line.dialed).toHaveLength(2);
+      const { renderedPrompt } = line.followUp().brief;
+      expect(renderedPrompt).toContain("¿Aceptas la mesa de las 21:15?");
+      expect(renderedPrompt).toContain("miércoles, 23 de diciembre de 2026");
+      // Whatever she did with it then, she can ask again.
+      line.answerCall("second");
+      await line.askOwner("second", "Ya no queda. ¿Te va bien a las 22:00?");
+      expect(line.ledger.phoneErrands.listPendingDecisionCards()).toMatchObject([
+        { revision: 2, question: "Ya no queda. ¿Te va bien a las 22:00?" },
+      ]);
+    });
+
+    test.each([
+      ["at its opening time", untilMorning, "2027-01-20T03:00:00.000Z", "2027-01-20T08:00:00.000Z"],
+      ["by day if nobody knows its hours", undefined, "2027-01-20T03:00:00.000Z", 1],
+    ])("waits at night and calls %s", async (_name, policy, tapped, due) => {
+      const line = await questionLeft(policy);
+      await line.at(tapped);
+      expect(await line.tap()).toMatchObject({ status: "accepted", resumed: true });
+      expect(line.dialed).toHaveLength(1);
+      const { nextRetryAt } = line.state();
+      if (typeof due === "string") expect(nextRetryAt).toBe(due);
+      else {
+        const { hour } = zonedClockParts(new Date(nextRetryAt!), LOCAL);
+        expect(hour).toBe(10);
+      }
+      await line.at(nextRetryAt!);
+      expect(line.dialed).toHaveLength(2);
+    });
+
+    test("closes the question instead of calling once the date has passed", async () => {
+      const line = await questionLeft(untilMorning, "2026-12-25T21:15");
+      await line.at("2026-12-26T11:00:00.000Z");
+      // It still waits for them, and says so itself when they answer.
+      expect(line.ledger.phoneErrands.listPendingDecisionCards()).toHaveLength(1);
+      const answered = await line.tap();
+      expect(answered).toMatchObject({ ok: true, status: "expired", card: { state: "expired" } });
+      expect(answered.note).toMatch(/^This was about .*25 Dec 2026.*, which has passed\./);
+      expect(line.dialed).toHaveLength(1);
+      expect(line.state().state).toBe("cancelled");
+      expect(line.ledger.phoneErrands.getInboxSnapshot(line.clock.now)).toMatchObject({
+        pendingDecisions: [],
+      });
+      expect(line.inbox().some(({ summary }) => summary === answered.note)).toBe(true);
+      expect((await line.tap("yes", "again")).note).toBe(answered.note!);
+    });
+
+    test("closes it as well if the date passes before the venue opens", async () => {
+      const line = await questionLeft(untilMorning, "2026-12-24T08:30");
+      await line.at("2026-12-23T22:00:00.000Z");
+      const answered = await line.tap();
+      expect(answered.status).toBe("expired");
+      expect(answered.note).toContain("can only be called from");
+      expect((await line.tap("yes", "again")).note).toBe(
+        "This errand was cancelled, so your answer was not used.",
+      );
+      expect(line.dialed).toHaveLength(1);
+    });
+
+    test.each([
+      ["a no, whatever the date", "no", "2026-12-25T21:15"],
+      ["a yes if the date was over as she asked", "yes", "2025-12-25T21:15"],
+      ["a yes if nobody can read the date", "yes", "Friday"],
+    ])("takes %s", async (_name, reply, usefulUntil) => {
+      const line = await questionLeft(untilMorning, usefulUntil);
+      await line.at("2026-12-28T11:00:00.000Z");
+      expect((await line.tap(reply)).status).toBe("accepted");
+      expect(line.dialed).toHaveLength(reply === "no" ? 1 : 2);
+    });
+
+    test("says what became of a question that is over", async () => {
+      const line = await questionLeft();
+      const { phoneErrands } = line.ledger;
+      await line.at("2027-01-20T11:00:00.000Z");
+      const newer = phoneErrands.createDecisionCard({
+        ...line.card,
+        cardId: "newer",
+        options: line.card.options,
+      });
+      expect(await line.tap()).toMatchObject({
+        status: "stale",
+        note: "There is a newer question about this errand, so this answer was not used.",
+      });
+      const answer = (selectedOptionId: string, clientRequestId: string) =>
+        line.errands.answerDecisionCard({
+          cardId: newer.cardId,
+          revision: newer.revision,
+          clientRequestId,
+          selectedOptionId,
+        });
+      await answer("no", "first");
+      expect(await answer("yes", "second")).toMatchObject({
+        status: "already_answered",
+        note: "You had already answered this: No, cancel.",
+      });
+      expect(await line.tap()).toMatchObject({
+        status: "stale",
+        note: "This errand was cancelled, so your answer was not used.",
+      });
+      phoneErrands.updateErrand(line.errandId, { state: "confirmed" });
+      expect((await line.tap()).note).toContain("already confirmed");
+      expect(line.dialed).toHaveLength(1);
+    });
   });
 
   test("reports the next call with the offer that was accepted, not only the first request", async () => {

@@ -3,10 +3,46 @@ import type { PhoneErrandPolicy } from "@overseer/protocol";
 import { buildFallbackConstraints } from "./outbound-errand.ts";
 import {
   authorizeProposalByStandingPolicy,
+  callableFrom,
   formatPolicyPromptConstraints,
+  momentOf,
   openingEnds,
 } from "./phone-errand-policy.ts";
 import type { PhoneErrandProposal } from "./phone-escalation-tool.ts";
+
+const inMadrid = (time: string) => new Date(`${time}+01:00`);
+
+describe("when a venue can be called", () => {
+  const zone = "Europe/Madrid";
+  const lunch = inMadrid("2026-12-23T13:00");
+  const lateNight = inMadrid("2026-12-23T23:40");
+  test.each([
+    ["by day", "2026-12-28T12:00", lunch, undefined],
+    ["at night", "2026-12-28T03:00", lunch, "2026-12-28T09:00:00.000Z"],
+    ["in the evening after it closed", "2026-12-28T22:00", lunch, "2026-12-29T09:00:00.000Z"],
+    ["late, as when it answered", "2026-12-28T00:30", lateNight, undefined],
+  ])("%s, if its hours are not known", (_name, now, spokeAt, expected) => {
+    expect(callableFrom(inMadrid(now), undefined, spokeAt, zone)).toBe(expected);
+  });
+
+  test("goes by its hours if they are known", () => {
+    const hours = { openMinuteOfDay: 13 * 60, closeMinuteOfDay: 16 * 60, timezone: zone };
+    const late = inMadrid("2026-12-28T20:00");
+    expect(callableFrom(late, hours, late, zone)).toBe("2026-12-29T12:00:00.000Z");
+    expect(callableFrom(inMadrid("2026-12-28T14:00"), hours, late, zone)).toBeUndefined();
+  });
+});
+
+test.each([
+  ["2026-12-25T21:15", "2026-12-25T20:15:00.000Z"],
+  ["2026-07-25T21:15:30", "2026-07-25T19:15:00.000Z"],
+  ["2026-12-25T21:15:00-05:00", "2026-12-26T02:15:00.000Z"],
+  ["2026-12-25T21:15:00Z", "2026-12-25T21:15:00.000Z"],
+  ["Friday at nine", undefined],
+  [undefined, undefined],
+])("reads %s as the moment that it is at the venue", (written, moment) => {
+  expect(momentOf(written, "Europe/Madrid")).toBe(moment);
+});
 
 const policy: PhoneErrandPolicy = {
   permittedActions: ["purchase"],

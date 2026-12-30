@@ -7,6 +7,7 @@ import type {
 import { AlertCircle, Check, Send, ShieldAlert } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 import { Button } from "./button.tsx";
+import { when } from "./objective-words.ts";
 
 export type PhoneDecisionReplyHandler = (
   card: PhoneDecisionCard,
@@ -316,6 +317,9 @@ export function PhoneDecisionCard({
 
       <p className="phone-decision-card__question" dir="auto">
         {card.question}
+      </p>
+      <p className="phone-decision-card__asked">
+        Asked <time dateTime={card.createdAt}>{when(card.createdAt)}</time>
       </p>
 
       {card.state === "answered" ? (

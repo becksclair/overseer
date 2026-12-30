@@ -48,6 +48,7 @@ import { Button } from "./button.tsx";
 import { ChatMarkdown } from "./chat/timeline.tsx";
 import { WhatsAppAudioPlayer, WhatsAppClips, type LoadWhatsAppClip } from "./whatsapp-audio.tsx";
 import { TRANSCRIPT_ROLE_LABELS } from "./outside-calls.ts";
+import { when } from "./objective-words.ts";
 import { PhoneDecisionCard, type PhoneDecisionReplyHandler } from "./phone-decision-card.tsx";
 import {
   EMPTY_FORM,
@@ -555,6 +556,11 @@ export function PhoneInboxItemCard({
       {isAsked && (
         <p className="phone-inbox__sr-only" role="status">
           {settled}
+        </p>
+      )}
+      {isAsked && (
+        <p className="phone-inbox__asked">
+          Asked <time dateTime={item.createdAt}>{when(item.createdAt)}</time>
         </p>
       )}
       {/* What became of it stands above what the owner had entered and not sent. */}
