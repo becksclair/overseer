@@ -3184,6 +3184,8 @@ export type PhoneMenuVerdict = {
   holds?: MenuKey | undefined;
   /** The other end turned the last key down, and offers the same menu again. */
   isRefused?: boolean | undefined;
+  /** What a machine made of the last key, as one of the choices of `PHONE_MENU_NEXT`, if clear. */
+  next?: string | undefined;
   /** The best key so far and how sure that is, for the host's log. */
   key: string;
   confidence: number;
@@ -3346,12 +3348,12 @@ export function createPhoneMenuJudge(options: DecisionsOptions): PhoneMenuJudge 
     if (!key || !fit || !effect || !menu || !line) return;
     const { another = 0, refused = 0 } = next?.probabilities ?? {};
     const best = MENU_KEYS.find((value) => value === key.choice);
+    const isMachine = line.choice === "machine" && line.confidence >= MENU_CONFIDENCE.line;
     // Whatever this asks for holds of every reading that a key goes out on.
     const canBePressed =
       fit.choice === "exact" &&
       (effect.probabilities.leads ?? 0) >= MENU_CONFIDENCE.effect &&
-      line.choice === "machine" &&
-      line.confidence >= MENU_CONFIDENCE.line &&
+      isMachine &&
       // The rest of a menu that had its key can hold the option for the next question. One that only
       // begins again may have taken the key just now, so that is left to her work.
       (!before.length || another + refused >= MENU_CONFIDENCE.next);
@@ -3368,6 +3370,7 @@ export function createPhoneMenuJudge(options: DecisionsOptions): PhoneMenuJudge 
       press: isClear ? best : undefined,
       holds: isHolding ? best : undefined,
       isRefused: refused > another,
+      next: isMachine && next && next.confidence >= MENU_CONFIDENCE.next ? next.choice : undefined,
       key: key.choice,
       confidence: key.confidence,
       line: line.choice as PhoneMenuVerdict["line"],

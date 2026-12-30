@@ -43,6 +43,8 @@ export type PhoneOutcomeExtractionContext = Readonly<{
   noPickup?: NoPickup | undefined;
   /** Keys that the assistant pressed on the call. */
   keysPressed?: number | undefined;
+  /** Tries in a row that a phone menu had not taken when the call ended. */
+  keysNotTaken?: number | undefined;
   /** null means the post-call review failed. Never infer success in that case. */
   review?: ErrandReview | null;
   /** What her work on the call told the assistant, before the turn with this index. */
@@ -1668,7 +1670,7 @@ export function extractSpeakerAttributedOutcome(
   } else if (classification === "unanswered") {
     if (isMenu || isVoicemail)
       notesParts.push(
-        isMenu ? text.menu(context.keysPressed ?? 0) : text.voicemail,
+        isMenu ? text.menu(context.keysPressed ?? 0, context.keysNotTaken ?? 0) : text.voicemail,
         text.lastHeard(truncateChars(evidence!.text, 300)),
       );
     else notesParts.push(unanswered.notes);
