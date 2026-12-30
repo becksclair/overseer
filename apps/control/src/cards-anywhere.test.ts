@@ -571,17 +571,23 @@ describe("one card has one answer", () => {
 });
 
 /** A card that waits on the phone's screen, and an answer to it that was not sent yet. */
-async function waiting(wait: "spawn" | "answer" = "answer") {
+async function waiting(kind: "unsaved" | "cancellable" = "cancellable") {
   const { work, mac, phone } = await devices();
   const desk = await mac();
   const pocket = await phone();
-  const { approvalId } = await ask(work, desk, wait);
+  // Only a call that could not be saved expires with its run or a restart.
+  if (kind === "unsaved")
+    work.ledger.database.run(`
+      CREATE TRIGGER no_room BEFORE INSERT ON brain_subagent_entries
+      WHEN NEW.kind = 'noted_call' BEGIN SELECT RAISE(ABORT, 'no room'); END
+    `);
+  const { approvalId } = await ask(work, desk, kind === "unsaved" ? "spawn" : "answer");
   return { work, desk, pocket, answer: pocket.approval(await pocket.sees(approvalId)) };
 }
 
 describe("an answer that comes after the card is over does nothing", () => {
-  test("it expired", async () => {
-    const { work, pocket, answer } = await waiting("spawn");
+  test("the unsaved call expired", async () => {
+    const { work, pocket, answer } = await waiting("unsaved");
     setSystemTime(new Date(Date.now() + 1.1 * HOUR));
     await pocket.noneOpen();
     pocket.elsewhere(answer);
@@ -628,8 +634,8 @@ describe("an answer that comes after the card is over does nothing", () => {
     expect(work.received).toEqual([]);
   });
 
-  test("the daemon restarted while it waited", async () => {
-    const { work, answer } = await waiting("spawn");
+  test("the daemon restarted while the unsaved call waited", async () => {
+    const { work, answer } = await waiting("unsaved");
     await work.restart();
     const pocket = await phoneAgain(work);
     pocket.elsewhere(answer);
