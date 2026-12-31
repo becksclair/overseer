@@ -77,6 +77,7 @@ struct OwnerAlertPlanTests {
     movedOrDoneElsewhere()
     neverShownWhileOff()
     resultsAndDecisions()
+    wordsOfTheDaemon()
     print("Owner alert plan tests passed")
   }
 
@@ -163,5 +164,16 @@ struct OwnerAlertPlanTests {
       ])
     lab.sync(current: ["card:c:2"])
     precondition(lab.delivered == ["card:c:2"])
+  }
+
+  static func wordsOfTheDaemon() {
+    var lab = Lab()
+    lab.sync(
+      items:
+        "{\"itemId\":\"a\",\"job\":\"finished\",\"alert\":{\"title\":\"Marta\",\"text\":\"Ya hay limones.\"}}",
+      cards:
+        "{\"cardId\":\"c\",\"revision\":2,\"alert\":{\"title\":\"Marta\",\"text\":\"¿A las nueve?\"}}",
+      current: ["item:a", "card:c:2"])
+    precondition(lab.alerted == ["¿A las nueve?", "Ya hay limones."])
   }
 }

@@ -502,8 +502,8 @@ right up to hang-up, then lock your phone. A job from your call on that line kee
 the session plan, after the call ends. A card that it needs waits in the app for up to an hour, also
 if the line dropped. You can also type a request on any device and close the app.
 
-When the job finishes, fails or needs a decision, [your devices alert you](#get-alerts-on-every-device). The alert says only whether
-a job is done, failed or needs you. Tapping it opens the result in the phone inbox, and
+When the job finishes, fails or needs a decision, [your devices alert you](#get-alerts-on-every-device). The alert says what your assistant wrote about it.
+Tapping it opens the result in the phone inbox, and
 **Open conversation** leads to the whole exchange. The inbox has one row for each request, with all that
 came of it, the newest first. If it left a reminder, a standing rule or a draft, the row begins with how
 that is now. A request that you dropped alerts no device, and what still came of it is there to look up. A result that you were given on the call or already
@@ -527,7 +527,12 @@ reading a result or answering a question on one of them takes the alert down on 
 | iPad, Overseer open                      | Within about five seconds                                                   |                                                                       |
 | iPad, Overseer closed                    | On time, for a reminder that it already knew about                          | For anything newer, until iPadOS lets Overseer refresh or you open it |
 
-The phone that carries the public line stays silent, and so does the watch.
+The phone that carries the public line stays silent. A watch paired with the companion phone mirrors its
+notifications as Android has it set. The Overseer app on the watch adds none of its own.
+
+A notification is titled with who wrote it and shows what they wrote, a question included. Formatting
+becomes plain text, and Android keeps the first 1,024 characters. The whole message is in the app. An app
+or daemon that is not updated yet shows a general sentence instead.
 
 - **Allow notifications** when each device asks. On a Mac that refused, Overseer cannot tell that
   nothing appears.
@@ -536,9 +541,9 @@ The phone that carries the public line stays silent, and so does the watch.
   never does so after you swipe it away. It holds the next 64 reminders.
 - **Quitting Overseer on the Mac that runs the daemon** stops new alerts everywhere, except for the
   reminders that the iPad already knows about.
-- **The lock screen** shows a reminder's title only if the device is set to show notification content
+- **The lock screen** shows what an alert says only if the device is set to show notification content
   there. Many iPads are by default. To hide it, set **Settings > Notifications > Show Previews** to
-  **When Unlocked**. Every other alert uses generic words.
+  **When Unlocked**. On Android, it is the setting for sensitive content on the lock screen.
 
 ### Manage reminders
 
@@ -811,7 +816,7 @@ From a Mac conversation, “send those walking directions to my phone” sends t
 
 To register a phone for handoffs, build its APK with the matching Firebase Android configuration using `OVERSEER_ANDROID_GOOGLE_SERVICES_JSON`, then open Overseer and allow notifications. To wake the phone while locked, set `OVERSEER_FCM_PROJECT_ID` on the daemon and configure Google Application Default Credentials for a sender with `cloudmessaging.messages.create` on that project. Firebase carries an opaque handoff ID. The enrolled phone fetches the destination and acknowledges it through its usual authenticated connection to Overseer. A registered phone can also collect pending directions when Overseer opens.
 
-The same wake brings phone errand results to the phone set as the outbound companion while Overseer is closed there. A finished errand and a decision each post one notification, which opens that result or decision. The daemon counts a result as delivered to a device only after that device reports posting it, and keeps offering it until then or until it expires. The iPad and the Mac fetch the same alerts [without a push](#get-alerts-on-every-device). The lock screen says that an errand has a result or needs a decision, and nothing about it. With sensitive lock screen content hidden in Android's settings, it only says there is an update. A question from a call in progress arrives the same way, and also in another connected chat such as the Mac's. Like the results, it never appears in a chat on the phone set as the full line. It also waits in the phone inbox, with the day it was asked, until you answer it or its errand is over. If no other chat took it and it is still unanswered after the call, Overseer rings your own number, if one is set.
+The same wake brings phone errand results to the phone set as the outbound companion while Overseer is closed there. A finished errand and a decision each post one notification, which opens that result or decision. The daemon counts a result as delivered to a device only after that device reports posting it, and keeps offering it until then or until it expires. The iPad and the Mac fetch the same alerts [without a push](#get-alerts-on-every-device). The notification shows the result or the question itself, which the phone fetches from the daemon and Firebase never carries. With sensitive lock screen content hidden in Android's settings, the lock screen only says there is an update. A question from a call in progress arrives the same way, and also in another connected chat such as the Mac's. Like the results, it never appears in a chat on the phone set as the full line. It also waits in the phone inbox, with the day it was asked, until you answer it or its errand is over. If no other chat took it and it is still unanswered after the call, Overseer rings your own number, if one is set.
 
 To check the path on an unlocked phone, ask Kate to open an HTTPS link. Then ask her to find a nearby business and say “get me walking directions there.” Verify the destination and walking mode in Maps and speak to Kate again while Maps is in front. After switching away from Overseer during the call, a subsequent link or navigation request should offer a tappable notification. On a Mac, ask for walking directions to the same place once with the default and once with “in Apple Maps.”
 

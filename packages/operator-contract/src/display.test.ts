@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { localMediaLinks, readAloudText, spokenRichReply } from "./display.ts";
+import { localMediaLinks, plainText, readAloudText, spokenRichReply } from "./display.ts";
 
 test("Markdown media recognizes embedded files, gallery thumbnails and quoted destinations", () => {
   const text = [
@@ -208,4 +208,25 @@ test("words that are shown as they are are read as they are", () => {
     text: "# 1 *really* | not a table\n\n    see example.org, ok",
     leftOut: false,
   });
+});
+
+test.each([
+  [
+    "## Tomorrow\n\nBring **both** `keys`,\nand *hurry*.",
+    "Tomorrow\n\nBring both keys,\nand hurry.",
+  ],
+  [
+    "See [the menu](https://a.example/b_c) or https://a.example/",
+    "See the menu or https://a.example/",
+  ],
+  ["1. Eggs\n   - six\n2. Milk\n\n- [x] Bread", "1. Eggs\n  • six\n2. Milk\n\n☑ Bread"],
+  [
+    "| Place | Price |\n|---|---:|\n| **Sol**<br>bar | 9 \\| 12 € |",
+    "Place · Price\nSol bar · 9 | 12 €",
+  ],
+  ["> Quoted\n\n---\n\n```sh\nls *\n```", "Quoted\n\nls *"],
+  ["Between $5 and $10, 4 \\* 5, one  \ntwo", "Between $5 and $10, 4 * 5, one\ntwo"],
+  ["```mermaid\ngraph TD\n```\n\n![A lemon](lemon.png)", "A lemon"],
+])("shows Markdown as text: %j", (text, shown) => {
+  expect(plainText(text)).toBe(shown);
 });

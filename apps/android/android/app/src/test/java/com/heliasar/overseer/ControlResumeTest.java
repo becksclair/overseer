@@ -24,6 +24,7 @@ public class ControlResumeTest {
         assertEquals(1, request.getInt("ownerSpeech"));
         assertEquals(1, request.getInt("sceneWatch"));
         assertEquals(1, request.getInt("phoneCallAlerts"));
+        assertEquals(1, request.getInt("inboxAlerts"));
         assertEquals(1, request.getInt("reminderWatch"));
         assertEquals(1, request.getInt("objectiveWatch"));
         assertTrue(call.session(request.put("connectionEpoch", 1), null));

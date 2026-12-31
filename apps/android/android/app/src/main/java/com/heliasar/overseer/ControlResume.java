@@ -50,7 +50,8 @@ final class ControlResume {
             .put("chatRepeatWarnings", 1)
             .put("messageApprovalReasons", 1)
             .put("longApprovalCards", 1).put("approvalCardLanguage", 1).put("approvalFilePreviews", 2).put("draftCards", 1).put("conversationCards", 1)
-            .put("phoneActions", 1).put("intentActions", 1).put("callLocality", 1);
+            .put("phoneActions", 1).put("intentActions", 1).put("callLocality", 1)
+            .put("inboxAlerts", 1);
         if (!visit) message.put("sceneWatch", 1);
         if (!visit) message.put("reminderWatch", 1).put("objectiveWatch", 1);
         message.put("ownerSpeech", 1);

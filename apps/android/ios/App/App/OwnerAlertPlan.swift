@@ -3,8 +3,10 @@ import Foundation
 /// What `GET /v1/alerts` answers. `reminders`, `items` and `pendingDecisions` leave out what this
 /// iPad reported as shown. `due` lists every due reminder, and `scheduled` the next ones.
 struct OwnerAlertList: Decodable {
-  struct Item: Decodable { let itemId: String, errandId: String?, job: String?, kind: String?, lockScreenSummary: String? }
-  struct Card: Decodable { let cardId: String, revision: Int }
+  /// Who wrote and what, as the daemon worded it. An older one leaves it out.
+  struct Alert: Decodable { let title: String, text: String }
+  struct Item: Decodable { let itemId: String, errandId: String?, job: String?, alert: Alert? }
+  struct Card: Decodable { let cardId: String, revision: Int, alert: Alert? }
   struct Reminder: Decodable { let id: String }
   struct Due: Decodable { let id: String, reminderId: String, title: String, dueAt: String }
   struct Slot: Decodable { let reminderId: String, title: String, dueAt: String }
@@ -78,7 +80,7 @@ struct OwnerAlertPlan {
     }
     for card in alerts.pendingDecisions {
       add(
-        "card:\(card.cardId):\(card.revision)", "A phone errand needs your decision.",
+        "card:\(card.cardId):\(card.revision)", card.alert, "A phone errand needs your decision.",
         delivered.union(earlier),
         ["cardId": card.cardId, "revision": card.revision])
     }
@@ -92,8 +94,7 @@ struct OwnerAlertPlan {
           item.errandId == nil
             ? "Open Overseer to review this update." : "A phone errand has a result for you."
         }
-      let notice = item.kind == "assistant_message" ? (item.lockScreenSummary ?? body) : body
-      add("item:" + item.itemId, notice, delivered.union(earlier), ["itemId": item.itemId])
+      add("item:" + item.itemId, item.alert, body, delivered.union(earlier), ["itemId": item.itemId])
     }
     takeDown = delivered.subtracting(keep).sorted()
     disarm = Set(pending.keys).subtracting(keep).sorted()
@@ -101,13 +102,15 @@ struct OwnerAlertPlan {
   }
 
   private mutating func add(
-    _ key: String, _ body: String, _ announced: Set<String>, _ target: [String: Any]
+    _ key: String, _ alert: OwnerAlertList.Alert?, _ body: String, _ announced: Set<String>, _ target: [String: Any]
   ) {
     if announced.contains(key) {
       shown.append(key)
     } else {
       post.append(
-        OwnerAlert(id: key, receipt: key, title: "Overseer", body: body, target: target))
+        OwnerAlert(
+          id: key, receipt: key, title: alert?.title ?? "Overseer", body: alert?.text ?? body,
+          target: target))
     }
   }
 

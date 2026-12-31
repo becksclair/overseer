@@ -4,7 +4,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { until } from "@overseer/test-support";
-import { assistantMessageLink, inboxRowLink, type PhoneInboxItem } from "@overseer/protocol";
+import {
+  assistantMessageLink,
+  DEFAULT_VOICE_SETTINGS,
+  type InboxAlert,
+  inboxRowLink,
+  type PhoneInboxItem,
+  phoneInboxSnapshotSchema,
+} from "@overseer/protocol";
+import { withAlerts } from "./alert-text.ts";
 import { GoogleAuth } from "google-auth-library";
 import { fcmPhoneInboxPush, fcmPhoneRefresh, fcmPhoneTexts } from "./handoff-push.ts";
 import { Ledger } from "./ledger.ts";
@@ -152,28 +160,23 @@ describe("phone inbox delivery to a closed app", () => {
     ]);
   });
 
-  test("the phone gets her message notice and no chat text", () => {
+  test("tells her message from the outcome of a job", () => {
     const ledger = openLedger();
     const deviceId = phone(ledger, "Phone");
     const { inbox } = delivery(ledger, async () => {}, deviceId);
-    const lockScreenSummary = "Mira wrote to you.";
     ledger.phoneErrands.upsertInboxItem(
       result("note", {
         errandId: undefined,
         kind: "job_result",
         deepLink: assistantMessageLink("note", 9),
-        lockScreenSummary,
       }),
     );
     const notices = inbox.pending(deviceId).items;
-    expect(notices).toMatchObject([
-      { itemId: "note", kind: "assistant_message", lockScreenSummary },
-    ]);
-    expect(JSON.stringify(notices)).not.toContain(PRIVATE);
+    expect(notices).toMatchObject([{ itemId: "note", kind: "assistant_message" }]);
     expect(notices[0]!.job).toBeUndefined();
   });
 
-  test("offers a job's result with how it stands, and without private text", () => {
+  test("offers a job's result with how it stands", () => {
     const ledger = openLedger();
     const deviceId = phone(ledger, "Phone");
     const { inbox } = delivery(ledger, async () => {}, deviceId);
@@ -186,14 +189,13 @@ describe("phone inbox delivery to a closed app", () => {
     expect(pending.items.map(({ itemId, job }) => [itemId, job]).toSorted()).toEqual(
       statuses.map((status) => [status, status]).toSorted(),
     );
-    expect(JSON.stringify(pending)).not.toContain(PRIVATE);
 
     inbox.acknowledge(deviceId, ["item:finished"]);
     ledger.phoneErrands.markInboxItemReviewed("failed", "read");
     expect(itemIds(inbox.pending(deviceId))).toEqual(["needs_decision"]);
   });
 
-  test("offers an update that is no result of a job, for which an app has general words", () => {
+  test("offers an update that is no result of a job", () => {
     const ledger = openLedger();
     const deviceId = phone(ledger, "Phone");
     const { inbox } = delivery(ledger, async () => {}, deviceId);
@@ -205,7 +207,7 @@ describe("phone inbox delivery to a closed app", () => {
     expect(items[0]!.job).toBeUndefined();
   });
 
-  test("offers unshown results and decisions without private text, and nothing else", () => {
+  test("offers unshown results and decisions, and nothing else", () => {
     const ledger = openLedger();
     const { inbox } = delivery(ledger, async () => {});
     const card = decision(ledger);
@@ -223,7 +225,6 @@ describe("phone inbox delivery to a closed app", () => {
     expect(pending.pendingDecisions).toMatchObject([
       { cardId: card.cardId, revision: card.revision, state: "pending" },
     ]);
-    expect(JSON.stringify(pending)).not.toContain("PRIVATE");
   });
 
   test("a busy chat cannot push an unread result or a device alert out of the inbox", () => {
@@ -594,7 +595,7 @@ function start() {
   const setCompanion = (outboundCompanionDeviceId: string | null) =>
     setPhones({ outboundCompanionDeviceId });
   /** Opens an owner chat and leaves it connected. */
-  const openChat = async (identity: string, sessionId: string) => {
+  const openChat = async (identity: string, sessionId: string, opening: object = {}) => {
     const socket = new WebSocket(`ws://127.0.0.1:${service.port}/v1/control`, {
       headers: { authorization: identity },
     } as unknown as string[]);
@@ -613,6 +614,7 @@ function start() {
           provider: "openai",
           owner: identity === "admin" ? "desktop" : "android",
           sessionChannel: "standard",
+          ...opening,
         }),
       ),
     );
@@ -952,6 +954,139 @@ describe("a device that needs the owner", () => {
     ]);
     expect((await report(null)).status).toBe(200);
     expect(items()).toEqual([]);
+  });
+});
+
+describe("what a notification says", () => {
+  const NOTIFICATIONS = "/v1/android/devices/self/inbox-notifications";
+  type Alerts = {
+    items: { itemId: string; alert?: InboxAlert }[];
+    pendingDecisions: { alert?: InboxAlert }[];
+  };
+  const said = ({ items, pendingDecisions }: Alerts): Record<string, InboxAlert | undefined> =>
+    Object.fromEntries([
+      ...items.map(({ itemId, alert }) => [itemId, alert]),
+      ...pendingDecisions.map(({ alert }) => ["question", alert]),
+    ]);
+
+  /** A phone whose owner chats with Marta, and what waits for them there. */
+  async function waiting() {
+    const { ledger, device, call, setCompanion, openChat } = start();
+    const { revision } = ledger.defaultSettings();
+    ledger.updateDefaultSettings(revision, { ...DEFAULT_VOICE_SETTINGS, persona_id: "marta" });
+    await setCompanion(device);
+    await openChat(device, "owner-1");
+    const store = errand(ledger);
+    const save = (itemId: string, overrides: Partial<PhoneInboxItem>) =>
+      store.upsertInboxItem(
+        result(itemId, { errandId: undefined, title: "Limones", ...overrides }),
+      );
+    const readOn = async (extra: object) => {
+      const socket = await openChat(device, "owner-1", {
+        type: "resume",
+        afterSequence: 0,
+        ...extra,
+      });
+      const answer = Promise.withResolvers<Alerts>();
+      socket.addEventListener("message", ({ data }) => {
+        const message = JSON.parse(String(data));
+        if (message.type === "phone_inbox.response") answer.resolve(message.snapshot);
+      });
+      socket.send(JSON.stringify({ type: "phone_inbox.request", requestId: "a", action: "get" }));
+      return answer.promise;
+    };
+    return {
+      save,
+      ledger,
+      /** Whatever is due, on whichever device the owner is. */
+      due: () => withAlerts(ledger, delivery(ledger, async () => {}).inbox.fetch("any")),
+      closed: async (): Promise<Alerts> => (await call(device, NOTIFICATIONS)).json(),
+      desktop: async (): Promise<Alerts> =>
+        (await call("admin", `/v1/alerts?desktop=${crypto.randomUUID()}`)).json(),
+      open: () => readOn({ inboxAlerts: 1 }),
+      openOlder: () => readOn({}),
+    };
+  }
+
+  test("is who wrote and what, on a closed and an open phone and on the desktop", async () => {
+    const { save, ledger, due, closed, desktop, open, openOlder } = await waiting();
+    save("message", {
+      kind: "job_result",
+      summary: "Ya hay **limones**, en [La Pepa](https://pepa.example/).\n\n- 2 kg\n- 3 €",
+      deepLink: assistantMessageLink("message", 9),
+    });
+    save("job", {
+      kind: "job_result",
+      summary: "| Sitio | Precio |\n|---|---|\n| **La Pepa** | 3 € |",
+      job: { status: "finished", eventSequence: 4 },
+    });
+    save("failed", {
+      kind: "job_result",
+      summary: "Puede que no haya llegado.",
+      job: { status: "failed" },
+    });
+    save("errand", {
+      errandId: "errand-1",
+      title: "Óptica Sur — Confirmado",
+      summary: "Las gafas están listas.",
+    });
+    ledger.phoneErrands.createDecisionCard({
+      errandId: "errand-1",
+      sessionId: "owner-1",
+      title: "Decisión para Óptica Sur",
+      question: "¿Te va bien a las nueve?",
+      lockScreenPrompt: "Una decisión",
+      allowFreeText: false,
+      urgency: "high",
+      options: [{ id: "yes", label: "Sí", kind: "yes" }],
+    });
+    const all = {
+      message: { title: "Marta", text: "Ya hay limones, en La Pepa.\n\n• 2 kg\n• 3 €" },
+      job: { title: "Marta", text: "Sitio · Precio\nLa Pepa · 3 €" },
+      failed: { title: "Marta", text: "Limones\nPuede que no haya llegado." },
+      errand: { title: "Marta", text: "Óptica Sur — Confirmado\nLas gafas están listas." },
+      question: { title: "Marta", text: "¿Te va bien a las nueve?" },
+    };
+    expect(said(due())).toEqual(all);
+    const { errand: outcome, question } = all;
+    expect(said(await closed())).toEqual({ errand: outcome, question });
+    expect(said(await desktop())).toEqual({ errand: outcome, question });
+
+    // Only an open app announces these. Nobody wrote them in Markdown.
+    save("whatsapp", {
+      kind: "whatsapp",
+      sessionId: undefined,
+      title: "WhatsApp · Mira",
+      summary: "Llego a las *ocho*",
+    });
+    save("quiet", { priority: "normal" });
+    const snapshot = await open();
+    expect(said(snapshot)).toEqual({
+      ...all,
+      whatsapp: { title: "WhatsApp · Mira", text: "Llego a las *ocho*" },
+      quiet: undefined,
+    });
+    expect(phoneInboxSnapshotSchema.parse(snapshot).items).toHaveLength(6);
+    // One that does not ask for it would reject the whole inbox.
+    expect(JSON.stringify(await openOlder())).not.toContain('"alert"');
+  });
+
+  test("ends between two words where Android would cut it, and the inbox keeps all of it", async () => {
+    const { save, ledger, due } = await waiting();
+    const summary = "palabra ".repeat(2_000).trim();
+    save("long", { kind: "job_result", summary });
+    const { text } = due().items[0]!.alert!;
+    expect(text).toEndWith("palabra palabra…");
+    expect(text.length).toBeWithin(1_010, 1_025);
+    expect(ledger.phoneErrands.inboxItem("long")!.summary).toBe(summary);
+  });
+
+  test("names the message if there is nothing in it to read", async () => {
+    const { save, due } = await waiting();
+    save("photo", { kind: "job_result", title: "Marta te ha escrito.", summary: "![](foto.png)" });
+    expect(said(due())).toEqual({
+      photo: { title: "Marta", text: "Marta te ha escrito." },
+    });
   });
 });
 

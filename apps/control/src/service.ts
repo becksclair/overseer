@@ -188,6 +188,7 @@ import {
   textsUpdate,
   type PhoneTexts,
 } from "./phone-texts.ts";
+import { withAlerts } from "./alert-text.ts";
 import { AndroidHandoffs, type HandoffPush, type PhoneLineWakePush } from "./android-handoffs.ts";
 import { callEndedBeforeSave, paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
 import { PhoneInboxDelivery, type PhoneInboxPush } from "./phone-inbox-delivery.ts";
@@ -600,6 +601,8 @@ type ListWatch = { id: string; read: number; seen?: string };
 
 type SocketData = {
   phoneCallAlerts?: boolean;
+  /** The app shows what an alert says. An older one rejects an inbox with that in it. */
+  inboxAlerts?: boolean;
   pendingCallAlert?: () => boolean;
   phoneUnlock?: PhoneUnlockOffer;
   callDevice?: CallDevice;
@@ -5663,7 +5666,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             isLocked: url.searchParams.get("locked") === "1",
           });
           return json({
-            ...inboxDelivery.fetch(recipientId),
+            ...withAlerts(ledger, inboxDelivery.fetch(recipientId)),
             // What the iPad schedules by itself, and how it tells which of it has come due.
             ...(alertPath === alerts && {
               due: ledger.reminders
@@ -7396,6 +7399,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   socket.send(JSON.stringify({ type: "scene.changed", watch }));
               });
             }
+            data.inboxAlerts = value.inboxAlerts === 1;
             data.phoneCallAlerts =
               value.phoneCallAlerts === 1 &&
               !!options.phoneLineLive &&
@@ -8158,6 +8162,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
               }
               return;
             }
+            const partsOf = (snapshot: PhoneInboxSnapshot) =>
+              splitInboxSnapshot(data.inboxAlerts ? withAlerts(ledger, snapshot) : snapshot);
             const access = inboxAccess(data);
             const isCurrent = () => clients.has(socket) && access && inboxAccess(data) === access;
             try {
@@ -8189,7 +8195,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   const snapshot = store.getInboxSnapshot(undefined, "whatsapp");
                   const items = [...cards, ...snapshot.items];
                   const unreadCount = items.filter(({ state }) => state === "unread").length;
-                  for (const part of splitInboxSnapshot({ ...snapshot, items, unreadCount }))
+                  for (const part of partsOf({ ...snapshot, items, unreadCount }))
                     send({ ...envelope, ok: true, action, ...part });
                   return;
                 }
@@ -8216,7 +8222,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                     data.phoneUnlock === challenge,
                 );
                 if (challenge) data.phoneUnlock = challenge;
-                for (const part of splitInboxSnapshot(inboxFor(data.principal).snapshot))
+                for (const part of partsOf(inboxFor(data.principal).snapshot))
                   send({
                     ...envelope,
                     ok: true,

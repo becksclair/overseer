@@ -74,10 +74,7 @@ export class PhoneInboxDelivery {
     },
   ) {}
 
-  /**
-   * What the device still has to show. The title of a reminder is the only private text: the device
-   * shows it on the lock screen only if the owner lets it show private content there.
-   */
+  /** What the device still has to show. `withAlerts` adds what the notifications say. */
   pending(deviceId: string) {
     const posted = this.#posted(deviceId);
     const onlyCards = this.options.recipients().some((r) => r.deviceId === deviceId && r.onlyCards);

@@ -764,6 +764,7 @@ export type {
   PhoneDecisionReplyRequest,
   PhoneDecisionReplyResponse,
   PhoneDecisionReplyStatus,
+  InboxAlert,
   InboxEntry,
   PhoneInboxAction,
   PhoneInboxActionKind,
