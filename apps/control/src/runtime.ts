@@ -208,6 +208,7 @@ import {
   joinLate,
   listApprovals,
   readHeardElsewhere,
+  readConversation,
   readRefusedWords,
   readSaidElsewhere,
   readTypedElsewhere,
@@ -7954,6 +7955,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           : settingsEffort(task.sessionId, operator.target.model)))
       : undefined;
 
+  /** What a turn that an event began knows of the conversation, instead of all that its thread holds. */
+  const conversationNow = (sessionId: string) => {
+    const { lines, sources } = readConversation(ledger.database, sessionId);
+    const checks = service.checkingNow();
+    return {
+      conversation: { lines, checkingNow: checks.map(({ title, goal }) => ({ title, goal })) },
+      sources: joinSources([sources(), ...checks.map((check) => check.sources)]),
+    };
+  };
+
   /**
    * What the operator is told about a task with each prompt of it, whether that is the request, an
    * addition or a retry. Every prompt of a task goes out with this, so all are answered alike.
@@ -7975,6 +7986,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     return {
       ...(task.isChat && { isChat: true }),
       ...(model && { model }),
+      ...(task.wake && trustTier === "owner" && { ownContext: conversationNow(task.sessionId) }),
       ...(phoneCallMeta.get(task.sessionId)?.rehearsal !== "venue" &&
         sessionAuthState(task.sessionId) !== "owner_locked" && {
           callerStandingInstructions: () => rulesWithOthers("en"),
@@ -9491,7 +9503,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 ) =>
                   (news = newsForOperator(claimed, currentTrustTier === "owner", told, ...beside))
               : undefined;
-          const readSaid = isTold ? saidElsewhere(claimed, delay?.hidden) : undefined;
+          // An event's turn has the latest of it anyway, and the next request of the thread is told.
+          const readSaid = isTold && !wake ? saidElsewhere(claimed, delay?.hidden) : undefined;
           const readFailed = isTold ? failedRequests(claimed) : undefined;
           try {
             const effectiveTrigger: DaemonToolTrigger | undefined = foregroundTools

@@ -527,6 +527,12 @@ export type OperatorDispatchContext = {
    */
   model?: OperatorModelSelection;
   /**
+   * The request is answered from what belongs to it alone, also when it goes on in a later run. The
+   * thread keeps all of it, and its other requests have it as usual. `conversation` is given with
+   * this run beside that, and the thread does not keep it.
+   */
+  ownContext?: { conversation: unknown; sources: Sources };
+  /**
    * Background read when the prompt is admitted, after the credential check, and added to the
    * action's own. What was withdrawn during that wait stays out. `told` is what earlier reads
    * recorded with the prompts that this thread still has, oldest first.

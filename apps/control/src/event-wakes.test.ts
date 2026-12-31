@@ -11,10 +11,11 @@ import {
 import { eventCardId, withChatChoice } from "@overseer/protocol";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { onCleanup, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
-import { count, MAC, session } from "./chat-lane-fixture.ts";
+import { allCardWaits } from "./card-waits.ts";
+import { count, MAC, session, working } from "./chat-lane-fixture.ts";
 import { ConnectorEventDispatcher } from "./connector-event-dispatcher.ts";
 import { dm, friendWrites, now } from "./event-wakes-fixture.ts";
-import { type Step } from "./typed-work-fixture.ts";
+import { CARDS, type Step, waitsAgain, write } from "./typed-work-fixture.ts";
 import { NOTHING_TO_ADD } from "./voice-note.ts";
 
 useBrainDaemon();
@@ -27,7 +28,7 @@ async function owner(
   clock: ReturnType<typeof stoppedClock>,
   options: Parameters<typeof session>[0] = {},
 ) {
-  const { work, begin, typed, realtime, owner: connect } = await session(options);
+  const { work, begin, typed, onCall, realtime, owner: connect } = await session(options);
   const { socket } = await clock.through(connect());
   await clock.through(work.installBrowser());
   const wakes = () =>
@@ -96,7 +97,20 @@ async function owner(
     await clock.pass(1_000);
     expect(ends()).toHaveLength(turns);
   };
-  return { work, begin, typed, realtime, socket, wakes, ends, subscribe, deliver, settle };
+  return {
+    work,
+    begin,
+    typed,
+    onCall,
+    realtime,
+    connect,
+    socket,
+    wakes,
+    ends,
+    subscribe,
+    deliver,
+    settle,
+  };
 }
 
 const run = (tools: OperatorToolBinding, code: string) =>
@@ -365,6 +379,86 @@ test("an event's turn runs on the model and effort of the chat, also beside a ty
   await clock.until(() => askedFor("Find the opening hours") !== undefined);
   expect(askedFor("Find the opening hours")![0]).toBe(FIREWORKS_BRAIN_MODEL);
   await clock.through(hangUp());
+});
+
+test("an event's turn gets the latest of the conversation, and the chat and a call know what came of it", async () => {
+  using clock = stoppedClock();
+  const { work, typed, onCall, subscribe, deliver, settle } = await owner(clock);
+  await clock.through(onCall("Look after the ferns", "They are fine.", [working("moss")]));
+  await clock.through(typed("Ottilie is my aunt", "Noted."));
+  const asked = work.requests.length;
+  const offer = "Sarah offers her boat on Friday. Shall I say yes?";
+  work.follow([{ says: offer }]);
+  await deliver(subscribe(), "one", { from: "Sarah", place: "boatyard" });
+  await settle(1);
+  const [event] = work.requests.slice(asked);
+  for (const words of ["Ottilie is my aunt", "Noted.", "Sarah"])
+    expect(event!.text).toContain(words);
+  // What the thread did for others stays out of it.
+  expect(event!.text).not.toContain("Note moss");
+
+  expect(await clock.through(typed("Yes, do that", "Done."))).toContain(offer);
+  const call = await clock.through(onCall("What did Sarah want?", "To lend you a boat."));
+  for (const words of ["Note moss", "boatyard", offer, "Yes, do that"])
+    expect(call).toContain(words);
+});
+
+test("a card that came of an event is answered after a restart, and its turn still knows of the event", async () => {
+  using clock = stoppedClock();
+  const { work, onCall, wakes, subscribe, deliver } = await owner(clock);
+  await clock.through(onCall("Look after the ferns", "They are fine.", [working("moss")]));
+  const app = () =>
+    clock.through(
+      work.owner(MAC, undefined, { ...CARDS, chatApprovalCards: 1, conversationCards: 1 }),
+    );
+  const desk = await app();
+  work.follow([write("See you at eight"), waitsAgain]);
+  await deliver(subscribe(), "one", { from: "Sarah" });
+  await clock.pass(BURST);
+  const card = await clock.through(desk.card());
+  // She waits for it by now, and that is what the restart ends.
+  const waits = () =>
+    work.ledger.database.query<{ state: string }, []>(`SELECT state FROM ${allCardWaits}`).get()
+      ?.state;
+  await clock.pass(2_000);
+  await clock.until(() => waits() === "waiting");
+
+  await clock.through(work.kill());
+  expect(waits()).toBe("parked");
+  await clock.through(onCall("Look up the tides", "High at six.", [working("tides")]));
+  const asked = work.requests.length;
+  work.follow([{ says: reply }]);
+  (await app()).approve(card);
+  const [{ taskId } = { taskId: "" }] = wakes();
+  await clock.until(() => outcomes(work.ledger, MAC).some((one) => one.taskId === taskId));
+  expect(work.notes.filter((note) => note.startsWith("send_message"))).toHaveLength(1);
+  const { text } = work.requests.slice(asked).at(-1)!;
+  for (const words of ["Sarah", "See you at eight"]) expect(text).toContain(words);
+  for (const words of ["Note moss", "Note tides"]) expect(text).not.toContain(words);
+});
+
+test("while a card holds the work, an event's turn gets no more of the chat either", async () => {
+  using clock = stoppedClock();
+  const { work, typed, connect, subscribe, deliver, settle } = await owner(clock);
+  await clock.through(typed("Look after the ferns", "They are fine.", [working("moss")]));
+  const mailbox = subscribe();
+  const desk = await clock.through(connect());
+  work.follow([write("See you at eight"), waitsAgain]);
+  await deliver(mailbox, "one", { from: "Sarah" });
+  await clock.pass(BURST);
+  await clock.through(desk.card());
+
+  const asked = work.requests.length;
+  work.followInChat([{ says: reply }]);
+  await deliver(mailbox, "two", { from: "Ilo" });
+  await settle(1);
+  const event = work.requests.slice(asked).find(({ text }) => text.includes("Ilo"));
+  expect(event!.isChat).toBe(true);
+  for (const words of ["Look after the ferns", "Ilo"]) expect(event!.text).toContain(words);
+  expect(event!.text).not.toContain("Note moss");
+  // The owner's next words come with all of it.
+  const next = await clock.through(typed("What was that?", "Mail."));
+  for (const words of ["Note moss", reply]) expect(next).toContain(words);
 });
 
 test("an event that finds nobody connected goes on with its tools as the app comes back", async () => {

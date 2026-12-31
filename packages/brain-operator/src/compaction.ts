@@ -250,8 +250,12 @@ export function noteReplaced(
   }
 }
 
+/** Answers to requests that held only a part of the thread, so their usage says nothing of all of it. */
+const fromPart = new WeakSet<object>();
+export const noteFromPart = (message: object) => void fromPart.add(message);
+
 function assistantUsageTokens(message: MessageLike): number {
-  if (message.role !== "assistant" || !message.usage) return 0;
+  if (message.role !== "assistant" || !message.usage || fromPart.has(message)) return 0;
   if (message.stopReason === "aborted" || message.stopReason === "error") return 0;
   const total = finiteNonNegative(message.usage.totalTokens);
   if (total > 0) return total;
@@ -363,6 +367,19 @@ export function withToolsInFront<T extends object>(
       return rest.content || rest.sections ? [rest as unknown as T] : [];
     }),
   ];
+}
+
+/**
+ * The messages before a request that are given to it when it gets only its own: what `isKept` says,
+ * and in front the tools as they are by then.
+ */
+export function partBefore<T extends object>(
+  messages: readonly T[],
+  isKept: (message: T) => boolean,
+) {
+  return withToolsInFront(messages, 0, Infinity).filter((message, index) =>
+    asMessage(message)?.role === "system" ? index === 0 || changesTools(message) : isKept(message),
+  );
 }
 
 const sum = (tokens: readonly number[]) => tokens.reduce((total, more) => total + more, 0);

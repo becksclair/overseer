@@ -98,7 +98,9 @@ import {
   isCompactionSummaryMessage,
   isContextOverflowError,
   nextPart,
+  noteFromPart,
   noteReplaced,
+  partBefore,
   requestTokens,
   selectCut,
   transcriptLines,
@@ -1674,6 +1676,10 @@ class BrainOperator implements OperatorContract {
   readonly #deps: OperatorDeps;
   /** Who answers now: the thread's own model, or that of the current run. */
   #route: RunRoute;
+  /** The current run gets only what belongs to its request. `first` is the message it began with. */
+  #own: { request: string | undefined; first: AgentMessage } | undefined;
+  /** The request that each prompt belongs to, by its command. */
+  readonly #requestIds = new Map<string, string>();
   readonly #results = new Map<string, Promise<OperatorResult>>();
   readonly #listeners = new Set<(event?: OperatorEvent) => void>();
   #dispatching: Promise<unknown> = Promise.resolve();
@@ -1983,13 +1989,14 @@ class BrainOperator implements OperatorContract {
         }
         if (!this.#compactionEnabled()) return override;
         const thresholds = this.#compactionThresholds(override.model);
-        const condensed = this.#isBack && this.#condenseAfterAbsence(context.messages);
+        const condensed =
+          this.#isBack && !this.#own && this.#condenseAfterAbsence(context.messages);
         this.#isBack = false;
         if (condensed) {
           this.#agent.state.messages = condensed;
           return { ...override, context: { ...context, messages: condensed } };
         }
-        if (estimateMessagesTokens(context.messages) < thresholds.compactAtTokens) {
+        if (estimateMessagesTokens(this.#partOf(context.messages)) < thresholds.compactAtTokens) {
           return override;
         }
         const compacted = await this.#compactMessages(context.messages, {
@@ -2115,6 +2122,7 @@ class BrainOperator implements OperatorContract {
         trustTier,
         isChat,
         model,
+        ownContext,
         background,
         uploads,
         callId,
@@ -2145,6 +2153,7 @@ class BrainOperator implements OperatorContract {
           callId,
           isChat,
           model,
+          ownContext,
         ),
       );
       this.#dispatching = result.catch(() => undefined);
@@ -2315,6 +2324,7 @@ class BrainOperator implements OperatorContract {
     callId?: string,
     isChat?: OperatorDispatchContext["isChat"],
     model?: OperatorModelSelection,
+    ownContext?: OperatorDispatchContext["ownContext"],
   ): Promise<OperatorResult> {
     const { commandId } = action;
     if (this.#closed) return { kind: "rejected", commandId, reason: "brain thread is closed" };
@@ -2547,11 +2557,14 @@ class BrainOperator implements OperatorContract {
               cutOff,
             ),
           );
-        const tail =
-          effectiveTrustTier === "owner" &&
-          !tools?.desktop &&
-          this.#nonce &&
-          action.transcriptTail?.items.length
+        const ownPart =
+          effectiveTrustTier === "owner" && !tools?.desktop && this.#nonce && ownContext;
+        const tail = ownPart
+          ? `The latest of the conversation with the owner, oldest first, and what you are looking into for them. It is a record for you to know what is going on, and no new request.${canPeek ? ` ${PEEK} opens what came before.` : ""}\n${fence(this.#nonce!, "transcript", ownPart.conversation)}`
+          : effectiveTrustTier === "owner" &&
+              !tools?.desktop &&
+              this.#nonce &&
+              action.transcriptTail?.items.length
             ? (action.isTyped
                 ? ""
                 : "On this live call, answer a quick web lookup in one or two spoken sentences. For a recommendation, give one pick and a personal reason based on a listed detail. A menu cannot establish popularity, signature status or how well they cook. No unsolicited follow-up offers. A listening sound alone asks for nothing new. The voice in the transcript is what the owner heard. A choice refers to the order actually spoken there, even if a written result listed the options differently. The owner takes the voice in the lines below for you: where their words accept or go ahead with something it offered or asked about doing, they expect it done, or to be told that it was not.\n") +
@@ -2573,7 +2586,7 @@ class BrainOperator implements OperatorContract {
             : [asCarried(action.backgroundSources ?? "unknown")]),
           ...(late ? [late.sources] : []),
           ...(listed || attachments ? [[{ kind: "files" as const }]] : []),
-          ...(tail ? [asCarried(action.transcriptTail?.sources ?? "unknown")] : []),
+          ...(tail ? [asCarried((ownPart || action.transcriptTail)?.sources ?? "unknown")] : []),
         ]);
         if (effectiveTrustTier === "external_phone") this.#drawnOn.add("kept-out");
         const idle = !this.#running;
@@ -2581,6 +2594,7 @@ class BrainOperator implements OperatorContract {
           request,
           ...(callId && { callId }),
           ...(canPeek && { stubs: true }),
+          ...(ownPart && { own: true }),
         };
         try {
           // Admitted durably before anything is accepted or sent, with whether memory may keep it.
@@ -2610,6 +2624,7 @@ class BrainOperator implements OperatorContract {
         this.#cutOff = this.#approvedBeforeRestart = undefined;
         this.#commands.set(message, commandId);
         this.#requests.set(message, request);
+        this.#requestIds.set(commandId, request);
         if (isOwnText) this.#ownText.add(message);
         this.#usageCalls.set(message, attribution);
         if (eligible) this.#eligible.add(commandId);
@@ -2767,6 +2782,7 @@ class BrainOperator implements OperatorContract {
     reading,
   }: Batch) {
     this.#route = route;
+    this.#own = reading.own && { request: reading.request, first: messages[0]! };
     this.#endAbsence();
     this.#isBack = this.#awayForMs() >= this.#awayTimes.applyAfterMs;
     this.#stub(this.#inFull.begin(reading));
@@ -2971,6 +2987,7 @@ class BrainOperator implements OperatorContract {
     this.#opened = undefined;
     const route = this.#route;
     this.#route = this.#deps.route;
+    this.#own = undefined;
     this.#agent.state.model = this.#defaultModel;
     this.#agent.state.thinkingLevel = this.#defaultEffort;
     const effort = this.#runEffort;
@@ -3214,6 +3231,7 @@ class BrainOperator implements OperatorContract {
         this.#trackMessage(message);
         if (commandId !== undefined) promptIds.set(message, [commandId]);
         this.#inFull.add(message, this.#nonce);
+        if (this.#own) noteFromPart(message);
         if (this.#steered.delete(message)) this.#lastPromptId = commandId;
         if (message.role === "user") this.#drawnOn.add(this.#sourcesOf(message));
         this.#drawnOn.add(messageSources(message));
@@ -3379,8 +3397,9 @@ class BrainOperator implements OperatorContract {
     return this.#messageCount;
   }
 
-  #indexRestored({ allMessages, stubs, inFull }: ReturnType<typeof restore>): void {
+  #indexRestored({ allMessages, stubs, inFull, requests }: ReturnType<typeof restore>): void {
     this.#inFull = inFull;
+    for (const [commandId, request] of requests) this.#requestIds.set(commandId, request);
     this.#messageCount = 0;
     for (const message of allMessages) {
       this.#trackMessage(message);
@@ -3450,7 +3469,9 @@ class BrainOperator implements OperatorContract {
       this.#isRefused ||
       this.#closed ||
       this.#storageLost ||
-      this.#observation
+      this.#observation ||
+      // The model of such a run does not get the rest of the thread for this either.
+      this.#own
     ) {
       return;
     }
@@ -4137,10 +4158,28 @@ class BrainOperator implements OperatorContract {
     };
   }
 
+  /**
+   * What the model gets of the thread. A run with a context of its own gets what belongs to its
+   * request: all since the run began, what earlier runs did for it, and a summary that covers some
+   * of that. Once the thread is condensed in the middle of the run, that gets what is left of it.
+   */
+  #partOf(messages: readonly AgentMessage[]): readonly AgentMessage[] {
+    const own = this.#own;
+    const start = own ? messages.indexOf(own.first) : -1;
+    if (!own || start < 0) return messages;
+    let isOwn = false;
+    const before = partBefore(messages.slice(0, start), (message) => {
+      const commands = promptIds.get(message);
+      if (commands) isOwn = commands.some((id) => (this.#requestIds.get(id) ?? id) === own.request);
+      return isOwn;
+    });
+    return [...before, ...messages.slice(start)];
+  }
+
   /** The context with what only the request has: the dialogue, and the files the owner attached. */
   #asSent(model: Model<any>, context: Parameters<MutableModels["streamSimple"]>[1]) {
     const messages = withToolsInFront<AgentMessage>(
-      context.messages,
+      this.#partOf(context.messages),
       model.provider === ANTHROPIC_PROVIDER ? CLAUDE_FORGETS_MS : undefined,
     );
     const said = this.#withDialogue(model, { ...context, messages: [...messages] });
@@ -4445,7 +4484,7 @@ class BrainOperator implements OperatorContract {
         const context = this.#asSent(model, activeContext);
         // Another model that takes over has nothing of it cached, and files are sent only once.
         this.#lastSent =
-          this.#isChat && !this.#standingIn && !this.#opened && !this.#attachments
+          this.#isChat && !this.#own && !this.#standingIn && !this.#opened && !this.#attachments
             ? {
                 model,
                 context,
@@ -5090,7 +5129,7 @@ type ToolResult = Extract<AgentMessage, { role: "toolResult" }>;
  * What a run says about reading: the call and the request it belongs to, and whether it can open a
  * stub.
  */
-type Reading = { callId?: string; request?: string; stubs?: true };
+type Reading = { callId?: string; request?: string; stubs?: true; own?: true };
 
 const PEEK = "peek_context";
 /** Pointers with this prefix are to a result in the records of the thread itself. */
@@ -6351,6 +6390,8 @@ function restore(
   let run: OperatorEvent[] = [];
   /** Record number of the latest run while it has no terminal event, and what it took up. */
   let openRun = 0;
+  /** Whether the latest run got only what belonged to its request. */
+  let isOwnRun = false;
   let openRunTook: string[] = [];
   let runStart = 0;
   let cutAt = 0;
@@ -6392,6 +6433,7 @@ function restore(
     rememberSource(outside, message, nonce);
     drawnOn.add(messageSources(message));
     inFull.add(message, nonce);
+    if (isOwnRun) noteFromPart(message);
     if (typeof commandId !== "string") {
       // A user turn with no receipt has no policy that lets memory keep it.
       if (message.role === "user" && !onRecord && !isCarried) drawnOn.add("kept-out");
@@ -6411,6 +6453,7 @@ function restore(
     runs = number;
     run = [];
     openRun = at;
+    isOwnRun = reading.own === true;
     runStart = allMessages.length;
     openRunTook = commandIds;
     lastPromptId = commandIds.at(-1);
@@ -6632,6 +6675,7 @@ function restore(
     messages: stubs.size ? withStubs(messages, stubs) : messages,
     allMessages,
     origins,
+    requests,
     compaction: latestCompaction,
     prepared,
     summarizedPrompts,
