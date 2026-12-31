@@ -44,6 +44,8 @@ export type EndedWork = {
   };
   /** Set if they asked for nothing, so that her message is titled as hers and not as a job. */
   isRemark?: true;
+  /** Nothing that they asked for: an event began it. If she writes nothing, nothing is left of it. */
+  isAfterEvent?: true;
   /** What was said since, if it matters. The thread that writes need not have the words of a call. */
   saidSince?: () => { turns: readonly { role: string; text: string }[]; sources: Sources };
   /** What of it has not ended. */
@@ -103,7 +105,7 @@ type OwnPostsOptions = {
   context: (
     sessionId: string,
     works: readonly EndedWork[],
-  ) => Pick<OperatorDispatchContext, "isChat" | "standingInstructions" | "alsoAbout">;
+  ) => Pick<OperatorDispatchContext, "isChat" | "model" | "standingInstructions" | "alsoAbout">;
   /** What she speaks with the owner in this session. */
   language: (sessionId: string) => VoiceLocale;
   /** What she answered since the interruption, as much as history can still show her. */
@@ -797,19 +799,20 @@ export class OwnPosts {
       this.#giveUp(
         turn.works ?? this.#readyIn(turn.sessionId),
         failure ?? "She did not say what becomes of it",
+        failure === undefined,
       );
     for (const sessionId of turn.stale) this.options.recheck(sessionId);
   }
 
   /** The owner gets the outcome as it is, once. No further turn is tried. */
-  #giveUp(works: readonly EndedWork[], reason: string) {
+  #giveUp(works: readonly EndedWork[], reason: string, hadHerSay = false) {
     for (const work of works) {
       this.#forget(work);
       note("own_post.failed", { session: work.sessionId, work: work.id, reason });
       try {
         let stale = false;
         this.options.transaction(() => {
-          if (work.isUntold()) work.settle("alert");
+          if (work.isUntold()) work.settle(hadHerSay && work.isAfterEvent ? "inbox" : "alert");
           else stale = true;
         });
         if (stale) this.options.recheck(sessionOf(work));

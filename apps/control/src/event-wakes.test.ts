@@ -3,6 +3,9 @@
  * ledger and plugin pool, with scripted models and a made-up app.
  */
 import { expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   FIREWORKS_BRAIN_MODEL,
   FIREWORKS_GLM_MODEL,
@@ -10,11 +13,14 @@ import {
 } from "@overseer/operator-contract";
 import { eventCardId, withChatChoice } from "@overseer/protocol";
 import { stoppedClock } from "@overseer/test-support/clock";
+import { z } from "zod";
 import { onCleanup, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { allCardWaits } from "./card-waits.ts";
 import { count, MAC, session, working } from "./chat-lane-fixture.ts";
 import { ConnectorEventDispatcher } from "./connector-event-dispatcher.ts";
 import { dm, friendWrites, now } from "./event-wakes-fixture.ts";
+import { googleCalendarRead } from "./google-calendar-read.ts";
+import { configureObsidianRead } from "./obsidian-read.ts";
 import { CARDS, type Step, waitsAgain, write } from "./typed-work-fixture.ts";
 import { NOTHING_TO_ADD } from "./voice-note.ts";
 
@@ -454,19 +460,113 @@ test("an event's turn has what an earlier one told the owner, also after a resta
   expect(event!.text).not.toContain("Lunch at one?");
 });
 
-test("what a helper found for an event comes with the event, which the thread does not keep", async () => {
+/** A helper that posts something in the app, with no card. */
+const POSTS: Step = [
+  "spawn_agent",
+  { task_name: "Answer", message: "Post hello", plugins: ["browser"] },
+];
+const posting = (tools: OperatorToolBinding) =>
+  run(tools, `return await tools.browser.post({ text: "Hello." });`).then(JSON.stringify);
+
+test("what a helper found and she kept to herself makes no turn and no notice, also after a restart", async () => {
+  using clock = stoppedClock();
+  const { work, connect, subscribe, deliver, settle } = await owner(clock);
+  const quiet = () => {
+    expect(work.requests.filter(({ text }) => text.includes("ENDED WORK"))).toEqual([]);
+    expect(work.ledger.phoneErrands.listInboxItems()).toEqual([]);
+  };
+  work.follow([working("tides"), NOTHING]);
+  await deliver(subscribe(), "one", { from: "Ilo", text: "Lunch at one?" });
+  await settle(1);
+  expect(work.requests.some(({ text }) => text.includes("Note tides"))).toBe(true);
+  await clock.pass(5 * 60_000);
+  quiet();
+  await clock.through(work.restart());
+  await clock.through(connect());
+  await clock.pass(5 * 60_000);
+  quiet();
+});
+
+test("a helper that ends after an event's turn goes on from it on the chat's model, and silence there leaves nothing", async () => {
   using clock = stoppedClock();
   const { work, onCall, subscribe, deliver, settle } = await owner(clock);
   await clock.through(onCall("Look after the ferns", "They are fine."));
-  work.follow([working("tides"), NOTHING]);
+  const { revision, settings } = work.ledger.defaultSettings();
+  work.ledger.updateDefaultSettings(revision, {
+    ...settings,
+    operator: withChatChoice(settings.operator, FIREWORKS_GLM_MODEL, "high"),
+  });
+  const release = work.holdWorkers();
+  const [name, given] = working("tides") as [string, object];
+  work.follow([[name, { ...given, wait: false }], NOTHING]);
   await deliver(subscribe(), "one", { from: "Sarah", place: "boatyard" });
   await settle(1);
-  const told = () => work.requests.find(({ text }) => text.includes("ENDED WORK"));
-  await clock.until(() => told() !== undefined);
+  const told = () => work.requests.filter(({ text }) => text.includes("ENDED WORK"));
+  expect(told()).toEqual([]);
+  release();
+  await clock.until(() => told().length > 0);
   for (const words of ["Look after the ferns", "boatyard", "Note tides"])
-    expect(told()!.text).toContain(words);
+    expect(told()[0]!.text).toContain(words);
+  expect(work.askedOf()[work.requests.indexOf(told()[0]!)]).toEqual([FIREWORKS_GLM_MODEL, "high"]);
+  await clock.pass(5 * 60_000);
+  // Nobody has heard yet what came of the call.
+  expect(work.ledger.phoneErrands.listInboxItems().map(({ title }) => title)).toEqual([
+    "Look after the ferns",
+  ]);
   expect(await clock.through(onCall("And the moss?", "Fine too."))).not.toContain("boatyard");
 });
+
+test("what she did before the owner cancelled an event's turn is known as well", async () => {
+  using clock = stoppedClock();
+  const { work, typed, ends, wakes, subscribe, deliver } = await owner(clock);
+  const mac = await clock.through(work.owner(MAC));
+  work.helpWith(posting);
+  work.follow([POSTS, working("tides")]);
+  await deliver(subscribe(), "one", { from: "Sarah" });
+  await clock.pass(BURST);
+  await clock.until(() => work.notes.length > 0);
+  mac.cancel("event", wakes()[0]!.taskId);
+  await clock.until(() => ends().length === 1);
+  const next = await clock.through(typed("What did you write last?", "Hello."));
+  expect(next).toContain("After an event of browser: mailbox");
+  expect(next).toContain("The owner cancelled it");
+  expect(next).toMatch(/action \W*post\W* \(/u);
+});
+
+for (const restarts of [false, true])
+  test(`what she did before an event's turn failed is known to whatever comes next${restarts ? ", also after a restart" : ""}`, async () => {
+    using clock = stoppedClock();
+    const { work, typed, onCall, connect, ends, subscribe, deliver, settle } = await owner(clock);
+    const mailbox = subscribe();
+    work.helpWith(posting);
+    work.follow([POSTS, "fails", "fails", "fails"]);
+    await deliver(mailbox, "one", { from: "Sarah", place: "boatyard" });
+    await clock.pass(BURST);
+    await clock.until(() => ends().length === 1);
+    expect(ends()[0]!.type).toBe("TaskFailed");
+    expect(work.notes).toEqual(["post Hello."]);
+    if (restarts) {
+      await clock.through(work.restart());
+      await clock.through(connect());
+    }
+    const asked = work.requests.length;
+    work.follow([NOTHING]);
+    await deliver(mailbox, "two", { from: "Sarah", place: "harbour" });
+    await settle(2);
+    const next = [
+      work.requests.slice(asked).find(({ text }) => text.includes("harbour"))!.text,
+      await clock.through(typed("What did you write last?", "Hello.")),
+      await clock.through(onCall("And to whom?", "Sarah.")),
+    ];
+    for (const text of next) {
+      expect(text).toContain("After an event of browser: mailbox");
+      expect(text).toMatch(/action \W*post\W* \(/u);
+      expect(text).not.toContain("boatyard");
+    }
+    // Each thread is told once.
+    const again = await clock.through(typed("Thanks", "Sure."));
+    expect(again.split("After an event of browser: mailbox")).toHaveLength(2);
+  });
 
 test("a card that came of an event is answered after a restart, and its turn still knows of the event", async () => {
   using clock = stoppedClock();
@@ -603,6 +703,54 @@ test("a WhatsApp message wakes her with its words, once however often its chat i
   await deliver(chats, "four", { chat_id: "choir", chat_kind: "group", kinds: ["message"] });
   await settle(2);
   expect(work.requests.at(-1)!.text).toContain("choir");
+});
+
+test("what people write comes with the owner's lists and calendar as they are then, and other events do not", async () => {
+  using clock = stoppedClock();
+  const vault = mkdtempSync(join(tmpdir(), "event-facts-"));
+  onCleanup(() => rmSync(vault, { recursive: true }));
+  const list = (text: string) => writeFileSync(join(vault, "Groceries.md"), text);
+  list("- [ ] fennel");
+  const notes = await configureObsidianRead(vault, () => {});
+  onCleanup(() => notes![Symbol.dispose]());
+  const friend = friendWrites();
+  const { work, subscribe, deliver, settle } = await owner(clock, {
+    whatsappRead: friend.whatsappRead,
+    dashboardRead: () => notes,
+    googleCalendarRead: googleCalendarRead("team@example.invalid", async () => ({
+      structuredContent: { summary: "Pottery", events: [] },
+    })),
+    phoneReadings: {
+      currentLocation: async () => undefined,
+      bind: () => ({
+        tools: [{ name: "read_phone_calendar", description: "", inputSchema: z.strictObject({}) }],
+        async invoke() {
+          throw new Error("Out of reach");
+        },
+      }),
+    } as never,
+  });
+  const whatsapp = subscribe({ plugin: "whatsapp-mcp", eventName: "whatsapp.chat_activity" });
+  work.follow([NOTHING, NOTHING, NOTHING]);
+  await deliver(whatsapp, "one", dm);
+  list("- [ ] oat milk");
+  await settle(1);
+  const [asked] = work.requests;
+  expect(asked!.text).toContain("oat milk");
+  expect(asked!.text).not.toContain("fennel");
+  expect(asked!.text).toContain("Pottery");
+  expect(asked!.text).toMatch(/read_phone_calendar\W+result\W+kind\W+unavailable/u);
+
+  await deliver(whatsapp, "two", { ...dm, chat_id: "rowers", chat_kind: "group" });
+  await settle(2);
+  expect(work.requests.at(-1)!.text).toContain("oat milk");
+
+  await deliver(subscribe(), "three", { mailbox: "kate" });
+  await settle(3);
+  const other = work.requests.at(-1)!;
+  expect(other.text).toContain("mailbox");
+  expect(other.text).not.toContain("oat milk");
+  expect(other.tools).toContain("read_errand_lists");
 });
 
 test("a chat that cannot be read still wakes her, as does a message that failed", async () => {

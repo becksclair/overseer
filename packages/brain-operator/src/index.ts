@@ -2577,7 +2577,7 @@ class BrainOperator implements OperatorContract {
         const ownPart =
           effectiveTrustTier === "owner" && !tools?.desktop && this.#nonce && ownContext;
         const tail = ownPart
-          ? `The latest of the conversation with the owner, oldest first, and what you are looking into for them. It is a record for you to know what is going on, and no new request.${canPeek ? ` ${PEEK} opens what came before.` : ""}\n${fence(this.#nonce!, "transcript", ownPart.conversation)}`
+          ? `The latest of the conversation with the owner, oldest first, and what you are looking into for them. Turns of yours that broke off before, and their lists and calendars as they stood when this turn began, are there if there are any. It is a record for you to know what is going on, and no new request.${canPeek ? ` ${PEEK} opens what came before.` : ""}\n${fence(this.#nonce!, "transcript", ownPart.conversation)}`
           : effectiveTrustTier === "owner" &&
               !tools?.desktop &&
               this.#nonce &&

@@ -321,7 +321,13 @@ const STATE_NOTES = {
 };
 
 /** `code` is null for work that Overseer stopped. */
-export type Failure = { taskId: string; code: string | null; message: string };
+export type Failure = {
+  taskId: string;
+  code: string | null;
+  message: string;
+  /** The owner cancelled it. */
+  isCancelled?: number;
+};
 /** The codes of requests that Overseer ended before the Brain had anything of them. */
 const UNSENT = new Set(["operator_unavailable", "operator_rejected"]);
 export const wasSent = ({ code }: Pick<Failure, "code">) => code === null || !UNSENT.has(code);
@@ -356,7 +362,9 @@ export function endOf(
   toldOf?: ReadonlySet<string>,
   waitingCards?: WaitingCards,
 ): { text: string; sources: Sources; stated: readonly string[] } {
-  const reason = reasonOf(database, sessionId, failure);
+  const reason = failure.isCancelled
+    ? { text: "", sources: [] }
+    : reasonOf(database, sessionId, failure);
   if (!wasSent(failure)) return { ...reason, stated: [] };
   const done = workOnRecord(database, sessionId, failure.taskId, {
     timeZone,
@@ -366,9 +374,11 @@ export function endOf(
   });
   return {
     text: [
-      failure.code === null
-        ? "Overseer stopped the work before you had finished it, not the owner."
-        : "The work ended before you had finished it.",
+      failure.isCancelled
+        ? "The owner cancelled it before you had finished."
+        : failure.code === null
+          ? "Overseer stopped the work before you had finished it, not the owner."
+          : "The work ended before you had finished it.",
       "What was done by then stays done.",
       reason.text,
       done.text,
@@ -2039,6 +2049,8 @@ export function readConversation(
   request: readonly TurnRef[] = [],
 ): {
   lines: (RuleChangeLine & { inRequest?: true })[];
+  /** When the oldest of them was said, if there are any. */
+  since?: string;
   sources: () => Sources;
   shows: (taskId: string, said?: RequestWords) => boolean;
 } {
@@ -2072,6 +2084,7 @@ export function readConversation(
     role === "user" && sessionId === readerId ? [event] : [],
   );
   return {
+    since,
     lines: lines
       .toSorted((a, b) => compare(a.at, b.at))
       .map(({ line }) => line)

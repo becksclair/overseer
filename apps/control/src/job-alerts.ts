@@ -938,11 +938,14 @@ export class JobAlerts {
       );
 
     const isSilent = terminal.type === "TaskCompleted" && terminal.payload.isSilent;
+    /** Nobody asked for it, so her silence is what she made of it. */
+    const isAfterEvent = ledger.commandOfEvent(key) !== undefined;
     const isAnswerTold =
       isCalledOff || isSilent || (toldThrough !== null && terminal.createdAt <= toldThrough);
     const cleared = readCleared(this.#database, sessionId);
     const knownAt = this.options.outcomeKnownAt(sessionId, key);
     const isOutcome = knownAt !== undefined;
+    const isSilenceMeant = isAfterEvent && !isOutcome;
     const spokenRequest = this.#spokenRequest(row, commandId);
     /**
      * The words that can have told them something. What came of an approval counts from when that was
@@ -1047,12 +1050,14 @@ export class JobAlerts {
       toldAt !== undefined &&
       [terminal, message ? this.#answerOf(sessionId, message) : undefined].some(
         (end) =>
-          end && !(end.type === "TaskCompleted" && end.payload.isSilent) && toldAt <= end.createdAt,
+          end &&
+          (isSilenceMeant || !(end.type === "TaskCompleted" && end.payload.isSilent)) &&
+          toldAt <= end.createdAt,
       );
     const received = workers.finished.filter(
       (result) =>
         (!isCalledOff || result.isOwed) &&
-        (result.isUndone || !wasAtHand(result)) &&
+        ((result.isUndone && !(isSilent && isSilenceMeant)) || !wasAtHand(result)) &&
         (!toldThrough || result.at >= toldThrough),
     );
     // The chat shows nothing of what a worker found, so what the call found told is looked at again.
@@ -1350,6 +1355,7 @@ export class JobAlerts {
       ]),
       endedAt,
       ...(isOutcome && { approved: { isDone, mayHaveRead } }),
+      ...(isSilenceMeant && { isAfterEvent: true }),
       // Read when it is told, because an answer in the chat can have settled some of it by then.
       get forCall() {
         const found = byMessage(unread(), messages, wordsOf, afterTheyWrote);
@@ -1384,10 +1390,10 @@ export class JobAlerts {
       // It was asked for on one, or she spoke on one since. Of typed work there was no call to read.
       alertsAnyway: () =>
         isOutcome ||
-        !isDone ||
+        (!isDone && !isAfterEvent) ||
         unread().some((part) => wrong.has(part)) ||
         saved.some((part) => !isUnsure(part)) ||
-        ((isFromCall || said.length > 0) &&
+        ((isFromCall || (said.length > 0 && !isAfterEvent)) &&
           unread().some((part) => judged.has(part) && !isUnsure(part))),
       // Hearing a result leaves open a decision or the reason for a failure.
       ...(isDone && {
@@ -1428,7 +1434,8 @@ export class JobAlerts {
       settle: (as) => {
         // Nobody knows any more what they have read once the job is settled.
         open = unread();
-        settle(as === "told" ? undefined : () => save(as === "inbox" ? "normal" : undefined));
+        const isLeft = as === "told" || (as === "inbox" && isSilenceMeant);
+        settle(isLeft ? undefined : () => save(as === "inbox" ? "normal" : undefined));
       },
     });
   }

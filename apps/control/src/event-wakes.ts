@@ -39,6 +39,8 @@ export type Wake = {
   /** What she gets of the events. It holds the words of others. */
   text: string;
   sources: Sources;
+  /** People wrote to the owner in it. */
+  isFromPeople?: boolean;
   /** What the owner's chat says of it. */
   shown: NonNullable<Extract<EventEnvelope, { type: "TaskAccepted" }>["payload"]["wake"]>;
 };
@@ -60,12 +62,13 @@ If you did something, or there is something for the owner to know, end with one 
       : "They have turned off messages that you write unasked, so unless you need something from them"
   }, answer with only ${NOTHING_TO_ADD}, and they get no message.`;
 
+const CHAT_ACTIVITY = "whatsapp.chat_activity";
 /** One message that an objective turned out not to be waiting for. */
 export function messageWake(update: WhatsAppUpdate): WakeEvent {
   return {
     ...whatsappServer,
     id: update.key,
-    event: "whatsapp.chat_activity",
+    event: CHAT_ACTIVITY,
     at: update.time,
     data: update.whatsappMessage ? { chat_id: update.whatsappMessage.chatId } : {},
     messages: [wakeMessage(update)],
@@ -106,6 +109,9 @@ export function describeWake(events: readonly WakeEvent[], app: string): Wake {
         events.map(({ plugin }) => (plugin === whatsappServer.plugin ? "whatsapp" : "connector")),
       ),
     ].map((kind) => ({ kind }) as const),
+    isFromPeople: events.some(
+      ({ plugin, event }) => plugin === whatsappServer.plugin && event === CHAT_ACTIVITY,
+    ),
     shown: { from: app, text: [...new Set(names)].join(", ") },
   };
 }

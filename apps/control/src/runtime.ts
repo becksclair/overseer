@@ -247,6 +247,8 @@ import { desktopTelemetry } from "./desktop-telemetry.ts";
 import { note } from "./diagnostic-note.ts";
 import { withToolDiagnostics } from "./diagnostic-tools.ts";
 import type { SkyDesktop } from "./sky-desktop.ts";
+import { readFacts } from "./event-facts.ts";
+import { readFailedEvents } from "./failed-events.ts";
 import { readFailedRequests } from "./failed-requests.ts";
 import type { FinderScope } from "./finder-files.ts";
 import {
@@ -485,7 +487,11 @@ import { itemAlert, itemOfAlert, JobAlerts } from "./job-alerts.ts";
 import type { ObjectiveLine } from "./objective-purchase.ts";
 import { ObjectiveTool, objectiveBrief } from "./objective-tool.ts";
 import { ThreadObjectives } from "./objective-access.ts";
-import { brainObjectiveRunner, type ObjectiveBrain } from "./objective-runner.ts";
+import {
+  brainObjectiveRunner,
+  type ObjectiveBrain,
+  UNATTENDED_TIME_MS,
+} from "./objective-runner.ts";
 import type { SettleWhatsApp } from "./connector-event-dispatcher.ts";
 import { describeWake, EventWakes, wakePrompt, wakeRequest } from "./event-wakes.ts";
 import { freshCallNotes } from "./fresh-call-notes.ts";
@@ -750,6 +756,8 @@ type ActiveTask = TaskDispatch & {
   effort?: OperatorDispatchContext["effort"];
   /** The model of the chat with its effort, for a turn that an event began. */
   model?: OperatorDispatchContext["model"];
+  /** The owner's lists and calendars, read once as a turn begins that people's messages began. */
+  facts?: Awaited<ReturnType<typeof readFacts>>;
   /** Only a locally owned, fresh typed request can teach a procedure. */
   learningOwner?: DaemonToolScope;
   /** The owner's Cancel. Until it is saved as the end of the task, nothing more is sent for it. */
@@ -7956,12 +7964,26 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       : undefined;
 
   /** What a turn that an event began knows of the conversation, instead of all that its thread holds. */
-  const conversationNow = (sessionId: string) => {
-    const { lines, sources } = readConversation(ledger.database, sessionId);
+  const conversationNow = ({ sessionId, facts }: ActiveTask) => {
+    const { lines, sources, since } = readConversation(ledger.database, sessionId);
     const checks = service.checkingNow();
+    const failed = readFailedEvents(ledger.database, sessionId, {
+      since,
+      timeZone: options.ownerClock?.timeZone,
+    });
     return {
-      conversation: { lines, checkingNow: checks.map(({ title, goal }) => ({ title, goal })) },
-      sources: joinSources([sources(), ...checks.map((check) => check.sources)]),
+      conversation: {
+        lines,
+        checkingNow: checks.map(({ title, goal }) => ({ title, goal })),
+        ...(failed && { failedBefore: failed.text }),
+        ...(facts && { facts: facts.facts }),
+      },
+      sources: joinSources([
+        sources(),
+        ...checks.map((check) => check.sources),
+        failed?.sources ?? [],
+        facts?.sources ?? [],
+      ]),
     };
   };
 
@@ -7986,7 +8008,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     return {
       ...(task.isChat && { isChat: true }),
       ...(model && { model }),
-      ...(task.wake && trustTier === "owner" && { ownContext: conversationNow(task.sessionId) }),
+      ...(task.wake && trustTier === "owner" && { ownContext: conversationNow(task) }),
       ...(phoneCallMeta.get(task.sessionId)?.rehearsal !== "venue" &&
         sessionAuthState(task.sessionId) !== "owner_locked" && {
           callerStandingInstructions: () => rulesWithOthers("en"),
@@ -8698,12 +8720,19 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     hold: (sessionId) => workSlot.beginWriting(sessionId),
     open: (sessionId, commandId, isCurrent) =>
       subscribeForTask({ sessionId, commandId, lane: "work" }, isCurrent),
-    context: (sessionId, works) => ({
-      isChat: true,
-      standingInstructions: () => ownerRules(sessionId),
-      // Its thread left out what she did at an event, and this goes on from there.
-      alsoAbout: works.flatMap((work) => (work.taskId && ledger.commandOfEvent(work.taskId)) || []),
-    }),
+    context(sessionId, works) {
+      const events = works.flatMap(
+        (work) => (work.taskId && ledger.commandOfEvent(work.taskId)) || [],
+      );
+      const model = events.length > 0 && options.operators.chatModel?.();
+      return {
+        isChat: true,
+        standingInstructions: () => ownerRules(sessionId),
+        // Its thread left out what she did at an event, and this goes on from there.
+        alsoAbout: events,
+        ...(model && { model }),
+      };
+    },
     language: (sessionId) => cardLanguage(ledger, sessionId),
     transaction: (work) => ledger.database.transaction(work)(),
     callsAt(at) {
@@ -9386,6 +9415,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         if (!sendable && closing) return;
         if (!sendable) result = { ...NOT_SENT, commandId: claimed.commandId };
       }
+      if (operator && !result && effectiveTrustTier === "owner" && claimed.wake?.isFromPeople) {
+        const signal = AbortSignal.timeout(UNATTENDED_TIME_MS);
+        claimed.facts = await readFacts(unattendedReads(claimed.sessionId, signal), signal);
+      }
       // A file the owner sends with her own words is named to the Brain, which can pass it on or
       // open it. Its content is text from outside, and only the owner's own words ask for work.
       const byReference =
@@ -9820,6 +9853,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     const results = readNews && resultsForOperator(claimed);
                     const failed = readFailed?.(told, results?.agentIds);
                     const said = readSaid?.(told, failed);
+                    const brokenOff =
+                      readSaid &&
+                      readFailedEvents(ledger.database, claimed.sessionId, {
+                        told,
+                        timeZone: options.ownerClock?.timeZone,
+                      });
                     const late = joinLate(
                       !currentPhoneTrust || sessionAuthState(claimed.sessionId) === "owner_unlocked"
                         ? objectives?.brief()
@@ -9829,8 +9868,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                         : undefined,
                       said,
                       failed,
+                      brokenOff,
                       readNews?.(told, results, [
                         ...(failed?.stated ?? []),
+                        ...(brokenOff?.stated ?? []),
                         ...(said?.stated ?? []),
                       ]),
                       typedWords(claimed, typed, TYPED_BEFORE),

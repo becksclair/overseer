@@ -67,6 +67,8 @@ export const DEFAULT_CORE_BRAIN_TOOLS: ReadonlySet<string> = new Set([
   endVoiceCallToolName,
   // Behind the search she took changing the calendar for something she cannot do.
   "read_phone_calendar",
+  // A search for it by name gave her others.
+  "read_errand_lists",
   saveAppointment.name,
   removeAppointment.name,
   // It comes with a call, as the one above does.
