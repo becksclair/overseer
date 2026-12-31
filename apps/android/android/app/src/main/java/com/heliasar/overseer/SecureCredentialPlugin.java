@@ -126,6 +126,7 @@ public class SecureCredentialPlugin extends Plugin {
         static final MediaType JSON = MediaType.get("application/json; charset=utf-8");
         static final OkHttpClient REQUEST = new OkHttpClient.Builder().retryOnConnectionFailure(false).build();
         static final OkHttpClient UPLOAD = REQUEST.newBuilder()
+            .socketFactory(new UploadSocketFactory())
             .readTimeout(2, TimeUnit.MINUTES).writeTimeout(2, TimeUnit.MINUTES).build();
         static final OkHttpClient CATALOG = REQUEST.newBuilder().retryOnConnectionFailure(true).build();
         static final OkHttpClient ASSETS = CATALOG.newBuilder().addInterceptor(chatImages).build();

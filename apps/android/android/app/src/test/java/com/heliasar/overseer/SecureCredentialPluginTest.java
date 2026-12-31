@@ -225,6 +225,16 @@ public class SecureCredentialPluginTest {
     }
 
     @Test
+    public void attachmentUploadsUseTheirOwnSendBufferBeforeConnecting() throws IOException {
+        var factory = SecureCredentialPlugin.Clients.UPLOAD.socketFactory();
+        assertNotSame(SecureCredentialPlugin.Clients.REQUEST.socketFactory(), factory);
+        try (var socket = factory.createSocket()) {
+            assertFalse(socket.isConnected());
+            assertEquals(128 * 1024, socket.getSendBufferSize());
+        }
+    }
+
+    @Test
     public void anUploadAllowsTimeForTheQueuedBodyToReachTheComputerBeforeItAnswers() {
         var client = SecureCredentialPlugin.Clients.UPLOAD;
         long wireTimeMs = (long) ChatPhoto.MAX_BYTES * 8 * 1000 / 1_000_000;
