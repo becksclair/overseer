@@ -2039,25 +2039,23 @@ const callbackWords: CallLanguageCatalog<{
   },
   "es-ES": {
     changed:
-      "Quien te hizo el encargo lo ha cambiado durante la llamada. Esta versión sustituye a todas las anteriores.",
+      "La clienta lo ha cambiado durante la llamada. Esta versión sustituye a todas las anteriores.",
     information: "Solo te han pedido información, sin acordar nada.",
     arrange:
       "Te han pedido que lo gestiones, así que puedes acordar lo que te han pedido en esta llamada.",
-    limited:
-      "Quien te hizo el encargo ha puesto límites y decide sobre cada precio, cargo o alternativa.",
+    limited: "La clienta ha puesto límites y decide sobre cada precio, cargo o alternativa.",
     extra:
-      "Quien te hizo el encargo decide si acepta un anticipo, una tarjeta como garantía, un cargo por cancelación, un gasto imprevisto o una alternativa.",
+      "La clienta decide si acepta un anticipo, una tarjeta como garantía, un cargo por cancelación, un gasto imprevisto o una alternativa.",
   },
   "it-IT": {
     changed:
-      "Chi ti ha affidato l’incarico l’ha modificato durante la chiamata. Questa versione sostituisce tutte le precedenti.",
+      "La cliente l’ha modificato durante la chiamata. Questa versione sostituisce tutte le precedenti.",
     information: "Ti hanno chiesto solo informazioni, senza prendere accordi.",
     arrange:
       "Ti hanno chiesto di occupartene, quindi in questa chiamata puoi concordare quanto richiesto.",
-    limited:
-      "Chi ti ha affidato l’incarico ha fissato dei limiti e decide su ogni prezzo, costo o alternativa.",
+    limited: "La cliente ha fissato dei limiti e decide su ogni prezzo, costo o alternativa.",
     extra:
-      "Spetta a chi ti ha affidato l’incarico decidere se accettare un acconto, una carta a garanzia, una penale di cancellazione, una spesa imprevista o un’alternativa.",
+      "Spetta alla cliente decidere se accettare un acconto, una carta a garanzia, una penale di cancellazione, una spesa imprevista o un’alternativa.",
   },
 };
 /** What the errand's calls may have left standing, now that another one has ended. */
